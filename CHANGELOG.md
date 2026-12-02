@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.13.1 — 2026-12-02
+
+A fix for a wrong answer, nothing else: v0.13.0 plus this fix. Upgrading is recommended.
+
+- **Fixed: a cutting plane that is not valid could remove the optimal solution**, and the solver then
+  reported a worse objective value as optimal. During cut separation the solver probes binary variables
+  (tries each value and propagates the bounds). When one value of a binary is infeasible but the propagation
+  does not prove it, the bounds derived from that probe could grow to absurd sizes (up to 1e308), and an
+  aggregated knapsack cover cut built on such a bound could cut off the true optimum. Seen on a small
+  generated model solved without presolve (`--no-presolve`): 23.0333 reported as optimal instead of 21.1.
+  With presolve on (the default) it was not seen: none of the 240 MIPLIB 2017 benchmark instances meets the
+  condition with presolve, one does without. The cuts no longer use derived bounds beyond +-1e9; elsewhere
+  the search is v0.13.0's. Present in every release checked (v0.7.1 to v0.13.0), most likely since v0.5.0.
+
 ## v0.13.0 — 2026-11-25
 
 Models with several objectives. The MILP search is v0.12.1's: the same runs give the same results and node

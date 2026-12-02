@@ -21,6 +21,10 @@ bool is_binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j]
 }  // namespace
 
 bool CutData::add_vb(Index x, const VarBound& vb, bool upper) {
+  if (!derived_ok(vb.constant, vb.constant + vb.coef)) {
+    ++num_huge_derived;
+    return false;
+  }
   std::vector<VarBound>& list = upper ? vub[x] : vlb[x];
   // Bound values at y = 0 / 1 (binary y): a new bound dominated by one with the same y is skipped,
   // one it dominates is replaced.
@@ -48,6 +52,7 @@ void CutData::build(const MipProblem& p) {
   vub.assign(n, {});
   row_vb.assign(n, 0);
   num_implied_vbs = 0;
+  num_huge_derived = 0;
   if (const char* v = std::getenv("MILP_NO_IMPLIED_VB")) implied_vbs = !(*v && *v != '0');
   if (const char* v = std::getenv("MILP_NO_PROBE_VB")) probe_vbs = !(*v && *v != '0');
   const SparseMatrix rows = p.A.transpose();
@@ -205,8 +210,14 @@ void CutData::probe(const MipProblem& p, const double* x, long long work_limit, 
           continue;
         }
         if (probe_imps.size() >= kMaxImps) continue;
-        if (is_finite(c0u) && is_finite(c1u) && std::min(c0u, c1u) < hi - 1e-6) probe_imps.push_back({j, y, c0u, c1u, true});
-        if (is_finite(c0l) && is_finite(c1l) && std::max(c0l, c1l) > lo + 1e-6) probe_imps.push_back({j, y, c0l, c1l, false});
+        if (is_finite(c0u) && is_finite(c1u) && std::min(c0u, c1u) < hi - 1e-6) {
+          if (derived_ok(c0u, c1u)) probe_imps.push_back({j, y, c0u, c1u, true});
+          else ++num_huge_derived;
+        }
+        if (is_finite(c0l) && is_finite(c1l) && std::max(c0l, c1l) > lo + 1e-6) {
+          if (derived_ok(c0l, c1l)) probe_imps.push_back({j, y, c0l, c1l, false});
+          else ++num_huge_derived;
+        }
       }
     }
   }

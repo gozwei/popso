@@ -3,6 +3,7 @@
 // interface and the cut pool (numerical cleanup, efficacy, parallelism-based
 // selection).
 
+#include <cmath>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -62,7 +63,18 @@ struct CutData {
   bool implied_vbs = true, probe_vbs = true;
   size_t num_implied_vbs = 0;
   static constexpr size_t kMaxVbPerCol = 8;
-  // Adds x <= / >= constant + coef y (binary y) unless dominated by a stored bound on the same y.
+  // Derived bounds (implied variable bounds, probing's implications) are kept only with both values (y = 0
+  // and y = 1) within +-kMaxDerived. The cuts substitute them in double arithmetic (c-MIR, the aggregated
+  // knapsack cover, implbd): a value V costs about 2.2e-16 V of absolute rounding error, 2e-7 at 1e9, below
+  // the feasibility tolerance. Larger ones come from a propagation that diverged (a probe whose value is
+  // infeasible without the propagator proving it pushes bounds up to 1e308): fuzz case 2419 stored
+  // x >= 6e307 - 6e307 y, and the knapsack cover built on it lost the row's other terms (capacity 2.04
+  // instead of 6.055) and cut off the optimum. (Two-variable model rows keep the model's own numbers.)
+  static constexpr double kMaxDerived = 1e9;
+  static bool derived_ok(double v0, double v1) { return std::abs(v0) <= kMaxDerived && std::abs(v1) <= kMaxDerived; }
+  size_t num_huge_derived = 0;  // derived bound candidates left out for their magnitude (log; repeats count)
+  // Adds x <= / >= constant + coef y (binary y) unless dominated by a stored bound on the same y or too large
+  // (derived_ok).
   bool add_vb(Index x, const VarBound& vb, bool upper);
   void build(const MipProblem& p);
   // Probes binaries fractional in x first (x may be null), within `work_limit` matrix entries; stops early

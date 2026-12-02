@@ -281,6 +281,9 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     loop_work += static_cast<double>(work);  // its budget (counted by the time cap too)
     log.log(2, "  cut probing: %zu implied bounds, %zu literal conflicts, %zu implied variable bounds, %.2fs\n",
             data.probe_imps.size(), data.conflict_lit.size() / 2, data.num_implied_vbs, timer.elapsed() - t0);
+    if (data.num_huge_derived > 0) {
+      log.log(2, "  cut probing: %zu derived bound candidates beyond +-%g left out\n", data.num_huge_derived, CutData::kMaxDerived);
+    }
   }
 
   CutPoolOptions popt;
