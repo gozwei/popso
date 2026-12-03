@@ -1,0 +1,216 @@
+// Tests for the check of the dual simplex's Unbounded verdicts (DualSimplex::unbounded_verified, T-0048): a
+// primal loop that claims Unbounded on a bounded LP (forced through the test hook set_test_unbounded, which makes
+// the ratio test report that no row blocks, as an alpha from a bad factorization would) does not end the solve,
+// and truly unbounded LPs still end Unbounded, with a ray that is one.
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <string>
+
+#include "milp/lp/simplex.hpp"
+#include "test_framework.hpp"
+
+using namespace milp;
+
+namespace {
+
+struct Lp {
+  SparseMatrix A;
+  std::vector<double> c, cl, cu, rl, ru;
+  Index m = 0, n = 0;
+};
+
+// min c^T x, A x >= b, x >= 0 with A >= 0 and c > 0: bounded, and the slack basis is dual feasible (no dual phase
+// 1, so the first primal loop of a solve is the clean-up after the perturbation's removal). Costs near 1 that
+// differ by 1e-7 to 1e-5: the perturbed costs often order them otherwise than the true ones, and the clean-up
+// has dual infeasibilities to repair.
+Lp covering_lp(std::mt19937& rng, Index m, Index n) {
+  Lp lp;
+  lp.m = m, lp.n = n;
+  std::vector<Index> J, I;
+  std::vector<double> V;
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  for (Index j = 0; j < n; ++j) {
+    for (Index i = 0; i < m; ++i) {
+      if (rng() % 100 < 35) J.push_back(j), I.push_back(i), V.push_back(1.0 + static_cast<double>(rng() % 3));
+    }
+    lp.c.push_back(1.0 + std::pow(10.0, -7.0 + 2.0 * u(rng)));
+    lp.cl.push_back(0.0);
+    lp.cu.push_back(kInf);
+  }
+  for (Index i = 0; i < m; ++i) {
+    J.push_back(rng() % n), I.push_back(i), V.push_back(1.0);  // every row can be covered
+    lp.rl.push_back(1.0 + static_cast<double>(rng() % 4));
+    lp.ru.push_back(kInf);
+  }
+  lp.A = SparseMatrix::from_triplets(n, m, J, I, V);
+  return lp;
+}
+
+// Random LP with free, half-bounded and boxed columns and one- and two-sided rows: often unbounded.
+Lp open_lp(std::mt19937& rng, Index m, Index n) {
+  Lp lp;
+  lp.m = m, lp.n = n;
+  std::vector<Index> J, I;
+  std::vector<double> V;
+  for (Index j = 0; j < n; ++j) {
+    for (Index i = 0; i < m; ++i) {
+      if (rng() % 100 < 40) J.push_back(j), I.push_back(i), V.push_back(static_cast<int>(rng() % 11) - 5);
+    }
+    lp.c.push_back(static_cast<int>(rng() % 11) - 5);
+    const int kind = rng() % 4;
+    lp.cl.push_back(kind == 0 ? -kInf : kind == 3 ? -static_cast<double>(rng() % 3) : 0.0);
+    lp.cu.push_back(kind == 3 ? static_cast<double>(1 + rng() % 3) : kind == 2 ? static_cast<double>(1 + rng() % 5) : kInf);
+  }
+  for (Index i = 0; i < m; ++i) {
+    const int kind = rng() % 3;
+    lp.rl.push_back(kind == 1 ? -kInf : -static_cast<double>(rng() % 10));
+    lp.ru.push_back(kind == 2 ? kInf : static_cast<double>(rng() % 10));
+  }
+  lp.A = SparseMatrix::from_triplets(n, m, J, I, V);
+  return lp;
+}
+
+// d is a ray of the LP: every column and row moves only towards an infinite side (entries up to tol relative
+// to the largest |d_j| count as zero) and c^T d < 0.
+bool is_ray(const Lp& lp, const std::vector<double>& d, double* obj_out) {
+  if (static_cast<Index>(d.size()) != lp.n) return false;
+  double big = 0.0, obj = 0.0;
+  for (Index j = 0; j < lp.n; ++j) big = std::max(big, std::abs(d[j]));
+  if (!(big > 0.0)) return false;
+  const double tol = 1e-8 * big;
+  for (Index j = 0; j < lp.n; ++j) {
+    if ((d[j] > tol && is_finite(lp.cu[j])) || (d[j] < -tol && is_finite(lp.cl[j]))) return false;
+    obj += lp.c[j] * d[j];
+  }
+  std::vector<double> r(lp.m, 0.0);
+  for (Index j = 0; j < lp.n; ++j) {
+    for (Index p = lp.A.begin(j); p < lp.A.end(j); ++p) r[lp.A.index[p]] += lp.A.value[p] * d[j];
+  }
+  for (Index i = 0; i < lp.m; ++i) {
+    if ((r[i] > tol && is_finite(lp.ru[i])) || (r[i] < -tol && is_finite(lp.rl[i]))) return false;
+  }
+  *obj_out = obj;
+  return obj < -1e-9 * big;
+}
+
+// MILP_LP_PRIMAL_COLD (a measurement switch): a solve from the slack basis runs the primal simplex first, whose
+// ratio tests take the hook's claims; its Unbounded never leaves run() (the dual simplex goes on), so the tests
+// of the hook below, which expect the claim in the clean-up, do not apply.
+bool primal_cold_on() {
+  const char* v = std::getenv("MILP_LP_PRIMAL_COLD");
+  return v && std::atof(v) != 0.0;
+}
+
+}  // namespace
+
+// The clean-up's first ratio test claims Unbounded on a bounded LP: the ray fails the check (a row blocks in
+// the fresh column), the solve goes on and ends optimal at the objective of a solve without the hook.
+TEST(unbounded_ray_cleanup_claim_on_bounded_lp_is_not_returned) {
+  // Without the check the claims are returned.
+  if (!DualSimplex::unbounded_check_enabled() || primal_cold_on()) return;
+  std::mt19937 rng(11);
+  int fired = 0;
+  for (int t = 0; t < 1000 && fired < 25; ++t) {
+    const Lp lp = covering_lp(rng, 4 + rng() % 12, 6 + rng() % 20);
+    DualSimplex ref;
+    ref.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+    REQUIRE(ref.solve(LpOptions{}) == LpStatus::Optimal);
+    DualSimplex s;
+    s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+    s.set_test_unbounded(1);
+    const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+    const LpStatus st = s.solve(LpOptions{});
+    const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+    if (s.test_unbounded_left() != 0) continue;  // no primal ratio test in this solve
+    ++fired;
+    // The only primal loops of this solve: the clean-up, and what goes on after it (the counter counts
+    // primal_loop's clean-ups, not those of primal2_loop with MILP_LP_PRIMAL2=1).
+    const char* p2 = std::getenv("MILP_LP_PRIMAL2");
+    if (!(p2 && std::atoi(p2) == 1)) CHECK(c1.cleanups > c0.cleanups);
+    CHECK(c1.unbounded_checked - c0.unbounded_checked >= 1);
+    CHECK(c1.unbounded_failed - c0.unbounded_failed >= 1);
+    CHECK(st == LpStatus::Optimal);
+    std::vector<double> d;
+    CHECK(!s.primal_ray(d));
+    if (st == LpStatus::Optimal) CHECK_NEAR(s.objective(), ref.objective(), 1e-6 * (1.0 + std::abs(ref.objective())));
+  }
+  CHECK(fired >= 10);
+}
+
+// Every primal ratio test claims Unbounded: each claim fails the check, and the third failure ends the solve
+// with NumericalError (never Unbounded).
+TEST(unbounded_ray_repeated_claims_end_in_numerical_error) {
+  if (!DualSimplex::unbounded_check_enabled() || primal_cold_on()) return;
+  std::mt19937 rng(12);
+  int fired = 0;
+  for (int t = 0; t < 1000 && fired < 10; ++t) {
+    const Lp lp = covering_lp(rng, 4 + rng() % 12, 6 + rng() % 20);
+    DualSimplex s;
+    s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+    s.set_test_unbounded(1000);
+    const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+    const LpStatus st = s.solve(LpOptions{});
+    const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+    if (s.test_unbounded_left() == 1000) continue;
+    ++fired;
+    CHECK(st != LpStatus::Unbounded);
+    CHECK(st == LpStatus::NumericalError);
+    CHECK(std::string(s.fail_reason()) == "unverified unbounded ray");
+    CHECK(c1.unbounded_failed - c0.unbounded_failed == 3);
+  }
+  CHECK(fired >= 5);
+}
+
+// Truly unbounded LPs end Unbounded with a ray that is one; no check fails on them. Bounded ones are not
+// touched by the check.
+TEST(unbounded_ray_true_unbounded_lps_keep_their_verdict) {
+  if (!DualSimplex::unbounded_check_enabled()) return;
+  {
+    // min -x s.t. x - y <= 1, x, y >= 0: the ray (1, 1).
+    Lp lp;
+    lp.m = 1, lp.n = 2;
+    lp.A = SparseMatrix::from_triplets(2, 1, {0, 1}, {0, 0}, {1.0, -1.0});
+    lp.c = {-1.0, 0.0}, lp.cl = {0.0, 0.0}, lp.cu = {kInf, kInf}, lp.rl = {-kInf}, lp.ru = {1.0};
+    DualSimplex s;
+    s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+    REQUIRE(s.solve(LpOptions{}) == LpStatus::Unbounded);
+    std::vector<double> d;
+    REQUIRE(s.primal_ray(d));
+    double obj = 0.0;
+    CHECK(is_ray(lp, d, &obj));
+    CHECK(d[0] > 0.0 && d[1] > 0.0);
+  }
+  std::mt19937 rng(13);
+  int unbounded = 0, optimal = 0;
+  const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+  for (int t = 0; t < 400; ++t) {
+    const Lp lp = open_lp(rng, 1 + rng() % 15, 1 + rng() % 20);
+    DualSimplex s;
+    s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+    const LpStatus st = s.solve(LpOptions{});
+    CHECK(st != LpStatus::NumericalError);
+    std::vector<double> d;
+    if (st == LpStatus::Unbounded) {
+      ++unbounded;
+      REQUIRE(s.primal_ray(d));
+      double obj = 0.0;
+      if (!CHECK(is_ray(lp, d, &obj))) std::printf("  case %d: not a ray (c^T d %.3g)\n", t, obj);
+      // Feasible (zero costs: not infeasible), so unbounded.
+      DualSimplex f;
+      f.load(lp.A, std::vector<double>(lp.n, 0.0), lp.cl, lp.cu, lp.rl, lp.ru);
+      CHECK(f.solve(LpOptions{}) == LpStatus::Optimal);
+    } else {
+      CHECK(!s.primal_ray(d));
+      optimal += st == LpStatus::Optimal;
+    }
+  }
+  const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+  CHECK(unbounded >= 40);
+  CHECK(optimal >= 40);
+  CHECK(c1.unbounded_checked - c0.unbounded_checked >= unbounded);
+  CHECK(c1.unbounded_failed == c0.unbounded_failed);
+  std::printf("  %d unbounded, %d optimal of 400\n", unbounded, optimal);
+}

@@ -95,6 +95,10 @@ struct SepaContext {
   // Threads a separator may use (the caller's included; the main search's root cut loops only). The cuts must
   // not depend on it (c-MIR start rows with MILP_MIR_PAR=1).
   int threads = 1;
+  // The cuts in the LP rows from row_cuts_first on, row by row (the root cut loops; null elsewhere): a separator
+  // that builds on cut rows can tell their families (c-MIR, MILP_MIR_CUTROWS).
+  const std::vector<Cut>* row_cuts = nullptr;
+  Index row_cuts_first = 0;
 };
 
 class Separator {
@@ -119,6 +123,8 @@ std::unique_ptr<Separator> make_mcf_separator();
 std::unique_ptr<Separator> make_clique_separator();
 std::unique_ptr<Separator> make_implied_bound_separator();
 std::unique_ptr<Separator> make_zerohalf_separator();
+// RLT cuts for products of a binary with another variable linearized by the model's rows (rlt.cpp; MILP_RLT=1 or 2).
+std::unique_ptr<Separator> make_rlt_separator();
 // Gradient cuts of MipProblem::quad_rows at the LP point (outer approximation; quad_oa.cpp).
 std::unique_ptr<Separator> make_quad_oa_separator();
 // Gradient cuts of the quadratic rows violated at x by more than tol (absolute, as max_violation): for a row with g

@@ -14,6 +14,7 @@
 #include "milp/cuts/cut_loop.hpp"
 #include "milp/cuts/mcf.hpp"
 #include "milp/io/mps_reader.hpp"
+#include "milp/presolve/implied_int.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
@@ -372,15 +373,10 @@ Model random_netdesign(std::mt19937& rng, bool undirected, bool big = false, boo
 // Runs the cut loop with the given separators and checks every cut.
 void check_cuts_valid(const MipProblem& p, const CutLoopOptions& opt, int* ncuts, int* ninvalid) {
   // Flow cover cuts are opt-in in the solver; the validity tests always include them.
-#ifdef _WIN32
-  _putenv_s("MILP_FLOWCOVER", "1");
-  _putenv_s("MILP_MIR_INTAGG", "1");
-  _putenv_s("MILP_MIR_INTAGG_GENERAL", "0");  // integer path aggregation through binaries too
-#else
-  setenv("MILP_FLOWCOVER", "1", 1);
-  setenv("MILP_MIR_INTAGG", "1", 1);
-  setenv("MILP_MIR_INTAGG_GENERAL", "0", 1);  // integer path aggregation through binaries too
-#endif
+  // Restored on return: the switches must not leak into the tests after this one (T-0037).
+  milp_test::ScopedEnv env("MILP_FLOWCOVER", "1");
+  env.set("MILP_MIR_INTAGG", "1");
+  env.set("MILP_MIR_INTAGG_GENERAL", "0");  // integer path aggregation through binaries too
   DualSimplex lp;
   lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
   Logger log(0);
@@ -1081,11 +1077,7 @@ TEST(cuts_mir_single_node_flow_cover) {
 // produced.
 TEST(cuts_flow_cover_random_single_node) {
   // Flow covers replace c-MIR cuts here whenever more efficacious (by default only where c-MIR fails).
-#ifdef _WIN32
-  _putenv_s("MILP_FC_WIN", "1");
-#else
-  setenv("MILP_FC_WIN", "1", 1);
-#endif
+  milp_test::ScopedEnv env("MILP_FC_WIN", "1");
   std::mt19937 rng(2026);
   int ncuts = 0, ninvalid = 0, nfc = 0;
   for (int t = 0; t < iters(300); ++t) {
@@ -1121,11 +1113,6 @@ TEST(cuts_flow_cover_random_single_node) {
     check_cuts_valid(p, only(false, false, true), &ncuts, &ninvalid);
   }
   nfc = g_origin_count["flowcover"];
-#ifdef _WIN32
-  _putenv_s("MILP_FC_WIN", "");
-#else
-  unsetenv("MILP_FC_WIN");
-#endif
   std::printf("  single-node flow sets: %d cuts checked (%d flow cover), %d invalid\n", ncuts, nfc, ninvalid);
   g_origin_count.clear();
   CHECK(nfc > 30);
@@ -1583,4 +1570,331 @@ TEST(search_implied_integer_objective_bound) {
     if (c == 1.0) CHECK(r.bound >= 2.0 - 1e-6);
   }
   set_no_cuts(false);
+}
+
+namespace {
+
+// Random small model with products of a binary and another column written out by rows (the four McCormick rows of
+// w = b y, some left out or weakened), rows over the factors (among them "the binaries of a group sum to 1"), and
+// rows with two or three columns around a binary that carry products implicitly. Built around a feasible point.
+Model random_product_model(std::mt19937& rng) {
+  ModelBuilder b;
+  std::uniform_real_distribution<double> U(0.0, 1.0);
+  const int nb = 2 + static_cast<int>(rng() % 2), ny = 1 + static_cast<int>(rng() % 3);
+  std::vector<Index> bin, fac;
+  std::vector<double> x0, lo, up;
+  auto cost = [&] { return static_cast<double>(static_cast<int>(rng() % 21) - 10); };
+  const int one = static_cast<int>(rng() % static_cast<unsigned>(nb));
+  const bool group = rng() % 2;  // the binaries sum to 1
+  for (int k = 0; k < nb; ++k) {
+    bin.push_back(b.add_col("b" + std::to_string(k), cost(), 0, 1, VarType::Binary));
+    x0.push_back(group ? (k == one ? 1.0 : 0.0) : static_cast<double>(rng() % 2));
+    lo.push_back(0.0), up.push_back(1.0);
+  }
+  for (int k = 0; k < ny; ++k) {
+    const bool integer = rng() % 3 == 0;
+    const double l = static_cast<double>(static_cast<int>(rng() % 4) - 1);  // -1 .. 2
+    const double u = l + 1.0 + static_cast<double>(rng() % 3);
+    fac.push_back(b.add_col("y" + std::to_string(k), cost(), l, u, integer ? VarType::Integer : VarType::Continuous));
+    x0.push_back(integer ? l + static_cast<double>(rng() % static_cast<unsigned>(u - l + 1)) : l + (u - l) * std::round(U(rng) * 8) / 8.0);
+    lo.push_back(l), up.push_back(u);
+  }
+  auto row = [&](const std::vector<std::pair<Index, double>>& terms, int kind, double slack) {
+    double act = 0.0;
+    for (auto& [j, v] : terms) act += v * x0[j];
+    const Index r = kind == 0 ? b.add_row("r", -kInf, act + slack) : kind == 1 ? b.add_row("r", act - slack, kInf) : b.add_row("r", act, act);
+    for (auto& [j, v] : terms) b.add_coef(r, j, v);
+  };
+  // Products.
+  for (int kb = 0; kb < nb; ++kb) {
+    for (int ky = 0; ky < ny; ++ky) {
+      if (rng() % 4 == 0) continue;
+      const Index x = bin[kb], y = fac[ky];
+      const double l = lo[y], u = up[y];
+      const Index w = b.add_col("w" + std::to_string(kb) + "_" + std::to_string(ky), cost(), std::min(0.0, l), std::max(0.0, u));
+      x0.push_back(x0[x] * x0[y]);
+      lo.push_back(std::min(0.0, l)), up.push_back(std::max(0.0, u));
+      // w <= u x, w >= l x, w <= y - l (1 - x), w >= y - u (1 - x); each sometimes left out, sometimes with a
+      // bound weaker than the column's.
+      const double uu = u + (rng() % 4 == 0 ? 1.0 : 0.0), ll = l - (rng() % 4 == 0 ? 1.0 : 0.0);
+      auto add = [&](std::vector<std::pair<Index, double>> t, double rl, double ru) {
+        const Index r = b.add_row("mc", rl, ru);
+        for (auto& [j, v] : t) b.add_coef(r, j, v);
+      };
+      if (rng() % 5) add({{w, 1.0}, {x, -uu}}, -kInf, 0.0);
+      if (rng() % 5) add({{w, 1.0}, {x, -ll}}, 0.0, kInf);
+      if (rng() % 5) add({{w, 1.0}, {y, -1.0}, {x, -ll}}, -kInf, -ll);
+      if (rng() % 5) add({{w, 1.0}, {y, -1.0}, {x, -uu}}, -uu, kInf);
+    }
+  }
+  const Index n = static_cast<Index>(x0.size());
+  if (group) {
+    std::vector<std::pair<Index, double>> t;
+    for (Index j : bin) t.emplace_back(j, 1.0);
+    row(t, 2, 0.0);
+  }
+  // Rows over the binaries with coefficients +-1, tight at the point: literals that exclude each other.
+  for (int r = 0; r < static_cast<int>(rng() % 3); ++r) {
+    std::vector<std::pair<Index, double>> t;
+    for (Index j : bin) {
+      if (rng() % 3) t.emplace_back(j, rng() % 2 ? 1.0 : -1.0);
+    }
+    if (t.size() >= 2) row(t, static_cast<int>(rng() % 2), 0.0);
+  }
+  // Rows over the factors and the products.
+  const int rows = 2 + static_cast<int>(rng() % 4);
+  for (int r = 0; r < rows; ++r) {
+    std::vector<std::pair<Index, double>> t;
+    const int len = std::min<int>(n, 2 + static_cast<int>(rng() % 3));
+    while (static_cast<int>(t.size()) < len) {
+      const Index j = static_cast<Index>(rng() % static_cast<unsigned>(n));
+      if (std::find_if(t.begin(), t.end(), [&](auto& e) { return e.first == j; }) != t.end()) continue;
+      double v = static_cast<double>(1 + rng() % 4) * (rng() % 2 ? 1.0 : -1.0);
+      if (rng() % 3 == 0) v += 0.5;
+      t.emplace_back(j, v);
+    }
+    row(t, static_cast<int>(rng() % 3), rng() % 2 ? 0.0 : std::round(U(rng) * 20) / 10.0);
+  }
+  b.model().sense = rng() % 2 ? ObjSense::Minimize : ObjSense::Maximize;
+  return b.build();
+}
+
+}  // namespace
+
+// RLT cuts (cuts/rlt.cpp): products found from the rows, row sides times a factor's distance to a bound. Every cut
+// must hold for every feasible point; checked at the LP optimum and at random points of the box (the point only
+// selects the estimators).
+TEST(cuts_rlt_valid) {
+  // Both read once, at the separator's first build (later RLT runs in this process keep them on).
+  milp_test::ScopedEnv env("MILP_RLT_CLIQUES", "1");
+  env.set("MILP_RLT_IMPLIED", "1");
+  std::mt19937 rng(20261124);
+  std::uniform_real_distribution<double> U(0.0, 1.0);
+  int ncuts = 0, ninvalid = 0, models = 0;
+  for (int t = 0; t < iters(300); ++t) {
+    MipProblem p = make_problem(random_product_model(rng));
+    DualSimplex lp;
+    lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+    LpOptions o;
+    if (lp.solve(o) != LpStatus::Optimal) continue;
+    ++models;
+    CutData data;
+    data.build(p);
+    if (t % 2) data.probe(p, nullptr, 1000000);  // conflicts between literals found by probing
+    auto sep = make_rlt_separator();
+    for (int pt = 0; pt < 4; ++pt) {
+      const double* x = lp.x();
+      std::vector<double> xs(x, x + p.num_cols() + lp.num_rows());
+      if (pt > 0) {
+        for (Index j = 0; j < p.num_cols(); ++j) xs[j] = p.col_lb[j] + (p.col_ub[j] - p.col_lb[j]) * U(rng);
+      }
+      SepaContext ctx{p, lp, xs.data(), p.num_rows(), data, pt};
+      std::vector<Cut> cuts;
+      sep->separate(ctx, cuts);
+      for (Cut& c : cuts) {
+        if (!clean_cut(c, p.col_lb, p.col_ub, 1 << 30)) continue;
+        ++ncuts;
+        const double viol = cut_max_violation(p, c);
+        if (viol > 1e-6 * std::max(1.0, std::abs(c.rhs))) {
+          ++ninvalid;
+          if (ninvalid <= 5) std::fprintf(stderr, "  invalid %s cut (violation %g, model %d, point %d)\n", c.origin, viol, t, pt);
+        }
+      }
+    }
+  }
+  std::printf("  RLT: %d models, %d cuts checked, %d invalid\n", models, ncuts, ninvalid);
+  CHECK(ncuts > 500);
+  CHECK_EQ(ninvalid, 0);
+}
+
+namespace {
+
+// Random small model for the one-sided implied-integer rule: binaries and a general integer, continuous z with
+// integral bounds that rows bound from one side by integer expressions (some rows with a fractional
+// coefficient or another continuous column, where the rule must not apply), rows that bound z from the other
+// side with fractional data and other continuous columns, and costs of either sign.
+Model random_one_sided_model(std::mt19937& rng) {
+  ModelBuilder b;
+  auto uni = [&](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<unsigned>(hi - lo + 1)); };
+  std::vector<Index> ints, zs, ys;
+  for (int k = uni(2, 3); k > 0; --k) ints.push_back(b.add_col("b", uni(-4, 4), 0, 1, VarType::Binary));
+  if (uni(0, 1)) ints.push_back(b.add_col("g", uni(-3, 3), 0, 2, VarType::Integer));
+  for (int k = uni(1, 2); k > 0; --k) {
+    const double c = uni(0, 3) == 0 ? 0.0 : static_cast<double>(uni(-3, 3)) + (uni(0, 4) == 0 ? 0.5 : 0.0);
+    zs.push_back(b.add_col("z", c, uni(0, 1) ? 0.0 : -1.0, 2.0));
+  }
+  for (int k = uni(0, 2); k > 0; --k) ys.push_back(b.add_col("y", uni(-3, 3) + 0.5, 0.0, 2.5));
+  auto pick = [&](const std::vector<Index>& v) { return v[static_cast<size_t>(uni(0, static_cast<int>(v.size()) - 1))]; };
+  // Rows bounding a z by integers: z >= sum a x - c or z <= sum a x + c.
+  for (Index z : zs) {
+    for (int r = uni(1, 2); r > 0; --r) {
+      const bool lower = uni(0, 2) != 0;
+      const Index row = lower ? b.add_row("def", static_cast<double>(-uni(0, 2)), kInf) : b.add_row("def", -kInf, static_cast<double>(uni(0, 3)));
+      b.add_coef(row, z, 1.0);
+      for (int t = uni(1, 2); t > 0; --t) {
+        double a = static_cast<double>(uni(1, 2)) * (lower ? -1.0 : (uni(0, 1) ? 1.0 : -1.0));
+        if (uni(0, 9) == 0) a += 0.5;  // not integral: the rule must not use this row
+        b.add_coef(row, pick(ints), a);
+      }
+      if (zs.size() > 1 && uni(0, 4) == 0) b.add_coef(row, zs[0] == z ? zs[1] : zs[0], lower ? -1.0 : 1.0);
+      if (!ys.empty() && uni(0, 9) == 0) b.add_coef(row, pick(ys), 1.0);  // a continuous column: no rule
+    }
+  }
+  // Rows with fractional data over z, y and the integers.
+  for (int r = uni(1, 3); r > 0; --r) {
+    const int kind = uni(0, 2);
+    const double side = uni(1, 5) + 0.5;
+    const Index row = kind == 0 ? b.add_row("cap", -kInf, side) : kind == 1 ? b.add_row("cov", -side / 2.0, kInf) : b.add_row("rng", -side, side);
+    for (Index z : zs) {
+      if (uni(0, 2)) b.add_coef(row, z, (uni(0, 1) ? 1.0 : -1.0) * (uni(1, 2) + (uni(0, 1) ? 0.5 : 0.0)));
+    }
+    for (Index y : ys) {
+      if (uni(0, 1)) b.add_coef(row, y, uni(0, 1) ? 1.5 : -1.0);
+    }
+    if (uni(0, 1)) b.add_coef(row, pick(ints), static_cast<double>(uni(-2, 2)) + 0.5);
+  }
+  b.model().sense = uni(0, 1) ? ObjSense::Minimize : ObjSense::Maximize;
+  return b.build();
+}
+
+}  // namespace
+
+// The one-sided implied-integer rule (presolve/implied_int.hpp): declaring the flagged columns integer must not
+// change the optimal value. Both optima by enumeration of the integers with an LP for the rest.
+TEST(implied_integers_one_sided_keeps_optimum) {
+  std::mt19937 rng(20261125);
+  int flagged = 0, models = 0, with_flag = 0, bad = 0;
+  for (int t = 0; t < iters(600); ++t) {
+    MipProblem p = make_problem(random_one_sided_model(rng));
+    const std::vector<char> two = detect_implied_integers(p, true, 1e-9, nullptr, 0);
+    const std::vector<char> one = detect_implied_integers(p, true, 1e-9, nullptr, 1);
+    int k = 0;
+    for (Index j = 0; j < p.num_cols(); ++j) {
+      CHECK(!two[j] || one[j]);  // the one-sided rule only adds
+      k += one[j] && !two[j];
+    }
+    const double opt = enumerate_optimum(p);
+    if (opt == kInf || opt == -kInf) continue;
+    ++models;
+    if (k == 0) continue;
+    ++with_flag, flagged += k;
+    MipProblem q = p;
+    for (Index j = 0; j < p.num_cols(); ++j) {
+      if (one[j]) q.is_int[j] = 1;
+    }
+    const double opt_int = enumerate_optimum(q);
+    if (!(std::abs(opt_int - opt) <= 1e-7 * std::max(1.0, std::abs(opt)))) {
+      if (++bad <= 5) std::fprintf(stderr, "  model %d: optimum %.9g, with the flagged columns integer %.9g\n", t, opt, opt_int);
+    }
+  }
+  std::printf("  one-sided implied integers: %d feasible models, %d with new flags (%d columns), %d changed optima\n", models,
+              with_flag, flagged, bad);
+  CHECK(with_flag > 60);
+  CHECK_EQ(bad, 0);
+}
+
+namespace {
+
+// Lot sizing: items with stocks over T periods, production x_t <= cap y_t (y binary), balances
+// s_t-1 + x_t - s_t = d_t (or >= d_t), optionally a second level (the component's balance has the end item's
+// production as its demand) and a shared capacity row per period.
+Model random_lot_sizing(std::mt19937& rng) {
+  std::uniform_real_distribution<double> U(0.0, 1.0);
+  ModelBuilder b;
+  const int T = 3 + static_cast<int>(rng() % 3);
+  const int items = 1 + static_cast<int>(rng() % 2);
+  const bool two_level = items == 2 && rng() % 2 == 0;
+  std::vector<std::vector<Index>> x(items), y(items), s(items);
+  for (int i = 0; i < items; ++i) {
+    const double cap = rng() % 3 == 0 ? 6.0 + std::floor(10.0 * U(rng)) : 100.0;
+    for (int t = 0; t < T; ++t) {
+      x[i].push_back(b.add_col("x" + std::to_string(i) + "_" + std::to_string(t), std::floor(3.0 * U(rng)), 0.0, kInf));
+      y[i].push_back(b.add_col("y" + std::to_string(i) + "_" + std::to_string(t), 5.0 + std::floor(20.0 * U(rng)), 0.0, 1.0, VarType::Binary));
+      s[i].push_back(b.add_col("s" + std::to_string(i) + "_" + std::to_string(t), 1.0 + std::floor(2.0 * U(rng)), 0.0, kInf));
+      const Index vub = b.add_row("vub" + std::to_string(i) + "_" + std::to_string(t), -kInf, 0.0);
+      b.add_coef(vub, x[i][t], 1.0), b.add_coef(vub, y[i][t], -cap);
+    }
+  }
+  for (int i = 0; i < items; ++i) {
+    for (int t = 0; t < T; ++t) {
+      const bool comp = two_level && i == 1;
+      const double d = comp ? 0.0 : std::floor(6.0 * U(rng));
+      const Index r = b.add_row("bal" + std::to_string(i) + "_" + std::to_string(t), d, rng() % 4 == 0 ? kInf : d);
+      if (t > 0) b.add_coef(r, s[i][t - 1], 1.0);
+      b.add_coef(r, x[i][t], 1.0), b.add_coef(r, s[i][t], -1.0);
+      if (comp) b.add_coef(r, x[0][t], -1.0);
+    }
+  }
+  if (items == 2 && rng() % 2 == 0) {
+    for (int t = 0; t < T; ++t) {
+      const Index r = b.add_row("cap" + std::to_string(t), -kInf, 8.0 + std::floor(8.0 * U(rng)));
+      for (int i = 0; i < items; ++i) b.add_coef(r, x[i][t], 1.0), b.add_coef(r, y[i][t], 1.0 + std::floor(2.0 * U(rng)));
+    }
+  }
+  b.model().sense = ObjSense::Minimize;
+  return b.build();
+}
+
+}  // namespace
+
+// MILP_MIR_CUTROWS: cut rows of the LP as start rows and as rows added to an aggregation, at nodes too, each path
+// with the short cut rows and with all (15).
+// Every cut of the loop stays valid on lot sizing, fixed-charge network and general mixed models.
+TEST(cuts_mir_cut_rows_valid) {
+  set_env("MILP_MIR_CUTROWS", "15");
+  std::mt19937 rng(20261125);
+  int ncuts = 0, ninvalid = 0;
+  for (int t = 0; t < iters(400); ++t) {
+    MipProblem p = make_problem(t % 4 == 3 ? random_fcnf(rng) : t % 4 == 2 ? random_mip(rng, true) : random_lot_sizing(rng));
+    CutLoopOptions o = only(false, false, true);
+    o.max_rounds = 20;
+    check_cuts_valid(p, o, &ncuts, &ninvalid);
+    check_cuts_valid(p, only(true, true, true, true), &ncuts, &ninvalid);
+  }
+  set_env("MILP_MIR_CUTROWS", nullptr);
+  std::printf("  c-MIR with cut rows: %d cuts checked, %d invalid (", ncuts, ninvalid);
+  for (auto& [k, v] : g_origin_count) std::printf(" %s %d", k.c_str(), v);
+  std::printf(" )\n");
+  g_origin_count.clear();
+  CHECK(ncuts > 1000);
+  CHECK_EQ(ninvalid, 0);
+}
+
+// Lot sizing with capacities and two levels: the cuts that count are (l, S)-like inequalities, c-MIR cuts of a
+// balance row plus a cut of an earlier round (one period, or one level, per round). With the cut rows in the
+// aggregations the c-MIR loop alone closes more of the gap than from the model rows (uncapacitated single-level
+// models are closed either way), and never passes the optimum.
+TEST(cuts_mir_cut_rows_lot_sizing_bound) {
+  std::mt19937 rng(7);
+  int better = 0, worse = 0;
+  double sum[2] = {0.0, 0.0}, sum_opt = 0.0;
+  for (int t = 0; t < 60; ++t) {
+    MipProblem p = make_problem(random_lot_sizing(rng));
+    const double opt = enumerate_optimum(p);
+    if (opt == kInf || opt == -kInf) continue;
+    double bound[2];
+    for (int on = 0; on < 2; ++on) {
+      set_env("MILP_MIR_CUTROWS", on ? "1" : nullptr);
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      Logger log(0);
+      Timer timer;
+      std::vector<Cut> cuts;
+      CutLoopOptions o = only(false, false, true);
+      o.max_rounds = 40;
+      const CutLoopStats st = cut_loop(p, lp, o, log, timer, kInf, &cuts);
+      bound[on] = st.bound_after + p.offset;
+      CHECK(bound[on] <= opt + 1e-6 * std::max(1.0, std::abs(opt)));
+      sum[on] += bound[on];
+    }
+    sum_opt += opt;
+    better += bound[1] > bound[0] + 1e-6;
+    worse += bound[1] < bound[0] - 1e-6;
+  }
+  set_env("MILP_MIR_CUTROWS", nullptr);
+  std::printf("  lot sizing, 60 models: c-MIR bounds sum to %.2f from model rows, %.2f with cut rows (optima %.2f); %d higher, %d lower\n",
+              sum[0], sum[1], sum_opt, better, worse);
+  CHECK(better >= 3);
+  CHECK(worse < better);  // a heuristic: the later rounds differ
+  CHECK(sum[1] > sum[0] + 5.0);
 }

@@ -125,6 +125,9 @@ struct PresolveStats {
   Index rows_after = 0, cols_after = 0, nnz_after = 0;
   long long bound_changes = 0;
   long long coef_changes = 0;
+  long long clique_coef = 0, nested_coef = 0, nested_rows = 0, cont_round = 0, cover_round = 0;  // the opt-in coefficient steps
+  long long nested_late = 0;  // of nested_rows: removed after the loop (MILP_PRESOLVE_NESTED_COEF bit 4)
+  long long dual_eq = 0;  // rows made equations by MILP_PRESOLVE_DUAL_EQ
   long long fixed_cols = 0;
   long long removed_rows = 0;
   long long parallel_rows = 0;

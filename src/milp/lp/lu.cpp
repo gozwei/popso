@@ -4,10 +4,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <utility>
 
 namespace milp {
 
@@ -16,11 +19,12 @@ namespace {
 // Doubly linked lists of items bucketed by their (nonzero) count.
 class CountBuckets {
  public:
+  // Only items inserted since init() may be removed or moved (insert() sets all their fields).
   void init(Index n) {
     head_.assign(n + 2, -1);
-    next_.assign(n, -1);
-    prev_.assign(n, -1);
-    count_.assign(n, -1);
+    next_.resize(n);
+    prev_.resize(n);
+    count_.resize(n);
   }
   void insert(Index i, Index c) {
     count_[i] = c;
@@ -106,8 +110,19 @@ struct LuTotals {
   std::atomic<long long> factors{0}, updates{0}, factor_us{0};
   std::atomic<long long> pf_dense{0}, pf_other{0}, pf_updates{0}, pf_entries{0}, ft_updates{0}, ft_spike{0}, ft_eta{0},
       ft_in_dense{0}, dense_factors{0};
+  // Symbolic passes of the hypersparse solves per stage (L ftran, U ftran, U btran, L btran): calls, calls
+  // that stayed below the limit, rows at the start, rows at the end, rows with edges, edges of those.
+  std::atomic<long long> rc[4]{}, rok[4]{}, rin[4]{}, rout[4]{}, rord[4]{}, redge[4]{};
   ~LuTotals() {
     if (!lu_stats_enabled() || factors == 0) return;
+    for (int k = 0; k < 4; ++k) {
+      if (rc[k] == 0) continue;
+      static const char* nm[4] = {"L ftran", "U ftran", "U btran", "L btran"};
+      const double n = static_cast<double>(std::max<long long>(1, rok[k].load()));
+      std::fprintf(stderr, "[lu] reach %s: %lld calls, %lld below the limit; per such call %.1f rows in, %.1f out, "
+                   "%.1f with edges, %.1f edges\n", nm[k], rc[k].load(), rok[k].load(), rin[k] / n, rout[k] / n,
+                   rord[k] / n, redge[k] / n);
+    }
     std::fprintf(stderr, "[lu] total: %lld factorizations, %.3f s (avg %.2f ms), %lld updates\n", factors.load(),
                  factor_us * 1e-6, factor_us * 1e-3 / factors, updates.load());
     std::fprintf(stderr,
@@ -120,15 +135,41 @@ struct LuTotals {
 };
 LuTotals g_totals;
 
+// Allocator whose value-less construct() leaves the element uninitialized: resize() of the kernel's slot arrays
+// then does not clear the new places (each is written before it is read).
+template <class T>
+struct NoInitAlloc : std::allocator<T> {
+  NoInitAlloc() = default;
+  template <class U>
+  NoInitAlloc(const NoInitAlloc<U>&) noexcept {}
+  template <class U>
+  void construct(U* p) noexcept {
+    ::new (static_cast<void*>(p)) U;
+  }
+  template <class U, class... A>
+  void construct(U* p, A&&... a) {
+    ::new (static_cast<void*>(p)) U(std::forward<A>(a)...);
+  }
+};
+using SlotIdx = std::vector<Index, NoInitAlloc<Index>>;
+using SlotVal = std::vector<double, NoInitAlloc<double>>;
+
 // Active kernel submatrix: rows hold (column, value) pairs, columns hold row
 // indices only. Each row/column owns a slot range [beg, beg+cap) in a shared
 // array; a list that outgrows its slot is moved to the end of the array, and
 // the array is compacted when too much space is wasted.
 struct Kernel {
-  std::vector<Index> rbeg, rlen, rcap, ridx;
-  std::vector<double> rval, rmax;  // rmax < 0: row maximum unknown
-  std::vector<Index> cbeg, clen, ccap, cidx;
+  std::vector<Index> rbeg, rlen, rcap;
+  SlotIdx ridx;
+  SlotVal rval;
+  std::vector<double> rmax;  // rmax < 0: row maximum unknown
+  std::vector<Index> cbeg, clen, ccap;
+  SlotIdx cidx;
   Index rwaste = 0, cwaste = 0;
+  // The kernel's rows and columns (ascending; the per-row and per-column fields are set for these only, a
+  // pivoted one has capacity 0).
+  std::vector<Index> rows, cols;
+  Index nrows = 0, ncols = 0;
 
   void reserve_row(Index i, Index need) {
     if (rcap[i] >= need) return;
@@ -153,11 +194,12 @@ struct Kernel {
     ccap[j] = cap;
   }
   void compact_rows() {
-    std::vector<Index> ni;
-    std::vector<double> nv;
+    SlotIdx ni;
+    SlotVal nv;
     ni.reserve(ridx.size() - rwaste);
     nv.reserve(ridx.size() - rwaste);
-    for (Index i = 0; i < static_cast<Index>(rbeg.size()); ++i) {
+    for (Index a = 0; a < nrows; ++a) {
+      const Index i = rows[a];
       if (rcap[i] == 0) continue;
       const Index nb = static_cast<Index>(ni.size());
       ni.insert(ni.end(), ridx.begin() + rbeg[i], ridx.begin() + rbeg[i] + rcap[i]);
@@ -169,9 +211,10 @@ struct Kernel {
     rwaste = 0;
   }
   void compact_cols() {
-    std::vector<Index> ni;
+    SlotIdx ni;
     ni.reserve(cidx.size() - cwaste);
-    for (Index j = 0; j < static_cast<Index>(cbeg.size()); ++j) {
+    for (Index a = 0; a < ncols; ++a) {
+      const Index j = cols[a];
       if (ccap[j] == 0) continue;
       const Index nb = static_cast<Index>(ni.size());
       ni.insert(ni.end(), cidx.begin() + cbeg[j], cidx.begin() + cbeg[j] + ccap[j]);
@@ -206,13 +249,22 @@ struct Kernel {
   }
 };
 
+// Column state of the triangular phase: active entries (rows not pivoted), and the XOR of their rows and of
+// their positions in the row-wise copy (with one active entry left, its row and position).
+struct ColState {
+  Index cnt, xrow, xpos, pad;
+};
 // Per-thread scratch of factorize()/finish(): node LPs refactor small bases very
 // often, so the buffers are reused instead of reallocated.
 struct FactorWork {
-  std::vector<Index> cs, ci, rs, ri, fill, rcnt, ccnt, queue, pidx, seen, prj, colc;
+  std::vector<ColState> cst;
+  std::vector<Index> cs, ci, rs, ri, rcnt, queue, pidx, seen, prj, colc;
   std::vector<double> cv, rv, prv;
-  std::vector<char> row_done, col_done;
-  std::vector<Index> pos, cnt, grp_pos;
+  std::vector<char> row_done, col_done, creject;
+  std::vector<Index> cnt, grp_pos, gsteps, stl;
+  std::vector<Index> drow, dcol, dcmap;  // dense phase
+  std::vector<double> dmat;
+  std::vector<size_t> dprow, drank, dact;
   Kernel K;
   CountBuckets rbuck, cbuck;
 };
@@ -227,19 +279,22 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
                           const std::vector<double>& value, std::vector<std::pair<Index, Index>>* replaced) {
   aborted_ = false;
   const double t0 = lu_stats_enabled() ? now_seconds() : 0.0;
-  m_ = m;
-  piv_row_.clear();
-  piv_col_.clear();
-  piv_val_.clear();
+  m_ = m0_ = m;
+  border_steps_ = edits_ = 0;
+  drop_reach_forests();
+  // A factorization has m steps: the pivots and the U row starts are written in place (step counter nst),
+  // without clearing first. The triangular phase also writes its U and L entries in place, into the arrays
+  // as they were left (their size serves as the room; sized to the entries written at the end of the phase).
+  piv_row_.resize(m);
+  piv_col_.resize(m);
+  piv_val_.resize(m);
+  u_row_start_.resize(m + 1);
+  u_row_start_[0] = 0;
+  Index nst = 0;
   l_step_.clear();
   dense_begin_ = dense_n_ = 0;
   dense_lu_.clear();
   l_start_.assign(1, 0);
-  l_index_.clear();
-  l_value_.clear();
-  u_row_start_.assign(1, 0);
-  u_row_index_.clear();
-  u_row_value_.clear();
   eta_pos_.clear();
   eta_start_.assign(1, 0);
   eta_index_.clear();
@@ -261,58 +316,110 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
 
   // Column-wise and row-wise copies of B without explicit zeros.
   FactorWork& W = factor_work();
-  std::vector<Index>&cs = W.cs, &ci = W.ci, &rs = W.rs, &ri = W.ri;
-  std::vector<double>&cv = W.cv, &rv = W.rv;
-  cs.assign(m + 1, 0);
-  rs.assign(m + 1, 0);
-  ci.clear();
-  cv.clear();
-  for (Index c = 0; c < m; ++c) {
-    for (Index p = start[c]; p < start[c + 1]; ++p) {
-      if (value[p] == 0.0) continue;
-      ci.push_back(index[p]);
-      cv.push_back(value[p]);
-      ++rs[index[p] + 1];
+  std::vector<Index>&rs = W.rs, &ri = W.ri;
+  std::vector<double>& rv = W.rv;
+  // Row counts go to rs[i + 2]: after the prefix sum rs[i + 1] is row i's first position and serves as its fill
+  // pointer, so after the scatter rs[0..m] are the row starts.
+  rs.assign(m + 2, 0);
+  // The caller's arrays serve as the column-wise copy unless they hold an explicit zero (then a copy
+  // without the zeros is made, as before; one pass less over the basis in the usual case).
+  const Index* cs = start.data();
+  const Index* ci = index.data();
+  const double* cv = value.data();
+  bool zeros = start[0] != 0;
+  for (Index p = start[0], e = start[m]; p < e; ++p) {
+    zeros = zeros || value[p] == 0.0;
+    ++rs[index[p] + 2];
+  }
+  if (zeros) {
+    W.cs.assign(m + 1, 0);
+    rs.assign(m + 2, 0);
+    W.ci.clear();
+    W.cv.clear();
+    for (Index c = 0; c < m; ++c) {
+      for (Index p = start[c]; p < start[c + 1]; ++p) {
+        if (value[p] == 0.0) continue;
+        W.ci.push_back(index[p]);
+        W.cv.push_back(value[p]);
+        ++rs[index[p] + 2];
+      }
+      W.cs[c + 1] = static_cast<Index>(W.ci.size());
     }
-    cs[c + 1] = static_cast<Index>(ci.size());
+    cs = W.cs.data(), ci = W.ci.data(), cv = W.cv.data();
   }
   const Index basis_nnz = cs[m];
   double work = 4.0 * basis_nnz + 8.0 * m;  // factorization work estimate (refactor heuristic)
-  for (Index i = 0; i < m; ++i) rs[i + 1] += rs[i];
-  ri.resize(basis_nnz);
-  rv.resize(basis_nnz);
+  for (Index k = 2; k <= m; ++k) rs[k] += rs[k - 1];
+  if (static_cast<Index>(ri.size()) < basis_nnz) {
+    ri.resize(basis_nnz);
+    rv.resize(basis_nnz);
+  }
+  const Index* const rsp = rs.data();
+  const Index* const rip = ri.data();
+  const double* const rvp = rv.data();
+  // The scatter also sets each column's state and queues the column singletons (ascending). The queue (a
+  // stack) gets at most m pushes per phase of the triangular part, and has a slot of room for writes that do
+  // not count.
+  std::vector<Index>& queue = W.queue;
+  if (static_cast<Index>(queue.size()) < m + 1) queue.resize(m + 1);
+  Index* const qb = queue.data();
+  Index qn = 0;
+  W.cst.resize(m);
+  ColState* const cst = W.cst.data();
   {
-    std::vector<Index>& fill = W.fill;
-    fill.assign(rs.begin(), rs.end() - 1);
+    Index* const fp = rs.data() + 1;
+    Index* const ri_w = ri.data();
+    double* const rv_w = rv.data();
     for (Index c = 0; c < m; ++c) {
-      for (Index p = cs[c]; p < cs[c + 1]; ++p) {
-        const Index q = fill[ci[p]]++;
-        ri[q] = c;
-        rv[q] = cv[p];
+      const Index b = cs[c], e = cs[c + 1];
+      Index xrow = 0, xpos = 0;
+      for (Index p = b; p < e; ++p) {
+        const Index i = ci[p];
+        const Index q = fp[i]++;
+        ri_w[q] = c;
+        rv_w[q] = cv[p];
+        xrow ^= i;
+        xpos ^= q;
       }
+      cst[c] = ColState{e - b, xrow, xpos, 0};
+      qb[qn] = c;
+      qn += e - b == 1;
     }
   }
-  std::vector<Index>&rcnt = W.rcnt, &ccnt = W.ccnt;
-  rcnt.resize(m);
-  ccnt.resize(m);
-  for (Index i = 0; i < m; ++i) rcnt[i] = rs[i + 1] - rs[i];
-  for (Index c = 0; c < m; ++c) ccnt[c] = cs[c + 1] - cs[c];
+  std::vector<Index>& rcnt = W.rcnt;
+  rcnt.resize(m);  // set by the row recount for the rows still active (the only ones read)
   std::vector<char>&row_done = W.row_done, &col_done = W.col_done;
   row_done.assign(m, 0);
   col_done.assign(m, 0);
+  char* const rdone = row_done.data();
+  char* const cdone = col_done.data();
+  Index* const prw = piv_row_.data();
+  Index* const pcl = piv_col_.data();
+  double* const pvl = piv_val_.data();
+  Index* const urs = u_row_start_.data();
 
   auto push_pivot = [&](Index r, Index c, double pv) {
-    piv_row_.push_back(r);
-    piv_col_.push_back(c);
-    piv_val_.push_back(pv);
-    row_done[r] = 1;
-    col_done[c] = 1;
+    prw[nst] = r;
+    pcl[nst] = c;
+    pvl[nst] = pv;
+    ++nst;
+    rdone[r] = 1;
+    cdone[c] = 1;
   };
   auto end_l = [&]() {
     if (static_cast<Index>(l_index_.size()) > l_start_.back()) {
-      l_step_.push_back(static_cast<Index>(piv_row_.size()) - 1);
+      l_step_.push_back(nst - 1);
       l_start_.push_back(static_cast<Index>(l_index_.size()));
     }
+  };
+  // An aborted factorization leaves the pivots and U row starts of the steps taken (the factors are unusable).
+  auto abort_now = [&] {
+    aborted_ = true;
+    piv_row_.resize(nst);
+    piv_col_.resize(nst);
+    piv_val_.resize(nst);
+    u_row_start_.resize(nst + 1);
+    return 0;
   };
 
   // ---- Triangular phase ----
@@ -321,146 +428,234 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
   // Row singleton (r, c): row r has no other active entry, so eliminating
   // column c changes nothing else; the column entries become L multipliers.
   // Active entries therefore keep their original values throughout.
-  std::vector<Index>& queue = W.queue;
-  queue.clear();
-  for (Index c = 0; c < m; ++c)
-    if (ccnt[c] == 1) queue.push_back(c);
-  while (!queue.empty()) {
-    const Index c = queue.back();
-    queue.pop_back();
-    if (col_done[c] || ccnt[c] != 1) continue;
-    Index r = -1;
-    double pv = 0.0;
-    for (Index p = cs[c]; p < cs[c + 1]; ++p) {
-      if (!row_done[ci[p]]) {
-        r = ci[p], pv = cv[p];
-        break;
-      }
-    }
+  // The counts are exact (cst[c].cnt: entries of column c in active rows while c is active; rcnt[r] likewise), so
+  // a singleton has exactly one active entry: a column singleton's row and position are its XORs, a row
+  // singleton's column is found by a scan without branches on the data, and the updates write every entry,
+  // advancing the output only for the active ones (outputs have one slot of room beyond the entries kept).
+  Index* const rc = rcnt.data();
+  Index nu = 0, nl = 0;
+  Index* ux = u_row_index_.data();
+  double* uv = u_row_value_.data();
+  while (qn > 0) {
+    const Index c = qb[--qn];
+    if (cdone[c] || cst[c].cnt != 1) continue;
+    const Index r = cst[c].xrow;
+    const double pv = rvp[cst[c].xpos];
     if (std::abs(pv) <= pivot_tolerance) continue;  // left to the kernel
     push_pivot(r, c, pv);
-    for (Index p = rs[r]; p < rs[r + 1]; ++p) {
-      const Index j = ri[p];
-      if (col_done[j]) continue;
-      u_row_index_.push_back(j);
-      u_row_value_.push_back(rv[p]);
-      if (--ccnt[j] == 1) queue.push_back(j);
+    const Index rb = rsp[r], re = rsp[r + 1];
+    if (nu + (re - rb) >= static_cast<Index>(u_row_index_.size())) {
+      const size_t room = std::max<size_t>(2 * u_row_index_.size(), static_cast<size_t>(nu + (re - rb) + 1));
+      u_row_index_.resize(room);
+      u_row_value_.resize(room);
+      ux = u_row_index_.data();
+      uv = u_row_value_.data();
     }
-    u_row_start_.push_back(static_cast<Index>(u_row_index_.size()));
+    for (Index p = rb; p < re; ++p) {
+      const Index j = rip[p];
+      const bool live = !cdone[j];
+      const Index on = -static_cast<Index>(live);  // all ones for an active entry
+      ux[nu] = j;
+      uv[nu] = rvp[p];
+      nu += live;
+      ColState& s = cst[j];
+      const Index n = s.cnt - live;
+      s.cnt = n;
+      s.xrow ^= r & on;
+      s.xpos ^= p & on;
+      qb[qn] = j;
+      qn += live & (n == 1);
+    }
+    urs[nst] = nu;
   }
   for (Index i = 0; i < m; ++i) {
     // Recount rows: column singleton steps removed columns.
-    if (row_done[i]) continue;
+    if (rdone[i]) continue;
     Index cnt = 0;
-    for (Index p = rs[i]; p < rs[i + 1]; ++p) cnt += !col_done[ri[p]];
-    rcnt[i] = cnt;
-    if (cnt == 1) queue.push_back(i);
+    for (Index p = rsp[i], e = rsp[i + 1]; p < e; ++p) cnt += !cdone[rip[p]];
+    rc[i] = cnt;
+    qb[qn] = i;
+    qn += cnt == 1;
   }
-  while (!queue.empty()) {
-    const Index r = queue.back();
-    queue.pop_back();
-    if (row_done[r] || rcnt[r] != 1) continue;
+  Index* lx = l_index_.data();
+  double* lv = l_value_.data();
+  while (qn > 0) {
+    const Index r = qb[--qn];
+    if (rdone[r] || rc[r] != 1) continue;
     Index c = -1;
     double pv = 0.0;
-    for (Index p = rs[r]; p < rs[r + 1]; ++p) {
-      if (!col_done[ri[p]]) {
-        c = ri[p], pv = rv[p];
-        break;
-      }
+    for (Index p = rsp[r], e = rsp[r + 1]; p < e; ++p) {
+      const Index j = rip[p];
+      const bool live = !cdone[j];
+      c = live ? j : c;
+      pv = live ? rvp[p] : pv;
     }
     if (std::abs(pv) <= pivot_tolerance) continue;
     push_pivot(r, c, pv);
-    for (Index p = cs[c]; p < cs[c + 1]; ++p) {
-      const Index i = ci[p];
-      if (row_done[i]) continue;
-      l_index_.push_back(i);
-      l_value_.push_back(cv[p] / pv);
-      if (--rcnt[i] == 1) queue.push_back(i);
+    const Index cb = cs[c], ce = cs[c + 1];
+    if (nl + (ce - cb) >= static_cast<Index>(l_index_.size())) {
+      const size_t room = std::max<size_t>(2 * l_index_.size(), static_cast<size_t>(nl + (ce - cb) + 1));
+      l_index_.resize(room);
+      l_value_.resize(room);
+      lx = l_index_.data();
+      lv = l_value_.data();
     }
-    end_l();
-    u_row_start_.push_back(static_cast<Index>(u_row_index_.size()));
+    const Index l0 = nl;
+    for (Index p = cb; p < ce; ++p) {
+      const Index i = ci[p];
+      const bool live = !rdone[i];
+      lx[nl] = i;
+      lv[nl] = cv[p] / pv;
+      nl += live;
+      const Index n = rc[i] - live;
+      rc[i] = n;
+      qb[qn] = i;
+      qn += live & (n == 1);
+    }
+    if (nl > l0) {
+      l_step_.push_back(nst - 1);
+      l_start_.push_back(nl);
+    }
+    urs[nst] = nu;
   }
-  const Index tri_steps = static_cast<Index>(piv_row_.size());
+  u_row_index_.resize(nu);
+  u_row_value_.resize(nu);
+  l_index_.resize(nl);
+  l_value_.resize(nl);
+  const Index tri_steps = nst;
 
   // ---- Markowitz kernel ----
   Kernel& K = W.K;
   Index kernel_dim = 0, kernel_nnz = 0, dense_kernel = 0;
   if (tri_steps < m) {
-    K.ridx.clear();
-    K.rval.clear();
-    K.cidx.clear();
+    // Rows and columns of the kernel, then their lists: each row's slot holds its active entries in the order of
+    // the row-wise copy plus 4 free places, each column's its rows ascending plus 4 (the arrays are sized to the
+    // slots exactly; only the kernel's fields are set).
     K.rwaste = K.cwaste = 0;
-    K.rbeg.assign(m, 0);
-    K.rlen.assign(m, 0);
-    K.rcap.assign(m, 0);
-    K.rmax.assign(m, -1.0);
-    K.cbeg.assign(m, 0);
-    K.clen.assign(m, 0);
-    K.ccap.assign(m, 0);
+    K.rows.resize(m + 1);
+    K.cols.resize(m + 1);
+    K.rbeg.resize(m);
+    K.rlen.resize(m);
+    K.rcap.resize(m);
+    K.rmax.resize(m);
+    K.cbeg.resize(m);
+    K.clen.resize(m);
+    K.ccap.resize(m);
+    Index* const krows = K.rows.data();
+    Index* const kcols = K.cols.data();
+    Index nkr = 0, nkc = 0;
     for (Index i = 0; i < m; ++i) {
-      if (row_done[i]) continue;
-      ++kernel_dim;
-      for (Index p = rs[i]; p < rs[i + 1]; ++p) {
-        const Index j = ri[p];
-        if (col_done[j]) continue;
-        ++K.rlen[i];
-        ++K.clen[j];
+      krows[nkr] = i;
+      nkr += !rdone[i];
+      kcols[nkc] = i;
+      nkc += !cdone[i];
+    }
+    K.nrows = nkr;
+    K.ncols = nkc;
+    kernel_dim = nkr;
+    {
+      Index* const rlen = K.rlen.data();
+      Index* const clen = K.clen.data();
+      for (Index a = 0; a < nkc; ++a) clen[kcols[a]] = 0;
+      Index rtot = 0;
+      for (Index a = 0; a < nkr; ++a) {
+        const Index i = krows[a];
+        Index len = 0;
+        for (Index p = rsp[i], e = rsp[i + 1]; p < e; ++p) {
+          const Index j = rip[p];
+          const bool live = !cdone[j];
+          len += live;
+          clen[j] += live;
+        }
+        rlen[i] = len;
+        rtot += len + 4;
+        kernel_nnz += len;
       }
-    }
-    for (Index i = 0; i < m; ++i) {
-      if (row_done[i]) continue;
-      K.rbeg[i] = static_cast<Index>(K.ridx.size());
-      K.rcap[i] = K.rlen[i] + 4;
-      K.ridx.resize(K.ridx.size() + K.rcap[i]);
-      K.rval.resize(K.ridx.size());
-      Index w = K.rbeg[i];
-      for (Index p = rs[i]; p < rs[i + 1]; ++p) {
-        if (col_done[ri[p]]) continue;
-        K.ridx[w] = ri[p];
-        K.rval[w++] = rv[p];
+      Index ctot = 0;
+      for (Index a = 0; a < nkc; ++a) ctot += clen[kcols[a]] + 4;
+      K.ridx.resize(rtot);
+      K.rval.resize(rtot);
+      K.cidx.resize(ctot);
+      Index* const rbeg = K.rbeg.data();
+      Index* const rcap = K.rcap.data();
+      double* const rmax = K.rmax.data();
+      Index* const kri = K.ridx.data();
+      double* const krv = K.rval.data();
+      Index off = 0;
+      for (Index a = 0; a < nkr; ++a) {
+        const Index i = krows[a];
+        rbeg[i] = off;
+        rcap[i] = rlen[i] + 4;
+        rmax[i] = -1.0;
+        Index w = off;  // stays below off + rlen[i] + 1, inside the slot
+        for (Index p = rsp[i], e = rsp[i + 1]; p < e; ++p) {
+          const Index j = rip[p];
+          kri[w] = j;
+          krv[w] = rvp[p];
+          w += !cdone[j];
+        }
+        off += rcap[i];
       }
-      kernel_nnz += K.rlen[i];
-    }
-    for (Index j = 0; j < m; ++j) {
-      if (col_done[j]) continue;
-      K.cbeg[j] = static_cast<Index>(K.cidx.size());
-      K.ccap[j] = K.clen[j] + 4;
-      K.cidx.resize(K.cidx.size() + K.ccap[j]);
-      K.clen[j] = 0;
-    }
-    for (Index i = 0; i < m; ++i) {
-      if (row_done[i]) continue;
-      for (Index k = K.rbeg[i]; k < K.rbeg[i] + K.rlen[i]; ++k) {
-        const Index j = K.ridx[k];
-        K.cidx[K.cbeg[j] + K.clen[j]++] = i;
+      Index* const cbeg = K.cbeg.data();
+      Index* const ccap = K.ccap.data();
+      Index* const kci = K.cidx.data();
+      off = 0;
+      for (Index a = 0; a < nkc; ++a) {
+        const Index j = kcols[a];
+        cbeg[j] = off;
+        ccap[j] = clen[j] + 4;
+        off += ccap[j];
+        clen[j] = 0;
+      }
+      for (Index a = 0; a < nkr; ++a) {
+        const Index i = krows[a];
+        for (Index k = rbeg[i], e = rbeg[i] + rlen[i]; k < e; ++k) {
+          const Index j = kri[k];
+          kci[cbeg[j] + clen[j]++] = i;
+        }
       }
     }
 
     CountBuckets &rbuck = W.rbuck, &cbuck = W.cbuck;
     rbuck.init(m);
     cbuck.init(m);
-    for (Index i = 0; i < m; ++i) {
-      if (!row_done[i]) rbuck.insert(i, K.rlen[i]);
-      if (!col_done[i]) cbuck.insert(i, K.clen[i]);
-    }
+    for (Index a = 0; a < nkr; ++a) rbuck.insert(krows[a], K.rlen[krows[a]]);
+    for (Index a = 0; a < nkc; ++a) cbuck.insert(kcols[a], K.clen[kcols[a]]);
     std::vector<Index>&pidx = W.pidx, &seen = W.seen, &prj = W.prj, &colc = W.colc;
     std::vector<double>& prv = W.prv;
     pidx.assign(m, -1);
     seen.assign(m, -1);
     Index stamp = 0;
+    // creject[c]: every entry of kernel column c failed the stability test when the search last looked at it,
+    // and neither those entries nor their rows have changed since (an updated row clears the mark of all its
+    // columns, as does a new entry). The search counts such a column as examined without looking at it again:
+    // the same pivots as without the marks. irish-electricity's root LP: 290 columns examined per pivot, 99.9%
+    // of the candidates rejected, the same ones at every pivot (17% of the LP time).
+    std::vector<char>& creject = W.creject;
+    creject.assign(m, 0);
 
     // Dense LU with partial pivoting (in place) for a remaining kernel that has
     // filled in. Empty rows/columns are left out (they end up replaced). A
     // nonsingular block is kept as a dense matrix for the solves; otherwise its
     // factors are emitted into the sparse structures.
     auto dense_phase = [&]() {
-      std::vector<Index> drow, dcol, cmap(m, -1);
-      for (Index i = 0; i < m; ++i) {
-        if (!row_done[i] && K.rlen[i] > 0) drow.push_back(i);
-        if (!col_done[i] && K.clen[i] > 0) cmap[i] = static_cast<Index>(dcol.size()), dcol.push_back(i);
+      // Work arrays kept across factorizations; cmap is set for the dense columns, the only ones the dense rows
+      // hold.
+      std::vector<Index>&drow = W.drow, &dcol = W.dcol, &cmap = W.dcmap;
+      drow.clear();
+      dcol.clear();
+      if (static_cast<Index>(cmap.size()) < m) cmap.resize(m);
+      for (Index a = 0; a < nkr; ++a) {
+        const Index i = krows[a];
+        if (!rdone[i] && K.rlen[i] > 0) drow.push_back(i);
+      }
+      for (Index a = 0; a < nkc; ++a) {
+        const Index j = kcols[a];
+        if (!cdone[j] && K.clen[j] > 0) cmap[j] = static_cast<Index>(dcol.size()), dcol.push_back(j);
       }
       const size_t nr = drow.size(), nc = dcol.size();
-      std::vector<double> D(nr * nc, 0.0);
+      W.dmat.assign(nr * nc, 0.0);
+      double* const D = W.dmat.data();
       for (size_t a = 0; a < nr; ++a) {
         const Index i = drow[a];
         for (Index k = K.rbeg[i], e = K.rbeg[i] + K.rlen[i]; k < e; ++k) D[a * nc + cmap[K.ridx[k]]] = K.rval[k];
@@ -469,7 +664,13 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
       // with partial pivoting, then the pivot rows' remaining parts (U12) and the
       // trailing rows are updated panel-wise (each row stays in cache).
       constexpr size_t kPanel = 32;
-      std::vector<size_t> prow_of(nc, nr), rank(nr, nc), ppiv, pcol;
+      std::vector<size_t>&prow_of = W.dprow, &rank = W.drank, &act = W.dact, ppiv, pcol;
+      prow_of.assign(nc, nr);
+      rank.assign(nr, nc);
+      // act: the rows not pivoted yet (rank nc), ascending, as the loops over all rows met them.
+      act.resize(nr);
+      for (size_t a = 0; a < nr; ++a) act[a] = a;
+      size_t nact = nr;
       size_t npiv = 0;
       auto axpy = [](double* dst, const double* src, double l, size_t from, size_t to) {
         for (size_t j = from; j < to; ++j) dst[j] -= l * src[j];
@@ -481,8 +682,9 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
         for (size_t b = b0; b < b1; ++b) {
           size_t pa = nr;
           double mx = pivot_tolerance;
-          for (size_t a = 0; a < nr; ++a) {
-            if (rank[a] == nc && std::abs(D[a * nc + b]) > mx) mx = std::abs(D[a * nc + b]), pa = a;
+          for (size_t t = 0; t < nact; ++t) {
+            const size_t a = act[t];
+            if (std::abs(D[a * nc + b]) > mx) mx = std::abs(D[a * nc + b]), pa = a;
           }
           work += static_cast<double>(nr);
           if (pa == nr) continue;  // dependent column: replaced below
@@ -493,43 +695,77 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
           pcol.push_back(b);
           const double* prow = &D[pa * nc];
           const double pv = prow[b];
-          for (size_t a = 0; a < nr; ++a) {
-            if (rank[a] != nc || D[a * nc + b] == 0.0) continue;
+          size_t w = 0;
+          for (size_t t = 0; t < nact; ++t) {
+            const size_t a = act[t];
+            if (a == pa) continue;
+            act[w++] = a;
+            if (D[a * nc + b] == 0.0) continue;
             double* row = &D[a * nc];
             const double l = row[b] / pv;
             row[b] = l;  // multiplier stored in place
             axpy(row, prow, l, b + 1, b1);
           }
+          nact = w;
         }
         if (b1 == nc || ppiv.empty()) continue;
+        // A row's part right of the panel takes the updates of the panel's pivot rows j with a nonzero multiplier
+        // (read from the panel part, which they do not change), in pivot order: entry by entry, in blocks of 8
+        // kept in registers, each entry gets the same operations in the same order as one axpy per pivot row.
+        double tl[kPanel];
+        const double* tp[kPanel];
+        auto update_right = [&](double* row, size_t nq) {
+          size_t x = b1;
+          for (; x + 8 <= nc; x += 8) {
+            double v[8];
+            for (int u = 0; u < 8; ++u) v[u] = row[x + u];
+            for (size_t q = 0; q < nq; ++q) {
+              const double l = tl[q];
+              const double* s = tp[q] + x;
+              for (int u = 0; u < 8; ++u) v[u] -= l * s[u];
+            }
+            for (int u = 0; u < 8; ++u) row[x + u] = v[u];
+          }
+          for (; x < nc; ++x) {
+            double v = row[x];
+            for (size_t q = 0; q < nq; ++q) v -= tl[q] * tp[q][x];
+            row[x] = v;
+          }
+        };
         // U12: pivot rows of this panel, in pivot order.
         for (size_t k = 0; k < ppiv.size(); ++k) {
           double* row = &D[ppiv[k] * nc];
+          size_t nq = 0;
           for (size_t j = 0; j < k; ++j) {
             const double l = row[pcol[j]];
-            if (l != 0.0) axpy(row, &D[ppiv[j] * nc], l, b1, nc);
+            if (l == 0.0) continue;
+            tl[nq] = l;
+            tp[nq++] = &D[ppiv[j] * nc];
           }
+          if (nq > 0) update_right(row, nq);
         }
         // Trailing update of the rows not pivoted yet.
-        for (size_t a = 0; a < nr; ++a) {
-          if (rank[a] != nc) continue;
-          double* row = &D[a * nc];
+        for (size_t t = 0; t < nact; ++t) {
+          double* row = &D[act[t] * nc];
+          size_t nq = 0;
           for (size_t j = 0; j < ppiv.size(); ++j) {
             const double l = row[pcol[j]];
             if (l == 0.0) continue;
-            axpy(row, &D[ppiv[j] * nc], l, b1, nc);
+            tl[nq] = l;
+            tp[nq++] = &D[ppiv[j] * nc];
             work += static_cast<double>(nc - b1);
           }
+          if (nq > 0) update_right(row, nq);
         }
       }
       if (npiv == nr && npiv == nc) {
         const size_t n = nc;
-        dense_begin_ = static_cast<Index>(piv_row_.size());
+        dense_begin_ = nst;
         dense_n_ = static_cast<Index>(n);
         dense_lu_.assign(n * n, 0.0);
         for (size_t b = 0; b < n; ++b) {
           push_pivot(drow[prow_of[b]], dcol[b], D[prow_of[b] * nc + b]);
-          u_row_start_.push_back(static_cast<Index>(u_row_index_.size()));
+          urs[nst] = static_cast<Index>(u_row_index_.size());
           double* col = &dense_lu_[b * n];
           for (size_t a = 0; a < n; ++a)
             if (a != b) col[a] = D[prow_of[a] * nc + b];
@@ -546,7 +782,7 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
           u_row_index_.push_back(dcol[b2]);
           u_row_value_.push_back(u);
         }
-        u_row_start_.push_back(static_cast<Index>(u_row_index_.size()));
+        urs[nst] = static_cast<Index>(u_row_index_.size());
         for (size_t a = 0; a < nr; ++a) {
           const double l = D[a * nc + b];
           if (rank[a] <= b || l == 0.0) continue;
@@ -559,10 +795,8 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
 
     // Live (nonempty) kernel rows/columns: the dense switch looks at their density.
     Index active_nnz = kernel_nnz, live_rows = 0, live_cols = 0;
-    for (Index i = 0; i < m; ++i) {
-      live_rows += !row_done[i] && K.rlen[i] > 0;
-      live_cols += !col_done[i] && K.clen[i] > 0;
-    }
+    for (Index a = 0; a < nkr; ++a) live_rows += K.rlen[krows[a]] > 0;
+    for (Index a = 0; a < nkc; ++a) live_cols += K.clen[kcols[a]] > 0;
     // Polled every 16 steps, at every step once the kernel is large, and within a step every 256 rows of a long
     // pivot row: a kernel that fills in makes one step cost seconds (highschool1-aigio's crossover basis,
     // 49800 rows: the factorization ran 140 s past a 600 s limit with a poll every 16 steps only).
@@ -580,10 +814,7 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
       return e ? std::atof(e) : 50.0;
     }();
     for (Index step = tri_steps; step < m; ++step) {
-      if (((step & 15) == 0 || active_nnz > 200000) && stop_now()) {
-        aborted_ = true;
-        return 0;
-      }
+      if (((step & 15) == 0 || active_nnz > 200000) && stop_now()) return abort_now();
       const double lr = live_rows, lc = live_cols;
       if (std::min(lr, lc) >= kDenseMin && std::max(lr, lc) <= 1500 && active_nnz >= 0.5 * lr * lc) {
         dense_kernel = live_cols;
@@ -598,15 +829,24 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
       for (Index cnt = 1; cnt <= remaining; ++cnt) {
         if (best_r >= 0 && (searched >= kSearch || best_cost <= static_cast<double>(cnt - 1) * (cnt - 1))) break;
         for (Index c = cbuck.head(cnt); c >= 0; c = cbuck.next(c)) {
-          for (Index k = K.cbeg[c], e = K.cbeg[c] + cnt; k < e; ++k) {
-            const Index r = K.cidx[k];
-            const Index kr = K.find_in_row(r, c);
-            const double v = std::abs(K.rval[kr]);
-            if (v <= pivot_tolerance || v < pivot_threshold * K.row_max(r)) continue;
-            const double cost = static_cast<double>(K.rlen[r] - 1) * (cnt - 1);
-            if (cost < best_cost || (cost == best_cost && v > best_abs)) {
-              best_cost = cost, best_abs = v, best_r = r, best_c = c;
+          if (!creject[c]) {
+            bool open = false;  // an entry that passed the stability test or was not looked at
+            for (Index k = K.cbeg[c], e = K.cbeg[c] + cnt; k < e; ++k) {
+              const Index r = K.cidx[k];
+              const double cost = static_cast<double>(K.rlen[r] - 1) * (cnt - 1);
+              if (best_r >= 0 && cost > best_cost) {  // cannot replace the best: its value is not needed
+                open = true;
+                continue;
+              }
+              const Index kr = K.find_in_row(r, c);
+              const double v = std::abs(K.rval[kr]);
+              if (v <= pivot_tolerance || v < pivot_threshold * K.row_max(r)) continue;
+              open = true;
+              if (cost < best_cost || (cost == best_cost && v > best_abs)) {
+                best_cost = cost, best_abs = v, best_r = r, best_c = c;
+              }
             }
+            if (!open) creject[c] = 1;
           }
           if (++searched >= kSearch && best_r >= 0) break;
         }
@@ -633,39 +873,64 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
       cbuck.remove(c);
       push_pivot(r, c, pv);
 
-      // Pivot row -> U; detach it from the column lists.
-      prj.clear();
-      prv.clear();
-      for (Index k = K.rbeg[r], e = K.rbeg[r] + K.rlen[r]; k < e; ++k) {
-        const Index j = K.ridx[k];
-        if (j == c) continue;
-        pidx[j] = static_cast<Index>(prj.size());
-        prj.push_back(j);
-        prv.push_back(K.rval[k]);
-        u_row_index_.push_back(j);
-        u_row_value_.push_back(K.rval[k]);
-        K.remove_from_col(j, r);
+      // Pivot row -> U; detach it from the column lists. The row holds c, so it gives rlen - 1 U entries.
+      const Index rl = K.rlen[r];
+      if (static_cast<Index>(prj.size()) < rl) {
+        prj.resize(rl);
+        prv.resize(rl);
       }
-      u_row_start_.push_back(static_cast<Index>(u_row_index_.size()));
+      Index* const pj = prj.data();
+      double* const pw = prv.data();
+      Index* const pid = pidx.data();
+      Index plen = 0;
+      {
+        const size_t u0 = u_row_index_.size();
+        u_row_index_.resize(u0 + rl - 1);
+        u_row_value_.resize(u0 + rl - 1);
+        Index* const ui = u_row_index_.data() + u0;
+        double* const uw = u_row_value_.data() + u0;
+        const Index* const kri = K.ridx.data() + K.rbeg[r];
+        const double* const krv = K.rval.data() + K.rbeg[r];
+        for (Index k = 0; k < rl; ++k) {
+          const Index j = kri[k];
+          if (j == c) continue;
+          const double v = krv[k];
+          pid[j] = plen;
+          pj[plen] = j;
+          pw[plen] = v;
+          ui[plen] = j;
+          uw[plen] = v;
+          ++plen;
+          K.remove_from_col(j, r);
+        }
+      }
+      urs[nst] = static_cast<Index>(u_row_index_.size());
       active_nnz -= K.rlen[r];
       --live_rows;
       --live_cols;
       K.rlen[r] = 0;
       K.rwaste += K.rcap[r];
       K.rcap[r] = 0;
-      const Index plen = static_cast<Index>(prj.size());
 
-      // Eliminate column c from the other rows.
+      // Eliminate column c from the other rows (each gives one L entry: the column holds r besides them).
       colc.assign(K.cidx.begin() + K.cbeg[c], K.cidx.begin() + K.cbeg[c] + K.clen[c]);
       K.clen[c] = 0;
       K.cwaste += K.ccap[c];
       K.ccap[c] = 0;
+      size_t nlk = l_index_.size();
+      l_index_.resize(nlk + colc.size() - 1);
+      l_value_.resize(nlk + colc.size() - 1);
+      Index* const lxk = l_index_.data();
+      double* const lvk = l_value_.data();
+      char* const crj = creject.data();
+      Index* const sn = seen.data();
       Index rows_done = 0;
       for (Index i : colc) {
         if (i == r) continue;
         if (plen >= 256 && (++rows_done & 255) == 0 && stop_now()) {
-          aborted_ = true;
-          return 0;
+          l_index_.resize(nlk);
+          l_value_.resize(nlk);
+          return abort_now();
         }
         Index ki = K.find_in_row(i, c);
         const double l = K.rval[ki] / pv;
@@ -674,74 +939,86 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
         K.rval[ki] = K.rval[last];
         --K.rlen[i];
         --active_nnz;
-        l_index_.push_back(i);
-        l_value_.push_back(l);
+        lxk[nlk] = i;
+        lvk[nlk] = l;
+        ++nlk;
         K.rmax[i] = -1.0;
         if (plen == 0) {
+          for (Index k = K.rbeg[i], e = K.rbeg[i] + K.rlen[i]; k < e; ++k) crj[K.ridx[k]] = 0;  // the row's largest
           if (K.rlen[i] == 0) --live_rows;
           rbuck.move(i, K.rlen[i]);
           continue;
         }
         K.reserve_row(i, K.rlen[i] + plen);
-        work += K.rlen[i] + 2 * plen;
+        Index len = K.rlen[i];
+        work += len + 2 * plen;
         ++stamp;
-        for (Index k = K.rbeg[i], e = K.rbeg[i] + K.rlen[i]; k < e; ++k) {
-          const Index j = K.ridx[k];
-          const Index t = pidx[j];
-          if (t < 0) continue;
-          K.rval[k] -= l * prv[t];
-          seen[j] = stamp;
+        Index* const ri_i = K.ridx.data() + K.rbeg[i];
+        double* const rv_i = K.rval.data() + K.rbeg[i];
+        // Every entry's column loses its reject mark and is marked seen (only the pivot row's columns are looked
+        // up below); an entry in a pivot-row column is updated, the others are stored back unchanged.
+        for (Index k = 0; k < len; ++k) {
+          const Index j = ri_i[k];
+          crj[j] = 0;
+          sn[j] = stamp;
+          const Index t = pid[j];
+          const double x = rv_i[k];
+          const double y = x - l * pw[t < 0 ? 0 : t];
+          rv_i[k] = t < 0 ? x : y;
         }
         for (Index t = 0; t < plen; ++t) {
-          const Index j = prj[t];
-          if (seen[j] == stamp) continue;
-          const Index w = K.rbeg[i] + K.rlen[i]++;
+          const Index j = pj[t];
+          if (sn[j] == stamp) continue;
+          const Index w = len++;
           ++active_nnz;
-          K.ridx[w] = j;
-          K.rval[w] = -l * prv[t];
+          ri_i[w] = j;
+          rv_i[w] = -l * pw[t];
+          crj[j] = 0;
           K.reserve_col(j, K.clen[j] + 1);
           K.cidx[K.cbeg[j] + K.clen[j]++] = i;
         }
-        rbuck.move(i, K.rlen[i]);
+        K.rlen[i] = len;
+        rbuck.move(i, len);
       }
       end_l();
       for (Index t = 0; t < plen; ++t) {
-        pidx[prj[t]] = -1;
-        cbuck.move(prj[t], K.clen[prj[t]]);
-        if (K.clen[prj[t]] == 0) --live_cols;
+        pid[pj[t]] = -1;
+        cbuck.move(pj[t], K.clen[pj[t]]);
+        if (K.clen[pj[t]] == 0) --live_cols;
       }
     }
   }
 
   // Handle a singular remainder by substituting unit columns.
   Index num_replaced = 0;
-  const Index done = static_cast<Index>(piv_row_.size());
+  const Index done = nst;
   if (done < m) {
     std::vector<Index> rem_rows, rem_cols;
     for (Index i = 0; i < m; ++i) {
       if (!row_done[i]) rem_rows.push_back(i);
       if (!col_done[i]) rem_cols.push_back(i);
     }
-    // Drop U entries that referenced the replaced columns.
-    Index w = 0;
-    std::vector<Index> new_start(1, 0);
+    // Drop U entries that referenced the replaced columns (the row starts rewritten in place).
+    Index w = 0, b = urs[0];
     for (Index k = 0; k < done; ++k) {
-      for (Index p = u_row_start_[k]; p < u_row_start_[k + 1]; ++p) {
+      const Index e = urs[k + 1];
+      for (Index p = b; p < e; ++p) {
         if (!col_done[u_row_index_[p]]) continue;
         u_row_index_[w] = u_row_index_[p];
         u_row_value_[w] = u_row_value_[p];
         ++w;
       }
-      new_start.push_back(w);
+      urs[k + 1] = w;
+      b = e;
     }
     u_row_index_.resize(w);
     u_row_value_.resize(w);
-    u_row_start_ = std::move(new_start);
     for (size_t k = 0; k < rem_cols.size(); ++k) {
-      piv_row_.push_back(rem_rows[k]);
-      piv_col_.push_back(rem_cols[k]);
-      piv_val_.push_back(1.0);
-      u_row_start_.push_back(static_cast<Index>(u_row_index_.size()));
+      prw[nst] = rem_rows[k];
+      pcl[nst] = rem_cols[k];
+      pvl[nst] = 1.0;
+      ++nst;
+      urs[nst] = w;
       if (replaced) replaced->emplace_back(rem_cols[k], rem_rows[k]);
       ++num_replaced;
     }
@@ -764,81 +1041,150 @@ void LuFactor::finish(Index num_replaced, Index kernel_dim, Index kernel_nnz, In
   step_of_col.resize(m);
   step_dead_.assign(m, 0);
   spike_.assign(m, 0.0);
-  for (Index k = 0; k < m; ++k) {
-    step_of_row[piv_row_[k]] = k;
-    step_of_col[piv_col_[k]] = k;
-  }
-  // Column-wise copy of U: entry (step k, column c') goes to the step that
-  // pivoted c', keyed by the pivot row of step k.
-  u_col_start_.assign(m + 1, 0);
-  for (Index cc : u_row_index_) ++u_col_start_[step_of_col[cc] + 1];
-  for (Index k = 0; k < m; ++k) u_col_start_[k + 1] += u_col_start_[k];
-  u_col_index_.resize(u_row_index_.size());
-  u_col_value_.resize(u_row_index_.size());
-  std::vector<Index>& pos = W.pos;
-  pos.assign(u_col_start_.begin(), u_col_start_.end() - 1);
-  for (Index k = 0; k < m; ++k) {
-    for (Index p = u_row_start_[k]; p < u_row_start_[k + 1]; ++p) {
-      const Index q = pos[step_of_col[u_row_index_[p]]]++;
-      u_col_index_[q] = piv_row_[k];
-      u_col_value_[q] = u_row_value_[p];
-    }
-  }
-  // Row-wise copy of L, grouped by the step of the eliminated row.
-  std::vector<Index>& cnt = W.cnt;
-  cnt.assign(m + 1, 0);
-  for (Index i : l_index_) ++cnt[step_of_row[i] + 1];
-  lr_row_.clear();
-  lr_start_.assign(1, 0);
-  std::vector<Index>& grp_pos = W.grp_pos;
-  grp_pos.assign(m, -1);
-  for (Index k = 0; k < m; ++k) {
-    if (cnt[k + 1] == 0) continue;
-    grp_pos[k] = lr_start_.back();
-    lr_row_.push_back(piv_row_[k]);
-    lr_start_.push_back(lr_start_.back() + cnt[k + 1]);
-  }
-  lr_index_.resize(l_index_.size());
-  lr_value_.resize(l_index_.size());
-  for (size_t g = 0; g < l_step_.size(); ++g) {
-    const Index target = piv_row_[l_step_[g]];
-    for (Index p = l_start_[g]; p < l_start_[g + 1]; ++p) {
-      const Index q = grp_pos[step_of_row[l_index_[p]]]++;
-      lr_index_[q] = target;
-      lr_value_[q] = l_value_[p];
-    }
-  }
-  // Position <-> row maps; U's row-wise copy switches to rows (the value of a position lives at its
-  // row in the solves).
   row_of_pos_.resize(m);
   pos_of_row_.resize(m);
-  identity_ = true;
-  for (Index p = 0; p < m; ++p) {
-    const Index r = piv_row_[step_of_col[p]];
-    row_of_pos_[p] = r;
-    pos_of_row_[r] = p;
-    identity_ = identity_ && r == p;
-  }
-  for (Index& c : u_row_index_) c = row_of_pos_[c];
   ustep_of_row_.resize(m);
-  for (Index r = 0; r < m; ++r) ustep_of_row_[r] = step_in_dense(step_of_row[r]) ? -1 : step_of_row[r];
-  lgrp_of_row_.assign(m, -1);
-  for (size_t g = 0; g < l_step_.size(); ++g) lgrp_of_row_[piv_row_[l_step_[g]]] = static_cast<Index>(g);
-  lrgrp_of_row_.assign(m, -1);
-  for (size_t g = 0; g < lr_row_.size(); ++g) lrgrp_of_row_[lr_row_[g]] = static_cast<Index>(g);
-  // Sparse steps that need work in the dense U / U^T loops (ascending): a nonempty U column / row,
-  // or else a pivot other than 1 (division only; most slack steps need nothing).
-  ucol_steps_.clear();
-  ucol_div_steps_.clear();
-  urow_steps_.clear();
-  urow_div_steps_.clear();
-  for (Index k = 0; k < m; ++k) {
-    if (step_in_dense(k)) continue;
-    if (u_col_start_[k + 1] > u_col_start_[k]) ucol_steps_.push_back(k);
-    else if (piv_val_[k] != 1.0) ucol_div_steps_.push_back(k);
-    if (u_row_start_[k + 1] > u_row_start_[k]) urow_steps_.push_back(k);
-    else if (piv_val_[k] != 1.0) urow_div_steps_.push_back(k);
+  const Index* const prw = piv_row_.data();
+  const double* const pvl = piv_val_.data();
+  // Steps <-> rows and columns, and the position <-> row maps (position c is pivoted with row r at the same
+  // step), in one pass. The dense block's rows have no sparse U step (fixed below).
+  {
+    const Index* const pcl = piv_col_.data();
+    Index *const sor = step_of_row.data(), *const soc = step_of_col.data();
+    Index *const rop = row_of_pos_.data(), *const por = pos_of_row_.data(), *const usr = ustep_of_row_.data();
+    bool ident = true;
+    for (Index k = 0; k < m; ++k) {
+      const Index r = prw[k], c = pcl[k];
+      sor[r] = k;
+      soc[c] = k;
+      rop[c] = r;
+      por[r] = c;
+      usr[r] = k;
+      ident &= r == c;
+    }
+    identity_ = ident;
+    for (Index k = dense_begin_; k < dense_begin_ + dense_n_; ++k) usr[prw[k]] = -1;
   }
+  // Column-wise copy of U: entry (step k, column c') goes to the step that pivoted c', keyed by the pivot row
+  // of step k. Counts go to u_col_start_[s + 2], so that u_col_start_[s + 1] serves as the fill pointer of step
+  // s. U's row-wise copy switches to rows in the same pass (the value of a position lives at its row in the
+  // solves).
+  const Index nu = static_cast<Index>(u_row_index_.size());
+  u_col_start_.assign(m + 2, 0);
+  u_col_index_.resize(nu);
+  u_col_value_.resize(nu);
+  {
+    Index* const ucs = u_col_start_.data();
+    const Index* const soc = step_of_col.data();
+    const Index* const urs = u_row_start_.data();
+    Index* const uri = u_row_index_.data();
+    const double* const urv = u_row_value_.data();
+    Index* const uci = u_col_index_.data();
+    double* const ucv = u_col_value_.data();
+    for (Index p = 0; p < nu; ++p) ++ucs[soc[uri[p]] + 2];
+    for (Index k = 2; k <= m; ++k) ucs[k] += ucs[k - 1];
+    for (Index k = 0; k < m; ++k) {
+      const Index r = prw[k];
+      for (Index p = urs[k], e = urs[k + 1]; p < e; ++p) {
+        const Index s = soc[uri[p]];
+        const Index q = ucs[s + 1]++;
+        uci[q] = r;
+        ucv[q] = urv[p];
+        uri[p] = prw[s];
+      }
+    }
+  }
+  u_col_start_.resize(m + 1);
+  // Row-wise copy of L, grouped by the step of the eliminated row (groups in step order). The steps with
+  // entries are found from the entries (sorted) when they are few, else by a pass over the steps.
+  const Index nl = static_cast<Index>(l_index_.size());
+  lr_row_.clear();
+  lr_start_.assign(1, 0);
+  lrgrp_of_row_.assign(m, -1);
+  lr_index_.resize(nl);
+  lr_value_.resize(nl);
+  if (nl > 0) {
+    std::vector<Index>& cnt = W.cnt;
+    std::vector<Index>& grp_pos = W.grp_pos;  // set for the steps with entries (the only ones read)
+    std::vector<Index>& gsteps = W.gsteps;
+    cnt.assign(m + 1, 0);
+    grp_pos.resize(m);
+    gsteps.clear();
+    const Index* const sor = step_of_row.data();
+    const Index* const lxi = l_index_.data();
+    const bool few = nl * 16 <= m;
+    if (few) {
+      for (Index p = 0; p < nl; ++p) {
+        const Index s = sor[lxi[p]];
+        if (cnt[s + 1]++ == 0) gsteps.push_back(s);
+      }
+    } else {
+      for (Index p = 0; p < nl; ++p) ++cnt[sor[lxi[p]] + 1];
+    }
+    auto group = [&](Index k) {
+      grp_pos[k] = lr_start_.back();
+      lrgrp_of_row_[prw[k]] = static_cast<Index>(lr_row_.size());
+      lr_row_.push_back(prw[k]);
+      lr_start_.push_back(lr_start_.back() + cnt[k + 1]);
+    };
+    if (few) {
+      std::sort(gsteps.begin(), gsteps.end());
+      for (Index k : gsteps) group(k);
+    } else {
+      for (Index k = 0; k < m; ++k)
+        if (cnt[k + 1] != 0) group(k);
+    }
+    for (size_t g = 0; g < l_step_.size(); ++g) {
+      const Index target = prw[l_step_[g]];
+      for (Index p = l_start_[g]; p < l_start_[g + 1]; ++p) {
+        const Index q = grp_pos[sor[lxi[p]]]++;
+        lr_index_[q] = target;
+        lr_value_[q] = l_value_[p];
+      }
+    }
+  }
+  lgrp_of_row_.assign(m, -1);
+  for (size_t g = 0; g < l_step_.size(); ++g) lgrp_of_row_[prw[l_step_[g]]] = static_cast<Index>(g);
+  // Sparse steps that need work in the dense U / U^T loops (ascending): a nonempty U column / row,
+  // or else a pivot other than 1 (division only; most slack steps need nothing). Written without branches into
+  // four segments of scratch, then copied. ucol_gmap_ per row: its step when the U column is nonempty, else -2
+  // for a pivot other than 1 and -1 for 1 (a dense block row: -1).
+  {
+    std::vector<Index>& stl = W.stl;
+    if (static_cast<Index>(stl.size()) < 4 * (m + 1)) stl.resize(4 * (m + 1));
+    Index *const s0 = stl.data(), *const s1 = s0 + (m + 1), *const s2 = s1 + (m + 1), *const s3 = s2 + (m + 1);
+    Index n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+    ucol_gmap_.resize(m);
+    Index* const gm = ucol_gmap_.data();
+    const Index* const ucs = u_col_start_.data();
+    const Index* const urs = u_row_start_.data();
+    auto run = [&](Index k0, Index k1) {
+      for (Index k = k0; k < k1; ++k) {
+        const bool col = ucs[k + 1] > ucs[k], row = urs[k + 1] > urs[k], div = pvl[k] != 1.0;
+        s0[n0] = k;
+        n0 += col;
+        s1[n1] = k;
+        n1 += !col & div;
+        s2[n2] = k;
+        n2 += row;
+        s3[n3] = k;
+        n3 += !row & div;
+        gm[prw[k]] = col ? k : div ? -2 : -1;
+      }
+    };
+    if (dense_n_ > 0) {
+      run(0, dense_begin_);
+      for (Index k = dense_begin_; k < dense_begin_ + dense_n_; ++k) gm[prw[k]] = -1;
+      run(dense_begin_ + dense_n_, m);
+    } else {
+      run(0, m);
+    }
+    ucol_steps_.assign(s0, s0 + n0);
+    ucol_div_steps_.assign(s1, s1 + n1);
+    urow_steps_.assign(s2, s2 + n2);
+    urow_div_steps_.assign(s3, s3 + n3);
+  }
+  snk_built_ = snk_use_ = false;
   if (lu_stats_enabled()) {
     g_totals.factors++;
     if (dense_n_ > 0) g_totals.dense_factors++;
@@ -875,6 +1221,14 @@ struct SolveScratch {
   int fail_hint[4] = {0, 0, 0, 0};  // per stage: recent searches passed the limit (see LuFactor::reach)
   Index norder = 0;  // rows written to `order` by the last reach()
   std::vector<double> dense_x, tmp;  // tmp: all zero between uses
+  // A bit per step (LuFactor::btran_rows' U^T; sized there: m0_ steps), all zero between uses; the solves done so.
+  std::vector<uint64_t> step_bits;
+  long long reached_solves = 0;
+  // The dense U loop with sink rows (LuFactor::ftran_dense_u): per internal step its K values (+0 if not applied).
+  std::vector<double> snk_x;
+  void ensure_sink(size_t nu) {
+    if (snk_x.size() < 3 * nu) snk_x.resize(3 * nu);
+  }
   Index size = 0;
   void ensure(Index m, Index dense_n) {
     if (size < m) {
@@ -953,10 +1307,36 @@ bool LuFactor::use_hyper(Index count, double density) const {
 // Where the stage's recent searches failed, the reach is therefore counted first, breadth-first: the same rows and
 // the same verdict (the size of the closure does not depend on the order), but its loads do not wait for each other
 // as the depth-first chain's do. Only the time changes: the verdict, and with it every result, is the same.
+//
+// Before that count, where the stage has a spanning forest of its graph (U of the ftran, L^T of the btran: the two
+// with most failed searches), its lower bound of the closure's size often decides the failure alone (mc11: about
+// four failed counts in five; each of them visits about as many rows as the limit).
 bool LuFactor::reach(const Index* gmap, const Index* start, const Index* index, Index* list, Index& count,
                      Index limit) const {
   SolveScratch& S = scratch();
-  int& hint = S.fail_hint[start == l_start_.data() ? 0 : start == u_col_start_.data() ? 1 : start == u_row_start_.data() ? 2 : 3];
+  const int stage = start == l_start_.data() ? 0 : start == u_col_start_.data() ? 1 : start == u_row_start_.data() ? 2 : 3;
+  int& hint = S.fail_hint[stage];
+  const Index count0 = count;
+  if (lu_stats_enabled()) ++g_totals.rc[stage];
+  // (Only on the thread that factorized: see ReachForest.)
+  ReachForest* F = nullptr;
+  if (hint >= 2 && reach_forests > 0 && (stage == 1 || stage == 3) && std::this_thread::get_id() == rf_owner_)
+    F = &rf_[stage == 1 ? 0 : 1];
+  if (F) {
+    // A spanning forest of the graph: a row's subtree is part of its closure, the subtrees of rows in different
+    // trees are disjoint, so the sum over the trees of the largest subtree of a row of the list is a lower bound of
+    // the list's closure. Past the limit, the search fails, as the count below would find (no rows, no values touched,
+    // the same hint). Built once the failed counts cost a build (again after Forrest-Tomlin updates shrank it).
+    const bool paid = F->spent >= m_ + (stage == 1 ? u_col_start_.back() : lr_start_.back());
+    if (F->spent >= 0 && (F->built ? F->kills > 0 && paid : F->eager || paid || reach_forests == 2))
+      build_reach_forest(*F, gmap, start, index);
+    if (F->built && forest_over(*F, list, count, std::max(limit, count0))) {
+      F->saved += std::max(limit, count0);
+      ++F->decided;
+      hint = std::min(hint + 1, 3);
+      return false;
+    }
+  }
   if (hint >= 2) {
     // The list holds exactly the rows marked in the list's generation, so once all of them are marked visited,
     // every newly visited row is a new list entry: no look at the list marks. Rows are queued unseen (their
@@ -992,6 +1372,7 @@ bool LuFactor::reach(const Index* gmap, const Index* start, const Index* index, 
       }
     }
     if (over) {
+      if (F && F->spent >= 0) F->spent += tail;
       hint = std::min(hint + 1, 3);
       return false;
     }
@@ -1046,12 +1427,378 @@ bool LuFactor::reach(const Index* gmap, const Index* start, const Index* index, 
   }
   S.norder = no;
   hint = std::max(hint - 1, 0);
+  if (lu_stats_enabled()) {
+    long long edges = 0;
+    for (Index k = 0; k < no; ++k) edges += start[gmap[order[k]] + 1] - start[gmap[order[k]]];
+    ++g_totals.rok[stage], g_totals.rin[stage] += count0, g_totals.rout[stage] += count, g_totals.rord[stage] += no,
+        g_totals.redge[stage] += edges;
+  }
   return true;
+}
+
+void LuFactor::drop_reach_forests() {
+  rf_owner_ = std::this_thread::get_id();
+  for (ReachForest& F : rf_) {
+    F.eager = F.cost > 0 && F.saved >= F.cost;
+    F.built = false;
+    F.spent = F.saved = F.cost = 0;
+    F.kills = 0;
+  }
+}
+
+// The forest of reach()'s lower bound, for the graph as it is now (a triangular factor's: no cycles). Rows adopt
+// children in a depth-first postorder, which gives deeper trees, whose subtrees bound more closures well, than the
+// order of the steps.
+bool LuFactor::build_reach_forest(ReachForest& F, const Index* gmap, const Index* start, const Index* index) const {
+  const Index m = m_;
+  F.par.assign(m, -1);
+  F.size.assign(m, 1);
+  F.tree.resize(m);
+  Index* par = F.par.data();
+  Index* size = F.size.data();
+  SolveScratch& S = scratch();
+  uint32_t* vis = S.visit.data();
+  Index* sn = S.stk_node.data();
+  Index* sp = S.stk_pos.data();
+  Index* post = S.order.data();
+  // The postorder of a depth-first search from every row in turn (edges in their order).
+  const uint32_t vg = S.new_vis();
+  Index np = 0;
+  for (Index r0 = 0; r0 < m; ++r0) {
+    if (vis[r0] == vg) continue;
+    vis[r0] = vg;
+    Index top = 0;
+    sn[0] = r0;
+    sp[0] = gmap[r0] >= 0 ? start[gmap[r0]] : 0;
+    while (top >= 0) {
+      const Index u = sn[top], g = gmap[u];
+      if (g >= 0 && sp[top] < start[g + 1]) {
+        const Index c = index[sp[top]++];
+        if (vis[c] == vg) continue;
+        vis[c] = vg;
+        ++top;
+        sn[top] = c;
+        sp[top] = gmap[c] >= 0 ? start[gmap[c]] : 0;
+      } else {
+        post[np++] = u;
+        --top;
+      }
+    }
+  }
+  // In that order (children first) each row adopts its children that no row adopted yet. A child not done before its
+  // parent is a cycle: no forest for this factorization.
+  const uint32_t done = S.new_vis();
+  for (Index k = 0; k < np; ++k) {
+    const Index u = post[k], g = gmap[u];
+    if (g >= 0) {
+      for (Index p = start[g], e = start[g + 1]; p < e; ++p) {
+        const Index c = index[p];
+        if (vis[c] != done) {
+          F.built = F.eager = false;
+          F.spent = -(1LL << 60);
+          return false;
+        }
+        if (par[c] >= 0) continue;
+        par[c] = u;
+        size[u] += size[c];
+      }
+    }
+    vis[u] = done;
+  }
+  // Trees named top down.
+  Index* tree = F.tree.data();
+  for (Index k = np - 1; k >= 0; --k) {
+    const Index u = post[k];
+    tree[u] = par[u] < 0 ? u : tree[par[u]];
+  }
+  F.built = true;
+  F.spent = 0;
+  F.kills = 0;
+  F.cost += m + (start == u_col_start_.data() ? u_col_start_.back() : lr_start_.back());
+  return true;
+}
+
+// Whether the closure of list[0..count) has more than thr rows by the forest's bound: the sum over the trees of the
+// largest subtree of a row of the list (rows added after the build count nothing).
+bool LuFactor::forest_over(const ReachForest& F, const Index* list, Index count, Index thr) const {
+  SolveScratch& S = scratch();
+  const uint32_t vg = S.new_vis();
+  uint32_t* seen = S.visit.data();  // per tree
+  Index* best = S.stk_pos.data();   // per tree: its largest subtree so far (the search's stack comes later)
+  const Index n = static_cast<Index>(F.size.size());
+  const Index* size = F.size.data();
+  const Index* tree = F.tree.data();
+  Index lb = 0;
+  for (Index k = 0; k < count; ++k) {
+    const Index r = list[k];
+    if (r >= n) continue;
+    const Index t = tree[r], s = size[r];
+    if (seen[t] != vg) {
+      seen[t] = vg;
+      best[t] = s;
+      lb += s;
+    } else if (s > best[t]) {
+      lb += s - best[t];
+      best[t] = s;
+    }
+    if (lb > thr) return true;
+  }
+  return false;
+}
+
+// ---- Sink rows of the dense U loop ----
+// A sink step (sparse, empty U column) passes nothing on: its row only collects the U entries of later steps.
+// On a tall LP's basis the logical columns are sinks and their rows hold nearly all of U (supportcase10: 194k of
+// 201k entries, ns1760995 114k of 117k, opm2 all but 14), so the column loop's work is a scatter over m rows
+// (21% of supportcase10's dual simplex). ftran_dense_u instead runs the column loop over the internal entries
+// only, keeping each internal step's values, and then sweeps the sink rows in ascending order, each applying its
+// entries in the column loop's order (descending step, steps the column loop skipped skipped): the same
+// operations in the same order, so the same bits, with sequential access to the rows and the values of the
+// internal steps in a small array.
+void LuFactor::build_sinks() const {
+  snk_built_ = true;
+  snk_use_ = false;
+  if (m_ < sink_min_rows) return;
+  const Index m = m_;
+  const Index nu = static_cast<Index>(ucol_steps_.size());
+  const Index* cs = u_col_start_.data();
+  const Index* ci = u_col_index_.data();
+  // cnt[r]: -1 for an internal row (the pivot row of a sparse step with a nonempty U column), else its count of
+  // sink entries. (The rows in these columns are those of earlier sparse steps: no dense-block row.) A step whose
+  // row remove_rows took out has row -1 and an empty column.
+  std::vector<Index>& cnt = factor_work().cnt;
+  cnt.assign(static_cast<size_t>(m), 0);
+  for (Index j = 0; j < nu; ++j)
+    if (const Index r = piv_row_[ucol_steps_[j]]; r >= 0) cnt[r] = -1;
+  uci_start_.assign(static_cast<size_t>(nu) + 1, 0);
+  uci_pos_.clear();
+  snk_cnt_.assign(nu, 0);
+  long long total = 0;
+  for (Index j = 0; j < nu; ++j) {
+    const Index s = ucol_steps_[j];
+    total += cs[s + 1] - cs[s];
+    for (Index p = cs[s]; p < cs[s + 1]; ++p) {
+      const Index r = ci[p];
+      if (cnt[r] < 0) {
+        uci_pos_.push_back(p);
+      } else {
+        ++cnt[r];
+        ++snk_cnt_[j];
+      }
+    }
+    uci_start_[j + 1] = static_cast<Index>(uci_pos_.size());
+  }
+  const long long sink = total - static_cast<long long>(uci_pos_.size());
+  // Worth it only when the sinks hold most of the entries (the sweep visits every sink entry, the column loop
+  // only those of the steps it applies).
+  if (sink < 2048 || 4 * sink < 3 * total) return;
+  // The sink rows with entries grouped by their count (1, 2, 3, 4, more), ascending within a group; then cnt[r]
+  // becomes the start of row r's entries.
+  const auto bucket = [](Index c) { return std::min<Index>(c, 5) - 1; };
+  Index fill[5] = {};
+  for (Index r = 0; r < m; ++r)
+    if (cnt[r] > 0) ++fill[bucket(cnt[r])];
+  // The sweep saves a load and a store of the row per entry after a row's first, and costs a few loads per
+  // entry: with fewer than 1.6 entries per sink row the column loop is faster (ns1760995: 1.53, 87% of the sink
+  // rows with one entry; opm2 1.69, supportcase10 2.47).
+  const long long nsr_all = static_cast<long long>(fill[0]) + fill[1] + fill[2] + fill[3] + fill[4];
+  if (5 * sink < 8 * nsr_all) return;
+  snk_use_ = true;
+  snk_total_ = sink;
+  snk_grp_[0] = 0;
+  for (int g = 0; g < 5; ++g) {
+    snk_grp_[g + 1] = snk_grp_[g] + fill[g];
+    fill[g] = snk_grp_[g];
+  }
+  const Index nsr = snk_grp_[5];
+  snk_row_.resize(nsr);
+  for (Index r = 0; r < m; ++r)
+    if (cnt[r] > 0) snk_row_[fill[bucket(cnt[r])]++] = r;
+  snk_start_.resize(static_cast<size_t>(nsr) + 1);
+  Index off = 0;
+  for (Index i = 0; i < nsr; ++i) {
+    const Index r = snk_row_[i];
+    snk_start_[i] = off;
+    const Index c = cnt[r];
+    cnt[r] = off;
+    off += c;
+  }
+  snk_start_[nsr] = off;
+  snk_j_.resize(off);
+  snk_u_.resize(off);
+  snk_of_ucol_.assign(u_col_index_.size(), -1);
+  // And by columns: each internal step's sink entries in its column's order.
+  snk_c_start_.resize(static_cast<size_t>(nu) + 1);
+  snk_c_start_[0] = 0;
+  for (Index j = 0; j < nu; ++j) snk_c_start_[j + 1] = snk_c_start_[j] + snk_cnt_[j];
+  snk_c_row_.resize(off);
+  snk_c_u_.resize(off);
+  snk_c_of_e_.resize(off);
+  for (Index j = nu - 1; j >= 0; --j) {
+    const Index s = ucol_steps_[j];
+    Index q = snk_c_start_[j];
+    for (Index p = cs[s]; p < cs[s + 1]; ++p) {
+      const Index r = ci[p];
+      if (cnt[r] < 0) continue;  // internal
+      const Index e = cnt[r]++;
+      const double u = u_col_value_[p];
+      snk_j_[e] = j;
+      snk_u_[e] = u;
+      snk_of_ucol_[p] = e;
+      snk_c_row_[q] = r;
+      snk_c_u_[q] = u;
+      snk_c_of_e_[e] = q;
+      ++q;
+    }
+  }
+}
+
+template <int K>
+void LuFactor::ftran_dense_u(double* const* v, bool normalized, int site) const {
+  const char* dead = step_dead_.data();
+  const Index nu = static_cast<Index>(ucol_steps_.size());
+  double a[K];
+  // The sink paths leave the sign of a zero result open (see below): only for normalized callers.
+  bool sinks = normalized && sink_solves;
+  if (sinks && !snk_built_) build_sinks();
+  sinks = sinks && snk_use_;
+  // The sweep visits every sink entry, the column copy only those of the steps applied: the sweep when most
+  // apply (its cost per entry is about 0.6 of the column loop's for one vector, 0.5 for two or three;
+  // thresholds from opm2, supportcase10 and ns1760995 by tenths of the applied share). The column copy is the
+  // column loop's work in two passes over the steps: it only saves the solve that turns out to fall short. A
+  // kind of solve whose last solve fell short runs the column loop, counting the sink entries applied, and takes
+  // the sink path again once one reaches the threshold (mc11's node LPs: 85% of the dense U solves fell short,
+  // nearly every one after one that had; one kind alternating with another of the same K, as dano3_5's, needs
+  // the site).
+  const int thr = K == 1 ? 85 : 40;
+  const auto column_loop = [&]<bool Count>() {
+    const Index* sc = snk_cnt_.data();
+    long long applied = 0;
+    for (Index t = nu - 1; t >= 0; --t) {
+      const Index s = ucol_steps_[t];
+      if (dead[s]) continue;
+      const Index pr = piv_row_[s];
+      bool any = false;
+      for (int k = 0; k < K; ++k) {
+        a[k] = v[k][pr];
+        if (a[k] != 0.0) a[k] /= piv_val_[s], v[k][pr] = a[k], any = true;
+      }
+      if (!any) continue;
+      if constexpr (Count) applied += sc[t];
+      for (Index p = u_col_start_[s]; p < u_col_start_[s + 1]; ++p) {
+        const Index r = u_col_index_[p];
+        const double u = u_col_value_[p];
+        for (int k = 0; k < K; ++k) v[k][r] -= u * a[k];
+      }
+    }
+    return applied;
+  };
+  if (!sinks) {
+    column_loop.template operator()<false>();
+  } else if (snk_low_[site]) {
+    const long long applied = column_loop.template operator()<true>();
+    snk_low_[site] = 100 * applied < thr * snk_total_;
+    ++snk_paths_[2];
+  } else {
+    // The column loop on the internal entries; xs[t]: step t's values if it was applied, else +0.
+    SolveScratch& S = scratch();
+    S.ensure_sink(static_cast<size_t>(nu));
+    double* xs = S.snk_x.data();
+    long long applied = 0;  // the sink entries of the steps applied
+    for (Index t = nu - 1; t >= 0; --t) {
+      const Index s = ucol_steps_[t];
+      for (int k = 0; k < K; ++k) xs[static_cast<size_t>(t) * K + k] = 0.0;
+      if (dead[s]) continue;
+      const Index pr = piv_row_[s];
+      bool any = false;
+      for (int k = 0; k < K; ++k) {
+        a[k] = v[k][pr];
+        if (a[k] != 0.0) a[k] /= piv_val_[s], v[k][pr] = a[k], any = true;
+      }
+      if (!any) continue;
+      applied += snk_cnt_[t];
+      for (int k = 0; k < K; ++k) xs[static_cast<size_t>(t) * K + k] = a[k];
+      for (Index q = uci_start_[t]; q < uci_start_[t + 1]; ++q) {
+        const Index p = uci_pos_[q];
+        const Index r = u_col_index_[p];
+        const double u = u_col_value_[p];
+        for (int k = 0; k < K; ++k) v[k][r] -= u * a[k];
+      }
+    }
+    const bool sweep = 100 * applied >= thr * snk_total_;
+    snk_low_[site] = !sweep;
+    ++snk_paths_[sweep ? 0 : 1];
+    if (sweep) {
+      // The sink rows, each in one pass in the column loop's order. Branch-free: the steps not applied have values
+      // +0 here (u * +0 leaves a sum unchanged, up to the sign of a zero result, which the normalizing caller
+      // turns into +0).
+      const Index nsr = static_cast<Index>(snk_row_.size());
+      const Index* st = snk_start_.data();
+      const Index* sj = snk_j_.data();
+      const double* su = snk_u_.data();
+      const Index* sr = snk_row_.data();
+      // The rows with 1-4 entries: a fixed count per group, no branch per row.
+      const auto group = [&]<int C>(Index g0, Index g1) {
+        const Index e0 = g0 < g1 ? st[g0] : 0;
+        for (Index i = g0; i < g1; ++i) {
+          const Index r = sr[i];
+          const Index e = e0 + (i - g0) * C;
+          double acc[K];
+          for (int k = 0; k < K; ++k) acc[k] = v[k][r];
+          for (int c = 0; c < C; ++c) {
+            const double u = su[e + c];
+            const double* x = xs + static_cast<size_t>(sj[e + c]) * K;
+            for (int k = 0; k < K; ++k) acc[k] -= u * x[k];
+          }
+          for (int k = 0; k < K; ++k) v[k][r] = acc[k];
+        }
+      };
+      group.template operator()<1>(snk_grp_[0], snk_grp_[1]);
+      group.template operator()<2>(snk_grp_[1], snk_grp_[2]);
+      group.template operator()<3>(snk_grp_[2], snk_grp_[3]);
+      group.template operator()<4>(snk_grp_[3], snk_grp_[4]);
+      for (Index i = snk_grp_[4]; i < nsr; ++i) {
+        const Index r = snk_row_[i];
+        double acc[K];
+        for (int k = 0; k < K; ++k) acc[k] = v[k][r];
+        for (Index e = st[i]; e < st[i + 1]; ++e) {
+          const double u = su[e];
+          const double* x = xs + static_cast<size_t>(sj[e]) * K;
+          for (int k = 0; k < K; ++k) acc[k] -= u * x[k];
+        }
+        for (int k = 0; k < K; ++k) v[k][r] = acc[k];
+      }
+    } else {
+      // The column loop on the sink entries of the steps applied (a copy without the internal entries): exactly
+      // the column loop's operations on these rows.
+      const Index* cst = snk_c_start_.data();
+      const Index* crow = snk_c_row_.data();
+      const double* cu = snk_c_u_.data();
+      double* w[K];
+      for (int k = 0; k < K; ++k) w[k] = v[k];
+      for (Index t = nu - 1; t >= 0; --t) {
+        double b[K];  // in registers: the stores below cannot change them
+        bool any = false;
+        for (int k = 0; k < K; ++k) any |= (b[k] = xs[static_cast<size_t>(t) * K + k]) != 0.0;
+        if (!any) continue;  // also a dead step (its values stay +0)
+        for (Index q = cst[t], qe = cst[t + 1]; q < qe; ++q) {
+          const Index r = crow[q];
+          const double u = cu[q];
+          for (int k = 0; k < K; ++k) w[k][r] -= u * b[k];
+        }
+      }
+    }
+  }
+  for (const Index s : ucol_div_steps_) {
+    if (dead[s]) continue;
+    const Index pr = piv_row_[s];
+    for (int k = 0; k < K; ++k) v[k][pr] /= piv_val_[s];
+  }
 }
 
 // ---- Dense joint ftran of K right-hand sides (row space, in place) ----
 template <int K>
-void LuFactor::ftran_dense(double* const* v, bool spike) const {
+void LuFactor::ftran_dense(double* const* v, bool spike, bool normalized, int site) const {
   SolveScratch& S = scratch();
   double a[K];
   // L etas.
@@ -1127,7 +1874,7 @@ void LuFactor::ftran_dense(double* const* v, bool spike) const {
   // then the live steps of the fresh factorization.
   const char* dead = step_dead_.data();
   for (Index t = static_cast<Index>(ft_row_.size()) - 1; t >= 0; --t) {
-    const Index s = m_ + t;
+    const Index s = m0_ + t;
     if (dead[s]) continue;
     const Index pr = piv_row_[s];
     bool any = false;
@@ -1171,27 +1918,7 @@ void LuFactor::ftran_dense(double* const* v, bool spike) const {
       }
     }
   }
-  for (Index t = static_cast<Index>(ucol_steps_.size()) - 1; t >= 0; --t) {
-    const Index s = ucol_steps_[t];
-    if (dead[s]) continue;
-    const Index pr = piv_row_[s];
-    bool any = false;
-    for (int k = 0; k < K; ++k) {
-      a[k] = v[k][pr];
-      if (a[k] != 0.0) a[k] /= piv_val_[s], v[k][pr] = a[k], any = true;
-    }
-    if (!any) continue;
-    for (Index p = u_col_start_[s]; p < u_col_start_[s + 1]; ++p) {
-      const Index r = u_col_index_[p];
-      const double u = u_col_value_[p];
-      for (int k = 0; k < K; ++k) v[k][r] -= u * a[k];
-    }
-  }
-  for (const Index s : ucol_div_steps_) {
-    if (dead[s]) continue;
-    const Index pr = piv_row_[s];
-    for (int k = 0; k < K; ++k) v[k][pr] /= piv_val_[s];
-  }
+  ftran_dense_u<K>(v, normalized, site);
   // Product-form etas.
   const Index ne = static_cast<Index>(eta_pos_.size());
   for (Index e = 0; e < ne; ++e) {
@@ -1211,7 +1938,7 @@ void LuFactor::ftran_dense(double* const* v, bool spike) const {
 }
 
 // ---- Single right-hand side ftran, hyper-sparse where possible (row space, in place) ----
-void LuFactor::ftran_hyper(HVector& v, bool spike) const {
+void LuFactor::ftran_hyper(HVector& v, bool spike, int site) const {
   SolveScratch& S = scratch();
   double* x = v.dense.data();
   NzList L{v.nz.data(), 0, true, S.inlist.data(), S.new_in()};
@@ -1282,7 +2009,7 @@ void LuFactor::ftran_hyper(HVector& v, bool spike) const {
   // U: Forrest-Tomlin steps (last), the dense block, then the sparse steps of the fresh factorization.
   const char* dead = step_dead_.data();
   for (Index t = static_cast<Index>(ft_row_.size()) - 1; t >= 0; --t) {
-    const Index s = m_ + t;
+    const Index s = m0_ + t;
     if (dead[s]) continue;
     const Index pr = piv_row_[s];
     double a = x[pr];
@@ -1314,7 +2041,12 @@ void LuFactor::ftran_hyper(HVector& v, bool spike) const {
       }
     }
   }
-  if (L.valid && reach(ustep_of_row_.data(), u_col_start_.data(), u_col_index_.data(), L.list, L.count, limit)) {
+  // With sink_solves the search leaves out the sinks (no edges: the same rows reached, appended to the list in the
+  // same order, and the same order of the other nodes). A sink's processing, a division by its pivot, needs only
+  // the U entries of the nodes before it in that order, which are all U entries in its row: it is done after the
+  // loop (every row reached is in the list), on the same value.
+  const Index* ugmap = sink_solves ? ucol_gmap_.data() : ustep_of_row_.data();
+  if (L.valid && reach(ugmap, u_col_start_.data(), u_col_index_.data(), L.list, L.count, limit)) {
     const Index* order = S.order.data();
     for (Index k = S.norder - 1; k >= 0; --k) {
       const Index pr = order[k];
@@ -1325,20 +2057,16 @@ void LuFactor::ftran_hyper(HVector& v, bool spike) const {
       x[pr] = a;
       for (Index p = u_col_start_[s]; p < u_col_start_[s + 1]; ++p) x[u_col_index_[p]] -= u_col_value_[p] * a;
     }
+    if (sink_solves) {
+      for (Index k = 0; k < L.count; ++k) {
+        const Index r = L.list[k];
+        if (ugmap[r] == -2 && x[r] != 0.0) x[r] /= piv_val_[ustep_of_row_[r]];
+      }
+    }
   } else {
     L.valid = false;
-    for (Index t = static_cast<Index>(ucol_steps_.size()) - 1; t >= 0; --t) {
-      const Index s = ucol_steps_[t];
-      if (dead[s]) continue;
-      const Index pr = piv_row_[s];
-      double a = x[pr];
-      if (a == 0.0) continue;
-      a /= piv_val_[s];
-      x[pr] = a;
-      for (Index p = u_col_start_[s]; p < u_col_start_[s + 1]; ++p) x[u_col_index_[p]] -= u_col_value_[p] * a;
-    }
-    for (const Index s : ucol_div_steps_)
-      if (!dead[s]) x[piv_row_[s]] /= piv_val_[s];
+    double* const vx[1] = {x};
+    ftran_dense_u<1>(vx, true, site);  // the list is rebuilt below
   }
   const Index ne = static_cast<Index>(eta_pos_.size());
   for (Index e = 0; e < ne; ++e) {
@@ -1369,76 +2097,159 @@ void LuFactor::ftran_hyper(HVector& v, bool spike) const {
 }
 
 // ---- btran (row space, in place): PF etas, U^T, Forrest-Tomlin steps, R^T, L^T ----
-bool LuFactor::btran_rows(double* x, Index* list, Index& count) const {
+// part 1: only the first half (PF etas, U^T, Forrest-Tomlin steps); part 2: only the second (R^T, L^T).
+long long LuFactor::reached_steps_solves() { return scratch().reached_solves; }
+
+Index LuFactor::first_step(const Index* rows, Index count) const {
+  Index s = m_;
+  for (Index k = 0; k < count; ++k) s = std::min(s, orig_step_of_row_[rows[k]]);
+  return s;
+}
+
+bool LuFactor::btran_rows(double* x, Index* list, Index& count, int part, Index nin) const {
   SolveScratch& S = scratch();
-  NzList L{list, 0, count >= 0, S.inlist.data(), S.new_in()};
+  const bool listed = count >= 0;
+  NzList L{list, 0, listed, S.inlist.data(), S.new_in()};
   if (L.valid) {
     const Index c0 = count;
     for (Index k = 0; k < c0; ++k) L.add(list[k]);
   }
+  if (listed || part == 2 || !btran_reached_steps) nin = -1;
+  // Without a list: the first step of a row that may be nonzero (with nin), else 0.
+  Index ufrom = nin >= 0 ? first_step(list, nin) : 0;
   const Index limit = hyper_limit();
-  for (Index e = static_cast<Index>(eta_pos_.size()) - 1; e >= 0; --e) {
-    const Index p = eta_pos_[e];
-    const Index q0 = eta_start_[e];
-    const double a = (x[p] - dot_gather(eta_value_.data() + q0, eta_index_.data() + q0, x, eta_start_[e + 1] - q0)) /
-                     eta_pivot_[e];
-    x[p] = a;
-    if (a != 0.0) L.add(p);
-  }
-  // U^T: sparse steps of the fresh factorization in order (each scatters its U row into later steps).
   const Index n = dense_n_, db = dense_begin_;
-  if (L.valid && reach(ustep_of_row_.data(), u_row_start_.data(), u_row_index_.data(), L.list, L.count, limit)) {
-    const Index* order = S.order.data();
-    for (Index k = S.norder - 1; k >= 0; --k) {
-      const Index pr = order[k];
-      double a = x[pr];
-      if (a == 0.0) continue;
-      const Index s = ustep_of_row_[pr];
-      a /= piv_val_[s];
-      x[pr] = a;
-      for (Index p = u_row_start_[s]; p < u_row_start_[s + 1]; ++p) x[u_row_index_[p]] -= u_row_value_[p] * a;
-    }
-  } else {
-    L.valid = false;
-    const char* dead = step_dead_.data();
-    for (const Index k : urow_steps_) {
-      if (dead[k]) continue;
-      const Index pr = piv_row_[k];
-      double a = x[pr];
-      if (a == 0.0) continue;
-      a /= piv_val_[k];
-      x[pr] = a;
-      for (Index p = u_row_start_[k]; p < u_row_start_[k + 1]; ++p) x[u_row_index_[p]] -= u_row_value_[p] * a;
-    }
-    for (const Index k : urow_div_steps_)
-      if (!dead[k]) x[piv_row_[k]] /= piv_val_[k];
-  }
-  // Dense block (no sparse U row entries: nothing to scatter).
-  if (n > 0) {
-    double* d = S.dense_x.data();
-    bool any = false;
-    for (Index a = 0; a < n; ++a) any |= (d[a] = x[piv_row_[db + a]]) != 0.0;
-    if (any) {
-      for (Index a = 0; a < n; ++a) {
-        const double* col = &dense_lu_[static_cast<size_t>(a) * n];
-        d[a] = (d[a] - dot(col, d, a)) / piv_val_[db + a];
-      }
-      for (Index a = 0; a < n; ++a) {
-        x[piv_row_[db + a]] = d[a];
-        L.add(piv_row_[db + a]);
+  if (part != 2) {
+    for (Index e = static_cast<Index>(eta_pos_.size()) - 1; e >= 0; --e) {
+      const Index p = eta_pos_[e];
+      const Index q0 = eta_start_[e];
+      const double a = (x[p] - dot_gather(eta_value_.data() + q0, eta_index_.data() + q0, x, eta_start_[e + 1] - q0)) /
+                       eta_pivot_[e];
+      x[p] = a;
+      if (a != 0.0) {
+        L.add(p);
+        ufrom = std::min(ufrom, orig_step_of_row_[p]);
+        if (nin >= 0) {
+          if (nin < m_) list[nin++] = p;
+          else nin = -1;
+        }
       }
     }
+    // U^T: sparse steps of the fresh factorization in order (each scatters its U row into later steps).
+    const Index lin = L.count;  // the rows that may be nonzero (with a list)
+    if (L.valid && reach(ustep_of_row_.data(), u_row_start_.data(), u_row_index_.data(), L.list, L.count, limit)) {
+      const Index* order = S.order.data();
+      for (Index k = S.norder - 1; k >= 0; --k) {
+        const Index pr = order[k];
+        double a = x[pr];
+        if (a == 0.0) continue;
+        const Index s = ustep_of_row_[pr];
+        a /= piv_val_[s];
+        x[pr] = a;
+        for (Index p = u_row_start_[s]; p < u_row_start_[s + 1]; ++p) x[u_row_index_[p]] -= u_row_value_[p] * a;
+      }
+    } else {
+      L.valid = false;
+      // The dense loops, on the steps that can change a value (the others would skip their zero, or divide it, whose
+      // sign then may differ: for callers that drop tiny values, see btran_rows' declaration). A step's U row reaches
+      // only rows of later steps: before the first step of a row that may be nonzero, every row stays zero.
+      if (listed && btran_reached_steps) ufrom = first_step(list, lin);
+      const char* dead = step_dead_.data();
+      const auto it0 = std::lower_bound(urow_steps_.begin(), urow_steps_.end(), ufrom);
+      const Index swept = static_cast<Index>(urow_steps_.end() - it0);
+      // Usually (a unit vector: a DSE weight, the row of the leaving variable) only a few of those steps are reached
+      // from the rows that may be nonzero. Their steps get a bit in a bitmap that is read from the front, smallest
+      // step first, as the loops would take them (the same operations in the same order: a step's U row reaches only
+      // later steps, so a row's value is final when its step comes up). Past an eighth of the steps done, the loops
+      // take over after the last one.
+      bool done = false;
+      if (nin >= 0 && swept >= 128) {
+        const size_t nw = static_cast<size_t>(m0_) / 64 + 1;  // m0_ >= m_ after remove_rows
+        if (S.step_bits.size() < nw) S.step_bits.assign(nw, 0);
+        ++S.reached_solves;
+        uint64_t* W = S.step_bits.data();
+        const Index* ustep = ustep_of_row_.data();
+        Index smin = m0_;
+        auto mark = [&](Index r) {
+          const Index s = ustep[r];  // -1: not a sparse step of U (dense block, Forrest-Tomlin, added row)
+          if (s >= 0 && !dead[s]) W[s >> 6] |= uint64_t{1} << (s & 63);
+          return s;
+        };
+        for (Index k = 0; k < nin; ++k) {
+          const Index s = mark(list[k]);
+          if (s >= 0) smin = std::min(smin, s);
+        }
+        Index budget = swept / 8;
+        size_t w = static_cast<size_t>(smin) >> 6;
+        for (; w < nw; ++w) {
+          while (W[w] != 0 && budget > 0) {
+            --budget;
+            const Index s = static_cast<Index>(w * 64 + static_cast<size_t>(std::countr_zero(W[w])));
+            W[w] &= W[w] - 1;
+            ufrom = s + 1;
+            const Index pr = piv_row_[s];
+            double a = x[pr];
+            if (a == 0.0) continue;
+            a /= piv_val_[s];  // a step without U row entries: the division of the second loop below
+            x[pr] = a;
+            for (Index p = u_row_start_[s]; p < u_row_start_[s + 1]; ++p) {
+              const Index c = u_row_index_[p];
+              x[c] -= u_row_value_[p] * a;  // keep the form of the loop below: one fused multiply-subtract (fmsub)
+              mark(c);
+            }
+          }
+          if (W[w] != 0) break;  // budget spent: the bits left are all of steps after ufrom
+        }
+        done = w >= nw;
+        if (!done) std::fill(W + w, W + nw, uint64_t{0});
+      }
+      if (!done) {
+        for (auto it = std::lower_bound(it0, urow_steps_.end(), ufrom); it != urow_steps_.end(); ++it) {
+          const Index k = *it;
+          if (dead[k]) continue;
+          const Index pr = piv_row_[k];
+          double a = x[pr];
+          if (a == 0.0) continue;
+          a /= piv_val_[k];
+          x[pr] = a;
+          for (Index p = u_row_start_[k]; p < u_row_start_[k + 1]; ++p) x[u_row_index_[p]] -= u_row_value_[p] * a;
+        }
+        for (auto it = std::lower_bound(urow_div_steps_.begin(), urow_div_steps_.end(), ufrom);
+             it != urow_div_steps_.end(); ++it)
+          if (!dead[*it]) x[piv_row_[*it]] /= piv_val_[*it];
+      }
+    }
+    // Dense block (no sparse U row entries: nothing to scatter).
+    if (n > 0) {
+      double* d = S.dense_x.data();
+      bool any = false;
+      for (Index a = 0; a < n; ++a) any |= (d[a] = x[piv_row_[db + a]]) != 0.0;
+      if (any) {
+        for (Index a = 0; a < n; ++a) {
+          const double* col = &dense_lu_[static_cast<size_t>(a) * n];
+          d[a] = (d[a] - dot(col, d, a)) / piv_val_[db + a];
+        }
+        for (Index a = 0; a < n; ++a) {
+          x[piv_row_[db + a]] = d[a];
+          L.add(piv_row_[db + a]);
+        }
+      }
+    }
+    // Forrest-Tomlin steps: their U columns hold rows of earlier steps.
+    const Index na = static_cast<Index>(ft_row_.size());
+    for (Index t = 0; t < na; ++t) {
+      const Index k = m0_ + t;
+      if (step_dead_[k]) continue;
+      const Index q0 = ft_col_start_[t], pr = piv_row_[k];
+      const double a =
+          (x[pr] - dot_gather(ft_col_value_.data() + q0, ft_col_index_.data() + q0, x, ft_col_len_[t])) / piv_val_[k];
+      x[pr] = a;
+      if (a != 0.0) L.add(pr);
+    }
   }
-  // Forrest-Tomlin steps: their U columns hold rows of earlier steps.
-  const Index na = static_cast<Index>(ft_row_.size());
-  for (Index t = 0; t < na; ++t) {
-    const Index k = m_ + t;
-    if (step_dead_[k]) continue;
-    const Index q0 = ft_col_start_[t], pr = piv_row_[k];
-    const double a =
-        (x[pr] - dot_gather(ft_col_value_.data() + q0, ft_col_index_.data() + q0, x, ft_col_len_[t])) / piv_val_[k];
-    x[pr] = a;
-    if (a != 0.0) L.add(pr);
+  if (part == 1) {
+    count = L.count;
+    return L.valid;
   }
   // Forrest-Tomlin row etas transposed, in reverse order.
   for (Index e = static_cast<Index>(r_row_.size()) - 1; e >= 0; --e) {
@@ -1547,28 +2358,51 @@ void LuFactor::btran(std::vector<double>& v) const {
   btran_rows(v.data(), nullptr, count);
 }
 
-void LuFactor::ftran_multi(HVector* const* vs, const double* dens, int k, bool keep_spike) const {
+// The count of rebuild_index(), without the index list and without its stores: one read-only pass the compiler
+// vectorizes. The values of magnitude <= drop stay as they are (the reader treats them as +0, the value
+// rebuild_index would leave). The list is built only when HVector::clear() would read it (count * 4 < size;
+// rebuild_index then also sets those values to +0); otherwise it is left as it is, and clear() zeroes the whole
+// vector.
+static void rebuild_count(HVector& v, double drop = 1e-14) {
+  const double* d = v.dense.data();
+  const Index len = static_cast<Index>(v.dense.size());
+  int64_t c = 0;
+  for (Index i = 0; i < len; ++i) c += std::abs(d[i]) > drop;
+  if (c * 4 < len) v.rebuild_index(drop);
+  else v.count = static_cast<Index>(c);
+}
+
+void LuFactor::ftran_multi(HVector* const* vs, const double* dens, int k, bool keep_spike, int count_only_mask) const {
   scratch().ensure(m_, dense_n_);
   double* dv[3];
   HVector* dh[3];
-  int nd = 0;
+  bool donly[3];
+  int nd = 0, dmask = 0;
   for (int i = 0; i < k; ++i) {
     if (use_hyper(vs[i]->count, dens[i])) {
-      ftran_hyper(*vs[i], keep_spike && i == 0);
+      ftran_hyper(*vs[i], keep_spike && i == 0, 24 + (k - 1) * 3 + i);
       to_positions(*vs[i]);
     } else {
       dh[nd] = vs[i];
+      donly[nd] = (count_only_mask >> i) & 1;
       dv[nd++] = vs[i]->dense.data();
+      dmask |= 1 << i;
     }
   }
   if (nd == 0) return;
   const bool spike = keep_spike && dh[0] == vs[0];
-  if (nd == 1) ftran_dense<1>(dv, spike);
-  else if (nd == 2) ftran_dense<2>(dv, spike);
-  else ftran_dense<3>(dv, spike);
+  const int site = (k - 1) * 8 + dmask;  // see snk_low_
+  if (nd == 1) ftran_dense<1>(dv, spike, true, site);
+  else if (nd == 2) ftran_dense<2>(dv, spike, true, site);
+  else ftran_dense<3>(dv, spike, true, site);
   for (int i = 0; i < nd; ++i) {
-    dh[i]->rebuild_index();
-    to_positions(*dh[i]);
+    // to_positions needs the list unless positions are rows.
+    if (donly[i] && identity_) {
+      rebuild_count(*dh[i]);
+    } else {
+      dh[i]->rebuild_index();
+      to_positions(*dh[i]);
+    }
   }
 }
 
@@ -1577,23 +2411,24 @@ void LuFactor::ftran(HVector& v, double density, bool spike) const {
   ftran_multi(vs, &density, 1, spike);
 }
 
-void LuFactor::ftran(HVector& a, HVector& b, double da, double db) const {
+void LuFactor::ftran(HVector& a, HVector& b, double da, double db, bool b_count_only) const {
   HVector* vs[2] = {&a, &b};
   const double d[2] = {da, db};
-  ftran_multi(vs, d, 2);
+  ftran_multi(vs, d, 2, true, b_count_only && sink_solves ? 2 : 0);
 }
 
-void LuFactor::ftran(HVector& a, HVector& b, HVector& c, double da, double db, double dc) const {
+void LuFactor::ftran(HVector& a, HVector& b, HVector& c, double da, double db, double dc, bool b_count_only) const {
   HVector* vs[3] = {&a, &b, &c};
   const double d[3] = {da, db, dc};
-  ftran_multi(vs, d, 3);
+  ftran_multi(vs, d, 3, true, b_count_only && sink_solves ? 2 : 0);
 }
 
 void LuFactor::btran(HVector& v, double density) const {
   scratch().ensure(m_, dense_n_);
   from_positions(v);
   Index count = use_hyper(v.count, density) ? v.count : -1;  // -1: dense loops
-  if (btran_rows(v.dense.data(), v.nz.data(), count)) {
+  const Index nin = static_cast<Index>(v.nz.size()) >= m_ ? v.count : -1;  // tiny values are dropped below
+  if (btran_rows(v.dense.data(), v.nz.data(), count, 0, nin)) {
     Index c = 0;
     double* x = v.dense.data();
     for (Index k = 0; k < count; ++k) {
@@ -1620,7 +2455,7 @@ void LuFactor::renumber_positions(std::vector<Index>& old_pos) {
   for (Index r = 0; r < m; ++r) step_of_pos_[r] = orig_step_of_row_[r];
   // Forrest-Tomlin steps keep their row: the position of a replaced column is its row too.
   for (Index t = 0; t < static_cast<Index>(ft_row_.size()); ++t)
-    if (!step_dead_[m + t]) step_of_pos_[ft_row_[t]] = m + t;
+    if (!step_dead_[m0_ + t]) step_of_pos_[ft_row_[t]] = m0_ + t;
   for (Index p = 0; p < m; ++p) row_of_pos_[p] = pos_of_row_[p] = p;
   identity_ = true;
 }
@@ -1649,7 +2484,7 @@ bool LuFactor::ft_update(Index p, double alpha_p) {
   h.nz.swap(S.idx);
   h.count = 0;
   double* u = h.dense.data();
-  if (s < m_) {
+  if (s < m0_) {
     for (Index q = u_row_start_[s]; q < u_row_start_[s + 1]; ++q) {
       const double val = u_row_value_[q];
       if (val == 0.0) continue;
@@ -1659,6 +2494,11 @@ bool LuFactor::ft_update(Index p, double alpha_p) {
       for (Index k = u_col_start_[t]; k < u_col_start_[t + 1]; ++k) {
         if (u_col_index_[k] == r) {
           u_col_value_[k] = 0.0;
+          if (snk_use_ && snk_of_ucol_[k] >= 0) {
+            const Index e = snk_of_ucol_[k];
+            snk_u_[e] = 0.0;
+            snk_c_u_[snk_c_of_e_[e]] = 0.0;
+          }
           break;
         }
       }
@@ -1678,11 +2518,11 @@ bool LuFactor::ft_update(Index p, double alpha_p) {
     }
   }
   for (Index t = 0; t < na; ++t) {
-    if (step_dead_[m_ + t]) continue;
+    if (step_dead_[m0_ + t]) continue;
     const Index q0 = ft_col_start_[t];
     for (Index q = q0; q < q0 + ft_col_len_[t]; ++q) {
       if (ft_col_index_[q] != r) continue;
-      const Index pr = piv_row_[m_ + t];
+      const Index pr = piv_row_[m0_ + t];
       if (u[pr] == 0.0) h.nz[h.count++] = pr;
       u[pr] = ft_col_value_[q];
       const Index last = q0 + --ft_col_len_[t];
@@ -1712,7 +2552,7 @@ bool LuFactor::ft_update(Index p, double alpha_p) {
       }
     } else {
       L.valid = false;
-      for (Index k = std::min(s, m_); k < m_; ++k) {
+      for (Index k = std::min(s, m0_); k < m0_; ++k) {
         if (step_in_dense(k) || step_dead_[k]) continue;
         const Index pr = piv_row_[k];
         double a = u[pr];
@@ -1738,8 +2578,8 @@ bool LuFactor::ft_update(Index p, double alpha_p) {
         }
       }
     }
-    for (Index t = std::max<Index>(s - m_ + 1, 0); t < na; ++t) {
-      const Index k = m_ + t;
+    for (Index t = std::max<Index>(s - m0_ + 1, 0); t < na; ++t) {
+      const Index k = m0_ + t;
       if (step_dead_[k]) continue;
       const Index q0 = ft_col_start_[t], pr = piv_row_[k];
       const double a =
@@ -1780,7 +2620,7 @@ bool LuFactor::ft_update(Index p, double alpha_p) {
       mu_max > kMaxRowEta)
     ft_unstable_ = true;
   // Column p of U leaves the rows of earlier (original) steps.
-  if (s < m_) {
+  if (s < m0_) {
     for (Index q = u_col_start_[s]; q < u_col_start_[s + 1]; ++q) {
       if (u_col_value_[q] == 0.0) continue;
       const Index t = orig_step_of_row_[u_col_index_[q]];
@@ -1792,6 +2632,18 @@ bool LuFactor::ft_update(Index p, double alpha_p) {
       }
     }
     ustep_of_row_[r] = -1;
+    ucol_gmap_[r] = -1;
+    // Row r loses its edges in the U graph: its subtree in the forest shrinks to r, and so do the sizes of its
+    // ancestors up to the first one that lost its own edges before (whose subtree no longer holds r).
+    ReachForest& F = rf_[0];
+    if (F.built && r < static_cast<Index>(F.size.size())) {
+      const Index d = F.size[r] - 1;
+      if (d > 0) {
+        ++F.kills;
+        F.size[r] = 1;
+        for (Index a = F.par[r]; a >= 0 && ustep_of_row_[a] >= 0; a = F.par[a]) F.size[a] -= d;
+      }
+    }
   }
   if (in_dense) {
     // The dense loops do not look at step_dead_: the dead step becomes the identity there (row taken out above,
@@ -1880,6 +2732,323 @@ void LuFactor::update(Index p, const HVector& alpha) {
   eta_start_.push_back(static_cast<Index>(eta_index_.size()));
   eta_work_ += eta_work_factor() * eta_nnz();
   if (lu_stats_enabled()) g_totals.updates++, g_totals.pf_updates++, g_totals.pf_entries += eta_index_.size() - eta0;
+}
+
+// ---------------------------------------------------------------------------
+// Rows added and removed without a refactorization (MILP_LU_BORDER).
+//
+// Added rows (basic logicals): B' = [B 0; C I]. With B = L R^-1 U (row space; F = the Forrest-Tomlin
+// factor, E the product-form etas, B = F E), B' = [L 0; 0 I] [R^-1 0; M I] [U 0; 0 I] [E 0; 0 I] with
+// M U = C E^-1, i.e. M^T = U^-T E^-T C^T: the first half of a btran (PF etas, U^T with the
+// Forrest-Tomlin steps). Row k of M becomes a Forrest-Tomlin row eta of the new row (v[m+k] -= M_k v,
+// applied after all earlier etas, as the inverse of [R^-1 0; M I] requires), and the new row a step
+// with pivot 1 and an empty U column, appended like a Forrest-Tomlin step. The second half of the same
+// btran (R^T, L^T) gives B^-T C_k^T, whose squared norm plus 1 is the new row's DSE weight.
+//
+// Removed rows (basic logicals): with the column at p the unit column of row r, B = [B~ 0; a 1] (row r
+// and position p last), so B~^-1 y is the top of B^-1 [y; 0] and B~^-T e the top of B^-T [e; 0] (whose
+// row r is 0). When no stage of the solves reads the value of row r (see remove_rows) every operation
+// on it only writes there, so deleting row r and position p from all parts of the factor leaves the
+// solves of B~, unchanged otherwise (no rounding difference either).
+// ---------------------------------------------------------------------------
+
+bool LuFactor::add_rows(Index count, const Index* start, const Index* pos, const double* val, double* weight) {
+  if (count <= 0) return true;
+  if (aborted_ || m0_ == 0 || wants_refactor() || edits_ + count > m0_) return false;
+  const Index m = m_;
+  SolveScratch& S = scratch();
+  S.ensure(m + count, dense_n_);
+  thread_local std::vector<double> x;  // all zero between uses
+  thread_local std::vector<Index> list, mu_start, mu_index;
+  thread_local std::vector<double> mu_value;
+  if (static_cast<Index>(x.size()) < m) x.assign(m, 0.0);
+  if (static_cast<Index>(list.size()) < m) list.resize(m);
+  mu_start.assign(1, 0);
+  mu_index.clear();
+  mu_value.clear();
+  double mu_max = 0.0;
+  double* xv = x.data();
+  for (Index k = 0; k < count; ++k) {
+    // C_k at the rows of its positions (row space).
+    Index c = 0;
+    for (Index q = start[k]; q < start[k + 1]; ++q) {
+      if (val[q] == 0.0) continue;
+      const Index r = row_of_pos_[pos[q]];
+      if (xv[r] == 0.0) list[c++] = r;
+      xv[r] += val[q];
+    }
+    Index cnt = use_hyper(c, -1.0) ? c : -1;
+    bool valid = btran_rows(xv, list.data(), cnt, 1, c);  // take() drops tiny values
+    auto take = [&](Index i) {
+      const double v = xv[i];
+      if (std::abs(v) < kDrop) return;
+      mu_index.push_back(i);
+      mu_value.push_back(v);
+      mu_max = std::max(mu_max, std::abs(v));
+    };
+    if (valid) {
+      for (Index t = 0; t < cnt; ++t) take(list[t]);
+    } else {
+      for (Index i = 0; i < m; ++i) take(i);
+    }
+    mu_start.push_back(static_cast<Index>(mu_index.size()));
+    if (weight) {
+      Index cnt2 = valid ? cnt : -1;
+      valid = btran_rows(xv, list.data(), cnt2, 2);
+      cnt = cnt2;
+      double w = 1.0;
+      if (valid) {
+        for (Index t = 0; t < cnt; ++t) w += xv[list[t]] * xv[list[t]];
+      } else {
+        for (Index i = 0; i < m; ++i) w += xv[i] * xv[i];
+      }
+      weight[k] = w;
+    }
+    if (valid) {
+      for (Index t = 0; t < cnt; ++t) xv[list[t]] = 0.0;
+    } else {
+      std::fill_n(xv, m, 0.0);
+    }
+  }
+  // As for a Forrest-Tomlin update: a large row eta makes every later solve inaccurate; and an update
+  // file that would already ask for a refactorization is not kept either.
+  if (mu_max > kMaxRowEta) return false;
+  if (eta_work_factor() * static_cast<double>(eta_nnz() + static_cast<Index>(mu_index.size())) > factor_work_)
+    return false;
+  for (Index k = 0; k < count; ++k) {
+    const Index r = m + k, s = static_cast<Index>(piv_row_.size());
+    piv_row_.push_back(r);
+    piv_col_.push_back(r);
+    piv_val_.push_back(1.0);
+    step_dead_.push_back(0);
+    ft_row_.push_back(r);
+    ft_col_start_.push_back(static_cast<Index>(ft_col_index_.size()));
+    ft_col_len_.push_back(0);
+    r_row_.push_back(r);
+    r_index_.insert(r_index_.end(), mu_index.begin() + mu_start[k], mu_index.begin() + mu_start[k + 1]);
+    r_value_.insert(r_value_.end(), mu_value.begin() + mu_start[k], mu_value.begin() + mu_start[k + 1]);
+    r_start_.push_back(static_cast<Index>(r_index_.size()));
+    row_of_pos_.push_back(r);
+    pos_of_row_.push_back(r);
+    step_of_pos_.push_back(s);
+    orig_step_of_pos_.push_back(s);
+    orig_step_of_row_.push_back(s);
+    ustep_of_row_.push_back(-1);
+    ucol_gmap_.push_back(-1);
+    lgrp_of_row_.push_back(-1);
+    lrgrp_of_row_.push_back(-1);
+  }
+  spike_.resize(m + count, 0.0);
+  spike_ok_ = false;
+  m_ = m + count;
+  border_steps_ += count;
+  edits_ += count;
+  return true;
+}
+
+bool LuFactor::remove_rows(const std::vector<Index>& rows, const std::vector<Index>& positions) {
+  const Index nd = static_cast<Index>(rows.size());
+  if (nd == 0) return true;
+  if (aborted_ || static_cast<Index>(positions.size()) != nd) return false;
+  drop_reach_forests();  // rows are renumbered
+  const Index m = m_;
+  // rmap / pmap: -1 for the removed rows / positions, then the new index of the others.
+  std::vector<Index> rmap(m, 0), pmap(m, 0);
+  for (Index k = 0; k < nd; ++k) {
+    const Index r = rows[k], p = positions[k];
+    if (r < 0 || r >= m || p < 0 || p >= m || rmap[r] < 0 || pmap[p] < 0) return false;
+    const Index s = step_of_pos_[p];
+    // The step of p pivots row r, outside the dense block, with an empty U column (column p is e_r
+    // after L and R: nothing above its pivot), and row r has no L multipliers (L^-1 e_r = e_r).
+    if (s < 0 || step_dead_[s] || piv_row_[s] != r || step_in_dense(s) || row_in_dense(r)) return false;
+    if (s < m0_) {
+      for (Index q = u_col_start_[s]; q < u_col_start_[s + 1]; ++q)
+        if (u_col_value_[q] != 0.0) return false;
+    } else {
+      const Index t = s - m0_;
+      for (Index q = ft_col_start_[t]; q < ft_col_start_[t] + ft_col_len_[t]; ++q)
+        if (ft_col_value_[q] != 0.0) return false;
+    }
+    if (const Index g = lgrp_of_row_[r]; g >= 0) {
+      for (Index q = l_start_[g]; q < l_start_[g + 1]; ++q)
+        if (l_value_[q] != 0.0) return false;
+    }
+    rmap[r] = pmap[p] = -1;
+  }
+  // No row eta reads a removed row, no product-form eta pivots on one.
+  for (size_t q = 0; q < r_index_.size(); ++q)
+    if (rmap[r_index_[q]] < 0 && r_value_[q] != 0.0) return false;
+  for (Index e : eta_pos_)
+    if (rmap[e] < 0) return false;
+
+  const Index mn = m - nd;
+  for (Index i = 0, c = 0; i < m; ++i)
+    if (rmap[i] >= 0) rmap[i] = c++;
+  for (Index p = 0, c = 0; p < m; ++p)
+    if (pmap[p] >= 0) pmap[p] = c++;
+  for (Index k = 0; k < nd; ++k) step_dead_[step_of_pos_[positions[k]]] = 1;
+  // Steps keep their numbers; those of the removed rows (dead) get row and position -1.
+  for (Index& r : piv_row_) r = r >= 0 ? rmap[r] : -1;
+  for (Index& p : piv_col_) p = p >= 0 ? pmap[p] : -1;
+  for (Index& r : ft_row_) r = r >= 0 ? rmap[r] : -1;
+  // U, row-wise and column-wise (steps of the fresh factorization): entries in removed rows go, and
+  // the rows and columns of the steps of removed rows.
+  auto compact_u = [&](std::vector<Index>& st, std::vector<Index>& ix, std::vector<double>& vx) {
+    Index w = 0, b = st[0];
+    for (Index k = 0; k < m0_; ++k) {
+      const Index e = st[k + 1];
+      if (piv_row_[k] >= 0) {
+        for (Index q = b; q < e; ++q) {
+          const Index r = rmap[ix[q]];
+          if (r < 0) continue;
+          ix[w] = r;
+          vx[w++] = vx[q];
+        }
+      }
+      b = e;
+      st[k + 1] = w;
+    }
+    ix.resize(w);
+    vx.resize(w);
+  };
+  compact_u(u_row_start_, u_row_index_, u_row_value_);
+  compact_u(u_col_start_, u_col_index_, u_col_value_);
+  // L: groups of removed pivot rows (all zero) and entries in removed rows go; so do groups left empty.
+  {
+    Index w = 0, ng = 0, b = l_start_[0];
+    for (size_t g = 0; g < l_step_.size(); ++g) {
+      const Index e = l_start_[g + 1], w0 = w;
+      if (piv_row_[l_step_[g]] >= 0) {
+        for (Index q = b; q < e; ++q) {
+          const Index r = rmap[l_index_[q]];
+          if (r < 0) continue;
+          l_index_[w] = r;
+          l_value_[w++] = l_value_[q];
+        }
+      }
+      b = e;
+      if (w > w0) {
+        l_step_[ng] = l_step_[g];
+        l_start_[++ng] = w;
+      }
+    }
+    l_step_.resize(ng);
+    l_start_.resize(ng + 1);
+    l_index_.resize(w);
+    l_value_.resize(w);
+    lgrp_of_row_.assign(mn, -1);
+    for (Index g = 0; g < ng; ++g) lgrp_of_row_[piv_row_[l_step_[g]]] = g;
+  }
+  {
+    Index w = 0, ng = 0, b = lr_start_[0];
+    for (size_t g = 0; g < lr_row_.size(); ++g) {
+      const Index e = lr_start_[g + 1], w0 = w, rr = rmap[lr_row_[g]];
+      if (rr >= 0) {
+        for (Index q = b; q < e; ++q) {
+          const Index r = rmap[lr_index_[q]];
+          if (r < 0) continue;
+          lr_index_[w] = r;
+          lr_value_[w++] = lr_value_[q];
+        }
+      }
+      b = e;
+      if (w > w0) {
+        lr_row_[ng] = rr;
+        lr_start_[++ng] = w;
+      }
+    }
+    lr_row_.resize(ng);
+    lr_start_.resize(ng + 1);
+    lr_index_.resize(w);
+    lr_value_.resize(w);
+    lrgrp_of_row_.assign(mn, -1);
+    for (Index g = 0; g < ng; ++g) lrgrp_of_row_[lr_row_[g]] = g;
+  }
+  // Forrest-Tomlin columns: entries in removed rows go (in place within each column).
+  for (size_t t = 0; t < ft_row_.size(); ++t) {
+    const Index q0 = ft_col_start_[t];
+    Index w = q0;
+    for (Index q = q0; q < q0 + ft_col_len_[t]; ++q) {
+      const Index r = rmap[ft_col_index_[q]];
+      if (r < 0) continue;
+      ft_col_index_[w] = r;
+      ft_col_value_[w++] = ft_col_value_[q];
+    }
+    ft_col_len_[t] = w - q0;
+  }
+  // Row etas: those of removed rows go (they only wrote there).
+  {
+    Index w = 0, ne = 0, b = r_start_[0];
+    for (size_t e = 0; e < r_row_.size(); ++e) {
+      const Index end = r_start_[e + 1], rr = rmap[r_row_[e]], beg = std::exchange(b, end);
+      if (rr < 0) continue;
+      for (Index q = beg; q < end; ++q) {
+        const Index r = rmap[r_index_[q]];
+        if (r < 0) continue;
+        r_index_[w] = r;
+        r_value_[w++] = r_value_[q];
+      }
+      r_row_[ne] = rr;
+      r_start_[++ne] = w;
+    }
+    r_row_.resize(ne);
+    r_start_.resize(ne + 1);
+    r_index_.resize(w);
+    r_value_.resize(w);
+  }
+  // Product-form etas: entries in removed rows go.
+  {
+    Index w = 0, b = eta_start_[0];
+    for (size_t e = 0; e < eta_pos_.size(); ++e) {
+      const Index end = eta_start_[e + 1];
+      eta_pos_[e] = rmap[eta_pos_[e]];
+      for (Index q = b; q < end; ++q) {
+        const Index r = rmap[eta_index_[q]];
+        if (r < 0) continue;
+        eta_index_[w] = r;
+        eta_value_[w++] = eta_value_[q];
+      }
+      b = end;
+      eta_start_[e + 1] = w;
+    }
+    eta_index_.resize(w);
+    eta_value_.resize(w);
+  }
+  // Row- and position-indexed maps.
+  for (Index i = 0; i < m; ++i) {
+    const Index r = rmap[i];
+    if (r < 0) continue;
+    pos_of_row_[r] = pmap[pos_of_row_[i]];
+    orig_step_of_row_[r] = orig_step_of_row_[i];
+    ustep_of_row_[r] = ustep_of_row_[i];
+    // (A step whose U column the compaction emptied stays a node there: no edges, as in ustep_of_row_.)
+    ucol_gmap_[r] = ucol_gmap_[i];
+  }
+  for (Index p = 0; p < m; ++p) {
+    const Index c = pmap[p];
+    if (c < 0) continue;
+    row_of_pos_[c] = rmap[row_of_pos_[p]];
+    step_of_pos_[c] = step_of_pos_[p];
+    orig_step_of_pos_[c] = orig_step_of_pos_[p];
+  }
+  pos_of_row_.resize(mn);
+  orig_step_of_row_.resize(mn);
+  ustep_of_row_.resize(mn);
+  ucol_gmap_.resize(mn);
+  // The sink rows hold row numbers and positions in u_col_*: built again from the compacted U when needed.
+  snk_built_ = snk_use_ = false;
+  row_of_pos_.resize(mn);
+  step_of_pos_.resize(mn);
+  orig_step_of_pos_.resize(mn);
+  identity_ = true;
+  for (Index p = 0; p < mn && identity_; ++p) identity_ = row_of_pos_[p] == p;
+  spike_.assign(mn, 0.0);
+  spike_idx_.clear();
+  spike_all_ = false;
+  spike_ok_ = false;
+  m_ = mn;
+  edits_ += nd;
+  return true;
 }
 
 }  // namespace milp

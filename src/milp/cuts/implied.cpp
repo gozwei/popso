@@ -41,7 +41,11 @@ bool binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] ==
 void ImpliedBoundSeparator::build(const MipProblem& p) {
   built_ = true;
   const SparseMatrix R = p.A.transpose();
-  constexpr Index kMaxRowLen = 500;
+  // Rows up to MILP_IMPLBD_ROWLEN entries (default 500). neos-848589 (uncapacitated facility location, rows
+  // sum_j x_ij <= M y_i with 737 entries): its disaggregated rows x_ij <= d_j y_i come from these implications,
+  // and with the limit of 500 the root bound stays at 513 where the private reference's implied bound cuts
+  // alone give 1972.
+  static const Index kMaxRowLen = [] { const char* v = std::getenv("MILP_IMPLBD_ROWLEN"); return v ? static_cast<Index>(std::atoi(v)) : Index{500}; }();
   constexpr size_t kMaxImplications = 2000000;
   for (Index i = 0; i < p.num_rows() && imps_.size() < kMaxImplications; ++i) {
     const Index rb = R.begin(i), re = R.end(i);

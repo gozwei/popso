@@ -21,6 +21,7 @@
 #include "milp/core/interrupt.hpp"
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
+#include "milp/core/work.hpp"
 #include "milp/heuristics/fpr.hpp"
 #include "milp/heuristics/lmip.hpp"
 #include "milp/io/mps_reader.hpp"
@@ -84,9 +85,11 @@ MipResult search(const MipProblem& q, const SolverParams& params, const Logger& 
   SharedIncumbent shared;
   std::atomic<int> winner{-1};
   std::vector<MipResult> res(K);
+  std::vector<long long> race_work(static_cast<size_t>(K), 0);  // work counts (core/work.hpp), added after the join
   std::vector<std::thread> pool;
   for (int k = 0; k < K; ++k) {
     pool.emplace_back(inherit_interrupt([&, k] {
+      work::Collect wc(&race_work[static_cast<size_t>(k)]);
       SolverParams pk = params;
       pk.threads = std::max(1, threads / K);
       pk.seed = params.seed + 7919u * static_cast<unsigned>(k);
@@ -104,6 +107,7 @@ MipResult search(const MipProblem& q, const SolverParams& params, const Logger& 
     }));
   }
   for (auto& t : pool) t.join();
+  for (long long rw : race_work) work::add(rw);
   const int w = winner.load() >= 0 ? winner.load() : 0;
   MipResult out = std::move(res[w]);
   for (int k = 0; k < K; ++k) {
@@ -701,6 +705,7 @@ void add_duals(const MipProblem& p, const SolverParams& params, const Timer& tim
 SolveResult solve_plain(const Model& model, const std::vector<Implication>& implications, const SolverParams& params_in,
                         const std::vector<double>& start, const Timer& timer, const Logger& log,
                         IncumbentReporter* reporter, IncumbentTracer* tracer, bool allow_duals) {
+  const long long work_start = work::now();
   SolveResult r;
   MipProblem p;
   if (!MipProblem::from_model(model, &p)) {
@@ -720,6 +725,11 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
   opts.allow_restart = true;
   opts.allow_tree_restart = true;
   opts.allow_est_restart = true;
+  // SolverParams::work_limit (deterministic mode): the searches stop at this thread's work count (the searches run on
+  // it in deterministic mode; restarts copy the options, sub-MIPs do not).
+  if (params.deterministic && params.work_limit >= 0.0) {
+    opts.work_stop = work_start + static_cast<long long>(std::min(params.work_limit, 4e18));
+  }
   if (reporter) {
     opts.on_incumbent = [reporter](const std::vector<double>& x, double bound) { reporter->report(x, bound); };
   }
@@ -753,6 +763,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     plain.start = start_x;
     plain.on_incumbent = opts.on_incumbent;
     plain.on_trace = opts.on_trace;
+    plain.work_stop = opts.work_stop;
     mr = branch_and_bound(p, params, log, timer, plain);
     mr.presolve = presolved;
     if (presolved_bound > mr.bound && !(mr.has_solution && presolved_bound > mr.objective)) {
@@ -2835,7 +2846,9 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   if (params_in.on_incumbent && !model.has_quadratic()) reporter.emplace(model, cb_params);
   std::optional<IncumbentTracer> tracer;
   if (params_in.trace_incumbents) tracer.emplace(model.sense);
+  const long long work_start = work::now();
   SolveResult r = solve_model(model, params, start, reporter ? &*reporter : nullptr, tracer ? &*tracer : nullptr);
+  r.stats.work = work::now() - work_start;
   if (tracer) {
     if (r.has_solution) tracer->record(r.objective, "final", r.stats.time);
     r.incumbent_trace = tracer->take();

@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <string>
@@ -63,6 +64,47 @@ inline bool check_near(double a, double b, double tol, const char* file, int lin
   }
   return ok;
 }
+
+// Sets or unsets an environment variable (nullptr: unset).
+inline void set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+  _putenv_s(name, value ? value : "");
+#else
+  if (value) setenv(name, value, 1);
+  else unsetenv(name);
+#endif
+}
+
+// Scope guard for switches: sets environment variables and restores their previous values (or
+// unsets them) when the scope ends, so a test's switches do not leak into the tests after it.
+// The test runner fails a test that leaves a MILP_* variable changed.
+class ScopedEnv {
+ public:
+  ScopedEnv() = default;
+  ScopedEnv(const char* name, const char* value) { set(name, value); }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+  ~ScopedEnv() {
+    for (auto it = saved_.rbegin(); it != saved_.rend(); ++it) {
+      set_env_var(it->name.c_str(), it->had ? it->value.c_str() : nullptr);
+    }
+  }
+  // Sets (value != nullptr) or unsets the variable; the first change of a name saves its value.
+  ScopedEnv& set(const char* name, const char* value) {
+    const char* old = std::getenv(name);
+    saved_.push_back({name, old != nullptr && *old != '\0', old ? old : ""});
+    set_env_var(name, value);
+    return *this;
+  }
+
+ private:
+  struct Saved {
+    std::string name;
+    bool had;
+    std::string value;
+  };
+  std::vector<Saved> saved_;
+};
 
 }  // namespace milp_test
 

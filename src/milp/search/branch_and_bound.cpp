@@ -25,6 +25,7 @@
 #include "milp/cuts/cut.hpp"
 #include "milp/core/memory.hpp"
 #include "milp/core/interrupt.hpp"
+#include "milp/core/work.hpp"
 #include "milp/cuts/cut_loop.hpp"
 #include "milp/heuristics/diving.hpp"
 #include "milp/heuristics/feaspump.hpp"
@@ -46,6 +47,7 @@
 #include "milp/search/symmetry.hpp"
 #include "milp/search/genres.hpp"
 #include "milp/search/node_store.hpp"
+#include "milp/search/node_cut_backoff.hpp"
 #include "milp/search/obj_cliques.hpp"
 
 namespace milp {
@@ -56,6 +58,19 @@ namespace {
 double knob(const char* name, double def) {
   const char* v = std::getenv(name);
   return v ? std::atof(v) : def;
+}
+
+// MILP_POOLROW_W (default 0, off): at a jump (a node's stored basis installed), the basic pool logicals take a weight
+// instead of one exact solve each at the next LP solve: 1 the weight stored with the node's basis (exact for it), else
+// the one the row had in the worker's LP before the jump (a nearby basis), else the solve; 2 stored weights only;
+// 3 kept weights only.
+enum { kPoolRowWStored = 1, kPoolRowWKept = 2 };
+int poolrow_w() {
+  static const int mode = [] {
+    const int v = static_cast<int>(knob("MILP_POOLROW_W", 0));
+    return v == 1 ? kPoolRowWStored | kPoolRowWKept : v == 2 ? kPoolRowWStored : v == 3 ? kPoolRowWKept : 0;
+  }();
+  return mode;
 }
 
 long long now_ns() {
@@ -96,6 +111,13 @@ class Pseudocosts {
     ++cnt_[k];
     tot_sum_[dir > 0] += gain_per_unit;
     ++tot_cnt_[dir > 0];
+  }
+
+  // Observations of j's down / up gains (the reliability counts).
+  void counts(Index j, int* n_dn, int* n_up) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const size_t k = 2 * static_cast<size_t>(j);
+    *n_dn = cnt_[k], *n_up = cnt_[k + 1];
   }
 
   void unit_costs(Index j, double* pd, double* pu) {
@@ -509,7 +531,7 @@ struct SubMipJob {
   bool det = false, has_inc = false;
   double inc_now = kInf;
   long long iteration_limit = -1;
-  std::vector<double> inc, xnode;
+  std::vector<double> inc, xnode, dnode;
   std::vector<std::vector<double>> pool;  // crossover parents
   LnsState st;
   // Execution state and results.
@@ -520,6 +542,7 @@ struct SubMipJob {
   long long id = 0;     // publication order
   double credit = 0.0;  // tree work done beside it (per thread doing tree work) since its publication
   double seconds = 0.0;  // statistics only
+  long long work = 0;    // its work count (core/work.hpp), added to the search's when it enters
 };
 
 class Search : public BasisOwner {
@@ -638,11 +661,16 @@ class Search : public BasisOwner {
     std::vector<Pseudocosts::Scored> scored;
     double est_sum = 0.0;
     std::vector<double> xnode;
+    std::vector<double> dnode;  // with a debug point: the reduced costs at xnode
     std::vector<const PathSeg*> segs;  // node path segments, newest first
     std::vector<uint8_t> seg;          // segment encoding scratch
     std::vector<std::pair<int, VarStatus>> nb;  // nonbasic pool rows of a stored basis
     std::vector<float> wts;                     // steepest-edge weights of the node's basis (MILP_NODE_WEIGHTS)
     bool wts_ok = false;
+    // MILP_POOLROW_W: weights of the node's basic pool logicals (pool id, weight; ids ascending), stored with wts;
+    // at a jump, those of the LP before it; per pool row scratch.
+    std::vector<std::pair<int, float>> pwts, pkept;
+    std::vector<float> roww;
     Basis unpacked;
     std::unique_ptr<DomainPropagator> prop;
     std::vector<double> lb, ub;  // local bounds (root bounds + path + propagation)
@@ -719,6 +747,7 @@ class Search : public BasisOwner {
     // the node's bounds: valid in its subtree only); process() removes them when the node ends.
     int local_rows = 0;
     std::vector<int> prow, prow_age;  // per pool row of the LP: pool id, rounds inactive
+    long long prow_entries = 0;       // nonzeros of the pool rows in the LP (statistics)
     std::vector<char> prow_bind;      // per pool row: binding after some node LP since it was added (statistics)
     std::vector<int> pool_pos;        // per pool id: its pool row index, or -1
     std::vector<std::shared_ptr<const Cut>> pool;
@@ -737,6 +766,7 @@ class Search : public BasisOwner {
     // MILP_MIR_NODE_YIELD=1 (see separate_node): fresh rounds in a row without a selected path c-MIR cut, the
     // current pause length, and the fresh rounds left in the pause.
     int mir_fail = 0, mir_skip = 0, mir_wait = 0;
+    NodeCutBackoff nc_backoff;  // MILP_NC_ZERO_BACKOFF=1: zero-gain streak of the node cut blocks (node_cut_backoff.hpp)
     long long sep_tries = 0, sep_wins = 0, ev_tries = 0, ev_needed = 0, ev_share = 0;
     long long tmir_turns = 0;  // fresh separation rounds of this worker (see tmir_interval_)
     // Pool evidence: the node LP with the base rows only (problem and root cuts), see pool_evidence.
@@ -757,6 +787,8 @@ class Search : public BasisOwner {
     bool learn_node = true;  // this node learns conflicts (conf_learn_turn)
     long long conf_useful = 0, conf_skip = 0;  // nodes where conflicts pruned or tightened; learning turns skipped
     long long units_base = 0;  // lp.work() when the worker took its copy of the root LP
+    // Deterministic mode: the work count (core/work.hpp) of its tasks since the last barrier, added there.
+    long long round_work = 0;
     long long clause_work = 0, clause_calls = 0, clause_hits = 0, prop_work = 0;  // clause propagation budget
     double cont_calls = 0.0, cont_useful = 0.0;  // node propagations with continuous bounds / useful ones (decayed)
     double obj_calls = 0.0, obj_useful = 0.0;    // the same for the objective cutoff row
@@ -780,6 +812,7 @@ class Search : public BasisOwner {
     double sbr_obj = 0.0, sbr_bnd = 0.0;
     std::shared_ptr<const Basis> sbr_basis;
     std::vector<std::pair<Index, double>> sbr_fracs;
+    std::vector<Index> sbr_seeds;
   };
 
   double cutoff(const Worker& w) const { return w.det ? w.cutoff : cutoff_.load(); }
@@ -795,6 +828,17 @@ class Search : public BasisOwner {
   void pc_update(Worker& w, Index j, int dir, double gain) {
     w.pc->update(j, dir, gain);
     if (w.det) w.pc_log.emplace_back(j, dir, gain);
+  }
+  // The pseudocost (and MILP_APS ancestor) update of a branching child from its LP objective obj.
+  void pc_update_child(Worker& w, const Node& node, double obj) {
+    if (node.branch_var < 0 || !(node.branch_dist > 0)) return;
+    const double pobj = is_finite(node.parent_obj) ? node.parent_obj : node.bound;
+    pc_update(w, node.branch_var, node.branch_dir, std::max(obj - pobj, 0.0) / node.branch_dist);
+    if (node.anc_var >= 0 && node.anc_dist != 0.0f && Pseudocosts::aps_gamma() > 0.0) {
+      const double g = std::max(obj - pobj, 0.0) / std::abs(static_cast<double>(node.anc_dist));
+      w.pc->update_anc(node.anc_var, node.anc_dist > 0.0f ? 1 : -1, g);
+      if (w.det) w.anc_log.emplace_back(node.anc_var, node.anc_dist > 0.0f ? 1 : -1, g);
+    }
   }
   long long next_node_id(Worker& w) { return w.det ? (++w.next_seq) * det_workers_ + w.tid + 1 : next_id_++; }
   int det_workers_ = 1;  // deterministic mode: number of (virtual) workers
@@ -834,6 +878,12 @@ class Search : public BasisOwner {
   // running during the round, so the search rarely waits for it); otherwise wait for all released effort.
   void fj_sync(long long release, bool lag = false);
   void fj_finish();
+  // SearchOptions::work_stop (deterministic mode): the work count of `count` (the search's own thread: its
+  // count; a tree thread passes the search's count at the tree start plus its own since) has reached it. Sets
+  // the stop (status IterationLimit).
+  bool work_stop_check(long long count);
+  long long tree_work0_ = 0;  // the search thread's work count when the tree threads started (opportunistic tree)
+  std::vector<long long> tree_work_;  // their work (worker_loop, by thread), added after the join
   // Threads for the root cut loop's separation (SepaContext::threads): the search's, less the FJ / local-MIP
   // helper's while it runs (opportunistic mode; deterministic FJ waits for its next release then).
   int root_sep_threads();
@@ -909,6 +959,12 @@ class Search : public BasisOwner {
   std::mutex fj_mu_;
   std::condition_variable fj_cv_;
   long long fj_allowed_ = 0, fj_effort_ = 0, fj_iters_mark_ = 0, fj_prev_allowed_ = 0;
+  // Work count of the helper (fj_sync): its effort and work units already counted; with fj_effort_ (at each
+  // checkpoint) the discount of its effort's 3 units (the conflict search's effort, early sub-MIPs) and the helper
+  // thread's own work units (core/work.hpp: its sub-MIPs); at its end the same totals.
+  long long fj_counted_ = 0, fj_counted_work_ = 0;
+  long long fj_discount_ = 0, fj_unit_work_ = 0;
+  long long fj_final_effort_ = 0, fj_final_discount_ = 0, fj_final_units_ = 0;
   long long root_fj_syncs_ = 0;  // deterministic FJ syncs during the initial root LP (MILP_DET_ROOT_SYNC)
   long long root_progress_ = 0;  // root LP iterations already added to opts_.progress
   double root_fj_wait_ = 0.0;     // their wall-clock wait (statistics only)
@@ -977,6 +1033,19 @@ class Search : public BasisOwner {
   // counts, so the summary shows the difference (it includes heuristics' LPs and sub-MIPs, and concurrent
   // searches if any).
   DualSimplex::CheckCounts checks0_;
+  // Verbosity 2: the primal clean-ups after the perturbation's removal since checks0_ (all, those that began with
+  // at least MILP_UNPERTURB_MIN dual infeasibilities, those that reached their cap) and the returns to the dual
+  // simplex (MILP_UNPERTURB_DUAL: made, declined); printed after the root and at the end (benchmarks/run.py reads
+  // both, T-0045).
+  void log_unperturb_counts(const char* what) {
+    const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
+    log_.log(2, "%s: %lld clean-ups (%lld pivots), %lld began with many dual infeasibilities (%lld pivots), %lld reached"
+             " their cap; %lld returns to the dual simplex (%lld dual iterations after them), %lld declined\n", what,
+             ck.cleanup_all - checks0_.cleanup_all, ck.cleanup_all_iterations - checks0_.cleanup_all_iterations,
+             ck.cleanup_big - checks0_.cleanup_big, ck.cleanup_big_iterations - checks0_.cleanup_big_iterations,
+             ck.cleanup_capped - checks0_.cleanup_capped, ck.unpert_returns - checks0_.unpert_returns,
+             ck.unpert_iterations - checks0_.unpert_iterations, ck.unpert_declined - checks0_.unpert_declined);
+  }
   // Testing: every k-th node LP (by id, not the root) fails and cannot be recovered (MILP_DEBUG_LP_FAIL=k).
   const long long debug_lp_fail_ = static_cast<long long>(knob("MILP_DEBUG_LP_FAIL", 0));
   bool debug_fail(long long id) const { return debug_lp_fail_ > 0 && id != 0 && id % debug_lp_fail_ == 0; }
@@ -1241,7 +1310,8 @@ class Search : public BasisOwner {
   // changed afterwards), storing a basis (accounting, pool holds) and its release (BasisOwner).
   std::shared_ptr<const std::vector<VarStatus>> ref_basis_;
   BasisRef store_basis(const Basis& b, Index size, const std::vector<std::pair<int, VarStatus>>* pool_nb,
-                       const std::vector<float>* weights = nullptr);
+                       const std::vector<float>* weights = nullptr,
+                       const std::vector<std::pair<int, float>>* pool_w = nullptr);
   void basis_released(const PackedBasis& b) override;
   // Bound paths (Node): the segment a branching node's children share (its own change, then its
   // reduced-cost fixings if with_rcfix; its path itself when there is neither), and a child's own
@@ -1314,6 +1384,12 @@ class Search : public BasisOwner {
   std::atomic<int> sep_interval_{1};
   std::atomic<long long> ev_tries_{0}, ev_needed_{0}, ev_share_{0};
   std::atomic<int> pool_interval_{1}, ev_bad_{0};
+  // MILP_POOL_EV_STRICT=1: the base LPs of pool_evidence within their iteration share (pool_evidence_limit).
+  // Read per search (tests switch it). Statistics (verbosity 2): base LP solves, their iterations (the largest
+  // single solve), time, solves stopped by the iteration limit or failing otherwise, calls refused by the budget.
+  const bool ev_strict_ = knob("MILP_POOL_EV_STRICT", 0) > 0;
+  std::atomic<long long> ev_lp_solves_{0}, ev_lp_it_{0}, ev_lp_max_it_{0}, ev_lp_ns_{0}, ev_lp_limited_{0},
+      ev_lp_failed_{0}, ev_lp_skips_{0};
   int sep_interval(const Worker& w) const { return w.det ? w.sep_interval : sep_interval_.load(); }
   // Tableau c-MIR cuts in fresh node separation (MILP_NO_TMIR=1: never): at every tmir_interval-th
   // fresh round of a worker. They win a round when it prunes the node or closes >= 20% of its gap to
@@ -1354,6 +1430,9 @@ class Search : public BasisOwner {
   size_t ncp_max_ = 0, ncp_live_ = 0;
   std::atomic<long long> ncp_added_{0}, ncp_rounds_{0}, ncp_removed_{0}, ncp_purged_{0}, ncp_stripped_{0};
   std::atomic<long long> ncp_never_bind_{0}, ncp_flat_rounds_{0};  // statistics (verbosity 2)
+  // Basic pool logicals at jumps (MILP_POOLROW_W): weights given with the node's basis, kept from the LP before,
+  // left to one solve each (statistics, verbosity 2).
+  std::atomic<long long> poolw_stored_{0}, poolw_kept_{0}, poolw_solves_{0};
   // MILP_POOL_DEDUP=1: live pool cuts by coefficient hash; a published cut with the coefficients of a
   // live one and no smaller right-hand side maps to that cut's id instead of a new entry.
   std::unordered_map<uint64_t, int> ncp_by_hash_;
@@ -1366,6 +1445,9 @@ class Search : public BasisOwner {
   void pool_add_rows(Worker& w, const std::vector<int>& ids);
   void pool_remove_rows(Worker& w, const std::vector<char>& del);
   void pool_prepare(Worker& w, const Node& node);
+  // MILP_POOLROW_W: the weights of the LP's basic pool logicals by pool id, ids ascending (empty if the weights at
+  // hand are not the basis's).
+  void pool_row_weights(Worker& w, std::vector<std::pair<int, float>>& out);
   int pool_separate(Worker& w);
   void pool_age(Worker& w);
 
@@ -1388,10 +1470,15 @@ class Search : public BasisOwner {
       gr_mir_{0}, gr_nnz_{0}, gr_ns_{0}, gr_fail_[9] = {};
   std::atomic<long long> sb_probes_{0}, sb_iters_{0};  // strong branching statistics
   std::atomic<long long> sb_pl_stops_{0};               // probabilistic lookahead stops (MILP_PL)
+  // MILP_SB_PAIRSTOP=1 (off): probe pairs end at a cut-off first side (probe_pair in branch_score.hpp); the probes
+  // skipped. Read per search, so tests can switch it.
+  const bool sb_pairstop_ = knob("MILP_SB_PAIRSTOP", 0) > 0;
+  std::atomic<long long> sb_pair_skips_{0};
   std::atomic<long long> sb_aps_nodes_{0};              // branchings scored with ancestral pseudocosts
   std::atomic<long long> sb_flat_nodes_{0};             // branchings scored without pseudocost gains (flat objective)
   std::atomic<long long> sb_calls_{0};  // branching decisions (select_branch calls)
   std::atomic<long long> sb_fixed_{0};  // strong branching domain reductions
+  std::atomic<long long> sb_prop_tightened_{0};
   std::atomic<long long> sb_resolves_{0}, sb_resolve_prunes_{0};  // node LPs solved again after them, nodes closed by that
   std::atomic<long long> sb_degen_skips_{0};  // branchings without strong branching (dual degenerate LP)
   void learn_conflict(Worker& w, LpStatus st, bool use_trail = true);
@@ -1438,6 +1525,17 @@ class Search : public BasisOwner {
   // Path c-MIR separator in fresh node separation: runs, runs with a cut of its own among the selected ones,
   // rounds it was paused (MILP_MIR_NODE_YIELD=1).
   std::atomic<long long> mir_runs_{0}, mir_hits_{0}, mir_paused_{0};
+  // MILP_NC_ZERO_BACKOFF=1: node cut blocks measured (zero / paid), back-offs started, back-offs ended by a
+  // block that paid, blocks skipped.
+  std::atomic<long long> ncz_blocks_{0}, ncz_zero_{0}, ncz_paid_{0}, ncz_started_{0}, ncz_reset_{0}, ncz_skipped_{0};
+  void nc_backoff_record(Worker& w, CutBlockGain g) {
+    ++ncz_blocks_;
+    if (g == CutBlockGain::Zero) ++ncz_zero_;
+    if (g == CutBlockGain::Paid) ++ncz_paid_;
+    const NodeCutBackoff::Event e = w.nc_backoff.record(g);
+    if (e == NodeCutBackoff::Event::Started) ++ncz_started_;
+    if (e == NodeCutBackoff::Event::Reset) ++ncz_reset_;
+  }
   struct TraceSnap {
     long long n = 0, prow = 0, rows = 0, it = 0, cit = 0, add = 0, rem = 0, sep = 0, scan = 0, cutlp = 0, nodelp = 0;
   } trace_last_;
@@ -1566,8 +1664,16 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
   o.perturb = false;
   o.objective_cutoff = cutoff;
   o.iteration_limit = 20000 + 2 * static_cast<long long>(p_.num_rows() + p_.num_cols());
+  static const bool kDetDeadline = knob("MILP_DET_DEADLINE", 1) > 0;
   if (!params_.deterministic) {
     o.time_limit = time_cap >= 0.0 ? time_cap : std::max(0.0, std::min(5.0, params_.time_limit - timer_.elapsed()));
+  } else if (kDetDeadline) {
+    // Deterministic mode: the iteration limit bounds the solve, and the run's deadline stops it (only a run that
+    // reaches its time limit sees the stop, so no count of a run that ends in time moves). Without it, dano3_5
+    // (60 s, 4 threads) ran capped re-solves of ~10 s each past the limit and ended at 86.5 s. The final polish
+    // (time_cap, after the search, perhaps past the limit already) keeps at least its cap, as in default mode.
+    o.time_limit = std::max(0.0, params_.time_limit - timer_.elapsed());
+    if (time_cap >= 0.0) o.time_limit = std::max(o.time_limit, time_cap);
   }
   LpStatus st = lp.solve(o);
   polish_iters_ += lp.iterations();
@@ -1615,7 +1721,9 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
     ConicProblem cp;
     if (conic_relaxation(q, cp)) {
       ConicOptions co;
-      co.time_limit = is_finite(o.time_limit) ? std::max(0.1, o.time_limit) : kInf;
+      co.time_limit = params_.deterministic && kDetDeadline ? std::max(0.1, params_.time_limit - timer_.elapsed())
+                      : is_finite(o.time_limit)             ? std::max(0.1, o.time_limit)
+                                                            : kInf;
       const ConicResult cr = solve_conic(cp, co);
       if (cr.status == ConicStatus::Optimal) {
         std::vector<double> y(cr.x.begin(), cr.x.begin() + p_.num_cols());
@@ -1721,7 +1829,8 @@ void Search::final_polish(MipResult& res) const {
   // -111), fastxgemm-n2r6s0t2 at 229.9997 (optimum 230). The search's own result (not in sub-MIPs): its continuous
   // part re-solved with the integers fixed at a 1e-9 primal tolerance, taken if it violates less; its objective
   // may be a little worse, the honest one. Once, under a short time cap that may pass the time limit (at most
-  // max(0.5 s, 1% of it), 2 s; deterministic mode: the LP's iteration limit). MILP_FINAL_POLISH=0: off.
+  // max(0.5 s, 1% of it), 2 s; deterministic mode: the LP's iteration limit, and the cap or the time left if
+  // longer, MILP_DET_DEADLINE). MILP_FINAL_POLISH=0: off.
   static const bool on = knob("MILP_FINAL_POLISH", 1) > 0;
   if (!on || !opts_.sub_mip_heuristics || res.x.empty()) return;
   bool cont = false;
@@ -1891,6 +2000,23 @@ bool Search::verified_point(const std::vector<double>& x_arg, std::vector<double
     std::vector<double> y = x;
     if (one_opt(p_, y) && p_.max_violation(y) <= 1e-6) x = std::move(y);
   }
+  // A continuous column a rounding error away from the bound its cost prefers goes onto that bound, if the
+  // point stays feasible (MILP_INC_SNAP=0: off; one_opt above does not move it: an equation holds it). cbs-cta: the
+  // first good point had the objective 1.1e-8, from five columns between 4e-16 and 2e-11 with costs up to 928,
+  // against a bound of exactly 0, and the search went on for seconds until a point with an exact zero came.
+  static const bool snap = knob("MILP_INC_SNAP", 1) > 0;
+  if (snap) {
+    std::vector<double> y;
+    for (Index j = 0; j < p_.num_cols(); ++j) {
+      const double c = p_.cost[j];
+      if (c == 0.0 || p_.is_int[j]) continue;
+      const double b = c > 0.0 ? p_.col_lb[j] : p_.col_ub[j];
+      if (x[j] == b || !is_finite(b) || std::abs(x[j] - b) > 1e-9 * std::max(1.0, std::abs(b))) continue;
+      if (y.empty()) y = x;
+      y[j] = b;
+    }
+    if (!y.empty() && p_.max_violation(y) <= std::max(1e-9, p_.max_violation(x))) x = std::move(y);
+  }
   *obj = p_.objective(x) - p_.offset;
   return true;
 }
@@ -1960,6 +2086,19 @@ bool Search::accept_incumbent(std::vector<double>& x, double obj, const char* so
   inc_x_ = std::move(x);
   count_win(source);
   log_.log(2, "  new incumbent %.10g (%s) at %.2fs\n", p_.display_sense * (obj + p_.offset), source, timer_.elapsed());
+  if (debug_root_ && !debug_sol_.empty()) {
+    // How far the new point is from the debug point: integer columns that differ (what a local-branching
+    // ball around it would need), and those among them that differ by more than 1.
+    Index diff = 0, far = 0;
+    for (Index j = 0; j < p_.num_cols(); ++j) {
+      if (!p_.is_int[j]) continue;
+      const double d = std::abs(inc_x_[j] - debug_sol_[j]);
+      diff += d > 0.5;
+      far += d > 1.5;
+    }
+    log_.log(0, "DEBUG-SOL: incumbent %.10g (%s) at %.2fs differs from the optimum in %d integer columns (%d by more than 1)\n",
+             p_.display_sense * (obj + p_.offset), source, timer_.elapsed(), diff, far);
+  }
   if (opts_.on_trace) opts_.on_trace(p_.display_sense * (obj + p_.offset), source, timer_.elapsed());
   // MILP_ROOT_GAP_STOP (default 1; 0: off): opportunistic mode, an incumbent at the root LP bound ends the search
   // at once, also while root heuristics still run (triptim1: after the vector-length dive found the optimum, the
@@ -2234,6 +2373,7 @@ int Search::separate_node(Worker& w, bool tmir) {
     }
     const long long ns = now_ns();
     w.seps[k]->separate(ctx, cand);
+    work::add(w.seps[k]->work());
     if (k < kSepStats) sep_k_ns_[k] += now_ns() - ns;
     if (interrupted_or_expired()) return 0;  // the node is abandoned: no further separator, no re-solve
   }
@@ -2381,8 +2521,8 @@ std::shared_ptr<const Cut> Search::pool_held_cut(int id) {
 }
 
 BasisRef Search::store_basis(const Basis& b, Index size, const std::vector<std::pair<int, VarStatus>>* pool_nb,
-                             const std::vector<float>* weights) {
-  PackedBasis* pb = PackedBasis::make(b, size, ref_basis_.get(), pool_nb, weights);
+                             const std::vector<float>* weights, const std::vector<std::pair<int, float>>* pool_w) {
+  PackedBasis* pb = PackedBasis::make(b, size, ref_basis_.get(), pool_nb, weights, pool_w);
   basis_bytes_ += pb->bytes();
   if (pb->npool() > 0) pool_hold(*pb, 1);
   return BasisRef(pb, this);
@@ -2458,6 +2598,7 @@ void Search::pool_add_rows(Worker& w, const std::vector<int>& ids) {
     lb.push_back(-kInf);
     ub.push_back(c.rhs);
     w.pool_pos[id] = static_cast<int>(w.prow.size());
+    w.prow_entries += static_cast<long long>(c.idx.size());
     w.prow.push_back(id);
     w.prow_age.push_back(0);
     w.prow_bind.push_back(0);
@@ -2474,6 +2615,7 @@ void Search::pool_remove_rows(Worker& w, const std::vector<char>& del) {
     if (del[k]) {
       never += !w.prow_bind[k];
       rows.push_back(w.m_base + static_cast<Index>(k));
+      w.prow_entries -= static_cast<long long>(w.pool[w.prow[k]]->idx.size());
       w.pool_pos[w.prow[k]] = -1;
       if (w.pool_dead[w.prow[k]]) w.pool[w.prow[k]].reset();
       continue;
@@ -2493,6 +2635,16 @@ void Search::pool_remove_rows(Worker& w, const std::vector<char>& del) {
   ncp_never_bind_ += never;
 }
 
+void Search::pool_row_weights(Worker& w, std::vector<std::pair<int, float>>& out) {
+  out.clear();
+  if (w.m_base < 0 || w.prow.empty() || !w.lp.row_weights(w.m_base, w.roww)) return;
+  const size_t np = std::min(w.prow.size(), w.roww.size());
+  for (size_t k = 0; k < np; ++k) {
+    if (w.roww[k] > 0.0f) out.emplace_back(w.prow[k], w.roww[k]);
+  }
+  std::sort(out.begin(), out.end());
+}
+
 // Before a node's LP solve: drop aged pool rows and install the node's warm-start basis, adding
 // the pool rows that were nonbasic in the parent's final LP.
 void Search::pool_prepare(Worker& w, const Node& node) {
@@ -2504,6 +2656,9 @@ void Search::pool_prepare(Worker& w, const Node& node) {
     return;
   }
   const size_t np = w.prow.size();
+  // MILP_POOLROW_W: the weights the pool rows' basic logicals have now, before rows leave or come.
+  const int prw = warm ? poolrow_w() : 0;
+  if (prw & kPoolRowWKept) pool_row_weights(w, w.pkept);
   if (warm) {
     w.nb.clear();
     node.basis->for_each_pool([&](int id, VarStatus st) { w.nb.emplace_back(id, st); });
@@ -2569,8 +2724,27 @@ void Search::pool_prepare(Worker& w, const Node& node) {
     w.unpacked.status[static_cast<size_t>(n + w.m_base + w.pool_pos[id])] = st;
   }
   lp.set_basis(w.unpacked);
-  if (node.basis->has_weights() && node.basis->size() == n + w.m_base && node.basis->weights(w.wts)) {
-    lp.set_basic_weights(n + w.m_base, w.wts.data(), static_cast<Index>(w.wts.size()));
+  if (node.basis->has_weights() && node.basis->size() == n + w.m_base && node.basis->weights(w.wts) &&
+      lp.set_basic_weights(n + w.m_base, w.wts.data(), static_cast<Index>(w.wts.size()))) {
+    // The basic pool logicals are left to one exact solve each at the next LP solve. MILP_POOLROW_W: the weight
+    // stored with the node's basis first (exact: the rows with nonbasic logicals and the basic structurals are the
+    // node's), then the one the row had before the jump.
+    const size_t npr = w.prow.size();
+    if ((prw & kPoolRowWStored) && node.basis->has_pool_weights()) {
+      w.roww.assign(npr, 0.0f);
+      node.basis->for_each_pool_weight([&](int id, float wt) {
+        if (id >= 0 && static_cast<size_t>(id) < w.pool_pos.size() && w.pool_pos[id] >= 0) w.roww[w.pool_pos[id]] = wt;
+      });
+      poolw_stored_ += lp.set_row_weights(w.m_base, w.roww.data(), static_cast<Index>(npr));
+    }
+    if ((prw & kPoolRowWKept) && !w.pkept.empty()) {
+      w.roww.assign(npr, 0.0f);
+      for (const auto& [id, wt] : w.pkept) {
+        if (static_cast<size_t>(id) < w.pool_pos.size() && w.pool_pos[id] >= 0) w.roww[w.pool_pos[id]] = wt;
+      }
+      poolw_kept_ += lp.set_row_weights(w.m_base, w.roww.data(), static_cast<Index>(npr));
+    }
+    poolw_solves_ += lp.pending_row_weights();
   }
 }
 
@@ -2588,6 +2762,7 @@ int Search::pool_separate(Worker& w) {
     const Cut& c = *w.pool[id];
     if (tmir_off && c.origin[0] == 't') continue;  // tableau cuts ("tmir", "tcover") judged unprofitable
     w.pool_scan += static_cast<long long>(c.idx.size());
+    work::add(static_cast<long long>(c.idx.size()));
     const double viol = c.activity(x) - c.rhs;
     if (viol <= 1e-6 * std::max(1.0, std::abs(c.rhs))) continue;
     const double eff = viol / std::max(w.pool_norm[id], 1e-12);
@@ -2724,7 +2899,11 @@ void Search::tmir_result(bool win) {
 // below kNodeCutDepth stop (every 1024th node, which keeps collecting evidence) and, from the
 // second such window in a row on, pool_strip removes the remaining pool rows; below it they become kStep times rarer; at >= 1.5 times it
 // kStep times more frequent, and at >= 2 times it they are back at every node. Infeasible LPs are
-// not counted (mostly branching, not cuts). The base LP solves may use 5% of the node LP iterations.
+// not counted (mostly branching, not cuts). The base LP solves may use 5% of the node LP iterations
+// (pool_evidence_limit). Default: plus 5000, checked before each solve only; single warm-started solves of
+// big LPs then cost far more than 5% of the node time (T-0013: dano3_3 det 12 of 18 node s).
+// MILP_POOL_EV_STRICT=1: plus 200, and each solve gets the rest of the budget as its iteration limit (at
+// least 100); a solve stopped by it gives no evidence.
 void Search::pool_evidence(Worker& w, int depth) {
   static const bool disabled = std::getenv("MILP_NO_POOL_EVIDENCE") != nullptr;
   static const int kNodeCutDepth = static_cast<int>(knob("MILP_NODECUT_DEPTH", 6));
@@ -2733,7 +2912,11 @@ void Search::pool_evidence(Worker& w, int depth) {
       (no_infeasible_ev && !is_finite(cutoff(w)))) {
     return;
   }
-  if (static_cast<double>(w.base_iters) > 0.05 * static_cast<double>(w.node_iters) + 5000) return;
+  const long long limit = pool_evidence_limit(w.base_iters, w.node_iters, ev_strict_);
+  if (limit == -2) {
+    ++ev_lp_skips_;
+    return;
+  }
   if (!w.base_lp) w.base_lp = std::make_unique<DualSimplex>(worker_lp());
   DualSimplex& lp0 = *w.base_lp;
   for (Index j = 0; j < p_.num_cols(); ++j) lp0.set_col_bounds(j, w.lp.col_lower(j), w.lp.col_upper(j));
@@ -2741,14 +2924,25 @@ void Search::pool_evidence(Worker& w, int depth) {
   opt.tol = params_.tol;
   opt.objective_cutoff = cutoff(w);
   opt.time_limit = params_.time_limit - timer_.elapsed();
+  opt.iteration_limit = limit;
   const long long it0 = lp0.iterations();
+  const long long ns0 = now_ns();  // statistics only
   const LpStatus st = lp0.solve(opt);
-  w.base_iters += lp0.iterations() - it0;
-  if (st != LpStatus::Optimal && st != LpStatus::Infeasible && st != LpStatus::CutoffReached) return;
-  const bool needed = st == LpStatus::Optimal && lp0.objective() < cutoff(w);
+  const long long its = lp0.iterations() - it0;
+  w.base_iters += its;
+  ++ev_lp_solves_;
+  ev_lp_it_ += its;
+  ev_lp_ns_ += now_ns() - ns0;
+  for (long long m = ev_lp_max_it_.load(); its > m && !ev_lp_max_it_.compare_exchange_weak(m, its);) {
+  }
+  const int outcome = pool_evidence_outcome(st, st == LpStatus::Optimal ? lp0.objective() : kInf, cutoff(w));
+  if (outcome < 0) {
+    ++(st == LpStatus::IterationLimit ? ev_lp_limited_ : ev_lp_failed_);
+    return;
+  }
   const long long share =
       static_cast<long long>(1000.0 * static_cast<double>(w.prow.size()) / static_cast<double>(w.lp.num_rows()));
-  pool_evidence_result(w, needed, share);
+  pool_evidence_result(w, outcome > 0, share);
 }
 
 void Search::pool_evidence_result(Worker& w, bool needed, long long share) {
@@ -3169,6 +3363,7 @@ bool Search::propagate_node_impl(Worker& w, BoundTrail* trail) {
   w.tightened.clear();
   const bool rows_ok0 = w.prop->propagate(w.lb, w.ub, w.seeds, w.tightened);
   w.prop_work += w.prop->last_work;
+  work::add(w.prop->last_work);
   if (!rows_ok0) {
     for (Index j : w.tightened) w.changed.push_back(j);
     return false;
@@ -3201,6 +3396,7 @@ bool Search::propagate_node_impl(Worker& w, BoundTrail* trail) {
     const bool ok = w.conf->propagate(p_.is_int, w.glb, w.gub, w.lb, w.ub, seeds, w.ctight, w.nodes, trail);
     w.conf_work += w.conf->last_work();
     w.clause_work += w.conf->last_clause_work();
+    work::add(w.conf->last_work() + w.conf->last_clause_work());
     if (w.conf->last_clause_hits() > 0 && !clause_hit) clause_hit = true, ++w.clause_hits;
     for (Index j : w.ctight) w.changed.push_back(j);
     if ((!ok || !w.ctight.empty()) && !useful) useful = true, ++w.conf_useful;
@@ -3213,6 +3409,7 @@ bool Search::propagate_node_impl(Worker& w, BoundTrail* trail) {
     w.tightened.clear();
     const bool rows_ok = w.prop->propagate(w.lb, w.ub, w.ctight, w.tightened);
     w.prop_work += w.prop->last_work;
+    work::add(w.prop->last_work);
     for (Index j : w.tightened) w.changed.push_back(j);
     if (!rows_ok) {
       ++conf_pruned_;
@@ -3368,9 +3565,14 @@ Index Search::select_branch(Worker& w, double obj, const Basis& basis) {
   // MILP_SB_FIX_PASSES times per node; 3 as 2, with the pass ending at its first fixing.
   static const int sb_fix_mode = static_cast<int>(knob("MILP_SB_FIX", 0));
   static const int sb_fix_passes = static_cast<int>(knob("MILP_SB_FIX_PASSES", sb_fix_mode >= 3 ? 8 : 3));
+  // MILP_SB_FIX_SHARE=1 (trial): the passes of a node share one probe budget (each pass had its own:
+  // ns1208400 8.1k -> 25.9k probes under mode 3 with half the nodes).
+  static const bool sb_fix_share = knob("MILP_SB_FIX_SHARE", 0) > 0;
+  int probes_carry = 0;
   int sbr_pass = 0;
   const Basis* bp = &basis;
 sbr_again:
+  int pass_fixed = 0;  // fixings of this pass (mode 3 ends the pass at the first: 3 or 5 per pass were no better)
   double ps_scale = 1.0;
   const double gap = cutoff(w) - obj;
   const BranchScoreRule rule = w.pc->score_rule(gap);
@@ -3396,7 +3598,7 @@ sbr_again:
   }
   Index best = w.scored.front().j;
   double best_score = -1.0;
-  int probes = 0, no_improve = 0;
+  int probes = sb_fix_share ? probes_carry : 0, no_improve = 0;
   bool probed = false;
   // Probabilistic lookahead (MILP_PL=1 exponential, 2 Pareto; off by default): once the best candidate
   // has not changed for MILP_PL_PHI x the lookahead probes, probing stops when one more probe is not
@@ -3412,6 +3614,10 @@ sbr_again:
   // Opt-in MILP_SB_FIX=1 (strong branching domain reductions, below): A/B vs 6504b88 at 60 s / 2 threads
   // miplib_dev 1.049 [0.96, 1.15], dev medium 1.011 [0.97, 1.08] (gap 0.82, lotsize 1.56): no gain.
   static const bool sb_fix = knob("MILP_SB_FIX", 0) > 0;
+  // MILP_SB_PAIRSTOP=1: where a cut-off child makes the candidate the branching at once (below), its partner is not
+  // probed (probe_pair). Not under MILP_SB_FIX without MILP_SB_BOUNDS: there the partner's gain is used (its
+  // pseudocost, the both-infeasible prune) and probing goes on. Under MILP_SB_BOUNDS the skipped child gets no bound.
+  const bool pair_stop = sb_pairstop_ && (!sb_fix || sb_bounds);
   Index first_fixed = -1;
   w.sb_var = -1;
   double cand_dn = -kInf, cand_up = -kInf;  // exact gains of the current best candidate
@@ -3421,8 +3627,14 @@ sbr_again:
     if (!c.reliable && probes < max_probes && no_improve < kLookahead && !pl_stop) {
       const double v = w.xnode[c.j];
       bool ex_dn = false, ex_up = false;
-      const double dn = probe(w, c.j, w.lp.col_lower(c.j), std::floor(v), obj, *bp, &ex_dn, sb_bounds);
-      const double up = probe(w, c.j, std::ceil(v), w.lp.col_upper(c.j), obj, *bp, &ex_up, sb_bounds);
+      int n_dn = 0, n_up = 0;
+      if (pair_stop) w.pc->counts(c.j, &n_dn, &n_up);
+      const ProbePair pp = probe_pair(pair_stop, n_dn, n_up, [&](int dir) {
+        return dir < 0 ? probe(w, c.j, w.lp.col_lower(c.j), std::floor(v), obj, *bp, &ex_dn, sb_bounds)
+                       : probe(w, c.j, std::ceil(v), w.lp.col_upper(c.j), obj, *bp, &ex_up, sb_bounds);
+      });
+      const double dn = pp.dn, up = pp.up;  // a skipped side: 0 and not exact (no bound, no pseudocost)
+      if (pp.skipped != 0) ++sb_pair_skips_;
       probed = true;
       ++probes;
       if (!is_finite(dn) && !is_finite(up)) {
@@ -3449,6 +3661,7 @@ sbr_again:
         w.changed.push_back(c.j);
         w.rcfix.push_back({c.j, nl, nu});
         ++sb_fixed_;
+        ++pass_fixed;
         if (first_fixed < 0) first_fixed = c.j;
         if (is_finite(dn)) pc_update(w, c.j, -1, dn / c.f);
         else pc_update(w, c.j, 1, up / (1.0 - c.f));
@@ -3484,6 +3697,27 @@ sbr_again:
   if (sb_fix_mode >= 2 && first_fixed >= 0 && sbr_pass < sb_fix_passes && !stop_.load()) {
     ++sbr_pass;
     DualSimplex& lp = w.lp;
+    // MILP_SB_FIX_PROP=1 (trial): the pass's fixings are propagated through the rows before the re-solve
+    // (the children would find the same bounds from their paths; the node's own LP and probes do not).
+    static const bool sb_fix_prop = knob("MILP_SB_FIX_PROP", 0) > 0;
+    if (sb_fix_prop) {
+      w.sbr_seeds.clear();
+      for (size_t k = w.rcfix.size(); k-- > 0 && static_cast<int>(w.sbr_seeds.size()) < pass_fixed;)
+        w.sbr_seeds.push_back(w.rcfix[k].col);
+      w.tightened.clear();
+      w.prop->set_objective_cutoff(cutoff(w));
+      const bool ok = w.prop->propagate(w.lb, w.ub, w.sbr_seeds, w.tightened);
+      w.prop_work += w.prop->last_work;
+      work::add(w.prop->last_work);
+      for (Index j : w.tightened) w.changed.push_back(j);
+      if (!ok) {
+        ++sb_resolve_prunes_;
+        lp.restore_state(w.state);
+        return -1;
+      }
+      for (Index j : w.tightened) lp.set_col_bounds(j, w.lb[j], w.ub[j]);
+      sb_prop_tightened_ += static_cast<long long>(w.tightened.size());
+    }
     lp.restore_state(w.state);
     LpOptions o;
     o.tol = params_.tol;
@@ -3525,8 +3759,10 @@ sbr_again:
         w.sbr_basis = std::make_shared<const Basis>(lp.get_basis());
         if (w.wts_ok)
           w.wts_ok = lp.basic_weights(p_.num_cols() + (use_pool_ && w.m_base >= 0 ? w.m_base : lp.num_rows()), w.wts);
+        if (w.wts_ok && use_pool_ && (poolrow_w() & kPoolRowWStored)) pool_row_weights(w, w.pwts);
         lp.save_state(w.state);
         bp = w.sbr_basis.get();
+        probes_carry = probes;
         goto sbr_again;
       }
     }
@@ -4048,9 +4284,17 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
         nt = fit;
       }
     }
-    for (int t = 1; t < nt; ++t) pool.emplace_back(inherit_interrupt(loop));
+    // Work count: the helpers' tasks are added here after the join (this thread's own count has the rest).
+    std::vector<long long> helper_work(static_cast<size_t>(std::max(nt, 1)), 0);
+    for (int t = 1; t < nt; ++t) {
+      pool.emplace_back(inherit_interrupt([&loop, &helper_work, t] {
+        work::Collect wc(&helper_work[static_cast<size_t>(t)]);
+        loop();
+      }));
+    }
     loop();
     for (auto& th : pool) th.join();
+    for (long long hw : helper_work) work::add(hw);
     int wins = early_wins.load();
     for (Result& r : res) {
       lp_iters_ += r.iters;
@@ -4483,6 +4727,7 @@ bool Search::orbitope_pass(Worker& w, bool trail_on) {
     const bool ok = w.prop->propagate(w.lb, w.ub, tight, w.tightened);
     w.prop->trail = nullptr;
     w.prop_work += w.prop->last_work;
+    work::add(w.prop->last_work);
     for (Index j : w.tightened) w.changed.push_back(j);
     if (!ok) {
       if (trail_on) learn_prop_conflict(w, "propagation");
@@ -4764,6 +5009,11 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     }
   }
   if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
+    // MILP_CUTOFF_INC: the every-iteration test stops most solves that would have ended optimal at or above the
+    // cutoff (late cutoffs, which update the pseudocost below); the stop updates it in their place, from the
+    // objective at the stop (a dual objective: below the optimum). Without it the gains of those children are lost
+    // (neos-2978193-inde: twice the nodes).
+    if (st == LpStatus::CutoffReached && lp.cutoff_inc()) pc_update_child(w, node, lp.objective());
     if (node.id != 0) {
       if (st == LpStatus::CutoffReached || !is_finite(cutoff(w))) pool_evidence(w, node.depth);
       learn_conflict(w, st);
@@ -4815,20 +5065,28 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     nodelp_ns_ += lp_ns;
     lprows_sum_ += static_cast<long long>(lp.num_rows());
     if (plunge_start) popped_it_ += lp.iterations() - it0, ++popped_n_; else ++plunged_n_;
-    {
-      long long nnz = 0;
-      for (int id : w.prow) nnz += static_cast<long long>(w.pool[id]->idx.size());
-      prow_sum_ += static_cast<long long>(w.prow.size()), prow_nnz_ += nnz;
-    }
+    // (The entries are counted as rows come and go: a pass over the rows' cuts here, one cache miss each,
+    // was 4% of swath3's tree time, for a line of the statistics.)
+    prow_sum_ += static_cast<long long>(w.prow.size()), prow_nnz_ += w.prow_entries;
     // Cut pool rounds: re-add violated pool cuts (and, near the root, separate new ones into the
     // pool) while the LP bound moves. Budget: resolves may cost about as much as the node LPs.
     static const int kPoolRounds = static_cast<int>(knob("MILP_POOL_ROUNDS", 3));
     static const double kPoolWork = knob("MILP_POOL_WORK", 1.0);
-    const bool rounds = node.depth <= kNodeCutDepth || w.nodes % pool_interval(w) == 0;
+    bool rounds = node.depth <= kNodeCutDepth || w.nodes % pool_interval(w) == 0;
+    // MILP_NC_ZERO_BACKOFF=1 (node_cut_backoff.hpp): after a streak of blocks that closed none of the gap the
+    // worker skips its next blocks (a skipped node is one without rounds, as with pool_interval).
+    static const bool kZeroBackoff = knob("MILP_NC_ZERO_BACKOFF", 0) > 0;
+    if (kZeroBackoff && rounds && w.nc_backoff.skip_block()) {
+      rounds = false;
+      ++ncz_skipped_;
+    }
+    const double block_before = kZeroBackoff ? lp.objective() : 0.0, block_cutoff = kZeroBackoff ? cutoff(w) : kInf;
+    bool block_ran = false;  // a round got past the budgets (the block did some work)
     for (int round = 0; rounds && round < kPoolRounds; ++round) {
       if (w.pool_iters > kPoolWork * static_cast<double>(w.node_iters) + 2000) break;
       // Scanning the pool costs O(pool nonzeros): keep it below the node LP work.
       if (static_cast<double>(w.pool_scan) > kPoolWork * static_cast<double>(w.lp_work) + 1e6) break;
+      block_ran = true;
       const double before = lp.objective();
       // The scan's time statistic is sampled (every 8th scan of a worker, counted 8 times): a scan of a small
       // pool is shorter than the two clock readings around it.
@@ -4877,6 +5135,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
         tmir_result(pruned || (st == LpStatus::Optimal && lp.objective() - before >= 0.2 * gap));
       }
       if (pruned) {
+        if (kZeroBackoff) nc_backoff_record(w, CutBlockGain::Paid);
         if (st == LpStatus::CutoffReached || !is_finite(cutoff(w))) pool_evidence(w, node.depth);
         learn_conflict(w, st);
         count_outcome(5, node.depth);
@@ -4887,6 +5146,9 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
         ++ncp_flat_rounds_;
         break;
       }
+    }
+    if (kZeroBackoff && block_ran && st == LpStatus::Optimal) {
+      nc_backoff_record(w, classify_cut_block(block_before, lp.objective(), block_cutoff, false));
     }
     if (st == LpStatus::Optimal) pool_age(w);
     // Zero objective (fhnw-binpack4-4): pool rows cannot raise a node's bound, they only help by making
@@ -5149,15 +5411,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     static const bool root_gap_stop_lp = knob("MILP_ROOT_GAP_STOP", 1) > 0;
     if (root_gap_stop_lp && !params_.deterministic && gap_closed(bnd)) trivial_solved(incumbent_.load(), true);
   }
-  if (node.branch_var >= 0 && node.branch_dist > 0) {
-    const double pobj = is_finite(node.parent_obj) ? node.parent_obj : node.bound;
-    pc_update(w, node.branch_var, node.branch_dir, std::max(obj - pobj, 0.0) / node.branch_dist);
-    if (node.anc_var >= 0 && node.anc_dist != 0.0f && Pseudocosts::aps_gamma() > 0.0) {
-      const double g = std::max(obj - pobj, 0.0) / std::abs(static_cast<double>(node.anc_dist));
-      w.pc->update_anc(node.anc_var, node.anc_dist > 0.0f ? 1 : -1, g);
-      if (w.det) w.anc_log.emplace_back(node.anc_var, node.anc_dist > 0.0f ? 1 : -1, g);
-    }
-  }
+  pc_update_child(w, node, obj);
   if (bnd >= cutoff(w)) {
     if (node.id != 0) {
       pool_evidence(w, node.depth);
@@ -5317,6 +5571,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
   w.tree_iters += lp.iterations() - it0;  // before dives and probes move the LP
   ++w.tree_lps;
   w.xnode.assign(x, x + p_.num_cols());  // strong branching moves the LP
+  if (debug_root_ && !debug_sol_.empty()) w.dnode = lp.reduced_costs();  // diagnostics (rins: SubMipLimits::debug_redcost)
   if (node.id == 0) root_x_ = w.xnode;
   if (node.id == 0 && ocl_root_redo(w)) {
     root_redo_ = true;
@@ -5337,6 +5592,8 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
   const long long wlimit = mem_limit_bytes() > 0 ? std::min(kNodeWeightsCap, mem_limit_bytes() / 8) : kNodeWeightsCap;
   w.wts_ok = kNodeWeights && tree_bytes(w) < wlimit &&
              lp.basic_weights(p_.num_cols() + (use_pool_ && w.m_base >= 0 ? w.m_base : lp.num_rows()), w.wts);
+  // MILP_POOLROW_W: also the weights of the basic pool logicals, by pool id (4 + 1-3 bytes per row).
+  if (w.wts_ok && use_pool_ && (poolrow_w() & kPoolRowWStored)) pool_row_weights(w, w.pwts);
   w.state_saved = false;
 #ifdef MILP_STATE_CHECK
   lp.save_state(w.state_chk);
@@ -5457,7 +5714,8 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
         if (vs != VarStatus::Basic) w.nb.emplace_back(w.prow[k], vs);
       }
       std::sort(w.nb.begin(), w.nb.end());
-      packed = store_basis(*basis, p_.num_cols() + w.m_base, &w.nb, w.wts_ok ? &w.wts : nullptr);
+      const bool pw = w.wts_ok && (poolrow_w() & kPoolRowWStored);
+      packed = store_basis(*basis, p_.num_cols() + w.m_base, &w.nb, w.wts_ok ? &w.wts : nullptr, pw ? &w.pwts : nullptr);
     } else {
       packed = store_basis(*basis, -1, nullptr, w.wts_ok ? &w.wts : nullptr);
     }
@@ -6183,7 +6441,7 @@ void Search::run_sub_mips(Worker& w) {
   job->inc_now = inc_now;
   job->has_inc = has_inc;
   if (has_inc) incumbent_x(w, job->inc);
-  if (pick == kLnsRins || pick == kLnsRens) job->xnode = w.xnode;
+  if (pick == kLnsRins || pick == kLnsRens) job->xnode = w.xnode, job->dnode = w.dnode;
   job->pool = std::move(pool);
   // Deterministic mode: no wall-clock cap on the sub-MIPs (a binding cap would make the result timing
   // dependent); at most the worker's whole sub-MIP budget in LP iterations instead.
@@ -6207,7 +6465,7 @@ void Search::run_sub_mips(Worker& w) {
     const int next = alns_select(st, avail);
     if (next < 0) break;
     job->pick = next;
-    if (next == kLnsRins || next == kLnsRens) job->xnode = w.xnode;
+    if (next == kLnsRins || next == kLnsRens) job->xnode = w.xnode, job->dnode = w.dnode;
   }
   w.t_sub += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();  // statistics only
   ++w.sub_runs;
@@ -6264,17 +6522,21 @@ int Search::run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<st
     const char* source = nullptr;
     switch (pick) {
       case kLnsRins:
+        lim.label = "RINS";
+        if (job.dnode.size() == job.xnode.size()) lim.debug_redcost = &job.dnode;
         found = rins(p_, job.xnode.data(), inc, cut, lim, sol, rins_fix_used, rins_max_used,
                      params_.seed * 7919u + 7u * seq);
         source = "RINS";
         break;
       case kLnsMutation:
+        lim.label = "mutation";
         found = mutation(p_, inc, mut_fix, params_.seed * 7919u + seq, cut, lim, sol);
         source = "mutation";
         break;
       case kLnsLocalBranching:
         if (!job.det) lim.time_limit = std::min(5.0, 0.05 * rem);
         lim.node_limit = 300;
+        lim.label = "local branching";
         found = local_branching(p_, inc, lb_k, cut, lim, sol);
         source = "local branching";
         break;
@@ -6291,6 +6553,7 @@ int Search::run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<st
           parents.push_back(&pool[others[k]]);
         }
         lim.min_fixed_fraction = 0.3;
+        lim.label = "crossover";
         found = crossover(p_, parents, cut, lim, sol);
         source = "crossover";
         break;
@@ -6306,15 +6569,18 @@ int Search::run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<st
         prox_min = obj_integral_ ? theta <= 1.0 : prox_imp <= kProxMin;
         if (!job.det) lim.time_limit = std::min(5.0, 0.05 * rem);
         lim.solution_limit = 1;
+        lim.label = "proximity";
         found = proximity(p_, inc, c_old + p_.offset - theta, lim, sol);
         source = "proximity";
         break;
       }
       case kLnsGraph:
+        lim.label = "graph mutation";
         found = graph_mutation(p_, inc, graph_fix, params_.seed * 7919u + 104723u + seq, cut, lim, sol);
         source = "graph mutation";
         break;
       default:
+        lim.label = "RENS";
         found = rens(p_, job.xnode.data(), cut, lim, sol);
         source = "RENS";
         break;
@@ -6628,6 +6894,10 @@ void Search::root_rows_to_pool(Node* children, int nc) {
 }
 
 void Search::worker_loop(int tid) {
+  // Work count: this thread's tree work, added to the search thread's count after the join (tree_work_, one
+  // slot per tree thread).
+  work::Collect wc(&tree_work_[static_cast<size_t>(tid)]);
+  const long long work0 = work::now();
   Worker w;
   w.lp = worker_lp();
   w.units_base = w.lp.work();
@@ -6711,6 +6981,9 @@ void Search::worker_loop(int tid) {
       if (stop_reason_ == Status::Unknown) stop_reason_ = Status::IterationLimit;
       stop_ = true;
     }
+    // SearchOptions::work_stop: a deterministic search on one thread (the only tree thread: its count is the
+    // search's at the tree start plus its own).
+    if (threads_ == 1 && opts_.work_stop >= 0) work_stop_check(tree_work0_ + work::now() - work0);
     // One clock reading for the checks of this node (they each read it: five readings and the log's lock per
     // node, which shows on models with 15,000 nodes per second per thread).
     const double tnow = timer_.elapsed();
@@ -6884,6 +7157,7 @@ void Search::run_deterministic() {
   auto work = [&](int t) {
     const Clock::time_point t0 = Clock::now();
     Worker& w = *ws[t];
+    work::Collect wc(&w.round_work);  // added to the count at the barrier (whichever thread runs the task)
     // Rest of the snapshot of the shared state (not written during the round), taken in parallel.
     {
       std::lock_guard<std::mutex> lk(inc_mu_);
@@ -6992,6 +7266,7 @@ void Search::run_deterministic() {
   std::vector<std::shared_ptr<SubMipJob>> jobs;      // published, not entered (publication order)
   auto run_job = [&](SubMipJob& job) {
     const Clock::time_point t0 = Clock::now();
+    work::Collect wc(&job.work);  // added to the count when the job enters
     run_lns(job, job.st, nullptr, nullptr);
     job.seconds = secs(t0, Clock::now());
   };
@@ -7127,6 +7402,8 @@ void Search::run_deterministic() {
     for (int t = 0; t < V; ++t) {
       Worker& w = *ws[t];
       if (!has[t]) continue;
+      work::add(w.round_work);
+      w.round_work = 0;
       for (auto& f : w.found) try_incumbent(f.x, f.source);
       for (auto& [j, dir, g] : w.pc_log) pc_.update(j, dir, g);
       for (auto& [j, dir, g] : w.inf_log) pc_.update_inference(j, dir, g);
@@ -7196,6 +7473,7 @@ void Search::run_deterministic() {
           continue;
         }
         Worker& w = *ws[job->origin];
+        work::add(job->work);
         for (auto& [x, src] : job->sols) try_incumbent(x, src);
         const bool may_start = w.lns.may_start;
         w.lns = job->st;  // the statistics and neighbourhood sizes the job adapted
@@ -7249,6 +7527,9 @@ void Search::run_deterministic() {
       }
       stop_ = true;
     }
+    // The work limit before the clock (a round that reaches both stops at its work limit in every run), unless
+    // the round closed the gap.
+    if (!gap_closed(pool_->lower_bound())) work_stop_check(work::now());
     if (timer_.elapsed() > params_.time_limit) {
       if (stop_reason_ == Status::Unknown) stop_reason_ = Status::TimeLimit;
       stop_ = true;
@@ -7327,11 +7608,19 @@ void Search::fj_start() {
                  : timer_.elapsed() + std::min(30.0, 0.25 * std::max(0.0, params_.time_limit - timer_.elapsed()));
     lim.stop = &fj_stop_;
     long long base = 0;  // effort of the earlier attempts
+    // Work count only (fj_sync): the work units by which 3 x the effort overstates the parts not in FJ's units
+    // (the conflict search's effort counts 1 per unit, the early sub-MIPs' LP work is in this thread's own units),
+    // and this thread's work units at the start.
+    long long discount = 0;
+    const long long units0 = work::now();
     if (fj_sync_) {
-      lim.checkpoint = [this, &base](long long e) {
+      lim.checkpoint = [this, &base, &discount, units0](long long e) {
         e += base;
+        const long long units = work::now() - units0;
         std::unique_lock<std::mutex> lk(fj_mu_);
         fj_effort_ = e;
+        fj_discount_ = discount;
+        fj_unit_work_ = units;
         if (e >= fj_allowed_) {
           fj_cv_.notify_all();
           fj_cv_.wait(lk, [&] { return e < fj_allowed_ || fj_stop_.load(); });
@@ -7401,6 +7690,7 @@ void Search::fj_start() {
       const double t0 = timer_.elapsed();
       const bool ok = conflict_search(p_, cl, x, &cs);
       base += cs.effort;
+      discount += 2 * cs.effort;  // ~1.4e9 effort units per second, FJ's ~3e8
       if (cs.applicable) {
         log_.log(2, "  conflict search: %s, %lld decisions, %lld conflicts (%.1f literals), %lld restarts, effort %lld, %.2fs\n",
                  ok ? "found" : cs.infeasible ? "failed (no point exists)" : "failed", cs.decisions, cs.conflicts,
@@ -7543,8 +7833,11 @@ void Search::fj_start() {
       for (unsigned seq = 0; !fj_stop_.load() && static_cast<double>(spent) < det_early_lns && fails < 8; ++seq) {
         {
           // The allowance: as lim.checkpoint, with the total effort so far.
+          const long long units = work::now() - units0;
           std::unique_lock<std::mutex> lk(fj_mu_);
           fj_effort_ = base;
+          fj_discount_ = discount;
+          fj_unit_work_ = units;
           if (base >= fj_allowed_) {
             fj_cv_.notify_all();
             fj_cv_.wait(lk, [&] { return base < fj_allowed_ || fj_stop_.load(); });
@@ -7564,6 +7857,7 @@ void Search::fj_start() {
         if (ss.solves == 0) break;
         const long long used = std::max<long long>(ss.lp_work, 1000000);
         base += used;
+        discount += 3 * used;  // its work is in this thread's units
         spent += used;
         {
           std::lock_guard<std::mutex> lk(fj_mu_);
@@ -7621,7 +7915,11 @@ void Search::fj_start() {
                  timer_.elapsed());
       }
     }
+    const long long units = work::now() - units0;
     std::lock_guard<std::mutex> lk(fj_mu_);
+    fj_final_effort_ = std::max(base, fj_effort_);
+    fj_final_discount_ = discount;
+    fj_final_units_ = units;
     fj_done_ = true;
     fj_cv_.notify_all();
   }));
@@ -7658,7 +7956,12 @@ bool Search::fpr_run_lp(const std::vector<double>& lp_x, std::vector<double>& so
   fl.seed = params_.seed + 7u;
   fl.lp_x = &lp_x;
   fl.strategies = fpr_lp_portfolio();
-  if (!params_.deterministic) fl.time_limit = std::max(0.0, std::min(10.0, params_.time_limit - timer_.elapsed()));
+  static const bool det_deadline = knob("MILP_DET_DEADLINE", 1) > 0;
+  if (!params_.deterministic) {
+    fl.time_limit = std::max(0.0, std::min(10.0, params_.time_limit - timer_.elapsed()));
+  } else if (det_deadline) {
+    fl.time_limit = std::max(0.0, params_.time_limit - timer_.elapsed());  // the run's deadline only (solve_fixed_ints)
+  }
   FprStats fs;
   const double t0 = timer_.elapsed();
   const bool ok = fix_propagate_repair(p_, fl, sol, &fs);
@@ -7690,6 +7993,28 @@ void Search::fj_sync(long long release, bool lag) {
       if (interrupted() || std::chrono::steady_clock::now() >= deadline) return;
       fj_cv_.wait_until(lk, std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(200)));
     }
+    // Work count (core/work.hpp): the helper's work at a point that every run sees alike, 3 units per effort unit
+    // (FJ and local MIP, ~3e8 per second) less its discount, plus its thread's own units. Not lagged, the helper
+    // waits at its first checkpoint at or beyond the target (fj_effort_ is that checkpoint's) or has finished, and
+    // this sync waited for that: counted up to there (the root's first sync waits for the conflict search's first
+    // pass, up to ~1 s without a checkpoint). Lagged, it may have run on past the target: its effort up to the
+    // target at 3 units, unless this sync waited for its end.
+    long long effort = fj_counted_, point = -1;
+    if (fj_done_ && (!lag || fj_effort_ < target)) {
+      effort = fj_final_effort_;
+      point = 3 * fj_final_effort_ - fj_final_discount_ + fj_final_units_;
+    } else if (!lag) {
+      effort = fj_effort_;
+      point = 3 * fj_effort_ - fj_discount_ + fj_unit_work_;
+    } else if (std::min(target, fj_effort_) > fj_counted_) {
+      effort = std::min(target, fj_effort_);
+      point = fj_counted_work_ + 3 * (effort - fj_counted_);
+    }
+    if (point > fj_counted_work_) {
+      work::add(point - fj_counted_work_);
+      fj_counted_work_ = point;
+    }
+    fj_counted_ = std::max(fj_counted_, effort);
     auto keep = std::stable_partition(fj_found_.begin(), fj_found_.end(),
                                       [&](const FjFound& f) { return f.stamp >= target; });
     for (auto it = keep; it != fj_found_.end(); ++it) found.push_back(std::move(*it));
@@ -7700,6 +8025,17 @@ void Search::fj_sync(long long release, bool lag) {
     fj_cv_.notify_all();
   }
   for (auto& f : found) try_incumbent(f.x, f.source);
+}
+
+bool Search::work_stop_check(long long count) {
+  if (opts_.work_stop < 0 || !params_.deterministic || count < opts_.work_stop) return false;
+  std::lock_guard<std::mutex> lk(stop_mu_);
+  if (stop_reason_ == Status::Unknown) {
+    stop_reason_ = Status::IterationLimit;
+    log_.log(1, "Work limit reached\n");
+  }
+  stop_ = true;
+  return true;
 }
 
 int Search::root_sep_threads() {
@@ -7837,6 +8173,7 @@ void Search::clh_point(const DualSimplex& lp) {
       auto red = std::make_shared<std::vector<double>>();
       if (kind == kClhRins) incumbent_x_global(*inc);
       else *red = lp.reduced_costs();
+      if (kind == kClhRins && debug_root_ && !debug_sol_.empty()) *red = lp.reduced_costs();  // diagnostics
       // Level 2: under an incumbent's cutoff RENS retries only a neighbourhood that was infeasible at once.
       const bool empty_only = clh_level_ >= 2 && kind == kClhRens && is_finite(incumbent);
       clh_inline_ += timer_.elapsed() - t0;
@@ -7851,6 +8188,8 @@ void Search::clh_point(const DualSimplex& lp) {
         lim.retry_empty_only = empty_only;
         std::vector<double> sol;
         bool found = false;
+        lim.label = kind == kClhRins ? "cut loop RINS" : "cut loop RENS";
+        if (red && red->size() == px->size()) lim.debug_redcost = red.get();
         if (kind == kClhRins && !inc->empty()) found = rins(p_, px->data(), *inc, cut_obj, lim, sol);
         else if (kind == kClhRens) found = rens(p_, px->data(), cut_obj, lim, sol, red.get());
         if (kind == kClhRens) {
@@ -8181,7 +8520,14 @@ RestartDecision Search::restart_check(double root_work, double root_time, Index*
     for (Index j = 0; j < p_.num_cols(); ++j) {
       if (!p_.is_int[j]) continue;
       ++*ints;
-      *newly_fixed += glb_[j] == gub_[j] && p_.col_lb[j] != p_.col_ub[j];
+      // MILP_RESTART_TIGHT=1 (off): a general integer whose range the root at least halved counts like a fixed
+      // one. Presolve's coefficient tightening works with the bounds: supportcase42's incumbent tightens all
+      // 1026 integers by objective propagation and fixes none, so no restart came, and its root stayed at
+      // 7.344 where the private reference's (cut-free, with the same incumbent) is 7.50.
+      static const bool tight = knob("MILP_RESTART_TIGHT", 0) > 0;
+      const double r0 = p_.col_ub[j] - p_.col_lb[j], r1 = gub_[j] - glb_[j];
+      if (glb_[j] == gub_[j]) *newly_fixed += p_.col_lb[j] != p_.col_ub[j];
+      else if (tight && r0 >= 2.0 && is_finite(r1) && (!is_finite(r0) || r1 <= 0.5 * r0)) ++*newly_fixed;
     }
   }
   return root_restart_decision(opts_, params_.deterministic, *ints, *newly_fixed, root_work, root_time);
@@ -8352,6 +8698,17 @@ MipResult Search::run() {
   // every node would mostly add LP work there).
   if (!opts_.sub_mip_heuristics) use_pool_ = false;
   load_debug_solution();
+  // With a debug point, this search's sub-MIPs report whether their neighbourhood holds it (submip.hpp).
+  struct DebugPointScope {
+    bool on;
+    const std::vector<double>* prev = nullptr;
+    explicit DebugPointScope(const std::vector<double>* x) : on(x != nullptr) {
+      if (on) prev = sub_mip_debug_point(x);
+    }
+    ~DebugPointScope() {
+      if (on) sub_mip_debug_point(prev);
+    }
+  } debug_point_scope(debug_root_ && !debug_sol_.empty() ? &debug_sol_ : nullptr);
   if (is_finite(trivial_lb_)) log_.log(2, "  trivial objective bound %.10g\n", p_.display_sense * (trivial_lb_ + p_.offset));
   if (is_finite(opts_.cutoff)) {
     external_cutoff_ = opts_.cutoff - p_.offset;
@@ -8736,6 +9093,7 @@ MipResult Search::run() {
                " heuristics %.2f, strong branching %.2f, symmetry %.2f, other %.2f\n", total, rt_lp_, rt_sep_, rt_resolve_,
                rt_loop_ - in_loop_lp - rt_sep_ - rt_resolve_, rt_heur_, rt_sb_, rt_sym_,
                total - rt_loop_ - rt_pre_lp_ - rt_heur_ - rt_sb_ - rt_sym_);
+      log_unperturb_counts("Unperturbation at the root");
     }
     report_progress();
     pool_->set_worker_bound(0, kInf);
@@ -8778,6 +9136,8 @@ MipResult Search::run() {
     if (stop_reason_ == Status::Unknown) stop_reason_ = Status::TimeLimit;
     stop_ = true;
   }
+  // Nor a root past the work limit (deterministic mode; the root itself runs to its end).
+  if (!stop_.load() && pool_->size() > 0 && !gap_closed(pool_->lower_bound())) work_stop_check(work::now());
 
   // Root restart: if the root fixed many integer variables globally (reduced-cost fixing, root strong
   // branching, conflicts), hand the tightened problem plus root cuts back for a fresh presolve.
@@ -8816,6 +9176,17 @@ MipResult Search::run() {
     if (root_lp_.num_cols() > 0) ref_basis_ = std::make_shared<const std::vector<VarStatus>>(root_lp_.get_basis().status);
     if (!det && opts_.check_resident) base_rss_ = std::max(0LL, resident_bytes() - tree_bytes());
     log_.log(1, "Branch-and-bound with %d threads%s\n", threads_, det ? " (deterministic)" : "");
+    // MILP_NODE_GRID = r (default 0: off): the queue's keys on a grid of r x max(1, |root bound|), so that nodes
+    // whose bounds differ by round-off only are ties and the deeper one goes first (NodePool::grid_key).
+    // MILP_NODE_INTGRID=1: with an objective of integer values the bound keys are the integers the bounds stand
+    // for (all nodes of one level are ties).
+    static const double node_grid = knob("MILP_NODE_GRID", 0.0);
+    static const bool node_intgrid = knob("MILP_NODE_INTGRID", 0.0) > 0.0;
+    if ((node_grid > 0.0 || (node_intgrid && obj_integral_)) && is_finite(root_bound_)) {
+      // MILP_NODE_GRID_HEAPS: 1 the best-bound heap only, 2 the estimate heap only, 3 both (default).
+      static const int node_grid_heaps = static_cast<int>(knob("MILP_NODE_GRID_HEAPS", 3));
+      pool_->set_key_grid(node_grid * std::max(1.0, std::abs(root_bound_)), node_intgrid && obj_integral_, node_grid_heaps);
+    }
     if (det) {
       run_deterministic();
     } else {
@@ -8823,6 +9194,8 @@ MipResult Search::run() {
       // the others, then become tree workers too.
       const int H = heur_w_ ? heur_threads_ : 0;
       std::vector<std::thread> threads;
+      tree_work_.assign(static_cast<size_t>(std::max(threads_, 1)), 0);
+      tree_work0_ = work::now();
       for (int t = 0; t < threads_ - H; ++t) threads.emplace_back(inherit_interrupt([this, t] { worker_loop(t); }));
       std::thread heur;
       if (H > 0) {
@@ -8850,6 +9223,7 @@ MipResult Search::run() {
         res.root_lns_improved = root_lns_improved_;
       }
       heur_w_.reset();
+      for (long long tw : tree_work_) work::add(tw);
     }
     maybe_log(true);
     log_.log(2, "Tree weight %.6g from %lld leaves (%.6g open), %lld nodes; last size estimate %.3g nodes\n",
@@ -8942,8 +9316,11 @@ MipResult Search::run() {
       }
     }
     if (sb_probes_.load() > 0) {
-      log_.log(1, "Strong branching: %lld probes, %lld LP iterations (%.1f%% of all)\n", sb_probes_.load(), sb_iters_.load(),
-               100.0 * static_cast<double>(sb_iters_.load()) / static_cast<double>(std::max(1LL, lp_iters_.load())));
+      // MILP_SB_PAIRSTOP adds the partner probes it skipped.
+      char skips[64] = "";
+      if (sb_pairstop_) std::snprintf(skips, sizeof skips, ", %lld partner probes skipped", sb_pair_skips_.load());
+      log_.log(1, "Strong branching: %lld probes, %lld LP iterations (%.1f%% of all)%s\n", sb_probes_.load(), sb_iters_.load(),
+               100.0 * static_cast<double>(sb_iters_.load()) / static_cast<double>(std::max(1LL, lp_iters_.load())), skips);
       if (sb_pl_stops_.load() > 0) log_.log(1, "Strong branching: %lld early stops (probabilistic lookahead)\n", sb_pl_stops_.load());
       if (sb_aps_nodes_.load() > 0) log_.log(1, "Branching: %lld nodes scored with ancestral pseudocosts\n", sb_aps_nodes_.load());
       if (sb_flat_nodes_.load() > 0) {
@@ -8983,6 +9360,8 @@ MipResult Search::run() {
       if (sb_resolves_.load() > 0)
         log_.log(2, "  strong branching: node LP solved again %lld times after fixings, %lld nodes closed by it\n",
                  sb_resolves_.load(), sb_resolve_prunes_.load());
+      if (sb_prop_tightened_.load() > 0)
+        log_.log(2, "  strong branching: %lld bounds from propagating the fixings\n", sb_prop_tightened_.load());
     }
     {
       // path: global fixings contradict the branching; late cutoff: LP optimal at or above the cutoff
@@ -9017,6 +9396,11 @@ MipResult Search::run() {
         log_.log(2, "Node c-MIR paths: %lld runs, %lld with a selected cut, %lld paused\n", mir_runs_.load(), mir_hits_.load(),
                  mir_paused_.load());
       }
+      if (ncz_blocks_.load() + ncz_skipped_.load() > 0) {
+        log_.log(2, "Node cut back-off: %lld blocks (%lld zero, %lld paid), %lld back-offs, %lld reset, %lld blocks skipped\n",
+                 ncz_blocks_.load(), ncz_zero_.load(), ncz_paid_.load(), ncz_started_.load(), ncz_reset_.load(),
+                 ncz_skipped_.load());
+      }
       if (popped_n_.load() + plunged_n_.load() > 0) {
         const double k = static_cast<double>(popped_n_.load() + plunged_n_.load());
         log_.log(2, "Pool rows in node LPs: %.1f on average, %.1f nonzeros each\n", prow_sum_.load() / k,
@@ -9024,6 +9408,14 @@ MipResult Search::run() {
       }
       log_.log(2, "Node LP iterations: %lld first solves (%lld of them at %lld plunge starts, %lld in plunges), %lld cut rounds\n",
                node_it_total_.load(), popped_it_.load(), popped_n_.load(), plunged_n_.load(), pool_it_total_.load());
+      if (ev_lp_solves_.load() + ev_lp_skips_.load() > 0) {
+        log_.log(2, "Pool evidence base LPs: %lld solves, %lld iterations (%.1f%% of the first node LP solves, largest %lld),"
+                 " %.2f s; %lld stopped by the iteration limit, %lld failed, %lld refused by the budget%s\n",
+                 ev_lp_solves_.load(), ev_lp_it_.load(),
+                 100.0 * static_cast<double>(ev_lp_it_.load()) / std::max(1.0, static_cast<double>(node_it_total_.load())),
+                 ev_lp_max_it_.load(), 1e-9 * static_cast<double>(ev_lp_ns_.load()), ev_lp_limited_.load(),
+                 ev_lp_failed_.load(), ev_lp_skips_.load(), ev_strict_ ? " (strict)" : "");
+      }
       if (popped_n_.load() + plunged_n_.load() > 0) {
         log_.log(2, "Node cut time: first LP solves %.2f s (%.0f rows on average), cut-round LP solves %.2f s, separation"
                  " %.2f s in %lld calls (cover %.2f, c-MIR %.2f, clique %.2f, implied bound %.2f, tableau %.2f), pool scans"
@@ -9050,9 +9442,26 @@ MipResult Search::run() {
     log_.log(2, "LP solves (all LPs of the process): %lld, %lld of them without a factorization, %lld refactorizations, %lld row"
              " additions, %lld row removals\n", ck.solves - checks0_.solves, ck.cold_solves - checks0_.cold_solves,
              ck.refactors - checks0_.refactors, ck.row_adds - checks0_.row_adds, ck.row_removes - checks0_.row_removes);
+    if (DualSimplex::lu_border()) {
+      log_.log(2, "LU borders (MILP_LU_BORDER): %lld rows bordered on, %lld fallbacks; %lld rows removed, %lld fallbacks;"
+               " %lld refactorizations of an edited factor, %lld of them without updates\n",
+               ck.border_rows - checks0_.border_rows, ck.border_fallbacks - checks0_.border_fallbacks,
+               ck.reduce_rows - checks0_.reduce_rows, ck.reduce_fallbacks - checks0_.reduce_fallbacks,
+               ck.edited_refactors - checks0_.edited_refactors,
+               ck.edited_refactors_unupdated - checks0_.edited_refactors_unupdated);
+    }
     log_.log(2, "Steepest-edge weights recomputed for all rows: %lld times, %.2f thread-seconds; given with a node's"
              " basis: %lld times\n", ck.weight_calls - checks0_.weight_calls,
              1e-9 * static_cast<double>(ck.weight_ns - checks0_.weight_ns), ck.weight_given - checks0_.weight_given);
+    log_.log(2, "Steepest-edge weights of single basic logicals (added rows, pool rows at jumps): %lld solves; pool rows"
+             " at jumps: %lld given with the node's basis, %lld kept from the LP before, %lld left to a solve"
+             " (MILP_POOLROW_W)\n", ck.row_weight_solves - checks0_.row_weight_solves, poolw_stored_.load(),
+             poolw_kept_.load(), poolw_solves_.load());
+    if (ck.cutoff_bounds > checks0_.cutoff_bounds)
+      log_.log(2, "LP objective cutoff (all LPs of the process%s): %lld solves stopped, %lld iterations in them; %lld"
+               " Lagrangian bounds, %lld at or below the cutoff\n", DualSimplex::cutoff_inc_default() ? ", every iteration" : "",
+               ck.cutoff_stops - checks0_.cutoff_stops, ck.cutoff_stop_iterations - checks0_.cutoff_stop_iterations,
+               ck.cutoff_bounds - checks0_.cutoff_bounds, ck.cutoff_bounds_failed - checks0_.cutoff_bounds_failed);
     if (ck.farkas_checked > checks0_.farkas_checked) {
       const long long failed = ck.farkas_failed - checks0_.farkas_failed;
       const long long retried = ck.farkas_retried_ok - checks0_.farkas_retried_ok;
@@ -9065,6 +9474,12 @@ MipResult Search::run() {
       log_.log(1, "Unscaled dual feasibility: %lld LP solves continued, %lld iterations\n",
                ck.unscaled_solves - checks0_.unscaled_solves, its);
     }
+    if (ck.cleanups > checks0_.cleanups)
+      log_.log(2, "Primal clean-ups: %lld, %lld pivots; a run of 20 / 50 / 200 zero steps in %lld / %lld / %lld; %lld handed over\n",
+               ck.cleanups - checks0_.cleanups, ck.cleanup_iterations - checks0_.cleanup_iterations,
+               ck.cleanup_run20 - checks0_.cleanup_run20, ck.cleanup_run50 - checks0_.cleanup_run50,
+               ck.cleanup_run200 - checks0_.cleanup_run200, ck.cleanup_handed - checks0_.cleanup_handed);
+    log_unperturb_counts("Unperturbation");
     if (lp_failed_.load() > 0 || lp_unsolved_.load() > 0) {
       log_.log(1, "Node LP failures: %lld, recovered %lld, branched without LP %lld, all-integers-fixed re-solves %lld\n",
                lp_failed_.load(), lp_recovered_.load(), lp_unsolved_.load(), fixed_recovered_.load());
@@ -9094,6 +9509,15 @@ MipResult Search::run() {
     fill_restart(res, true);
     res.tree_restart = true;
     res.est_restart = est_restart_;
+  }
+  {
+    // Also when the root LP was unbounded (no tree, so not with the summary above).
+    const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
+    if (ck.unbounded_checked > checks0_.unbounded_checked) {
+      const long long failed = ck.unbounded_failed - checks0_.unbounded_failed;
+      log_.log(failed > 0 ? 1 : 2, "Unbounded rays: %lld checked, %lld rejected\n",
+               ck.unbounded_checked - checks0_.unbounded_checked, failed);
+    }
   }
   fj_finish();
   report_progress();
@@ -9167,6 +9591,19 @@ MipResult Search::run() {
 }
 
 }  // namespace
+
+long long pool_evidence_limit(long long base_iters, long long node_iters, bool strict) {
+  const double budget = 0.05 * static_cast<double>(node_iters) + (strict ? 200.0 : 5000.0);
+  if (static_cast<double>(base_iters) > budget) return -2;
+  if (!strict) return -1;
+  return std::max(100LL, static_cast<long long>(budget - static_cast<double>(base_iters)));
+}
+
+int pool_evidence_outcome(LpStatus st, double objective, double cutoff) {
+  if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) return 0;
+  if (st != LpStatus::Optimal) return -1;
+  return objective < cutoff ? 1 : 0;
+}
 
 RestartDecision root_restart_decision(const SearchOptions& o, bool deterministic, Index ints, Index newly_fixed,
                                       double root_work, double root_time) {

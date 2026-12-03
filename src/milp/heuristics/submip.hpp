@@ -52,7 +52,14 @@ struct SubMipLimits {
   // a cutoff that does not grow (an exhausted one holds no better point later either).
   std::uint64_t* fingerprint = nullptr;
   const std::vector<std::uint64_t>* skip = nullptr;
+  const char* label = nullptr;  // diagnostics: the caller's name for the line of sub_mip_debug_point
+  const std::vector<double>* debug_redcost = nullptr;  // diagnostics (rins): reduced costs at its LP point
 };
+
+// Diagnostics (MILP_DEBUG_SOL): with a known optimal point of p set, every sub-MIP over p whose cutoff the point
+// beats prints to stderr whether its bounds contain the point (how many integer / continuous bounds exclude
+// it), what it fixed and how it ended. Returns the previous pointer (nullptr: off).
+const std::vector<double>* sub_mip_debug_point(const std::vector<double>* x);
 
 // Solves p restricted to column bounds [lb, ub]. Returns true if a solution
 // with internal objective (incl. offset) below `cutoff` was found.

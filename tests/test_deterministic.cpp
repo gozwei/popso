@@ -52,20 +52,39 @@ Model random_mkp(std::mt19937& rng, int n, int m) {
 struct Run {
   Status status;
   double obj;
-  long long nodes, iters;
+  long long nodes, iters, work;
+  double bound;
 };
 
-Run solve_det(const Model& m, int threads, unsigned seed) {
+Run solve_det(const Model& m, int threads, unsigned seed, double work_limit = -1.0, bool deterministic = true) {
   SolverParams sp;
   sp.verbosity = 0;
   sp.threads = threads;
-  sp.deterministic = true;
+  sp.deterministic = deterministic;
   sp.seed = seed;
   sp.mip_rel_gap = 0.0;
   sp.mip_abs_gap = 1e-9;
   sp.node_limit = 200000;
+  sp.work_limit = work_limit;
   const SolveResult r = solve(m, sp);
-  return {r.status, r.has_solution ? r.objective : kInf, r.stats.nodes, r.stats.lp_iterations};
+  return {r.status, r.has_solution ? r.objective : kInf, r.stats.nodes, r.stats.lp_iterations, r.stats.work, r.bound};
+}
+
+// Runs `f` while two busy threads contend for the CPU (other timings, same deterministic result).
+template <class F>
+Run contended(F&& f) {
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> burn;
+  for (int k = 0; k < 2; ++k) {
+    burn.emplace_back([&stop] {
+      volatile double x = 1.0;
+      while (!stop.load(std::memory_order_relaxed)) x = x * 1.0000001 + 1e-9;
+    });
+  }
+  const Run r = f();
+  stop = true;
+  for (auto& th : burn) th.join();
+  return r;
 }
 
 }  // namespace
@@ -78,17 +97,7 @@ TEST(deterministic_mode_reproducible) {
     const int threads = 2 + t % 3;
     const Run a = solve_det(m, threads, 1 + t);
     // Second run with the CPU contended by busy threads (other timings, same result).
-    std::atomic<bool> stop{false};
-    std::vector<std::thread> burn;
-    for (int k = 0; k < 2; ++k) {
-      burn.emplace_back([&stop] {
-        volatile double x = 1.0;
-        while (!stop.load(std::memory_order_relaxed)) x = x * 1.0000001 + 1e-9;
-      });
-    }
-    const Run b = solve_det(m, threads, 1 + t);
-    stop = true;
-    for (auto& th : burn) th.join();
+    const Run b = contended([&] { return solve_det(m, threads, 1 + t); });
     const Run c = solve_det(m, threads, 1 + t);
     CHECK(a.status == Status::Optimal);
     CHECK(a.status == b.status && a.status == c.status);
@@ -98,10 +107,43 @@ TEST(deterministic_mode_reproducible) {
     CHECK_EQ(a.iters, c.iters);
     CHECK_EQ(a.obj, b.obj);
     CHECK_EQ(a.obj, c.obj);
+    CHECK(a.work > 0);
+    CHECK_EQ(a.work, b.work);  // the work count is a function of the computation (core/work.hpp)
+    CHECK_EQ(a.work, c.work);
     multi += a.nodes > 300;  // ~350-1900 nodes on these seeds
     if (std::getenv("MILP_TEST_VERBOSE")) std::printf("  mkp %d: %lld nodes, %lld iterations\n", t, a.nodes, a.iters);
   }
   CHECK(multi >= 2);  // the tree search (rounds, jobs) was exercised
+}
+
+// SolverParams::work_limit: a deterministic search stops (IterationLimit) at the first round barrier past the limit,
+// at the same point in every run (also with the CPU contended), with 1 thread (the serial tree) as with several; the
+// opportunistic mode ignores the limit.
+TEST(deterministic_work_limit) {
+  std::mt19937 rng(2024);
+  const Model m = random_mkp(rng, 60, 3);
+  for (int threads : {1, 3}) {
+    const Run full = solve_det(m, threads, 2);
+    CHECK(full.status == Status::Optimal);
+    CHECK(full.nodes > 300);
+    const double limit = 0.5 * static_cast<double>(full.work);
+    const Run a = solve_det(m, threads, 2, limit);
+    const Run b = contended([&] { return solve_det(m, threads, 2, limit); });
+    CHECK(a.status == Status::IterationLimit);
+    CHECK(a.status == b.status);
+    CHECK_EQ(a.nodes, b.nodes);
+    CHECK_EQ(a.iters, b.iters);
+    CHECK_EQ(a.work, b.work);
+    CHECK_EQ(a.obj, b.obj);
+    CHECK_EQ(a.bound, b.bound);
+    CHECK(static_cast<double>(a.work) >= limit);
+    CHECK(a.nodes < full.nodes);
+    if (std::getenv("MILP_TEST_VERBOSE"))
+      std::printf("  %d threads: full %lld nodes, work %lld; limit %.0f: %lld nodes, work %lld\n", threads, full.nodes,
+                  full.work, limit, a.nodes, a.work);
+  }
+  const Run o = solve_det(m, 2, 2, 1.0, false);
+  CHECK(o.status == Status::Optimal);
 }
 
 namespace {
@@ -228,9 +270,14 @@ TEST(memory_limit_drains_tree) {
   static const long long cap = std::getenv("MILP_TEST_MEMCAP") ? std::atoll(std::getenv("MILP_TEST_MEMCAP")) : 0;
   static const int seeds = std::getenv("MILP_TEST_MEMSEEDS") ? std::atoi(std::getenv("MILP_TEST_MEMSEEDS")) : 6;
   {
-    std::mt19937 rng(8);  // ~1300-1700 nodes (80 KB: the compact queue fits the tree in 100 KB with some cut settings)
+    // ~7000 nodes without the cap, 8000-26000 with it. The cap leaves the drain room: between the
+    // drain threshold (75%) and the stop (95%) fit ~250 open nodes of ~160 B, far more than a few
+    // plunges add before they prune. Measured (T-0037): every run proves the optimum from 75 KB to
+    // 400 KB, with the cut switches of check_cuts_valid set too; the first failures at 50 KB (the
+    // old instance, mkp 90 x 4 at 80 KB, had ~80 nodes of room and failed at 65, 72 and 75 KB).
+    std::mt19937 rng(8);
     int g = 0;
-    const int d = check_memory_case("mkp", random_mkp(rng, 90, 4), cap > 0 ? cap : 80000, seeds, &g);
+    const int d = check_memory_case("mkp", random_mkp(rng, 100, 4), cap > 0 ? cap : 200000, seeds, &g);
     CHECK(d >= 1 + seeds);  // the cap binds
     if (cap == 0 && !std::getenv("MILP_TEST_MEMCASE")) CHECK(g >= seeds);
   }

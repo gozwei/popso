@@ -34,6 +34,8 @@ import time
 from pathlib import Path
 
 BENCH = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BENCH))
+from lib.solu import apply_corrections  # noqa: E402
 
 
 def known_optima() -> dict:
@@ -42,7 +44,10 @@ def known_optima() -> dict:
         p = BENCH / "reference" / f
         if not p.exists():
             continue
-        for n, e in json.loads(p.read_text()).get("instances", {}).items():
+        inst = json.loads(p.read_text()).get("instances", {})
+        if f == "miplib_solu.json":
+            apply_corrections(inst)  # benchmarks/miplib/solu_corrections.txt
+        for n, e in inst.items():
             z = e.get("objective")
             if e.get("status") == "optimal" and z is not None and n not in out:
                 out[n] = float(z)

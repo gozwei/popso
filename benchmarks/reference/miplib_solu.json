@@ -113,9 +113,9 @@
     "time": 30.94,
     "time_limit": 300
    },
-   "note": "Official .solu 6741.38002 is only reached by violating integrality/bounds by up to 8.2e-7 on 7 variables (inside a 1e-6 tolerance). With integrality enforced at 1e-6, HiGHS 1.15 and SCIP 10 and ours all prove 6742.200024; that value is used as the reference (2026-11-02).",
+   "gz_bytes": 30533,
    "solu_official": 6741.38002393972,
-   "gz_bytes": 30533
+   "note": "Since 2026-11-02. The official 6741.38002393972 is only reached by violating integrality or bounds by up to 8.2e-7 on 7 variables (inside a 1e-6 tolerance). With integrality enforced at 1e-6, HiGHS 1.15, SCIP 10 and popso all prove 6742.200024."
   },
   "blp-ar98": {
    "status": "optimal",

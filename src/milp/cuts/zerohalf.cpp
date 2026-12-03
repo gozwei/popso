@@ -58,6 +58,15 @@ class ZeroHalfSeparator : public Separator {
 
  private:
   void build(const MipProblem& p);
+  // Integer columns, and with MILP_ZH_IMPLINT=1 (off) implied integers with integral bounds (integral in some
+  // optimal solution, as the c-MIR and Gomory separators treat them).
+  static bool intcol(const MipProblem& p, Index j) {
+    if (p.is_int[j]) return true;
+    static const bool implied = [] { const char* v = std::getenv("MILP_ZH_IMPLINT"); return v && *v && *v != '0'; }();
+    if (!implied || !p.is_implied_int(j)) return false;
+    auto ib = [](double b) { return !is_finite(b) || b == std::round(b); };
+    return ib(p.col_lb[j]) && ib(p.col_ub[j]);
+  }
   bool built_ = false;
   SparseMatrix R_;  // row-wise problem matrix
   std::vector<RowSide> sides_;
@@ -71,7 +80,7 @@ void ZeroHalfSeparator::build(const MipProblem& p) {
     const Index rb = R_.begin(i), re = R_.end(i);
     if (re == rb) continue;
     bool has_int = false;
-    for (Index k = rb; k < re; ++k) has_int |= p.is_int[R_.index[k]] != 0;
+    for (Index k = rb; k < re; ++k) has_int |= intcol(p, R_.index[k]);
     if (!has_int) continue;
     const bool eq = p.row_lb[i] == p.row_ub[i];
     for (double sign : {1.0, -1.0}) {
@@ -83,7 +92,7 @@ void ZeroHalfSeparator::build(const MipProblem& p) {
       bool ok = true;
       for (Index k = rb; k < re && ok; ++k) {
         const Index j = R_.index[k];
-        if (p.is_int[j]) continue;
+        if (intcol(p, j)) continue;
         const double a = sign * R_.value[k];
         const double bnd = a > 0 ? p.col_lb[j] : p.col_ub[j];
         ok = is_finite(bnd);
@@ -94,7 +103,7 @@ void ZeroHalfSeparator::build(const MipProblem& p) {
         bool good = integral(s * rhs);
         for (Index k = rb; k < re && good; ++k) {
           const Index j = R_.index[k];
-          if (!p.is_int[j]) continue;
+          if (!intcol(p, j)) continue;
           const double v = s * R_.value[k];
           good = integral(v) && std::abs(v) <= kMaxInt;
         }
@@ -136,15 +145,82 @@ void sym_diff(const std::vector<Index>& a, const std::vector<Index>& b, std::vec
 void ZeroHalfSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   const MipProblem& p = ctx.p;
   if (!built_) build(p);
-  if (sides_.empty()) return;
   const Index n = p.num_cols();
   const double* x = ctx.x;
+
+  // MILP_ZH_CUTROWS=1 (off): the cut rows of the LP are row sides too, so that a cut can build on the cuts of
+  // earlier rounds (with the problem's rows alone every cut has rank 1 and the loop stalls after a round:
+  // net12, 70.27 -> 70.61 where the private reference's zero-half cuts alone climb pass after pass to 110).
+  // Each as the problem rows: continuous columns at the bound that relaxes the row, integral after a small
+  // scale. Their integer coefficients are kept here (xidx / xval, already scaled and rounded).
+  static const bool cut_rows = [] { const char* v = std::getenv("MILP_ZH_CUTROWS"); return v && *v && *v != '0'; }();
+  std::vector<Index> xstart{0}, xidx;
+  std::vector<double> xval, xrhs;
+  if (cut_rows) {
+    const DualSimplex& lp = ctx.lp;
+    const SparseMatrix& At = lp.scaled_row_matrix();
+    for (Index i = ctx.num_problem_rows; i < lp.num_rows(); ++i) {
+      const double us = lp.row_unscale(i);
+      const Index rb = At.begin(i), re = At.end(i);
+      for (double sign : {1.0, -1.0}) {
+        // The row's sides from its logical's bounds: s = -a x in [-ub, -lb] (scaled by the row's scale).
+        const double side = sign > 0 ? -lp.col_lower(n + i) * us : lp.col_upper(n + i) * us;
+        if (!is_finite(side)) continue;
+        double rhs = side;
+        bool ok = true, has_int = false;
+        for (Index k = rb; k < re && ok; ++k) {
+          const Index j = At.index[k];
+          if (intcol(p, j)) {
+            has_int = true;
+            continue;
+          }
+          const double a = sign * At.value[k] * us;
+          const double bnd = a > 0 ? p.col_lb[j] : p.col_ub[j];
+          ok = is_finite(bnd);
+          rhs -= a * bnd;
+        }
+        if (!ok || !has_int || std::abs(rhs) > kMaxInt) continue;
+        for (int sc = 1; sc <= kMaxScale; ++sc) {
+          bool good = integral(sc * rhs);
+          for (Index k = rb; k < re && good; ++k) {
+            if (!intcol(p, At.index[k])) continue;
+            const double v = sc * At.value[k] * us;
+            good = integral(v) && std::abs(v) <= kMaxInt;
+          }
+          if (!good) continue;
+          for (Index k = rb; k < re; ++k) {
+            if (!intcol(p, At.index[k])) continue;
+            xidx.push_back(At.index[k]);
+            xval.push_back(std::round(sc * sign * At.value[k] * us));
+          }
+          xstart.push_back(static_cast<Index>(xidx.size()));
+          xrhs.push_back(std::round(sc * rhs));
+          break;
+        }
+      }
+    }
+  }
+  const Index ns0 = static_cast<Index>(sides_.size()), ns = ns0 + static_cast<Index>(xrhs.size());
+  if (ns == 0) return;
+  auto side_rhs = [&](Index s) { return s < ns0 ? sides_[s].rhs : xrhs[s - ns0]; };
+  // fn(j, a) for the integer columns of side s with their integral coefficients.
+  auto for_side = [&](Index s, auto&& fn) {
+    if (s < ns0) {
+      const RowSide& rs = sides_[s];
+      for (Index k = R_.begin(rs.row); k < R_.end(rs.row); ++k) {
+        const Index j = R_.index[k];
+        if (intcol(p, j)) fn(j, std::round(rs.scale * rs.sign * R_.value[k]));
+      }
+    } else {
+      for (Index k = xstart[s - ns0]; k < xstart[s - ns0 + 1]; ++k) fn(xidx[k], xval[k]);
+    }
+  };
 
   // Complementation: bound used per integer column (0: lower, 1: upper, -1: none) and d_j.
   std::vector<signed char> comp(n, -1);
   std::vector<double> d(n, 0.0);
   for (Index j = 0; j < n; ++j) {
-    if (!p.is_int[j]) continue;
+    if (!intcol(p, j)) continue;
     const bool fl = is_finite(p.col_lb[j]) && std::abs(p.col_lb[j]) <= kMaxInt;
     const bool fu = is_finite(p.col_ub[j]) && std::abs(p.col_ub[j]) <= kMaxInt;
     if (fl && (!fu || x[j] - p.col_lb[j] <= p.col_ub[j] - x[j])) {
@@ -159,7 +235,7 @@ void ZeroHalfSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) 
   {
     std::vector<Index> order;
     for (Index j = 0; j < n; ++j) {
-      if (comp[j] >= 0 ? d[j] > kZero : p.is_int[j] != 0) order.push_back(j);
+      if (comp[j] >= 0 ? d[j] > kZero : intcol(p, j)) order.push_back(j);
     }
     // Columns without a bound are kept with "infinite" weight (their odd sums cannot be rounded).
     std::stable_sort(order.begin(), order.end(), [&](Index a, Index b) {
@@ -175,26 +251,23 @@ void ZeroHalfSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) 
 
   // Mod-2 rows of the row sides with slack below the limit.
   std::vector<Mod2Row> rows;
-  for (Index s = 0; s < static_cast<Index>(sides_.size()); ++s) {
-    const RowSide& rs = sides_[s];
-    double act = 0.0, parity_rhs = rs.rhs;
+  for (Index s = 0; s < ns; ++s) {
+    const double srhs = side_rhs(s);
+    double act = 0.0, parity_rhs = srhs;
     Mod2Row r;
     bool ok = true;
-    for (Index k = R_.begin(rs.row); k < R_.end(rs.row) && ok; ++k) {
-      const Index j = R_.index[k];
-      if (!p.is_int[j]) continue;
-      const double a = std::round(rs.scale * rs.sign * R_.value[k]);
+    for_side(s, [&](Index j, double a) {
       act += a * x[j];
       if (comp[j] >= 0) {
         const double bnd = comp[j] == 0 ? p.col_lb[j] : p.col_ub[j];
         const double t = a * bnd;
-        ok = std::abs(t) <= kMaxInt;
+        ok = ok && std::abs(t) <= kMaxInt;
         parity_rhs -= t;
       }
       if (std::fmod(std::abs(a), 2.0) == 1.0 && sys_col[j] >= 0) r.cols.push_back(sys_col[j]);
-    }
+    });
     if (!ok) continue;
-    r.slack = std::max(0.0, rs.rhs - act);
+    r.slack = std::max(0.0, srhs - act);
     if (r.slack >= kMaxWeight) continue;
     r.odd = std::fmod(std::abs(parity_rhs), 2.0) == 1.0;
     if (r.cols.empty() && !r.odd) continue;
@@ -309,14 +382,11 @@ void ZeroHalfSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) 
     touched.clear();
     double rhs = 0.0;
     for (Index s : comb) {
-      const RowSide& rs = sides_[s];
-      rhs += rs.rhs;
-      for (Index k = R_.begin(rs.row); k < R_.end(rs.row); ++k) {
-        const Index j = R_.index[k];
-        if (!p.is_int[j]) continue;
+      rhs += side_rhs(s);
+      for_side(s, [&](Index j, double a) {
         if (!mark[j]) mark[j] = 1, touched.push_back(j);
-        coef[j] += std::round(rs.scale * rs.sign * R_.value[k]);
-      }
+        coef[j] += a;
+      });
     }
     // Complement, check the parity, halve and round down, complement back.
     bool ok = true;

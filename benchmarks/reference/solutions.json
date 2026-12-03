@@ -592,6 +592,27 @@
      "scip": "10.0",
      "pyscipopt": "6.3.0"
     }
+   },
+   {
+    "date": "2026-12-01",
+    "time_limit": 300.0,
+    "threads": 1,
+    "jobs": 3,
+    "mem_limit_mb": 2048,
+    "solvers": [
+     "highs",
+     "scip"
+    ],
+    "instances": 85,
+    "versions": {
+     "python": "3.12.7",
+     "platform": "macOS-27.2.1-arm64-arm-64bit",
+     "machine": "arm64",
+     "highs": "1.15.1",
+     "scip": "10.0",
+     "pyscipopt": "6.3.0"
+    },
+    "resume": true
    }
   ]
  },
@@ -26110,6 +26131,4836 @@
      "peak_rss_mb": 546.6
     }
    }
+  },
+  "binpack_fast_15": {
+   "file": "benchmarks/instances/fast/binpack_fast_15.mps.gz",
+   "num_vars": 656,
+   "num_cons": 71,
+   "num_nonzeros": 1326,
+   "num_integers": 656,
+   "num_binaries": 656,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 15.0,
+   "bound": 15.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 15.0,
+     "bound": 15.0,
+     "time": 51.53267787513323,
+     "raw_status": "optimal",
+     "nodes": 53548,
+     "verify": {
+      "feasible": true,
+      "objective": 15.0,
+      "max_viol": 5.551115123125783e-17,
+      "worst": "var x30_4=-5.551115123125783e-17 < lb 0.0"
+     },
+     "peak_rss_mb": 205.0
+    },
+    "highs": {
+     "status": "timelimit",
+     "objective": 16.0,
+     "bound": 15.0,
+     "time": 300.02070408291183,
+     "raw_status": "Time limit reached",
+     "nodes": 268682,
+     "verify": {
+      "feasible": true,
+      "objective": 16.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 414.6
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "binpack_fast_16": {
+   "file": "benchmarks/instances/fast/binpack_fast_16.mps.gz",
+   "num_vars": 656,
+   "num_cons": 71,
+   "num_nonzeros": 1326,
+   "num_integers": 656,
+   "num_binaries": 656,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 15.0,
+   "bound": 15.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 15.0,
+     "bound": 15.0,
+     "time": 1.77206604112871,
+     "raw_status": "Optimal",
+     "nodes": 1131,
+     "verify": {
+      "feasible": true,
+      "objective": 15.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 76.2
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 15.0,
+     "bound": 15.0,
+     "time": 3.6388784169685096,
+     "raw_status": "optimal",
+     "nodes": 5065,
+     "verify": {
+      "feasible": true,
+      "objective": 15.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 185.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "binpack_fast_24": {
+   "file": "benchmarks/instances/fast/binpack_fast_24.mps.gz",
+   "num_vars": 779,
+   "num_cons": 77,
+   "num_nonzeros": 1575,
+   "num_integers": 779,
+   "num_binaries": 779,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 18.0,
+   "bound": 18.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 18.0,
+     "bound": 18.0,
+     "time": 8.124422417022288,
+     "raw_status": "Optimal",
+     "nodes": 4689,
+     "verify": {
+      "feasible": true,
+      "objective": 18.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 119.5
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 18.0,
+     "bound": 18.0,
+     "time": 192.20409229188226,
+     "raw_status": "optimal",
+     "nodes": 167635,
+     "verify": {
+      "feasible": true,
+      "objective": 18.0,
+      "max_viol": 3.3306690738754696e-16,
+      "worst": "row assign31 activity 0.9999999999999999 < 1.0"
+     },
+     "peak_rss_mb": 278.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "binpack_fast_36": {
+   "file": "benchmarks/instances/fast/binpack_fast_36.mps.gz",
+   "num_vars": 697,
+   "num_cons": 73,
+   "num_nonzeros": 1409,
+   "num_integers": 697,
+   "num_binaries": 697,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 16.0,
+   "bound": 16.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 16.0,
+     "bound": 16.0,
+     "time": 7.219855041941628,
+     "raw_status": "Optimal",
+     "nodes": 4674,
+     "verify": {
+      "feasible": true,
+      "objective": 16.0,
+      "max_viol": 5.773159728050814e-15,
+      "worst": "row assign16 activity 0.9999999999999967 < 1.0"
+     },
+     "peak_rss_mb": 74.2
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 16.0,
+     "bound": 16.0,
+     "time": 29.76381124998443,
+     "raw_status": "optimal",
+     "nodes": 43001,
+     "verify": {
+      "feasible": true,
+      "objective": 16.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 162.2
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "binpack_fast_39": {
+   "file": "benchmarks/instances/fast/binpack_fast_39.mps.gz",
+   "num_vars": 656,
+   "num_cons": 71,
+   "num_nonzeros": 1326,
+   "num_integers": 656,
+   "num_binaries": 656,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 16.0,
+   "bound": 16.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 16.0,
+     "bound": 16.0,
+     "time": 4.673612999962643,
+     "raw_status": "Optimal",
+     "nodes": 2597,
+     "verify": {
+      "feasible": true,
+      "objective": 16.0,
+      "max_viol": 2.1529444893531036e-12,
+      "worst": "row cap12 activity 2.1529444893531036e-12 > 0.0"
+     },
+     "peak_rss_mb": 92.1
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 16.0,
+     "bound": 16.0,
+     "time": 5.6620311660226434,
+     "raw_status": "optimal",
+     "nodes": 5726,
+     "verify": {
+      "feasible": true,
+      "objective": 16.0,
+      "max_viol": 2.220446049250313e-16,
+      "worst": "var x23_1=1.0000000000000002 > ub 1.0"
+     },
+     "peak_rss_mb": 176.0
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "cflp_fast_2": {
+   "file": "benchmarks/instances/fast/cflp_fast_2.mps.gz",
+   "num_vars": 2430,
+   "num_cons": 2510,
+   "num_nonzeros": 9630,
+   "num_integers": 2430,
+   "num_binaries": 2430,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 13793.120000000004,
+   "bound": 13793.120000000004,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 13793.120000000004,
+     "bound": 13793.120000000004,
+     "time": 20.550088624935597,
+     "raw_status": "Optimal",
+     "nodes": 1927,
+     "verify": {
+      "feasible": true,
+      "objective": 13793.120000000004,
+      "max_viol": 2.873257187729905e-13,
+      "worst": "var x21_62=-2.873257187729905e-13 < lb 0.0"
+     },
+     "peak_rss_mb": 307.8
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 13793.119999999997,
+     "bound": 13793.119999999997,
+     "time": 39.52493512490764,
+     "raw_status": "optimal",
+     "nodes": 2953,
+     "verify": {
+      "feasible": true,
+      "objective": 13793.12,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 183.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "cflp_fast_3": {
+   "file": "benchmarks/instances/fast/cflp_fast_3.mps.gz",
+   "num_vars": 2430,
+   "num_cons": 2510,
+   "num_nonzeros": 9630,
+   "num_integers": 2430,
+   "num_binaries": 2430,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 14474.829999999998,
+   "bound": 14474.829999999998,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 14474.829999999998,
+     "bound": 14474.829999999998,
+     "time": 34.99872250016779,
+     "raw_status": "Optimal",
+     "nodes": 6202,
+     "verify": {
+      "feasible": true,
+      "objective": 14474.829999999998,
+      "max_viol": 3.064215547965432e-14,
+      "worst": "var x29_27=1.0000000000000306 > ub 1.0"
+     },
+     "peak_rss_mb": 505.7
+    },
+    "scip": {
+     "status": "timelimit",
+     "objective": 14686.220000000001,
+     "bound": 14280.658241626114,
+     "time": 300.0004657090176,
+     "raw_status": "timelimit",
+     "nodes": 22876,
+     "verify": {
+      "feasible": true,
+      "objective": 14686.22,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 212.3
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "cflp_fast_4": {
+   "file": "benchmarks/instances/fast/cflp_fast_4.mps.gz",
+   "num_vars": 2430,
+   "num_cons": 2510,
+   "num_nonzeros": 9630,
+   "num_integers": 2430,
+   "num_binaries": 2430,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 13959.82,
+   "bound": 13959.82,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 13959.82,
+     "bound": 13959.82,
+     "time": 3.2521272089798003,
+     "raw_status": "Optimal",
+     "nodes": 39,
+     "verify": {
+      "feasible": true,
+      "objective": 13959.82,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 135.0
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 13959.82,
+     "bound": 13959.82,
+     "time": 17.49636320816353,
+     "raw_status": "optimal",
+     "nodes": 1250,
+     "verify": {
+      "feasible": true,
+      "objective": 13959.82,
+      "max_viol": 9.570660383142757e-15,
+      "worst": "row cap19 activity 9.550607566145888e-15 > 0.0"
+     },
+     "peak_rss_mb": 137.9
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "cflp_fast_5": {
+   "file": "benchmarks/instances/fast/cflp_fast_5.mps.gz",
+   "num_vars": 2430,
+   "num_cons": 2510,
+   "num_nonzeros": 9630,
+   "num_integers": 2430,
+   "num_binaries": 2430,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 14463.02000000008,
+   "bound": 14463.02000000008,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 14463.02000000008,
+     "bound": 14463.02000000008,
+     "time": 12.210529749980196,
+     "raw_status": "Optimal",
+     "nodes": 1389,
+     "verify": {
+      "feasible": true,
+      "objective": 14463.02000000008,
+      "max_viol": 8.920864047468058e-12,
+      "worst": "var x2_58=1.0000000000089209 > ub 1.0"
+     },
+     "peak_rss_mb": 214.3
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 14463.02,
+     "bound": 14463.02,
+     "time": 38.28322329209186,
+     "raw_status": "optimal",
+     "nodes": 3666,
+     "verify": {
+      "feasible": true,
+      "objective": 14463.02,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 163.5
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "cflp_fast_6": {
+   "file": "benchmarks/instances/fast/cflp_fast_6.mps.gz",
+   "num_vars": 2430,
+   "num_cons": 2510,
+   "num_nonzeros": 9630,
+   "num_integers": 2430,
+   "num_binaries": 2430,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 14500.87,
+   "bound": 14500.87,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 14500.87,
+     "bound": 14500.87,
+     "time": 13.649652916938066,
+     "raw_status": "Optimal",
+     "nodes": 1560,
+     "verify": {
+      "feasible": true,
+      "objective": 14500.87,
+      "max_viol": 3.552713678800501e-15,
+      "worst": "row cap24 activity 3.552713678800501e-15 > 0.0"
+     },
+     "peak_rss_mb": 228.0
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 14500.87,
+     "bound": 14500.87,
+     "time": 22.045840499922633,
+     "raw_status": "optimal",
+     "nodes": 447,
+     "verify": {
+      "feasible": true,
+      "objective": 14500.869999999999,
+      "max_viol": 2.1005419625907962e-13,
+      "worst": "row cap9 activity 2.1005419625907962e-13 > 0.0"
+     },
+     "peak_rss_mb": 297.5
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "cvrp_fast_10": {
+   "file": "benchmarks/instances/fast/cvrp_fast_10.mps.gz",
+   "num_vars": 143,
+   "num_cons": 133,
+   "num_nonzeros": 594,
+   "num_integers": 132,
+   "num_binaries": 132,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 418.9999999999997,
+   "bound": 418.9999999999997,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 419.0,
+     "bound": 419.0,
+     "time": 55.91302066692151,
+     "raw_status": "optimal",
+     "nodes": 291793,
+     "verify": {
+      "feasible": true,
+      "objective": 419.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 128.7
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 418.9999999999997,
+     "bound": 418.9999999999997,
+     "time": 92.08701599994674,
+     "raw_status": "Optimal",
+     "nodes": 303728,
+     "verify": {
+      "feasible": true,
+      "objective": 418.9999999999997,
+      "max_viol": 5.10702591327572e-15,
+      "worst": "row in10 activity 0.9999999999999988 < 1.0"
+     },
+     "peak_rss_mb": 92.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "cvrp_fast_13": {
+   "file": "benchmarks/instances/fast/cvrp_fast_13.mps.gz",
+   "num_vars": 143,
+   "num_cons": 133,
+   "num_nonzeros": 594,
+   "num_integers": 132,
+   "num_binaries": 132,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 381.99999999999983,
+   "bound": 381.99999999999983,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 381.99999999999983,
+     "bound": 381.99999999999983,
+     "time": 27.28531916695647,
+     "raw_status": "Optimal",
+     "nodes": 74978,
+     "verify": {
+      "feasible": true,
+      "objective": 381.99999999999983,
+      "max_viol": 3.343730521224001e-15,
+      "worst": "row load1_9 activity 17.000000000000057 > 17.0"
+     },
+     "peak_rss_mb": 113.5
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 382.0,
+     "bound": 382.0,
+     "time": 15.704676124965772,
+     "raw_status": "optimal",
+     "nodes": 40375,
+     "verify": {
+      "feasible": true,
+      "objective": 382.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 95.7
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "cvrp_fast_15": {
+   "file": "benchmarks/instances/fast/cvrp_fast_15.mps.gz",
+   "num_vars": 143,
+   "num_cons": 133,
+   "num_nonzeros": 594,
+   "num_integers": 132,
+   "num_binaries": 132,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 373.99999999999966,
+   "bound": 373.99999999999966,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 374.0,
+     "bound": 374.0,
+     "time": 14.837326040957123,
+     "raw_status": "optimal",
+     "nodes": 43331,
+     "verify": {
+      "feasible": true,
+      "objective": 374.0,
+      "max_viol": 5.921189464667501e-16,
+      "worst": "var u3=5.9999999999999964 < lb 6.0"
+     },
+     "peak_rss_mb": 78.0
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 373.99999999999966,
+     "bound": 373.99999999999966,
+     "time": 69.00462783291005,
+     "raw_status": "Optimal",
+     "nodes": 155183,
+     "verify": {
+      "feasible": true,
+      "objective": 373.99999999999966,
+      "max_viol": 1.0539717247108153e-14,
+      "worst": "row load10_7 activity 30.000000000000316 > 30.0"
+     },
+     "peak_rss_mb": 102.9
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "cvrp_fast_6": {
+   "file": "benchmarks/instances/fast/cvrp_fast_6.mps.gz",
+   "num_vars": 143,
+   "num_cons": 133,
+   "num_nonzeros": 594,
+   "num_integers": 132,
+   "num_binaries": 132,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 433.99999999999994,
+   "bound": 433.99999999999994,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 433.99999999999994,
+     "bound": 433.99999999999994,
+     "time": 16.289442457957193,
+     "raw_status": "Optimal",
+     "nodes": 48596,
+     "verify": {
+      "feasible": true,
+      "objective": 433.99999999999994,
+      "max_viol": 7.894919286223335e-16,
+      "worst": "var u9=8.999999999999993 < lb 9.0"
+     },
+     "peak_rss_mb": 72.8
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 434.0,
+     "bound": 434.0,
+     "time": 14.229445499833673,
+     "raw_status": "optimal",
+     "nodes": 35714,
+     "verify": {
+      "feasible": true,
+      "objective": 434.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 73.5
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "cvrp_fast_8": {
+   "file": "benchmarks/instances/fast/cvrp_fast_8.mps.gz",
+   "num_vars": 143,
+   "num_cons": 133,
+   "num_nonzeros": 594,
+   "num_integers": 132,
+   "num_binaries": 132,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 432.99999999999994,
+   "bound": 432.99999999999994,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 432.99999999999994,
+     "bound": 432.99999999999994,
+     "time": 39.992037624819204,
+     "raw_status": "Optimal",
+     "nodes": 88907,
+     "verify": {
+      "feasible": true,
+      "objective": 432.99999999999994,
+      "max_viol": 8.881784197001252e-16,
+      "worst": "row load10_2 activity 32.00000000000003 > 32.0"
+     },
+     "peak_rss_mb": 64.9
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 433.0,
+     "bound": 433.0,
+     "time": 29.9653494998347,
+     "raw_status": "optimal",
+     "nodes": 82099,
+     "verify": {
+      "feasible": true,
+      "objective": 433.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 89.4
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "gap_fast_2": {
+   "file": "benchmarks/instances/fast/gap_fast_2.mps.gz",
+   "num_vars": 315,
+   "num_cons": 52,
+   "num_nonzeros": 630,
+   "num_integers": 315,
+   "num_binaries": 315,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 2885.9999999963893,
+   "bound": 2885.9999999963893,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 2886.0,
+     "bound": 2886.0,
+     "time": 50.5605072081089,
+     "raw_status": "optimal",
+     "nodes": 34405,
+     "verify": {
+      "feasible": true,
+      "objective": 2886.0,
+      "max_viol": 1.687538997430238e-14,
+      "worst": "var x4_44=-1.687538997430238e-14 < lb 0.0"
+     },
+     "peak_rss_mb": 284.4
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 2885.9999999963893,
+     "bound": 2885.9999999963893,
+     "time": 91.18333495897241,
+     "raw_status": "Optimal",
+     "nodes": 69992,
+     "verify": {
+      "feasible": true,
+      "objective": 2885.9999999963893,
+      "max_viol": 5.7791440521981485e-09,
+      "worst": "var x5_26=1.000000005779144 > ub 1.0"
+     },
+     "peak_rss_mb": 230.0
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "gap_fast_3": {
+   "file": "benchmarks/instances/fast/gap_fast_3.mps.gz",
+   "num_vars": 315,
+   "num_cons": 52,
+   "num_nonzeros": 630,
+   "num_integers": 315,
+   "num_binaries": 315,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 2894.9999999999986,
+   "bound": 2894.9999999999986,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 2894.9999999999986,
+     "bound": 2894.9999999999986,
+     "time": 40.857467791065574,
+     "raw_status": "Optimal",
+     "nodes": 27523,
+     "verify": {
+      "feasible": true,
+      "objective": 2894.9999999999986,
+      "max_viol": 2.779998453661392e-13,
+      "worst": "var x5_15=1.000000000000278 > ub 1.0"
+     },
+     "peak_rss_mb": 231.5
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 2895.0,
+     "bound": 2895.0,
+     "time": 21.679621666204184,
+     "raw_status": "optimal",
+     "nodes": 17882,
+     "verify": {
+      "feasible": true,
+      "objective": 2895.0,
+      "max_viol": 4.3298697960381105e-15,
+      "worst": "var x1_6=-1.4432899320127035e-15 < lb 0.0"
+     },
+     "peak_rss_mb": 209.4
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "gap_fast_4": {
+   "file": "benchmarks/instances/fast/gap_fast_4.mps.gz",
+   "num_vars": 315,
+   "num_cons": 52,
+   "num_nonzeros": 630,
+   "num_integers": 315,
+   "num_binaries": 315,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 2925.0,
+   "bound": 2925.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 2925.0,
+     "bound": 2925.0,
+     "time": 22.471206666901708,
+     "raw_status": "optimal",
+     "nodes": 13305,
+     "verify": {
+      "feasible": true,
+      "objective": 2925.0,
+      "max_viol": 5.773159728050814e-14,
+      "worst": "var x1_25=1.0000000000000577 > ub 1.0"
+     },
+     "peak_rss_mb": 235.9
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 2925.0,
+     "bound": 2925.0,
+     "time": 93.74674054211937,
+     "raw_status": "Optimal",
+     "nodes": 79290,
+     "verify": {
+      "feasible": true,
+      "objective": 2925.0,
+      "max_viol": 8.859579736508749e-14,
+      "worst": "var x1_21=-8.859579736508749e-14 < lb 0.0"
+     },
+     "peak_rss_mb": 245.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "gap_fast_7": {
+   "file": "benchmarks/instances/fast/gap_fast_7.mps.gz",
+   "num_vars": 315,
+   "num_cons": 52,
+   "num_nonzeros": 630,
+   "num_integers": 315,
+   "num_binaries": 315,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 2851.999999999956,
+   "bound": 2851.999999999956,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 2852.0,
+     "bound": 2852.0,
+     "time": 57.52286145812832,
+     "raw_status": "optimal",
+     "nodes": 37250,
+     "verify": {
+      "feasible": true,
+      "objective": 2852.0,
+      "max_viol": 1.4432899320127035e-15,
+      "worst": "row job4 activity 1.000000000000001 > 1.0"
+     },
+     "peak_rss_mb": 266.0
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 2851.999999999956,
+     "bound": 2851.999999999956,
+     "time": 76.83134295907803,
+     "raw_status": "Optimal",
+     "nodes": 52796,
+     "verify": {
+      "feasible": true,
+      "objective": 2851.999999999956,
+      "max_viol": 1.499356194756274e-12,
+      "worst": "var x3_19=1.0000000000010734 > ub 1.0"
+     },
+     "peak_rss_mb": 254.6
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "gap_fast_8": {
+   "file": "benchmarks/instances/fast/gap_fast_8.mps.gz",
+   "num_vars": 315,
+   "num_cons": 52,
+   "num_nonzeros": 630,
+   "num_integers": 315,
+   "num_binaries": 315,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 2828.999999999998,
+   "bound": 2828.999999999998,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 2829.0000000000005,
+     "bound": 2829.0000000000005,
+     "time": 21.550520166987553,
+     "raw_status": "optimal",
+     "nodes": 17006,
+     "verify": {
+      "feasible": true,
+      "objective": 2829.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 242.5
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 2828.999999999998,
+     "bound": 2828.999999999998,
+     "time": 28.72663583420217,
+     "raw_status": "Optimal",
+     "nodes": 18547,
+     "verify": {
+      "feasible": true,
+      "objective": 2828.999999999998,
+      "max_viol": 2.786659791809143e-14,
+      "worst": "var x1_9=-1.120708464302172e-14 < lb 0.0"
+     },
+     "peak_rss_mb": 181.4
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "indsched_fast_10": {
+   "file": "benchmarks/instances/fast/indsched_fast_10.mps.gz",
+   "num_vars": 105,
+   "num_cons": 0,
+   "num_nonzeros": 0,
+   "num_integers": 91,
+   "num_binaries": 91,
+   "sense": "min",
+   "num_indicators": 182,
+   "status": "optimal",
+   "objective": 2349.0,
+   "bound": 2349.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 2349.0,
+     "bound": 2349.0,
+     "time": 5.1269282088615,
+     "raw_status": "optimal",
+     "nodes": 2769,
+     "verify": {
+      "feasible": true,
+      "objective": 2349.0,
+      "max_viol": 8.548717289613705e-15,
+      "worst": "indicator a3_10 activity -0.9999999999999929 outside [-inf, -1.0]"
+     },
+     "peak_rss_mb": 83.0
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "indsched_fast_11": {
+   "file": "benchmarks/instances/fast/indsched_fast_11.mps.gz",
+   "num_vars": 105,
+   "num_cons": 0,
+   "num_nonzeros": 0,
+   "num_integers": 91,
+   "num_binaries": 91,
+   "sense": "min",
+   "num_indicators": 182,
+   "status": "optimal",
+   "objective": 6180.0,
+   "bound": 6180.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 6180.0,
+     "bound": 6180.0,
+     "time": 62.973464666865766,
+     "raw_status": "optimal",
+     "nodes": 271010,
+     "verify": {
+      "feasible": true,
+      "objective": 6180.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 489.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "indsched_fast_12": {
+   "file": "benchmarks/instances/fast/indsched_fast_12.mps.gz",
+   "num_vars": 105,
+   "num_cons": 0,
+   "num_nonzeros": 0,
+   "num_integers": 91,
+   "num_binaries": 91,
+   "sense": "min",
+   "num_indicators": 182,
+   "status": "optimal",
+   "objective": 4719.0,
+   "bound": 4719.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 4719.0,
+     "bound": 4719.0,
+     "time": 18.949847916839644,
+     "raw_status": "optimal",
+     "nodes": 75977,
+     "verify": {
+      "feasible": true,
+      "objective": 4719.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 203.0
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "indsched_fast_13": {
+   "file": "benchmarks/instances/fast/indsched_fast_13.mps.gz",
+   "num_vars": 105,
+   "num_cons": 0,
+   "num_nonzeros": 0,
+   "num_integers": 91,
+   "num_binaries": 91,
+   "sense": "min",
+   "num_indicators": 182,
+   "status": "optimal",
+   "objective": 5541.000000000011,
+   "bound": 5541.000000000011,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 5541.000000000011,
+     "bound": 5541.000000000011,
+     "time": 7.361555916955695,
+     "raw_status": "optimal",
+     "nodes": 33171,
+     "verify": {
+      "feasible": true,
+      "objective": 5541.000000000011,
+      "max_viol": 1.578983857244667e-15,
+      "worst": "indicator b9_11 activity -17.99999999999997 outside [-inf, -18.0]"
+     },
+     "peak_rss_mb": 159.5
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "indsched_fast_16": {
+   "file": "benchmarks/instances/fast/indsched_fast_16.mps.gz",
+   "num_vars": 105,
+   "num_cons": 0,
+   "num_nonzeros": 0,
+   "num_integers": 91,
+   "num_binaries": 91,
+   "sense": "min",
+   "num_indicators": 182,
+   "status": "optimal",
+   "objective": 3016.000000000001,
+   "bound": 3016.000000000001,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 3016.000000000001,
+     "bound": 3016.000000000001,
+     "time": 46.85187150002457,
+     "raw_status": "optimal",
+     "nodes": 224882,
+     "verify": {
+      "feasible": true,
+      "objective": 3016.000000000001,
+      "max_viol": 1.0658141036401503e-14,
+      "worst": "indicator b0_12 activity -7.999999999999915 outside [-inf, -8.0]"
+     },
+     "peak_rss_mb": 454.2
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "jobshop_fast_2": {
+   "file": "benchmarks/instances/fast/jobshop_fast_2.mps.gz",
+   "num_vars": 289,
+   "num_cons": 512,
+   "num_nonzeros": 1472,
+   "num_integers": 224,
+   "num_binaries": 224,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 629.0,
+   "bound": 629.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 629.0,
+     "bound": 629.0,
+     "time": 6.447713624918833,
+     "raw_status": "Optimal",
+     "nodes": 4405,
+     "verify": {
+      "feasible": true,
+      "objective": 629.0,
+      "max_viol": 3.8291289229240835e-15,
+      "worst": "row d3_6_5a activity 2969.0000000000114 > 2969.0"
+     },
+     "peak_rss_mb": 71.9
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 629.0000000000003,
+     "bound": 629.0000000000003,
+     "time": 8.295859874924645,
+     "raw_status": "optimal",
+     "nodes": 1509,
+     "verify": {
+      "feasible": true,
+      "objective": 629.0000000000003,
+      "max_viol": 2.2737367544323206e-13,
+      "worst": "var s0_2=-2.2737367544323206e-13 < lb 0.0"
+     },
+     "peak_rss_mb": 102.5
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "jobshop_fast_3": {
+   "file": "benchmarks/instances/fast/jobshop_fast_3.mps.gz",
+   "num_vars": 289,
+   "num_cons": 512,
+   "num_nonzeros": 1472,
+   "num_integers": 224,
+   "num_binaries": 224,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 633.0,
+   "bound": 633.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 633.0,
+     "bound": 633.0,
+     "time": 1.0702686249278486,
+     "raw_status": "Optimal",
+     "nodes": 547,
+     "verify": {
+      "feasible": true,
+      "objective": 633.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 59.5
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 633.0,
+     "bound": 633.0,
+     "time": 10.684591541998088,
+     "raw_status": "optimal",
+     "nodes": 57,
+     "verify": {
+      "feasible": true,
+      "objective": 633.0,
+      "max_viol": 5.075305255429287e-16,
+      "worst": "row prec3_0 activity 27.999999999999986 < 28.0"
+     },
+     "peak_rss_mb": 109.7
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "jobshop_fast_4": {
+   "file": "benchmarks/instances/fast/jobshop_fast_4.mps.gz",
+   "num_vars": 289,
+   "num_cons": 512,
+   "num_nonzeros": 1472,
+   "num_integers": 224,
+   "num_binaries": 224,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 586.0,
+   "bound": 586.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 586.0,
+     "bound": 586.0,
+     "time": 0.6579023341182619,
+     "raw_status": "Optimal",
+     "nodes": 583,
+     "verify": {
+      "feasible": true,
+      "objective": 586.0,
+      "max_viol": 8.120488408686859e-15,
+      "worst": "row d4_5_0b activity -13.999999999999886 > -14.0"
+     },
+     "peak_rss_mb": 53.3
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 586.0,
+     "bound": 586.0,
+     "time": 2.1845600828528404,
+     "raw_status": "optimal",
+     "nodes": 136,
+     "verify": {
+      "feasible": true,
+      "objective": 586.0,
+      "max_viol": 3.031649005909761e-14,
+      "worst": "row mk3 activity 14.999999999999545 < 15.0"
+     },
+     "peak_rss_mb": 72.5
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "jobshop_fast_5": {
+   "file": "benchmarks/instances/fast/jobshop_fast_5.mps.gz",
+   "num_vars": 289,
+   "num_cons": 512,
+   "num_nonzeros": 1472,
+   "num_integers": 224,
+   "num_binaries": 224,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 714.9999999999999,
+   "bound": 714.9999999999999,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 714.9999999999999,
+     "bound": 714.9999999999999,
+     "time": 3.508719415869564,
+     "raw_status": "Optimal",
+     "nodes": 2790,
+     "verify": {
+      "feasible": true,
+      "objective": 714.9999999999999,
+      "max_viol": 6.315935428978668e-15,
+      "worst": "row d4_7_4b activity -8.999999999999943 > -9.0"
+     },
+     "peak_rss_mb": 66.8
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 715.0,
+     "bound": 715.0,
+     "time": 43.69010025006719,
+     "raw_status": "optimal",
+     "nodes": 5458,
+     "verify": {
+      "feasible": true,
+      "objective": 715.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 153.6
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "jobshop_fast_6": {
+   "file": "benchmarks/instances/fast/jobshop_fast_6.mps.gz",
+   "num_vars": 289,
+   "num_cons": 512,
+   "num_nonzeros": 1472,
+   "num_integers": 224,
+   "num_binaries": 224,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 631.0,
+   "bound": 631.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 631.0,
+     "bound": 631.0,
+     "time": 3.3850758329499513,
+     "raw_status": "Optimal",
+     "nodes": 3897,
+     "verify": {
+      "feasible": true,
+      "objective": 631.0,
+      "max_viol": 9.473903143468002e-15,
+      "worst": "row prec3_4 activity 2.9999999999999716 < 3.0"
+     },
+     "peak_rss_mb": 61.7
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 631.0,
+     "bound": 631.0,
+     "time": 5.304579874966294,
+     "raw_status": "optimal",
+     "nodes": 435,
+     "verify": {
+      "feasible": true,
+      "objective": 631.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 104.1
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "lotsize_fast_2": {
+   "file": "benchmarks/instances/fast/lotsize_fast_2.mps.gz",
+   "num_vars": 465,
+   "num_cons": 315,
+   "num_nonzeros": 1053,
+   "num_integers": 150,
+   "num_binaries": 150,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 165880.0,
+   "bound": 165880.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 165879.99999999994,
+     "bound": 165879.99999999994,
+     "time": 32.530005584005266,
+     "raw_status": "optimal",
+     "nodes": 23411,
+     "verify": {
+      "feasible": true,
+      "objective": 165879.99999999994,
+      "max_viol": 1.0658141036401503e-13,
+      "worst": "var s2_2=-1.0658141036401503e-13 < lb 0.0"
+     },
+     "peak_rss_mb": 91.0
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 165880.0,
+     "bound": 165880.0,
+     "time": 41.21010204101913,
+     "raw_status": "Optimal",
+     "nodes": 17210,
+     "verify": {
+      "feasible": true,
+      "objective": 165880.0,
+      "max_viol": 4.261591834390018e-13,
+      "worst": "var s5_11=-4.261591834390018e-13 < lb 0.0"
+     },
+     "peak_rss_mb": 109.1
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "lotsize_fast_4": {
+   "file": "benchmarks/instances/fast/lotsize_fast_4.mps.gz",
+   "num_vars": 465,
+   "num_cons": 315,
+   "num_nonzeros": 1052,
+   "num_integers": 150,
+   "num_binaries": 150,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 614688.0000000001,
+   "bound": 614688.0000000001,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 614688.0000000001,
+     "bound": 614688.0,
+     "time": 9.178697250084952,
+     "raw_status": "Optimal",
+     "nodes": 1721,
+     "verify": {
+      "feasible": true,
+      "objective": 614688.0000000001,
+      "max_viol": 6.30610220219635e-12,
+      "worst": "row su0_12 activity 6.30610220219635e-12 > 0.0"
+     },
+     "peak_rss_mb": 71.5
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 614688.0,
+     "bound": 614688.0,
+     "time": 8.073546667117625,
+     "raw_status": "optimal",
+     "nodes": 4371,
+     "verify": {
+      "feasible": true,
+      "objective": 614688.0,
+      "max_viol": 4.263256414560601e-14,
+      "worst": "row su6_13 activity 4.263256414560601e-14 > 0.0"
+     },
+     "peak_rss_mb": 81.7
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "lotsize_fast_5": {
+   "file": "benchmarks/instances/fast/lotsize_fast_5.mps.gz",
+   "num_vars": 465,
+   "num_cons": 315,
+   "num_nonzeros": 1055,
+   "num_integers": 150,
+   "num_binaries": 150,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 372533.0,
+   "bound": 372533.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 372533.0,
+     "bound": 372533.0,
+     "time": 2.247030457947403,
+     "raw_status": "Optimal",
+     "nodes": 195,
+     "verify": {
+      "feasible": true,
+      "objective": 372533.0,
+      "max_viol": 6.253510646909284e-11,
+      "worst": "row su0_10 activity 6.253510646909284e-11 > 0.0"
+     },
+     "peak_rss_mb": 59.1
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 372533.0,
+     "bound": 372533.0,
+     "time": 4.0091861670371145,
+     "raw_status": "optimal",
+     "nodes": 1946,
+     "verify": {
+      "feasible": true,
+      "objective": 372533.00000000006,
+      "max_viol": 7.275957614183426e-12,
+      "worst": "var x5_13=-7.275957614183426e-12 < lb 0.0"
+     },
+     "peak_rss_mb": 76.0
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "lotsize_fast_6": {
+   "file": "benchmarks/instances/fast/lotsize_fast_6.mps.gz",
+   "num_vars": 465,
+   "num_cons": 315,
+   "num_nonzeros": 1050,
+   "num_integers": 150,
+   "num_binaries": 150,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 327289.0,
+   "bound": 327289.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 327289.0,
+     "bound": 327289.0,
+     "time": 10.007423165952787,
+     "raw_status": "optimal",
+     "nodes": 4597,
+     "verify": {
+      "feasible": true,
+      "objective": 327289.0,
+      "max_viol": 4.496403249731886e-14,
+      "worst": "var s0_8=-4.496403249731886e-14 < lb 0.0"
+     },
+     "peak_rss_mb": 81.8
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 327289.0,
+     "bound": 327289.0,
+     "time": 25.110820666886866,
+     "raw_status": "Optimal",
+     "nodes": 13394,
+     "verify": {
+      "feasible": true,
+      "objective": 327289.0,
+      "max_viol": 3.8341205257461213e-13,
+      "worst": "row su2_11 activity 3.8341205257461213e-13 > 0.0"
+     },
+     "peak_rss_mb": 102.4
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "lotsize_fast_7": {
+   "file": "benchmarks/instances/fast/lotsize_fast_7.mps.gz",
+   "num_vars": 465,
+   "num_cons": 315,
+   "num_nonzeros": 1053,
+   "num_integers": 150,
+   "num_binaries": 150,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 231795.00000000003,
+   "bound": 231795.00000000003,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 231795.00000000003,
+     "bound": 231795.0,
+     "time": 3.3424142920412123,
+     "raw_status": "Optimal",
+     "nodes": 904,
+     "verify": {
+      "feasible": true,
+      "objective": 231795.00000000003,
+      "max_viol": 9.205615620821121e-14,
+      "worst": "row su1_9 activity 9.205615620821121e-14 > 0.0"
+     },
+     "peak_rss_mb": 63.0
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 231795.0,
+     "bound": 231795.0,
+     "time": 2.1093602920882404,
+     "raw_status": "optimal",
+     "nodes": 697,
+     "verify": {
+      "feasible": true,
+      "objective": 231795.0,
+      "max_viol": 9.361400543639328e-13,
+      "worst": "var s8_3=-9.361400543639328e-13 < lb 0.0"
+     },
+     "peak_rss_mb": 68.1
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "mkp_fast_2": {
+   "file": "benchmarks/instances/fast/mkp_fast_2.mps.gz",
+   "num_vars": 200,
+   "num_cons": 5,
+   "num_nonzeros": 1000,
+   "num_integers": 200,
+   "num_binaries": 200,
+   "sense": "max",
+   "status": "optimal",
+   "objective": 48695.00000000006,
+   "bound": 48695.00000000006,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 48695.0,
+     "bound": 48695.0,
+     "time": 22.27497183298692,
+     "raw_status": "optimal",
+     "nodes": 116370,
+     "verify": {
+      "feasible": true,
+      "objective": 48695.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 149.3
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 48695.00000000006,
+     "bound": 48695.00000000006,
+     "time": 30.01631149998866,
+     "raw_status": "Optimal",
+     "nodes": 159313,
+     "verify": {
+      "feasible": true,
+      "objective": 48695.00000000006,
+      "max_viol": 1.7095610496193735e-13,
+      "worst": "var x17=-1.7095610496193735e-13 < lb 0.0"
+     },
+     "peak_rss_mb": 111.4
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "mkp_fast_3": {
+   "file": "benchmarks/instances/fast/mkp_fast_3.mps.gz",
+   "num_vars": 200,
+   "num_cons": 5,
+   "num_nonzeros": 1000,
+   "num_integers": 200,
+   "num_binaries": 200,
+   "sense": "max",
+   "status": "optimal",
+   "objective": 47355.0000000005,
+   "bound": 47355.0000000005,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 47355.0,
+     "bound": 47355.0,
+     "time": 15.572480542119592,
+     "raw_status": "optimal",
+     "nodes": 80904,
+     "verify": {
+      "feasible": true,
+      "objective": 47355.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 134.2
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 47355.0000000005,
+     "bound": 47355.0000000005,
+     "time": 30.083788958145306,
+     "raw_status": "Optimal",
+     "nodes": 166718,
+     "verify": {
+      "feasible": true,
+      "objective": 47355.0000000005,
+      "max_viol": 1.2361988347721442e-12,
+      "worst": "row c0 activity 24627.00000000027 > 24627.0"
+     },
+     "peak_rss_mb": 103.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "mkp_fast_4": {
+   "file": "benchmarks/instances/fast/mkp_fast_4.mps.gz",
+   "num_vars": 200,
+   "num_cons": 5,
+   "num_nonzeros": 1000,
+   "num_integers": 200,
+   "num_binaries": 200,
+   "sense": "max",
+   "status": "optimal",
+   "objective": 47324.0,
+   "bound": 47324.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 47324.0,
+     "bound": 47324.0,
+     "time": 12.540316834114492,
+     "raw_status": "Optimal",
+     "nodes": 52635,
+     "verify": {
+      "feasible": true,
+      "objective": 47324.0,
+      "max_viol": 3.6921177298158055e-14,
+      "worst": "var x12=-3.6921177298158055e-14 < lb 0.0"
+     },
+     "peak_rss_mb": 85.5
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 47324.00000000001,
+     "bound": 47324.00000000001,
+     "time": 4.710857417201623,
+     "raw_status": "optimal",
+     "nodes": 15954,
+     "verify": {
+      "feasible": true,
+      "objective": 47324.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 107.3
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "mkp_fast_5": {
+   "file": "benchmarks/instances/fast/mkp_fast_5.mps.gz",
+   "num_vars": 200,
+   "num_cons": 5,
+   "num_nonzeros": 1000,
+   "num_integers": 200,
+   "num_binaries": 200,
+   "sense": "max",
+   "status": "optimal",
+   "objective": 48272.00000000008,
+   "bound": 48272.00000000008,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 48272.0,
+     "bound": 48272.0,
+     "time": 29.4935033749789,
+     "raw_status": "optimal",
+     "nodes": 150258,
+     "verify": {
+      "feasible": true,
+      "objective": 48272.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 150.0
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 48272.00000000008,
+     "bound": 48272.00000000008,
+     "time": 42.97207708307542,
+     "raw_status": "Optimal",
+     "nodes": 232288,
+     "verify": {
+      "feasible": true,
+      "objective": 48272.00000000008,
+      "max_viol": 1.1879386363489175e-13,
+      "worst": "var x178=1.0000000000001188 > ub 1.0"
+     },
+     "peak_rss_mb": 108.3
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "mkp_fast_6": {
+   "file": "benchmarks/instances/fast/mkp_fast_6.mps.gz",
+   "num_vars": 200,
+   "num_cons": 5,
+   "num_nonzeros": 1000,
+   "num_integers": 200,
+   "num_binaries": 200,
+   "sense": "max",
+   "status": "optimal",
+   "objective": 50635.0,
+   "bound": 50635.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 50635.0,
+     "bound": 50635.0,
+     "time": 16.714662875048816,
+     "raw_status": "Optimal",
+     "nodes": 85295,
+     "verify": {
+      "feasible": true,
+      "objective": 50635.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 91.1
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 50635.0,
+     "bound": 50635.0,
+     "time": 14.791353208012879,
+     "raw_status": "optimal",
+     "nodes": 48391,
+     "verify": {
+      "feasible": true,
+      "objective": 50635.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 128.6
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "netdesign_fast_2": {
+   "file": "benchmarks/instances/fast/netdesign_fast_2.mps.gz",
+   "num_vars": 6630,
+   "num_cons": 7880,
+   "num_nonzeros": 32630,
+   "num_integers": 130,
+   "num_binaries": 130,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 21832.22,
+   "bound": 21832.22,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 21832.22,
+     "bound": 21832.219999999998,
+     "time": 34.19568758318201,
+     "raw_status": "Optimal",
+     "nodes": 81,
+     "verify": {
+      "feasible": true,
+      "objective": 21832.22,
+      "max_viol": 3.552713678800501e-15,
+      "worst": "row lk14_1_18 activity 3.552713678800501e-15 > 0.0"
+     },
+     "peak_rss_mb": 161.2
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 21832.22,
+     "bound": 21832.22,
+     "time": 45.46087666694075,
+     "raw_status": "optimal",
+     "nodes": 217,
+     "verify": {
+      "feasible": true,
+      "objective": 21832.22,
+      "max_viol": 1.522948434029558e-13,
+      "worst": "row cap17_18 activity 1.522948434029558e-13 > 0.0"
+     },
+     "peak_rss_mb": 154.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "netdesign_fast_3": {
+   "file": "benchmarks/instances/fast/netdesign_fast_3.mps.gz",
+   "num_vars": 6630,
+   "num_cons": 7880,
+   "num_nonzeros": 32630,
+   "num_integers": 130,
+   "num_binaries": 130,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 23408.889999999992,
+   "bound": 23408.889999999992,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 23408.889999999992,
+     "bound": 23408.889999999992,
+     "time": 24.375178083078936,
+     "raw_status": "Optimal",
+     "nodes": 13,
+     "verify": {
+      "feasible": true,
+      "objective": 23408.889999999992,
+      "max_viol": 1.0173057302144949e-12,
+      "worst": "row cap18_19 activity 1.0173057302144949e-12 > 0.0"
+     },
+     "peak_rss_mb": 130.8
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 23408.89,
+     "bound": 23408.89,
+     "time": 32.48275216598995,
+     "raw_status": "optimal",
+     "nodes": 52,
+     "verify": {
+      "feasible": true,
+      "objective": 23408.89,
+      "max_viol": 2.1908401019269754e-14,
+      "worst": "row cap9_14 activity 2.1908401019269754e-14 > 0.0"
+     },
+     "peak_rss_mb": 152.7
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "netdesign_fast_4": {
+   "file": "benchmarks/instances/fast/netdesign_fast_4.mps.gz",
+   "num_vars": 6630,
+   "num_cons": 7880,
+   "num_nonzeros": 32630,
+   "num_integers": 130,
+   "num_binaries": 130,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 22168.83,
+   "bound": 22168.83,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 22168.83,
+     "bound": 22168.83,
+     "time": 30.725620958022773,
+     "raw_status": "Optimal",
+     "nodes": 101,
+     "verify": {
+      "feasible": true,
+      "objective": 22168.83,
+      "max_viol": 6.172259996984961e-14,
+      "worst": "row cap17_1 activity 6.172259996984961e-14 > 0.0"
+     },
+     "peak_rss_mb": 133.8
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 22168.829999999998,
+     "bound": 22168.829999999998,
+     "time": 21.106024333043024,
+     "raw_status": "optimal",
+     "nodes": 7,
+     "verify": {
+      "feasible": true,
+      "objective": 22168.83,
+      "max_viol": 1.0147842162537429e-13,
+      "worst": "row cap20_19 activity 1.0147842162537429e-13 > 0.0"
+     },
+     "peak_rss_mb": 199.6
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "netdesign_fast_5": {
+   "file": "benchmarks/instances/fast/netdesign_fast_5.mps.gz",
+   "num_vars": 6630,
+   "num_cons": 7880,
+   "num_nonzeros": 32630,
+   "num_integers": 130,
+   "num_binaries": 130,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 22291.44,
+   "bound": 22291.44,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 22291.44,
+     "bound": 22291.44,
+     "time": 8.848366542020813,
+     "raw_status": "Optimal",
+     "nodes": 5,
+     "verify": {
+      "feasible": true,
+      "objective": 22291.44,
+      "max_viol": 5.873626407943371e-12,
+      "worst": "row cap14_15 activity 5.873626407943371e-12 > 0.0"
+     },
+     "peak_rss_mb": 142.9
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 22291.44000000001,
+     "bound": 22291.439999999995,
+     "time": 16.635791999986395,
+     "raw_status": "optimal",
+     "nodes": 1,
+     "verify": {
+      "feasible": true,
+      "objective": 22291.44,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 219.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "netdesign_fast_6": {
+   "file": "benchmarks/instances/fast/netdesign_fast_6.mps.gz",
+   "num_vars": 6630,
+   "num_cons": 7880,
+   "num_nonzeros": 32630,
+   "num_integers": 130,
+   "num_binaries": 130,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 25063.899999999998,
+   "bound": 25063.899999999998,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 25063.899999999998,
+     "bound": 25063.899999999998,
+     "time": 42.11861720914021,
+     "raw_status": "Optimal",
+     "nodes": 195,
+     "verify": {
+      "feasible": true,
+      "objective": 25063.899999999998,
+      "max_viol": 2.5041164464487024e-12,
+      "worst": "row cap0_2 activity 2.5041164464487024e-12 > 0.0"
+     },
+     "peak_rss_mb": 148.1
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 25063.9,
+     "bound": 25063.9,
+     "time": 63.20499699981883,
+     "raw_status": "optimal",
+     "nodes": 273,
+     "verify": {
+      "feasible": true,
+      "objective": 25063.9,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 153.3
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "pwlnet_fast_2": {
+   "file": "benchmarks/instances/fast/pwlnet_fast_2.mps.gz",
+   "num_vars": 1760,
+   "num_cons": 120,
+   "num_nonzeros": 3460,
+   "num_integers": 20,
+   "num_binaries": 20,
+   "sense": "min",
+   "num_semi": 508,
+   "num_sos": 37,
+   "num_indicators": 20,
+   "status": "optimal",
+   "objective": 19408.209068552605,
+   "bound": 19408.209068552605,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 19408.209068552605,
+     "bound": 19408.209068552605,
+     "time": 248.5251251249574,
+     "raw_status": "optimal",
+     "nodes": 361011,
+     "verify": {
+      "feasible": true,
+      "objective": 19408.20906855261,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 246.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "pwlnet_fast_3": {
+   "file": "benchmarks/instances/fast/pwlnet_fast_3.mps.gz",
+   "num_vars": 1760,
+   "num_cons": 120,
+   "num_nonzeros": 3460,
+   "num_integers": 20,
+   "num_binaries": 20,
+   "sense": "min",
+   "num_semi": 474,
+   "num_sos": 36,
+   "num_indicators": 20,
+   "status": "optimal",
+   "objective": 19579.97457142857,
+   "bound": 19579.97457142857,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 19579.97457142857,
+     "bound": 19579.97457142857,
+     "time": 285.59085091599263,
+     "raw_status": "optimal",
+     "nodes": 466897,
+     "verify": {
+      "feasible": true,
+      "objective": 19579.97457142857,
+      "max_viol": 1.199040866595169e-14,
+      "worst": "row out16 activity 1.199040866595169e-14 > 0.0"
+     },
+     "peak_rss_mb": 230.0
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "pwlnet_fast_4": {
+   "file": "benchmarks/instances/fast/pwlnet_fast_4.mps.gz",
+   "num_vars": 1760,
+   "num_cons": 120,
+   "num_nonzeros": 3460,
+   "num_integers": 20,
+   "num_binaries": 20,
+   "sense": "min",
+   "num_semi": 479,
+   "num_sos": 43,
+   "num_indicators": 20,
+   "status": "optimal",
+   "objective": 21247.853410664677,
+   "bound": 21247.853410664677,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 21247.853410664677,
+     "bound": 21247.853410664677,
+     "time": 146.0602488750592,
+     "raw_status": "optimal",
+     "nodes": 265976,
+     "verify": {
+      "feasible": true,
+      "objective": 21247.853410664673,
+      "max_viol": 2.1316282072803006e-14,
+      "worst": "row out11 activity 2.1316282072803006e-14 > 0.0"
+     },
+     "peak_rss_mb": 130.6
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "pwlnet_fast_5": {
+   "file": "benchmarks/instances/fast/pwlnet_fast_5.mps.gz",
+   "num_vars": 1760,
+   "num_cons": 120,
+   "num_nonzeros": 3460,
+   "num_integers": 20,
+   "num_binaries": 20,
+   "sense": "min",
+   "num_semi": 488,
+   "num_sos": 44,
+   "num_indicators": 20,
+   "status": "optimal",
+   "objective": 20246.434249561884,
+   "bound": 20246.434249561884,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 20246.434249561884,
+     "bound": 20246.434249561884,
+     "time": 125.31302395882085,
+     "raw_status": "optimal",
+     "nodes": 203420,
+     "verify": {
+      "feasible": true,
+      "objective": 20246.434249561884,
+      "max_viol": 3.730349362740526e-14,
+      "worst": "SOS1 single40 violated by 3.730349362740526e-14"
+     },
+     "peak_rss_mb": 301.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "pwlnet_fast_6": {
+   "file": "benchmarks/instances/fast/pwlnet_fast_6.mps.gz",
+   "num_vars": 1760,
+   "num_cons": 120,
+   "num_nonzeros": 3460,
+   "num_integers": 20,
+   "num_binaries": 20,
+   "sense": "min",
+   "num_semi": 485,
+   "num_sos": 48,
+   "num_indicators": 20,
+   "status": "optimal",
+   "objective": 18707.60277286773,
+   "bound": 18707.60277286773,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 18707.60277286773,
+     "bound": 18707.60277286773,
+     "time": 119.19579150015488,
+     "raw_status": "optimal",
+     "nodes": 153069,
+     "verify": {
+      "feasible": true,
+      "objective": 18707.60277286773,
+      "max_viol": 2.567490664517896e-14,
+      "worst": "row out2 activity 2.567490664517896e-14 > 0.0"
+     },
+     "peak_rss_mb": 140.9
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "randmilp_fast_12": {
+   "file": "benchmarks/instances/fast/randmilp_fast_12.mps.gz",
+   "num_vars": 170,
+   "num_cons": 110,
+   "num_nonzeros": 826,
+   "num_integers": 136,
+   "num_binaries": 51,
+   "sense": "min",
+   "status": "optimal",
+   "objective": -5321.744960472333,
+   "bound": -5321.744960472333,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": -5321.744960317459,
+     "bound": -5321.744960317459,
+     "time": 112.22147833392955,
+     "raw_status": "optimal",
+     "nodes": 352360,
+     "verify": {
+      "feasible": true,
+      "objective": -5321.744960317459,
+      "max_viol": 2.4868995751603507e-13,
+      "worst": "row l4 activity -4.109999999999999 > -4.11"
+     },
+     "peak_rss_mb": 284.0
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": -5321.744960472333,
+     "bound": -5321.744960472333,
+     "time": 176.4570541670546,
+     "raw_status": "Optimal",
+     "nodes": 300850,
+     "verify": {
+      "feasible": true,
+      "objective": -5321.744960472333,
+      "max_viol": 1.2553584838315145e-10,
+      "worst": "var x60=50.00000000627679 > ub 50.0"
+     },
+     "peak_rss_mb": 146.3
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "randmilp_fast_13": {
+   "file": "benchmarks/instances/fast/randmilp_fast_13.mps.gz",
+   "num_vars": 170,
+   "num_cons": 110,
+   "num_nonzeros": 849,
+   "num_integers": 136,
+   "num_binaries": 51,
+   "sense": "min",
+   "status": "optimal",
+   "objective": -7854.591900982615,
+   "bound": -7854.591900982615,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": -7854.591900982615,
+     "bound": -7854.591900982614,
+     "time": 34.51696579088457,
+     "raw_status": "Optimal",
+     "nodes": 50258,
+     "verify": {
+      "feasible": true,
+      "objective": -7854.591900982615,
+      "max_viol": 5.684341886080802e-14,
+      "worst": "row l93 activity -152.47999999999954 > -152.48"
+     },
+     "peak_rss_mb": 120.7
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": -7854.591900982616,
+     "bound": -7854.591900982616,
+     "time": 26.20541158411652,
+     "raw_status": "optimal",
+     "nodes": 71559,
+     "verify": {
+      "feasible": true,
+      "objective": -7854.591900982615,
+      "max_viol": 6.055761952500854e-15,
+      "worst": "row l39 activity -1.979999999999988 > -1.98"
+     },
+     "peak_rss_mb": 131.2
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "randmilp_fast_5": {
+   "file": "benchmarks/instances/fast/randmilp_fast_5.mps.gz",
+   "num_vars": 170,
+   "num_cons": 110,
+   "num_nonzeros": 868,
+   "num_integers": 136,
+   "num_binaries": 51,
+   "sense": "min",
+   "status": "optimal",
+   "objective": -2761.9381839506173,
+   "bound": -2761.9381839506173,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": -2761.9381839506173,
+     "bound": -2761.938183950617,
+     "time": 7.979650832945481,
+     "raw_status": "Optimal",
+     "nodes": 14948,
+     "verify": {
+      "feasible": true,
+      "objective": -2761.9381839506173,
+      "max_viol": 3.9357071841589707e-16,
+      "worst": "row e29 activity -144.43000000000006 < -144.43"
+     },
+     "peak_rss_mb": 76.5
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": -2761.938183950618,
+     "bound": -2761.938183950618,
+     "time": 9.04921183316037,
+     "raw_status": "optimal",
+     "nodes": 14368,
+     "verify": {
+      "feasible": true,
+      "objective": -2761.938183950618,
+      "max_viol": 6.510347816401918e-13,
+      "worst": "row g105 activity 68.20999999999995 < 68.21"
+     },
+     "peak_rss_mb": 76.7
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "randmilp_fast_6": {
+   "file": "benchmarks/instances/fast/randmilp_fast_6.mps.gz",
+   "num_vars": 170,
+   "num_cons": 110,
+   "num_nonzeros": 852,
+   "num_integers": 136,
+   "num_binaries": 51,
+   "sense": "min",
+   "status": "optimal",
+   "objective": -6449.265875729223,
+   "bound": -6449.265875729223,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": -6449.265875729223,
+     "bound": -6449.265875729223,
+     "time": 18.20248158299364,
+     "raw_status": "Optimal",
+     "nodes": 28749,
+     "verify": {
+      "feasible": true,
+      "objective": -6449.265875729223,
+      "max_viol": 6.608047442568932e-13,
+      "worst": "var x83=-4.095879212166032e-14 < lb 0.0"
+     },
+     "peak_rss_mb": 84.8
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": -6449.265875729209,
+     "bound": -6449.265875729209,
+     "time": 11.514151625102386,
+     "raw_status": "optimal",
+     "nodes": 25417,
+     "verify": {
+      "feasible": true,
+      "objective": -6449.265875729208,
+      "max_viol": 1.1546319456101628e-14,
+      "worst": "var x11=-5.0000000000000115 < lb -5.0"
+     },
+     "peak_rss_mb": 90.2
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "randmilp_fast_8": {
+   "file": "benchmarks/instances/fast/randmilp_fast_8.mps.gz",
+   "num_vars": 170,
+   "num_cons": 110,
+   "num_nonzeros": 872,
+   "num_integers": 136,
+   "num_binaries": 51,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 1876.7508945105817,
+   "bound": 1876.7508945105817,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 1876.7508945105842,
+     "bound": 1876.7508945105842,
+     "time": 14.863267249893397,
+     "raw_status": "optimal",
+     "nodes": 41443,
+     "verify": {
+      "feasible": true,
+      "objective": 1876.7508945105844,
+      "max_viol": 5.684341886080802e-14,
+      "worst": "row g109 activity -33.440000000000055 < -33.44"
+     },
+     "peak_rss_mb": 88.7
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 1876.7508945105817,
+     "bound": 1876.750894510582,
+     "time": 18.116289167199284,
+     "raw_status": "Optimal",
+     "nodes": 38474,
+     "verify": {
+      "feasible": true,
+      "objective": 1876.7508945105817,
+      "max_viol": 9.079258059801945e-16,
+      "worst": "row l92 activity -39.12999999999997 > -39.13"
+     },
+     "peak_rss_mb": 90.2
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "semilot_fast_2": {
+   "file": "benchmarks/instances/fast/semilot_fast_2.mps.gz",
+   "num_vars": 250,
+   "num_cons": 30,
+   "num_nonzeros": 5222,
+   "num_integers": 67,
+   "num_binaries": 0,
+   "sense": "max",
+   "num_semi": 250,
+   "status": "optimal",
+   "objective": 566600.6018278922,
+   "bound": 566600.6018278922,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 566600.6018278922,
+     "bound": 566600.6018278922,
+     "time": 1.5893248750362545,
+     "raw_status": "Optimal",
+     "nodes": 1200,
+     "verify": {
+      "feasible": true,
+      "objective": 566600.6018278922,
+      "max_viol": 3.6729946898011503e-16,
+      "worst": "row res21 activity 14857.000000000005 > 14857.0"
+     },
+     "peak_rss_mb": 68.4
+    },
+    "scip": {
+     "status": "timelimit",
+     "objective": 566551.3813032651,
+     "bound": 566631.6525623852,
+     "time": 300.00816600001417,
+     "raw_status": "timelimit",
+     "nodes": 846456,
+     "verify": {
+      "feasible": true,
+      "objective": 566551.3813032651,
+      "max_viol": 1.2258167016280453e-16,
+      "worst": "row res18 activity 14839.000000000002 > 14839.0"
+     },
+     "peak_rss_mb": 527.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "semilot_fast_3": {
+   "file": "benchmarks/instances/fast/semilot_fast_3.mps.gz",
+   "num_vars": 250,
+   "num_cons": 30,
+   "num_nonzeros": 5218,
+   "num_integers": 60,
+   "num_binaries": 0,
+   "sense": "max",
+   "num_semi": 250,
+   "status": "optimal",
+   "objective": 581081.154013857,
+   "bound": 581081.154013857,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 581081.154013857,
+     "bound": 581081.154013857,
+     "time": 2.5156757500953972,
+     "raw_status": "Optimal",
+     "nodes": 418,
+     "verify": {
+      "feasible": true,
+      "objective": 581081.154013857,
+      "max_viol": 2.4922540271718527e-15,
+      "worst": "row res8 activity 15327.000000000038 > 15327.0"
+     },
+     "peak_rss_mb": 82.8
+    },
+    "scip": {
+     "status": "timelimit",
+     "objective": 580615.4712773599,
+     "bound": 581202.8019341793,
+     "time": 300.01971737504937,
+     "raw_status": "timelimit",
+     "nodes": 615624,
+     "verify": {
+      "feasible": true,
+      "objective": 580615.47127736,
+      "max_viol": 4.536698849098034e-16,
+      "worst": "row res14 activity 16038.000000000007 > 16038.0"
+     },
+     "peak_rss_mb": 723.5
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "semilot_fast_4": {
+   "file": "benchmarks/instances/fast/semilot_fast_4.mps.gz",
+   "num_vars": 250,
+   "num_cons": 30,
+   "num_nonzeros": 5303,
+   "num_integers": 70,
+   "num_binaries": 0,
+   "sense": "max",
+   "num_semi": 250,
+   "status": "optimal",
+   "objective": 589152.6667124113,
+   "bound": 589152.6667124113,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 589152.6667124113,
+     "bound": 589152.6667124113,
+     "time": 3.7056286660954356,
+     "raw_status": "Optimal",
+     "nodes": 986,
+     "verify": {
+      "feasible": true,
+      "objective": 589152.6667124113,
+      "max_viol": 1.901429974586873e-15,
+      "worst": "row res4 activity 13393.000000000025 > 13393.0"
+     },
+     "peak_rss_mb": 78.6
+    },
+    "scip": {
+     "status": "timelimit",
+     "objective": 588726.647490476,
+     "bound": 589195.6160052015,
+     "time": 300.0088296250906,
+     "raw_status": "timelimit",
+     "nodes": 279617,
+     "verify": {
+      "feasible": true,
+      "objective": 588726.6474904759,
+      "max_viol": 1.245456626871521e-16,
+      "worst": "row res2 activity 14605.000000000002 > 14605.0"
+     },
+     "peak_rss_mb": 493.5
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "semilot_fast_5": {
+   "file": "benchmarks/instances/fast/semilot_fast_5.mps.gz",
+   "num_vars": 250,
+   "num_cons": 30,
+   "num_nonzeros": 5224,
+   "num_integers": 69,
+   "num_binaries": 0,
+   "sense": "max",
+   "num_semi": 250,
+   "status": "optimal",
+   "objective": 570635.8808808731,
+   "bound": 570635.8808808731,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 570635.8808808731,
+     "bound": 570635.8808808731,
+     "time": 5.547673499910161,
+     "raw_status": "Optimal",
+     "nodes": 2289,
+     "verify": {
+      "feasible": true,
+      "objective": 570635.8808808731,
+      "max_viol": 3.303095718130484e-15,
+      "worst": "row res25 activity 14318.000000000047 > 14318.0"
+     },
+     "peak_rss_mb": 74.1
+    },
+    "scip": {
+     "status": "timelimit",
+     "objective": 570371.6294247939,
+     "bound": 570661.6688926816,
+     "time": 300.0265700831078,
+     "raw_status": "timelimit",
+     "nodes": 637334,
+     "verify": {
+      "feasible": true,
+      "objective": 570371.629424794,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 680.0
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "semilot_fast_6": {
+   "file": "benchmarks/instances/fast/semilot_fast_6.mps.gz",
+   "num_vars": 250,
+   "num_cons": 30,
+   "num_nonzeros": 5249,
+   "num_integers": 75,
+   "num_binaries": 0,
+   "sense": "max",
+   "num_semi": 250,
+   "status": "optimal",
+   "objective": 575454.3955615093,
+   "bound": 575454.3955615093,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 575454.3955615093,
+     "bound": 575454.3955615093,
+     "time": 8.163219292182475,
+     "raw_status": "Optimal",
+     "nodes": 3670,
+     "verify": {
+      "feasible": true,
+      "objective": 575454.3955615093,
+      "max_viol": 1.3227410521482413e-15,
+      "worst": "row res21 activity 16502.000000000022 > 16502.0"
+     },
+     "peak_rss_mb": 83.2
+    },
+    "scip": {
+     "status": "timelimit",
+     "objective": 573706.143276643,
+     "bound": 575521.2662760669,
+     "time": 300.0559472080786,
+     "raw_status": "timelimit",
+     "nodes": 610829,
+     "verify": {
+      "feasible": true,
+      "objective": 573706.143276643,
+      "max_viol": 4.82011103953854e-16,
+      "worst": "row res11 activity 15095.000000000007 > 15095.0"
+     },
+     "peak_rss_mb": 595.1
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "setcover_fast_2": {
+   "file": "benchmarks/instances/fast/setcover_fast_2.mps.gz",
+   "num_vars": 1500,
+   "num_cons": 600,
+   "num_nonzeros": 18062,
+   "num_integers": 1500,
+   "num_binaries": 1500,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 566.9999999999999,
+   "bound": 566.9999999999999,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 566.9999999999999,
+     "bound": 566.9999999999999,
+     "time": 9.339206957956776,
+     "raw_status": "Optimal",
+     "nodes": 51,
+     "verify": {
+      "feasible": true,
+      "objective": 566.9999999999999,
+      "max_viol": 1.7319479184152442e-14,
+      "worst": "row r200 activity 0.9999999999999853 < 1.0"
+     },
+     "peak_rss_mb": 225.8
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 567.0,
+     "bound": 567.0,
+     "time": 9.447166208177805,
+     "raw_status": "optimal",
+     "nodes": 95,
+     "verify": {
+      "feasible": true,
+      "objective": 567.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 185.0
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "setcover_fast_3": {
+   "file": "benchmarks/instances/fast/setcover_fast_3.mps.gz",
+   "num_vars": 1500,
+   "num_cons": 600,
+   "num_nonzeros": 18067,
+   "num_integers": 1500,
+   "num_binaries": 1500,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 630.9999999999997,
+   "bound": 630.9999999999997,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 630.9999999999997,
+     "bound": 630.9999999999997,
+     "time": 7.6579248330090195,
+     "raw_status": "Optimal",
+     "nodes": 7,
+     "verify": {
+      "feasible": true,
+      "objective": 630.9999999999997,
+      "max_viol": 2.686739719592879e-13,
+      "worst": "row r218 activity 0.999999999999742 < 1.0"
+     },
+     "peak_rss_mb": 219.1
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 631.0,
+     "bound": 631.0,
+     "time": 9.71924666594714,
+     "raw_status": "optimal",
+     "nodes": 10,
+     "verify": {
+      "feasible": true,
+      "objective": 631.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 228.9
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "setcover_fast_4": {
+   "file": "benchmarks/instances/fast/setcover_fast_4.mps.gz",
+   "num_vars": 1500,
+   "num_cons": 600,
+   "num_nonzeros": 17999,
+   "num_integers": 1500,
+   "num_binaries": 1500,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 704.9999999999916,
+   "bound": 704.9999999999916,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 704.9999999999916,
+     "bound": 704.9999999999916,
+     "time": 8.643176916055381,
+     "raw_status": "Optimal",
+     "nodes": 11,
+     "verify": {
+      "feasible": true,
+      "objective": 704.9999999999916,
+      "max_viol": 9.18709552877317e-13,
+      "worst": "row r21 activity 0.9999999999990813 < 1.0"
+     },
+     "peak_rss_mb": 249.2
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 705.0,
+     "bound": 705.0,
+     "time": 8.34913979191333,
+     "raw_status": "optimal",
+     "nodes": 7,
+     "verify": {
+      "feasible": true,
+      "objective": 705.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 256.4
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "setcover_fast_6": {
+   "file": "benchmarks/instances/fast/setcover_fast_6.mps.gz",
+   "num_vars": 1500,
+   "num_cons": 600,
+   "num_nonzeros": 17917,
+   "num_integers": 1500,
+   "num_binaries": 1500,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 733.0,
+   "bound": 733.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 733.0,
+     "bound": 733.0,
+     "time": 11.03424287494272,
+     "raw_status": "Optimal",
+     "nodes": 61,
+     "verify": {
+      "feasible": true,
+      "objective": 733.0,
+      "max_viol": 8.881784197001252e-16,
+      "worst": "var x1363=1.0000000000000009 > ub 1.0"
+     },
+     "peak_rss_mb": 179.7
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 733.0,
+     "bound": 733.0,
+     "time": 9.429780041100457,
+     "raw_status": "optimal",
+     "nodes": 61,
+     "verify": {
+      "feasible": true,
+      "objective": 733.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 204.9
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "setcover_fast_7": {
+   "file": "benchmarks/instances/fast/setcover_fast_7.mps.gz",
+   "num_vars": 1500,
+   "num_cons": 600,
+   "num_nonzeros": 17962,
+   "num_integers": 1500,
+   "num_binaries": 1500,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 535.0,
+   "bound": 535.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 535.0,
+     "bound": 535.0,
+     "time": 9.576191916130483,
+     "raw_status": "Optimal",
+     "nodes": 19,
+     "verify": {
+      "feasible": true,
+      "objective": 535.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 190.8
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 535.0,
+     "bound": 535.0,
+     "time": 6.759131042053923,
+     "raw_status": "optimal",
+     "nodes": 13,
+     "verify": {
+      "feasible": true,
+      "objective": 535.0,
+      "max_viol": 4.440892098500626e-16,
+      "worst": "row r339 activity 0.9999999999999999 < 1.0"
+     },
+     "peak_rss_mb": 195.6
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "setpack_fast_2": {
+   "file": "benchmarks/instances/fast/setpack_fast_2.mps.gz",
+   "num_vars": 500,
+   "num_cons": 250,
+   "num_nonzeros": 3132,
+   "num_integers": 500,
+   "num_binaries": 500,
+   "sense": "max",
+   "status": "optimal",
+   "objective": 5310.0000000000155,
+   "bound": 5310.0000000000155,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 5310.0000000000155,
+     "bound": 5310.0000000000155,
+     "time": 92.05824187514372,
+     "raw_status": "Optimal",
+     "nodes": 17195,
+     "verify": {
+      "feasible": true,
+      "objective": 5310.0000000000155,
+      "max_viol": 4.671818487622659e-13,
+      "worst": "row r209 activity 1.0000000000004672 > 1.0"
+     },
+     "peak_rss_mb": 323.6
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 5310.0,
+     "bound": 5310.0,
+     "time": 132.3687415830791,
+     "raw_status": "optimal",
+     "nodes": 16165,
+     "verify": {
+      "feasible": true,
+      "objective": 5310.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 246.2
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "setpack_fast_3": {
+   "file": "benchmarks/instances/fast/setpack_fast_3.mps.gz",
+   "num_vars": 500,
+   "num_cons": 250,
+   "num_nonzeros": 3110,
+   "num_integers": 500,
+   "num_binaries": 500,
+   "sense": "max",
+   "status": "optimal",
+   "objective": 5488.000000000038,
+   "bound": 5488.000000000038,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 5488.000000000038,
+     "bound": 5488.000000000038,
+     "time": 35.782603583997115,
+     "raw_status": "Optimal",
+     "nodes": 4462,
+     "verify": {
+      "feasible": true,
+      "objective": 5488.000000000038,
+      "max_viol": 2.8399504969911504e-13,
+      "worst": "row r136 activity 1.0000000000002762 > 1.0"
+     },
+     "peak_rss_mb": 154.1
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 5488.0,
+     "bound": 5488.0,
+     "time": 40.52837958279997,
+     "raw_status": "optimal",
+     "nodes": 2945,
+     "verify": {
+      "feasible": true,
+      "objective": 5488.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 207.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "setpack_fast_4": {
+   "file": "benchmarks/instances/fast/setpack_fast_4.mps.gz",
+   "num_vars": 500,
+   "num_cons": 250,
+   "num_nonzeros": 3144,
+   "num_integers": 500,
+   "num_binaries": 500,
+   "sense": "max",
+   "status": "optimal",
+   "objective": 5212.000000000005,
+   "bound": 5212.000000000005,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 5212.000000000005,
+     "bound": 5212.000000000005,
+     "time": 78.01496212510392,
+     "raw_status": "Optimal",
+     "nodes": 12867,
+     "verify": {
+      "feasible": true,
+      "objective": 5212.000000000005,
+      "max_viol": 3.552713678800501e-14,
+      "worst": "var x216=-3.552713678800501e-14 < lb 0.0"
+     },
+     "peak_rss_mb": 246.5
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 5212.0,
+     "bound": 5212.0,
+     "time": 115.59888891712762,
+     "raw_status": "optimal",
+     "nodes": 14749,
+     "verify": {
+      "feasible": true,
+      "objective": 5212.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 239.2
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "setpack_fast_5": {
+   "file": "benchmarks/instances/fast/setpack_fast_5.mps.gz",
+   "num_vars": 500,
+   "num_cons": 250,
+   "num_nonzeros": 3064,
+   "num_integers": 500,
+   "num_binaries": 500,
+   "sense": "max",
+   "status": "optimal",
+   "objective": 5429.999999999999,
+   "bound": 5429.999999999999,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 5429.999999999999,
+     "bound": 5429.999999999999,
+     "time": 25.13754624989815,
+     "raw_status": "Optimal",
+     "nodes": 2559,
+     "verify": {
+      "feasible": true,
+      "objective": 5429.999999999999,
+      "max_viol": 4.6407322429331543e-14,
+      "worst": "var x170=1.0000000000000464 > ub 1.0"
+     },
+     "peak_rss_mb": 175.3
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 5430.0,
+     "bound": 5430.0,
+     "time": 18.798505207989365,
+     "raw_status": "optimal",
+     "nodes": 679,
+     "verify": {
+      "feasible": true,
+      "objective": 5430.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 271.6
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "setpack_fast_6": {
+   "file": "benchmarks/instances/fast/setpack_fast_6.mps.gz",
+   "num_vars": 500,
+   "num_cons": 250,
+   "num_nonzeros": 3101,
+   "num_integers": 500,
+   "num_binaries": 500,
+   "sense": "max",
+   "status": "optimal",
+   "objective": 5428.000000000001,
+   "bound": 5428.000000000001,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 5428.000000000001,
+     "bound": 5428.000000000001,
+     "time": 69.71466600010172,
+     "raw_status": "Optimal",
+     "nodes": 11348,
+     "verify": {
+      "feasible": true,
+      "objective": 5428.000000000001,
+      "max_viol": 1.1213252548714081e-13,
+      "worst": "row r98 activity 1.0000000000001121 > 1.0"
+     },
+     "peak_rss_mb": 207.8
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 5428.0,
+     "bound": 5428.0,
+     "time": 85.24810245912522,
+     "raw_status": "optimal",
+     "nodes": 9698,
+     "verify": {
+      "feasible": true,
+      "objective": 5428.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 217.2
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "subsetsum_fast_2": {
+   "file": "benchmarks/instances/fast/subsetsum_fast_2.mps.gz",
+   "num_vars": 60,
+   "num_cons": 4,
+   "num_nonzeros": 120,
+   "num_integers": 60,
+   "num_binaries": 60,
+   "sense": "min",
+   "status": "infeasible",
+   "objective": null,
+   "bound": null,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "infeasible",
+     "objective": null,
+     "bound": null,
+     "time": 39.81671275012195,
+     "raw_status": "Infeasible",
+     "nodes": 364337,
+     "peak_rss_mb": 52.7
+    },
+    "scip": {
+     "status": "infeasible",
+     "objective": null,
+     "bound": null,
+     "time": 109.57664558314718,
+     "raw_status": "infeasible",
+     "nodes": 325976,
+     "peak_rss_mb": 106.7
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "subsetsum_fast_3": {
+   "file": "benchmarks/instances/fast/subsetsum_fast_3.mps.gz",
+   "num_vars": 60,
+   "num_cons": 4,
+   "num_nonzeros": 120,
+   "num_integers": 60,
+   "num_binaries": 60,
+   "sense": "min",
+   "status": "infeasible",
+   "objective": null,
+   "bound": null,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "infeasible",
+     "objective": null,
+     "bound": null,
+     "time": 31.984842917183414,
+     "raw_status": "Infeasible",
+     "nodes": 387987,
+     "peak_rss_mb": 54.3
+    },
+    "scip": {
+     "status": "infeasible",
+     "objective": null,
+     "bound": null,
+     "time": 167.5227518749889,
+     "raw_status": "infeasible",
+     "nodes": 192254,
+     "peak_rss_mb": 90.5
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "subsetsum_fast_4": {
+   "file": "benchmarks/instances/fast/subsetsum_fast_4.mps.gz",
+   "num_vars": 60,
+   "num_cons": 4,
+   "num_nonzeros": 120,
+   "num_integers": 60,
+   "num_binaries": 60,
+   "sense": "min",
+   "status": "infeasible",
+   "objective": null,
+   "bound": null,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "infeasible",
+     "objective": null,
+     "bound": null,
+     "time": 25.825868624961004,
+     "raw_status": "Infeasible",
+     "nodes": 414805,
+     "peak_rss_mb": 57.1
+    },
+    "scip": {
+     "status": "infeasible",
+     "objective": null,
+     "bound": null,
+     "time": 63.09887637500651,
+     "raw_status": "infeasible",
+     "nodes": 243503,
+     "peak_rss_mb": 88.2
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "subsetsum_fast_5": {
+   "file": "benchmarks/instances/fast/subsetsum_fast_5.mps.gz",
+   "num_vars": 60,
+   "num_cons": 4,
+   "num_nonzeros": 120,
+   "num_integers": 60,
+   "num_binaries": 60,
+   "sense": "min",
+   "status": "infeasible",
+   "objective": null,
+   "bound": null,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "infeasible",
+     "objective": null,
+     "bound": null,
+     "time": 25.00711104203947,
+     "raw_status": "Infeasible",
+     "nodes": 369005,
+     "peak_rss_mb": 62.9
+    },
+    "scip": {
+     "status": "infeasible",
+     "objective": null,
+     "bound": null,
+     "time": 126.04106291709468,
+     "raw_status": "infeasible",
+     "nodes": 269543,
+     "peak_rss_mb": 125.1
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "subsetsum_fast_6": {
+   "file": "benchmarks/instances/fast/subsetsum_fast_6.mps.gz",
+   "num_vars": 60,
+   "num_cons": 4,
+   "num_nonzeros": 120,
+   "num_integers": 60,
+   "num_binaries": 60,
+   "sense": "min",
+   "status": "infeasible",
+   "objective": null,
+   "bound": null,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "infeasible",
+     "objective": null,
+     "bound": null,
+     "time": 29.909053875133395,
+     "raw_status": "Infeasible",
+     "nodes": 474000,
+     "peak_rss_mb": 70.3
+    },
+    "scip": {
+     "status": "infeasible",
+     "objective": null,
+     "bound": null,
+     "time": 67.8461115420796,
+     "raw_status": "infeasible",
+     "nodes": 206036,
+     "peak_rss_mb": 121.4
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "timeidx_fast_3": {
+   "file": "benchmarks/instances/fast/timeidx_fast_3.mps.gz",
+   "num_vars": 7493,
+   "num_cons": 275,
+   "num_nonzeros": 83838,
+   "num_integers": 7493,
+   "num_binaries": 7493,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 13522.999999999998,
+   "bound": 13522.999999999998,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 13522.999999999998,
+     "bound": 13522.999999999998,
+     "time": 6.746156708803028,
+     "raw_status": "Optimal",
+     "nodes": 9,
+     "verify": {
+      "feasible": true,
+      "objective": 13522.999999999998,
+      "max_viol": 3.397282455352979e-14,
+      "worst": "var x29_124=-3.397282455352979e-14 < lb 0.0"
+     },
+     "peak_rss_mb": 240.0
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 13523.0,
+     "bound": 13523.0,
+     "time": 4.164362791925669,
+     "raw_status": "optimal",
+     "nodes": 15,
+     "verify": {
+      "feasible": true,
+      "objective": 13523.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 238.4
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "timeidx_fast_5": {
+   "file": "benchmarks/instances/fast/timeidx_fast_5.mps.gz",
+   "num_vars": 6541,
+   "num_cons": 241,
+   "num_nonzeros": 63066,
+   "num_integers": 6541,
+   "num_binaries": 6541,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 14120.999999999995,
+   "bound": 14120.999999999995,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 14120.999999999995,
+     "bound": 14120.999999999995,
+     "time": 2.2296005829703063,
+     "raw_status": "Optimal",
+     "nodes": 1,
+     "verify": {
+      "feasible": true,
+      "objective": 14120.999999999995,
+      "max_viol": 1.9984014443252818e-15,
+      "worst": "row job24 activity 0.999999999999998 < 1.0"
+     },
+     "peak_rss_mb": 185.4
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 14121.0,
+     "bound": 14121.0,
+     "time": 2.92271645902656,
+     "raw_status": "optimal",
+     "nodes": 3,
+     "verify": {
+      "feasible": true,
+      "objective": 14121.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 253.1
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "timeidx_fast_6": {
+   "file": "benchmarks/instances/fast/timeidx_fast_6.mps.gz",
+   "num_vars": 7100,
+   "num_cons": 259,
+   "num_nonzeros": 76572,
+   "num_integers": 7100,
+   "num_binaries": 7100,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 14546.0,
+   "bound": 14546.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 14546.0,
+     "bound": 14546.0,
+     "time": 3.4138604579493403,
+     "raw_status": "Optimal",
+     "nodes": 1,
+     "verify": {
+      "feasible": true,
+      "objective": 14546.0,
+      "max_viol": 3.552713678800501e-14,
+      "worst": "row job3 activity 0.9999999999999681 < 1.0"
+     },
+     "peak_rss_mb": 190.8
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 14546.0,
+     "bound": 14546.0,
+     "time": 2.866469084052369,
+     "raw_status": "optimal",
+     "nodes": 3,
+     "verify": {
+      "feasible": true,
+      "objective": 14546.0,
+      "max_viol": 1.3322676295501878e-15,
+      "worst": "var x25_117=1.0000000000000013 > ub 1.0"
+     },
+     "peak_rss_mb": 182.3
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "timeidx_fast_7": {
+   "file": "benchmarks/instances/fast/timeidx_fast_7.mps.gz",
+   "num_vars": 7485,
+   "num_cons": 270,
+   "num_nonzeros": 81298,
+   "num_integers": 7485,
+   "num_binaries": 7485,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 12496.999999999996,
+   "bound": 12496.999999999996,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 12496.999999999996,
+     "bound": 12496.999999999996,
+     "time": 3.752203250071034,
+     "raw_status": "Optimal",
+     "nodes": 1,
+     "verify": {
+      "feasible": true,
+      "objective": 12496.999999999996,
+      "max_viol": 6.439293542825908e-15,
+      "worst": "row job20 activity 0.9999999999999936 < 1.0"
+     },
+     "peak_rss_mb": 151.5
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 12497.0,
+     "bound": 12497.0,
+     "time": 3.731824625050649,
+     "raw_status": "optimal",
+     "nodes": 5,
+     "verify": {
+      "feasible": true,
+      "objective": 12497.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 192.3
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "timeidx_fast_8": {
+   "file": "benchmarks/instances/fast/timeidx_fast_8.mps.gz",
+   "num_vars": 7937,
+   "num_cons": 285,
+   "num_nonzeros": 93511,
+   "num_integers": 7937,
+   "num_binaries": 7937,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 14038.999999999967,
+   "bound": 14038.999999999967,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 14038.999999999967,
+     "bound": 14038.999999999967,
+     "time": 3.4568966669030488,
+     "raw_status": "Optimal",
+     "nodes": 1,
+     "verify": {
+      "feasible": true,
+      "objective": 14038.999999999967,
+      "max_viol": 7.482903185973555e-13,
+      "worst": "var x20_121=1.0000000000007483 > ub 1.0"
+     },
+     "peak_rss_mb": 255.1
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 14039.0,
+     "bound": 14039.0,
+     "time": 2.8926994579378515,
+     "raw_status": "optimal",
+     "nodes": 1,
+     "verify": {
+      "feasible": true,
+      "objective": 14039.0,
+      "max_viol": 6.106226635438361e-13,
+      "worst": "var x24_113=1.0000000000006106 > ub 1.0"
+     },
+     "peak_rss_mb": 238.9
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "tsp_fast_10": {
+   "file": "benchmarks/instances/fast/tsp_fast_10.mps.gz",
+   "num_vars": 899,
+   "num_cons": 872,
+   "num_nonzeros": 4176,
+   "num_integers": 870,
+   "num_binaries": 870,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 389.00000000000006,
+   "bound": 389.00000000000006,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 389.00000000000006,
+     "bound": 389.00000000000006,
+     "time": 9.09506829106249,
+     "raw_status": "Optimal",
+     "nodes": 2320,
+     "verify": {
+      "feasible": true,
+      "objective": 389.00000000000006,
+      "max_viol": 6.22993720103945e-14,
+      "worst": "row mtz1_27 activity 28.000000000001744 > 28.0"
+     },
+     "peak_rss_mb": 141.3
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 389.0,
+     "bound": 389.0,
+     "time": 4.181628249818459,
+     "raw_status": "optimal",
+     "nodes": 736,
+     "verify": {
+      "feasible": true,
+      "objective": 389.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 103.5
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "tsp_fast_11": {
+   "file": "benchmarks/instances/fast/tsp_fast_11.mps.gz",
+   "num_vars": 899,
+   "num_cons": 872,
+   "num_nonzeros": 4176,
+   "num_integers": 870,
+   "num_binaries": 870,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 489.0,
+   "bound": 489.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 489.0,
+     "bound": 489.0,
+     "time": 1.734286457998678,
+     "raw_status": "optimal",
+     "nodes": 197,
+     "verify": {
+      "feasible": true,
+      "objective": 489.0,
+      "max_viol": 1.2688263138573218e-15,
+      "worst": "row mtz11_20 activity 28.000000000000036 > 28.0"
+     },
+     "peak_rss_mb": 103.0
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 489.0,
+     "bound": 489.0,
+     "time": 11.438250167062506,
+     "raw_status": "Optimal",
+     "nodes": 3151,
+     "verify": {
+      "feasible": true,
+      "objective": 489.0,
+      "max_viol": 1.2688263138573218e-15,
+      "worst": "row mtz12_25 activity 28.000000000000036 > 28.0"
+     },
+     "peak_rss_mb": 120.8
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "tsp_fast_12": {
+   "file": "benchmarks/instances/fast/tsp_fast_12.mps.gz",
+   "num_vars": 899,
+   "num_cons": 872,
+   "num_nonzeros": 4176,
+   "num_integers": 870,
+   "num_binaries": 870,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 500.0,
+   "bound": 500.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 500.0,
+     "bound": 500.0,
+     "time": 2.3558589580934495,
+     "raw_status": "Optimal",
+     "nodes": 532,
+     "verify": {
+      "feasible": true,
+      "objective": 500.0,
+      "max_viol": 5.075305255429287e-16,
+      "worst": "row mtz26_20 activity 28.000000000000014 > 28.0"
+     },
+     "peak_rss_mb": 79.2
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 500.0,
+     "bound": 500.0,
+     "time": 13.507149500073865,
+     "raw_status": "optimal",
+     "nodes": 2325,
+     "verify": {
+      "feasible": true,
+      "objective": 500.0,
+      "max_viol": 1.0150610510858574e-15,
+      "worst": "row mtz3_17 activity 28.00000000000003 > 28.0"
+     },
+     "peak_rss_mb": 179.4
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "tsp_fast_4": {
+   "file": "benchmarks/instances/fast/tsp_fast_4.mps.gz",
+   "num_vars": 899,
+   "num_cons": 872,
+   "num_nonzeros": 4176,
+   "num_integers": 870,
+   "num_binaries": 870,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 486.0,
+   "bound": 486.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "scip": {
+     "status": "optimal",
+     "objective": 486.0,
+     "bound": 486.0,
+     "time": 59.0306144580245,
+     "raw_status": "optimal",
+     "nodes": 47859,
+     "verify": {
+      "feasible": true,
+      "objective": 486.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 153.1
+    },
+    "highs": {
+     "status": "optimal",
+     "objective": 486.0,
+     "bound": 486.0,
+     "time": 73.38403133302927,
+     "raw_status": "Optimal",
+     "nodes": 55129,
+     "verify": {
+      "feasible": true,
+      "objective": 486.0,
+      "max_viol": 2.5376526277146436e-15,
+      "worst": "row mtz4_11 activity 28.00000000000007 > 28.0"
+     },
+     "peak_rss_mb": 114.0
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
+  },
+  "tsp_fast_5": {
+   "file": "benchmarks/instances/fast/tsp_fast_5.mps.gz",
+   "num_vars": 899,
+   "num_cons": 872,
+   "num_nonzeros": 4176,
+   "num_integers": 870,
+   "num_binaries": 870,
+   "sense": "min",
+   "status": "optimal",
+   "objective": 439.0,
+   "bound": 439.0,
+   "agree": true,
+   "notes": [],
+   "solvers": {
+    "highs": {
+     "status": "optimal",
+     "objective": 439.0,
+     "bound": 439.0,
+     "time": 10.577305875020102,
+     "raw_status": "Optimal",
+     "nodes": 4433,
+     "verify": {
+      "feasible": true,
+      "objective": 439.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 129.9
+    },
+    "scip": {
+     "status": "optimal",
+     "objective": 439.0,
+     "bound": 439.0,
+     "time": 7.331853625131771,
+     "raw_status": "optimal",
+     "nodes": 1902,
+     "verify": {
+      "feasible": true,
+      "objective": 439.0,
+      "max_viol": 0.0,
+      "worst": ""
+     },
+     "peak_rss_mb": 88.1
+    }
+   },
+   "ref_runs": [
+    {
+     "date": "2026-12-01",
+     "time_limit": 300.0,
+     "threads": 1,
+     "jobs": 3,
+     "mem_limit_mb": 2048,
+     "solvers": [
+      "highs",
+      "scip"
+     ]
+    }
+   ]
   }
  }
 }

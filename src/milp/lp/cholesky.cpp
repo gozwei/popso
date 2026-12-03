@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 #include "milp/core/worker_pool.hpp"
 #include "milp/lp/ordering.hpp"
@@ -81,6 +82,138 @@ bool syrk_lower(const double* X, size_t ld, Index kw, Index nc, Index r0, Index 
   return true;
 }
 
+// MILP_CHOL_PACK (T-0043): 1 factors through syrk_lower_packed, the updates applied by the threads that computed
+// them and panel_rows_below (the same factor bit for bit; off by default).
+int chol_pack_env() {
+  static const int v = [] {
+    const char* e = std::getenv("MILP_CHOL_PACK");
+    return e ? std::atoi(e) : 0;
+  }();
+  return v;
+}
+
+// syrk_lower with k blocks and packed columns (MILP_CHOL_PACK, T-0043), the same results bit for bit: every entry
+// of T gets the same sequence of operations as in syrk_lower (k ascending from 0; the 8 x 4 blocks at the same
+// rows; the same per-entry sums for the rows and columns outside them); only the memory traffic differs.
+// syrk_lower runs each 8 x 4 block over all of k, reading one strided cache line of rows and one of columns per
+// k from the whole supernode (61-96% of the barrier's time on large roots, 15-34 GF/s on 4 threads, T-0041).
+// Here, per block of kPackK steps of k, the columns (scaled by S) are copied into [k][4] panels, kPackColGroup
+// columns at a time (1 MB, the core's second-level cache), and the 8 x 4 blocks go stripe of 8 rows by stripe:
+// a stripe's rows of the k block (16 KB) stay in the first-level cache while all column panels pass over them.
+// From the second k block on, a block continues from the partial sums the previous k block stored in T (a
+// store and a load are exact). Same contract as syrk_lower. (Packing the rows too, into [k][4] panels of 512
+// rows, was as fast on wide products and half as fast on the 32-column panel products.)
+constexpr Index kPackK = 256;
+constexpr Index kPackColGroup = 512;  // a multiple of 4
+constexpr Index kPackMinCols = 8, kPackMinK = 8;
+
+// Columns per panel of a supernode's own factorization (factor_supernode).
+constexpr Index kPanel = 32;
+
+// One 8 x 4 register block of syrk_lower over a k block: rows a1[k * lda + i], a2[k * lda + i] (i < 4), the columns
+// (scaled) b[k * 4 + j]; continues T's partial sums unless first. (Written as syrk_lower's block is, copies into
+// a[8] and b[4] first: the compilers then keep the block in vector registers, 16 two-wide multiply-adds per k on
+// arm64, where per-panel loops came out as a mix of vector and scalar operations at half the rate.)
+void syrk_block_8x4(const double* a1, const double* a2, size_t lda, const double* b, Index kc, double* Tb, size_t ldT,
+                    bool first) {
+  double acc[4][8];
+  for (int j = 0; j < 4; ++j)
+    for (int i = 0; i < 8; ++i) acc[j][i] = first ? 0.0 : Tb[static_cast<size_t>(j) * ldT + i];
+  for (Index k = 0; k < kc; ++k) {
+    double a[8], bk[4];
+    for (int i = 0; i < 4; ++i) a[i] = a1[static_cast<size_t>(k) * lda + i];
+    for (int i = 0; i < 4; ++i) a[4 + i] = a2[static_cast<size_t>(k) * lda + i];
+    for (int j = 0; j < 4; ++j) bk[j] = b[static_cast<size_t>(k) * 4 + j];
+    for (int j = 0; j < 4; ++j)
+      for (int i = 0; i < 8; ++i) acc[j][i] += a[i] * bk[j];
+  }
+  for (int j = 0; j < 4; ++j)
+    for (int i = 0; i < 8; ++i) Tb[static_cast<size_t>(j) * ldT + i] = acc[j][i];
+}
+
+// The per-entry sums of syrk_lower's remainder loop, sum_k (x_r x_c) s_k, over a k block for the rows [ra, rz) (Xk:
+// the k block's first column of X) and the columns [c0, c0 + cw) (unscaled, xc[k * 4 + j]); S: the k block's
+// signs (null: all +1). Continues T's partial sums unless first.
+void syrk_remainder(const double* Xk, size_t ld, Index kc, Index ra, Index rz, const double* xc, Index c0, Index cw,
+                    const double* S, double* T, size_t ldT, bool first) {
+  for (Index r = ra; r < rz; ++r) {
+    double s[4] = {};
+    if (!first)
+      for (Index j = 0; j < cw; ++j) s[j] = T[static_cast<size_t>(c0 + j) * ldT + r];
+    for (Index k = 0; k < kc; ++k) {
+      const double a = Xk[static_cast<size_t>(k) * ld + r];
+      const double* ck = xc + static_cast<size_t>(k) * 4;
+      for (int j = 0; j < 4; ++j) s[j] += a * ck[j] * (S ? S[k] : 1.0);
+    }
+    for (Index j = 0; j < cw; ++j) T[static_cast<size_t>(c0 + j) * ldT + r] = s[j];
+  }
+}
+
+bool syrk_lower_packed(const double* X, size_t ld, Index kw, Index nc, Index r0, Index r1, double* T, size_t ldT,
+                       const double* S, bool interruptible, const std::atomic<bool>* stop) {
+  // Per thread, grown as needed: the column panels of a group (1 MB) and one unscaled [k][4] panel.
+  thread_local std::vector<double> bp, cp;
+  const Index ncu = std::min(nc, r1);                        // columns at or past r1 have no entries in these rows
+  const Index nfull = 4 * std::min((ncu + 3) / 4, nc / 4);  // the full column blocks start in [0, nfull)
+  double since_check = 0.0;
+  for (Index k0 = 0; k0 < kw; k0 += kPackK) {
+    const Index kc = std::min(kPackK, kw - k0);
+    const bool first = k0 == 0;
+    const double* Sk = S ? S + k0 : nullptr;
+    const double* Xk = X + static_cast<size_t>(k0) * ld;
+    const size_t panel = static_cast<size_t>(kc) * 4;
+    cp.resize(panel);
+    for (Index g0 = 0; g0 < nfull; g0 += kPackColGroup) {
+      const Index g1 = std::min(nfull, g0 + kPackColGroup);
+      if (stop && stop->load(std::memory_order_relaxed)) return false;
+      if (interruptible && interrupted_or_expired()) return false;
+      bp.resize(static_cast<size_t>(g1 - g0) / 4 * panel);
+      for (Index k = 0; k < kc; ++k) {
+        const double* xk = Xk + static_cast<size_t>(k) * ld;
+        const double sk = Sk ? Sk[k] : 1.0;
+        double* dst = bp.data() + static_cast<size_t>(k) * 4;
+        for (Index c0 = g0; c0 < g1; c0 += 4, dst += panel)
+          for (int j = 0; j < 4; ++j) dst[j] = xk[c0 + j] * sk;
+      }
+      // Row stripes of 8 from max(r0, g0) rounded down to r0's phase: column block c0 has its 8-row blocks at
+      // s + 8t, s = max(r0, c0), so in stripe rs at rs + ((s - r0) & 7) once that is >= s.
+      for (Index rs = r0 + (std::max(r0, g0) - r0) / 8 * 8; rs < r1; rs += 8) {
+        for (Index c0 = g0; c0 < g1; c0 += 4) {
+          const Index s = std::max(r0, c0);
+          const Index rb = rs + ((s - r0) & 7);
+          if (rb < s) break;  // s grows with c0
+          if (rb + 8 > r1) continue;
+          syrk_block_8x4(Xk + rb, Xk + rb + 4, ld, bp.data() + static_cast<size_t>((c0 - g0) / 4) * panel, kc,
+                         T + static_cast<size_t>(c0) * ldT + rb, ldT, first);
+        }
+        since_check += 8.0 * kc * (g1 - g0);
+        if (since_check >= 2e7) {
+          since_check = 0.0;
+          if (stop && stop->load(std::memory_order_relaxed)) return false;
+          if (interruptible && interrupted_or_expired()) return false;
+        }
+      }
+      // Rows after each column block's last 8-row block.
+      for (Index c0 = g0; c0 < g1; c0 += 4) {
+        const Index s = std::max(r0, c0);
+        if (s >= r1 || (r1 - s) % 8 == 0) continue;
+        for (Index k = 0; k < kc; ++k)
+          for (int j = 0; j < 4; ++j) cp[static_cast<size_t>(k) * 4 + j] = Xk[static_cast<size_t>(k) * ld + c0 + j];
+        syrk_remainder(Xk, ld, kc, s + (r1 - s) / 8 * 8, r1, cp.data(), c0, 4, Sk, T, ldT, first);
+      }
+    }
+    if (nc % 4 != 0 && nc / 4 * 4 < ncu) {
+      // A partial column block: every row through the per-entry sums.
+      const Index c0 = nc / 4 * 4, cw = nc - c0;
+      for (Index k = 0; k < kc; ++k)
+        for (int j = 0; j < 4; ++j)
+          cp[static_cast<size_t>(k) * 4 + j] = j < cw ? Xk[static_cast<size_t>(k) * ld + c0 + j] : 0.0;
+      syrk_remainder(Xk, ld, kc, std::max(r0, c0), r1, cp.data(), c0, cw, Sk, T, ldT, first);
+    }
+  }
+  return true;
+}
+
 // Elimination tree from the row lists (Liu's algorithm with path compression).
 std::vector<Index> etree(Index n, const std::vector<Index>& rstart, const std::vector<Index>& rcols) {
   std::vector<Index> parent(static_cast<size_t>(n), -1), anc(static_cast<size_t>(n), -1);
@@ -109,9 +242,19 @@ SparseCholesky::SparseCholesky(SparseCholesky&&) noexcept = default;
 SparseCholesky& SparseCholesky::operator=(SparseCholesky&&) noexcept = default;
 
 bool SparseCholesky::syrk_rows(const double* X, size_t ld, Index kw, Index nc, Index nr, double* T, size_t ldT,
-                               const double* S) {
+                               const double* S, RowsDone rows_done, void* ctx) {
   const double work = static_cast<double>(kw) * nc * nr;
-  if (!pool_ || work < 4e5 || nr < 64) return syrk_lower(X, ld, kw, nc, 0, nr, T, ldT, S, interruptible, stop);
+  const bool pack_on = (pack < 0 ? chol_pack_env() : pack) > 0;
+  // The packed panels pay when the products reuse them: at least two column blocks and a few steps of k.
+  const bool packed = pack_on && nc >= kPackMinCols && kw >= kPackMinK;
+  auto syrk = packed ? syrk_lower_packed : syrk_lower;
+  if (!pool_ || work < 4e5 || nr < 64) {
+    // MILP_CHOL_PACK: the callers check stop requests before products of less than kCheckWork multiply-adds.
+    const bool checks = !pack_on || work >= kCheckWork;
+    if (!syrk(X, ld, kw, nc, 0, nr, T, ldT, S, interruptible && checks, checks ? stop : nullptr)) return false;
+    if (rows_done) rows_done(ctx, 0, nr);
+    return true;
+  }
   // Row chunks (multiples of 8 rows); the rows above the first columns cost less, so use more
   // chunks than threads.
   const Index chunks = std::min<Index>(4 * pool_->size(), nr / 32);
@@ -124,12 +267,63 @@ bool SparseCholesky::syrk_rows(const double* X, size_t ld, Index kw, Index nc, I
     const detail::InterruptState saved = detail::t_interrupt;
     detail::t_interrupt = caller;
     const Index r0 = static_cast<Index>(t) * step, r1 = std::min(nr, r0 + step);
-    if (complete.load(std::memory_order_relaxed) && !syrk_lower(X, ld, kw, nc, r0, r1, T, ldT, S, interruptible, stop)) {
-      complete.store(false);
+    if (complete.load(std::memory_order_relaxed)) {
+      if (!syrk(X, ld, kw, nc, r0, r1, T, ldT, S, interruptible, stop)) {
+        complete.store(false);
+      } else if (rows_done) {
+        rows_done(ctx, r0, r1);
+      }
     }
     detail::t_interrupt = saved;
   });
   return complete.load();
+}
+
+void SparseCholesky::panel_rows_below(double* P, size_t ld, Index pw, Index ra, Index rz, const double* lmul,
+                                      const double* scale) {
+  // Row by row, the entry (r, j) gets what the column loop gives it: minus P[r, k] * lmul[j][k] for k = 0, ...,
+  // j - 1 in turn (P[r, k] final by then), then times scale[j]. Groups of 8 rows keep their part of the panel
+  // in the first-level cache and in registers, where the column loop streams each column once per k.
+  auto rows = [&](Index r0, Index r1) {
+    Index rb = r0;
+    for (; rb + 8 <= r1; rb += 8) {
+      for (Index j = 0; j < pw; ++j) {
+        double* cj = P + static_cast<size_t>(j) * ld + rb;
+        double acc[8];
+        for (int i = 0; i < 8; ++i) acc[i] = cj[i];
+        for (Index k = 0; k < j; ++k) {
+          const double l = lmul[j * kPanel + k];
+          if (l == 0.0) continue;
+          const double* ck = P + static_cast<size_t>(k) * ld + rb;
+          for (int i = 0; i < 8; ++i) acc[i] -= ck[i] * l;
+        }
+        const double m = scale[j];
+        for (int i = 0; i < 8; ++i) cj[i] = acc[i] * m;
+      }
+    }
+    if (rb == r1) return;
+    for (Index j = 0; j < pw; ++j) {
+      double* cj = P + static_cast<size_t>(j) * ld;
+      for (Index k = 0; k < j; ++k) {
+        const double l = lmul[j * kPanel + k];
+        if (l == 0.0) continue;
+        const double* ck = P + static_cast<size_t>(k) * ld;
+        for (Index r = rb; r < r1; ++r) cj[r] -= ck[r] * l;
+      }
+      for (Index r = rb; r < r1; ++r) cj[r] *= scale[j];
+    }
+  };
+  const Index nr = rz - ra;
+  if (!pool_ || 0.5 * nr * pw * pw < 4e5 || nr < 64) {
+    rows(ra, rz);
+    return;
+  }
+  const Index chunks = std::min<Index>(pool_->size(), nr / 32);
+  const Index step = ((nr + chunks - 1) / chunks + 7) / 8 * 8;
+  pool_->run(static_cast<int>((nr + step - 1) / step), [&](int t) {
+    const Index r0 = ra + static_cast<Index>(t) * step;
+    rows(r0, std::min(rz, r0 + step));
+  });
 }
 
 bool SparseCholesky::analyze(Index n, const std::vector<Index>& start, const std::vector<Index>& index,
@@ -367,11 +561,13 @@ bool SparseCholesky::factorize(const std::vector<double>& value) {
   dropped_ = 0;
   wrong_sign_ = 0;
   std::vector<Index> relmap(static_cast<size_t>(n_), 0), link_head(static_cast<size_t>(ns), -1),
-      link_next(static_cast<size_t>(ns), -1), kpos(static_cast<size_t>(ns), 0);
+      link_next(static_cast<size_t>(ns), -1), kpos(static_cast<size_t>(ns), 0), rowmap;
   std::vector<double> work;
+  const bool packed = (pack < 0 ? chol_pack_env() : pack) > 0;
+  check_work_ = kCheckWork;  // the first stop_due() checks
   for (Index s = 0; s < ns; ++s) {
-    if (stop_requested()) return false;
-    if (!factor_supernode(s, relmap, work, link_head, link_next, kpos)) return false;
+    if (packed ? stop_due(0.0) : stop_requested()) return false;
+    if (!factor_supernode(s, relmap, work, link_head, link_next, kpos, rowmap)) return false;
   }
   for (double v : lx_) {
     if (!std::isfinite(v)) return false;
@@ -379,21 +575,32 @@ bool SparseCholesky::factorize(const std::vector<double>& value) {
   return true;
 }
 
+bool SparseCholesky::stop_due(double work) {
+  // At least 1e3 per call: a check at least every 2e4 calls, about a millisecond of products of a few columns.
+  check_work_ += std::max(work, 1e3);
+  if (check_work_ < kCheckWork) return false;
+  check_work_ = 0.0;
+  return stop_requested();
+}
+
 bool SparseCholesky::factor_supernode(Index J, std::vector<Index>& relmap, std::vector<double>& work,
                                       std::vector<Index>& link_head, std::vector<Index>& link_next,
-                                      std::vector<Index>& kpos) {
+                                      std::vector<Index>& kpos, std::vector<Index>& rowmap) {
   const Index fJ = sn_first_[J], eJ = sn_first_[J + 1];
   const Index wJ = eJ - fJ;
   const Index* RJ = sn_rows_.data() + sn_rstart_[J];
   const Index nrJ = sn_rstart_[J + 1] - sn_rstart_[J];
   double* LJ = lx_.data() + sn_xstart_[J];
   for (Index r = 0; r < nrJ; ++r) relmap[RJ[r]] = r;
+  // MILP_CHOL_PACK: packed products (syrk_rows), the updates applied by the threads that computed them, the rows
+  // below each panel's diagonal block in groups (panel_rows_below); the same factor bit for bit.
+  const bool packed = (pack < 0 ? chol_pack_env() : pack) > 0;
 
   // Updates from the descendant supernodes K with rows in [fJ, eJ).
   Index K = link_head[J];
   link_head[J] = -1;
   while (K >= 0) {
-    if (stop_requested()) return false;
+    if (!packed && stop_requested()) return false;
     const Index nextK = link_next[K];
     const Index* RK = sn_rows_.data() + sn_rstart_[K];
     const Index nrK = sn_rstart_[K + 1] - sn_rstart_[K];
@@ -403,17 +610,35 @@ bool SparseCholesky::factor_supernode(Index J, std::vector<Index>& relmap, std::
     Index q = p;
     while (q < nrK && RK[q] < eJ) ++q;
     const Index nc = q - p, nr = nrK - p;
+    // MILP_CHOL_PACK: stop requests once per kCheckWork multiply-adds, not per product (a clock read each, 40% of
+    // the factorization on ns1760995: 1.6 million products of one to three columns per factorization).
+    if (packed && stop_due(static_cast<double>(wK) * nc * nr)) return false;
     // T = LK[p:nrK, :] * LK[p:q, :]^T (nr x nc, lower part).
     work.resize(static_cast<size_t>(nr) * static_cast<size_t>(nc));
+    // T's rows [r0, r1) into J (each entry of J once). MILP_CHOL_PACK: by the thread that computed the rows; from 4
+    // columns on, the rows' positions in J looked up once (rowmap), not once per column.
+    const bool mapped = packed && nc >= 4;
+    if (mapped) {
+      rowmap.resize(static_cast<size_t>(nr));
+      for (Index r = 0; r < nr; ++r) rowmap[r] = relmap[RK[p + r]];
+    }
+    auto scatter = [&](Index r0, Index r1) {
+      for (Index c = 0; c < std::min(nc, r1); ++c) {
+        double* dst = LJ + static_cast<size_t>(RK[p + c] - fJ) * nrJ;
+        const double* T0 = work.data() + static_cast<size_t>(c) * nr;
+        if (mapped) {
+          for (Index r = std::max(c, r0); r < r1; ++r) dst[rowmap[r]] -= T0[r];
+        } else {
+          for (Index r = std::max(c, r0); r < r1; ++r) dst[relmap[RK[p + r]]] -= T0[r];
+        }
+      }
+    };
+    const RowsDone scatter_rows = [](void* f, Index r0, Index r1) { (*static_cast<decltype(scatter)*>(f))(r0, r1); };
     if (!syrk_rows(LK + p, static_cast<size_t>(nrK), wK, nc, nr, work.data(), static_cast<size_t>(nr),
-                   psign_.empty() ? nullptr : psign_.data() + sn_first_[K])) {
+                   psign_.empty() ? nullptr : psign_.data() + sn_first_[K], packed ? scatter_rows : nullptr, &scatter)) {
       return false;  // stopped part-way
     }
-    for (Index c = 0; c < nc; ++c) {
-      double* dst = LJ + static_cast<size_t>(RK[p + c] - fJ) * nrJ;
-      const double* T0 = work.data() + static_cast<size_t>(c) * nr;
-      for (Index r = c; r < nr; ++r) dst[relmap[RK[p + r]]] -= T0[r];
-    }
+    if (!packed) scatter(0, nr);
     kpos[K] = q;
     if (q < nrK) {
       const Index S2 = sn_of_col_[RK[q]];
@@ -425,52 +650,66 @@ bool SparseCholesky::factor_supernode(Index J, std::vector<Index>& relmap, std::
 
   // Dense factorization of the supernode's trapezoid: panels of kPanel columns; each panel is
   // first updated by all columns left of it (one blocked product), then factored column by column.
-  constexpr Index kPanel = 32;
   for (Index j0 = 0; j0 < wJ; j0 += kPanel) {
     const Index j1 = std::min(wJ, j0 + kPanel), pw = j1 - j0, nr = nrJ - j0;
     // Large dense supernodes take seconds: stop requests are checked per panel.
     if (j0 > 0 && stop_requested()) return false;
     if (j0 > 0) {
       work.resize(static_cast<size_t>(nr) * static_cast<size_t>(pw));
+      auto subtract = [&](Index r0, Index r1) {
+        for (Index c = 0; c < std::min(pw, r1); ++c) {
+          double* dst = LJ + static_cast<size_t>(j0 + c) * nrJ + j0;
+          const double* T0 = work.data() + static_cast<size_t>(c) * nr;
+          for (Index r = std::max(c, r0); r < r1; ++r) dst[r] -= T0[r];
+        }
+      };
+      const RowsDone subtract_rows = [](void* f, Index r0, Index r1) {
+        (*static_cast<decltype(subtract)*>(f))(r0, r1);
+      };
       if (!syrk_rows(LJ + j0, static_cast<size_t>(nrJ), j0, pw, nr, work.data(), static_cast<size_t>(nr),
-                     psign_.empty() ? nullptr : psign_.data() + fJ)) {
+                     psign_.empty() ? nullptr : psign_.data() + fJ, packed ? subtract_rows : nullptr, &subtract)) {
         return false;  // stopped part-way
       }
-      for (Index c = 0; c < pw; ++c) {
-        double* dst = LJ + static_cast<size_t>(j0 + c) * nrJ + j0;
-        const double* T0 = work.data() + static_cast<size_t>(c) * nr;
-        for (Index r = c; r < nr; ++r) dst[r] -= T0[r];
-      }
+      if (!packed) subtract(0, nr);
     }
+    // MILP_CHOL_PACK: the column loop covers only the panel's diagonal block (rows < j1); the rows below follow
+    // in groups of 8 (panel_rows_below), with the same operations per entry.
+    const Index rend = packed ? j1 : nrJ;
+    double lmul[kPanel * kPanel], scale[kPanel];  // lmul[j * kPanel + k]: column k's factor in column j's update
     for (Index j = j0; j < j1; ++j) {
       double* cj = LJ + static_cast<size_t>(j) * nrJ;
       for (Index k = j0; k < j; ++k) {
         const double* ck = LJ + static_cast<size_t>(k) * nrJ;
         const double l = psign_.empty() ? ck[j] : ck[j] * psign_[fJ + k];
+        lmul[(j - j0) * kPanel + (k - j0)] = l;
         if (l == 0.0) continue;
-        for (Index r = j; r < nrJ; ++r) cj[r] -= ck[r] * l;
+        for (Index r = j; r < rend; ++r) cj[r] -= ck[r] * l;
       }
       const double sgn = psign_.empty() ? 1.0 : psign_[fJ + j];
       const double d = sgn * cj[j];
+      double mult;  // the rows below the pivot are multiplied by this
       if (!(d > pivot_tol * std::abs(diag_[fJ + j])) || !(d > 1e-300)) {
         ++dropped_;
         if (d < 0.0) ++wrong_sign_;
         if (dynamic_reg > 0.0) {
           // Dynamic regularization: the pivot becomes dynamic_reg with its sign (callers refine the solution).
-          const double sd = std::sqrt(dynamic_reg), inv = sgn / sd;
+          const double sd = std::sqrt(dynamic_reg);
+          mult = sgn / sd;
           cj[j] = sd;
-          for (Index r = j + 1; r < nrJ; ++r) cj[r] *= inv;
-          continue;
+        } else {
+          // Dropped pivot: a huge diagonal makes this component of the solution ~0.
+          cj[j] = 1e64;
+          mult = 1e-64;
         }
-        // Dropped pivot: a huge diagonal makes this component of the solution ~0.
-        cj[j] = 1e64;
-        for (Index r = j + 1; r < nrJ; ++r) cj[r] *= 1e-64;
-        continue;
+      } else {
+        const double sd = std::sqrt(d);  // L_rj = K_rj / (s_j L_jj)
+        mult = sgn / sd;
+        cj[j] = sd;
       }
-      const double sd = std::sqrt(d), inv = sgn / sd;  // L_rj = K_rj / (s_j L_jj)
-      cj[j] = sd;
-      for (Index r = j + 1; r < nrJ; ++r) cj[r] *= inv;
+      scale[j - j0] = mult;
+      for (Index r = j + 1; r < rend; ++r) cj[r] *= mult;
     }
+    if (packed && j1 < nrJ) panel_rows_below(LJ + static_cast<size_t>(j0) * nrJ, nrJ, pw, j1, nrJ, lmul, scale);
   }
   if (nrJ > wJ) {
     kpos[J] = wJ;

@@ -180,6 +180,11 @@ int main(int argc, char** argv) {
       if (params.mem_limit_mb <= 0) usage_error("memory limit must be positive");
     } else if (!std::strcmp(a, "--node-limit")) {
       params.node_limit = parse_int_arg(a, value());
+    } else if (!std::strcmp(a, "--work-limit")) {
+      // Development option (not in --help): with --deterministic, stop once the summary's "Work:" count has
+      // reached this (status ITERATION_LIMIT).
+      params.work_limit = parse_double_arg(a, value());
+      if (params.work_limit < 0.0) usage_error("work limit must be nonnegative");
     } else if (!std::strcmp(a, "--seed")) {
       const long long s = parse_int_arg(a, value());
       if (s < 0) usage_error("seed must be nonnegative");
@@ -211,6 +216,8 @@ int main(int argc, char** argv) {
     }
   }
   if (model_path.empty()) usage_error("no model file given");
+  if (params.work_limit >= 0.0 && !params.deterministic)
+    std::fprintf(stderr, "popso: warning: --work-limit applies in deterministic mode only (--deterministic)\n");
   if (anon_path.empty() && (anon_option || solve_too))
     usage_error("--anon-map, --anon-seed, --anon-keep-order and --solve go with --write-anon");
   // --write-anon alone does not solve: options that need a solve must say so with --solve.
@@ -309,6 +316,7 @@ int main(int argc, char** argv) {
     else std::printf("Gap: inf\n");
     std::printf("Nodes: %lld\n", result.stats.nodes);
     std::printf("LP iterations: %lld\n", result.stats.lp_iterations);
+    std::printf("Work: %lld\n", result.stats.work);
     if (result.stats.restarts + result.stats.tree_restarts > 0)
       std::printf("Restarts: %d root, %d in-tree\n", result.stats.restarts, result.stats.tree_restarts);
     std::printf("Time: %.3fs (total %.3fs)\n", result.stats.time, timer.elapsed());

@@ -1,6 +1,7 @@
 #include "milp/presolve/presolve.hpp"
 
 #include "milp/core/interrupt.hpp"
+#include "milp/core/work.hpp"
 #include "milp/presolve/clique_merge.hpp"
 #include "milp/presolve/group_prop.hpp"
 #include "milp/presolve/implied_int.hpp"
@@ -30,6 +31,9 @@ constexpr double kMaxImpliedRatio = 10.0;  // |a_ij| / |a_rj| limit for a bound 
 constexpr Index kMaxSparsifyRow = 50;     // longest equation added to other rows by sparsify
 constexpr double kMaxSparsifyScale = 1e3;  // largest |lambda| in r += lambda e
 constexpr double kMaxSparsifyRange = 1e6;  // a row's coefficient range may not grow beyond this
+// Work count of a presolve round (core/work.hpp) per nonzero, row and column of the input: its steps pass over
+// the matrix several times.
+constexpr long long kPresolveRoundWork = 10;
 
 struct Entry {
   Index idx;
@@ -99,24 +103,40 @@ class PresolveWork {
     for (Index i = 0; i < m_; ++i) {
       if (rlb_[i] > rub_[i]) return PresolveStatus::Infeasible;
     }
-    const int max_passes = opt_.probing ? std::max(1, opt_.probing_passes) : 0;
+    // MILP_PROBE_MORE = K (default 0: off): up to K probing passes while a pass is useful, each with at most twice
+    // the work of the pass before, all within twice the first pass's limit (probing(): probe_more_). Bounds found
+    // by probing feed the next pass (istanbul-no-cutoff: bounds of continuous columns travel one row per pass; 3
+    // passes: root bound 110.9, 12 passes: 138.0, the solve 58 -> 31 s on one thread). The passes after the
+    // default number go on only while a pass gains at least MILP_PROBE_MORE_FRAC (0.05) of the best pass so far
+    // (neos-1122047: passes 8 to 16 changed about 100 of 57000 rows each, 0.1 s a pass plus the rounds between),
+    // and the work limits halve up to the default number of passes as they do without the switch.
+    static const int probe_more = [] { const char* v = std::getenv("MILP_PROBE_MORE"); return v ? std::atoi(v) : 0; }();
+    probe_more_ = opt_.probing && probe_more > 1;
+    const int max_passes = opt_.probing ? std::max({1, opt_.probing_passes, probe_more_ ? probe_more : 0}) : 0;
     bool probe_pending = max_passes > 0;  // another probing pass is due
     keep_binaries_ = probe_pending && opt_.probing_keep_binaries;
     defer_fill_ = probe_pending;
     int clique_runs = 0;
     long long since_clique = 0;
     long long since_group = 0;
+    int clique_coef_runs = 0;
+    long long since_clique_coef = 0;
     // Sparsify whenever the other reductions are exhausted and something changed since its last run, at most
     // kSparsifyRuns times; up to 10 more rounds after a run that changed something (also beyond max_rounds).
     constexpr int kSparsifyRuns = 3;
     long long since_sparsify = 0;
     int sparsify_until = 0;
+    int nested_until = 0;  // MILP_PRESOLVE_NESTED_COEF bit 4: the rounds after the deferred row removal
     for (int round = 0;
-         round < opt_.max_rounds + 10 * std::max(1, max_passes) + 10 * kSparsifyRuns && status_ == PresolveStatus::Reduced;
+         round < opt_.max_rounds + 10 * std::max(1, max_passes) + 10 * kSparsifyRuns + (nested_defer_ ? 11 : 0) &&
+         status_ == PresolveStatus::Reduced;
          ++round) {
-      if (round >= opt_.max_rounds && !probe_pending && round >= sparsify_until) break;
+      if (round >= opt_.max_rounds && !probe_pending && round >= sparsify_until && round >= nested_until) break;
       if (halted()) break;  // the reductions so far are valid
       ++stats_.rounds;
+      // Work count (core/work.hpp): a round's passes over the input's size (probing adds its own below).
+      work::add(kPresolveRoundWork *
+                (static_cast<long long>(stats_.nnz_before) + stats_.rows_before + stats_.cols_before));
       compact();
       long long ch = 0;
       // Each step is timed (verbosity 3 prints the totals).
@@ -131,10 +151,14 @@ class PresolveWork {
       step(2, opt_.bound_tightening, [&] { return propagate(); });
       step(0, true, [&] { return column_pass(); });
       step(3, opt_.coef_tightening, [&] { return coef_tightening(); });
+      step(3, opt_.coef_tightening && cont_round_, [&] { return cont_rounding(); });
+      step(3, opt_.coef_tightening && nested_coef_, [&] { return nested_coef_tightening(); });
+      step(3, opt_.coef_tightening && cover_round_, [&] { return cover_rounding(); });
       step(3, opt_.int_divisors, [&] { return int_divisors(); });
       step(3, opt_.unit_rows, [&] { return unit_rows(); });
       step(4, opt_.dual_fixing, [&] { return dual_fixing(); });
       step(13, opt_.dual_aggregation, [&] { return dual_aggregate(); });
+      step(13, opt_.dual_fixing && dual_eq_, [&] { return dual_equations(); });
       step(5, opt_.dominated_cols, [&] { return dominated_cols(); });
       step(6, opt_.parallel_rows, [&] { return parallel_rows(); });
       step(7, opt_.parallel_cols, [&] { return parallel_cols(); });
@@ -145,7 +169,24 @@ class PresolveWork {
       since_clique += ch;
       since_sparsify += ch;
       since_group += ch;
+      since_clique_coef += ch;
       const bool last = round + 1 >= opt_.max_rounds;
+      if ((ch == 0 || last) && clique_coef_ && opt_.coef_tightening && status_ == PresolveStatus::Reduced && clique_coef_runs < 3 &&
+          (clique_coef_runs == 0 || since_clique_coef > 0)) {
+        // The set-packing step once the cheap reductions are exhausted: in every round it changed rows before
+        // the column reductions had used them (co-100: rounds 2 and 3 made 6100 and 6200 changes instead of 13500
+        // and 14200, the presolved model 2010 x 39827 instead of 1796 x 32473).
+        ++clique_coef_runs;
+        since_clique_coef = 0;
+        compact();
+        Timer tq;
+        ch = clique_coef_tightening();
+        step_time_[3] += tq.elapsed();
+        since_sparsify += ch;
+        since_clique += ch;
+        since_group += ch;
+        if (ch > 0 && !last) continue;
+      }
       if ((ch == 0 || last) && opt_.sparsify && stats_.sparsify_runs < kSparsifyRuns &&
           (stats_.sparsify_runs == 0 || since_sparsify > 0) && status_ == PresolveStatus::Reduced) {
         // Before the clique extension and probing: probing on the sparser rows finds more (app1-1: 1.2% -> 9.4% of
@@ -200,16 +241,47 @@ class PresolveWork {
         compact();
         Timer tp;
         long long useful = 0;
-        ch = probing(opt_.probing_effort * std::ldexp(1.0, 1 - pass), &useful);
+        ch = probing(opt_.probing_effort * std::ldexp(1.0, 1 - (probe_more_ ? std::min(pass, std::max(1, opt_.probing_passes)) : pass)),
+                     &useful);
         // Substitutions deferred until now (binaries, fill-in): at least one more round.
         if (deferred_ > 0 && status_ == PresolveStatus::Reduced) ch += 1, deferred_ = 0;
         step_time_[10] += tp.elapsed();
         probe_pending = pass < max_passes && useful > 0;
+        if (probe_more_) {
+          static const double frac = [] { const char* v = std::getenv("MILP_PROBE_MORE_FRAC"); return v ? std::atof(v) : 0.05; }();
+          probe_best_useful_ = std::max(probe_best_useful_, useful);
+          if (probe_work_total_ >= 2 * first_probe_limit_) probe_pending = false;
+          if (pass >= opt_.probing_passes && static_cast<double>(useful) < frac * static_cast<double>(probe_best_useful_)) probe_pending = false;
+        }
         // With new conflicts in its graph (opt-in) the clique extension runs again.
         if (opt_.probing_cliques) since_clique += new_conflicts_;
         log_.log(3, "Presolve probing pass %d: %lld changes (%lld fixings / equivalences / liftings), work %lld / %lld, %.3fs\n",
                  pass, ch, useful, last_probe_work_, last_probe_limit_, tp.elapsed());
         since_sparsify += ch;
+      }
+      if ((ch == 0 || last) && nested_defer_ && !probe_pending && status_ == PresolveStatus::Reduced) {
+        // MILP_PRESOLVE_NESTED_COEF bit 4: the rows found to follow from another row go only now, after the last
+        // probing pass and the clique extension, each checked again; then up to 10 more rounds (their columns may
+        // go). Removed during the loop they were the raw material of probing's liftings and the dominated columns
+        // (30n20b8: presolved 486 x 4198 -> 484 x 4203) and of the clique extension (nursesched-sprint02: 352 -> 45
+        // rows extended, 3192 x 10180 -> 3217 x 10206). From here on the step removes such rows at once.
+        nested_defer_ = false;
+        compact();
+        Timer tn;
+        const long long removed0 = stats_.nested_rows;
+        nested_flush_ = true;
+        const long long nch = nested_coef_tightening();
+        nested_flush_ = false;
+        stats_.nested_late += stats_.nested_rows - removed0;
+        step_time_[3] += tn.elapsed();
+        log_.log(3, "Presolve nested rows: %lld marked, %lld removed after probing, work %lld / %lld, %.3fs\n",
+                 nested_marked_, stats_.nested_rows - removed0, nested_work_, nested_limit_, tn.elapsed());
+        if (nch > 0) {
+          ch += nch;
+          since_sparsify += nch;
+          nested_until = round + 11;
+          continue;
+        }
       }
       if (ch == 0) break;
     }
@@ -851,6 +923,744 @@ class PresolveWork {
     return ch;
   }
 
+  // Rows g * (sum of integer columns) + (continuous part) >= b whose continuous part cannot make up one step of
+  // the integer part (MILP_PRESOLVE_CONT_ROUND=1, off): with the integer columns at lower bounds l and
+  // b' = b - g sum l, the continuous part in [Cmin, Cmax], the row needs sum (x - l) >= k = ceil((b' - Cmax) / g);
+  // if g k + Cmin >= b' that row implies the old one and replaces it (the continuous columns leave the row).
+  // roll3000: x125 + 147 (x244 + ...) >= 147 with x125 <= 44.1 is x244 + ... >= 1.
+  long long cont_rounding() {
+    long long ch = 0;
+    std::vector<Entry> r;
+    for (Index i = 0; i < m_ && status_ == PresolveStatus::Reduced; ++i) {
+      if (!row_alive_[i] || row_size_[i] < 2) continue;
+      const bool has_lb = std::isfinite(rlb_[i]), has_ub = std::isfinite(rub_[i]);
+      if (has_lb == has_ub) continue;
+      const double s = has_lb ? 1.0 : -1.0;
+      const double b = has_lb ? rlb_[i] : -rub_[i];
+      if (!(std::abs(b) < 1e9)) continue;
+      live_row(i, r);
+      double g = 0.0, cmin = 0.0, cmax = 0.0, lsum = 0.0;
+      bool ok = true;
+      int nint = 0, ncont = 0;
+      for (const Entry& e : r) {
+        const Index j = e.idx;
+        const double a = s * e.val;
+        if (is_int_[j]) {
+          if (g == 0.0) g = a;
+          if (a != g || a <= 0.0 || !small_bound(lb_[j])) ok = false;
+          lsum += lb_[j];
+          ++nint;
+        } else {
+          const double lo = a > 0 ? lb_[j] : ub_[j], hi = a > 0 ? ub_[j] : lb_[j];
+          if (!small_bound(lo) || !small_bound(hi)) ok = false;
+          cmin += a * lo, cmax += a * hi;
+          ++ncont;
+        }
+        if (!ok) break;
+      }
+      if (!ok || nint == 0 || ncont == 0) continue;
+      const double bp = b - g * lsum;
+      const double v = (bp - cmax) / g;
+      const double k = std::ceil(v - 1e-9);
+      if (k < 1.0 || !(k < 1e9)) continue;
+      if (g * k + cmin < bp - 1e-9 * std::max(1.0, std::abs(bp))) continue;
+      for (const Entry& e : r) {
+        if (is_int_[e.idx]) {
+          set_coef(i, e.idx, 1.0);
+        } else {
+          set_coef(i, e.idx, 0.0);
+        }
+      }
+      rlb_[i] = k + lsum, rub_[i] = kInf;
+      ++stats_.cont_round;
+      ++stats_.coef_changes;
+      ++ch;
+    }
+    return ch;
+  }
+
+  // Whether the columns of row r outside row i are column singletons without cost, at least one (MILP_PRESOLVE_NESTED_COEF
+  // bit 4): the column steps take them out as slacks and r becomes a row parallel to i, merged with it there; i
+  // removed at once loses nothing to the later steps. highschool1-aigio: sum x <= 1 follows from sum x - y = 0 with
+  // such a y; deferred, the rows merge, nothing follows at the end, and the model is the one without the step
+  // (107377 columns instead of 64731: removed in round 1 they leave probing, which stops at its work limit, 223000
+  // equivalences instead of 181000).
+  bool nested_slack_only(Index i, Index r) {
+    for (const Entry& e : rows_[i]) nest_mark_[e.idx] = 1;
+    int slacks = 0;
+    bool ok = true;
+    for (const Entry& e : rows_[r]) {
+      if (!col_alive_[e.idx] || nest_mark_[e.idx]) continue;
+      if (col_size_[e.idx] != 1 || cost_[e.idx] != 0.0) {
+        ok = false;
+        break;
+      }
+      ++slacks;
+    }
+    for (const Entry& e : rows_[i]) nest_mark_[e.idx] = 0;
+    return ok && slacks > 0;
+  }
+
+  // Coefficient strengthening with a second row (MILP_PRESOLVE_NESTED_COEF=1, off). Row T in the form
+  // sum a_k x_k <= b, a covering row R: sum_S w_j x_j >= d (w > 0, d > 0) over columns S of T that have a_j < 0
+  // and lower bound 0: on the points of R, sum_S a_j x_j <= -beta with beta = d min_S (-a_j / w_j), so the maximal
+  // activity of T is M - beta and the steps of coef_tightening apply to the integer columns of T outside S (the
+  // row is as redundant at their other value as before, on the points that satisfy R). M - beta <= b: T follows
+  // from R and the bounds and is removed. roll3000: x142 + 238 x312 + 322 x313 + ... >= 627 over 28 integer
+  // columns, with x314 + ... >= 2 over 22 of them: those contribute 476 at least, and the six columns outside
+  // get the coefficient 151 (the private reference's presolved model has exactly these rows; our LP optimum
+  // violated its row by 49.9).
+  // With bit 4 (nested_defer_) a row T that follows from R is only marked (nest_implied_) and skipped by the later
+  // calls; the call with nested_flush_ after the loop visits the marked rows alone, checks them again against every
+  // row R and removes those that still follow (no coefficient changes there). Except when R is T plus slacks
+  // (nested_slack_only) or when the step has changed T's coefficients before (nest_tightened_): T goes at once. The
+  // tightening kept such a T from being found redundant by the bounds (without the step propagation removes it):
+  // co-100, 49 rows tightened in round 1 and found to follow in round 2; kept until the end, they cost 1340
+  // dominated columns (presolved 1825 x 33813 instead of 1796 x 32472, 1796 x 32473 without the step).
+  long long nested_coef_tightening() {
+    long long ch = 0;
+    if (nest_a_.size() != static_cast<size_t>(n_)) nest_a_.assign(n_, 0.0);
+    if (nest_mark_.size() != static_cast<size_t>(n_)) nest_mark_.assign(n_, 0);
+    if (share_cnt_.size() != static_cast<size_t>(m_)) share_cnt_.assign(m_, 0);
+    const bool defer = nested_defer_, flush = nested_flush_;
+    if ((defer || flush) && nest_implied_.size() != static_cast<size_t>(m_)) nest_implied_.assign(m_, 0), nest_tightened_.assign(m_, 0);
+    std::vector<int> seen(m_, -1);
+    long long work = 0, live = 0;
+    for (Index i = 0; i < m_; ++i) live += row_alive_[i] ? row_size_[i] : 0;
+    // The flush makes one pass for the rows that the calls of the loop marked, each within its own limit.
+    const long long work_limit = flush ? 100 * live + 1000000 : 20 * live + 100000;
+    std::vector<Entry> t, cand;
+    std::vector<Index> nested;
+    for (Index i = 0; i < m_ && status_ == PresolveStatus::Reduced && work < work_limit; ++i) {
+      if (!row_alive_[i] || row_size_[i] < 3 || row_size_[i] > 2000) continue;
+      if (defer && nest_implied_[i]) continue;
+      if (flush) {
+        if (!nest_implied_[i]) continue;
+        nest_implied_[i] = 0;
+      }
+      const bool has_lb = std::isfinite(rlb_[i]), has_ub = std::isfinite(rub_[i]);
+      if (has_lb == has_ub) continue;
+      const double s = has_ub ? 1.0 : -1.0;
+      double b = has_ub ? rub_[i] : -rlb_[i];
+      double maxact = 0.0, mag = std::abs(b);
+      bool ok = true, any_int = false, exact = std::abs(b) < 1e9 && b == std::round(b);
+      int nneg = 0, npos = 0;
+      live_row(i, t);
+      for (const Entry& e : t) {
+        const Index j = e.idx;
+        const double a = s * e.val;
+        const double bh = a > 0 ? ub_[j] : lb_[j];
+        if (!small_bound(bh) || !small_bound(lb_[j]) || !small_bound(ub_[j])) {
+          ok = false;
+          break;
+        }
+        maxact += a * bh;
+        mag += std::abs(a * bh);
+        any_int = any_int || is_int_[j];
+        exact = exact && a == std::round(a) && bh == std::round(bh) && std::abs(a * bh) < 1e9;
+        nneg += a < 0 && lb_[j] == 0.0;
+        npos += a > 0;
+      }
+      work += row_size_[i];
+      const bool do_lower = nested_lower_ && nneg >= 2, do_upper = nested_upper_ && npos >= 2;
+      if (!ok || !any_int || (!do_lower && !do_upper)) continue;
+      for (const Entry& e : t) nest_a_[e.idx] = s * e.val;
+      // Rows inside T: through the columns with a < 0 and lower bound 0.
+      nested.clear();
+      for (const Entry& e : t) {
+        const Index j = e.idx;
+        if (!do_lower || !(nest_a_[j] < 0 && lb_[j] == 0.0) || col_size_[j] > 64) continue;
+        for (const Entry& c : cols_[j]) {
+          const Index r = c.idx;
+          if (r == i || !row_alive_[r] || seen[r] == i || row_size_[r] < 2 || row_size_[r] >= row_size_[i]) continue;
+          seen[r] = i;
+          nested.push_back(r);
+        }
+        work += col_size_[j];
+      }
+      bool changed = false, implied = false;  // implied: T follows from a row R (marked, with defer)
+      for (Index r : nested) {
+        if (!row_alive_[i] || implied || !nested_lower_) break;
+        // R as sum w x >= d with w > 0.
+        double sr = 0.0, beta = kInf;
+        bool in = true;
+        work += row_size_[r];
+        for (const Entry& e : rows_[r]) {
+          const Index j = e.idx;
+          if (!col_alive_[j]) continue;
+          if (sr == 0.0) sr = e.val > 0 ? 1.0 : -1.0;
+          const double w = sr * e.val, a = nest_a_[j];
+          if (!(w > 0) || !(a < 0) || lb_[j] != 0.0) {
+            in = false;
+            break;
+          }
+          beta = std::min(beta, -a / w);
+        }
+        if (!in || sr == 0.0) continue;
+        const double d = sr > 0 ? rlb_[r] : -rub_[r];
+        if (!(d > 0) || !(d < 1e9) || !(beta < 1e9)) continue;
+        beta *= d;
+        const double safety = (exact && beta == std::round(beta) ? 0.0 : 1e-13 * std::max(1.0, mag) * static_cast<double>(row_size_[i]) + 1e-12 * beta);
+        const double m2 = maxact - beta;
+        const double bscale = std::max(1.0, std::abs(b));
+        if (m2 - b <= opt_.feas_tol * bscale) {  // (nearly) redundant given R: see the other mode below
+          if (m2 - b <= 1e-9 * bscale) {  // T follows from R
+            if (defer && !nest_tightened_[i] && !nested_slack_only(i, r)) {
+              nest_implied_[i] = 1, implied = true;
+              ++nested_marked_;
+              continue;
+            }
+            for (const Entry& e : t) nest_a_[e.idx] = 0.0;
+            remove_row(i);
+            ++stats_.nested_rows;
+            ++ch;
+          }
+          continue;
+        }
+        if (flush) continue;  // removal only
+        // Candidates: the integer columns of T outside R (collected first: set_coef may reorder the row).
+        for (const Entry& e : rows_[r]) {
+          if (col_alive_[e.idx]) nest_a_[e.idx] = -nest_a_[e.idx];  // mark S: positive for the moment
+        }
+        cand.clear();
+        for (const Entry& e : rows_[i]) {
+          const Index j = e.idx;
+          if (!col_alive_[j] || !is_int_[j]) continue;
+          const double a = s * e.val;
+          if (a < 0 && nest_a_[j] > 0) continue;  // in S
+          cand.push_back(e);
+        }
+        for (const Entry& e : rows_[r]) {
+          if (col_alive_[e.idx]) nest_a_[e.idx] = -nest_a_[e.idx];
+        }
+        for (const Entry& e : cand) {
+          const Index j = e.idx;
+          const double a = s * e.val;
+          const double gap = maxact - beta - b + safety;  // > 0, preserved by each step
+          const double absa = std::abs(a);
+          if (absa <= gap + 1e-3 * absa + 1e-9) continue;
+          const double dd = absa - gap;
+          if (a > 0) {
+            b -= dd * ub_[j];
+            maxact -= dd * ub_[j];
+            set_coef(i, j, s * (a - dd));
+            nest_a_[j] = a - dd;
+          } else {
+            b += dd * lb_[j];
+            maxact += dd * lb_[j];
+            set_coef(i, j, s * (a + dd));
+            nest_a_[j] = a + dd;
+          }
+          exact = exact && nest_a_[j] == std::round(nest_a_[j]) && b == std::round(b);
+          ++stats_.coef_changes;
+          ++stats_.nested_coef;
+          if (log_.verbosity() >= 4) log_.log(4, "  row %d col %d coef %.12g -> %.12g (row %d inside)\n", i, j, s * a, s * (a > 0 ? a - dd : a + dd), r);
+          changed = true;
+          if (defer) nest_tightened_[i] = 1;
+          ++ch;
+        }
+      }
+      // The mirror for the columns with a > 0 (MILP_PRESOLVE_NESTED_COEF bit 2: values 2 and 3): a row
+      // R: sum w x <= C with w >= 0 that shares at least two of them bounds their part of the activity,
+      // max { sum_S a x : sum_S w x <= C - (the other columns of R at their lower bounds), l <= x <= u }, a
+      // fractional knapsack; rounded down to a multiple of a when S is integer with one coefficient a (a
+      // cardinality bound). neos-4413714-turia: sum of 950 binaries <= 950 y beside the bin's capacity row, into
+      // which 744 of them fit at most: <= 744 y (the private reference's row; 985 such rows violated by our LP
+      // optimum). neos-4954672-berkel: 100 x1 + 30 x2 + 50 x3 <= 17000 y with continuous x: <= 10980 y there.
+      if (row_alive_[i] && !implied && do_upper) {
+        share_rows_.clear();
+        for (const Entry& e : rows_[i]) {
+          const Index j = e.idx;
+          if (!col_alive_[j] || !(nest_a_[j] > 0) || col_size_[j] > 64) continue;
+          for (const Entry& c : cols_[j]) {
+            const Index r = c.idx;
+            if (r == i || !row_alive_[r]) continue;
+            if (share_cnt_[r]++ == 0) share_rows_.push_back(r);
+          }
+          work += col_size_[j];
+        }
+        for (Index r : share_rows_) {
+          const int shared = share_cnt_[r];
+          share_cnt_[r] = 0;
+          if (shared < 2 || !row_alive_[i] || implied || row_size_[r] > 5000 || work >= work_limit) continue;
+          work += row_size_[r];
+          // R as sr * row <= C: sr = +1 with the upper side, -1 with the lower one (an equation: both, in turn).
+          // Its columns outside S are taken where they leave S the most room: w > 0 at the lower bound, w < 0 at
+          // the upper one (the y of sum w x <= C y at 1).
+          for (int orient = 0; orient < 2 && row_alive_[i] && !implied; ++orient) {
+          const double sr = orient == 0 ? 1.0 : -1.0;
+          double cap = sr > 0 ? rub_[r] : -rlb_[r];
+          if (!std::isfinite(cap) || std::abs(cap) > 1e12) continue;
+          knap_.clear();
+          double base = 0.0, plain = 0.0, a0 = 0.0, capmag = std::abs(cap);
+          bool all_int = true, one_coef = true, integral_data = true, okr = true;
+          for (const Entry& e : rows_[r]) {
+            const Index j = e.idx;
+            if (!col_alive_[j] || e.val == 0.0) continue;
+            const double w = sr * e.val;
+            const double a = nest_a_[j];
+            if (w > 0 && a > 0) {
+              if (!small_bound(lb_[j]) || !small_bound(ub_[j])) {
+                okr = false;
+                break;
+              }
+              cap -= w * lb_[j];
+              capmag += std::abs(w * lb_[j]);
+              const double range = ub_[j] - lb_[j];
+              base += a * lb_[j];
+              plain += a * ub_[j];
+              knap_.push_back({a / w, a, w, range});
+              all_int = all_int && is_int_[j];
+              if (a0 == 0.0) a0 = a;
+              one_coef = one_coef && a == a0;
+              integral_data = integral_data && lb_[j] == std::round(lb_[j]) && ub_[j] == std::round(ub_[j]);
+            } else {
+              const double bd = w > 0 ? lb_[j] : ub_[j];
+              if (!small_bound(bd)) {
+                okr = false;
+                break;
+              }
+              cap -= w * bd;
+              capmag += std::abs(w * bd);
+            }
+          }
+          if (!okr) continue;
+          if (knap_.size() < 2 || cap < -1e-9 * (1.0 + capmag)) continue;
+          cap = std::max(cap, 0.0);
+          std::sort(knap_.begin(), knap_.end(), [](const KnapItem& x, const KnapItem& y) { return x.ratio > y.ratio; });
+          auto knapsack = [&](double room) {
+            double left = room, v = base;
+            for (const KnapItem& it : knap_) {
+              const double take = std::min(it.range, left / it.w);
+              if (!(take > 0.0)) break;
+              v += it.a * take;
+              left -= it.w * take;
+              if (take < it.range) break;
+            }
+            return v;
+          };
+          double U = knapsack(cap);
+          bool rounded = false;
+          if (all_int && one_coef && integral_data) {
+            // The count is rounded down only against R relaxed by the feasibility tolerance: a point may violate
+            // R by that much, and a value like 2 - 5e-9 (a coefficient 1.0000000177 from an earlier step's
+            // margin) is 2, not 1: rounded to 1, a row b8 + b4 + o1 <= 1 was removed as following from R, which
+            // forbade the pairs by 1.8e-8 only (fuzz seed 9386, lifting models, case 2320: a violation of 7).
+            const double relaxed = knapsack(cap + 1e-6 * std::max(1.0, capmag));
+            U = base + a0 * std::floor((relaxed - base) / a0 + 1e-9);
+            rounded = true;
+          }
+          const double gain = plain - U;
+          const double magu = std::max(1.0, std::max(std::abs(plain), mag));
+          if (!(gain > 1e-7 * magu)) continue;
+          // The margin of coef_tightening (none on exact data): a larger one leaves digits in the coefficients
+          // that later steps read as differences.
+          const double safety = exact && rounded && U == std::round(U) ? 0.0 : 1e-13 * magu * static_cast<double>(row_size_[i]);
+          // (Nearly) redundant given R: removed if it follows to rounding error, left alone otherwise, as in
+          // coef_tightening. Tightened, it gets a coefficient of the size of the margin (1e-11 seen), and the
+          // propagation then divides a zero slack by it and fixes the column (fuzz seed 9386, lifting models,
+          // case 9380).
+          const double slack = maxact - gain - b;
+          const double bscale = std::max(1.0, std::abs(b));
+          if (slack <= opt_.feas_tol * bscale) {
+            if (slack <= 1e-9 * bscale) {  // T follows from R and the bounds
+              if (log_.verbosity() >= 4) log_.log(4, "  row %d follows from row %d (its positive part is at most %.12g)\n", i, r, U);
+              if (defer && !nest_tightened_[i] && !nested_slack_only(i, r)) {
+                nest_implied_[i] = 1, implied = true;
+                ++nested_marked_;
+                continue;
+              }
+              for (const Entry& e : rows_[i]) nest_a_[e.idx] = 0.0;
+              remove_row(i);
+              ++stats_.nested_rows;
+              ++ch;
+            }
+            continue;
+          }
+          if (flush) continue;  // removal only
+          // Candidates: the integer columns of T that are not among the bounded ones (those of R with a > 0).
+          for (const Entry& e : rows_[r]) {
+            if (col_alive_[e.idx] && nest_a_[e.idx] > 0 && sr * e.val > 0) nest_mark_[e.idx] = 1;
+          }
+          cand.clear();
+          for (const Entry& e : rows_[i]) {
+            if (col_alive_[e.idx] && is_int_[e.idx] && !nest_mark_[e.idx]) cand.push_back(e);
+          }
+          for (const Entry& e : rows_[r]) nest_mark_[e.idx] = 0;
+          for (const Entry& e : cand) {
+            const Index j = e.idx;
+            const double a = s * e.val;
+            const double gap = maxact - gain + safety - b;  // > 0, preserved by each step
+            const double absa = std::abs(a);
+            if (absa <= gap + 1e-3 * absa + 1e-9) continue;
+            const double dd = absa - gap;
+            if (a > 0) {
+              b -= dd * ub_[j];
+              maxact -= dd * ub_[j];
+              set_coef(i, j, s * (a - dd));
+              nest_a_[j] = a - dd;
+            } else {
+              b += dd * lb_[j];
+              maxact += dd * lb_[j];
+              set_coef(i, j, s * (a + dd));
+              nest_a_[j] = a + dd;
+            }
+            exact = exact && nest_a_[j] == std::round(nest_a_[j]) && b == std::round(b);
+            ++stats_.coef_changes;
+            ++stats_.nested_coef;
+            if (log_.verbosity() >= 4) log_.log(4, "  row %d col %d coef %.12g -> %.12g (row %d bounds the positive part)\n", i, j, s * a, s * (a > 0 ? a - dd : a + dd), r);
+            changed = true;
+            if (defer) nest_tightened_[i] = 1;
+            ++ch;
+          }
+          }  // orient
+        }
+        for (Index r : share_rows_) share_cnt_[r] = 0;
+      }
+      if (row_alive_[i]) {
+        for (const Entry& e : rows_[i]) nest_a_[e.idx] = 0.0;
+        if (changed) {
+          if (has_ub) {
+            rub_[i] = b;
+          } else {
+            rlb_[i] = -b;
+          }
+        }
+      }
+    }
+    nested_work_ = work, nested_limit_ = work_limit;
+    return ch;
+  }
+
+  // Covering rows over binaries with integer coefficients, sum a_j x_j >= b (a > 0), with smaller coefficients
+  // (MILP_PRESOLVE_COVER_ROUND=1, off). A knapsack row sum a x <= c is the covering row sum a (1 - x) >= sum a - c.
+  // Two steps, each accepted only after an exact knapsack check that no binary point changes sides:
+  // 1. One coefficient value v at a time (largest first; values above b count as b): if S is the smallest sum of
+  //    columns with other values that is >= b - v, every column with v gets b - S (a selection with one such
+  //    column needs the others to reach b - v, and then they reach S). The check, for all columns of that value
+  //    at once: the largest old sum over selections whose new sum is <= b - 1 must stay below b.
+  // 2. A divisor g: sum floor(a_j / g) x_j >= ceil(b / g) implies the row (g floor(a / g) <= a) and is implied by
+  //    it if no selection with sum floor(a_j / g) x_j <= ceil(b / g) - 1 reaches b (the columns with a_j < g all
+  //    count there, and leave the row). The largest g that passes is taken.
+  // leo1: 3, 4, 6, 7, 8, 9, 10 >= 10 becomes 3, 4, 6, 7, 7, 7, 10 >= 10 (8 and 9 need a 3 at least beside them), and
+  // 3, 4, 6, 7, 8, 9 >= 9 becomes 3, 3, 6, 6, 6, 9 >= 9 and then 1, 1, 2, 2, 2, 3 >= 3: the rows of the private
+  // reference's presolved model, of which our LP optimum violated 12.
+  long long cover_rounding() {
+    long long ch = 0;
+    std::vector<Entry> r;
+    std::vector<double> eff, vals, dp;
+    std::vector<std::pair<int, double>> items;  // (class, value), classes >= 1
+    std::vector<char> reach;
+    std::vector<int> used;
+    std::vector<int> best;  // step 1: largest sum <= w of the other values
+    long long work = 0, live = 0;
+    for (Index i = 0; i < m_; ++i) live += row_alive_[i] ? row_size_[i] : 0;
+    const long long work_limit = 50 * live + 1000000;
+    for (Index i = 0; i < m_ && status_ == PresolveStatus::Reduced && work < work_limit; ++i) {
+      if (!row_alive_[i] || row_size_[i] < 2 || row_size_[i] > 5000) continue;
+      const bool has_lb = std::isfinite(rlb_[i]), has_ub = std::isfinite(rub_[i]);
+      if (has_lb == has_ub) continue;
+      const double s = has_lb ? 1.0 : -1.0;
+      double b = has_lb ? rlb_[i] : -rub_[i];  // s * row >= b
+      live_row(i, r);
+      work += static_cast<long long>(r.size());
+      bool ok = true;
+      int npos = 0;
+      double tot = 0.0;
+      for (const Entry& e : r) {
+        const double a = s * e.val;
+        if (!binary(e.idx) || a == 0.0 || a != std::round(a) || std::abs(a) > 1e6) {
+          ok = false;
+          break;
+        }
+        npos += a > 0;
+        tot += std::abs(a);
+      }
+      if (!ok || (npos != 0 && npos != static_cast<int>(r.size()))) continue;
+      const bool comp = npos == 0;  // all a < 0: the covering row is over the complements
+      if (comp) b += tot;           // sum |a| (1 - x) >= b + sum |a|
+      if (b != std::round(b) || !(b >= 2.0) || !(b <= 1e6) || !(tot >= b)) continue;
+      eff.assign(r.size(), 0.0);
+      auto distinct = [&] {
+        vals.assign(eff.begin(), eff.end());
+        std::sort(vals.begin(), vals.end());
+        vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
+      };
+      for (size_t t = 0; t < r.size(); ++t) eff[t] = std::min(std::abs(r[t].val), b);
+      distinct();
+      if (vals.size() < 2) continue;  // one coefficient: the rounding of the side is gcd_tightening's
+      bool changed = false;
+      // Step 1.
+      if (b <= 4096.0 && vals.size() <= 32) {
+        const int B = static_cast<int>(b);
+        std::vector<double> order(vals.rbegin(), vals.rend());
+        for (double v : order) {
+          if (v >= b || v < 1.0) continue;
+          const int iv = static_cast<int>(v);
+          int cv = 0;
+          for (double e : eff) cv += e == v;
+          if (cv == 0) continue;  // merged into another value meanwhile
+          // Sums of the columns with other values, capped at b.
+          distinct();
+          reach.assign(B + 1, 0);
+          reach[0] = 1;
+          for (double u : vals) {
+            if (u == v) continue;
+            const int iu = static_cast<int>(u);
+            int cu = 0;
+            for (double e : eff) cu += e == u;
+            used.assign(B + 1, 0);
+            for (int w = 0; w <= B; ++w) {
+              if (!reach[w] || used[w] >= cu) continue;
+              const int t = std::min(B, w + iu);
+              if (!reach[t]) reach[t] = 1, used[t] = used[w] + 1;
+            }
+            work += B;
+          }
+          int sstar = -1;
+          for (int w = B - iv; w <= B; ++w) {
+            if (reach[w]) {
+              sstar = w;
+              break;
+            }
+          }
+          if (sstar < 0) continue;
+          const int nv = B - sstar;
+          if (nv >= iv) continue;
+          // The check: old sums of selections with new sum <= B - 1. best[w]: the largest sum <= w of the others
+          // (their old and new values agree; a capped sum B is not <= B - 1).
+          best.assign(B, 0);
+          for (int w = 0; w < B; ++w) best[w] = reach[w] ? w : (w > 0 ? best[w - 1] : 0);
+          long long most = best[B - 1];
+          if (nv == 0) {
+            most += static_cast<long long>(cv) * iv;
+          } else {
+            const int tmax = std::min(cv, (B - 1) / nv);
+            if (static_cast<long long>(tmax) > 4096) continue;
+            for (int t = 1; t <= tmax; ++t) most = std::max<long long>(most, static_cast<long long>(t) * iv + best[B - 1 - t * nv]);
+            work += tmax;
+          }
+          if (most >= B) continue;
+          for (double& e : eff) {
+            if (e == v) e = nv;
+          }
+          changed = true;
+        }
+        distinct();
+      }
+      for (size_t t = 0; t < r.size() && !changed; ++t) changed = eff[t] != std::abs(r[t].val);  // capped at b
+      // Step 2.
+      double gbest = 0.0;
+      int tries = 0;
+      for (size_t c = vals.size(); vals.size() >= 2 && c-- > 0 && tries < 16;) {
+        const double g = vals[c];
+        if (g < 2.0) break;
+        const double k1 = std::ceil(b / g);  // the new side
+        const int K = static_cast<int>(k1) - 1;
+        if (K > 64) break;  // smaller divisors only make it larger
+        ++tries;
+        // A change at all: some coefficient or the side is not a multiple of g.
+        bool change = b != g * k1;
+        double small = 0.0;  // the columns with a < g all count
+        items.clear();
+        for (size_t t = 0; t < r.size(); ++t) {
+          const double w = std::floor(eff[t] / g);
+          change = change || eff[t] != g * w;
+          if (w < 1.0) small += eff[t]; else items.push_back({static_cast<int>(w), eff[t]});
+        }
+        if (!change) continue;
+        if (small >= b) continue;
+        // 0/1 knapsack: the largest sum of a over selections of class weight <= K. Per class only the
+        // floor(K / w) largest values matter.
+        std::sort(items.begin(), items.end(), [](const auto& x, const auto& y) { return x.first != y.first ? x.first < y.first : x.second > y.second; });
+        dp.assign(K + 1, 0.0);
+        int cls = 0, taken = 0;
+        for (const auto& [w, v] : items) {
+          if (w != cls) cls = w, taken = 0;
+          if (w > K || taken >= K / w) continue;
+          ++taken;
+          for (int k = K; k >= w; --k) dp[k] = std::max(dp[k], dp[k - w] + v);
+          work += K;
+        }
+        double top = 0.0;
+        for (int k = 0; k <= K; ++k) top = std::max(top, dp[k]);
+        if (small + top < b) {
+          gbest = g;
+          break;
+        }
+      }
+      if (gbest == 0.0 && !changed) continue;
+      const double g = gbest > 0.0 ? gbest : 1.0, k1 = std::ceil(b / g);
+      double wsum = 0.0;
+      for (size_t t = 0; t < r.size(); ++t) {
+        const double w = std::floor(eff[t] / g);
+        wsum += w;
+        set_coef(i, r[t].idx, s * (comp ? -w : w));  // w = 0: the column leaves the row
+      }
+      const double side = comp ? k1 - wsum : k1;  // s * row >= side
+      if (has_lb) rlb_[i] = side; else rub_[i] = -side;
+      if (log_.verbosity() >= 4) log_.log(4, "  row %d: covering row, divisor %g, side %g -> %g\n", i, g, b, k1);
+      ++stats_.cover_round;
+      ++stats_.coef_changes;
+      ++ch;
+    }
+    return ch;
+  }
+
+  // Whether row r is a set-packing row: binaries with one coefficient a and the side a on a's side (sum x <= 1
+  // after scaling; an equation counts).
+  bool packing_row(Index r) const {
+    if (!row_alive_[r] || row_size_[r] < 2) return false;
+    double a = 0.0;
+    for (const Entry& e : rows_[r]) {
+      if (!col_alive_[e.idx]) continue;
+      if (a == 0.0) a = e.val;
+      if (e.val != a || !binary(e.idx)) return false;
+    }
+    return a > 0.0 ? rub_[r] == a : a < 0.0 && rlb_[r] == a;
+  }
+
+  // Coefficient strengthening with the maximal activity taken over set-packing rows (MILP_PRESOLVE_CLIQUE_COEF=1,
+  // off): in a row sum a_k x_k <= b the binaries with a_k > 0 are grouped greedily by the set-packing rows they
+  // share, and a group counts with its largest coefficient. With the smaller maximal activity M' the steps of
+  // coef_tightening apply to the columns outside the groups (a_j < 0, general integers, ungrouped binaries):
+  // the row is as redundant at the other value of x_j as before, on the points that satisfy the set-packing
+  // rows. roll3000: x248 + x249 <= 3 z with x248 + x249 + ... <= 1 becomes x248 + x249 <= z, and with
+  // z <= x248 + x249 an equation (the private reference's presolved model has 988 rows, ours 1530; our cut loop on
+  // its model reaches 12545, on ours 12438).
+  long long clique_coef_tightening() {
+    long long ch = 0;
+    if (clique_pos_.size() != static_cast<size_t>(n_)) clique_pos_.assign(n_, -1);
+    std::vector<signed char> pack(m_, -1);
+    auto is_pack = [&](Index r) {
+      if (pack[r] < 0) pack[r] = packing_row(r) ? 1 : 0;
+      return pack[r] == 1;
+    };
+    long long work = 0;
+    long long live = 0;
+    for (Index i = 0; i < m_; ++i) live += row_alive_[i] ? row_size_[i] : 0;
+    const long long work_limit = 20 * live + 100000;
+    std::vector<Entry> pos;       // binaries with a > 0, by decreasing a
+    std::vector<int> group;       // per pos entry: its group, -1 none
+    std::vector<double> gmax;     // per group: largest coefficient
+    for (Index i = 0; i < m_ && status_ == PresolveStatus::Reduced && work < work_limit; ++i) {
+      if (!row_alive_[i] || row_size_[i] < 3 || row_size_[i] > 2000) continue;
+      const bool has_lb = std::isfinite(rlb_[i]), has_ub = std::isfinite(rub_[i]);
+      if (has_lb == has_ub) continue;
+      const double s = has_ub ? 1.0 : -1.0;
+      double b = has_ub ? rub_[i] : -rlb_[i];
+      double maxact = 0.0, mag = std::abs(b);
+      bool ok = true, exact = std::abs(b) < 1e9 && b == std::round(b), other_int = false;
+      pos.clear();
+      for (const Entry& e : rows_[i]) {
+        const Index j = e.idx;
+        if (!col_alive_[j]) continue;
+        const double a = s * e.val;
+        const double bh = a > 0 ? ub_[j] : lb_[j];
+        if (!small_bound(bh) || !small_bound(lb_[j]) || !small_bound(ub_[j])) {
+          ok = false;
+          break;
+        }
+        mag += std::abs(a * bh);
+        exact = exact && a == std::round(a) && bh == std::round(bh) && std::abs(a * bh) < 1e9;
+        if (a > 0 && binary(j) && col_size_[j] <= 64) {
+          pos.push_back({j, a});
+        } else {
+          maxact += a * bh;
+          other_int = other_int || is_int_[j];
+        }
+      }
+      work += row_size_[i];
+      if (!ok || !other_int || pos.size() < 2) continue;
+      std::sort(pos.begin(), pos.end(), [](const Entry& x, const Entry& y) { return x.val > y.val || (x.val == y.val && x.idx < y.idx); });
+      for (size_t t = 0; t < pos.size(); ++t) clique_pos_[pos[t].idx] = static_cast<int>(t);
+      group.assign(pos.size(), -1);
+      gmax.clear();
+      bool grouped = false;
+      for (size_t t = 0; t < pos.size(); ++t) {
+        if (group[t] >= 0) continue;
+        // The set-packing row of this column with the most ungrouped members of the row.
+        Index rbest = -1;
+        int best = 1;
+        for (const Entry& c : cols_[pos[t].idx]) {
+          const Index r = c.idx;
+          if (r == i || !is_pack(r)) continue;
+          int cnt = 0;
+          for (const Entry& e : rows_[r]) {
+            const int q = col_alive_[e.idx] ? clique_pos_[e.idx] : -1;
+            cnt += q >= 0 && group[q] < 0;
+          }
+          work += row_size_[r];
+          if (cnt > best) best = cnt, rbest = r;
+        }
+        const int g = static_cast<int>(gmax.size());
+        gmax.push_back(pos[t].val);  // the largest of its group: pos is sorted
+        group[t] = g;
+        if (rbest >= 0) {
+          grouped = true;
+          for (const Entry& e : rows_[rbest]) {
+            const int q = col_alive_[e.idx] ? clique_pos_[e.idx] : -1;
+            if (q >= 0 && group[q] < 0) group[q] = g;
+          }
+        }
+      }
+      std::vector<char> single(gmax.size(), 0);
+      {
+        std::vector<int> cnt(gmax.size(), 0);
+        for (int g : group) ++cnt[g];
+        for (size_t g = 0; g < gmax.size(); ++g) single[g] = cnt[g] == 1;
+      }
+      for (const Entry& e : pos) clique_pos_[e.idx] = -1;
+      if (!grouped) continue;  // the plain step has seen this row
+      for (double v : gmax) maxact += v;
+      const double safety = exact ? 0.0 : 1e-13 * std::max(1.0, mag) * static_cast<double>(row_size_[i]);
+      if (maxact - b <= opt_.feas_tol) continue;  // (nearly) redundant given the set-packing rows
+      // Candidates: the integer columns outside the groups.
+      std::vector<Entry> cand;
+      for (const Entry& e : rows_[i]) {
+        const Index j = e.idx;
+        if (!col_alive_[j] || !is_int_[j]) continue;
+        const double a = s * e.val;
+        bool in_group = false;
+        if (a > 0 && binary(j) && col_size_[j] <= 64) {
+          for (size_t t = 0; t < pos.size() && !in_group; ++t) in_group = pos[t].idx == j && !single[group[t]];
+        }
+        if (!in_group) cand.push_back(e);
+      }
+      bool changed = false;
+      for (const Entry& e : cand) {
+        const Index j = e.idx;
+        const double a = s * e.val;
+        const double gap = maxact - b + safety;  // > 0, preserved by each step
+        const double absa = std::abs(a);
+        if (absa <= gap + 1e-3 * absa + 1e-9) continue;
+        const double d = absa - gap;
+        if (a > 0) {
+          b -= d * ub_[j];
+          maxact -= d * ub_[j];
+          set_coef(i, j, s * (a - d));
+        } else {
+          b += d * lb_[j];
+          maxact += d * lb_[j];
+          set_coef(i, j, s * (a + d));
+        }
+        ++stats_.coef_changes;
+        ++stats_.clique_coef;
+        if (log_.verbosity() >= 4) log_.log(4, "  row %d col %d coef %.12g -> %.12g (set-packing rows)\n", i, j, s * a, s * (a > 0 ? a - d : a + d));
+        changed = true;
+        ++ch;
+      }
+      if (changed) {
+        if (has_ub) {
+          rub_[i] = b;
+        } else {
+          rlb_[i] = -b;
+        }
+      }
+    }
+    return ch;
+  }
+
   // Dual fixing: a column whose objective never prefers moving against its
   // free direction (no row locks it) is fixed at the corresponding bound.
   long long dual_fixing() {
@@ -1097,6 +1907,82 @@ class PresolveWork {
         touched[k] = 1;
         ++stats_.bound_changes;
         ++stats_.dominated;
+        ++ch;
+        break;
+      }
+    }
+    return ch;
+  }
+
+  // A continuous column with one lock on the side its cost prefers (MILP_PRESOLVE_DUAL_EQ=1, off): if c_j >= 0
+  // and exactly one row r keeps x_j from decreasing (one-sided), and x_j's lower bound is implied by r being
+  // tight (or infinite), some optimal solution has r tight: lowering x_j until it is keeps every other row (none
+  // locks it downwards) and does not increase the objective. r becomes an equation; the aggregation and
+  // substitution steps then remove x_j. Mirrored for c_j <= 0 and one up-lock. b1c1s1: the continuous y between a
+  // flow and its setup binary (x <= 480 y, y <= u, cost 0) goes away as y = x / 480, the rows x <= 480 u remain, and
+  // the coefficient step makes them x <= 120 u (the private reference's presolved model has no y; its LP 4592.5,
+  // ours 4085.4).
+  long long dual_equations() {
+    long long ch = 0;
+    for (Index j = 0; j < n_ && status_ == PresolveStatus::Reduced; ++j) {
+      if (!col_alive_[j] || is_int_[j] || col_size_[j] < 2 || col_size_[j] > 1000) continue;
+      for (int dir = 0; dir < 2; ++dir) {  // 0: prefers down, 1: prefers up
+        if (dir == 0 ? cost_[j] < 0.0 : cost_[j] > 0.0) continue;
+        Index r = -1;
+        double ar = 0.0;
+        bool one = true;
+        for (const Entry& e : cols_[j]) {
+          const Index i = e.idx;
+          if (!row_alive_[i]) continue;
+          // The side of row i that keeps x_j from moving in the preferred direction.
+          const bool lock = dir == 0 ? (e.val > 0 ? std::isfinite(rlb_[i]) : std::isfinite(rub_[i]))
+                                     : (e.val > 0 ? std::isfinite(rub_[i]) : std::isfinite(rlb_[i]));
+          if (!lock) continue;
+          if (r >= 0) {
+            one = false;
+            break;
+          }
+          r = i;
+          ar = e.val;
+        }
+        if (!one || r < 0) continue;
+        if (std::isfinite(rlb_[r]) && std::isfinite(rub_[r])) continue;  // an equation or a ranged row
+        if (row_size_[r] < 2 || row_size_[r] > 1000) continue;
+        // r tight: a_r x_j = side - (activity of the others). The bound of x_j on the preferred side must hold then.
+        const double side = std::isfinite(rlb_[r]) ? rlb_[r] : rub_[r];
+        const double bound = dir == 0 ? lb_[j] : ub_[j];
+        if (std::isfinite(bound)) {
+          // dir 0: need (side - act) / a_r >= lb_j for all activities; dir 1: <= ub_j.
+          double lo = 0.0, hi = 0.0;
+          bool flo = true, fhi = true;
+          for (const Entry& e : rows_[r]) {
+            const Index k = e.idx;
+            if (!col_alive_[k] || k == j) continue;
+            const double bl = e.val > 0 ? lb_[k] : ub_[k], bh = e.val > 0 ? ub_[k] : lb_[k];
+            if (small_bound(bl)) lo += e.val * bl; else flo = false;
+            if (small_bound(bh)) hi += e.val * bh; else fhi = false;
+          }
+          // The value of x_j ranges over (side - [lo, hi]) / a_r.
+          double vmin = -kInf, vmax = kInf;
+          if (ar > 0) {
+            if (fhi) vmin = (side - hi) / ar;
+            if (flo) vmax = (side - lo) / ar;
+          } else {
+            if (flo) vmin = (side - lo) / ar;
+            if (fhi) vmax = (side - hi) / ar;
+          }
+          // Implied to rounding error only: with the tight row a hair beyond the bound (drayage-100-23: the row
+          // gives 12946.9999969, the bound is 12947) the equation and the bound disagree at one value of the
+          // other columns, and the doubleton aggregation, which moves the bound onto the partner with the
+          // feasibility tolerance in row units, rounded that binary up to 1: the model came out infeasible.
+          const double tol = 1e-11 * (1.0 + std::abs(bound));
+          if (dir == 0 ? !(vmin >= bound - tol) : !(vmax <= bound + tol)) continue;
+          // The bound follows from the equation now: dropped, so that no later step reads the two together.
+          if (dir == 0) lb_[j] = -kInf; else ub_[j] = kInf;
+        }
+        if (std::isfinite(rlb_[r])) rub_[r] = rlb_[r]; else rlb_[r] = rub_[r];
+        if (log_.verbosity() >= 4) log_.log(4, "  dual equation: row %d (col %d prefers %s)\n", r, j, dir == 0 ? "down" : "up");
+        ++stats_.dual_eq;
         ++ch;
         break;
       }
@@ -1739,7 +2625,9 @@ class PresolveWork {
               single ? (lo && hi ? -static_cast<long long>(row_size_[i]) : -1)
                      : new_entries(j, i, r) - col_size_[j] - (lo && hi ? row_size_[i] - 1 : 0);
           const bool limited = !(lo && hi) || by_rows;
-          if (limited && score > (is_int_[j] ? 0 : opt_.substitution_fill)) continue;
+          // MILP_SUBST_INT_FILL = k (default 0; trial): net nonzeros an integer column's substitution may add.
+          static const long long int_fill = [] { const char* v = std::getenv("MILP_SUBST_INT_FILL"); return v ? std::atoll(v) : 0LL; }();
+          if (limited && score > (is_int_[j] ? int_fill : opt_.substitution_fill)) continue;
           if (!(lo && hi) && !single && !is_int_[j] && cost_[j] != 0.0 && !opt_.substitution_bounded) continue;
           if (!(lo && hi) && score > 0 && (defer_fill_ || has_variable_bound(j))) {
             deferred_ += defer_fill_;
@@ -2021,7 +2909,15 @@ class PresolveWork {
     std::vector<Index> cols;
     assemble(q, cols);
     long long limit = static_cast<long long>(effort * std::min(5e8, 5e7 + 2000.0 * q.A.nnz()));
-    if (stats_.probing_passes > 1) limit = std::min(limit, last_probe_work_);
+    if (stats_.probing_passes <= 1) first_probe_limit_ = limit;
+    if (probe_more_) {
+      // Twice the work of the pass before (tighter bounds make a pass cost a little more than the last), within
+      // what is left of twice the first limit.
+      if (stats_.probing_passes > 1) limit = std::min(limit, 2 * last_probe_work_);
+      limit = std::max<long long>(1, std::min(limit, 2 * first_probe_limit_ - probe_work_total_));
+    } else if (stats_.probing_passes > 1) {
+      limit = std::min(limit, last_probe_work_);
+    }
     ProbingOptions po;
     po.lift = opt_.probing_lift;
     po.lift_dyadic = opt_.lift_dyadic;
@@ -2035,6 +2931,15 @@ class PresolveWork {
     // costs 20% of the pass before it (neos-957323 0.17 s, k1mushroom 0.14 s).
     static const bool probe_stop = [] { const char* v = std::getenv("MILP_PROBE_STOP"); return v && v[0] == '1'; }();
     if (probe_stop) po.idle_frac = stats_.probing_passes > 1 ? 0.025 : 0.05;
+    // MILP_PROBE_LIFT_USEFUL=1 (off): in the passes after the first, a probe that gives a row its first lifting
+    // of the pass counts as useful for the idle stop, like a fixing or an equivalence. On a model whose probes
+    // only lift (roll3000: no fixing, 386 liftings in the first pass) every probe is idle work: the first pass
+    // gets through on its large limit, the later ones (limit = the work of the pass before) stop after a fifth
+    // and a twentieth of the candidates, and a second presolve of the result lifts 345 rows more. Not in the
+    // first pass: there the idle stretch is what sends the probing to the short columns, and ex9 and ex10,
+    // which presolve solves outright, came out with 22318 and 41036 rows when liftings reset it.
+    static const bool lift_useful = [] { const char* v = std::getenv("MILP_PROBE_LIFT_USEFUL"); return v && v[0] == '1'; }();
+    po.lift_useful = lift_useful && stats_.probing_passes > 1;
     // Implications between binaries (conflicting literal pairs), kept over the passes: at most 8 per nonzero
     // (3e6 pairs, ~50 MB with the prober's adjacency lists; mzzv42z: 1.2e6). The previous passes' ones seed the
     // propagation (live, unmerged columns still binary).
@@ -2050,9 +2955,11 @@ class PresolveWork {
       po.seeds = &seeds;
     }
     const ProbingResult pr = probe_binaries(q, limit, po);
+    work::add(pr.work);  // matrix entries touched (by the probing threads too: their sum)
     stats_.probes += pr.probes;
     last_probe_work_ = pr.work;
     last_probe_limit_ = limit;
+    probe_work_total_ += pr.work;
     new_conflicts_ = 0;
     if (!pr.conflicts.empty()) {
       for (const auto& [a, b] : pr.conflicts) {
@@ -2230,7 +3137,22 @@ class PresolveWork {
         if (inv[u] >= 0 && inv[v] >= 0 && !merged_[u] && !merged_[v]) edges.push_back({inv[u], inv[v]});
       }
     }
-    const CliqueExtension ce = find_clique_extensions(q, limit, &edges);
+    CliqueExtension ce = find_clique_extensions(q, limit, &edges);
+    // MILP_CLIQUE_EXT_RETRY=1 (off): a run that left rows untried for work and extended at least 100 rows is
+    // done again with 16 times the limit, at most 4e9 (the first result is dropped). nursesched-medium-hint03:
+    // 1050 rows extended by 122k entries at the limit, 4230 by 996k with the larger one; root bound 41 -> 77, the
+    // bound after 400 s on one thread 63 -> 106 (optimum 115). Not for every run that ends at the limit: four
+    // of the nine such instances of the 240 set extend nothing (eilA101-2 2.4 -> 12.3 s with 16 times the
+    // limit), and ns1760995 needs 131 s for all of it (the cap).
+    static const bool retry = [] { const char* v = std::getenv("MILP_CLIQUE_EXT_RETRY"); return v && v[0] == '1'; }();
+    if (retry && ce.stats.skipped > 0 && ce.stats.extended >= 100) {
+      const long long limit2 = std::min<long long>(16 * limit, std::max<long long>(limit, 4000000000LL));
+      if (limit2 > limit) {
+        log_.log(3, "Clique extension: %d rows untried at the limit (%d extended): again with limit %lld\n", ce.stats.skipped,
+                 ce.stats.extended, limit2);
+        ce = find_clique_extensions(q, limit2, &edges);
+      }
+    }
     const CliqueExtendStats& cs = ce.stats;
     stats_.clique_extended += cs.extended;
     stats_.clique_dominated += cs.dominated;
@@ -2323,6 +3245,34 @@ class PresolveWork {
   std::vector<std::pair<Index, Index>> probe_lits_;
   long long new_conflicts_ = 0;  // x_u + x_v <= 1 pairs added by the last probing pass
   long long last_probe_work_ = 0, last_probe_limit_ = 0;
+  long long first_probe_limit_ = 0, probe_work_total_ = 0, probe_best_useful_ = 0;  // MILP_PROBE_MORE
+  bool clique_coef_ = [] { const char* v = std::getenv("MILP_PRESOLVE_CLIQUE_COEF"); return v && v[0] == '1'; }();
+  std::vector<int> clique_pos_;  // clique_coef_tightening: position of a column in the row at hand
+  bool cont_round_ = [] { const char* v = std::getenv("MILP_PRESOLVE_CONT_ROUND"); return v && v[0] == '1'; }();
+  // MILP_PRESOLVE_NESTED_COEF: 1 the covering rows inside a row, 2 the rows that bound a row's positive part, 3 both;
+  // + 4: the rows that follow from another row are removed after probing and the clique extension (7: all).
+  int nested_mode_ = [] { const char* v = std::getenv("MILP_PRESOLVE_NESTED_COEF"); return v ? std::atoi(v) : 0; }();
+  bool nested_coef_ = nested_mode_ > 0;
+  bool nested_lower_ = (nested_mode_ & 1) != 0, nested_upper_ = (nested_mode_ & 2) != 0;
+  // Bit 4: the rows that follow from another row are only marked during the loop (nest_implied_) and removed once
+  // after it (nested_flush_: the marked rows alone, removal only).
+  bool nested_defer_ = (nested_mode_ & 4) != 0 && (nested_mode_ & 3) != 0;
+  bool nested_flush_ = false;
+  std::vector<char> nest_implied_;
+  std::vector<char> nest_tightened_;  // rows whose coefficients the step changed (with bit 4: their removal is not deferred)
+  long long nested_marked_ = 0;
+  long long nested_work_ = 0, nested_limit_ = 0;  // of the last call
+  struct KnapItem {
+    double ratio, a, w, range;
+  };
+  std::vector<KnapItem> knap_;
+  std::vector<char> nest_mark_;
+  std::vector<int> share_cnt_;
+  std::vector<Index> share_rows_;
+  bool cover_round_ = [] { const char* v = std::getenv("MILP_PRESOLVE_COVER_ROUND"); return v && v[0] == '1'; }();
+  bool dual_eq_ = [] { const char* v = std::getenv("MILP_PRESOLVE_DUAL_EQ"); return v && v[0] == '1'; }();
+  std::vector<double> nest_a_;  // nested_coef_tightening: the coefficients of the row at hand, by column
+  bool probe_more_ = false;
   // Binaries stay until the first probing pass (no substitution): probing may fix them, e.g. y = sum x_k with
   // y = 0 infeasible gives sum x_k = 1, while y substituted out leaves only 0 <= sum x_k <= 1 (puriri).
   bool keep_binaries_ = false;

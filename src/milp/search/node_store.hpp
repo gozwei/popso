@@ -214,19 +214,41 @@ inline uint64_t get_varint(const uint8_t*& q) {
 // dual feasibility), as ascending ids, varint (id gap << 2 | status). A cut deleted from the pool
 // meanwhile stays alive while a stored basis refers to it (Search::pool_hold), so the node can
 // still be warm started. Release (the last reference gone) goes through a BasisOwner, which keeps
-// the accounting and the pool holds.
+// the accounting and the pool holds. MILP_POOLROW_W: the steepest-edge weights of the basic pool
+// logicals may follow (by pool id; no hold: a row that is gone needs no weight).
 class PackedBasis {
  public:
   // size < 0: all of b. ref: reference of the sparse form (null: dense). pool_nb: nonbasic pool
   // rows (pool id, status), ids ascending (null: none). One reference (the caller's).
   // weights: steepest-edge weights of the basic variables among the first `size` (DualSimplex::basic_weights),
   // kept after the pool stream as a count and single-precision values (null or empty: none).
+  // pool_w: steepest-edge weights of basic pool logicals (pool id, weight), ids ascending, kept last as a
+  // count and per row a varint id gap and a single-precision value (null or empty: none).
   static PackedBasis* make(const Basis& b, Index size, const std::vector<VarStatus>* ref,
                            const std::vector<std::pair<int, VarStatus>>* pool_nb,
-                           const std::vector<float>* weights = nullptr);
+                           const std::vector<float>* weights = nullptr,
+                           const std::vector<std::pair<int, float>>* pool_w = nullptr);
   bool has_weights() const { return (nbits_ & kWeights) != 0; }
   // Copies the stored weights; false if there are none.
   bool weights(std::vector<float>& out) const;
+  bool has_pool_weights() const { return (nbits_ & kPoolW) != 0; }
+  // f(pool id, weight) for the stored weights of basic pool logicals, ids ascending.
+  template <class F>
+  void for_each_pool_weight(F&& f) const {
+    if (!has_pool_weights()) return;
+    const uint8_t* q = poolw_begin();
+    uint32_t cnt = 0;
+    std::memcpy(&cnt, q, sizeof cnt);
+    q += sizeof cnt;
+    int id = -1;
+    for (uint32_t k = 0; k < cnt; ++k) {
+      id += static_cast<int>(get_varint(q)) + 1;
+      float w;
+      std::memcpy(&w, q, sizeof w);
+      q += sizeof w;
+      f(id, w);
+    }
+  }
   void retain() const { refs_.fetch_add(1, std::memory_order_relaxed); }
   // Drops a reference; true if it was the last one (the caller then calls destroy()).
   bool unref() const { return refs_.fetch_sub(1, std::memory_order_acq_rel) == 1; }
@@ -236,7 +258,7 @@ class PackedBasis {
   }
   Index size() const { return size_; }
   bool sparse() const { return (nbits_ & kSparse) != 0; }
-  uint32_t status_bytes() const { return nbits_ & ~(kSparse | kWeights); }
+  uint32_t status_bytes() const { return nbits_ & ~(kSparse | kWeights | kPoolW); }
   int npool() const { return npool_; }
   template <class F>
   void for_each_pool(F&& f) const {
@@ -255,13 +277,15 @@ class PackedBasis {
 
  private:
   PackedBasis() = default;
-  static constexpr uint32_t kSparse = 1u << 31, kWeights = 1u << 30;
+  static constexpr uint32_t kSparse = 1u << 31, kWeights = 1u << 30, kPoolW = 1u << 29;
   const uint8_t* pool_end() const;
+  const uint8_t* poolw_begin() const;  // after the pool stream and the weights
   const uint8_t* data() const { return reinterpret_cast<const uint8_t*>(this + 1); }
   uint8_t* data() { return reinterpret_cast<uint8_t*>(this + 1); }
   mutable std::atomic<int32_t> refs_{0};
   int32_t size_ = 0;
-  uint32_t nbits_ = 0;  // bytes of the status stream; kSparse: difference form; kWeights: weights follow the pool stream
+  uint32_t nbits_ = 0;  // bytes of the status stream; kSparse: difference form; kWeights: weights follow the pool
+                       // stream; kPoolW: pool-row weights come last
   int32_t npool_ = 0;   // nonbasic pool rows
 };
 static_assert(sizeof(PackedBasis) == 16, "basis header");
@@ -426,6 +450,10 @@ class NodePool {
 
   // Drain mode: pops take the deepest node (with every (k+1)-th pop by best bound), so the tree is
   // worked off depth first and the number of open nodes stops growing.
+  // Heap keys rounded down to multiples of step (0: exact keys); unit: the bound keys rounded up to integers
+  // (an objective with integer values only). See grid_key / bound_key.
+  // heaps: bit 1 the best-bound heap, bit 2 the estimate heap (which of them the grid applies to).
+  void set_key_grid(double step, bool unit = false, int heaps = 3);
   void set_drain(bool on);
   bool drain() const { return drain_; }
   // Bytes the queue grows by when drain mode ends (the estimate heap comes back, the buckets go).
@@ -581,6 +609,8 @@ class NodePool {
   }
   bool live(const Key& k) const { return live(k.slot, k.tag); }
   double est_key(const QNode& q) const;
+  double grid_key(double v) const;
+  double bound_key(double v) const;
   static uint32_t encode_pd(long long id, long long parent, int dir, bool no_pc);
   static void decode_pd(uint32_t pd, long long id, long long* parent, int* dir, bool* no_pc);
 
@@ -623,6 +653,9 @@ class NodePool {
   std::vector<SymEntry> syms_;
   std::vector<uint32_t> sym_free_;
   bool drain_ = false, pressure_ = false;
+  double grid_ = 0.0;  // step of the heap keys' grid (0: none)
+  bool unit_ = false;  // bound keys are the bounds rounded up to integers
+  bool grid_bound_ = true, grid_est_ = true;  // the heaps the grid applies to
   std::atomic<int> drain_k_{8};
   unsigned long long drain_turn_ = 0;
   std::atomic<bool> deep_only_{false};

@@ -1,7 +1,7 @@
 // Open-node storage (search/node_store.hpp): the queue against a reference ordered set under
 // random pushes, pops, purges, compactions and drain toggles; bound-path segments against explicit
 // per-node bounds; inline branching changes against one segment per child; stored bases (dense,
-// sparse, pool rows) and their release accounting.
+// sparse, pool rows, weights of the basic variables and of the basic pool logicals) and their release accounting.
 
 #include <algorithm>
 #include <atomic>
@@ -97,8 +97,18 @@ TEST(packed_basis_round_trip) {
       wts.resize(1 + rng() % 50);
       for (float& x : wts) x = 1.0f + static_cast<float>(rng() % 1000) / 7.0f;
     }
+    // Every other trial with weights of basic pool logicals (MILP_POOLROW_W) last, ids far apart at times.
+    std::vector<std::pair<int, float>> pw;
+    if (trial % 2 == 0) {
+      int pid = -1;
+      const int cnt = static_cast<int>(rng() % 40);
+      for (int k = 0; k < cnt; ++k) {
+        pid += 1 + static_cast<int>(rng() % (k % 7 == 0 ? 100000 : 30));
+        pw.emplace_back(pid, 1.0f + static_cast<float>(rng() % 10000) / 3.0f);
+      }
+    }
     PackedBasis* p = PackedBasis::make(b, size, use_ref ? &refv : nullptr, trial % 5 ? &nb : nullptr,
-                                       wts.empty() ? nullptr : &wts);
+                                       wts.empty() ? nullptr : &wts, pw.empty() ? nullptr : &pw);
     {
       std::vector<float> back_w{-1.0f};
       CHECK_EQ(p->has_weights(), !wts.empty());
@@ -106,6 +116,13 @@ TEST(packed_basis_round_trip) {
       if (!wts.empty()) {
         CHECK(back_w == wts);
         CHECK(p->bytes() >= static_cast<long long>(16 + 4 + 4 * wts.size()));
+      }
+      CHECK_EQ(p->has_pool_weights(), !pw.empty());
+      std::vector<std::pair<int, float>> back_pw;
+      p->for_each_pool_weight([&](int i, float x) { back_pw.emplace_back(i, x); });
+      CHECK(back_pw == pw);
+      if (!pw.empty()) {
+        CHECK(p->bytes() >= static_cast<long long>(16 + 4 + 5 * pw.size() + (wts.empty() ? 0 : 4 + 4 * wts.size())));
       }
     }
     const Index want = size >= 0 ? size : static_cast<Index>(b.status.size());

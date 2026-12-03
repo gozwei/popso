@@ -48,8 +48,9 @@ sys.path.insert(0, str(BENCH))
 from lib import mps  # noqa: E402
 from lib.proc import kill_all, run_capped  # noqa: E402
 from lib import primal  # noqa: E402
+from lib.solu import apply_corrections  # noqa: E402
 import slots  # noqa: E402
-from lib.solfile import (INF_OR_UNBD, INFEASIBLE, OPTIMAL, TIMELIMIT,  # noqa: E402
+from lib.solfile import (INF_OR_UNBD, INFEASIBLE, ITERLIMIT, OPTIMAL, TIMELIMIT,  # noqa: E402
                          UNBOUNDED, read_sol)
 
 SIZE_ORDER = ["tiny", "small", "medium", "large", "hard", "xhard"]
@@ -73,8 +74,10 @@ def git_sha():
     try:
         sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO,
                              capture_output=True, text=True).stdout.strip() or "nogit"
+        if sha == "nogit":  # a source tree without its repository (git archive: the cluster nodes)
+            return sha
         dirty = subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "src", "apps", "CMakeLists.txt"],
-                               cwd=REPO).returncode != 0
+                               cwd=REPO, stderr=subprocess.DEVNULL).returncode != 0
         return sha + ("-dirty" if dirty else "")
     except OSError:
         return "nogit"
@@ -166,6 +169,7 @@ def load_references(ref_path, solu_path):
             }
     if solu_path and Path(solu_path).exists():
         d = json.loads(Path(solu_path).read_text())
+        apply_corrections(d["instances"])  # benchmarks/miplib/solu_corrections.txt (e.g. binkar10_1)
         for n, e in d["instances"].items():
             if n in refs:
                 # MIPLIB instance with reference solves in solutions.json: the official
@@ -235,7 +239,7 @@ def classify(sense, v, sol, ref, args):
     if ref is None:
         if st in (OPTIMAL,):
             return NOREF, "no reference (solution verified)", details
-        return UNSOLVED if st == TIMELIMIT else NOREF, f"no reference, status {st}", details
+        return UNSOLVED if st in (TIMELIMIT, ITERLIMIT) else NOREF, f"no reference, status {st}", details
 
     rst, rz = ref["status"], ref["objective"]
     # A reference may widen the tolerance where the optimum depends on the feasibility tolerance itself (its notes
@@ -327,6 +331,86 @@ def verify_capped(path, sol_path, check, args, tmpdir):
     return d["sense"], (mps.Verification(**d["verify"]) if d["verify"] else None), None
 
 
+def log_bound(log_path):
+    """The dual bound of popso's "Bound: <value>" summary line (the last one), None without a finite one."""
+    try:
+        found = re.findall(r"^Bound: (\S+)$", log_path.read_text(errors="replace"), re.M)
+    except OSError:
+        return None
+    try:
+        b = float(found[-1]) if found else None
+    except ValueError:
+        return None
+    return b if b is not None and math.isfinite(b) else None
+
+
+def log_stats(log_path):
+    """Search statistics from popso's log (summary lines; {} without a log). Read for every status, also at a limit
+    or with a failed check, so that ab.py --det can compare the arms' counts of every run that printed them."""
+    try:
+        text = log_path.read_text(errors="replace")
+    except OSError:
+        return {}
+    rec = {}
+    m = re.search(r"^Nodes: (\d+)$", text, re.M)
+    if m:
+        rec["nodes"] = int(m.group(1))
+    m = re.search(r"^LP iterations: (\d+)$", text, re.M)
+    if m:
+        rec["lp_iterations"] = int(m.group(1))
+    m = re.search(r"^Work: (\d+)$", text, re.M)
+    if m:  # the solve's work count (deterministic mode: a function of the computation only; --work-limit)
+        rec["work"] = int(m.group(1))
+    # Where a deterministic run's path is fixed before the tree: the first presolve's model size and the first root
+    # bound (ab.py --det: where two arms part, also when both stop at the time limit).
+    m = re.search(r"^Presolve: .* -> (\d+) rows, (\d+) cols, (\d+) nnz", text, re.M)
+    if m:
+        rec["presolved"] = [int(m.group(k)) for k in (1, 2, 3)]
+    m = re.search(r"^ROOTSTAT bound=(\S+)", text, re.M)
+    if m:
+        rec["root_bound"] = m.group(1)  # as printed (%.12g): compared, not computed with
+    if "postsolved solution violates the original problem" in text:
+        # The solver's own check caught a wrong presolved point and solved again without presolve: the
+        # answer is right, a presolve reduction was not (the summary line counts these).
+        rec["presolve_fallback"] = True
+    m = re.search(r"^Restarts: (\d+) root, (\d+) in-tree$", text, re.M)
+    if m:
+        rec["restarts"], rec["tree_restarts"] = int(m.group(1)), int(m.group(2))
+    m = re.search(r"^Safe dual bounds: (\d+) LPs checked, (\d+) below", text, re.M)
+    if m:  # printed at verbosity 1 when a safe bound was below its LP objective
+        rec["safe_checks"], rec["safe_below"] = int(m.group(1)), int(m.group(2))
+    m = re.search(r"^Farkas proofs: (\d+) infeasible LPs checked, (\d+) failed, (\d+) passed", text, re.M)
+    if m:  # printed at verbosity 1 when a ray failed its check (or passed only after a refactorization)
+        rec["farkas_checks"], rec["farkas_failed"], rec["farkas_retried"] = (int(m.group(k)) for k in (1, 2, 3))
+    m = re.search(r"^Unbounded rays: (\d+) checked, (\d+) rejected", text, re.M)
+    if m:  # an LP's Unbounded claims and their ray checks (verbosity 2; 1 when one was rejected)
+        rec["unbounded_checks"], rec["unbounded_failed"] = int(m.group(1)), int(m.group(2))
+    m = re.search(r"^Unscaled dual feasibility: (\d+) LP solves continued, (\d+) iterations", text, re.M)
+    if m:  # LP solves that the scaled dual feasibility test would have stopped earlier, and their iterations
+        rec["unscaled_solves"], rec["unscaled_iters"] = int(m.group(1)), int(m.group(2))
+    # Verbosity 2 (T-0045): the primal clean-ups after the perturbation's removal at the root and in the whole run:
+    # [clean-ups, their pivots, those that began with many dual infeasibilities, their pivots, those that reached
+    # their cap, returns to the dual simplex (MILP_UNPERTURB_DUAL), dual iterations after them, returns declined].
+    # Each search (a restart starts a new one) prints its root line, and its whole-search line only when its tree
+    # ran: unperturb_root sums the root lines, unperturb each search's whole line (or its root line without one).
+    root = whole = last = None
+    add = lambda s, v: v if s is None else [a + b for a, b in zip(s, v)]
+    for m in re.finditer(r"^(Unperturbation at the root|Unperturbation): (\d+) clean-ups \((\d+) pivots\), (\d+) "
+                         r"began with many dual infeasibilities \((\d+) pivots\), (\d+) reached their cap; (\d+) returns"
+                         r" to the dual simplex \((\d+) dual iterations after them\), (\d+) declined", text, re.M):
+        v = [int(g) for g in m.groups()[1:]]
+        if m.group(1) == "Unperturbation":
+            whole, last = add(whole, v), None
+        else:
+            whole = whole if last is None else add(whole, last)
+            root, last = add(root, v), v
+    if last is not None:
+        whole = add(whole, last)
+    if root is not None:
+        rec["unperturb_root"], rec["unperturb"] = root, whole
+    return rec
+
+
 def run_one(path, args, solver_cmd, tmpdir, refs):
     name = inst_name(path)
     tmpdir.mkdir(parents=True, exist_ok=True)  # survive external cleanup of results/tmp
@@ -339,6 +423,8 @@ def run_one(path, args, solver_cmd, tmpdir, refs):
         cmd += ["--gap", f"{args.gap:g}"]
     if args.mem_limit and not args.no_solver_mem_flag:
         cmd += ["--mem-limit", str(args.mem_limit)]
+    if args.work_limit is not None:
+        cmd += ["--work-limit", f"{args.work_limit:.15g}"]
     start_path = Path(args.starts) / f"{name}.sol" if args.starts else None
     if start_path is not None and start_path.exists():
         cmd += ["--start", str(start_path)]
@@ -364,13 +450,18 @@ def run_one(path, args, solver_cmd, tmpdir, refs):
             time.sleep(0.2)
     # POPSO_SLOTS: wait for the run's threads and memory in the shared pool first (slots.py), outside the timing.
     with slots.slot(args.threads, args.mem_limit or 0), open(log_path, "wb") as log:
+        started = time.time()  # the run's start (epoch s): ab.py --queue shows from it that a pair ran side by side
         # RSS watchdog: kill at 125% of the limit given to the solver
         rc, reason, wall, peak = run_capped(cmd, args.time_limit + grace,
                                             args.mem_limit * 1.25 if args.mem_limit else None,
                                             stdout=log, stderr=subprocess.STDOUT)
     rec = {"instance": name, "file": repo_rel(path), "time": wall, "returncode": rc,
            "peak_rss_mb": round(peak, 1), "status": None, "objective": None, "class": None,
-           "message": ""}
+           "message": "", "started": round(started, 3)}
+    # The final dual bound from popso's summary line (None without one: killed, another solver, no bound),
+    # kept for every status: at the time limit it is what the run proved (ab.py --bounds).
+    rec["bound"] = log_bound(log_path)
+    rec.update(log_stats(log_path))  # search statistics from the solver log (popso's summary lines)
     if args.starts:
         rec["start"] = start_path is not None
     ref = refs.get(name)
@@ -417,29 +508,6 @@ def run_one(path, args, solver_cmd, tmpdir, refs):
     if "verify" in details:
         v = details["verify"]
         rec["max_viol"] = max(v["max_bound_viol"], v["max_row_viol"], v["max_int_viol"], v.get("max_logic_viol", 0.0))
-    try:  # search statistics from the solver log (popso's summary lines)
-        text = log_path.read_text(errors="replace")
-        m = re.search(r"^Nodes: (\d+)$", text, re.M)
-        if m:
-            rec["nodes"] = int(m.group(1))
-        if "postsolved solution violates the original problem" in text:
-            # The solver's own check caught a wrong presolved point and solved again without presolve: the
-            # answer is right, a presolve reduction was not (the summary line counts these).
-            rec["presolve_fallback"] = True
-        m = re.search(r"^Restarts: (\d+) root, (\d+) in-tree$", text, re.M)
-        if m:
-            rec["restarts"], rec["tree_restarts"] = int(m.group(1)), int(m.group(2))
-        m = re.search(r"^Safe dual bounds: (\d+) LPs checked, (\d+) below", text, re.M)
-        if m:  # printed at verbosity 1 when a safe bound was below its LP objective
-            rec["safe_checks"], rec["safe_below"] = int(m.group(1)), int(m.group(2))
-        m = re.search(r"^Farkas proofs: (\d+) infeasible LPs checked, (\d+) failed, (\d+) passed", text, re.M)
-        if m:  # printed at verbosity 1 when a ray failed its check (or passed only after a refactorization)
-            rec["farkas_checks"], rec["farkas_failed"], rec["farkas_retried"] = (int(m.group(k)) for k in (1, 2, 3))
-        m = re.search(r"^Unscaled dual feasibility: (\d+) LP solves continued, (\d+) iterations", text, re.M)
-        if m:  # LP solves that the scaled dual feasibility test would have stopped earlier, and their iterations
-            rec["unscaled_solves"], rec["unscaled_iters"] = int(m.group(1)), int(m.group(2))
-    except OSError:
-        pass
     if args.keep_sols:
         rec["sol_file"] = str(sol_path)
     if args.save_sols and sol.values and "verify" in details and cls not in (WRONG, ERROR):
@@ -472,7 +540,7 @@ def resolve_solver(spec):
     return cmd
 
 
-RESUME_KEYS = ("time_limit", "threads", "mem_limit_mb", "gap", "opt_tol", "feas_tol", "int_tol")
+RESUME_KEYS = ("time_limit", "threads", "mem_limit_mb", "gap", "work_limit", "opt_tol", "feas_tol", "int_tol")
 
 
 def load_partial(path: Path):
@@ -501,6 +569,198 @@ class _Terminated(Exception):
     pass
 
 
+def _jobq():
+    """tools/jobq.py (the job queue), or None in a checkout without it."""
+    sys.path.insert(0, str(REPO / "tools"))
+    try:
+        import jobq
+    except ImportError:
+        return None
+    finally:
+        sys.path.pop(0)
+    return jobq
+
+
+DATA_DIRS = ("benchmarks/miplib/", "benchmarks/qplib/", "benchmarks/cblib/")  # linked in on every machine
+
+
+def queue_plan(args, files):
+    """--queue: the job's units (one per instance: the commit's run.py of that instance with the commit's build),
+    or None after a message."""
+    def no(msg):
+        print(f"--queue: {msg}", file=sys.stderr)
+        return None
+    jobq = _jobq()
+    if jobq is None:
+        return no("the job queue (tools/jobq.py) is not in this checkout")
+    for flag, val in (("--pair", args.pair), ("--starts", args.starts), ("--save-sols", args.save_sols),
+                      ("--keep-sols", args.keep_sols), ("--no-save", args.no_save)):
+        if val:
+            return no(f"{flag} does not go with the queue")
+    words = shlex.split(args.solver)
+    exe = repo_rel(words[0]) if os.path.isabs(words[0]) else Path(words[0]).as_posix()
+    if exe not in ("build/popso", "build-t/popso"):
+        return no("the units run the commit's own build: --solver build/popso or build-t/popso (plus arguments)")
+    try:
+        sha12 = jobq.commit12(args.queue_commit, cwd=REPO)
+    except jobq.QueueError as e:
+        return no(str(e))
+    tracked = set(subprocess.run(["git", "ls-tree", "-r", "--name-only", sha12, "--", "benchmarks"], cwd=REPO,
+                                 capture_output=True, text=True).stdout.split())
+    rels = []
+    for f in files:
+        r = repo_rel(f)
+        if r not in tracked and not r.startswith(DATA_DIRS):
+            return no(f"{_shown(f)} is not in {sha12[:7]}'s tree (nor a MIPLIB, QPLIB or CBLIB file)")
+        rels.append(r)
+    extra = []
+    for flag, val, default in (("--reference", args.reference, BENCH / "reference" / "solutions.json"),
+                               ("--miplib-solu", args.miplib_solu, BENCH / "reference" / "miplib_solu.json")):
+        if Path(val).resolve() != default.resolve():
+            r = repo_rel(val)
+            if r not in tracked:
+                return no(f"{flag} {val} is not in {sha12[:7]}'s tree")
+            extra += [flag, r]
+    dirty = subprocess.run(["git", "diff", "--quiet", sha12, "--", "src", "apps", "CMakeLists.txt",
+                            "benchmarks/run.py", "benchmarks/lib"], cwd=REPO).returncode != 0
+    if dirty:
+        print(f"WARNING: --queue runs {sha12[:7]}'s committed tree; the local changes are not in it",
+              file=sys.stderr)
+    if args.queue_class == "count" and "--deterministic" not in words[1:]:
+        print("WARNING: class count is for deterministic runs (their counts do not depend on the machine): "
+              "--solver 'build/popso --deterministic', or --queue-class check", file=sys.stderr)
+    mb = args.queue_mem or int(math.ceil(args.mem_limit * 1.25)) + 384
+    vmem = min(args.verify_mem_limit, mb - 256) if args.verify_mem_limit else mb - 256
+    cmd = ["python3", "benchmarks/run.py", "--solver", shlex.join([exe] + words[1:]),
+           "-t", f"{args.time_limit:g}", "--threads", str(args.threads), "-j", "1",
+           "--mem-limit", str(args.mem_limit), "--gap", repr(args.gap), "--opt-tol", repr(args.opt_tol),
+           "--feas-tol", repr(args.feas_tol), "--int-tol", repr(args.int_tol),
+           "--verify-mem-limit", str(vmem), "--verify-timeout", f"{args.verify_timeout:g}"] + extra
+    cmd += ["--no-solver-mem-flag"] if args.no_solver_mem_flag else []
+    cmd += ["--trace"] if args.trace else []
+    grace = max(10.0, 0.2 * args.time_limit)
+    units = [{"cmd": shlex.join(cmd) + ' --out-dir "$POPSO_UNIT_OUT" --tag "$POPSO_NODE_JOB" ' + shlex.quote(r),
+              "threads": args.threads, "mb": mb, "timeout": args.time_limit + grace + args.verify_timeout + 120,
+              "sha": sha12, "needs": [(sha12, exe.split("/")[0])], "label": inst_name(f),
+              # in a machine's slot pool (the server) a run reserves its --mem-limit, as a pool job's run does
+              "hold": min(args.mem_limit, mb) if args.mem_limit else None}
+             for f, r in zip(files, rels)]
+    sha = subprocess.run(["git", "rev-parse", "--short", sha12], cwd=REPO, capture_output=True,
+                         text=True).stdout.strip()
+    return {"jobq": jobq, "sha12": sha12, "sha": sha, "units": units, "files": list(files)}
+
+
+def queue_job_name(args, queue, meta, stamp):
+    """The queue job's name (known before the header is written, so the header carries it from the start)."""
+    tag = re.sub(r"[^A-Za-z0-9._-]+", "-", args.tag)[:30]
+    name = args.queue_name or f"run-{queue['sha']}-{stamp}" + (f"-{tag}" if tag else "")
+    if args.queue_name and meta.get("resumed"):  # the interrupted run's job keeps its name
+        name += f"-resume{len(meta['resumed'])}"
+    return name
+
+
+def rewrite_header(jsonl, meta):
+    """Replaces the .jsonl's first line (the header) with meta, keeping the records (atomic)."""
+    if not jsonl.exists():
+        return
+    lines = jsonl.read_text().splitlines(keepends=True)
+    tmp = jsonl.with_suffix(".jsonl.tmp")
+    tmp.write_text(json.dumps({"meta": meta}) + "\n" + "".join(lines[1:]))
+    tmp.replace(jsonl)
+
+
+def run_queued(args, files, queue, meta, stamp, record):
+    """Submits the units (queue_plan; unit idx = index in files) and records each instance's result as its unit
+    comes back."""
+    assert len(queue["units"]) == len(files) and all(u["label"] == inst_name(f) for u, f in zip(queue["units"], files))
+    if not files:  # --resume with every instance recorded
+        return
+    jobq = queue["jobq"]
+    name = queue["meta"]["job"]  # (queue_job_name: in the header from the start)
+    what = f"run.py {len(files)} instance(s), -t {args.time_limit:g}, {args.solver}"
+    try:
+        jobq.submit(queue["units"], name, args.queue_class, args.queue_prio,
+                    [t for t in args.queue_tags.split(",") if t], {"what": what}, args.queue_machine)
+    except jobq.QueueError as e:
+        print(f"--queue: {e}", file=sys.stderr)
+        raise SystemExit(2)
+    print(f"queue job {name} ({len(files)} units; tools/jobq.py status / cancel {name})", flush=True)
+    machines = set()
+
+    def on_unit(u):
+        f = files[u["idx"]]
+        rec = None
+        js = sorted(Path(u["out"]).glob("*.json")) if u["exit"] is not None else []
+        if js:
+            d = json.loads(js[-1].read_text())
+            if d.get("results"):
+                rec = d["results"][0]
+                if not machines:  # the platform of the first unit's machine: the run's own, or (a resume) its
+                    # "resumed" entry's; the first run's fields stay
+                    (meta["resumed"][-1] if args.resume else meta).update(
+                        {k: d["meta"][k] for k in ("platform", "machine", "cpu_count") if k in d["meta"]})
+        if rec is None:
+            last = ""
+            if u["log"].exists():
+                lines = [ln for ln in u["log"].read_text(errors="replace").splitlines() if ln.strip()]
+                last = lines[-1][:200] if lines else ""
+            why = "cancelled" if u["exit"] is None else f"exit {u['exit']}"
+            rec = {"instance": inst_name(f), "file": repo_rel(f), "time": 0.0, "returncode": u["exit"],
+                   "peak_rss_mb": 0.0, "status": None, "objective": None, "class": ERROR,
+                   "message": f"queue unit failed ({why}" + (f"; {u['note']}" if u.get("note") else "")
+                              + f"): {last} (log: tools/jobq.py log {name} {u['idx']})"}
+        rec["machine"] = u["machine"]
+        if u["machine"]:
+            machines.add(u["machine"])
+            queue["meta"]["machines"] = sorted(machines)
+        record(rec)
+
+    def progress(n):
+        print(f"queue: {n['done']} of {len(files)} done, {n['running']} running, "
+              f"{n['waiting'] + n['sent']} waiting", file=sys.stderr, flush=True)
+    try:
+        final = jobq.collect(name, on_unit, progress=progress)
+    except BaseException:
+        jobq.cancel(name)
+        print(f"queue job {name} cancelled", file=sys.stderr)
+        raise
+    if final != "done":
+        print(f"queue job {name} {final}", file=sys.stderr)
+
+
+def select_files(args):
+    """The instance files the arguments select (None, after a message, if there are none)."""
+    set_files = [f for s in args.set for f in read_set(s)]
+    missing = [str(f) for f in set_files if not f.exists()]
+    if missing:
+        print(f"{len(missing)} instance file(s) of the set are missing (run benchmarks/miplib/download.py "
+              f"--wide / --benchmark?): {missing[:5]}", file=sys.stderr)
+        return None
+    pats = args.instances or ([] if set_files else [str(BENCH / ("miplib" if args.miplib else "instances"))])
+    files = expand(pats + [str(f) for f in set_files])
+    if args.miplib and not args.instances and not set_files and Path(args.miplib_solu).exists():
+        d = json.loads(Path(args.miplib_solu).read_text())
+        subset = set(d.get("sets", {}).get("subset", d["instances"]))
+        files = [f for f in files if inst_name(f) in subset]
+    if args.sizes:
+        allowed = set(args.sizes.split(","))
+        files = [f for f in files if size_of(inst_name(f)) in allowed or inst_name(f).startswith("lpsanity")]
+    if args.max_size:
+        lim = SIZE_ORDER.index(args.max_size)
+        files = [f for f in files if size_of(inst_name(f)) not in SIZE_ORDER
+                 or SIZE_ORDER.index(size_of(inst_name(f))) <= lim]
+    if args.families:
+        fams = tuple(args.families.split(","))
+        files = [f for f in files if inst_name(f).split("_")[0] in fams]
+    if args.exclude:
+        rx = re.compile(args.exclude)
+        files = [f for f in files if not rx.search(inst_name(f))]
+    if not files:
+        print("no instances selected", file=sys.stderr)
+        return None
+    return files
+
+
 def _on_sigterm(signum, frame):
     raise _Terminated()
 
@@ -512,7 +772,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("instances", nargs="*", help="files, globs or directories "
                     "(default: benchmarks/instances; with --miplib: benchmarks/miplib)")
-    ap.add_argument("--solver", required=True, help="solver binary (or quoted command)")
+    ap.add_argument("--solver", help="solver binary (or quoted command); required except with --list")
     ap.add_argument("-t", "--time-limit", type=float, default=60.0)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("-j", "--jobs", type=int, default=1,
@@ -521,6 +781,9 @@ def main(argv=None):
     ap.add_argument("--mem-limit", type=int, default=2048,
                     help="memory limit per solver run in MB, passed as --mem-limit to the solver "
                          "and enforced by an RSS watchdog at 125%% (0 = none)")
+    ap.add_argument("--work-limit", type=float, metavar="W",
+                    help="popso --work-limit W (deterministic mode: stop once the summary's work count reaches W, "
+                         "status ITERATION_LIMIT, counted as unsolved; the time limit stays)")
     ap.add_argument("--gap", type=float, default=1e-6,
                     help="relative MIP gap passed to the solver as --gap (default 1e-6; "
                          "the correctness check uses --opt-tol independently)")
@@ -568,55 +831,62 @@ def main(argv=None):
                          "MIPLIB instances need GBs; 0 = none)")
     ap.add_argument("--verify-timeout", type=float, default=900.0,
                     help="wall-clock limit (s) of the Python verifier process")
+    ap.add_argument("--list", action="store_true", help="print the selected instance files and exit")
+    q = ap.add_argument_group("job queue", "--queue runs every instance as one unit of the job queue "
+                              "(tools/jobq.py, a development tool that not every checkout has): on the queue's "
+                              "machines, each with the commit's own tree, run.py and build; the results come back "
+                              "here and are recorded as usual (with the machine of each run)")
+    q.add_argument("--queue", action="store_true", help="run the instances through the job queue (--solver "
+                   "build/popso or build-t/popso, plus arguments: the commit's build on the machine)")
+    q.add_argument("--queue-commit", default="HEAD", help="the commit whose tree and build run (default HEAD)")
+    q.add_argument("--queue-prio", default="normal", choices=["now", "normal", "background"])
+    q.add_argument("--queue-class", default="count", choices=["count", "check", "timed", "timed-abs"],
+                   help="count (deterministic counts, any machine), check, timed (times: the timed-capable machines "
+                        "only) or timed-abs (absolute times: every run alone on --queue-machine)")
+    q.add_argument("--queue-machine", help="--queue-class timed-abs: the machine (its name in the queue's machines "
+                                           "file)")
+    q.add_argument("--queue-tags", default="", help="comma list of machine tags the units need")
+    q.add_argument("--queue-name", help="the job's name (default run-<sha>-<time>[-<tag>])")
+    q.add_argument("--queue-mem", type=int,
+                   help="memory of a unit in MB, also its cap (default 1.25 x --mem-limit + 384: the solver's "
+                        "watchdog limit and the harness; the verifier gets the same cap at most)")
     args = ap.parse_args(argv)
 
-    solver_cmd = resolve_solver(args.solver)
-    if not os.path.exists(solver_cmd[0]) and len(solver_cmd) == 1:
+    if not args.solver and not args.list:
+        ap.error("the following arguments are required: --solver")
+    solver_cmd = resolve_solver(args.solver) if args.solver else []
+    if not args.list and not args.queue and not os.path.exists(solver_cmd[0]) and len(solver_cmd) == 1:
         print(f"solver binary not found: {solver_cmd[0]}", file=sys.stderr)
         return 2
-    set_files = [f for s in args.set for f in read_set(s)]
-    missing = [str(f) for f in set_files if not f.exists()]
-    if missing:
-        print(f"{len(missing)} instance file(s) of the set are missing (run benchmarks/miplib/download.py "
-              f"--wide / --benchmark?): {missing[:5]}", file=sys.stderr)
+    files = select_files(args)
+    if files is None:
         return 2
-    pats = args.instances or ([] if set_files else [str(BENCH / ("miplib" if args.miplib else "instances"))])
-    files = expand(pats + [str(f) for f in set_files])
-    if args.miplib and not args.instances and not set_files and Path(args.miplib_solu).exists():
-        d = json.loads(Path(args.miplib_solu).read_text())
-        subset = set(d.get("sets", {}).get("subset", d["instances"]))
-        files = [f for f in files if inst_name(f) in subset]
-    if args.sizes:
-        allowed = set(args.sizes.split(","))
-        files = [f for f in files if size_of(inst_name(f)) in allowed or inst_name(f).startswith("lpsanity")]
-    if args.max_size:
-        lim = SIZE_ORDER.index(args.max_size)
-        files = [f for f in files if size_of(inst_name(f)) not in SIZE_ORDER
-                 or SIZE_ORDER.index(size_of(inst_name(f))) <= lim]
-    if args.families:
-        fams = tuple(args.families.split(","))
-        files = [f for f in files if inst_name(f).split("_")[0] in fams]
-    if args.exclude:
-        rx = re.compile(args.exclude)
-        files = [f for f in files if not rx.search(inst_name(f))]
-    if not files:
-        print("no instances selected", file=sys.stderr)
-        return 2
+    if args.list:
+        for f in files:
+            print(_shown(f))
+        return 0
+    queue = None
+    if args.queue:
+        queue = queue_plan(args, files)
+        if queue is None:
+            return 2
 
     refs = load_references(args.reference, args.miplib_solu)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    sha = git_sha()
+    sha = queue["sha"] if queue else git_sha()
     out_dir = Path(args.out_dir)
     base = f"{stamp}_{sha}" + (f"_{args.tag}" if args.tag else "")
     meta = {
         "timestamp": stamp, "git_sha": sha, "solver": _strip_repo(args.solver), "time_limit": args.time_limit,
         "threads": args.threads, "jobs": args.jobs, "mem_limit_mb": args.mem_limit,
-        "gap": args.gap,
+        "gap": args.gap, "work_limit": args.work_limit,
         "opt_tol": args.opt_tol,
         "feas_tol": args.feas_tol, "int_tol": args.int_tol, "argv": [_strip_repo(a) for a in argv],
         "platform": platform.platform(), "machine": platform.machine(),
         "cpu_count": os.cpu_count(),
     }
+    if queue:
+        queue["meta"] = meta["queue"] = {"commit": queue["sha12"]}  # run_queued adds the job and the machines
     done, skipped = [], []  # records of the run being resumed; their files
     if args.resume:
         if args.no_save:
@@ -636,16 +906,27 @@ def main(argv=None):
             print(f"WARNING: resuming a run of {old_meta.get('git_sha')} with {sha}", file=sys.stderr)
         redo = {c.strip() for c in args.redo.split(",") if c.strip()}
         done = [r for r in done if r["class"] not in redo]
+        # The first run's platform fields stay; this run's go to its own entry (with --queue: the first unit's
+        # machine's, set as it comes back).
         resumed = list(old_meta.get("resumed", [])) + [
-            {"timestamp": stamp, "git_sha": sha, "argv": meta["argv"], "kept": len(done)}]
+            {"timestamp": stamp, "git_sha": sha, "argv": meta["argv"], "kept": len(done),
+             **({} if queue else {k: meta[k] for k in ("platform", "machine", "cpu_count")})}]
         meta = {**old_meta, "resumed": resumed}
         out_dir = rpath.parent
         base = rpath.name.removesuffix(".jsonl").removesuffix(".json")
         finished = {r["instance"] for r in done}
         skipped = [f for f in files if inst_name(f) in finished]
         files = [f for f in files if inst_name(f) not in finished]
+        if queue:  # the units of the instances still to run, in the order of files (a unit's idx indexes files)
+            queue["units"] = [u for u, f in zip(queue["units"], queue["files"]) if inst_name(f) not in finished]
+            queue["files"] = files
+            # this run's queue commit, job and machines go to its "resumed" entry; meta["queue"] stays the first
+            # run's (if that one ran through the queue)
+            resumed[-1]["queue"] = queue["meta"]
         print(f"resuming {rpath}: {len(done)} instance(s) recorded, {len(skipped)} of the selection "
               f"skipped, {len(files)} to run")
+    if queue and files:  # the job's name goes into the header now; its machines as units come back, and at the end
+        queue["meta"]["job"] = queue_job_name(args, queue, meta, stamp)
     jsonl = out_dir / f"{base}.jsonl"
     if not args.no_save:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -660,7 +941,9 @@ def main(argv=None):
     tmpdir.mkdir(parents=True, exist_ok=True)
 
     print(f"running {len(files)} instances, time limit {args.time_limit:g}s, threads {args.threads}, "
-          f"gap {args.gap:g}, mem {args.mem_limit} MB, jobs {args.jobs}, solver {args.solver} @ {sha}")
+          f"gap {args.gap:g}, mem {args.mem_limit} MB, "
+          + (f"through the job queue ({args.queue_class}, {args.queue_prio})" if queue else f"jobs {args.jobs}")
+          + f", solver {args.solver} @ {sha}")
     if not args.no_save:
         print(f"progress: {_shown(jsonl)}  (after an interruption: same command + --resume {_shown(jsonl)})")
     hdr = f"{'instance':<40} {'class':<8} {'status':<11} {'objective':>18} {'ref':>18} {'time':>8} {'highs':>8}"
@@ -693,7 +976,9 @@ def main(argv=None):
 
     old_term = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
-        if args.jobs > 1:
+        if queue:
+            run_queued(args, files, queue, meta, stamp, record)
+        elif args.jobs > 1:
             with ThreadPoolExecutor(max_workers=args.jobs) as ex:
                 futs = [ex.submit(run_one, p, args, solver_cmd, tmpdir, refs) for p in files]
                 try:
@@ -714,6 +999,8 @@ def main(argv=None):
             print(f"continue with the same command plus  --resume {_shown(jsonl)}", file=sys.stderr)
         return 130
     finally:
+        if queue and files and not args.no_save:  # the header completed: the machines (and platform) of the units
+            rewrite_header(jsonl, meta)
         if args.pair:  # release the other side's waiting runs
             Path(args.pair).mkdir(parents=True, exist_ok=True)
             (Path(args.pair) / f"done.{args.pair_side}").touch()

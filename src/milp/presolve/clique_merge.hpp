@@ -28,6 +28,7 @@ struct CliqueExtendStats {
   Index dominated = 0;      // packing rows dropped (contained in another clique row)
   Index fixed = 0;          // binaries fixed to 0 (adjacent to a whole partitioning row)
   long long work = 0;
+  Index skipped = 0;        // packing rows not tried: over the work limit
 };
 
 struct CliqueExtension {

@@ -1,10 +1,16 @@
-// Tests for the branching score corrections (Shah-Dey) and the probabilistic lookahead stopping
-// rule (Mexi et al.) in search/branch_score.hpp.
+// Tests for the branching score corrections (Shah-Dey), the probabilistic lookahead stopping
+// rule (Mexi et al.) and the strong-branching probe pair (MILP_SB_PAIRSTOP) in search/branch_score.hpp.
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <random>
+#include <string>
 #include <vector>
 
+#include "milp/core/model.hpp"
 #include "milp/search/branch_score.hpp"
+#include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -24,6 +30,49 @@ double expected_change(const LookaheadSample& s, double G, double best_g, int di
   }
   e += (std::ldexp(1.0, dstar + 1) - 1.0) * (1.0 - below);
   return e + 2.0 - (std::ldexp(1.0, dstar + 1) - 1.0);
+}
+
+// probe_pair with child gains g_dn / g_up: the result and the directions probed, in order.
+ProbePair pair_of(bool stop, int n_dn, int n_up, double g_dn, double g_up, std::vector<int>* order) {
+  order->clear();
+  return probe_pair(stop, n_dn, n_up, [&](int dir) {
+    order->push_back(dir);
+    return dir < 0 ? g_dn : g_up;
+  });
+}
+
+void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+  _putenv_s(name, value ? value : "");
+#else
+  if (value) setenv(name, value, 1);
+  else unsetenv(name);
+#endif
+}
+
+// Random integer programs with equality rows: integers in [0, 3], rows sum a x = b (a in 1..9) through a random
+// point; with odd_row, row 0 has even coefficients and an odd right-hand side (no integer point, the LP is
+// feasible). Children of a branching are often infeasible on one side or on both.
+Model equality_ip(std::mt19937& rng, int n, int m, bool odd_row) {
+  ModelBuilder b;
+  std::uniform_int_distribution<int> cost(-5, 9), coef(1, 9), val(0, 3);
+  std::vector<double> x0;
+  for (int j = 0; j < n; ++j) {
+    b.add_col("x" + std::to_string(j), cost(rng), 0.0, 3.0, VarType::Integer);
+    x0.push_back(val(rng));
+  }
+  for (int r = 0; r < m; ++r) {
+    std::vector<std::pair<Index, double>> terms;
+    for (int j = 0; j < n; ++j)
+      if (rng() % 3 != 0) terms.emplace_back(j, (odd_row && r == 0 ? 2 : 1) * coef(rng));
+    if (terms.empty()) continue;
+    double act = 0.0;
+    for (auto& t : terms) act += t.second * x0[t.first];
+    if (odd_row && r == 0) act += 1.0;
+    const Index row = b.add_row("r" + std::to_string(r), act, act);
+    for (auto& t : terms) b.add_coef(row, t.first, t.second);
+  }
+  return b.build();
 }
 
 }  // namespace
@@ -119,4 +168,88 @@ TEST(lookahead_stopping_rule) {
       }
     }
   }
+}
+
+TEST(probe_pair_default_probes_both_sides) {
+  // Off: down, then up, whatever the gains and the observation counts.
+  std::vector<int> order;
+  ProbePair r = pair_of(false, 5, 0, kInf, 2.0, &order);
+  CHECK(order == std::vector<int>({-1, 1}));
+  CHECK(!is_finite(r.dn));
+  CHECK_NEAR(r.up, 2.0, 0.0);
+  CHECK_EQ(r.skipped, 0);
+  r = pair_of(false, 0, 5, kInf, kInf, &order);
+  CHECK(order == std::vector<int>({-1, 1}));
+  CHECK(!is_finite(r.dn) && !is_finite(r.up));
+}
+
+TEST(probe_pair_stop_order_by_observations) {
+  // The side with fewer observations first, ties down; a finite first side: the other is probed too.
+  std::vector<int> order;
+  ProbePair r = pair_of(true, 3, 1, 1.5, 2.5, &order);
+  CHECK(order == std::vector<int>({1, -1}));
+  CHECK_NEAR(r.dn, 1.5, 0.0);
+  CHECK_NEAR(r.up, 2.5, 0.0);
+  CHECK_EQ(r.skipped, 0);
+  r = pair_of(true, 1, 3, 1.5, 2.5, &order);
+  CHECK(order == std::vector<int>({-1, 1}));
+  CHECK_EQ(r.skipped, 0);
+  r = pair_of(true, 2, 2, 1.5, kInf, &order);
+  CHECK(order == std::vector<int>({-1, 1}));  // a cut-off second side changes nothing
+  CHECK(!is_finite(r.up));
+  CHECK_EQ(r.skipped, 0);
+}
+
+TEST(probe_pair_stop_skips_partner_of_cut_off_side) {
+  // A cut-off first side: the partner is not probed; its gain stays 0 (finite), so the caller branches on the
+  // candidate (one side cut off) -- also when the partner is infeasible too: that child prunes itself.
+  std::vector<int> order;
+  ProbePair r = pair_of(true, 4, 0, 3.0, kInf, &order);
+  CHECK(order == std::vector<int>({1}));
+  CHECK(!is_finite(r.up));
+  CHECK_NEAR(r.dn, 0.0, 0.0);
+  CHECK_EQ(r.skipped, -1);
+  r = pair_of(true, 0, 0, kInf, 3.0, &order);
+  CHECK(order == std::vector<int>({-1}));
+  CHECK(!is_finite(r.dn));
+  CHECK_NEAR(r.up, 0.0, 0.0);
+  CHECK_EQ(r.skipped, 1);
+  r = pair_of(true, 0, 0, kInf, kInf, &order);  // both infeasible: one probe, one side reported cut off
+  CHECK(order == std::vector<int>({-1}));
+  CHECK(!is_finite(r.dn) && is_finite(r.up));
+  CHECK_EQ(r.skipped, 1);
+}
+
+TEST(sb_pairstop_same_answers) {
+  // MILP_SB_PAIRSTOP=1 (read per solve) gives the optimum or the infeasibility found without it, opportunistic
+  // and deterministic. Without presolve the equality rows leave many strong-branching candidates with a cut-off
+  // child (and some with both children infeasible, which the search no longer prunes at the parent).
+  std::mt19937 rng(29);
+  SolverParams params;
+  params.verbosity = 0;
+  params.mip_rel_gap = 1e-9;
+  params.mip_abs_gap = 1e-9;
+  params.node_limit = 3000;
+  params.presolve = false;
+  int compared = 0, infeasible = 0;
+  for (int t = 0; t < 30; ++t) {
+    Model m = equality_ip(rng, 24 + static_cast<int>(rng() % 12), 3 + static_cast<int>(rng() % 3), t % 5 == 4);
+    params.threads = 1 + t % 2;
+    params.deterministic = t % 4 == 1;
+    set_env("MILP_SB_PAIRSTOP", nullptr);
+    const SolveResult r0 = solve(m, params);
+    set_env("MILP_SB_PAIRSTOP", "1");
+    const SolveResult r1 = solve(m, params);
+    set_env("MILP_SB_PAIRSTOP", nullptr);
+    if (r0.status == Status::Infeasible || r1.status == Status::Infeasible) {
+      CHECK(r0.status == Status::Infeasible && r1.status == Status::Infeasible);
+      ++infeasible;
+      continue;
+    }
+    if (r0.status != Status::Optimal || r1.status != Status::Optimal) continue;
+    CHECK_NEAR(r1.objective, r0.objective, 1e-6 * std::max(1.0, std::abs(r0.objective)));
+    ++compared;
+  }
+  CHECK(compared >= 10);
+  CHECK(infeasible >= 1);
 }

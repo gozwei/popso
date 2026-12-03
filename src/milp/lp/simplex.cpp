@@ -1,6 +1,7 @@
 #include "milp/lp/simplex.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -61,6 +62,49 @@ const double kWarmStall = lp_knob("MILP_LP_WARM_STALL", 0.0);
 const double kWarmMul = lp_knob("MILP_LP_WARM_PERTURB", 10.0);
 const bool kPrimalDse = lp_knob("MILP_LP_PRIMAL_DSE", 1.0) != 0.0;
 const bool kHarrisSigned = lp_knob("MILP_LP_HARRIS_SIGNED", 0.0) != 0.0;
+// The clean-up's primal simplex is primal2_loop (see there) instead of primal_loop. 0: off. 1: always. 2: only
+// when primal_loop stalls: after kPrimal2Stall pivots in a row with a zero step it hands over, and a clean-up
+// that never has such a run goes exactly as with 0. The hand-over must not come late: from the basis after 50
+// / 200 / 500 / 2735 zero steps primal2_loop needs 12280 / 16230 / 21547 / 82303 pivots on rail01 and 31508 /
+// 29804 / 64525 on triptim1 (500: 131 s for the LP). Nor early: qap10 has clean-ups with runs between 50 and
+// 200 that primal_loop ends by itself (a hand-over at 50 changed its path, 93 -> 100 s at one thread).
+const int kPrimal2 = (int)lp_knob("MILP_LP_PRIMAL2", 0.0);
+const double kPrimal2Stall = lp_knob("MILP_LP_PRIMAL2_STALL", 200.0);
+// MILP_UNPERTURB_DUAL=k (default 0: off): when removing the perturbation leaves at least MILP_UNPERTURB_MIN dual
+// infeasibilities (unscaled test, default 100), the solve goes back to the dual simplex instead of the primal
+// clean-up, at most k times per solve: the boxed ones are flipped to the bound their true reduced cost asks for,
+// the costs get a new perturbation MILP_UNPERTURB_SHRINK (default 0.01) times the one just removed (0: none), and
+// the others are shifted to a zero reduced cost. Unless the flips leave more than MILP_UNPERTURB_FLIPMAX (default
+// 0.25) of the rows primal infeasible: then they are undone. A clean-up of that many dual infeasibilities that is
+// not replaced so (declined, or the k returns used) runs primal2_loop instead of primal_loop (MILP_UNPERTURB_P2,
+// default 1; 0: primal_loop as without the switch).
+// The primal clean-up (primal_loop: Dantzig pricing, nothing against degeneracy) stalled on many of them:
+// uccase9's root LP keeps 513 (max 5.0, the cold boost's x100 perturbation on costs up to ~1e4) and its clean-up
+// makes 71.7k pivots, 58.9k of them zero steps, to its cap (19 of 22.4 s); a return with x1 takes 1036 dual
+// iterations from the flips (3924 of 33350 rows infeasible) and leaves 64 for a 104-pivot clean-up: 3.8 s, x0
+// 3.9 s, x10 27.7 s (leaves 257 dual infeasibilities, whose clean-up stalls to its cap). triptim1's keeps 2960
+// (max 0.05) and its clean-up pivots into a near-singular basis (values up to 1e19 when recomputed), from which
+// the next dual loop does not finish. There the flips leave 10267 of 14310 rows infeasible: the dual loop that
+// follows does not finish in 78k iterations at x1 (the LP is dual degenerate; its first dual loop crawls from 20.2
+// to 20.5 over 60k iterations even at x100) and takes 17k at x100, after which 2818 dual infeasibilities are left
+// again; primal_loop's clean-up from there makes 33.6k pivots, 32.9k zero steps, to its cap. With the flips
+// declined, primal2_loop's clean-up ends after 42467 pivots: the LP in 128 s (T-0045).
+const int kUnpertDual = (int)lp_knob("MILP_UNPERTURB_DUAL", 0.0);
+const double kUnpertMin = lp_knob("MILP_UNPERTURB_MIN", 100.0);
+const double kUnpertShrink = lp_knob("MILP_UNPERTURB_SHRINK", 0.01);
+const double kUnpertFlipMax = lp_knob("MILP_UNPERTURB_FLIPMAX", 0.25);
+const bool kUnpertP2 = lp_knob("MILP_UNPERTURB_P2", 1.0) != 0.0;
+// Measurement switch (off): a solve that starts from the slack basis runs the primal simplex first (primal_cold:
+// a phase 1 on the sum of infeasibilities, then primal2_loop on the true costs); the dual simplex takes over
+// from the basis reached, with nothing to do if that is optimal. For pure LP runs: it applies to every solve
+// from a slack basis, also inside a search, whose path it changes (the unit test memory_limit_drains_tree,
+// whose memory cap is sized for the default path, ends at the cap with it).
+const bool kPrimalCold = lp_knob("MILP_LP_PRIMAL_COLD", 0.0) != 0.0;
+// primal2_loop: Harris tolerance of the virtual problem's ratio test (its distances are of order 1).
+const double kVirtualTol = 1e-7;
+// primal2_loop: a pivot of the virtual problem below kSmallPivot times the column's largest entry gives way to
+// the true ratio test's pivot if that is kPivotGain times larger.
+const double kSmallPivot = 1e-5, kPivotGain = 100.0;
 const double kPerturbColscale = lp_knob("MILP_LP_PERTURB_COLSCALE", 1.0);
 // Dual feasibility in unscaled terms. A logical's reduced cost in the row-scaled LP is the unscaled one divided by
 // the row scale, so the plain tolerance on an upscaled row (scale 2^k) let unscaled dual infeasibilities up to 2^k
@@ -101,10 +145,50 @@ double dual_tol_factor(double rs) { return kUnscaledDual ? std::min(1.0, 1.0 / r
 
 // DualSimplex::check_counts (statistics only).
 std::atomic<long long> g_farkas_checked{0}, g_farkas_failed{0}, g_farkas_retried_ok{0};
+std::atomic<long long> g_unbounded_checked{0}, g_unbounded_failed{0};
 std::atomic<long long> g_unscaled_solves{0}, g_unscaled_iterations{0};
+// The primal clean-ups after the perturbation's removal: their number, their pivots, those whose longest run of
+// zero steps reached 20 / 50 / 200 pivots, and those handed over to primal2_loop (MILP_LP_PRIMAL2=2).
+std::atomic<long long> g_cleanups{0}, g_cleanup_iterations{0}, g_cleanup_run20{0}, g_cleanup_run50{0}, g_cleanup_run200{0}, g_cleanup_handed{0};
+// The clean-ups that began with at least MILP_UNPERTURB_MIN dual infeasibilities (those MILP_UNPERTURB_DUAL would
+// take) and their pivots, those that reached their cap; the returns to the dual simplex and the dual iterations of
+// the rounds after them (MILP_UNPERTURB_DUAL).
+std::atomic<long long> g_cleanup_all{0}, g_cleanup_all_iterations{0}, g_cleanup_big{0}, g_cleanup_big_iterations{0}, g_cleanup_capped{0};
+std::atomic<long long> g_unpert_returns{0}, g_unpert_iterations{0}, g_unpert_declined{0};
 std::atomic<long long> g_solves{0}, g_cold_solves{0}, g_refactors{0}, g_row_adds{0}, g_row_removes{0};
 std::atomic<long long> g_weight_calls{0}, g_weight_ns{0}, g_weight_given{0};  // exact steepest-edge weights for all rows
+std::atomic<long long> g_border_rows{0}, g_border_fallbacks{0}, g_reduce_rows{0}, g_reduce_fallbacks{0};
+std::atomic<long long> g_edited_refactors{0}, g_edited_refactors_unupdated{0};
+std::atomic<int> g_lu_border_override{-1};
+std::atomic<long long> g_row_weight_solves{0};  // exact weights of single basic logicals (dse_new_)
+// Objective cutoff tests (CheckCounts::cutoff_*).
+std::atomic<long long> g_cut_stops{0}, g_cut_stop_iterations{0}, g_cut_bounds{0}, g_cut_bounds_failed{0};
 }  // namespace
+
+bool DualSimplex::lu_border() {
+  static const bool env = [] {
+    const char* v = std::getenv("MILP_LU_BORDER");
+    return v && *v && *v != '0';
+  }();
+  const int o = g_lu_border_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void DualSimplex::set_lu_border(int mode) { g_lu_border_override.store(mode, std::memory_order_relaxed); }
+
+bool DualSimplex::cutoff_inc_default() {
+  static const bool on = [] {
+    const char* v = std::getenv("MILP_CUTOFF_INC");
+    return v && *v && v[0] != '0';
+  }();
+  return on;
+}
+
+LpStatus DualSimplex::cutoff_stop() {
+  g_cut_stops.fetch_add(1, std::memory_order_relaxed);
+  g_cut_stop_iterations.fetch_add(total_iterations_ - iter_start_, std::memory_order_relaxed);
+  return LpStatus::CutoffReached;
+}
 
 void DualSimplex::load(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
                        const std::vector<double>& col_ub, const std::vector<double>& row_lb,
@@ -124,8 +208,13 @@ void DualSimplex::load(const SparseMatrix& A, const std::vector<double>& cost, c
     }
   }
   A_ = A;
-  for (Index j = 0; j < n_; ++j)
-    for (Index p = A_.begin(j); p < A_.end(j); ++p) A_.value[p] *= rscale_[A_.index[p]];
+  a_sorted_ = true;
+  for (Index j = 0; j < n_; ++j) {
+    for (Index p = A_.begin(j); p < A_.end(j); ++p) {
+      A_.value[p] *= rscale_[A_.index[p]];
+      a_sorted_ = a_sorted_ && (p == A_.begin(j) || A_.index[p - 1] < A_.index[p]);
+    }
+  }
   const Index N = n_ + m_;
   cost_.assign(N, 0.0);
   lb_.resize(N);
@@ -259,8 +348,8 @@ void DualSimplex::save_state(State& s) const {
   s.basic = basic_;
   s.dse = dse_;
   s.dse_ok = dse_ok_ && dse_exact_ == 0 && dse_new_.empty();
-  s.has_factor = has_factor_;
-  if (has_factor_) s.lu = lu_;
+  s.has_factor = has_factor_ && lu_.dim() == m_;  // rows added since (MILP_LU_BORDER) are not in the factor yet
+  if (s.has_factor) s.lu = lu_;
   s.has_values = values_ok_ && moves_.empty();
   if (s.has_values) {
     s.x = x_;
@@ -400,23 +489,36 @@ void DualSimplex::unit_btran(Index r) {
 
 bool DualSimplex::refactor(bool renumber) {
   g_refactors.fetch_add(1, std::memory_order_relaxed);
+  if (has_factor_ && lu_.edits() > 0) {
+    g_edited_refactors.fetch_add(1, std::memory_order_relaxed);
+    if (lu_.num_updates() == 0) g_edited_refactors_unupdated.fetch_add(1, std::memory_order_relaxed);
+  }
   std::vector<Index>&start = fac_start_, &index = fac_index_;
   std::vector<double>& value = fac_value_;
-  start.assign(m_ + 1, 0);
-  index.clear();
-  value.clear();
+  start.resize(m_ + 1);
+  start[0] = 0;
   for (Index p = 0; p < m_; ++p) {
     const Index j = basic_[p];
-    if (j < n_) {
-      for (Index k = A_.begin(j); k < A_.end(j); ++k) {
-        index.push_back(A_.index[k]);
-        value.push_back(A_.value[k]);
+    start[p + 1] = start[p] + (j < n_ ? A_.end(j) - A_.begin(j) : 1);
+  }
+  index.resize(start[m_]);
+  value.resize(start[m_]);
+  {
+    Index* ix = index.data();
+    double* vx = value.data();
+    const Index* ai = A_.index.data();
+    const double* av = A_.value.data();
+    for (Index p = 0; p < m_; ++p) {
+      const Index j = basic_[p], q = start[p];
+      if (j < n_) {
+        const Index b = A_.begin(j), len = A_.end(j) - b;
+        std::copy_n(ai + b, len, ix + q);
+        std::copy_n(av + b, len, vx + q);
+      } else {
+        ix[q] = j - n_;
+        vx[q] = 1.0;
       }
-    } else {
-      index.push_back(j - n_);
-      value.push_back(1.0);
     }
-    start[p + 1] = static_cast<Index>(index.size());
   }
   std::vector<std::pair<Index, Index>>& replaced = fac_replaced_;
   lu_.factorize(m_, start, index, value, &replaced);
@@ -454,7 +556,8 @@ bool DualSimplex::refactor(bool renumber) {
     }
   }
   has_factor_ = true;
-  work_ += kWorkRefactorBasis * static_cast<long long>(fac_index_.size()) + kWorkRefactorFactor * lu_.factor_nnz() + m_;
+  add_work(kWorkRefactorBasis * static_cast<long long>(fac_index_.size()) + kWorkRefactorFactor * lu_.factor_nnz() +
+           m_);
   return replaced.empty();
 }
 
@@ -464,8 +567,8 @@ void DualSimplex::count_iteration_work(Index rho_count, Index col_count) {
   const long long per = F / std::max<Index>(1, m_) + 1;
   auto solve = [&](Index c) { return std::min(F, kWorkSolve * per * c) + c; };
   const long long row = static_cast<long long>(rho_count) * (A_.nnz() / std::max<Index>(1, m_) + 1);
-  work_ += kWorkRows * m_ + kWorkPivotRow * (std::min<long long>(row, A_.nnz()) + arow_all_) + solve(rho_count) +
-           2 * solve(col_count);
+  add_work(kWorkRows * m_ + kWorkPivotRow * (std::min<long long>(row, A_.nnz()) + arow_all_) + solve(rho_count) +
+           2 * solve(col_count));
 }
 
 void DualSimplex::rebuild_infeasible(double ptol) {
@@ -473,35 +576,211 @@ void DualSimplex::rebuild_infeasible(double ptol) {
   infeas_list_.clear();
   // The basic variables' working bounds and tolerances by basis position (valid with the list): the loops over
   // positions read them in order instead of four arrays indexed by the variable.
-  blb_.resize(m_), bub_.resize(m_), btol_.resize(m_);
+  bbd_.resize(m_);
   for (Index p = 0; p < m_; ++p) {
     const Index j = basic_[p];
-    blb_[p] = wlb_[j], bub_[p] = wub_[j], btol_[p] = ptol * ftol_[j];
+    set_bbd(p, wlb_[j], wub_[j], ptol * ftol_[j]);
   }
+  infeas_bmax_.clear(), infeas_bdirty_.clear();
+  infeas_flat_ = infeas_stale_ = false;
   for (Index p = 0; p < m_; ++p) update_infeasible(p, ptol);
   infeas_dirty_ = false;
 }
 
-void DualSimplex::update_infeasible(Index p, double) {
-  const double v = x_[basic_[p]];
-  const double t = btol_[p];
-  const bool inf = v < blb_[p] - t || v > bub_[p] + t;
-  Index& k = infeas_pos_[p];
-  if (inf == (k >= 0)) return;
-  if (inf) {
-    k = static_cast<Index>(infeas_list_.size());
-    infeas_list_.push_back(p);
+// Position p's membership in the list; the block of an entry that enters, leaves, moves or stays is marked for
+// the pricing pass. To be called after every change of the basic variable's value, its bounds or dse_[p] while
+// the list is valid.
+void DualSimplex::update_infeasible(Index p, double) { update_infeasible_at(p, x_[basic_[p]]); }
+
+// The ratio test's candidates from the pivot row (in its order): nonbasic, not fixed, |alpha| >= 1e-9, and moving
+// away from their bound helps (at lower: s alpha < 0, at upper: s alpha > 0, free: either); their ratios, and the
+// Harris bound of the first group (the smallest ratio relaxed by dtol) in theta0. Returns their number.
+//
+// The dual loop's own work per iteration, results bit-identical to the loop inline in dual_loop with a branch per
+// test (T-0058): one branch-free pass stores every entry and advances the count by whether it is a candidate (which
+// is unpredictable: 17% of dano3_5's node LP was this loop), then the divisions run on the candidates only. The
+// relaxed ratio is >= the ratio (dtol >= 0 and rounding is monotone), so a ratio at or above theta0 cannot lower it
+// and its second division is skipped. A function of its own: inside dual_loop the loop's pointers lived on the
+// stack.
+size_t DualSimplex::ratio_candidates(double s, double dtol, double& theta0) {
+  const Index* anz = arow_nz_.data();
+  const double* ar = arow_.data();
+  const int8_t* mvv = move_.data();
+  const double* dv = d_.data();
+  Candidate* cd = cands_.data();
+  const Index cnt = arow_count_;
+  const double ms = -s;
+  size_t nc = 0;
+  for (Index t = 0; t < cnt; ++t) {
+    const Index j = anz[t];
+    const int mv = mvv[j];
+    const double a = ar[j];
+    const double dj = dv[j];
+    const bool fr = mv == 2;
+    const double aa = fr ? std::abs(a) : ms * mv * a;
+    const double dj_eff = fr ? 0.0 : mv * dj;
+    const bool keep = (mv != 0) & !(aa < 1e-9);
+    cd[nc] = {j, dj_eff, aa};  // the ratio field holds dj_eff until the second pass
+    nc += keep;
+  }
+  double th = theta0;
+  const bool all = dtol < 0.0;  // no skipping then (the relaxed ratio could be below the ratio)
+  if (kHarrisSigned) {
+    // MILP_LP_HARRIS_SIGNED: a wrong-sign d_j tightens the Harris bound (as HiGHS), so it cannot drift further
+    // than the tolerance below zero. max(dj_eff + dtol, 0) / aa >= max(dj_eff, 0) / aa as well.
+    for (size_t t = 0; t < nc; ++t) {
+      const double dj_eff = cd[t].ratio, aa = cd[t].abs_alpha;
+      const double ratio = std::max(dj_eff, 0.0) / aa;
+      cd[t].ratio = ratio;
+      if (ratio < th || all) th = std::min(th, std::max(dj_eff + dtol, 0.0) / aa);
+    }
   } else {
-    const Index last = infeas_list_.back();
-    infeas_list_[k] = last;
-    infeas_pos_[last] = k;
+    for (size_t t = 0; t < nc; ++t) {
+      const double aa = cd[t].abs_alpha;
+      const double ratio = std::max(cd[t].ratio, 0.0) / aa;
+      cd[t].ratio = ratio;
+      if (ratio < th || all) th = std::min(th, ratio + dtol / aa);
+    }
+  }
+  theta0 = th;
+  return nc;
+}
+
+// Dual steepest edge pricing over the primal infeasible positions: the first position with the largest score
+// (infeasibility squared over the weight), -1 if none.
+//
+// The largest score of every block of 64 list entries is kept; only the blocks with a changed entry are recomputed
+// (from x_, the bounds and dse_ by position), for the others one value is read. Then the best block's entries are
+// scored once more for the first one with the largest score: the choice of a pass over the whole list.
+// Recomputing every entry in every iteration was 38% of the solve on snp-02-004-104's root LP (56725 rows, about
+// 28000 entries in the list) and 29% on uccase12's. The score is branch-free (whether an entry is below or above
+// is unpredictable) and reads the bounds of a position from one cache line (T-0058).
+Index DualSimplex::price_dse() {
+  Index r = -1;
+  double best = 0.0;
+  const Index* list = infeas_list_.data();
+  const Index* bas = basic_.data();
+  const double* xv = x_.data();
+  const double* wv = dse_.data();
+  const BasicBounds* bnd = bbd_.data();
+  const Index nk = static_cast<Index>(infeas_list_.size()), nb = static_cast<Index>(infeas_bmax_.size());
+  const auto score_of = [&](Index k) {
+    const Index p = list[k];
+    const double v = xv[bas[p]];
+    const BasicBounds& bd = bnd[p];
+    const double below = bd.lo - v, above = v - bd.up;
+    const bool b = v < bd.lo_t, a = v > bd.up_t;
+    const double infeas = b ? below : (a ? above : 0.0);
+    const double q = infeas * infeas / wv[p];
+    return infeas == 0.0 ? 0.0 : q;
+  };
+  if (infeas_flat_) {
+    // After a dense column: the plain pass, and the blocks are stale.
+    infeas_flat_ = false;
+    infeas_stale_ = true;
+    for (Index k = 0; k < nk; ++k) {
+      const double score = score_of(k);
+      if (score > best) best = score, r = list[k];
+    }
+    return r;
+  }
+  const bool all = infeas_stale_;
+  infeas_stale_ = false;
+  double* bmax = infeas_bmax_.data();
+  char* dirty = infeas_bdirty_.data();
+  Index bb = -1;
+  for (Index b = 0; b < nb; ++b) {
+    if (all || dirty[b]) {
+      double mx = 0.0;
+      for (Index k = b << kScoreShift, ke = std::min(nk, k + kScoreBlock); k < ke; ++k) {
+        const double score = score_of(k);
+        if (score > mx) mx = score;
+      }
+      bmax[b] = mx;
+      dirty[b] = 0;
+    }
+    if (bmax[b] > best) best = bmax[b], bb = b;
+  }
+  if (bb >= 0) {
+    for (Index k = bb << kScoreShift, ke = std::min(nk, k + kScoreBlock); k < ke; ++k) {
+      if (score_of(k) == best) return list[k];
+    }
+  }
+  return r;
+}
+
+// dual_loop's fused update of the primal values, the DSE weights and the infeasibility list over alpha's nonzeros
+// (see there). A function of its own (T-0058): inside dual_loop the loop's pointers and flags lived on the stack
+// (the call in the loop and dual_loop's size), here they stay in registers.
+void DualSimplex::fused_update(Index r, double xq, double theta_p, double alpha_rq, double wr, bool flat) {
+  const Index* nz = alpha_.nz.data();
+  const double* av = alpha_.dense.data();
+  const double* tv = tau_.dense.data();
+  const Index* bas = basic_.data();
+  double* xv = x_.data();
+  double* wv = dse_.data();
+  const BasicBounds* bnd = bbd_.data();
+  const Index* pos = infeas_pos_.data();
+  const Index ne = alpha_.count;
+  // The dirty mark goes to a dummy byte when the entry is feasible (or the blocks are not kept): an address
+  // select instead of a branch on the entry's state.
+  const uintptr_t keep_mask = flat ? 0 : ~uintptr_t{0};
+  const uintptr_t sink = reinterpret_cast<uintptr_t>(&infeas_sink_);
+  for (Index e = 0; e < ne; ++e) {
+    const Index p = nz[e];
+    const double ap = av[p];
+    double& xp = xv[bas[p]];
+    xp -= theta_p * ap;
+    double v = xp;
+    if (p == r) {
+      v = xq;
+    } else {
+      const double ratio = ap / alpha_rq;
+      const double tq = std::abs(tv[p]) > 1e-14 ? tv[p] : 0.0;  // as rebuild_index leaves it
+      wv[p] = std::max(wv[p] - 2.0 * ratio * tq + ratio * ratio * wr, 1e-6);
+    }
+    const bool below = v < bnd[p].lo_t, above = v > bnd[p].up_t;
+    const bool inf = below | above;
+    const Index kp = pos[p];
+    if (inf != (kp >= 0)) {
+      update_infeasible_at(p, v);
+    } else {
+      const uintptr_t m = (uintptr_t{0} - static_cast<uintptr_t>(inf)) & keep_mask;
+      const uintptr_t mark = reinterpret_cast<uintptr_t>(infeas_bdirty_.data()) + static_cast<uintptr_t>(kp >> kScoreShift);
+      *reinterpret_cast<char*>((mark & m) | (sink & ~m)) = 1;
+    }
+  }
+}
+
+void DualSimplex::update_infeasible_at(Index p, double v) {
+  const BasicBounds& bnd = bbd_[p];
+  const bool below = v < bnd.lo_t, above = v > bnd.up_t;
+  const bool inf = below | above;
+  Index& k = infeas_pos_[p];
+  if (inf) {
+    if (k < 0) {
+      k = static_cast<Index>(infeas_list_.size());
+      infeas_list_.push_back(p);
+      if ((k >> kScoreShift) == static_cast<Index>(infeas_bmax_.size())) infeas_bmax_.push_back(0.0), infeas_bdirty_.push_back(1);
+    }
+    infeas_bdirty_[k >> kScoreShift] = 1;
+  } else if (k >= 0) {
+    const Index last = infeas_list_.back(), kl = static_cast<Index>(infeas_list_.size()) - 1;
+    if (last != p) {
+      infeas_list_[k] = last;
+      infeas_pos_[last] = k;
+    }
+    infeas_bdirty_[k >> kScoreShift] = 1;
     infeas_list_.pop_back();
+    if ((kl & (kScoreBlock - 1)) == 0) infeas_bmax_.pop_back(), infeas_bdirty_.pop_back();  // the last block is empty
+    else infeas_bdirty_[kl >> kScoreShift] = 1;
     k = -1;
   }
 }
 
 void DualSimplex::compute_primal() {
   infeas_dirty_ = true;
+  cut_obj_ok_ = false;
   alpha_.clear();
   std::vector<double>& rhs = alpha_.dense;
   for (Index j = 0; j < n_; ++j) {
@@ -553,6 +832,16 @@ bool DualSimplex::compute_duals(bool check) {
   }
   std::fill(y.begin(), y.end(), 0.0);
   return ok;
+}
+
+void DualSimplex::primal_infeasibility(double ptol, Index& count, double& worst, double& sum) const {
+  count = 0, worst = 0.0, sum = 0.0;
+  for (Index p = 0; p < m_; ++p) {
+    const Index j = basic_[p];
+    const double v = std::max(lb_[j] - x_[j], x_[j] - ub_[j]);
+    if (!(v > ptol * ftol_[j])) continue;
+    ++count, sum += v, worst = std::max(worst, v);
+  }
 }
 
 bool DualSimplex::primal_residuals_small() {
@@ -621,6 +910,7 @@ void DualSimplex::perturb_costs(double mul) {
   // (compute_pert_scale): with a plain 1 the perturbation of columns with large entries sat at the dual
   // tolerance's level (csched008's cold root crawled at 171 for ~4900 iterations, 5415 vs HiGHS's 1458).
   const double base = 5e-7 * pert_scale_ * mul;
+  pert_mul_ = mul;
   for (Index j = 0; j < n_; ++j) {
     const VarStatus st = status_[j];
     if (st == VarStatus::Basic || st == VarStatus::AtZero || lb_[j] == ub_[j]) continue;
@@ -644,6 +934,7 @@ void DualSimplex::perturb_costs(double mul) {
 void DualSimplex::boost_perturbation(double extra) {
   // Adds `extra` times the perturbation to the nonbasic structurals, again into their feasible side.
   const double base = 5e-7 * pert_scale_ * extra;
+  pert_mul_ += extra;
   for (Index j = 0; j < n_; ++j) {
     const VarStatus st = status_[j];
     if (st == VarStatus::Basic || st == VarStatus::AtZero || lb_[j] == ub_[j]) continue;
@@ -654,6 +945,58 @@ void DualSimplex::boost_perturbation(double extra) {
     d_[j] += delta;
   }
   perturb_rows(base * (kBoostRows >= 0.0 ? kBoostRows : kPerturbRows), true);
+}
+
+bool DualSimplex::unperturb_return(double mul, double ptol) {
+  // Called right after the perturbation's removal (wcost_ == cost_, d_ the true reduced costs). The boxed variables
+  // dual infeasible beyond the unscaled tolerance go to the bound their reduced cost asks for (the basis becomes
+  // primal infeasible); then the new perturbation pushes every nonbasic structural into its feasible side; what is
+  // still on the wrong side (unboxed, or free) gets its cost shifted to a zero reduced cost, removed again at the
+  // next round's unperturbation. The basis stays dual feasible in the working costs, so the dual loop goes on from
+  // here; its steepest-edge weights stay valid (the basis did not change).
+  std::vector<std::pair<Index, VarStatus>> flips;
+  std::vector<double> x_keep;
+  for (Index j = 0; j < n_ + m_; ++j) {
+    const VarStatus s = status_[j];
+    if (s == VarStatus::Basic || wlb_[j] == wub_[j] || !is_finite(wlb_[j]) || !is_finite(wub_[j])) continue;
+    const double dj = d_[j], tol = 1e-7 * dftol_[j];
+    if ((s == VarStatus::AtLower && dj < -tol) || (s == VarStatus::AtUpper && dj > tol)) {
+      if (flips.empty()) x_keep = x_;
+      flips.emplace_back(j, s);
+      place_by_dual(j);
+    }
+  }
+  if (!flips.empty()) {
+    // Flips that push most rows outside their bounds put the dual simplex back near its start (triptim1: 10267 of
+    // 14310 rows, uccase9: 3924 of 33350): undone, the values as they were.
+    compute_primal();
+    Index bad = 0;
+    double worst = 0.0, sum = 0.0;
+    primal_infeasibility(ptol, bad, worst, sum);
+    if (bad > kUnpertFlipMax * m_) {
+      for (const auto& f : flips) status_[f.first] = f.second;
+      x_ = std::move(x_keep);
+      infeas_dirty_ = true;
+      return false;
+    }
+  }
+  if (mul > 0.0) {
+    perturb_costs(mul);
+  } else {
+    pert_mul_ = 0.0;
+  }
+  for (Index j = 0; j < n_ + m_; ++j) {
+    const VarStatus s = status_[j];
+    if (s == VarStatus::Basic || wlb_[j] == wub_[j]) continue;
+    const double dj = d_[j];
+    if ((s == VarStatus::AtLower && dj < 0.0) || (s == VarStatus::AtUpper && dj > 0.0) || (s == VarStatus::AtZero && dj != 0.0)) {
+      wcost_[j] -= dj;
+      d_[j] = 0.0;
+    }
+  }
+  boost_at_ = -1;  // a pending cold boost would undo the smaller perturbation
+  stall_window_ = -1;
+  return true;
 }
 
 void DualSimplex::perturb_rows(double b, bool add) {
@@ -713,6 +1056,99 @@ void DualSimplex::set_seed(unsigned seed) {
   for (double& r : perturb_rand_) r = unif(rng_);
 }
 
+// A dot product `s += a * b` over a column must compute the same bits wherever it is written: one multiply-add per
+// term, in the column's order. clang contracts the term into a fused multiply-add (fmadd; -ffp-contract=on, its
+// default), but its loop vectorizer may split the same loop into a vector multiply and an in-order add, unfused:
+// col_dots' loop that finishes the last columns was compiled so (T-0052 review), and its values differed from the
+// one-column loop's in the last bit. POPSO_SCALAR_LOOP before such a loop keeps it scalar. (gcc in ISO mode and
+// MSVC do not contract, so a split there computes the same bits.)
+#if defined(__clang__)
+#define POPSO_SCALAR_LOOP _Pragma("clang loop vectorize(disable) interleave(disable)")
+#else
+#define POPSO_SCALAR_LOOP
+#endif
+
+namespace {
+// Columns at least this long go into col_dots' lanes, and pivot_row uses col_dots when the matrix's columns are
+// this long on average (a column of 4 to 32 entries alone or in a lane: the same time on square41).
+constexpr Index kLaneLen = 32;
+
+// DualSimplex::col_dots with L lanes (see there).
+template <int L>
+void col_dots_lanes(Index n, Index min_len, const VarStatus* stat, const Index* cs, const Index* ci, const double* cv,
+                    const double* r, double* ar) {
+  Index next = 0;
+  // The next nonbasic column of at least min_len entries; the shorter ones on the way are summed here, alone.
+  const auto take = [&]() -> Index {
+    for (; next < n; ++next) {
+      if (stat[next] == VarStatus::Basic) continue;
+      const Index b = cs[next], e = cs[next + 1];
+      if (e - b >= min_len) return next++;
+      double s = 0.0;
+      POPSO_SCALAR_LOOP
+      for (Index q = b; q < e; ++q) s += cv[q] * r[ci[q]];
+      ar[next] = s;
+    }
+    return -1;
+  };
+  Index j[L], p[L], e[L];
+  double v[L];
+  for (int l = 0; l < L; ++l) {
+    j[l] = take();
+    if (j[l] < 0) {
+      // Fewer than L nonbasic columns: one at a time.
+      for (int k = 0; k < l; ++k) {
+        double s = 0.0;
+        POPSO_SCALAR_LOOP
+        for (Index q = cs[j[k]]; q < cs[j[k] + 1]; ++q) s += cv[q] * r[ci[q]];
+        ar[j[k]] = s;
+      }
+      return;
+    }
+    p[l] = cs[j[l]], e[l] = cs[j[l] + 1], v[l] = 0.0;
+  }
+  bool more = true;
+  while (more) {
+    Index len = e[0] - p[0];
+    for (int l = 1; l < L; ++l) len = std::min(len, e[l] - p[l]);
+    POPSO_SCALAR_LOOP
+    for (Index t = 0; t < len; ++t)
+      for (int l = 0; l < L; ++l) v[l] += cv[p[l] + t] * r[ci[p[l] + t]];
+    for (int l = 0; l < L; ++l) p[l] += len;
+    // Lanes whose column ended: store, take the next column (none left: the others finish alone below).
+    for (int l = 0; l < L; ++l) {
+      if (p[l] != e[l]) continue;
+      ar[j[l]] = v[l];
+      j[l] = take();
+      if (j[l] < 0) {
+        more = false;
+        break;
+      }
+      p[l] = cs[j[l]], e[l] = cs[j[l] + 1], v[l] = 0.0;
+    }
+  }
+  // The lane that ran out has stored its value (j < 0); the others finish their column (or only store it, when it
+  // ended in the last round).
+  for (int l = 0; l < L; ++l) {
+    if (j[l] < 0) continue;
+    double s = v[l];
+    POPSO_SCALAR_LOOP
+    for (Index q = p[l]; q < e[l]; ++q) s += cv[q] * r[ci[q]];
+    ar[j[l]] = s;
+  }
+}
+}  // namespace
+
+void DualSimplex::col_dots(const double* r) {
+  // arow_[j] = sum over column j of a_ij r_i, for every nonbasic structural j, each sum from 0.0 in the column's
+  // order (one dependent chain of multiply-adds per column). Four columns run side by side, so that their chains
+  // overlap instead of each waiting for the latency of the one before (square41 and square47: this loop was two
+  // thirds of the dual simplex); every sum is the one a column at a time computes, to the last bit. A lane that
+  // ends its column stores the value and takes the next nonbasic column; columns shorter than kLaneLen are summed
+  // alone on the way. (Eight lanes, or two entries a step within a lane, gained nothing more.)
+  col_dots_lanes<4>(n_, kLaneLen, status_.data(), A_.start.data(), A_.index.data(), A_.value.data(), r, arow_.data());
+}
+
 void DualSimplex::pivot_row(const HVector& rho, bool nonbasic_only) {
   // Clear the previous row via its index list, then accumulate row-wise.
   arow_count_ = 0;
@@ -731,20 +1167,37 @@ void DualSimplex::pivot_row(const HVector& rho, bool nonbasic_only) {
     Index row_work = 0;
     for (Index k = 0; k < rho.count; ++k) row_work += At_.end(rho.nz[k]) - At_.begin(rho.nz[k]);
     if (2 * row_work > A_.nnz() + n_) {
-      const double* r = rho.dense.data();
-      for (Index j = 0; j < n_; ++j) {
-        if (status_[j] == VarStatus::Basic) continue;
-        double v = 0.0;
-        for (Index p = A_.begin(j); p < A_.end(j); ++p) v += A_.value[p] * r[A_.index[p]];
-        if (v == 0.0) continue;
-        arow_[j] = v;
-        mark[j] = gen;
-        nz[cnt++] = j;
+      if (A_.nnz() >= int64_t{kLaneLen} * n_) {
+        // Long columns (square41: 182 entries on average): col_dots, then the same list as the loop below.
+        col_dots(rho.dense.data());
+        const VarStatus* stat = status_.data();
+        const double* ar = arow_.data();
+        for (Index j = 0; j < n_; ++j) {
+          if (stat[j] == VarStatus::Basic || ar[j] == 0.0) continue;
+          mark[j] = gen;
+          nz[cnt++] = j;
+        }
+      } else {
+        // Short columns (dano3_5: 6 entries): one at a time, listed as they come (col_dots and a second pass for
+        // the list: 4% slower on dano3_5's LP).
+        const double* r = rho.dense.data();
+        for (Index j = 0; j < n_; ++j) {
+          if (status_[j] == VarStatus::Basic) continue;
+          double v = 0.0;
+          POPSO_SCALAR_LOOP
+          for (Index p = A_.begin(j); p < A_.end(j); ++p) v += A_.value[p] * r[A_.index[p]];
+          if (v == 0.0) continue;
+          arow_[j] = v;
+          mark[j] = gen;
+          nz[cnt++] = j;
+        }
       }
       Index all = cnt;
+      double sq = 0.0;
       for (Index k = 0; k < rho.count; ++k) {
         const Index i = rho.nz[k];
         if (rho.dense[i] == 0.0) continue;
+        sq += rho.dense[i] * rho.dense[i];
         arow_[n_ + i] = rho.dense[i];
         mark[n_ + i] = gen;
         nz[cnt] = n_ + i;
@@ -753,6 +1206,7 @@ void DualSimplex::pivot_row(const HVector& rho, bool nonbasic_only) {
       }
       arow_count_ = cnt;
       arow_all_ = all;
+      rho_sq_ = sq;
       return;
     }
   }
@@ -762,11 +1216,16 @@ void DualSimplex::pivot_row(const HVector& rho, bool nonbasic_only) {
   const VarStatus* stat = status_.data();
   const bool all_cols = !nonbasic_only;
   Index all = 0;
+  double sq = 0.0;
   for (Index k = 0; k < rho.count; ++k) {
     const Index i = rho.nz[k];
     const double r = rho.dense[i];
     if (r == 0.0) continue;
-    // Branch-free: whether j was touched before is unpredictable.
+    sq += r * r;
+    // Branch-free: whether j was touched before is unpredictable. The stale value of an entry not yet touched is
+    // masked to +0.0 (all bits zero: exactly the 0.0 the sum starts from); written as `seen ? ar[j] : 0.0`, the
+    // compiler made it a branch around the load, mispredicted at irregular first touches (s100: 3.5% of the dual
+    // simplex's time).
     double* ar = arow_.data();
     const Index* idx = At_.index.data();
     const double* val = At_.value.data();
@@ -777,7 +1236,8 @@ void DualSimplex::pivot_row(const HVector& rho, bool nonbasic_only) {
       cnt += (!seen) & (all_cols | (stat[j] != VarStatus::Basic));
       all += !seen;
       mark[j] = gen;
-      ar[j] = (seen ? ar[j] : 0.0) + r * val[p];
+      const uint64_t keep = uint64_t{0} - static_cast<uint64_t>(seen);
+      ar[j] = std::bit_cast<double>(std::bit_cast<uint64_t>(ar[j]) & keep) + r * val[p];
     }
     arow_[n_ + i] = r;
     mark[n_ + i] = gen;
@@ -787,6 +1247,7 @@ void DualSimplex::pivot_row(const HVector& rho, bool nonbasic_only) {
   }
   arow_count_ = cnt;
   arow_all_ = all;
+  rho_sq_ = sq;
 }
 
 bool DualSimplex::limits_hit(const LpOptions& opt, LpStatus* st) const {
@@ -880,6 +1341,7 @@ LpStatus DualSimplex::solve(const LpOptions& opt) {
   iter_start_ = total_iterations_;
   next_checkpoint_ = opt.checkpoint_every;
   has_farkas_ = false;
+  has_ray_ = false;
   unscaled_from_ = -1;
   LpStatus st = run(opt);
   if (st == LpStatus::Infeasible && farkas_check_enabled()) st = verify_infeasible(opt);
@@ -945,13 +1407,66 @@ bool DualSimplex::set_basic_weights(Index nvars, const float* w, Index count) {
   return true;
 }
 
+bool DualSimplex::row_weights(Index first, std::vector<float>& out) const {
+  out.clear();
+  if (!dse_ok_ || dse_exact_ != 0 || first < 0 || first > m_ || static_cast<Index>(dse_.size()) != m_ ||
+      static_cast<Index>(basic_.size()) != m_) {
+    return false;
+  }
+  out.assign(static_cast<size_t>(m_ - first), 0.0f);
+  for (Index p = 0; p < m_; ++p) {
+    const Index i = basic_[p] - n_;
+    if (i >= first && i < m_) out[i - first] = static_cast<float>(std::max(dse_[p], 1.0));
+  }
+  for (Index p : dse_new_) {
+    if (p < 0 || p >= m_) continue;
+    const Index i = basic_[p] - n_;
+    if (i >= first && i < m_) out[i - first] = 0.0f;
+  }
+  return true;
+}
+
+Index DualSimplex::set_row_weights(Index first, const float* w, Index count) {
+  if (dse_exact_ != 0 || static_cast<Index>(dse_.size()) != m_ || static_cast<Index>(basic_.size()) != m_) return 0;
+  Index set = 0;
+  size_t keep = 0;
+  for (size_t k = 0; k < dse_new_.size(); ++k) {
+    const Index p = dse_new_[k];
+    const Index i = p >= 0 && p < m_ ? basic_[p] - n_ : -1;
+    if (i >= first && i - first < count && w[i - first] > 0.0f) {
+      dse_[p] = std::max(static_cast<double>(w[i - first]), 1.0);
+      ++set;
+      continue;
+    }
+    dse_new_[keep++] = p;
+  }
+  dse_new_.resize(keep);
+  return set;
+}
+
 DualSimplex::CheckCounts DualSimplex::check_counts() {
   CheckCounts c;
   c.farkas_checked = g_farkas_checked.load(std::memory_order_relaxed);
   c.farkas_failed = g_farkas_failed.load(std::memory_order_relaxed);
   c.farkas_retried_ok = g_farkas_retried_ok.load(std::memory_order_relaxed);
+  c.unbounded_checked = g_unbounded_checked.load(std::memory_order_relaxed);
+  c.unbounded_failed = g_unbounded_failed.load(std::memory_order_relaxed);
   c.unscaled_solves = g_unscaled_solves.load(std::memory_order_relaxed);
   c.unscaled_iterations = g_unscaled_iterations.load(std::memory_order_relaxed);
+  c.cleanups = g_cleanups.load(std::memory_order_relaxed);
+  c.cleanup_iterations = g_cleanup_iterations.load(std::memory_order_relaxed);
+  c.cleanup_run20 = g_cleanup_run20.load(std::memory_order_relaxed);
+  c.cleanup_run50 = g_cleanup_run50.load(std::memory_order_relaxed);
+  c.cleanup_run200 = g_cleanup_run200.load(std::memory_order_relaxed);
+  c.cleanup_handed = g_cleanup_handed.load(std::memory_order_relaxed);
+  c.cleanup_all = g_cleanup_all.load(std::memory_order_relaxed);
+  c.cleanup_all_iterations = g_cleanup_all_iterations.load(std::memory_order_relaxed);
+  c.cleanup_big = g_cleanup_big.load(std::memory_order_relaxed);
+  c.cleanup_big_iterations = g_cleanup_big_iterations.load(std::memory_order_relaxed);
+  c.cleanup_capped = g_cleanup_capped.load(std::memory_order_relaxed);
+  c.unpert_returns = g_unpert_returns.load(std::memory_order_relaxed);
+  c.unpert_iterations = g_unpert_iterations.load(std::memory_order_relaxed);
+  c.unpert_declined = g_unpert_declined.load(std::memory_order_relaxed);
   c.solves = g_solves.load(std::memory_order_relaxed);
   c.cold_solves = g_cold_solves.load(std::memory_order_relaxed);
   c.refactors = g_refactors.load(std::memory_order_relaxed);
@@ -960,6 +1475,17 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.weight_calls = g_weight_calls.load(std::memory_order_relaxed);
   c.weight_ns = g_weight_ns.load(std::memory_order_relaxed);
   c.weight_given = g_weight_given.load(std::memory_order_relaxed);
+  c.border_rows = g_border_rows.load(std::memory_order_relaxed);
+  c.border_fallbacks = g_border_fallbacks.load(std::memory_order_relaxed);
+  c.reduce_rows = g_reduce_rows.load(std::memory_order_relaxed);
+  c.reduce_fallbacks = g_reduce_fallbacks.load(std::memory_order_relaxed);
+  c.edited_refactors = g_edited_refactors.load(std::memory_order_relaxed);
+  c.edited_refactors_unupdated = g_edited_refactors_unupdated.load(std::memory_order_relaxed);
+  c.row_weight_solves = g_row_weight_solves.load(std::memory_order_relaxed);
+  c.cutoff_stops = g_cut_stops.load(std::memory_order_relaxed);
+  c.cutoff_stop_iterations = g_cut_stop_iterations.load(std::memory_order_relaxed);
+  c.cutoff_bounds = g_cut_bounds.load(std::memory_order_relaxed);
+  c.cutoff_bounds_failed = g_cut_bounds_failed.load(std::memory_order_relaxed);
   return c;
 }
 
@@ -981,7 +1507,7 @@ bool DualSimplex::farkas_verified() const {
 LpStatus DualSimplex::verify_infeasible(const LpOptions& opt) {
   g_farkas_checked.fetch_add(1, std::memory_order_relaxed);
   if (farkas_verified()) return LpStatus::Infeasible;
-  if (lu_.num_updates() > 0) {
+  if (factor_updated()) {
     // Once more from a fresh factorization (an updated one may have drifted).
     has_factor_ = false;
     has_farkas_ = false;
@@ -1001,9 +1527,108 @@ LpStatus DualSimplex::verify_infeasible(const LpOptions& opt) {
   return fail("unverified infeasibility proof");
 }
 
+bool DualSimplex::unbounded_check_enabled() {
+  static const bool on = lp_knob("MILP_UNBOUNDED_CHECK", 1.0) != 0.0;
+  return on;
+}
+
+bool DualSimplex::primal_ray(std::vector<double>& d) const {
+  if (!has_ray_) return false;
+  d = ray_;
+  return true;
+}
+
+bool DualSimplex::unbounded_verified(const LpOptions& opt) {
+  g_unbounded_checked.fetch_add(1, std::memory_order_relaxed);
+  has_ray_ = false;
+  const Index q = unb_q_;
+  const double dir = unb_dir_;
+  unb_q_ = -1;
+  // Fresh factorization (an updated one may have drifted, or the loop pivoted into a near-singular basis),
+  // values and reduced costs: also what the solve goes on from if the ray fails.
+  bool ok = !factor_updated() || refactor();  // false: singular, columns were replaced (another basis)
+  compute_primal();
+  compute_duals();
+  ok = ok && q >= 0 && q < n_ + m_ && status_[q] != VarStatus::Basic && (dir == 1.0 || dir == -1.0);
+  // A primal feasible point, by the test of the final Optimal verdict.
+  for (Index p = 0; p < m_ && ok; ++p) {
+    const Index j = basic_[p];
+    const double t = opt.tol.primal_feas * ftol_[j];
+    ok = x_[j] >= lb_[j] - t && x_[j] <= ub_[j] + t;  // also false on a NaN
+  }
+  // The ray d: d_q = dir, d_B = -dir B^{-1} a_q, zero elsewhere. It may not move q towards a finite bound.
+  ok = ok && !(dir > 0.0 ? is_finite(ub_[q]) : is_finite(lb_[q]));
+  if (!ok) {
+    g_unbounded_failed.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  column(q, alpha_);
+  lu_.ftran(alpha_, dens_col_);
+  const std::vector<double>& alpha = alpha_.dense;
+  double big = 1.0;
+  for (Index k = 0; k < alpha_.count; ++k) big = std::max(big, std::abs(alpha[alpha_.nz[k]]));
+  // Recession cone of the true bounds: entries up to 1e-9 of the largest count as zero (the primal ratio tests
+  // ignore entries up to 1e-9, primal2_loop 1e-9 of the column's largest).
+  const double tau = 1e-9 * big;
+  // The objective along the ray, and the magnitude of its terms.
+  double obj = cost_[q] * dir, obj_abs = std::abs(cost_[q]);
+  // [A I] d = 0 row by row (r: the residual, s: the magnitude of its terms), as primal_residuals_small.
+  std::vector<double>& r = tau_.dense;
+  std::vector<double>& s = flipcol_.dense;
+  tau_.clear();
+  flipcol_.clear();
+  long long touched = alpha_.count;
+  const auto add_column = [&](Index j, double dj) {
+    if (j < n_) {
+      for (Index e = A_.begin(j); e < A_.end(j); ++e) {
+        const double t = A_.value[e] * dj;
+        r[A_.index[e]] += t;
+        s[A_.index[e]] += std::abs(t);
+      }
+      touched += A_.end(j) - A_.begin(j);
+    } else {
+      r[j - n_] += dj;
+      s[j - n_] += std::abs(dj);
+    }
+  };
+  add_column(q, dir);
+  for (Index k = 0; k < alpha_.count && ok; ++k) {
+    const Index p = alpha_.nz[k];
+    const double dj = -dir * alpha[p];
+    if (dj == 0.0) continue;
+    const Index j = basic_[p];
+    if ((dj > tau && is_finite(ub_[j])) || (dj < -tau && is_finite(lb_[j])) || !std::isfinite(dj)) ok = false;
+    obj += cost_[j] * dj;
+    obj_abs += std::abs(cost_[j] * dj);
+    add_column(j, dj);
+  }
+  for (Index i = 0; i < m_ && ok; ++i) ok = std::abs(r[i]) <= 1e-9 * (big + s[i]);
+  std::fill(r.begin(), r.end(), 0.0);
+  std::fill(s.begin(), s.end(), 0.0);
+  // Descent beyond the pricing's tolerance and beyond the cancellation in the sum.
+  ok = ok && obj < -opt.tol.dual_feas * dftol_[q] && obj < -1e-9 * obj_abs;
+  add_work(2 * touched + 2 * m_);
+  if (!ok) {
+    g_unbounded_failed.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  ray_.assign(n_, 0.0);
+  if (q < n_) ray_[q] = dir;
+  for (Index k = 0; k < alpha_.count; ++k) {
+    const Index j = basic_[alpha_.nz[k]];
+    if (j < n_) ray_[j] = -dir * alpha[alpha_.nz[k]];
+  }
+  has_ray_ = true;
+  return true;
+}
+
 LpStatus DualSimplex::run(const LpOptions& opt) {
   wcost_ = cost_;
   g_solves.fetch_add(1, std::memory_order_relaxed);
+  // Rows added since the factorization: bordered on, unless the factor is refactorized below anyway (the
+  // values are never current then).
+  if (has_factor_ && lu_.dim() != m_ && lu_.num_updates() > opt.refactor_interval / 2) has_factor_ = false;
+  settle_factor();
   if (!has_factor_) g_cold_solves.fetch_add(1, std::memory_order_relaxed);
   if (values_ok_ && has_factor_ && lu_.num_updates() <= opt.refactor_interval / 2) {
     // Warm: same basis and costs as the last optimal solve, only bounds moved
@@ -1106,17 +1731,29 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
   if (!dse_new_.empty()) {
     // A new row's basic logical has DSE weight ||e_r B^{-1}||^2 = 1 + ||a_B B^{-1}||^2, often far
     // above 1 (dense cuts); a weight of 1 would make the dual simplex favour the new rows.
+    long long solves = 0;
     for (Index p : dse_new_) {
       if (p >= m_ || basic_[p] != n_ + p) continue;
       unit_btran(p);
       double w = 0.0;
       for (Index e = 0; e < rho_.count; ++e) w += rho_.dense[rho_.nz[e]] * rho_.dense[rho_.nz[e]];
       dse_[p] = std::max(w, 1.0);
+      ++solves;
     }
     dse_new_.clear();
+    g_row_weight_solves.fetch_add(solves, std::memory_order_relaxed);
+  }
+  if (kPrimalCold) {
+    bool slack = true;
+    for (Index p = 0; p < m_ && slack; ++p) slack = basic_[p] >= n_;
+    if (slack) {
+      const LpStatus st = primal_cold(opt);
+      if (st == LpStatus::TimeLimit || st == LpStatus::IterationLimit) return st;
+    }
   }
   boost_at_ = -1;  // also for unperturbed solves: a cold solve that ended early leaves its boost pending
   stall_window_ = -1;
+  pert_mul_ = 0.0;
   if (opt.perturb) {
     // A long cold solve (started from a slack basis, still running after max(m/2, 5000) iterations) gets a 100x
     // larger perturbation from then on. Long cold solves of dual degenerate LPs stall with the HiGHS
@@ -1153,7 +1790,29 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
       }
     }
   }
+  // A primal loop's Unbounded leaves run() only with a ray that passes unbounded_verified. One that fails: true,
+  // the caller goes on from the fresh values as after an unfinished primal loop; the third failure in a solve
+  // turns st into NumericalError (false: st is returned).
+  int unb_failed = 0;
+  const auto unbounded_rejected = [&](LpStatus& s) {
+    if (s != LpStatus::Unbounded || !unbounded_check_enabled() || unbounded_verified(opt)) return false;
+    static const bool unb_trace = std::getenv("MILP_LP_TRACE") != nullptr;
+    if (unb_trace) std::fprintf(stderr, "LPTRACE unbounded ray rejected (%d)\n", unb_failed + 1);
+    if (++unb_failed < 3) return true;
+    s = fail("unverified unbounded ray");
+    return false;
+  };
   const Index dual_infeasible = opt.primal_first ? count_dual_infeasibilities(false, true) : 0;
+  static const bool trace_first = std::getenv("MILP_LP_TRACE") != nullptr;
+  if (trace_first && opt.primal_first) {
+    Index pinf = 0;
+    for (Index p = 0; p < m_; ++p) {
+      const Index j = basic_[p];
+      pinf += x_[j] < lb_[j] - opt.tol.primal_feas * ftol_[j] || x_[j] > ub_[j] + opt.tol.primal_feas * ftol_[j];
+    }
+    std::fprintf(stderr, "LPTRACE primal first: %d dual infeasible, %d primal infeasible basics, %.2fs\n", dual_infeasible,
+                 pinf, t_timer.elapsed() - solve_start_);
+  }
   if (dual_infeasible > 0) {
     bool primal_feasible = true;
     for (Index p = 0; p < m_ && primal_feasible; ++p) {
@@ -1167,7 +1826,13 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
       const long long cap = std::min<long long>(1000 + m_ / 2, 1000 + 3LL * dual_infeasible);
       LpOptions popt = opt;
       popt.iteration_limit = opt.iteration_limit >= 0 ? std::min(opt.iteration_limit, cap) : cap;
-      const LpStatus st = primal_loop(popt);
+      const long long it_pf = total_iterations_;
+      LpStatus st = primal_loop(popt);
+      if (trace_first)
+        std::fprintf(stderr, "LPTRACE primal first: primal loop %s, %lld it (cap %lld), %d dual infeasible left, %.2fs\n",
+                     to_string(st), total_iterations_ - it_pf, cap, count_dual_infeasibilities(false, true),
+                     t_timer.elapsed() - solve_start_);
+      if (unbounded_rejected(st)) st = LpStatus::NumericalError;  // the dual simplex goes on, as after a failure
       if (st == LpStatus::IterationLimit && !(opt.iteration_limit >= 0 && opt.iteration_limit <= cap)) {
         dse_.assign(m_, 1.0);  // the primal pivots do not maintain the weights
         dse_ok_ = false;
@@ -1187,10 +1852,12 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
           for (Index e = 0; e < rho_.count; ++e) w += rho_.dense[rho_.nz[e]] * rho_.dense[rho_.nz[e]];
           dse_[p] = std::max(w, 1e-6);
         }
+        if (trace_first) std::fprintf(stderr, "LPTRACE primal first: DSE weights done at %.2fs\n", t_timer.elapsed() - solve_start_);
       }
     }
   }
   if (count_dual_infeasibilities(true, false) > 0) {
+    if (trace_first && opt.primal_first) std::fprintf(stderr, "LPTRACE primal first: dual phase 1, %.2fs\n", t_timer.elapsed() - solve_start_);
     // Dual phase 1 on the auxiliary problem where every variable is boxed.
     for (Index j = 0; j < n_ + m_; ++j) {
       const double l = lb_[j], u = ub_[j];
@@ -1232,14 +1899,38 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
       wcost_ = cost_;
       compute_duals();
       st = primal_loop(opt);
-      if (st != LpStatus::Optimal) return st;
+      if (!unbounded_rejected(st) && st != LpStatus::Optimal) return st;  // rejected: the round loop goes on
     }
   }
   static const bool trace = std::getenv("MILP_LP_TRACE") != nullptr;
+  int unpert_returns = 0;     // MILP_UNPERTURB_DUAL: returns to the dual simplex in this solve
+  bool after_return = false;  // this round's dual loop follows such a return
+  if (trace && opt.primal_first) {
+    Index pinf = 0;
+    for (Index p = 0; p < m_; ++p) {
+      const Index j = basic_[p];
+      pinf += x_[j] < lb_[j] - opt.tol.primal_feas * ftol_[j] || x_[j] > ub_[j] + opt.tol.primal_feas * ftol_[j];
+    }
+    std::fprintf(stderr, "LPTRACE primal first: the dual loop starts with %d primal infeasible basics, %lld it, %.2fs\n",
+                 pinf, total_iterations_ - iter_start_, t_timer.elapsed() - solve_start_);
+  }
   for (int round = 0; round < 20; ++round) {
     const long long it_r = total_iterations_;
+    if (trace && round > 0) {
+      Index c0 = 0;
+      double w0 = 0.0, s0 = 0.0;
+      primal_infeasibility(opt.tol.primal_feas, c0, w0, s0);
+      std::fprintf(stderr, "LPTRACE round %d dual loop starts: %d primal infeasible basics (max %.3g, sum %.3g), %.2fs\n",
+                   round, (int)c0, w0, s0, t_timer.elapsed() - solve_start_);
+    }
     LpStatus st = dual_loop(opt, false);
-    if (trace && round > 0) std::fprintf(stderr, "LPTRACE round %d dual loop %s %lld it\n", round, to_string(st), total_iterations_ - it_r);
+    if (trace && (round > 0 || opt.primal_first))
+      std::fprintf(stderr, "LPTRACE round %d dual loop %s %lld it, %.2fs\n", round, to_string(st), total_iterations_ - it_r,
+                   t_timer.elapsed() - solve_start_);
+    if (after_return) {
+      g_unpert_iterations.fetch_add(total_iterations_ - it_r, std::memory_order_relaxed);
+      after_return = false;
+    }
     if (st != LpStatus::Optimal) return st;
     // Remove perturbation / cost shifts and check optimality w.r.t. true costs.
     // Shifts of nonbasic costs move only their own d_j; shifted basic costs
@@ -1253,7 +1944,7 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
     bool duals_fresh = false, duals_ok = true;
     if (basic_shifted) {
       wcost_ = cost_;
-      duals_ok = compute_duals(lu_.num_updates() != 0);
+      duals_ok = compute_duals(factor_updated());
       duals_fresh = true;
     } else {
       for (Index j = 0; j < n_ + m_; ++j) {
@@ -1286,7 +1977,23 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
     // clean: the count just below found nothing, and nothing changed since: the same test with flips (which
     // would find and flip nothing) is not repeated (one pass over all columns per solve).
     bool clean = false;
-    if (round >= kFlipRounds && !(clean = count_dual_infeasibilities(false, true) == 0)) {
+    Index dinf = 0;  // dual infeasibilities after the unperturbation (unscaled test)
+    if (round >= kFlipRounds && !(clean = (dinf = count_dual_infeasibilities(false, true)) == 0)) {
+      if (kUnpertDual > 0 && unpert_returns < kUnpertDual && round + 1 < 20 && dinf >= kUnpertMin) {
+        // MILP_UNPERTURB_DUAL: back to the dual simplex with a smaller perturbation instead of the primal clean-up.
+        ++unpert_returns;  // a declined one counts too
+        const double mul = pert_mul_ * kUnpertShrink, was = pert_mul_;
+        const bool back = unperturb_return(mul, opt.tol.primal_feas);
+        (back ? g_unpert_returns : g_unpert_declined).fetch_add(1, std::memory_order_relaxed);
+        if (trace)
+          std::fprintf(stderr, "LPTRACE round %d: %d dual infeasible: %s, perturbation x%g -> x%g, %.2fs\n", round, (int)dinf,
+                       back ? "back to the dual simplex" : "flips declined", was, back ? mul : 0.0,
+                       t_timer.elapsed() - solve_start_);
+        if (back) {
+          after_return = true;
+          continue;
+        }
+      }
       bool primal_feasible = true;
       for (Index p = 0; p < m_ && primal_feasible; ++p) {
         const Index j = basic_[p];
@@ -1294,14 +2001,85 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
       }
       if (primal_feasible) {
         // Capped (Dantzig pricing, no anti-cycling): past the cap the boxed variables are flipped instead.
-        const long long done = total_iterations_ - iter_start_, cap = done + 5000 + 2LL * m_;
+        // primal2_loop does not cycle and its long clean-ups are work that has to be done (triptim1: 23k to
+        // 57k pivots on 14232 rows, by the random virtual distances), so its cap is five times as far.
+        // MILP_UNPERTURB_DUAL (with MILP_UNPERTURB_P2): a clean-up of many dual infeasibilities that no return
+        // replaced runs primal2_loop.
+        const bool p2 = kPrimal2 == 1 || (kUnpertDual > 0 && kUnpertP2 && dinf >= kUnpertMin);
+        const long long done = total_iterations_ - iter_start_;
+        long long cap = done + 5000 + (p2 ? 10LL : 2LL) * m_;
         LpOptions copt = opt;
         copt.iteration_limit = opt.iteration_limit >= 0 ? std::min(opt.iteration_limit, cap) : cap;
         const long long it_p = total_iterations_;
-        st = primal_loop(copt);
-        if (trace) std::fprintf(stderr, "LPTRACE round %d: primal cleanup %s %lld it\n", round, to_string(st), total_iterations_ - it_p);
+        if (trace) {
+          double tobj = 0.0;
+          for (Index j = 0; j < n_ + m_; ++j) tobj += cost_[j] * x_[j];
+          std::fprintf(stderr, "LPTRACE round %d: primal cleanup starts at objective %.10g, %.2fs\n", round, tobj, t_timer.elapsed() - solve_start_);
+          dbg_pzero_ = 0, dbg_snaps_ = 0, dbg_refac_worse_ = 0, dbg_snap_max_ = dbg_snap_sum_ = dbg_refac_max_ = 0.0;
+        }
+        if (p2) {
+          st = primal2_loop(copt);
+        } else {
+          primal_stall_ = kPrimal2 == 2 ? (long long)kPrimal2Stall : 0;
+          primal_stalled_ = false;
+          primal_zero_run_ = 0;
+          st = primal_loop(copt);
+          primal_stall_ = 0;
+          g_cleanups.fetch_add(1, std::memory_order_relaxed);
+          g_cleanup_iterations.fetch_add(total_iterations_ - it_p, std::memory_order_relaxed);
+          if (primal_zero_run_ >= 20) g_cleanup_run20.fetch_add(1, std::memory_order_relaxed);
+          if (primal_zero_run_ >= 50) g_cleanup_run50.fetch_add(1, std::memory_order_relaxed);
+          if (primal_zero_run_ >= 200) g_cleanup_run200.fetch_add(1, std::memory_order_relaxed);
+          if (primal_stalled_) {
+            g_cleanup_handed.fetch_add(1, std::memory_order_relaxed);
+            // primal_loop sets a leaving variable on its bound whatever its value was, so over a run of zero
+            // steps its values drift: primal2_loop starts from recomputed ones.
+            if (trace)
+              std::fprintf(stderr, "LPTRACE round %d: primal cleanup stalled after %lld it, primal2_loop takes over\n", round,
+                           total_iterations_ - it_p);
+            compute_primal();
+            compute_duals();
+            cap = (total_iterations_ - iter_start_) + 5000 + 10LL * m_;
+            copt.iteration_limit = opt.iteration_limit >= 0 ? std::min(opt.iteration_limit, cap) : cap;
+            st = primal2_loop(copt);
+          }
+        }
+        g_cleanup_all.fetch_add(1, std::memory_order_relaxed);
+        g_cleanup_all_iterations.fetch_add(total_iterations_ - it_p, std::memory_order_relaxed);
+        if (dinf >= kUnpertMin) {
+          g_cleanup_big.fetch_add(1, std::memory_order_relaxed);
+          g_cleanup_big_iterations.fetch_add(total_iterations_ - it_p, std::memory_order_relaxed);
+        }
+        if (st == LpStatus::IterationLimit && !(opt.iteration_limit >= 0 && opt.iteration_limit <= cap))
+          g_cleanup_capped.fetch_add(1, std::memory_order_relaxed);
+        if (trace) {
+          double tobj = 0.0;
+          for (Index j = 0; j < n_ + m_; ++j) tobj += cost_[j] * x_[j];
+          std::fprintf(stderr, "LPTRACE round %d: primal cleanup %s %lld it (%lld zero steps), objective %.10g\n", round,
+                       to_string(st), total_iterations_ - it_p, dbg_pzero_, tobj);
+          // Where the clean-up left the primal values: as updated, and recomputed from the nonbasic ones with a
+          // fresh solve (the updated values are put back, so the path does not change).
+          Index c0 = 0, c1 = 0;
+          double w0 = 0.0, s0 = 0.0, w1 = 0.0, s1 = 0.0, robj = 0.0;
+          primal_infeasibility(opt.tol.primal_feas, c0, w0, s0);
+          const std::vector<double> x_keep = x_;
+          compute_primal();
+          primal_infeasibility(opt.tol.primal_feas, c1, w1, s1);
+          for (Index j = 0; j < n_ + m_; ++j) robj += cost_[j] * x_[j];
+          x_ = x_keep;
+          std::fprintf(stderr,
+                       "LPTRACE round %d: cleanup end: %lld snaps onto a bound (max %.3g, sum %.3g); %lld refactorizations"
+                       " left the values further outside (worst %.3g); primal infeasible basics %d (max %.3g, sum %.3g),"
+                       " recomputed %d (max %.3g, sum %.3g, objective %.10g)\n",
+                       round, dbg_snaps_, dbg_snap_max_, dbg_snap_sum_, dbg_refac_worse_, dbg_refac_max_, (int)c0, w0, s0,
+                       (int)c1, w1, s1, robj);
+          dbg_pzero_ = 0, dbg_snaps_ = 0, dbg_refac_worse_ = 0, dbg_snap_max_ = dbg_snap_sum_ = dbg_refac_max_ = 0.0;
+        }
         if (st == LpStatus::Optimal) continue;
-        if (st != LpStatus::IterationLimit || (opt.iteration_limit >= 0 && opt.iteration_limit <= cap)) return st;
+        // A rejected Unbounded goes on as a clean-up at its cap.
+        if (!unbounded_rejected(st) &&
+            (st != LpStatus::IterationLimit || (opt.iteration_limit >= 0 && opt.iteration_limit <= cap)))
+          return st;
         if (!kPrimalDse) dse_.assign(m_, 1.0), dse_ok_ = false;  // the primal pivots do not maintain the weights
       }
     }
@@ -1313,7 +2091,7 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
       std::vector<double> x_old;
       static const bool debug_drift = std::getenv("MILP_LP_DRIFT") != nullptr;
       if (debug_drift) x_old = x_;
-      const bool fresh = lu_.num_updates() == 0;
+      const bool fresh = !factor_updated();
       bool ok = !debug_drift && primal_residuals_small();
       if (!ok) {
         compute_primal();
@@ -1376,6 +2154,7 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
     const long long it_p = total_iterations_;
     st = primal_loop(opt);
     if (trace) std::fprintf(stderr, "LPTRACE round %d: primal loop %s %lld it\n", round, to_string(st), total_iterations_ - it_p);
+    if (unbounded_rejected(st)) continue;  // the next round's dual loop goes on from the fresh values
     if (st != LpStatus::Optimal) return st;
   }
   return fail("no convergence after 20 rounds");
@@ -1409,17 +2188,27 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
   const double dtol = opt.tol.dual_feas;
   int mismatch_retries = 0;
   infeas_dirty_ = true;
-  bool move_ok = false;  // refactor() may replace columns (status changes): rebuild after it
+  bool move_ok = false;  // move_ is current; a refactor() that replaces columns changes statuses
+  // MILP_CUTOFF_INC: c^T x is kept by this loop's pivots and flips (from the first test on).
+  const bool cut_inc = cutoff_inc_ && !phase1 && opt.objective_cutoff < kInf;
+  cut_obj_ok_ = false;
+  cut_failed_ = false;
   for (;;) {
     LpStatus lim;
     if (limits_hit(opt, &lim)) return lim;
     if (lu_.num_updates() >= refactor_interval(opt) || lu_.wants_refactor()) {
-      refactor();
+      if (!refactor()) move_ok = false;  // columns were replaced: statuses changed
       compute_primal();
       compute_duals();
-      move_ok = false;
     }
     if (infeas_dirty_) rebuild_infeasible(ptol);
+    static const bool trace = std::getenv("MILP_LP_TRACE") != nullptr;
+    if (trace && (total_iterations_ - iter_start_) % 5000 == 0) {
+      double tobj = 0.0, wobj = 0.0;
+      for (Index j = 0; j < n_ + m_; ++j) tobj += cost_[j] * x_[j], wobj += wcost_[j] * x_[j];
+      std::fprintf(stderr, "LPTRACE dual it %lld: %zu primal infeasible, c^T x %.10g, perturbed %.10g, %.2fs\n",
+                   total_iterations_ - iter_start_, infeas_list_.size(), tobj, wobj, t_timer.elapsed() - solve_start_);
+    }
     if (boost_at_ >= 0 && !phase1 && stall_window_ > 0 && (total_iterations_ - iter_start_) % 100 == 0) {
       // Stagnation check every 100 iterations. c_w^T x is the dual objective of the perturbed LP; it keeps
       // creeping up by perturbation-sized steps (csched008: 1e-6 relative per 500 iterations at 171.00), so
@@ -1439,34 +2228,43 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
       boost_at_ = -1;
       boost_perturbation(boost_mul_);
     }
-    // Objective cutoff check (phase 2 only, every few iterations).
-    if (!phase1 && opt.objective_cutoff < kInf && (total_iterations_ % 10) == 0) {
+    // Objective cutoff check (phase 2 only): every 10 iterations, or with MILP_CUTOFF_INC every iteration on the
+    // running c^T x (the exact sum once it is not current). A crossing is confirmed by the exact sum and the
+    // Lagrangian bound; after a failed confirmation (a perturbed basis that is not dual feasible for the true
+    // costs) the next ones come every 10 iterations, as without the switch, until c^T x falls back.
+    if (cut_inc) {
+      if (!cut_obj_ok_) cut_obj_ = objective(), cut_obj_ok_ = true;
+      if (!(cut_obj_ > opt.objective_cutoff)) {
+        cut_failed_ = false;
+      } else if (!cut_failed_ || (total_iterations_ % 10) == 0) {
+        cut_obj_ = objective();
+        if (cut_obj_ > opt.objective_cutoff) {
+          g_cut_bounds.fetch_add(1, std::memory_order_relaxed);
+          const double lb = lagrangian_bound();
+          if (lb > opt.objective_cutoff) return cutoff_stop();
+          g_cut_bounds_failed.fetch_add(1, std::memory_order_relaxed);
+          cut_failed_ = true;
+        }
+      }
+    } else if (!phase1 && opt.objective_cutoff < kInf && (total_iterations_ % 10) == 0) {
       double obj = 0.0;
       for (Index j = 0; j < n_; ++j) obj += cost_[j] * x_[j];
       if (obj > opt.objective_cutoff) {
+        g_cut_bounds.fetch_add(1, std::memory_order_relaxed);
         const double lb = lagrangian_bound();
-        if (lb > opt.objective_cutoff) return LpStatus::CutoffReached;
+        if (lb > opt.objective_cutoff) return cutoff_stop();
+        g_cut_bounds_failed.fetch_add(1, std::memory_order_relaxed);
       }
     }
 
-    // ---- Pricing: dual steepest edge over the primal infeasible positions ----
-    Index r = -1;
-    double best = 0.0;
-    for (const Index p : infeas_list_) {
-      const double v = x_[basic_[p]];
-      double infeas = 0.0;
-      if (v < blb_[p] - btol_[p]) infeas = blb_[p] - v;
-      else if (v > bub_[p] + btol_[p]) infeas = v - bub_[p];
-      if (infeas == 0.0) continue;
-      const double score = infeas * infeas / dse_[p];
-      if (score > best) best = score, r = p;
-    }
+    // ---- Pricing: dual steepest edge over the primal infeasible positions (see price_dse) ----
+    const Index r = price_dse();
     if (r < 0) {
       // NaN primal values compare false above; never report them as optimal.
       bool finite = true;
       for (Index p = 0; p < m_ && finite; ++p) finite = std::isfinite(x_[basic_[p]]);
       if (finite) return LpStatus::Optimal;
-      if (lu_.num_updates() > 0 && mismatch_retries < 3) {
+      if (factor_updated() && mismatch_retries < 3) {
         ++mismatch_retries;
         refactor();
         compute_primal();
@@ -1490,39 +2288,10 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
     // ---- Bound flipping ratio test with Harris tolerance ----
     // cands_ only grows (resizing it down and up again would re-zero it).
     if (cands_.size() < static_cast<size_t>(arow_count_)) cands_.resize(arow_count_);
-    // Candidates: nonbasic, not fixed, |alpha| >= 1e-9, and moving away from their bound helps
-    // (at lower: s alpha < 0, at upper: s alpha > 0, free: either). The Harris bound of the first
-    // group is taken along.
+    // Candidates and the Harris bound of the first group (see ratio_candidates).
     if (!move_ok) build_move(), move_ok = true;
-    size_t nc = 0;
     double theta0 = kInf;
-    {
-      const Index* anz = arow_nz_.data();
-      const double* ar = arow_.data();
-      const int8_t* mvv = move_.data();
-      Candidate* cd = cands_.data();
-      for (Index t = 0; t < arow_count_; ++t) {
-        const Index j = anz[t];
-        const int mv = mvv[j];
-        if (mv == 0) continue;
-        const double a = ar[j];
-        double dj_eff, aa;
-        if (mv == 2) {
-          aa = std::abs(a);
-          if (aa < 1e-9) continue;
-          dj_eff = 0.0;
-        } else {
-          aa = -s * mv * a;  // = |a| when the sign is right
-          if (aa < 1e-9) continue;
-          dj_eff = mv * d_[j];
-        }
-        const double ratio = std::max(dj_eff, 0.0) / aa;
-        cd[nc++] = {j, ratio, aa};
-        // MILP_LP_HARRIS_SIGNED: a wrong-sign d_j tightens the Harris bound (as HiGHS), so it cannot drift
-        // further than the tolerance below zero.
-        theta0 = std::min(theta0, kHarrisSigned ? std::max(dj_eff + dtol, 0.0) / aa : ratio + dtol / aa);
-      }
-    }
+    size_t nc = ratio_candidates(s, dtol, theta0);
     if (nc == 0) return infeasible(phase1, s);
 
     // Process breakpoints group by group (Harris groups). The first group is
@@ -1592,7 +2361,7 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
     }
     if (numerical_trouble || !std::isfinite(slope)) {
       // NaN/inf from an ill-conditioned eta file: retry from a fresh factorization.
-      if (lu_.num_updates() > 0 && mismatch_retries < 3) {
+      if (factor_updated() && mismatch_retries < 3) {
         ++mismatch_retries;
         refactor();
         compute_primal();
@@ -1606,14 +2375,22 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
 
     // ---- FTRAN: entering column, DSE tau = B^{-1} rho and bound flips, in one pass ----
     column(q, alpha_);
-    double wr = 0.0;
+    // tau starts as rho; wr = |rho|^2 was summed by pivot_row in the order of rho's list (zero entries add +0:
+    // the same sum as here, T-0058).
+    const double wr = rho_sq_;
     tau_.clear();
-    for (Index e = 0; e < rho_.count; ++e) {
-      const Index i = rho_.nz[e];
-      const double v = rho_.dense[i];
-      wr += v * v;
-      tau_.dense[i] = v;
-      tau_.nz[tau_.count++] = i;
+    {
+      const Index rc = rho_.count;
+      const Index* rz = rho_.nz.data();
+      const double* rv = rho_.dense.data();
+      Index* tz = tau_.nz.data();
+      double* tv = tau_.dense.data();
+      for (Index e = 0; e < rc; ++e) {
+        const Index i = rz[e];
+        tv[i] = rv[i];
+        tz[e] = i;
+      }
+      tau_.count = rc;
     }
     if (flip_end > 0) {
       flipcol_.clear();
@@ -1638,17 +2415,18 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
       }
       flipcol_.count = fcnt;
       if (fcnt >= m_) flipcol_.rebuild_index(0.0);
-      lu_.ftran(alpha_, tau_, flipcol_, dens_col_, dens_tau_, dens_flip_);
+      // tau_ is read by its values at alpha's nonzeros and by its count (note_density), never by its list.
+      lu_.ftran(alpha_, tau_, flipcol_, dens_col_, dens_tau_, dens_flip_, true);
       note_density(dens_flip_, flipcol_);
     } else {
-      lu_.ftran(alpha_, tau_, dens_col_, dens_tau_);
+      lu_.ftran(alpha_, tau_, dens_col_, dens_tau_, true);
     }
     note_density(dens_col_, alpha_);
     note_density(dens_tau_, tau_);
     const double alpha_rq = alpha_.dense[r];
     if (std::abs(alpha_rq - arow_[q]) > 1e-6 * std::max(1.0, std::abs(alpha_rq)) ||
         std::abs(alpha_rq) < 1e-11) {
-      if (lu_.num_updates() > 0 && mismatch_retries < 3) {
+      if (factor_updated() && mismatch_retries < 3) {
         ++mismatch_retries;
         refactor();
         compute_primal();
@@ -1660,8 +2438,22 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
     }
     mismatch_retries = 0;
 
+    // MILP_CUTOFF_INC: the change of c^T x by this iteration's flips and pivot.
+    const bool cut_track = cut_inc && cut_obj_ok_;
+    double cut_delta = 0.0;
+
     // ---- Bound flips ----
     if (flip_end > 0) {
+      if (cut_track) {
+        for (size_t t = 0; t < flip_end; ++t) {
+          const Index j = cands_[t].j;
+          cut_delta += cost_[j] * (status_[j] == VarStatus::AtLower ? wub_[j] - x_[j] : wlb_[j] - x_[j]);
+        }
+        for (Index e = 0; e < flipcol_.count; ++e) {
+          const Index p = flipcol_.nz[e];
+          cut_delta -= cost_[basic_[p]] * flipcol_.dense[p];
+        }
+      }
       for (size_t t = 0; t < flip_end; ++t) {
         const Index j = cands_[t].j;
         if (status_[j] == VarStatus::AtLower) {
@@ -1683,7 +2475,18 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
     const double theta_p = (x_[jl] - target) / alpha_rq;
     const std::vector<double>& alpha = alpha_.dense;
     // With the pricing weights in the same pass (the entering column has hundreds to thousands of entries).
-    {
+    // tau_ comes from a count-only ftran: a value of magnitude <= 1e-14 is read as +0.
+    const bool fused_touch = !infeas_dirty_;
+    if (fused_touch) {
+      // And the infeasibility list's update for the column's entries (formerly a second pass after the basis
+      // update: the same tests on the same values in the same order, update_infeasible reads no weight). The
+      // values of the other rows are final once updated here; row r's bounds and value are its new ones, set
+      // first.
+      set_bbd(r, wlb_[q], wub_[q], ptol * ftol_[q]);
+      const bool flat = 2 * alpha_.count >= m_;
+      if (flat) infeas_flat_ = true;
+      fused_update(r, x_[q] + theta_p, theta_p, alpha_rq, wr, flat);
+    } else {
       const Index* nz = alpha_.nz.data();
       const double* av = alpha.data();
       const double* tv = tau_.dense.data();
@@ -1696,8 +2499,19 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
         xv[bas[p]] -= theta_p * ap;
         if (p == r) continue;
         const double ratio = ap / alpha_rq;
-        wv[p] = std::max(wv[p] - 2.0 * ratio * tv[p] + ratio * ratio * wr, 1e-6);
+        const double tq = std::abs(tv[p]) > 1e-14 ? tv[p] : 0.0;  // as rebuild_index leaves it
+        wv[p] = std::max(wv[p] - 2.0 * ratio * tq + ratio * ratio * wr, 1e-6);
       }
+    }
+    if (cut_track) {
+      // The column loop above moved x_B by -theta_p alpha (x_[jl] included); x_[jl] is then set to its target.
+      double c_alpha = 0.0;
+      for (Index e = 0, ne = alpha_.count; e < ne; ++e) {
+        const Index p = alpha_.nz[e];
+        c_alpha += cost_[basic_[p]] * alpha[p];
+      }
+      cut_delta += cost_[q] * theta_p - theta_p * c_alpha + cost_[jl] * (target - x_[jl]);
+      cut_obj_ += cut_delta;
     }
     x_[q] += theta_p;
     x_[jl] = target;
@@ -1717,9 +2531,13 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
       dbg_flips_ += static_cast<long long>(flip_end);
     }
     if (theta_d != 0.0) {
+      // The row lists nonbasic variables only (pivot_row above; bound flips keep them nonbasic, q enters below).
+      const Index* anz = arow_nz_.data();
+      const double* ar = arow_.data();
+      double* dv = d_.data();
       for (Index t = 0; t < arow_count_; ++t) {
-        const Index j = arow_nz_[t];
-        if (status_[j] != VarStatus::Basic) d_[j] -= theta_d * arow_[j];
+        const Index j = anz[t];
+        dv[j] -= theta_d * ar[j];
       }
     }
     d_[q] = 0.0;
@@ -1736,26 +2554,39 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
     move_[q] = 0;
     move_[jl] = move_of(jl);
     if (!infeas_dirty_) {
-      blb_[r] = wlb_[q], bub_[r] = wub_[q], btol_[r] = ptol * ftol_[q];
+      set_bbd(r, wlb_[q], wub_[q], ptol * ftol_[q]);
       {
         // The list changes for few of these entries: test in line, call only for a change (the calls were a
         // tenth of the tree's time on rocI-4-11, whose entering columns have 1800 entries).
-        const Index* nz = alpha_.nz.data();
         const Index* bas = basic_.data();
         const double* xv = x_.data();
-        const double* lo = blb_.data();
-        const double* up = bub_.data();
-        const double* tl = btol_.data();
+        const BasicBounds* bnd = bbd_.data();
         const Index* pos = infeas_pos_.data();
-        for (Index e = 0, ne = alpha_.count; e < ne; ++e) {
-          const Index p = nz[e];
-          const double v = xv[bas[p]], t = tl[p];
-          const bool inf = v < lo[p] - t || v > up[p] + t;
-          if (inf != (pos[p] >= 0)) update_infeasible(p, ptol);
-        }
+        // A member that stays one: its score changed with its value and its weight, its block is marked. A
+        // column that reaches half of the rows asks for the plain pass instead (supportcase22's root LP,
+        // 259962 rows, dense entering and flip columns: marks and block passes were 5-7% of the solve).
+        const auto touch = [&](const Index* nz, Index ne) {
+          if (2 * ne >= m_) {
+            infeas_flat_ = true;
+            for (Index e = 0; e < ne; ++e) {
+              const Index p = nz[e];
+              const double v = xv[bas[p]];
+              const bool inf = v < bnd[p].lo_t || v > bnd[p].up_t;
+              if (inf != (pos[p] >= 0)) update_infeasible(p, ptol);
+            }
+            return;
+          }
+          for (Index e = 0; e < ne; ++e) {
+            const Index p = nz[e];
+            const double v = xv[bas[p]];
+            const bool inf = v < bnd[p].lo_t || v > bnd[p].up_t;
+            if (inf != (pos[p] >= 0)) update_infeasible(p, ptol);
+            else if (inf) infeas_bdirty_[pos[p] >> kScoreShift] = 1;
+          }
+        };
+        if (!fused_touch) touch(alpha_.nz.data(), alpha_.count);
+        if (flip_end > 0) touch(flipcol_.nz.data(), flipcol_.count);
       }
-      if (flip_end > 0)
-        for (Index e = 0; e < flipcol_.count; ++e) update_infeasible(flipcol_.nz[e], ptol);
       update_infeasible(r, ptol);
     }
     ++total_iterations_;
@@ -1792,14 +2623,29 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt) {
   // ratios the leaving variable of the lowest index. MILP_PRIMAL_BLAND=0: off.
   static const bool kBland = [] { const char* v = std::getenv("MILP_PRIMAL_BLAND"); return !(v && v[0] == '0'); }();
   const long long bland_at = total_iterations_ + 5000 + 5LL * (n_ + m_);
+  long long zero_run = 0;  // pivots in a row with a zero step
+  static const bool trace = std::getenv("MILP_LP_TRACE") != nullptr;
   for (;;) {
     LpStatus lim;
     if (limits_hit(opt, &lim)) return lim;
+    if (primal_stall_ > 0 && zero_run >= primal_stall_) {
+      primal_stalled_ = true;
+      return LpStatus::IterationLimit;
+    }
     const bool bland = kBland && total_iterations_ > bland_at;
     if (lu_.num_updates() >= refactor_interval(opt) || lu_.wants_refactor()) {
+      Index c0 = 0;
+      double w0 = 0.0, s0 = 0.0;
+      if (trace) primal_infeasibility(ptol, c0, w0, s0);
       refactor();
       compute_primal();
       compute_duals();
+      if (trace) {
+        Index c1 = 0;
+        double w1 = 0.0, s1 = 0.0;
+        primal_infeasibility(ptol, c1, w1, s1);
+        if (w1 > w0 + ptol) ++dbg_refac_worse_, dbg_refac_max_ = std::max(dbg_refac_max_, w1);
+      }
     }
     // Dantzig pricing over the variables dual infeasible in unscaled terms (dftol_).
     Index q = -1;
@@ -1853,7 +2699,10 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt) {
       else if (a < -1e-9 && is_finite(wub_[j])) theta_max = std::min(theta_max, (wub_[j] - x_[j] + ptol * ftol_[j]) / -a);
     }
     const double range = wub_[q] - wlb_[q];
-    if (!is_finite(theta_max) && !is_finite(range)) return LpStatus::Unbounded;
+    if (!is_finite(range) && (!is_finite(theta_max) || test_unbounded())) {
+      unb_q_ = q, unb_dir_ = dir;
+      return LpStatus::Unbounded;
+    }
     if (range <= theta_max) {
       // Entering variable just moves to its other bound.
       for (Index k = 0; k < alpha_.count; ++k) x_[basic_[alpha_.nz[k]]] -= dir * range * alpha[alpha_.nz[k]];
@@ -1861,7 +2710,8 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt) {
       else status_[q] = VarStatus::AtLower, x_[q] = wlb_[q];
       ++total_iterations_;
       count_iteration_work(0, alpha_.count);
-      work_ += n_;
+      add_work(n_);
+      zero_run = 0;
       continue;
     }
     Index r = -1;
@@ -1886,9 +2736,16 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt) {
     }
     if (r < 0) return fail("primal ratio test");
     theta = std::max(theta, 0.0);
+    if (theta <= 1e-12) ++dbg_pzero_, primal_zero_run_ = std::max(primal_zero_run_, ++zero_run);
+    else zero_run = 0;
     const Index jl = basic_[r];
     for (Index k = 0; k < alpha_.count; ++k) x_[basic_[alpha_.nz[k]]] -= dir * theta * alpha[alpha_.nz[k]];
     x_[q] += dir * theta;
+    if (trace) {
+      const double snap = std::abs(x_[jl] - (leave_lower ? wlb_[jl] : wub_[jl]));
+      if (snap > 1e-12 * (1.0 + std::abs(x_[jl])))
+        ++dbg_snaps_, dbg_snap_sum_ += snap, dbg_snap_max_ = std::max(dbg_snap_max_, snap);
+    }
     x_[jl] = leave_lower ? wlb_[jl] : wub_[jl];
 
     unit_btran(r);
@@ -1929,8 +2786,516 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt) {
     status_[jl] = (leave_lower || wlb_[jl] == wub_[jl]) ? VarStatus::AtLower : VarStatus::AtUpper;
     ++total_iterations_;
     count_iteration_work(alpha_.count, alpha_.count);
-    work_ += n_;
+    add_work(n_);
   }
+}
+
+// MILP_LP_PRIMAL2=1 (default off): the primal simplex of the clean-up after the perturbation's removal, in place
+// of primal_loop. That loop (Dantzig pricing, the largest pivot of the Harris ratio test, nothing against
+// degeneracy) stalls on large degenerate LPs: rail01's root LP (22352 rows) keeps 4116 dual infeasibilities up to
+// 0.26 from the cold boost, and the loop makes 49704 pivots to its cap, every one with a zero step, while the
+// count of dual infeasible columns grows to 25k; triptim1's (14232 rows) keeps 2826 up to 0.025 and gets 33464
+// zero steps. The dual loop that follows on the true costs does not end either. This loop:
+// - Devex pricing: the reference framework is the nonbasic set of the start, the weights follow the pivot row
+//   that the reduced costs need anyway, and the entering column's weight is taken exactly from the column; a
+//   new framework after the fourth stored weight found more than three times too large (as HiGHS).
+// - Degenerate vertices by Wolfe's ad hoc rule (Wolfe, "A technique for resolving degeneracy in linear
+//   programming", J. SIAM 11 (1963); Ryan and Osborne, "On the solution of highly degenerate linear
+//   programmes", Math. Program. 41 (1988)). When the ratio test's leaving variable stands on its bound already,
+//   the basic variables on a bound (within the tolerance) get a random virtual distance in [0.1, 1.1) to that
+//   bound and the simplex goes on in these virtual values: only the rows of those variables block, every step
+//   is positive in the virtual problem (so its objective falls strictly and nothing cycles), and no true value
+//   moves. The episode ends with an entering column that none of these rows blocks (a true step away from the
+//   vertex) or with no candidate left (optimal). rail01's clean-up: 12151 pivots in 47 episodes, 48 of them
+//   true steps, and the LP is solved in 52 s (95630 iterations); triptim1's: 28298 in 827 episodes, 95 s
+//   (103129). The pivot counts vary with the random distances (three seeds from the same basis: triptim1 23k -
+//   40k, rail01 7k - 15k; with distances in [1, 2) 45k - 57k and 19k - 31k, log-uniform in [1, 1000) 36k - 70k
+//   and 4k - 11k). Dantzig pricing inside the episodes: 121k pivots on triptim1 and no end.
+//   Perturbing the true working bounds instead (random, in units of the primal tolerance, values recomputed at
+//   the end and the dual loop repairing what that leaves infeasible) was measured first and dropped. With 5
+//   tolerances and a Harris tolerance of 1, three pivots in four on rail01 were still zero steps: the entering
+//   columns have 12k-14k entries and thousands of them are ties, so the tolerance's window always holds rows
+//   that the step then pushes past their bound. With 50 tolerances and a window of 1e-3 the zero steps go, and
+//   triptim1's clean-up ends after 28801 pivots, but rail01's has 21k dual infeasible columns left after 43k.
+// - Ratio test: Harris's two passes, and never a negative step: a leaving variable outside its bound (by less
+//   than the tolerance) gets the working bound moved onto its value, so that no value jumps (primal_loop sets
+//   the variable on its bound; over 33k zero steps triptim1's objective drifted from 22.94 to 73562). Fresh
+//   primal values and reduced costs at every refactorization; the entering column's reduced cost is taken
+//   again from the column. Working bounds that were moved are restored at the end and the values recomputed;
+//   the next round's dual loop repairs what that leaves primal infeasible.
+// - Dual steepest-edge weights: updated per pivot as in primal_loop (one more solve each) for the first m / 4
+//   pivots; a longer clean-up drops them and recomputes them at its end (one solve per row: 1.9 s on rail01,
+//   3.6 s on triptim1, against 5 s and 11 s for the updates).
+LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
+  const double ptol = opt.tol.primal_feas;
+  const double dtol = opt.tol.dual_feas;
+  const Index N = n_ + m_;
+  p2_w_.assign(N, 1.0);
+  p2_ref_.resize(N);
+  for (Index j = 0; j < N; ++j) p2_ref_[j] = status_[j] != VarStatus::Basic;
+  p2_moved_.clear();
+  p2_is_moved_.assign(N, 0);
+  int bad_weights = 0, retries = 0;
+  bool force_refactor = false;
+  bool degen = false;  // inside an episode of the virtual problem
+  long long pivots = 0, virtual_pivots = 0, episodes = 0, size_pivots = 0;
+  bool dse_live = kPrimalDse && mode == 0;
+  static const bool trace = std::getenv("MILP_LP_TRACE") != nullptr;
+  // Moves a working bound of j onto its value.
+  const auto move_bound = [&](Index j, bool lower) {
+    (lower ? wlb_[j] : wub_[j]) = x_[j];
+    if (!p2_is_moved_[j]) p2_is_moved_[j] = 1, p2_moved_.push_back(j);
+  };
+  const auto finish = [&](LpStatus st) {
+    if (trace)
+      std::fprintf(stderr, "LPTRACE primal2 %s: %lld pivots, %lld virtual in %lld episodes, %lld taken from the true test for size, %zu bounds moved\n",
+                   to_string(st), pivots, virtual_pivots, episodes, size_pivots, p2_moved_.size());
+    if (!dse_live) {
+      dse_.assign(m_, 1.0);
+      dse_ok_ = false;
+      if (mode == 0 && kPrimalDse && (st == LpStatus::Optimal || st == LpStatus::IterationLimit)) {
+        for (Index p = 0; p < m_; ++p) {
+          unit_btran(p);
+          double w = 0.0;
+          for (Index e = 0; e < rho_.count; ++e) w += rho_.dense[rho_.nz[e]] * rho_.dense[rho_.nz[e]];
+          dse_[p] = std::max(w, 1e-6);
+        }
+        dse_ok_ = true;
+      }
+    }
+    if (!p2_moved_.empty()) {
+      for (const Index j : p2_moved_) {
+        wlb_[j] = lb_[j];
+        wub_[j] = ub_[j];
+        place_nonbasic(j);
+      }
+      p2_moved_.clear();
+      compute_primal();
+    }
+    return st;
+  };
+  // Harris's two passes over the entering column (alpha_, direction dir) for the values val within [lo, hi],
+  // the true ones or the virtual ones: the largest pivot among the rows whose ratio is at most the smallest
+  // ratio with the bounds relaxed by the tolerance. Returns the position (-1: no row blocks), its ratio (may
+  // be negative) in ratio_r and its side in leave_lower.
+  double dir = 1.0, ratio_r = 0.0;
+  // Entries of the entering column up to this size do not block: 1e-9 of its largest entry (at least 1e-9).
+  // With the plain 1e-9 of primal_loop, kumeu's clean-up pivoted on entries of 1.7e-9 and 5e-9 in columns
+  // with entries of 5e5 (the only "blocking" rows of the virtual problem), and after 28 pivots 1677 basic
+  // variables stood outside their bounds, by up to 7.6e5; the dual loop then needed 45522 iterations.
+  double piv = 1e-9;
+  bool leave_lower = true;
+  const auto ratio_test = [&](const double* val, const double* lo, const double* hi, bool virt) {
+    const double* av = alpha_.dense.data();
+    double theta_max = kInf;
+    for (Index k = 0; k < alpha_.count; ++k) {
+      const Index p = alpha_.nz[k];
+      const double a = dir * av[p];
+      const Index j = basic_[p];
+      if (a > piv) {
+        if (is_finite(lo[j])) theta_max = std::min(theta_max, (val[j] - lo[j] + (virt ? kVirtualTol : ptol * ftol_[j])) / a);
+      } else if (a < -piv) {
+        if (is_finite(hi[j])) theta_max = std::min(theta_max, (hi[j] - val[j] + (virt ? kVirtualTol : ptol * ftol_[j])) / -a);
+      }
+    }
+    Index r = -1;
+    if (!is_finite(theta_max)) return r;
+    double best_a = 0.0;
+    for (Index k = 0; k < alpha_.count; ++k) {
+      const Index p = alpha_.nz[k];
+      const double a = dir * av[p];
+      const Index j = basic_[p];
+      double ratio;
+      bool lower;
+      if (a > piv && is_finite(lo[j])) ratio = (val[j] - lo[j]) / a, lower = true;
+      else if (a < -piv && is_finite(hi[j])) ratio = (hi[j] - val[j]) / -a, lower = false;
+      else continue;
+      if (ratio > theta_max) continue;
+      if (std::abs(a) > best_a) best_a = std::abs(a), r = p, ratio_r = ratio, leave_lower = lower;
+    }
+    return r;
+  };
+  // The virtual problem of the current vertex: displacements y (0 at the start) within [ylo, yhi]. A basic
+  // variable on a bound may move a random distance beyond it, a nonbasic one not at all; every other side is
+  // free (a bound that is a true distance away does not block a step that is zero in true terms).
+  const auto enter_degenerate = [&] {
+    p2_y_.assign(N, 0.0);
+    p2_ylo_.resize(N);
+    p2_yhi_.resize(N);
+    const uint64_t seed = pert_seed_ + 77 + static_cast<uint64_t>(episodes);
+    for (Index j = 0; j < N; ++j) {
+      const VarStatus st = status_[j];
+      double lo = -kInf, hi = kInf;
+      if (st == VarStatus::Basic) {
+        const double t = ptol * ftol_[j];
+        if (is_finite(wlb_[j]) && x_[j] - wlb_[j] <= t) lo = -(0.1 + row_rand(2 * j, seed));
+        if (is_finite(wub_[j]) && wub_[j] - x_[j] <= t) hi = 0.1 + row_rand(2 * j + 1, seed);
+      } else if (st == VarStatus::AtLower) {
+        lo = 0.0;
+        if (wlb_[j] == wub_[j]) hi = 0.0;
+      } else if (st == VarStatus::AtUpper) {
+        hi = 0.0;
+      }
+      p2_ylo_[j] = lo;
+      p2_yhi_[j] = hi;
+    }
+    degen = true;
+    ++episodes;
+  };
+  for (;;) {
+    LpStatus lim;
+    if (limits_hit(opt, &lim)) return finish(lim);
+    if (force_refactor || lu_.num_updates() >= refactor_interval(opt) || lu_.wants_refactor()) {
+      force_refactor = false;
+      if (!refactor()) degen = false;  // columns were replaced: not the virtual problem's basis any more
+      if (degen) {
+        // The virtual values from those of the nonbasic variables, exactly as the true ones below.
+        x_.swap(p2_y_);
+        compute_primal();
+        x_.swap(p2_y_);
+        for (Index p = 0; p < m_; ++p) {
+          const Index j = basic_[p];
+          if (p2_y_[j] < p2_ylo_[j]) p2_ylo_[j] = p2_y_[j];
+          else if (p2_y_[j] > p2_yhi_[j]) p2_yhi_[j] = p2_y_[j];
+        }
+      }
+      compute_primal();
+      if (mode == 1) {
+        // Phase 1: a marked variable that the fresh values put inside its bounds (the ratio test lets a step
+        // overshoot by the tolerance) is feasible from here on; the reduced costs below see its cost gone.
+        for (Index p = 0; p < m_; ++p) {
+          const Index j = basic_[p];
+          if (!p2_p1_[j] || x_[j] < lb_[j] - ptol * ftol_[j] || x_[j] > ub_[j] + ptol * ftol_[j]) continue;
+          p2_p1_[j] = 0;
+          wcost_[j] = 0.0;
+          wlb_[j] = lb_[j];
+          wub_[j] = ub_[j];
+          degen = false;  // its sides in the virtual problem were those of the working bounds
+        }
+      }
+      compute_duals();
+      // What the fresh values put outside the working bounds by more than the tolerance (the ratio test keeps
+      // them inside up to it, so this is drift of the updates) gets the bound moved onto it. Far outside
+      // (1000 tolerances, relative to the value) is no drift but a basis gone bad: the loop gives up as at
+      // its cap, and the caller's fallback goes on from the true bounds.
+      bool broken = false;
+      for (Index p = 0; p < m_; ++p) {
+        const Index j = basic_[p];
+        const double t = ptol * ftol_[j];
+        const double v = std::max(wlb_[j] - x_[j], x_[j] - wub_[j]);
+        if (v <= t) continue;
+        broken = broken || !(v <= 1e3 * t * std::max(1.0, std::abs(x_[j])));  // also a NaN
+        move_bound(j, x_[j] < wlb_[j]);
+      }
+      if (broken) return finish(LpStatus::IterationLimit);
+    }
+    if (bad_weights > 3) {
+      for (Index j = 0; j < N; ++j) p2_ref_[j] = status_[j] != VarStatus::Basic, p2_w_[j] = 1.0;
+      bad_weights = 0;
+    }
+    // ---- Pricing: devex over the variables dual infeasible in unscaled terms (dftol_) ----
+    Index q = -1;
+    {
+      double best = 0.0;
+      const VarStatus* stat = status_.data();
+      const double* dv = d_.data();
+      const double* wv = p2_w_.data();
+      for (Index j = 0; j < N; ++j) {
+        const VarStatus st = stat[j];
+        if (st == VarStatus::Basic) continue;
+        const double dj = dv[j];
+        const double infeas = st == VarStatus::AtLower ? -dj : st == VarStatus::AtUpper ? dj : std::abs(dj);
+        if (infeas <= dtol * dftol_[j] || wlb_[j] == wub_[j]) continue;
+        const double score = infeas * infeas / wv[j];
+        if (score > best) best = score, q = j;
+      }
+    }
+    if (q < 0) return finish(LpStatus::Optimal);
+    column(q, alpha_);
+    lu_.ftran(alpha_, dens_col_);
+    note_density(dens_col_, alpha_);
+    const std::vector<double>& alpha = alpha_.dense;
+    // The reduced cost again, from the column, and the column's weight in the reference framework.
+    double dq = wcost_[q], gamma = p2_ref_[q] ? 1.0 : 0.0, amax = 0.0;
+    for (Index k = 0; k < alpha_.count; ++k) {
+      const Index p = alpha_.nz[k];
+      const Index jb = basic_[p];
+      dq -= wcost_[jb] * alpha[p];
+      if (p2_ref_[jb]) gamma += alpha[p] * alpha[p];
+      amax = std::max(amax, std::abs(alpha[p]));
+    }
+    if (!std::isfinite(dq)) {
+      // NaN / inf from an ill-conditioned eta file (as in the dual loop): once more from a fresh factorization.
+      if (factor_updated() && retries < 3) {
+        ++retries;
+        force_refactor = true;
+        continue;
+      }
+      return finish(fail("non-finite primal column"));
+    }
+    d_[q] = dq;
+    {
+      const VarStatus st = status_[q];
+      const double infeas = st == VarStatus::AtLower ? -dq : st == VarStatus::AtUpper ? dq : std::abs(dq);
+      if (infeas <= dtol * dftol_[q]) {
+        // No candidate after all; the third in a row has all reduced costs recomputed.
+        if (factor_updated() && ++retries >= 3) force_refactor = true, retries = 0;
+        continue;
+      }
+    }
+    if (p2_w_[q] > 3.0 * gamma) ++bad_weights;
+    dir = dq < 0 ? 1.0 : -1.0;
+    piv = 1e-9 * std::max(1.0, amax);
+    // ---- Ratio test ----
+    Index r = -1;
+    bool virt = false, left = false, flip = false;
+    // In the true values; false: nothing blocks and the entering variable has no other bound.
+    const auto true_test = [&] {
+      r = ratio_test(x_.data(), wlb_.data(), wub_.data(), false);
+      const double range = wub_[q] - wlb_[q];
+      if (!is_finite(range) && (r < 0 || test_unbounded())) {
+        unb_q_ = q, unb_dir_ = dir;
+        return false;
+      }
+      flip = r < 0 || range <= std::max(ratio_r, 0.0);
+      return true;
+    };
+    if (degen) {
+      r = ratio_test(p2_y_.data(), p2_ylo_.data(), p2_yhi_.data(), true);
+      if (r >= 0) virt = true;
+      else degen = false, left = true;
+    }
+    if (!virt) {
+      if (!true_test()) return finish(LpStatus::Unbounded);
+      if (!flip && !left && (leave_lower ? x_[basic_[r]] - wlb_[basic_[r]] : wub_[basic_[r]] - x_[basic_[r]]) <= ptol * ftol_[basic_[r]]) {
+        // The leaving variable stands on its bound: a degenerate vertex. (Not right after an episode: its
+        // rows do not block this column, so the row found here is on its bound by the tolerance's margin
+        // only, and the pivot is made as it is.)
+        enter_degenerate();
+        const Index rv = ratio_test(p2_y_.data(), p2_ylo_.data(), p2_yhi_.data(), true);
+        if (rv >= 0) {
+          r = rv, virt = true;
+        } else {
+          degen = false;
+          if (!true_test()) return finish(LpStatus::Unbounded);
+        }
+      }
+    }
+    if (virt && std::abs(alpha[r]) < kSmallPivot * amax) {
+      // The virtual problem's row has a pivot far below the column's largest entry, which may sit in a row
+      // that is not degenerate and so has no say there. The ratio test in the true values (the largest pivot
+      // among the rows within the tolerance of the smallest ratio: a tiny step instead of none) takes over
+      // if its pivot is much larger (neos-3656078-kumeu, whose columns have entries of 1e6 and more beside
+      // degenerate rows with entries near 1: 4 of 86 pivots).
+      const Index rv = r;
+      const double ratio_v = ratio_r;
+      const bool lower_v = leave_lower;
+      if (true_test() && !flip && std::abs(alpha[r]) >= kPivotGain * std::abs(alpha[rv])) virt = false, degen = false, ++size_pivots;
+      else r = rv, ratio_r = ratio_v, leave_lower = lower_v, flip = false;
+    }
+    if (flip) {
+      // The entering variable moves to its other bound.
+      const double range = wub_[q] - wlb_[q];
+      for (Index k = 0; k < alpha_.count; ++k) x_[basic_[alpha_.nz[k]]] -= dir * range * alpha[alpha_.nz[k]];
+      if (status_[q] == VarStatus::AtLower) status_[q] = VarStatus::AtUpper, x_[q] = wub_[q];
+      else status_[q] = VarStatus::AtLower, x_[q] = wlb_[q];
+      ++total_iterations_;
+      ++pivots;
+      count_iteration_work(0, alpha_.count);
+      add_work(n_);
+      continue;
+    }
+    unit_btran(r);
+    note_density(dens_rho_, rho_);
+    pivot_row(rho_, true);
+    const double alpha_rq = alpha[r];
+    {
+      // The pivot element from the row and from the column must agree (as in the dual loop).
+      const double row_a = arow_mark_[q] == arow_gen_ ? arow_[q] : 0.0;
+      if (std::abs(alpha_rq - row_a) > 1e-6 * std::max(1.0, std::abs(alpha_rq)) || std::abs(alpha_rq) < 1e-11) {
+        if (factor_updated() && retries < 3) {
+          ++retries;
+          force_refactor = true;
+          continue;
+        }
+        if (std::abs(alpha_rq) < 1e-11) return finish(fail("tiny pivot"));
+      }
+    }
+    retries = 0;
+    const Index jl = basic_[r];
+    double theta = ratio_r;
+    ++pivots;
+    if (virt) {
+      // A pivot of the virtual problem: the basis changes, no true value moves.
+      double* y = p2_y_.data();
+      if (theta < 0.0) {
+        theta = 0.0;
+        (leave_lower ? p2_ylo_[jl] : p2_yhi_[jl]) = y[jl];
+      }
+      if (theta != 0.0) {
+        for (Index k = 0; k < alpha_.count; ++k) y[basic_[alpha_.nz[k]]] -= dir * theta * alpha[alpha_.nz[k]];
+        y[q] += dir * theta;
+      }
+      y[jl] = leave_lower ? p2_ylo_[jl] : p2_yhi_[jl];
+      // The leaving variable's true value is within the tolerance of its bound; beyond rounding level the
+      // bound moves onto it.
+      const double bound = leave_lower ? wlb_[jl] : wub_[jl];
+      if (std::abs(x_[jl] - bound) > 1e-9 * std::max(1.0, std::abs(bound))) move_bound(jl, leave_lower);
+      else x_[jl] = bound;
+      ++virtual_pivots;
+      ++dbg_pzero_;
+    } else {
+      if (theta < 0.0) {
+        theta = 0.0;
+        move_bound(jl, leave_lower);
+      }
+      if (theta <= 1e-12) ++dbg_pzero_;
+      if (theta != 0.0) {
+        for (Index k = 0; k < alpha_.count; ++k) x_[basic_[alpha_.nz[k]]] -= dir * theta * alpha[alpha_.nz[k]];
+        x_[q] += dir * theta;
+      }
+      x_[jl] = leave_lower ? wlb_[jl] : wub_[jl];
+    }
+    // ---- Reduced costs and devex weights from the pivot row ----
+    const double theta_d = dq / alpha_rq;
+    const double gq = gamma / (alpha_rq * alpha_rq);
+    for (Index t = 0; t < arow_count_; ++t) {
+      const Index j = arow_nz_[t];
+      const double ar = arow_[j];
+      d_[j] -= theta_d * ar;
+      const double w = gq * ar * ar + (p2_ref_[j] ? 1.0 : 0.0);
+      if (w > p2_w_[j]) p2_w_[j] = w;
+    }
+    d_[q] = 0.0;
+    d_[jl] = -theta_d;
+    p2_w_[jl] = std::max(gq, 1.0);
+    if (dse_live) {
+      double wr = 0.0;
+      tau_.clear();
+      for (Index e = 0; e < rho_.count; ++e) {
+        const Index i = rho_.nz[e];
+        const double v = rho_.dense[i];
+        wr += v * v;
+        tau_.dense[i] = v;
+        tau_.nz[tau_.count++] = i;
+      }
+      lu_.ftran(tau_, dens_tau_, false);
+      for (Index e = 0; e < alpha_.count; ++e) {
+        const Index p = alpha_.nz[e];
+        if (p == r) continue;
+        const double ratio = alpha[p] / alpha_rq;
+        dse_[p] = std::max(dse_[p] - 2.0 * ratio * tau_.dense[p] + ratio * ratio * wr, 1e-6);
+      }
+      dse_[r] = std::max(wr / (alpha_rq * alpha_rq), 1e-6);
+      if (4 * pivots > m_) dse_live = false;
+    }
+    lu_.update(r, alpha_);
+    basic_[r] = q;
+    status_[q] = VarStatus::Basic;
+    status_[jl] = (leave_lower || wlb_[jl] == wub_[jl]) ? VarStatus::AtLower : VarStatus::AtUpper;
+    if (mode == 1 && p2_p1_[jl]) {
+      // Phase 1: an infeasible variable has reached the bound it violated (the only one it has here) and is
+      // an ordinary nonbasic variable from now on. Its cost goes, which changes its own reduced cost only.
+      const bool below = p2_p1_[jl] == 1;
+      p2_p1_[jl] = 0;
+      d_[jl] -= wcost_[jl];
+      wcost_[jl] = 0.0;
+      wlb_[jl] = lb_[jl];
+      wub_[jl] = ub_[jl];
+      status_[jl] = (below || lb_[jl] == ub_[jl]) ? VarStatus::AtLower : VarStatus::AtUpper;
+      x_[jl] = below ? lb_[jl] : ub_[jl];
+      if (degen) {
+        // It left in a pivot of the virtual problem (it stood within the tolerance of that bound): there it
+        // is a nonbasic variable on the bound's other side from now on.
+        p2_ylo_[jl] = below ? p2_y_[jl] : -kInf;
+        p2_yhi_[jl] = below ? kInf : p2_y_[jl];
+        if (lb_[jl] == ub_[jl]) p2_ylo_[jl] = p2_yhi_[jl] = p2_y_[jl];
+      }
+    }
+    ++total_iterations_;
+    count_iteration_work(alpha_.count, alpha_.count);
+    add_work(n_);
+  }
+}
+
+// MILP_LP_PRIMAL_COLD: the primal simplex from the basis at hand (the slack basis of a cold solve), with the
+// true costs and bounds. Phase 1 minimizes the sum of the primal infeasibilities with primal2_loop: a basic
+// variable below its lower bound has cost -1 and that bound as its only (upper) working bound, one above its
+// upper bound cost 1 and that bound as its lower one. The ratio test stops at the first bound reached, so a
+// feasible variable stays feasible and an infeasible one leaves the basis on the bound it violated; the costs
+// of the basic variables therefore never change under way and the reduced costs need no recomputation (the
+// textbook phase 1: no long steps through the breakpoints of the infeasibility sum). Phase 2 is primal2_loop
+// on the true costs. Returns Optimal with an optimal basis; Infeasible if phase 1 ends with infeasibilities
+// (no proof is recorded: the caller lets the dual simplex decide from the basis reached).
+// Measured on the 22 presolved root LPs of the LP benchmark (one thread, 120 s): 14 solved against the dual
+// simplex's 19 (21 with MILP_LP_PRIMAL2). Faster on neos-3988577-wolgan (33659 iterations, 7.7 s, against
+// 120026, 58.4 s) and in iterations on neos-3216931-puriri (18281 against 27160; 3.0 s against 2.4 s);
+// level on chromaticindex512-7 and dano3_5; 3 to 10 times the iterations on irish-electricity, neos-2746589-
+// doon, neos-631710, uccase9, snp-02-004-104; no result on gfd-schedulen180f7d50m30k18, kumeu, kasavu,
+// supportcase22, uccase12, rail01 and triptim1. Two thirds to nearly all of its pivots are pivots of the
+// virtual problem, in both phases (triptim1's phase 1: 119130 of 119200 in 103 episodes, 625 of 1940
+// infeasibilities left at the limit; uccase12's: 123500 of 165263, then a phase 2 that does not end; irish-
+// electricity: 184467 of 202942 over both). Not a racer as it stands.
+LpStatus DualSimplex::primal_cold(const LpOptions& opt) {
+  const double ptol = opt.tol.primal_feas;
+  static const bool trace = std::getenv("MILP_LP_TRACE") != nullptr;
+  p2_p1_.assign(n_ + m_, 0);
+  Index infeasible = 0;
+  for (Index p = 0; p < m_; ++p) {
+    const Index j = basic_[p];
+    const double t = ptol * ftol_[j];
+    if (x_[j] < lb_[j] - t) p2_p1_[j] = 1, ++infeasible;
+    else if (x_[j] > ub_[j] + t) p2_p1_[j] = 2, ++infeasible;
+  }
+  LpStatus st = LpStatus::Optimal;
+  const long long it0 = total_iterations_;
+  if (infeasible > 0) {
+    std::fill(wcost_.begin(), wcost_.end(), 0.0);
+    for (Index p = 0; p < m_; ++p) {
+      const Index j = basic_[p];
+      if (p2_p1_[j] == 1) wcost_[j] = -1.0, wlb_[j] = -kInf, wub_[j] = lb_[j];
+      else if (p2_p1_[j] == 2) wcost_[j] = 1.0, wlb_[j] = ub_[j], wub_[j] = kInf;
+    }
+    compute_duals();
+    st = primal2_loop(opt, 1);
+    // Back to the true problem; what is still marked and outside its bounds is the infeasibility left.
+    Index left = 0;
+    for (Index p = 0; p < m_; ++p) {
+      const Index j = basic_[p];
+      if (!p2_p1_[j]) continue;
+      wlb_[j] = lb_[j];
+      wub_[j] = ub_[j];
+      const double t = ptol * ftol_[j];
+      left += x_[j] < lb_[j] - t || x_[j] > ub_[j] + t;
+    }
+    wcost_ = cost_;
+    compute_duals();
+    if (trace)
+      std::fprintf(stderr, "LPTRACE primal phase 1 %s: %d infeasible at the start, %d left, %lld it, %.2fs\n", to_string(st), infeasible,
+                   left, total_iterations_ - it0, t_timer.elapsed() - solve_start_);
+    if (st == LpStatus::Optimal && left > 0) st = LpStatus::Infeasible;
+  }
+  if (st == LpStatus::Optimal) {
+    const long long it1 = total_iterations_;
+    st = primal2_loop(opt, 2);
+    if (trace)
+      std::fprintf(stderr, "LPTRACE primal phase 2 %s: %lld it, %.2fs\n", to_string(st), total_iterations_ - it1,
+                   t_timer.elapsed() - solve_start_);
+  }
+  // The dual steepest-edge weights of the basis reached (one solve per row), for the dual simplex that goes on
+  // from it, in this solve or in the next.
+  dse_.assign(m_, 1.0);
+  dse_ok_ = false;
+  if (st != LpStatus::TimeLimit && st != LpStatus::IterationLimit) {
+    for (Index p = 0; p < m_; ++p) {
+      unit_btran(p);
+      double w = 0.0;
+      for (Index e = 0; e < rho_.count; ++e) w += rho_.dense[rho_.nz[e]] * rho_.dense[rho_.nz[e]];
+      dse_[p] = std::max(w, 1e-6);
+    }
+    dse_ok_ = true;
+  }
+  return st;
 }
 
 long long DualSimplex::degenerate_moves(const std::vector<char>& is_int, const LpOptions& opt, long long max_pivots,
@@ -1942,6 +3307,7 @@ long long DualSimplex::degenerate_moves(const std::vector<char>& is_int, const L
   wlb_ = lb_;
   wub_ = ub_;
   for (Index j = 0; j < n_ + m_; ++j) place_nonbasic(j);
+  if (has_factor_ && lu_.num_updates() == 0) settle_factor();
   if (!has_factor_ || lu_.num_updates() > 0) {
     if (!refactor()) return 0;
   }
@@ -1984,6 +3350,7 @@ long long DualSimplex::degenerate_moves(const std::vector<char>& is_int, const L
 }
 
 Index DualSimplex::pivot_out_rows(const std::vector<Index>& rows) {
+  settle_factor();
   if (!has_factor_ && !refactor(false)) return 0;
   Index entered = 0;
   for (Index i : rows) {
@@ -2038,7 +3405,37 @@ void DualSimplex::add_rows(Index count, const std::vector<Index>& start, const s
     At_.append(index.data() + start[r], scaled.data(), len);
   }
   At_.num_minor = n_;
-  A_ = At_.transpose();
+  if (!a_sorted_) {
+    A_ = At_.transpose();
+    a_sorted_ = true;
+  } else {
+    // The new rows' entries go to the ends of their columns, where a transpose of At_ puts them: one pass that
+    // moves the columns up, last first, instead of the count-and-scatter of all entries (in a tree, rows come
+    // at most nodes: the transposes here and in remove_rows were 4% of swath3's tree time).
+    const Index old_nnz = A_.nnz(), add = At_.end(m_base + count - 1) - At_.begin(m_base);
+    a_count_.assign(n_, 0);
+    for (Index p = At_.begin(m_base); p < At_.end(m_base + count - 1); ++p) ++a_count_[At_.index[p]];
+    A_.index.resize(old_nnz + add);
+    A_.value.resize(old_nnz + add);
+    Index off = add;  // entries of the new rows in the columns before j + 1
+    for (Index j = n_ - 1; j >= 0; --j) {
+      const Index b = A_.start[j], e = A_.start[j + 1], cj = a_count_[j];
+      A_.start[j + 1] = e + off;
+      off -= cj;
+      a_count_[j] = e + off;  // where the column's new entries start
+      if (off == 0) break;    // the columns before keep their place
+      std::move_backward(A_.index.begin() + b, A_.index.begin() + e, A_.index.begin() + e + off);
+      std::move_backward(A_.value.begin() + b, A_.value.begin() + e, A_.value.begin() + e + off);
+    }
+    for (Index r = 0; r < count; ++r) {
+      for (Index p = At_.begin(m_base + r); p < At_.end(m_base + r); ++p) {
+        const Index q = a_count_[At_.index[p]]++;
+        A_.index[q] = m_base + r;
+        A_.value[q] = At_.value[p];
+      }
+    }
+    A_.num_minor = m_base + count;
+  }
   const Index m_old = m_;
   m_ += count;
   for (Index r = 0; r < count; ++r) {
@@ -2068,9 +3465,57 @@ void DualSimplex::add_rows(Index count, const std::vector<Index>& start, const s
   alpha_.resize(m_);
   tau_.resize(m_);
   flipcol_.resize(m_);
-  has_factor_ = false;
+  // MILP_LU_BORDER: the factor stays; the new rows are bordered on at its next use (settle_factor; a
+  // basis set before that makes the work unnecessary).
+  if (!lu_border()) has_factor_ = false;
   values_ok_ = false;
   moves_.clear();
+}
+
+void DualSimplex::settle_factor() {
+  if (!has_factor_) return;
+  const Index m0 = lu_.dim(), k = m_ - m0;
+  if (k == 0) return;
+  // C: the new rows' (scaled) entries at the basic structurals, by basis position. The logicals of the
+  // other rows have none there.
+  brd_pos_.assign(n_, -1);
+  for (Index p = 0; p < m0; ++p)
+    if (basic_[p] < n_) brd_pos_[basic_[p]] = p;
+  brd_start_.assign(1, 0);
+  brd_index_.clear();
+  brd_value_.clear();
+  for (Index r = m0; r < m_; ++r) {
+    for (Index q = At_.begin(r); q < At_.end(r); ++q) {
+      const Index p = brd_pos_[At_.index[q]];
+      if (p < 0) continue;
+      brd_index_.push_back(p);
+      brd_value_.push_back(At_.value[q]);
+    }
+    brd_start_.push_back(static_cast<Index>(brd_index_.size()));
+  }
+  bool want = false;
+  for (Index p : dse_new_) want = want || p >= m0;
+  brd_weight_.assign(k, 1.0);
+  const Index eta0 = lu_.eta_nnz();
+  if (!lu_.add_rows(k, brd_start_.data(), brd_index_.data(), brd_value_.data(), want ? brd_weight_.data() : nullptr)) {
+    g_border_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    has_factor_ = false;
+    return;
+  }
+  g_border_rows.fetch_add(k, std::memory_order_relaxed);
+  add_work(kWorkSolve * (static_cast<long long>(lu_.eta_nnz() - eta0) + static_cast<long long>(brd_index_.size()) + k));
+  if (want) {
+    // A new row's basic logical has DSE weight ||e_r B^{-1}||^2 = 1 + ||a_B B^{-1}||^2 (as computed in run()).
+    Index w = 0;
+    for (Index p : dse_new_) {
+      if (p >= m0 && p < m_ && basic_[p] == n_ + p) {
+        dse_[p] = std::max(brd_weight_[p - m0], 1.0);
+        continue;
+      }
+      dse_new_[w++] = p;
+    }
+    dse_new_.resize(w);
+  }
 }
 
 void DualSimplex::remove_rows(const std::vector<Index>& rows) {
@@ -2081,6 +3526,23 @@ void DualSimplex::remove_rows(const std::vector<Index>& rows) {
   for (Index i : rows) del[i] = 1;
   bool basis_ok = true;
   for (Index i : rows) basis_ok = basis_ok && status_[n_ + i] == VarStatus::Basic;
+  // MILP_LU_BORDER: the removed rows' basic logicals leave the factor with their rows (the rows added since
+  // the factorization, not bordered on yet, just leave).
+  bool keep_factor = false;
+  if (lu_border() && has_factor_ && basis_ok) {
+    const Index m0 = lu_.dim();
+    std::vector<Index> frows, fpos;
+    bool ok = true;
+    for (Index p = 0; p < m_; ++p) {
+      const Index j = basic_[p];
+      if (j < n_ || !del[j - n_]) continue;
+      if ((p < m0) != (j - n_ < m0)) ok = false;  // cannot happen: added rows' logicals stay at their own positions
+      if (p < m0) frows.push_back(j - n_), fpos.push_back(p);
+    }
+    keep_factor = ok && lu_.remove_rows(frows, fpos);
+    if (keep_factor) g_reduce_rows.fetch_add(static_cast<long long>(frows.size()), std::memory_order_relaxed);
+    else g_reduce_fallbacks.fetch_add(1, std::memory_order_relaxed);
+  }
   // Row-wise rebuild.
   SparseMatrix At;
   At.num_minor = n_;
@@ -2094,7 +3556,28 @@ void DualSimplex::remove_rows(const std::vector<Index>& rows) {
     rs.push_back(rscale_[i]);
   }
   At_ = std::move(At);
-  A_ = At_.transpose();
+  if (!a_sorted_) {
+    A_ = At_.transpose();
+    a_sorted_ = true;
+  } else {
+    // The columns lose the removed rows' entries in place (the same as a transpose of the new At_).
+    Index w = 0;
+    for (Index j = 0; j < n_; ++j) {
+      const Index b = A_.start[j], e = A_.start[j + 1];
+      A_.start[j] = w;
+      for (Index p = b; p < e; ++p) {
+        const Index i = newpos[A_.index[p]];
+        if (i < 0) continue;
+        A_.index[w] = i;
+        A_.value[w] = A_.value[p];
+        ++w;
+      }
+    }
+    A_.start[n_] = w;
+    A_.index.resize(w);
+    A_.value.resize(w);
+    A_.num_minor = m_new;
+  }
   rscale_ = std::move(rs);
   auto compact = [&](auto& v) {
     Index w = n_;
@@ -2136,13 +3619,14 @@ void DualSimplex::remove_rows(const std::vector<Index>& rows) {
   tau_.resize(m_);
   flipcol_.resize(m_);
   if (!basis_ok || static_cast<Index>(basic_.size()) != m_) reset_basis();
-  has_factor_ = false;
+  if (!keep_factor) has_factor_ = false;
   values_ok_ = false;
   moves_.clear();
 }
 
 bool DualSimplex::tableau_row(Index basic_var, std::vector<double>& out) {
   if (status_[basic_var] != VarStatus::Basic) return false;
+  settle_factor();
   if (!has_factor_) refactor(false);
   Index r = -1;
   for (Index p = 0; p < m_; ++p) {
@@ -2164,6 +3648,7 @@ bool DualSimplex::tableau_row(Index basic_var, std::vector<double>& out) {
 
 bool DualSimplex::tableau_row(Index basic_var, std::vector<double>& out, std::vector<Index>& nz) {
   if (status_[basic_var] != VarStatus::Basic) return false;
+  settle_factor();
   if (!has_factor_) refactor(false);
   Index r = -1;
   for (Index p = 0; p < m_; ++p) {

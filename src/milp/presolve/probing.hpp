@@ -67,6 +67,9 @@ struct ProbingOptions {
   // Share of the work limit that may pass without a useful probe before the order is reversed, and again before
   // the pass stops (negative: MILP_PROBE_IDLE, default 0.1). Smaller under MILP_PROBE_STOP=1 (presolve.cpp).
   double idle_frac = -1.0;
+  // A probe that gives a row its first lifting of the pass counts as useful for the idle stop (presolve.cpp:
+  // MILP_PROBE_LIFT_USEFUL, in the passes after the first).
+  bool lift_useful = false;
 };
 
 // work_limit: roughly the number of matrix entries visited.

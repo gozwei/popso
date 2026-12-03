@@ -8,11 +8,17 @@ on the others), then reports:
   * solved counts,
   * shifted geometric mean time (shift 1 s, unsolved = time limit) per side,
   * the speed ratio B/A with a 90% bootstrap confidence interval over instances,
-  * per-family ratios and the instances with the largest changes.
+  * per-family ratios and the instances with the largest changes;
+  * with --bounds, also what the sides reached at the time limit on the instances the times do not see (unsolved
+    in every run of both sides; solved by one side only): final gap and the dual bound's distance to the reference
+    objective per side, B better / worse / equal, and the largest moves (run.py records each run's final bound).
 
 Usage:
   .venv/bin/python benchmarks/ab.py --a build-base/popso --b build/popso --seeds 1,2,3 --sizes small,medium -t 60
   .venv/bin/python benchmarks/ab.py --a build/popso --b build/popso --b-args "--deterministic" ...
+  .venv/bin/python benchmarks/ab.py --a build/popso --b build/popso --b-env MILP_X=1 --det --more-seeds 2 ...
+  .venv/bin/python benchmarks/ab.py --pool first.json repeat.json   (finished comparisons' --out files on other
+      seeds, pooled into one over all their seeds; see pool_jobs)
 
 Extra arguments for each side go in --a-args / --b-args. Instance selection
 options (--sizes, --families, --max-size, positional globs, --miplib, --set) are
@@ -22,6 +28,25 @@ With -j > 1 all sides and seeds run at once and share one pool of -j x --threads
 -j x --mem-limit MB (slots.py; the machine load stays as with one run.py -j at a time), so the
 machine does not idle while one run's last instances finish. A pool given in POPSO_SLOTS (the
 benchmark server's queue sets one for all jobs) is used instead. --sequential: one run at a time.
+
+--det: both arms run in deterministic mode (--deterministic), where a run's counts are reproducible. Per instance
+and seed the pair is "untouched" when both arms solved it with the same status, nodes, LP iterations and objective,
+and the same presolved size and root bound (the switch did not act there: the pair counts at a ratio of exactly 1,
+its two times replaced by their mean, and needs no further seed), "unsolved" when neither arm solved it (both at
+the time limit: ratio 1 as in any comparison; counts that stop with the clock cannot show whether the switch
+acted), else "changed". With --work-limit W both arms stop at the work count W instead (popso --work-limit, a
+function of the computation, not of the clock; the time limit stays as a safety net), and a pair at the work limit
+in both arms is compared like a solved one: untouched with the same counts, work and final bound, else changed (its
+times count as the limit), unless an arm stopped at the root's end (unsolved: a root runs without a work test, and
+its clock caps can shape a long one). A stop at the work limit after the time limit counts as the clock's (the
+work limit is tested only at the root's end and between rounds of the tree). The summary gives the classes, where the
+arms part (presolved size, root bound or later), the ratio B/A over the changed instances and over all (untouched
+at exactly 1) of the time and of the count-based costs (the work count where the runs printed it, LP iterations,
+nodes: not affected by the machine's load; the last two are blind to presolve, heuristics and separation),
+the changed instances and those solved by one arm only. --more-seeds N then runs N further seeds only on the
+instances changed under --seeds (default with --det: seed 1); --check-untouched K adds a random sample of K
+untouched ones to test that they stay untouched. A screen in default mode still decides a default; this is the
+quick first look (which instances the switch touches, and in which direction).
 
 --a-cache DIR keeps each seed's A results there and reuses them in later comparisons with the same A (same
 binary contents or --a-key, arguments, environment, seed, limits and instance selection), so a second idea
@@ -36,10 +61,12 @@ import math
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -59,20 +86,28 @@ def cache_file(solver, extra, seed, args, env_extra):
     for st in args.set:  # by content: a set file may change under the same name
         p = next((q for q in (Path(st), BENCH / "sets" / f"{st}.txt") if q.is_file()), None)
         sets.append(hashlib.sha256(p.read_bytes()).hexdigest() if p else st)
-    key = json.dumps([ident, extra, env_extra, seed, args.time_limit, args.threads, args.jobs, args.mem_limit, args.gap,
-                      args.sizes, args.families, args.max_size, args.miplib, args.primal, sets, args.starts,
-                      args.instances, os.environ.get("POPSO_SLOTS", "").partition(":")[2]])
+    items = [ident, extra, env_extra, seed, args.time_limit, args.threads, args.jobs, args.mem_limit, args.gap,
+             args.sizes, args.families, args.max_size, args.miplib, args.primal, sets, args.starts,
+             args.instances, os.environ.get("POPSO_SLOTS", "").partition(":")[2]]
+    if args.work_limit is not None:  # only when given: the keys of the caches before the option stay
+        items.append(["work_limit", args.work_limit])
+    key = json.dumps(items)
     return Path(args.a_cache).expanduser() / (hashlib.sha256(key.encode()).hexdigest()[:24] + ".json")
 
 
 def run_side(solver, extra, seed, args, label, env_extra="", pair=None):
     cached = cache_file(solver, extra, seed, args, env_extra) if label == "A" else None
     if cached and cached.is_file():
-        print(f"[ab] {label} seed {seed}: reused from {cached}", flush=True)
-        return json.loads(cached.read_text())
+        res = json.loads(cached.read_text())
+        # --bounds: a baseline saved before run.py recorded the final bound would count as "no bound": run it again.
+        if not args.bounds or all("bound" in r for r in res["results"]):
+            print(f"[ab] {label} seed {seed}: reused from {cached}", flush=True)
+            return res
     cmd = [sys.executable, str(RUN), "--solver", f"{solver} --seed {seed} {extra}".strip(),
            "-t", str(args.time_limit), "--threads", str(args.threads), "-j", str(args.jobs),
            "--mem-limit", str(args.mem_limit), "--gap", str(args.gap), "--tag", f"ab-{label}-s{seed}"]
+    if args.work_limit is not None:
+        cmd += ["--work-limit", f"{args.work_limit:.15g}"]
     for opt in ("sizes", "families", "max_size"):
         v = getattr(args, opt)
         if v:
@@ -87,8 +122,9 @@ def run_side(solver, extra, seed, args, label, env_extra="", pair=None):
         cmd += ["--set", st]
     if pair:
         cmd += ["--pair", pair, "--pair-side", label]
-    if args.starts:
-        cmd += ["--starts", args.starts]
+    starts = args.starts or (args.b_starts if label == "B" else None)
+    if starts:
+        cmd += ["--starts", starts]
     cmd += args.instances
     print(f"[ab] {label} seed {seed}: {' '.join(cmd[2:5])} ...", flush=True)
     env = dict(os.environ)
@@ -109,6 +145,183 @@ def run_side(solver, extra, seed, args, label, env_extra="", pair=None):
     return json.loads(text)
 
 
+def make_plan(seeds, args, k0=0):
+    """The runs of `seeds` (both sides each): [(seed, (side, solver, extra args, env))]; k0 = index of the first seed
+    among all of the comparison's seeds."""
+    plan = []
+    for k, seed in enumerate(seeds, k0):
+        sides = [("A", args.a, args.a_args, args.a_env), ("B", args.b, args.b_args, args.b_env)]
+        # Alternate which side runs first: an A/A run on the 12-core server (12 parallel jobs, A always first)
+        # came out 0.958 [0.925, 0.991], the second run of each seed faster (warm file cache, clocks).
+        if k % 2 == 1:
+            sides.reverse()
+        plan += [(seed, side) for side in sides]
+    return plan
+
+
+def run_plan_queue(plan, args):
+    """--queue: the plan's runs as units of the job queue (tools/jobq.py), one per seed and instance with both arms
+    in it: on one machine, side by side (run.py --pair), each arm with its commit's build and the harness's run.py
+    (this checkout's commit). The run.py results per plan entry, as run_plan gives them."""
+    sys.path.insert(0, str(BENCH.parent / "tools"))
+    try:
+        import jobq
+    except ImportError:
+        raise SystemExit("[ab] --queue: the job queue (tools/jobq.py) is not in this checkout")
+    finally:
+        sys.path.pop(0)
+    repo = BENCH.parent
+    try:
+        harness = jobq.commit12("HEAD", cwd=repo)
+        arms = {"A": (jobq.commit12(args.a_commit, cwd=repo), queue_build(args.a)),
+                "B": (jobq.commit12(args.b_commit, cwd=repo), queue_build(args.b))}
+    except jobq.QueueError as e:
+        raise SystemExit(f"[ab] --queue: {e}")
+    if subprocess.run(["git", "diff", "--quiet", harness, "--", "benchmarks/run.py", "benchmarks/lib"],
+                      cwd=repo).returncode:
+        print(f"[ab] WARNING: the units run {harness[:7]}'s committed run.py; the local changes are not in it",
+              flush=True)
+    sel = []
+    for opt in ("sizes", "families", "max_size"):
+        if getattr(args, opt):
+            sel += ["--" + opt.replace("_", "-"), getattr(args, opt)]
+    sel += ["--miplib"] if args.miplib else []
+    for st in args.set:
+        sel += ["--set", st]
+    out = subprocess.run([sys.executable, str(RUN), "--list"] + sel + args.instances, capture_output=True, text=True)
+    if out.returncode:
+        raise SystemExit(f"[ab] --queue: run.py --list failed: {out.stderr.strip()}")
+    files = [ln for ln in out.stdout.splitlines() if ln.strip()]  # one path per line (paths may have spaces)
+    tracked = set(subprocess.run(["git", "ls-tree", "-r", "--name-only", harness, "--", "benchmarks"], cwd=repo,
+                                 capture_output=True, text=True).stdout.split())
+    for f in files:
+        if f not in tracked and not f.startswith(("benchmarks/miplib/", "benchmarks/qplib/", "benchmarks/cblib/")):
+            raise SystemExit(f"[ab] --queue: {f} is not in {harness[:7]}'s tree (nor a MIPLIB, QPLIB or CBLIB file)")
+    seeds = list(dict.fromkeys(seed for seed, _ in plan))
+    sides = {(seed, side[0]): side for seed, side in plan}
+    per_arm_mb = int(math.ceil(args.mem_limit * 1.25)) + 384
+    grace = max(10.0, 0.2 * args.time_limit)
+    needs = list(dict.fromkeys(arms.values()))
+    units, keys = [], []
+    for seed in seeds:
+        for f in files:
+            parts = ['mkdir -p "$POPSO_UNIT_OUT/A" "$POPSO_UNIT_OUT/B" "$POPSO_UNIT_TMP/pair"']
+            for label in ("A", "B"):
+                _, _, extra, env = sides[(seed, label)]
+                sha, bdir = arms[label]
+                solver = '"$POPSO_SRCROOT"' + shlex.quote(f"/{sha}/{bdir}/popso --seed {seed} {extra}".strip())
+                cmd = (["env"] + [shlex.quote(kv) for kv in env.split()] if env.split() else []) + [
+                    "python3", "benchmarks/run.py", "--solver", solver, "-t", shlex.quote(str(args.time_limit)),
+                    "--threads", str(args.threads), "-j", "1", "--mem-limit", str(args.mem_limit),
+                    "--gap", shlex.quote(str(args.gap)), "--pair", '"$POPSO_UNIT_TMP/pair"', "--pair-side", label,
+                    "--out-dir", f'"$POPSO_UNIT_OUT/{label}"', "--tag", f'"$POPSO_NODE_JOB-{label}"']
+                cmd += ["--trace"] if args.primal else []
+                parts.append(" ".join(cmd + [shlex.quote(f)]) + f" & p{label}=$!")
+            parts.append("wait $pA; a=$?; wait $pB; b=$?; echo \"node_run: arms exit A $a, B $b\"; "
+                         "exit $(( a > b ? a : b ))")
+            units.append({"cmd": "\n".join(parts), "threads": 2 * args.threads, "mb": 2 * per_arm_mb,
+                          "timeout": args.time_limit + grace + 900 + 180, "sha": harness, "needs": needs,
+                          "label": f"{Path(f).name} s{seed}",
+                          "hold": 2 * args.mem_limit if args.mem_limit else None})
+            keys.append((seed, f))
+    args.queue_jobs = getattr(args, "queue_jobs", 0) + 1  # --more-seeds: a second job
+    sp = f"s{seeds[0]}" + (f"-{seeds[-1]}" if len(seeds) > 1 else "")
+    name = (args.queue_name + (f"-{args.queue_jobs}" if args.queue_jobs > 1 else "") if args.queue_name else
+            f"ab-{arms['A'][0][:7]}-{arms['B'][0][:7]}-{time.strftime('%Y%m%d-%H%M%S')}-{sp}")
+    try:
+        attached = args.queue_attach and jobq.same_job(name, units)
+        if not attached:
+            jobq.submit(units, name, args.queue_class, args.queue_prio, [t for t in args.queue_tags.split(",") if t],
+                        {"what": f"ab.py {len(files)} instance(s) x {len(seeds)} seed(s), -t {args.time_limit:g}"},
+                        args.queue_machine)
+    except jobq.QueueError as e:
+        raise SystemExit(f"[ab] --queue: {e}")
+    print(f"[ab] queue job {name}{' (attached: it was queued already)' if attached else ''}: "
+          f"{len(units)} pairs ({len(files)} instances x seeds {','.join(map(str, seeds))}; "
+          f"A {arms['A'][0][:7]} {arms['A'][1]}, B {arms['B'][0][:7]} {arms['B'][1]}; tools/jobq.py status)",
+          flush=True)
+    got = {}
+
+    def on_unit(u):
+        seed, f = keys[u["idx"]]
+        for label in ("A", "B"):
+            js = sorted((Path(u["out"]) / label).glob("*.json")) if u["exit"] is not None else []
+            rec = None
+            if js:
+                d = json.loads(js[-1].read_text())
+                rec = d["results"][0] if d.get("results") else None
+            if rec is None:
+                why = "cancelled" if u["exit"] is None else f"exit {u['exit']}"
+                rec = {"instance": run_inst_name(f), "file": f, "time": 0.0, "class": "error", "status": None,
+                       "objective": None, "returncode": u["exit"],
+                       "message": f"queue unit failed ({why}; tools/jobq.py log {name} {u['idx']})"}
+            rec["machine"] = u["machine"]
+            got[(seed, label, f)] = rec
+
+    def progress(n):
+        print(f"[ab] queue: {n['done']} of {len(units)} pairs done, {n['running']} running, "
+              f"{n['waiting'] + n['sent']} waiting", flush=True)
+    try:
+        final = jobq.collect(name, on_unit, progress=progress)
+    except BaseException:
+        jobq.cancel(name)
+        print(f"[ab] queue job {name} cancelled", flush=True)
+        raise
+    if final != "done":
+        raise SystemExit(f"[ab] queue job {name} {final}")
+    bad = [r for r in got.values() if r["class"] == "error" and r["message"].startswith("queue unit failed")]
+    if bad:
+        print(f"[ab] WARNING: {len(bad)} run(s) came back without a result, counted as errors: "
+              + ", ".join(sorted({r['instance'] for r in bad})[:10]), flush=True)
+    return [{"results": [got[(seed, side[0], f)] for f in files]} for seed, side in plan]
+
+
+def queue_build(solver):
+    """--queue: the build directory an arm's --a / --b names (the commit's own build/ or build-t/)."""
+    words = solver.split()
+    if len(words) != 1 or Path(words[0]).as_posix().removeprefix("./") not in ("build/popso", "build-t/popso"):
+        raise SystemExit("[ab] --queue: --a and --b name the commits' own builds: build/popso or build-t/popso "
+                         "(the commits are --a-commit and --b-commit; arguments go in --a-args / --b-args)")
+    return Path(words[0]).as_posix().removeprefix("./").split("/")[0]
+
+
+def run_inst_name(f):
+    n = Path(f).name
+    for ext in (".mps.gz", ".mps"):
+        if n.endswith(ext):
+            return n[: -len(ext)]
+    return Path(f).stem
+
+
+def run_plan(plan, args):
+    """Runs the plan (make_plan): its run.py results, in the plan's order."""
+    if args.queue:
+        return run_plan_queue(plan, args)
+    if args.jobs > 1 and not args.sequential:
+        # All runs at once over one pool (slots.py): each run.py would otherwise idle down to its last instances
+        # before the next one starts (on the 12-job server, minutes per run).
+        pool = pdir = None
+        if not os.environ.get("POPSO_SLOTS"):
+            pool = tempfile.mkdtemp(prefix="ab-slots-", dir=BENCH / "results")
+            os.environ["POPSO_SLOTS"] = f"{pool}:{args.jobs * args.threads}:{args.jobs * args.mem_limit}"
+        try:
+            with ThreadPoolExecutor(max_workers=len(plan)) as ex:
+                # Paired: the two sides' runs of one instance and seed wait for each other before they take a
+                # slot (run.py --pair), so both run under the same load. Not with a cached A side.
+                pdir = None if args.a_cache else tempfile.mkdtemp(prefix="ab-pair-", dir=BENCH / "results")
+                futs = [ex.submit(run_side, solver, extra, seed, args, side, env,
+                                  os.path.join(pdir, f"s{seed}") if pdir else None)
+                        for seed, (side, solver, extra, env) in plan]
+                return [f.result() for f in futs]
+        finally:
+            if pdir:
+                shutil.rmtree(pdir, ignore_errors=True)
+            if pool:
+                shutil.rmtree(pool, ignore_errors=True)
+                del os.environ["POPSO_SLOTS"]  # the next plan (--more-seeds) makes its own
+    return [run_side(solver, extra, seed, args, side, env) for seed, (side, solver, extra, env) in plan]
+
+
 def family(name):
     return name.split("_")[0] if "_" in name else name
 
@@ -117,7 +330,425 @@ def sgm(times, shift=1.0):
     return math.exp(sum(math.log(t + shift) for t in times) / len(times)) - shift
 
 
+def ratio_ci(per, names, rng):
+    """The ratio B/A of the shifted geomeans over `names` (per[n] = (A, B), each a shifted geomean over seeds) and
+    its 90% bootstrap interval over instances: (ratio, lo, hi)."""
+    ga, gb = sgm([per[n][0] for n in names]), sgm([per[n][1] for n in names])
+    ratio = (gb + 1) / (ga + 1)  # ratio of shifted geomeans
+    boots = []
+    for _ in range(2000):
+        sample = [rng.choice(names) for _ in names]
+        ba = sgm([per[n][0] for n in sample])
+        bb = sgm([per[n][1] for n in sample])
+        boots.append((bb + 1) / (ba + 1))
+    boots.sort()
+    return ratio, boots[int(0.05 * len(boots))], boots[int(0.95 * len(boots))]
+
+
+def machine_report(runs, names, limit, ratios=True, out=print):
+    """--queue: where the pairs ran (the machine in each run's record) and how far apart a pair's arms started (each
+    record's start time); with several machines also the ratio B/A per machine (over the pairs that ran there: per
+    instance the shifted geomean over its seeds there) with its interval, and a warning when two machines' intervals
+    do not overlap (the pooled ratio above then mixes machines that disagree); ratios=False (--det, counts): only
+    the machines and their pairs. For the --out file."""
+    def t(r):
+        return min(r["time"], limit) if is_solved(r) else limit
+    by = defaultdict(lambda: {"A": defaultdict(list), "B": defaultdict(list)})
+    gaps = []
+    for (side, n, s), ra in runs.items():
+        rb = runs.get(("B", n, s))
+        if side != "A" or rb is None or n not in names or not ra.get("machine"):
+            continue
+        by[ra["machine"]]["A"][n].append(t(ra))
+        by[ra["machine"]]["B"][n].append(t(rb))
+        if ra.get("started") and rb.get("started"):
+            gaps.append(abs(ra["started"] - rb.get("started")))
+    if not by:
+        return None
+    rep = {"machines": {}}
+    if gaps:
+        gaps.sort()
+        rep["pair_start_gap_s"] = {"max": gaps[-1], "median": gaps[len(gaps) // 2], "pairs": len(gaps)}
+        out(f"  pairs side by side: the arms' start times differ by at most {gaps[-1]:.2f} s (median "
+            f"{gaps[len(gaps) // 2]:.2f} s) over {len(gaps)} pairs")
+    for mach in sorted(by):
+        mn = sorted(by[mach]["A"])
+        per = {n: (sgm(by[mach]["A"][n]), sgm(by[mach]["B"][n])) for n in mn}
+        npairs = sum(len(v) for v in by[mach]["A"].values())
+        rep["machines"][mach] = {"pairs": npairs, "instances": len(mn)}
+        if len(by) > 1 and ratios:
+            r, lo, hi = ratio_ci(per, mn, random.Random(0))
+            rep["machines"][mach].update(ratio=r, ci90=[lo, hi])
+    if len(by) == 1 or not ratios:
+        out("  machines: " + ", ".join(f"{m} ({d['pairs']} pairs)" for m, d in rep["machines"].items()))
+        return rep
+    out("  per machine (each pair's arms on one machine; the ratio above pools them):")
+    for mach, d in rep["machines"].items():
+        out(f"    {mach:<12} {d['pairs']:4d} pairs on {d['instances']:3d} instances   ratio {d['ratio']:.3f}   "
+            f"90% CI [{d['ci90'][0]:.3f}, {d['ci90'][1]:.3f}]")
+    ms = list(rep["machines"].items())
+    apart = [(a, b) for i, (a, da) in enumerate(ms) for b, db in ms[i + 1:]
+             if da["ci90"][1] < db["ci90"][0] or db["ci90"][1] < da["ci90"][0]]
+    rep["disagree"] = [list(p) for p in apart]
+    for a, b in apart:
+        out(f"  WARNING: the machines disagree: {a} [{rep['machines'][a]['ci90'][0]:.3f}, "
+            f"{rep['machines'][a]['ci90'][1]:.3f}] and {b} [{rep['machines'][b]['ci90'][0]:.3f}, "
+            f"{rep['machines'][b]['ci90'][1]:.3f}] do not overlap: read the pooled ratio with care")
+    return rep
+
+
+def pool_jobs(files, move=0.10):
+    """--pool: one comparison over the seeds of several finished ones (their --out files: the same instances, other
+    seeds, e.g. a screen and its repeat on new seeds). An instance's time over all seeds is the shifted geomean of
+    its per-job values weighted by their seed counts (exactly what one job over all the seeds would give); then the
+    ratio and interval as above. Also lists the instances faster or slower by more than `move` in every job."""
+    jobs = [(f, json.loads(Path(f).read_text())) for f in files]
+    names = sorted(set.intersection(*(set(d["per_instance"]) for _, d in jobs)))
+    if not names:
+        raise SystemExit("[ab] no common instances")
+    for f, d in jobs:
+        extra = len(d["per_instance"]) - len(names)
+        print(f"{Path(f).stem}: seeds {','.join(map(str, d['seeds']))}  {len(d['per_instance'])} instances  "
+              f"solved A {d['solved']['A']}  B {d['solved']['B']}  wrong A {len(d['wrong']['A'])}  "
+              f"B {len(d['wrong']['B'])}  ratio {d['ratio']:.3f}  90% CI [{d['ci90'][0]:.3f}, {d['ci90'][1]:.3f}]"
+              + (f"  ({extra} instances not in every job: left out)" if extra else ""))
+    seeds = [s for _, d in jobs for s in d["seeds"]]
+    if len(set(seeds)) < len(seeds):
+        print(f"  note: a seed occurs in more than one job ({','.join(map(str, seeds))})")
+    nseeds = len(seeds)
+    per = {}
+    for n in names:
+        per[n] = tuple(math.exp(sum(len(d["seeds"]) * math.log(d["per_instance"][n][k] + 1) for _, d in jobs)
+                                / nseeds) - 1 for k in (0, 1))
+    ratio, lo, hi = ratio_ci(per, names, random.Random(0))
+    solved = {s: sum(d["solved"][s] for _, d in jobs) for s in ("A", "B")}
+    wrong = {s: [w for _, d in jobs for w in d["wrong"][s]] for s in ("A", "B")}
+    print(f"\npooled: instances {len(names)} x seeds {nseeds}")
+    for s in ("A", "B"):
+        print(f"  {s}: solved {solved[s]}/{len(names) * nseeds}  wrong {len(wrong[s])}  "
+              f"shifted geomean {sgm([per[n][0 if s == 'A' else 1] for n in names]):.3f}s")
+    verdict = "FASTER" if hi < 1.0 else "SLOWER" if lo > 1.0 else "no significant difference"
+    print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}")
+
+    def r(d, n):
+        a, b = d["per_instance"][n]
+        return (b + 1) / (a + 1)
+    for title, test in ((f"faster by more than {move:.0%} in every job", lambda x: x < 1 - move),
+                        (f"slower by more than {move:.0%} in every job", lambda x: x > 1 + move)):
+        same = sorted((n for n in names if all(test(r(d, n)) for _, d in jobs)), key=lambda n: (per[n][1] + 1) /
+                      (per[n][0] + 1), reverse=title.startswith("slower"))
+        print(f"\n{title}: {len(same)}")
+        for n in same:
+            print(f"  {n:34s} " + "   ".join(f"A {d['per_instance'][n][0]:7.2f}s B {d['per_instance'][n][1]:7.2f}s"
+                                             for _, d in jobs))
+    for s in ("A", "B"):
+        for name, seed, msg in wrong[s]:
+            print(f"!!! WRONG {s} {name} seed {seed}: {msg}")
+    return 1 if wrong["B"] else 0
+
+
+def is_solved(r):
+    """Solved: agreeing with the reference, or optimal and verified where there is none."""
+    return r["class"] == "ok" or (r["class"] == "noref" and r.get("status") == "optimal")
+
+
+# Equal in both arms: the switch did not act ("work": the summary's work count, None in both for binaries before it).
+DET_KEYS = ("status", "nodes", "lp_iterations", "work", "objective")
+
+
+def at_work_limit(r, limit):
+    """--det: the run stopped at its work limit (--work-limit: popso's ITERATION_LIMIT; nothing wrong found) within
+    the time limit `limit`. One that stopped there only after the time limit stopped where the clock let it (the work
+    limit is tested at the root's end and between rounds of the tree: a root that ran out of time ends at the clock,
+    t0036-cutrows9: dano3_5 seed 2 at 186.6 s and 3.5e11 work for W = 1.5e11)."""
+    return r.get("status") == "iterlimit" and r.get("class") == "unsolved" and r["time"] < limit
+
+
+def det_class(ra, rb, limit):
+    """--det: the class of one instance and seed. "untouched": both arms solved it, or both stopped at the work limit
+    (--work-limit, at_work_limit), with the same status, nodes, LP iterations, work and objective (at the work limit
+    also the same final bound), and the same presolved size and root bound where both printed them (in
+    deterministic mode: the same search, the switch did not act; on MIPLIB a presolve switch once left all four
+    counts equal on a model it had changed: physiciansched6-2, solved without a counted LP iteration); "unsolved":
+    neither arm solved it and not both stopped at the work limit (both count as the time limit, a ratio of exactly 1
+    either way; counts that stop with the clock cannot show whether the switch acted); "changed": everything else,
+    also both arms at the work limit in the tree with other counts (as with solved ones: the switch acted; the times
+    count as the limit, a ratio of 1, the counts as what each arm did by then). Both at the work limit with other
+    counts where an arm stopped at the root's end (nodes <= 1, the root having passed W) are unsolved: the root runs
+    without a work test, and its clock caps (the cut loop's share of the time) can shape a long one (A/A on
+    miplib_decidable, t0036-aa-scr: neos-3216931-puriri ended its root at 61-64 s with other LP iterations)."""
+    sa, sb = is_solved(ra), is_solved(rb)
+    both_limit = at_work_limit(ra, limit) and at_work_limit(rb, limit)
+    if (((sa and sb) or both_limit) and all(ra.get(k) is not None for k in ("nodes", "lp_iterations"))
+            and all(ra.get(k) == rb.get(k) for k in DET_KEYS)  # objective None in both: infeasible, unbounded
+            and (not both_limit or ra.get("bound") == rb.get("bound"))
+            and det_where(ra, rb) == "tree"):
+        return "untouched"
+    in_tree = both_limit and min(ra.get("nodes") or 0, rb.get("nodes") or 0) > 1
+    if not sa and not sb and not in_tree:
+        return "unsolved"
+    return "changed"
+
+
+def seed_list(seeds):
+    return ("seeds " if len(seeds) > 1 else "seed ") + ",".join(map(str, seeds))
+
+
+def det_where(ra, rb):
+    """--det: where the arms part, as far as the log shows: "presolve" (other presolved size), "root" (other root
+    bound), else "tree" (also when a run printed neither)."""
+    for key, where in (("presolved", "presolve"), ("root_bound", "root")):
+        if ra.get(key) is not None and rb.get(key) is not None and ra[key] != rb[key]:
+            return where
+    return "tree"
+
+
+def det_times(ra, rb, limit, count=None):
+    """--det: the pair's times (A, B) as the comparison counts them. Capped at the limit, unsolved = the limit; an
+    untouched pair gets the mean of its two times on both sides (in the shifted geomean's terms: a ratio of exactly
+    1, the instance keeps its weight). With `count` (a record key: lp_iterations, nodes, work) the pair's times are
+    count-based instead: at the pair's time scale T (the geometric mean of its two times) A gets T / sqrt(q) and B
+    T * sqrt(q), q = (count B + 1) / (count A + 1), so the pair's ratio is the count ratio damped by the 1 s shift
+    as the times are (a count stops with the clock: an arm at the limit counts what it did by then)."""
+    ta, tb = (min(r["time"], limit) if is_solved(r) else limit for r in (ra, rb))
+    cls = det_class(ra, rb, limit)
+    if cls == "unsolved":
+        return limit, limit
+    if cls == "untouched":
+        m = math.exp((math.log(ta + 1) + math.log(tb + 1)) / 2) - 1
+        return m, m
+    if count is None or ra.get(count) is None or rb.get(count) is None:
+        return ta, tb
+    scale = math.sqrt(max(ta, 1e-3) * max(tb, 1e-3))
+    q = math.sqrt((rb[count] + 1) / (ra[count] + 1))
+    return scale / q, scale * q
+
+
+def det_per(runs, names, limit, count=None):
+    """--det: per instance the shifted geomeans over its seeds of det_times (A, B)."""
+    seeds = defaultdict(list)
+    for (side, n, s) in runs:
+        if side == "A" and ("B", n, s) in runs:
+            seeds[n].append(s)
+    per = {}
+    for n in names:
+        ts = [det_times(runs[("A", n, s)], runs[("B", n, s)], limit, count) for s in sorted(seeds[n])]
+        per[n] = (sgm([t[0] for t in ts]), sgm([t[1] for t in ts]))
+    return per
+
+
+def det_report(runs, names, first, more, sampled, args, out=print):
+    """--det: the summary of the pairs (runs[(side, name, seed)] = run.py record; `first` the seeds all instances
+    ran, `more` the further seeds, run on the instances changed under `first` and on `sampled`, a sample of the
+    untouched ones). Returns the block for --out."""
+    limit = args.time_limit
+    pairs = sorted((n, s) for (side, n, s) in runs if side == "A" and ("B", n, s) in runs and n in names)
+    cls = {p: det_class(runs[("A",) + p], runs[("B",) + p], limit) for p in pairs}
+    where = {p: det_where(runs[("A",) + p], runs[("B",) + p]) for p in pairs}
+    count = defaultdict(int)
+    for c in cls.values():
+        count[c] += 1
+    res = {"classes": dict(count), "first_seeds": first, "more_seeds": more, "sampled": sampled}
+    # Pairs that stopped at the work limit (--work-limit) in both arms: unsolved by both under a time limit.
+    both_w = {p for p in pairs if at_work_limit(runs[("A",) + p], limit) and at_work_limit(runs[("B",) + p], limit)}
+    at_limit, chg_limit, uns_limit = (sum(cls[p] == c for p in both_w) for c in ("untouched", "changed", "unsolved"))
+    res["untouched_at_work_limit"] = at_limit
+    res["changed_at_work_limit"] = chg_limit
+    res["unsolved_at_work_limit"] = uns_limit
+    out(f"\ndeterministic pairs (instance x seed): {len(pairs)}: untouched {count['untouched']} (same status, nodes, "
+        f"LP iterations, work, objective, presolved size, root bound"
+        + (f"; {at_limit} of them at the work limit in both arms" if at_limit else "")
+        + f"), changed {count['changed']}"
+        + (f" ({chg_limit} of them at the work limit in both arms)" if chg_limit else "")
+        + f", unsolved by both {count['unsolved']}"
+        + (f" ({uns_limit} of them at the work limit in both arms with other counts, an arm stopped at the root's end)"
+           if uns_limit else ""))
+    acts = defaultdict(int)
+    for p in pairs:
+        if cls[p] != "untouched":
+            acts[(cls[p], where[p])] += 1
+    out("  where the arms part (first difference in the log): changed: " +
+        ", ".join(f"{w} {acts[('changed', w)]}" for w in ("presolve", "root", "tree")) +
+        "; unsolved by both: presolve " + f"{acts[('unsolved', 'presolve')]}, root {acts[('unsolved', 'root')]}, "
+        f"no difference before the tree {acts[('unsolved', 'tree')]}")
+
+    # The work count (popso's "Work:" line) where the runs printed it (binaries before it did not).
+    has_work = any(runs[(side,) + p].get("work") is not None for p in pairs for side in ("A", "B"))
+    measures = (("time", None),) + ((("work", "work"),) if has_work else ()) + (
+        ("LP iterations", "lp_iterations"), ("nodes", "nodes"))
+    # per[measure][name] = (A, B): shifted geomeans over the instance's seeds
+    per = {label: det_per(runs, names, limit, key) for label, key in measures}
+    changed = sorted({n for (n, s), c in cls.items() if c == "changed"})
+    res["changed_instances"] = changed
+    for title, group, key in (("changed", changed, "changed"), ("all, untouched and unsolved-by-both pairs at "
+                                                                 "exactly 1", names, "overall")):
+        out(f"\nratio B/A over {len(group)} instances ({title}), 90% CI:" + ("" if group else " none"))
+        res[key] = {"instances": len(group)}
+        if not group:
+            continue
+        for label, _ in measures:
+            r, lo, hi = ratio_ci(per[label], group, random.Random(0))
+            res[key][label] = {"ratio": r, "ci90": [lo, hi]}
+            unit = "s" if label == "time" else ""
+            ga = sgm([per[label][n][0] for n in group])
+            gb = sgm([per[label][n][1] for n in group])
+            out(f"  {label + ':':15s} {r:.3f}   [{lo:.3f}, {hi:.3f}]" +
+                (f"   A {ga:.3f}{unit}  B {gb:.3f}{unit}" if label == "time" else ""))
+    out("  (count-based: each changed pair's count ratio at its time scale, shift 1 s as for the times; an arm at "
+        "the limit counts what it did by then)")
+
+    if changed:
+        def rat(label, n):
+            a, b = per[label][n]
+            return (b + 1) / (a + 1)
+        # Where the LP iterations do not tell the time: on opposite sides of 1 by more than 10%, or a factor 1.5
+        # apart (on MIPLIB: instances solved at the root whose LP iteration counts swing by 5-30x while the time
+        # stays, the work being presolve, heuristics and separation). Not where every changed pair is at the work
+        # limit in both arms (their times count as the limit: they tell nothing there).
+        at_w = {n: sum(p in both_w and cls[p] == "changed" for p in pairs if p[0] == n) for n in changed}
+        timed = [n for n in changed if at_w[n] < sum(cls[p] == "changed" for p in pairs if p[0] == n)]
+
+        def disagreeing(label):
+            lt, lc = ({n: math.log(rat(m, n)) for n in timed} for m in ("time", label))
+            return [n for n in timed if (lt[n] * lc[n] < 0 and min(abs(lt[n]), abs(lc[n])) > math.log(1.1))
+                    or abs(lt[n] - lc[n]) > math.log(1.5)]
+        disagree = disagreeing("LP iterations")
+        res["disagree"] = disagree
+        wdis = disagreeing("work") if has_work else []
+        if has_work:
+            res["disagree_work"] = wdis
+        out(f"\nchanged instances ({len(changed)}; ratios B/A of time, " + ("work, " if has_work else "") +
+            f"LP iterations, nodes; pairs changed / run; where): time and LP iterations on opposite sides of 1 by more "
+            f"than 10% or a factor 1.5 apart (<>) on {len(disagree)}"
+            + (f"; time and work so (w) on {len(wdis)}" if has_work else "")
+            + (f" (of {len(timed)}; k at W: k changed pairs at the work limit in both arms, the times there count as "
+               f"the limit)" if len(timed) < len(changed) else ""))
+        for n in sorted(changed, key=lambda n: rat("time", n)):
+            ps = [(m, s) for (m, s) in pairs if m == n]
+            nch = sum(cls[p] == "changed" for p in ps)
+            ws = sorted({where[p] for p in ps if cls[p] == "changed"})
+            sa = sum(is_solved(runs[("A",) + p]) for p in ps)
+            sb = sum(is_solved(runs[("B",) + p]) for p in ps)
+            out(f"  {n:34s} A {per['time'][n][0]:7.2f}s B {per['time'][n][1]:7.2f}s  {rat('time', n):6.3f} "
+                + (f"{rat('work', n):6.3f} " if has_work else "") +
+                f"{rat('LP iterations', n):6.3f} {rat('nodes', n):6.3f}  {nch}/{len(ps)}  {','.join(ws):13s}"
+                + (f"  solved A {sa} B {sb}" if sa != sb else "") + (f"  {at_w[n]} at W" if at_w[n] else "")
+                + ("  <>" if n in disagree else "") + ("  w" if n in wdis else ""))
+    one = [(p, is_solved(runs[("A",) + p])) for p in pairs if is_solved(runs[("A",) + p]) != is_solved(runs[("B",) + p])]
+    res["one_arm"] = [[n, s, "A" if a else "B"] for (n, s), a in one]
+    out(f"\nsolved by one arm only: {len(one)} (A only {sum(a for _, a in one)}, B only {sum(not a for _, a in one)})")
+    for (n, s), a in one:
+        ra, rb = runs[("A", n, s)], runs[("B", n, s)]
+        out(f"  {n:34s} seed {s}  A {ra['status']} {ra['time']:.2f}s  B {rb['status']} {rb['time']:.2f}s")
+    if more:
+        # The assumption behind --more-seeds: an instance untouched under the first seeds stays untouched.
+        failed = sorted({n for (n, s) in pairs if n in sampled and s in more and cls[(n, s)] == "changed"})
+        res["sample_changed"] = failed
+        out(f"\nuntouched under {seed_list(first)}, sampled {len(sampled)} and run with {seed_list(more)}: changed "
+            f"under a further seed on {len(failed)}" + (f" ({', '.join(failed)})" if failed else ""))
+    res["pairs"] = {f"{n}/{s}": {"class": cls[(n, s)], "where": where[(n, s)],
+                                 **{side: {k: runs[(side, n, s)].get(k) for k in ("status", "time", "nodes",
+                                                                                   "lp_iterations", "work",
+                                                                                   "objective", "bound")}
+                                    for side in ("A", "B")}} for (n, s) in pairs}
+    return res
+
+
+def rel_gap(z, bound):
+    """Relative gap of objective z to dual bound `bound`: |z - bound| / max(1e-9, |z|), capped at 1; 1 without a
+    solution or without a bound."""
+    if z is None or bound is None:
+        return 1.0
+    return min(1.0, abs(z - bound) / max(1e-9, abs(z)))
+
+
+def bound_gap(bound, ref):
+    """Distance of a dual bound to the reference objective: |bound - ref| / max(1e-9, |ref|), capped at 1; 1
+    without a bound; None without a reference. The absolute value makes it the same for both senses."""
+    if ref is None:
+        return None
+    if bound is None:
+        return 1.0
+    return min(1.0, abs(bound - ref) / max(1e-9, abs(ref)))
+
+
+def bounds_block(title, names, runs, top=10, out=print):
+    """--bounds: what the sides reached at the time limit on `names` (runs[side][name]: list over seeds of dicts
+    with objective, bound, ref). Per instance the mean over seeds of the relative gap and of the bound gap;
+    counts of B better / worse / equal (within 1% of the larger gap), the geometric mean of
+    (bound gap B + 1e-4) / (bound gap A + 1e-4), and the largest moves. Returns the block as a dict."""
+    def mean(xs):
+        return sum(xs) / len(xs)
+
+    per = {}
+    for n in names:
+        e = {}
+        for side in ("A", "B"):
+            rs = runs[side][n]
+            e["gap_" + side] = mean([rel_gap(r["objective"], r["bound"]) for r in rs])
+            bg = [bound_gap(r["bound"], r["ref"]) for r in rs]
+            e["bound_gap_" + side] = mean(bg) if all(g is not None for g in bg) else None
+        per[n] = e
+
+    def compare(key, ns):
+        better = worse = equal = 0
+        for n in ns:
+            a, b = per[n][key + "_A"], per[n][key + "_B"]
+            if abs(b - a) <= 0.01 * max(a, b) + 1e-12:
+                equal += 1
+            elif b < a:
+                better += 1
+            else:
+                worse += 1
+        return better, worse, equal
+
+    res = {"instances": len(names), "per_instance": per}
+    out(f"\n{title}: {len(names)} instances")
+    if not names:
+        return res
+    g_ma, g_mb = mean([per[n]["gap_A"] for n in names]), mean([per[n]["gap_B"] for n in names])
+    gb, gw, ge = compare("gap", names)
+    res["gap"] = {"A": g_ma, "B": g_mb, "b_better": gb, "b_worse": gw, "equal": ge}
+    out(f"  gap        mean A {g_ma:.5f}  B {g_mb:.5f}   B better {gb}, worse {gw}, equal {ge}")
+    rnames = [n for n in names if per[n]["bound_gap_A"] is not None]
+    if rnames:
+        b_ma, b_mb = mean([per[n]["bound_gap_A"] for n in rnames]), mean([per[n]["bound_gap_B"] for n in rnames])
+        bb, bw, be = compare("bound_gap", rnames)
+        geo = math.exp(mean([math.log((per[n]["bound_gap_B"] + 1e-4) / (per[n]["bound_gap_A"] + 1e-4))
+                             for n in rnames]))
+        res["bound_gap"] = {"instances": len(rnames), "A": b_ma, "B": b_mb, "b_better": bb, "b_worse": bw,
+                            "equal": be, "geomean_ratio": geo}
+        out(f"  bound gap  mean A {b_ma:.5f}  B {b_mb:.5f}   B better {bb}, worse {bw}, equal {be}   "
+            f"(over {len(rnames)} with a reference)")
+        out(f"  geometric mean of (bound gap B + 1e-4) / (bound gap A + 1e-4): {geo:.4f}")
+
+    # Largest moves: on the bound gap where there is a reference, else on the gap.
+    def move(n):
+        k = "bound_gap" if per[n]["bound_gap_A"] is not None else "gap"
+        return k, math.log((per[n][k + "_B"] + 1e-4) / (per[n][k + "_A"] + 1e-4))
+
+    def show(n):
+        e = per[n]
+        bg = (f"  bound gap A {e['bound_gap_A']:.5f}  B {e['bound_gap_B']:.5f}" if e["bound_gap_A"] is not None
+              else "  (no reference)")
+        return f"    {n:34s} gap A {e['gap_A']:.5f}  B {e['gap_B']:.5f}{bg}"
+
+    moved = sorted(names, key=lambda n: move(n)[1])
+    for head, ns in (("largest improvements (B smaller):", [n for n in moved if move(n)[1] < -0.01]),
+                     ("largest losses (B larger):", [n for n in moved[::-1] if move(n)[1] > 0.01])):
+        out("  " + head + ("" if ns else " none"))
+        for n in ns[:top]:
+            out(show(n))
+    return res
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--pool":
+        pp = argparse.ArgumentParser(prog="ab.py --pool", description=pool_jobs.__doc__)
+        pp.add_argument("files", nargs="+", metavar="JSON", help="--out files of finished comparisons")
+        pp.add_argument("--move", type=float, default=0.10, help="threshold of the instance list (default 0.10)")
+        pa = pp.parse_args(sys.argv[2:])
+        sys.exit(pool_jobs(pa.files, pa.move))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--a", required=True, help="solver binary A (baseline)")
     ap.add_argument("--b", required=True, help="solver binary B (candidate)")
@@ -128,8 +759,21 @@ def main():
     ap.add_argument("--a-cache", metavar="DIR", help="keep and reuse the A results per seed (screening; see above)")
     ap.add_argument("--a-key", help="with --a-cache: identifies A instead of the binary's contents (e.g. a commit "
                                     "whose default behaviour the tested commit still has)")
-    ap.add_argument("--seeds", default="1,2,3")
+    ap.add_argument("--seeds", help="comma list (default 1,2,3; with --det 1)")
+    ap.add_argument("--det", action="store_true",
+                    help="both arms in deterministic mode (--deterministic): runs with the same counts in both arms "
+                         "are untouched by the switch (ratio exactly 1), the summary is over the changed ones (see "
+                         "above)")
+    ap.add_argument("--more-seeds", type=int, default=0, metavar="N",
+                    help="with --det: N further seeds (after the last of --seeds) on the instances changed under "
+                         "--seeds only")
+    ap.add_argument("--check-untouched", type=int, default=0, metavar="K",
+                    help="with --more-seeds: the further seeds also on K instances untouched under --seeds (a "
+                         "random sample): how often an untouched instance turns changed under another seed")
     ap.add_argument("-t", "--time-limit", type=float, default=60)
+    ap.add_argument("--work-limit", type=float, metavar="W",
+                    help="with --det: both arms stop at work count W (run.py --work-limit; the time limit stays as a "
+                         "safety net): pairs at the work limit with equal counts are untouched (see above)")
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("-j", "--jobs", type=int, default=1,
                     help="parallel solver runs: run.py -j, and the size of the pool all runs share (see above)")
@@ -146,10 +790,60 @@ def main():
     ap.add_argument("--primal", action="store_true",
                     help="popso only: also compare the primal integral (run.py --trace): mean primal gap over the "
                          "time limit per side, B - A with a 90%% bootstrap interval")
+    ap.add_argument("--bounds", action="store_true",
+                    help="also compare what the sides reached at the time limit: on the instances unsolved in every "
+                         "run of both sides (and on those one side solves and the other never), the final gap and "
+                         "the dual bound's distance to the reference objective, per side")
     ap.add_argument("--starts", metavar="DIR", help="warm starts for both sides (run.py --starts)")
+    ap.add_argument("--b-starts", metavar="DIR",
+                    help="warm starts for side B only: with the optima as starts, B/A is what knowing the final "
+                         "solution from the beginning is worth")
+    q = ap.add_argument_group("job queue", "--queue runs every seed and instance as one unit of the job queue "
+                              "(tools/jobq.py, a development tool that not every checkout has): both arms side by "
+                              "side on one of the queue's machines (the record of each run names it, with its start "
+                              "time), each with its commit's build (--a and --b are build/popso or build-t/popso, the "
+                              "commits --a-commit and --b-commit), with this checkout's committed run.py; -j and "
+                              "--sequential do not apply. In default mode the job's class is timed (the "
+                              "timed-capable machines only; a pair reserves 2 x --mem-limit in a machine's slot pool, "
+                              "as two runs of a pool job do); with --det count. Over several machines the summary "
+                              "also gives the ratio per machine, and a warning when their intervals do not overlap")
+    q.add_argument("--queue", action="store_true", help="run the comparison through the job queue")
+    q.add_argument("--a-commit", default="HEAD", help="--queue: the commit of arm A (default HEAD)")
+    q.add_argument("--b-commit", default="HEAD", help="--queue: the commit of arm B (default HEAD)")
+    q.add_argument("--queue-prio", default="normal", choices=["now", "normal", "background"])
+    q.add_argument("--queue-class", choices=["count", "check", "timed", "timed-abs"],
+                   help="timed (default; times compared: timed-capable machines only), timed-abs (every pair alone "
+                        "on --queue-machine), count (deterministic: with --det, the default there; any machine) or "
+                        "check (with --det)")
+    q.add_argument("--queue-machine", help="--queue-class timed-abs: the machine")
+    q.add_argument("--queue-tags", default="", help="comma list of machine tags the units need")
+    q.add_argument("--queue-name", help="the job's name")
+    q.add_argument("--queue-attach", action="store_true",
+                   help="collect the job named --queue-name if it is in the queue already (the same units) instead "
+                        "of submitting it (a client started again: tools/jobq.py client)")
     ap.add_argument("instances", nargs="*")
     args = ap.parse_args()
-    seeds = [int(s) for s in args.seeds.split(",")]
+    if args.queue:
+        args.queue_class = args.queue_class or ("count" if args.det else "timed")
+        if not args.det and args.queue_class in ("count", "check"):
+            ap.error(f"--queue-class {args.queue_class} needs --det: a comparison of times runs as timed or "
+                     "timed-abs (on the timed-capable machines)")
+        if (args.queue_class == "timed-abs") != bool(args.queue_machine):
+            ap.error("--queue-class timed-abs goes with --queue-machine (and only it)")
+        if args.queue_attach and not args.queue_name:
+            ap.error("--queue-attach needs --queue-name")
+        for opt, val in (("--a-cache", args.a_cache), ("--keep-logs", args.keep_logs), ("--starts", args.starts),
+                         ("--b-starts", args.b_starts)):
+            if val:
+                ap.error(f"{opt} does not go with --queue")
+    seeds = [int(s) for s in (args.seeds or ("1" if args.det else "1,2,3")).split(",")]
+    if (args.more_seeds or args.check_untouched or args.work_limit is not None) and not args.det:
+        ap.error("--more-seeds, --check-untouched and --work-limit need --det")
+    if args.det:
+        for opt in ("a_args", "b_args"):
+            if "--deterministic" not in getattr(args, opt).split():
+                setattr(args, opt, (getattr(args, opt) + " --deterministic").strip())
+    t_start = time.time()
 
     # times[side][instance] -> list over seeds
     times = {"A": defaultdict(list), "B": defaultdict(list)}
@@ -157,43 +851,43 @@ def main():
     wrong = {"A": [], "B": []}
     pint = {"A": defaultdict(list), "B": defaultdict(list)}  # primal integrals per instance (--primal)
     fgap = {"A": defaultdict(list), "B": defaultdict(list)}  # final primal gaps per instance (--primal)
-    plan = []
-    for k, seed in enumerate(seeds):
-        sides = [("A", args.a, args.a_args, args.a_env), ("B", args.b, args.b_args, args.b_env)]
-        # Alternate which side runs first: an A/A run on the 12-core server (12 parallel jobs, A always first)
-        # came out 0.958 [0.925, 0.991], the second run of each seed faster (warm file cache, clocks).
-        if k % 2 == 1:
-            sides.reverse()
-        plan += [(seed, side) for side in sides]
-    if args.jobs > 1 and not args.sequential:
-        # All runs at once over one pool (slots.py): each run.py would otherwise idle down to its last instances
-        # before the next one starts (on the 12-job server, minutes per run).
-        pool = pdir = None
-        if not os.environ.get("POPSO_SLOTS"):
-            pool = tempfile.mkdtemp(prefix="ab-slots-", dir=BENCH / "results")
-            os.environ["POPSO_SLOTS"] = f"{pool}:{args.jobs * args.threads}:{args.jobs * args.mem_limit}"
-        try:
-            with ThreadPoolExecutor(max_workers=len(plan)) as ex:
-                # Paired: the two sides' runs of one instance and seed wait for each other before they take a
-                # slot (run.py --pair), so both run under the same load. Not with a cached A side.
-                pdir = None if args.a_cache else tempfile.mkdtemp(prefix="ab-pair-", dir=BENCH / "results")
-                futs = [ex.submit(run_side, solver, extra, seed, args, side, env,
-                                  os.path.join(pdir, f"s{seed}") if pdir else None)
-                        for seed, (side, solver, extra, env) in plan]
-                results = [f.result() for f in futs]
-        finally:
-            if pdir:
-                shutil.rmtree(pdir, ignore_errors=True)
-            if pool:
-                shutil.rmtree(pool, ignore_errors=True)
-    else:
-        results = [run_side(solver, extra, seed, args, side, env) for seed, (side, solver, extra, env) in plan]
+    bruns = {"A": defaultdict(list), "B": defaultdict(list)}  # final objective and bound per run (--bounds)
+    runs = {}  # (side, instance, seed) -> run.py record (--det)
+    plan = make_plan(seeds, args)
+    results = run_plan(plan, args)
+    more, sampled, t_first = [], [], time.time()
+    if args.more_seeds:
+        # The further seeds only where the first ones changed something (an untouched instance is assumed to stay
+        # untouched: --check-untouched tests that on a sample).
+        first = {(side, r["instance"], seed): r for (seed, (side, *_)), res in zip(plan, results)
+                 for r in res["results"]}
+        files = {r["instance"]: r["file"] for r in first.values()}
+        cls = defaultdict(set)
+        for (side, n, s), r in first.items():
+            if side == "A" and ("B", n, s) in first:
+                cls[n].add(det_class(r, first[("B", n, s)], args.time_limit))
+        changed = sorted(n for n in cls if "changed" in cls[n])
+        untouched = sorted(n for n in cls if cls[n] == {"untouched"})
+        sampled = sorted(random.Random(1).sample(untouched, min(args.check_untouched, len(untouched))))
+        more = [max(seeds) + i for i in range(1, args.more_seeds + 1)]
+        print(f"[ab] {seed_list(seeds)}: {len(changed)} instances changed, {len(untouched)} untouched, "
+              f"{len(cls) - len(changed) - len(untouched)} unsolved by both ({(t_first - t_start) / 60:.1f} min); "
+              f"{seed_list(more)} on {len(changed)} changed"
+              + (f" and {len(sampled)} untouched (sample)" if sampled else ""), flush=True)
+        if changed or sampled:
+            args2 = argparse.Namespace(**vars(args))
+            args2.instances = [str(BENCH.parent / files[n]) for n in changed + sampled]
+            args2.set, args2.sizes, args2.families, args2.max_size, args2.miplib = [], None, None, None, False
+            plan2 = make_plan(more, args2, len(seeds))
+            results += run_plan(plan2, args2)
+            plan += plan2
     for (seed, (side, *_)), res in zip(plan, results):
         for r in res["results"]:
             name = r["instance"]
+            runs[(side, name, seed)] = r
             # Solved: agreeing with the reference, or optimal and verified where there is none (QPLIB / CBLIB
             # instances without references counted as unsolved before: every time the limit, every ratio 1).
-            ok = r["class"] == "ok" or (r["class"] == "noref" and r.get("status") == "optimal")
+            ok = is_solved(r)
             if r["class"] == "WRONG":
                 wrong[side].append((name, seed, r.get("message", "")))
             solved[side] += ok
@@ -203,34 +897,51 @@ def main():
             if r.get("ref_objective") is not None and r["class"] != "WRONG":
                 z = r.get("objective_recomputed", r.get("objective"))
                 fgap[side][name].append(primal_gap(z, r["ref_objective"]))
+            if args.bounds:
+                z = r.get("objective_recomputed", r.get("objective")) if r["class"] != "WRONG" else None
+                bruns[side][name].append({"seed": seed, "solved": bool(ok), "objective": z, "bound": r.get("bound"),
+                                          "ref": r.get("ref_objective")})
 
     names = sorted(set(times["A"]) & set(times["B"]))
     if not names:
         raise SystemExit("[ab] no common instances")
     # Per-instance geometric mean over seeds, then shifted geomean over instances.
     per = {n: (sgm(times["A"][n]), sgm(times["B"][n])) for n in names}
+    measured = per
+    if args.det:  # untouched pairs at exactly 1 (det_times); also for the families and the largest changes below
+        per = det_per(runs, names, args.time_limit)
     a_all = [per[n][0] for n in names]
     b_all = [per[n][1] for n in names]
-    ga, gb = sgm(a_all), sgm(b_all)
-    ratio = (gb + 1) / (ga + 1)  # ratio of shifted geomeans
-
     rng = random.Random(0)
-    boots = []
-    for _ in range(2000):
-        sample = [rng.choice(names) for _ in names]
-        ba = sgm([per[n][0] for n in sample])
-        bb = sgm([per[n][1] for n in sample])
-        boots.append((bb + 1) / (ba + 1))
-    boots.sort()
-    lo, hi = boots[int(0.05 * len(boots))], boots[int(0.95 * len(boots))]
+    ratio, lo, hi = ratio_ci(per, names, rng)
 
     print()
-    print(f"instances {len(names)} x seeds {len(seeds)}   (time limit {args.time_limit:g}s, threads {args.threads})")
+    if args.det:
+        npairs = sum(len(times["A"][n]) for n in names)
+        nmore = sum(len(times["A"][n]) > len(seeds) for n in names)
+        print(f"instances {len(names)}, {npairs} pairs: {seed_list(seeds)} on all"
+              + (f", {seed_list(more)} on {nmore}" if more else "")
+              + f"   (time limit {args.time_limit:g}s, threads {args.threads}, deterministic)")
+    else:
+        npairs = len(names) * len(seeds)
+        print(f"instances {len(names)} x seeds {len(seeds)}   (time limit {args.time_limit:g}s, threads {args.threads})")
     for side in ("A", "B"):
-        print(f"  {side}: solved {solved[side]}/{len(names) * len(seeds)}  wrong {len(wrong[side])}  "
+        print(f"  {side}: solved {solved[side]}/{npairs}  wrong {len(wrong[side])}  "
               f"shifted geomean {sgm(a_all if side == 'A' else b_all):.3f}s")
     verdict = "FASTER" if hi < 1.0 else "SLOWER" if lo > 1.0 else "no significant difference"
     print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}")
+    machines = machine_report(runs, names, args.time_limit, not args.det) if args.queue else None
+    det = None
+    if args.det:
+        mr, mlo, mhi = ratio_ci(measured, names, random.Random(0))
+        print(f"  (untouched pairs at exactly 1; as measured: {mr:.3f}   [{mlo:.3f}, {mhi:.3f}])")
+        det = det_report(runs, names, seeds, more, sampled, args)
+        det["measured"] = {"ratio": mr, "ci90": [mlo, mhi]}
+        t_end = time.time()
+        det["wall_min"] = {"first": (t_first - t_start) / 60, "more": (t_end - t_first) / 60,
+                           "total": (t_end - t_start) / 60}
+        print(f"\nwall time: {det['wall_min']['total']:.1f} min ({seed_list(seeds)} {det['wall_min']['first']:.1f}"
+              + (f", {seed_list(more)} {det['wall_min']['more']:.1f}" if more else "") + ")")
 
     fam = defaultdict(list)
     for n in names:
@@ -293,6 +1004,22 @@ def main():
         print("  largest improvements: " + ", ".join(f"{n} {fa[n]:.4f}->{fb[n]:.4f}" for n in ch[:5] if fb[n] < fa[n] - 1e-6))
         print("  largest losses:       " + ", ".join(f"{n} {fa[n]:.4f}->{fb[n]:.4f}" for n in ch[::-1][:5] if fb[n] > fa[n] + 1e-6))
 
+    bounds = None
+    if args.bounds:
+        # The instances the time ratio does not see (both sides at the limit), then those one side solves and the
+        # other never: there the solved side's gap is 0, and the other side's says how far it got.
+        never = {side: {n for n in names if not any(r["solved"] for r in bruns[side][n])} for side in ("A", "B")}
+        unsolved = sorted(never["A"] & never["B"])
+        one = sorted(never["A"] ^ never["B"])
+        print("\nbounds at the time limit: gap = |objective - bound| / |objective| (1 without a solution), bound gap "
+              "= |bound - reference objective| / |reference objective|; both capped at 1, mean over seeds")
+        bounds = {"runs": {side: {n: bruns[side][n] for n in names} for side in ("A", "B")},
+                  "unsolved": bounds_block("unsolved in every run of both sides",
+                                           unsolved, bruns),
+                  "one_side": bounds_block("solved by one side only "
+                                           f"(A only {len(never['B'] - never['A'])}, B only "
+                                           f"{len(never['A'] - never['B'])})", one, bruns)}
+
     for side in ("A", "B"):
         for name, seed, msg in wrong[side]:
             print(f"!!! WRONG {side} {name} seed {seed}: {msg}")
@@ -300,7 +1027,9 @@ def main():
         Path(args.out).write_text(json.dumps({
             "a": args.a, "b": args.b, "a_args": args.a_args, "b_args": args.b_args, "seeds": seeds,
             "ratio": ratio, "ci90": [lo, hi], "per_instance": per, "wrong": wrong, "solved": solved,
-            **({"primal": primal} if primal else {}), **({"final_gap": final} if final else {})}, indent=1))
+            **({"primal": primal} if primal else {}), **({"final_gap": final} if final else {}),
+            **({"bounds": bounds} if bounds else {}), **({"det": det} if det else {}),
+            **({"queue": machines} if machines else {})}, indent=1))
     sys.exit(1 if wrong["B"] else 0)
 
 

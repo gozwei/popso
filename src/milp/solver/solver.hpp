@@ -41,6 +41,11 @@ struct SolverParams {
   double mip_rel_gap = 1e-4;  // relative gap termination
   double mip_abs_gap = 1e-10;
   long long node_limit = -1;  // -1 = unlimited
+  // Deterministic mode only: stop (status IterationLimit) once the solve's work count (SolveStats::work) has
+  // reached this, tested at the end of the root and at the search's round barriers; the time limit still applies.
+  // < 0: no limit. For MILPs (quadratic models apply it to each of their MILP solves, several objectives to each
+  // stage).
+  double work_limit = -1.0;
   long long mem_limit_mb = 4096;  // approximate cap on search-tree memory
   unsigned seed = 0;
   int racing = 1;             // concurrent differently-seeded searches sharing incumbents (opportunistic mode)
@@ -107,6 +112,9 @@ struct SolveStats {
   long long barrier_iterations = 0;  // interior-point iterations (QP and MIQP relaxations)
   int restarts = 0, tree_restarts = 0;  // root and in-tree restarts of the MILP search
   PresolveSummary presolve;
+  // Work count of the solve (core/work.hpp: elementary operations, ~1 ns each): the same in every run of a
+  // deterministic solve with the same model, parameters and threads; an estimate in opportunistic mode.
+  long long work = 0;
 };
 
 struct SolveResult {

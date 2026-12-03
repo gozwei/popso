@@ -1,0 +1,6 @@
+# The instances of the 240 set whose first clique extension leaves rows untried at its work limit after
+# extending at least 100 rows (MILP_CLIQUE_EXT_RETRY=1 does it again with a larger limit there; 2026-11-25).
+benchmarks/miplib/nursesched-medium-hint03.mps.gz
+benchmarks/miplib/nursesched-sprint02.mps.gz
+benchmarks/miplib/neos-3555904-turama.mps.gz
+benchmarks/miplib/ns1760995.mps.gz

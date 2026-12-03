@@ -14,6 +14,7 @@
 // MILP_LU_STATS=1 prints per-factorization statistics to stderr.
 
 #include <atomic>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -54,8 +55,13 @@ class LuFactor {
   void ftran(HVector& v, double density = -1.0, bool spike = true) const;
   void btran(HVector& v, double density = -1.0) const;
   // Several ftrans; the dense ones share one pass over the factors.
-  void ftran(HVector& a, HVector& b, double da = -1.0, double db = -1.0) const;
-  void ftran(HVector& a, HVector& b, HVector& c, double da = -1.0, double db = -1.0, double dc = -1.0) const;
+  // b_count_only: the caller reads b's values and b.count, never b.nz (the DSE vector); when b goes through the
+  // dense loops with at least a quarter of its values nonzero, its index list is left invalid and its values of
+  // magnitude <= 1e-14 as they are, to be read as +0 (b.count is exact, the next b.clear() zeroes all of b).
+  // Only when sink_solves is on (else b is normalized as usual).
+  void ftran(HVector& a, HVector& b, double da = -1.0, double db = -1.0, bool b_count_only = false) const;
+  void ftran(HVector& a, HVector& b, HVector& c, double da = -1.0, double db = -1.0, double dc = -1.0,
+             bool b_count_only = false) const;
 
   // Basis positions in the order of the factorization's pivot rows: after this call, position p of
   // the factorized matrix is the column pivoted in row p, which saves the permutation of every
@@ -65,6 +71,27 @@ class LuFactor {
 
   // 0: automatic hyper-sparse switch, 1: dense loops only, 2: hyper-sparse whenever possible (tests).
   int hyper_mode = 0;
+  // Cheaper U solves of the ftran on bases with many "sink" steps (sparse steps with an empty U column: the
+  // logical columns of a tall LP's basis, whose rows receive nearly all of U's entries). The dense U loop
+  // computes the other steps first and then each sink row in one pass over its entries (same operations,
+  // same order: the results are bit for bit those of the column loop); the hyper-sparse U search leaves the
+  // sinks out of its depth-first search. false: the plain loops (tests compare both).
+  bool sink_solves = true;
+  // The dense U loop's sink rows only on bases of at least this many rows: on smaller ones the column loop is
+  // as fast (the vectors stay in cache) and building them costs (node LPs of 1.5k-3.4k rows: 1-3% per node;
+  // the tall LPs that gain have 105k-547k). Tests lower it.
+  Index sink_min_rows = 10000;
+  // Failed hyper-sparse searches decided by a lower bound of the closure (see reach in lu.cpp): 0 off, 1 the forest
+  // is built once the failed searches paid for it, 2 built at the first search that may use it (tests). The same
+  // verdicts: the results are bit for bit the same.
+  int reach_forests = 1;
+  // btran's dense U^T loops only on the steps that its input reaches (see btran_rows); false: the plain loops (tests).
+  bool btran_reached_steps = true;
+  long long reach_forest_decisions() const { return rf_[0].decided + rf_[1].decided; }  // tests
+  static long long reached_steps_solves();  // tests: this thread's btran U^T solves through the step bitmap
+  bool sink_rows_in_use() const { return snk_use_; }  // tests: the sink rows were built for this factorization
+  // tests: dense U solves by the sink row sweep (0), the column copy (1), the column loop counting (2)
+  long long sink_path_count(int path) const { return snk_paths_[path]; }
 
   // Replace the column at basis position p; `alpha` must be ftran(a_new)
   // computed with the current factorization, and that ftran (of a_new as the
@@ -73,7 +100,31 @@ class LuFactor {
   void update(Index p, const std::vector<double>& alpha);
   void update(Index p, const HVector& alpha);
 
-  Index num_updates() const { return static_cast<Index>(eta_pos_.size() + ft_row_.size()); }
+  // Column replacements since the factorization (rows added by add_rows() are not counted).
+  Index num_updates() const { return static_cast<Index>(eta_pos_.size() + ft_row_.size()) - border_steps_; }
+  // Rows added or removed (add_rows / remove_rows) since the factorization.
+  Index edits() const { return edits_; }
+  Index dim() const { return m_; }
+
+  // Bordered rows (MILP_LU_BORDER): appends `count` rows to B together with as many positions holding
+  // their unit columns (the basic logicals of new constraint rows),
+  //   B' = [B 0; C I],
+  // row k of C at the positions pos[start[k]..start[k+1]) with values val[...] (positions of B). Row m+k
+  // and position m+k (m = dim() before the call) are the new ones; the factor gains, per row, a
+  // Forrest-Tomlin row eta mu = U^-T C_k^T (one triangular solve) and a step with pivot 1 and an empty U
+  // column. weight (if given) receives the DSE weights of the new positions, ||e_{m+k}^T B'^-1||^2 =
+  // 1 + ||B^-T C_k^T||^2 (the second half of the same solve). Returns false, the factor unchanged, when
+  // it would be inaccurate or long (a row eta entry beyond the limit of the updates, the update file
+  // longer than the factorization's work, a factor already asking for a refactorization, more rows
+  // than the fresh factorization had): the caller refactorizes then.
+  bool add_rows(Index count, const Index* start, const Index* pos, const double* val, double* weight);
+  // Removes the pairs (rows[k], positions[k]): the column at positions[k] must be the unit column of
+  // rows[k] (a basic logical). The remaining rows and positions keep their order (renumbered densely).
+  // Exact without any solve when the factor never reads the value of such a row (its step pivots that
+  // row and has an empty U column, no L multipliers, no row eta or product-form eta reads it, outside
+  // the dense block): the row and the column are then deleted from every part of the factor. Returns
+  // false, the factor unchanged, when a pair does not qualify: the caller refactorizes then.
+  bool remove_rows(const std::vector<Index>& rows, const std::vector<Index>& positions);
   Index eta_nnz() const { return static_cast<Index>(eta_index_.size() + ft_col_index_.size() + r_index_.size()); }
   Index factor_nnz() const {
     return static_cast<Index>(l_index_.size() + u_row_index_.size() + dense_lu_.size());
@@ -99,23 +150,61 @@ class LuFactor {
   // solves run in place. U's row-wise copy, the etas and the Forrest-Tomlin data are row-indexed.
   void finish(Index num_replaced, Index kernel_dim, Index kernel_nnz, Index dense_dim, Index basis_nnz, double t0);
   template <int K>
-  void ftran_dense(double* const* v, bool spike) const;
-  void ftran_hyper(HVector& v, bool spike) const;
+  // normalized: the caller rebuilds the index of every result (rebuild_index: values of magnitude <= 1e-14
+  // become +0), so the sign of a zero result does not reach it.
+  // site: the kind of solve, for the dense U loop's choice of path (snk_low_; ftran_multi).
+  void ftran_dense(double* const* v, bool spike, bool normalized = false, int site = 0) const;
+  void ftran_hyper(HVector& v, bool spike, int site) const;
   // btran in row space; count < 0: no index list (dense loops). Returns whether list[0..count) is a
   // valid index list of the result (else the dense loops ran).
-  bool btran_rows(double* x, Index* list, Index& count) const;
+  // part 1: only PF etas and U^T (with the Forrest-Tomlin steps); part 2: only R^T and L^T.
+  // nin >= 0 (count < 0): x is zero outside the rows list[0..nin), and list has room for m_ entries; the dense U^T
+  // loops then leave out steps that cannot change a value. Those would only divide zeros, whose sign may then differ:
+  // for callers that drop tiny values (btran(HVector&), add_rows).
+  bool btran_rows(double* x, Index* list, Index& count, int part = 0, Index nin = -1) const;
+  Index first_step(const Index* rows, Index count) const;
   bool use_hyper(Index count, double density) const;
   Index hyper_limit() const { return hyper_mode == 2 ? m_ : m_ / 5; }
-  void ftran_multi(HVector* const* vs, const double* dens, int k, bool keep_spike = true) const;
+  // count_only_mask: bit i set: vs[i]'s index list is not needed (see ftran(a, b, ..., b_count_only)).
+  void ftran_multi(HVector* const* vs, const double* dens, int k, bool keep_spike = true, int count_only_mask = 0) const;
+  // The dense U loop of the sparse steps of the fresh factorization (ucol_steps_, ucol_div_steps_), K vectors.
+  template <int K>
+  void ftran_dense_u(double* const* v, bool normalized, int site) const;
+  void build_sinks() const;
   void to_positions(HVector& v) const;    // row space -> position space (no-op if identity)
   void from_positions(HVector& v) const;  // position space -> row space
   // Symbolic reach for the hyper-sparse solves: see lu.cpp.
   bool reach(const Index* gmap, const Index* start, const Index* index, Index* list, Index& count, Index limit) const;
+  // Lower bounds of the closure sizes of reach()'s searches on the U graph of the ftran (rf_[0]) and on the L^T graph
+  // of the btran (rf_[1]): a spanning forest of the graph (par: a parent with an edge to the row, or -1; size: the
+  // rows of the row's subtree that it still reaches; tree: the root of its tree). Built by build_reach_forest() for
+  // the factorization once the failed searches it did not decide have cost about as much as a build (spent, in rows;
+  // again after Forrest-Tomlin updates took rows out of the U graph, kills), at once where the last factorization's
+  // forests paid (eager: saved >= cost); dropped by drop_reach_forests() (factorize, remove_rows). Rows added later
+  // are not in it (leaves of their own). Only the thread that factorized (rf_owner_) builds, reads or counts them:
+  // the solves are const and other threads may run them at the same time (the dual simplex's exact DSE weights);
+  // those count as before (same verdicts).
+  struct ReachForest {
+    bool built = false, eager = false;
+    long long spent = 0, saved = 0, cost = 0, decided = 0;
+    Index kills = 0;
+    std::vector<Index> par, size, tree;
+  };
+  mutable ReachForest rf_[2];
+  std::thread::id rf_owner_;
+  void drop_reach_forests();
+  bool build_reach_forest(ReachForest& F, const Index* gmap, const Index* start, const Index* index) const;
+  bool forest_over(const ReachForest& F, const Index* list, Index count, Index thr) const;
   bool ft_update(Index p, double alpha_p);
   bool step_in_dense(Index s) const { return dense_n_ > 0 && s >= dense_begin_ && s < dense_begin_ + dense_n_; }
   bool row_in_dense(Index r) const { return step_in_dense(orig_step_of_row_[r]); }
 
   Index m_ = 0;
+  // Steps of the fresh factorization (Forrest-Tomlin step t is m0_ + t); m_ differs once rows were
+  // added or removed.
+  Index m0_ = 0;
+  Index border_steps_ = 0;  // Forrest-Tomlin steps made by add_rows (not column replacements)
+  Index edits_ = 0;         // rows added or removed since the factorization
   // Pivot sequence (by step).
   std::vector<Index> piv_row_, piv_col_;
   std::vector<double> piv_val_;
@@ -143,6 +232,35 @@ class LuFactor {
   // Sparse steps with a nonempty U column / U row, and those without but with a pivot other than 1
   // (ascending; the dense loops skip all other steps).
   std::vector<Index> ucol_steps_, ucol_div_steps_, urow_steps_, urow_div_steps_;
+  // Node map of the hyper-sparse U search of the ftran: ustep_of_row_ without the sink steps (empty U column),
+  // which have no edges: -2 for a live sink with a pivot other than 1 (divided after the search's loop, the only
+  // work a sink needs), -1 for the other sinks and the rows that are no node of ustep_of_row_.
+  std::vector<Index> ucol_gmap_;
+  // Sink rows for the dense U loop, built by build_sinks() at the first dense ftran of a factorization (snk_built_)
+  // when the sinks hold most of U's entries, at least 1.6 per sink row (snk_use_). Internal steps: the steps of
+  // ucol_steps_, indexed by their place j there. Per internal step, the u_col_* positions of its entries in rows
+  // of internal steps (uci_pos_[uci_start_[j]..uci_start_[j+1])), and the number of its entries in sink rows
+  // (snk_cnt_). Per sink row with entries (snk_row_, by entry count 1, 2, 3, 4, more (snk_grp_), ascending
+  // within a group), its entries (internal step j, value) by descending j: the order in which the column loop
+  // applies them (snk_start_, snk_j_, snk_u_). snk_of_ucol_: u_col_* position -> its sink entry, or -1
+  // (Forrest-Tomlin zeroes U entries in place: ft_update zeroes the copies too).
+  mutable bool snk_built_ = false, snk_use_ = false;
+  mutable long long snk_total_ = 0;
+  mutable Index snk_grp_[6] = {};  // snk_row_ ranges of the rows with 1, 2, 3, 4 and more entries
+  mutable std::vector<Index> uci_start_, uci_pos_, snk_cnt_, snk_row_, snk_start_, snk_j_, snk_of_ucol_;
+  mutable std::vector<double> snk_u_;
+  // The same entries by columns (internal step j's at snk_c_start_[j]..), in the column's order; snk_c_of_e_:
+  // CSR entry -> its place here.
+  mutable std::vector<Index> snk_c_start_, snk_c_row_, snk_c_of_e_;
+  mutable std::vector<double> snk_c_u_;
+  // Per kind of solve (site: in ftran_multi's call with k vectors, which of them take the joint dense solve
+  // ((k - 1) * 8 + bit mask), or which one falls back from the hyper-sparse search (24 + (k - 1) * 3 + i)):
+  // whether its last solve with sink rows applied too few sink entries for the sweep. The next solve of that kind
+  // then runs the plain column loop, counting them (see ftran_dense_u). snk_paths_: solves by the sweep, the
+  // column copy and the counting column loop (for tests).
+  static constexpr int kSinkSites = 33;
+  mutable bool snk_low_[kSinkSites] = {};
+  mutable long long snk_paths_[3] = {};
   // Dense trailing block: steps [dense_begin_, dense_begin_ + dense_n_) factored
   // densely; column-major n x n with L multipliers below and U above the
   // diagonal (pivots in piv_val_). Their U rows hold no sparse entries; their U

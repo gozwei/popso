@@ -68,6 +68,10 @@ class SparseCholesky {
   double relax_zeros = 0.1;
   // Threads for the dense block products of large supernodes (1: sequential).
   int threads = 1;
+  // Dense block products on k blocks with packed columns, the updates applied by the threads that computed them,
+  // and the rows below a panel's diagonal block in groups of rows (the same factor bit for bit, faster on large
+  // supernodes): 1 on, 0 off, -1 the environment variable MILP_CHOL_PACK (T-0043; unset: off).
+  int pack = -1;
   // analyze() gives up (returns false, too_large() true) once the factor would have more
   // nonzeros than this (<= 0: no limit).
   long long nnz_limit = 0;
@@ -90,12 +94,26 @@ class SparseCholesky {
  private:
   // Returns false if stopped (stop flag or interrupt) part-way.
   bool factor_supernode(Index J, std::vector<Index>& relmap, std::vector<double>& work,
-                        std::vector<Index>& link_head, std::vector<Index>& link_next, std::vector<Index>& kpos);
+                        std::vector<Index>& link_head, std::vector<Index>& link_next, std::vector<Index>& kpos,
+                        std::vector<Index>& rowmap);
+  // MILP_CHOL_PACK: stop_requested() once per kCheckWork multiply-adds of work (counted with at least 1e3 per
+  // call), false in between.
+  static constexpr double kCheckWork = 2e7;
+  double check_work_ = 0.0;
+  bool stop_due(double work);
   // T = lower part of X X^T for X = rows [0, nr) x columns [0, kw) (leading dimension ld), only
   // the first nc columns of the product; split over the pool when large.
   // S: signs of the kw columns (null: all +1), T = X S X^T. Returns false if stopped part-way
   // (interruptible only: interrupt or deadline).
-  bool syrk_rows(const double* X, size_t ld, Index kw, Index nc, Index nr, double* T, size_t ldT, const double* S);
+  // rows_done (MILP_CHOL_PACK; null: none): called as rows_done(ctx, r0, r1) with each range of rows of T once they
+  // are computed, on the thread that computed them (the ranges are disjoint).
+  using RowsDone = void (*)(void* ctx, Index r0, Index r1);
+  bool syrk_rows(const double* X, size_t ld, Index kw, Index nc, Index nr, double* T, size_t ldT, const double* S,
+                 RowsDone rows_done = nullptr, void* ctx = nullptr);
+  // MILP_CHOL_PACK: the rows [ra, rz) of a panel of pw columns (P: its first column, leading dimension ld) whose
+  // diagonal block is factored: row r of column j minus P[r, k] * lmul[j * 32 + k] for k < j, then times
+  // scale[j] (the column loop's operations, in groups of rows; split over the pool when large).
+  void panel_rows_below(double* P, size_t ld, Index pw, Index ra, Index rz, const double* lmul, const double* scale);
   std::unique_ptr<WorkerPool> pool_;
 
   Index n_ = 0;

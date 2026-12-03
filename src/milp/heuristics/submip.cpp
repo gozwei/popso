@@ -27,8 +27,25 @@ double sub_knob(const char* name, double def) {
 
 }  // namespace
 
+namespace {
+std::atomic<const std::vector<double>*> g_debug_point{nullptr};
+}
+
+const std::vector<double>* sub_mip_debug_point(const std::vector<double>* x) { return g_debug_point.exchange(x); }
+
 bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std::vector<double>& ub, double cutoff,
                    const SubMipLimits& limits, std::vector<double>& sol) {
+  const std::vector<double>* dbg = g_debug_point.load();
+  Index dbg_int = 0, dbg_cont = 0;
+  double dbg_obj = 0.0;
+  if (dbg && static_cast<Index>(dbg->size()) == p.num_cols() && (dbg_obj = p.objective(*dbg)) < cutoff - 1e-9) {
+    for (Index j = 0; j < p.num_cols(); ++j) {
+      const double v = (*dbg)[j], t = 1e-6 * std::max(1.0, std::abs(v));
+      if (v < lb[j] - t || v > ub[j] + t) ++(p.is_int[j] ? dbg_int : dbg_cont);
+    }
+  } else {
+    dbg = nullptr;
+  }
   if (limits.fingerprint || limits.skip) {
     std::uint64_t h = 1469598103934665603ULL;  // FNV-1a over the integer columns' bounds
     for (Index j = 0; j < p.num_cols(); ++j) {
@@ -148,6 +165,14 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
   if (std::getenv("MILP_SUBMIP_DEBUG")) {
     std::fprintf(stderr, "sub-MIP: fixed %d/%d ints, status %s, nodes %lld, sol %d obj %.10g, %.2fs (presolve %.2fs)\n",
                  fixed, ints, to_string(r.status), r.nodes, r.has_solution, r.objective, timer.elapsed(), t_presolve);
+  }
+  if (dbg) {
+    char res[64] = "no point";
+    if (r.has_solution && r.objective < cutoff) std::snprintf(res, sizeof res, "point %.10g", r.objective);
+    std::fprintf(stderr, "DEBUG-SOL: %s: %d of %d integers fixed, the optimum (%.10g) is %s (%d integer, %d continuous "
+                 "bounds exclude it); %s, %s, %lld nodes, %lld LP iterations, %.2fs\n",
+                 limits.label ? limits.label : "sub-MIP", fixed, ints, dbg_obj, dbg_int + dbg_cont == 0 ? "inside" : "outside",
+                 dbg_int, dbg_cont, res, to_string(r.status), r.nodes, r.lp_iterations, timer.elapsed());
   }
   if (!r.has_solution || r.objective >= cutoff) return false;
   sol = std::move(r.x);
@@ -570,6 +595,65 @@ bool rins(const MipProblem& p, const double* lp_x, const std::vector<double>& in
     } else {
       rest.emplace_back(d, j);
     }
+  }
+  if (const std::vector<double>* dbg = g_debug_point.load(); dbg && static_cast<Index>(dbg->size()) == p.num_cols() &&
+                                                           p.objective(*dbg) < cutoff - 1e-9) {
+    // Diagnostics: the agreeing columns where the optimum differs from the incumbent ("wrong"), and where they
+    // are: in a row with a column left free (one step), or in a row with a column that is one step away.
+    const SparseMatrix rows = p.A.transpose();
+    std::vector<char> mark(p.num_cols(), 0);  // 1: free (disagreeing), 2: one step, 3: two steps
+    std::vector<Index> front;
+    for (const auto& [d, j] : rest) mark[j] = 1, front.push_back(j);
+    Index reach[2] = {0, 0};
+    for (int step = 0; step < 2; ++step) {
+      std::vector<Index> next;
+      for (Index j : front) {
+        for (Index t = p.A.begin(j); t < p.A.end(j); ++t) {
+          const Index i = p.A.index[t];
+          if (rows.end(i) - rows.begin(i) > 200) continue;  // a long row links everything
+          for (Index k = rows.begin(i); k < rows.end(i); ++k) {
+            const Index c = rows.index[k];
+            if (mark[c] || !p.is_int[c] || p.col_lb[c] == p.col_ub[c]) continue;
+            mark[c] = static_cast<char>(step + 2);
+            ++reach[step];
+            next.push_back(c);
+          }
+        }
+      }
+      front.swap(next);
+    }
+    Index wrong = 0, w1 = 0, w2 = 0, wrong_free = 0;
+    for (Index j : agree) {
+      if (std::abs((*dbg)[j] - incumbent[j]) <= 0.5) continue;
+      ++wrong;
+      w1 += mark[j] == 2;
+      w2 += mark[j] == 3;
+    }
+    for (const auto& [d, j] : rest) wrong_free += std::abs((*dbg)[j] - incumbent[j]) > 0.5;
+    if (limits.debug_redcost) {
+      // Where the wrong ones stand among the agreeing columns by |reduced cost| (the optimum's deviations from
+      // the LP point cost at most the gap in reduced costs): how many agreeing columns have one at most as
+      // large as the largest of a wrong one, and how many have none.
+      const std::vector<double>& d = *limits.debug_redcost;
+      double worst = 0.0;
+      Index zero = 0, wzero = 0;
+      for (Index j : agree) {
+        const bool w = std::abs((*dbg)[j] - incumbent[j]) > 0.5;
+        const double a = std::abs(d[j]);
+        zero += a <= 1e-9;
+        wzero += w && a <= 1e-9;
+        if (w) worst = std::max(worst, a);
+      }
+      Index below = 0;
+      for (Index j : agree) below += std::abs(d[j]) <= worst;
+      std::fprintf(stderr, "DEBUG-SOL: RINS reduced costs: %d of %zu agreeing columns have none (%d of the %d wrong ones); "
+                   "the wrong ones' largest is %.6g, %d agreeing columns are at or below it\n",
+                   zero, agree.size(), wzero, wrong, worst, below);
+    }
+    std::fprintf(stderr, "DEBUG-SOL: RINS fixings: %zu agree, %zu differ (the optimum differs from the incumbent in %d of "
+                 "them); of the agreeing ones the optimum differs in %d: %d one step from a differing column (%d agreeing "
+                 "columns are), %d two steps (%d are)\n",
+                 agree.size(), rest.size(), wrong_free, wrong, w1, reach[0], w2, reach[1]);
   }
   const Index want = static_cast<Index>(target_fixed * static_cast<double>(ints));
   if (fixed < want && !rest.empty()) {

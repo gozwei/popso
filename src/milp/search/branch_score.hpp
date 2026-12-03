@@ -70,6 +70,32 @@ inline void asymmetry_exponents(double inf_dn, double inf_up, double all_dn, dou
   else *a_dn = -eta * a;
 }
 
+// Strong-branching probe pair of one candidate. probe(dir) (dir -1 down, +1 up) solves that child's LP and returns its
+// gain (kInf: infeasible or cut off). Default: down, then up. With pair_stop (MILP_SB_PAIRSTOP=1) the side with fewer
+// pseudocost observations n_dn / n_up goes first (ties: down), and when its gain is infinite the other side is not
+// probed: a candidate with a cut-off child is branched on at once, whatever the other side gives, so that probe
+// would only be discarded (the other child solves the same LP). The skipped side's gain stays 0 (finite), so the
+// caller takes the one-side-cut-off path; when that child is infeasible too, its own LP prunes it.
+struct ProbePair {
+  double dn = 0.0, up = 0.0;
+  int skipped = 0;  // the direction not probed (-1 down, +1 up); 0: both probed
+};
+
+template <class Probe>
+ProbePair probe_pair(bool pair_stop, int n_dn, int n_up, Probe&& probe) {
+  ProbePair r;
+  if (pair_stop && n_up < n_dn) {
+    r.up = probe(1);
+    if (is_finite(r.up)) r.dn = probe(-1);
+    else r.skipped = -1;
+  } else {
+    r.dn = probe(-1);
+    if (pair_stop && !is_finite(r.dn)) r.skipped = 1;
+    else r.up = probe(1);
+  }
+  return r;
+}
+
 // Probabilistic lookahead: the gains of the candidates probed at one node.
 class LookaheadSample {
  public:

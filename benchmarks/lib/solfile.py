@@ -19,6 +19,7 @@ UNBOUNDED = "unbounded"
 INF_OR_UNBD = "inf_or_unbd"
 TIMELIMIT = "timelimit"
 MEMLIMIT = "memlimit"
+ITERLIMIT = "iterlimit"  # popso ITERATION_LIMIT: from the command line, its deterministic --work-limit
 UNKNOWN = "unknown"
 
 _STATUS_MAP = {
@@ -31,6 +32,7 @@ _STATUS_MAP = {
     "TIMELIMIT": TIMELIMIT,
     "MEMORY_LIMIT": MEMLIMIT,
     "MEM_LIMIT": MEMLIMIT,
+    "ITERATION_LIMIT": ITERLIMIT,
 }
 
 

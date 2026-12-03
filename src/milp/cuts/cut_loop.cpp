@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "milp/core/interrupt.hpp"
+#include "milp/core/work.hpp"
 
 namespace milp {
 
@@ -192,6 +193,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   // Gomory).
   const long long init_iters = iters0 - iters_start + std::max<long long>(0, opt.prior_iterations);
   const double initial_work = static_cast<double>(init_iters) * static_cast<double>(lp.num_rows() + n);
+  int cap_retries = 0;  // MILP_CUT_RETRY
   const long long resolve_cap =
       opt.resolve_work_min > 0.0
           ? static_cast<long long>(std::max(opt.resolve_work_min, opt.resolve_work_rel * std::max(static_cast<double>(lp.work()), initial_work)))
@@ -254,6 +256,12 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   if (opt.clique) seps.push_back(make_clique_separator());
   if (opt.implied_bound && !std::getenv("MILP_NO_IMPLBD")) seps.push_back(make_implied_bound_separator());
   if (opt.zerohalf && !std::getenv("MILP_NO_ZEROHALF")) seps.push_back(make_zerohalf_separator());
+  // MILP_RLT: 0 off; 2 with the limit at the end of the loop (below); any other value on.
+  static const int rlt_mode = [] {
+    const char* v = std::getenv("MILP_RLT");
+    return !v || !*v || *v == '0' ? 0 : std::atoi(v) == 2 ? 2 : 1;
+  }();
+  if (rlt_mode) seps.push_back(make_rlt_separator());
   if (!p.quad_rows.empty()) seps.push_back(make_quad_oa_separator());  // outer approximation of quadratic rows
   if (const char* only = std::getenv("MILP_ONLY_SEPA")) {
     // Diagnostics: keep only the named separators (comma list, e.g. "mir,implbd").
@@ -287,7 +295,11 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   }
 
   CutPoolOptions popt;
-  popt.max_cuts = opt.max_cuts_per_round > 0 ? opt.max_cuts_per_round : std::clamp<int>(n / 10, 50, 500);
+  // Cuts per round: a tenth of the columns, between 50 and MILP_CUT_CAP (default 500). buildingenergy (141835
+  // columns) finds 25000 violated single-row c-MIR cuts per round: with 500 its bound stands still for four
+  // rounds and the loop gives up at 33246.2; with 5000 two rounds reach 33273.1 (the private reference 33283.8).
+  static const int cut_cap = [] { const char* v = std::getenv("MILP_CUT_CAP"); return v ? std::max(50, std::atoi(v)) : 500; }();
+  popt.max_cuts = opt.max_cuts_per_round > 0 ? opt.max_cuts_per_round : std::clamp<int>(n / 10, 50, cut_cap);
   // Density limit: a quarter of the columns, but at least twice the longest problem row.
   Index max_row = 0;
   {
@@ -340,12 +352,13 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   // way when a full round would not fit below max_cut_rows. At the end of the loop (keep_age < 0) every
   // cut row with a basic logical leaves, also at zero slack (the LP optimum stays): aging leaves many
   // degenerate rows behind (mzzv11 with k = 10: 1926 cut rows instead of 579), and the tree's LPs keep
-  // the root's cut rows.
+  // the root's cut rows. With only set, just this loop's rows of that separator (Cut::origin) are considered.
   std::vector<int> row_age;  // per row_cuts: consecutive slack re-solves
-  auto remove_slack = [&](int keep_age, int round, int* age_hist) {
+  auto remove_slack = [&](int keep_age, int round, int* age_hist, const char* only = nullptr) {
     std::vector<Index> slack_rows;
     std::vector<char> slack(lp.num_rows(), 0);
     for (Index i = first_removable; i < lp.num_rows(); ++i) {
+      if (only && (i < r0 || std::strcmp(row_cuts[i - r0].origin, only) != 0)) continue;
       if (!lp.row_is_basic(i)) {
         if (i >= r0) row_age[i - r0] = 0;
         continue;
@@ -576,6 +589,73 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       if (p.is_int[j]) frac = std::abs(x[j] - std::round(x[j])) > itol;
     }
     if (!frac) break;
+    // MILP_CUT_DUMP=<round>:<file> (diagnostics): the problem with the cut rows of the LP at the start of that
+    // round, as a free MPS file (rows r<i>, cut rows cut<k>_<origin>, columns x<j>). Sub-MIPs run this loop
+    // too: MILP_CUT_DUMP_ROWS = the least number of problem rows of the loop that writes (the main root's).
+    static const Index dump_rows = [] { const char* v = std::getenv("MILP_CUT_DUMP_ROWS"); return v ? std::atoi(v) : 0; }();
+    if (static const char* dump = std::getenv("MILP_CUT_DUMP"); dump && std::atoi(dump) == round && m0 >= dump_rows) {
+      if (const char* file = std::strchr(dump, ':')) {
+        if (std::FILE* f = std::fopen(file + 1, "w")) {
+          std::fprintf(f, "NAME cutdump\nROWS\n N obj\n");
+          for (Index i = 0; i < m0; ++i) {
+            const bool lo = is_finite(p.row_lb[i]), up = is_finite(p.row_ub[i]);
+            std::fprintf(f, " %c r%d\n", lo && up && p.row_lb[i] == p.row_ub[i] ? 'E' : up ? 'L' : lo ? 'G' : 'N', i);
+          }
+          for (size_t k = 0; k < row_cuts.size(); ++k) std::fprintf(f, " L cut%zu_%s\n", k, row_cuts[k].origin);
+          std::vector<std::vector<std::pair<size_t, double>>> cut_cols(static_cast<size_t>(n));
+          for (size_t k = 0; k < row_cuts.size(); ++k) {
+            for (size_t t = 0; t < row_cuts[k].idx.size(); ++t) {
+              cut_cols[static_cast<size_t>(row_cuts[k].idx[t])].push_back({k, row_cuts[k].val[t]});
+            }
+          }
+          std::fprintf(f, "COLUMNS\n");
+          bool in_int = false;
+          for (Index j = 0; j < n; ++j) {
+            if ((p.is_int[j] != 0) != in_int) {
+              in_int = !in_int;
+              std::fprintf(f, " MARKER 'MARKER' '%s'\n", in_int ? "INTORG" : "INTEND");
+            }
+            std::fprintf(f, " x%d obj %.17g\n", j, p.cost[j]);
+            for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+              std::fprintf(f, " x%d r%d %.17g\n", j, p.A.index[k], p.A.value[k]);
+            }
+            for (const auto& [k, v] : cut_cols[static_cast<size_t>(j)]) {
+              std::fprintf(f, " x%d cut%zu_%s %.17g\n", j, k, row_cuts[k].origin, v);
+            }
+          }
+          if (in_int) std::fprintf(f, " MARKER 'MARKER' 'INTEND'\n");
+          std::fprintf(f, "RHS\n rhs obj %.17g\n", -p.offset);
+          for (Index i = 0; i < m0; ++i) {
+            const double v = is_finite(p.row_ub[i]) ? p.row_ub[i] : p.row_lb[i];
+            if (is_finite(v) && v != 0.0) std::fprintf(f, " rhs r%d %.17g\n", i, v);
+          }
+          for (size_t k = 0; k < row_cuts.size(); ++k) {
+            std::fprintf(f, " rhs cut%zu_%s %.17g\n", k, row_cuts[k].origin, row_cuts[k].rhs);
+          }
+          std::fprintf(f, "RANGES\n");
+          for (Index i = 0; i < m0; ++i) {
+            if (is_finite(p.row_lb[i]) && is_finite(p.row_ub[i]) && p.row_lb[i] < p.row_ub[i]) {
+              std::fprintf(f, " rng r%d %.17g\n", i, p.row_ub[i] - p.row_lb[i]);
+            }
+          }
+          std::fprintf(f, "BOUNDS\n");
+          for (Index j = 0; j < n; ++j) {
+            const double l = lp.var_lower(j), u = lp.var_upper(j);
+            if (!is_finite(l) && !is_finite(u)) {
+              std::fprintf(f, " FR bnd x%d\n", j);
+              continue;
+            }
+            if (is_finite(l)) std::fprintf(f, " LO bnd x%d %.17g\n", j, l);
+            else std::fprintf(f, " MI bnd x%d\n", j);
+            if (is_finite(u)) std::fprintf(f, " UP bnd x%d %.17g\n", j, u);
+            else if (p.is_int[j]) std::fprintf(f, " PL bnd x%d\n", j);
+          }
+          std::fprintf(f, "ENDATA\n");
+          std::fclose(f);
+          log.log(1, "  cut dump: round %d, %zu cut rows, LP objective %.10g -> %s\n", round, row_cuts.size(), obj, file + 1);
+        }
+      }
+    }
     const double round_work0 = loop_work;
     if (opt.flat_work_factor > 0.0 && !opt.sepa_work) {
       Index nfrac = 0;
@@ -588,6 +668,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     // degenerate LPs the solution otherwise cycles between alternative optima).
     SepaContext ctx{p, lp, x, m0, data, round, popt.max_nnz};
     ctx.threads = opt.threads;
+    ctx.row_cuts = &row_cuts, ctx.row_cuts_first = r0;
     // On dual degenerate LPs (cuts mostly move the solution between alternative optima, many cheap
     // rounds are typical) separators skip their expensive variants (c-MIR paths through integer
     // columns): neos-3381206-awhea's flat rounds are capped by time, and once its bound moves the
@@ -630,6 +711,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       sep_time[s] += round_sep_time[s];
       stats.sep_time += round_sep_time[s];
       raw[s] = static_cast<int>(cand.size());
+      work::add(seps[s]->work());
       if (opt.sepa_work) loop_work += static_cast<double>(seps[s]->work());
       for (Cut& c : cand) {
         c.sepa = static_cast<int>(s);
@@ -724,6 +806,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       lp.set_work_limit(outer_limit >= 0 ? std::min(outer_limit, lim) : lim);
     }
     const LpStatus st = solve();
+    const bool capped = resolve_cap > 0 && lp.work() - work_before >= resolve_cap;
     if (resolve_cap > 0) {
       lp.set_work_limit(outer_limit);
       log.log(2, "  cut round %d: re-solve work %.3g (cap %.3g)%s\n", round, static_cast<double>(lp.work() - work_before),
@@ -763,6 +846,17 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       lp.set_basis(basis_before);  // the optimal basis of the previous round (removing nonbasic rows breaks it)
       lp_optimal = solve() == LpStatus::Optimal;
       log.log(2, "  cut round %d: LP %s, round discarded\n", round, to_string(st));
+      // MILP_CUT_RETRY=1 (off): a round whose re-solve ran into the slow root's work cap is tried again with a
+      // fifth of its cuts (at least 25), twice at most, instead of ending the loop without it
+      // (neos-3656078-kumeu: 500 cuts in round 1 reach the cap and the root keeps its LP bound -15745; with 100
+      // per round 11 rounds pass and the bound is -14862).
+      static const bool retry = [] { const char* v = std::getenv("MILP_CUT_RETRY"); return v && *v && *v != '0'; }();
+      if (retry && capped && lp_optimal && cuts.size() > 50 && cap_retries < 2) {
+        ++cap_retries;
+        popt.max_cuts = std::max(25, static_cast<int>(cuts.size()) / 5);
+        log.log(2, "  the re-solve reached its cap: again with at most %d cuts per round\n", popt.max_cuts);
+        continue;
+      }
       break;
     }
     stats.rounds = round;
@@ -928,6 +1022,19 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
               "slack, %zu distinct cuts in the LP at some point, %zu in the dropped list\n", tr_added, tr_readded,
               tr_resep, tr_removed, seen_rows.size(), dropped.size());
     }
+  }
+  // MILP_RLT=2: when the loop moved the bound (its rows stay), the RLT rows with a basic logical leave now, also at
+  // zero slack, into the dropped list (the root loop's go to the node cut pool). The LP optimum stays, bound and
+  // point, so the root's heuristics see what MILP_RLT=1 gives them (supportcase7's gain is that path: 6 RLT rows,
+  // 54.5 -> 11.0 s); the tree's LPs keep only the RLT rows the vertex rests on. net12: RLT takes most of each
+  // round's cuts and leaves 1445 of the 1590 cut rows, 735 of them basic at zero slack; with them the node LPs
+  // take 2.7x the iterations (566 -> 1500 a node) and 120 s do not solve it; without them 118.9 s (off 110.0),
+  // while rahue keeps its root gain (bound 0 -> 2.05) and solves (78.7 s; MILP_RLT=1 60.1, off unsolved).
+  if (rlt_mode == 2 && lp_optimal && stats.rounds > 0 &&
+      stats.bound_after - stats.bound_before - fix_gain > 1e-6 * std::max(1.0, std::abs(stats.bound_before))) {
+    int hist[4] = {0, 0, 0, 0};
+    const size_t removed = remove_slack(-1, stats.rounds, hist, "rlt");
+    if (removed > 0) log.log(2, "  %zu RLT rows with basic logicals removed at the end of the loop\n", removed);
   }
   if (opt.cut_age > 0 && lp_optimal && stats.rounds > 0) {
     // Cut rows with basic logicals leave now: the tree's LPs keep only the cuts the root LP vertex rests on.

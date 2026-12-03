@@ -8,6 +8,7 @@
 
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
+#include "milp/lp/simplex.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/solver.hpp"
 
@@ -157,7 +158,11 @@ struct SearchOptions {
   // Stop (status IterationLimit) once the root's and the tree's LPs have done this much work (DualSimplex::work()
   // units, ~1 ns each; -1: none). Checked after each node; deterministic in a single-threaded search (the sub-MIPs).
   long long work_limit = -1;
-  int solution_limit = 0;          // stop (status Interrupted) after this many new incumbents (0: none)
+  // SolverParams::work_limit (solver.cpp, deterministic mode): stop (status IterationLimit) once the work count
+  // (core/work.hpp) of the thread running the search reaches this value (-1: none). Tested at the end of the root
+  // and at the deterministic search's round barriers. Copied into restarts; sub-MIPs start from fresh options.
+  long long work_stop = -1;
+  int solution_limit = 0;         // stop (status Interrupted) after this many new incumbents (0: none)
   // Enforce the memory limit on the resident size of the whole process too. Off in sub-MIPs:
   // the process includes the main search, so a sub-MIP's small limit was always exceeded and
   // every sub-MIP of a large problem stopped after 2 nodes (the main search checks RSS).
@@ -191,6 +196,16 @@ struct RestartDecision {
 };
 RestartDecision root_restart_decision(const SearchOptions& o, bool deterministic, Index ints, Index newly_fixed,
                                       double root_work, double root_time);
+
+// Prune evidence for the node cut pool (Search::pool_evidence re-solves a pruned node with the base rows
+// only). The base LP solves of a worker may use 5% of its node LP iterations plus a floor: 5000, or 200
+// with strict (MILP_POOL_EV_STRICT=1). The iteration limit of the next solve: -2 when the budget is spent
+// (no solve), -1 none (the default rule checks the budget before the solve only), else (strict) what is
+// left of the budget, at least 100.
+long long pool_evidence_limit(long long base_iters, long long node_iters, bool strict);
+// What a base LP solve says: 1 the prune needed the pool rows (the LP stays below the cutoff), 0 it did not
+// (infeasible, or the cutoff reached), -1 nothing (stopped early: iteration or time limit, numerical trouble).
+int pool_evidence_outcome(LpStatus st, double objective, double cutoff);
 
 MipResult branch_and_bound(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
                            const SearchOptions& opts = {});

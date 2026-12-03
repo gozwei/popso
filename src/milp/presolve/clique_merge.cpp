@@ -210,8 +210,13 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
   std::vector<Index> stamp(n, -1), last(n, -1), cnt(n, 0);
   std::vector<std::vector<Index>> ext(m);  // extension of packing row i
   std::vector<Index> cand, members;
-  for (Index i = 0; i < m && work < work_limit; ++i) {
+  Index skipped = 0;
+  for (Index i = 0; i < m; ++i) {
     if (!kind[i]) continue;
+    if (work >= work_limit) {
+      ++skipped;
+      continue;
+    }
     members.clear();
     for (Index k = R.begin(i); k < R.end(i); ++k) {
       if (!fixed_zero(p, R.index[k])) members.push_back(R.index[k]);
@@ -224,7 +229,10 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
       cost += s;
       if (best < 0 || s < best) best = s, k0 = j;
     }
-    if (work + cost > work_limit) continue;
+    if (work + cost > work_limit) {
+      ++skipped;
+      continue;
+    }
     work += cost;  // the full count's cost, also when the row ends early below: the budget binds as it always did
     // Candidates: neighbours of k0 outside the row; count how many members each one is adjacent to.
     for (Index j : members) stamp[j] = -2 - i;  // members are excluded
@@ -354,6 +362,7 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
     for (Index j : s) kept_of[j].push_back(i);
   }
   st.work = work;
+  st.skipped = skipped;
   for (Index i = 0; i < m; ++i) {
     if (removed[i]) {
       res.removed.push_back(i);

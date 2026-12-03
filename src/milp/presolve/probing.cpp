@@ -35,6 +35,7 @@ class Prober {
     for (Index i = 0; i < p.num_rows(); ++i) rs_[i].rlo = p.row_lb[i], rs_[i].rhi = p.row_ub[i];
     lift_ = opt.lift;
     idle_opt_ = opt.idle_frac;
+    lift_useful_ = opt.lift_useful;
     lift_dyadic_ = opt.lift_dyadic;
     max_conf_ = opt.max_conflicts;
     if (max_conf_ > 0) {
@@ -163,6 +164,7 @@ class Prober {
       ++res.probes;
       const long long work0 = work_;
       const size_t found = res.equiv.size();
+      bool new_lift = false;
       // x = 0: remember the resulting bounds of every changed column.
       start_touch();
       set_bounds(x, 0.0, 0.0);
@@ -187,7 +189,7 @@ class Prober {
         lift1_.clear();
         find_lifts(x, true, lift1_);
         for (const auto* v : {&lift0_, &lift1_}) {
-          for (const ProbingResult::Lift& l : *v) keep_lift(l, res);
+          for (const ProbingResult::Lift& l : *v) new_lift |= keep_lift(l, res);
         }
       }
       if (f0 && f1 && num_conf_ < max_conf_) {
@@ -230,7 +232,7 @@ class Prober {
           }
         }
         undo();
-        idle = !global.empty() || res.equiv.size() > found ? 0 : idle + work_ - work0;
+        idle = !global.empty() || res.equiv.size() > found || (lift_useful_ && new_lift) ? 0 : idle + work_ - work0;
         for (const Change& g : global) set_bounds(g.j, g.lb, g.ub);
         if (!global.empty() && !propagate()) {
           res.infeasible = true;
@@ -502,8 +504,8 @@ class Prober {
             m.add_conflict(a, b, &res);
             sync_conf.push_back({a, b});
           }
-          for (const ProbingResult::Lift& l : o.lifts) m.keep_lift(l, res);
           bool useful = false, changed = false, ok = true;
+          for (const ProbingResult::Lift& l : o.lifts) useful |= m.keep_lift(l, res) && opt.lift_useful;
           for (const ProbingResult::Equiv& e : o.equiv) {
             if (skip[e.y] || m.lb_[e.y] == m.ub_[e.y]) continue;
             res.equiv.push_back(e);
@@ -594,15 +596,17 @@ class Prober {
   }
 
   // Keeps l if it is the best lifting of its row so far (largest delta / max |a|; on ties no new entry).
-  void keep_lift(const ProbingResult::Lift& l, ProbingResult& res) {
+  // Returns whether the row had no lifting yet.
+  bool keep_lift(const ProbingResult::Lift& l, ProbingResult& res) {
     Index& b = best_[l.row];
     if (b < 0) {
       b = static_cast<Index>(res.lifts.size());
       res.lifts.push_back(l);
-      return;
+      return true;
     }
     const ProbingResult::Lift& o = res.lifts[b];
     if (l.score > o.score * (1.0 + 1e-9) || (l.score >= o.score * (1.0 - 1e-9) && o.fill && !l.fill)) res.lifts[b] = l;
+    return false;
   }
 
   void start_touch() {
@@ -1035,6 +1039,7 @@ class Prober {
   // candidates of the x = 0 / x = 1 probes, the index of each row's kept lifting in the result.
   bool lift_ = false, collect_ = false;
   double idle_opt_ = -1.0;  // ProbingOptions::idle_frac
+  bool lift_useful_ = false;  // ProbingOptions::lift_useful
   bool lift_dyadic_ = false;  // ProbingOptions::lift_dyadic
   int touch_id_ = 0;
   std::vector<Index> touched_, best_;

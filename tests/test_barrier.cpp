@@ -217,11 +217,11 @@ TEST(ipm_random_lps_match_simplex) {
   CHECK(optimal > 60);
 }
 
-TEST(crossover_basis_is_optimal_basis) {
-  // The crossover basis alone (before cleanup) must be a valid basis: m basic variables, and
-  // the simplex from it must agree with a cold solve.
-  std::mt19937 rng(77);
-  for (int t = 0; t < 30; ++t) {
+// The crossover basis alone (before cleanup) must be a valid basis: m basic variables, and the simplex
+// from it must agree with a cold solve.
+static void check_crossover_bases(unsigned seed, int cases) {
+  std::mt19937 rng(seed);
+  for (int t = 0; t < cases; ++t) {
     const Index m = 5 + static_cast<Index>(rng() % 30), n = 5 + static_cast<Index>(rng() % 40);
     Lp lp = random_lp(rng, m, n, 0.2);
     double ref;
@@ -244,6 +244,51 @@ TEST(crossover_basis_is_optimal_basis) {
     REQUIRE(s.solve(lo) == LpStatus::Optimal);
     CHECK(close(s.objective(), ref));
   }
+}
+
+TEST(crossover_basis_is_optimal_basis) { check_crossover_bases(77, 30); }
+
+// A crossover switch (T-0044): the bases stay valid and the barrier's objective matches the simplex's.
+static void check_crossover_switch() {
+  check_crossover_bases(77, 30);
+  check_crossover_bases(4401, 30);
+  std::mt19937 rng(4402);
+  int optimal = 0;
+  for (int t = 0; t < 60; ++t) {
+    const Index m = 1 + static_cast<Index>(rng() % 40), n = 1 + static_cast<Index>(rng() % 60);
+    Lp lp = random_lp(rng, m, n, 0.05 + 0.3 * (rng() % 100) / 100.0);
+    double ref;
+    if (simplex_solve(lp, &ref) != LpStatus::Optimal) continue;
+    ++optimal;
+    double obj;
+    BarrierStats bs;
+    CHECK(barrier(lp, &obj, &bs) == LpStatus::Optimal);
+    CHECK(close(obj, ref));
+  }
+  CHECK(optimal > 30);
+}
+
+TEST(crossover_carry_y_keeps_the_optimum) {
+  // MILP_XO_CARRY_Y=1: the second dual push continues from the first one's duals.
+  milp_test::ScopedEnv env("MILP_XO_CARRY_Y", "1");
+  check_crossover_switch();
+}
+
+TEST(crossover_drop_keeps_the_optimum) {
+  // MILP_XO_DROP=1: near-active variables go to their bound before the ranking (alone and with the carry).
+  milp_test::ScopedEnv env("MILP_XO_DROP", "1");
+  check_crossover_switch();
+  milp_test::ScopedEnv carry("MILP_XO_CARRY_Y", "1");
+  check_crossover_switch();
+}
+
+TEST(crossover_pivcheck_keeps_the_optimum) {
+  // MILP_XO_PIVCHECK=1: the dual push refuses pivots small against their column (alone and with the others).
+  milp_test::ScopedEnv env("MILP_XO_PIVCHECK", "1");
+  check_crossover_switch();
+  milp_test::ScopedEnv carry("MILP_XO_CARRY_Y", "1");
+  milp_test::ScopedEnv drop("MILP_XO_DROP", "1");
+  check_crossover_switch();
 }
 
 TEST(barrier_lp_method_on_benchmark_lps) {

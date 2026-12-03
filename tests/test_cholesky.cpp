@@ -228,6 +228,93 @@ TEST(cholesky_quasidefinite_signed_pivots) {
   }
 }
 
+namespace {
+
+// Block arrow matrix: nb dense diagonal blocks of w rows, each coupled to the last t rows (dense, density 1/2),
+// a dense trailing block; diagonally dominant with the diagonal negative in the blocks if negative (then
+// quasi-definite with the signs -1 for the blocks' columns, +1 for the trailing ones), else positive (SPD).
+SymMatrix block_arrow(std::mt19937& rng, Index nb, Index w, Index t, bool negative) {
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  SymMatrix M;
+  M.n = nb * w + t;
+  const Index n = M.n, tail = nb * w;
+  M.dense.assign(static_cast<size_t>(n) * n, 0.0);
+  auto set = [&](Index i, Index j, double v) {
+    M.dense[static_cast<size_t>(i) * n + j] = v;
+    M.dense[static_cast<size_t>(j) * n + i] = v;
+  };
+  for (Index b = 0; b < nb; ++b)
+    for (Index i = b * w; i < (b + 1) * w; ++i) {
+      for (Index j = b * w; j < i; ++j) set(i, j, u(rng));
+      for (Index j = tail; j < n; ++j)
+        if (rng() % 2) set(i, j, u(rng));
+    }
+  for (Index i = tail; i < n; ++i)
+    for (Index j = tail; j < i; ++j) set(i, j, u(rng));
+  for (Index i = 0; i < n; ++i) {
+    double s = 1.0;
+    for (Index j = 0; j < n; ++j) s += std::abs(M.dense[static_cast<size_t>(i) * n + j]);
+    M.dense[static_cast<size_t>(i) * n + i] = negative && i < tail ? -s : s;
+  }
+  to_lower_csc(M);
+  return M;
+}
+
+}  // namespace
+
+TEST(cholesky_packed_products_bitwise) {
+  // MILP_CHOL_PACK: the same factor bit for bit as without, for large supernodes (k blocks of 256, column groups
+  // of 512, partial column blocks), the descendant and the in-supernode products and their updates, the rows
+  // below the panels' diagonal blocks, signed pivots, dropped pivots (with and without dynamic regularization),
+  // one thread and four (row chunks).
+  std::mt19937 rng(43);
+  std::vector<SymMatrix> mats;
+  mats.push_back(random_spd(rng, 601, 40, 0.3, 1.0));  // one dense supernode: panel products up to k 576
+  mats.push_back(block_arrow(rng, 3, 147, 301, false));
+  mats.push_back(block_arrow(rng, 2, 283, 201, true));  // descendant products over two k blocks, signs
+  mats.push_back(random_spd(rng, 403, 150, 0.5, 0.0));  // rank 150: dropped pivots
+  mats.push_back(block_arrow(rng, 1, 270, 603, false));  // a descendant product of 603 columns: two groups
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  for (size_t mi = 0; mi < mats.size(); ++mi) {
+    const SymMatrix& M = mats[mi];
+    const Index n = M.n;
+    const bool semidefinite = mi == 3;
+    std::vector<int8_t> signs(static_cast<size_t>(n), 1);
+    if (mi == 2)
+      for (Index j = 0; j < 2 * 283; ++j) signs[j] = -1;
+    std::vector<Index> ident(static_cast<size_t>(n));
+    for (Index i = 0; i < n; ++i) ident[i] = i;
+    std::vector<double> b(static_cast<size_t>(n));
+    for (auto& v : b) v = u(rng);
+    for (int ordering = 0; ordering < 2; ++ordering)
+      for (int threads : {1, 4})
+        for (double dynamic_reg : {0.0, 1e-10}) {
+          if (dynamic_reg > 0.0 && !semidefinite) continue;
+          std::vector<double> x[2];
+          Index dropped[2] = {};
+          for (int pack = 0; pack < 2; ++pack) {
+            SparseCholesky ch;
+            ch.threads = threads;
+            ch.pack = pack;
+            ch.dynamic_reg = dynamic_reg;
+            REQUIRE(ch.analyze(n, M.start, M.index, ordering ? &ident : nullptr, mi == 2 ? &signs : nullptr));
+            REQUIRE(ch.factorize(M.value));
+            dropped[pack] = ch.num_dropped();
+            x[pack] = b;
+            ch.solve(x[pack]);
+            if (!semidefinite) CHECK(residual(M, x[pack], b) < 1e-9);
+          }
+          if (semidefinite) {
+            CHECK(dropped[0] > 0);
+          } else {
+            CHECK(dropped[0] == 0);
+          }
+          CHECK(dropped[1] == dropped[0]);
+          CHECK(x[1] == x[0]);
+        }
+  }
+}
+
 TEST(amd_grid_reduces_fill) {
   // 2D grid Laplacian (5-point stencil), 30 x 30: AMD fill is far below the natural ordering's.
   const Index g = 30, n = g * g;

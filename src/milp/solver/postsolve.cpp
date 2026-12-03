@@ -22,7 +22,13 @@ bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, st
     DualSimplex lp;
     lp.load(p.A, p.cost, lb, ub, p.row_lb, p.row_ub);
     LpOptions opt;
-    opt.perturb = false;
+    // With the cost perturbation, as every other LP solve (MILP_POLISH_PERTURB=0: without, as before). The
+    // solve starts from the slack basis, and unperturbed that is slow on a degenerate LP with many continuous
+    // columns: neos-3656078-kumeu's root relaxation as an LP (10590 rows), a vertex 2.4e-3 off after
+    // postsolve, 11.5 s for each of the two repair LPs against 1.4 s and 2.4 s (the first solve takes 1.4 s).
+    // The primal tolerance is the solve's own either way.
+    static const bool kPerturb = [] { const char* v = std::getenv("MILP_POLISH_PERTURB"); return !(v && v[0] == '0'); }();
+    opt.perturb = kPerturb;
     opt.tol.primal_feas = primal_tol;
     opt.time_limit = std::max(1.0, time_limit - timer.elapsed());
     if (lp.solve(opt) != LpStatus::Optimal) return false;

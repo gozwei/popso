@@ -1,5 +1,66 @@
 # Changelog
 
+## Unreleased
+
+## v0.14.0 — 2026-12-03
+
+A faster LP engine and two fixes for slow finishes. Apart from the snap of round-off values and the repair LPs,
+the search makes the same choices as in v0.13.0: the same runs give the same node and iteration counts. Side by side
+with v0.13.1 (120 s, 4 threads): 291 of 720 runs solved against 286 and 2% less time on the MIPLIB 2017 benchmark set
+(90% interval 1-3%), 189 of 189 against 187 and 10% less on the 63-instance development set (7-14%). Over three
+seeds the benchmark set is at 98, 97 and 96 solved (47.5, 46.7, 47.6 s). No wrong answer in any run.
+
+- **Fixed: the search went on for an objective a rounding error from the optimum.** When an accepted
+  solution has cost columns within a rounding error of their better bound (1e-16 to 1e-11 next to a bound of
+  exactly 0), they are now put onto that bound. Before, the objective stayed slightly off (1.1e-8 on cbs-cta)
+  and the search kept going until it had proved an exact value: cbs-cta 3.2 s -> 0.5 s. In a screen with
+  and without it: 283 runs solved against 278, no wrong answer, time level. `MILP_INC_SNAP=0` switches it off.
+- **Fixed: slow repair of a postsolved solution.** When the solution mapped back to the original model misses
+  a row by slightly more than the tolerance, the solver repairs it with an LP over the continuous columns.
+  That LP now runs with the cost perturbation of the ordinary LP solves: on a degenerate model of 10,590 rows,
+  each of the two repair LPs took 11.5 s before and takes 1.4 s and 2.4 s now. `MILP_POLISH_PERTURB=0` switches
+  it off.
+- **Fixed: deterministic mode (`--deterministic`) holds the time limit.** Fixed-integer re-solves of
+  near-feasible points and the root fix-propagate-repair heuristic no longer run past it (dano3_5 with a
+  60 s limit ended at 86-103 s, now at about 60.6 s). `MILP_DET_DEADLINE=0` restores the old behaviour.
+- **Faster dual simplex pricing.** The choice of the leaving row keeps the largest score of each block of 64
+  candidates and recomputes only the blocks that changed, instead of scoring every infeasible row at every
+  iteration. Same rows are chosen as before. Two root LPs, one thread: 6.5 s -> 4.7 s and 3.1 s -> 2.1 s.
+- **Cheaper pivot row in the dual simplex.** On LPs with long columns, the dot products that make up the pivot
+  row run four columns side by side, and building the row from sparse rows no longer branches on entries it
+  meets for the first time. Every value is the same as before, to the last bit. Time per iteration on the
+  relaxations of square41 and square47 down 34%, on s100 down 6%.
+- **Faster LU factorization.** The pivot search skips columns that cannot supply a stable pivot until they
+  change, and entries that cannot beat the best one so far; same pivots as before. Root LP of
+  irish-electricity 30.2 s -> 25.6 s, neos-3988577-wolgan 60.1 s -> 55.3 s. Setting up a factorization no
+  longer makes a second copy of the basis.
+- **Faster LU solves on tall LPs.** In the dual simplex the solve with the upper triangular factor handles
+  the rows that only collect entries (on a tall LP's basis, the slack rows, which hold nearly all of the
+  factor) row by row instead of scattering into them column by column. The solve for the steepest-edge
+  weights also only counts its nonzeros instead of listing them. The values are bit for bit the same and so
+  are the iterations. Time per dual simplex iteration on a root LP, one thread: supportcase10 -12%,
+  ns1760995 -12%, opm2-z10-s4 -15%.
+- **Less bookkeeping per dual simplex iteration.** The ratio test no longer branches on every entry of the
+  pivot row, the steepest-edge update reuses a sum the pivot row already computes, and the bounds the pricing
+  reads lie together. The values are bit for bit the same and so are the iterations and the search. Time per
+  node of the tree search after the root, one thread, ten MIPLIB instances: -5.4% (geomean; from -1.5% on
+  swath1 and -2.5% on mc11 to -10% on air05 and dano3_5).
+- **Cheaper LU refactorization in the tree's LPs.** Setting up a factorization, its triangular part, the
+  sparse and dense kernel and the copies built afterwards do less work: no clearing of arrays the size of the
+  basis, a column singleton's row found without a scan, and fewer passes. The factor is bit for bit the same, and
+  so are the iterations and the search. In the tree's LPs, one thread, the factorization takes 25-29% less time
+  on four MIPLIB instances. Time per node of the tree search after the root, one thread, ten MIPLIB instances:
+  -2.6% (geomean; from -0.4% on swath1 to -4.2% on mc11).
+- **Cheaper LU solves on node LPs.** The hypersparse solves often first count how far a vector's nonzeros
+  spread and then find it too far for that path; a bound kept per factorization now settles most of those
+  cases without the count. The solve for a steepest-edge weight visits only the steps of the upper
+  triangular factor its vector reaches. The values are bit for bit the same and so are the iterations and
+  the search. Time per node of the tree search after the root, one thread, ten MIPLIB instances: -1.1%
+  (geomean; mc11 -2.9%, beasleyC3 -2.8%).
+- **Cut rows added and removed in place.** The tree's LPs append new cut rows to the column-wise matrix and
+  filter removed ones out, instead of rebuilding it at each change. Same results; on swath3 the share of the
+  tree's time spent there went from 4.8% to 2.5%.
+
 ## v0.13.1 — 2026-12-02
 
 A fix for a wrong answer, nothing else: v0.13.0 plus this fix. Upgrading is recommended.

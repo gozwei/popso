@@ -4,7 +4,8 @@ build-*/
 __pycache__/
 *.pyc
 .DS_Store
-benchmarks/miplib/
+benchmarks/miplib/*
+!benchmarks/miplib/solu_corrections.txt
 benchmarks/qplib/
 benchmarks/cblib/
 benchmarks/starts/

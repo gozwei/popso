@@ -26,8 +26,14 @@ struct ImpliedIntStats {
 // p.implied_int count as implied integers. bound_tol: a finite bound within this distance of an
 // integer counts as integral for the dual rule (the caller snaps it). The dual rule is skipped
 // when `dual` is false, for quadratic objectives and with logical implications.
+// one_sided (1: on, 0: off, -1: MILP_IMPLINT_ONESIDED, default off): the one-sided dual rule. x_j with cost >= 0
+// and an integral (or no) lower bound, such that every row side bounding it from below has only integer-like
+// other columns, integral a_k / a_j and an integral side / a_j: any feasible point can lower x_j to its bound or
+// to the first such side, an integer, without leaving a row or worsening the objective; the sides bounding it
+// from above put no condition (net12: z >= b1 + b2 + b3 - 1 with z in capacity rows next to other z).
+// Likewise upwards for cost <= 0.
 std::vector<char> detect_implied_integers(const MipProblem& p, bool dual = true, double bound_tol = 1e-9,
-                                          ImpliedIntStats* stats = nullptr);
+                                          ImpliedIntStats* stats = nullptr, int one_sided = -1);
 
 // Detects implied integers of p (keeping its existing flags), rounds their finite bounds to integers
 // (snapping bounds within 1e-6 of an integer; a flag whose rounded bounds would cross is dropped)

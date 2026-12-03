@@ -1088,6 +1088,10 @@ void print_coverage(const char* name) {
               g_stats.probing_fixed, g_stats.probing_bounds, g_stats.probing_equivs, g_stats.probing_lifts,
               g_stats.clique_extended, g_stats.clique_dominated, g_stats.clique_fixed, g_stats.sparsify_rows,
               g_stats.dual_aggregations, g_stats.int_divisors);
+  if (g_stats.nested_coef > 0 || g_stats.nested_rows > 0) {  // MILP_PRESOLVE_NESTED_COEF set for a fuzz run
+    std::printf("  %s nested step: %lld coefficients, %lld rows removed (%lld after the loop)\n", name, g_stats.nested_coef,
+                g_stats.nested_rows, g_stats.nested_late);
+  }
   if (g_numeric > 0) std::printf("  %s: %d cases skipped (numerical trouble)\n", name, g_numeric);
   if (g_tolerance > 0) std::printf("  %s: %d cases with a tolerance-level objective difference\n", name, g_tolerance);
   g_tolerance = 0;
@@ -1098,7 +1102,50 @@ void print_coverage(const char* name) {
 // Solves m with and without presolve (presolve + reduced solve + postsolve, without the solver's safety fallback)
 // and checks that both agree. Returns the status without presolve (NodeLimit if skipped). sparsify: 0 / 1 off / on,
 // -1 off in a third of the cases. base: the presolve options before those variations (default: the defaults).
+// Violation allowed in the postsolved point: g_viol_tol absolute, plus g_viol_rel times the row's magnitude
+// sum |a_ij x_j| for rows (models with data of the order 1e4 set it, see the time-window test).
+double g_viol_tol = 1e-6;
+double g_viol_rel = 0.0;
+
+// Maximum violation of x in m, rows measured as violation - g_viol_rel * sum |a_ij x_j|.
+double scaled_violation(const Model& m, const std::vector<double>& x) {
+  const Model::Violation v = m.violation(x);
+  if (g_viol_rel == 0.0) return v.max();
+  std::vector<double> mag(m.num_rows(), 0.0);
+  for (Index j = 0; j < m.num_cols(); ++j) {
+    for (Index p = m.A.begin(j); p < m.A.end(j); ++p) mag[m.A.index[p]] += std::abs(m.A.value[p] * x[j]);
+  }
+  const std::vector<double> act = m.row_activity(x);
+  double row = 0.0;
+  for (Index i = 0; i < m.num_rows(); ++i) {
+    row = std::max(row, std::max(m.row_lb[i] - act[i], act[i] - m.row_ub[i]) - g_viol_rel * mag[i]);
+  }
+  return std::max({v.bound, v.integrality, v.logical, row});
+}
+
+void set_presolve_env(const char* name, const char* value);
+
+// With the nested step on (MILP_PRESOLVE_NESTED_COEF with bit 1 or 2), its deferred row removal (bit 4) is flipped
+// in half of the cases (both arms are reached by a fuzz run with the switch set); the value is put back at the end.
+struct NestedDeferMix {
+  std::string saved;
+  bool active = false;
+  explicit NestedDeferMix(int it) {
+    const char* v = std::getenv("MILP_PRESOLVE_NESTED_COEF");
+    if (!v || (std::atoi(v) & 3) == 0 || (it / 5) % 2 == 0) return;
+    saved = v;
+    active = true;
+    set_presolve_env("MILP_PRESOLVE_NESTED_COEF", std::to_string(std::atoi(v) ^ 4).c_str());
+  }
+  ~NestedDeferMix() {
+    if (active) set_presolve_env("MILP_PRESOLVE_NESTED_COEF", saved.c_str());
+  }
+  NestedDeferMix(const NestedDeferMix&) = delete;
+  NestedDeferMix& operator=(const NestedDeferMix&) = delete;
+};
+
 Status compare_with_presolve(const Model& m, int it, int sparsify = -1, const PresolveOptions* base = nullptr) {
+  const NestedDeferMix nested_mix(it);
   SolverParams params;
   params.verbosity = 0;
   params.threads = 1;
@@ -1140,6 +1187,13 @@ Status compare_with_presolve(const Model& m, int it, int sparsify = -1, const Pr
   g_stats.clique_extended += pre.stats().clique_extended;
   g_stats.clique_dominated += pre.stats().clique_dominated;
   g_stats.clique_fixed += pre.stats().clique_fixed;
+  g_stats.clique_coef += pre.stats().clique_coef;
+  g_stats.nested_coef += pre.stats().nested_coef;
+  g_stats.nested_rows += pre.stats().nested_rows;
+  g_stats.nested_late += pre.stats().nested_late;
+  g_stats.cont_round += pre.stats().cont_round;
+  g_stats.cover_round += pre.stats().cover_round;
+  g_stats.dual_eq += pre.stats().dual_eq;
   if (ps == PresolveStatus::Infeasible) {
     b.status = Status::Infeasible;
   } else if (ps == PresolveStatus::Unbounded) {
@@ -1177,8 +1231,8 @@ Status compare_with_presolve(const Model& m, int it, int sparsify = -1, const Pr
     REQUIRE(b.has_solution);
     const double tol = (near_obj ? 1e-4 : 2e-6) * std::max(1.0, std::abs(a.objective));  // see same_obj
     if (!CHECK_NEAR(a.objective, b.objective, tol)) std::fprintf(stderr, "  case %d: objective mismatch\n", it);
-    const auto v = m.violation(b.x);
-    if (!CHECK(v.max() <= 1e-6)) std::fprintf(stderr, "  case %d: violation %g\n", it, v.max());
+    const double v = scaled_violation(m, b.x);
+    if (!CHECK(v <= g_viol_tol)) std::fprintf(stderr, "  case %d: violation %g (scaled)\n", it, v);
     // The full pipeline (with its fallback) must agree as well.
     params.presolve = true;
     const SolveResult c = solve(m, params);
@@ -2744,6 +2798,336 @@ TEST(presolve_random_lifting_milps_match_no_presolve) {
   print_coverage("lifting");
   CHECK(optimal > iters / 2);
   CHECK(lifts > iters / 10);
+}
+
+namespace {
+
+// Covering models for the opt-in coefficient steps (MILP_PRESOLVE_CLIQUE_COEF, _NESTED_COEF, _CONT_ROUND): binaries
+// and integers in [0, 2], set-packing rows, covering rows y + sum a x >= b with a bounded continuous y, covering
+// rows inside them (sum_S w x >= d), pairs z <= x1 + x2, x1 + x2 <= 3 z beside a set-packing row of x1 and x2, and
+// rows y + g sum x >= g with y below g.
+Model random_covering_model(std::mt19937& rng) {
+  auto uni = [&](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<unsigned>(hi - lo + 1)); };
+  ModelBuilder b;
+  std::vector<Index> x, y;
+  for (int j = uni(6, 13); j > 0; --j) {
+    const bool gen = uni(0, 5) == 0;
+    x.push_back(b.add_col("x" + std::to_string(j), uni(1, 9), 0, gen ? 2 : 1, gen ? VarType::Integer : VarType::Binary));
+  }
+  for (int j = uni(1, 3); j > 0; --j) y.push_back(b.add_col("y" + std::to_string(j), uni(1, 4), 0, uni(1, 30), VarType::Continuous));
+  auto pick = [&](const std::vector<Index>& v) { return v[uni(0, static_cast<int>(v.size()) - 1)]; };
+  int r = 0;
+  auto row = [&](double lo, double hi, const std::vector<std::pair<Index, double>>& c) {
+    const Index i = b.add_row("r" + std::to_string(r++), lo, hi);
+    std::vector<Index> seen;
+    for (const auto& [j, v] : c) {
+      if (std::find(seen.begin(), seen.end(), j) != seen.end()) continue;
+      seen.push_back(j);
+      b.add_coef(i, j, v);
+    }
+  };
+  for (int i = uni(3, 8); i > 0; --i) {
+    const int kind = uni(0, 9);
+    std::vector<std::pair<Index, double>> c;
+    if (kind >= 8) {  // sum_S x <= n z beside a capacity row over S (the bound on a row's positive part)
+      std::vector<Index> sup;
+      for (int k = uni(3, 8); k > 0; --k) {
+        const Index j = pick(x);
+        if (std::find(sup.begin(), sup.end(), j) == sup.end()) sup.push_back(j);
+      }
+      const Index z = pick(x);
+      if (std::find(sup.begin(), sup.end(), z) != sup.end() || sup.size() < 2) continue;
+      const bool weighted = uni(0, 2) == 0;
+      double tot = 0.0;
+      for (Index j : sup) {
+        const double a = weighted ? uni(1, 9) : 1.0;
+        c.push_back({j, a});
+        tot += a;
+      }
+      c.push_back({z, -tot});
+      if (uni(0, 3) == 0) c.push_back({pick(y), 1.0});
+      row(-kInf, 0.0, c);
+      // The capacity row: over S and sometimes a few more columns, the side a number or a multiple of z, written
+      // as <= or as >=, sometimes as an equation with a continuous load.
+      std::vector<std::pair<Index, double>> cap;
+      double wtot = 0.0;
+      for (Index j : sup) {
+        if (uni(0, 5) == 0) continue;
+        const double w = uni(1, 12);
+        cap.push_back({j, w});
+        wtot += w;
+      }
+      for (int k = uni(0, 2); k > 0; --k) cap.push_back({pick(x), static_cast<double>(uni(1, 6))});
+      const double side = std::max(1.0, std::floor(wtot * uni(2, 8) / 10.0));
+      const int form = uni(0, 4);
+      if (form == 0) {
+        row(-kInf, side, cap);
+      } else if (form == 1) {
+        for (auto& e : cap) e.second = -e.second;
+        row(-side, kInf, cap);
+      } else if (form == 2) {
+        cap.push_back({z, -side});
+        row(-kInf, 0.0, cap);
+      } else if (form == 3) {
+        cap.push_back({pick(y), -1.0});  // the load: a continuous column with an upper bound
+        row(0.0, 0.0, cap);
+      } else {
+        row(std::floor(side / 2.0), side, cap);
+      }
+    } else if (kind >= 6) {  // a covering or knapsack row over binaries with few coefficient values (the rounding step)
+      const int nv = uni(2, 5);
+      std::vector<double> vals;
+      const int g = uni(1, 4);
+      for (int k = 0; k < nv; ++k) vals.push_back(g * uni(1, 4) + (uni(0, 2) ? 0 : uni(0, g)));
+      double tot = 0.0;
+      for (int k = uni(3, 9); k > 0; --k) {
+        const Index j = pick(x);
+        const double a = vals[uni(0, nv - 1)];
+        bool dup = false;
+        for (const auto& e : c) dup = dup || e.first == j;
+        if (dup) continue;
+        c.push_back({j, a});
+        tot += a;
+      }
+      const double side = std::max(1.0, std::floor(tot * uni(2, 8) / 10.0));
+      const int form = uni(0, 3);
+      if (form == 0) {
+        row(side, kInf, c);
+      } else if (form == 1) {
+        for (auto& e : c) e.second = -e.second;
+        row(-kInf, -side, c);
+      } else if (form == 2) {
+        row(-kInf, side, c);  // knapsack
+      } else {
+        for (auto& e : c) e.second = -e.second;
+        row(-side, kInf, c);  // knapsack written as >=
+      }
+    } else if (kind == 0) {  // set packing
+      for (int k = uni(2, 5); k > 0; --k) c.push_back({pick(x), 1.0});
+      row(-kInf, 1.0, c);
+    } else if (kind <= 2) {  // a covering row and one or two rows inside it
+      std::vector<Index> sup;
+      for (int k = uni(3, 8); k > 0; --k) {
+        const Index j = pick(x);
+        if (std::find(sup.begin(), sup.end(), j) == sup.end()) sup.push_back(j);
+      }
+      const double a1 = uni(2, 30), a2 = uni(0, 1) ? a1 : a1 + uni(1, 12);
+      double tot = 0.0;
+      for (Index j : sup) {
+        const double a = uni(0, 1) ? a1 : a2;
+        c.push_back({j, a});
+        tot += a;
+      }
+      if (uni(0, 2)) c.push_back({pick(y), 1.0});
+      const bool le = uni(0, 5) == 0;  // sometimes the same row written as <=
+      const double side = std::floor(tot * uni(2, 8) / 10.0);
+      if (le) {
+        for (auto& e : c) e.second = -e.second;
+        row(-kInf, -side, c);
+      } else {
+        row(side, kInf, c);
+      }
+      for (int q = uni(1, 2); q > 0; --q) {
+        std::vector<std::pair<Index, double>> in;
+        for (Index j : sup) {
+          if (uni(0, 3)) in.push_back({j, static_cast<double>(uni(0, 3) ? 1 : 2)});
+        }
+        if (in.size() < 2) continue;
+        const double d = uni(1, 3);
+        const int form = uni(0, 5);
+        if (form == 0) {
+          for (auto& e : in) e.second = -e.second;
+          row(-kInf, -d, in);
+        } else if (form == 1) {
+          row(d, d + uni(0, 2), in);
+        } else {
+          row(d, kInf, in);
+        }
+      }
+    } else if (kind == 3) {  // z <= x1 + x2, x1 + x2 <= 3 z, with a set-packing row of x1 and x2
+      const Index z = pick(x), x1 = pick(x), x2 = pick(x);
+      if (z == x1 || z == x2 || x1 == x2) continue;
+      row(-kInf, 0.0, {{z, 1.0}, {x1, -1.0}, {x2, -1.0}});
+      row(-kInf, 0.0, {{x1, 1.0}, {x2, 1.0}, {z, -static_cast<double>(uni(2, 4))}});
+      c = {{x1, 1.0}, {x2, 1.0}};
+      for (int k = uni(0, 2); k > 0; --k) c.push_back({pick(x), 1.0});
+      if (uni(0, 3)) row(-kInf, 1.0, c);
+    } else if (kind == 4) {  // y + g sum x >= g
+      const double g = uni(2, 40);
+      for (int k = uni(2, 5); k > 0; --k) c.push_back({pick(x), g});
+      c.push_back({pick(y), static_cast<double>(uni(1, 2))});
+      row(g * uni(1, 2), kInf, c);
+    } else {  // a knapsack
+      double tot = 0.0;
+      for (int k = uni(2, 6); k > 0; --k) {
+        const double a = uni(1, 9);
+        c.push_back({pick(x), a});
+        tot += a;
+      }
+      row(-kInf, std::floor(tot * uni(4, 8) / 10.0), c);
+    }
+  }
+  if (uni(0, 3) == 0) b.model().sense = ObjSense::Maximize;
+  return b.build();
+}
+
+void set_presolve_env(const char* name, const char* value) {
+#ifdef _WIN32
+  _putenv_s(name, value ? value : "");
+#else
+  if (value) setenv(name, value, 1);
+  else unsetenv(name);
+#endif
+}
+
+}  // namespace
+
+namespace {
+
+// Time-window models with non-integer data (the shape of drayage-*): continuous times t_i in [e_i, l_i], arc
+// binaries with big-M precedence rows t_j - t_i - M b >= d - M, covering rows over the arcs, costs on the arcs and
+// none (or little) on the times. Bounds and row sides that agree to rounding error only come out of the
+// propagation and the coefficient steps here.
+Model random_timewindow_model(std::mt19937& rng) {
+  auto uni = [&](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<unsigned>(hi - lo + 1)); };
+  ModelBuilder b;
+  const int n = uni(3, 5);
+  std::vector<Index> t;
+  std::vector<double> e, l;
+  for (int i = 0; i < n; ++i) {
+    e.push_back(1000.0 * uni(1, 15) + (uni(0, 2) ? 0.0 : 947.0));
+    l.push_back(e.back() + 1000.0 * uni(2, 8));
+    t.push_back(b.add_col("t" + std::to_string(i), uni(0, 3) ? 0.0 : 0.001 * uni(1, 5), e.back(), uni(0, 4) ? l.back() : kInf));
+  }
+  int r = 0;
+  std::vector<std::vector<Index>> out(n), in(n);
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j < n; ++j) {
+      if (i == j || uni(0, 2) == 0) continue;
+      const Index a = b.add_col("b" + std::to_string(i) + "_" + std::to_string(j), 10.0 * uni(1, 30) + 0.37 * uni(0, 9), 0.0, 1.0, VarType::Binary);
+      out[i].push_back(a), in[j].push_back(a);
+      // No ties and no near-ties: with a coefficient of 60000 a binary at 6e-7 (inside the integrality
+      // tolerance) gives 0.04 of slack, and the solve without presolve then takes an arc that the true model
+      // forbids (seen with margins of 0 and of 0.01). The windows are multiples of 1000 (some + 947) and the
+      // offsets below keep every margin at least 3.5 away from 0.
+      const double big = 60000.0, d = 1000.0 * uni(1, 6) + 13.0291900635 * uni(0, 3) + 3.5;
+      const Index row = b.add_row("p" + std::to_string(r++), d - big, kInf);
+      b.add_coef(row, t[j], 1.0), b.add_coef(row, t[i], -1.0), b.add_coef(row, a, -big);
+      if (uni(0, 3) == 0) {  // a second binary in the row, as in drayage (a vehicle type)
+        const Index v = b.add_col("v" + std::to_string(r), 5.0 * uni(0, 9), 0.0, 1.0, VarType::Binary);
+        b.add_coef(row, v, 13013.0 + 0.5 * uni(0, 3));
+      }
+    }
+  }
+  for (int i = 0; i < n; ++i) {
+    if (!out[i].empty() && uni(0, 2)) {
+      const Index row = b.add_row("o" + std::to_string(r++), 1.0, uni(0, 1) ? 1.0 : kInf);
+      for (Index a : out[i]) b.add_coef(row, a, 1.0);
+    }
+    if (!in[i].empty() && uni(0, 2) == 0) {
+      const Index row = b.add_row("i" + std::to_string(r++), -kInf, 1.0);
+      for (Index a : in[i]) b.add_coef(row, a, 1.0);
+    }
+  }
+  b.model().sense = ObjSense::Minimize;
+  return b.build();
+}
+
+}  // namespace
+
+// The dual-equation step on time-window models with non-integer data, on in half of the cases.
+TEST(presolve_random_timewindow_milps_match_no_presolve) {
+  const char* v = std::getenv("MILP_PRESOLVE_DUAL_EQ");
+  const std::string saved = v ? v : "";
+  const bool had = v != nullptr;
+  std::mt19937 rng(fuzz_seed(77123u));
+  const int iters = fuzz_iters(2000);
+  int optimal = 0;
+  const long long d0 = g_stats.dual_eq;
+  // Times of the order 1e4, coefficients 6e4: rows of magnitude sum |a_ij x_j| ~ 1e5. Presolve's reduced model is
+  // a relaxation by margins relative to that magnitude: a probing lift keeps a safety margin of 1e-10 of the row's
+  // magnitude, and a substitution that leaves such a margin as a near-cancelled coefficient drops it and relaxes
+  // the row by its effect (presolve.cpp, substitute()). Seed 24240001, case 6978: a lift of b0_2 into row p2 with
+  // a coefficient 5.2e-6 below b0_4's, b0_2 = 1 - b0_3 - b0_4 substituted, the remainder on b0_4 dropped: the
+  // postsolved point violates p2 by 1.04e-5, 1.2e-10 of its magnitude 8.5e4 (the reduced solution is exact). On
+  // four seeds of 12000 cases the largest such ratio was 1.2e-10, the others 1.6e-11 to 6.6e-11: 5e-10 is four
+  // times that, about twice the lift's margin applied twice.
+  g_viol_rel = 5e-10;
+  for (int it = 0; it < iters; ++it) {
+    set_presolve_env("MILP_PRESOLVE_DUAL_EQ", it % 2 == 0 ? "1" : nullptr);
+    optimal += compare_with_presolve(random_timewindow_model(rng), it) == Status::Optimal;
+  }
+  g_viol_rel = 0.0;
+  set_presolve_env("MILP_PRESOLVE_DUAL_EQ", had ? saved.c_str() : nullptr);
+  std::printf("  time-window models: %d optimal; rows made equations by the dual step %lld\n", optimal, g_stats.dual_eq - d0);
+  CHECK(optimal > iters / 3);
+  CHECK(g_stats.dual_eq - d0 > iters / 20);
+}
+
+// MILP_PRESOLVE_DUAL_EQ: a lower bound that the tight row reaches only to rounding error (drayage-100-23:
+// t >= 12947 beside t - 4848.97080995 b >= 12946.9999969) must not turn into b = 1.
+TEST(presolve_dual_equation_bound_to_rounding_error) {
+  for (int on = 0; on < 2; ++on) {
+    set_presolve_env("MILP_PRESOLVE_DUAL_EQ", on ? "1" : nullptr);
+    ModelBuilder b;
+    const Index t = b.add_col("t", 0.0, 12947.0, 17796.0);
+    const Index y = b.add_col("y", 0.0, 0.0, 1.0, VarType::Binary);
+    const Index z = b.add_col("z", 3.0, 0.0, 1.0, VarType::Binary);
+    const Index w = b.add_col("w", 1.0, 0.0, 30000.0);
+    Index r = b.add_row("lock", 12946.9999969, kInf);
+    b.add_coef(r, t, 1.0), b.add_coef(r, y, -4848.97080995);
+    r = b.add_row("up1", -13000.0, kInf);  // w - t >= -13000: t <= w + 13000
+    b.add_coef(r, w, 1.0), b.add_coef(r, t, -1.0);
+    r = b.add_row("link", 0.0, kInf);  // y <= z
+    b.add_coef(r, z, 1.0), b.add_coef(r, y, -1.0);
+    r = b.add_row("need", 1.0, kInf);  // w >= 1
+    b.add_coef(r, w, 1.0);
+    b.model().sense = ObjSense::Minimize;
+    SolverParams params;
+    params.verbosity = 0;
+    params.threads = 1;
+    const SolveResult res = solve(b.build(), params);
+    CHECK(res.status == Status::Optimal);
+    CHECK_NEAR(res.objective, 1.0, 1e-6);  // y = z = 0, w = 1, t = 12947
+  }
+  set_presolve_env("MILP_PRESOLVE_DUAL_EQ", nullptr);
+}
+
+// The opt-in coefficient steps keep the optimum on covering models, each alone and all together.
+TEST(presolve_random_covering_milps_match_no_presolve) {
+  const char* names[4] = {"MILP_PRESOLVE_CLIQUE_COEF", "MILP_PRESOLVE_NESTED_COEF", "MILP_PRESOLVE_CONT_ROUND", "MILP_PRESOLVE_COVER_ROUND"};
+  std::mt19937 rng(fuzz_seed(20261125u));
+  const int iters = fuzz_iters(3000);
+  int optimal = 0;
+  const long long c0 = g_stats.clique_coef, n0 = g_stats.nested_coef, r0 = g_stats.nested_rows, q0 = g_stats.cont_round;
+  const long long l0 = g_stats.nested_late;
+  const long long v0 = g_stats.cover_round;
+  std::string saved[4];  // a long fuzz may run with the switches set for all tests: put them back at the end
+  bool had[4];
+  for (int k = 0; k < 4; ++k) {
+    const char* v = std::getenv(names[k]);
+    had[k] = v != nullptr;
+    if (v) saved[k] = v;
+  }
+  for (int it = 0; it < iters; ++it) {
+    const int mode = it % 5;  // 0..3: one step, 4: all
+    // The nested step: both of its modes (3), or one of them where it runs alone.
+    for (int k = 0; k < 4; ++k) {
+      set_presolve_env(names[k], mode == 4 || mode == k ? (k == 1 ? (mode == 4 ? "3" : (it % 3 == 0 ? "1" : it % 3 == 1 ? "2" : "3")) : "1") : nullptr);
+    }
+    optimal += compare_with_presolve(random_covering_model(rng), it) == Status::Optimal;
+  }
+  for (int k = 0; k < 4; ++k) set_presolve_env(names[k], had[k] ? saved[k].c_str() : nullptr);
+  std::printf("  covering models: %d optimal; coefficients by set-packing rows %lld, by rows inside %lld (rows removed %lld, "
+              "%lld of them after the loop), rows rounded %lld, covering rows with smaller coefficients %lld\n", optimal,
+              g_stats.clique_coef - c0, g_stats.nested_coef - n0, g_stats.nested_rows - r0, g_stats.nested_late - l0,
+              g_stats.cont_round - q0, g_stats.cover_round - v0);
+  CHECK(optimal > iters / 2);
+  CHECK(g_stats.clique_coef - c0 > iters / 100);
+  CHECK(g_stats.nested_coef - n0 > iters / 100);
+  CHECK(g_stats.nested_late - l0 > 0);  // the deferred removal (bit 4, flipped by compare_with_presolve) is reached
+  CHECK(g_stats.cont_round - q0 > iters / 100);
+  CHECK(g_stats.cover_round - v0 > iters / 100);
 }
 
 TEST(presolve_sparsify_cancels_entries) {

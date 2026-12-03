@@ -1,10 +1,39 @@
 // Test runner: `popso_tests [substring]` runs all tests whose name contains
-// the substring. Returns nonzero if any test fails.
+// the substring. Returns nonzero if any test fails. A test that leaves a MILP_* environment
+// variable different from before it ran fails (switches must not leak into the next tests:
+// use milp_test::ScopedEnv).
 
 #include <cstring>
 #include <exception>
+#include <map>
+#include <string>
 
 #include "test_framework.hpp"
+
+#ifdef _WIN32
+#include <stdlib.h>
+#define MILP_TEST_ENVIRON _environ
+#else
+extern char** environ;
+#define MILP_TEST_ENVIRON environ
+#endif
+
+namespace {
+
+// The MILP_* variables of the process with non-empty values (an empty value counts as unset, as
+// on Windows, where _putenv_s with "" removes the variable).
+std::map<std::string, std::string> milp_env() {
+  std::map<std::string, std::string> env;
+  for (char** e = MILP_TEST_ENVIRON; e && *e; ++e) {
+    if (std::strncmp(*e, "MILP_", 5) != 0) continue;
+    const char* eq = std::strchr(*e, '=');
+    if (!eq || eq[1] == '\0') continue;
+    env[std::string(*e, static_cast<size_t>(eq - *e))] = eq + 1;
+  }
+  return env;
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
   const char* filter = argc > 1 ? argv[1] : "";
@@ -13,6 +42,7 @@ int main(int argc, char** argv) {
     if (*filter && !std::strstr(t.name, filter)) continue;
     ++run;
     const int before = milp_test::context().failures;
+    const std::map<std::string, std::string> env_before = milp_env();
     try {
       t.fn();
     } catch (const milp_test::RequireFailed&) {
@@ -21,6 +51,23 @@ int main(int argc, char** argv) {
       milp_test::report_failure(t.file, 0, std::string("unexpected exception: ") + e.what());
     } catch (...) {
       milp_test::report_failure(t.file, 0, "unexpected unknown exception");
+    }
+    const std::map<std::string, std::string> env_after = milp_env();
+    if (env_after != env_before) {
+      std::string what = "the test changed the environment:";
+      for (const auto& [k, v] : env_after) {
+        auto it = env_before.find(k);
+        if (it == env_before.end() || it->second != v) what += " " + k + "=" + v;
+      }
+      for (const auto& [k, v] : env_before) {
+        if (!env_after.count(k)) what += " " + k + " (unset, was " + v + ")";
+      }
+      milp_test::report_failure(t.file, 0, what);
+      // Restore, so the leak does not change the tests after this one.
+      for (const auto& [k, v] : env_after) {
+        if (!env_before.count(k)) milp_test::set_env_var(k.c_str(), nullptr);
+      }
+      for (const auto& [k, v] : env_before) milp_test::set_env_var(k.c_str(), v.c_str());
     }
     const bool ok = milp_test::context().failures == before;
     if (!ok) ++failed;

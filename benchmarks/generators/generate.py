@@ -5,14 +5,18 @@
     .venv/bin/python benchmarks/generators/generate.py --only tsp,mkp
     .venv/bin/python benchmarks/generators/generate.py --extra    # also the
                       # 'xhard' instances that are too big/slow to commit
+    .venv/bin/python benchmarks/generators/generate.py --fast     # only the fast
+                      # screen set's instances (FAST) -> benchmarks/instances/fast/
 
-Instances are named <family>_<size>_<seed>.mps.  Generation is
-deterministic: the RNG seed is derived from (family, size, seed) only.
+Instances are named <family>_<size>_<seed>.mps (the fast set's
+<family>_fast_<seed>.mps.gz).  Generation is deterministic: the RNG seed is
+derived from (family, size, seed) only.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import sys
 import time
@@ -169,6 +173,33 @@ CONFIG = [
 ]
 
 
+# The generated part of the fast screen set (benchmarks/sets/fast.txt, T-0020, 2026-12-01): per family one size
+# at which popso (4 threads) solves most seeds in about 2-30 s, and the seeds (from 2: seed 1 is the main set's)
+# that landed in that window when the set was built. --fast writes them, gzipped, to benchmarks/instances/fast/
+# as <family>_fast_<seed>.mps.gz: outside run.py's default directory, so the gate's instance list stays as it is.
+# The set file decides what is screened: 10 of these 85 left it after the server runs (too slow or bimodal).
+FAST = [
+    # (family, params, seeds)
+    ("binpack", dict(n=40), (15, 16, 24, 36, 39)),
+    ("cflp", dict(fac=30, cust=80), (2, 3, 4, 5, 6)),
+    ("cvrp", dict(n=12), (6, 8, 10, 13, 15)),
+    ("gap", dict(agents=7, jobs=45), (2, 3, 4, 7, 8)),
+    ("indsched", dict(n=14), (10, 11, 12, 13, 16)),
+    ("jobshop", dict(jobs=8, machines=8), (2, 3, 4, 5, 6)),
+    ("lotsize", dict(items=10, periods=15), (2, 4, 5, 6, 7)),
+    ("mkp", dict(n=200, k=5), (2, 3, 4, 5, 6)),
+    ("netdesign", dict(nodes=25, extra_arcs=80, commodities=50), (2, 3, 4, 5, 6)),
+    ("pwlnet", dict(sources=20, sinks=80, K=6), (2, 3, 4, 5, 6)),
+    ("randmilp", dict(cols=170, rows=110, density=0.045), (5, 6, 8, 12, 13)),
+    ("semilot", dict(n=250, m=30), (2, 3, 4, 5, 6)),
+    ("setcover", dict(rows=600, cols=1500, density=0.02), (2, 3, 4, 6, 7)),
+    ("setpack", dict(rows=250, cols=500, density=0.025), (2, 3, 4, 5, 6)),
+    ("subsetsum", dict(n=60, lo=100000, hi=200000, side_rows=3), (2, 3, 4, 5, 6)),
+    ("timeidx", dict(jobs=40, machines=3, pmax=20), (3, 5, 6, 7, 8)),
+    ("tsp", dict(n=30), (4, 5, 10, 11, 12)),
+]
+
+
 def instance_name(family, size, seed):
     return f"{family}_{size}_{seed}"
 
@@ -184,11 +215,31 @@ def main(argv=None):
     ap.add_argument("--only", help="comma-separated families (lpsanity for hand-written)")
     ap.add_argument("--sizes", help="comma-separated sizes to generate")
     ap.add_argument("--extra", action="store_true", help="also generate xhard instances")
+    ap.add_argument("--fast", action="store_true",
+                    help="only the fast screen set's instances (FAST), gzipped, to benchmarks/instances/fast/ "
+                         "(or --out); --only applies")
     args = ap.parse_args(argv)
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
     only = set(args.only.split(",")) if args.only else None
     sizes = set(args.sizes.split(",")) if args.sizes else None
+    if args.fast:
+        out = Path(args.out) if args.out != ap.get_default("out") else BENCH / "instances" / "fast"
+        out.mkdir(parents=True, exist_ok=True)
+        for family, params, seeds in FAST:
+            if only is not None and family not in only:
+                continue
+            for seed in seeds:
+                name = instance_name(family, "fast", seed)
+                m = families.BUILDERS[family](rng_for(family, "fast", seed), **params)
+                m.name = name
+                out_file = out / f"{name}.mps.gz"
+                # mtime 0 and no file name in the header: the same instance gives the same bytes
+                with open(out_file, "wb") as f, gzip.GzipFile(filename="", mode="wb", fileobj=f, mtime=0) as g:
+                    g.write(m.to_mps().encode())
+                print(f"wrote {out_file.name}: {m.num_vars} vars, {m.num_constrs} cons, "
+                      f"{m.num_nonzeros} nnz, {m.num_int_vars} int")
+        return
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
 
     if only is None or "lpsanity" in only:
         for p in lp_sanity.write_all(out):

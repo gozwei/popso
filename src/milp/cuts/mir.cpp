@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 
 #include "milp/core/interrupt.hpp"
@@ -49,6 +50,11 @@ constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr int kMaxAggr = 12;          // rows added to a path after its start row
 constexpr int kCutsPerPath = 4;       // cuts taken from successive aggregations of one path
 constexpr double kWorkPerNnz = 4000;  // separation work budget per call, in units of nnz(A)
+// Rows longer than this are neither start rows nor aggregation rows (MILP_MIR_ROWLEN, default 500).
+Index mir_row_len() {
+  static const Index len = [] { const char* v = std::getenv("MILP_MIR_ROWLEN"); return v ? static_cast<Index>(std::atoi(v)) : Index{500}; }();
+  return len;
+}
 constexpr double kTightDist = 1e-4;   // rows farther from their bounds are never eliminated through
 constexpr size_t kParChunk = 64;      // start rows per chunk of separate_chunked (MILP_MIR_PAR_CHUNK)
 
@@ -137,7 +143,32 @@ class MirSeparator : public Separator {
   // Appends v * x_j to the cut, expanding logicals into structurals (rhs unchanged).
   void emit(Index j, double v, Cut* cut) const;
   // Path aggregation from row i0 (one side); appends at most one cut.
-  void aggregate_path(Index i0, double sign, std::vector<Cut>& out);
+  void aggregate_path(Index i0, double sign, std::vector<Cut>& out, bool with_cuts = false, Index cut_len = 1 << 30);
+  bool path_saw_long_ = false;  // the last path with cut rows passed over a tight cut row longer than its cap
+  // Two-row aggregations through an integer column of the start row (MILP_MIR_PAIRS = 1: general integers,
+  // 2: binaries too; default off). MILP_MIR_PAIRS_WORK: a cap on their work per call in units of nnz(A);
+  // MILP_MIR_PAIRS_ROWS: partner rows tried per column.
+  void aggregate_pairs(Index i0, double sign, std::vector<Cut>& out);
+  int pair_mode_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS"); return v ? std::atoi(v) : 0; }();
+  double pair_work_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_WORK"); return v ? std::atof(v) : 4000.0; }();
+  int pair_rows_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_ROWS"); return v ? std::atoi(v) : 1 << 30; }();
+  double pair_budget_ = 0.0;
+  long long pair_tried_ = 0, pair_found_ = 0;
+  std::vector<std::pair<Index, double>> pair_cols_;
+  std::vector<char> pair_done_;
+  // A start row whose pairs gave no cut is passed over for 1, 3, 7, ... calls (roll3000: separation 3.85 ->
+  // 1.35 s at the same bound); pair_good_: it gave one at its last try; pair_cursor_: where the last call's
+  // turn through the other rows stopped.
+  std::vector<int> pair_next_, pair_fail_;
+  std::vector<char> pair_good_;
+  int pair_call_ = 0;
+  size_t pair_cursor_ = 0;
+  // Work per call relative to the paths' (MILP_MIR_PAIRS_REL, in flat loops MILP_MIR_PAIRS_FLATREL). roll3000,
+  // deterministic, three seeds, root bound / separation time: off 12430 / 0.47 s, 2: 12586 / 0.85 s, 5: 12598 /
+  // 1.10 s, no limit 12601 / 1.44 s. supportcase33 (a flat loop): off -455.7 / 0.36 s, 1: -441.7 / 0.43 s,
+  // 3: -443.5 / 0.52 s, 10: -439.8 / 0.54 s.
+  double pair_rel_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_REL"); return v ? std::atof(v) : 5.0; }();
+  double pair_flat_rel_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_FLATREL"); return v ? std::atof(v) : 1.0; }();
   // The elimination candidates of column j (tight_beg_ / tight_end_ / tight_k_).
   void build_tight(Index j);
   // The start rows in fixed chunks of kParChunk (MILP_MIR_PAR=1, root cut loops): the starts of a chunk
@@ -172,6 +203,20 @@ class MirSeparator : public Separator {
   std::vector<Index> nz_, inz_, used_;
   std::vector<char> mark_, imark_, row_int_;  // row_int_: problem row has an integer column
   std::vector<char> row_used_;                // problem row is in the current path
+  // MILP_MIR_CUTROWS (default 0: off): the LP's cut rows take part in the aggregations. Bit 1: as rows added to
+  // a path; bit 2: as start rows too; bit 4: in node separation as well (root cut loops only otherwise). The
+  // paths over the problem rows run first and unchanged; a second sweep (with at most the first one's work)
+  // repeats the paths that met a tight cut row with those rows allowed, and tries for cuts from the first cut
+  // row on (replacing the problem rows' path by it lost as much as it gained: exp-1-500-5-5's root bound 65887,
+  // the optimum, -> 54658, app1-1 -4.0 -> -6.3, against istanbul-no-cutoff 110.9 -> 135.3, timtab1 539581 ->
+  // 551388). The
+  // (l, S) inequalities of lot sizing are c-MIR cuts of a flow balance row plus the cut of the periods after
+  // it (s_t + d y_t+1 >= d, eliminating the stock s_t), one period per round; from model rows alone the path
+  // over the balance rows gives s_t-1 + D y_t + D y_t+1 >= D only (b1c1s1: c-MIR alone 15313, the private
+  // reference's 20201, one of its aggregations worth four of ours).
+  int cut_rows_ = [] { const char* v = std::getenv("MILP_MIR_CUTROWS"); return v ? std::atoi(v) : 0; }();
+  Index mrows_ = 0;  // rows that may be aggregated: the problem's, or all LP rows (cut_rows_)
+  std::vector<char> cut_cand_;  // per start row: bit 1 / 2: the path of the upper / lower side met a tight cut row
   std::vector<std::pair<double, Index>> starts_;  // start rows of the paths, best first
   std::vector<double> row_dist_;              // distance of a problem row's logical from its bounds
   std::vector<double> row_dual_;              // |LP dual| of a problem row, relative to ||c|| (path row choice)
@@ -186,6 +231,7 @@ class MirSeparator : public Separator {
     Index r;
     double val, dist, ds;
     char has_int;
+    Index len;  // entries of the row
   };
   std::vector<Index> tight_beg_, tight_end_;
   std::vector<TightRow> tight_;
@@ -1044,29 +1090,52 @@ bool MirSeparator::try_flowcover(Cut* cut) {
 }
 
 void MirSeparator::build_tight(Index j) {
-  const Index m0 = ctx_->num_problem_rows;
   const SparseMatrix& C = ctx_->lp.scaled_col_matrix();  // pattern as the model's; values scaled by row
   const SparseMatrix& R = ctx_->lp.scaled_row_matrix();  // the pattern only
   const MipProblem& p = ctx_->p;
-  const Index max_len = 500;
+  const Index max_len = mir_row_len();
   // The dual score is used for continuous columns without a variable bound from a two-variable row only
   // (see aggregate_path).
   const bool by_dual = dual_choice_ && !is_int(j) && !ctx_->data.row_vb[j];
   tight_beg_[j] = static_cast<Index>(tight_.size());
   for (Index k = C.begin(j); k < C.end(j); ++k) {
     const Index r = C.index[k];
-    if (r >= m0 || row_dist_[r] > kTightDist) continue;
+    // MILP_MIR_TIGHT: the distance up to which a row counts as tight here (default kTightDist; a diagnostic: the
+    // paths still require a tight row, the pairs take every row of the list).
+    static const double tight_dist = [] { const char* v = std::getenv("MILP_MIR_TIGHT"); return v ? std::atof(v) : kTightDist; }();
+    if (r >= own_->mrows_ || row_dist_[r] > tight_dist) continue;
     const Index rlen = R.end(r) - R.begin(r);
     if (rlen > max_len) continue;
+    if (r >= ctx_->num_problem_rows) {
+      // Which cut rows (MILP_MIR_CUTROWS): MILP_MIR_CUTROWS_LEN, a cap on their length (default none), and
+      // MILP_MIR_CUTROWS_FAM, bits for the families: 1 c-MIR, 2 flow cover, 4 covers and implied bounds, 8 all
+      // the others and the rows of unknown family (default 15: all). b1c1s1: with the tableau cuts in the LP
+      // they are the tight row with the largest dual and the lot sizing cuts are not built on (root bound 17852
+      // with all, 20044 with the rows of at most 10 entries; the private reference 19708).
+      static const Index cut_len = [] { const char* v = std::getenv("MILP_MIR_CUTROWS_LEN"); return v ? static_cast<Index>(std::atoi(v)) : Index{1 << 30}; }();
+      static const int fam = [] { const char* v = std::getenv("MILP_MIR_CUTROWS_FAM"); return v ? std::atoi(v) : 15; }();
+      if (rlen > cut_len) continue;
+      int f = 8;
+      const Index kc = r - ctx_->row_cuts_first;
+      if (ctx_->row_cuts && kc >= 0 && kc < static_cast<Index>(ctx_->row_cuts->size())) {
+        const char* og = (*ctx_->row_cuts)[kc].origin;
+        f = !og ? 8 : !std::strcmp(og, "mir") ? 1 : !std::strcmp(og, "flowcover") ? 2
+            : (!std::strcmp(og, "aggcover") || !std::strcmp(og, "cover") || !std::strcmp(og, "implbd")) ? 4 : 8;
+      }
+      if ((fam & f) == 0) continue;
+    }
     if (rlen == 2 && (p.is_int[R.index[R.begin(r)]] || p.is_int[R.index[R.begin(r) + 1]])) continue;  // VB row
     tight_.push_back({r, C.value[k] / ctx_->lp.row_scale(r), row_dist_[r],
-                      by_dual ? row_dual_[r] + 1e-3 / (1.0 + static_cast<double>(rlen)) : 0.0, row_int_[r]});
+                      by_dual ? row_dual_[r] + 1e-3 / (1.0 + static_cast<double>(rlen)) : 0.0, row_int_[r], rlen});
   }
   tight_end_[j] = static_cast<Index>(tight_.size());
   work_count_ += C.end(j) - C.begin(j);
 }
 
-void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out) {
+void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out, bool with_cuts, Index cut_len) {
+  path_saw_long_ = false;
+  const Index m0 = ctx_->num_problem_rows;
+  bool has_cut_row = i0 >= m0;  // with_cuts: cuts are tried once the aggregation holds a cut row
   const MirSeparator& o = *own_;
   clear_agg();
   for (Index r : used_) row_used_[r] = 0;
@@ -1077,19 +1146,20 @@ void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out) 
   int int_steps = 0;  // integer columns eliminated on this path
   for (int naggr = 0;; ++naggr) {
     Cut cut;
+    const bool try_cuts = !with_cuts || has_cut_row;  // else: the same aggregation as on the problem rows' path
     // A cut does not end the path: larger aggregations give cut-set like cuts over several
     // nodes (h80x6320d, p200x1188c), often stronger than the first one found.
-    if (knapsack_ && try_knapsack(&cut)) out.push_back(std::move(cut));
+    if (try_cuts && knapsack_ && try_knapsack(&cut)) out.push_back(std::move(cut));
     // Flow cover and c-MIR of the same aggregation: one cut. Both together (2-3x the nodes) and the
     // more efficacious one (SCIP's SCIPcalcBestCut, 1.8x) made cflp_medium_1 slower over 6 seeds; the
     // flow cover only where c-MIR fails is neutral there and gave the best unitcal_7 root bound.
     Cut fc;
     last_eff_ = -1.0;
-    const bool have_mir = try_cut(0.0, &cut);
+    const bool have_mir = try_cuts && try_cut(0.0, &cut);
     const double mir_eff = last_eff_;
     // The flow cover only where it can be taken: no c-MIR cut (or MILP_FC_WIN set); it doubled the c-MIR
     // separation time on app1-1 when tried on every aggregation.
-    const double fc_eff = flowcover_ && (!have_mir || fc_win_ < 1e29) && try_flowcover(&fc) ? last_eff_ : -1.0;
+    const double fc_eff = try_cuts && flowcover_ && (!have_mir || fc_win_ < 1e29) && try_flowcover(&fc) ? last_eff_ : -1.0;
     last_eff_ = mir_eff;
     if (fc_eff > 0.0 && (!have_mir || fc_eff > fc_win_ * last_eff_)) {
       out.push_back(std::move(fc));
@@ -1098,7 +1168,9 @@ void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out) 
       out.push_back(std::move(cut));
       if (++found >= kCutsPerPath) return;
     }
-    if (naggr >= kMaxAggr) return;
+    // MILP_MIR_MAXAGGR: rows added to a path after its start row (default kMaxAggr; a diagnostic).
+    static const int max_aggr = [] { const char* v = std::getenv("MILP_MIR_MAXAGGR"); return v ? std::atoi(v) : kMaxAggr; }();
+    if (naggr >= max_aggr) return;
     // Eliminate the continuous structural farthest from its simple bounds (a flow at its
     // variable upper bound x_a = u y_a still links two flow balance rows).
     Index jbest = -1;
@@ -1147,6 +1219,14 @@ void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out) 
       const double mult = -aj / t->val;
       double slack = t->dist * std::abs(mult);
       if (slack > 1e-6) continue;
+      if (r >= m0 && !with_cuts) {
+        if (own_ == this && i0 < static_cast<Index>(cut_cand_.size())) cut_cand_[i0] |= sign > 0.0 ? 1 : 2;  // sequential paths only
+        continue;
+      }
+      if (r >= m0 && t->len > cut_len) {
+        path_saw_long_ = true;
+        continue;
+      }
       if (prefer_int && !t->has_int) slack += 1.0;
       if (slack < sbest - 1e-12 || (slack <= sbest + 1e-12 && t->ds > dbest_row)) {
         sbest = slack, rbest = r, mbest = mult, dbest_row = t->ds;
@@ -1157,6 +1237,57 @@ void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out) 
     agg_[jbest] = 0.0;  // exact elimination
     used_.push_back(rbest);
     row_used_[rbest] = 1;
+    has_cut_row = has_cut_row || rbest >= m0;
+  }
+}
+
+// Two-row aggregations through an integer column (MILP_MIR_PAIRS, default off): the start row and one tight
+// row that eliminates an integer column of the start row whose LP value is strictly between its bounds, each
+// tried for a c-MIR cut; every such column and every tight row, not one choice per step as on the paths.
+// roll3000 (integers in {0, 1, 2} linking demand rows, activation rows and covers): the c-MIR separator alone
+// reaches 12122 with the paths and 12510 with these pairs (the paths' integer elimination, one column and one
+// row per step, finds none of it; rows of up to 30 entries alone neither); root bound of the whole loop
+// 12430 -> 12611 (deterministic, mean of three seeds). Not in separate_chunked (MILP_MIR_PAR).
+void MirSeparator::aggregate_pairs(Index i0, double sign, std::vector<Cut>& out) {
+  clear_agg();
+  add_row(i0, sign);
+  pair_cols_.clear();
+  // Modes (MILP_MIR_PAIRS): 1 general integers, 2 binaries too, 4 continuous columns only, 5 / 6 = 1 / 2 with the
+  // continuous ones. Continuous: b1c1s1 (lot sizing with setup times), c-MIR alone by rows added to a start row,
+  // ours / the private reference: 0: 8677 / 8445, 1: 10928 / 18773, 12: 15313 / 20201. The paths add one row
+  // per step for one column; the reference's first step is worth 10000.
+  const bool ints = (pair_mode_ & 3) != 0, conts = (pair_mode_ & 4) != 0;
+  for (Index j : nz_) {
+    if (j >= n_ || agg_[j] == 0.0) continue;
+    if (is_int(j)) {
+      if (!ints || ((pair_mode_ & 3) == 1 && upper(j) - lower(j) <= 1.0)) continue;
+    } else if (!conts) {
+      continue;
+    }
+    if (std::min(ctx_->x[j] - lower(j), upper(j) - ctx_->x[j]) <= 1e-6) continue;
+    pair_cols_.push_back({j, agg_[j]});
+  }
+  // A pair is tried from its first start row only (the other order is the same aggregation), if that row saw
+  // this one as a partner: tight and not a variable bound row (build_tight).
+  const SparseMatrix& R = ctx_->lp.scaled_row_matrix();
+  const bool partner = row_dist_[i0] <= kTightDist && R.end(i0) - R.begin(i0) != 2;
+  for (const auto& [j, aj] : pair_cols_) {
+    if (tight_beg_[j] < 0) build_tight(j);
+    int tried = 0;
+    for (Index t = tight_beg_[j]; t < tight_end_[j] && tried < pair_rows_; ++t) {
+      const Index r = tight_[t].r;
+      if (r >= ctx_->num_problem_rows) continue;  // cut rows (MILP_MIR_CUTROWS): the paths only
+      if (r == i0 || (pair_done_[r] && partner)) continue;
+      ++tried;
+      ++pair_tried_;
+      clear_agg();
+      add_row(i0, sign);
+      add_row(r, -aj / tight_[t].val);
+      agg_[j] = 0.0;  // exact elimination
+      Cut cut;
+      if (try_cut(0.0, &cut)) out.push_back(std::move(cut)), ++pair_found_;
+      if (static_cast<double>(work_count_) >= pair_budget_) return;
+    }
   }
 }
 
@@ -1388,13 +1519,17 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   imark_.assign(n_, 0);
   nz_.clear();
   inz_.clear();
-  const Index max_len = 500;
+  const Index max_len = mir_row_len();
   Index tried = 0;
   work_count_ = 0;
-  row_int_.assign(m0, 0);
-  row_used_.assign(m0, 0);
+  const bool cut_rows = (cut_rows_ & 3) != 0 && (ctx.round > 0 || (cut_rows_ & 4) != 0);
+  mrows_ = cut_rows ? m : m0;
+  const Index mr = mrows_;
+  cut_cand_.assign(par_ && ctx.round > 0 ? 0 : mr > m0 ? m0 : 0, 0);
+  row_int_.assign(mr, 0);
+  row_used_.assign(mr, 0);
   used_.clear();
-  row_dist_.resize(m0);
+  row_dist_.resize(mr);
   tight_beg_.assign(n_, -1);
   tight_end_.assign(n_, -1);
   tight_.clear();
@@ -1407,7 +1542,7 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     cls_[j] = is_int_column(j) ? kClsInt : ctx.data.vlb[j].size() + ctx.data.vub[j].size() >= kBdCacheMin ? kClsVb : kClsCont;
   }
   for (Index j = n_; j < n_ + m; ++j) lo_[j] = lp.var_lower(j), up_[j] = lp.var_upper(j), cls_[j] = kClsCont;
-  for (Index i = 0; i < m0; ++i) {
+  for (Index i = 0; i < mr; ++i) {
     ContTerm t;
     row_dist_[i] = bound_distance(n_ + i, &t);
   }
@@ -1415,8 +1550,8 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     double cn = 0.0;
     for (Index j = 0; j < n_; ++j) cn += p.cost[j] * p.cost[j];
     cn = std::max(std::sqrt(cn), 1e-9);
-    row_dual_.resize(m0);
-    for (Index i = 0; i < m0; ++i) row_dual_[i] = std::min(1.0, std::abs(lp.reduced_cost(n_ + i)) / cn);
+    row_dual_.resize(mr);
+    for (Index i = 0; i < mr; ++i) row_dual_[i] = std::min(1.0, std::abs(lp.reduced_cost(n_ + i)) / cn);
   }
   if (flowcover_ && !tableau_) {
     row_minact_.assign(m0, 0.0);
@@ -1435,7 +1570,7 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     }
     work_count_ += static_cast<long long>(p.A.index.size());
   }
-  for (Index i = 0; i < m0; ++i) {
+  for (Index i = 0; i < mr; ++i) {
     for (Index k = R.begin(i); k < R.end(i) && !row_int_[i]; ++k) row_int_[i] = p.is_int[R.index[k]];
   }
   if (tableau_) {
@@ -1450,7 +1585,9 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   }
   const long long nnz = static_cast<long long>(p.A.index.size());
   const double scale = ctx.work_scale * static_cast<double>(std::max<long long>(nnz, 20000));
-  const long long budget = static_cast<long long>(kWorkPerNnz * scale);
+  // MILP_MIR_WORK = w (default 4000): the work of one call in units of the matrix nonzeros (at least 20000).
+  static const double work_per_nnz = [] { const char* v = std::getenv("MILP_MIR_WORK"); return v ? std::atof(v) : kWorkPerNnz; }();
+  const long long budget = static_cast<long long>(work_per_nnz * scale);
   int_budget_ = static_cast<long long>(int_work_per_nnz_ * scale);
   {
     // Pure integer models only (neos-4738912-atrato, mixed: 2.3x the root cuts for the same bound, tree 70 s ->
@@ -1501,15 +1638,89 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   for (size_t s = 0; s < starts_.size() && tried < max_starts && work_count_ < budget && !interrupted_or_expired(); ++s) {
     const Index i0 = starts_[s].second;
     ++tried;
-    if (is_finite(p.row_ub[i0])) aggregate_path(i0, 1.0, out);
-    if (is_finite(p.row_lb[i0])) aggregate_path(i0, -1.0, out);
+    if (is_finite(lo_[n_ + i0])) aggregate_path(i0, 1.0, out);   // the logical is -a x in [-row_ub, -row_lb]
+    if (is_finite(up_[n_ + i0])) aggregate_path(i0, -1.0, out);
+  }
+  if (mr > m0) {
+    // MILP_MIR_CUTROWS: the second sweep, see cut_rows_. Start rows in the same order, then (bit 2) the tight cut
+    // rows themselves.
+    const long long budget2 = work_count_ + std::min<long long>(budget, std::max<long long>(work_count_, 1));
+    auto in_budget = [&] { return work_count_ < budget2 && !interrupted_or_expired(); };
+    for (size_t s = 0; s < starts_.size() && in_budget(); ++s) {
+      const Index i0 = starts_[s].second;
+      // Bit 8: each path twice, with the cut rows of at most MILP_MIR_CUTROWS_SHORT (10) entries and, where a
+      // longer one was passed over, with all of them.
+      static const Index short_len = [] { const char* v = std::getenv("MILP_MIR_CUTROWS_SHORT"); return v ? static_cast<Index>(std::atoi(v)) : Index{10}; }();
+      const Index len1 = (cut_rows_ & 8) != 0 ? short_len : Index{1 << 30};
+      for (int side = 0; side < 2; ++side) {
+        if ((cut_cand_[i0] & (1 << side)) == 0) continue;
+        const double sg = side == 0 ? 1.0 : -1.0;
+        aggregate_path(i0, sg, out, true, len1);
+        if (path_saw_long_) aggregate_path(i0, sg, out, true);
+      }
+    }
+    if ((cut_rows_ & 2) != 0) {
+      for (Index i0 = m0; i0 < mr && in_budget(); ++i0) {
+        const Index len = R.end(i0) - R.begin(i0);
+        if (len < 1 || len > max_len || row_dist_[i0] > kTightDist) continue;
+        if (is_finite(lo_[n_ + i0])) aggregate_path(i0, 1.0, out, true);
+        if (is_finite(up_[n_ + i0])) aggregate_path(i0, -1.0, out, true);
+      }
+    }
+  }
+  if (pair_mode_ > 0 && ctx.round > 0) {
+    // Root cut loops only, after the paths. Their work per call is at most pair_rel_ times the paths' (flat
+    // loops, SepaContext::expensive off: pair_flat_rel_ times; neos-3381206-awhea's rows of 500 entries
+    // used up the flat loop's work in three rounds) and pair_work_ per nonzero. Under such a budget the
+    // start rows that gave a cut at their last try come first, the others in turn from where the last
+    // call stopped; a start row without a cut is passed over for 1, 3, 7, ... calls.
+    const double rel = ctx.expensive ? pair_rel_ : pair_flat_rel_;
+    const double pair_cap = std::min(pair_work_ * scale, rel * static_cast<double>(std::max<long long>(work_count_, 1)));
+    pair_budget_ = static_cast<double>(work_count_) + pair_cap;
+    // The pairs take problem rows only (their per-row state is kept over the calls).
+    if (mr > m0) std::erase_if(starts_, [&](const auto& st) { return st.second >= m0; });
+    pair_done_.assign(m0, 0);
+    pair_tried_ = pair_found_ = 0;
+    if (static_cast<Index>(pair_next_.size()) != m0) {
+      pair_next_.assign(m0, 0), pair_fail_.assign(m0, 0), pair_good_.assign(m0, 0), pair_call_ = 0, pair_cursor_ = 0;
+    }
+    ++pair_call_;
+    const long long w0 = work_count_;
+    const size_t ns = starts_.size();
+    auto run = [&](Index i0) {
+      const long long found0 = pair_found_;
+      if (is_finite(p.row_ub[i0])) aggregate_pairs(i0, 1.0, out);
+      if (is_finite(p.row_lb[i0])) aggregate_pairs(i0, -1.0, out);
+      pair_done_[i0] = 1;
+      if (pair_found_ > found0) {
+        pair_fail_[i0] = 0, pair_good_[i0] = 1;
+      } else {
+        pair_fail_[i0] = std::min(pair_fail_[i0] + 1, 4), pair_good_[i0] = 0;
+        pair_next_[i0] = pair_call_ + (1 << pair_fail_[i0]);
+      }
+    };
+    auto in_budget = [&] { return static_cast<double>(work_count_) < pair_budget_ && !interrupted_or_expired(); };
+    for (size_t s = 0; s < ns && in_budget(); ++s) {
+      if (pair_good_[starts_[s].second]) run(starts_[s].second);
+    }
+    size_t visited = 0;
+    for (; visited < ns && in_budget(); ++visited) {
+      const Index i0 = starts_[(pair_cursor_ + visited) % ns].second;
+      // A row passed over is not marked done: its pairs stay open to the rows that are tried.
+      if (pair_done_[i0] || pair_call_ < pair_next_[i0]) continue;
+      run(i0);
+    }
+    pair_cursor_ = ns > 0 ? (pair_cursor_ + visited) % ns : 0;
+    if (std::getenv("MILP_MIR_PAIRS_STATS")) {
+      std::fprintf(stderr, "PAIRS round %d: %lld tried, %lld cuts, work %lld of %.0f (paths %lld)\n", ctx.round, pair_tried_,
+                   pair_found_, work_count_ - w0, pair_cap, w0);
+    }
   }
 
   clear_agg();
 }
 
 void MirSeparator::separate_chunked(long long budget, Index max_starts, std::vector<Cut>& out) {
-  const MipProblem& p = ctx_->p;
   // The paths share only read-only state: the context's problem and LP (row / column matrices, bounds, x),
   // the CutData and this separator's setup. tight_* is built on first use otherwise: all columns first.
   for (Index j = 0; j < n_; ++j) {
@@ -1561,8 +1772,8 @@ void MirSeparator::separate_chunked(long long budget, Index max_starts, std::vec
         std::vector<Cut>& cuts = chunk_cuts_[c];
         cuts.clear();
         w.work_count_ = w0;
-        if (is_finite(p.row_ub[i0])) w.aggregate_path(i0, 1.0, cuts);
-        if (is_finite(p.row_lb[i0])) w.aggregate_path(i0, -1.0, cuts);
+        if (is_finite(lo_[n_ + i0])) w.aggregate_path(i0, 1.0, cuts);
+        if (is_finite(up_[n_ + i0])) w.aggregate_path(i0, -1.0, cuts);
         chunk_work_[c] = w.work_count_ - w0;
       }
     };

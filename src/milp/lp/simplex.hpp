@@ -19,7 +19,17 @@
 
 #include "milp/core/sparse.hpp"
 #include "milp/core/types.hpp"
+#include "milp/core/work.hpp"
 #include "milp/lp/lu.hpp"
+
+// Keeps a function out of its callers (the gnu attribute namespace is unknown to MSVC, which warns under /W4).
+#if defined(__GNUC__) || defined(__clang__)
+#define MILP_NOINLINE [[gnu::noinline]]
+#elif defined(_MSC_VER)
+#define MILP_NOINLINE __declspec(noinline)
+#else
+#define MILP_NOINLINE
+#endif
 
 namespace milp {
 
@@ -158,6 +168,23 @@ class DualSimplex {
 
   LpStatus solve(const LpOptions& opt);
 
+  // Objective cutoff test of the dual phase 2 (LpOptions::objective_cutoff). Off (the default): c^T x is summed
+  // every 10 iterations. On (MILP_CUTOFF_INC=1 for every new object, or this setter): c^T x is kept up to date
+  // by each pivot and bound flip (the entering column's and the flip column's entries times the basic costs) and
+  // tested every iteration. Either way a crossing is confirmed by the exact sum and then the Lagrangian bound
+  // before the solve stops with CutoffReached; with the switch on, after a confirmation failed, further ones run
+  // every 10 iterations only (as without it) until c^T x has been at or below the cutoff again. The pivots are
+  // the same both ways: only where the solve stops can differ.
+  void set_cutoff_inc(bool on) { cutoff_inc_ = on; }
+  bool cutoff_inc() const { return cutoff_inc_; }
+  static bool cutoff_inc_default();  // MILP_CUTOFF_INC (read once)
+  // The running c^T x of the switch (tests): false when it is not current (none kept, or the values were
+  // recomputed since).
+  bool cutoff_objective(double* v) const {
+    *v = cut_obj_;
+    return cut_obj_ok_;
+  }
+
   // Results of the last solve.
   double objective() const;  // c^T x (without any offset)
   std::vector<double> col_values() const;
@@ -195,17 +222,56 @@ class DualSimplex {
   // fresh factorization, then the solve returns NumericalError ("unverified infeasibility proof"), which callers
   // treat as an unsolved LP (no pruning). MILP_FARKAS_CHECK=0: rays are not verified.
   static bool farkas_check_enabled();
+  // Unbounded is only returned with a primal ray that passes a check on the true problem (unbounded_verified):
+  // from a fresh factorization and fresh values, the basis is primal feasible and the entering column's
+  // direction d (structurals and logicals, scaled rows) satisfies [A I] d = 0 up to 1e-9 relative, moves no
+  // variable towards a finite bound by more than 1e-9 of its largest entry, and has c^T d below minus the dual
+  // tolerance. A primal loop's Unbounded that fails is not returned: the solve goes on from the fresh values as
+  // after any unfinished primal loop; the third failure in a solve returns NumericalError ("unverified
+  // unbounded ray"). MILP_UNBOUNDED_CHECK=0: not verified.
+  static bool unbounded_check_enabled();
+  // After a solve that returned Unbounded with the check on: the checked direction over the structurals (the
+  // entering variable's entry is +-1). False if the last solve did not end with such a ray.
+  bool primal_ray(std::vector<double>& d) const;
+  // Tests only: the next k primal ratio tests of an entering variable without a finite range report that no
+  // row blocks (a wrong Unbounded, as from a bad factorization). 0 (the default): off.
+  void set_test_unbounded(int k) { test_unbounded_ = k; }
+  int test_unbounded_left() const { return test_unbounded_; }
   // Process-wide counts: rays checked, failed (NumericalError) and passed after the retry; solves that went on
   // because only the unscaled dual feasibility test (kUnscaledDual) found dual infeasibilities, and their
   // iterations from that point on (what the scaled test would have saved).
   struct CheckCounts {
     long long farkas_checked = 0, farkas_failed = 0, farkas_retried_ok = 0;
+    long long unbounded_checked = 0, unbounded_failed = 0;  // primal rays checked, rejected (unbounded_verified)
     long long unscaled_solves = 0, unscaled_iterations = 0;
+    long long cleanups = 0, cleanup_iterations = 0, cleanup_run20 = 0, cleanup_run50 = 0, cleanup_run200 = 0, cleanup_handed = 0;
+    // All clean-ups (primal_loop or primal2_loop) and their pivots, those that began with at least
+    // MILP_UNPERTURB_MIN dual infeasibilities and their pivots, those that reached their cap; returns to the dual
+    // simplex after the perturbation's removal (MILP_UNPERTURB_DUAL), the dual iterations of the rounds that
+    // followed them, and the returns declined (the flips would have left too many rows primal infeasible).
+    long long cleanup_all = 0, cleanup_all_iterations = 0, cleanup_big = 0, cleanup_big_iterations = 0, cleanup_capped = 0;
+    long long unpert_returns = 0, unpert_iterations = 0, unpert_declined = 0;
     // All LPs of the process: solves, those that began without a factorization, refactorizations, row edits.
     long long solves = 0, cold_solves = 0, refactors = 0, row_adds = 0, row_removes = 0;
     // Recomputations of all steepest-edge weights (one solve per row, after a basis was set) and their time.
     long long weight_calls = 0, weight_ns = 0, weight_given = 0;
+    // MILP_LU_BORDER: rows added to a kept factorization (bordered), additions that fell back to a
+    // refactorization; rows removed from a kept factorization, removals that fell back; refactorizations of
+    // a factor with such edits (whatever the reason), and those of them before any column replacement.
+    long long border_rows = 0, border_fallbacks = 0, reduce_rows = 0, reduce_fallbacks = 0;
+    long long edited_refactors = 0, edited_refactors_unupdated = 0;
+    // Weights of single basic logicals computed at a solve's start (one solve each: rows added, rows not covered
+    // by the weights given with a basis).
+    long long row_weight_solves = 0;
+    // Objective cutoff tests of the dual phase 2: solves stopped at the cutoff and their iterations, Lagrangian
+    // bounds computed by the test and those at or below the cutoff (no stop).
+    long long cutoff_stops = 0, cutoff_stop_iterations = 0, cutoff_bounds = 0, cutoff_bounds_failed = 0;
   };
+  // MILP_LU_BORDER=1: add_rows / remove_rows keep the factorization (LuFactor::add_rows / remove_rows; rows
+  // added are bordered on at the next use of the factor) instead of dropping it.
+  static bool lu_border();
+  // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
+  static void set_lu_border(int mode);
   static CheckCounts check_counts();
   // Threads for the recomputation of all steepest-edge weights on large bases (at least 20000 rows), used
   // when LpOptions::weight_threads asks for fewer. The result does not depend on the thread count. Copies
@@ -219,6 +285,18 @@ class DualSimplex {
   // the recomputation for all rows; rows whose basic variable is >= nvars (basic logicals of rows added
   // since) are computed at the next solve. False (nothing changed) if the count does not fit.
   bool set_basic_weights(Index nvars, const float* w, Index count);
+  // Steepest-edge weights of the basic logicals of rows first.. (out[i - first]; 0 where the logical is nonbasic or
+  // its weight is not known yet: rows added since the last solve). False (out empty) if the weights at hand are not
+  // those of the current basis.
+  bool row_weights(Index first, std::vector<float>& out) const;
+  // Basic logicals of rows i >= first whose weight would be computed at the next solve (added rows, rows that
+  // set_basic_weights did not cover) take w[i - first] instead where it is > 0 (at least 1, the weight of a basic
+  // logical). MILP_POOLROW_W: a pool row's weight stored with a node's basis (exact: a weight of a basic logical
+  // depends only on the rows with nonbasic logicals and the basic structurals) or kept from the LP before (that of
+  // a nearby basis). Returns how many were installed.
+  Index set_row_weights(Index first, const float* w, Index count);
+  // Basic logicals whose weight is computed at the next solve.
+  Index pending_row_weights() const { return static_cast<Index>(dse_new_.size()); }
   // Values of all n + m variables (structurals first, logicals unscaled).
   const double* x() const;
   long long iterations() const { return total_iterations_; }
@@ -239,22 +317,57 @@ class DualSimplex {
   LpStatus run(const LpOptions& opt);
   LpStatus dual_loop(const LpOptions& opt, bool phase1);
   LpStatus primal_loop(const LpOptions& opt);
+  // MILP_LP_PRIMAL2: devex pricing, degenerate vertices by a virtual problem. mode 0: the clean-up; 1 and 2:
+  // the two phases of primal_cold (no dual steepest-edge weights kept; 1: p2_p1_ marks the infeasible basics).
+  LpStatus primal2_loop(const LpOptions& opt, int mode = 0);
+  LpStatus primal_cold(const LpOptions& opt);  // MILP_LP_PRIMAL_COLD: the primal simplex from the slack basis
   // Records the Farkas proof: rho_ with the leaving variable below its lower bound (sign 1) or above its upper
   // bound (-1).
   LpStatus infeasible(bool phase1, double sign);
   LpStatus verify_infeasible(const LpOptions& opt);  // farkas_bound check of an Infeasible result, one retry
   bool farkas_verified() const;
+  // A primal loop's Unbounded (entering variable unb_q_, direction unb_dir_): refactorizes (if updated),
+  // recomputes the values and the column, and checks the ray (unbounded_check_enabled). True: ray_ holds it.
+  bool unbounded_verified(const LpOptions& opt);
+  bool test_unbounded() { return test_unbounded_ > 0 && test_unbounded_-- > 0; }
+  Index unb_q_ = -1;
+  double unb_dir_ = 0.0;
+  int test_unbounded_ = 0;
+  std::vector<double> ray_;  // primal_ray()
+  bool has_ray_ = false;
   // safe_bound / farkas_bound: the Lagrangian with the LP's costs or with zero costs.
   double lagrangian_safe(const std::vector<double>& y, double tau, bool with_cost) const;
   LpStatus fail(const char* why);    // NumericalError with fail_reason_ set
   const char* fail_reason_ = "";
   long long dbg_shifts_ = 0, dbg_degen_ = 0, dbg_flips_ = 0;  // verbosity 3 trace
+  long long dbg_pzero_ = 0;  // primal pivots with a zero step (MILP_LP_TRACE)
+  // MILP_LP_TRACE, primal_loop: leaving variables set onto their bound from outside it (count, largest and total
+  // distance), and refactorizations after which the recomputed basic values were further outside their bounds
+  // than the updated ones (count, largest infeasibility after one).
+  long long dbg_snaps_ = 0, dbg_refac_worse_ = 0;
+  double dbg_snap_max_ = 0.0, dbg_snap_sum_ = 0.0, dbg_refac_max_ = 0.0;
+  // Basic variables outside their true bounds by more than the primal tolerance: count, largest and total
+  // distance (scaled terms).
+  void primal_infeasibility(double ptol, Index& count, double& worst, double& sum) const;
+  // primal2_loop (sized at its first call): devex weights and reference framework of all variables; the
+  // virtual problem of a degenerate vertex (displacements and their bounds); the variables whose working
+  // bounds were moved onto their values.
+  std::vector<double> p2_w_, p2_y_, p2_ylo_, p2_yhi_;
+  std::vector<char> p2_ref_, p2_is_moved_;
+  std::vector<char> p2_p1_;  // primal phase 1: 1 a basic variable below its lower bound, 2 above its upper bound
+  std::vector<Index> p2_moved_;
   bool limits_hit(const LpOptions& opt, LpStatus* st) const;
   double lagrangian_bound();
 
   // renumber: let basis positions follow the factorization's pivot rows (saves a permutation in
   // every solve); callers that hold positions across the call pass false.
   bool refactor(bool renumber = true);
+  // MILP_LU_BORDER: the rows added since the factorization (the last m_ - lu_.dim(), their logicals basic at
+  // their own positions) are bordered onto the factor (with the DSE weights asked for in dse_new_); if
+  // that is refused, has_factor_ becomes false.
+  void settle_factor();
+  // The factor is not a fresh factorization (column replacements, rows added or removed).
+  bool factor_updated() const { return lu_.num_updates() > 0 || lu_.edits() > 0; }
   void compute_row_scale(Index i, const Index* idx, const double* val, Index len);
   double tol(Index j) const { return ftol_[j]; }  // relative primal tolerance factor of variable j
   void compute_primal();
@@ -263,6 +376,7 @@ class DualSimplex {
   void note_move(Index j, double old_x);
   void rebuild_infeasible(double ptol);
   void update_infeasible(Index p, double ptol);  // position p's membership in infeas_list_
+  void update_infeasible_at(Index p, double v);  // the same, with v the value of p's basic variable
   void apply_moves();
   void place_nonbasic(Index j);
   void place_by_dual(Index j);
@@ -274,21 +388,40 @@ class DualSimplex {
   void perturb_rows(double b, bool add);  // nonbasic logicals by b (1 + rand) (MILP_LP_PERTURB_ROWS)
   long long boost_at_ = -1;  // cold solves: iteration at which the perturbation grows (-1: never)
   double boost_mul_ = 0.0;
+  // The current solve's cost perturbation in units of perturb_costs(1) (with the boost; read by MILP_UNPERTURB_DUAL).
+  double pert_mul_ = 0.0;
+  // MILP_UNPERTURB_DUAL: back to the dual simplex after the perturbation's removal left many dual infeasibilities
+  // (boxed ones flipped, a new perturbation of `mul`, the others' costs shifted to a zero reduced cost). Declines
+  // (returns false, nothing changed) when the flips would leave more than MILP_UNPERTURB_FLIPMAX of the rows
+  // primal infeasible.
+  bool unperturb_return(double mul, double ptol);
   // MILP_LP_COLD_STALL / MILP_LP_WARM_STALL: iterations without objective progress that bring the boost
   // forward (-1: off), and where the current flat stretch started.
   long long stall_window_ = -1, stall_ref_it_ = 0;
   double stall_ref_obj_ = 0.0;
   uint64_t pert_seed_ = 0;
+  // MILP_CUTOFF_INC (see set_cutoff_inc): cut_obj_ is c^T x while cut_obj_ok_ (the dual loop's pivots and flips
+  // update it; compute_primal and the start of a dual loop invalidate it); cut_failed_: a confirmation failed
+  // since c^T x last was at or below the cutoff.
+  bool cutoff_inc_ = cutoff_inc_default();
+  bool cut_obj_ok_ = false, cut_failed_ = false;
+  double cut_obj_ = 0.0;
+  LpStatus cutoff_stop();  // counts the stop
   std::vector<double> pert_col_;  // MILP_LP_PERTURB_COLSCALE: per-column magnitude factor (empty: 1)
   void compute_pert_scale();  // from the costs and bounds at load (row and bound changes keep it)
   void column(Index j, HVector& v) const;  // a_j scattered into v (row space)
   void unit_btran(Index r);                // rho_ = row r of B^{-1}
   // arow_ = rho^T [A I] (all variables, or only nonbasic ones if nonbasic_only).
   void pivot_row(const HVector& rho, bool nonbasic_only = false);
+  void col_dots(const double* r);  // arow_[j] = a_j^T r for the nonbasic structurals (pivot_row's dense case)
   void replace_basic(Index r, Index q, Index leaving_status_hint);
 
   Index n_ = 0, m_ = 0;
   SparseMatrix A_, At_;  // CSC and CSR (as transpose)
+  // A_'s columns are in row order (as a transpose of At_ gives them): then rows are added and removed in place
+  // (add_rows / remove_rows), with the same result as the transpose they used to make.
+  bool a_sorted_ = false;
+  std::vector<Index> a_count_;  // scratch of add_rows
   std::vector<double> cost_, lb_, ub_;     // true data, size n + m
   std::vector<double> wcost_, wlb_, wub_;  // working data (perturbed / phase 1)
   std::vector<VarStatus> status_;
@@ -316,8 +449,25 @@ class DualSimplex {
   double pert_scale_ = 1.0;           // cost scale of the perturbation (see perturb_costs)
   // Dual pricing candidates: basis positions whose value violates its bounds.
   std::vector<Index> infeas_list_, infeas_pos_;  // infeas_pos_[p]: index in the list or -1
+  // Beside infeas_list_, for the pricing pass: the largest score (infeasibility squared over the weight, at
+  // least 0) of every block of kScoreBlock entries, valid for a block that is not marked dirty. A block is
+  // marked when an entry of it changes (value, weight, membership), and the pass recomputes the marked blocks
+  // only. After a dense entering or flip column nothing is marked entry-wise: infeas_flat_ asks for one plain
+  // pass over the list (the pass before the blocks existed), which leaves the blocks stale (infeas_stale_: all
+  // of them are recomputed by the next pass that uses them).
+  std::vector<double> infeas_bmax_;
+  std::vector<char> infeas_bdirty_;
+  bool infeas_flat_ = false, infeas_stale_ = false;
+  static constexpr Index kScoreShift = 6, kScoreBlock = Index{1} << kScoreShift;
   bool infeas_dirty_ = true;
-  std::vector<double> blb_, bub_, btol_;  // working bounds / tolerance of the basic variable at each position
+  // The working bounds of the basic variable at each position, with its tolerance applied (lo - tol, up + tol:
+  // the values the test computed inline) for the infeasibility test: one cache line per position.
+  struct BasicBounds {
+    double lo_t, up_t, lo, up;
+  };
+  std::vector<BasicBounds> bbd_;
+  void set_bbd(Index p, double lo, double up, double tol) { bbd_[p] = {lo - tol, up + tol, lo, up}; }
+  char infeas_sink_ = 0;  // fused_update's dirty mark for an entry that marks no block
   std::vector<double> arow_;
   // arow_ entry j is part of the current row iff arow_mark_[j] == arow_gen_ (no clearing pass);
   // other entries of arow_ hold stale values and are never read.
@@ -326,6 +476,12 @@ class DualSimplex {
   std::vector<Index> arow_nz_;  // nonzero positions of arow_: the first arow_count_
   Index arow_count_ = 0;
   Index arow_all_ = 0;  // entries of the row including basic columns (the work count; pivot_row lists nonbasic ones)
+  double rho_sq_ = 0.0;  // pivot_row: sum of rho's squares in the order of its list (the DSE |rho|^2)
+  // Parts of dual_loop's iteration, not inlined: in a function of their own the loops keep their pointers in
+  // registers (T-0058).
+  MILP_NOINLINE Index price_dse();
+  MILP_NOINLINE size_t ratio_candidates(double s, double dtol, double& theta0);
+  MILP_NOINLINE void fused_update(Index r, double xq, double theta_p, double alpha_rq, double wr, bool flat);
   LuFactor lu_;
   std::vector<double> rscale_;    // per row
   std::vector<double> ftol_;      // per variable: primal tolerance factor (min(1, rscale) for logicals)
@@ -338,7 +494,16 @@ class DualSimplex {
   long long total_iterations_ = 0;
   long long work_ = 0;  // work()
   long long work_limit_ = -1;  // set_work_limit()
+  // Adds to work() and to the solve's work count (core/work.hpp) of the thread running the solve.
+  void add_work(long long w) {
+    work_ += w;
+    work::add(w);
+  }
   Index primal_window_ = 0, primal_pos_ = 0;  // primal_loop: partial pricing (degenerate_moves); 0: full scans
+  // primal_loop: with primal_stall_ > 0 it returns IterationLimit and sets primal_stalled_ after that many
+  // pivots in a row with a zero step (MILP_LP_PRIMAL2=2: the clean-up hands over to primal2_loop).
+  long long primal_stall_ = 0, primal_zero_run_ = 0;  // primal_zero_run_: the longest such run since it was reset
+  bool primal_stalled_ = false;
   void count_iteration_work(Index rho_count, Index col_count);
   std::vector<double> farkas_;  // row of B^{-1} proving infeasibility of the last solve
   double farkas_sign_ = 1.0;    // see infeasible()
@@ -376,6 +541,8 @@ class DualSimplex {
   std::vector<Index> fac_start_, fac_index_;  // refactor(): basis matrix
   std::vector<double> fac_value_;
   std::vector<std::pair<Index, Index>> fac_replaced_;
+  std::vector<Index> brd_pos_, brd_start_, brd_index_;  // settle_factor(): positions of the basic structurals, C
+  std::vector<double> brd_value_, brd_weight_;
 };
 
 }  // namespace milp

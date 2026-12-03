@@ -45,6 +45,7 @@ sys.path.insert(0, str(BENCH))
 
 import slots  # noqa: E402
 from lib import mps  # noqa: E402
+from lib.solu import load_solu_json  # noqa: E402
 from lib.solfile import INF_OR_UNBD, INFEASIBLE, OPTIMAL, TIMELIMIT, UNBOUNDED  # noqa: E402
 
 DEFAULT_OUT = BENCH / "reference" / "solutions.json"
@@ -260,10 +261,8 @@ def judge(n, res, sense, expected, hand_only, solu):
 
 
 def load_solu():
-    solu_path = BENCH / "reference" / "miplib_solu.json"
-    if solu_path.exists():
-        return json.loads(solu_path.read_text())["instances"]
-    return {}
+    """miplib_solu.json's instances with benchmarks/miplib/solu_corrections.txt applied."""
+    return load_solu_json(BENCH / "reference" / "miplib_solu.json")
 
 
 def recompute(out_path, names):

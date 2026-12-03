@@ -12,10 +12,11 @@ size_t alloc16(size_t b) { return (b + 15) & ~size_t(15); }
 
 PackedBasis* PackedBasis::make(const Basis& b, Index size_in, const std::vector<VarStatus>* ref,
                                const std::vector<std::pair<int, VarStatus>>* pool_nb,
-                               const std::vector<float>* weights) {
-  thread_local std::vector<uint8_t> bits, pool;
+                               const std::vector<float>* weights, const std::vector<std::pair<int, float>>* pool_w) {
+  thread_local std::vector<uint8_t> bits, pool, poolw;
   bits.clear();
   pool.clear();
+  poolw.clear();
   const Index size = size_in >= 0 ? size_in : static_cast<Index>(b.status.size());
   // Sparse form first (abandoned once it reaches the dense size).
   const size_t dense = (static_cast<size_t>(size) + 3) / 4;
@@ -47,11 +48,26 @@ PackedBasis* PackedBasis::make(const Basis& b, Index size_in, const std::vector<
   }
   const bool with_w = weights && !weights->empty();
   const size_t wbytes = with_w ? sizeof(uint32_t) + weights->size() * sizeof(float) : 0;
-  void* mem = ::operator new(sizeof(PackedBasis) + bits.size() + pool.size() + wbytes);
+  const bool with_pw = pool_w && !pool_w->empty();
+  if (with_pw) {
+    const uint32_t cnt = static_cast<uint32_t>(pool_w->size());
+    poolw.resize(sizeof cnt);
+    std::memcpy(poolw.data(), &cnt, sizeof cnt);
+    int last = -1;
+    for (const auto& [id, wt] : *pool_w) {
+      put_varint(static_cast<uint64_t>(id - last - 1), poolw);
+      last = id;
+      const size_t at = poolw.size();
+      poolw.resize(at + sizeof wt);
+      std::memcpy(poolw.data() + at, &wt, sizeof wt);
+    }
+  }
+  void* mem = ::operator new(sizeof(PackedBasis) + bits.size() + pool.size() + wbytes + poolw.size());
   PackedBasis* p = new (mem) PackedBasis();
   p->refs_.store(1, std::memory_order_relaxed);
   p->size_ = size;
-  p->nbits_ = static_cast<uint32_t>(bits.size()) | (sparse ? kSparse : 0u) | (with_w ? kWeights : 0u);
+  p->nbits_ = static_cast<uint32_t>(bits.size()) | (sparse ? kSparse : 0u) | (with_w ? kWeights : 0u) |
+              (with_pw ? kPoolW : 0u);
   p->npool_ = np;
   if (!bits.empty()) std::memcpy(p->data(), bits.data(), bits.size());
   if (!pool.empty()) std::memcpy(p->data() + bits.size(), pool.data(), pool.size());
@@ -61,6 +77,7 @@ PackedBasis* PackedBasis::make(const Basis& b, Index size_in, const std::vector<
     std::memcpy(q, &cnt, sizeof cnt);
     std::memcpy(q + sizeof cnt, weights->data(), weights->size() * sizeof(float));
   }
+  if (with_pw) std::memcpy(p->data() + bits.size() + pool.size() + wbytes, poolw.data(), poolw.size());
   return p;
 }
 
@@ -102,15 +119,28 @@ bool PackedBasis::weights(std::vector<float>& out) const {
   return true;
 }
 
-long long PackedBasis::bytes() const {
+const uint8_t* PackedBasis::poolw_begin() const {
   const uint8_t* q = pool_end();
-  size_t len = static_cast<size_t>(q - data());
   if (has_weights()) {
     uint32_t cnt = 0;
     std::memcpy(&cnt, q, sizeof cnt);
-    len += sizeof cnt + static_cast<size_t>(cnt) * sizeof(float);
+    q += sizeof cnt + static_cast<size_t>(cnt) * sizeof(float);
   }
-  return static_cast<long long>(alloc16(sizeof(PackedBasis) + len));
+  return q;
+}
+
+long long PackedBasis::bytes() const {
+  const uint8_t* q = poolw_begin();
+  if (has_pool_weights()) {
+    uint32_t cnt = 0;
+    std::memcpy(&cnt, q, sizeof cnt);
+    q += sizeof cnt;
+    for (uint32_t k = 0; k < cnt; ++k) {
+      get_varint(q);
+      q += sizeof(float);
+    }
+  }
+  return static_cast<long long>(alloc16(sizeof(PackedBasis) + static_cast<size_t>(q - data())));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -167,7 +197,38 @@ double NodePool::est_key(const QNode& q) const {
     const char* v = std::getenv("MILP_NODE_EST_W");
     return v ? std::atof(v) : 0.5;
   }();
-  return is_finite(q.estimate) ? q.bound + est_w * (q.estimate - q.bound) : q.bound;
+  const double v = is_finite(q.estimate) ? q.bound + est_w * (q.estimate - q.bound) : q.bound;
+  return grid_est_ ? grid_key(v) : v;
+}
+
+// Heap keys on a grid (set_key_grid; 0: the values themselves): keys closer than the grid step are ties, and
+// ties go to the deeper node. Without it the order among nodes of one bound is decided by the round-off of
+// their LP objectives. Rounded down, so the smallest key stays a valid lower bound.
+double NodePool::grid_key(double v) const {
+  return grid_ > 0.0 && is_finite(v) ? std::floor(v / grid_) * grid_ : v;
+}
+
+// The bound's key: with unit_ (an objective that takes integer values only) the integer the bound stands for,
+// as the search's pruning rule rounds it; every node of one level is then a tie.
+double NodePool::bound_key(double v) const {
+  if (unit_ && is_finite(v)) return std::ceil(v - 1e-6);
+  return grid_bound_ ? grid_key(v) : v;
+}
+
+void NodePool::set_key_grid(double step, bool unit, int heaps) {
+  std::lock_guard<std::mutex> lk(mu_);
+  const bool gb = (heaps & 1) != 0, ge = (heaps & 2) != 0;
+  if (step == grid_ && unit == unit_ && gb == grid_bound_ && ge == grid_est_) return;
+  grid_ = step;
+  unit_ = unit;
+  grid_bound_ = gb, grid_est_ = ge;
+  bheap_.clear();
+  for (uint32_t s = 0; s < nslots_; ++s) {
+    const QNode& q = slot(s);
+    if (q.depth >= 0) bheap_.push_back(Key{bound_key(q.bound), s, static_cast<uint32_t>(q.id), q.depth});
+  }
+  std::make_heap(bheap_.begin(), bheap_.end(), KeyWorse{});
+  if (!drain_) build_eheap();
 }
 
 uint32_t NodePool::encode_pd(long long id, long long parent, int dir, bool no_pc) {
@@ -437,7 +498,7 @@ void NodePool::push(Node&& n) {
     pack(std::move(n), q);
     ++count_;
     const uint32_t tag = static_cast<uint32_t>(q.id);
-    push_key(bheap_, Key{q.bound, s, tag, q.depth});
+    push_key(bheap_, Key{bound_key(q.bound), s, tag, q.depth});
     if (drain_) bucket_push(q.depth, s, tag);
     else push_key(eheap_, Key{est_key(q), s, tag, q.depth});
     update_bytes();
@@ -585,7 +646,7 @@ void NodePool::compact() {
   bheap_.reserve(count_);
   for (uint32_t s = 0; s < nslots_; ++s) {
     const QNode& q = slot(s);
-    bheap_.push_back(Key{q.bound, s, static_cast<uint32_t>(q.id), q.depth});
+    bheap_.push_back(Key{bound_key(q.bound), s, static_cast<uint32_t>(q.id), q.depth});
   }
   std::make_heap(bheap_.begin(), bheap_.end(), KeyWorse{});
   if (drain_) build_buckets();
