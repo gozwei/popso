@@ -489,10 +489,44 @@ TEST(lu_ftran_without_spike_keeps_the_update) {
 namespace {
 
 // a and b hold the same bits: values (signed zeros included), count, and the index list when list_too.
+// On a difference, its size on stderr: the entries whose bits differ, those of them only in the sign of a zero,
+// the zero patterns' agreement and the largest difference relative to the larger magnitude (T-0078).
+void report_difference(const HVector& a, const HVector& b, bool list_too) {
+  if (a.dense.size() != b.dense.size()) {
+    std::fprintf(stderr, "  sizes %zu and %zu\n", a.dense.size(), b.dense.size());
+    return;
+  }
+  long long bits = 0, zero_sign = 0, pattern = 0;
+  double maxrel = 0.0, maxabs = 0.0;
+  for (size_t i = 0; i < a.dense.size(); ++i) {
+    const double x = a.dense[i], y = b.dense[i];
+    if (std::memcmp(&x, &y, sizeof(double)) == 0) continue;
+    ++bits;
+    if (x == 0.0 && y == 0.0) {
+      ++zero_sign;
+      continue;
+    }
+    if ((x == 0.0) != (y == 0.0)) ++pattern;
+    const double d = std::abs(x - y);
+    maxabs = std::max(maxabs, d);
+    maxrel = std::max(maxrel, d / std::max(std::abs(x), std::abs(y)));
+  }
+  const bool list_same =
+      a.count == b.count &&
+      std::memcmp(a.nz.data(), b.nz.data(), static_cast<size_t>(a.count) * sizeof(Index)) == 0;
+  std::fprintf(stderr,
+               "  differ: %lld entries (%lld only the sign of a zero, %lld zero against nonzero), max rel %.3g, "
+               "max abs %.3g, count %d/%d, list %s\n",
+               bits, zero_sign, pattern, maxrel, maxabs, static_cast<int>(a.count), static_cast<int>(b.count),
+               list_too ? (list_same ? "same" : "differs") : "not compared");
+}
+
 bool identical(const HVector& a, const HVector& b, bool list_too) {
-  if (a.count != b.count || a.dense.size() != b.dense.size()) return false;
-  if (std::memcmp(a.dense.data(), b.dense.data(), a.dense.size() * sizeof(double)) != 0) return false;
-  return !list_too || std::memcmp(a.nz.data(), b.nz.data(), static_cast<size_t>(a.count) * sizeof(Index)) == 0;
+  bool same = a.count == b.count && a.dense.size() == b.dense.size() &&
+              std::memcmp(a.dense.data(), b.dense.data(), a.dense.size() * sizeof(double)) == 0;
+  same = same && (!list_too || std::memcmp(a.nz.data(), b.nz.data(), static_cast<size_t>(a.count) * sizeof(Index)) == 0);
+  if (!same) report_difference(a, b, list_too);
+  return same;
 }
 
 // The DSE vector as the dual simplex reads it: values of magnitude <= 1e-14 (the drop of rebuild_index) as +0.
@@ -1084,8 +1118,8 @@ TEST(lu_reach_forests_and_reached_steps_bit_identical) {
   // column replacements (Forrest-Tomlin's kills shrink the forest), added rows (add_rows' btran with its input rows)
   // and removed rows (m0_ then above m_): every ftran, btran and weight the same bits. Now and then btrans of the
   // same factor run on four threads at once (the forests are the factorizing thread's only).
-  std::mt19937 rng(60);
-  long long decided = 0, compared = 0;
+  std::mt19937 rng(60), wrng(61);  // wrng: the joint unit weights' draws (rng's sequence as before)
+  long long decided = 0, compared = 0, weights = 0;
   const long long reached0 = LuFactor::reached_steps_solves();
   int added = 0, removed = 0, updates = 0, threaded = 0;
   const double dens[3] = {-1.0, 0.05, 1.0};  // 1.0: the dense loops (the reached steps)
@@ -1121,6 +1155,32 @@ TEST(lu_reach_forests_and_reached_steps_bit_identical) {
         od.ftran(f2, dens[s % 3], false);
         if (!CHECK(identical(f1, f2, true))) where(op, "ftran");
         compared += 2;
+      }
+      // The new rows' DSE weights (T-0074): 1 to 20 unit vectors at random positions (repeats too) solved together
+      // by btran_unit_weights against one btran each (the dense loops) and the sum of squares over its index list;
+      // every weight, and the last vector's result, the same bits. Both factors: with and without the reached steps.
+      for (LuFactor* f : {&nw, &od}) {
+        const double d = op % 2 ? 1.0 : 0.05;
+        if (!f->unit_dense(d)) continue;
+        const Index k = 1 + static_cast<Index>(wrng() % 20);
+        std::vector<Index> ps(k);
+        for (Index& p : ps) p = static_cast<Index>(wrng() % m);
+        std::vector<double> w(k, -1.0);
+        HVector last;
+        last.resize(m);
+        f->btran_unit_weights(ps.data(), k, w.data(), &last);
+        for (Index i = 0; i < k; ++i) {
+          HVector u;
+          u.resize(m);
+          u.dense[ps[i]] = 1.0;
+          u.nz[u.count++] = ps[i];
+          f->btran(u, d);
+          double s = 0.0;
+          for (Index e = 0; e < u.count; ++e) s += u.dense[u.nz[e]] * u.dense[u.nz[e]];
+          if (!CHECK(std::memcmp(&s, &w[i], sizeof s) == 0)) where(op, "btran_unit_weights weight");
+          if (i == k - 1 && !CHECK(identical(u, last, true))) where(op, "btran_unit_weights last");
+        }
+        weights += k;
       }
       if (op % 10 == 5 && trial % 3 == 0) {
         // Unit btrans on four threads at once (this one, which may build and use the forests, and three others)
@@ -1259,8 +1319,9 @@ TEST(lu_reach_forests_and_reached_steps_bit_identical) {
   const long long reached = LuFactor::reached_steps_solves() - reached0;
   std::fprintf(stderr,
                "  reach forests: %lld searches decided, %lld btrans through the reached steps, %lld solves compared, "
-               "%d updates, %d rows added, %d removed, %d threaded rounds\n",
-               decided, reached, compared, updates, added, removed, threaded);
+               "%d updates, %d rows added, %d removed, %d threaded rounds, %lld joint unit weights\n",
+               decided, reached, compared, updates, added, removed, threaded, weights);
+  CHECK(weights > 1000);
   CHECK(decided > 100);
   CHECK(reached > 100);
   CHECK(updates > 200);

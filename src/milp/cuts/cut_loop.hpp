@@ -45,6 +45,8 @@ struct CutLoopStats {
 // `lp_checkpoint` (optional): CutLoopOptions::initial_checkpoint, every `checkpoint_every` iterations.
 // `threads`: CutLoopOptions::threads.
 // `fix_fn` (optional): CutLoopOptions::fix_fn.
+// `time_share` false: no share of the time left (CutLoopOptions::time_share), only the time limit (deterministic
+// mode, where a share that binds on a slower machine changes the counts).
 CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverParams& params, const Logger& log,
                            const Timer& timer, double cutoff, CutData* data = nullptr, bool sub_mip = false,
                            std::vector<Cut>* dropped = nullptr,
@@ -55,7 +57,8 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            const std::function<bool(long long)>& lp_checkpoint = {}, long long checkpoint_every = 0,
                            int threads = 1,
                            const std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)>&
-                               fix_fn = {});
+                               fix_fn = {},
+                           bool time_share = true);
 
 struct CutLoopOptions {
   int max_rounds = 30;
@@ -138,7 +141,9 @@ struct CutLoopOptions {
   // each round, tightens them in place, appends the changed columns and returns their number. The changes stay
   // in the LP (they are global bounds of the search, unlike the reduced-cost fixings above); the LP is re-solved.
   std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)> fix_fn;
-  int threads = 1;  // SepaContext::threads of the rounds (the cuts do not depend on it)
+  // SepaContext::threads of the rounds. More than one: a round's separators run as tasks on that many threads and
+  // c-MIR's start rows on all of them (cut_loop.cpp, separate_round); the cuts and their order do not depend on it.
+  int threads = 1;
   // Degenerate moves (MILP_DEGEN_MOVES, default 0; root loops only, not sub-MIPs): on a dual degenerate LP,
   // primal pivots inside the optimal face towards the rounding of the LP point (DualSimplex::degenerate_moves)
   // after the initial solve (bit 1), after every round's re-solve (bit 2), or after the rounds only while the bound

@@ -1,4 +1,5 @@
 #include "milp/cuts/cut.hpp"
+#include "milp/core/heap_count.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -241,9 +242,9 @@ bool clean_cut(Cut& c, const std::vector<double>& lb, const std::vector<double>&
   // sort dominated the root cut loop): merge in a scatter array and count the entries that survive
   // the cleaning below; reject if more than max_nnz.
   if (static_cast<Index>(c.idx.size()) > max_nnz && !lb.empty()) {
-    thread_local std::vector<double> acc;
-    thread_local std::vector<char> seen;
-    thread_local std::vector<Index> list;
+    thread_local heap::scratch_vector<double> acc;  // past the counted heap (core/heap_count.hpp)
+    thread_local heap::scratch_vector<char> seen;
+    thread_local heap::scratch_vector<Index> list;
     if (acc.size() < lb.size()) acc.resize(lb.size(), 0.0), seen.resize(lb.size(), 0);
     list.clear();
     for (size_t k = 0; k < c.idx.size(); ++k) {

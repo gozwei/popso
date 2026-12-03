@@ -279,7 +279,7 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, on_sigint);
   // Past the time limit the process only reports and exits: the open nodes are not freed one by one first.
   if (std::isfinite(params.time_limit) && params.time_limit < 1e9) {
-    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(params.time_limit);
+    const auto end = milp::clock_now() + std::chrono::duration<double>(params.time_limit);
     milp::bnb::g_leak_pools_after_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count();
   }

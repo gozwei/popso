@@ -53,6 +53,15 @@ endif()
 if(POPSO_NATIVE AND NOT MSVC)
   target_compile_options(milp_lib PUBLIC -march=native)
 endif()
+# No fused multiply-adds from gcc. In C++ gcc contracts a * b + c across statements by default
+# (-ffp-contract=fast; -std=c++20 turns that off for C only), and the code that computes the same bits in two
+# ways (the LU's sink-row solve and the column loop, the packed Cholesky products, col_dots' lanes) got them in
+# one way and not in the other: with an FMA target (-march=x86-64-v3, native) the results differed in the last
+# bits (T-0078). The default x86-64 target has no FMA: its object code is the same. (clang contracts only
+# within one expression, the same in both ways; MSVC does not contract.)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(milp_lib PUBLIC -ffp-contract=off)
+endif()
 if(POPSO_SANITIZE AND NOT MSVC)
   target_compile_options(milp_lib PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
   target_link_options(milp_lib PUBLIC -fsanitize=address,undefined)

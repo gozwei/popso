@@ -1,4 +1,5 @@
 #include "milp/search/conflict.hpp"
+#include "milp/core/heap_count.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -641,7 +642,7 @@ class PropAnalyzer {
     const double margin = gj * (up ? v + 1.0 : v - 1.0) - (R - M);
     return margin >= 1e-6 * (1.0 + std::abs(R) + std::abs(M));
   }
-  std::vector<int> order_;
+  heap::scratch_vector<int> order_;  // swapped with the thread_local Scratch (past the counted heap)
   // Pops the latest literal: a decision is kept, an implied bound is replaced by its reason.
   bool pop_resolve() {
     const int src = top();
@@ -821,13 +822,13 @@ class PropAnalyzer {
     bool up;
     double b, g;
   };
-  struct Scratch {
-    std::vector<double> need;
-    std::vector<char> state;
-    std::vector<int> touched, lvl_cnt, order;
-    std::vector<std::pair<int, double>> lits;
-    std::vector<std::pair<Index, double>> terms;
-    std::vector<Cand> cands;
+  struct Scratch {  // thread_local: past the counted heap (core/heap_count.hpp)
+    heap::scratch_vector<double> need;
+    heap::scratch_vector<char> state;
+    heap::scratch_vector<int> touched, lvl_cnt, order;
+    heap::scratch_vector<std::pair<int, double>> lits;
+    heap::scratch_vector<std::pair<Index, double>> terms;
+    heap::scratch_vector<Cand> cands;
   };
   static Scratch& scratch() {
     thread_local Scratch s;
@@ -838,15 +839,16 @@ class PropAnalyzer {
   const std::vector<double>&row_lb_, &row_ub_;
   const std::vector<char>& is_int_;
   const std::vector<double>&glb_, &gub_;
-  std::vector<double> need_;  // per trail entry: the value needed of the literal it is the source of
-  std::vector<char> state_;   // per trail entry: State
-  std::vector<int> touched_;
-  std::vector<std::pair<int, double>> lits_;
-  std::vector<int> lvl_cnt_;  // active or kept literals per level
+  // Swapped with the thread_local Scratch: past the counted heap (core/heap_count.hpp).
+  heap::scratch_vector<double> need_;  // per trail entry: the value needed of the literal it is the source of
+  heap::scratch_vector<char> state_;   // per trail entry: State
+  heap::scratch_vector<int> touched_;
+  heap::scratch_vector<std::pair<int, double>> lits_;
+  heap::scratch_vector<int> lvl_cnt_;  // active or kept literals per level
   long long work_ = 0;
   std::priority_queue<std::pair<int, int>> heap_;  // active literals (level, source entry), latest first
-  std::vector<std::pair<Index, double>> terms_;
-  std::vector<Cand> cands_;
+  heap::scratch_vector<std::pair<Index, double>> terms_;
+  heap::scratch_vector<Cand> cands_;
   double cutoff_ = kInf;
 };
 

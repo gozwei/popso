@@ -107,7 +107,7 @@ class LocalMip {
   }
 
   bool run(const std::function<void(const std::vector<double>&, double)>& on_solution, LocalMipStats* stats) {
-    t0_ = std::chrono::steady_clock::now();
+    t0_ = clock_now();
     x_.resize(n_);
     if (lim_.start && static_cast<Index>(lim_.start->size()) == n_) {
       for (Index j = 0; j < n_; ++j) x_[j] = clamp_var(j, (*lim_.start)[j]);
@@ -136,7 +136,7 @@ class LocalMip {
         if ((lim_.stop && lim_.stop->load(std::memory_order_relaxed)) || interrupted()) break;
         if (lim_.checkpoint && !lim_.checkpoint(effort_)) break;
         if (lim_.time_limit < kInf &&
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count() > lim_.time_limit) {
+            std::chrono::duration<double>(clock_now() - t0_).count() > lim_.time_limit) {
           break;
         }
       }
@@ -650,7 +650,7 @@ bool local_search_bench(const MipProblem& p) {
   const unsigned seed = sv ? static_cast<unsigned>(std::atoi(sv)) : 0u;
   const char* mv = std::getenv("MILP_LS_BENCH_METHODS");
   const std::string methods = mv ? mv : "fj,lmip";
-  using Clock = std::chrono::steady_clock;
+  using Clock = SolverClock;
   auto secs = [](Clock::time_point a) { return std::chrono::duration<double>(Clock::now() - a).count(); };
   auto disp = [&](double obj) { return p.display_sense * (obj + p.offset); };
   std::printf("LSBENCH problem rows %d cols %d nnz %d budget %lld\n", static_cast<int>(p.num_rows()),

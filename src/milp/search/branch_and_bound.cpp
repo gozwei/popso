@@ -23,6 +23,7 @@
 #include <unordered_set>
 
 #include "milp/cuts/cut.hpp"
+#include "milp/core/heap_count.hpp"
 #include "milp/core/memory.hpp"
 #include "milp/core/interrupt.hpp"
 #include "milp/core/work.hpp"
@@ -60,6 +61,15 @@ double knob(const char* name, double def) {
   return v ? std::atof(v) : def;
 }
 
+// MILP_DET_NO_CLOCK (default 1; 0: the clock caps as before): deterministic mode's decisions without the clock where
+// they still had it (T-0055): the one-thread tree (Search::det1_), the sub-MIPs' own heuristics
+// (SubMipLimits::deterministic) and the completion of a start point (start.cpp). With the solver's clock four times
+// slower (MILP_DEBUG_CLOCK_SCALE=4, or a slow machine) dano3_5 at one thread gave other counts.
+bool det_no_clock() {
+  static const bool on = knob("MILP_DET_NO_CLOCK", 1) > 0;
+  return on;
+}
+
 // MILP_POOLROW_W (default 0, off): at a jump (a node's stored basis installed), the basic pool logicals take a weight
 // instead of one exact solve each at the next LP solve: 1 the weight stored with the node's basis (exact for it), else
 // the one the row had in the worker's LP before the jump (a nearby basis), else the solve; 2 stored weights only;
@@ -74,7 +84,7 @@ int poolrow_w() {
 }
 
 long long now_ns() {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(clock_now().time_since_epoch()).count();
 }
 
 // Open-node storage (bound paths, stored bases, Node, NodePool): search/node_store.hpp.
@@ -536,6 +546,7 @@ struct SubMipJob {
   LnsState st;
   // Execution state and results.
   std::atomic<long long> progress{0};  // LP iterations so far (incl. root LPs and cut loops)
+  std::atomic<long long> heap{0};      // its counted heap bytes (core/heap_count.hpp), added when it enters
   std::atomic<bool> stop{false}, done{false};
   bool started = false;
   std::vector<std::pair<std::vector<double>, const char*>> sols;  // job mode: improving solutions
@@ -860,6 +871,27 @@ class Search : public BasisOwner {
   std::atomic<long long> lp_units_{0};
   double heur_t_root_ = 0.0;
   bool prompt_restart_check_ = false;  // restart_check_due_ honoured (set with heur_w_)
+  // Deterministic mode on one thread, where the tree is the plain one (the deterministic tree needs two threads), its
+  // decisions without the clock as in the deterministic tree (set at the tree's start; T-0055): the LNS sub-MIPs
+  // capped by LP work instead of seconds (run_lns), the tree restart at any share of the time limit
+  // (check_tree_restart). A slow machine (taskpolicy -b, MILP_DEBUG_CLOCK_SCALE=4) gave other counts: dano3_5's
+  // first tree RINS hit its 10 s cap in its initial LP. MILP_DET_NO_CLOCK=0: the clock rules as before.
+  bool det1_ = false;
+  // No clock caps on the heuristics and fixed-integer re-solves: a deterministic search, or a sub-MIP of one
+  // (SearchOptions::no_clock_caps).
+  bool clock_free() const { return params_.deterministic || opts_.no_clock_caps; }
+  // No shares of the time left either (T-0072; MILP_DET_NO_CLOCK): the root cut loop's 20% (root_cut_loop
+  // time_share), the cut loop after root strong branching's 10%, folding's crossover's 15% of the time limit. Each
+  // loop is then bounded by its own rounds and work rules, as without a time limit, and the time limit only
+  // stops it, so that the counts are the same on a slower machine and at any time limit the run does not reach.
+  bool no_time_shares() const { return clock_free() && det_no_clock(); }
+  // The limits of a sub-MIP of this search: marked deterministic in a deterministic search (its own heuristics
+  // then have no clock caps either; MILP_DET_NO_CLOCK).
+  SubMipLimits sub_limits() const {
+    SubMipLimits l;
+    l.deterministic = clock_free() && det_no_clock();
+    return l;
+  }
   std::atomic<bool> heur_stop_{false};  // the tree has ended: stops the heuristics (LocalStopScope)
   int async_heur_threads() const;
   bool root_lns_ran_ = false, root_lns_improved_ = false;  // root LNS rounds (reported for restarts)
@@ -1296,10 +1328,48 @@ class Search : public BasisOwner {
     return rss_bytes_.load();
   }
   void memory_control(bool det, double now = -1.0);
+  // Deterministic mode with the counted heap (memcount_, SearchOptions::heap_base, MILP_DET_MEM_COUNT; T-0063): the
+  // stop at 95% of the limit is decided on the counted heap bytes since the solve began (core/heap_count.hpp: what
+  // the program holds, not what the machine keeps resident), tested at the round barriers (one thread: at every
+  // node), so it lands at the same point on every machine. Sub-MIP jobs beside the rounds count in their own
+  // counters, added when they enter (det_jobs_heap_); the FJ helper's are not counted (fj_heap_). Safety net: the
+  // resident size above 1.2 times the limit stops too (mem_net_, its own log line: not reproducible; below the 1.25
+  // times at which benchmarks/run.py kills a run).
+  bool memcount_ = false;
+  bool mem_net_ = false;
+  long long det_jobs_heap_ = 0;
+  std::atomic<long long> fj_heap_{0};
+  long long counted_heap() const { return heap::counted() - opts_.heap_base + det_jobs_heap_; }
   bool memory_exceeded(bool det, double now = -1.0) {
     const long long limit = mem_limit_bytes();
+    if (memcount_) {
+      if (tree_alloc_bytes() > limit / 20 * 19 || counted_heap() > limit / 20 * 19) return true;
+      // The safety net (on a fresh reading at the barriers; on one thread the reading of at most 50 ms ago).
+      const long long rss = det ? resident_bytes() : checked_rss(now);
+      if (rss > limit / 5 * 6) {
+        rss_bytes_ = rss;
+        mem_net_ = true;
+        return true;
+      }
+      return false;
+    }
     if (tree_alloc_bytes() + (det ? 0 : base_rss_) > limit / 20 * 19) return true;
     return checked_rss(now) > limit / 20 * 19;
+  }
+  // The log line of a memory-limit stop (called once, under the stop).
+  void log_memory_stop() {
+    const double mb = 1.0 / 1048576.0;
+    if (mem_net_) {
+      log_.log(1, "Memory limit by resident size (not reproducible): %.0f MB resident above 1.2 x the limit of %.0f MB"
+                  " (%.0f MB counted, %.0f MB of tree memory)\n",
+               rss_bytes_.load() * mb, mem_limit_bytes() * mb, counted_heap() * mb, tree_bytes() * mb);
+    } else if (memcount_) {
+      log_.log(1, "Memory limit reached (%.0f MB counted, %.0f MB of tree memory, %.0f MB resident)\n",
+               counted_heap() * mb, tree_bytes() * mb, resident_bytes() * mb);
+    } else {
+      log_.log(1, "Memory limit reached (%.0f MB of tree memory, %.0f MB resident)\n", tree_bytes() * mb,
+               rss_bytes_.load() * mb);
+    }
   }
   // Memory budget of a sub-MIP started now: a quarter of what is left (16..256 MB).
   int sub_mip_mem_mb(const Worker* w) const {
@@ -1665,11 +1735,12 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
   o.objective_cutoff = cutoff;
   o.iteration_limit = 20000 + 2 * static_cast<long long>(p_.num_rows() + p_.num_cols());
   static const bool kDetDeadline = knob("MILP_DET_DEADLINE", 1) > 0;
-  if (!params_.deterministic) {
+  if (!clock_free()) {
     o.time_limit = time_cap >= 0.0 ? time_cap : std::max(0.0, std::min(5.0, params_.time_limit - timer_.elapsed()));
   } else if (kDetDeadline) {
-    // Deterministic mode: the iteration limit bounds the solve, and the run's deadline stops it (only a run that
-    // reaches its time limit sees the stop, so no count of a run that ends in time moves). Without it, dano3_5
+    // Deterministic mode (and its sub-MIPs, SearchOptions::no_clock_caps): the iteration limit bounds the solve, and
+    // the run's deadline stops it (only a run that reaches its time limit sees the stop, so no count of a run that
+    // ends in time moves). Without it, dano3_5
     // (60 s, 4 threads) ran capped re-solves of ~10 s each past the limit and ended at 86.5 s. The final polish
     // (time_cap, after the search, perhaps past the limit already) keeps at least its cap, as in default mode.
     o.time_limit = std::max(0.0, params_.time_limit - timer_.elapsed());
@@ -1721,7 +1792,7 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
     ConicProblem cp;
     if (conic_relaxation(q, cp)) {
       ConicOptions co;
-      co.time_limit = params_.deterministic && kDetDeadline ? std::max(0.1, params_.time_limit - timer_.elapsed())
+      co.time_limit = clock_free() && kDetDeadline ? std::max(0.1, params_.time_limit - timer_.elapsed())
                       : is_finite(o.time_limit)             ? std::max(0.1, o.time_limit)
                                                             : kInf;
       const ConicResult cr = solve_conic(cp, co);
@@ -1757,9 +1828,9 @@ int Search::solve_fixed_conic(const double* x_int, const std::vector<double>& lb
   ConicProblem cp;
   if (!conic_relaxation(q, cp)) return 0;
   ConicOptions co;
-  // (Deterministic mode: no cap of its own, the method's iteration limit bounds it.)
+  // (Deterministic mode and its sub-MIPs: no cap of its own, the method's iteration limit bounds it.)
   const double left = std::max(0.1, params_.time_limit - timer_.elapsed());
-  co.time_limit = params_.deterministic ? left : std::min(5.0, left);
+  co.time_limit = clock_free() ? left : std::min(5.0, left);
   const ConicResult cr = solve_conic(cp, co);
   static const bool oa_debug = std::getenv("MILP_OA_DEBUG") != nullptr;
   if (cr.status == ConicStatus::Optimal) {
@@ -2193,6 +2264,10 @@ void Search::log_memory() {
            basis_bytes_.load() * per, path_bytes_.load() * per, b.with_basis, b.sparse_bases,
            b.with_basis ? static_cast<double>(b.pool_rows) / b.with_basis : 0.0, b.groups, b.group_bytes * mb,
            pool_->drain_ratio(), cut_live, cut_nnz, conf, static_cast<int>(count_global_fixed()));
+  if (memcount_) {
+    log_.log(2, "  memory: counted heap %.0f MB (sub-MIP jobs entered %.0f MB), resident %.0f MB\n",
+             counted_heap() * mb, det_jobs_heap_ * mb, resident_bytes() * mb);
+  }
 }
 
 void Search::memory_control(bool det, double now_in) {
@@ -3131,7 +3206,7 @@ Index Search::obj_clique_fix(double cutoff, std::vector<double>& lb, std::vector
                              std::vector<Index>& changed) {
   static const bool on = knob("MILP_OBJ_CLIQUES", 1) > 0;
   if (!on || !is_finite(cutoff)) return 0;
-  const auto t0 = std::chrono::steady_clock::now();
+  const auto t0 = clock_now();
   const long long nnz = static_cast<long long>(p_.A.nnz());
   if (!ocl_built_) {
     ocl_built_ = true;
@@ -3139,7 +3214,7 @@ Index Search::obj_clique_fix(double cutoff, std::vector<double>& lb, std::vector
     auto oc = std::make_unique<ObjectiveCliques>(p_, 3000000);
     log_.log(2, "  objective cliques: %d conflict lists, %lld entries%s, %.3fs\n", oc->lists(), oc->entries(),
              oc->truncated() ? " (truncated)" : "",
-             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+             std::chrono::duration<double>(clock_now() - t0).count());
     if (oc->lists() > 0) ocl_ = std::move(oc);
   }
   if (!ocl_) return 0;
@@ -3147,7 +3222,7 @@ Index Search::obj_clique_fix(double cutoff, std::vector<double>& lb, std::vector
   const Index k = ocl_->propagate(cutoff, lb, ub, changed, 2 * nnz + 100000);
   ++ocl_calls_;
   ocl_fixed_ += k;
-  ocl_time_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  ocl_time_ += std::chrono::duration<double>(clock_now() - t0).count();
   return k;
 }
 
@@ -3234,10 +3309,10 @@ void Search::learn_prop_conflict(Worker& w, const char* what) {
     Conflict g;
     GenresInfo info;
     ++gr_calls_;
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = clock_now();
     const bool ok = analyze_genres(w.trail, w.prop->rows(), w.prop->row_lb(), w.prop->row_ub(), p_.is_int, w.glb,
                                    w.gub, go, g, &info);
-    gr_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    gr_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(clock_now() - t0).count();
     gr_steps_ += info.steps, gr_reduced_ += info.reduced, gr_mir_ += info.mir;
     if (ok) {
       ++gr_learned_;
@@ -4200,7 +4275,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     // RENS around the pump's most integral point (the integer columns integral there are fixed).
     static const bool no_submip_fp = std::getenv("MILP_NO_SUBMIP") != nullptr;
     if (!found && !best_x.empty() && !no_submip_fp && !solved_.load()) {
-      SubMipLimits sl;
+      SubMipLimits sl = sub_limits();
       sl.node_limit = 500;
       sl.work_limit = params_.deterministic ? 2000000000LL : -1;
       sl.time_limit = params_.deterministic ? std::max(0.0, params_.time_limit - timer_.elapsed())
@@ -4308,8 +4383,9 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
   };
   auto remaining = [&] { return std::max(0.0, params_.time_limit - timer_.elapsed()); };
   // Wall-clock caps of the heuristics below. None in deterministic mode, where a binding cap would
-  // make the result timing dependent (their iteration and node limits bound them there).
-  auto capped = [&](double cap) { return params_.deterministic ? remaining() : std::min(cap, remaining()); };
+  // make the result timing dependent (their iteration and node limits bound them there), nor in its sub-MIPs
+  // (SearchOptions::no_clock_caps: the pump and dives of a sub-MIP run here).
+  auto capped = [&](double cap) { return clock_free() ? remaining() : std::min(cap, remaining()); };
   // Deterministic mode: caps in LP work (DualSimplex::work() units, ~1 ns each on the calibration set, within
   // a factor ~1.4) where opportunistic mode has seconds: det_secs(t) is the work that stands for t seconds, and
   // the root's own LP work stands for the root's time (the work clock; the caps used to be LP iterations of
@@ -4387,7 +4463,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
       std::vector<SubMipStats> stats(static_cast<size_t>(std::max(nthr, 2)));
       std::vector<Task> lns;
       auto limits = [&](SubMipStats* st) {
-        SubMipLimits lim;
+        SubMipLimits lim = sub_limits();
         lim.time_limit = params_.deterministic ? remaining() : std::max(0.1, std::min(5.0, lns_end - timer_.elapsed()));
         lim.node_limit = 500;
         lim.work_limit = params_.deterministic ? std::clamp(lns_iters - lns_used, det_secs(0.1), det_secs(5.0)) : -1;
@@ -4582,7 +4658,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
         r.x = std::move(sol), r.source = "feasibility pump";
       } else if (!closest.empty() && opts_.sub_mip_heuristics) {
         // Stage 3: RENS around the LP point closest to integrality.
-        SubMipLimits sl;
+        SubMipLimits sl = sub_limits();
         sl.node_limit = 2000;
         sl.work_limit = params_.deterministic ? det_secs(10.0) : -1;
         sl.time_limit = capped(std::min(10.0, 0.1 * remaining()));
@@ -4614,7 +4690,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     const double cut = incumbent(w) + p_.offset;
     tasks.push_back([&, cut, d = hlp.reduced_costs()](Result& r) {  // only FP reads the root LP concurrently
       r.kind = kRhRens;
-      SubMipLimits lim;
+      SubMipLimits lim = sub_limits();
       lim.time_limit = capped(std::min(10.0, 0.1 * remaining()));
       // At most ~3x the root's time (>= 2 s): the 1000-node limit is out of reach when nodes are
       // slow, and the 10 s cap then went to a sub-MIP the tree search would put to better use
@@ -4652,7 +4728,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     static const double lp_rens_rel = knob("MILP_LP_RENS_REL", 1.0);
     tasks.push_back([&, cut](Result& r) {
       r.kind = kRhLpRens;
-      SubMipLimits lim;
+      SubMipLimits lim = sub_limits();
       lim.time_limit = capped(std::min(std::max(2.0, t_root), 0.1 * remaining()));
       lim.node_limit = 1000;
       if (params_.deterministic) lim.work_limit = std::max(det_secs(2.0), root_units);
@@ -6245,7 +6321,7 @@ int Search::spatial_branch(Worker& w, Node& node, Node* children, const double* 
 int Search::unbounded_leaf(Worker& w, Node& node) {
   MipProblem q = p_;
   std::fill(q.cost.begin(), q.cost.end(), 0.0);
-  SubMipLimits lim;
+  SubMipLimits lim = sub_limits();
   SubMipStats stats;
   lim.stats = &stats;
   lim.node_limit = 100000;
@@ -6453,7 +6529,7 @@ void Search::run_sub_mips(Worker& w) {
     return;
   }
   if (!w.det) ++sub_active_;
-  const auto t0 = std::chrono::steady_clock::now();
+  const auto t0 = clock_now();
   for (int k = 0;; ++k) {
     const int solved = run_lns(*job, st, &w, w.det ? nullptr : &lk);
     // MILP_ALNS_REPICK=1: a rejected neighbourhood (no sub-MIP: too few fixings, or searched before) does not
@@ -6467,7 +6543,7 @@ void Search::run_sub_mips(Worker& w) {
     job->pick = next;
     if (next == kLnsRins || next == kLnsRens) job->xnode = w.xnode, job->dnode = w.dnode;
   }
-  w.t_sub += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();  // statistics only
+  w.t_sub += std::chrono::duration<double>(clock_now() - t0).count();  // statistics only
   ++w.sub_runs;
   if (!w.det) --sub_active_;
 }
@@ -6500,9 +6576,23 @@ int Search::run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<st
     if (pick == kLnsCrossover) st.cx_parents_used = cx_parents;
     if (lk) lk->unlock();
     SubMipStats ss;
-    SubMipLimits lim;
+    SubMipLimits lim = sub_limits();
     const double rem = std::max(0.0, params_.time_limit - timer_.elapsed());
-    lim.time_limit = job.det ? rem : std::min(10.0, 0.1 * rem);
+    // Deterministic mode on one thread (det1_; the plain tree, so job.det is false): no clock cap either (it bound
+    // on a slow machine: dano3_5's first tree RINS at 4x the time per step ended in its initial LP and found
+    // nothing, the tree followed; T-0055), the LP work that stands for the cap's seconds instead (1e9 units a
+    // second, as det_secs in root_heuristics). The work limit reaches the sub-MIP's root LP and cut loop too.
+    auto cap = [&](double secs, double frac) {
+      if (job.det) return;  // the deterministic tree: the run's deadline and job.iteration_limit
+      if (det1_) {
+        lim.time_limit = rem;
+        lim.work_limit = static_cast<long long>(1e9 * secs);
+      } else {
+        lim.time_limit = std::min(secs, frac * rem);
+      }
+    };
+    lim.time_limit = rem;
+    cap(10.0, 0.1);
     lim.node_limit = 500;
     lim.iteration_limit = job.iteration_limit;
     if (!job.det) lim.mem_limit_mb = sub_mip_mem_mb(nullptr);  // deterministic jobs keep the fixed cap
@@ -6534,7 +6624,7 @@ int Search::run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<st
         source = "mutation";
         break;
       case kLnsLocalBranching:
-        if (!job.det) lim.time_limit = std::min(5.0, 0.05 * rem);
+        cap(5.0, 0.05);
         lim.node_limit = 300;
         lim.label = "local branching";
         found = local_branching(p_, inc, lb_k, cut, lim, sol);
@@ -6567,7 +6657,7 @@ int Search::run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<st
         double theta = prox_imp * scale;
         theta = obj_integral_ ? std::max(1.0, std::floor(theta + 1e-9)) : std::max(theta, 1e-9 * scale);
         prox_min = obj_integral_ ? theta <= 1.0 : prox_imp <= kProxMin;
-        if (!job.det) lim.time_limit = std::min(5.0, 0.05 * rem);
+        cap(5.0, 0.05);
         lim.solution_limit = 1;
         lim.label = "proximity";
         found = proximity(p_, inc, c_old + p_.offset - theta, lim, sol);
@@ -6987,13 +7077,14 @@ void Search::worker_loop(int tid) {
     // One clock reading for the checks of this node (they each read it: five readings and the log's lock per
     // node, which shows on models with 15,000 nodes per second per thread).
     const double tnow = timer_.elapsed();
-    memory_control(false, tnow);
+    // Deterministic mode on one thread with the counted heap: the memory states as in the deterministic tree (tree
+    // bytes, no clock, no resident size).
+    memory_control(memcount_, tnow);
     if (memory_exceeded(false, tnow)) {
       std::lock_guard<std::mutex> lk(stop_mu_);
       if (stop_reason_ == Status::Unknown) {
         stop_reason_ = Status::MemoryLimit;
-        log_.log(1, "Memory limit reached (%.0f MB of tree memory, %.0f MB resident)\n", tree_bytes() / 1048576.0,
-                 rss_bytes_.load() / 1048576.0);
+        log_memory_stop();
       }
       stop_ = true;
     }
@@ -7004,7 +7095,8 @@ void Search::worker_loop(int tid) {
     }
     report_progress();
     poll_race();
-    if (tid == 0 && (++restart_poll & 127) == 0) check_tree_restart(false);
+    // Deterministic mode on one thread (det1_): as the deterministic tree, not limited to a share of the time limit.
+    if (tid == 0 && (++restart_poll & 127) == 0) check_tree_restart(det1_);
     else if (prompt_restart_check_ && restart_check_due_.load(std::memory_order_relaxed) && restart_check_due_.exchange(false)) {
       check_tree_restart(false);
     }
@@ -7089,7 +7181,7 @@ void Search::run_deterministic() {
   bool drain_round = false;  // the pool was in drain mode at the round start
   pool_->resize_workers(V);
   // Instrumentation (wall clock, statistics only: never used for decisions).
-  using Clock = std::chrono::steady_clock;
+  using Clock = SolverClock;
   auto secs = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
   std::vector<double> busy(V, 0.0), tbusy(T, 0.0);
   std::vector<long long> wnodes(V, 0);
@@ -7267,6 +7359,7 @@ void Search::run_deterministic() {
   auto run_job = [&](SubMipJob& job) {
     const Clock::time_point t0 = Clock::now();
     work::Collect wc(&job.work);  // added to the count when the job enters
+    heap::Redirect hr(&job.heap);  // so is its counted heap (memcount_)
     run_lns(job, job.st, nullptr, nullptr);
     job.seconds = secs(t0, Clock::now());
   };
@@ -7474,6 +7567,7 @@ void Search::run_deterministic() {
         }
         Worker& w = *ws[job->origin];
         work::add(job->work);
+        det_jobs_heap_ += job->heap.load();
         for (auto& [x, src] : job->sols) try_incumbent(x, src);
         const bool may_start = w.lns.may_start;
         w.lns = job->st;  // the statistics and neighbourhood sizes the job adapted
@@ -7522,8 +7616,7 @@ void Search::run_deterministic() {
     if (memory_exceeded(true)) {
       if (stop_reason_ == Status::Unknown) {
         stop_reason_ = Status::MemoryLimit;
-        log_.log(1, "Memory limit reached (%.0f MB of tree memory, %.0f MB resident)\n", tree_bytes() / 1048576.0,
-                 rss_bytes_.load() / 1048576.0);
+        log_memory_stop();
       }
       stop_ = true;
     }
@@ -7594,6 +7687,8 @@ void Search::fj_start() {
   fj_sync_ = params_.deterministic;
   fj_allowed_ = static_cast<long long>(knob("MILP_FJ_FIRST_RELEASE", 1000000));
   fj_thread_ = std::thread(inherit_interrupt([this] {
+    // Its heap counts apart (memcount_): how far it ran by a barrier depends on timing.
+    heap::Redirect hr(&fj_heap_);
     FjLimits lim;
     // ~3e8 effort units per second; stops early once it stops making progress.
     lim.effort = 10000000000LL;
@@ -7771,7 +7866,7 @@ void Search::fj_start() {
     };
     // No solution: repair the point with the fewest violated rows in a sub-MIP.
     if (best.empty() && !closest.empty() && !fj_stop_.load() && std::getenv("MILP_NO_FJ_REPAIR") == nullptr) {
-      SubMipLimits sl;
+      SubMipLimits sl = sub_limits();
       sl.node_limit = 1000;
       sl.time_limit = sub_time();
       if (fj_sync_) sl.iteration_limit = 100000;
@@ -7791,7 +7886,7 @@ void Search::fj_start() {
       for (Index j = 0; j < p_.num_cols(); ++j) {
         if (p_.is_int[j]) lb[j] = ub[j] = best[j];
       }
-      SubMipLimits sl;
+      SubMipLimits sl = sub_limits();
       sl.node_limit = 10;
       sl.time_limit = sub_time();
       if (fj_sync_) sl.iteration_limit = 100000;
@@ -7806,7 +7901,7 @@ void Search::fj_start() {
         std::vector<double> inc, sol;
         incumbent_x_global(inc);
         if (inc.empty() || rem < 1.0) break;
-        SubMipLimits sl;
+        SubMipLimits sl = sub_limits();
         sl.node_limit = 500;
         sl.time_limit = std::min(5.0, 0.05 * rem);
         sl.stop = &fj_stop_;  // the search may end (restart) while this sub-MIP runs
@@ -7844,7 +7939,7 @@ void Search::fj_start() {
           }
         }
         if (fj_stop_.load()) break;
-        SubMipLimits sl;
+        SubMipLimits sl = sub_limits();
         sl.node_limit = 500;
         sl.time_limit = std::max(0.0, params_.time_limit - timer_.elapsed());
         sl.work_limit = static_cast<long long>(knob("MILP_DET_EARLY_LNS_WORK", 1e9));
@@ -7983,15 +8078,16 @@ void Search::fj_sync(long long release, bool lag) {
     // syncs past the limit and was killed at 144 s of 120).
     // No time limit (or ~30 years): no deadline (an infinite duration would overflow the clock's integer one).
     const double rem = params_.time_limit - timer_.elapsed();
-    const auto deadline = rem < 1e9 ? std::chrono::steady_clock::now() +
-                                          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                              std::chrono::duration<double>(std::max(0.0, rem)))
-                                    : std::chrono::steady_clock::time_point::max();
+    // On the solver's clock (timer.hpp; scaled with MILP_DEBUG_CLOCK_SCALE), so the wait is for a real duration.
+    const auto deadline = rem < 1e9 ? clock_now() + std::chrono::duration_cast<SolverClock::duration>(
+                                                        std::chrono::duration<double>(std::max(0.0, rem)))
+                                    : SolverClock::time_point::max();
     for (;;) {
       if (fj_done_ || fj_effort_ >= target) break;
       // The time limit or an interrupt: no sync (the caller's LP stops at its own limit check).
-      if (interrupted() || std::chrono::steady_clock::now() >= deadline) return;
-      fj_cv_.wait_until(lk, std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(200)));
+      const auto now = clock_now();
+      if (interrupted() || now >= deadline) return;
+      fj_cv_.wait_for(lk, std::min<SolverClock::duration>(deadline - now, std::chrono::milliseconds(200)));
     }
     // Work count (core/work.hpp): the helper's work at a point that every run sees alike, 3 units per effort unit
     // (FJ and local MIP, ~3e8 per second) less its discount, plus its thread's own units. Not lagged, the helper
@@ -8180,7 +8276,7 @@ void Search::clh_point(const DualSimplex& lp) {
       slot.th = std::thread(inherit_interrupt([this, &slot, px, inc, red, kind, cut_obj, task_tl, empty_only] {
         const double t1 = timer_.elapsed();
         SubMipStats ss;
-        SubMipLimits lim;
+        SubMipLimits lim = sub_limits();
         lim.time_limit = task_tl;
         lim.node_limit = 100;
         lim.stats = &ss;
@@ -8439,8 +8535,10 @@ bool Search::folded_root(DualSimplex& lp) {
   for (Index j = 0; j < n; ++j) x[j] = fx[f.col_class[j]];
   for (Index i = 0; i < m; ++i) y[i] = w[f.row_class[i]] / static_cast<double>(f.row_size[f.row_class[i]]);
   // The crossover gets at most 15% of the time limit (5 s at least): past that the fold is given up and the
-  // root LP is solved as without it.
-  DeadlineScope deadline(std::min(params_.time_limit - timer_.elapsed(), std::max(5.0, 0.15 * params_.time_limit)));
+  // root LP is solved as without it. Deterministic mode (no_time_shares): the time limit only, as without one; the
+  // crossover ends by itself (one push per superbasic and dual candidate, on a fold of at most max_share).
+  const double left = params_.time_limit - timer_.elapsed();
+  DeadlineScope deadline(no_time_shares() ? left : std::min(left, std::max(5.0, 0.15 * params_.time_limit)));
   CrossoverStats cs;
   const Basis b = crossover(p_.A, p_.cost, p_.col_lb, p_.col_ub, p_.row_lb, p_.row_ub, x, y, &cs, nullptr);
   if (b.empty() || interrupted_or_expired()) {
@@ -8747,7 +8845,7 @@ MipResult Search::run() {
       lb[j] = ub[j] = v;
       ++fixed;
     }
-    SubMipLimits lim;
+    SubMipLimits lim = sub_limits();
     lim.node_limit = 500;
     const double left = std::max(0.0, params_.time_limit - timer_.elapsed());
     // Deterministic mode: no wall-clock cap (it would make the result depend on the machine's speed), an LP
@@ -8986,7 +9084,8 @@ MipResult Search::run() {
                                             use_pool_ ? &dropped : nullptr, on_lp, opts_.stop_flag, cutoff_fn,
                                             opts_.root_cut_rounds, gap_fn,
                                             root_lp_race_iters_ + (barrier_equiv() ? root_lp_equiv_iters_ : 0),
-                                            lp_checkpoint, det_root_sync, root_sep_threads(), fix_fn);
+                                            lp_checkpoint, det_root_sync, root_sep_threads(), fix_fn,
+                                            !no_time_shares());
       clh_end();
       rt_pre_lp_ = rt_lp_;
       rt_loop_ += timer_.elapsed() - t_loop0, rt_lp_ += cs.initial_lp_time, rt_sep_ += cs.sep_time, rt_resolve_ += cs.resolve_time;
@@ -9051,7 +9150,12 @@ MipResult Search::run() {
         co.zerohalf = opts_.sub_mip_heuristics && !opts_.no_zerohalf;
         co.stop = opts_.stop_flag;
         co.threads = root_sep_threads();
-        if (is_finite(params_.time_limit)) co.time_limit = timer_.elapsed() + 0.1 * (params_.time_limit - timer_.elapsed());
+        // At most 10% of the time left; deterministic mode (no_time_shares): the time limit only, the loop has
+        // kSbCuts rounds.
+        if (is_finite(params_.time_limit)) {
+          co.time_limit = no_time_shares() ? params_.time_limit
+                                           : timer_.elapsed() + 0.1 * (params_.time_limit - timer_.elapsed());
+        }
         std::vector<Cut> dropped;
         const double t_loop0 = timer_.elapsed();
         const CutLoopStats cs = cut_loop(p_, w.lp, co, log_, timer_, cutoff(w), nullptr, &cut_data_,
@@ -9172,9 +9276,12 @@ MipResult Search::run() {
 
   if (!stop_.load() && pool_->size() > 0) {
     const bool det = params_.deterministic && threads_ > 1;
+    det1_ = params_.deterministic && !det && det_no_clock();
     // Reference of the sparse basis form: the root basis (columns and base rows).
     if (root_lp_.num_cols() > 0) ref_basis_ = std::make_shared<const std::vector<VarStatus>>(root_lp_.get_basis().status);
-    if (!det && opts_.check_resident) base_rss_ = std::max(0LL, resident_bytes() - tree_bytes());
+    memcount_ = params_.deterministic && opts_.check_resident && opts_.heap_base != SearchOptions::kNoHeapBase &&
+                heap::enabled();
+    if (!det && !memcount_ && opts_.check_resident) base_rss_ = std::max(0LL, resident_bytes() - tree_bytes());
     log_.log(1, "Branch-and-bound with %d threads%s\n", threads_, det ? " (deterministic)" : "");
     // MILP_NODE_GRID = r (default 0: off): the queue's keys on a grid of r x max(1, |root bound|), so that nodes
     // whose bounds differ by round-off only are ties and the deeper one goes first (NodePool::grid_key).
@@ -9530,6 +9637,7 @@ MipResult Search::run() {
   res.fp_runs = fp_runs_.load();
   res.fp_wins = fp_wins_.load();
   res.mem_drains = mem_drains_.load();
+  res.mem_resident_stop = mem_net_;
   res.mem_drain_exits = mem_drain_exits_;
   res.mem_drain_rise = drain_rise_;
   res.mem_purged = mem_purged_;

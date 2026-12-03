@@ -34,6 +34,12 @@ struct SubMipLimits {
   // LP work per call (DualSimplex::work() units, ~1 ns each; -1: none): the deterministic counterpart of
   // time_limit (lp_rens: shared by its dives and sub-MIPs).
   long long work_limit = -1;
+  // The caller is a deterministic search: the sub-MIP's own heuristics have no clock caps either
+  // (SearchOptions::no_clock_caps; their iteration budgets bound them, as in the caller). The sub-MIP itself stays
+  // an opportunistic search otherwise. T-0055: dano3_5's root RENS sub-MIP pumps 2.5 s against a 10 s cap, which
+  // binds on a machine four times slower and changes the run's work count. lp_rens: with a work or iteration
+  // limit, its attempts do not split the time left either (T-0072).
+  bool deterministic = false;
   int mem_limit_mb = 256;          // search memory cap of the sub-MIP
   // lp_rens only: DomainPropagator::shared_rows of its problem, if the caller holds them (a row copy of its own
   // otherwise: 12 bytes per nonzero).

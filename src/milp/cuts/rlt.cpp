@@ -44,6 +44,7 @@
 #include <cstdlib>
 #include <unordered_map>
 
+#include "milp/core/timer.hpp"
 #include "milp/cuts/cut.hpp"
 
 namespace milp {
@@ -149,7 +150,7 @@ void RltSeparator::add_implied(const MipProblem& p, Index x, Index w, bool upper
 
 void RltSeparator::build(const MipProblem& p, const CutData& data) {
   built_ = true;
-  const auto t0 = std::chrono::steady_clock::now();
+  const auto t0 = clock_now();
   const Index n = p.num_cols(), m = p.num_rows();
   R_ = p.A.transpose();
   // At most this many relations (before the mirrored copies): the rows with three columns first (the
@@ -432,7 +433,7 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
     }
     std::fprintf(stderr, "RLT: %zu product relations (%zu upper, %zu lower) on %zu pairs (%zu exact), %zu multipliers; %d rows, "
                  "%d columns; %.3fs\n", rels_.size(), up, rels_.size() - up, pairs / 2, exact / 2, xs_.size(), static_cast<int>(m),
-                 static_cast<int>(n), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                 static_cast<int>(n), std::chrono::duration<double>(clock_now() - t0).count());
   }
 }
 

@@ -1,4 +1,5 @@
 #include "milp/lp/simplex.hpp"
+#include "milp/core/heap_count.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -10,6 +11,7 @@
 
 #include "milp/core/interrupt.hpp"
 #include "milp/core/timer.hpp"
+#include "milp/lp/lp_trace.hpp"
 
 namespace milp {
 
@@ -28,6 +30,17 @@ const char* to_string(LpStatus s) {
 
 namespace {
 thread_local Timer t_timer;
+
+// c ? a : b by a bit mask, and c ? +0.0 : x: selects the compiler keeps without a branch (a plain select whose one
+// side is the value already stored, or zero, was compiled into a branch on c, which is unpredictable where these
+// are used: whether a variable is basic). The result is one of the operands, bit for bit.
+inline double pick(bool c, double a, double b) {
+  const uint64_t m = uint64_t{0} - static_cast<uint64_t>(c);
+  return std::bit_cast<double>((std::bit_cast<uint64_t>(a) & m) | (std::bit_cast<uint64_t>(b) & ~m));
+}
+inline double zero_if(bool c, double x) {
+  return std::bit_cast<double>(std::bit_cast<uint64_t>(x) & (static_cast<uint64_t>(c) - 1));
+}
 
 // LP parameter override from the environment (tuning experiments; defaults unchanged).
 double lp_knob(const char* name, double def) {
@@ -451,6 +464,27 @@ void DualSimplex::place_nonbasic(Index j) {
   }
 }
 
+void DualSimplex::place_all_nonbasic() {
+  // place_nonbasic for every variable, with selects instead of branches (whether a variable is basic is
+  // unpredictable; T-0066). A basic one keeps its status and value; the others get place_nonbasic's.
+  VarStatus* sv = status_.data();
+  double* xv = x_.data();
+  const double* lv = wlb_.data();
+  const double* uv = wub_.data();
+  for (Index j = 0; j < n_ + m_; ++j) {
+    const VarStatus s = sv[j];
+    const double l = lv[j], u = uv[j];
+    const bool fixed = l == u, fl = is_finite(l), fu = is_finite(u);
+    const bool at_u = (!fixed) & (((s == VarStatus::AtUpper) & fu) | ((!fl) & fu));
+    const bool at_l = (!at_u) & (fixed | fl);
+    const VarStatus ns = at_u ? VarStatus::AtUpper : at_l ? VarStatus::AtLower : VarStatus::AtZero;
+    const double nx = at_u ? u : at_l ? l : 0.0;
+    const bool basic = s == VarStatus::Basic;
+    sv[j] = basic ? s : ns;
+    xv[j] = pick(basic, xv[j], nx);
+  }
+}
+
 void DualSimplex::place_by_dual(Index j) {
   if (status_[j] == VarStatus::Basic) return;
   const double l = wlb_[j], u = wub_[j];
@@ -487,6 +521,57 @@ void DualSimplex::unit_btran(Index r) {
   lu_.btran(rho_, dens_rho_);
 }
 
+bool DualSimplex::dse_new_check() {
+  static const bool on = [] {
+    const char* e = std::getenv("MILP_DEBUG_DSE_NEW");
+    return e && *e && *e != '0';
+  }();
+  return on;
+}
+
+void DualSimplex::dse_new_compare(const Index* ps, Index k, double* w) {
+  struct Count {
+    std::atomic<long long> rows{0}, solves{0};
+    ~Count() {
+      std::fprintf(stderr, "MILP_DEBUG_DSE_NEW: %lld weights in %lld solves, joint and single btrans identical\n",
+                   rows.load(), solves.load());
+    }
+  };
+  static Count count;
+  if (k == 0) return;
+  std::vector<uint64_t> h(k);
+  std::vector<Index> c(k);
+  lu_.btran_unit_weights(ps, k, w, &rho_, h.data(), c.data());
+  const HVector last = rho_;
+  for (Index i = 0; i < k; ++i) {
+    unit_btran(ps[i]);
+    double s = 0.0;
+    for (Index e = 0; e < rho_.count; ++e) s += rho_.dense[rho_.nz[e]] * rho_.dense[rho_.nz[e]];
+    Index cs = 0;
+    const uint64_t hs = lptrace::hvec(rho_, &cs);
+    if (std::bit_cast<uint64_t>(s) != std::bit_cast<uint64_t>(w[i]) || hs != h[i] || cs != c[i]) {
+      std::fprintf(stderr,
+                   "MILP_DEBUG_DSE_NEW: row %d of %d (position %d, m %d): weight %.17g (single) vs %.17g (joint), "
+                   "entries %d vs %d, hash %016llx vs %016llx\n",
+                   static_cast<int>(i), static_cast<int>(k), static_cast<int>(ps[i]), static_cast<int>(m_), s, w[i],
+                   static_cast<int>(cs), static_cast<int>(c[i]), static_cast<unsigned long long>(hs),
+                   static_cast<unsigned long long>(h[i]));
+      std::abort();
+    }
+  }
+  bool same = last.count == rho_.count && last.dense.size() == rho_.dense.size() &&
+              std::equal(last.nz.begin(), last.nz.begin() + last.count, rho_.nz.begin());
+  for (size_t i = 0; same && i < last.dense.size(); ++i)
+    same = std::bit_cast<uint64_t>(last.dense[i]) == std::bit_cast<uint64_t>(rho_.dense[i]);
+  if (!same) {
+    std::fprintf(stderr, "MILP_DEBUG_DSE_NEW: the last row's result (rho_) differs (count %d vs %d, m %d)\n",
+                 static_cast<int>(rho_.count), static_cast<int>(last.count), static_cast<int>(m_));
+    std::abort();
+  }
+  count.rows.fetch_add(k, std::memory_order_relaxed);
+  count.solves.fetch_add(1, std::memory_order_relaxed);
+}
+
 bool DualSimplex::refactor(bool renumber) {
   g_refactors.fetch_add(1, std::memory_order_relaxed);
   if (has_factor_ && lu_.edits() > 0) {
@@ -511,9 +596,14 @@ bool DualSimplex::refactor(bool renumber) {
     for (Index p = 0; p < m_; ++p) {
       const Index j = basic_[p], q = start[p];
       if (j < n_) {
+        // Columns are short (a few entries): copied in place, not by two library calls each (T-0066).
         const Index b = A_.begin(j), len = A_.end(j) - b;
-        std::copy_n(ai + b, len, ix + q);
-        std::copy_n(av + b, len, vx + q);
+        if (len > 16) {
+          std::copy_n(ai + b, len, ix + q);
+          std::copy_n(av + b, len, vx + q);
+        } else {
+          for (Index k = 0; k < len; ++k) ix[q + k] = ai[b + k], vx[q + k] = av[b + k];
+        }
       } else {
         ix[q] = j - n_;
         vx[q] = 1.0;
@@ -577,13 +667,23 @@ void DualSimplex::rebuild_infeasible(double ptol) {
   // The basic variables' working bounds and tolerances by basis position (valid with the list): the loops over
   // positions read them in order instead of four arrays indexed by the variable.
   bbd_.resize(m_);
+  infeas_flat_ = infeas_stale_ = false;
+  // One pass (T-0066): a position's membership depends on its own bounds only, and the list starts empty, so the
+  // infeasible positions are appended in order, as update_infeasible_at would; then the blocks it would have
+  // appended (one per kScoreBlock entries, each 0.0 and dirty).
+  const double* xv = x_.data();
   for (Index p = 0; p < m_; ++p) {
     const Index j = basic_[p];
     set_bbd(p, wlb_[j], wub_[j], ptol * ftol_[j]);
+    const double v = xv[j];
+    if (v < bbd_[p].lo_t || v > bbd_[p].up_t) {
+      infeas_pos_[p] = static_cast<Index>(infeas_list_.size());
+      infeas_list_.push_back(p);
+    }
   }
-  infeas_bmax_.clear(), infeas_bdirty_.clear();
-  infeas_flat_ = infeas_stale_ = false;
-  for (Index p = 0; p < m_; ++p) update_infeasible(p, ptol);
+  const size_t nb = (infeas_list_.size() + kScoreBlock - 1) >> kScoreShift;
+  infeas_bmax_.assign(nb, 0.0);
+  infeas_bdirty_.assign(nb, 1);
   infeas_dirty_ = false;
 }
 
@@ -788,9 +888,12 @@ void DualSimplex::compute_primal() {
     const double v = x_[j];
     for (Index p = A_.begin(j); p < A_.end(j); ++p) rhs[A_.index[p]] -= A_.value[p] * v;
   }
-  for (Index i = 0; i < m_; ++i) {
-    if (status_[n_ + i] != VarStatus::Basic) rhs[i] -= x_[n_ + i];
-  }
+  // The logicals with a select instead of a branch on the status (T-0066): subtracting +0.0 leaves every value
+  // as it is.
+  const VarStatus* sl = status_.data() + n_;
+  const double* xl = x_.data() + n_;
+  double* r = rhs.data();
+  for (Index i = 0; i < m_; ++i) r[i] -= sl[i] != VarStatus::Basic ? xl[i] : 0.0;
   lu_.ftran(rhs);
   for (Index p = 0; p < m_; ++p) x_[basic_[p]] = rhs[p];
   std::fill(rhs.begin(), rhs.end(), 0.0);
@@ -802,33 +905,54 @@ bool DualSimplex::compute_duals(bool check) {
   for (Index p = 0; p < m_; ++p) y[p] = wcost_[basic_[p]];
   lu_.btran(y);
   // With `check`, basic reduced costs must vanish to a fresh-factor level.
+  //
+  // Without a branch on the status (whether a column is basic is unpredictable, and the mispredictions were most of
+  // this pass; T-0066): every column's sum is formed, and a basic one's d_j is set to zero by a bit select (a plain
+  // select of a computed value or zero was compiled back into the branch). Without `check` a basic column's sum is
+  // not needed, with it only the basic ones need the magnitude sum sc. Each d_j is the same chain of subtractions
+  // in the same order as before; the product stays a statement of its own, so it is not fused into the subtraction.
   bool ok = true;
-  for (Index j = 0; j < n_; ++j) {
-    const bool basic = status_[j] == VarStatus::Basic;
-    if (basic && !check) {
-      d_[j] = 0.0;
-      continue;
+  const Index* ai = A_.index.data();
+  const double* av = A_.value.data();
+  const Index* cs = A_.start.data();
+  const double* yv = y.data();
+  const VarStatus* sv = status_.data();
+  const double* wv = wcost_.data();
+  double* dv = d_.data();
+  if (!check) {
+    for (Index j = 0; j < n_; ++j) {
+      double dj = wv[j];
+      for (Index p = cs[j], pe = cs[j + 1]; p < pe; ++p) {
+        const double t = av[p] * yv[ai[p]];
+        dj -= t;
+      }
+      dv[j] = zero_if(sv[j] == VarStatus::Basic, dj);
     }
-    double dj = wcost_[j], sc = std::abs(dj);
-    for (Index p = A_.begin(j); p < A_.end(j); ++p) {
-      const double t = A_.value[p] * y[A_.index[p]];
-      dj -= t;
-      sc += std::abs(t);
+    for (Index i = 0; i < m_; ++i) {
+      const Index j = n_ + i;
+      dv[j] = zero_if(sv[j] == VarStatus::Basic, wv[j] - yv[i]);
     }
-    if (basic) {
-      ok = ok && std::abs(dj) <= 1e-9 * (1.0 + sc);
-      dj = 0.0;
+  } else {
+    bool bad = false;
+    for (Index j = 0; j < n_; ++j) {
+      double dj = wv[j], sc = std::abs(dj);
+      for (Index p = cs[j], pe = cs[j + 1]; p < pe; ++p) {
+        const double t = av[p] * yv[ai[p]];
+        dj -= t;
+        sc += std::abs(t);
+      }
+      const bool basic = sv[j] == VarStatus::Basic;
+      bad |= basic & !(std::abs(dj) <= 1e-9 * (1.0 + sc));
+      dv[j] = zero_if(basic, dj);
     }
-    d_[j] = dj;
-  }
-  for (Index i = 0; i < m_; ++i) {
-    const Index j = n_ + i;
-    if (status_[j] != VarStatus::Basic) {
-      d_[j] = wcost_[j] - y[i];
-    } else {
-      if (check) ok = ok && std::abs(wcost_[j] - y[i]) <= 1e-9 * (1.0 + std::abs(wcost_[j]) + std::abs(y[i]));
-      d_[j] = 0.0;
+    for (Index i = 0; i < m_; ++i) {
+      const Index j = n_ + i;
+      const bool basic = sv[j] == VarStatus::Basic;
+      const double dj = wv[j] - yv[i];
+      bad |= basic & !(std::abs(dj) <= 1e-9 * (1.0 + std::abs(wv[j]) + std::abs(yv[i])));
+      dv[j] = zero_if(basic, dj);
     }
+    ok = !bad;
   }
   std::fill(y.begin(), y.end(), 0.0);
   return ok;
@@ -872,13 +996,20 @@ bool DualSimplex::primal_residuals_small() {
 Index DualSimplex::count_dual_infeasibilities(bool flip_boxed, bool unscaled) {
   Index count = 0, any = 0, scaled = 0;
   bool flipped = false;
+  // Every variable is tested without a branch on its status: whether it is basic is unpredictable, and that branch
+  // was most of this pass, which runs two or three times per solve (T-0066). A basic variable fails all three
+  // status tests; the rare infeasible ones take the branch. The same tests as one by one.
+  const VarStatus* sv = status_.data();
+  const double* dv = d_.data();
+  const double* lv = wlb_.data();
+  const double* uv = wub_.data();
+  const double* fv = dftol_.data();
   for (Index j = 0; j < n_ + m_; ++j) {
-    const VarStatus s = status_[j];
-    if (s == VarStatus::Basic || wlb_[j] == wub_[j]) continue;
-    const double dj = d_[j];
-    const double tol = unscaled ? 1e-7 * dftol_[j] : 1e-7;
-    const bool infeasible = (s == VarStatus::AtLower && dj < -tol) || (s == VarStatus::AtUpper && dj > tol) ||
-                            (s == VarStatus::AtZero && std::abs(dj) > tol);
+    const VarStatus s = sv[j];
+    const double dj = dv[j];
+    const double tol = unscaled ? 1e-7 * fv[j] : 1e-7;
+    const bool lo = s == VarStatus::AtLower, up = s == VarStatus::AtUpper, fr = s == VarStatus::AtZero;
+    const bool infeasible = ((lo & (dj < -tol)) | (up & (dj > tol)) | (fr & (std::abs(dj) > tol))) & !(lv[j] == uv[j]);
     if (!infeasible) continue;
     ++any;
     scaled += (s == VarStatus::AtLower && dj < -1e-7) || (s == VarStatus::AtUpper && dj > 1e-7) ||
@@ -1060,8 +1191,8 @@ void DualSimplex::set_seed(unsigned seed) {
 // term, in the column's order. clang contracts the term into a fused multiply-add (fmadd; -ffp-contract=on, its
 // default), but its loop vectorizer may split the same loop into a vector multiply and an in-order add, unfused:
 // col_dots' loop that finishes the last columns was compiled so (T-0052 review), and its values differed from the
-// one-column loop's in the last bit. POPSO_SCALAR_LOOP before such a loop keeps it scalar. (gcc in ISO mode and
-// MSVC do not contract, so a split there computes the same bits.)
+// one-column loop's in the last bit. POPSO_SCALAR_LOOP before such a loop keeps it scalar. (gcc builds take
+// -ffp-contract=off (CMakeLists.txt, T-0078) and MSVC does not contract: a split there computes the same bits.)
 #if defined(__clang__)
 #define POPSO_SCALAR_LOOP _Pragma("clang loop vectorize(disable) interleave(disable)")
 #else
@@ -1207,6 +1338,8 @@ void DualSimplex::pivot_row(const HVector& rho, bool nonbasic_only) {
       arow_count_ = cnt;
       arow_all_ = all;
       rho_sq_ = sq;
+      if (lptrace::on(2)) [[unlikely]]
+        trace_pivot_row(A_.nnz() >= int64_t{kLaneLen} * n_ ? 0 : 1);  // the condition of the col_dots dispatch
       return;
     }
   }
@@ -1248,6 +1381,8 @@ void DualSimplex::pivot_row(const HVector& rho, bool nonbasic_only) {
   arow_count_ = cnt;
   arow_all_ = all;
   rho_sq_ = sq;
+  if (lptrace::on(2)) [[unlikely]]
+    trace_pivot_row(2);
 }
 
 bool DualSimplex::limits_hit(const LpOptions& opt, LpStatus* st) const {
@@ -1257,20 +1392,24 @@ bool DualSimplex::limits_hit(const LpOptions& opt, LpStatus* st) const {
   }
   if (opt.time_limit < kInf && (total_iterations_ & 15) == 0 && t_timer.elapsed() - solve_start_ > opt.time_limit) {
     *st = LpStatus::TimeLimit;
+    lim_kind_ = 0;
     return true;
   }
   if ((opt.stop && opt.stop->load(std::memory_order_relaxed)) || interrupted()) {
     *st = LpStatus::TimeLimit;
+    lim_kind_ = 0;
     return true;
   }
   if (work_limit_ >= 0 && work_ >= work_limit_) {
     *st = LpStatus::TimeLimit;
+    lim_kind_ = 1;
     return true;
   }
   if (opt.checkpoint && opt.checkpoint_every > 0 && total_iterations_ - iter_start_ >= next_checkpoint_) {
     next_checkpoint_ = total_iterations_ - iter_start_ + opt.checkpoint_every;
     if (!opt.checkpoint(total_iterations_ - iter_start_)) {
       *st = LpStatus::TimeLimit;
+      lim_kind_ = 2;
       return true;
     }
   }
@@ -1343,9 +1482,13 @@ LpStatus DualSimplex::solve(const LpOptions& opt) {
   has_farkas_ = false;
   has_ray_ = false;
   unscaled_from_ = -1;
+  if (lptrace::on()) [[unlikely]]
+    trace_solve_begin(opt);
   LpStatus st = run(opt);
   if (st == LpStatus::Infeasible && farkas_check_enabled()) st = verify_infeasible(opt);
   if (st != LpStatus::Infeasible) has_farkas_ = false;
+  if (lptrace::on()) [[unlikely]]
+    trace_solve_end(st);
   if (unscaled_from_ >= 0) {
     g_unscaled_solves.fetch_add(1, std::memory_order_relaxed);
     g_unscaled_iterations.fetch_add(total_iterations_ - unscaled_from_, std::memory_order_relaxed);
@@ -1369,7 +1512,7 @@ bool DualSimplex::basic_weights(Index nvars, std::vector<float>& out) const {
       static_cast<Index>(basic_.size()) != m_) {
     return false;
   }
-  thread_local std::vector<float> by_var;
+  thread_local heap::scratch_vector<float> by_var;  // past the counted heap (core/heap_count.hpp)
   by_var.assign(static_cast<size_t>(nvars), 0.0f);
   Index cnt = 0;
   for (Index p = 0; p < m_; ++p) {
@@ -1637,7 +1780,7 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
   } else {
     wlb_ = lb_;
     wub_ = ub_;
-    for (Index j = 0; j < n_ + m_; ++j) place_nonbasic(j);
+    place_all_nonbasic();
     if (!has_factor_ || lu_.num_updates() > opt.refactor_interval / 2) refactor();
     compute_duals();
     compute_primal();
@@ -1658,7 +1801,7 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
              (opt.stop && opt.stop->load(std::memory_order_relaxed)) || interrupted();
     };
     bool stopped = false;
-    const auto w_t0 = std::chrono::steady_clock::now();
+    const auto w_t0 = clock_now();
     // MILP_WEIGHT_THREADS=0: off (one thread).
     static const bool wt_on = [] {
       const char* v = std::getenv("MILP_WEIGHT_THREADS");
@@ -1718,7 +1861,7 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
     if (all) {
       g_weight_calls.fetch_add(1, std::memory_order_relaxed);
       g_weight_ns.fetch_add(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - w_t0).count(),
+          std::chrono::duration_cast<std::chrono::nanoseconds>(clock_now() - w_t0).count(),
           std::memory_order_relaxed);
     }
     if (stopped) {
@@ -1732,13 +1875,32 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
     // A new row's basic logical has DSE weight ||e_r B^{-1}||^2 = 1 + ||a_B B^{-1}||^2, often far
     // above 1 (dense cuts); a weight of 1 would make the dual simplex favour the new rows.
     long long solves = 0;
-    for (Index p : dse_new_) {
-      if (p >= m_ || basic_[p] != n_ + p) continue;
-      unit_btran(p);
-      double w = 0.0;
-      for (Index e = 0; e < rho_.count; ++e) w += rho_.dense[rho_.nz[e]] * rho_.dense[rho_.nz[e]];
-      dse_[p] = std::max(w, 1.0);
-      ++solves;
+    if (lu_.unit_dense(dens_rho_)) {
+      // The rows' btrans take the dense loops: solved together, 8 at a time, each weight the same bits (T-0074).
+      // rho_ ends as the last row's btran leaves it.
+      thread_local heap::scratch_vector<Index> ps;  // past the counted heap (core/heap_count.hpp)
+      thread_local heap::scratch_vector<double> ws;
+      ps.clear();
+      for (Index p : dse_new_)
+        if (p < m_ && basic_[p] == n_ + p) ps.push_back(p);
+      const Index k = static_cast<Index>(ps.size());
+      ws.resize(ps.size());
+      if (dse_new_check()) [[unlikely]] {
+        dse_new_compare(ps.data(), k, ws.data());
+      } else if (k > 0) {
+        lu_.btran_unit_weights(ps.data(), k, ws.data(), &rho_);
+      }
+      for (Index i = 0; i < k; ++i) dse_[ps[i]] = std::max(ws[i], 1.0);
+      solves = k;
+    } else {
+      for (Index p : dse_new_) {
+        if (p >= m_ || basic_[p] != n_ + p) continue;
+        unit_btran(p);
+        double w = 0.0;
+        for (Index e = 0; e < rho_.count; ++e) w += rho_.dense[rho_.nz[e]] * rho_.dense[rho_.nz[e]];
+        dse_[p] = std::max(w, 1.0);
+        ++solves;
+      }
     }
     dse_new_.clear();
     g_row_weight_solves.fetch_add(solves, std::memory_order_relaxed);
@@ -2180,7 +2342,17 @@ bool DualSimplex::farkas_proof(std::vector<double>& y) const {
 void DualSimplex::build_move() {
   const Index N = n_ + m_;
   move_.resize(N);
-  for (Index j = 0; j < N; ++j) move_[j] = move_of(j);
+  // move_of(j) for every j, with selects instead of branches and through local pointers (a byte store may alias
+  // anything, so the vectors' data pointers were loaded again for every variable; T-0066).
+  int8_t* mv = move_.data();
+  const VarStatus* sv = status_.data();
+  const double* lv = wlb_.data();
+  const double* uv = wub_.data();
+  for (Index j = 0; j < N; ++j) {
+    const VarStatus st = sv[j];
+    const int8_t free_or_bound = st == VarStatus::AtLower ? 1 : st == VarStatus::AtUpper ? -1 : 2;
+    mv[j] = ((st == VarStatus::Basic) | (lv[j] == uv[j])) ? int8_t{0} : free_or_bound;
+  }
 }
 
 LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
@@ -2197,6 +2369,8 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
     LpStatus lim;
     if (limits_hit(opt, &lim)) return lim;
     if (lu_.num_updates() >= refactor_interval(opt) || lu_.wants_refactor()) {
+      if (lptrace::on()) [[unlikely]]
+        trace_refactor(opt);
       if (!refactor()) move_ok = false;  // columns were replaced: statuses changed
       compute_primal();
       compute_duals();
@@ -2589,6 +2763,8 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
       }
       update_infeasible(r, ptol);
     }
+    if (lptrace::on()) [[unlikely]]
+      trace_iteration(phase1 ? "d1" : "d2", r, q, jl, theta_p, theta_d, alpha_rq, static_cast<long long>(flip_end));
     ++total_iterations_;
     {
       // Debug (MILP_LP_DENS=1): cumulative average nonzero counts of the iteration's vectors, every 2000 iterations.
@@ -2634,6 +2810,8 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt) {
     }
     const bool bland = kBland && total_iterations_ > bland_at;
     if (lu_.num_updates() >= refactor_interval(opt) || lu_.wants_refactor()) {
+      if (lptrace::on()) [[unlikely]]
+        trace_refactor(opt);
       Index c0 = 0;
       double w0 = 0.0, s0 = 0.0;
       if (trace) primal_infeasibility(ptol, c0, w0, s0);
@@ -2708,6 +2886,8 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt) {
       for (Index k = 0; k < alpha_.count; ++k) x_[basic_[alpha_.nz[k]]] -= dir * range * alpha[alpha_.nz[k]];
       if (status_[q] == VarStatus::AtLower) status_[q] = VarStatus::AtUpper, x_[q] = wub_[q];
       else status_[q] = VarStatus::AtLower, x_[q] = wlb_[q];
+      if (lptrace::on()) [[unlikely]]
+        trace_iteration("p", -1, q, -1, range, 0.0, 0.0, 1);
       ++total_iterations_;
       count_iteration_work(0, alpha_.count);
       add_work(n_);
@@ -2784,6 +2964,8 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt) {
     basic_[r] = q;
     status_[q] = VarStatus::Basic;
     status_[jl] = (leave_lower || wlb_[jl] == wub_[jl]) ? VarStatus::AtLower : VarStatus::AtUpper;
+    if (lptrace::on()) [[unlikely]]
+      trace_iteration("p", r, q, jl, theta, theta_d, alpha_rq, 0);
     ++total_iterations_;
     count_iteration_work(alpha_.count, alpha_.count);
     add_work(n_);
@@ -2946,6 +3128,8 @@ LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
     LpStatus lim;
     if (limits_hit(opt, &lim)) return finish(lim);
     if (force_refactor || lu_.num_updates() >= refactor_interval(opt) || lu_.wants_refactor()) {
+      if (lptrace::on()) [[unlikely]]
+        trace_refactor(opt);
       force_refactor = false;
       if (!refactor()) degen = false;  // columns were replaced: not the virtual problem's basis any more
       if (degen) {
@@ -3099,6 +3283,8 @@ LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
       for (Index k = 0; k < alpha_.count; ++k) x_[basic_[alpha_.nz[k]]] -= dir * range * alpha[alpha_.nz[k]];
       if (status_[q] == VarStatus::AtLower) status_[q] = VarStatus::AtUpper, x_[q] = wub_[q];
       else status_[q] = VarStatus::AtLower, x_[q] = wlb_[q];
+      if (lptrace::on()) [[unlikely]]
+        trace_iteration("p2", -1, q, -1, range, 0.0, 0.0, 1);
       ++total_iterations_;
       ++pivots;
       count_iteration_work(0, alpha_.count);
@@ -3212,6 +3398,8 @@ LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
         if (lb_[jl] == ub_[jl]) p2_ylo_[jl] = p2_yhi_[jl] = p2_y_[jl];
       }
     }
+    if (lptrace::on()) [[unlikely]]
+      trace_iteration(virt ? "p2v" : "p2", r, q, jl, theta, 0.0, alpha_rq, 0);
     ++total_iterations_;
     count_iteration_work(alpha_.count, alpha_.count);
     add_work(n_);
@@ -3821,6 +4009,90 @@ double DualSimplex::safe_objective(double tau, bool* below) const {
   if (sb >= obj - 1e-6 * std::max(1.0, std::abs(obj))) return obj;
   if (below) *below = true;
   return sb;
+}
+
+// ---- MILP_DEBUG_LP_TRACE (lp_trace.hpp) ----
+
+namespace {
+unsigned long long ull(uint64_t v) { return static_cast<unsigned long long>(v); }
+unsigned long long bits(double v) { return static_cast<unsigned long long>(std::bit_cast<uint64_t>(v)); }
+}  // namespace
+
+void DualSimplex::trace_solve_begin(const LpOptions& opt) const {
+  lim_kind_ = 0;
+  // The input: data, working data, basis and the options that steer the solve; with level 2 also the matrix.
+  lptrace::Seq in;
+  in.add_doubles(cost_.data(), cost_.size());
+  in.add_doubles(lb_.data(), lb_.size());
+  in.add_doubles(ub_.data(), ub_.size());
+  in.add_doubles(rscale_.data(), rscale_.size());
+  in.add_ints(status_.data(), status_.size());
+  in.add_ints(basic_.data(), basic_.size());
+  in.add_index(opt.iteration_limit);
+  in.add(opt.objective_cutoff);
+  in.add_index(opt.perturb);
+  in.add_index(opt.refactor_interval);
+  in.add_index(opt.primal_first);
+  uint64_t a = 0;
+  if (lptrace::on(2)) {
+    lptrace::Seq h;
+    h.add_ints(A_.start.data(), A_.start.size());
+    h.add_ints(A_.index.data(), A_.index.size());
+    h.add_doubles(A_.value.data(), A_.value.size());
+    a = h.h;
+  }
+  lptrace::line("solve m=%d n=%d nnz=%lld it=%lld fac=%d val=%d dse=%d in=%016llx a=%016llx", m_, n_,
+                static_cast<long long>(A_.nnz()), total_iterations_, has_factor_ ? 1 : 0, values_ok_ ? 1 : 0,
+                dse_ok_ ? 1 : 0, ull(in.h), ull(a));
+}
+
+void DualSimplex::trace_solve_end(LpStatus st) const {
+  lptrace::Seq x, d;
+  x.add_doubles(x_.data(), x_.size());
+  d.add_doubles(d_.data(), d_.size());
+  // A time limit by the work limit or a checkpoint is deterministic: named (" lim=..."), so that the comparison
+  // (tools/lp_identity.py) does not take it for the clock's.
+  static const char* const kLim[] = {"", " lim=work", " lim=chk"};
+  lptrace::line("end st=%s it=%lld obj=%016llx x=%016llx d=%016llx%s", to_string(st), total_iterations_ - iter_start_,
+                bits(objective()), ull(x.h), ull(d.h), st == LpStatus::TimeLimit ? kLim[lim_kind_] : "");
+  lptrace::flush();
+}
+
+void DualSimplex::trace_iteration(const char* loop, Index r, Index q, Index jl, double theta_p, double theta_d,
+                                  double alpha, long long flips) const {
+  lptrace::line("it %s n=%lld r=%d q=%d l=%d tp=%016llx td=%016llx a=%016llx fl=%lld", loop, total_iterations_, r, q,
+                jl, bits(theta_p), bits(theta_d), bits(alpha), flips);
+  if (total_iterations_ % lptrace::state_every() != 0) return;
+  lptrace::Seq h;
+  h.add_doubles(x_.data(), x_.size());
+  h.add_doubles(d_.data(), d_.size());
+  h.add_doubles(dse_.data(), dse_.size());
+  h.add_ints(basic_.data(), basic_.size());
+  h.add_ints(status_.data(), status_.size());
+  h.add_doubles(wcost_.data(), wcost_.size());
+  h.add_doubles(wlb_.data(), wlb_.size());
+  h.add_doubles(wub_.data(), wub_.size());
+  lptrace::line("st n=%lld h=%016llx", total_iterations_, ull(h.h));
+}
+
+void DualSimplex::trace_refactor(const LpOptions& opt) const {
+  const char* why = lu_.num_updates() >= refactor_interval(opt) ? "cap"
+                    : lu_.update_unstable()                     ? "unst"
+                    : lu_.wants_refactor()                      ? "work"
+                                                                : "forced";
+  lptrace::line("refac why=%s upd=%d", why, lu_.num_updates());
+}
+
+void DualSimplex::trace_pivot_row(int path) const {
+  static const char* const kPath[] = {"lanes", "col", "row"};
+  uint64_t h = 0;
+  lptrace::Seq order;
+  for (Index t = 0; t < arow_count_; ++t) {
+    const Index j = arow_nz_[t];
+    h += lptrace::entry(j, arow_[j]);
+    order.add_index(j);
+  }
+  lptrace::line("prow p=%s c=%d all=%d h=%016llx o=%016llx", kPath[path], arow_count_, arow_all_, ull(h), ull(order.h));
 }
 
 }  // namespace milp

@@ -373,6 +373,10 @@ def log_stats(log_path):
         # The solver's own check caught a wrong presolved point and solved again without presolve: the
         # answer is right, a presolve reduction was not (the summary line counts these).
         rec["presolve_fallback"] = True
+    if re.search(r"^Memory limit by resident size", text, re.M):
+        # Deterministic mode stopped by the resident-size safety net (not by its counted memory): where it stopped
+        # depends on the machine (ab.py --det: a machine case).
+        rec["mem_net"] = True
     m = re.search(r"^Restarts: (\d+) root, (\d+) in-tree$", text, re.M)
     if m:
         rec["restarts"], rec["tree_restarts"] = int(m.group(1)), int(m.group(2))

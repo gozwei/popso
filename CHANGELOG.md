@@ -2,6 +2,73 @@
 
 ## Unreleased
 
+- **The Linux wheel needs glibc 2.28 or newer** (manylinux_2_28, as since v0.14.0's wheel on PyPI): the
+  compiler of the older manylinux2014 image lacks parts of C++20 the solver uses.
+- **Fixed: a data race in the root heuristics.** With more than one thread, the feasibility pump read the
+  root LP's point through a buffer of the LP that the dives and the LP-guided sub-MIP copied at the same
+  time (found by ThreadSanitizer). The copies never used that buffer, so no result changed; the pump now
+  reads the point without writing to the shared LP.
+- **Fixed: deterministic mode gave other counts on a slower machine.** With one thread, the tree's
+  neighbourhood searches still had time caps, and so did the heuristics inside every sub-MIP and the
+  completion of a start point; a cap that is reached on a slower or busier machine changes the search.
+  They are now bounded by work and iteration limits only. dano3_5 with one thread and 2000 nodes: 320 nodes
+  at normal speed, 352 on the efficiency cores; now 320 on both. On the 119 test instances the counts are
+  unchanged at one and two threads. Nor do the steps that took a share of the time left any more (the root
+  cut loop, the LP-guided sub-MIP, the cut rounds after root strong branching, the crossover of a folded root
+  LP, the feasibility jump of the quadratic search): in deterministic mode their own round, work and effort
+  limits bound them, as without a time limit, so a run that ends before its time limit gives the same counts
+  at any time limit. `MILP_DET_NO_CLOCK=0` restores the old behaviour.
+- **Fixed: in deterministic mode the memory limit stopped a run at a different point on another machine.**
+  The stop was decided on the resident size, which depends on the allocator and the machine. Deterministic
+  mode now counts the bytes the solver allocates itself and decides the stop on that count at
+  deterministic points: the same on machines with the same system in most runs. A stop within a few MB of
+  the limit can still differ between runs (about 2 MB of the count is not yet deterministic), and the
+  count differs between macOS and Linux. The resident size stops a run only above 1.2 times the limit,
+  with its own log line ("Memory limit by resident size (not reproducible)"). Two threads, 1500 MB, four
+  runs on three Linux machines: neos-4722843-widden stopped at 781 nodes in all four, supportcase18 at
+  798498 nodes in three of four (with the first version of the count: 435 or 468 nodes, and 795447 or 805226). Default mode is
+  unchanged, and its speed too (time per node 1.002 of before, with the counting on). `MILP_DET_MEM_COUNT=0`
+  restores the old behaviour.
+- **Fixed: gcc builds for a CPU with fused multiply-add failed three unit tests** (`-march=native`,
+  `POPSO_NATIVE=ON`, x86-64-v3; v0.14.0 on the public CI's runner). gcc fused multiplies and adds across
+  statements, differently in code written to compute the same bits two ways (the dense LU solve by sink
+  rows and the column loop it stands in for, the packed Cholesky products): the results differed in the
+  last bits (at most 7e-12 relative, the same nonzero patterns). gcc now compiles the solver with
+  `-ffp-contract=off`. The default x86-64 target has no fused multiply-add: default gcc builds and the
+  Linux wheel get the same machine code as before; clang and MSVC builds are not affected.
+- **Faster dense forward LU solves on node LPs.** The forward solve of one to three vectors through the whole
+  factor keeps its arrays in registers, reads every vector's value at a step before storing any, writes the
+  Forrest-Tomlin spike's index list in one pass, and applies the entries of a column of the upper triangular
+  factor four at a time. The values are bit for bit the same and so are the iterations and the search. Time in
+  these solves on four MIPLIB node searches: -3% to -10%; time per node of the tree search after the root, one
+  thread, ten MIPLIB instances: -1.1% (geomean; beasleyC3 -2.0%, istanbul-no-cutoff -1.9%).
+- **Less work before and after each node LP's iterations.** The passes a dual simplex solve makes around its
+  iterations (reduced costs, the count of wrong-signed ones, the step direction of each variable, the
+  placement of the nonbasic variables, the list of infeasible rows) no longer branch on whether each variable
+  is basic. The values are bit for bit the same and so are the iterations and the search. Time per node of
+  the tree search after the root, one thread, ten MIPLIB instances: -1.6% (geomean of two runs in each
+  order; air05 and 30n20b8 -2.7%, mc11 -2.3%).
+- **Cheaper c-MIR separation.** Each step of an aggregation path used to substitute the bounds of every
+  continuous variable of the aggregated row again; the substituted term of a variable is now worked out once
+  per separation round, and each step only redoes the sums, in the same order. The cuts are bit for bit the
+  same and so are the iterations and the search. Time per node of the tree search after the root, one thread,
+  nineteen MIPLIB instances: -2.4% (geomean of a run in each order; pg5_34 and swath3 -9%, n5-3 -7%); pg
+  -10%, swath1 -10%, mc11 -5%, dano3_5 -3%.
+- **Faster weights for new cut rows at the start of a node LP.** Each row added since the last solve gets its
+  steepest-edge weight from one backward solve with the basis factor. Where those solves take the dense
+  loops, up to eight now run together in one pass over the factor, each with the operations it had alone,
+  and the weight is summed in the pass that clears the result. The weights are bit for bit the same and so
+  are the iterations and the search. Time in these solves on binkar10_1: -51%. Time per node of the tree
+  search after the root, one thread (geomean of a run in each order): binkar10_1 -5.6%, beasleyC3 -2.4%,
+  timtab1 -1.4%, mc11 -0.4%; nineteen MIPLIB instances -0.4% (CMS750_4 -3.2%).
+- **Root cut separation on the idle threads.** With more than one thread, the separators of a root cut round
+  run side by side and c-MIR's aggregations are spread over all threads; their results are put together in the
+  one-thread order, so the cuts, their order and the search stay the same at any thread count (also in
+  `--deterministic`). At 4 threads, root separation takes 0.46x the time on five MIPLIB instances (mean;
+  dano3_5 1.56 s -> 0.58 s, istanbul-no-cutoff 1.89 s -> 0.89 s) and the root 0.91x on twenty (geomean,
+  three seeds). `MILP_DEBUG_SEPA_PAR=1` separates each such round a second time on one thread and aborts at the
+  first cut (or work count) that differs.
+
 ## v0.14.0 — 2026-12-03
 
 A faster LP engine and two fixes for slow finishes. Apart from the snap of round-off values and the repair LPs,

@@ -138,6 +138,16 @@ class DualSimplex {
   // Work of the last sparse tableau_row: the B^{-1} row's nonzeros, the row matrix entries passed over and the
   // entries of the index list (all n + m when the row was scanned densely).
   long long tableau_row_work() const { return tableau_work_; }
+  // The factor covers the current basis and rows: tableau_row then neither borders nor refactorizes (it
+  // writes the LP's scratch vectors only).
+  bool factor_ready() const { return has_factor_ && lu_.dim() == m_; }
+  // What tableau_row does first: border the factor with added rows, or refactorize (a singular basis has
+  // columns replaced by logicals, moved to a bound). Afterwards factor_ready(): the next tableau_row does
+  // neither.
+  void make_factor_current() {
+    settle_factor();
+    if (!has_factor_) refactor(false);
+  }
   const std::vector<Index>& basic_vars() const { return basic_; }
   // Rows are scaled internally (row i by rscale_[i], a power of two). No unscaled copy of the matrix is kept
   // (12 bytes per nonzero each, in every LP copy): the CSR and CSC below hold each entry times its row's scale,
@@ -379,6 +389,7 @@ class DualSimplex {
   void update_infeasible_at(Index p, double v);  // the same, with v the value of p's basic variable
   void apply_moves();
   void place_nonbasic(Index j);
+  void place_all_nonbasic();  // place_nonbasic(j) for all j
   void place_by_dual(Index j);
   // unscaled: the tolerance times dftol_ (the tests at the end of a solve), else in scaled terms.
   Index count_dual_infeasibilities(bool flip_boxed, bool unscaled);
@@ -411,8 +422,20 @@ class DualSimplex {
   void compute_pert_scale();  // from the costs and bounds at load (row and bound changes keep it)
   void column(Index j, HVector& v) const;  // a_j scattered into v (row space)
   void unit_btran(Index r);                // rho_ = row r of B^{-1}
+  // MILP_DEBUG_DSE_NEW (off): the new rows' weights by the joint btran (LuFactor::btran_unit_weights) and by one
+  // unit_btran per row, every weight, result and the last rho_ compared bit for bit; aborts at the first difference.
+  static bool dse_new_check();
+  void dse_new_compare(const Index* ps, Index k, double* w);
   // arow_ = rho^T [A I] (all variables, or only nonbasic ones if nonbasic_only).
   void pivot_row(const HVector& rho, bool nonbasic_only = false);
+  // MILP_DEBUG_LP_TRACE (lp_trace.hpp): a solve's input and result, an iteration (and every n-th one's full state),
+  // a refactorization's reason, a pivot row (path 0: col_dots' lanes, 1: short columns one at a time, 2: row-wise).
+  void trace_solve_begin(const LpOptions& opt) const;
+  void trace_solve_end(LpStatus st) const;
+  void trace_iteration(const char* loop, Index r, Index q, Index jl, double theta_p, double theta_d, double alpha,
+                       long long flips) const;
+  void trace_refactor(const LpOptions& opt) const;
+  void trace_pivot_row(int path) const;
   void col_dots(const double* r);  // arow_[j] = a_j^T r for the nonbasic structurals (pivot_row's dense case)
   void replace_basic(Index r, Index q, Index leaving_status_hint);
 
@@ -510,6 +533,9 @@ class DualSimplex {
   bool has_farkas_ = false;
   long long iter_start_ = 0;
   mutable long long next_checkpoint_ = 0;  // LpOptions::checkpoint: iterations of the solve at the next call
+  // The limit that limits_hit() last stopped a solve by with TimeLimit: 0 the clock or the stop flag, 1 the work
+  // limit, 2 the checkpoint (the last two deterministic: the trace's end line names them, MILP_DEBUG_LP_TRACE).
+  mutable signed char lim_kind_ = 0;
   double solve_start_ = 0.0;
   std::mt19937 rng_{12345};
   // Running averages of the result densities of the solves (hyper-sparse switch in the LU).

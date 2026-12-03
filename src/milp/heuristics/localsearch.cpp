@@ -135,6 +135,7 @@ bool proximity(const MipProblem& p, const std::vector<double>& incumbent, double
   pl.time_limit = limits.time_limit;
   pl.iteration_limit = limits.iteration_limit;
   pl.work_limit = limits.work_limit;
+  pl.deterministic = limits.deterministic;
   pl.stop = limits.stop;
   pl.progress = limits.progress;
   pl.mem_limit_mb = limits.mem_limit_mb;

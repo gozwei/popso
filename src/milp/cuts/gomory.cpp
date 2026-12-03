@@ -22,9 +22,18 @@ class GomorySeparator : public Separator {
   const char* name() const override { return "gomory"; }
   void separate(const SepaContext& ctx, std::vector<Cut>& out) override;
   long long work() const override { return work_; }
+  bool uses_tableau() const override { return true; }
+  bool begin_tableau(const SepaContext& ctx) override {
+    begin(ctx);
+    begun_ = true;
+    return !cand_.empty();
+  }
 
  private:
+  void begin(const SepaContext& ctx);  // the rows' integrality and the candidates (before any tableau row)
   long long work_ = 0;
+  bool begun_ = false;  // begin_tableau ran; the next separate() goes on from there
+  std::vector<std::pair<double, Index>> cand_;
   bool all_dense_ = false;  // the last call's tableau rows gave no cut and some were too dense
   std::vector<double> alpha_, coef_;
   std::vector<Index> anz_;  // nonzero positions of alpha_ (ascending)
@@ -41,13 +50,12 @@ bool int_col(const MipProblem& p, Index j) {
   return p.is_implied_int(j) && ib(p.col_lb[j]) && ib(p.col_ub[j]);
 }
 
-void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
+void GomorySeparator::begin(const SepaContext& ctx) {
   const MipProblem& p = ctx.p;
-  DualSimplex& lp = ctx.lp;
+  const DualSimplex& lp = ctx.lp;
   const Index n = lp.num_cols(), m = lp.num_rows();
-  const SparseMatrix& R = lp.scaled_row_matrix();  // entry * row_unscale(row): the model's coefficient, exactly
+  const SparseMatrix& R = lp.scaled_row_matrix();
   const double* x = ctx.x;
-  const size_t out_size0 = out.size();
   work_ = R.nnz();  // the pass below
 
   // Rows whose logical is integer for integer x: integer coefficients on integer columns.
@@ -61,16 +69,28 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   }
 
   // Candidate rows: fractional basic integer structurals, most fractional first.
-  std::vector<std::pair<double, Index>> cand;
+  cand_.clear();
   for (Index j : lp.basic_vars()) {
     if (j >= n || !p.is_int[j]) continue;
     const double f = x[j] - std::floor(x[j]);
     if (f < 0.01 || f > 0.99) continue;
-    cand.emplace_back(std::abs(f - 0.5), j);
+    cand_.emplace_back(std::abs(f - 0.5), j);
   }
-  std::sort(cand.begin(), cand.end());
+  std::sort(cand_.begin(), cand_.end());
   const size_t max_rows = 500;
-  if (cand.size() > max_rows) cand.resize(max_rows);
+  if (cand_.size() > max_rows) cand_.resize(max_rows);
+}
+
+void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
+  if (!begun_) begin(ctx);
+  begun_ = false;
+  const MipProblem& p = ctx.p;
+  DualSimplex& lp = ctx.lp;
+  const Index n = lp.num_cols(), m = lp.num_rows();
+  const SparseMatrix& R = lp.scaled_row_matrix();  // entry * row_unscale(row): the model's coefficient, exactly
+  const double* x = ctx.x;
+  const size_t out_size0 = out.size();
+  const std::vector<std::pair<double, Index>>& cand = cand_;
 
   coef_.assign(n, 0.0);
   mark_.assign(n, 0);

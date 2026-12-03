@@ -58,7 +58,7 @@ class Fpr {
   bool out_of_time() const {
     if ((lim_.stop && lim_.stop->load(std::memory_order_relaxed)) || interrupted()) return true;
     return is_finite(lim_.time_limit) &&
-           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count() > lim_.time_limit;
+           std::chrono::duration<double>(clock_now() - t0_).count() > lim_.time_limit;
   }
 
   FprStats st;
@@ -223,7 +223,7 @@ class Fpr {
   DomainPropagator prop_;
   const SparseMatrix& R_;  // rows (CSR) of the propagator
   Index n_ = 0, m_ = 0;
-  std::chrono::steady_clock::time_point t0_ = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::time_point t0_ = clock_now();
   long long work_ = 0, prop_work_ = 0, lp_work_ = 0;
   const bool debug_ = std::getenv("MILP_FPR_DEBUG") != nullptr;  // per-run summaries on stdout
   std::mt19937 rng_;
@@ -756,16 +756,16 @@ bool Fpr::complete(std::vector<double>& sol) {
       o.stop = lim_.stop;
       o.iteration_limit = std::max<long long>(200, std::min<long long>(10LL * (nc + mr) + 1000, lp_allowance_ / per_iter));
       if (is_finite(lim_.time_limit)) {
-        o.time_limit = std::max(0.1, lim_.time_limit - std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count());
+        o.time_limit = std::max(0.1, lim_.time_limit - std::chrono::duration<double>(clock_now() - t0_).count());
       }
       const long long it0 = leaf_lp_.iterations();
-      const auto tlp = std::chrono::steady_clock::now();
+      const auto tlp = clock_now();
       const LpStatus ls = leaf_lp_.solve(o);
       const long long iters = leaf_lp_.iterations() - it0;
       if (debug_) {
         std::printf("FPR leaf LP%s: %s, %lld iterations, %d x %d, nnz %lld, %.4fs\n", tight ? " (tight)" : "",
                     to_string(ls), iters, mr, nc, leaf_nnz_,
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - tlp).count());
+                    std::chrono::duration<double>(clock_now() - tlp).count());
       }
       const long long w = iters * per_iter + mr;
       work_ += w;
@@ -902,8 +902,8 @@ bool fix_propagate_repair(const MipProblem& p, const FprLimits& lim, std::vector
   if (p.quadratic() || !p.implications.empty() || p.nonlinear() || p.num_cols() == 0) return false;
   if (std::find(p.is_int.begin(), p.is_int.end(), 1) == p.is_int.end()) return false;
   static const bool dbg = std::getenv("MILP_FPR_DEBUG") != nullptr;
-  const auto tc = std::chrono::steady_clock::now();
-  auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count(); };
+  const auto tc = clock_now();
+  auto secs = [&] { return std::chrono::duration<double>(clock_now() - tc).count(); };
   Fpr f(p, lim);
   f.lp_allowance_ = lim.effort / 2;
   bool found = false;

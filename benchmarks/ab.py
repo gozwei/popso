@@ -38,7 +38,11 @@ acted), else "changed". With --work-limit W both arms stop at the work count W i
 function of the computation, not of the clock; the time limit stays as a safety net), and a pair at the work limit
 in both arms is compared like a solved one: untouched with the same counts, work and final bound, else changed (its
 times count as the limit), unless an arm stopped at the root's end (unsolved: a root runs without a work test, and
-its clock caps can shape a long one). A stop at the work limit after the time limit counts as the clock's (the
+its clock caps can shape a long one). A pair where an arm stopped at the memory limit ("memory": on popso's counted
+heap, where about 2 MB still depend on the run, or at the resident size: the safety net "Memory limit by resident
+size", or killed above the RSS cap) can differ between runs and machines without the switch acting: counted like an
+unsolved pair and named apart, not as changed (T-0063). A stop at the work limit after
+the time limit counts as the clock's (the
 work limit is tested only at the root's end and between rounds of the tree). The summary gives the classes, where the
 arms part (presolved size, root bound or later), the ratio B/A over the changed instances and over all (untouched
 at exactly 1) of the time and of the count-based costs (the work count where the runs printed it, LP iterations,
@@ -464,6 +468,15 @@ def at_work_limit(r, limit):
     return r.get("status") == "iterlimit" and r.get("class") == "unsolved" and r["time"] < limit
 
 
+def memory_stop(r):
+    """--det: the run stopped at the memory limit (T-0063). In deterministic mode popso decides that stop on its
+    counted heap at deterministic points, the same on machines of one system in most runs, but about 2 MB of the
+    count still depends on the run, so a stop near the threshold can differ between runs; at the resident size
+    (popso's safety net, run.py's mem_net, the log's "Memory limit by resident size", or run.py's kill above the RSS
+    cap) it depends on the machine."""
+    return bool(r.get("mem_net")) or r.get("status") == "memlimit"
+
+
 def det_class(ra, rb, limit):
     """--det: the class of one instance and seed. "untouched": both arms solved it, or both stopped at the work limit
     (--work-limit, at_work_limit), with the same status, nodes, LP iterations, work and objective (at the work limit
@@ -477,6 +490,8 @@ def det_class(ra, rb, limit):
     counts where an arm stopped at the root's end (nodes <= 1, the root having passed W) are unsolved: the root runs
     without a work test, and its clock caps (the cut loop's share of the time) can shape a long one (A/A on
     miplib_decidable, t0036-aa-scr: neos-3216931-puriri ended its root at 61-64 s with other LP iterations)."""
+    if memory_stop(ra) or memory_stop(rb):
+        return "memory"
     sa, sb = is_solved(ra), is_solved(rb)
     both_limit = at_work_limit(ra, limit) and at_work_limit(rb, limit)
     if (((sa and sb) or both_limit) and all(ra.get(k) is not None for k in ("nodes", "lp_iterations"))
@@ -512,7 +527,7 @@ def det_times(ra, rb, limit, count=None):
     as the times are (a count stops with the clock: an arm at the limit counts what it did by then)."""
     ta, tb = (min(r["time"], limit) if is_solved(r) else limit for r in (ra, rb))
     cls = det_class(ra, rb, limit)
-    if cls == "unsolved":
+    if cls in ("unsolved", "memory"):
         return limit, limit
     if cls == "untouched":
         m = math.exp((math.log(ta + 1) + math.log(tb + 1)) / 2) - 1
@@ -563,6 +578,11 @@ def det_report(runs, names, first, more, sampled, args, out=print):
         + f", unsolved by both {count['unsolved']}"
         + (f" ({uns_limit} of them at the work limit in both arms with other counts, an arm stopped at the root's end)"
            if uns_limit else ""))
+    memory = sorted(f"{n} (seed {s})" for (n, s), c in cls.items() if c == "memory")
+    res["memory_instances"] = memory
+    if memory:
+        out(f"  memory cases (an arm stopped at the memory limit, a stop that can differ between runs or machines; "
+            f"counted as unsolved by both, not as changed): {len(memory)}: " + ", ".join(memory))
     acts = defaultdict(int)
     for p in pairs:
         if cls[p] != "untouched":

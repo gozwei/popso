@@ -44,7 +44,11 @@ bool feasibility_pump(const MipProblem& p, const DualSimplex& root, const FeasPu
   long long iters = 0;
   if (iterations) *iterations = 0;
 
-  std::vector<double> x(root.x(), root.x() + n);
+  // root is the root LP the other root-heuristic tasks copy at the same time: read it without root.x(),
+  // which rewrites its mutable scratch (xout_; a data race with the copies, T-0077). col_values() gives the
+  // same structural values (x() unscales only the logicals).
+  std::vector<double> x = root.col_values();
+  x.resize(n);
   Basis basis;
   if (root.num_rows() == p.num_rows()) basis = root.get_basis();
 

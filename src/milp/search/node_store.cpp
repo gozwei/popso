@@ -1,8 +1,11 @@
 #include "milp/search/node_store.hpp"
+#include "milp/core/heap_count.hpp"
 
 #include <cassert>
 #include <cmath>
 #include <thread>
+
+#include "milp/core/timer.hpp"
 
 namespace milp::bnb {
 
@@ -13,7 +16,7 @@ size_t alloc16(size_t b) { return (b + 15) & ~size_t(15); }
 PackedBasis* PackedBasis::make(const Basis& b, Index size_in, const std::vector<VarStatus>* ref,
                                const std::vector<std::pair<int, VarStatus>>* pool_nb,
                                const std::vector<float>* weights, const std::vector<std::pair<int, float>>* pool_w) {
-  thread_local std::vector<uint8_t> bits, pool, poolw;
+  thread_local heap::scratch_vector<uint8_t> bits, pool, poolw;  // past the counted heap (core/heap_count.hpp)
   bits.clear();
   pool.clear();
   poolw.clear();
@@ -51,7 +54,14 @@ PackedBasis* PackedBasis::make(const Basis& b, Index size_in, const std::vector<
   const bool with_pw = pool_w && !pool_w->empty();
   if (with_pw) {
     const uint32_t cnt = static_cast<uint32_t>(pool_w->size());
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstringop-overflow"  // g++ 15: false positive through the inlined vector code
+#endif
     poolw.resize(sizeof cnt);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
     std::memcpy(poolw.data(), &cnt, sizeof cnt);
     int last = -1;
     for (const auto& [id, wt] : *pool_w) {
@@ -157,7 +167,7 @@ NodePool::NodePool(int workers, BasisOwner* owner, std::atomic<long long>* path_
 // accounting of the bases is skipped: the pool is destroyed with its search.
 NodePool::~NodePool() {
   if (count_ >= 50000 && std::chrono::duration_cast<std::chrono::nanoseconds>(
-                             std::chrono::steady_clock::now().time_since_epoch()).count() >=
+                             clock_now().time_since_epoch()).count() >=
                              g_leak_pools_after_ns.load(std::memory_order_relaxed)) {
     return;  // the command-line program past its time limit: see g_leak_pools_after_ns
   }

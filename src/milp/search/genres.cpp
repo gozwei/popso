@@ -1,4 +1,5 @@
 #include "milp/search/genres.hpp"
+#include "milp/core/heap_count.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -28,13 +29,13 @@ struct Lin {
 };
 
 // Per-thread scratch indexed by column (sized once per problem size).
-struct Scratch {
-  std::vector<double> g;    // dense coefficients of the conflict constraint
-  std::vector<char> in;     // column in the conflict's nonzero list
-  std::vector<int> eff;     // per bound key: overriding trail entry (kUnset: trail.last)
-  std::vector<Index> eff_touched;
-  std::vector<double> d;    // dense accumulator for reason aggregation
-  std::vector<char> din;
+struct Scratch {  // thread_local: past the counted heap (core/heap_count.hpp)
+  heap::scratch_vector<double> g;    // dense coefficients of the conflict constraint
+  heap::scratch_vector<char> in;     // column in the conflict's nonzero list
+  heap::scratch_vector<int> eff;     // per bound key: overriding trail entry (kUnset: trail.last)
+  heap::scratch_vector<Index> eff_touched;
+  heap::scratch_vector<double> d;    // dense accumulator for reason aggregation
+  heap::scratch_vector<char> din;
   void ensure(size_t n) {
     if (g.size() < n) {
       g.assign(n, 0.0), in.assign(n, 0), d.assign(n, 0.0), din.assign(n, 0);
@@ -247,8 +248,8 @@ bool Resolver::reason(int k, Lin& r) {
 // divisor |a_j| is applied (integers complemented at the global bound their local bound sits at).
 bool Resolver::reduce(const Lin& r, Index j, bool up, Lin& out) {
   // Dense aggregation of the reason.
-  std::vector<double>& d = s_->d;
-  std::vector<char>& din = s_->din;
+  auto& d = s_->d;
+  auto& din = s_->din;
   std::vector<Index> list;
   double rhs = r.rhs;
   auto add = [&](Index k, double v) {

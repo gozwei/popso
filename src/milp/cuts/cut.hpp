@@ -93,7 +93,7 @@ struct SepaContext {
   bool expensive = true;  // false: skip expensive separation variants (flat bound on a degenerate LP)
   double work_scale = 1.0;  // factor on the separators' per-call work budgets (node separation: MILP_NODE_SEP_WORK)
   // Threads a separator may use (the caller's included; the main search's root cut loops only). The cuts must
-  // not depend on it (c-MIR start rows with MILP_MIR_PAR=1).
+  // not depend on it (c-MIR's start rows, MirSeparator::separate_ordered).
   int threads = 1;
   // The cuts in the LP rows from row_cuts_first on, row by row (the root cut loops; null elsewhere): a separator
   // that builds on cut rows can tell their families (c-MIR, MILP_MIR_CUTROWS).
@@ -110,6 +110,18 @@ class Separator {
   // Work of the last separate() call in deterministic units (about the matrix entries it touched; 0: not
   // counted, a cheap separator).
   virtual long long work() const { return 0; }
+  // A root cut loop with SepaContext::threads > 1 runs the separators of a round as tasks on its threads (each
+  // separator's cuts as if called alone; added to the pool in the separators' order). Separators that read
+  // simplex tableau rows (DualSimplex::tableau_row: the LP's scratch vectors, and a refactorization if the
+  // factor is not current) run in one task, in their order, and before all others when the factor is not
+  // current. A separator that uses SepaContext::threads itself runs after the others, alone.
+  virtual bool uses_tableau() const { return false; }
+  virtual bool uses_threads() const { return false; }
+  // A tableau reader may split its call in two (cut_loop.cpp, separate_round): begin_tableau(ctx) does the part
+  // before the first tableau row (reading the LP as separate() would) and returns true if separate() will read
+  // one, its first thing then (the caller makes the factor current in between, as that row would); the next
+  // separate(ctx, out) goes on from there. Default: no split, false (separate() does all).
+  virtual bool begin_tableau(const SepaContext&) { return false; }
 };
 
 std::unique_ptr<Separator> make_gomory_separator();

@@ -188,7 +188,8 @@ class PathRef {
 };
 
 // Little-endian base-128 varints (basis encodings).
-inline void put_varint(uint64_t v, std::vector<uint8_t>& out) {
+template <class Bytes>  // a vector of uint8_t (any allocator: PackedBasis::make's are past the counted heap)
+inline void put_varint(uint64_t v, Bytes& out) {
   while (v >= 0x80) {
     out.push_back(static_cast<uint8_t>(v | 0x80));
     v >>= 7;

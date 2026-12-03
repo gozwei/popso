@@ -82,6 +82,9 @@ struct MipResult {
   long long mem_drain_exits = 0;  // drain phases left again (the memory fell below the exit threshold)
   double mem_drain_rise = 0.0;    // lower-bound rise over the finished drain phases (internal objective)
   long long mem_purged = 0;       // queued nodes purged at an improved cutoff (memory pressure)
+  // Deterministic mode with the counted heap (SearchOptions::heap_base): the memory-limit stop came from the
+  // resident-size safety net (not reproducible), not from the counted bytes.
+  bool mem_resident_stop = false;
   double root_lp_work = 0.0;  // root LP iterations (incl. the cut loop) x (rows + columns)
   double root_time = 0.0;  // seconds to the end of the root node from the restart before it (else the search start)
   double root_bound = -kInf;
@@ -158,6 +161,9 @@ struct SearchOptions {
   // Stop (status IterationLimit) once the root's and the tree's LPs have done this much work (DualSimplex::work()
   // units, ~1 ns each; -1: none). Checked after each node; deterministic in a single-threaded search (the sub-MIPs).
   long long work_limit = -1;
+  // A sub-MIP of a deterministic search (SubMipLimits::deterministic): the clock caps of its heuristics and
+  // fixed-integer re-solves are off, as in a deterministic search; the rest of the search is the opportunistic one.
+  bool no_clock_caps = false;
   // SolverParams::work_limit (solver.cpp, deterministic mode): stop (status IterationLimit) once the work count
   // (core/work.hpp) of the thread running the search reaches this value (-1: none). Tested at the end of the root
   // and at the deterministic search's round barriers. Copied into restarts; sub-MIPs start from fresh options.
@@ -168,6 +174,11 @@ struct SearchOptions {
   // every sub-MIP of a large problem stopped after 2 nodes (the main search checks RSS).
   bool check_resident = true;
   long long mem_limit_bytes = -1;  // tests: memory cap in bytes instead of SolverParams::mem_limit_mb
+  // Deterministic mode, MILP_DET_MEM_COUNT (default 1; 0: as before, T-0063): the counted heap (core/heap_count.hpp)
+  // when the solve began; the memory limit is then tested on the counted bytes since (with check_resident; the
+  // resident size only as a safety net at 1.2 times the limit). kNoHeapBase: off. Copied into restarts.
+  static constexpr long long kNoHeapBase = -(1LL << 62);
+  long long heap_base = kNoHeapBase;
   // Known optimal point in this problem's columns (debugging; MILP_DEBUG_SOL_ORIG crushed through presolve).
   std::vector<double> debug_point;
   // Symmetry-breaking rows were already considered for this problem (solver.cpp symmetry_rows).

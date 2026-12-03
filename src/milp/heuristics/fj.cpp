@@ -63,7 +63,7 @@ class Fj {
   }
 
   bool run(const std::function<void(const std::vector<double>&, double)>& on_solution, FjStats* stats) {
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = clock_now();
     x_.resize(n_);
     for (Index j = 0; j < n_; ++j) x_[j] = clamp_var(j, 0.0);
     init_state();
@@ -77,14 +77,14 @@ class Fj {
         if ((lim_.stop && lim_.stop->load(std::memory_order_relaxed)) || interrupted()) break;
         if (pending_ && effort_ - last_report_ >= lim_.report_effort) report(on_solution);
         if (lim_.checkpoint && !lim_.checkpoint(effort_)) break;
-        const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const double el = std::chrono::duration<double>(clock_now() - t0).count();
         if (el > lim_.time_limit) break;
       }
       if (effort_ - progress_effort > lim_.stall_effort) break;
       if (viol_.empty()) {
         // Each point is published (an incumbent check of the whole model), so the time limit is checked per point
         // too: savsched1's 496 improving points ran 6 s past the deadline between the step checks above.
-        if (interrupted() || std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > lim_.time_limit) break;
+        if (interrupted() || std::chrono::duration<double>(clock_now() - t0).count() > lim_.time_limit) break;
         if (!found_point(on_solution)) break;
         progress_effort = effort_;
         best_nviol = viol_.size();

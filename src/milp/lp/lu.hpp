@@ -54,6 +54,16 @@ class LuFactor {
   // column's ftran and the update).
   void ftran(HVector& v, double density = -1.0, bool spike = true) const;
   void btran(HVector& v, double density = -1.0) const;
+  // The DSE weights of basic logicals of new rows (T-0074). unit_dense(density): btran(v, density) of a unit
+  // vector takes the dense loops. Then btran_unit_weights gives w[i] = the sum of squares, in ascending row
+  // order, of the entries above 1e-14 in magnitude of B^-T e_pos[i] (i < k): the same bits as btran of the unit
+  // vector at position pos[i] with that density followed by the sum over its index list, from joint dense solves
+  // of up to 8 vectors (each vector's operations as btran's, in the same order; the factor's indices read once).
+  // last (if given): the last vector's result as that btran leaves it; hash / cnt (if given): each result's
+  // lptrace::hvec and count (MILP_DEBUG_DSE_NEW).
+  bool unit_dense(double density) const { return !use_hyper(1, density); }
+  void btran_unit_weights(const Index* pos, Index k, double* w, HVector* last = nullptr, uint64_t* hash = nullptr,
+                          Index* cnt = nullptr) const;
   // Several ftrans; the dense ones share one pass over the factors.
   // b_count_only: the caller reads b's values and b.count, never b.nz (the DSE vector); when b goes through the
   // dense loops with at least a quarter of its values nonzero, its index list is left invalid and its values of
@@ -132,6 +142,7 @@ class LuFactor {
   // Refactoring pays off once the extra solve work caused by the updates
   // (accumulated since the last factorization) exceeds the factorization work.
   bool wants_refactor() const { return eta_work_ > factor_work_ || ft_unstable_; }
+  bool update_unstable() const { return ft_unstable_; }  // a Forrest-Tomlin update asked for the refactorization
 
   bool forrest_tomlin = true;  // false: product-form updates only
   // Forrest-Tomlin updates also for a position whose step lies in the dense kernel block (default: the
@@ -154,6 +165,9 @@ class LuFactor {
   // become +0), so the sign of a zero result does not reach it.
   // site: the kind of solve, for the dense U loop's choice of path (snk_low_; ftran_multi).
   void ftran_dense(double* const* v, bool spike, bool normalized = false, int site = 0) const;
+  // The same on the vectors as a lane type W gives them (lu.cpp's SepLanes: the K arrays as they are).
+  template <class W>
+  void ftran_dense_w(const W& w, bool spike, bool normalized, int site) const;
   void ftran_hyper(HVector& v, bool spike, int site) const;
   // btran in row space; count < 0: no index list (dense loops). Returns whether list[0..count) is a
   // valid index list of the result (else the dense loops ran).
@@ -162,6 +176,9 @@ class LuFactor {
   // loops then leave out steps that cannot change a value. Those would only divide zeros, whose sign may then differ:
   // for callers that drop tiny values (btran(HVector&), add_rows).
   bool btran_rows(double* x, Index* list, Index& count, int part = 0, Index nin = -1) const;
+  // btran_unit_weights on k <= B vectors (row r's B values interleaved in a scratch block).
+  template <int B>
+  void btran_unit_block(const Index* pos, int k, double* w, HVector* last, uint64_t* hash, Index* cnt) const;
   Index first_step(const Index* rows, Index count) const;
   bool use_hyper(Index count, double density) const;
   Index hyper_limit() const { return hyper_mode == 2 ? m_ : m_ / 5; }
@@ -170,6 +187,8 @@ class LuFactor {
   // The dense U loop of the sparse steps of the fresh factorization (ucol_steps_, ucol_div_steps_), K vectors.
   template <int K>
   void ftran_dense_u(double* const* v, bool normalized, int site) const;
+  template <class W>
+  void ftran_dense_u_w(const W& w, bool normalized, int site) const;
   void build_sinks() const;
   void to_positions(HVector& v) const;    // row space -> position space (no-op if identity)
   void from_positions(HVector& v) const;  // position space -> row space
@@ -196,6 +215,11 @@ class LuFactor {
   bool build_reach_forest(ReachForest& F, const Index* gmap, const Index* start, const Index* index) const;
   bool forest_over(const ReachForest& F, const Index* list, Index count, Index thr) const;
   bool ft_update(Index p, double alpha_p);
+  // MILP_DEBUG_LP_TRACE (lp_trace.hpp): the events of a factorization, an update (why: see pf_why) and a solve.
+  void trace_factor(Index num_replaced, Index kernel_dim) const;
+  int pf_why(Index p) const;
+  void trace_update(Index p, int why) const;
+  void trace_solve(const char* kind, const HVector& v, unsigned path) const;
   bool step_in_dense(Index s) const { return dense_n_ > 0 && s >= dense_begin_ && s < dense_begin_ + dense_n_; }
   bool row_in_dense(Index r) const { return step_in_dense(orig_step_of_row_[r]); }
 

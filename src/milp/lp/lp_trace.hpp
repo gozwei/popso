@@ -1,0 +1,97 @@
+#pragma once
+// Debug trace of the LP engine's arithmetic (MILP_DEBUG_LP_TRACE=<file>[:level]; unset: off, the default).
+//
+// One line per event with 64-bit hashes of the bits involved, so that two builds can be compared event by event
+// (tools/lp_identity.py names the first event that differs). Development only: the solver computes the same
+// values with the trace on or off; off, it costs one predictable branch per event site, outside the inner loops.
+//
+// Levels (`file:level`, default 2):
+//   1  solves (input and result; a time limit by the work limit or a checkpoint, both deterministic, is named
+//      "lim=work" or "lim=chk" on the end line, the clock's is not), simplex iterations (entering, leaving,
+//      steps, bound flips), refactorizations (why) and factorizations (pivot order, L, U and the dense
+//      block), LU updates (Forrest-Tomlin or product form, and why), the full state (x, d, DSE weights, basis,
+//      statuses, working costs) every 100th iteration;
+//   2  also every pivot row (path, listed indices and values), ftran and btran (path, result), and the state
+//      every 20th iteration;
+//   3  also the state every iteration.
+// A line "mark <what> ..." names a way of computing that leaves the events as they were (tools/lp_identity.py
+// counts it as a path and leaves it out of the comparison): "mark bu k=<k>" (level 2), k unit vectors' btrans
+// solved together (the new rows' DSE weights, LuFactor::btran_unit_weights), their k "bt" lines following as the
+// single btrans write them.
+// Lines of a thread other than the first one that writes are tagged "T<k> " (runs meant for comparison use one
+// thread). The trace is buffered per thread and written at the end of every LP solve, when a buffer passes 1 MB
+// and when a thread ends.
+
+#include <bit>
+#include <cstdint>
+
+#include "milp/core/sparse.hpp"
+#include "milp/core/types.hpp"
+
+namespace milp::lptrace {
+
+extern const int g_level;  // 0: off
+inline bool on(int level = 1) { return g_level >= level; }
+
+// Every n-th iteration's full state (by the trace level).
+int state_every();
+
+// splitmix64's finalizer (a bijection of 64-bit words).
+inline uint64_t mix64(uint64_t z) {
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+
+// Ordered hash of a sequence of words (each step a bijection: a sequence that differs in one word hashes
+// differently).
+struct Seq {
+  uint64_t h = 0xcbf29ce484222325ULL;
+  void add(uint64_t w) { h = mix64(h ^ w) + 0x9e3779b97f4a7c15ULL; }
+  void add(double v) { add(std::bit_cast<uint64_t>(v)); }
+  void add_index(int64_t i) { add(static_cast<uint64_t>(i)); }
+  template <class T>
+  void add_ints(const T* p, size_t n) {
+    for (size_t k = 0; k < n; ++k) add(static_cast<uint64_t>(static_cast<int64_t>(p[k])));
+  }
+  void add_doubles(const double* p, size_t n) {
+    for (size_t k = 0; k < n; ++k) add(p[k]);
+  }
+};
+
+// Order-free hash of a set of (index, value bits): a sum over the entries, each term a bijection of the value
+// for a given index (one entry that differs changes the sum).
+inline uint64_t entry(int64_t i, double v) {
+  return mix64(mix64(static_cast<uint64_t>(i) + 0x632be59bd9b4e019ULL) ^ std::bit_cast<uint64_t>(v));
+}
+
+// Entries of an LU solve's result as its readers see them: |v_i| > 1e-14 (smaller values are read as +0, as the
+// solves leave them), whatever the state of the index list. count receives their number.
+uint64_t hvec(const HVector& v, Index* count);
+// All nonzero entries of a dense vector (exact: no drop).
+uint64_t dvec(const double* v, Index n, Index* count);
+
+// Appends one line (printf format, without the newline) to the trace.
+void line(const char* fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 1, 2)))
+#endif
+    ;
+// Writes this thread's buffered lines.
+void flush();
+
+// The path an LU solve took (bits below), set by lu.cpp while on(2) and reported with the solve's event.
+extern thread_local unsigned t_path;
+enum : unsigned {
+  kHyper = 1,       // hyper-sparse solve attempted (else the dense loops)
+  kFail1 = 2,       // ftran: the L search, btran: the U^T search passed the limit (dense loops from there)
+  kFail2 = 4,       // ftran: the U search, btran: the L^T search passed the limit
+  kUCol = 8,        // dense U loop of the ftran: the plain column loop
+  kUCount = 16,     // ... the column loop counting sink entries (the last solve of its kind fell short)
+  kUSweep = 32,     // ... the sink rows, swept
+  kUCopy = 64       // ... the column copy of the sink entries (fell short of the sweep)
+};
+// "h" or "d", then ".f1" / ".f2" / ".uc" / ".un" / ".us" / ".up" for the bits set (a buffer of the thread's).
+const char* path_name(unsigned bits);
+
+}  // namespace milp::lptrace

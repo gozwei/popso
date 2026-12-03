@@ -488,7 +488,11 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
     stabilizer chain);
   - root and in-tree restarts.
 - **Parallelism:** multithreaded tree search, either opportunistic or fully deterministic
-  (`--deterministic` gives the same result on every run with the same thread count).
+  (`--deterministic` gives the same result on every run with the same thread count). A run that
+  stops at `--mem-limit` stops on the memory the solver counts itself, at deterministic points: the
+  same on machines with the same system in most runs; a stop within a few MB of the limit can still
+  differ between runs (about 2 MB of the count is not yet deterministic). Above 1.2 times the limit
+  the resident size stops it, with the log line "Memory limit by resident size (not reproducible)".
 - **Robustness:** every result is checked against reference solvers. The search tree's
   memory use is bounded. A numerical failure in a node LP is recovered from instead of
   dropping that part of the tree.

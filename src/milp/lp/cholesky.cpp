@@ -1,4 +1,5 @@
 #include "milp/lp/cholesky.hpp"
+#include "milp/core/heap_count.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -152,7 +153,7 @@ void syrk_remainder(const double* Xk, size_t ld, Index kc, Index ra, Index rz, c
 bool syrk_lower_packed(const double* X, size_t ld, Index kw, Index nc, Index r0, Index r1, double* T, size_t ldT,
                        const double* S, bool interruptible, const std::atomic<bool>* stop) {
   // Per thread, grown as needed: the column panels of a group (1 MB) and one unscaled [k][4] panel.
-  thread_local std::vector<double> bp, cp;
+  thread_local heap::scratch_vector<double> bp, cp;  // past the counted heap (core/heap_count.hpp)
   const Index ncu = std::min(nc, r1);                        // columns at or past r1 have no entries in these rows
   const Index nfull = 4 * std::min((ncu + 3) / 4, nc / 4);  // the full column blocks start in [0, nfull)
   double since_check = 0.0;

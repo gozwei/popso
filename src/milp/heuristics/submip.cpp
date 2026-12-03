@@ -83,6 +83,7 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
   opts.progress = limits.progress;
   opts.iteration_limit = limits.iteration_limit;
   opts.work_limit = limits.work_limit;
+  opts.no_clock_caps = limits.deterministic;
   opts.solution_limit = limits.solution_limit;
   opts.check_resident = false;
   // The sub-MIP's root cut loop: MILP_SUB_CUT_ROUNDS = k (default -1: as the main search) at most k rounds
@@ -385,6 +386,11 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
   std::vector<Index> seeds, tight, order;
   constexpr int kMaxPresolveChecks = 40;  // per call (each copies and presolves the problem)
   int pchecks = 0;
+  // Deterministic (SubMipLimits::deterministic, with a work or iteration budget; T-0072): the attempts share that
+  // budget only. The time limit is the run's deadline, not split between the attempts' dives and sub-MIPs: a split
+  // of the time left binds at another step on a slower machine (square41, --deterministic -t 300: two runs of one
+  // binary differed).
+  const bool no_split = limits.deterministic && (limits.work_limit >= 0 || limits.iteration_limit >= 0);
   for (int a = 0; a < attempts; ++a) {
     const int left = attempts - a;
     if (limits.time_limit - timer.elapsed() <= 0.0 || interrupted() || (limits.stop && limits.stop->load())) break;
@@ -424,7 +430,7 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
         limits.iteration_limit >= 0 ? std::max<long long>(1000, (limits.iteration_limit - used_iters()) / (2 * left))
         : limits.work_limit >= 0 ? std::max<long long>(1000, (limits.work_limit - used_work()) / (2 * left) / work_per_iter)
                                  : -1;
-    const double dive_time = (limits.time_limit - timer.elapsed()) / (2.0 * left);
+    const double dive_time = (limits.time_limit - timer.elapsed()) / (no_split ? 1.0 : 2.0 * left);
     const double t_dive = timer.elapsed();
     Index fixed = count_fixed();
     Index batch = std::max<Index>(1, (want - fixed) / 8);
@@ -517,7 +523,7 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
     SubMipStats ss;
     lim.stats = &ss;
     lim.min_fixed_fraction = 0.0;
-    lim.time_limit = (limits.time_limit - timer.elapsed()) / static_cast<double>(left);
+    lim.time_limit = (limits.time_limit - timer.elapsed()) / (no_split ? 1.0 : static_cast<double>(left));
     if (limits.iteration_limit >= 0) {
       lim.iteration_limit = std::max<long long>(1000, (limits.iteration_limit - used_iters()) / left);
     }

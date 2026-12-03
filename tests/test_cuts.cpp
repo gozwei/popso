@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <random>
@@ -853,6 +854,78 @@ TEST(cuts_random_validity_multicommodity_network) {
   g_origin_count.clear();
   CHECK(ncuts > 100);
   CHECK_EQ(ninvalid, 0);
+}
+
+// MILP_DEBUG_MIR_TERMS=1: every c-MIR transformation (paths, also in chunks on threads, tableau rows, network
+// cut-sets) is compared with the column-by-column version from before the per-call terms (transform_ref), and the
+// run aborts on the first difference: the kept terms must give the same transformation to the bit.
+TEST(cuts_mir_terms_match_reference) {
+  milp_test::ScopedEnv env("MILP_DEBUG_MIR_TERMS", "1");
+  env.set("MILP_ROOT_TMIR", "1");
+  std::mt19937 rng(131);
+  int ncuts = 0, ninvalid = 0;
+  for (int t = 0; t < iters(90); ++t) {
+    milp_test::ScopedEnv par("MILP_MIR_PAR", t % 3 == 2 ? "1" : nullptr);
+    MipProblem p = make_problem(t % 3 == 0 ? random_fcnf(rng) : t % 3 == 1 ? random_mcnd(rng) : random_mip(rng, true));
+    check_cuts_valid(p, only(true, true, true, true), &ncuts, &ninvalid);
+  }
+  std::printf("  c-MIR terms against the reference transformation: %d cuts checked, %d invalid\n", ncuts, ninvalid);
+  g_origin_count.clear();
+  CHECK(ncuts > 300);
+  CHECK_EQ(ninvalid, 0);
+}
+
+// A cut loop with threads > 1 runs a round's separators as tasks on the threads and c-MIR's start rows (after
+// the integer-elimination window) on all of them: the cuts added, their order and the bound must be those of
+// one thread, to the bit. MILP_DEBUG_SEPA_PAR=1 also separates every round of the threaded loops a second time
+// on one thread and aborts on the first differing cut.
+TEST(cuts_parallel_separation_same_cuts) {
+  milp_test::ScopedEnv env("MILP_DEBUG_SEPA_PAR", "1");
+  env.set("MILP_ROOT_TMIR", "1");
+  env.set("MILP_FLOWCOVER", "1");
+  env.set("MILP_MIR_INTAGG", "1");
+  env.set("MILP_MIR_INTAGG_GENERAL", "0");
+  std::mt19937 rng(211);
+  int loops = 0, ncuts = 0, ndiff = 0;
+  for (int t = 0; t < iters(45); ++t) {
+    const int kind = t % 4;
+    const MipProblem p = make_problem(kind == 0   ? random_fcnf(rng, true)
+                                      : kind == 1 ? random_mcnd(rng)
+                                                  : random_mip(rng, kind == 2, true));
+    CutLoopOptions o = only(true, true, true, true);
+    std::vector<Cut> ref;
+    double ref_bound = 0.0;
+    for (int threads : {1, 2, 4}) {
+      o.threads = threads;
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      Logger log(0);
+      Timer timer;
+      std::vector<Cut> cuts;
+      const CutLoopStats st = cut_loop(p, lp, o, log, timer, kInf, &cuts);
+      ++loops;
+      if (threads == 1) {
+        ref = std::move(cuts), ref_bound = st.bound_after, ncuts += static_cast<int>(ref.size());
+        continue;
+      }
+      bool same = cuts.size() == ref.size() && std::memcmp(&st.bound_after, &ref_bound, sizeof(double)) == 0;
+      for (size_t k = 0; same && k < cuts.size(); ++k) {
+        const Cut &a = cuts[k], &b = ref[k];
+        same = a.idx == b.idx && a.val.size() == b.val.size() &&
+               std::memcmp(a.val.data(), b.val.data(), a.val.size() * sizeof(double)) == 0 &&
+               std::memcmp(&a.rhs, &b.rhs, sizeof(double)) == 0 && std::strcmp(a.origin, b.origin) == 0;
+      }
+      if (!same) {
+        ++ndiff;
+        std::fprintf(stderr, "  model %d, %d threads: %zu cuts, bound %.17g; one thread: %zu cuts, bound %.17g\n", t,
+                     threads, cuts.size(), st.bound_after, ref.size(), ref_bound);
+      }
+    }
+  }
+  std::printf("  parallel separation: %d cut loops at 1, 2 and 4 threads, %d cuts at one thread, %d differ\n", loops,
+              ncuts, ndiff);
+  CHECK(ncuts > 5000);
+  CHECK_EQ(ndiff, 0);
 }
 
 TEST(cuts_mcf_network_detection) {

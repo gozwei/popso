@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <queue>
 #include <string>
@@ -365,7 +366,14 @@ void Miqp::run_fj(const std::vector<double>& xroot) {
   FjLimits lim;
   lim.effort = std::min<long long>(20000000, 200LL * (p_.A.nnz() + p_.num_cols()) + 100000);
   lim.stall_effort = lim.effort / 2;
-  lim.time_limit = std::max(0.0, std::min(10.0, 0.1 * (params_.time_limit - timer_.elapsed())));
+  // At most 10 s and 10% of the time left; deterministic mode (MILP_DET_NO_CLOCK, default on; T-0072): the time
+  // limit only, the effort bounds the jump (a cap that binds on a slower machine only changes the counts).
+  static const bool det_no_clock = [] {
+    const char* v = std::getenv("MILP_DET_NO_CLOCK");
+    return !v || std::atof(v) > 0;
+  }();
+  const double left = params_.time_limit - timer_.elapsed();
+  lim.time_limit = std::max(0.0, params_.deterministic && det_no_clock ? left : std::min(10.0, 0.1 * left));
   lim.seed = params_.seed;
   std::vector<std::vector<double>> found;
   feasibility_jump(lin, lim, [&](const std::vector<double>& x, double) {

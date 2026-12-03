@@ -29,12 +29,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <thread>
 
 #include "milp/core/interrupt.hpp"
 #include "milp/core/worker_pool.hpp"
@@ -85,6 +88,8 @@ class MirSeparator : public Separator {
   const char* name() const override { return mcf_ ? "mcf" : tableau_ ? "tmir" : "mir"; }
   void separate(const SepaContext& ctx, std::vector<Cut>& out) override;
   long long work() const override { return work_count_; }
+  bool uses_tableau() const override { return tableau_; }
+  bool uses_threads() const override { return !tableau_ && !mcf_; }
 
  private:
   // Variables 0..n-1 are structurals, n + i is the logical of LP row i.
@@ -122,7 +127,23 @@ class MirSeparator : public Separator {
   double bound_distance_raw(Index j, ContTerm* t, int sign) const;
   // Builds cont_/ints_ for the base sum agg_j x_j <= b; returns beta's b part (nan on failure).
   // Mode 0: closest bound; mode 1: variable bounds only where the x' term is kept (c < 0).
+  // A continuous column's term (bound, variable bound, x') depends on the LP point, the bounds and, in mode 1, the
+  // sign of its coefficient only, all fixed in a call: it is built once per call and sign (build_term) and every
+  // aggregation step of a path, and mode 1, only replays the ordered sums (b -= a * bound, icoef_) with the same
+  // expressions in the same order, so the transformation is the same to the bit (pg: the whole aggregated row was
+  // transformed again at every step, a quarter of the tree time). MILP_DEBUG_MIR_TERMS=1 (a diagnostic, off): every
+  // transformation also runs transform_ref, the column-by-column version from before, and aborts on the first
+  // difference (b, cont_, ints_, inz_ and icoef_, vb_skipped, the work count).
   double transform(double b, int mode, bool* vb_skipped);
+  double transform_ref(double b, int mode, bool* vb_skipped);
+  double transform_checked(double b, int mode, bool* vb_skipped);
+  struct TermEntry;
+  // term_slot_[j] on first use in a call: kTermInt, kTermFixed or a new entry of terms_.
+  Index term_class(Index j);
+  // Term t[s] of continuous column (or logical) j for bound sign s - 1 (s = 0: lower side only, 1: all, 2: upper
+  // side only, as bound_distance's sign), c unset.
+  void build_term(TermEntry& e, Index j, int s);
+  static constexpr Index kTermNew = -1, kTermInt = -2, kTermFixed = -3;
   // Best c-MIR cut over divisors and complementations of the current transformation.
   double best_cut(double b, Cut* cut);
   // Efficacy of the cut for divisor delta; builds it into `cut` unless null (then only the efficacy,
@@ -169,14 +190,43 @@ class MirSeparator : public Separator {
   // 3: -443.5 / 0.52 s, 10: -439.8 / 0.54 s.
   double pair_rel_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_REL"); return v ? std::atof(v) : 5.0; }();
   double pair_flat_rel_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_FLATREL"); return v ? std::atof(v) : 1.0; }();
-  // The elimination candidates of column j (tight_beg_ / tight_end_ / tight_k_).
-  void build_tight(Index j);
+  // The elimination candidates of column j (tight_beg_ / tight_end_ / tight_k_); charge: its work now (else
+  // tight_due_[j] is set: the first path that eliminates j pays it, see use_tight).
+  void build_tight(Index j, bool charge = true);
+  // Before a path eliminates column j: its list built and paid on first use. A helper of separate_ordered logs
+  // j instead (tight_log_); the lists it reads were built ahead, and their work is paid in start order.
+  void use_tight(Index j);
+  void pay_tight(Index j) {
+    const SparseMatrix& C = ctx_->lp.scaled_col_matrix();
+    tight_due_[j] = 0;
+    work_count_ += C.end(j) - C.begin(j);
+  }
+  std::vector<char> tight_due_;          // per column: list built, work not paid yet (separate_ordered)
+  std::vector<Index>* tight_log_ = nullptr;
   // The start rows in fixed chunks of kParChunk (MILP_MIR_PAR=1, root cut loops): the starts of a chunk
   // run independently, on SepaContext::threads threads (this separator and helpers with their own scratch
   // state), each with the work at the chunk's start plus its own for the integer elimination budget; their
   // cuts are merged in start order and the work budget is checked between chunks. The cuts depend on the
   // chunk size (MILP_MIR_PAR_CHUNK), not on the thread count.
   void separate_chunked(long long budget, Index max_starts, std::vector<Cut>& out);
+  // The start rows s0 .. end - 1 with the same cuts and work count as the sequential loop, on
+  // SepaContext::threads threads (root cut loops). Only after the integer elimination window (a path then
+  // reads no work count; aggregate_path): each helper runs whole starts (both sides) with its own scratch
+  // state, its work and the columns it eliminated kept per start. The results are then taken in start order
+  // while the work before the start is below the budget, as the loop checks it; a tight list built ahead is
+  // paid by the first start in that order that eliminates its column, where build_tight on first use would
+  // have paid it (the budget is checked between starts only, so its place inside the start does not matter).
+  // No start is begun once the finished starts' work alone reaches the budget: every later start lies behind
+  // all of them.
+  void separate_ordered(size_t s0, size_t end, long long budget, std::vector<Cut>& out);
+  // The first `count` helpers (created as needed) ready for this call's paths.
+  void prepare_helpers(int count);
+  struct OrderedStart {
+    std::vector<Cut> cuts;
+    std::vector<Index> tight;  // columns eliminated (use_tight), in path order
+    long long work = 0;        // the paths' work without the tight lists
+  };
+  std::vector<OrderedStart> ordered_;
   // Tableau rows of fractional basic integers as base equations (HiGHS' tableau separator): the row
   // of B^-1 [A I] is an exact identity over structurals and logicals, so with global bounds
   // the c-MIR / lifted cover cuts from it are globally valid even at a node.
@@ -250,6 +300,17 @@ class MirSeparator : public Separator {
   std::vector<Index> bd_slot_;  // per column: its entry of bd_cache_ in this call, or -1
   std::vector<BdEntry> bd_cache_;
   static constexpr size_t kBdCacheMin = 1;  // variable bounds of a column from which the result is kept
+  // Per call: the terms of build_term by sign (x' after the max with 0); have bits 0-2: t[s] built, bits 3-5: no
+  // finite bound for sign s.
+  struct TermEntry {
+    unsigned char have = 0;
+    ContTerm t[3];
+  };
+  // Per variable (structurals and logicals) in this call: kTermNew (not seen), kTermInt (an integer column),
+  // kTermFixed (lower == upper) or its entry of terms_.
+  std::vector<Index> term_slot_;
+  std::vector<TermEntry> terms_;
+  bool term_check_ = [] { const char* v = std::getenv("MILP_DEBUG_MIR_TERMS"); return v && *v && *v != '0'; }();
   std::vector<ContTerm> cont_;
   std::vector<IntTerm> ints_;
   std::vector<double> deltas_;
@@ -291,7 +352,7 @@ class MirSeparator : public Separator {
   // separate_chunked (opt-in until an A/B: the cuts change with the chunk granularity).
   bool par_ = [] { const char* v = std::getenv("MILP_MIR_PAR"); return v && *v && *v != '0'; }();
   // The separator whose setup (row_dist_, row_dual_, row_int_, tight_*, row_minact_ / row_maxact_) the paths
-  // read: this one, or for a helper of separate_chunked the one it works for.
+  // read: this one, or for a helper of separate_chunked / separate_ordered the one it works for.
   const MirSeparator* own_ = this;
   std::vector<std::unique_ptr<MirSeparator>> helpers_;
   std::unique_ptr<WorkerPool> pool_;
@@ -521,7 +582,163 @@ void MirSeparator::prepare_norm() {
   for (Index j : v.idx) vnorm2_ += dense_[j] * dense_[j], dense_[j] = 0.0;
 }
 
+Index MirSeparator::term_class(Index j) {
+  Index& slot = term_slot_[j];
+  if (is_int(j)) {
+    slot = kTermInt;
+  } else if (lower(j) == upper(j)) {
+    slot = kTermFixed;
+  } else {
+    slot = static_cast<Index>(terms_.size());
+    terms_.emplace_back();
+  }
+  return slot;
+}
+
+void MirSeparator::build_term(TermEntry& e, Index j, int s) {
+  ContTerm& t = e.t[s];
+  e.have = static_cast<unsigned char>(e.have | 1 << s);
+  if (!is_finite(bound_distance(j, &t, s - 1))) {
+    e.have = static_cast<unsigned char>(e.have | 8 << s);
+    return;
+  }
+  // x' as transform_ref computes it (the same expressions, so the same contractions).
+  const double* xv = ctx_->x;
+  const double x = xv[j];
+  switch (t.kind) {
+    case BoundKind::Lower:
+      t.xs = x - t.bound;
+      break;
+    case BoundKind::Upper:
+      t.xs = t.bound - x;
+      break;
+    case BoundKind::VarLower:  // x = d + c y + x'
+      t.xs = x - t.bound - t.vcoef * xv[t.y];
+      break;
+    case BoundKind::VarUpper:  // x = d + c y - x'
+      t.xs = t.bound + t.vcoef * xv[t.y] - x;
+      break;
+  }
+  t.xs = std::max(t.xs, 0.0);
+}
+
 double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
+  const double* xv = ctx_->x;
+  cont_.clear();
+  ints_.clear();
+  for (Index j : inz_) icoef_[j] = 0.0, imark_[j] = 0;
+  inz_.clear();
+  // Locals: the char stores below (imark_) may alias any member, which the loop would reload otherwise.
+  const double* agg = agg_.data();
+  const Index* slots = term_slot_.data();
+  double* icoef = icoef_.data();
+  char* imark = imark_.data();
+  const Index n = n_;
+  bool vbs = *vb_skipped;
+  auto add_int = [&](Index j, double v) {
+    if (!imark[j]) imark[j] = 1, inz_.push_back(j);
+    icoef[j] += v;
+  };
+  if (cont_.capacity() < nz_.size()) cont_.reserve(nz_.size());
+  // Continuous variables: substitute the closest (variable) bound, kept per call (term_slot_ / terms_), in the
+  // order and with the expressions of transform_ref.
+  work_count_ += static_cast<long long>(nz_.size());
+  for (Index j : nz_) {
+    const double a = agg[j];
+    if (a == 0.0) continue;
+    Index slot = slots[j];
+    if (slot < 0) {
+      if (slot == kTermNew) slot = term_class(j);
+      if (slot == kTermInt) {
+        add_int(j, a);
+        continue;
+      }
+      if (slot == kTermFixed) {
+        b -= a * lower(j);
+        continue;
+      }
+    }
+    const int s = mode == 0 ? 1 : (a > 0 ? 2 : 0);
+    TermEntry& e = terms_[slot];
+    if (!(e.have >> s & 1)) build_term(e, j, s);
+    if (e.have >> (3 + s) & 1) {
+      *vb_skipped = vbs;
+      return kNaN;
+    }
+    const ContTerm& src = e.t[s];
+    ContTerm& t = cont_.emplace_back(src);
+    // c = a (x' = x - l, x - d - c y) or -a (x' = u - x, d + c y - x).
+    t.c = src.kind == BoundKind::Upper || src.kind == BoundKind::VarUpper ? -a : a;
+    b -= a * src.bound;
+    if (src.kind == BoundKind::VarLower || src.kind == BoundKind::VarUpper) {
+      // Mode 1 would choose differently.
+      if (mode == 0 && j < n && (src.kind == BoundKind::VarLower ? a > 0 : a < 0)) vbs = true;
+      add_int(src.y, a * src.vcoef);
+    }
+  }
+  *vb_skipped = vbs;
+  // Integer variables: complement towards the closest bound.
+  const MipProblem& p = ctx_->p;
+  for (Index j : inz_) {
+    const double a = icoef_[j];
+    if (a == 0.0) continue;
+    const double l = p.col_lb[j], u = p.col_ub[j], x = xv[j];
+    if (l == u) {
+      b -= a * l;
+      continue;
+    }
+    if (!is_finite(l) && !is_finite(u)) return kNaN;
+    const bool comp = !is_finite(l) || (is_finite(u) && u - x < x - l);
+    ints_.push_back({j, a, comp, l, u, x});
+  }
+  if (ints_.empty() || !std::isfinite(b)) return kNaN;
+  return b;
+}
+
+double MirSeparator::transform_checked(double b, int mode, bool* vb_skipped) {
+  auto bits = [](double v) { return std::bit_cast<uint64_t>(v); };
+  const long long w0 = work_count_;
+  bool vb_new = *vb_skipped;
+  const double b_new = transform(b, mode, &vb_new);
+  const long long w_new = work_count_;
+  const std::vector<ContTerm> cont = cont_;
+  const std::vector<IntTerm> ints = ints_;
+  const std::vector<Index> inz = inz_;
+  std::vector<double> icoef;
+  for (Index j : inz_) icoef.push_back(icoef_[j]);
+  work_count_ = w0;
+  const double b_ref = transform_ref(b, mode, vb_skipped);
+  const char* what = nullptr;
+  if (bits(b_new) != bits(b_ref)) what = "b";
+  if (!what && (w_new != work_count_ || vb_new != *vb_skipped)) what = "work count or vb_skipped";
+  if (!what && cont.size() != cont_.size()) what = "cont_ size";
+  for (size_t k = 0; !what && k < cont.size(); ++k) {
+    const ContTerm &s = cont[k], &r = cont_[k];
+    if (s.j != r.j || s.kind != r.kind || bits(s.bound) != bits(r.bound) || s.y != r.y || bits(s.vcoef) != bits(r.vcoef) ||
+        bits(s.c) != bits(r.c) || bits(s.xs) != bits(r.xs)) {
+      what = "cont_ term";
+    }
+  }
+  if (!what && (ints.size() != ints_.size() || inz != inz_)) what = "ints_ size or inz_";
+  for (size_t k = 0; !what && k < ints.size(); ++k) {
+    const IntTerm &s = ints[k], &r = ints_[k];
+    if (s.j != r.j || bits(s.a) != bits(r.a) || s.comp != r.comp || bits(s.l) != bits(r.l) || bits(s.u) != bits(r.u) ||
+        bits(s.x) != bits(r.x) || bits(s.v) != bits(r.v)) {
+      what = "ints_ term";
+    }
+  }
+  for (size_t k = 0; !what && k < inz.size(); ++k) {
+    if (bits(icoef[k]) != bits(icoef_[inz[k]])) what = "icoef_";
+  }
+  if (what) {
+    std::fprintf(stderr, "MILP_DEBUG_MIR_TERMS: transform (mode %d, %zu columns) differs from transform_ref in %s\n", mode,
+                 nz_.size(), what);
+    std::abort();
+  }
+  return b_ref;
+}
+
+double MirSeparator::transform_ref(double b, int mode, bool* vb_skipped) {
   const double* xv = ctx_->x;
   cont_.clear();
   ints_.clear();
@@ -658,7 +875,7 @@ bool MirSeparator::try_cut(double b, Cut* cut) {
   bool vb_skipped = false;
   for (int mode = 0; mode < 2; ++mode) {
     if (mode == 1 && !vb_skipped) break;
-    const double bt = transform(b, mode, &vb_skipped);
+    const double bt = term_check_ ? transform_checked(b, mode, &vb_skipped) : transform(b, mode, &vb_skipped);
     if (std::isnan(bt)) continue;
     const double e = best_cut(bt, &cand_);
     if (e > best) best = e, std::swap(*cut, cand_);
@@ -1089,7 +1306,22 @@ bool MirSeparator::try_flowcover(Cut* cut) {
   return true;
 }
 
-void MirSeparator::build_tight(Index j) {
+void MirSeparator::use_tight(Index j) {
+  if (tight_log_) {
+    if (own_->tight_beg_[j] < 0) {
+      // separate_ordered builds every column a path can eliminate after the integer window: never here.
+      std::fprintf(stderr, "c-MIR: column %d has no tight list in an ordered path\n", static_cast<int>(j));
+      std::abort();
+    }
+    tight_log_->push_back(j);
+  } else if (own_->tight_beg_[j] < 0) {
+    build_tight(j);  // own_ == this here (separate_chunked builds them first)
+  } else if (own_ == this && tight_due_[j]) {
+    pay_tight(j);
+  }
+}
+
+void MirSeparator::build_tight(Index j, bool charge) {
   const SparseMatrix& C = ctx_->lp.scaled_col_matrix();  // pattern as the model's; values scaled by row
   const SparseMatrix& R = ctx_->lp.scaled_row_matrix();  // the pattern only
   const MipProblem& p = ctx_->p;
@@ -1129,7 +1361,11 @@ void MirSeparator::build_tight(Index j) {
                       by_dual ? row_dual_[r] + 1e-3 / (1.0 + static_cast<double>(rlen)) : 0.0, row_int_[r], rlen});
   }
   tight_end_[j] = static_cast<Index>(tight_.size());
-  work_count_ += C.end(j) - C.begin(j);
+  if (charge) {
+    work_count_ += C.end(j) - C.begin(j);
+  } else {
+    tight_due_[j] = 1;
+  }
 }
 
 void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out, bool with_cuts, Index cut_len) {
@@ -1203,7 +1439,7 @@ void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out, 
     Index rbest = -1;
     double sbest = kInf, mbest = 0.0, dbest_row = -1.0;
     const bool prefer_int = ctx_->data.vub[jbest].empty() && ctx_->data.vlb[jbest].empty();
-    if (o.tight_beg_[jbest] < 0) build_tight(jbest);  // own_ == this here (separate_chunked builds them first)
+    use_tight(jbest);
     // Among equally tight rows: the one with the largest LP dual (as SCIP's aggregation row score: the
     // rows that prove the LP bound; neos17 pairs an observation row with a contradicting one), then
     // the sparser one; otherwise the first tight row in column order. Not for integer eliminations
@@ -1272,7 +1508,7 @@ void MirSeparator::aggregate_pairs(Index i0, double sign, std::vector<Cut>& out)
   const SparseMatrix& R = ctx_->lp.scaled_row_matrix();
   const bool partner = row_dist_[i0] <= kTightDist && R.end(i0) - R.begin(i0) != 2;
   for (const auto& [j, aj] : pair_cols_) {
-    if (tight_beg_[j] < 0) build_tight(j);
+    use_tight(j);
     int tried = 0;
     for (Index t = tight_beg_[j]; t < tight_end_[j] && tried < pair_rows_; ++t) {
       const Index r = tight_[t].r;
@@ -1367,11 +1603,11 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
 
 void MirSeparator::separate_mcf(std::vector<Cut>& out) {
   if (!net_built_) {
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = clock_now();
     net_ = detect_mcf_network(ctx_->p);
     net_built_ = true;
     if (std::getenv("MILP_MCF_DEBUG")) {
-      const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      const double secs = std::chrono::duration<double>(clock_now() - t0).count();
       Index ncap = 0;
       for (const auto& a : net_.arcs) ncap += a.cap_row >= 0;
       std::fprintf(stderr, "MCF network: %d nodes, %d commodities, %zu flow rows, %zu arcs (%d capacitated), detection %.4fs\n",
@@ -1533,8 +1769,11 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   tight_beg_.assign(n_, -1);
   tight_end_.assign(n_, -1);
   tight_.clear();
+  tight_due_.assign(n_, 0);
   bd_slot_.assign(n_, -1);
   bd_cache_.clear();
+  term_slot_.assign(n_ + m, kTermNew);
+  terms_.clear();
   own_ = this;
   lo_.resize(n_ + m), up_.resize(n_ + m), cls_.resize(n_ + m);
   for (Index j = 0; j < n_; ++j) {
@@ -1635,7 +1874,14 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   }
   // The stop flag and the deadline are polled per start (neos-5104907-jarama: a node's separation ran 0.6 s past
   // the time limit).
+  // With threads (root cut loops), the starts after the integer elimination window run on them, the same cuts
+  // and work (separate_ordered; not with the cut rows' second sweep, which reads cut_cand_ of the paths).
+  const bool ordered = ctx.threads > 1 && mr == m0;
   for (size_t s = 0; s < starts_.size() && tried < max_starts && work_count_ < budget && !interrupted_or_expired(); ++s) {
+    if (ordered && !(int_elim_ && ctx.expensive && ctx.round > 0 && work_count_ < int_budget_)) {
+      separate_ordered(s, s + std::min(starts_.size() - s, static_cast<size_t>(max_starts - tried)), budget, out);
+      break;
+    }
     const Index i0 = starts_[s].second;
     ++tried;
     if (is_finite(lo_[n_ + i0])) aggregate_path(i0, 1.0, out);   // the logical is -a x in [-row_ub, -row_lb]
@@ -1720,17 +1966,11 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   clear_agg();
 }
 
-void MirSeparator::separate_chunked(long long budget, Index max_starts, std::vector<Cut>& out) {
-  // The paths share only read-only state: the context's problem and LP (row / column matrices, bounds, x),
-  // the CutData and this separator's setup. tight_* is built on first use otherwise: all columns first.
-  for (Index j = 0; j < n_; ++j) {
-    if (tight_beg_[j] < 0) build_tight(j);
-  }
-  const int threads = std::max(1, ctx_->threads);
-  while (static_cast<int>(helpers_.size()) < threads - 1) {
+void MirSeparator::prepare_helpers(int count) {
+  while (static_cast<int>(helpers_.size()) < count) {
     helpers_.push_back(std::make_unique<MirSeparator>(tableau_, use_flowcover_, mcf_));
   }
-  for (int t = 0; t + 1 < threads; ++t) {
+  for (int t = 0; t < count; ++t) {
     MirSeparator& h = *helpers_[t];
     h.own_ = this;
     h.ctx_ = ctx_;
@@ -1738,7 +1978,7 @@ void MirSeparator::separate_chunked(long long budget, Index max_starts, std::vec
     h.knapsack_ = knapsack_, h.flowcover_ = flowcover_, h.fc_win_ = fc_win_;
     h.int_budget_ = int_budget_;
     h.int_elim_ = int_elim_, h.int_elim_min_ = int_elim_min_, h.int_elim_max_ = int_elim_max_;
-    h.int_elim_general_ = int_elim_general_, h.dual_choice_ = dual_choice_;
+    h.int_elim_general_ = int_elim_general_, h.dual_choice_ = dual_choice_, h.term_check_ = term_check_;
     h.agg_.assign(agg_.size(), 0.0);
     h.mark_.assign(mark_.size(), 0);
     h.icoef_.assign(n_, 0.0);
@@ -1746,11 +1986,85 @@ void MirSeparator::separate_chunked(long long budget, Index max_starts, std::vec
     h.imark_.assign(n_, 0);
     h.bd_slot_.assign(n_, -1);
     h.bd_cache_.clear();
+    h.term_slot_.assign(term_slot_.size(), kTermNew);
+    h.terms_.clear();
     h.nz_.clear();
     h.inz_.clear();
     h.row_used_.assign(row_used_.size(), 0);
     h.used_.clear();
+    h.tight_log_ = nullptr;
   }
+}
+
+void MirSeparator::separate_ordered(size_t s0, size_t end, long long budget, std::vector<Cut>& out) {
+  // After the integer window a path eliminates continuous columns strictly inside their bounds only (the
+  // choice in aggregate_path, the same expression): their tight lists are built now, unpaid (tight_due_).
+  for (Index j = 0; j < n_; ++j) {
+    if (tight_beg_[j] >= 0 || is_int(j)) continue;
+    if (std::min(ctx_->x[j] - lower(j), upper(j) - ctx_->x[j]) > 1e-6) build_tight(j, false);
+  }
+  const int threads = std::max(1, ctx_->threads);
+  prepare_helpers(threads);
+  if (threads > 1 && (!pool_ || pool_->size() != threads)) pool_ = std::make_unique<WorkerPool>(threads);
+  const size_t len = end - s0;
+  if (ordered_.size() < len) ordered_.resize(len);
+  const long long base = work_count_;
+  std::atomic<size_t> next{0};
+  std::atomic<long long> finished{0};  // work of the starts finished so far
+  std::atomic<bool> stop{false};
+  // The stop flag and the deadline belong to the calling thread (the pool's threads keep those of their start).
+  const std::thread::id caller = std::this_thread::get_id();
+  auto run = [&](int t) {
+    MirSeparator& w = *helpers_[t];
+    w.work_count_ = base;  // at or above int_budget_ (or the window is off): no path reads it
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (std::this_thread::get_id() == caller && interrupted_or_expired()) {
+        stop.store(true, std::memory_order_relaxed);
+        break;
+      }
+      const size_t c = next.fetch_add(1);
+      if (c >= len) break;
+      OrderedStart& st = ordered_[c];
+      st.cuts.clear();
+      st.tight.clear();
+      w.tight_log_ = &st.tight;
+      const long long w0 = w.work_count_;
+      const Index i0 = starts_[s0 + c].second;
+      if (is_finite(lo_[n_ + i0])) w.aggregate_path(i0, 1.0, st.cuts);
+      if (is_finite(up_[n_ + i0])) w.aggregate_path(i0, -1.0, st.cuts);
+      st.work = w.work_count_ - w0;
+      if (base + finished.fetch_add(st.work) + st.work >= budget) stop.store(true, std::memory_order_relaxed);
+    }
+    w.tight_log_ = nullptr;
+  };
+  if (threads > 1) {
+    pool_->run(threads, run);
+  } else {
+    run(0);
+  }
+  // Every start taken is finished; they are a prefix of s0 .. end - 1.
+  const size_t taken = std::min(next.load(), len);
+  size_t c = 0;
+  for (; c < taken && work_count_ < budget; ++c) {
+    OrderedStart& st = ordered_[c];
+    work_count_ += st.work;
+    for (Index j : st.tight) {
+      if (tight_due_[j]) pay_tight(j);
+    }
+    for (Cut& cut : st.cuts) out.push_back(std::move(cut));
+    st.cuts.clear();
+  }
+  for (; c < taken; ++c) ordered_[c].cuts.clear();
+}
+
+void MirSeparator::separate_chunked(long long budget, Index max_starts, std::vector<Cut>& out) {
+  // The paths share only read-only state: the context's problem and LP (row / column matrices, bounds, x),
+  // the CutData and this separator's setup. tight_* is built on first use otherwise: all columns first.
+  for (Index j = 0; j < n_; ++j) {
+    if (tight_beg_[j] < 0) build_tight(j);
+  }
+  const int threads = std::max(1, ctx_->threads);
+  prepare_helpers(threads - 1);
   if (threads > 1 && (!pool_ || pool_->size() != threads)) pool_ = std::make_unique<WorkerPool>(threads);
   static const size_t chunk = [] {
     const char* v = std::getenv("MILP_MIR_PAR_CHUNK");

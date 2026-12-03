@@ -19,6 +19,8 @@
 #include <atomic>
 #include <chrono>
 
+#include "milp/core/timer.hpp"
+
 namespace milp {
 
 namespace detail {
@@ -49,7 +51,7 @@ inline bool interrupted() {
 // is set.
 inline bool deadline_passed() {
   const auto d = detail::t_interrupt.deadline;
-  return d != std::chrono::steady_clock::time_point::max() && std::chrono::steady_clock::now() >= d;
+  return d != std::chrono::steady_clock::time_point::max() && clock_now() >= d;
 }
 
 // interrupted() or deadline_passed(): for loops that poll interrupts at a fine grain (inside a
@@ -113,7 +115,7 @@ class DeadlineScope {
   explicit DeadlineScope(double seconds) : saved_(detail::t_interrupt.deadline) {
     using clock = std::chrono::steady_clock;
     if (!(seconds < 1e9)) return;  // ~30 years: no deadline (also NaN)
-    const auto d = clock::now() + std::chrono::duration_cast<clock::duration>(
+    const auto d = clock_now() + std::chrono::duration_cast<clock::duration>(
                                       std::chrono::duration<double>(seconds > 0.0 ? seconds : 0.0));
     if (d < saved_) detail::t_interrupt.deadline = d;
   }

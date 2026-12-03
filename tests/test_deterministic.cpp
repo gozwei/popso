@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "milp/core/model.hpp"
+#include "milp/core/heap_count.hpp"
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/search/branch_and_bound.hpp"
@@ -294,5 +295,42 @@ TEST(memory_limit_drains_tree) {
     std::mt19937 rng(3);
     const int d = check_memory_case("msplit", random_msplit(rng, 20, 3), cap > 0 ? cap : 60000, seeds);
     CHECK(d >= 1 + seeds);
+  }
+}
+
+// Deterministic mode with the counted heap (SearchOptions::heap_base, T-0063): the memory limit is decided on the
+// counted bytes, reproducibly; the resident size stops a run only as a safety net above 1.2 times the limit, and
+// says so (MipResult::mem_resident_stop). The base is moved far off to force each path: a base far above the count
+// leaves only the safety net (any process holds more than 1.2 x 1 MB), one far below stops at the first test.
+TEST(deterministic_memory_counted_heap) {
+  CHECK(heap::enable());
+  std::mt19937 rng(8);
+  MipProblem p;
+  CHECK(MipProblem::from_model(random_mkp(rng, 100, 4), &p));
+  Logger log(0);
+  for (int threads : {1, 2}) {
+    auto run = [&](long long base) {
+      SolverParams sp;
+      sp.verbosity = 0;
+      sp.threads = threads;
+      sp.deterministic = true;
+      sp.seed = 1;
+      sp.node_limit = 2000000;
+      SearchOptions opts;
+      opts.heap_base = base;
+      opts.mem_limit_bytes = 1 << 20;
+      Timer timer;
+      return branch_and_bound(p, sp, log, timer, opts);
+    };
+    const MipResult net = run(heap::counted() + (1LL << 40));
+    CHECK(net.status == Status::MemoryLimit);
+    CHECK(net.mem_resident_stop);
+    const MipResult a = run(heap::counted() - (1LL << 40));
+    const MipResult b = run(heap::counted() - (1LL << 40));
+    CHECK(a.status == Status::MemoryLimit);
+    CHECK(!a.mem_resident_stop);
+    CHECK(b.status == Status::MemoryLimit);
+    CHECK_EQ(a.nodes, b.nodes);
+    CHECK_EQ(a.lp_iterations, b.lp_iterations);
   }
 }

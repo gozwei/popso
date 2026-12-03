@@ -51,7 +51,11 @@ jobs:
         shell: bash
         run: |
           args=(-DCMAKE_BUILD_TYPE=Release -DPOPSO_BUILD_TESTS=ON -DPOPSO_WERROR=${{ matrix.werror }})
-          if [ -n "${{ matrix.cxx }}" ]; then args+=(-DCMAKE_CXX_COMPILER=${{ matrix.cxx }}); fi
+          if [ -n "${{ matrix.cxx }}" ]; then
+            args+=(-DCMAKE_CXX_COMPILER=${{ matrix.cxx }})
+            # The compiler's target: with FMA, gcc contracted differently in the paths the unit tests compare (T-0078).
+            echo "CXXFLAGS='${CXXFLAGS-}'; $(echo | ${{ matrix.cxx }} -dM -E -x c++ - | grep -cE '__FMA__' || true) FMA macro(s)"
+          fi
           cmake -S . -B build "${args[@]}"
 
       - name: Build

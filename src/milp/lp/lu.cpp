@@ -1,6 +1,8 @@
 #include "milp/lp/lu.hpp"
+#include "milp/core/heap_count.hpp"
 
 #include "milp/core/interrupt.hpp"
+#include "milp/lp/lp_trace.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -49,7 +51,7 @@ class CountBuckets {
   Index next(Index i) const { return next_[i]; }
 
  private:
-  std::vector<Index> head_, next_, prev_, count_;
+  heap::scratch_vector<Index> head_, next_, prev_, count_;  // thread_local (FactorWork): past the counted heap
 };
 
 constexpr int kSearch = 4;  // Markowitz search: candidate rows+columns examined per pivot
@@ -102,7 +104,7 @@ double dot_gather(const double* val, const Index* idx, const double* v, Index n)
 }
 
 double now_seconds() {
-  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  return std::chrono::duration<double>(clock_now().time_since_epoch()).count();
 }
 
 // Process-wide totals, printed at exit with MILP_LU_STATS=1.
@@ -136,9 +138,10 @@ struct LuTotals {
 LuTotals g_totals;
 
 // Allocator whose value-less construct() leaves the element uninitialized: resize() of the kernel's slot arrays
-// then does not clear the new places (each is written before it is read).
+// then does not clear the new places (each is written before it is read). Past the counted heap: the kernel is
+// thread_local scratch (FactorWork; core/heap_count.hpp).
 template <class T>
-struct NoInitAlloc : std::allocator<T> {
+struct NoInitAlloc : heap::Uncounted<T> {
   NoInitAlloc() = default;
   template <class U>
   NoInitAlloc(const NoInitAlloc<U>&) noexcept {}
@@ -159,16 +162,16 @@ using SlotVal = std::vector<double, NoInitAlloc<double>>;
 // array; a list that outgrows its slot is moved to the end of the array, and
 // the array is compacted when too much space is wasted.
 struct Kernel {
-  std::vector<Index> rbeg, rlen, rcap;
+  heap::scratch_vector<Index> rbeg, rlen, rcap;
   SlotIdx ridx;
   SlotVal rval;
-  std::vector<double> rmax;  // rmax < 0: row maximum unknown
-  std::vector<Index> cbeg, clen, ccap;
+  heap::scratch_vector<double> rmax;  // rmax < 0: row maximum unknown
+  heap::scratch_vector<Index> cbeg, clen, ccap;
   SlotIdx cidx;
   Index rwaste = 0, cwaste = 0;
   // The kernel's rows and columns (ascending; the per-row and per-column fields are set for these only, a
   // pivoted one has capacity 0).
-  std::vector<Index> rows, cols;
+  heap::scratch_vector<Index> rows, cols;
   Index nrows = 0, ncols = 0;
 
   void reserve_row(Index i, Index need) {
@@ -257,14 +260,15 @@ struct ColState {
 // Per-thread scratch of factorize()/finish(): node LPs refactor small bases very
 // often, so the buffers are reused instead of reallocated.
 struct FactorWork {
-  std::vector<ColState> cst;
-  std::vector<Index> cs, ci, rs, ri, rcnt, queue, pidx, seen, prj, colc;
-  std::vector<double> cv, rv, prv;
-  std::vector<char> row_done, col_done, creject;
-  std::vector<Index> cnt, grp_pos, gsteps, stl;
-  std::vector<Index> drow, dcol, dcmap;  // dense phase
-  std::vector<double> dmat;
-  std::vector<size_t> dprow, drank, dact;
+  // thread_local: past the counted heap (core/heap_count.hpp)
+  heap::scratch_vector<ColState> cst;
+  heap::scratch_vector<Index> cs, ci, rs, ri, rcnt, queue, pidx, seen, prj, colc;
+  heap::scratch_vector<double> cv, rv, prv;
+  heap::scratch_vector<char> row_done, col_done, creject;
+  heap::scratch_vector<Index> cnt, grp_pos, gsteps, stl;
+  heap::scratch_vector<Index> drow, dcol, dcmap;  // dense phase
+  heap::scratch_vector<double> dmat;
+  heap::scratch_vector<size_t> dprow, drank, dact;
   Kernel K;
   CountBuckets rbuck, cbuck;
 };
@@ -316,8 +320,8 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
 
   // Column-wise and row-wise copies of B without explicit zeros.
   FactorWork& W = factor_work();
-  std::vector<Index>&rs = W.rs, &ri = W.ri;
-  std::vector<double>& rv = W.rv;
+  auto &rs = W.rs, &ri = W.ri;
+  auto& rv = W.rv;
   // Row counts go to rs[i + 2]: after the prefix sum rs[i + 1] is row i's first position and serves as its fill
   // pointer, so after the scatter rs[0..m] are the row starts.
   rs.assign(m + 2, 0);
@@ -360,7 +364,7 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
   // The scatter also sets each column's state and queues the column singletons (ascending). The queue (a
   // stack) gets at most m pushes per phase of the triangular part, and has a slot of room for writes that do
   // not count.
-  std::vector<Index>& queue = W.queue;
+  auto& queue = W.queue;
   if (static_cast<Index>(queue.size()) < m + 1) queue.resize(m + 1);
   Index* const qb = queue.data();
   Index qn = 0;
@@ -386,9 +390,9 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
       qn += e - b == 1;
     }
   }
-  std::vector<Index>& rcnt = W.rcnt;
+  auto& rcnt = W.rcnt;
   rcnt.resize(m);  // set by the row recount for the rows still active (the only ones read)
-  std::vector<char>&row_done = W.row_done, &col_done = W.col_done;
+  auto &row_done = W.row_done, &col_done = W.col_done;
   row_done.assign(m, 0);
   col_done.assign(m, 0);
   char* const rdone = row_done.data();
@@ -621,8 +625,8 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
     cbuck.init(m);
     for (Index a = 0; a < nkr; ++a) rbuck.insert(krows[a], K.rlen[krows[a]]);
     for (Index a = 0; a < nkc; ++a) cbuck.insert(kcols[a], K.clen[kcols[a]]);
-    std::vector<Index>&pidx = W.pidx, &seen = W.seen, &prj = W.prj, &colc = W.colc;
-    std::vector<double>& prv = W.prv;
+    auto &pidx = W.pidx, &seen = W.seen, &prj = W.prj, &colc = W.colc;
+    auto& prv = W.prv;
     pidx.assign(m, -1);
     seen.assign(m, -1);
     Index stamp = 0;
@@ -631,7 +635,7 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
     // columns, as does a new entry). The search counts such a column as examined without looking at it again:
     // the same pivots as without the marks. irish-electricity's root LP: 290 columns examined per pivot, 99.9%
     // of the candidates rejected, the same ones at every pivot (17% of the LP time).
-    std::vector<char>& creject = W.creject;
+    auto& creject = W.creject;
     creject.assign(m, 0);
 
     // Dense LU with partial pivoting (in place) for a remaining kernel that has
@@ -641,7 +645,7 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
     auto dense_phase = [&]() {
       // Work arrays kept across factorizations; cmap is set for the dense columns, the only ones the dense rows
       // hold.
-      std::vector<Index>&drow = W.drow, &dcol = W.dcol, &cmap = W.dcmap;
+      auto &drow = W.drow, &dcol = W.dcol, &cmap = W.dcmap;
       drow.clear();
       dcol.clear();
       if (static_cast<Index>(cmap.size()) < m) cmap.resize(m);
@@ -664,7 +668,8 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
       // with partial pivoting, then the pivot rows' remaining parts (U12) and the
       // trailing rows are updated panel-wise (each row stays in cache).
       constexpr size_t kPanel = 32;
-      std::vector<size_t>&prow_of = W.dprow, &rank = W.drank, &act = W.dact, ppiv, pcol;
+      auto &prow_of = W.dprow, &rank = W.drank, &act = W.dact;
+      std::vector<size_t> ppiv, pcol;
       prow_of.assign(nc, nr);
       rank.assign(nr, nc);
       // act: the rows not pivoted yet (rank nc), ascending, as the loops over all rows met them.
@@ -1029,6 +1034,8 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
   eta_work_ = 0.0;
   finish(num_replaced, kernel_dim, kernel_nnz, dense_kernel, basis_nnz, t0);
   step_of_pos_ = orig_step_of_pos_;
+  if (lptrace::on()) [[unlikely]]
+    trace_factor(num_replaced, kernel_dim);
   return num_replaced;
 }
 
@@ -1104,9 +1111,9 @@ void LuFactor::finish(Index num_replaced, Index kernel_dim, Index kernel_nnz, In
   lr_index_.resize(nl);
   lr_value_.resize(nl);
   if (nl > 0) {
-    std::vector<Index>& cnt = W.cnt;
-    std::vector<Index>& grp_pos = W.grp_pos;  // set for the steps with entries (the only ones read)
-    std::vector<Index>& gsteps = W.gsteps;
+    auto& cnt = W.cnt;
+    auto& grp_pos = W.grp_pos;  // set for the steps with entries (the only ones read)
+    auto& gsteps = W.gsteps;
     cnt.assign(m + 1, 0);
     grp_pos.resize(m);
     gsteps.clear();
@@ -1150,7 +1157,7 @@ void LuFactor::finish(Index num_replaced, Index kernel_dim, Index kernel_nnz, In
   // four segments of scratch, then copied. ucol_gmap_ per row: its step when the U column is nonempty, else -2
   // for a pivot other than 1 and -1 for 1 (a dense block row: -1).
   {
-    std::vector<Index>& stl = W.stl;
+    auto& stl = W.stl;
     if (static_cast<Index>(stl.size()) < 4 * (m + 1)) stl.resize(4 * (m + 1));
     Index *const s0 = stl.data(), *const s1 = s0 + (m + 1), *const s2 = s1 + (m + 1), *const s3 = s2 + (m + 1);
     Index n0 = 0, n1 = 0, n2 = 0, n3 = 0;
@@ -1214,24 +1221,40 @@ void LuFactor::finish(Index num_replaced, Index kernel_dim, Index kernel_nnz, In
 
 namespace {
 
-struct SolveScratch {
-  std::vector<uint32_t> inlist, visit;
+struct SolveScratch {  // thread_local: past the counted heap (core/heap_count.hpp)
+  heap::scratch_vector<uint32_t> inlist, visit;
   uint32_t in_gen = 0, vis_gen = 0;
-  std::vector<Index> stk_node, stk_pos, order, idx;
+  heap::scratch_vector<Index> stk_node, stk_pos, order;
+  std::vector<Index> idx;
   int fail_hint[4] = {0, 0, 0, 0};  // per stage: recent searches passed the limit (see LuFactor::reach)
   Index norder = 0;  // rows written to `order` by the last reach()
-  std::vector<double> dense_x, tmp;  // tmp: all zero between uses
+  heap::scratch_vector<double> dense_x;
+  // tmp: all zero between uses. tmp and idx (above) stay std::vector: ft_update swaps them with a local HVector's
+  // and back; they grow only in ensure(), past the counted heap there.
+  std::vector<double> tmp;
   // A bit per step (LuFactor::btran_rows' U^T; sized there: m0_ steps), all zero between uses; the solves done so.
-  std::vector<uint64_t> step_bits;
+  heap::scratch_vector<uint64_t> step_bits;
   long long reached_solves = 0;
   // The dense U loop with sink rows (LuFactor::ftran_dense_u): per internal step its K values (+0 if not applied).
-  std::vector<double> snk_x;
+  heap::scratch_vector<double> snk_x;
   void ensure_sink(size_t nu) {
     if (snk_x.size() < 3 * nu) snk_x.resize(3 * nu);
+  }
+  // LuFactor::btran_unit_block: the vectors' values by row (B per row; all zero between uses) and the rows that may
+  // be nonzero in any of them.
+  heap::scratch_vector<double> unit_x;
+  heap::scratch_vector<Index> unit_rows;
+  void ensure_units(size_t nx, size_t nr) {
+    if (unit_x.size() < nx) unit_x.assign(nx, 0.0);
+    if (unit_rows.size() < nr) unit_rows.resize(nr);
   }
   Index size = 0;
   void ensure(Index m, Index dense_n) {
     if (size < m) {
+      // tmp and idx are std::vector (they swap with HVector's in ft_update and back): their growth, here only,
+      // goes past the counted heap too (core/heap_count.hpp).
+      static std::atomic<long long> uncounted{0};
+      heap::Redirect hr(&uncounted);
       size = m;
       inlist.assign(m, 0);
       visit.assign(m, 0);
@@ -1566,7 +1589,7 @@ void LuFactor::build_sinks() const {
   // cnt[r]: -1 for an internal row (the pivot row of a sparse step with a nonempty U column), else its count of
   // sink entries. (The rows in these columns are those of earlier sparse steps: no dense-block row.) A step whose
   // row remove_rows took out has row -1 and an empty column.
-  std::vector<Index>& cnt = factor_work().cnt;
+  auto& cnt = factor_work().cnt;
   cnt.assign(static_cast<size_t>(m), 0);
   for (Index j = 0; j < nu; ++j)
     if (const Index r = piv_row_[ucol_steps_[j]]; r >= 0) cnt[r] = -1;
@@ -1653,11 +1676,99 @@ void LuFactor::build_sinks() const {
   }
 }
 
+// ---- The K vectors of the dense solves, as the loops see them ----
+// The dense solves (ftran_dense_w, ftran_dense_u_w) run on K vectors at once through a type W like this one: per
+// row r a value of each vector (V), and the operations of the loops, each the same per vector: load, store, any
+// (some value is nonzero), axpy (w[r] -= u * b), fms (acc -= u * x), div_nz (each nonzero value divided, a zero
+// keeps its sign), div_all, dot_sub. The loads of all K values come before the stores (the vectors are distinct).
+namespace {
+
+// K separate arrays (the callers' vectors as they are).
+template <int K>
+struct SepLanes {
+  static constexpr int kK = K;
+  double* w[K];
+  struct V {
+    double x[K];
+  };
+  V load(Index r) const {
+    V b;
+    for (int k = 0; k < K; ++k) b.x[k] = w[k][r];
+    return b;
+  }
+  void store(Index r, const V& b) const {
+    for (int k = 0; k < K; ++k) w[k][r] = b.x[k];
+  }
+  double get(Index r, int k) const { return w[k][r]; }
+  void set(Index r, int k, double x) const { w[k][r] = x; }
+  static V make(const double* a) {
+    V b;
+    for (int k = 0; k < K; ++k) b.x[k] = a[k];
+    return b;
+  }
+  static V loadx(const double* x) { return make(x); }
+  static void storex(double* x, const V& b) {
+    for (int k = 0; k < K; ++k) x[k] = b.x[k];
+  }
+  static bool any(const V& b) {
+    bool a = false;
+    for (int k = 0; k < K; ++k) a |= b.x[k] != 0.0;
+    return a;
+  }
+  static void div_nz(V& b, double d) {
+    for (int k = 0; k < K; ++k)
+      if (b.x[k] != 0.0) b.x[k] /= d;
+  }
+  void div_all(Index r, double d) const {
+    for (int k = 0; k < K; ++k) w[k][r] /= d;
+  }
+  void axpy(Index r, double u, const V& b) const {
+    for (int k = 0; k < K; ++k) w[k][r] -= u * b.x[k];
+  }
+  static void fms(V& acc, double u, const V& x) {
+    for (int k = 0; k < K; ++k) acc.x[k] -= u * x.x[k];
+  }
+  // w[r] -= the dot product of (val, idx) with w, per vector.
+  void dot_sub(Index r, const double* val, const Index* idx, Index n) const {
+    for (int k = 0; k < K; ++k) w[k][r] -= dot_gather(val, idx, w[k], n);
+  }
+};
+
+}  // namespace
+
 template <int K>
 void LuFactor::ftran_dense_u(double* const* v, bool normalized, int site) const {
+  SepLanes<K> w;
+  for (int k = 0; k < K; ++k) w.w[k] = v[k];
+  ftran_dense_u_w(w, normalized, site);
+}
+
+template <class W>
+void LuFactor::ftran_dense_u_w(const W& w, bool normalized, int site) const {
+  constexpr int K = W::kK;
+  using V = typename W::V;
   const char* dead = step_dead_.data();
   const Index nu = static_cast<Index>(ucol_steps_.size());
-  double a[K];
+  // The arrays as locals: a store into the vectors cannot change these pointers, so the loops keep them in
+  // registers (read through the members, every pointer was loaded again after each store, the vectors' too).
+  const Index* const ucs = ucol_steps_.data();
+  const Index* const prow = piv_row_.data();
+  const double* const pval = piv_val_.data();
+  const Index* const ucst = u_col_start_.data();
+  const Index* const uci = u_col_index_.data();
+  const double* const ucv = u_col_value_.data();
+  // Step s of the column loop: the values at its pivot row, each nonzero one divided by the pivot and stored
+  // (a zero keeps its sign and is not divided), then the column applied to every vector, +-0 ones included.
+  // False if all are zero. (The vectors are distinct: reading all of them before the stores reads the same
+  // values as the order load, store, load.)
+  const auto pivot = [&](Index s, V& b) {
+    const Index pr = prow[s];
+    b = w.load(pr);
+    if (!W::any(b)) return false;
+    W::div_nz(b, pval[s]);
+    w.store(pr, b);
+    return true;
+  };
   // The sink paths leave the sign of a zero result open (see below): only for normalized callers.
   bool sinks = normalized && sink_solves;
   if (sinks && !snk_built_) build_sinks();
@@ -1671,28 +1782,41 @@ void LuFactor::ftran_dense_u(double* const* v, bool normalized, int site) const 
   // nearly every one after one that had; one kind alternating with another of the same K, as dano3_5's, needs
   // the site).
   const int thr = K == 1 ? 85 : 40;
+  // A column's entries (pos(q), q in [q, qe)) applied with values b: its rows are distinct (one entry per row of
+  // U), so the loads of four rows may precede their stores; each row gets the same one operation.
+  const auto scatter = [&](Index q, Index qe, const auto& pos, const V& b) {
+    for (; q + 4 <= qe; q += 4) {
+      const Index p0 = pos(q), p1 = pos(q + 1), p2 = pos(q + 2), p3 = pos(q + 3);
+      const Index r0 = uci[p0], r1 = uci[p1], r2 = uci[p2], r3 = uci[p3];
+      V x0 = w.load(r0), x1 = w.load(r1), x2 = w.load(r2), x3 = w.load(r3);
+      W::fms(x0, ucv[p0], b);
+      W::fms(x1, ucv[p1], b);
+      W::fms(x2, ucv[p2], b);
+      W::fms(x3, ucv[p3], b);
+      w.store(r0, x0);
+      w.store(r1, x1);
+      w.store(r2, x2);
+      w.store(r3, x3);
+    }
+    for (; q < qe; ++q) {
+      const Index p = pos(q);
+      w.axpy(uci[p], ucv[p], b);
+    }
+  };
   const auto column_loop = [&]<bool Count>() {
     const Index* sc = snk_cnt_.data();
     long long applied = 0;
     for (Index t = nu - 1; t >= 0; --t) {
-      const Index s = ucol_steps_[t];
-      if (dead[s]) continue;
-      const Index pr = piv_row_[s];
-      bool any = false;
-      for (int k = 0; k < K; ++k) {
-        a[k] = v[k][pr];
-        if (a[k] != 0.0) a[k] /= piv_val_[s], v[k][pr] = a[k], any = true;
-      }
-      if (!any) continue;
+      const Index s = ucs[t];
+      V b;
+      if (dead[s] || !pivot(s, b)) continue;
       if constexpr (Count) applied += sc[t];
-      for (Index p = u_col_start_[s]; p < u_col_start_[s + 1]; ++p) {
-        const Index r = u_col_index_[p];
-        const double u = u_col_value_[p];
-        for (int k = 0; k < K; ++k) v[k][r] -= u * a[k];
-      }
+      scatter(ucst[s], ucst[s + 1], [](Index p) { return p; }, b);
     }
     return applied;
   };
+  if (lptrace::on(2)) [[unlikely]]
+    lptrace::t_path |= !sinks ? unsigned{lptrace::kUCol} : snk_low_[site] ? unsigned{lptrace::kUCount} : 0u;
   if (!sinks) {
     column_loop.template operator()<false>();
   } else if (snk_low_[site]) {
@@ -1705,29 +1829,25 @@ void LuFactor::ftran_dense_u(double* const* v, bool normalized, int site) const 
     S.ensure_sink(static_cast<size_t>(nu));
     double* xs = S.snk_x.data();
     long long applied = 0;  // the sink entries of the steps applied
+    const Index* const sc = snk_cnt_.data();
+    const Index* const ist = uci_start_.data();
+    const Index* const ipos = uci_pos_.data();
+    const double zero[K] = {};
     for (Index t = nu - 1; t >= 0; --t) {
-      const Index s = ucol_steps_[t];
-      for (int k = 0; k < K; ++k) xs[static_cast<size_t>(t) * K + k] = 0.0;
-      if (dead[s]) continue;
-      const Index pr = piv_row_[s];
-      bool any = false;
-      for (int k = 0; k < K; ++k) {
-        a[k] = v[k][pr];
-        if (a[k] != 0.0) a[k] /= piv_val_[s], v[k][pr] = a[k], any = true;
-      }
-      if (!any) continue;
-      applied += snk_cnt_[t];
-      for (int k = 0; k < K; ++k) xs[static_cast<size_t>(t) * K + k] = a[k];
-      for (Index q = uci_start_[t]; q < uci_start_[t + 1]; ++q) {
-        const Index p = uci_pos_[q];
-        const Index r = u_col_index_[p];
-        const double u = u_col_value_[p];
-        for (int k = 0; k < K; ++k) v[k][r] -= u * a[k];
-      }
+      const Index s = ucs[t];
+      double* const xt = xs + static_cast<size_t>(t) * K;
+      W::storex(xt, W::make(zero));
+      V b;
+      if (dead[s] || !pivot(s, b)) continue;
+      applied += sc[t];
+      W::storex(xt, b);
+      scatter(ist[t], ist[t + 1], [ipos](Index q) { return ipos[q]; }, b);
     }
     const bool sweep = 100 * applied >= thr * snk_total_;
     snk_low_[site] = !sweep;
     ++snk_paths_[sweep ? 0 : 1];
+    if (lptrace::on(2)) [[unlikely]]
+      lptrace::t_path |= sweep ? lptrace::kUSweep : lptrace::kUCopy;
     if (sweep) {
       // The sink rows, each in one pass in the column loop's order. Branch-free: the steps not applied have values
       // +0 here (u * +0 leaves a sum unchanged, up to the sign of a zero result, which the normalizing caller
@@ -1743,14 +1863,9 @@ void LuFactor::ftran_dense_u(double* const* v, bool normalized, int site) const 
         for (Index i = g0; i < g1; ++i) {
           const Index r = sr[i];
           const Index e = e0 + (i - g0) * C;
-          double acc[K];
-          for (int k = 0; k < K; ++k) acc[k] = v[k][r];
-          for (int c = 0; c < C; ++c) {
-            const double u = su[e + c];
-            const double* x = xs + static_cast<size_t>(sj[e + c]) * K;
-            for (int k = 0; k < K; ++k) acc[k] -= u * x[k];
-          }
-          for (int k = 0; k < K; ++k) v[k][r] = acc[k];
+          V acc = w.load(r);
+          for (int c = 0; c < C; ++c) W::fms(acc, su[e + c], W::loadx(xs + static_cast<size_t>(sj[e + c]) * K));
+          w.store(r, acc);
         }
       };
       group.template operator()<1>(snk_grp_[0], snk_grp_[1]);
@@ -1758,15 +1873,11 @@ void LuFactor::ftran_dense_u(double* const* v, bool normalized, int site) const 
       group.template operator()<3>(snk_grp_[2], snk_grp_[3]);
       group.template operator()<4>(snk_grp_[3], snk_grp_[4]);
       for (Index i = snk_grp_[4]; i < nsr; ++i) {
-        const Index r = snk_row_[i];
-        double acc[K];
-        for (int k = 0; k < K; ++k) acc[k] = v[k][r];
-        for (Index e = st[i]; e < st[i + 1]; ++e) {
-          const double u = su[e];
-          const double* x = xs + static_cast<size_t>(sj[e]) * K;
-          for (int k = 0; k < K; ++k) acc[k] -= u * x[k];
-        }
-        for (int k = 0; k < K; ++k) v[k][r] = acc[k];
+        const Index r = sr[i];
+        V acc = w.load(r);
+        for (Index e = st[i], ee = st[i + 1]; e < ee; ++e)
+          W::fms(acc, su[e], W::loadx(xs + static_cast<size_t>(sj[e]) * K));
+        w.store(r, acc);
       }
     } else {
       // The column loop on the sink entries of the steps applied (a copy without the internal entries): exactly
@@ -1774,44 +1885,47 @@ void LuFactor::ftran_dense_u(double* const* v, bool normalized, int site) const 
       const Index* cst = snk_c_start_.data();
       const Index* crow = snk_c_row_.data();
       const double* cu = snk_c_u_.data();
-      double* w[K];
-      for (int k = 0; k < K; ++k) w[k] = v[k];
       for (Index t = nu - 1; t >= 0; --t) {
-        double b[K];  // in registers: the stores below cannot change them
-        bool any = false;
-        for (int k = 0; k < K; ++k) any |= (b[k] = xs[static_cast<size_t>(t) * K + k]) != 0.0;
-        if (!any) continue;  // also a dead step (its values stay +0)
-        for (Index q = cst[t], qe = cst[t + 1]; q < qe; ++q) {
-          const Index r = crow[q];
-          const double u = cu[q];
-          for (int k = 0; k < K; ++k) w[k][r] -= u * b[k];
-        }
+        const V b = W::loadx(xs + static_cast<size_t>(t) * K);  // in registers: the stores below cannot change it
+        if (!W::any(b)) continue;  // also a dead step (its values stay +0)
+        for (Index q = cst[t], qe = cst[t + 1]; q < qe; ++q) w.axpy(crow[q], cu[q], b);
       }
     }
   }
   for (const Index s : ucol_div_steps_) {
     if (dead[s]) continue;
-    const Index pr = piv_row_[s];
-    for (int k = 0; k < K; ++k) v[k][pr] /= piv_val_[s];
+    w.div_all(prow[s], pval[s]);
   }
 }
 
 // ---- Dense joint ftran of K right-hand sides (row space, in place) ----
 template <int K>
 void LuFactor::ftran_dense(double* const* v, bool spike, bool normalized, int site) const {
+  SepLanes<K> w;
+  for (int k = 0; k < K; ++k) w.w[k] = v[k];
+  ftran_dense_w(w, spike, normalized, site);
+}
+
+template <class W>
+void LuFactor::ftran_dense_w(const W& w, bool spike, bool normalized, int site) const {
+  constexpr int K = W::kK;
+  using V = typename W::V;
   SolveScratch& S = scratch();
   double a[K];
+  // The arrays as locals, as in ftran_dense_u_w.
+  const Index* const prow = piv_row_.data();
+  const double* const pval = piv_val_.data();
   // L etas.
-  const Index ng = static_cast<Index>(l_step_.size());
-  for (Index g = 0; g < ng; ++g) {
-    const Index pr = piv_row_[l_step_[g]];
-    bool any = false;
-    for (int k = 0; k < K; ++k) any |= (a[k] = v[k][pr]) != 0.0;
-    if (!any) continue;
-    for (Index p = l_start_[g]; p < l_start_[g + 1]; ++p) {
-      const Index i = l_index_[p];
-      const double l = l_value_[p];
-      for (int k = 0; k < K; ++k) v[k][i] -= l * a[k];
+  {
+    const Index ng = static_cast<Index>(l_step_.size());
+    const Index* const lstep = l_step_.data();
+    const Index* const lst = l_start_.data();
+    const Index* const li = l_index_.data();
+    const double* const lv = l_value_.data();
+    for (Index g = 0; g < ng; ++g) {
+      const V b = w.load(prow[lstep[g]]);
+      if (!W::any(b)) continue;
+      for (Index p = lst[g], pe = lst[g + 1]; p < pe; ++p) w.axpy(li[p], lv[p], b);
     }
   }
   const Index n = dense_n_, db = dense_begin_;
@@ -1819,10 +1933,10 @@ void LuFactor::ftran_dense(double* const* v, bool spike, bool normalized, int si
   for (int k = 0; k < K; ++k) x[k] = S.dense_x.data() + static_cast<size_t>(k) * n;
   if (n > 0) {
     // Dense L block (its rows are only touched by earlier steps).
-    const Index* rows = piv_row_.data() + db;
+    const Index* rows = prow + db;
     bool any = false;
     for (int k = 0; k < K; ++k)
-      for (Index i = 0; i < n; ++i) any |= (x[k][i] = v[k][rows[i]]) != 0.0;
+      for (Index i = 0; i < n; ++i) any |= (x[k][i] = w.get(rows[i], k)) != 0.0;
     if (any) {
       for (Index b = 0; b < n; ++b) {
         bool nz = false;
@@ -1837,102 +1951,117 @@ void LuFactor::ftran_dense(double* const* v, bool spike, bool normalized, int si
         }
       }
       for (int k = 0; k < K; ++k)
-        for (Index i = 0; i < n; ++i) v[k][rows[i]] = x[k][i];
+        for (Index i = 0; i < n; ++i) w.set(rows[i], k, x[k][i]);
     }
   }
   // Forrest-Tomlin row etas.
-  const Index nr = static_cast<Index>(r_row_.size());
-  for (Index e = 0; e < nr; ++e) {
-    const Index q0 = r_start_[e], len = r_start_[e + 1] - q0;
-    for (int k = 0; k < K; ++k) v[k][r_row_[e]] -= dot_gather(r_value_.data() + q0, r_index_.data() + q0, v[k], len);
+  {
+    const Index nr = static_cast<Index>(r_row_.size());
+    const Index* const rr = r_row_.data();
+    const Index* const rst = r_start_.data();
+    const Index* const ri = r_index_.data();
+    const double* const rv = r_value_.data();
+    for (Index e = 0; e < nr; ++e) {
+      const Index q0 = rst[e];
+      w.dot_sub(rr[e], rv + q0, ri + q0, rst[e + 1] - q0);
+    }
   }
   if (spike && forrest_tomlin && !ft_off_) {
     // An exact copy of v[0], kept sparse: blocks of 8 rows with a nonzero are copied and listed in
     // ascending order (zero elsewhere), so the update reads only those (same entries, same order as
-    // a scan of all m rows).
+    // a scan of all m rows). The list is written into the scratch (m entries) and copied once.
     if (spike_all_) std::fill(spike_.begin(), spike_.end(), 0.0);
     else for (Index i : spike_idx_) spike_[i] = 0.0;
-    spike_idx_.clear();
-    const double* s0 = v[0];
     double* sp = spike_.data();
-    Index i = 0;
-    for (; i + 8 <= m_; i += 8) {
+    Index* const out = S.idx.data();
+    const Index m = m_;
+    Index cnt = 0, i = 0;
+    for (; i + 8 <= m; i += 8) {
       bool any = false;
-      for (int k = 0; k < 8; ++k) any |= s0[i + k] != 0.0;
+      for (int k = 0; k < 8; ++k) any |= w.get(i + k, 0) != 0.0;
       if (!any) continue;
-      for (int k = 0; k < 8; ++k) sp[i + k] = s0[i + k], spike_idx_.push_back(i + k);
+      for (int k = 0; k < 8; ++k) sp[i + k] = w.get(i + k, 0), out[cnt + k] = i + k;
+      cnt += 8;
     }
-    for (; i < m_; ++i) {
-      if (s0[i] == 0.0) continue;
-      sp[i] = s0[i];
-      spike_idx_.push_back(i);
+    for (; i < m; ++i) {
+      const double x0 = w.get(i, 0);
+      if (x0 == 0.0) continue;
+      sp[i] = x0;
+      out[cnt++] = i;
     }
+    spike_idx_.assign(out, out + cnt);
     spike_all_ = false;
     spike_ok_ = true;
   }
+  // The steps of U with a column of their own (and the product-form etas): the values at the pivot row, each
+  // nonzero one divided by the pivot and stored (a zero keeps its sign and is not divided), false if all are
+  // zero (the vectors are distinct: reading all of them before the stores reads the same values as load, store,
+  // load).
+  const auto pivot = [&](Index pr, double d, V& b) {
+    b = w.load(pr);
+    if (!W::any(b)) return false;
+    W::div_nz(b, d);
+    w.store(pr, b);
+    return true;
+  };
   // U back substitution in place. Forrest-Tomlin steps come last (column-wise),
   // then the live steps of the fresh factorization.
   const char* dead = step_dead_.data();
-  for (Index t = static_cast<Index>(ft_row_.size()) - 1; t >= 0; --t) {
-    const Index s = m0_ + t;
-    if (dead[s]) continue;
-    const Index pr = piv_row_[s];
-    bool any = false;
-    for (int k = 0; k < K; ++k) {
-      a[k] = v[k][pr];
-      if (a[k] != 0.0) a[k] /= piv_val_[s], v[k][pr] = a[k], any = true;
-    }
-    if (!any) continue;
-    for (Index p = ft_col_start_[t], e = p + ft_col_len_[t]; p < e; ++p) {
-      const Index r = ft_col_index_[p];
-      const double u = ft_col_value_[p];
-      for (int k = 0; k < K; ++k) v[k][r] -= u * a[k];
+  {
+    const Index* const fst = ft_col_start_.data();
+    const Index* const flen = ft_col_len_.data();
+    const Index* const fi = ft_col_index_.data();
+    const double* const fv = ft_col_value_.data();
+    const Index s0 = m0_;
+    for (Index t = static_cast<Index>(ft_row_.size()) - 1; t >= 0; --t) {
+      const Index s = s0 + t;
+      V b;
+      if (dead[s] || !pivot(prow[s], pval[s], b)) continue;
+      for (Index p = fst[t], e = p + flen[t]; p < e; ++p) w.axpy(fi[p], fv[p], b);
     }
   }
   // The dense block (its steps come after all sparse ones), then the sparse steps with a nonempty U
   // column backward, then the divisions of the steps with an empty column (nothing reads them).
   if (n > 0) {
-    {
-      for (int k = 0; k < K; ++k)
-        for (Index i = 0; i < n; ++i) x[k][i] = v[k][piv_row_[db + i]];
-      for (Index i = n - 1; i >= 0; --i) {
-        bool nz = false;
-        for (int k = 0; k < K; ++k) {
-          a[k] = x[k][i] / piv_val_[db + i];
-          v[k][piv_row_[db + i]] = a[k];
-          nz |= a[k] != 0.0;
-        }
-        if (!nz) continue;
-        const double* col = &dense_lu_[static_cast<size_t>(i) * n];
-        for (int k = 0; k < K; ++k) {
-          if (a[k] == 0.0) continue;
-          double* xk = x[k];
-          const double ak = a[k];
-          for (Index b = 0; b < i; ++b) xk[b] -= col[b] * ak;
-        }
-        for (Index p = u_col_start_[db + i]; p < u_col_start_[db + i + 1]; ++p) {
-          const Index r = u_col_index_[p];
-          const double u = u_col_value_[p];
-          for (int k = 0; k < K; ++k) v[k][r] -= u * a[k];
-        }
+    const Index* const rows = prow + db;
+    const double* const piv = pval + db;
+    const Index* const ucst = u_col_start_.data() + db;
+    const Index* const uci = u_col_index_.data();
+    const double* const ucv = u_col_value_.data();
+    for (int k = 0; k < K; ++k)
+      for (Index i = 0; i < n; ++i) x[k][i] = w.get(rows[i], k);
+    for (Index i = n - 1; i >= 0; --i) {
+      bool nz = false;
+      for (int k = 0; k < K; ++k) {
+        a[k] = x[k][i] / piv[i];
+        w.set(rows[i], k, a[k]);
+        nz |= a[k] != 0.0;
       }
+      if (!nz) continue;
+      const double* col = &dense_lu_[static_cast<size_t>(i) * n];
+      for (int k = 0; k < K; ++k) {
+        if (a[k] == 0.0) continue;
+        double* xk = x[k];
+        const double ak = a[k];
+        for (Index b = 0; b < i; ++b) xk[b] -= col[b] * ak;
+      }
+      const V ab = W::make(a);
+      for (Index p = ucst[i], pe = ucst[i + 1]; p < pe; ++p) w.axpy(uci[p], ucv[p], ab);
     }
   }
-  ftran_dense_u<K>(v, normalized, site);
+  ftran_dense_u_w(w, normalized, site);
   // Product-form etas.
-  const Index ne = static_cast<Index>(eta_pos_.size());
-  for (Index e = 0; e < ne; ++e) {
-    const Index p = eta_pos_[e];
-    bool any = false;
-    for (int k = 0; k < K; ++k) {
-      a[k] = v[k][p];
-      if (a[k] != 0.0) a[k] /= eta_pivot_[e], v[k][p] = a[k], any = true;
-    }
-    if (!any) continue;
-    for (Index q = eta_start_[e]; q < eta_start_[e + 1]; ++q) {
-      const Index i = eta_index_[q];
-      const double ev = eta_value_[q];
-      for (int k = 0; k < K; ++k) v[k][i] -= ev * a[k];
+  {
+    const Index ne = static_cast<Index>(eta_pos_.size());
+    const Index* const ep = eta_pos_.data();
+    const double* const epiv = eta_pivot_.data();
+    const Index* const est = eta_start_.data();
+    const Index* const ei = eta_index_.data();
+    const double* const evl = eta_value_.data();
+    for (Index e = 0; e < ne; ++e) {
+      V b;
+      if (!pivot(ep[e], epiv[e], b)) continue;
+      for (Index q = est[e], qe = est[e + 1]; q < qe; ++q) w.axpy(ei[q], evl[q], b);
     }
   }
 }
@@ -1955,6 +2084,8 @@ void LuFactor::ftran_hyper(HVector& v, bool spike, int site) const {
       for (Index p = l_start_[g]; p < l_start_[g + 1]; ++p) x[l_index_[p]] -= l_value_[p] * a;
     }
   } else {
+    if (lptrace::on(2)) [[unlikely]]
+      lptrace::t_path |= lptrace::kFail1;
     L.valid = false;
     const Index ng = static_cast<Index>(l_step_.size());
     for (Index g = 0; g < ng; ++g) {
@@ -2064,6 +2195,8 @@ void LuFactor::ftran_hyper(HVector& v, bool spike, int site) const {
       }
     }
   } else {
+    if (lptrace::on(2) && L.valid) [[unlikely]]
+      lptrace::t_path |= lptrace::kFail2;
     L.valid = false;
     double* const vx[1] = {x};
     ftran_dense_u<1>(vx, true, site);  // the list is rebuilt below
@@ -2149,6 +2282,8 @@ bool LuFactor::btran_rows(double* x, Index* list, Index& count, int part, Index 
         for (Index p = u_row_start_[s]; p < u_row_start_[s + 1]; ++p) x[u_row_index_[p]] -= u_row_value_[p] * a;
       }
     } else {
+      if (lptrace::on(2) && L.valid) [[unlikely]]
+        lptrace::t_path |= lptrace::kFail1;
       L.valid = false;
       // The dense loops, on the steps that can change a value (the others would skip their zero, or divide it, whose
       // sign then may differ: for callers that drop tiny values, see btran_rows' declaration). A step's U row reaches
@@ -2287,6 +2422,8 @@ bool LuFactor::btran_rows(double* x, Index* list, Index& count, int part, Index 
       for (Index p = lr_start_[g]; p < lr_start_[g + 1]; ++p) x[lr_index_[p]] -= lr_value_[p] * a;
     }
   } else {
+    if (lptrace::on(2) && L.valid) [[unlikely]]
+      lptrace::t_path |= lptrace::kFail2;
     L.valid = false;
     for (Index g = static_cast<Index>(lr_row_.size()) - 1; g >= 0; --g) {
       const double a = x[lr_row_[g]];
@@ -2335,6 +2472,8 @@ void LuFactor::from_positions(HVector& v) const {
 
 void LuFactor::ftran(std::vector<double>& v) const {
   scratch().ensure(m_, dense_n_);
+  if (lptrace::on(2)) [[unlikely]]
+    lptrace::t_path = 0;
   double* vs[1] = {v.data()};
   ftran_dense<1>(vs, true);
   if (!identity_) {
@@ -2342,6 +2481,11 @@ void LuFactor::ftran(std::vector<double>& v) const {
     for (Index p = 0; p < m_; ++p) t[p] = v[row_of_pos_[p]];
     std::copy_n(t.data(), m_, v.data());
     std::fill_n(t.data(), m_, 0.0);
+  }
+  if (lptrace::on(2)) [[unlikely]] {
+    Index c = 0;
+    const uint64_t h = lptrace::dvec(v.data(), m_, &c);
+    lptrace::line("ftd p=%s c=%d h=%016llx", lptrace::path_name(lptrace::t_path), c, static_cast<unsigned long long>(h));
   }
 }
 
@@ -2356,6 +2500,11 @@ void LuFactor::btran(std::vector<double>& v) const {
   }
   Index count = -1;  // no index list: dense loops
   btran_rows(v.data(), nullptr, count);
+  if (lptrace::on(2)) [[unlikely]] {
+    Index c = 0;
+    const uint64_t h = lptrace::dvec(v.data(), m_, &c);
+    lptrace::line("btd c=%d h=%016llx", c, static_cast<unsigned long long>(h));
+  }
 }
 
 // The count of rebuild_index(), without the index list and without its stores: one read-only pass the compiler
@@ -2378,9 +2527,15 @@ void LuFactor::ftran_multi(HVector* const* vs, const double* dens, int k, bool k
   HVector* dh[3];
   bool donly[3];
   int nd = 0, dmask = 0;
+  const bool trace = lptrace::on(2);
+  unsigned tpath[3] = {0, 0, 0};
   for (int i = 0; i < k; ++i) {
     if (use_hyper(vs[i]->count, dens[i])) {
+      if (trace) [[unlikely]]
+        lptrace::t_path = lptrace::kHyper;
       ftran_hyper(*vs[i], keep_spike && i == 0, 24 + (k - 1) * 3 + i);
+      if (trace) [[unlikely]]
+        tpath[i] = lptrace::t_path;
       to_positions(*vs[i]);
     } else {
       dh[nd] = vs[i];
@@ -2389,9 +2544,19 @@ void LuFactor::ftran_multi(HVector* const* vs, const double* dens, int k, bool k
       dmask |= 1 << i;
     }
   }
-  if (nd == 0) return;
+  const auto emit = [&] {
+    static const char* const kNames[3][3] = {{"ft", "", ""}, {"ft2a", "ft2b", ""}, {"ft3a", "ft3b", "ft3c"}};
+    for (int i = 0; i < k; ++i) trace_solve(kNames[k - 1][i], *vs[i], tpath[i]);
+  };
+  if (nd == 0) {
+    if (trace) [[unlikely]]
+      emit();
+    return;
+  }
   const bool spike = keep_spike && dh[0] == vs[0];
   const int site = (k - 1) * 8 + dmask;  // see snk_low_
+  if (trace) [[unlikely]]
+    lptrace::t_path = 0;
   if (nd == 1) ftran_dense<1>(dv, spike, true, site);
   else if (nd == 2) ftran_dense<2>(dv, spike, true, site);
   else ftran_dense<3>(dv, spike, true, site);
@@ -2403,6 +2568,11 @@ void LuFactor::ftran_multi(HVector* const* vs, const double* dens, int k, bool k
       dh[i]->rebuild_index();
       to_positions(*dh[i]);
     }
+  }
+  if (trace) [[unlikely]] {
+    for (int i = 0; i < k; ++i)
+      if ((dmask >> i) & 1) tpath[i] = lptrace::t_path;
+    emit();
   }
 }
 
@@ -2428,6 +2598,8 @@ void LuFactor::btran(HVector& v, double density) const {
   from_positions(v);
   Index count = use_hyper(v.count, density) ? v.count : -1;  // -1: dense loops
   const Index nin = static_cast<Index>(v.nz.size()) >= m_ ? v.count : -1;  // tiny values are dropped below
+  if (lptrace::on(2)) [[unlikely]]
+    lptrace::t_path = count >= 0 ? unsigned{lptrace::kHyper} : 0u;
   if (btran_rows(v.dense.data(), v.nz.data(), count, 0, nin)) {
     Index c = 0;
     double* x = v.dense.data();
@@ -2443,6 +2615,297 @@ void LuFactor::btran(HVector& v, double density) const {
   } else {
     v.rebuild_index();
   }
+  if (lptrace::on(2)) [[unlikely]]
+    trace_solve("bt", v, lptrace::t_path);
+}
+
+// ---- Joint btran of unit vectors (the new-row DSE weights, T-0074) ----
+// B vectors side by side: row r's values at X[r * B + lane]. Every lane gets exactly the operations btran_rows'
+// dense loops do on that vector, in the same order; a lane whose value is zero where the vector's own solve would
+// skip it gets the operation too, with a zero (x - u * 0 is x, but for the sign of a zero x; btran's callers drop
+// values of magnitude <= 1e-14, so no result read differs: see btran_rows' declaration). The factor's indices and
+// values are read once per step for the B vectors, and the result pass is one sweep over the block.
+namespace {
+
+// On a loop that sums per lane over rows (x += u * y in a fixed order): clang's loop vectorizer would turn it into
+// an ordered reduction, a multiply and an add, where the vector's own solve has one fused multiply-add (seen with two
+// lanes); without it the lanes are packed side by side and each keeps the fused form.
+#if defined(__clang__)
+#define POPSO_LANE_SUM _Pragma("clang loop vectorize(disable) interleave(disable)")
+#else
+#define POPSO_LANE_SUM
+#endif
+
+template <int B>
+inline bool lanes_any(const double* x) {
+  bool a = false;
+  for (int v = 0; v < B; ++v) a |= x[v] != 0.0;
+  return a;
+}
+// x -= u * a per lane: the form of btran_rows' x[c] -= u * a (one fused multiply-subtract where the compiler fuses
+// that one).
+template <int B>
+inline void lanes_fms(double* x, double u, const double* a) {
+  for (int v = 0; v < B; ++v) x[v] -= u * a[v];
+}
+// dot_gather per lane over the block's rows idx[i]: the same partial sums in the same order.
+template <int B>
+inline void lanes_dot_gather(const double* val, const Index* idx, const double* X, Index n, double* out) {
+  double s0[B] = {}, s1[B] = {}, s2[B] = {}, s3[B] = {};
+  Index i = 0;
+  POPSO_LANE_SUM
+  for (; i + 4 <= n; i += 4) {
+    const double* x0 = X + static_cast<size_t>(idx[i]) * B;
+    const double* x1 = X + static_cast<size_t>(idx[i + 1]) * B;
+    const double* x2 = X + static_cast<size_t>(idx[i + 2]) * B;
+    const double* x3 = X + static_cast<size_t>(idx[i + 3]) * B;
+    for (int v = 0; v < B; ++v) {
+      s0[v] += val[i] * x0[v];
+      s1[v] += val[i + 1] * x1[v];
+      s2[v] += val[i + 2] * x2[v];
+      s3[v] += val[i + 3] * x3[v];
+    }
+  }
+  POPSO_LANE_SUM
+  for (; i < n; ++i) {
+    const double* x0 = X + static_cast<size_t>(idx[i]) * B;
+    for (int v = 0; v < B; ++v) s0[v] += val[i] * x0[v];
+  }
+  for (int v = 0; v < B; ++v) out[v] = (s0[v] + s1[v]) + (s2[v] + s3[v]);
+}
+
+}  // namespace
+
+void LuFactor::btran_unit_weights(const Index* pos, Index k, double* w, HVector* last, uint64_t* hash,
+                                  Index* cnt) const {
+  scratch().ensure(m_, dense_n_);
+  for (Index b = 0; b < k; b += 8) {
+    const int n = static_cast<int>(std::min<Index>(8, k - b));
+    HVector* l = b + n == k ? last : nullptr;
+    uint64_t* h = hash ? hash + b : nullptr;
+    Index* c = cnt ? cnt + b : nullptr;
+    if (n <= 2) btran_unit_block<2>(pos + b, n, w + b, l, h, c);
+    else if (n <= 4) btran_unit_block<4>(pos + b, n, w + b, l, h, c);
+    else btran_unit_block<8>(pos + b, n, w + b, l, h, c);
+  }
+}
+
+template <int B>
+void LuFactor::btran_unit_block(const Index* pos, int k, double* w, HVector* last, uint64_t* hash, Index* cnt) const {
+  SolveScratch& S = scratch();
+  const Index m = m_;
+  const Index cap = m + B;
+  S.ensure_units(static_cast<size_t>(m) * B, static_cast<size_t>(cap));
+  double* const X = S.unit_x.data();
+  Index* const rows = S.unit_rows.data();
+  const auto at = [X](Index r) { return X + static_cast<size_t>(r) * B; };
+  const bool trace = lptrace::on(2);
+  if (trace) [[unlikely]]
+    lptrace::line("mark bu k=%d", k);
+  // The unit vectors in row space (from_positions), and the rows that may be nonzero in any lane (with nin >= 0;
+  // -1: too many, no step bitmap).
+  Index nin = 0;
+  for (int v = 0; v < k; ++v) {
+    const Index r = identity_ ? pos[v] : row_of_pos_[pos[v]];
+    at(r)[v] = 1.0;
+    rows[nin++] = r;
+  }
+  if (!btran_reached_steps) nin = -1;
+  Index ufrom = first_step(rows, k);
+  const Index n = dense_n_, db = dense_begin_;
+  double a[B];
+  // Product-form etas, last first.
+  for (Index e = static_cast<Index>(eta_pos_.size()) - 1; e >= 0; --e) {
+    const Index p = eta_pos_[e];
+    const Index q0 = eta_start_[e];
+    double s[B];
+    lanes_dot_gather<B>(eta_value_.data() + q0, eta_index_.data() + q0, X, eta_start_[e + 1] - q0, s);
+    double* xp = at(p);
+    bool nz = false;
+    for (int v = 0; v < B; ++v) {
+      const double t = (xp[v] - s[v]) / eta_pivot_[e];
+      xp[v] = t;
+      nz |= t != 0.0;
+    }
+    if (nz) {
+      ufrom = std::min(ufrom, orig_step_of_row_[p]);
+      if (nin >= 0) {
+        if (nin < cap) rows[nin++] = p;
+        else nin = -1;
+      }
+    }
+  }
+  // U^T: the steps from the first one of a row that may be nonzero; through the step bitmap as btran_rows does it
+  // (the steps reached from any lane), the plain loops past an eighth of the steps.
+  const char* dead = step_dead_.data();
+  const Index* const prow = piv_row_.data();
+  const double* const pval = piv_val_.data();
+  const Index* const urs = u_row_start_.data();
+  const Index* const uri = u_row_index_.data();
+  const double* const urv = u_row_value_.data();
+  // Step s's values divided by its pivot (the nonzero ones) and its U row applied; false if all are zero.
+  const auto step = [&](Index s, Index pr, auto&& each) {
+    double* xp = at(pr);
+    if (!lanes_any<B>(xp)) return false;
+    const double d = pval[s];
+    for (int v = 0; v < B; ++v) {
+      a[v] = xp[v] != 0.0 ? xp[v] / d : xp[v];
+      xp[v] = a[v];
+    }
+    for (Index p = urs[s]; p < urs[s + 1]; ++p) {
+      const Index c = uri[p];
+      lanes_fms<B>(at(c), urv[p], a);
+      each(c);
+    }
+    return true;
+  };
+  const auto it0 = std::lower_bound(urow_steps_.begin(), urow_steps_.end(), ufrom);
+  const Index swept = static_cast<Index>(urow_steps_.end() - it0);
+  bool done = false;
+  if (nin >= 0 && swept >= 128) {
+    const size_t nw = static_cast<size_t>(m0_) / 64 + 1;
+    if (S.step_bits.size() < nw) S.step_bits.assign(nw, 0);
+    uint64_t* W = S.step_bits.data();
+    const Index* ustep = ustep_of_row_.data();
+    Index smin = m0_;
+    const auto mark = [&](Index r) {
+      const Index s = ustep[r];
+      if (s >= 0 && !dead[s]) W[s >> 6] |= uint64_t{1} << (s & 63);
+      return s;
+    };
+    for (Index q = 0; q < nin; ++q) {
+      const Index s = mark(rows[q]);
+      if (s >= 0) smin = std::min(smin, s);
+    }
+    Index budget = swept / 8;
+    size_t wi = static_cast<size_t>(smin) >> 6;
+    for (; wi < nw; ++wi) {
+      while (W[wi] != 0 && budget > 0) {
+        --budget;
+        const Index s = static_cast<Index>(wi * 64 + static_cast<size_t>(std::countr_zero(W[wi])));
+        W[wi] &= W[wi] - 1;
+        ufrom = s + 1;
+        step(s, prow[s], mark);
+      }
+      if (W[wi] != 0) break;
+    }
+    done = wi >= nw;
+    if (!done) std::fill(W + wi, W + nw, uint64_t{0});
+  }
+  if (!done) {
+    const auto none = [](Index) {};
+    for (auto it = std::lower_bound(it0, urow_steps_.end(), ufrom); it != urow_steps_.end(); ++it) {
+      const Index s = *it;
+      if (!dead[s]) step(s, prow[s], none);
+    }
+    for (auto it = std::lower_bound(urow_div_steps_.begin(), urow_div_steps_.end(), ufrom);
+         it != urow_div_steps_.end(); ++it) {
+      if (dead[*it]) continue;
+      double* xp = at(prow[*it]);
+      const double d = pval[*it];
+      for (int v = 0; v < B; ++v) xp[v] /= d;
+    }
+  }
+  // Dense block, per vector as btran_rows does it.
+  if (n > 0) {
+    double* d = S.dense_x.data();
+    for (int v = 0; v < k; ++v) {
+      bool any = false;
+      for (Index c = 0; c < n; ++c) any |= (d[c] = at(prow[db + c])[v]) != 0.0;
+      if (!any) continue;
+      for (Index c = 0; c < n; ++c) {
+        const double* col = &dense_lu_[static_cast<size_t>(c) * n];
+        d[c] = (d[c] - dot(col, d, c)) / pval[db + c];
+      }
+      for (Index c = 0; c < n; ++c) at(prow[db + c])[v] = d[c];
+    }
+  }
+  // Forrest-Tomlin steps.
+  const Index na = static_cast<Index>(ft_row_.size());
+  for (Index t = 0; t < na; ++t) {
+    const Index s = m0_ + t;
+    if (step_dead_[s]) continue;
+    const Index q0 = ft_col_start_[t];
+    double g[B];
+    lanes_dot_gather<B>(ft_col_value_.data() + q0, ft_col_index_.data() + q0, X, ft_col_len_[t], g);
+    double* xp = at(prow[s]);
+    for (int v = 0; v < B; ++v) xp[v] = (xp[v] - g[v]) / pval[s];
+  }
+  // Forrest-Tomlin row etas transposed, in reverse order.
+  for (Index e = static_cast<Index>(r_row_.size()) - 1; e >= 0; --e) {
+    const double* xr = at(r_row_[e]);
+    if (!lanes_any<B>(xr)) continue;
+    for (int v = 0; v < B; ++v) a[v] = xr[v];
+    for (Index q = r_start_[e]; q < r_start_[e + 1]; ++q) lanes_fms<B>(at(r_index_[q]), r_value_[q], a);
+  }
+  // L^T: the dense block, per vector, then the groups.
+  if (n > 0) {
+    const Index* rws = prow + db;
+    double* d = S.dense_x.data();
+    for (int v = 0; v < k; ++v) {
+      bool any = false;
+      for (Index c = 0; c < n; ++c) any |= (d[c] = at(rws[c])[v]) != 0.0;
+      if (!any) continue;
+      for (Index b = n - 1; b >= 0; --b) {
+        const double* col = &dense_lu_[static_cast<size_t>(b) * n];
+        d[b] -= dot(col + b + 1, d + b + 1, n - b - 1);
+      }
+      for (Index c = 0; c < n; ++c) at(rws[c])[v] = d[c];
+    }
+  }
+  {
+    const Index* const lrr = lr_row_.data();
+    const Index* const lrs = lr_start_.data();
+    const Index* const lri = lr_index_.data();
+    const double* const lrv = lr_value_.data();
+    for (Index g = static_cast<Index>(lr_row_.size()) - 1; g >= 0; --g) {
+      const double* xr = at(lrr[g]);
+      if (!lanes_any<B>(xr)) continue;
+      for (int v = 0; v < B; ++v) a[v] = xr[v];
+      for (Index p = lrs[g]; p < lrs[g + 1]; ++p) lanes_fms<B>(at(lri[p]), lrv[p], a);
+    }
+  }
+  // The results as btran(HVector&) leaves them (rebuild_index: values of magnitude <= 1e-14 dropped, ascending
+  // rows): their hashes and counts, the last one's, then the sums of squares in one pass that zeroes the block.
+  if (trace || hash || cnt) [[unlikely]] {
+    for (int v = 0; v < k; ++v) {
+      uint64_t h = 0;
+      Index c = 0;
+      for (Index i = 0; i < m; ++i) {
+        const double x = at(i)[v];
+        if (!(std::abs(x) > kDrop)) continue;
+        h += lptrace::entry(i, x);
+        ++c;
+      }
+      if (hash) hash[v] = h;
+      if (cnt) cnt[v] = c;
+      if (trace) lptrace::line("bt p=%s c=%d h=%016llx", lptrace::path_name(0), c, static_cast<unsigned long long>(h));
+    }
+  }
+  if (last) {
+    HVector& o = *last;
+    o.clear();
+    Index c = 0;
+    for (Index i = 0; i < m; ++i) {
+      const double x = at(i)[k - 1];
+      if (std::abs(x) > kDrop) {
+        o.dense[i] = x;
+        o.nz[c++] = i;
+      }
+    }
+    o.count = c;
+  }
+  double ws[B] = {};
+  POPSO_LANE_SUM
+  for (Index i = 0; i < m; ++i) {
+    double* xi = at(i);
+    for (int v = 0; v < B; ++v) {
+      const double t = std::abs(xi[v]) > kDrop ? xi[v] : 0.0;
+      ws[v] += t * t;  // the form of the caller's w += x * x
+      xi[v] = 0.0;
+    }
+  }
+  for (int v = 0; v < k; ++v) w[v] = ws[v];
 }
 
 void LuFactor::renumber_positions(std::vector<Index>& old_pos) {
@@ -2699,7 +3162,12 @@ bool LuFactor::ft_update(Index p, double alpha_p) {
 }
 
 void LuFactor::update(Index p, const std::vector<double>& alpha) {
-  if (ft_update(p, alpha[p])) return;
+  const int why = lptrace::on() ? pf_why(p) : 0;
+  if (ft_update(p, alpha[p])) {
+    if (lptrace::on()) [[unlikely]]
+      trace_update(p, 0);
+    return;
+  }
   if (lu_stats_enabled() && forrest_tomlin && !ft_off_) (step_in_dense(step_of_pos_[p]) ? g_totals.pf_dense : g_totals.pf_other)++;
   const size_t eta0 = eta_index_.size();
   ft_off_ = true;
@@ -2713,10 +3181,17 @@ void LuFactor::update(Index p, const std::vector<double>& alpha) {
   eta_start_.push_back(static_cast<Index>(eta_index_.size()));
   eta_work_ += eta_work_factor() * eta_nnz();
   if (lu_stats_enabled()) g_totals.updates++, g_totals.pf_updates++, g_totals.pf_entries += eta_index_.size() - eta0;
+  if (lptrace::on()) [[unlikely]]
+    trace_update(p, why);
 }
 
 void LuFactor::update(Index p, const HVector& alpha) {
-  if (ft_update(p, alpha.dense[p])) return;
+  const int why = lptrace::on() ? pf_why(p) : 0;
+  if (ft_update(p, alpha.dense[p])) {
+    if (lptrace::on()) [[unlikely]]
+      trace_update(p, 0);
+    return;
+  }
   if (lu_stats_enabled() && forrest_tomlin && !ft_off_) (step_in_dense(step_of_pos_[p]) ? g_totals.pf_dense : g_totals.pf_other)++;
   const size_t eta0 = eta_index_.size();
   ft_off_ = true;
@@ -2732,6 +3207,79 @@ void LuFactor::update(Index p, const HVector& alpha) {
   eta_start_.push_back(static_cast<Index>(eta_index_.size()));
   eta_work_ += eta_work_factor() * eta_nnz();
   if (lu_stats_enabled()) g_totals.updates++, g_totals.pf_updates++, g_totals.pf_entries += eta_index_.size() - eta0;
+  if (lptrace::on()) [[unlikely]]
+    trace_update(p, why);
+}
+
+// ---- MILP_DEBUG_LP_TRACE (lp_trace.hpp) ----
+
+void LuFactor::trace_factor(Index num_replaced, Index kernel_dim) const {
+  lptrace::Seq h;
+  h.add_ints(piv_row_.data(), piv_row_.size());
+  h.add_ints(piv_col_.data(), piv_col_.size());
+  h.add_doubles(piv_val_.data(), piv_val_.size());
+  h.add_ints(l_step_.data(), l_step_.size());
+  h.add_ints(l_start_.data(), l_start_.size());
+  h.add_ints(l_index_.data(), l_index_.size());
+  h.add_doubles(l_value_.data(), l_value_.size());
+  h.add_ints(lr_start_.data(), lr_start_.size());
+  h.add_ints(lr_index_.data(), lr_index_.size());
+  h.add_doubles(lr_value_.data(), lr_value_.size());
+  h.add_ints(u_row_start_.data(), u_row_start_.size());
+  h.add_ints(u_row_index_.data(), u_row_index_.size());
+  h.add_doubles(u_row_value_.data(), u_row_value_.size());
+  h.add_ints(u_col_start_.data(), u_col_start_.size());
+  h.add_ints(u_col_index_.data(), u_col_index_.size());
+  h.add_doubles(u_col_value_.data(), u_col_value_.size());
+  h.add_index(dense_begin_);
+  h.add_doubles(dense_lu_.data(), dense_lu_.size());
+  lptrace::line("fac m=%d rep=%d kern=%d dn=%d nnz=%d h=%016llx", m_, num_replaced, kernel_dim, dense_n_, factor_nnz(),
+                static_cast<unsigned long long>(h.h));
+}
+
+// Why an update of position p would not be a Forrest-Tomlin update (before ft_update changes the state): 0 it would
+// be one, 1 Forrest-Tomlin is off, 2 the factor is in product form already, 3 the last ftran kept no spike, 4 the
+// position's step is in the dense block (the fall-back).
+int LuFactor::pf_why(Index p) const {
+  if (!forrest_tomlin) return 1;
+  if (ft_off_) return 2;
+  if (!spike_ok_) return 3;
+  if (step_in_dense(step_of_pos_[p]) && !ft_dense) return 4;
+  return 0;
+}
+
+void LuFactor::trace_update(Index p, int why) const {
+  lptrace::Seq h;
+  if (why == 0 && !ft_row_.empty()) {
+    // The new last step: its row, pivot and U column, and the row eta.
+    const Index t = static_cast<Index>(ft_row_.size()) - 1;
+    h.add_index(ft_row_[t]);
+    h.add(piv_val_.back());
+    const Index b = ft_col_start_[t], e = b + ft_col_len_[t];
+    h.add_ints(ft_col_index_.data() + b, static_cast<size_t>(e - b));
+    h.add_doubles(ft_col_value_.data() + b, static_cast<size_t>(e - b));
+    const size_t nr = r_start_.size();
+    const Index rb = r_start_[nr - 2], re = r_start_[nr - 1];
+    h.add_ints(r_index_.data() + rb, static_cast<size_t>(re - rb));
+    h.add_doubles(r_value_.data() + rb, static_cast<size_t>(re - rb));
+    lptrace::line("upd ft p=%d len=%d eta=%d unst=%d h=%016llx", p, e - b, re - rb, ft_unstable_ ? 1 : 0,
+                  static_cast<unsigned long long>(h.h));
+    return;
+  }
+  static const char* const kWhy[] = {"ft", "noft", "pf", "nospike", "dense"};
+  const size_t ne = eta_start_.size();
+  const Index b = eta_start_[ne - 2], e = eta_start_[ne - 1];
+  h.add_index(eta_pos_.back());
+  h.add(eta_pivot_.back());
+  h.add_ints(eta_index_.data() + b, static_cast<size_t>(e - b));
+  h.add_doubles(eta_value_.data() + b, static_cast<size_t>(e - b));
+  lptrace::line("upd pf p=%d why=%s len=%d h=%016llx", p, kWhy[why], e - b, static_cast<unsigned long long>(h.h));
+}
+
+void LuFactor::trace_solve(const char* kind, const HVector& v, unsigned path) const {
+  Index c = 0;
+  const uint64_t h = lptrace::hvec(v, &c);
+  lptrace::line("%s p=%s c=%d h=%016llx", kind, lptrace::path_name(path), c, static_cast<unsigned long long>(h));
 }
 
 // ---------------------------------------------------------------------------
@@ -2758,9 +3306,9 @@ bool LuFactor::add_rows(Index count, const Index* start, const Index* pos, const
   const Index m = m_;
   SolveScratch& S = scratch();
   S.ensure(m + count, dense_n_);
-  thread_local std::vector<double> x;  // all zero between uses
-  thread_local std::vector<Index> list, mu_start, mu_index;
-  thread_local std::vector<double> mu_value;
+  thread_local heap::scratch_vector<double> x;  // all zero between uses; past the counted heap (core/heap_count.hpp)
+  thread_local heap::scratch_vector<Index> list, mu_start, mu_index;
+  thread_local heap::scratch_vector<double> mu_value;
   if (static_cast<Index>(x.size()) < m) x.assign(m, 0.0);
   if (static_cast<Index>(list.size()) < m) list.resize(m);
   mu_start.assign(1, 0);

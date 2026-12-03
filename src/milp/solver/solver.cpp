@@ -18,6 +18,7 @@
 
 #include "milp/conic/relaxation.hpp"
 #include "milp/conic/socp.hpp"
+#include "milp/core/heap_count.hpp"
 #include "milp/core/interrupt.hpp"
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
@@ -706,6 +707,13 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
                         const std::vector<double>& start, const Timer& timer, const Logger& log,
                         IncumbentReporter* reporter, IncumbentTracer* tracer, bool allow_duals) {
   const long long work_start = work::now();
+  // Deterministic mode: the memory limit on the counted heap from here on (SearchOptions::heap_base, T-0063).
+  static const bool mem_count = [] {
+    const char* v = std::getenv("MILP_DET_MEM_COUNT");
+    return !v || std::atoi(v) != 0;
+  }();
+  const long long heap_base = params_in.deterministic && mem_count && heap::enable() ? heap::counted()
+                                                                                       : SearchOptions::kNoHeapBase;
   SolveResult r;
   MipProblem p;
   if (!MipProblem::from_model(model, &p)) {
@@ -725,6 +733,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
   opts.allow_restart = true;
   opts.allow_tree_restart = true;
   opts.allow_est_restart = true;
+  opts.heap_base = heap_base;
   // SolverParams::work_limit (deterministic mode): the searches stop at this thread's work count (the searches run on
   // it in deterministic mode; restarts copy the options, sub-MIPs do not).
   if (params.deterministic && params.work_limit >= 0.0) {
@@ -764,6 +773,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     plain.on_incumbent = opts.on_incumbent;
     plain.on_trace = opts.on_trace;
     plain.work_stop = opts.work_stop;
+    plain.heap_base = opts.heap_base;
     mr = branch_and_bound(p, params, log, timer, plain);
     mr.presolve = presolved;
     if (presolved_bound > mr.bound && !(mr.has_solution && presolved_bound > mr.objective)) {

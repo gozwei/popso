@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "milp/core/interrupt.hpp"
+#include "milp/core/worker_pool.hpp"
 #include "milp/core/work.hpp"
 
 namespace milp {
@@ -58,6 +59,126 @@ void drop_if_outside(const MipProblem& p, std::vector<double>& x) {
   if (!x.empty() && p.max_violation(x) > 1e-6) x.clear();
 }
 
+// A round's separation with ctx.threads > 1: seps[s]->separate(ctx, out[s]) for s in calls, its wall time in
+// time[s], the same cuts as one after the other. Separators share only read-only state (problem, CutData, LP
+// matrices, bounds, duals, ctx.x), except those that read tableau rows (Separator::uses_tableau). Those run in
+// one task in their order. If the LP's factor is not current, their first tableau row borders or refactorizes
+// it, and a refactorization of a singular basis replaces basis columns (it moves their values, ctx.x). When the
+// first called separator reads the tableau, its part before the first tableau row runs here
+// (Separator::begin_tableau) and then the factor is made current, as its first tableau row would; otherwise the
+// called separators up to the last tableau reader run first on this thread, in order. c-MIR
+// (Separator::uses_threads) runs after the tasks with all threads. Tasks: longest first by `last` (the times so
+// far; the order of the tasks changes no cut). Work counted on the pool's threads (work::add: an LP
+// refactorization) is added to this thread's count after the join.
+void separate_round(const std::vector<std::unique_ptr<Separator>>& seps, const std::vector<size_t>& calls,
+                    const SepaContext& ctx, std::unique_ptr<WorkerPool>& pool, const Timer& timer,
+                    std::vector<std::vector<Cut>>& out, double* time, const double* last) {
+  auto one = [&](size_t s) {
+    const double ts = timer.elapsed();
+    seps[s]->separate(ctx, out[s]);
+    time[s] = timer.elapsed() - ts;
+  };
+  double begun = 0.0;  // the time of begin_tableau, added to the separator's time at the end
+  if (!ctx.lp.factor_ready() && !calls.empty() && seps[calls[0]]->uses_tableau()) {
+    const double ts = timer.elapsed();
+    if (seps[calls[0]]->begin_tableau(ctx)) ctx.lp.make_factor_current();
+    begun = timer.elapsed() - ts;
+  }
+  size_t first = 0;
+  if (!ctx.lp.factor_ready()) {
+    for (size_t k = 0; k < calls.size(); ++k) {
+      if (seps[calls[k]]->uses_tableau()) first = k + 1;
+    }
+  }
+  for (size_t k = 0; k < first; ++k) one(calls[k]);
+  std::vector<std::vector<size_t>> tasks;
+  std::vector<size_t> tableau, after;
+  for (size_t k = first; k < calls.size(); ++k) {
+    const size_t s = calls[k];
+    if (seps[s]->uses_threads()) {
+      after.push_back(s);
+    } else if (seps[s]->uses_tableau()) {
+      tableau.push_back(s);
+    } else {
+      tasks.push_back({s});
+    }
+  }
+  if (!tableau.empty()) tasks.push_back(tableau);
+  auto task_time = [&](const std::vector<size_t>& t) {
+    double sum = 0.0;
+    for (size_t s : t) sum += last[s];
+    return sum;
+  };
+  std::stable_sort(tasks.begin(), tasks.end(),
+                   [&](const std::vector<size_t>& a, const std::vector<size_t>& b) { return task_time(a) > task_time(b); });
+  std::vector<long long> task_work(tasks.size(), 0);
+  auto run = [&](int t) {
+    work::Collect collect(&task_work[static_cast<size_t>(t)]);
+    for (size_t s : tasks[static_cast<size_t>(t)]) one(s);
+  };
+  const int threads = std::max(1, ctx.threads);
+  if (tasks.size() > 1) {
+    if (!pool || pool->size() != threads) pool = std::make_unique<WorkerPool>(threads);
+    pool->run(static_cast<int>(tasks.size()), run);
+  } else if (!tasks.empty()) {
+    run(0);
+  }
+  for (long long w : task_work) work::add(w);
+  for (size_t s : after) one(s);
+  if (begun > 0.0) time[calls[0]] += begun;
+}
+
+bool same_bits(double a, double b) { return std::memcmp(&a, &b, sizeof a) == 0; }
+
+// The first field in which two cuts differ (bitwise), or null.
+const char* cut_difference(const Cut& a, const Cut& b) {
+  if (a.idx != b.idx) return "indices";
+  if (a.val.size() != b.val.size() ||
+      (!a.val.empty() && std::memcmp(a.val.data(), b.val.data(), a.val.size() * sizeof(double)) != 0)) {
+    return "coefficients";
+  }
+  if (!same_bits(a.rhs, b.rhs)) return "right-hand side";
+  if (std::strcmp(a.origin, b.origin) != 0) return "origin";
+  if (!same_bits(a.efficacy, b.efficacy) || !same_bits(a.score, b.score) || !same_bits(a.objpar, b.objpar) ||
+      !same_bits(a.intsupport, b.intsupport)) {
+    return "scores";
+  }
+  return nullptr;
+}
+
+// MILP_DEBUG_SEPA_PAR: the round's cuts and work counts from separate_round against those of the reference
+// separators (called one after the other, one thread); aborts on the first difference.
+void check_separation(const std::vector<std::unique_ptr<Separator>>& seps,
+                      const std::vector<std::unique_ptr<Separator>>& ref, const std::vector<size_t>& calls,
+                      const std::vector<std::vector<Cut>>& got, const std::vector<std::vector<Cut>>& want, int round,
+                      bool factor_ready, const Logger& log) {
+  size_t cuts = 0;
+  for (size_t s : calls) {
+    const std::vector<Cut>&a = got[s], &b = want[s];
+    const char* what = nullptr;
+    size_t k = 0;
+    for (; k < a.size() && k < b.size() && !what; ++k) what = cut_difference(a[k], b[k]);
+    if (what) {
+      --k;
+    } else if (a.size() != b.size()) {
+      what = "number of cuts";
+    } else if (seps[s]->work() != ref[s]->work()) {
+      what = "work count";
+    }
+    if (what) {
+      std::fprintf(stderr,
+                   "MILP_DEBUG_SEPA_PAR: round %d, %s: %s differ (cut %zu; %zu cuts on the threads, %zu one after the "
+                   "other; work %lld / %lld; LP factor %s at the round's start)\n",
+                   round, seps[s]->name(), what, k, a.size(), b.size(), seps[s]->work(), ref[s]->work(),
+                   factor_ready ? "current" : "not current");
+      std::abort();
+    }
+    cuts += a.size();
+  }
+  log.log(2, "  MILP_DEBUG_SEPA_PAR: round %d: %zu separators, %zu cuts and the work counts the same (LP factor %s)\n",
+          round, calls.size(), cuts, factor_ready ? "current" : "not current");
+}
+
 }  // namespace
 
 CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverParams& params, const Logger& log,
@@ -68,7 +189,8 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            const std::function<bool(long long)>& lp_checkpoint, long long checkpoint_every,
                            int threads,
                            const std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)>&
-                               fix_fn) {
+                               fix_fn,
+                           bool time_share) {
   if (cuts_disabled_by_env()) return CutLoopStats{};
   CutLoopOptions opt;
   opt.threads = threads;
@@ -90,9 +212,18 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
   opt.tol = params.tol;
   // Spend at most a fifth of the remaining time on cuts, not counting the initial LP solve
   // (needed anyway; on large models it can take most of that fifth).
+  // time_share false (deterministic mode, MILP_DET_NO_CLOCK; T-0072): no share of the time left, only the time
+  // limit, which stops the loop as it stops the search. A share binds at another round on a slower machine
+  // (k1mushroom, -t 2400 at 4x the time per step: round 52's re-solve hit it, 98 rounds at normal speed). The loop's
+  // own work rules bound it as they do without a time limit: max_rounds, the cheap rounds' LP iterations, the
+  // re-solve cap (resolve_work_min), the flat and plateau work.
   if (is_finite(params.time_limit)) {
-    opt.time_limit = timer.elapsed() + 0.2 * (params.time_limit - timer.elapsed());
-    opt.time_share = 0.2;
+    if (time_share) {
+      opt.time_limit = timer.elapsed() + 0.2 * (params.time_limit - timer.elapsed());
+      opt.time_share = 0.2;
+    } else {
+      opt.time_limit = params.time_limit;
+    }
     opt.total_time_limit = params.time_limit;
   }
   // Flat rounds on large models with expensive separation (neos-960392: 12 rounds of ~0.5-1 s, bound
@@ -247,32 +378,44 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     return stats;
   }
 
-  std::vector<std::unique_ptr<Separator>> seps;
-  if (opt.gomory) seps.push_back(make_gomory_separator());
-  if (opt.cover) seps.push_back(make_cover_separator());
-  if (opt.mir) seps.push_back(make_mir_separator());
-  if (opt.mir && std::getenv("MILP_ROOT_TMIR")) seps.push_back(make_tableau_mir_separator());
-  if (opt.mcf) seps.push_back(make_mcf_separator());
-  if (opt.clique) seps.push_back(make_clique_separator());
-  if (opt.implied_bound && !std::getenv("MILP_NO_IMPLBD")) seps.push_back(make_implied_bound_separator());
-  if (opt.zerohalf && !std::getenv("MILP_NO_ZEROHALF")) seps.push_back(make_zerohalf_separator());
   // MILP_RLT: 0 off; 2 with the limit at the end of the loop (below); any other value on.
   static const int rlt_mode = [] {
     const char* v = std::getenv("MILP_RLT");
     return !v || !*v || *v == '0' ? 0 : std::atoi(v) == 2 ? 2 : 1;
   }();
-  if (rlt_mode) seps.push_back(make_rlt_separator());
-  if (!p.quad_rows.empty()) seps.push_back(make_quad_oa_separator());  // outer approximation of quadratic rows
-  if (const char* only = std::getenv("MILP_ONLY_SEPA")) {
-    // Diagnostics: keep only the named separators (comma list, e.g. "mir,implbd").
-    const std::string list = std::string(",") + only + ",";
-    seps.erase(std::remove_if(seps.begin(), seps.end(),
-                              [&](const std::unique_ptr<Separator>& s) {
-                                return list.find(std::string(",") + s->name() + ",") == std::string::npos;
-                              }),
-               seps.end());
-  }
+  auto make_separators = [&] {
+    std::vector<std::unique_ptr<Separator>> seps;
+    if (opt.gomory) seps.push_back(make_gomory_separator());
+    if (opt.cover) seps.push_back(make_cover_separator());
+    if (opt.mir) seps.push_back(make_mir_separator());
+    if (opt.mir && std::getenv("MILP_ROOT_TMIR")) seps.push_back(make_tableau_mir_separator());
+    if (opt.mcf) seps.push_back(make_mcf_separator());
+    if (opt.clique) seps.push_back(make_clique_separator());
+    if (opt.implied_bound && !std::getenv("MILP_NO_IMPLBD")) seps.push_back(make_implied_bound_separator());
+    if (opt.zerohalf && !std::getenv("MILP_NO_ZEROHALF")) seps.push_back(make_zerohalf_separator());
+    if (rlt_mode) seps.push_back(make_rlt_separator());
+    if (!p.quad_rows.empty()) seps.push_back(make_quad_oa_separator());  // outer approximation of quadratic rows
+    if (const char* only = std::getenv("MILP_ONLY_SEPA")) {
+      // Diagnostics: keep only the named separators (comma list, e.g. "mir,implbd").
+      const std::string list = std::string(",") + only + ",";
+      seps.erase(std::remove_if(seps.begin(), seps.end(),
+                                [&](const std::unique_ptr<Separator>& s) {
+                                  return list.find(std::string(",") + s->name() + ",") == std::string::npos;
+                                }),
+                 seps.end());
+    }
+    return seps;
+  };
+  std::vector<std::unique_ptr<Separator>> seps = make_separators();
   if (seps.empty()) return stats;
+  // MILP_DEBUG_SEPA_PAR=1 (a diagnostic, off; root cut loops with threads): every round is also separated by a
+  // second set of the same separators, one after the other on this thread with one thread, after the round's
+  // own separation; the run aborts on the first cut (or work count) that differs (check_separation). Read per
+  // loop (the unit test sets it).
+  const char* sepa_env = opt.threads > 1 ? std::getenv("MILP_DEBUG_SEPA_PAR") : nullptr;
+  const bool sepa_check = sepa_env && *sepa_env && *sepa_env != '0';
+  std::vector<std::unique_ptr<Separator>> ref_seps;
+  if (sepa_check && opt.threads > 1) ref_seps = make_separators();
   CutData local_data;
   if (!shared_data) local_data.build(p);
   CutData& data = shared_data ? *shared_data : local_data;
@@ -551,6 +694,10 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   Index frac_now = frac_initial, frac_best = frac_initial;
   int frac_best_round = 0;
   std::vector<double> sep_time(seps.size(), 0.0);
+  // CutLoopOptions::threads > 1: the separators called in a round, their cuts (separate_round), its pool.
+  std::vector<size_t> sep_calls;
+  std::vector<std::vector<Cut>> sep_out(seps.size()), ref_out(ref_seps.size());
+  std::unique_ptr<WorkerPool> sep_pool;
   // MILP_CUT_PROFILE=1 (diagnostics, verbosity 2): per round and separator the separation time, its
   // candidates, those the pool kept, those selected and those binding after the re-solve.
   static const bool profile = [] { const char* v = std::getenv("MILP_CUT_PROFILE"); return v && *v && *v != '0'; }();
@@ -701,21 +848,66 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     }
     double round_sep_time[16] = {0.0};
     bool called[16] = {false};
-    for (size_t s = 0; s < seps.size(); ++s) {
-      if (opt.backoff && round < sepa_next[s]) continue;
-      called[s] = true;
-      cand.clear();
+    if (opt.threads <= 1) {
+      for (size_t s = 0; s < seps.size(); ++s) {
+        if (opt.backoff && round < sepa_next[s]) continue;
+        called[s] = true;
+        cand.clear();
+        const double ts = timer.elapsed();
+        seps[s]->separate(ctx, cand);
+        round_sep_time[s] = timer.elapsed() - ts;
+        sep_time[s] += round_sep_time[s];
+        stats.sep_time += round_sep_time[s];
+        raw[s] = static_cast<int>(cand.size());
+        work::add(seps[s]->work());
+        if (opt.sepa_work) loop_work += static_cast<double>(seps[s]->work());
+        for (Cut& c : cand) {
+          c.sepa = static_cast<int>(s);
+          found[s] += pool.add(std::move(c), x);
+        }
+      }
+    } else {
+      // The separators as tasks on the loop's threads (separate_round), then their cuts into the pool in the
+      // separators' order: the pool and its order as above (no separator reads the pool or another's cuts).
+      sep_calls.clear();
+      for (size_t s = 0; s < seps.size(); ++s) {
+        if (opt.backoff && round < sepa_next[s]) continue;
+        called[s] = true;
+        sep_calls.push_back(s);
+      }
+      const bool ready = lp.factor_ready();
       const double ts = timer.elapsed();
-      seps[s]->separate(ctx, cand);
-      round_sep_time[s] = timer.elapsed() - ts;
-      sep_time[s] += round_sep_time[s];
-      stats.sep_time += round_sep_time[s];
-      raw[s] = static_cast<int>(cand.size());
-      work::add(seps[s]->work());
-      if (opt.sepa_work) loop_work += static_cast<double>(seps[s]->work());
-      for (Cut& c : cand) {
-        c.sepa = static_cast<int>(s);
-        found[s] += pool.add(std::move(c), x);
+      separate_round(seps, sep_calls, ctx, sep_pool, timer, sep_out, round_sep_time, sep_time.data());
+      stats.sep_time += timer.elapsed() - ts;
+      if (!ref_seps.empty()) {
+        // After the round's own separation, which ran as without the check (also when the factor was not
+        // current); the reference's work (a refactorization) is left out of the count.
+        long long ref_work = 0;
+        work::Collect discard(&ref_work);
+        SepaContext ref_ctx = ctx;
+        ref_ctx.threads = 1;
+        for (size_t s : sep_calls) {
+          ref_out[s].clear();
+          ref_seps[s]->separate(ref_ctx, ref_out[s]);
+        }
+        // A stop (interrupt, the search solved, a deadline) seen now may have cut either separation short at a
+        // different point; none now means none during either (the flags are not reset).
+        if (interrupted_or_expired()) {
+          log.log(2, "  MILP_DEBUG_SEPA_PAR: round %d: stopped during the separation, not compared\n", round);
+        } else {
+          check_separation(seps, ref_seps, sep_calls, sep_out, ref_out, round, ready, log);
+        }
+      }
+      for (size_t s : sep_calls) {
+        sep_time[s] += round_sep_time[s];
+        raw[s] = static_cast<int>(sep_out[s].size());
+        work::add(seps[s]->work());
+        if (opt.sepa_work) loop_work += static_cast<double>(seps[s]->work());
+        for (Cut& c : sep_out[s]) {
+          c.sepa = static_cast<int>(s);
+          found[s] += pool.add(std::move(c), x);
+        }
+        sep_out[s].clear();
       }
     }
     const int pool_candidates = static_cast<int>(pool.size());
