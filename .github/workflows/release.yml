@@ -37,6 +37,8 @@ jobs:
           CIBW_BUILD: cp312-*
           CIBW_SKIP: "*-musllinux_* *-win32 *_i686"
           CIBW_ARCHS_LINUX: x86_64
+          # manylinux_2_28 (glibc 2.28+, gcc 14): manylinux2014's gcc 10 has no std::bit_cast (v0.14.0's wheel failed).
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
           CIBW_ARCHS_MACOS: arm64 x86_64
           CIBW_TEST_SKIP: "*-macosx_x86_64"
           CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=11.0
