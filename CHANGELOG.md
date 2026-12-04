@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v0.15.0 — 2026-12-04
+
+Cheaper work below the root and root cut separation on the idle threads, with the same results: the search
+makes the same choices as in v0.14.0, and the same runs give the same node and iteration counts. Fixes for
+deterministic mode (counts and memory-limit stops independent of the machine's speed) and a data race in the
+root heuristics. Side by side with v0.14.0 (120 s, 4 threads): 2% less time on the MIPLIB 2017 benchmark set
+(90% interval 0.5-3%), 289 of 720 runs solved against 291; 189 of 189 on both sides and 6% less time on the
+63-instance development set (3-9%). Over three seeds the benchmark set is at 95, 98 and 96 solved (46.1, 45.3,
+45.1 s). No wrong answer in any run.
+
 - **The Linux wheel needs glibc 2.28 or newer** (manylinux_2_28, as since v0.14.0's wheel on PyPI): the
   compiler of the older manylinux2014 image lacks parts of C++20 the solver uses.
 - **Fixed: a data race in the root heuristics.** With more than one thread, the feasibility pump read the
