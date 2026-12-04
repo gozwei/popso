@@ -14,7 +14,26 @@
 #include <string>
 #include <vector>
 
+// Address-sanitizer builds (POPSO_SANITIZE: ASan + UBSan) run the solver several times slower. The longest
+// randomized tests run fewer instances there (sanitized_count), with the same checks on each; the normal builds run
+// them unchanged. The public CI's linux-sanitizers job has 60 minutes (T-0084).
+#if defined(__SANITIZE_ADDRESS__)
+#define MILP_TEST_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define MILP_TEST_SANITIZED 1
+#endif
+#endif
+#ifndef MILP_TEST_SANITIZED
+#define MILP_TEST_SANITIZED 0
+#endif
+
 namespace milp_test {
+
+constexpr bool kSanitized = MILP_TEST_SANITIZED != 0;
+
+// n, or n / div (at least 1) in a sanitizer build.
+constexpr int sanitized_count(int n, int div) { return kSanitized ? (n / div > 0 ? n / div : 1) : n; }
 
 struct TestCase {
   const char* name;

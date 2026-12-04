@@ -312,7 +312,7 @@ TEST(conflict_end_to_end_same_optimum) {
   params.node_limit = 20000;
   params.presolve = false;
   int compared = 0;
-  for (int t = 0; t < scaled(40); ++t) {
+  for (int t = 0; t < scaled(milp_test::sanitized_count(40, 4)); ++t) {
     Model m = random_mip(rng, 25 + rng() % 15, rng() % 6, 10 + rng() % 8);
     params.threads = 1 + t % 2;
     params.deterministic = t % 4 == 1;
@@ -329,7 +329,7 @@ TEST(conflict_end_to_end_same_optimum) {
     ++compared;
   }
   std::printf("  %d instances compared\n", compared);
-  CHECK(compared > 10);
+  CHECK(compared > milp_test::sanitized_count(10, 4));
 }
 
 TEST(conflict_propagation_clauses_valid_by_enumeration) {
@@ -483,7 +483,7 @@ TEST(node_lp_failures_keep_subtrees) {
   params.node_limit = 50000;
   params.presolve = false;
   int compared = 0, branched = 0;
-  for (int t = 0; t < scaled(30); ++t) {
+  for (int t = 0; t < scaled(milp_test::sanitized_count(30, 3)); ++t) {
     Model m = random_mip(rng, 25 + rng() % 15, rng() % 6, 10 + rng() % 8);
     params.threads = 1 + t % 2;
     params.deterministic = t % 4 == 1;
@@ -510,8 +510,8 @@ TEST(node_lp_failures_keep_subtrees) {
     }
   }
   std::printf("  %d instances compared (%d with more than 3 nodes)\n", compared, branched);
-  CHECK(compared > 10);
-  CHECK(branched > 3);
+  CHECK(compared > milp_test::sanitized_count(10, 3));
+  CHECK(branched > milp_test::sanitized_count(3, 3));
 }
 
 TEST(points_at_lp_tolerance_are_polished) {
@@ -801,7 +801,7 @@ TEST(genres_end_to_end_same_optimum) {
   params.node_limit = 20000;
   params.presolve = false;
   int compared = 0;
-  for (int t = 0; t < scaled(30); ++t) {
+  for (int t = 0; t < scaled(milp_test::sanitized_count(30, 3)); ++t) {
     Model m = random_mip(rng, 25 + rng() % 15, rng() % 6, 10 + rng() % 8);
     params.threads = 1 + t % 2;
     params.deterministic = t % 4 == 1;
@@ -824,5 +824,5 @@ TEST(genres_end_to_end_same_optimum) {
     ++compared;
   }
   std::printf("  %d instances compared\n", compared);
-  CHECK(compared > 10);
+  CHECK(compared > milp_test::sanitized_count(10, 3));
 }

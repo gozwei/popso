@@ -108,7 +108,7 @@ bool enumerate_feasible(const MipProblem& p) {
 TEST(cdsearch_complete_on_small_problems) {
   int feasible = 0, infeasible = 0;
   long long conflicts = 0, learned = 0;
-  for (unsigned seed = 1; seed <= 600; ++seed) {
+  for (unsigned seed = 1; seed <= static_cast<unsigned>(milp_test::sanitized_count(600, 4)); ++seed) {
     const bool general = seed % 2 == 0;
     MipProblem p = seed % 3 == 0 ? random_ip(seed, 9 + static_cast<int>(seed % 4), 3 + static_cast<int>(seed % 8), general)
                                  : subset_rows(seed, seed % 3 == 1, general);
@@ -132,9 +132,9 @@ TEST(cdsearch_complete_on_small_problems) {
     conflicts += st.conflicts, learned += st.learned;
   }
   std::printf("  cdsearch: %d feasible, %d infeasible, %lld conflicts, %lld learned\n", feasible, infeasible, conflicts, learned);
-  CHECK(feasible >= 100);
-  CHECK(infeasible >= 100);
-  CHECK(learned > 500);
+  CHECK(feasible >= milp_test::sanitized_count(100, 4));
+  CHECK(infeasible >= milp_test::sanitized_count(100, 4));
+  CHECK(learned > milp_test::sanitized_count(500, 4));
   CHECK(conflicts >= learned);
 }
 

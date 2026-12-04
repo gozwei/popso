@@ -742,7 +742,7 @@ TEST(qp_duals_kkt) {
   // presolve, for minimization and maximization; MIQPs and LPs report none.
   std::mt19937 rng(23);
   int checked = 0;
-  for (int trial = 0; trial < 80; ++trial) {
+  for (int trial = 0; trial < milp_test::sanitized_count(80, 4); ++trial) {
     const Index n = 2 + static_cast<Index>(rng() % 6), m = 1 + static_cast<Index>(rng() % 6);
     const Model md = trial % 2 ? random_structured_qp(rng, n, m) : random_qp(rng, n, m);
     const double ref = reference_qp(md);
@@ -771,7 +771,7 @@ TEST(qp_duals_kkt) {
       ++checked;
     }
   }
-  CHECK(checked >= 100);
+  CHECK(checked >= milp_test::sanitized_count(100, 4));
   // No duals for an MIQP.
   Model mi = random_qp(rng, 3, 2);
   mi.col_type[0] = VarType::Integer;

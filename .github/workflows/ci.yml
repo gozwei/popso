@@ -105,7 +105,12 @@ jobs:
       - name: Build
         run: cmake --build build --parallel 4
 
-      - name: Tests (unit, C API)
+      - name: Unit tests
+        # The runner itself (ctest's entry `unit`), so that the log shows each test with its seconds as it
+        # ends: a job that runs out of time shows where (T-0084).
+        run: build/popso_tests
+
+      - name: Tests (C API, CLI)
         # The Python binding test is left out: python itself is not built with the sanitizers,
         # so it cannot load the instrumented library.
-        run: ctest --test-dir build --output-on-failure -E '^python$'
+        run: ctest --test-dir build --output-on-failure -E '^(unit|python)$'

@@ -269,7 +269,8 @@ int check_memory_case(const char* name, const Model& m, long long cap, int seeds
 // bound risen while in it (its best-bound pops).
 TEST(memory_limit_drains_tree) {
   static const long long cap = std::getenv("MILP_TEST_MEMCAP") ? std::atoll(std::getenv("MILP_TEST_MEMCAP")) : 0;
-  static const int seeds = std::getenv("MILP_TEST_MEMSEEDS") ? std::atoi(std::getenv("MILP_TEST_MEMSEEDS")) : 6;
+  static const int seeds =
+      std::getenv("MILP_TEST_MEMSEEDS") ? std::atoi(std::getenv("MILP_TEST_MEMSEEDS")) : milp_test::sanitized_count(6, 3);
   {
     // ~7000 nodes without the cap, 8000-26000 with it. The cap leaves the drain room: between the
     // drain threshold (75%) and the stop (95%) fit ~250 open nodes of ~160 B, far more than a few

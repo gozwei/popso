@@ -823,7 +823,7 @@ TEST(cuts_zerohalf_random_validity) {
 TEST(cuts_random_validity_fixed_charge_network) {
   std::mt19937 rng(57);
   int ncuts = 0, ninvalid = 0;
-  for (int t = 0; t < iters(400); ++t) {
+  for (int t = 0; t < iters(milp_test::sanitized_count(400, 4)); ++t) {
     MipProblem p = make_problem(random_fcnf(rng));
     check_cuts_valid(p, only(false, false, true), &ncuts, &ninvalid);
     check_cuts_valid(p, only(true, true, true, true), &ncuts, &ninvalid);
@@ -832,7 +832,7 @@ TEST(cuts_random_validity_fixed_charge_network) {
   for (auto& [k, v] : g_origin_count) std::printf(" %s %d", k.c_str(), v);
   std::printf(" )\n");
   g_origin_count.clear();
-  CHECK(ncuts > 300);
+  CHECK(ncuts > milp_test::sanitized_count(300, 4));
   CHECK_EQ(ninvalid, 0);
 }
 
@@ -1079,7 +1079,7 @@ TEST(cuts_mcf_random_validity) {
   // holds at every feasible point (enumeration of the design columns, an LP over the flows).
   std::mt19937 rng(73);
   int ncuts = 0, ninvalid = 0, feasible = 0;
-  for (int t = 0; t < iters(160); ++t) {
+  for (int t = 0; t < iters(milp_test::sanitized_count(160, 4)); ++t) {
     Model m = t % 4 == 0 ? random_mcnd(rng) : t % 4 == 1 ? random_fcnf(rng) : random_netdesign(rng, t % 4 == 3);
     MipProblem p = make_problem(m);
     if (enumerate_optimum(p) == kInf) continue;
@@ -1092,7 +1092,7 @@ TEST(cuts_mcf_random_validity) {
   for (auto& [k, v] : g_origin_count) std::printf(" %s %d", k.c_str(), v);
   std::printf(" )\n");
   g_origin_count.clear();
-  CHECK(nmcf > 50);
+  CHECK(nmcf > milp_test::sanitized_count(50, 4));
   CHECK_EQ(ninvalid, 0);
 }
 
@@ -1744,7 +1744,7 @@ TEST(cuts_rlt_valid) {
   std::mt19937 rng(20261124);
   std::uniform_real_distribution<double> U(0.0, 1.0);
   int ncuts = 0, ninvalid = 0, models = 0;
-  for (int t = 0; t < iters(300); ++t) {
+  for (int t = 0; t < iters(milp_test::sanitized_count(300, 4)); ++t) {
     MipProblem p = make_problem(random_product_model(rng));
     DualSimplex lp;
     lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
@@ -1776,7 +1776,7 @@ TEST(cuts_rlt_valid) {
     }
   }
   std::printf("  RLT: %d models, %d cuts checked, %d invalid\n", models, ncuts, ninvalid);
-  CHECK(ncuts > 500);
+  CHECK(ncuts > milp_test::sanitized_count(500, 4));
   CHECK_EQ(ninvalid, 0);
 }
 
@@ -1917,7 +1917,7 @@ TEST(cuts_mir_cut_rows_valid) {
   set_env("MILP_MIR_CUTROWS", "15");
   std::mt19937 rng(20261125);
   int ncuts = 0, ninvalid = 0;
-  for (int t = 0; t < iters(400); ++t) {
+  for (int t = 0; t < iters(milp_test::sanitized_count(400, 8)); ++t) {
     MipProblem p = make_problem(t % 4 == 3 ? random_fcnf(rng) : t % 4 == 2 ? random_mip(rng, true) : random_lot_sizing(rng));
     CutLoopOptions o = only(false, false, true);
     o.max_rounds = 20;
@@ -1929,7 +1929,7 @@ TEST(cuts_mir_cut_rows_valid) {
   for (auto& [k, v] : g_origin_count) std::printf(" %s %d", k.c_str(), v);
   std::printf(" )\n");
   g_origin_count.clear();
-  CHECK(ncuts > 1000);
+  CHECK(ncuts > milp_test::sanitized_count(1000, 8));
   CHECK_EQ(ninvalid, 0);
 }
 

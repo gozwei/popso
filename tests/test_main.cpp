@@ -1,14 +1,26 @@
 // Test runner: `popso_tests [substring]` runs all tests whose name contains
-// the substring. Returns nonzero if any test fails. A test that leaves a MILP_* environment
+// the substring, one line per test with its wall seconds and the process's resident size after it
+// (milp::resident_bytes: the memory checks of the search read the same). Returns nonzero if any test fails. A test that leaves a MILP_* environment
 // variable different from before it ran fails (switches must not leak into the next tests:
 // use milp_test::ScopedEnv).
 
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <map>
 #include <string>
 
+#include "milp/core/memory.hpp"
 #include "test_framework.hpp"
+
+#if MILP_TEST_SANITIZED && defined(__APPLE__)
+// ASan's default quarantine (256 MB of freed blocks held back to catch late uses) made the process's physical
+// footprint on macOS grow by about 0.4 GB per long test, past the solver's default memory limit of 4 GB over a
+// whole run: the searches of later tests stopped at MEMORY_LIMIT (19 failed tests, T-0084). With 16 MB it stays
+// near 150 MB. ASAN_OPTIONS given at run time still win. Linux keeps the default (its runs pass).
+extern "C" const char* __asan_default_options() { return "quarantine_size_mb=16"; }
+#endif
 
 #ifdef _WIN32
 #include <stdlib.h>
@@ -41,6 +53,7 @@ int main(int argc, char** argv) {
   for (const auto& t : milp_test::registry()) {
     if (*filter && !std::strstr(t.name, filter)) continue;
     ++run;
+    const auto start = std::chrono::steady_clock::now();
     const int before = milp_test::context().failures;
     const std::map<std::string, std::string> env_before = milp_env();
     try {
@@ -71,7 +84,10 @@ int main(int argc, char** argv) {
     }
     const bool ok = milp_test::context().failures == before;
     if (!ok) ++failed;
-    std::printf("[%s] %s\n", ok ? " OK " : "FAIL", t.name);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::printf("[%s] %s (%.2f s, %lld MB resident)\n", ok ? " OK " : "FAIL", t.name, secs,
+                milp::resident_bytes() >> 20);
+    std::fflush(stdout);
   }
   std::printf("\n%d tests, %d passed, %d failed (%d checks, %d failed)\n", run, run - failed, failed,
               milp_test::context().checks, milp_test::context().failures);
