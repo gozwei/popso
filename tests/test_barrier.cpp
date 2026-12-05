@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -106,6 +107,16 @@ LpStatus barrier(const Lp& lp, double* obj, BarrierStats* stats) {
 
 bool close(double a, double b) { return std::abs(a - b) <= 1e-7 * (1.0 + std::abs(b)); }
 
+// Sets (value != nullptr) or removes an environment variable.
+void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+  _putenv_s(name, value ? value : "");
+#else
+  if (value) setenv(name, value, 1);
+  else unsetenv(name);
+#endif
+}
+
 }  // namespace
 
 TEST(ipm_small_lp) {
@@ -188,6 +199,37 @@ TEST(ipm_infeasible_and_unbounded) {
     IpmResult r = ipm_solve(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru, o);
     CHECK(r.status == IpmStatus::PrimalInfeasible);
   }
+}
+
+// A factorization that fails at the starting point ends the method (NumericalError here; TimeLimit when the stop
+// flag or an interrupt made it fail). In a MIP's concurrent root the dual simplex's stop came during the normal
+// equations' product, before the Cholesky factor was allocated, and the starting point's solves read that factor:
+// SIGSEGV (eilA101-2, T-0117). MILP_DEBUG_IPM_FACTOR_FAIL=k fails the k-th factorization before it starts, as that
+// stop does; k = 2 is the first iteration's, which was handled already.
+TEST(ipm_failed_factorization_ends_the_method) {
+  Lp lp = make_lp(2, 2, {{1, 2}, {3, 1}}, {-1, -1}, {0, 0}, {kInf, kInf}, {-kInf, -kInf}, {4, 6});
+  // A diagonal Hessian: the QP barrier, still with the normal equations.
+  const SparseMatrix Q = SparseMatrix::from_triplets(2, 2, std::vector<Index>{0, 1}, std::vector<Index>{0, 1}, {1.0, 1.0});
+  for (const char* k : {"1", "2"}) {
+    for (int kkt : {1, 2}) {
+      for (const SparseMatrix* q : {static_cast<const SparseMatrix*>(nullptr), &Q}) {
+        IpmOptions o;
+        o.kkt = kkt;
+        set_env("MILP_DEBUG_IPM_FACTOR_FAIL", k);
+        const IpmResult r = ipm_solve(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru, o, q);
+        set_env("MILP_DEBUG_IPM_FACTOR_FAIL", nullptr);
+        CHECK(r.status == IpmStatus::NumericalError);
+        CHECK(r.iterations == 0);
+        CHECK(r.augmented == (kkt == 2));
+        REQUIRE(r.x.size() == 2);
+        for (double v : r.x) CHECK(std::isfinite(v));
+      }
+    }
+  }
+  // The knob is read per analysis: without it the same LP is solved.
+  IpmOptions o;
+  o.kkt = 1;
+  CHECK(ipm_solve(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru, o).status == IpmStatus::Optimal);
 }
 
 TEST(ipm_random_lps_match_simplex) {

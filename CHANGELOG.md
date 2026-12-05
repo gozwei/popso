@@ -2,6 +2,94 @@
 
 ## Unreleased
 
+## v0.15.1 — 2026-12-04
+
+A patch release: ten fixes in presolve, the cut separators and the search that could give wrong answers with
+default settings, and one for a rare crash. The ten have one thing in common: they show on models with values
+of about a million and more (large coefficients, bounds, offsets or right-hand sides), where a tolerance or a
+rounding that is harmless at ordinary sizes amounts to a whole unit or more. The solver could then return a
+worse solution as optimal or call a feasible model infeasible. Upgrading is recommended.
+
+- **Fixed: probing's equivalences could give a wrong optimal value or call a feasible model infeasible**
+  (default settings, since v0.5.0; upgrading is recommended). When a continuous variable's range under each
+  value of a binary was narrow next to its size (up to 1e-8 of it), presolve's probing took the variable as
+  fixed at one value under each and replaced it by an exact equation with the binary. The true values could
+  lie anywhere in those ranges, and the equation's error, times large coefficients, ended up on the binary's
+  coefficient or on a constraint's right-hand side: a later step could then fix the binary to a value no
+  optimal solution has, or find the model infeasible. Models where continuous variables of large magnitude
+  (times, big-M quantities) are tied to binaries by equations were the ones at risk. Probing now takes such an
+  equation only when the variable's range is a single point.
+- **Fixed: probing's liftings could cut off the optimal solution** (default settings, since v0.6.0). A lifted
+  coefficient within 1e-8 of an integer, relative to its size, was rounded to that integer even when that made
+  the constraint stronger than probing had proved: at a coefficient of 1.6e7 the constraint became 0.09 too
+  strong, and a worse solution was returned as optimal. The coefficient is now rounded up only as far as
+  probing's bounds allow.
+- **Fixed: continuous variables could be taken as integer** (default settings, since v0.5.0). The test of
+  whether a continuous variable can only take integer values accepted a ratio of coefficients, or a right-hand
+  side over a coefficient, as integral when it was within 1e-9 of an integer relative to its size: a fraction
+  of 0.16 at 2e8. Presolve then rounded the variable's bounds inward past its optimal values. The search uses
+  the same test to decide whether every solution has an integral objective value, and could then stop at a
+  solution up to 1 worse than the optimum, also without presolve. A fraction now passes only if, times the
+  range of the variable it multiplies, it stays within 1e-9 (or it is round-off of the arithmetic itself).
+  Such a variable is still only near an integer, and a large cost multiplies that distance (5e-10 times a cost
+  of 1e6 is 5e-4): the search now takes the objective as integral only if the costs times these distances,
+  carried through variables defined by one another, stay within 1e-6.
+- **Fixed: presolve could fix the variables of a constraint that still had room** (default settings, since
+  v0.5.0). A constraint was taken as forcing (every variable at the bound that minimizes or maximizes its
+  activity) when that activity was within 1e-9 of the right-hand side relative to its size, 0.1 at 1e8. The
+  room left could let a variable with a small coefficient move by a whole unit, and fixing it cut off the
+  optimum. The room must now be within the feasibility tolerance, in the constraint and in each variable's
+  units.
+- **Fixed: sparsification could round a coefficient by a whole unit's effect** (default settings, since
+  v0.6.0). When presolve combined two constraints of integer variables to cancel entries, it rounded each new
+  coefficient that was within 1e-9 of an integer relative to its size: 999999.9995 became 1e6, which at a
+  variable value of 2000 moved the constraint by a whole unit and cut off the optimum. A coefficient is now
+  rounded only if its fraction times its variable's range is within 1e-9.
+- **Fixed: presolve could bound an integer variable below what the optimal solutions need** (default
+  settings, since v0.5.0). When costs and constraints show that a variable need not go beyond a value, an
+  integer variable's bound was that value rounded to an integer within 1e-9 of it relative to its size: at
+  1e8 + 0.05 the bound became 1e8, and a costlier variable had to make up the 0.05. The value is now rounded
+  outward, after taking off rounding error only (1e-9).
+- **Fixed: dominated-column reduction could call a feasible model infeasible** (default settings, since
+  v0.5.0). A variable was fixed at its lower bound because another variable, no costlier, could cover its
+  constraints, even when a constraint stayed short of its right-hand side by up to 1e-9 of its size (0.05 at
+  1e8). A costlier variable then had to make up the difference, and a later step on the same constraint found
+  the model infeasible. The shortfall is now limited to the feasibility tolerance, in the constraint and in the
+  variable's units.
+- **Fixed: dual aggregation could cut off the optimal solution** (default settings, since v0.7.0). The step
+  that sets a variable equal to a binary took a constraint as satisfied with the binary at 1 even when it was
+  short by up to 1e-9 of its right-hand side relative to its size (0.05 at 1e8). The solutions that use that
+  room were cut off, and a worse one was returned as optimal. The shortfall is now limited as in the fix above.
+- **Fixed: aggregated knapsack cover cuts could cut off the optimal solution** (default settings, with or
+  without presolve, since v0.5.0). An integer variable with a coefficient of at most 1e-9 was left out of the
+  knapsack without moving its capacity by the variable's bound: at a bound of 1e9 that took a whole unit off the
+  capacity, and the cover cut removed the optimum. The variable now moves the capacity like the others (no cut
+  when that bound is infinite). The same knapsack is built in the tableau and multi-commodity flow separators.
+- **Fixed: zero-half cuts could be invalid on integer variables with large bounds** (default settings, since
+  v0.5.0). The separator took a coefficient as integral when it was within 1e-9 of an integer relative to its
+  size: at 1.9999999985 on a variable up to 2e9 the cut ignored up to 3 units of the constraint. No model was
+  seen to give a wrong answer from it. A coefficient now passes only if its fraction times its variable's range
+  is within 1e-9, as in presolve.
+- **Fixed: a rare crash (segmentation fault) while solving the root LP.** With two or more threads (the
+  default uses every core), the root LP of a MIP with at least 200000 nonzeros after presolve, or of an LP
+  with at least 10000, is solved by the dual simplex and the barrier side by side. When the dual simplex
+  finished while the barrier was still forming its first system of normal equations, the barrier went on to
+  solve with a factorization that had never been computed and could crash the process (eilA101-2 with 4
+  threads: 2 of about 190 runs). In v0.13.1, v0.14.0 and v0.15.0; before v0.13.1 the same case only gave a
+  starting point that was then thrown away. The barrier now stops there, and no other result changes.
+- **Changed: some models solve more slowly.** Presolve and the zero-half cuts now decline steps that were not
+  safe on such values, also on models where they happened to give the right answer. 37 of the 240 models of the
+  MIPLIB 2017 benchmark set run differently. In a deterministic comparison with v0.15.0 (2 threads, 600 s),
+  106 instead of 110 models are solved (neos-1445765, glass4, neos-1171737 and neos-1456979 no longer are, none
+  is gained) and the time over the set is about 2% higher. No wrong answer in either. The safe part of the
+  declined reductions is being worked on.
+- **Known issues:** on models with values of about a million and more, further rare cases of a wrong optimal
+  value or a wrong "infeasible" are known and are being fixed for v0.15.2 (infeasibility verdicts within
+  rounding, substitution, nearly parallel rows and columns, and two in the search). On a new randomized test
+  with such values, v0.15.0 gives a wrong answer with default settings in about 3.3% of the cases and v0.15.1
+  in about 0.2%. A few cases that v0.15.0 happened to solve right now fail through one of those remaining
+  faults (192 of 576000; none through the new fixes). `--no-presolve` avoids most, but not all, of them.
+
 ## v0.15.0 — 2026-12-04
 
 Cheaper work below the root and root cut separation on the idle threads, with the same results: the search

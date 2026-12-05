@@ -93,6 +93,7 @@ bool proximity(const MipProblem& p, const std::vector<double>& incumbent, double
   q.col_ub = p.col_ub;
   q.is_int = p.is_int;
   q.implied_int = p.implied_int;
+  q.implied_frac = p.implied_frac;
   q.display_sense = 1.0;
   q.implications = p.implications;
   q.row_lb = p.row_lb;

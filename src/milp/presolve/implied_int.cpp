@@ -1,35 +1,58 @@
 #include "milp/presolve/implied_int.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 namespace milp {
 
 namespace {
 
-bool integral(double v) { return std::abs(v - std::round(v)) <= 1e-9 * std::max(1.0, std::abs(v)); }
+// Within rounding error of an integer, for a value that multiplies a column whose values reach `range` in magnitude
+// (1 for a side / a_j): a column taken as implied integer is then kept integral by the search, and its true values
+// are off an integer by the fraction of its side / a_j plus each ratio's fraction times its column's value, so the
+// fraction times the range must stay at 1e-9, far below the integrality tolerance. A fraction of a few ulp of v is
+// the division's own round-off (0.3 / 0.1), at the level of evaluating the term at all, and passes at any range.
+// A relative 1e-9 accepted 0.16 at 2e8 (z = -196273682.16 or -195527064.16 by an equation with a binary became
+// integral, its bounds rounded inward past both values, and the optimum was cut off: wrong since v0.5.0, default
+// settings; T-0101), and 5e-4 at 1e6 (x = 999999.9995 y: the search took the objective as integral and closed
+// the gap at 1 against 0.9995; T-0109's objint4).
+// frac: what v's fraction adds to the distance from an integer (0 for round-off); integral: at most 1e-9.
+double frac(double v, double range = 1.0) {
+  const double f = std::abs(v - std::round(v));
+  return f <= 4.0 * std::numeric_limits<double>::epsilon() * std::abs(v) ? 0.0 : f * std::max(1.0, range);
+}
+bool integral(double v, double range = 1.0) { return frac(v, range) <= 1e-9; }
+
+// The largest magnitude column j takes (infinite when a bound is).
+double col_range(const MipProblem& p, Index j) { return std::max(std::abs(p.col_lb[j]), std::abs(p.col_ub[j])); }
 
 }  // namespace
 
 std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double bound_tol, ImpliedIntStats* stats,
-                                          int one_sided) {
+                                          int one_sided, std::vector<double>* fracs) {
   static const bool one_sided_env = [] { const char* v = std::getenv("MILP_IMPLINT_ONESIDED"); return v && *v && *v != '0'; }();
   const bool one = one_sided < 0 ? one_sided_env : one_sided > 0;
   const Index n = p.num_cols(), m = p.num_rows();
   std::vector<char> impl(static_cast<size_t>(n), 0);
+  if (fracs) fracs->assign(static_cast<size_t>(n), kInf);
   if (n == 0) return impl;
   dual = dual && !p.quadratic() && p.implications.empty();
   const SparseMatrix R = p.A.transpose();  // CSR: row i's entries in R.begin(i) .. R.end(i)
-  // intlike: integer, integrally fixed, or implied integer (found so far).
+  // intlike: integer, integrally fixed, or implied integer (found so far). dist: a bound on an intlike column's
+  // distance from an integer where the rules put it (0 for integers; infinite for an input flag without one).
   std::vector<char> intlike(static_cast<size_t>(n), 0);
+  std::vector<double> dist(static_cast<size_t>(n), kInf);
   for (Index j = 0; j < n; ++j) {
     if (p.is_int[j]) {
-      intlike[j] = 1;
+      intlike[j] = 1, dist[j] = 0.0;
     } else if (p.is_implied_int(j)) {
-      intlike[j] = impl[j] = 1;
-    } else if (p.col_lb[j] == p.col_ub[j] && integral(p.col_lb[j])) {
-      intlike[j] = 1;
+      intlike[j] = impl[j] = 1, dist[j] = p.implied_frac_of(j);
+    } else if (p.col_lb[j] == p.col_ub[j] && integral(p.col_lb[j], std::numeric_limits<double>::infinity())) {
+      // Its fraction would be multiplied by the ratios, which are not known here: only an integer up to round-off.
+      intlike[j] = 1, dist[j] = 0.0;
     }
   }
   std::vector<Index> nonint(static_cast<size_t>(m), 0);
@@ -42,6 +65,10 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
   std::vector<char> row_done(static_cast<size_t>(m), 0);
   // One-sided rule: the row's ratios are integral and its lower / upper side is an integral multiple of a_j.
   std::vector<char> row_lo(static_cast<size_t>(m), 0), row_hi(static_cast<size_t>(m), 0);
+  // row_dist: where the row puts x_j (a side, the others integer-like), a bound on its distance from an integer:
+  // the side's fraction, each ratio's fraction times its column's range, and each integral ratio times its
+  // column's own distance (an implied integer found before is only near an integer).
+  std::vector<double> row_dist(static_cast<size_t>(fracs ? m : 0), kInf);
   auto eval_row = [&](Index i) {
     row_done[i] = 1;
     Index j = -1;
@@ -51,15 +78,22 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
     }
     if (j < 0 || aj == 0.0) return;
     bool ratios = true;
+    double d = 0.0;
     for (Index k = R.begin(i); k < R.end(i) && ratios; ++k) {
-      if (R.index[k] != j) ratios = integral(R.value[k] / aj);
+      const Index c = R.index[k];
+      if (c == j) continue;
+      const double r = R.value[k] / aj, f = frac(r, col_range(p, c));
+      ratios = f <= 1e-9;
+      d += f + (std::round(r) == 0.0 ? 0.0 : std::abs(std::round(r)) * dist[c]);
     }
     if (!ratios) return;
     const double lo = p.row_lb[i], hi = p.row_ub[i];
-    const bool lo_ok = !std::isfinite(lo) || integral(lo / aj), hi_ok = !std::isfinite(hi) || integral(hi / aj);
+    const double lo_f = std::isfinite(lo) ? frac(lo / aj) : 0.0, hi_f = std::isfinite(hi) ? frac(hi / aj) : 0.0;
+    const bool lo_ok = lo_f <= 1e-9, hi_ok = hi_f <= 1e-9;
     row_eq[i] = lo == hi && std::isfinite(lo) && lo_ok;
     row_dual[i] = lo_ok && hi_ok;
     row_lo[i] = lo_ok, row_hi[i] = hi_ok;
+    if (fracs) row_dist[i] = d + std::max(lo_ok ? lo_f : 0.0, hi_ok ? hi_f : 0.0);
   };
   auto bound_ok = [&](double b) { return !std::isfinite(b) || std::abs(b - std::round(b)) <= bound_tol; };
   // Worklist of columns to (re)check: initially every non-intlike column; a column is queued again when
@@ -84,6 +118,11 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
     bool down = one && dual && p.cost[j] >= 0.0 && bound_ok(p.col_lb[j]);
     bool up = one && dual && p.cost[j] <= 0.0 && bound_ok(p.col_ub[j]);
     bool stop_down = std::isfinite(p.col_lb[j]), stop_up = std::isfinite(p.col_ub[j]);
+    // Distance bounds of the point each rule puts x_j at: an equation's (the closest), any side or bound
+    // (dual), a side bounding it from below or its lower bound (down), likewise upwards.
+    auto bound_frac = [](double b) { return std::isfinite(b) ? std::abs(b - std::round(b)) : 0.0; };
+    double d_primal = kInf, d_dual = std::max(bound_frac(p.col_lb[j]), bound_frac(p.col_ub[j]));
+    double d_down = bound_frac(p.col_lb[j]), d_up = bound_frac(p.col_ub[j]);
     for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
       const Index i = p.A.index[k];
       const double a = p.A.value[k];
@@ -105,10 +144,21 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
       dual_ok = dual_ok && row_dual[i];
       if (below) down = down && (a > 0.0 ? row_lo[i] : row_hi[i]);
       if (above) up = up && (a > 0.0 ? row_hi[i] : row_lo[i]);
+      if (fracs) {
+        if (row_eq[i]) d_primal = std::min(d_primal, row_dist[i]);
+        d_dual = std::max(d_dual, row_dist[i]);
+        if (below) d_down = std::max(d_down, row_dist[i]);
+        if (above) d_up = std::max(d_up, row_dist[i]);
+      }
     }
     const bool one_ok = (down && stop_down) || (up && stop_up);
     if (!primal && !dual_ok && !one_ok) continue;
     intlike[j] = impl[j] = 1;
+    if (primal) {
+      dist[j] = d_primal;
+    } else {
+      dist[j] = std::min({dual_ok ? d_dual : kInf, down && stop_down ? d_down : kInf, up && stop_up ? d_up : kInf});
+    }
     ++(primal ? n_primal : n_dual);
     for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
       const Index i = p.A.index[k];
@@ -120,11 +170,17 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
     }
   }
   if (stats) stats->primal += n_primal, stats->dual += n_dual;
+  if (fracs) {
+    for (Index j = 0; j < n; ++j) {
+      if (intlike[j]) (*fracs)[j] = dist[j];
+    }
+  }
   return impl;
 }
 
 Index mark_implied_integers(MipProblem& p, bool dual, ImpliedIntStats* stats) {
-  std::vector<char> impl = detect_implied_integers(p, dual, 1e-6, stats);
+  std::vector<double> fracs;
+  std::vector<char> impl = detect_implied_integers(p, dual, 1e-6, stats, -1, &fracs);
   Index cnt = 0;
   for (Index j = 0; j < p.num_cols(); ++j) {
     if (!impl[j]) continue;
@@ -140,6 +196,7 @@ Index mark_implied_integers(MipProblem& p, bool dual, ImpliedIntStats* stats) {
     ++cnt;
   }
   p.implied_int = cnt > 0 ? std::move(impl) : std::vector<char>{};
+  p.implied_frac = cnt > 0 ? std::move(fracs) : std::vector<double>{};
   return cnt;
 }
 

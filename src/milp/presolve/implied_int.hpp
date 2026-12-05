@@ -32,12 +32,20 @@ struct ImpliedIntStats {
 // to the first such side, an integer, without leaving a row or worsening the objective; the sides bounding it
 // from above put no condition (net12: z >= b1 + b2 + b3 - 1 with z in capacity rows next to other z).
 // Likewise upwards for cost <= 0.
+// fracs (optional): per column, a bound on its distance from an integer at the point the rules put it, given
+// integral integers: 0 for integer and integrally fixed columns; for a flagged column the fractions the
+// detection lets through (sides / a_j; each ratio's fraction times its column's range; each integral ratio times
+// an earlier implied integer's own bound; a bound's fraction for the dual rules); an input flag's
+// p.implied_frac; infinite for the other columns. Flagged columns' costs times these bound the objective's
+// distance from an integer.
 std::vector<char> detect_implied_integers(const MipProblem& p, bool dual = true, double bound_tol = 1e-9,
-                                          ImpliedIntStats* stats = nullptr, int one_sided = -1);
+                                          ImpliedIntStats* stats = nullptr, int one_sided = -1,
+                                          std::vector<double>* fracs = nullptr);
 
 // Detects implied integers of p (keeping its existing flags), rounds their finite bounds to integers
 // (snapping bounds within 1e-6 of an integer; a flag whose rounded bounds would cross is dropped)
-// and stores the flags in p.implied_int. Returns the number of flagged columns.
+// and stores the flags in p.implied_int and their distance bounds (fracs above) in p.implied_frac.
+// Returns the number of flagged columns.
 Index mark_implied_integers(MipProblem& p, bool dual = true, ImpliedIntStats* stats = nullptr);
 
 }  // namespace milp

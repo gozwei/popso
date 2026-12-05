@@ -954,8 +954,17 @@ bool MirSeparator::try_knapsack(Cut* cut, double b0) {
   kw_.clear(), kz_.clear(), kj_.clear(), kcomp_.clear();
   for (Index j : inz_) {
     const double a = icoef_[j];
-    if (std::abs(a) <= 1e-9) continue;
+    if (a == 0.0) continue;
     const double l = p.col_lb[j], u = p.col_ub[j];
+    if (std::abs(a) <= 1e-9) {
+      // Left out of the knapsack at the bound that relaxes the row, like the general integers below. Dropped without
+      // it, -1e-9 z with z up to 1e9 took a whole unit off the capacity: the cover cut cut off the optimum (T-0109's
+      // aggcov2: -1 against -1.9 without presolve, default settings; since v0.5.0; T-0101).
+      const double bound = a > 0 ? l : u;
+      if (!is_finite(bound)) return false;
+      b -= a * bound;
+      continue;
+    }
     if (l == u) {
       b -= a * l;
       continue;

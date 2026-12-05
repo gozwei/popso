@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <numeric>
 
 #include "milp/cuts/cut.hpp"
@@ -41,7 +42,20 @@ constexpr size_t kMaxCombination = 100;  // row sides per cut
 constexpr size_t kMaxCutsPerCall = 1000;   // the lightest combinations are kept
 constexpr size_t kMaxCombinations = 20000;
 
-bool integral(double v) { return std::abs(v - std::round(v)) <= 1e-9 * std::max(1.0, std::abs(v)); }
+// Within rounding error of an integer, for a value that multiplies a column whose values reach `range` in magnitude
+// (1 for a side): a row side accepted here keeps round(v) for its coefficients and its side, and a coefficient's
+// fraction counts times its column's value, so the fraction times the range must stay at 1e-9. A fraction of a few
+// ulp of v is the arithmetic's own round-off (scaling, s x a), at the level of evaluating the term at all, and passes
+// at any range. A relative 1e-9 took 99999.99995 as 1e5 and 1.9999999985 as 2: 2 x1 + 2 x2 + 2 x6 + 1.9999999985 x3
+// - 2 x4 = 3 halved to x1 + x2 + x6 + x3 - x4 <= 1, which cuts off x3 = x4 = 2e9, x1 + x2 + x6 = 3 (T-0106's
+// zerohalf2 at coefficient 2; since v0.5.0, not seen to change an answer; T-0101).
+bool integral(double v, double range = 1.0) {
+  const double f = std::abs(v - std::round(v));
+  return f <= 4.0 * std::numeric_limits<double>::epsilon() * std::abs(v) || f * std::max(1.0, range) <= 1e-9;
+}
+
+// The largest magnitude column j takes (infinite when a bound is).
+double col_range(const MipProblem& p, Index j) { return std::max(std::abs(p.col_lb[j]), std::abs(p.col_ub[j])); }
 
 // A row side as  sum scale * sign * a_ij x_j <= rhs  (continuous columns replaced by bounds).
 struct RowSide {
@@ -105,7 +119,7 @@ void ZeroHalfSeparator::build(const MipProblem& p) {
           const Index j = R_.index[k];
           if (!intcol(p, j)) continue;
           const double v = s * R_.value[k];
-          good = integral(v) && std::abs(v) <= kMaxInt;
+          good = integral(v, col_range(p, j)) && std::abs(v) <= kMaxInt;
         }
         if (good) {
           sides_.push_back({i, sign, static_cast<double>(s), std::round(s * rhs)});
@@ -185,7 +199,7 @@ void ZeroHalfSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) 
           for (Index k = rb; k < re && good; ++k) {
             if (!intcol(p, At.index[k])) continue;
             const double v = sc * At.value[k] * us;
-            good = integral(v) && std::abs(v) <= kMaxInt;
+            good = integral(v, col_range(p, At.index[k])) && std::abs(v) <= kMaxInt;
           }
           if (!good) continue;
           for (Index k = rb; k < re; ++k) {

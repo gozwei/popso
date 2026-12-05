@@ -2,6 +2,7 @@
 // Internal MIP representation used by the search: always minimization,
 // integer bounds already rounded.
 
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -85,6 +86,16 @@ struct MipProblem {
   std::vector<char> implied_int;
   bool is_implied_int(Index j) const {
     return static_cast<size_t>(j) < implied_int.size() && implied_int[static_cast<size_t>(j)] != 0;
+  }
+  // Beside implied_int (same size, or empty): a bound on each flagged column's distance from an integer at the
+  // point the rules describe (the data's fractions that the detection lets through, times the values they
+  // multiply, carried through chains of implied integers; 0 for exactly integral data). The search takes the
+  // objective as integral only if the costs times these stay at its prune tolerance. A flag without one counts
+  // as infinitely far.
+  std::vector<double> implied_frac;
+  double implied_frac_of(Index j) const {
+    return static_cast<size_t>(j) < implied_frac.size() ? implied_frac[static_cast<size_t>(j)]
+                                                        : std::numeric_limits<double>::infinity();
   }
   double offset = 0.0;  // added to cost^T x
   double display_sense = 1.0;  // -1 if the user model maximizes (for logging only)

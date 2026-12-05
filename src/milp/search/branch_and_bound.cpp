@@ -564,17 +564,29 @@ class Search : public BasisOwner {
     threads_ = params.threads > 0 ? params.threads : static_cast<int>(std::thread::hardware_concurrency());
     threads_ = std::max(1, threads_);
     // Objective is integral if only integer (or implied integer) variables with integer costs contribute.
+    // An implied integer is only near an integer (implied_int.hpp: fracs), and the prune threshold and the gap
+    // test below trust the objective's integrality to 1e-6: the costs times those distances must stay there
+    // (T-0109's objint4 and the pre-review's objint7: x = 0.9999999995 y with cost 1e6 closed the gap at 1
+    // against the optimum 0.9995; since v0.5.0, default settings).
     obj_integral_ = true;
-    std::vector<Index> cont_costs;
+    std::vector<Index> cont_costs, flagged;
     for (Index j = 0; j < p.num_cols() && obj_integral_; ++j) {
       if (p.cost[j] == 0.0) continue;
       obj_integral_ = p.cost[j] == std::round(p.cost[j]);
-      if (!p.is_int[j] && !p.is_implied_int(j)) cont_costs.push_back(j);
+      if (!p.is_int[j]) (p.is_implied_int(j) ? flagged : cont_costs).push_back(j);
     }
+    double obj_dist = 0.0;
+    for (Index j : flagged) obj_dist += std::abs(p.cost[j]) * p.implied_frac_of(j);
     if (obj_integral_ && !cont_costs.empty()) {
       // Not flagged by presolve (e.g. --no-presolve): detect here (presolve/implied_int.hpp).
-      const std::vector<char> impl = detect_implied_integers(p);
+      std::vector<double> fracs;
+      const std::vector<char> impl = detect_implied_integers(p, true, 1e-9, nullptr, -1, &fracs);
       for (Index j : cont_costs) obj_integral_ = obj_integral_ && impl[j];
+      for (Index j : cont_costs) obj_dist += std::abs(p.cost[j]) * fracs[j];
+    }
+    if (obj_integral_ && !(obj_dist <= 1e-6)) {
+      obj_integral_ = false;
+      log_.log(2, "Objective not taken as integral: costs times implied integers' distance reach %.3g\n", obj_dist);
     }
     zero_obj_ = true;
     for (Index j = 0; j < p.num_cols() && zero_obj_; ++j) zero_obj_ = p.cost[j] == 0.0;

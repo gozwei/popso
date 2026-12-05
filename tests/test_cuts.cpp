@@ -820,6 +820,58 @@ TEST(cuts_zerohalf_random_validity) {
   CHECK_EQ(ninvalid, 0);
 }
 
+TEST(cuts_zerohalf_near_integral_coefficient) {
+  // min -x1 - x2 - x6  s.t.  2 x1 + 2 x2 + 2 x6 + 99999.99995 x3 - 1e5 x4 = 3, x1, x2, x6 in [0, 3], x3, x4 in
+  // [0, 60000], all integer. The equation's coefficient 99999.99995 is 5e-5 off an integer: a relative integrality
+  // test took it as 1e5, and halving gave x1 + x2 + x6 + 5e4 x3 - 5e4 x4 <= 1, which cuts off both feasible points
+  // x3 = x4 = 20000, x1 + x2 + x6 = 2 and x3 = x4 = 60000, x1 + x2 + x6 = 3 (T-0106's zerohalf2; T-0101). Likewise
+  // 1.9999999985 x3 - 2 x4 with x3, x4 up to 2e9: the fraction 1.5e-9 is 3 units of the row there. Since v0.5.0;
+  // no model was seen to give a wrong answer from it. A coefficient now counts as integral only if its fraction times
+  // its column's range is at most 1e-9 (or a few ulp). With the coefficient exactly integral (f = 0) the row is
+  // all even with an odd side, the model has no integer point, and zero-half still finds its cut for 2 x3 - 2 x4
+  // (for 1e5 x3 - 1e5 x4 the cut's efficacy is too small to keep: 0.5 against a norm of 7e4).
+  for (const double big : {1e5, 2.0}) {
+    auto separate = [&](double f) {
+      ModelBuilder b;
+      const Index row = b.add_row("e", 3.0, 3.0);
+      for (int j = 0; j < 3; ++j) b.add_coef(row, b.add_col("x" + std::to_string(j), -1.0, 0, 3, VarType::Integer), 2.0);
+      const double ub = big == 2.0 ? 2e9 : 60000;
+      b.add_coef(row, b.add_col("x3", 0.0, 0, ub, VarType::Integer), big - f);
+      b.add_coef(row, b.add_col("x4", 0.0, 0, ub, VarType::Integer), -big);
+      MipProblem p = make_problem(b.build());
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      Logger log(0);
+      Timer timer;
+      std::vector<Cut> found;
+      cut_loop(p, lp, only_zerohalf(), log, timer, kInf, &found);
+      return found;
+    };
+    const std::vector<Cut> exact = separate(0.0);
+    std::printf("  zerohalf integral coefficient %g: %zu cuts\n", big, exact.size());
+    if (big == 2.0) CHECK(!exact.empty());
+    const std::vector<Cut> cuts = separate(big == 2.0 ? 1.5e-9 : 5e-5);
+    const std::vector<std::vector<double>> points =
+        big == 2.0 ? std::vector<std::vector<double>>{{3, 0, 0, 2e9, 2e9}, {1, 1, 1, 2e9, 2e9},
+                                                      {2, 0, 0, 666666667, 666666667}, {3, 3, 3, 666666667, 666666674}}
+                   : std::vector<std::vector<double>>{{2, 0, 0, 20000, 20000}, {1, 1, 0, 20000, 20000},
+                                                      {3, 0, 0, 60000, 60000}, {1, 1, 1, 60000, 60000}};
+    std::printf("  zerohalf near-integral coefficient %g: %zu cuts\n", big, cuts.size());
+    for (const std::vector<double>& x : points) {
+      for (const Cut& c : cuts) {
+        double lhs = 0.0;
+        for (size_t k = 0; k < c.idx.size(); ++k) lhs += c.val[k] * x[c.idx[k]];
+        if (lhs > c.rhs + 1e-6) {
+          std::printf("   cut:");
+          for (size_t k = 0; k < c.idx.size(); ++k) std::printf(" %+g x%d", c.val[k], c.idx[k]);
+          std::printf(" <= %g cuts off a feasible point (%g)\n", c.rhs, lhs);
+        }
+        CHECK(lhs <= c.rhs + 1e-6 * std::max(1.0, std::abs(c.rhs)));
+      }
+    }
+  }
+}
+
 TEST(cuts_random_validity_fixed_charge_network) {
   std::mt19937 rng(57);
   int ncuts = 0, ninvalid = 0;
@@ -1412,6 +1464,57 @@ TEST(cuts_aggregated_knapsack_cover) {
     CHECK(cut_max_violation(p, c) <= 1e-9);
   }
   CHECK(aggcover);
+}
+
+TEST(cuts_aggregated_knapsack_cover_tiny_coefficient) {
+  // min -b1 - b2 + 0.1 w  s.t.  b1 + b2 - 1e-9 z <= 1.6, z <= 1e9 w, z integer in [0, 1e9]: the optimum is
+  // b1 = b2 = w = 1, z = 1e9 (-1.9). The aggregated knapsack dropped -1e-9 z without moving the capacity by its bound
+  // (a whole unit at 1e9): b1 + b2 <= 1.6 gave the cover b1 + b2 <= 1, which cuts the optimum off (T-0109's aggcov1;
+  // since v0.5.0). aggcov2 ties w to a market split, so that only the search can find the optimum: without presolve,
+  // default settings, -1 (T-0101).
+  for (const bool split : {false, true}) {
+    ModelBuilder b;
+    const Index b1 = b.add_col("b1", -1.0, 0, 1, VarType::Binary), b2 = b.add_col("b2", -1.0, 0, 1, VarType::Binary);
+    const Index w = b.add_col("w", 0.1, 0, 1, VarType::Binary), z = b.add_col("z", 0.0, 0, 1e9, VarType::Integer);
+    const Index r = b.add_row("r", -kInf, 1.6), v = b.add_row("v", -kInf, 0.0);
+    b.add_coef(r, b1, 1.0), b.add_coef(r, b2, 1.0), b.add_coef(r, z, -1e-9);
+    b.add_coef(v, z, 1.0), b.add_coef(v, w, -1e9);
+    if (!split) {
+      MipProblem p = make_problem(b.build());
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      Logger log(0);
+      Timer timer;
+      std::vector<Cut> cuts;
+      cut_loop(p, lp, only(false, false, true), log, timer, kInf, &cuts);
+      const std::vector<double> opt = {1, 1, 1, 1e9};
+      for (const Cut& c : cuts) {
+        double lhs = 0.0;
+        for (size_t k = 0; k < c.idx.size(); ++k) lhs += c.val[k] * opt[c.idx[k]];
+        if (!CHECK(lhs <= c.rhs + 1e-6)) std::fprintf(stderr, "  %s cut violated by the optimum (%g)\n", c.origin, lhs - c.rhs);
+      }
+      continue;
+    }
+    // T-0109's market split: sum_k m_k u_k = (590, 922, 837) w over 24 binaries (solutions exist, hard to find).
+    static const double m[24][3] = {{51, 25, 23}, {29, 38, 84}, {60, 90, 83}, {93, 90, 91}, {16, 84, 34}, {19, 17, 57},
+                                    {78, 83, 22}, {22, 84, 80}, {56, 60, 18}, {84, 16, 82}, {17, 38, 17}, {74, 15, 89},
+                                    {37, 81, 36}, {14, 27, 73}, {21, 47, 97}, {65, 63, 78}, {63, 28, 64}, {18, 79, 50},
+                                    {40, 25, 69}, {21, 83, 84}, {80, 49, 68}, {64, 81, 56}, {17, 97, 48}, {82, 33, 41}};
+    Index row[3];
+    for (int t = 0; t < 3; ++t) row[t] = b.add_row("m" + std::to_string(t), 0.0, 0.0);
+    b.add_coef(row[0], w, -590), b.add_coef(row[1], w, -922), b.add_coef(row[2], w, -837);
+    for (int k = 0; k < 24; ++k) {
+      const Index u = b.add_col("u" + std::to_string(k), 0.0, 0, 1, VarType::Binary);
+      for (int t = 0; t < 3; ++t) b.add_coef(row[t], u, m[k][t]);
+    }
+    SolverParams params;
+    params.verbosity = 0;
+    params.threads = 1;
+    params.presolve = false;
+    const SolveResult res = solve(b.build(), params);
+    CHECK(res.status == Status::Optimal);
+    CHECK_NEAR(res.objective, -1.9, 1e-6);
+  }
 }
 
 TEST(cuts_degenerate_bin_packing) {

@@ -520,6 +520,11 @@ class KktSolver {
       return v ? std::atoi(v) : 0;
     }();
     int force = env != 0 ? env : kkt;
+    // Testing: the k-th factorization after this analysis (1: the starting point's) fails before it starts, as one
+    // stopped in the normal equations' product does (MILP_DEBUG_IPM_FACTOR_FAIL=k; read per analysis).
+    const char* fail = std::getenv("MILP_DEBUG_IPM_FACTOR_FAIL");
+    debug_fail_at_ = fail ? std::atoi(fail) : 0;
+    factors_ = 0;
     if (qoff && qoff->nnz() > 0) force = 2;  // normal equations need a diagonal Hessian
     Timer t;
     const bool aug_ok = force != 1 && aug_.analyze(A, qoff, threads, stop, log);
@@ -557,6 +562,7 @@ class KktSolver {
   // the factorization's; 0 makes the regularization a preconditioner only, the directions then
   // satisfy A dx = r2 without the delta dy term).
   bool factor(const std::vector<double>& h_in, double delta, double refine_delta) {
+    if (debug_fail_at_ > 0 && ++factors_ == debug_fail_at_) return false;
     const std::vector<double>* hp = &h_in;
     if (!qdiag_.empty()) {
       hq_ = h_in;
@@ -607,6 +613,7 @@ class KktSolver {
   NormalEquations ne_;
   AugmentedSystem aug_;
   std::vector<double> theta_, rhs_, qdiag_, hq_;
+  int debug_fail_at_ = 0, factors_ = 0;  // MILP_DEBUG_IPM_FACTOR_FAIL
 };
 
 class Ipm {
@@ -622,7 +629,7 @@ class Ipm {
  private:
   bool build();  // standard form; false if trivially infeasible
   void scale();
-  void starting_point();
+  bool starting_point();  // false if its factorization failed
   void residuals();
   // Newton direction for complementarity right-hand sides cl, cu; with_res: include the
   // primal/dual/bound residuals (predictor, corrector) or not (centrality correctors).
@@ -905,7 +912,10 @@ void Ipm::step_lengths(const std::vector<double>& dxl, const std::vector<double>
   *ad = b;
 }
 
-void Ipm::starting_point() {
+// The solves need the factorization: one stopped part-way may not even have allocated the factor (the normal
+// equations' product polls the stop flag before the Cholesky factorization starts, and the analysis frees the
+// factor's storage).
+bool Ipm::starting_point() {
   x_.assign(static_cast<size_t>(n_), 0.0);
   xl_.assign(static_cast<size_t>(n_), 0.0);
   xu_.assign(static_cast<size_t>(n_), 0.0);
@@ -914,7 +924,7 @@ void Ipm::starting_point() {
   y_.assign(static_cast<size_t>(m_), 0.0);
   // x = A^T (A A^T)^-1 b (least norm), y = (A A^T)^-1 A c, z = c - A^T y.
   std::vector<double> h(static_cast<size_t>(n_), 1.0);
-  kkt_.factor(h, reg_d_, reg_d_);
+  if (!kkt_.factor(h, reg_d_, reg_d_)) return false;
   std::vector<double> zero_n(static_cast<size_t>(n_), 0.0), dy, dx;
   kkt_.solve(zero_n, b_, dx, dy);  // dx = A^T (A A^T)^-1 b
   x_ = dx;
@@ -945,7 +955,7 @@ void Ipm::starting_point() {
     if (has_l_[j]) minx = std::min(minx, xl_[j]), minz = std::min(minz, zl_[j]);
     if (has_u_[j]) minx = std::min(minx, xu_[j]), minz = std::min(minz, zu_[j]);
   }
-  if (nbounds_ == 0) return;
+  if (nbounds_ == 0) return true;
   const double dxs = std::max(-1.5 * minx, 0.0), dzs = std::max(-1.5 * minz, 0.0);
   double sx = 0.0, sz = 0.0, xz = 0.0;
   for (Index j = 0; j < n_; ++j) {
@@ -968,6 +978,7 @@ void Ipm::starting_point() {
     if (has_l_[j]) xl_[j] = std::max(xl_[j] + ex, 1e-8), zl_[j] = std::max(zl_[j] + ez, 1e-8);
     if (has_u_[j]) xu_[j] = std::max(xu_[j] + ex, 1e-8), zu_[j] = std::max(zu_[j] + ez, 1e-8);
   }
+  return true;
 }
 
 IpmResult Ipm::run() {
@@ -1017,7 +1028,13 @@ IpmResult Ipm::run() {
     reg_p_ = std::max(reg_p_, kAugmentedReg);
     reg_d_ = std::max(reg_d_, kAugmentedReg);
   }
-  starting_point();
+  if (!starting_point()) {
+    // As a failed factorization in the iterations. A MIP's concurrent root: the dual simplex finished during the
+    // normal equations' first product, and the solves read the factor that was never computed (SIGSEGV, T-0117).
+    res.status = (opt_.stop && opt_.stop->load()) || interrupted_or_expired() ? IpmStatus::TimeLimit : IpmStatus::NumericalError;
+    finish(res);
+    return res;
+  }
 
   const double bnorm = std::max(inf_norm(b_), [&] {
     double v = 0.0;

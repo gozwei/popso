@@ -16,6 +16,7 @@
 #include "milp/presolve/implied_int.hpp"
 #include "milp/presolve/presolve.hpp"
 #include "milp/presolve/probing.hpp"
+#include "milp/search/branch_and_bound.hpp"
 #include "milp/search/obj_cliques.hpp"
 #include "milp/solver/postsolve.hpp"
 #include "milp/solver/solver.hpp"
@@ -1719,6 +1720,335 @@ TEST(presolve_random_implied_integer_models) {
 
 namespace {
 
+// T-0109's market split: sum_k m_k u_k = (590, 922, 837) t over 24 binaries u. It has solutions at t = 1, hard
+// to find, which keeps the heuristics from closing the root before the search's own rules decide.
+void add_market_split(ModelBuilder& mb, Index t) {
+  static const double m[24][3] = {{51, 25, 23}, {29, 38, 84}, {60, 90, 83}, {93, 90, 91}, {16, 84, 34}, {19, 17, 57},
+                                  {78, 83, 22}, {22, 84, 80}, {56, 60, 18}, {84, 16, 82}, {17, 38, 17}, {74, 15, 89},
+                                  {37, 81, 36}, {14, 27, 73}, {21, 47, 97}, {65, 63, 78}, {63, 28, 64}, {18, 79, 50},
+                                  {40, 25, 69}, {21, 83, 84}, {80, 49, 68}, {64, 81, 56}, {17, 97, 48}, {82, 33, 41}};
+  Index row[3];
+  for (int r = 0; r < 3; ++r) row[r] = mb.add_row("m" + std::to_string(r), 0.0, 0.0);
+  mb.add_coef(row[0], t, -590), mb.add_coef(row[1], t, -922), mb.add_coef(row[2], t, -837);
+  for (int k = 0; k < 24; ++k) {
+    const Index u = mb.add_col("u" + std::to_string(k), 0.0, 0, 1, VarType::Binary);
+    for (int r = 0; r < 3; ++r) mb.add_coef(row[r], u, m[k][r]);
+  }
+}
+
+// Default settings give the optimum `opt`; with presolved_point, the presolved problem alone (no fallback) gives the
+// answer without presolve under the option mixes of compare_with_presolve, at a point within the scaled violation
+// tolerance.
+void check_same_answer(const Model& m, double opt, const char* name, bool presolved_point = true) {
+  SolverParams params;
+  params.verbosity = 0;
+  params.threads = 1;
+  const SolveResult res = solve(m, params);
+  CHECK(res.status == Status::Optimal);
+  if (!CHECK_NEAR(res.objective, opt, 1e-6)) std::fprintf(stderr, "  %s\n", name);
+  if (!presolved_point) return;
+  for (int it = 0; it < 4; ++it) CHECK(compare_with_presolve(m, it) == Status::Optimal);
+}
+
+}  // namespace
+
+TEST(implied_integers_fraction_times_range) {
+  // A column is implied integer only if its row's ratios and side / a_j are integral up to 1e-9 times the range of
+  // the column each multiplies (1 for the side), or within a few ulp. A relative 1e-9 let all three through.
+  SolverParams params;
+  params.verbosity = 0;
+  params.threads = 1;
+  // Seed 5, case 3751 of the directed test below: link's side / a_z is -196273682.16 or -195527064.16 (with v), a
+  // fraction of 0.16 at 2e8. z became integral, its bounds were rounded inward past both values, and the optimum
+  // (199.77) was cut off: 219.28. Default settings, since v0.5.0.
+  const Model c3751 = read_mps_string(
+      "NAME\n"
+      "ROWS\n"
+      " N  OBJ\n"
+      " E  link\n"
+      " L  qup\n"
+      " G  qlo\n"
+      " L  big\n"
+      " G  cover\n"
+      "COLUMNS\n"
+      "    z  OBJ  -4.280682707638429e-10\n"
+      "    z  link  -0.014469075056403583\n"
+      "    z  big  -0.036677391586834335\n"
+      "    MARKER0  'MARKER'  'INTORG'\n"
+      "    v  OBJ  51.75345359387526\n"
+      "    v  link  5536.572679542933\n"
+      "    v  qup  -640637.7025964514\n"
+      "    v  qlo  -640637.7025964514\n"
+      "    b  OBJ  147.93653243920062\n"
+      "    b  big  1994.0345331468263\n"
+      "    b  cover  1\n"
+      "    w  OBJ  219.1987896990575\n"
+      "    w  cover  1\n"
+      "    MARKER1  'MARKER'  'INTEND'\n"
+      "    q  link  0.00822040161503408\n"
+      "    q  qup  1\n"
+      "    q  qlo  1\n"
+      "RHS\n"
+      "    RHS  link  2839898.638733845\n"
+      "    RHS  big  7198806.705054458\n"
+      "    RHS  cover  1\n"
+      "BOUNDS\n"
+      " LO BND  z  -196273701.3052917\n"
+      " UP BND  z  -195527063.68723884\n"
+      " BV BND  v\n"
+      " BV BND  b\n"
+      " BV BND  w\n"
+      " UP BND  q  640637.7025964514\n"
+      "ENDATA\n");
+  SolveResult res = solve(c3751, params);
+  CHECK(res.status == Status::Optimal);
+  CHECK_NEAR(res.objective, 199.773685, 1e-6);
+  for (int it = 0; it < 4; ++it) CHECK(compare_with_presolve(c3751, it) == Status::Optimal);
+  // T-0109's objint4: x = 999999.9995 y1, a ratio 5e-4 off an integer at 1e6. Without presolve the search took the
+  // objective x - 999999 y1 + z as integral and closed the gap at 1 against the optimum 0.9995 (y1 = 1).
+  // objint5: x = 1.0000000005 y, a fraction of 5e-10 (an absolute 1e-9 takes it), but y reaches 1e9: x = 1e9 + 0.5
+  // at the optimum y = 1e9 (0.5); presolve made x integral and gave 1.
+  for (const bool range : {false, true}) {
+    ModelBuilder mb;
+    const Index e = mb.add_row("e", 0.0, 0.0), c = mb.add_row("c", range ? 1e9 : 1.0, kInf);
+    const Index x = mb.add_col("x", 1.0, 0, range ? 2e9 : 1e9);
+    const Index y = mb.add_col("y", range ? -1.0 : -999999.0, 0, range ? 1e9 : 1.0, VarType::Integer);
+    const Index z = mb.add_col("z", 1.0, 0, 1, VarType::Binary);
+    mb.add_coef(e, x, 1.0), mb.add_coef(e, y, range ? -1.0000000005 : -999999.9995);
+    mb.add_coef(c, y, 1.0), mb.add_coef(c, z, range ? 1e9 : 1.0);
+    if (!range) add_market_split(mb, y);
+    const Model m = mb.build();
+    const double opt = range ? 0.5 : 0.9995;
+    for (const bool pre : {false, true}) {
+      params.presolve = pre;
+      res = solve(m, params);
+      CHECK(res.status == Status::Optimal);
+      if (!CHECK_NEAR(res.objective, opt, 1e-6)) std::fprintf(stderr, "  objint%d, presolve %d\n", 4 + range, pre);
+    }
+    params.presolve = true;
+    for (int it = 0; it < 4; ++it) CHECK(compare_with_presolve(m, it) == Status::Optimal);
+  }
+}
+
+TEST(objective_integrality_costs_times_implied_fraction) {
+  // An implied integer is only near an integer (5e-10 here, which the detection lets through), and its cost
+  // multiplies that: the search must not take the objective as integral when the costs times the distances exceed
+  // its prune tolerance. objint7 (the pre-review of T-0101): x = 0.9999999995 y1 with cost 1e6, y1 cost -999999:
+  // the optimum 0.9995 (y1 = 1) is not an integer, and the search closed the gap at 1 (z = 1). chain: x = 1000 x1,
+  // x1 = 0.9999999995 y1, cost 1000 on x: x1's distance times the ratio 1000 is x's (the same objective).
+  // Since v0.5.0, default settings without presolve; with presolve whenever x survives it.
+  for (const bool chain : {false, true}) {
+    ModelBuilder mb;
+    const Index e = mb.add_row("e", 0.0, 0.0), c = mb.add_row("c", 1.0, kInf);
+    const Index x = mb.add_col("x", chain ? 1000.0 : 1e6, 0, chain ? 1000.0 : 1.0);
+    const Index y = mb.add_col("y1", -999999.0, 0, 1, VarType::Binary);
+    const Index z = mb.add_col("z", 1.0, 0, 1, VarType::Binary);
+    if (chain) {
+      const Index e1 = mb.add_row("e1", 0.0, 0.0);
+      const Index x1 = mb.add_col("x1", 0.0, 0, 1);
+      mb.add_coef(e, x, 1.0), mb.add_coef(e, x1, -1000.0);
+      mb.add_coef(e1, x1, 1.0), mb.add_coef(e1, y, -0.9999999995);
+    } else {
+      mb.add_coef(e, x, 1.0), mb.add_coef(e, y, -0.9999999995);
+    }
+    mb.add_coef(c, y, 1.0), mb.add_coef(c, z, 1.0);
+    add_market_split(mb, y);
+    const Model m = mb.build();
+    const char* name = chain ? "chain" : "objint7";
+    SolverParams params;
+    params.verbosity = 0;
+    params.threads = 1;
+    for (const bool pre : {false, true}) {
+      params.presolve = pre;
+      const SolveResult res = solve(m, params);
+      CHECK(res.status == Status::Optimal);
+      if (!CHECK_NEAR(res.objective, 0.9995, 1e-6)) std::fprintf(stderr, "  %s, presolve %d\n", name, pre);
+    }
+    // Presolve without the steps that remove x (as MILP_PRESOLVE_OFF=aggregation,substitution,subst_implied): x
+    // stays, flagged implied integer, and the search takes presolve's flag with its distance.
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    PresolveOptions o;
+    o.aggregation = o.substitution = o.substitution_implied = false;
+    Presolver pr;
+    REQUIRE(pr.run(p, o, kQuiet) == PresolveStatus::Reduced);
+    const MipProblem& q = pr.reduced();
+    double flagged_cost = 0.0;
+    for (Index j = 0; j < q.num_cols(); ++j) flagged_cost += q.is_implied_int(j) ? std::abs(q.cost[j]) : 0.0;
+    CHECK(flagged_cost >= 1000.0);
+    params.presolve = false;
+    Timer timer;
+    const MipResult r = branch_and_bound(q, params, kQuiet, timer);
+    CHECK(r.status == Status::Optimal);
+    if (!CHECK_NEAR(r.objective, 0.9995, 1e-6)) std::fprintf(stderr, "  %s, presolved search\n", name);
+  }
+}
+
+TEST(presolve_forcing_row_absolute_slack) {
+  // A row is forcing only if its activity bound meets the side up to an absolute tolerance (at most the feasibility
+  // tolerance times the smallest |a|). r1: 0.01 b + y <= 1e8 + 0.05 with y >= 1e8 has a slack of 0.05, which
+  // b = 1 needs 0.01 of; a relative 1e-9 x 1e8 = 0.1 called the row forcing, fixed b = 0 and y = 1e8, and the
+  // optimum -999.04 (b = 1, y = 1e8 + 0.04, w = 0.96) became 1 (T-0106's forcing1; since v0.5.0, default settings).
+  // The presolved problem alone still drops r1 as redundant (its maximum activity exceeds the side by 0.01, within
+  // 1e-9 x 1e8): that use only relaxes, and the postsolve check re-solves without presolve. So only the default
+  // solve is compared here.
+  check_same_answer(read_mps_string("NAME forcing1\n"
+                                    "ROWS\n"
+                                    " N  OBJ\n"
+                                    " L  r1\n"
+                                    " G  r2\n"
+                                    "COLUMNS\n"
+                                    "    MARKER  'MARKER'  'INTORG'\n"
+                                    "    b  OBJ  -1000  r1  0.01\n"
+                                    "    MARKER  'MARKER'  'INTEND'\n"
+                                    "    y  r1  1  r2  1\n"
+                                    "    w  OBJ  1  r2  1\n"
+                                    "RHS\n"
+                                    "    RHS  r1  100000000.05  r2  100000001\n"
+                                    "BOUNDS\n"
+                                    " UP BND  b  1\n"
+                                    " LO BND  y  100000000\n"
+                                    " UP BND  y  200000000\n"
+                                    " UP BND  w  10\n"
+                                    "ENDATA\n"),
+                    -999.04, "forcing1", false);
+}
+
+TEST(presolve_sparsify_near_integral_coefficient) {
+  // Sparsify keeps round(v) of a combined coefficient only if its fraction times its column's range is at most 1e-9
+  // (or a few ulp). e + r gives y + 999999.9995 x3 - 1e6 x4 <= 0; a relative 1e-9 rounded it to y + 1e6 (x3 - x4) <= 0,
+  // which at x3 = x4 = 2000 (6000) cuts off y = 1 (3): T-0106's sparsify1 and sparsify2, presolve 0 against -1 and -3;
+  // since v0.6.0, default settings. sparsify4: the fraction 5e-10 (an absolute 1e-9 takes it) at x3, x4 ~ 6e9.
+  struct Case {
+    const char* name;
+    const char* a3;
+    const char* a4;
+    const char* lo;
+    const char* up;
+    double opt;
+  };
+  for (const Case& c : {Case{"sparsify1", "999999.9995", "-1000000", "0", "2000", -1.0},
+                        Case{"sparsify2", "999999.9995", "-1000000", "0", "6000", -3.0},
+                        Case{"sparsify4", "1.9999999995", "-2", "5999999990", "6000000000", -5.0}}) {
+    const std::string mps = std::string("NAME\n"
+                                        "ROWS\n"
+                                        " N  OBJ\n"
+                                        " E  e\n"
+                                        " L  r\n"
+                                        " L  q\n"
+                                        "COLUMNS\n"
+                                        "    MARKER  'MARKER'  'INTORG'\n"
+                                        "    x1  e  2  r  -2\n"
+                                        "    x1  q  1\n"
+                                        "    x2  e  2  r  -2\n"
+                                        "    x2  q  2\n"
+                                        "    x6  e  2  r  -2\n"
+                                        "    x6  q  3\n"
+                                        "    x3  e  ") +
+                            c.a3 + "\n    x4  e  " + c.a4 +
+                            "\n"
+                            "    y  OBJ  -1  r  1\n"
+                            "    MARKER  'MARKER'  'INTEND'\n"
+                            "RHS\n"
+                            "    RHS  e  3  r  -3\n"
+                            "    RHS  q  7\n"
+                            "BOUNDS\n"
+                            " UP BND  x1  3\n"
+                            " UP BND  x2  3\n"
+                            " UP BND  x6  3\n"
+                            " LO BND  x3  " + c.lo + "\n LO BND  x4  " + c.lo + "\n UP BND  x3  " + c.up +
+                            "\n UP BND  x4  " + c.up +
+                            "\n"
+                            " UP BND  y  5\n"
+                            "ENDATA\n";
+    check_same_answer(read_mps_string(mps), c.opt, c.name);
+  }
+}
+
+TEST(presolve_dual_bound_integer_rounds_outward) {
+  // An integer column's dual bound v is rounded outward up to an absolute 1e-9: ub = ceil(v - 1e-9). x (cost > 0)
+  // never needs more than v = 1e8 + 0.05 (r: x + y >= 1e8 + 0.05 at y = 0), so ub = 1e8 + 1; a relative 1e-9 (0.1 at
+  // 1e8) gave ub = 1e8, and the optimum 120.000001 (x = 1e8 + 1, y = 0.02) became 150.0000022 (T-0106's dualbound1;
+  // since v0.5.0, default settings).
+  check_same_answer(read_mps_string("NAME dualbound1\n"
+                                    "ROWS\n"
+                                    " N  OBJ\n"
+                                    " G  r\n"
+                                    " G  r2\n"
+                                    "COLUMNS\n"
+                                    "    MARKER  'MARKER'  'INTORG'\n"
+                                    "    x  OBJ  0.000001  r  1\n"
+                                    "    MARKER  'MARKER'  'INTEND'\n"
+                                    "    y  OBJ  1000  r  1\n"
+                                    "    y  r2  1\n"
+                                    "    z  OBJ  2000  r2  1\n"
+                                    "RHS\n"
+                                    "    RHS  r  100000000.05  r2  0.02\n"
+                                    "BOUNDS\n"
+                                    " UP BND  x  200000000\n"
+                                    " UP BND  y  1\n"
+                                    " UP BND  z  1\n"
+                                    "ENDATA\n"),
+                    120.000001, "dualbound1");
+}
+
+TEST(presolve_dominated_column_absolute_shortfall) {
+  // Dominated columns: a row counts as satisfied with x_k at its bound (down_free) only up to an absolute shortfall
+  // (at most the feasibility tolerance times |a_k|). r: xj + xk + w >= 1e8 + 0.05 with xj <= 1e8 is short by 0.05,
+  // which a relative 1e-9 x 1e8 ignored: xk fixed to 0, and the model (optimum 20.10000003) was declared
+  // INFEASIBLE (T-0106's domcol1; since v0.5.0, default settings).
+  check_same_answer(read_mps_string("NAME domcol1\n"
+                                    "ROWS\n"
+                                    " N  OBJ\n"
+                                    " G  r\n"
+                                    " G  r2\n"
+                                    "COLUMNS\n"
+                                    "    xj  OBJ  0.000000001  r  1\n"
+                                    "    xk  OBJ  0.000001  r  1\n"
+                                    "    w  OBJ  1000  r  1\n"
+                                    "    w  r2  1\n"
+                                    "    z  OBJ  2000  r2  1\n"
+                                    "RHS\n"
+                                    "    RHS  r  100000000.05  r2  0.02\n"
+                                    "BOUNDS\n"
+                                    " UP BND  xj  100000000\n"
+                                    " UP BND  xk  10\n"
+                                    " UP BND  w  1\n"
+                                    " UP BND  z  1\n"
+                                    "ENDATA\n"),
+                    20.10000003, "domcol1");
+}
+
+TEST(presolve_dual_aggregation_absolute_redundancy) {
+  // Dual aggregation takes a row as redundant at y = 1, x_j = 1 only if maxact + a <= b up to an absolute tolerance
+  // (at most the feasibility tolerance times the smallest |a|). r: 1000 xj - 1000 y + z + v <= 1e8 there has
+  // maxact 1e8 + 0.05 (z = 1e8, v = 0.05), which a relative 1e-9 x 1e8 called redundant: xj was aggregated with y,
+  // and the optimum -49.1 became -10.10000536 (T-0106's dualagg2; since v0.7.0, default settings).
+  check_same_answer(read_mps_string("NAME dualagg2\n"
+                                    "ROWS\n"
+                                    " N  OBJ\n"
+                                    " L  r\n"
+                                    "COLUMNS\n"
+                                    "    MARKER  'MARKER'  'INTORG'\n"
+                                    "    xj  OBJ  -0.000001  r  1000\n"
+                                    "    y  OBJ  1  r  -1000\n"
+                                    "    MARKER  'MARKER'  'INTEND'\n"
+                                    "    z  OBJ  -0.000000001  r  1\n"
+                                    "    v  OBJ  -1000  r  1\n"
+                                    "RHS\n"
+                                    "    RHS  r  100000000\n"
+                                    "BOUNDS\n"
+                                    " UP BND  xj  1\n"
+                                    " UP BND  y  1\n"
+                                    " LO BND  z  99999999.99\n"
+                                    " UP BND  z  100000000\n"
+                                    " UP BND  v  0.05\n"
+                                    "ENDATA\n"),
+                    -49.1, "dualagg2");
+}
+
+namespace {
+
 // Random pure-integer models small enough to enumerate (4-10 binaries, at most two integers in [0, 3]): set
 // packing / partitioning / covering rows, knapsacks, implications, big-M rows, cardinality rows and rows with
 // mixed signs; mostly one-sided (the rows probing lifts).
@@ -1993,6 +2323,289 @@ TEST(presolve_probing_equivalence_roundoff_regression) {
       " UP BND  x1  2\n"
       "ENDATA\n");
   CHECK(compare_with_presolve(m, 0) == Status::Optimal);
+}
+
+TEST(presolve_probing_equivalence_value_inside_domain) {
+  // A continuous column counts as pinned by a probe only on an exact point (zero width, or a few ulp), and its value
+  // is that point. Probing v = 1 leaves z in [-3000.0000191, -3000.0000188] (from the equation "link"); the value was
+  // rounded to -3000, 1.9e-5 outside, and "z = 7072.1459503 - 10072.1459503 v" substituted into "link" left
+  // 1.9e-5 v = 0: v fixed to 0, b with it (the row "big" needs z <= -2059 at b = 1), so the optimum b = v = 1
+  // (146.11) became w = 1 (237.22). Default settings; the reduced form of fuzz seed 10010003, case 9978 of the
+  // time-window models (below, with MILP_PRESOLVE_DUAL_EQ=1).
+  const Model small = read_mps_string(
+      "NAME\n"
+      "ROWS\n"
+      " N  OBJ\n"
+      " G  cover\n"
+      " G  big\n"
+      " E  link\n"
+      "COLUMNS\n"
+      "    z  big  -1\n"
+      "    z  link  1\n"
+      "    MARKER0  'MARKER'  'INTORG'\n"
+      "    b  OBJ  111.11\n"
+      "    b  cover  1\n"
+      "    b  big  -9131.26271765\n"
+      "    v  OBJ  35\n"
+      "    v  link  10072.1459694\n"
+      "    w  OBJ  237.22\n"
+      "    w  cover  1\n"
+      "    MARKER1  'MARKER'  'INTEND'\n"
+      "RHS\n"
+      "    RHS  cover  1\n"
+      "    RHS  big  -7072.1459574\n"
+      "    RHS  link  7072.1459503174992\n"
+      "BOUNDS\n"
+      " LO BND  z  -3000.0000191086233\n"
+      " UP BND  z  7072.14595739\n"
+      " BV BND  b\n"
+      " BV BND  v\n"
+      " BV BND  w\n"
+      "ENDATA\n");
+  SolverParams params;
+  params.verbosity = 0;
+  params.threads = 1;
+  SolveResult res = solve(small, params);
+  CHECK(res.status == Status::Optimal);
+  CHECK_NEAR(res.objective, 146.11, 1e-6);
+  for (int it = 0; it < 4; ++it) CHECK(compare_with_presolve(small, it) == Status::Optimal);
+  // The fuzz case: the dual equation step makes p8 an equation, parallel columns merge t3 and t4 into z = t3 - t4,
+  // and probing v9 meets the shape above (optimum 722.92, with the rounding 814.03).
+  const Model fuzz = read_mps_string(
+      "NAME\n"
+      "ROWS\n"
+      " N  OBJ\n"
+      " G  p0\n"
+      " G  p1\n"
+      " G  p2\n"
+      " G  p3\n"
+      " G  p4\n"
+      " G  p5\n"
+      " G  p6\n"
+      " G  p7\n"
+      " G  p8\n"
+      " G  o9\n"
+      " E  o10\n"
+      " G  o11\n"
+      " G  o12\n"
+      "COLUMNS\n"
+      "    t0  OBJ  0.002\n"
+      "    t0  p3  1\n"
+      "    t1  p0  -1\n"
+      "    t1  p1  -1\n"
+      "    t1  p2  -1\n"
+      "    t1  p4  1\n"
+      "    t1  p6  1\n"
+      "    t2  p0  1\n"
+      "    t2  p3  -1\n"
+      "    t2  p4  -1\n"
+      "    t2  p5  -1\n"
+      "    t2  p7  1\n"
+      "    t2  p8  1\n"
+      "    t3  p1  1\n"
+      "    t3  p5  1\n"
+      "    t3  p6  -1\n"
+      "    t3  p7  -1\n"
+      "    t4  p2  1\n"
+      "    t4  p8  -1\n"
+      "    MARKER0  'MARKER'  'INTORG'\n"
+      "    b1_2  OBJ  132.96\n"
+      "    b1_2  p0  -60000\n"
+      "    b1_2  o9  1\n"
+      "    b1_3  OBJ  202.22\n"
+      "    b1_3  p1  -60000\n"
+      "    b1_3  o9  1\n"
+      "    v2  OBJ  35\n"
+      "    v2  p1  13013\n"
+      "    b1_4  OBJ  111.11\n"
+      "    b1_4  p2  -60000\n"
+      "    b1_4  o9  1\n"
+      "    b2_0  OBJ  121.11\n"
+      "    b2_0  p3  -60000\n"
+      "    b2_0  o10  1\n"
+      "    b2_1  OBJ  250.74\n"
+      "    b2_1  p4  -60000\n"
+      "    b2_1  o10  1\n"
+      "    b2_3  OBJ  181.11\n"
+      "    b2_3  p5  -60000\n"
+      "    b2_3  o10  1\n"
+      "    b3_1  OBJ  112.96\n"
+      "    b3_1  p6  -60000\n"
+      "    b3_1  o11  1\n"
+      "    b3_2  OBJ  91.85\n"
+      "    b3_2  p7  -60000\n"
+      "    b3_2  o11  1\n"
+      "    b4_2  OBJ  270.74\n"
+      "    b4_2  p8  -60000\n"
+      "    b4_2  o12  1\n"
+      "    v9  OBJ  35\n"
+      "    v9  p8  13013\n"
+      "    MARKER1  'MARKER'  'INTEND'\n"
+      "RHS\n"
+      "    RHS  p0  -56983.4708099365\n"
+      "    RHS  p1  -58983.4708099365\n"
+      "    RHS  p2  -58957.4124298095\n"
+      "    RHS  p3  -53983.4708099365\n"
+      "    RHS  p4  -54996.5\n"
+      "    RHS  p5  -56957.4124298095\n"
+      "    RHS  p6  -58983.4708099365\n"
+      "    RHS  p7  -54983.4708099365\n"
+      "    RHS  p8  -55970.441619873\n"
+      "    RHS  o9  1\n"
+      "    RHS  o10  1\n"
+      "    RHS  o11  1\n"
+      "    RHS  o12  1\n"
+      "BOUNDS\n"
+      " LO BND  t0  6000\n"
+      " UP BND  t0  8000\n"
+      " LO BND  t1  14000\n"
+      " UP BND  t1  18000\n"
+      " LO BND  t2  13000\n"
+      " UP BND  t2  19000\n"
+      " LO BND  t3  14947\n"
+      " UP BND  t3  19947\n"
+      " LO BND  t4  2947\n"
+      " BV BND  b1_2\n"
+      " BV BND  b1_3\n"
+      " BV BND  v2\n"
+      " BV BND  b1_4\n"
+      " BV BND  b2_0\n"
+      " BV BND  b2_1\n"
+      " BV BND  b2_3\n"
+      " BV BND  b3_1\n"
+      " BV BND  b3_2\n"
+      " BV BND  b4_2\n"
+      " BV BND  v9\n"
+      "ENDATA\n");
+  const char* v = std::getenv("MILP_PRESOLVE_DUAL_EQ");
+  const std::string saved = v ? v : "";
+  const bool had = v != nullptr;
+  for (int on = 0; on < 2; ++on) {
+    set_presolve_env("MILP_PRESOLVE_DUAL_EQ", on ? "1" : nullptr);
+    res = solve(fuzz, params);
+    CHECK(res.status == Status::Optimal);
+    CHECK_NEAR(res.objective, 722.92, 1e-6);
+    for (int it = 0; it < 4; ++it) CHECK(compare_with_presolve(fuzz, it) == Status::Optimal);
+  }
+  set_presolve_env("MILP_PRESOLVE_DUAL_EQ", had ? saved.c_str() : nullptr);
+  // The small model with z near 5e6 or 2e7: z's domain at v = 1 is [c - dz, c] plus the propagation's slack, about
+  // 1e-11 of the magnitudes, so a width limit relative to |z| (the first fix, ea9d7cc) still took it as a point, and
+  // the midpoint's error times v's coefficient became a residue that fixed v = 0: 237.22 again. At 2e7 the lifted and
+  // tightened big row is weaker than the probe's bound by 0.0042 (valid), so v may end 4e-7 below 1, within the
+  // integrality tolerance: 146.1099854. Hence 1e-4 here.
+  auto scaled = [](double B, double dz) {
+    ModelBuilder mb;
+    const double a = 10072.1459694, side = B + 0.3719, c = side - a;
+    const Index z = mb.add_col("z", 0.0, c - dz, side + 100.0);
+    const Index b = mb.add_col("b", 111.11, 0, 1, VarType::Binary);
+    const Index v = mb.add_col("v", 35.0, 0, 1, VarType::Binary);
+    const Index w = mb.add_col("w", 237.22, 0, 1, VarType::Binary);
+    const Index cover = mb.add_row("cover", 1.0, kInf), big = mb.add_row("big", -(B + 50.3719), kInf);
+    const Index link = mb.add_row("link", side, side);
+    mb.add_coef(cover, b, 1.0), mb.add_coef(cover, w, 1.0);
+    mb.add_coef(big, z, -1.0), mb.add_coef(big, b, -5086.072984700091);
+    mb.add_coef(link, z, 1.0), mb.add_coef(link, v, a);
+    return mb.build();
+  };
+  for (const double B : {5e6, 2e7}) {
+    for (const double dz : {0.0, 1e-6, 5e-6, 2e-5}) {
+      const Model m = scaled(B, dz);
+      res = solve(m, params);
+      CHECK(res.status == Status::Optimal);
+      if (!CHECK_NEAR(res.objective, 146.11, 1e-4)) std::fprintf(stderr, "  B %g, dz %g\n", B, dz);
+      for (int it = 0; it < 4; ++it) CHECK(compare_with_presolve(m, it) == Status::Optimal);
+    }
+  }
+  // Fuzz seed 11, case 1650 of the directed test below: the equivalence z = v0 + (v1 - v0) v passed a width limit
+  // relative to |v1 - v0| (3.6e5), but v0's midpoint error (3.6e-7) times link's coefficient on z (51.87) landed on the
+  // row's side: once v and q were gone the empty row was 1.9e-5 off and the model was declared INFEASIBLE.
+  const Model c1650 = read_mps_string(
+      "NAME\n"
+      "ROWS\n"
+      " N  OBJ\n"
+      " E  link\n"
+      " L  qup\n"
+      " G  qlo\n"
+      " L  big\n"
+      " G  cover\n"
+      "COLUMNS\n"
+      "    z  OBJ  -0.05703323723670231\n"
+      "    z  link  -51.87105343250533\n"
+      "    z  big  -0.03704465756321807\n"
+      "    MARKER0  'MARKER'  'INTORG'\n"
+      "    v  OBJ  25.926986833293334\n"
+      "    v  link  15231552.728521012\n"
+      "    v  qup  -117890.17065692534\n"
+      "    v  qlo  -117890.17065692534\n"
+      "    b  OBJ  149.8851465916471\n"
+      "    b  big  6651.97435557383\n"
+      "    b  cover  1\n"
+      "    w  OBJ  258.3717163878645\n"
+      "    w  cover  1\n"
+      "    MARKER1  'MARKER'  'INTEND'\n"
+      "    q  link  27.89869047158409\n"
+      "    q  qup  1\n"
+      "    q  qlo  1\n"
+      "RHS\n"
+      "    RHS  link  -50792.49090884908\n"
+      "    RHS  big  -35.74285605728629\n"
+      "    RHS  cover  1\n"
+      "BOUNDS\n"
+      " LO BND  z  -6651.132935975632\n"
+      " UP BND  z  358028.714892587\n"
+      " BV BND  v\n"
+      " BV BND  b\n"
+      " BV BND  w\n"
+      " UP BND  q  117890.17065692534\n"
+      "ENDATA\n");
+  res = solve(c1650, params);
+  CHECK(res.status == Status::Optimal);
+  CHECK_NEAR(res.objective, -20243.7245, 1e-4);
+  for (int it = 0; it < 4; ++it) CHECK(compare_with_presolve(c1650, it) == Status::Optimal);
+  // Seed 0, case 191 (right in v0.15.0): with an absolute limit on |a| x width instead, the residue left by the
+  // tiny coefficients (0.015, 0.018) made two parallel rows contradict each other: INFEASIBLE.
+  const Model c191 = read_mps_string(
+      "NAME\n"
+      "ROWS\n"
+      " N  OBJ\n"
+      " E  link\n"
+      " L  qup\n"
+      " G  qlo\n"
+      " L  big\n"
+      " G  cover\n"
+      "COLUMNS\n"
+      "    z  link  0.014968940704920407\n"
+      "    z  big  0.010574069392079081\n"
+      "    MARKER0  'MARKER'  'INTORG'\n"
+      "    v  OBJ  18.218850515432695\n"
+      "    v  link  1233.8982121740376\n"
+      "    v  qup  -51212.338400620836\n"
+      "    v  qlo  -51212.338400620836\n"
+      "    b  OBJ  136.08863011836465\n"
+      "    b  big  332.7543726041332\n"
+      "    b  cover  1\n"
+      "    w  OBJ  262.9697127757604\n"
+      "    w  cover  1\n"
+      "    MARKER1  'MARKER'  'INTEND'\n"
+      "    q  link  0.01844246870320783\n"
+      "    q  qup  1\n"
+      "    q  qlo  1\n"
+      "RHS\n"
+      "    RHS  link  7.504661683221992\n"
+      "    RHS  big  5.796153144266877\n"
+      "    RHS  cover  1\n"
+      "BOUNDS\n"
+      " LO BND  z  -145025.32553614778\n"
+      " UP BND  z  504.2791301682957\n"
+      " BV BND  v\n"
+      " BV BND  b\n"
+      " BV BND  w\n"
+      " UP BND  q  51212.338400620836\n"
+      "ENDATA\n");
+  res = solve(c191, params);
+  CHECK(res.status == Status::Optimal);
+  CHECK_NEAR(res.objective, 154.3074806, 1e-6);
+  for (int it = 0; it < 4; ++it) CHECK(compare_with_presolve(c191, it) == Status::Optimal);
 }
 
 TEST(group_prop_start_time_windows) {
@@ -2728,9 +3341,55 @@ TEST(presolve_probing_lifts_big_m) {
       }
       if (ax != 0.0 && ay != 0.0 && R.end(i) - R.begin(i) == 2) ratio = ax / ay;
     }
-    CHECK_NEAR(ratio, lift ? -5.0 : -100.0, 1e-9);
+    // 1e-7: the probe's bound on y is 5 plus the propagation's outward slack (about 1e-8), and the lifting does not
+    // round past the probe's bound (presolve_probing_lift_stays_within_probe_bound).
+    CHECK_NEAR(ratio, lift ? -5.0 : -100.0, 1e-7);
     CHECK_EQ(pre.stats().probing_lifts > 0, lift);
   }
+}
+
+TEST(presolve_probing_lift_stays_within_probe_bound) {
+  // A lifting may round its coefficient to an integer within 1e-8 relative, but only up to the slack the probe's
+  // bounds show (b - act), never past it. At |delta| ~ 1.6e7 rounding up strengthened the lifted row "big" by 0.092
+  // against a safety margin of 0.0048: b = 1 became infeasible and the optimum b = v = 1 (134.42) became w = 1
+  // (239.66). Default settings, since v0.6.0; seed 20261204, case 900 of the directed test below.
+  const Model m = read_mps_string(
+      "NAME\n"
+      "ROWS\n"
+      " N  OBJ\n"
+      " E  link\n"
+      " L  big\n"
+      " G  cover\n"
+      "COLUMNS\n"
+      "    z  link  0.32314959583953196\n"
+      "    z  big  78.2458358947385\n"
+      "    MARKER0  'MARKER'  'INTORG'\n"
+      "    v  OBJ  21.04161494444559\n"
+      "    v  link  263679.63644779957\n"
+      "    b  OBJ  113.3832856813563\n"
+      "    b  big  47921041.87061601\n"
+      "    b  cover  1\n"
+      "    w  OBJ  239.66463991878575\n"
+      "    w  cover  1\n"
+      "    MARKER1  'MARKER'  'INTEND'\n"
+      "RHS\n"
+      "    RHS  link  118.4548196628623\n"
+      "    RHS  big  45004.13359949924\n"
+      "    RHS  cover  1\n"
+      "BOUNDS\n"
+      " LO BND  z  -815601.1524744498\n"
+      " UP BND  z  366.57813402470174\n"
+      " BV BND  v\n"
+      " BV BND  b\n"
+      " BV BND  w\n"
+      "ENDATA\n");
+  SolverParams params;
+  params.verbosity = 0;
+  params.threads = 1;
+  const SolveResult res = solve(m, params);
+  CHECK(res.status == Status::Optimal);
+  CHECK_NEAR(res.objective, 134.4249006, 1e-6);
+  for (int it = 0; it < 4; ++it) CHECK(compare_with_presolve(m, it) == Status::Optimal);
 }
 
 namespace {
@@ -3062,6 +3721,127 @@ TEST(presolve_random_timewindow_milps_match_no_presolve) {
   std::printf("  time-window models: %d optimal; rows made equations by the dual step %lld\n", optimal, g_stats.dual_eq - d0);
   CHECK(optimal > iters / 3);
   CHECK(g_stats.dual_eq - d0 > iters / 20);
+}
+
+namespace {
+
+// The shape of T-0101 (probing's equivalences): a continuous column z tied to a binary v by a row "link"
+// (z + K v = R; or >= R, which MILP_PRESOLVE_DUAL_EQ makes an equation as z's cost pushes on it; or longer:
+// z + K1 v + G q = R with q = Q v by two rows), a big-M row z + Kb b <= T that allows b = 1 only with v = 1, and a
+// covering row b + w >= 1. Probing v pins z to R and to c = R - K, known to within the propagation's slack (1e-11
+// of the row's magnitude): at |z| ~ 1e6 and above that is no longer negligible next to K. z's bound on c's side is
+// c, or up to 1e-4 (relative or absolute) beyond it; z and the rows may be negated or scaled. Magnitudes B
+// log-uniform in 1e2..1e9, K in 1e1..1e6, non-integer data. exact: the same draws (the other cases of a seed stay
+// as they were), then integral data, no offsets or scales, the longer link (a doubleton is aggregated before
+// probing) and z integer: probing pins z to a point in both probes (l == u), the path that still gives
+// equivalences (a continuous z never does here: the propagation's slack keeps its domain wider than a point).
+Model random_probe_equiv_model(std::mt19937& rng, bool exact = false) {
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  auto uni = [&](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<unsigned>(hi - lo + 1)); };
+  auto logu = [&](double lo, double hi) { return std::exp(std::log(lo) + unit(rng) * (std::log(hi) - std::log(lo))); };
+  auto ex = [&](double x) { return exact ? std::round(x) : x; };
+  const double B = ex(logu(1e2, 1e9) * (uni(0, 3) == 0 ? -1.0 : 1.0));
+  const double K = ex(logu(1e1, 1e6));
+  const double R = ex(B + 10.0 * unit(rng) - 5.0);
+  const double c = R - K;  // z at v = 1
+  double off = 0.0;        // z's bound below c
+  switch (uni(0, 3)) {
+    case 1: off = logu(1e-12, 1e-4) * std::abs(c); break;
+    case 2: off = logu(1e-9, 1e-4); break;
+    case 3: off = logu(1e-12, 1e-4) * std::abs(c) + logu(1e-9, 1e-4); break;
+    default: break;
+  }
+  auto scale = [&] {
+    const double f = uni(0, 1) ? 1.0 : logu(1e-2, 1e2);
+    return exact ? 1.0 : f;
+  };
+  int kind = uni(0, 2);  // link: 0: equation, 1: >= (an equation by the dual step), 2: longer (q = Q v)
+  if (exact) kind = 2;
+  double sl = scale();
+  // z = c exactly at v = 1 only for the plain doubleton: else the row's own rounding may put it an ulp below c,
+  // outside the bound, and the answer depends on the tolerances (seed 10, case 2580).
+  if (off == 0.0 && (kind == 2 || sl != 1.0)) off = 1e-14 * (std::abs(R) + K);
+  if (exact) off = 0.0;
+  const double zlb = c - off;
+  double zub = uni(0, 3) == 0 ? R + logu(1e-9, 1e-4) * (1.0 + std::abs(R)) : R + logu(1e-1, 1e4);
+  if (exact) zub = std::ceil(zub);
+  const double s = uni(0, 1) ? -1.0 : 1.0;  // z or -z in the model
+  ModelBuilder b;
+  const double cb = 100.0 + 50.0 * unit(rng), cv = 10.0 + 50.0 * unit(rng);
+  const double cw = uni(0, 3) == 0 ? cb + cv - 5.0 - 50.0 * unit(rng) : cb + cv + 10.0 + 100.0 * unit(rng);
+  const double cz = uni(0, 2) == 0 ? 0.0 : 100.0 * unit(rng) / std::max(1.0, std::abs(B));  // pushes z down
+  const VarType zt = exact ? VarType::Integer : VarType::Continuous;
+  const Index z = b.add_col("z", s * cz, s > 0 ? zlb : -zub, s > 0 ? zub : -zlb, zt);
+  const Index v = b.add_col("v", cv, 0.0, 1.0, VarType::Binary);
+  const Index bb = b.add_col("b", cb, 0.0, 1.0, VarType::Binary);
+  const Index w = b.add_col("w", cw, 0.0, 1.0, VarType::Binary);
+  const Index link = b.add_row("link", sl * R, kind == 1 ? kInf : sl * R);
+  b.add_coef(link, z, sl * s);
+  if (kind == 2) {
+    const double G = exact ? std::max(1.0, std::round(logu(1e-1, 1e1))) : logu(1e-1, 1e1);
+    const double Q = ex(K * (0.1 + 0.8 * unit(rng)) / G);
+    const Index q = b.add_col("q", 0.0, 0.0, Q);
+    b.add_coef(link, v, sl * (K - G * Q)), b.add_coef(link, q, sl * G);
+    Index r = b.add_row("qup", -kInf, 0.0);  // q <= Q v
+    b.add_coef(r, q, 1.0), b.add_coef(r, v, -Q);
+    r = b.add_row("qlo", 0.0, kInf);  // q >= Q v
+    b.add_coef(r, q, 1.0), b.add_coef(r, v, -Q);
+  } else {
+    b.add_coef(link, v, sl * K);
+  }
+  // big: z + Kb b <= T, T = R + m; b = 1 needs z <= T - Kb in [c, R): v = 1 (a few cases: b = 1 never)
+  const double m = logu(1e-1, 1e3);
+  const double Kb = uni(0, 7) == 0 ? m + K * (1.0 + logu(1e-3, 1.0)) : m + K * (0.05 + 0.949 * unit(rng));
+  sl = scale();
+  const Index big = b.add_row("big", -kInf, sl * (R + m));
+  b.add_coef(big, z, sl * s), b.add_coef(big, bb, sl * Kb);
+  const Index cover = b.add_row("cover", 1.0, kInf);
+  b.add_coef(cover, bb, 1.0), b.add_coef(cover, w, 1.0);
+  b.model().sense = ObjSense::Minimize;
+  return b.build();
+}
+
+}  // namespace
+
+// Probing on the shape above, MILP_PRESOLVE_DUAL_EQ on in half of the cases. Wrong answers it found (T-0101, all
+// with default settings): equivalences taken from probe domains that were not a single point (the domain's width
+// landed on the coefficient of v, on a row's side, or on rows with small entries), a lifting rounded up past the
+// probe's bound, an implied integer accepted at 0.16 from an integer. A continuous column now gives an equivalence
+// only on an exact point, which propagation with its slack never yields here; one case in four (exact data, z
+// integer) keeps the equivalences reached, about 1.5 per 100 cases, and the test counts them so that their path
+// cannot lose its coverage silently. Violations allowed in the postsolved point: as for the time-window models
+// (rows 5e-10 of their magnitude), and 1e-10 of the model's largest bound (the propagation's and the liftings'
+// margins at |z| up to 1e9: bounds were seen 4e-13 relative out).
+TEST(presolve_random_probing_equivalence_milps_match_no_presolve) {
+  const char* v = std::getenv("MILP_PRESOLVE_DUAL_EQ");
+  const std::string saved = v ? v : "";
+  const bool had = v != nullptr;
+  std::mt19937 rng(fuzz_seed(20261204u));
+  const int iters = fuzz_iters(2000);
+  int optimal = 0;
+  const long long e0 = g_stats.probing_equivs, l0 = g_stats.probing_lifts;
+  g_viol_rel = 5e-10;
+  for (int it = 0; it < iters; ++it) {
+    set_presolve_env("MILP_PRESOLVE_DUAL_EQ", it % 2 == 0 ? "1" : nullptr);
+    const Model m = random_probe_equiv_model(rng, it % 4 == 2);
+    double big = 0.0;
+    for (Index j = 0; j < m.num_cols(); ++j) {
+      for (double b : {m.col_lb[j], m.col_ub[j]}) {
+        if (std::isfinite(b)) big = std::max(big, std::abs(b));
+      }
+    }
+    g_viol_tol = 1e-6 + 1e-10 * big;
+    optimal += compare_with_presolve(m, it) == Status::Optimal;
+  }
+  g_viol_tol = 1e-6;
+  g_viol_rel = 0.0;
+  set_presolve_env("MILP_PRESOLVE_DUAL_EQ", had ? saved.c_str() : nullptr);
+  const long long equivs = g_stats.probing_equivs - e0, lifts = g_stats.probing_lifts - l0;
+  std::printf("  probing-equivalence models: %d optimal, %lld equivalences, %lld lifted rows\n", optimal, equivs, lifts);
+  print_coverage("probing-equivalence");
+  CHECK(optimal > iters / 2);
+  CHECK(lifts > iters / 20);
+  CHECK(equivs >= iters / 200);
 }
 
 // MILP_PRESOLVE_DUAL_EQ: a lower bound that the tight row reaches only to rounding error (drayage-100-23:

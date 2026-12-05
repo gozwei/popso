@@ -226,7 +226,7 @@ class Prober {
           const double rl = root_lb(j), ru = root_ub(j);
           if (l > rl || u < ru) global.push_back({j, std::max(l, rl), std::min(u, ru)});
           double v0, v1;
-          if (!skip[j] && fixed_value(j, lb0_[j], ub0_[j], &v0) && fixed_value(j, lb_[j], ub_[j], &v1) && v0 != v1) {
+          if (!skip[j] && equivalent(j, &v0, &v1)) {
             res.equiv.push_back({j, x, v0, v1});
             skip[j] = 1;
           }
@@ -335,7 +335,7 @@ class Prober {
         const double rl = root_lb(j), ru = root_ub(j);
         if (l > rl || u < ru) out.gj.push_back(j), out.gl.push_back(std::max(l, rl)), out.gu.push_back(std::min(u, ru));
         double v0, v1;
-        if (fixed_value(j, lb0_[j], ub0_[j], &v0) && fixed_value(j, lb_[j], ub_[j], &v1) && v0 != v1) {
+        if (equivalent(j, &v0, &v1)) {
           out.equiv.push_back({j, x, v0, v1});
         }
       }
@@ -588,9 +588,12 @@ class Prober {
       double delta = b - act - safety;
       if (!(delta > need)) continue;
       // A margin-sized distance to an integer is rounding error (continuous bounds relaxed by the propagation, the
-      // safety margin): integral data stay integral (the error, <= 1e-8 |delta|, is far below the tolerances).
+      // safety margin): integral data stay integral. Rounding down only weakens the lifting; rounding up may give
+      // back the safety margin but must not pass b - act, the slack the probe's bounds show: 1e-8 |delta| is no
+      // rounding error when |delta| is large (delta 15941355.908 became 15941356 with a margin of 0.0048, which cut
+      // off the optimum: wrong since v0.6.0, default settings; T-0101).
       const double r = std::round(delta);
-      if (std::abs(delta - r) <= 1e-8 * std::max(1.0, std::abs(delta))) delta = r;
+      if (std::abs(delta - r) <= 1e-8 * std::max(1.0, std::abs(delta)) && r <= b - act) delta = r;
       out.push_back({i, x, delta, up, one, !has_x, delta / rowmax_[i]});
     }
   }
@@ -620,13 +623,30 @@ class Prober {
   }
 
   bool is_binary(Index j) const { return p_.is_int[j] && lb_[j] == 0.0 && ub_[j] == 1.0; }
-  // Whether [l, u] pins column j to one value (up to rounding errors for continuous columns).
+  // Whether [l, u] pins column j to one value, and the value: for a continuous column only an exact point, l == u
+  // or a width of a few ulp of |l|, |u| (the rounding of the bounds' own arithmetic); then the integer inside, if
+  // there is one, else the midpoint. Probing's equivalences y = v0 + (v1 - v0) x take v0 and v1 from here and are
+  // used as exact, so the value's error lands on x's coefficient, on the sides of y's rows and on y's bounds; a
+  // wider domain (the propagation's outward slack) makes that error the domain's width, which no single threshold
+  // keeps harmless in all three places. The old rule (width up to 1e-8 (1 + |l|), the nearest integer within as
+  // much) gave wrong answers with default settings since v0.5.0 (T-0101): the nearest integer -3000, outside the
+  // probe's [-3000.0000191, -3000.0000188], left 1.9e-5 x in z + 10072.1 x = 7072.1 and the singleton row fixed
+  // x = 0 (case 9978 of the time-window fuzz); with the value inside, a domain [c, c + 5e-5] at |y| ~ 5e6 left
+  // 2.5e-5 x in the same way; widths 7.4e-7 and 1.4e-5 left 1.9e-5 on the side of a row that became empty
+  // (INFEASIBLE); a residue of 1e-7 on a link row with coefficients 0.02 made two rows "contradict" (parallel
+  // rows compare sides after dividing by the coefficient).
   bool fixed_value(Index j, double l, double u, double* v) const {
     if (l == u) return *v = l, true;
-    if (p_.is_int[j] || !(u - l <= 1e-8 * (1.0 + std::abs(l)))) return false;
+    const double ulps = 4.0 * std::numeric_limits<double>::epsilon() * std::max(std::abs(l), std::abs(u));
+    if (p_.is_int[j] || !(u - l <= ulps)) return false;
     const double r = std::round(l);
-    *v = std::abs(r - l) <= 1e-8 * (1.0 + std::abs(l)) ? r : 0.5 * (l + u);
+    *v = l <= r && r <= u ? r : 0.5 * (l + u);
     return true;
+  }
+  // Whether column j takes one value in each probe of x: v0 at x = 0 (domain [lb0_, ub0_]), v1 at x = 1 (the current
+  // domain), so that y = v0 + (v1 - v0) x.
+  bool equivalent(Index j, double* v0, double* v1) const {
+    return fixed_value(j, lb0_[j], ub0_[j], v0) && fixed_value(j, lb_[j], ub_[j], v1) && *v0 != *v1;
   }
   // Bounds before the current probe: the oldest trail entry of j, else the current bounds.
   double root_lb(Index j) const { return first_[j] >= 0 ? trail_[first_[j]].lb : lb_[j]; }

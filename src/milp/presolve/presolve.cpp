@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -537,12 +538,13 @@ class PresolveWork {
       hi.assign(len, 0.0);
       lo_inf.assign(len, 0);
       hi_inf.assign(len, 0);
-      double minact = 0.0, maxact = 0.0, mag = 0.0;
+      double minact = 0.0, maxact = 0.0, mag = 0.0, amin = kInf;
       int nmin_inf = 0, nmax_inf = 0;
       for (size_t k = 0; k < len; ++k) {
         const Index j = r[k].idx;
         if (!col_alive_[j]) continue;
         const double a = r[k].val;
+        amin = std::min(amin, std::abs(a));
         const double bl = a > 0 ? lb_[j] : ub_[j];
         const double bh = a > 0 ? ub_[j] : lb_[j];
         if (small_bound(bl)) {
@@ -582,9 +584,14 @@ class PresolveWork {
         ++ch;
         continue;
       }
-      // Forcing rows: the only (near-)feasible point puts every column at one bound.
-      const bool force_min = has_ub && nmin_inf == 0 && minact >= rub_[i] - rtol;
-      const bool force_max = has_lb && nmax_inf == 0 && maxact <= rlb_[i] + rtol;
+      // Forcing rows: the only (near-)feasible point puts every column at one bound. Fixing them takes away the
+      // slack s the row has left, and with it every point where a column j is up to s / |a_j| off its bound: s
+      // must be within the feasibility tolerance both for the row and for each column. rtol alone (1e-9 of the
+      // side) left s = 0.05 at a side of 1e8, and 0.01 b <= 0.05 let the binary b be 1: fixing b = 0 cut off the
+      // optimum (wrong since v0.5.0, default settings; T-0106's forcing1, T-0101).
+      const double ftol = std::min(rtol, opt_.feas_tol * std::min(1.0, amin));
+      const bool force_min = has_ub && nmin_inf == 0 && minact >= rub_[i] - ftol;
+      const bool force_max = has_lb && nmax_inf == 0 && maxact <= rlb_[i] + ftol;
       if (force_min || force_max) {
         for (const Entry& e : r) {
           const Index j = e.idx;
@@ -1754,9 +1761,12 @@ class PresolveWork {
       v = down ? std::max(v, w) : std::min(v, w);
     }
     const double tol = 1e-9 * (1.0 + std::abs(v));
+    // An integer column's bound is v rounded outward; only rounding error may be taken off first, absolutely. A
+    // relative 1e-9 rounded v = 1e8 + 0.05 down to ub = 1e8, which no longer reaches the rows' need, and a costlier
+    // column filled the gap (wrong since v0.5.0, default settings; T-0106's dualbound1, T-0101).
     if (down) {
       if (is_int_[j]) {
-        v = std::ceil(v - 1e-9 * (1.0 + std::abs(v)));
+        v = std::ceil(v - 1e-9);
       } else {
         v = relax_up(v, tol);  // an integral value stays integral (csched008's makespan: 190, not 190 + 1.9e-7)
         if (std::isfinite(ub_[j]) && v > ub_[j] - 1e-3 * std::max(1.0, std::abs(ub_[j]))) return 0;
@@ -1768,7 +1778,7 @@ class PresolveWork {
       ub_[j] = v;
     } else {
       if (is_int_[j]) {
-        v = std::floor(v + 1e-9 * (1.0 + std::abs(v)));
+        v = std::floor(v + 1e-9);
       } else {
         v = -relax_up(-v, tol);
         if (std::isfinite(lb_[j]) && v < lb_[j] + 1e-3 * std::max(1.0, std::abs(lb_[j]))) return 0;
@@ -1847,6 +1857,11 @@ class PresolveWork {
         // With x_j = ub_j, lowering x_k to lb_k never hurts if c_k >= 0 and every row that locks x_k downwards
         // still holds at x_k = lb_k for all values of the other columns: x_k = lb_k in some optimal solution
         // either way (set covering: x_j covers every row of x_k at no more cost).
+        // The row may be short of its side only by what the feasibility tolerance allows, absolutely, in the row and
+        // in x_k's units (x_k = lb_k cuts the points where x_k makes up the shortfall). A relative 1e-9 let x_k go
+        // although the row was 0.05 short at a side of 1e8 (domcol1: a cheap x_k fixed to 0, a dear column made up
+        // the 0.05, and a second step on the same row then found the model infeasible: wrong since v0.5.0, default
+        // settings; T-0106, T-0101).
         bool down_free = !j_unbounded && cost_[k] >= 0.0 && small_bound(ub_[j]);
         for (const Entry& e : cols_[k]) {
           if (!down_free) break;
@@ -1854,16 +1869,19 @@ class PresolveWork {
           if (!row_alive_[i]) continue;
           const double a = e.val;
           const double aj = stamp_j[i] == j ? get_coef(i, j) : 0.0;
+          auto short_tol = [&](double side) {
+            return std::min(1e-9 * (1.0 + std::abs(side)), opt_.feas_tol * std::min(1.0, std::abs(a)));
+          };
           if (a > 0 && std::isfinite(rlb_[i])) {
             const double jmin = aj > 0 ? lb_[j] : ub_[j];
             const int inf = nmin_inf[i] - (aj != 0.0 && !small_bound(jmin) ? 1 : 0);
             const double jc = aj != 0.0 && small_bound(jmin) ? aj * jmin : 0.0;
-            down_free = inf == 0 && minact[i] - jc + aj * ub_[j] >= rlb_[i] - 1e-9 * (1.0 + std::abs(rlb_[i]));
+            down_free = inf == 0 && minact[i] - jc + aj * ub_[j] >= rlb_[i] - short_tol(rlb_[i]);
           } else if (a < 0 && std::isfinite(rub_[i])) {
             const double jmax = aj > 0 ? ub_[j] : lb_[j];
             const int inf = nmax_inf[i] - (aj != 0.0 && !small_bound(jmax) ? 1 : 0);
             const double jc = aj != 0.0 && small_bound(jmax) ? aj * jmax : 0.0;
-            down_free = inf == 0 && maxact[i] - jc + aj * ub_[j] <= rub_[i] + 1e-9 * (1.0 + std::abs(rub_[i]));
+            down_free = inf == 0 && maxact[i] - jc + aj * ub_[j] <= rub_[i] + short_tol(rub_[i]);
           }
         }
         if (down_free) {
@@ -2020,7 +2038,7 @@ class PresolveWork {
       if (!one || r < 0 || row_size_[r] < 2 || row_size_[r] > 1000) continue;
       work += row_size_[r];
       const double b = s > 0 ? rub_[r] : -rlb_[r];
-      double minact = 0.0, maxact = 0.0, aj = 0.0;
+      double minact = 0.0, maxact = 0.0, aj = 0.0, amin = kInf;
       bool finite = true;
       for (const Entry& e : rows_[r]) {
         const Index k = e.idx;
@@ -2030,6 +2048,7 @@ class PresolveWork {
           break;
         }
         const double a = s * e.val;
+        amin = std::min(amin, std::abs(a));
         minact += a * (a > 0 ? lb_[k] : ub_[k]);
         maxact += a * (a > 0 ? ub_[k] : lb_[k]);
         if (k == j) aj = a;
@@ -2037,7 +2056,11 @@ class PresolveWork {
       if (!finite || !(aj > 0.0)) continue;
       // y: at y = 1 the maximum activity is maxact + a_y (y adds a_y lb_y = 0 to maxact); at y = 0 with x_j = 1 the
       // minimum one is minact - a_y + a_j (y adds a_y ub_y = a_y to minact, x_j a_j lb_j = 0).
-      const double tol = 1e-9 * (1.0 + std::abs(b));
+      // "Redundant at y = 1" may be short only by what the feasibility tolerance allows, absolutely, in the row and in
+      // the units of each of its columns: x_j = y = 1 takes the shortfall from the others. A relative 1e-9 took a
+      // row 0.05 short at b = 1e8 as redundant, and x_j = y cut off the points with y = 1, x_j = 0 whose v used the
+      // 0.05 (dualagg2: -10.1 instead of -49.1; wrong since v0.7.0, default settings; T-0106, T-0101).
+      const double tol = std::min(1e-9 * (1.0 + std::abs(b)), opt_.feas_tol * std::min(1.0, amin));
       Index y = -1;
       for (const Entry& e : rows_[r]) {
         const Index k = e.idx;
@@ -2154,7 +2177,18 @@ class PresolveWork {
     return 0.0;
   }
 
-  static bool integral(double v) { return std::abs(v - std::round(v)) <= 1e-9 * std::max(1.0, std::abs(v)); }
+  // Within rounding error of an integer, for a value that multiplies a column whose values reach `range` in magnitude
+  // (1 for a side). Sparsify rounds the coefficients and the side it accepts here, and a coefficient's fraction counts
+  // times its column's value, so the fraction times the range must stay at 1e-9: a relative 1e-9 rounded 999999.9995
+  // to 1e6, which times x = 2000 moved the combined row by a whole unit and cut off the optimum (wrong since v0.6.0,
+  // default settings; T-0106's sparsify1 and, at x = 6000, sparsify2; T-0101). A fraction of a few ulp of v is the
+  // arithmetic's own round-off, at the level of evaluating the term at all, and passes at any range. The other
+  // callers (an integer pivot of an aggregation or a substitution) only take the pivot's integrality as implied;
+  // there an error relaxes and the postsolve check would catch it.
+  static bool integral(double v, double range = 1.0) {
+    const double f = std::abs(v - std::round(v));
+    return f <= 4.0 * std::numeric_limits<double>::epsilon() * std::abs(v) || f * std::max(1.0, range) <= 1e-9;
+  }
 
   // Substitutes x_j = (rhs - sum terms) / coef into the objective and every live row except `skip`, removes
   // column j and records the substitution for postsolve. The terms must be live columns other than j.
@@ -2780,7 +2814,8 @@ class PresolveWork {
         double v = rv[t] + ae;
         if (std::abs(v) <= 1e-13 * std::max(std::abs(rv[t]), std::abs(ae))) v = 0.0;
         if (r_int && v != 0.0) {
-          ok = is_int_[er[t].idx] && integral(v) && std::abs(v) <= 1e9;
+          const Index c = er[t].idx;
+          ok = is_int_[c] && integral(v, std::max(std::abs(lb_[c]), std::abs(ub_[c]))) && std::abs(v) <= 1e9;
           v = std::round(v);
         }
         if (v == 0.0) {
@@ -3363,8 +3398,10 @@ PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, 
         if (s.other >= 0) merged[s.other] = 1;
       }
       reduced_.implied_int.assign(col_map_.size(), 0);
+      reduced_.implied_frac.assign(col_map_.size(), std::numeric_limits<double>::infinity());
       for (size_t k = 0; k < col_map_.size(); ++k) {
         reduced_.implied_int[k] = in.is_implied_int(col_map_[k]) && !merged[col_map_[k]] && !reduced_.is_int[k];
+        if (reduced_.implied_int[k]) reduced_.implied_frac[k] = in.implied_frac_of(col_map_[k]);
       }
     }
     ImpliedIntStats is;
@@ -3372,12 +3409,16 @@ PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, 
     stats_.implied_primal = is.primal;
     stats_.implied_dual = is.dual;
     bool obj_int = true;
+    double obj_dist = 0.0;  // as the search's objective integrality (branch_and_bound.cpp)
     for (Index j = 0; j < reduced_.num_cols() && obj_int; ++j) {
       const double c = reduced_.cost[j];
       obj_int = c == 0.0 || ((reduced_.is_int[j] || reduced_.is_implied_int(j)) && c == std::round(c));
+      if (obj_int && c != 0.0 && !reduced_.is_int[j]) obj_dist += std::abs(c) * reduced_.implied_frac_of(j);
     }
-    log.log(2, "Presolve implied integers: %lld columns (new: %lld primal, %lld dual rule); objective %s\n",
-            stats_.implied_int, stats_.implied_primal, stats_.implied_dual, obj_int ? "integral" : "not integral");
+    const bool near = obj_int && !(obj_dist <= 1e-6);
+    log.log(2, "Presolve implied integers: %lld columns (new: %lld primal, %lld dual rule); objective %s%s\n",
+            stats_.implied_int, stats_.implied_primal, stats_.implied_dual, obj_int && !near ? "integral" : "not integral",
+            near ? " (implied integers only near integers)" : "");
   }
   stats_.rows_after = reduced_.num_rows();
   stats_.cols_after = reduced_.num_cols();
