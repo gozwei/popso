@@ -31,4 +31,13 @@ bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, st
 bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
                       const Logger& log, MipResult* mr);
 
+// MILP_INT_SLACK=1 (T-0141): true if the search on pre.reduced() refused points (mr.refused_x, the best: it held
+// the reduced rows only through its integers' offsets) and either found no solution (infeasible, numerical trouble
+// or the node limit), or the refused point, postsolved, its integers rounded and its continuous columns re-solved
+// (polish_point), holds p within 1e-6 and is better than the search's answer (optimal or numerical trouble).
+// A presolved row can be stricter than the rows it came from (the allowance presolve carried into it is not
+// handed on, T-0135), so the reduced problem may have lost points of p: p should then be solved without presolve.
+bool refused_point_holds(const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
+                         const Logger& log, const MipResult& mr);
+
 }  // namespace milp

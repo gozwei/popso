@@ -38,6 +38,34 @@ def limit_self(mb):
             pass
 
 
+# The exit codes popso documents: 0 (finished: any status, the limits included), 1 (a failure it reports itself:
+# an unreadable model, a file it cannot write), 2 (a usage error). Anything else is a death.
+DOCUMENTED_EXIT = (0, 1, 2)
+
+
+def crash_of(rc):
+    """A solver's exit status that says it died (T-0120): a signal (a negative code from subprocess on POSIX),
+    128 + a signal (through a shell), or any code the solver does not document (on Windows an exception such as
+    0xC0000005). Returns a short description ("SIGSEGV (exit code -11)"), or None for a documented code and for
+    None (run_capped's own kills at the time or memory limit return None: they are not crashes)."""
+    if rc is None or rc in DOCUMENTED_EXIT:
+        return None
+    import signal
+
+    def name(n):
+        try:
+            return signal.Signals(n).name
+        except ValueError:
+            return f"signal {n}"
+    if rc < 0:
+        return f"{name(-rc)} (exit code {rc})"
+    if 128 < rc <= 128 + 64:
+        return f"exit code {rc} (128 + {name(rc - 128)}: killed through a shell?)"
+    if rc > 0xFFFF:
+        return f"exit code {rc} ({rc & 0xFFFFFFFF:#010x})"
+    return f"undocumented exit code {rc}"
+
+
 def _rss_mb_psutil(pid):
     import psutil  # optional; only used where `ps` is missing (Windows)
     try:

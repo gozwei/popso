@@ -38,8 +38,34 @@ struct PresolveOptions {
   // (PresolveWork::dual_aggregate; MILP_PRESOLVE_OFF=dual_agg).
   bool dual_aggregation = true;
   bool dominated_cols = true;
+  // Dominated columns in slices (PresolveWork::dominated_cols; MILP_DOMCOL_RESUME=1 switches it on): each call
+  // resumes at the column where the last one stopped at its work limit, candidate rows longer than 1000 are
+  // examined too (their scan counted), and the step returns to the default pass once a total budget (100 base
+  // slices) is spent or the slices that removed too little (under 1 column per 1e6 work) have used 3 base slices.
+  // All limits are counted work. Off: one pass per round from column 0 with rows up to 1000 entries.
+  bool dominated_resume = false;
+  // The base slice's work in resume mode; 0: the default pass's limit at the first call (20 nnz + 1e6). Tests
+  // set it small so that small models take several slices.
+  long long dominated_resume_work = 0;
   bool aggregation = true;
   bool substitution = true;  // free column / column singleton substitution
+  // Aggregations and substitutions keep the presolved model's magnitudes at the input's (PresolveWork::
+  // keep_magnitude; MILP_PRESOLVE_OFF=magnitude): one that would put a side or an activity term beyond the
+  // input's largest (or a floor) first shifts the kept columns to a bound, and is skipped if that is not enough.
+  bool magnitude_guard = true;
+  // ... without the shift: such a reduction is skipped (MILP_PRESOLVE_OFF=magnitude_shift).
+  bool magnitude_shift = true;
+  // A cost that an aggregation or substitution cancels to within 1e-14 of its terms becomes 0 (PresolveWork::
+  // substitute; T-0134). MILP_PRESOLVE_OFF=cost_cancel keeps the round-off (as before; "all" leaves it on).
+  bool cost_cancel = true;
+  // A coefficient that an aggregation or substitution cancels to within 1e-14 of its terms becomes 0 only if the
+  // term it leaves out is round-off or at most 1e-9 (its column's range times it); else it stays (PresolveWork::
+  // substitute; T-0138). MILP_PRESOLVE_OFF=subst_keep zeroes it at any range, as before ("all" leaves it on).
+  bool subst_keep = true;
+  // A forcing row's slack has a price: the continuous column that it pays most is fixed off its bound where the row
+  // is exact (the row its only one), and the row is not forced when the rest could cost the objective more than
+  // 1e-6 (T-0139). MILP_PRESOLVE_OFF=forcing_price: every column at its bound, as before ("all" leaves it on).
+  bool forcing_price = true;
   // Also substitute non-singleton continuous columns with a nonzero objective coefficient whose bounds the
   // equation does not imply (the bounds stay as the row's sides; MILP_PRESOLVE_ON=subst_bounded). Off: such a
   // column keeps its bounds and variable bounds for the cut separators (tr12-30: the stock columns of the
@@ -94,11 +120,18 @@ struct PresolveOptions {
   // bounds) are computed without a rounding margin, like those of integral rows: 0.25 + 0.75 gives 1, not
   // 0.9999999996, and the row stays a clique (ProbingOptions::lift_dyadic; MILP_LIFT_DYADIC=1 switches it on).
   bool lift_dyadic = false;
+  // Probing gives back the outward slack of the continuous bounds its propagation derived, where that is provably
+  // valid: liftings round to an integer again on integral data, and continuous columns pinned up to that slack
+  // give equivalences (ProbingOptions::exact_slack; MILP_PROBE_EXACT_SLACK=1 switches it on).
+  bool probe_exact_slack = false;
   // Rows whose coefficients share one absolute value other than 1 are divided by it (PresolveWork::unit_rows;
   // MILP_UNIT_ROWS=1 switches it on).
   bool unit_rows = false;
   bool implied_int = true;       // implied-integer detection on the reduced problem (presolve/implied_int.hpp)
   bool implied_int_dual = true;  // ... including the dual rule
+  // ... only columns whose distance from an integer (the sum of the terms' fractions) is at most 1e-9 (T-0138).
+  // MILP_PRESOLVE_OFF=implint_frac flags them at any distance, as before ("all" leaves it on).
+  bool implied_int_frac = true;
   double probing_effort = 1.0;  // scales the probing work limit
   // Batched probing (probing.hpp): candidates per batch (MILP_PROBE_PAR; 0: off; -1: min(4, threads), off on one
   // thread) and the threads it may use (set by the top-level solve; sub-MIP presolves stay on their one thread).
@@ -138,6 +171,9 @@ struct PresolveStats {
   long long dual_aggregations = 0;  // binaries substituted by their variable upper bound
   long long substitutions = 0;
   long long subst_implied = 0, subst_fill = 0;  // of those: implied free by other rows; kept rows that grew
+  long long cost_cancels = 0;  // costs that aggregations and substitutions cancelled, set to 0 (cost_cancel)
+  long long subst_kept = 0;    // coefficients they cancelled to within 1e-14 and kept (subst_keep)
+  long long forcing_moved = 0, forcing_kept = 0;  // forcing_price: columns fixed off their bound; rows not forced
   long long probes = 0, probing_fixed = 0, probing_bounds = 0, probing_equivs = 0;
   long long probing_lifts = 0, probing_lift_fill = 0;  // lifted rows; of those, new entries
   long long probing_conflicts = 0;                     // implications between binaries kept (literal pairs)
@@ -149,7 +185,12 @@ struct PresolveStats {
   long long group_fixed = 0, group_bounds = 0, group_shaved = 0;  // one-of group propagation (group_prop.hpp)
   int group_runs = 0;
   long long int_divisors = 0;  // integer columns rescaled by a divisor
+  // keep_magnitude: reductions that crossed the line; columns shifted to a bound; reductions skipped. The input's
+  // largest magnitude, the line, and the largest magnitude a reduction would have produced (before any shift).
+  long long mag_cross = 0, mag_shifts = 0, mag_skips = 0;
+  double mag_input = 0.0, mag_line = 0.0, mag_max = 0.0;
   long long implied_primal = 0, implied_dual = 0, implied_int = 0;  // new by rule; flagged in total
+  long long implied_far = 0;  // detected but not flagged: distance beyond 1e-9 (implied_int_frac)
   int rounds = 0;
   double time = 0.0;
 };

@@ -162,6 +162,11 @@ bool dive(const MipProblem& p, DualSimplex& lp, DiveRule rule, const SimpleRound
     opt.objective_cutoff = limits.cutoff;
     opt.iteration_limit = limits.iteration_budget - used;
     opt.time_limit = limits.time_limit - timer.elapsed();
+    // MILP_FARKAS_TOL=2's re-solve is for verdicts that prune; a dive's Infeasible only turns it to the other
+    // direction, and an LP with points only within the tolerance is a poor place to look for one. Rescued, the
+    // dive went on down such a branch (search fuzz conflict 1350003 #7883, MILP_LMIP=0: a numerical error two
+    // steps on ended it) where with the switch off it turned and found the optimum.
+    opt.farkas_tol_resolve = false;
     // Try the preferred direction, then backtrack once to the other one.
     bool ok = false;
     for (int attempt = 0; attempt < 2 && !ok; ++attempt) {

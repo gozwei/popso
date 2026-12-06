@@ -20,6 +20,7 @@ namespace milp {
 
 struct ImpliedIntStats {
   Index primal = 0, dual = 0;  // newly detected columns by rule
+  Index far = 0;               // of those, left unflagged by mark_implied_integers: distance beyond max_frac
 };
 
 // Flags per column (1 = implied integer; integer columns are 0). Columns already flagged in
@@ -45,7 +46,9 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual = true,
 // Detects implied integers of p (keeping its existing flags), rounds their finite bounds to integers
 // (snapping bounds within 1e-6 of an integer; a flag whose rounded bounds would cross is dropped)
 // and stores the flags in p.implied_int and their distance bounds (fracs above) in p.implied_frac.
+// A newly detected column whose distance bound exceeds max_frac is not flagged (T-0138; infinite: as before).
 // Returns the number of flagged columns.
-Index mark_implied_integers(MipProblem& p, bool dual = true, ImpliedIntStats* stats = nullptr);
+Index mark_implied_integers(MipProblem& p, bool dual = true, ImpliedIntStats* stats = nullptr,
+                            double max_frac = 1e-9);
 
 }  // namespace milp

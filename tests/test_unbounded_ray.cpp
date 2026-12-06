@@ -214,3 +214,140 @@ TEST(unbounded_ray_true_unbounded_lps_keep_their_verdict) {
   CHECK(c1.unbounded_failed == c0.unbounded_failed);
   std::printf("  %d unbounded, %d optimal of 400\n", unbounded, optimal);
 }
+
+namespace {
+
+// The LP of T-0110's conflict fuzz seed 1110001 #10458 (T-0147): a free f (cost 2e-7) only in
+// -2e9 y0 + 5.79e8 y3 + 0.534 f = 20655 (and with -1.9e-11 in a knapsack), so the [0, 1] columns y0 and y3 bound
+// f. y0's bounds: [y0_lb, 1].
+Lp case10458_lp(double y0_lb) {
+  Lp lp;
+  lp.m = 3, lp.n = 14;
+  // Columns y0..y3, f, u0..u8; rows def, kn0, guard0.
+  const double u_guard[9] = {-72285006.19460002, -56101795.85252538, -83073813.08931644,
+                             -98178142.74191943, -96020381.36297613, -21038173.44469702,
+                             -27511457.58152687, -78758290.33142987, -88468216.53667465};
+  std::vector<Index> J = {0, 0, 1, 1, 2, 3, 3, 4, 4};
+  std::vector<Index> I = {0, 1, 1, 2, 1, 0, 1, 0, 1};
+  std::vector<double> V = {-2e9, 3.0, 5.0, 420763468.8939404, 1.0, 578879940.0990157, 14.0,
+                           0.5342861155674304, -1.8587646811541162e-11};
+  for (Index k = 0; k < 9; ++k) J.push_back(5 + k), I.push_back(2), V.push_back(u_guard[k]);
+  lp.A = SparseMatrix::from_triplets(lp.n, lp.m, J, I, V);
+  lp.c = {-1.0, -5.0, -5.0, -9.0, 2.0697784964099432e-07, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  lp.cl.assign(lp.n, 0.0), lp.cu.assign(lp.n, 1.0);
+  lp.cl[0] = y0_lb;
+  lp.cl[4] = -kInf, lp.cu[4] = kInf;
+  lp.rl = {20654.975394257683, -kInf, 0.0}, lp.ru = {20654.975394257683, 7.0, 0.0};
+  return lp;
+}
+
+// The same LP with f eliminated through def and guard0 dropped (the u columns, cost 0, meet any y1 in [0, 1]):
+// min -y0 - 5 y1 - 5 y2 - 9 y3 + cf f(y) s.t. 3 y0 + 5 y1 + y2 + 14 y3 + kf f(y) <= 7, f(y) = (b + 2e9 y0 - a3 y3)
+// / af. Coefficients near 1: the reference for case10458_lp.
+Lp case10458_reduced() {
+  const double af = 0.5342861155674304, b = 20654.975394257683, a3 = 578879940.0990157;
+  const double cf = 2.0697784964099432e-07, kf = -1.8587646811541162e-11;
+  Lp lp;
+  lp.m = 1, lp.n = 4;
+  lp.A = SparseMatrix::from_triplets(4, 1, {0, 1, 2, 3}, {0, 0, 0, 0},
+                                     {3.0 + kf * 2e9 / af, 5.0, 1.0, 14.0 - kf * a3 / af});
+  lp.c = {-1.0 + cf * 2e9 / af, -5.0, -5.0, -9.0 - cf * a3 / af};
+  lp.cl.assign(4, 0.0), lp.cu.assign(4, 1.0);
+  lp.rl = {-kInf}, lp.ru = {7.0 - kf * b / af};
+  return lp;
+}
+
+}  // namespace
+
+// T-0147: the #10458 LP under every fixing of y0..y3 (free, 0 or 1), warm from the root's basis and cold. Never
+// Unbounded (the binaries bound f): the ray the primal clean-up found moved y0 by 2.7e-10 per unit of f (0.54 in
+// def), an entry the check took for zero; the old rule (MILP_UNB_RAY_OLD=1) answers Unbounded at the root and in
+// 18 of these solves. Optimal at the reduced LP's objective, Infeasible only where it is infeasible.
+// NumericalError ("unverified infeasibility proof", 33 of the 162 cold solves, 69 with the old rule) is another
+// class (T-0147's out of scope) and is only counted.
+TEST(unbounded_ray_case10458_fixings_never_unbounded) {
+  if (!DualSimplex::unbounded_check_enabled()) return;
+  const Lp lp = case10458_lp(0.0), red = case10458_reduced();
+  const double obj0 = 2.0697784964099432e-07 * 20654.975394257683 / 0.5342861155674304;  // cf b / af
+  DualSimplex root;
+  root.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+  CHECK(root.solve(LpOptions{}) == LpStatus::Optimal);
+  CHECK_NEAR(root.objective(), -116.4510407, 1e-6);
+  const Basis b = root.get_basis();
+  int optimal = 0, infeasible = 0, numerical = 0;
+  for (int pat = 0; pat < 81; ++pat) {
+    DualSimplex ref;
+    ref.load(red.A, red.c, red.cl, red.cu, red.rl, red.ru);
+    for (int k = 0, p = pat; k < 4; ++k, p /= 3) {
+      if (p % 3 != 2) ref.set_col_bounds(k, p % 3, p % 3);
+    }
+    const LpStatus rst = ref.solve(LpOptions{});
+    REQUIRE(rst == LpStatus::Optimal || rst == LpStatus::Infeasible);
+    for (int warm = 0; warm < 2; ++warm) {
+      DualSimplex s;
+      s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+      if (warm) s.set_basis(b);
+      for (int k = 0, p = pat; k < 4; ++k, p /= 3) {
+        if (p % 3 != 2) s.set_col_bounds(k, p % 3, p % 3);
+      }
+      const LpStatus st = s.solve(LpOptions{});
+      if (st == LpStatus::NumericalError) {
+        ++numerical;
+        continue;
+      }
+      if (!CHECK(st == rst)) {
+        std::printf("  pattern %d warm %d: %s, reference %s\n", pat, warm, to_string(st), to_string(rst));
+        continue;
+      }
+      if (st == LpStatus::Optimal) {
+        ++optimal;
+        const double want = ref.objective() + obj0;
+        if (!CHECK_NEAR(s.objective(), want, 1e-6 * (1.0 + std::abs(want))))
+          std::printf("  pattern %d warm %d: %.10g, reference %.10g\n", pat, warm, s.objective(), want);
+      } else {
+        ++infeasible;
+      }
+    }
+  }
+  CHECK(optimal >= 60);
+  std::printf("  %d optimal, %d infeasible, %d numerical errors of 162\n", optimal, infeasible, numerical);
+}
+
+// T-0147, coefficients of 1e9: the #10458 LP with y0 free below is unbounded (f to -inf with y0 by 2.7e-10 per unit
+// of f, towards its infinite side). It stays Unbounded, with a ray that is one, under fixings of y1 and y2 (free, 0
+// or 1) with y3 free or 0, warm from the basis of the LP with y0 in [0, 1] and cold. (y3 fixed at 1 ends
+// Infeasible, also unbounded: an older fault of another verdict, the same with the old rule and without the check.)
+TEST(unbounded_ray_case10458_free_y0_stays_unbounded) {
+  if (!DualSimplex::unbounded_check_enabled()) return;
+  const Lp lp = case10458_lp(-kInf);
+  int unbounded = 0;
+  for (int pat = 0; pat < 18; ++pat) {
+    for (int warm = 0; warm < 2; ++warm) {
+      DualSimplex s;
+      s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+      if (warm) {
+        DualSimplex r;
+        r.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+        r.set_col_bounds(0, 0.0, 1.0);
+        CHECK(r.solve(LpOptions{}) == LpStatus::Optimal);
+        s.set_basis(r.get_basis());
+      }
+      for (int k = 1, p = pat; k < 3; ++k, p /= 3) {
+        if (p % 3 != 2) s.set_col_bounds(k, p % 3, p % 3);
+      }
+      if (pat < 9) s.set_col_bounds(3, 0.0, 0.0);
+      const LpStatus st = s.solve(LpOptions{});
+      if (!CHECK(st == LpStatus::Unbounded)) {
+        std::printf("  pattern %d warm %d: %s\n", pat, warm, to_string(st));
+        continue;
+      }
+      ++unbounded;
+      std::vector<double> d;
+      REQUIRE(s.primal_ray(d));
+      double obj = 0.0;
+      if (!CHECK(is_ray(lp, d, &obj))) std::printf("  pattern %d warm %d: not a ray (c^T d %.3g)\n", pat, warm, obj);
+      CHECK(d[4] < 0.0 && d[0] < 0.0);
+    }
+  }
+  std::printf("  %d unbounded of 36\n", unbounded);
+}

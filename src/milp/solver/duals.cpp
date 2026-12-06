@@ -43,6 +43,7 @@ LpDualResult recover_lp_duals(const MipProblem& p, const std::vector<double>& co
   if (interrupted_or_expired()) return r;
   DualSimplex lp;
   lp.load(p.A, p.cost, lb, ub, p.row_lb, p.row_ub);
+  lp.set_integer_columns(p.is_int);  // the MIP's integers fixed at its point stay exact (MILP_FARKAS_TOL)
   std::vector<double> xc(x);
   for (Index j = 0; j < n; ++j) xc[j] = std::clamp(xc[j], lb[j], ub[j]);
   const Basis b = crossover(p.A, p.cost, lb, ub, p.row_lb, p.row_ub, xc, {});

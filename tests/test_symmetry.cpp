@@ -4,6 +4,7 @@
 // without symmetry handling).
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -455,6 +456,7 @@ struct Outcome {
   double obj, bound;
   bool feasible;
   long long nodes;
+  double secs;
 };
 
 Outcome run(const Model& m, bool sym, int threads, bool presolve, bool det) {
@@ -467,15 +469,46 @@ Outcome run(const Model& m, bool sym, int threads, bool presolve, bool det) {
   sp.time_limit = 2;
   sp.mip_rel_gap = 0.0;
   sp.mip_abs_gap = 1e-9;
+  const auto start = std::chrono::steady_clock::now();
   const SolveResult r = solve(m, sp);
+  const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   set_env("MILP_NO_SYMMETRY", false);
   bool feas = true;
   if (r.has_solution) feas = m.violation(r.x).max() <= 1e-5;
-  return {r.status, r.has_solution ? r.objective : kInf, r.bound, feas, r.stats.nodes};
+  return {r.status, r.has_solution ? r.objective : kInf, r.bound, feas, r.stats.nodes, secs};
 }
 
-// Same optimum with and without symmetry handling; if one side times out,
-// its incumbent and bound must still be consistent with the other's optimum.
+// Whether two solves of the same model agree: both optimal, the same optimum; one optimal and the other stopped
+// at the time limit, the stopped one's incumbent no better and its bound no worse than the optimum; one
+// infeasible, the other infeasible too or stopped at the time limit without a solution. Other pairs (both at
+// the limit) agree. A time limit is no answer, and a loaded machine reaches it: with libstdc++'s instances the
+// infeasible binpack68 (variant 68: 3 threads, deterministic) takes 1.3 s of the 2 s on an idle Linux server and
+// up to 1.6 s inside the whole suite run three times side by side (every other solve takes under 0.3 s); the
+// equal statuses required here before failed the Linux check of 6d7eca8 once (T-0129).
+bool agree(const Outcome& x, const Outcome& y) {
+  const auto tol = [](double opt) { return 1e-6 * (1.0 + std::abs(opt)); };
+  if (x.status == Status::Optimal && y.status == Status::Optimal) return std::abs(x.obj - y.obj) <= tol(x.obj);
+  if (x.status == Status::Optimal && y.status == Status::TimeLimit) {
+    return y.obj >= x.obj - tol(x.obj) && y.bound <= x.obj + tol(x.obj);
+  }
+  if (y.status == Status::Optimal && x.status == Status::TimeLimit) return agree(y, x);
+  if (x.status == Status::Infeasible || y.status == Status::Infeasible) {
+    const Outcome& other = x.status == Status::Infeasible ? y : x;
+    return other.status == Status::Infeasible || (other.status == Status::TimeLimit && other.obj == kInf);
+  }
+  return true;
+}
+
+// agree(x, y), with both outcomes printed when they disagree.
+bool agree(const Model& m, int variant, const char* sides, const Outcome& x, const Outcome& y) {
+  if (agree(x, y)) return true;
+  std::fprintf(stderr, "  %s v%d, %s: %s obj %.10g bound %.10g (%.2f s) / %s obj %.10g bound %.10g (%.2f s)\n",
+               m.name.c_str(), variant, sides, to_string(x.status), x.obj, x.bound, x.secs, to_string(y.status), y.obj,
+               y.bound, y.secs);
+  return false;
+}
+
+// Same optimum with and without symmetry handling, and with orbital branching alone (agree() above).
 void compare(const Model& m, int variant, int& checked, long long& branched) {
   const int threads = variant % 3 == 0 ? 1 : variant % 3 == 1 ? 2 : 3;
   const bool presolve = variant % 2 == 0, det = variant % 3 == 2;
@@ -490,30 +523,16 @@ void compare(const Model& m, int variant, int& checked, long long& branched) {
   set_env("MILP_SST", false);
   CHECK(c.feasible);
   branched += c.nodes > 1;
-  if (a.status == Status::Optimal && c.status == Status::Optimal) {
-    CHECK(std::abs(a.obj - c.obj) <= 1e-6 * (1.0 + std::abs(a.obj)));
-  }
   if (std::getenv("MILP_TEST_VERBOSE")) {
-    std::fprintf(stderr, "  %s v%d: obj %g / %g, bound %g / %g, nodes %lld / %lld\n", m.name.c_str(), variant, a.obj,
-                 b.obj, a.bound, b.bound, a.nodes, b.nodes);
+    std::fprintf(stderr,
+                 "  %s v%d: obj %g / %g / %g, bound %g / %g / %g, nodes %lld / %lld / %lld, %s / %s / %s, "
+                 "%.2f / %.2f / %.2f s\n",
+                 m.name.c_str(), variant, a.obj, b.obj, c.obj, a.bound, b.bound, c.bound, a.nodes, b.nodes, c.nodes,
+                 to_string(a.status), to_string(b.status), to_string(c.status), a.secs, b.secs, c.secs);
   }
-  const double tol = 1e-6 * (1.0 + std::abs(a.obj == kInf ? b.obj : a.obj));
-  if (a.status == Status::Optimal && b.status == Status::Optimal) {
-    ++checked;
-    if (std::abs(a.obj - b.obj) > tol) {
-      std::fprintf(stderr, "  %s: optimum %.10g without symmetry, %.10g with (variant %d)\n", m.name.c_str(), a.obj,
-                   b.obj, variant);
-      CHECK(false);
-    }
-  } else if (a.status == Status::Optimal && b.status == Status::TimeLimit) {
-    CHECK(b.obj >= a.obj - tol);
-    CHECK(b.bound <= a.obj + tol);
-  } else if (b.status == Status::Optimal && a.status == Status::TimeLimit) {
-    CHECK(a.obj >= b.obj - tol);
-    CHECK(a.bound <= b.obj + tol);
-  } else if (a.status == Status::Infeasible || b.status == Status::Infeasible) {
-    CHECK(a.status == b.status);
-  }
+  checked += a.status == Status::Optimal && b.status == Status::Optimal;
+  CHECK(agree(m, variant, "without / with symmetry", a, b));
+  CHECK(agree(m, variant, "without symmetry / orbital branching alone", a, c));
 }
 
 }  // namespace
@@ -575,6 +594,33 @@ TEST(symmetry_end_to_end_same_optimum) {
   // The symmetric searches really branch (v0.6.0: 10 of the instances on macOS, 9 on Linux / GCC; 12-15
   // before the v0.6 root changes; the count moves with LP pivoting details, so the bound leaves some room).
   CHECK(branched >= 6);
+}
+
+TEST(symmetry_end_to_end_agreement_rule) {
+  // compare()'s rule: a time limit is no answer, so it never contradicts infeasibility or an optimum it is
+  // consistent with; every wrong answer still disagrees. (The infeasible case used to require equal statuses,
+  // which a solve stopped at the time limit fails: T-0129.)
+  const auto out = [](Status s, double obj, double bound) { return Outcome{s, obj, bound, true, 0, 0.0}; };
+  const Outcome opt5 = out(Status::Optimal, 5, 5), inf = out(Status::Infeasible, kInf, kInf);
+  CHECK(agree(opt5, opt5));
+  CHECK(agree(inf, inf));
+  CHECK(!agree(opt5, out(Status::Optimal, 6, 6)));
+  CHECK(!agree(opt5, inf));
+  CHECK(!agree(inf, opt5));
+  // Stopped without a solution: consistent with infeasibility and with an optimum.
+  const Outcome tl_none = out(Status::TimeLimit, kInf, 3);
+  CHECK(agree(inf, tl_none));
+  CHECK(agree(tl_none, inf));
+  CHECK(agree(opt5, tl_none));
+  CHECK(agree(tl_none, opt5));
+  // Stopped with a solution: not if the other side proved infeasibility, nor with an incumbent better or a bound
+  // above the optimum.
+  CHECK(!agree(inf, out(Status::TimeLimit, 7, 3)));
+  CHECK(!agree(out(Status::TimeLimit, 7, 3), inf));
+  CHECK(agree(opt5, out(Status::TimeLimit, 7, 3)));
+  CHECK(!agree(opt5, out(Status::TimeLimit, 4, 3)));
+  CHECK(!agree(out(Status::TimeLimit, 7, 5.5), opt5));
+  CHECK(agree(out(Status::TimeLimit, 7, 3), out(Status::TimeLimit, kInf, 4)));
 }
 
 TEST(orbitope_detected_on_coloring_and_bin_packing) {

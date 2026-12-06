@@ -997,7 +997,15 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       const long long lim = work_before + resolve_cap;
       lp.set_work_limit(outer_limit >= 0 ? std::min(outer_limit, lim) : lim);
     }
+    // MILP_FARKAS_TOL=2 does not rescue this re-solve (LpOptions::farkas_tol_resolve): the LP was feasible before
+    // the round, and valid cuts keep every exactly feasible integer point, so a round that leaves the LP empty
+    // but for points within the tolerance either cut off every such point or holds cuts separated from rows that
+    // integer points meet only within the tolerance (T-0157). The round then ends the loop as with the switch off
+    // (Infeasible below; a loop that never moved the bound drops its cuts at the end). Rescued, its cuts stayed
+    // and cut off the optimum: search fuzz conflict 1350002 #3626 (MILP_LMIP=0), -9 for -10.
+    lpo.farkas_tol_resolve = false;
     const LpStatus st = solve();
+    lpo.farkas_tol_resolve = true;
     const bool capped = resolve_cap > 0 && lp.work() - work_before >= resolve_cap;
     if (resolve_cap > 0) {
       lp.set_work_limit(outer_limit);

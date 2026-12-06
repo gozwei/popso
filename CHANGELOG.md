@@ -2,6 +2,296 @@
 
 ## Unreleased
 
+## v0.15.2 — 2026-12-05
+
+A patch release: fixes for wrong answers with default settings on models whose coefficients, bounds,
+right-hand sides or objective constants reach about a million and more. On such models the solver could return a
+worse solution as optimal, or call a feasible model infeasible or a bounded model unbounded. Models with ordinary
+magnitudes run as in v0.15.1, except where the entries below say so. Upgrading is recommended.
+
+**Cost.** On the 240 models of the MIPLIB 2017 benchmark set (three seeds), the time against v0.15.1 is 0.997
+[0.989, 1.006], and the solved count is within noise (289 against 292 of 720 runs). In deterministic runs, about 50
+of the 240 models take a different path, and one more model is solved (dano3_5).
+
+**Known issues**, all on models with very large numbers; none is known on the benchmark sets:
+- A feasible model can still be reported INFEASIBLE, or a worse solution returned, when the LP's proof of
+  infeasibility, or a cut derived from an equation, holds only within the feasibility tolerance (1e-6).
+  `MILP_FARKAS_TOL=2` (off by default, see below) treats the LP's proofs.
+- The LP can still stop above its optimum, and the search lose the optimum, when the range of a variable with no
+  bound on one side follows only from several constraints together, or when several variables with shorter ranges
+  together make the difference (`MILP_LP_RANGE_REPAIR=2`, off by default, re-solves the latter).
+- A solve can end without an answer (NUMERIC) where v0.15.1 answered: when no solution passes the final 1e-6 check
+  because of rounding errors at large magnitudes, or when a proof of infeasibility no longer verifies. A model that
+  refuses very many such points can run to the time limit. This is rare.
+- Presolve can still move a point of such a model across the 1e-6 tolerance: the presolved model's optimum can
+  then be one integer unit off, or lose the optimum. The final check usually catches the latter and solves the model
+  again without presolve, but a few generated models ended with a worse value or INFEASIBLE.
+- On constraints whose terms reach about 1e13, where double precision cannot resolve a sum below about 0.01, the
+  answer with the new default check of rounded integers (`MILP_INT_SLACK=2`, below) can differ between x86-64 and
+  arm64 builds, and can be worse than the best point within that check's rounding allowance. One test model is
+  known: optimal value -1 on arm64 and 0 on x86-64; it has no solution in exact arithmetic. `MILP_INT_SLACK=0`
+  gives the old behaviour there. Being worked on.
+
+**Changes in this release:**
+
+- **Fixed: the LP could stop above its optimum when a variable with no bound on one side has a reduced cost inside
+  the dual tolerance and a constraint lets it move far** (default settings, with presolve and without;
+  `MILP_LP_IMPLIED_RANGE=0` restores the old behaviour). The dual simplex stops when every reduced cost is within
+  the dual tolerance (1e-7). Its checks measured a variable at its bound, with no bound on the side it would move
+  to, as able to move max(1, |x|) units. A reduced cost of -2.8e-8 then counted as a gap of 2.8e-8, while one
+  equation let the variable move 4.9e5 units and the LP's value stood 0.0139 above its optimum. The range repair
+  stayed silent, the LP's proven bound was the value itself, and an infeasibility proof could pass the same way.
+  In the search, such an LP closed a branch that held the optimum (a strong-branching child, a node, a
+  reduced-cost fixing), and a worse solution was returned as optimal. Now these checks measure such a variable up
+  to the bound that one of its constraints implies from the other variables' bounds, with a bound on the rounding
+  errors. The repair then re-solves, the proven bound counts the hidden objective, a proof that relies on it is
+  refused, and the repair's clean-up no longer stops on a direction that a constraint bounds as if it were a ray.
+  In the search fuzz on three seeds, the cases whose answer or proofs cut off the planted optimum fell from 21063
+  to 217, with no new wrong answer. In the scaled presolve fuzz (`timewindow`, 36000 models on three seeds, with
+  presolve, one thread), 12 models that returned a worse solution as optimal are now right, and 2 end NUMERIC
+  with the optimum as their solution. In the other 16 families, every answer with presolve is unchanged.
+  MIPLIB 240 set, deterministic: all 240 runs identical. Known issue: on models with very large numbers,
+  a solve may now end without an answer (NUMERIC) where its proof of infeasibility no longer verifies. This is
+  rare, and it never gave a wrong answer in our tests (T-0151).
+- **Fixed: a bounded model could be reported UNBOUNDED when a column with large coefficients holds another
+  column in a row** (default settings, v0.14.0 to v0.15.1). The check of the LP's unbounded ray took its entries
+  below 1e-9 of the largest as zero, even when such an entry was what kept a row satisfied: for example, a binary
+  moving by 2.7e-10 with a coefficient of 2e9 against a free column with a coefficient of 0.5, or, after presolve,
+  binaries moving by 8.7e-10 with a coefficient of 13728 against a column with a coefficient of 1.2e-5. Such an entry
+  now refuses the ray, and the simplex goes on with that variable as a blocker. `MILP_UNB_RAY_OLD=1` restores the
+  old rule (T-0147, T-0156).
+- **Fixed: Presolve: an aggregation or substitution no longer drops a coefficient that cancels to within 1e-14
+  of its terms when the term it leaves out exceeds 1e-9** (the row was not relaxed, which could cut off the
+  optimum); a column is taken as implied integer only when its summed distance from an integer is at most 1e-9
+  (`MILP_PRESOLVE_OFF=subst_keep`, `implint_frac` restore the old behaviour) (T-0138).
+- **Fixed: a worse solution could be returned as optimal when the objective has a large constant**
+  (default settings, also without presolve, since v0.5.0). The search discarded parts of the tree that could
+  improve the best solution by less than 1e-9 of its objective value, but measured that value without the
+  objective's constant. When the variable terms and the constant are both large and cancel (variables with
+  large lower bounds, such as quantities near 1e8 with costs near 1000, and a constant of the opposite sign,
+  given in the model or made by presolve from fixed variables), the objective is small but the allowance was
+  not: 86 at an objective value of 14.7, and the solver stopped at 14.68 while the optimum was 2.6. The
+  allowance is now 1e-9 of the objective value with its constant (and never more than before).
+- **Fixed: Presolve: a forcing row with a slack below the tolerance no longer fixes a costed continuous column at its
+  bound** where the optimum puts it just off it (the optimum could be off by |c| s / |a|, e.g. 1.4e-4). The column
+  is fixed where the row is exact, or the row is not forced. `MILP_PRESOLVE_OFF=forcing_price` restores the old rule.
+- **Fixed: the LP could stop short of its optimum on models with large magnitudes and report it as optimal**
+  (default settings). When the optimum moves a continuous variable over a long range (a million units and
+  more) at a reduced cost inside the dual tolerance, the simplex stopped at a worse point and called it optimal.
+  With a large objective constant, the check against the LP's own proven (safe) bound missed it, and a worse
+  solution could be returned as optimal. In the same way, a node LP with every integer fixed could end in an
+  infeasibility proof that did not hold. The LP now checks each optimal result against what its duals prove,
+  relative to the objective's displayed value. Where the two disagree and a single variable's range is long
+  enough to move the value by more than the default gap (1e-4) inside the dual tolerance, it re-solves with
+  the dual tolerance scaled to the variables' ranges. It keeps the result only if the two then agree; otherwise
+  the search uses the proven bound. `MILP_LP_RANGE_REPAIR=0` turns this off. `MILP_LP_RANGE_REPAIR=2` (off by
+  default) also re-solves where only many shorter variables together cause the difference.
+  A side effect until the search is fixed as well: on models with coefficients of 1e8 and more on integer
+  variables, the answer can now be a point that is integral only within the integrality tolerance (1e-6), where
+  before it was the exact optimum. A binary at 1 - 3.5e-9 with a coefficient of 4e8 gives its constraint 1.4
+  units of room that the rounded point does not have. The search accepts such points today. Before this fix,
+  the LP's wrong value often kept the search away from them, so those old answers were right by luck.
+- **Fixed: presolve could call a model with an optimum unbounded over a rounding error in the objective**
+  (default settings, since v0.1.0). When presolve replaces a variable by others through an equation, it moves
+  the variable's cost onto them. A cost that cancels exactly could be left at its rounding error: replacing y
+  in -0.4 x - 0.2 y = -0.25 gave x the cost 6 - 3 * -0.4 / -0.2 = -8.9e-16, and x, with no upper bound and
+  no constraint left to hold it, was taken as unbounded. The solver, its sub-MIPs and restarts then searched
+  the model without presolve, so the answer was right (-6.25) but the reductions were lost. A cost within
+  1e-14 of its terms is now 0 (MILP_PRESOLVE_OFF=cost_cancel keeps the rounding error).
+- **Fixed: presolve could round an integer variable's bound past the optimal solution** (default settings,
+  v0.7.1 at least). Presolve derives bounds from the constraints and rounds an integer variable's bound to a whole
+  number, allowing for the feasibility tolerance. After presolve has eliminated a variable through a large
+  equation, the constraints it went into also carry that equation's tolerance times the factor of the
+  elimination, and the rounding did not allow for it: 0.038 carried into a constraint whose coefficient was
+  0.0232 made x <= 137.9 into x <= 137 where the optimal solution has x = 138, and INFEASIBLE was returned for
+  the optimum -14. The rounding now allows for what the constraint carries, and so does the test that fixes
+  every variable of a constraint with no room left.
+- **Fixed: probing could call a feasible model infeasible over presolve's rounding** (default settings, since
+  v0.5.0). Probing tries each binary variable at 0 and at 1 and calls the model infeasible when both fail. It
+  tested the constraints with the bare tolerance, while the steps before it had already moved their right-hand
+  sides by rounding errors that presolve itself allows: 17.03 x + 8.515 y = 103751810.80924606, off by 1.04e-6 at
+  the optimal solution after steps at 2e9, failed at both values of y, and INFEASIBLE was returned for the
+  optimum 58.75. Probing now allows each constraint the same as presolve does.
+- **Fixed: presolve could fix the variables of a constraint whose room mattered elsewhere** (default
+  settings, since v0.5.0). A constraint is taken as forcing (every variable at the bound that minimizes or
+  maximizes its activity) when the room it has left is within the feasibility tolerance, in the constraint
+  and in each variable's units. But a variable that moves by that little can still move another constraint
+  where its coefficient is large: x + y >= 999.9999991 fixed x at 1 where the optimal solution has
+  x = 0.9999991, and in 1e5 x + w <= 100000.95 the difference of 0.09 cut off w = 1, so 0.999 was returned for
+  the optimum -0.001. The room times the variable's largest coefficient in its other constraints must now be
+  within the tolerance too.
+- **Fixed: two presolve steps could move a feasible model past its tolerance** (default settings, since
+  v0.5.0). Aggregation, which uses an equation in two variables to replace one by the other, rounded the
+  bounds of the integer variable it keeps with a tolerance up to a million times smaller than the equation
+  allows: a range ending 1.08e-7 short of 1 lost the value 1 that the optimal solution needs, and the model
+  was called infeasible. And a continuous variable fixed by a constraint at its bound took the bound with the
+  small safety margin presolve adds to bounds it derives (2.2500000000299583 for 2.25): through a coefficient
+  of 1.45e6 in another constraint the margin grew to 4.35e-5, enough for presolve to call the model
+  infeasible, or for the solution to need a repair afterwards. Aggregation now rounds with the equation's
+  tolerance in the kept variable's units, and such a variable is fixed at the bound without the margin.
+- **Fixed: presolve could call a feasible model infeasible over its own rounding** (default settings, since
+  v0.5.0). As presolve fixes and substitutes variables it updates the right-hand sides of the constraints they
+  stand in, each update with the rounding error of the values involved, and a substituted or merged constraint
+  leaves its feasibility tolerance behind in the others. Presolve still compared with the bare tolerance (1e-6)
+  when a constraint was left without variables, when a constraint on one variable gave that variable bounds
+  that crossed, and when two parallel constraints disagreed: 2.4e-6 left of a right-hand side that had been
+  1.4e10, or a disagreement of 5.8e-17 between two parallel constraints, gave INFEASIBLE for a model with an
+  optimum. Each constraint now records what presolve's steps carried into it, and these tests allow the
+  tolerance plus that record. An integer variable bounded by a one-variable constraint is no longer rounded past
+  a value it holds within the integrality tolerance (x = 1 + 1.3e-7 became 2).
+- **Fixed: aggregation and substitution could give a wrong optimal value or call a feasible model infeasible**
+  (default settings, since v0.1.0). When presolve eliminated a variable through an equation, the other
+  constraints it appeared in took on a multiple of that equation. When another integer variable of the
+  equation had large bounds (about 1e8), those constraints reached right-hand sides of 1e10 to 1e14, where
+  the rounding of a single number exceeds the feasibility tolerance of 1e-6. The error outlived the later
+  cancellation: the optimum was cut off (-61 instead of -63), or the model was found infeasible. Presolve now
+  keeps its results within the model's own largest magnitude, or 5.6e8 if that is larger. A step that would go
+  beyond first moves the large variables to start from one of their bounds, so it no longer carries their size.
+  If that is not enough, the step is skipped. Models whose steps stay within that limit (all 240 of the
+  benchmark set) presolve exactly as before.
+- **Fixed: presolve could merge two variables whose coefficients were not quite in proportion** (default
+  settings, since v0.5.0). Two variables whose columns of coefficients agreed in proportion within 1e-12 of
+  their size were replaced by one: 999999999.99995 next to 1e9 counted as the same, and the merged model left
+  out 5e-5 times one of the variables, 1.5 at its value of 30000. A later step then called a feasible model
+  infeasible. The variables are now merged only if each difference, times the range of the variable that is
+  removed, stays within 1e-9 (or is round-off of the arithmetic itself).
+- **Fixed: sparsification could drop a coefficient that did not quite cancel** (default settings, since
+  v0.6.0). When presolve added a multiple of an equation to a constraint, a resulting coefficient within 1e-13
+  of the two it came from was set to zero: -5e-5 next to 1e9, at a variable value of 30000, moved the
+  constraint by 1.5 and cut off the optimum. Such a coefficient is now dropped only if, times its variable's
+  range, it stays within 1e-9; otherwise the two constraints are not combined.
+- **Fixed: presolve could merge two constraints that were not quite parallel** (default settings, since
+  v0.5.0). Two constraints were taken as multiples of each other when their coefficients, divided by the first
+  one, agreed within 1e-12, which is a relative 1e-10 or more for values below 0.01. The right-hand side carried
+  over from the constraint that was removed could then be off by 1e-4 or more in the one kept: a variable was
+  rounded to the wrong integer and a worse solution returned as optimal, or the two constraints were found to
+  contradict each other and a feasible model was called infeasible. The constraints are now merged only if
+  what the merged model leaves out, each coefficient's difference times its variable's range, adds up to at
+  most a tenth of the feasibility tolerance (1e-7 by default).
+- **Fixed: a continuous variable defined through another one could still be taken as integer** (default
+  settings, since v0.5.0). With v0.15.1's fix on continuous variables taken as integer, a variable equal to
+  2000 times another plus integers passed the test, because the other one passed it (within 8e-10 of an
+  integer) and 2000 is an integer: yet the first variable was 1.6e-6 away from an integer, and presolve rounded
+  its bound 3999.9999988 down to 3999, cutting off the optimum. Each term now counts with the other variable's
+  own distance from an integer, times the coefficient, and must stay within 1e-9. The search's test of whether
+  the objective is integral uses the same rule.
+- **Fixed: a worse solution could be returned as optimal when part of the search tree was given up for
+  numerical reasons** (default settings, also without presolve, since v0.7.0). When the search cannot solve a
+  part of the tree reliably it gives it up and reports the result as numerically uncertain, with the bound of
+  the part it gave up. But the final bound was never allowed below the root LP's objective, and that objective
+  is not always a proven bound: on a model with very large coefficients and variable ranges (a variable with a
+  range of 300 million, its reduced cost off by 0.00000003, within the tolerance), the root LP stopped 8.9 above
+  the true LP bound, that floor hid the part given up, and a solution of -0.75 was returned as optimal while the
+  optimum is -9.61. The floor now takes the root LP's proven (safe) bound; such a result is now reported as
+  numerically uncertain (NUMERIC) with a bound of -9.61. Where the part given up happened to hold nothing
+  better, the result used to be right and is now reported as NUMERIC too.
+- **Fixed: a solution several percent worse than the optimum could be returned as optimal** (seen with 1
+  thread, with and without presolve, since v0.7.0). The best solution found may violate a constraint by up to the
+  feasibility tolerance (0.000001); at the end the solver re-solves its continuous variables with the integer
+  variables fixed, at a much tighter tolerance, and took the result whatever it cost. On a model with very
+  large coefficients, removing a violation of 0.00000012 on a constraint with a right-hand side of 810 million
+  made the solution 6% worse (-24.78 instead of -26.32), and it was still reported as optimal, with a printed
+  gap of 6.2%. An optimal result now keeps the re-solved solution only if its objective stays within the gap
+  tolerance of the bound, and otherwise returns the solution the search found (`MILP_FINAL_POLISH_CLAIM=0`
+  restores the old polish, whose too-costly result the final check below then reports as NUMERIC). A final
+  check no longer reports a result as optimal when its objective and bound are farther apart than the gap
+  tolerance: such a result is reported as numerically uncertain (NUMERIC), with a warning in the log.
+- **Fixed: since the fix above, a solution slightly better than the optimum could be returned as optimal where
+  v0.15.1 returned the optimum** (default settings, models with large coefficients). The fix above kept the
+  search's solution whenever the re-solve at the tight tolerance cost more than the gap tolerance, also where that
+  cost is only what the tolerance itself is worth: a violation of 0.0000001 on a constraint whose activity is of
+  the order of 4.4 million was worth 0.005 of the objective, and -24.7093 was returned for the optimum -24.7041. The
+  re-solved solution is now returned, as optimal, when its loss is at most twice what the violations it removes
+  are worth by the re-solve's dual values (with the rounding of the constraint activities), and those violations
+  are only rounding (each within 1e-9 plus 1e-13 of the constraint's activity magnitude). Its printed gap
+  can then exceed the gap tolerance by that loss: the bound is the search's, at the feasibility tolerance. Otherwise
+  the search's solution is kept as before: on the 6% case above the dual values give the violation no worth, and a
+  violation beyond rounding says the search worked at the tolerance, where the optimum may have other integer values
+  than the re-solved solution (it was 1.5e-4 better on a small model, against a gap tolerance of 1e-4).
+  `MILP_FINAL_POLISH_CLAIM=1` restores the rule of the fix above (`=0` the old polish), `MILP_FINAL_POLISH_EXACT=0`
+  drops the rounding condition. In the scaled presolve fuzz (seeds 1430001-1430003) the 33 cases of this kind now
+  pass (T-0153).
+- **Fixed: a wrong answer on models with very large coefficients on integer columns in rows with very large
+  sides** (default settings, since v0.5.0). The search closed a part of the tree at its LP value when the LP
+  solution's integer columns were integral only within the integrality tolerance, even when the same point with
+  the integers exactly rounded was much worse: a binary at 0.00000055 with a coefficient of 6.1 million is
+  worth 3.4 in a row whose side is 2 billion. Better solutions in that part of the tree were lost; on three
+  generated models the answer was 28% to 75% worse than the optimum. That part of the tree now stays open
+  unless the point with exact integers reaches the LP value, and the search branches on the integer column
+  whose rounding changes the most; once every integer column is fixed there, it closes at the value of the
+  point with exact integers. `MILP_INT_CLOSE_EXACT=0` restores the old behaviour.
+- **Changed: a point whose integers are integral only within the integrality tolerance is no longer accepted when
+  rounding them breaks the constraints** (default settings; `MILP_INT_SLACK=0` restores the old acceptance). An
+  integer off by 1e-8, times a coefficient of 1e8, gives a constraint a unit of room the rounded point does not have.
+  Such points were returned as optimal below the true optimum, and some models that are infeasible were reported
+  feasible. Now the search first tries the rounded integers with the continuous variables re-solved, also with the
+  constraints relaxed by just under the feasibility tolerance (1e-6). When that LP fails numerically, it is solved
+  once more over the continuous variables alone. If no repair holds, the search branches on the variable instead of
+  taking the point. When the presolved model loses its solutions this way, the model is solved again without
+  presolve. On T-0124's 1746 `lift_round` fuzz models, 1745 now give the exact optimum, without presolve and with it
+  (v0.15.1: 1298 without presolve). Two regression models of T-0116 that had an optimum only through such points, and
+  are infeasible exactly, are now INFEASIBLE (also with the default of the next entry). Known cost of this first
+  version, now `MILP_INT_SLACK=1` (the next entry lists which of the models below the default now solves): where no
+  repaired point passes the 1e-6 check (by a rounding error at
+  activities near 1e10, or a few units of 1e-6 on rows with large coefficients), the search drops the node and ends
+  NUMERIC instead of OPTIMAL. In the scaled presolve fuzz (seeds 1410001-1410003), with presolve:
+  `implint_round` 1410002 #6892 and #5706, `lift_round` 1410001 #5918, 1410002 #4367 and 1410003 #1657, and
+  `near_integral` 1410002 #5415 and 1410003 #9352, and `structured` 1410003 #3889 (NUMERIC), and `near_integral`
+  1410003 #3798 (time limit). Without presolve: 10 models, among them `lift_round` 1410002 #8296. Unscaled: 5
+  `implint_round` models. `random` 1410002 #5354 runs to the time limit after refusing half a million points
+  (T-0160). Known interaction, fixed by the LP change above (T-0151): without presolve, a few models with
+  coefficients near 1e9 that ended NUMERIC could end OPTIMAL above the optimum, because an LP fault elsewhere had
+  already cut the optimum off; with that fix none of the 11 known cases is wrong. 240 set, deterministic, the switch on
+  against off: 222 runs identical, `dano3_5` now solved (93 -> 94 solved), no wrong answer, work ratio 0.992 (T-0141).
+- **Fixed: after the change above, models with large constraint terms whose constraints were multiplied by a constant
+  could answer about 1.0 worse than the optimum, or INFEASIBLE** (default settings; `MILP_INT_SLACK=2` is the new
+  default, `=1` keeps the strict check of the change above, `=0` turns the check off). The change above checked a
+  solution with its integers rounded against each constraint to within 1e-6. A constraint whose terms add up to 1e9
+  or more cannot tell its value that finely. Once scaled, its stored coefficients and the sum of its terms are each
+  off by more than that. Checked to the last digit (error-free arithmetic), the optima of these scaled models also
+  miss their scaled constraints, by what the scaled data cannot represent. So the same model answered differently
+  depending on how its constraints were scaled. Now a constraint counts as broken only by more than 1e-6 or, where
+  larger, what it can represent: 2 (n + 1) x 2.2e-16 times the sum of its terms' magnitudes, where n is its number
+  of nonzeros (`MILP_INT_SLACK_K` sets the 2). The larger of the two, not their sum: presolve halves or doubles
+  constraints, and with the sum a solution refused against a constraint passed once presolve had halved it (a scaled
+  `timewindow` model answered 97.894 for the optimum 279.744). A repaired point (the rounded integers with the
+  continuous variables re-solved) within that allowance and at the same objective also counts as a solution, but
+  only from the constraints as they are, not relaxed. Solutions whose rounded integers break a constraint by more
+  than that are still refused, so the change above keeps its gain: of T-0124's 1746 `lift_round` models, 1745 are
+  right without presolve and 1746 with it. In the scaled presolve fuzz (`near_integral`, seeds 1430001-1430003), the
+  failures went from 104, 89 and 99 to 2, 1 and 5 (v0.15.1: 2, 1, 3). The two over v0.15.1, seed 1430003 #6685 and
+  #11073, come from presolve alone, and the full solve answers them right. Some of the models that were answered wrong
+  now end NUMERIC instead, as with the check off: 17, 11 and 12 end NUMERIC (`=1`: 9, 2 and 5; check off: 19, 12 and
+  12). The T-0116 model `near_integral3235` stays INFEASIBLE: once scaled, its data
+  cannot hold the optimum of the model before scaling (-6588.928368), and it is infeasible in exact arithmetic, also
+  with its constraints relaxed by 1e-6. Of the models the change above listed as ending NUMERIC or at the time limit,
+  the scaled ones now end OPTIMAL at the answers they gave with the check off (to within 1e-8), except `lift_round`
+  1410001 #5918, 1410002 #4367 and 1410003 #1657 with presolve, and `lift_round` 1410002 #8296, 1410003 #10325, #6140
+  and #8380 and `sparsify` 1410003 #11092 without. Those still end NUMERIC. Their only repaired points break a
+  constraint by just over 1e-6 even in exact arithmetic (#8296 by 1.013e-6 on a constraint that can represent
+  0.64e-6). All 5 unscaled ones are solved. 240 set, deterministic, against `MILP_INT_SLACK=1`: no run changed (223
+  identical, 17 unsolved by both), `dano3_5` stays solved, 94 solved in both, no wrong answer (T-0164).
+- Opt-in switch, off by default: `MILP_DOMCOL_RESUME=1` runs presolve's dominated-columns step in slices of
+  bounded work, each starting where the last one stopped, and also checks candidate rows with more than 1000
+  entries. The default presolve is unchanged.
+- Opt-in switch, off by default: `MILP_PROBE_EXACT_SLACK=1` lets probing's liftings round a coefficient to an
+  integer again when what stands in the way is only the small margin probing's own propagation adds to the
+  bounds it derives for continuous variables (1e-11 of their size). Since v0.15.1's fix of the liftings, such
+  coefficients stay just short of the integer (0.99999999988 for 1, 399999.99996 for 400000), and later steps,
+  zero-half cuts among them, no longer take the constraint as integral. With the switch, probing recomputes
+  those bounds without the margin, exactly where the data allow it (integral data) and otherwise with a bound
+  on the rounding, and rounds only where that is proved. The same switch gives probing's equivalences back
+  where v0.15.1's fix of the equivalences refused them only for that margin: a continuous variable whose range
+  under each value of a binary is a single point once the margin is removed (within a few units of the last
+  digit) is again replaced by an equation with the binary. The default presolve is unchanged.
+- Opt-in switch, off by default: `MILP_FARKAS_TOL=2` makes the LP's proof of infeasibility honour the feasibility
+  tolerance (1e-6). When an LP of the search has no exact solution but a point meets every constraint and bound
+  within the tolerance, the dual simplex re-solves it with the bounds of the continuous variables widened by less
+  than the tolerance and returns that point, instead of closing the branch. Without it, the search can report
+  such a model INFEASIBLE, or return a worse solution, for example on presolved models whose rows presolve's
+  rounding left short by less than 1e-6. Integer variables keep their bounds. `MILP_FARKAS_TOL=1` only counts
+  such LPs. The default search is unchanged.
+
 ## v0.15.1 — 2026-12-04
 
 A patch release: ten fixes in presolve, the cut separators and the search that could give wrong answers with

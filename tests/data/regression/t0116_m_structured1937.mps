@@ -1,0 +1,80 @@
+NAME
+OBJSENSE
+    MAX
+ROWS
+ N  OBJ
+ L  r0
+ L  r1
+ G  r2
+ G  r3
+ L  r4
+ E  link5
+ G  link6
+ L  link7
+COLUMNS
+    MARKER0  'MARKER'  'INTORG'
+    b0  OBJ  2
+    b0  r0  -2
+    b0  r3  1
+    b1  OBJ  -3
+    b1  link7  -3.241890986012679
+    b2  OBJ  -1
+    b2  r1  1
+    b2  r3  1
+    b2  r4  1
+    b2  link6  -7.2888256871445645
+    b3  OBJ  5
+    b3  r4  -1
+    b4  OBJ  1
+    b5  OBJ  -3
+    b5  r1  1
+    b5  r2  2
+    b6  OBJ  2
+    b6  link5  -0.6678036459540183
+    b7  OBJ  2
+    b7  r3  1
+    b8  OBJ  -3
+    MARKER1  'MARKER'  'INTEND'
+    c0  OBJ  -0.00888736176707933
+    c0  r0  -0.004443680883539665
+    c0  r3  -0.004443680883539665
+    c0  link5  -0.004443680883539665
+    c1  link6  1
+    c1  link7  1
+    MARKER2  'MARKER'  'INTORG'
+    g0  r2  2
+    p2  OBJ  -3
+    MARKER3  'MARKER'  'INTEND'
+    p1  OBJ  5.4421635488051795e-05
+    p1  r0  1.3605408872012949e-05
+    p1  r3  1.3605408872012949e-05
+RHS
+    RHS  OBJ  -5.0040372216167714
+    RHS  r0  -1.2510093054041929
+    RHS  r1  1
+    RHS  r2  -277951
+    RHS  r3  -0.25100930540419286
+    RHS  link5  5.457870825068018e-07
+    RHS  link6  -620039963.7680439
+    RHS  link7  -620039963.7680794
+RANGES
+    RNG  r2  3
+BOUNDS
+ BV BND  b0
+ BV BND  b1
+ BV BND  b2
+ BV BND  b3
+ BV BND  b4
+ BV BND  b5
+ BV BND  b6
+ BV BND  b7
+ BV BND  b8
+ LO BND  c0  -900.1546476518705
+ UP BND  c0  0
+ LO BND  c1  -620039963.7680794
+ LO BND  g0  -138977
+ UP BND  g0  -138969
+ BV BND  p2
+ LO BND  p1  -91949.40903081463
+ UP BND  p1  55050.95081240233
+ENDATA

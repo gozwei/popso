@@ -384,6 +384,92 @@ TEST(farkas_check_rejects_ignored_columns) {
   CHECK_NEAR(s.farkas_bound({1.0}, 1e-9), 0.45, 1e-9);
 }
 
+TEST(farkas_tol_counts_rays_within_the_tolerance) {
+  // x - 10 y - 10 z = 0, x >= b, y and z in [-1, 0]: x <= 0, so infeasible for every b > 0 (the ray y = 1 proves
+  // it exactly). With every bound widened by the primal tolerance 1e-6, y = z = 1e-6 gives x = 2e-5: feasible
+  // for b = 5e-6 (MILP_FARKAS_TOL counts it), not for b = 1e-3. Off (mode 0): nothing is counted.
+  SparseMatrix A = SparseMatrix::from_triplets(3, 1, {0, 1, 2}, {0, 0, 0}, {1.0, -10.0, -10.0});
+  struct Case {
+    double b;
+    int mode;
+    bool within;
+  };
+  for (const Case& k : {Case{5e-6, 1, true}, Case{1e-3, 1, false}, Case{5e-6, 0, false}}) {
+    DualSimplex::set_farkas_tol(k.mode);
+    const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+    DualSimplex s;
+    s.load(A, {1.0, -1.0, -1.0}, {k.b, -1.0, -1.0}, {1.0, 0.0, 0.0}, {0.0}, {0.0});
+    REQUIRE(s.solve(LpOptions{}) == LpStatus::Infeasible);
+    CHECK(ray_bound(s) > 0.0);
+    CHECK(s.farkas_within_tol() == k.within);
+    const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+    if (DualSimplex::farkas_check_enabled()) CHECK_EQ(c1.farkas_tol_checked - c0.farkas_tol_checked, k.mode);
+    CHECK_EQ(c1.farkas_tol_within - c0.farkas_tol_within, k.within ? 1 : 0);
+  }
+  DualSimplex::set_farkas_tol(-1);
+}
+
+TEST(farkas_tol_resolve_returns_a_point_within_the_tolerance) {
+  // The LP above with MILP_FARKAS_TOL=2: for b = 5e-6 the re-solve on the widened bounds returns Optimal with
+  // every variable within 1e-6 of its true bounds and the row within 1e-6 of its side; for b = 1e-3 (the ray
+  // proves infeasibility within the tolerance too) nothing is re-solved. Then a warm solve after a bound change
+  // starts from the true bounds: x <= 1e-4 tightened to x <= 4e-6 is infeasible within the tolerance (x >= b).
+  SparseMatrix A = SparseMatrix::from_triplets(3, 1, {0, 1, 2}, {0, 0, 0}, {1.0, -10.0, -10.0});
+  DualSimplex::set_farkas_tol(2);
+  for (const double b : {5e-6, 1e-3}) {
+    const bool within = b < 1e-4;
+    const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+    DualSimplex s;
+    s.load(A, {1.0, -1.0, -1.0}, {b, -1.0, -1.0}, {1.0, 0.0, 0.0}, {0.0}, {0.0});
+    const LpStatus st = s.solve(LpOptions{});
+    const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+    if (!DualSimplex::farkas_check_enabled()) {
+      CHECK(st == LpStatus::Infeasible);  // no ray check, no verdict to re-solve
+      continue;
+    }
+    CHECK_EQ(c1.farkas_tol_resolves - c0.farkas_tol_resolves, within ? 1 : 0);
+    if (!within) {
+      CHECK(st == LpStatus::Infeasible);
+      CHECK(!s.farkas_within_tol());
+      continue;
+    }
+    REQUIRE(st == LpStatus::Optimal);
+    CHECK_EQ(c1.farkas_tol_optimal - c0.farkas_tol_optimal, 1);
+    CHECK(!s.farkas_within_tol());
+    const double* x = s.x();
+    const double t = 1e-6 * (1.0 + 1e-9);
+    CHECK(x[0] >= b - t && x[0] <= 1.0 + t);
+    CHECK(x[1] >= -1.0 - t && x[1] <= t);
+    CHECK(x[2] >= -1.0 - t && x[2] <= t);
+    CHECK(std::abs(x[0] - 10.0 * x[1] - 10.0 * x[2]) <= t);
+    // The widened LP's optimum: 0.9 x - (row's widening) / 10 with x near b, so between 0 and b.
+    CHECK(s.objective() > 0.0 && s.objective() < b);
+    // y, z <= -1e-3: x <= -2e-2 (infeasible within the tolerance too), then back.
+    s.set_col_bounds(1, -1.0, -1e-3);
+    s.set_col_bounds(2, -1.0, -1e-3);
+    CHECK(s.solve(LpOptions{}) == LpStatus::Infeasible);
+    s.set_col_bounds(1, -1.0, 0.0);
+    s.set_col_bounds(2, -1.0, 0.0);
+    CHECK(s.solve(LpOptions{}) == LpStatus::Optimal);
+  }
+  if (DualSimplex::farkas_check_enabled()) {
+    // LpOptions::farkas_tol_resolve = false (the root cut loop's rounds, dive steps): the verdict stays
+    // Infeasible, nothing is re-solved, and it is still counted as within the tolerance.
+    const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+    DualSimplex s;
+    s.load(A, {1.0, -1.0, -1.0}, {5e-6, -1.0, -1.0}, {1.0, 0.0, 0.0}, {0.0}, {0.0});
+    LpOptions o;
+    o.farkas_tol_resolve = false;
+    CHECK(s.solve(o) == LpStatus::Infeasible);
+    CHECK(s.farkas_within_tol());
+    const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+    CHECK_EQ(c1.farkas_tol_within - c0.farkas_tol_within, 1);
+    CHECK_EQ(c1.farkas_tol_resolves - c0.farkas_tol_resolves, 0);
+    CHECK(s.solve(LpOptions{}) == LpStatus::Optimal);  // the same LP with the re-solve
+  }
+  DualSimplex::set_farkas_tol(-1);
+}
+
 TEST(farkas_bound_valid_on_feasible_lps) {
   // No multipliers prove a feasible LP infeasible: the zero-cost Lagrangian stays <= 0 for random y.
   std::mt19937 rng(59);

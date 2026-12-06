@@ -27,16 +27,37 @@ class Prober {
     Index j;
     double lb, ub;  // previous bounds (in the trail) or new bounds (global list)
   };
+  // ProbingOptions::exact_slack: a column's bounds without the propagation's outward slack (give_back). When hl is
+  // set, x_j >= tl - el holds (tl the value computed, el >= 0 a bound on its rounding error; 0 when the arithmetic
+  // was exact), else the lower bound is lb_ itself; likewise hu, tu, eu for x_j <= tu + eu.
+  struct Back {
+    double tl = 0.0, tu = 0.0, el = 0.0, eu = 0.0;
+    bool hl = false, hu = false;
+  };
+  // ProbingOptions::exact_slack: sums over the terms a_k b_k of one row, b_k column k's bound without its slack (the
+  // lower one for a_k > 0: side 0, the minimal activity; the upper one: side 1, the maximal activity): of the terms
+  // on the grid (a_k and b_k on_grid) and of the others apart, the number of those others and of infinite b_k, the
+  // magnitudes sum |a_k b_k| and the carried errors sum |a_k| e_k (row_sums, give_back).
+  struct RowSums {
+    double grid[2], off[2], mag[2], err[2];
+    Index noff[2], ninf[2];
+  };
 
   Prober(const MipProblem& p, long long work_limit, const ProbingOptions& opt)
       : p_(p), rows_(p.A.transpose()), limit_(work_limit), lb_(p.col_lb), ub_(p.col_ub) {
     trail_cap_ = 1000000 + 20 * static_cast<size_t>(p.num_cols());
     rs_.assign(p.num_rows(), RowState{});
     for (Index i = 0; i < p.num_rows(); ++i) rs_[i].rlo = p.row_lb[i], rs_[i].rhi = p.row_ub[i];
+    if (opt.row_tol) row_tol_ = *opt.row_tol; else row_tol_.assign(p.num_rows(), 0.0);
     lift_ = opt.lift;
     idle_opt_ = opt.idle_frac;
     lift_useful_ = opt.lift_useful;
     lift_dyadic_ = opt.lift_dyadic;
+    exact_slack_ = opt.exact_slack;
+    if (exact_slack_) {
+      back_.assign(p.num_cols(), Back{});
+      back0_.assign(p.num_cols(), Back{});
+    }
     max_conf_ = opt.max_conflicts;
     if (max_conf_ > 0) {
       conf_.resize(2 * static_cast<size_t>(p.num_cols()));
@@ -178,6 +199,7 @@ class Prober {
         stamp_[c.j] = x;
         lb0_[c.j] = lb_[c.j];
         ub0_[c.j] = ub_[c.j];
+        if (exact_slack_) back0_[c.j] = back_[c.j];
       }
       undo();
       start_touch();
@@ -298,6 +320,7 @@ class Prober {
       stamp_[c.j] = x;
       lb0_[c.j] = lb_[c.j];
       ub0_[c.j] = ub_[c.j];
+      if (exact_slack_) back0_[c.j] = back_[c.j];
     }
     undo();
     start_touch();
@@ -562,6 +585,9 @@ class Prober {
       const Index rb = rows_.begin(i), re = rows_.end(i);
       work_ += re - rb;
       double act = 0.0, act0 = 0.0, mag = std::abs(b);
+      // exact_slack: the activity over the bounds without their slack, its magnitude, the errors carried over.
+      double tact = 0.0, tmag = std::abs(b), terr = 0.0;
+      bool tgrid = exact_slack_ && on_grid(b);
       // Exact arithmetic: integral data, or (lift_dyadic) multiples of 1/1024 below 1e9 with integral bounds, whose
       // products and sums are exact in a double.
       const double unit = lift_dyadic_ ? 1024.0 : 1.0;
@@ -577,6 +603,12 @@ class Prober {
         mag += std::abs(a * h0);
         exact = exact && a * unit == std::round(a * unit) && h == std::round(h) && h0 == std::round(h0) &&
                 std::abs(a * h0) < 1e9;
+        if (exact_slack_) {
+          double e;
+          const double t = a > 0 ? tight_up(j, &e) : tight_lo(j, &e);
+          tact += a * t, tmag += std::abs(a * t), terr += std::abs(a) * e;
+          tgrid = tgrid && on_grid(a) && on_grid(t);
+        }
       }
       if (!ok) continue;
       if (act0 <= b + 1e-9 * (1.0 + std::abs(b))) {
@@ -592,8 +624,22 @@ class Prober {
       // back the safety margin but must not pass b - act, the slack the probe's bounds show: 1e-8 |delta| is no
       // rounding error when |delta| is large (delta 15941355.908 became 15941356 with a margin of 0.0048, which cut
       // off the optimum: wrong since v0.6.0, default settings; T-0101).
+      // ProbingOptions::exact_slack: the probe's slack is also b - tact, the activity over the bounds without the
+      // propagation's slack (give_back), less the errors those bounds carry and, unless tact is exact (on_grid, as
+      // in give_back), n + 8 ulp of its magnitude for its own rounding and this test's. On integral data tact is
+      // exact and b - tact the integer the slack hid (seymour1: b - act = 0.99999999988 for 1; glass4: 3.9e-5 short
+      // of an integer at magnitudes of 1e6, all of it slack); a real excess (drayage-100-23 5e-6, the case above
+      // 0.092) is no slack of any bound and stays refused. The test compares (b - tact) - r, exact when tact is (an
+      // integer r taken from a grid value), with the margin, so that a margin below half an ulp of b - tact is not
+      // rounded away.
+      bool slack = false;
       const double r = std::round(delta);
-      if (std::abs(delta - r) <= 1e-8 * std::max(1.0, std::abs(delta)) && r <= b - act) delta = r;
+      if (exact_slack_) {
+        const double ulp = (static_cast<double>(re - rb) + 8.0) * std::numeric_limits<double>::epsilon();
+        const double margin = terr * (1.0 + ulp) + (tgrid && tmag < kGridSum ? 0.0 : ulp * tmag);
+        slack = (b - tact) - r >= margin;
+      }
+      if (std::abs(delta - r) <= 1e-8 * std::max(1.0, std::abs(delta)) && (r <= b - act || slack)) delta = r;
       out.push_back({i, x, delta, up, one, !has_x, delta / rowmax_[i]});
     }
   }
@@ -635,8 +681,23 @@ class Prober {
   // 2.5e-5 x in the same way; widths 7.4e-7 and 1.4e-5 left 1.9e-5 on the side of a row that became empty
   // (INFEASIBLE); a residue of 1e-7 on a link row with coefficients 0.02 made two rows "contradict" (parallel
   // rows compare sides after dividing by the coefficient).
-  bool fixed_value(Index j, double l, double u, double* v) const {
+  // ProbingOptions::exact_slack (bk: the domain's Back): the domain without the propagation's slack, [tl - el,
+  // tu + eu] (give_back), also holds. When it is no wider than the 4 ulp above, it is taken as a point the same way
+  // (on integral data tl and tu are exact, el = eu = 0, and the domain is the point the slack hid). A real width
+  // (case 9978's [-3000.0000191, -3000.0000188], a domain [c, c + 5e-5] at |y| ~ 5e6) is no slack and stays refused.
+  bool fixed_value(Index j, double l, double u, double* v, const Back* bk = nullptr) const {
     if (l == u) return *v = l, true;
+    if (bk && !p_.is_int[j] && (bk->hl || bk->hu)) {
+      const double lo = bk->hl ? bk->tl : l, hi = bk->hu ? bk->tu : u;
+      const double e = (bk->hl ? bk->el : 0.0) + (bk->hu ? bk->eu : 0.0);
+      const double a = std::min(lo, hi), b = std::max(lo, hi);
+      const double ulps = 4.0 * std::numeric_limits<double>::epsilon() * std::max(std::abs(a), std::abs(b));
+      if (b - a + e <= ulps) {
+        const double r = std::round(a);
+        *v = std::clamp(a <= r && r <= b ? r : 0.5 * (a + b), l, u);
+        return true;
+      }
+    }
     const double ulps = 4.0 * std::numeric_limits<double>::epsilon() * std::max(std::abs(l), std::abs(u));
     if (p_.is_int[j] || !(u - l <= ulps)) return false;
     const double r = std::round(l);
@@ -646,6 +707,10 @@ class Prober {
   // Whether column j takes one value in each probe of x: v0 at x = 0 (domain [lb0_, ub0_]), v1 at x = 1 (the current
   // domain), so that y = v0 + (v1 - v0) x.
   bool equivalent(Index j, double* v0, double* v1) const {
+    if (exact_slack_) {
+      return fixed_value(j, lb0_[j], ub0_[j], v0, &back0_[j]) && fixed_value(j, lb_[j], ub_[j], v1, &back_[j]) &&
+             *v0 != *v1;
+    }
     return fixed_value(j, lb0_[j], ub0_[j], v0) && fixed_value(j, lb_[j], ub_[j], v1) && *v0 != *v1;
   }
   // Bounds before the current probe: the oldest trail entry of j, else the current bounds.
@@ -715,6 +780,12 @@ class Prober {
     trail_.push_back({j, lb_[j], ub_[j]});
     lb_[j] = std::max(lb_[j], l);
     ub_[j] = std::min(ub_[j], u);
+    if (exact_slack_) {
+      // A changed bound gives nothing back unless the caller (process_row) shows how much.
+      trail_back_.push_back(back_[j]);
+      if (lb_[j] != trail_.back().lb) back_[j].hl = false;
+      if (ub_[j] != trail_.back().ub) back_[j].hu = false;
+    }
     work_ += p_.A.end(j) - p_.A.begin(j);
     update_activities(j, trail_.back().lb, trail_.back().ub, true);
     // A binary just fixed: its literal is true (its conflicts are propagated).
@@ -730,6 +801,7 @@ class Prober {
       const double l = lb_[j], u = ub_[j];
       lb_[j] = trail_[t].lb;
       ub_[j] = trail_[t].ub;
+      if (exact_slack_) back_[j] = trail_back_[t];
       if (snap_on_ && col_exact_[j]) {
         const Index len = p_.A.end(j) - p_.A.begin(j);
         updates_ += len;  // counted as the reversed updates were
@@ -745,6 +817,7 @@ class Prober {
     }
     snap_rows_ += static_cast<long long>(snaps_.size());
     trail_.clear();
+    trail_back_.clear();
     new_snaps();
     clear_queue();
     // Saving pays when a probe changes its rows several times each. When nearly every changed entry is a row's
@@ -787,6 +860,7 @@ class Prober {
     }
     for (const Change& c : trail_) first_[c.j] = -1;
     trail_.clear();
+    trail_back_.clear();
     new_snaps();
   }
 
@@ -900,6 +974,130 @@ class Prober {
     return true;
   }
 
+  // ProbingOptions::exact_slack: column j's bounds without the outward slack (Back), and their errors.
+  double tight_lo(Index j, double* e) const {
+    const Back& b = back_[j];
+    *e = b.hl ? b.el : 0.0;
+    return b.hl ? b.tl : lb_[j];
+  }
+  double tight_up(Index j, double* e) const {
+    const Back& b = back_[j];
+    *e = b.hu ? b.eu : 0.0;
+    return b.hu ? b.tu : ub_[j];
+  }
+  // Multiples of 1/1024 below 2^31. A product of two of them is a multiple of 2^-20, and below 2^32 it fits the 53
+  // bits of a double exactly, as do sums and differences of such products up to 2^33: a sum of products of grid
+  // values whose magnitudes add up to less than 2^31 is computed without any rounding.
+  static bool on_grid(double v) {
+    constexpr double kTop = 2147483648.0;  // 2^31
+    return std::abs(v) < kTop && v * 1024.0 == std::round(v * 1024.0);
+  }
+  static constexpr double kGridSum = 2147483648.0;  // 2^31
+
+  // ProbingOptions::exact_slack: the sums of row i over its columns' bounds without slack (RowSums). process_row
+  // takes them once per propagation of the row, before its first change of a continuous bound, and give_back takes
+  // the changed column's own term out again: summing the row for each column it moves was quadratic in the row's
+  // length (ns1644855: probing 31 s instead of 1 s at the same work counts).
+  void row_sums(Index i) {
+    RowSums& s = sums_;
+    s = RowSums{};
+    for (Index k = rows_.begin(i); k < rows_.end(i); ++k) {
+      const Index c = rows_.index[k];
+      const double ak = rows_.value[k];
+      double el, eu;
+      const double tl = tight_lo(c, &el), tu = tight_up(c, &eu);
+      const bool g = on_grid(ak);
+      for (int side = 0; side < 2; ++side) {
+        const bool low = (side == 0) == (ak > 0);  // the minimal activity takes the lower bound for a_k > 0
+        const double b = low ? tl : tu, e = low ? el : eu;
+        if (!(std::abs(b) < kBigBound)) {
+          ++s.ninf[side];
+          continue;
+        }
+        const double t = ak * b;
+        if (g && on_grid(b)) {
+          s.grid[side] += t;
+        } else {
+          s.off[side] += t, ++s.noff[side];
+        }
+        s.mag[side] += std::abs(t), s.err[side] += std::abs(ak) * e;
+      }
+    }
+  }
+
+  // ProbingOptions::exact_slack: row i just moved the lower (lo) and/or upper (up) bound of the continuous column j
+  // (coefficient a) to lb_[j], ub_[j]: the propagation's value plus its outward slack (process_row). The row implies
+  // x_j <= v = (side - R) / a, with side rhi and R the other columns' minimal activity for a > 0 (rlo and the
+  // maximal activity for a < 0), and likewise a lower bound. v is computed here again over the other columns'
+  // bounds without their slack (tight_lo, tight_up, as row_sums took them; own: j's before this change), so that
+  // slack passed on along a chain of rows is not kept either, and its error bound e is
+  // - their errors carried over, sum |a_k| e_k / |a| (the row's sum less j's term, plus n + 8 ulp of the sum for
+  //   the roundings of both);
+  // - no rounding error when a, side, the bounds and v are on the grid (on_grid) with sum |a_k b_k| < 2^31 (j's
+  //   term included), and v a == side - R: then the grid sum, j's term and their difference R are exact, and so is
+  //   side - R; v a is an exact product of two grid values below 2^32, and so v is the exact quotient (integral
+  //   data: v the integer the slack hid). A column j off the grid is taken out of the other sum, which is then
+  //   exactly 0 if it was the only one there;
+  // - else n + 8 ulp of the magnitudes (j's term included): the n roundings of the sums (gamma_n of sum |a_k b_k|)
+  //   and the few of taking j's term out, joining the sums, the subtraction, the division and the error's own
+  //   arithmetic.
+  // x_j <= v + e then holds under the probe's bounds whatever the stored bound's own derivation was (the value at
+  // the start of process_row, a midpoint of crossed bounds): the other columns' bounds when the sums were taken
+  // still hold (a probe's bounds only tighten). v is kept only when it lies inside the stored bound.
+  void give_back(Index i, Index j, double a, const Back& own, bool lo, bool up) {
+    const RowSums& s = sums_;
+    const double ulp = (static_cast<double>(rows_.end(i) - rows_.begin(i)) + 8.0) *
+                       std::numeric_limits<double>::epsilon();
+    const bool ga = on_grid(a);
+    // The other columns' activity r on a side (0 minimal, 1 maximal), with j's own bound bj (error ej) there: its
+    // magnitude m, chained error ce, grid flag grid; false when a bound is infinite.
+    auto residual = [&](int side, double bj, double ej, double* r, double* m, double* ce, bool* grid) {
+      double gs = s.grid[side], os = s.off[side], tje = 0.0;
+      Index noff = s.noff[side], ninf = s.ninf[side];
+      if (std::abs(bj) < kBigBound) {
+        const double tj = a * bj;
+        tje = std::abs(a) * ej;
+        if (ga && on_grid(bj)) {
+          gs -= tj;
+        } else {
+          os -= tj, --noff;
+        }
+      } else {
+        --ninf;
+      }
+      if (ninf > 0) return false;
+      *r = gs + os;
+      *m = s.mag[side];
+      *ce = std::max(0.0, s.err[side] - tje) + ulp * s.err[side];
+      *grid = ga && noff == 0;
+      return true;
+    };
+    // The bound from the side `side` with residual activity r: the value v and its error e; false when there is none.
+    auto tight = [&](double side, double r, double m, double ce, bool grid, double* v, double* e) {
+      if (!std::isfinite(side)) return false;
+      *v = (side - r) / a;
+      const bool exact = grid && m < kGridSum && on_grid(side) && on_grid(*v) && *v * a == side - r;
+      *e = ce / std::abs(a) * (1.0 + ulp) + (exact ? 0.0 : ulp * ((std::abs(side) + m) / std::abs(a) + std::abs(*v)));
+      return std::isfinite(*v) && std::isfinite(*e);
+    };
+    const double rlo = rs_[i].rlo, rhi = rs_[i].rhi;
+    Back& bk = back_[j];
+    for (int side = 0; side < 2; ++side) {
+      // The minimal activity (side 0) bounds x_j from rhi, above for a > 0; the maximal one from rlo. j's own term
+      // there takes its lower bound when the side gives an upper one.
+      const bool upper = (side == 0) == (a > 0);
+      if (!(upper ? up : lo)) continue;
+      double r, m, ce, v, e;
+      bool grid;
+      if (!residual(side, upper ? own.tl : own.tu, upper ? own.el : own.eu, &r, &m, &ce, &grid) ||
+          !tight(side == 0 ? rhi : rlo, r, m, ce, grid, &v, &e)) {
+        continue;
+      }
+      if (upper && v < ub_[j]) bk.hu = true, bk.tu = v, bk.eu = e;
+      if (!upper && v > lb_[j]) bk.hl = true, bk.tl = v, bk.el = e;
+    }
+  }
+
   bool process_row(Index i) {
     ++work_;
     if (!may_propagate(i)) return true;
@@ -923,7 +1121,13 @@ class Prober {
     }
     const double rlo = rs_[i].rlo, rhi = rs_[i].rhi;
     const double scale = 1.0 + std::max(std::abs(minact), std::abs(maxact));
-    if ((mininf == 0 && minact > rhi + kFeasTol * scale) || (maxinf == 0 && maxact < rlo - kFeasTol * scale)) {
+    // What the presolve's steps carried into the sides is no infeasibility, and no reason to round an integer's
+    // implied bound past the point (below, as ct / |a|): 17.03 c0 + 8.515 c1 = 103751810.80924606 was off by 1.04e-6 at
+    // its point after aggregations at 2e9 (presolve's own row tolerance 1.4e-6), the probes c1 = 0 and c1 = 1 both
+    // failed, and the optimum 58.75 became INFEASIBLE (sparsify 9204; since v0.5.0, default settings; T-0116).
+    const double ct = row_tol_[i];
+    if ((mininf == 0 && minact > rhi + kFeasTol * scale + ct) ||
+        (maxinf == 0 && maxact < rlo - kFeasTol * scale - ct)) {
       return false;
     }
     const bool use_hi = std::isfinite(rhi) && mininf <= 1, use_lo = std::isfinite(rlo) && maxinf <= 1;
@@ -933,6 +1137,7 @@ class Prober {
     const double gate_hi = slack_hi - 1e-9 * (1.0 + std::abs(slack_hi)), gate_lo = slack_lo - 1e-9 * (1.0 + std::abs(slack_lo));
     if (rs_[i].dead >= 4 && (4 * rs_[i].dead >= rs_[i].pend - rb || rs_[i].dead == 255)) compact_row(i);
     const Index pe = rs_[i].pend;
+    bool summed = false;  // sums_ taken for this row (exact_slack)
     for (Index k = rb; k < pe; ++k) {
       const Index j = pidx_[k];
       if (lb_[j] == ub_[j]) continue;
@@ -963,7 +1168,12 @@ class Prober {
       }
 #endif
       const double mag = (1.0 + std::abs(rmin) + std::abs(rmax)) / std::abs(a);
-      auto slack = [&](double side) { return integer ? kFeasTol * mag + 1e-9 : 1e-11 * (mag + std::abs(side / a)); };
+      // An integer's rounding also allows the row's carry (ct / |a|): rounded past the point, its bound cuts it off
+      // or empties the domain (sparsify 9204). A continuous bound stays exact, as in presolve's own propagation;
+      // only its crossing test below allows the carry (a verdict).
+      auto slack = [&](double side) {
+        return integer ? kFeasTol * mag + 1e-9 + ct / std::abs(a) : 1e-11 * (mag + std::abs(side / a));
+      };
       double nl = -kInf, nu = kInf;
       if (use_hi && rmin_ok && std::isfinite(rmin) && std::abs(rmin) < kBigBound) {
         const double v = (rhi - rmin) / a;
@@ -993,7 +1203,7 @@ class Prober {
       nl = std::max(nl, l);
       nu = std::min(nu, u);
       if (nl > nu) {
-        if (integer || nl - nu > kFeasTol * (1.0 + std::abs(nl))) return false;
+        if (integer || nl - nu > kFeasTol * (1.0 + std::abs(nl)) + ct / std::abs(a)) return false;
         // Fixed inside the current domain: a midpoint below the lower bound (or above the upper one) would leave
         // the bounds crossed, and such errors add up over a long row (neos-5104907-jarama: 92 columns >= 0 with
         // bounds [1e-9, -5e-8], the row "proven" infeasible in the second probing pass).
@@ -1007,8 +1217,18 @@ class Prober {
       }
 #endif
       if (nl > lb_[j] || nu < ub_[j]) {
+        const double l1 = lb_[j], u1 = ub_[j];
+        // exact_slack: the row's sums without slack, once per propagation (before its first continuous change),
+        // and j's own bounds without slack before this change, whose term give_back takes out of them.
+        const bool give = exact_slack_ && !integer;
+        Back own;
+        if (give) {
+          if (!summed) row_sums(i), summed = true;
+          own.tl = tight_lo(j, &own.el), own.tu = tight_up(j, &own.eu);
+        }
         set_bounds(j, nl, nu);
         // Activities of this row changed; it was re-queued by set_bounds.
+        if (give) give_back(i, j, a, own, lb_[j] != l1, ub_[j] != u1);
       }
     }
     return true;
@@ -1019,6 +1239,7 @@ class Prober {
   long long limit_, work_ = 0;
   size_t trail_cap_ = 0;
   std::vector<double> lb_, ub_, lb0_, ub0_;
+  std::vector<double> row_tol_;  // ProbingOptions::row_tol (zeros without it)
   std::vector<Index> stamp_, first_;
   std::vector<Change> trail_;
   // Per-row state in one cache line: a probe walks the rows of the changed columns in no order, and with the
@@ -1061,6 +1282,12 @@ class Prober {
   double idle_opt_ = -1.0;  // ProbingOptions::idle_frac
   bool lift_useful_ = false;  // ProbingOptions::lift_useful
   bool lift_dyadic_ = false;  // ProbingOptions::lift_dyadic
+  // ProbingOptions::exact_slack: each column's bounds without the propagation's outward slack and their error bounds
+  // (Back; set by give_back for the continuous bounds process_row derives, cleared by any other change of the
+  // bound), the old values per trail entry, and the values of the x = 0 probe (with lb0_, ub0_).
+  bool exact_slack_ = false;
+  std::vector<Back> back_, back0_, trail_back_;
+  RowSums sums_{};  // of the row process_row propagates (taken before its first change of a continuous bound)
   int touch_id_ = 0;
   std::vector<Index> touched_, best_;
   std::vector<double> rowmax_;  // max |a| per row

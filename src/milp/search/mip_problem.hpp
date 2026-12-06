@@ -2,6 +2,7 @@
 // Internal MIP representation used by the search: always minimization,
 // integer bounds already rounded.
 
+#include <algorithm>
 #include <limits>
 #include <string>
 #include <utility>
@@ -130,6 +131,21 @@ struct MipProblem {
   // Max violation of bounds, rows, quadratic rows, integrality and implications (|x[col]| where x[z] rounds to zval).
   // lin_viol: the same without the quadratic rows.
   double max_violation(const std::vector<double>& x, double* int_viol = nullptr, double* lin_viol = nullptr) const;
+  // max_violation for a caller that compares it with tol, each row allowed max(tol, k (nnz + 1) eps sum_j |a_ij x_j|)
+  // instead of tol: the larger of the tolerance and the rounding error the row's computed activity may carry
+  // (MILP_INT_SLACK=2, T-0164); what the row cannot tell from feasible counts as feasible. The row's violation is
+  // returned less row_allowance(.., tol), so the result is <= tol exactly when each row's violation is within its
+  // allowance.
+  double max_violation_resolved(const std::vector<double>& x, double k, double tol) const;
+  // The part of a row's allowance above tol: max(0, k (nnz + 1) eps sabs - tol), sabs = sum_j |a_ij x_j| over its nnz
+  // terms. tol + row_allowance(..) = max(tol, k (nnz + 1) eps sabs). The larger of the two, not their sum: a row
+  // scaled by a constant (presolve halves or doubles rows) keeps its verdict where the rounding error dominates,
+  // since its violation and its rounding error scale together. The sum 1e-6 + 2 r let the scaled fuzz's
+  // timewindow 1430001 #8935 break a row by 4.53e-6 (r = 1.33e-6, refused) and, in the row presolve halved, by
+  // 2.27e-6 (r = 0.67e-6, accepted): a point 182 below the optimum. With the larger, both refuse it up to k = 3.4.
+  static double row_allowance(double sabs, Index nnz, double k, double tol) {
+    return std::max(0.0, k * static_cast<double>(nnz + 1) * std::numeric_limits<double>::epsilon() * sabs - tol);
+  }
   // Fixes col at 0 in [lb, ub] for every implication whose z is fixed at zval there, and z at the
   // other value where col's domain excludes 0 (until nothing changes). Returns false if the bounds
   // become contradictory. Changed columns are appended to `changed` if given.

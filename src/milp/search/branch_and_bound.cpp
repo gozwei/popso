@@ -1072,6 +1072,11 @@ class Search : public BasisOwner {
   // (DualSimplex::safe_objective: a dual infeasibility hidden by row scaling or the tolerances; *below
   // set). Counted for the statistics; node_id < 0: a strong branching probe.
   double lp_bound(const DualSimplex& lp, bool* below, long long node_id);
+  // root_lp_lb_ from a root LP solved to optimality: its safe dual bound, as lp_bound (the final bound's floor).
+  // The LP's objective alone is no bound: on T-0107's scaled W3 model the root LP stopped at -0.70 with a reduced
+  // cost of -2.9e-8 (within the dual tolerance) on a column with a range of 3.1e8, its safe bound -9.606; the
+  // floor -0.70 hid a subtree dropped at -9.606 and the incumbent -0.75 came back OPTIMAL (optimum -9.6065).
+  void note_root_lp_bound(const DualSimplex& lp);
   std::atomic<long long> safe_checks_{0}, safe_below_{0}, safe_ns_{0};
   // DualSimplex::check_counts at the start of run() (Farkas proof checks, unscaled dual feasibility): process-wide
   // counts, so the summary shows the difference (it includes heuristics' LPs and sub-MIPs, and concurrent
@@ -1096,6 +1101,47 @@ class Search : public BasisOwner {
   // Testing: points to verify have their first continuous column at a bound moved outside it by this much
   // (MILP_DEBUG_POINT_SLACK=v, v <= kPolishTol), as LP points within the LP's own tolerance can be.
   const double debug_point_slack_ = knob("MILP_DEBUG_POINT_SLACK", 0.0);
+  // MILP_INT_SLACK=1 (T-0141; 0 restores the old acceptance; read per search, so tests can set it):
+  // a point whose integers are integral only within the integrality tolerance, and whose rounded integers break the
+  // model (the offsets, times coefficients of 1e4 to 1e9, carry slack the rows need: "trickle flow" through a big-M),
+  // is not a solution.
+  // verified_point refuses such a point when the repair fails (the rounded integers fixed, the rest re-solved: at
+  // the tight tolerances, then with the rows relaxed by just under the model check's tolerance, which a solution
+  // may use), instead of taking it unrounded; an integral node LP point refused so is branched on rounding_column
+  // (both children exclude its value), not closed. T-0124's lift_round case 1077001/6170: lb1 = 1 - 3.5e-9 with a
+  // coefficient of 4e8 gave 1.4 units of slack on r3, the root closed at 6.921 (exact optimum 16.8108). The best
+  // refused point goes to the caller (MipResult::refused_x): a presolved problem's rows can be stricter than the
+  // original ones, and solver.cpp then re-solves without presolve (refused_point_holds).
+  // MILP_INT_SLACK=2 (T-0164, the default): the same, but a row counts as broken only by more than the larger of the
+  // tolerance and the rounding error its computed activity may carry, k (nnz + 1) eps sum_j |a_ij x_j|
+  // (MipProblem::row_allowance, k = MILP_INT_SLACK_K, 2): the refusal (the rounded point, or a repair LP's point,
+  // within that is no reason to refuse: x_in is taken, as with the switch off) and solve_fixed_reduced's verdict on
+  // rows of fixed integers alone. =1 kept the absolute 1e-6 there and refused the optimum on rows whose activities
+  // reach 1e10 to 1e12, where one ulp is 2e-6 to 1e-4: the scaled near_integral fuzz failed about 100 cases per seed
+  // (b4fb23a: 1 to 3), with answers 1.0 worse or INFEASIBLE. T-0164's table: the optima refused there need k median
+  // 0.07, 99% 4.7 (the largest that k = 2 takes, 1.94); the lift bed's points below the exact optimum need k 7.7 and
+  // more, the scaled timewindow 1430001 #8935's 3.4. The larger, not the sum (1e-6 + k r): see row_allowance.
+  const int int_slack_ = static_cast<int>(knob("MILP_INT_SLACK", 2));
+  const double slack_k_ = knob("MILP_INT_SLACK_K", 2.0);
+  mutable std::atomic<long long> slack_resolved_{0};  // MILP_INT_SLACK=2: points taken within the rows' rounding error
+  mutable std::atomic<long long> slack_refused_{0};  // MILP_INT_SLACK: points refused (verified_point)
+  std::atomic<long long> slack_branches_{0};          // MILP_INT_SLACK: branchings on such a point's column
+  mutable std::atomic<long long> slack_relaxed_{0};  // MILP_INT_SLACK: points repaired with the rows relaxed
+  mutable std::atomic<long long> slack_reduced_{0};  // MILP_INT_SLACK: fixed-integer LPs re-solved without the integers
+  mutable std::atomic<long long> slack_reduced_failed_{0};  // ... whose re-solve failed too (no verdict, no point)
+  // MILP_INT_SLACK: the refused point of least objective (ties: the lexicographically smaller), for
+  // MipResult::refused_x.
+  mutable std::mutex refused_mu_;
+  mutable std::vector<double> refused_x_;
+  mutable double refused_obj_ = kInf;
+  // Testing (T-0164): MILP_DEBUG_INT_SLACK=1 prints, for every point MILP_INT_SLACK refuses, one line per row its
+  // rounded integers break (INTSLACK-ROW: the violation, sum |a x|, the row's largest |a| and norm, the integers'
+  // offsets), and a line at the start of each search (INTSLACK-SEARCH), to stderr.
+  const bool debug_int_slack_ = knob("MILP_DEBUG_INT_SLACK", 0) > 0;
+  void debug_refusal(const std::vector<double>& x_in, const std::vector<double>& x) const;
+  // Two children of node splitting column j at the non-integral value v (j <= floor(v), j >= ceil(v)), each with
+  // the given bound and no stored basis or pseudocost update; returns 2.
+  int split_children(Worker& w, Node& node, Node* children, Index j, double v, double bound);
   // Last resort when the node LP cannot be solved: solve the node's bounds over the model rows alone
   // in a fresh LP and branch on its point, or split the domain of an unfixed integer column, so the
   // subtree stays in the search (bound: the node's). Returns the number of children (0: pruned or,
@@ -1108,7 +1154,23 @@ class Search : public BasisOwner {
   // remain below (a node LP gaining by its tolerance, e.g. through big-M rows; found reviewing the path of the
   // drayage-25-23 wrong answer, which had another cause).
   // *feasible: false if the point is not feasible even after the repair.
-  bool integral_point_closes(Worker& w, const std::vector<double>& sol, double lp_obj, bool* feasible = nullptr);
+  // A point whose integers, once rounded, violate the model (feasible only with integers off by up to the
+  // integrality tolerance) and whose repair (the rounded integers fixed, the rest re-solved) succeeds closes only
+  // if the repaired point attains the LP's objective, or if every integer column is fixed in the node (then the
+  // repaired point is the subtree's optimum); else *moved (if given) is set: the rounding moved the value, and the
+  // node is branched on rounding_column. If the repair fails, the point is judged unrounded, as before (the
+  // incumbent keeps it too). MILP_INT_CLOSE_EXACT=0: such a point always closes at its unrounded objective, the
+  // rule before v0.15.2. T-0107's scaled fuzz: a binary at 5.5e-7 with a coefficient of 6.1e6 bought 3.4 of
+  // slack on a row with a side of 2e9; the node closed at the LP's value, its repair was 92 worse, and the
+  // optimum (that binary at 1) was lost.
+  // *refused (MILP_INT_SLACK): the point was refused because its rounded integers break the model and the repair
+  // failed; the node is then branched on rounding_column.
+  bool integral_point_closes(Worker& w, const std::vector<double>& sol, double lp_obj, bool* feasible = nullptr,
+                             bool* moved = nullptr, bool* refused = nullptr);
+  // The integer column of x (strictly inside its node bounds and not exactly integral) whose rounding moves the
+  // most: the largest distance to the nearest integer times the column's largest coefficient (objective or
+  // rows). -1 if none. Both children of a branching on it exclude its value in x.
+  Index rounding_column(const Worker& w, const std::vector<double>& x) const;
   // Implications: an unfixed z whose implication the point x violates (-1 if none), and the
   // branching on it (children z = 0 / z = 1 with the given bound).
   Index violated_implication(const Worker& w, const double* x) const;
@@ -1141,22 +1203,41 @@ class Search : public BasisOwner {
   // rounded integers fixed (solve_fixed_ints) when x_in itself passes the check and its objective is
   // below `repair_below` (else keeps x_in), or when x_in misses the check by at most kPolishTol (LP
   // points within the LP's tolerance) and its objective is below `polish_below` (else rejects it).
+  // *in_only (if given): 0 unless x_in passed the check and its rounding did not; then 1 if the repair
+  // succeeded (x has exact integers), 2 if x is x_in with its integers not rounded (no repair tried or none
+  // succeeded), 3 if x_in was refused for that (MILP_INT_SLACK; returns false).
   bool verified_point(const std::vector<double>& x_in, std::vector<double>& x, double* obj,
-                      double repair_below = -kInf, double polish_below = kInf) const;
+                      double repair_below = -kInf, double polish_below = kInf, int* in_only = nullptr) const;
   // The LP over the continuous columns with the integer columns fixed at round(x_int) (others within
   // [lb, ub]), cold, unperturbed, at primal tolerance primal_tol; on Optimal, out is its point with
   // exact integers.
   // time_cap >= 0: that many seconds (opportunistic mode), also past the time limit; else min(5 s, time left).
+  // row_slack > 0: the rows' finite sides relaxed by that much (MILP_INT_SLACK).
   // The continuous part by the conic method with the integers fixed at x_int's (rounded) values, within lb / ub:
   // 1 with a point that satisfies the rows (out); -1 when the assignment is infeasible, with the cuts of the
   // infeasibility certificate (cert); 0 otherwise (no conic form, not converged).
   int solve_fixed_conic(const double* x_int, const std::vector<double>& lb, const std::vector<double>& ub,
                         std::vector<double>& out, std::vector<Cut>& cert) const;
+  // row_duals (linear models): on Optimal, the LP's duals of the model's rows (else cleared).
   LpStatus solve_fixed_ints(const std::vector<double>& x_int, const std::vector<double>& lb,
                             const std::vector<double>& ub, double primal_tol, double cutoff,
-                            std::vector<double>& out, double time_cap = -1.0) const;
-  // The final incumbent re-solved in its continuous part (see the definition).
-  void final_polish(MipResult& res) const;
+                            std::vector<double>& out, double time_cap = -1.0, double row_slack = 0.0,
+                            std::vector<double>* row_duals = nullptr) const;
+  // solve_fixed_ints' LP over the continuous columns alone (MILP_INT_SLACK; see there): lb, ub with the integers fixed.
+  LpStatus solve_fixed_reduced(const std::vector<double>& lb, const std::vector<double>& ub, LpOptions o,
+                               double row_slack, std::vector<double>& out,
+                               std::vector<double>* row_duals = nullptr) const;
+  // What x's violations of the rows and of the continuous columns' bounds are worth to the objective by the duals y of
+  // the fixed-integer LP whose optimum is z (solve_fixed_ints), with their rounding (see final_polish). -1 without
+  // duals (y not one per row). *beyond (if given): x's largest violation of a row or a column's bound in units of
+  // 1e-9 + rel times its magnitude (sum |a_ik x_k|, |x_j|); at most 1: within the rounding of x's activities.
+  double violation_worth(const std::vector<double>& x, const std::vector<double>& z, const std::vector<double>& y,
+                         double rel = 0.0, double* beyond = nullptr) const;
+  // The final incumbent re-solved in its continuous part (see the definition), after res.status is set; inc and lb:
+  // the incumbent's objective and the final bound, without the offset. Returns the objective of res.x (inc unless
+  // the polished point was taken). *worth_taken (if given): the polished point's gap to lb where OPTIMAL takes it
+  // beyond claimed_tol on the worth of the incumbent's violations (the final check allows it), else 0.
+  double final_polish(MipResult& res, double inc, double lb, double* worth_taken = nullptr) const;
   // An integral node LP point (w.sol) whose rounded point violates the model by more than 1e-9: the
   // node LP warm with the integer columns fixed at their rounded values, at primal tolerance 1e-9;
   // replaces w.sol when that point violates less. The LP's state and bounds are restored.
@@ -1170,10 +1251,17 @@ class Search : public BasisOwner {
     const double r = std::round(inc);
     return std::abs(inc - r) <= 1e-4 ? r : std::ceil(inc);
   }
+  // Nodes with a bound at or above this are pruned (inc without the offset, as every bound in the search).
+  // The margin is 1e-9 relative (1e-9 absolute at least) to the smaller of |inc| (c^T x, the scale of the LP
+  // bounds' rounding) and |inc + offset| (the objective the gap is measured on). Relative to |inc| alone, a
+  // large constant made it large: columns shifted by 1e8 to 1e9 and an offset of 8.6e10 cancelling them, the
+  // true objective 14.7, a margin of 86 pruned the root (bound -65.5) against the incumbent 14.68 (optimum
+  // 2.598; T-0107's search_prunemargin1, T-0111).
   double prune_threshold(double inc) const {
     if (!is_finite(inc)) return kInf;
     if (obj_integral_) return integral_value(inc) - 1.0 + 1e-6;
-    return inc - std::max(1e-9, 1e-9 * std::abs(inc));
+    const double mag = std::min(std::abs(inc), std::abs(inc + p_.offset));
+    return inc - std::max(1e-9, 1e-9 * mag);
   }
   bool gap_closed(double lb) const { return gap_closed_at(lb, incumbent_.load()); }
   bool gap_closed_at(double lb, double inc) const {
@@ -1181,6 +1269,12 @@ class Search : public BasisOwner {
     if (obj_integral_ && lb > integral_value(inc) - 1.0 + 1e-6) return true;
     const double gap = inc - lb;
     return gap <= params_.mip_abs_gap || gap <= params_.mip_rel_gap * std::max(std::abs(inc + p_.offset), 1e-10);
+  }
+  // What OPTIMAL claims at the objective v (without the offset): no solution better than v by more than this, the
+  // gap tolerances (gap_closed_at) or the pruning margin (prune_threshold: nodes within it are not searched).
+  double claimed_tol(double v) const {
+    const double gap = std::max(params_.mip_abs_gap, params_.mip_rel_gap * std::max(std::abs(v + p_.offset), 1e-10));
+    return std::max(gap, v - prune_threshold(v));
   }
   void maybe_log(bool force, double now = -1.0);
   // Symmetry handling (orbital branching): when a node branches on x_j, the
@@ -1708,7 +1802,9 @@ class Search : public BasisOwner {
   double lost_bound_ = kInf;  // min bound of subtrees dropped for numerical reasons
   std::atomic<double> root_bound_{-kInf};  // also read by try_incumbent (incumbent callback) on other threads
   double root_cs_before_ = -kInf;  // root LP bound before cuts (ROOTSTAT line)
-  double root_lp_lb_ = -kInf;  // best objective of the root cut loop's optimal LPs (a global bound)
+  // Best bound of the root cut loop's optimal LPs (a global bound): their safe dual bound (note_root_lp_bound).
+  double root_lp_lb_ = -kInf;
+  bool root_lp_below_logged_ = false;
   long long root_lp0_iters_ = -1;  // LP iterations of the root LP's first solve (before cuts; -1: not recorded)
   // Root LP solved by the barrier: dual simplex iterations that stand for its effort (w.lp.iterations() then
   // counts the crossover cleanup and the cut loop only); 0 otherwise.
@@ -1731,15 +1827,26 @@ class Search : public BasisOwner {
 
 LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::vector<double>& lb_in,
                                   const std::vector<double>& ub_in, double primal_tol, double cutoff,
-                                  std::vector<double>& out, double time_cap) const {
+                                  std::vector<double>& out, double time_cap, double row_slack,
+                                  std::vector<double>* row_duals) const {
+  if (row_duals) row_duals->clear();
   std::vector<double> lb = lb_in, ub = ub_in;
   for (Index j = 0; j < p_.num_cols(); ++j) {
     if (p_.is_int[j]) lb[j] = ub[j] = std::round(x_int[j]);
   }
   if (!p_.implications.empty() && !p_.apply_implications(lb, ub)) return LpStatus::Infeasible;
   DualSimplex lp;
-  lp.load(p_.A, p_.cost, lb, ub, p_.row_lb, p_.row_ub);
+  if (row_slack > 0.0) {
+    std::vector<double> rlb = p_.row_lb, rub = p_.row_ub;
+    for (double& v : rlb) v -= row_slack;  // -inf stays -inf
+    for (double& v : rub) v += row_slack;
+    lp.load(p_.A, p_.cost, lb, ub, rlb, rub);
+  } else {
+    lp.load(p_.A, p_.cost, lb, ub, p_.row_lb, p_.row_ub);
+  }
   lp.set_safe_strict(!p_.bilinear.empty());
+  lp.set_integer_columns(p_.is_int);  // the rounded integers stay exact (MILP_FARKAS_TOL)
+  lp.set_objective_offset(p_.offset);
   LpOptions o;
   o.tol = params_.tol;
   o.tol.primal_feas = primal_tol;
@@ -1760,6 +1867,20 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
   }
   LpStatus st = lp.solve(o);
   polish_iters_ += lp.iterations();
+  // MILP_INT_SLACK: an LP that failed numerically, once more over the continuous columns alone, the integers' activity
+  // moved into the row sides. A fixed column with a large coefficient alone can make the dual simplex fail (T-0149's
+  // class: search fuzz intclose 1410002 #1711, a binary fixed at 0 with 2e9 in its row, "unverified infeasibility
+  // proof"). With the switch, a point whose repair fails is refused, so the failure lost exactly feasible points:
+  // conflict 1410001 #845 ended at -1 against the optimum -7. Linear models only.
+  if (st == LpStatus::NumericalError && int_slack_ > 0 && p_.quad_rows.empty() && p_.bilinear.empty()) {
+    ++slack_reduced_;
+    // Failing again: no verdict and no point, as before the fallback (verified_point refuses the point, the all-fixed
+    // node is dropped).
+    const LpStatus rs = solve_fixed_reduced(lb, ub, o, row_slack, out, row_duals);
+    if (rs != LpStatus::Optimal && rs != LpStatus::Infeasible && rs != LpStatus::CutoffReached) ++slack_reduced_failed_;
+    return rs;
+  }
+  if (row_duals && st == LpStatus::Optimal && p_.quad_rows.empty() && p_.bilinear.empty()) lp.row_duals(*row_duals);
   // Quadratic rows: the outer approximation of the continuous part (gradient cuts at the point as rows, re-solved).
   static const int kOaFixRounds = static_cast<int>(knob("MILP_OA_FIX_ROUNDS", 50));
   const double oa_end = timer_.elapsed() + o.time_limit;  // the rounds share the first solve's time limit
@@ -1825,6 +1946,139 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
     }
   }
   return st;
+}
+
+LpStatus Search::solve_fixed_reduced(const std::vector<double>& lb, const std::vector<double>& ub, LpOptions o,
+                                     double row_slack, std::vector<double>& out,
+                                     std::vector<double>* row_duals) const {
+  if (row_duals) row_duals->clear();
+  const Index n = p_.num_cols(), m = p_.num_rows();
+  std::vector<double> act(static_cast<size_t>(m), 0.0), cost, clb, cub;
+  std::vector<double> sabs(static_cast<size_t>(m), 0.0);  // MILP_INT_SLACK=2: sum |a x| of the integers' terms
+  std::vector<Index> cnt(static_cast<size_t>(m), 0);      // ... and their number
+  std::vector<char> has(static_cast<size_t>(m), 0);  // the row has a continuous column
+  std::vector<Index> keep;                            // the continuous columns
+  double fixed_cost = 0.0;
+  SparseMatrix a;
+  a.num_minor = m;
+  for (Index j = 0; j < n; ++j) {
+    const Index b = p_.A.begin(j), e = p_.A.end(j);
+    if (p_.is_int[j]) {
+      const double v = lb[j];
+      fixed_cost += p_.cost[j] * v;
+      for (Index k = b; k < e; ++k) {
+        const size_t s = static_cast<size_t>(p_.A.index[k]);
+        act[s] += p_.A.value[k] * v;
+        sabs[s] += std::abs(p_.A.value[k] * v);
+        ++cnt[s];
+      }
+      continue;
+    }
+    keep.push_back(j);
+    a.append(p_.A.index.data() + b, p_.A.value.data() + b, e - b);
+    for (Index k = b; k < e; ++k) has[static_cast<size_t>(p_.A.index[k])] = 1;
+    cost.push_back(p_.cost[j]);
+    clb.push_back(lb[j]);
+    cub.push_back(ub[j]);
+  }
+  std::vector<double> rlb(static_cast<size_t>(m), -kInf), rub(static_cast<size_t>(m), kInf);
+  for (Index i = 0; i < m; ++i) {
+    const size_t s = static_cast<size_t>(i);
+    const double lo = p_.row_lb[s] - row_slack - act[s], hi = p_.row_ub[s] + row_slack - act[s];  // infinities stay
+    if (has[s]) {
+      rlb[s] = lo, rub[s] = hi;
+      continue;
+    }
+    // The integers alone break the row: infeasible. MILP_INT_SLACK=2 (T-0164): not by less than the rounding error
+    // of the row's activity where that exceeds the LP's tolerance, which the row cannot tell from feasible (no verdict
+    // from this row; a point, if any, still has to pass the model check). The scaled near_integral fuzz (seed 1430001
+    // #2443): leaves were pruned as infeasible over 1.4e-6 on sum |a x| = 2.3e11, one ulp there 2.5e-5; the optimum
+    // was lost.
+    const double tol = o.tol.primal_feas + (int_slack_ >= 2 ? MipProblem::row_allowance(sabs[s], cnt[s], slack_k_,
+                                                                                         o.tol.primal_feas)
+                                                             : 0.0);
+    if (lo > tol || hi < -tol) {
+      if (debug_int_slack_) {
+        // The violation computed error-free (Dot2, as debug_refusal).
+        double ds = 0.0, dc = 0.0;
+        auto add = [&](double pr, double ep) {
+          const double t = ds + pr, z = t - ds;
+          dc += ep + ((ds - (t - z)) + (pr - z));
+          ds = t;
+        };
+        for (Index j = 0; j < n; ++j) {
+          for (Index k = p_.A.begin(j); k < p_.A.end(j); ++k) {
+            if (p_.A.index[k] != i) continue;
+            const double pr = p_.A.value[k] * lb[j];
+            add(pr, std::fma(p_.A.value[k], lb[j], -pr));
+          }
+        }
+        const bool low = lo > tol;
+        add(-(low ? p_.row_lb[s] - row_slack : p_.row_ub[s] + row_slack), 0.0);
+        const double vx = (low ? -1.0 : 1.0) * (ds + dc);
+        std::lock_guard<std::mutex> lk(refused_mu_);
+        std::fprintf(stderr, "INTSLACK-REDUCED row %lld tol %.3g viol %.6g sabs %.6g nnz %lld vexact %.6g\n",
+                     static_cast<long long>(i), o.tol.primal_feas, std::max(lo, -hi), sabs[s],
+                     static_cast<long long>(cnt[s]), vx);
+      }
+      return LpStatus::Infeasible;
+    }
+  }
+  out.assign(lb.begin(), lb.end());  // the integers exact
+  if (keep.empty()) return o.objective_cutoff < fixed_cost ? LpStatus::CutoffReached : LpStatus::Optimal;
+  DualSimplex lp;
+  lp.load(a, cost, clb, cub, rlb, rub);
+  lp.set_objective_offset(p_.offset + fixed_cost);
+  o.objective_cutoff -= fixed_cost;  // the LP's objective leaves the integers' part out (kInf stays)
+  const LpStatus st = lp.solve(o);
+  polish_iters_ += lp.iterations();
+  if (st != LpStatus::Optimal) return st;
+  const std::vector<double> xr = lp.col_values();
+  for (size_t k = 0; k < keep.size(); ++k) out[static_cast<size_t>(keep[k])] = xr[k];
+  if (row_duals) lp.row_duals(*row_duals);  // the same m rows (a row without a continuous column is free: 0)
+  return st;
+}
+
+double Search::violation_worth(const std::vector<double>& x, const std::vector<double>& z, const std::vector<double>& y,
+                               double rel, double* beyond) const {
+  // For any y, with d = c - A^T y and the same integers in x and z: c^T z - c^T x = sum_i y_i (A(z - x))_i +
+  // sum_j d_j (z_j - x_j). For the LP's optimal y and d (z on the side its dual is active on, x beyond it by its
+  // violation v at most), each term is at most |y_i| v_i (|d_j| w_j for a continuous column's bound): the loss of the
+  // polished point z against the incumbent x is what x's violations are worth. Plus their rounding: a violation and
+  // z's offset from the side are each known to one rounding of the activity, eps sum_k |a_ik x_k| (scaled fuzz,
+  // tight_row 1430003 #8452: a row's activity 4.4e8, x 5.96e-8 beyond it in double, 8.45e-8 exactly, z 2.9e-8 inside,
+  // |y| 1.4e4: the loss 1.58e-3 against 8.3e-4 without them), and the objectives' own rounding. An integer column's
+  // term (z rounds x's integers) is not counted: where it carries the loss, the worth is short and the incumbent kept.
+  const Index n = p_.num_cols(), m = p_.num_rows();
+  if (beyond) *beyond = 0.0;
+  if (static_cast<Index>(y.size()) != m) return -1.0;
+  constexpr double eps = std::numeric_limits<double>::epsilon();
+  const size_t ms = static_cast<size_t>(m);
+  std::vector<double> act(ms, 0.0), mag(ms, 0.0), magx(ms, 0.0);
+  double worth = 0.0, far = 0.0;
+  for (Index j = 0; j < n; ++j) {
+    const double xm = std::max(std::abs(x[j]), std::abs(z[j]));
+    double d = p_.cost[j];
+    for (Index k = p_.A.begin(j); k < p_.A.end(j); ++k) {
+      const size_t i = static_cast<size_t>(p_.A.index[k]);
+      act[i] += p_.A.value[k] * x[j];
+      mag[i] += std::abs(p_.A.value[k]) * xm;
+      magx[i] += std::abs(p_.A.value[k] * x[j]);
+      d -= p_.A.value[k] * y[i];
+    }
+    worth += 2.0 * eps * std::abs(p_.cost[j]) * xm;
+    const double w = std::max({0.0, p_.col_lb[j] - x[j], x[j] - p_.col_ub[j]});
+    far = std::max(far, w / (1e-9 + rel * std::abs(x[j])));
+    if (!p_.is_int[j]) worth += std::abs(d) * (w + 2.0 * eps * xm);
+  }
+  for (Index i = 0; i < m; ++i) {
+    const size_t s = static_cast<size_t>(i);
+    const double v = std::max({0.0, p_.row_lb[s] - act[s], act[s] - p_.row_ub[s]});
+    far = std::max(far, v / (1e-9 + rel * magx[s]));
+    worth += std::abs(y[s]) * (v + 2.0 * eps * mag[s]);
+  }
+  if (beyond) *beyond = far;
+  return std::isfinite(worth) ? worth : -1.0;
 }
 
 int Search::solve_fixed_conic(const double* x_int, const std::vector<double>& lb_in, const std::vector<double>& ub_in,
@@ -1905,7 +2159,7 @@ int Search::solve_fixed_conic(const double* x_int, const std::vector<double>& lb
   return cert.empty() ? 0 : -1;
 }
 
-void Search::final_polish(MipResult& res) const {
+double Search::final_polish(MipResult& res, double inc, double lb, double* worth_taken) const {
   // The incumbent may use the feasibility tolerance (rows up to 1e-6 beyond their sides: LP points and sub-MIP
   // solutions are accepted within it), and its objective may profit from it: map16715-04 (2 threads, seed 1)
   // ended at -111.00075 with 257 rows exactly 1e-6 beyond their sides (optimum -111; the fixed-integer LP gives
@@ -1914,22 +2168,70 @@ void Search::final_polish(MipResult& res) const {
   // may be a little worse, the honest one. Once, under a short time cap that may pass the time limit (at most
   // max(0.5 s, 1% of it), 2 s; deterministic mode: the LP's iteration limit, and the cap or the time left if
   // longer, MILP_DET_DEADLINE). MILP_FINAL_POLISH=0: off.
+  // An OPTIMAL result keeps its claim: the polished point is taken only if its objective is within the claimed
+  // tolerance of the final bound lb (claimed_tol); otherwise the incumbent stays, feasible within the tolerance it
+  // was accepted at and within the claim. T-0107's scaled W4 model: 1.2e-7 beyond a row with a side of 8.1e8, the
+  // integers fixed, the 1e-9 re-solve lost 6% (-26.3165 -> -24.7777, the optimum -26.3165 by the unscaled model)
+  // and the result was OPTIMAL -24.7777 with a bound of -26.3165. Other statuses claim no gap, and a search that
+  // hands over to a restart (res.restart) gives no answer: any polish, as before.
+  // The polished point is taken with OPTIMAL also when its loss against the incumbent is at most twice what the
+  // incumbent's violations are worth by the fixed-integer LP's duals (violation_worth; *worth_taken: the gap to lb,
+  // which the final check allows): the loss is what the tolerance bought, not a gap, and the exact point is the
+  // answer (T-0153, scaled fuzz: 33 answers inside the tolerance band where the exact point is the optimum, losses
+  // 1e-7 to 0.04 at worth/loss 0.5 to 1.4 without the rounding, at least 1 with it). The worth of T-0122's cases was 0
+  // to 3e-9 against losses of 1 to 35 (a re-solve whose optimum its duals do not prove, the incumbent the optimum:
+  // search_polish1 exactly -26.3165205739): kept. MILP_FINAL_POLISH_CLAIM=1: the claim's tolerance only (kept);
+  // 0: any polish also for OPTIMAL (the final check then reports NUMERIC).
+  // Only if the incumbent's violations are within the rounding of its activities: each row and bound to 1e-9 + 1e-13
+  // of its magnitude (sum |a_ik x_k|, |x_j|; the scaled fuzz's exactness, presolve's rounding safety; the 33 were
+  // cured at most 0.74 of it beyond, on rows of activity 1e6 to 1e9). The worth bounds the loss for the incumbent's
+  // integers only, and where the search took points beyond rounding, the exact optimum may lie between the bound and
+  // the polished point with other integers (search fuzz, margin 1430001 #372: the incumbent 9.7e-8 beyond a row of
+  // magnitude 16, 97 times that, the polished point 3.865326 at a loss equal to the worth, the optimum 3.864754 with
+  // other integers: 1.5e-4 relative against the gap of 1e-4; the incumbent 3.864483). MILP_FINAL_POLISH_EXACT: that
+  // relative part (default 1e-13; 0: no such condition).
+  // Returns the objective of res.x without the offset (inc unless polished).
   static const bool on = knob("MILP_FINAL_POLISH", 1) > 0;
-  if (!on || !opts_.sub_mip_heuristics || res.x.empty()) return;
+  static const double claim = knob("MILP_FINAL_POLISH_CLAIM", 2);
+  static const double exact_rel = knob("MILP_FINAL_POLISH_EXACT", 1e-13);
+  if (worth_taken) *worth_taken = 0.0;
+  if (!on || !opts_.sub_mip_heuristics || res.x.empty()) return inc;
   bool cont = false;
   for (Index j = 0; j < p_.num_cols() && !cont; ++j) cont = !p_.is_int[j];
   const double v0 = p_.max_violation(res.x);
-  if (!cont || v0 <= 1e-9) return;
+  if (!cont || v0 <= 1e-9) return inc;
   const double cap = std::min(2.0, std::max(0.5, 0.01 * (is_finite(params_.time_limit) ? params_.time_limit : 200.0)));
-  std::vector<double> y;
-  if (solve_fixed_ints(res.x, p_.col_lb, p_.col_ub, 1e-9, kInf, y, cap) != LpStatus::Optimal) return;
+  std::vector<double> y, yd;
+  if (solve_fixed_ints(res.x, p_.col_lb, p_.col_ub, 1e-9, kInf, y, cap, 0.0, &yd) != LpStatus::Optimal) return inc;
   const double v1 = p_.max_violation(y);
-  if (!(v1 < v0) || v1 > kFeasTol) return;
-  const double obj = p_.objective(y);
-  log_.log(2, "  final polish: violation %.3g -> %.3g, objective %.12g -> %.12g\n", v0, v1,
-           p_.display_sense * res.objective, p_.display_sense * obj);
+  if (!(v1 < v0) || v1 > kFeasTol) return inc;
+  const double obj_off = p_.objective(y);
+  const double obj = obj_off - p_.offset;  // as the incumbent's (accept_incumbent)
+  if (claim > 0.0 && res.status == Status::Optimal && !res.restart && !(obj - lb <= claimed_tol(obj))) {
+    double beyond = 0.0;
+    const double worth = claim >= 2.0 ? violation_worth(res.x, y, yd, exact_rel, &beyond) : -1.0;
+    const bool rounding = exact_rel <= 0.0 || beyond <= 1.0;
+    if (worth >= 0.0) {
+      log_.log(2, "  final polish: a loss of %.6g against the incumbent, its violations worth %.6g by the duals, at most"
+               " %.3g times their rounding\n", obj - inc, worth, beyond);
+    }
+    if (!(worth >= 0.0 && rounding && obj - inc <= 2.0 * worth)) {
+      log_.log(1, "Final polish: violation %.3g -> %.3g, objective %.12g -> %.12g, beyond the tolerance of OPTIMAL from"
+               " the bound %.12g; the solution is kept\n", v0, v1, p_.display_sense * res.objective,
+               p_.display_sense * obj_off, p_.display_sense * (lb + p_.offset));
+      return inc;
+    }
+    log_.log(1, "Final polish: violation %.3g -> %.3g, objective %.12g -> %.12g, a loss of %.3g within the worth %.3g"
+             " of the violations by the duals; OPTIMAL with the polished point\n", v0, v1,
+             p_.display_sense * res.objective, p_.display_sense * obj_off, obj - inc, worth);
+    if (worth_taken) *worth_taken = obj - lb;
+  } else {
+    log_.log(2, "  final polish: violation %.3g -> %.3g, objective %.12g -> %.12g\n", v0, v1,
+             p_.display_sense * res.objective, p_.display_sense * obj_off);
+  }
   res.x = std::move(y);
-  res.objective = obj;
+  res.objective = obj_off;
+  return obj;
 }
 
 void Search::polish_integral_lp(Worker& w, const LpOptions& opt) {
@@ -1979,8 +2281,67 @@ void Search::polish_integral_lp(Worker& w, const LpOptions& opt) {
   lp.restore_state(st);
 }
 
+void Search::debug_refusal(const std::vector<double>& x_in, const std::vector<double>& x) const {
+  const Index m = p_.num_rows();
+  std::vector<double> act(m, 0.0), act_in(m, 0.0), sabs(m, 0.0), amax(m, 0.0), a2(m, 0.0), off(m, 0.0), offa(m, 0.0),
+      xint(m, 0.0);
+  std::vector<int> nint(m, 0), nnz(m, 0);
+  // The rounded point's activities error-free to twice the precision (Ogita-Rump-Oishi Dot2: TwoProduct, TwoSum).
+  std::vector<double> ds(m, 0.0), dc(m, 0.0);
+  auto two_sum = [](double a, double b, double& s, double& e) {
+    s = a + b;
+    const double z = s - a;
+    e = (a - (s - z)) + (b - z);
+  };
+  for (Index j = 0; j < p_.num_cols(); ++j) {
+    const double d = std::abs(x_in[j] - x[j]);
+    for (Index q = p_.A.begin(j); q < p_.A.end(j); ++q) {
+      const Index i = p_.A.index[q];
+      const double a = p_.A.value[q];
+      {
+        const double pr = a * x[j], ep = std::fma(a, x[j], -pr);
+        double s, es;
+        two_sum(ds[i], pr, s, es);
+        ds[i] = s, dc[i] += ep + es;
+      }
+      act[i] += a * x[j];
+      act_in[i] += a * x_in[j];
+      sabs[i] += std::abs(a * x[j]);
+      amax[i] = std::max(amax[i], std::abs(a));
+      a2[i] += a * a;
+      ++nnz[i];
+      if (p_.is_int[j] && d > 0.0) {
+        off[i] = std::max(off[i], d);
+        offa[i] += std::abs(a) * d;
+        xint[i] = std::max(xint[i], std::abs(x[j]));
+        ++nint[i];
+      }
+    }
+  }
+  std::lock_guard<std::mutex> lk(refused_mu_);
+  std::fprintf(stderr, "INTSLACK-REFUSAL rows %lld cols %lld obj %.17g viol %.6g viol_in %.6g\n",
+               static_cast<long long>(m), static_cast<long long>(p_.num_cols()), p_.objective(x_in),
+               p_.max_violation(x), p_.max_violation(x_in));
+  for (Index i = 0; i < m; ++i) {
+    const double lo = p_.row_lb[i] - act[i], hi = act[i] - p_.row_ub[i];
+    const double v = std::max(lo, hi);
+    if (!(v > kFeasTol)) continue;
+    const bool low = lo >= hi;
+    const double vin = low ? p_.row_lb[i] - act_in[i] : act_in[i] - p_.row_ub[i];
+    double s, e;
+    two_sum(ds[i], -(low ? p_.row_lb[i] : p_.row_ub[i]), s, e);
+    const double vx = (low ? -1.0 : 1.0) * (s + (dc[i] + e));  // the violation, computed error-free
+    std::fprintf(stderr,
+                 "INTSLACK-ROW %lld side %c viol %.6g viol_in %.6g sabs %.6g amax %.6g anorm %.6g rhs %.6g off %.6g "
+                 "offa %.6g xint %.6g nint %d nnz %d vexact %.6g\n",
+                 static_cast<long long>(i), low ? 'L' : 'U', v, vin, sabs[i], amax[i], std::sqrt(a2[i]),
+                 std::abs(low ? p_.row_lb[i] : p_.row_ub[i]), off[i], offa[i], xint[i], nint[i], nnz[i], vx);
+  }
+}
+
 bool Search::verified_point(const std::vector<double>& x_arg, std::vector<double>& x, double* obj,
-                            double repair_below, double polish_below) const {
+                            double repair_below, double polish_below, int* in_only) const {
+  if (in_only) *in_only = 0;
   std::vector<double> noisy;
   if (debug_point_slack_ > 0.0) {
     noisy = x_arg;
@@ -2015,6 +2376,16 @@ bool Search::verified_point(const std::vector<double>& x_arg, std::vector<double
     std::vector<double> fixed;
     double lin = 0.0;
     const double v_in = p_.max_violation(x_in), obj_in = p_.objective(x_in) - p_.offset;
+    // MILP_INT_SLACK=2: the least objective of a repair LP's point with the rounded integers that breaks the rows by
+    // no more than their rounding error (the absolute check refuses it). Only the LPs on the rows as they are: those
+    // with the rows relaxed by just under 1e-6 put their points at that edge, and the rounding error on top of it is
+    // what such rows sell objective for (lift bed 1077003/10332: 1.028e-6 exactly, on sum |a x| = 2.6e8, gave
+    // -1.758 for the exact optimum 1.026, also with the rows relaxed by 1e-6).
+    double within_obj = kInf;
+    auto within = [&](LpStatus fs, const std::vector<double>& y) {
+      if (fs == LpStatus::Optimal && int_slack_ >= 2 && p_.max_violation_resolved(y, slack_k_, kFeasTol) <= kFeasTol)
+        within_obj = std::min(within_obj, p_.objective(y) - p_.offset);
+    };
     const bool in_ok = v_in <= kFeasTol;
     // Quadratic rows: a point that only violates them (its linear rows, bounds and integers within tolerance once
     // rounded) gets its continuous part from the fixed-integer outer approximation (solve_fixed_ints).
@@ -2047,7 +2418,24 @@ bool Search::verified_point(const std::vector<double>& x_arg, std::vector<double
         for (const double tol : {1e-9, 1e-7}) {
           const LpStatus fs = solve_fixed_ints(x, p_.col_lb, p_.col_ub, tol, kInf, fixed);
           if (fs == LpStatus::Optimal && p_.max_violation(fixed) <= kFeasTol) break;
+          within(fs, fixed);
           fixed.clear();
+        }
+        if (fixed.empty() && in_ok && int_slack_ > 0 && !quad_only) {
+          // MILP_INT_SLACK: before x_in is refused, the rounded integers with the rows relaxed by just under the
+          // model check's tolerance (the configuration may need up to that much: it is a solution by the check;
+          // without this, models feasible only so ended INFEASIBLE or NUMERIC: T-0107's lift_round 1077001/4920);
+          // less where the LP's own tolerance takes its point past the check (lift_round 1077001/6170: 1.07e-6
+          // with the rows relaxed by 0.999e-6).
+          for (const double share : {0.999, 0.99, 0.9}) {
+            const LpStatus fs = solve_fixed_ints(x, p_.col_lb, p_.col_ub, 1e-9, kInf, fixed, -1.0, share * kFeasTol);
+            if (fs == LpStatus::Optimal && p_.max_violation(fixed) <= kFeasTol) {
+              ++slack_relaxed_;
+              break;
+            }
+            fixed.clear();
+            if (fs != LpStatus::Optimal) break;  // infeasible (or failed) with the rows relaxed: less will not help
+          }
         }
         if (quad_only) {
           std::lock_guard<std::mutex> lk(repair_mu_);
@@ -2057,10 +2445,35 @@ bool Search::verified_point(const std::vector<double>& x_arg, std::vector<double
         }
       }
     }
+    if (in_only && in_ok) *in_only = fixed.empty() ? 2 : 1;
     if (!fixed.empty()) {
       ++polish_ok_;
       x = std::move(fixed);
     } else if (in_ok) {
+      // MILP_INT_SLACK: x_in holds only through its integers' offsets (the rounded point breaks the linear rows or
+      // bounds, which x_in meets): not a solution. Quadratic rows alone (quad_only) keep the old rule. =2: unless
+      // the rounded point breaks them by no more than their rounding error, or a repair LP's point does at x_in's
+      // objective (within 1e-6 of it; a worse one says the offsets bought objective); then x_in is taken.
+      const double rv = int_slack_ >= 2 && !quad_only ? p_.max_violation_resolved(x, slack_k_, kFeasTol) : kInf;
+      const bool by_repair = within_obj <= obj_in + 1e-6 * std::max(1.0, std::abs(obj_in));
+      if (debug_int_slack_ && int_slack_ >= 2 && !quad_only && (rv <= kFeasTol || within_obj < kInf)) {
+        std::lock_guard<std::mutex> lk(refused_mu_);
+        std::fprintf(stderr, "INTSLACK-WITHIN rounded %d repair %d obj_in %.17g obj_repair %.17g viol %.6g\n",
+                     rv <= kFeasTol, by_repair, obj_in, within_obj, p_.max_violation(x));
+      }
+      if (int_slack_ >= 2 && !quad_only && (rv <= kFeasTol || by_repair)) {
+        ++slack_resolved_;
+      } else if (int_slack_ > 0 && !quad_only) {
+        ++slack_refused_;
+        if (debug_int_slack_) debug_refusal(x_in, x);
+        {
+          const double o = p_.objective(x_in);
+          std::lock_guard<std::mutex> lk(refused_mu_);
+          if (o < refused_obj_ || (o == refused_obj_ && x_in < refused_x_)) refused_obj_ = o, refused_x_ = x_in;
+        }
+        if (in_only) *in_only = 3;
+        return false;
+      }
       x = x_in;
     } else {
       return false;
@@ -3528,6 +3941,7 @@ double Search::probe(Worker& w, Index j, double lb, double ub, double obj, const
   ++sb_probes_;
   double gain;
   if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
+    if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_child();
     gain = kInf;
   } else if (st == LpStatus::Optimal || st == LpStatus::IterationLimit) {
     double z = lp.objective();
@@ -3555,6 +3969,7 @@ double Search::probe(Worker& w, Index j, double lb, double ub, double obj, const
     DualSimplex fresh;
     fresh.load(R.transpose(), p_.cost, clb, cub, rlb, rub);
     fresh.set_safe_strict(!p_.bilinear.empty());
+    fresh.set_integer_columns(p_.is_int);
     LpOptions o2;
     o2.perturb = false;
     const LpStatus st2 = fresh.solve(o2);
@@ -3819,6 +4234,7 @@ sbr_again:
     bool below = false;
     const double nbnd = st == LpStatus::Optimal ? lp_bound(lp, &below, -1) : -kInf;
     if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached || nbnd >= cutoff(w)) {
+      if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
       ++sb_resolve_prunes_;
       lp.restore_state(w.state);
       return -1;
@@ -5081,6 +5497,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     DualSimplex fresh;
     fresh.load(p_.A, p_.cost, lb, ub, p_.row_lb, p_.row_ub);
     fresh.set_safe_strict(!p_.bilinear.empty());
+    fresh.set_integer_columns(p_.is_int);
     LpOptions o2;
     o2.perturb = false;
     const LpStatus st2 = fresh.solve(o2);
@@ -5106,6 +5523,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
       if (st == LpStatus::CutoffReached || !is_finite(cutoff(w))) pool_evidence(w, node.depth);
       learn_conflict(w, st);
     }
+    if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
     count_outcome(st == LpStatus::Infeasible ? 3 : 4, node.depth);
     return 0;
   }
@@ -5142,6 +5560,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     recovery_tried = true;
     if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
       if (node.id != 0) learn_conflict(w, st);
+      if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
       count_outcome(st == LpStatus::Infeasible ? 3 : 4, node.depth);
       return 0;
     }
@@ -5226,6 +5645,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
         if (kZeroBackoff) nc_backoff_record(w, CutBlockGain::Paid);
         if (st == LpStatus::CutoffReached || !is_finite(cutoff(w))) pool_evidence(w, node.depth);
         learn_conflict(w, st);
+        if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
         count_outcome(5, node.depth);
         return 0;
       }
@@ -5257,6 +5677,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
       st = pool_strip(w, opt);
       if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
         learn_conflict(w, st);
+        if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
         count_outcome(5, node.depth);
         return 0;
       }
@@ -5281,6 +5702,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
       }
       if (pruned) {
         learn_conflict(w, st);
+        if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
         count_outcome(5, node.depth);
         return 0;
       }
@@ -5442,6 +5864,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
                  integral ? "integral" : "fractional", cuts.size(), lp.iterations() - it2, to_string(st), timer_.elapsed());
       }
       if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
+        if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
         count_outcome(5, node.depth);
         return 0;
       }
@@ -5453,6 +5876,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     st = recover_lp(w, opt, node.id);
     if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
       if (node.id != 0) learn_conflict(w, st);
+      if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
       count_outcome(5, node.depth);
       return 0;
     }
@@ -5603,8 +6027,8 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     w.sol.assign(x, x + p_.num_cols());
     static const bool polish_lp = knob("MILP_POLISH_LP", 1) > 0;
     if (polish_lp) polish_integral_lp(w, opt);
-    bool feasible = true;
-    if (!integral_point_closes(w, w.sol, obj, &feasible)) {
+    bool feasible = true, moved = false, refused = false;
+    if (!integral_point_closes(w, w.sol, obj, &feasible, &moved, &refused)) {
       double iv = 0.0;
       const double viol = p_.max_violation(w.sol, &iv);
       // The LP point is integral within tolerance but violates the model, or is feasible only at a clearly
@@ -5623,7 +6047,20 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
         log_.log(0, "\n");
       }
       log_.log(2, "  node %lld: integral LP point %s (viol %.3g, int %.3g), branching without it\n", node.id,
-               feasible ? "worse than the LP bound once exactly feasible" : "violates model", viol, iv);
+               moved      ? "attained only with integers off by their tolerance"
+               : refused  ? "feasible only with integers off by their tolerance, no repair"
+               : feasible ? "worse than the LP bound once exactly feasible"
+                          : "violates model",
+               viol, iv);
+      if (refused) {
+        // MILP_INT_SLACK: branched on the column whose rounding moves the most (both children exclude its value);
+        // without one (the offsets lie outside the node's bounds), as an unsolvable node LP.
+        const Index j = rounding_column(w, w.sol);
+        if (j >= 0) {
+          ++slack_branches_;
+          return split_children(w, node, children, j, w.sol[static_cast<size_t>(j)], std::max(bnd, node.bound));
+        }
+      }
       return unsolved_branch(w, node, children);
     }
     if (unsafe && bnd < cutoff(w)) {
@@ -5963,6 +6400,18 @@ double Search::lp_bound(const DualSimplex& lp, bool* below, long long node_id) {
   return b;
 }
 
+void Search::note_root_lp_bound(const DualSimplex& lp) {
+  bool below = false;
+  const double b = lp.safe_objective(params_.tol.dual_feas, &below);
+  if (below && !root_lp_below_logged_) {
+    root_lp_below_logged_ = true;
+    const double z = lp.objective();
+    log_.log(2, "  root LP: objective %.10g, safe bound %.10g (%.3g below); the bound's floor takes the safe bound\n",
+             p_.display_sense * (z + p_.offset), p_.display_sense * (b + p_.offset), z - b);
+  }
+  root_lp_lb_ = std::max(root_lp_lb_, b);
+}
+
 LpStatus Search::recover_lp(Worker& w, const LpOptions& opt, long long node_id) {
   DualSimplex& lp = w.lp;
   ++lp_failed_;
@@ -5987,19 +6436,79 @@ LpStatus Search::recover_lp(Worker& w, const LpOptions& opt, long long node_id) 
   return st;
 }
 
-bool Search::integral_point_closes(Worker& w, const std::vector<double>& sol, double lp_obj, bool* feasible) {
+bool Search::integral_point_closes(Worker& w, const std::vector<double>& sol, double lp_obj, bool* feasible,
+                                   bool* moved, bool* refused) {
   if (feasible) *feasible = true;
+  if (moved) *moved = false;
+  if (refused) *refused = false;
   try_incumbent(w, sol, "LP");
   if (lp_obj >= cutoff(w)) return true;  // bound prune (also after the point became the incumbent)
   std::vector<double> chk;
   double chk_obj;
-  if (!verified_point(sol, chk, &chk_obj)) {
+  // The point that closes the node is the one that becomes the incumbent: where rounding the integers breaks the
+  // model, the repaired point (repair_below = inf: always tried), as try_incumbent above keeps it. If the repair
+  // fails, the point itself, as before (try_incumbent keeps it too; MILP_INT_SLACK: neither, *refused). Elsewhere
+  // the repair bound does not matter: the same verdicts as before.
+  static const bool exact = knob("MILP_INT_CLOSE_EXACT", 1) > 0;
+  int in_only = 0;
+  if (!verified_point(sol, chk, &chk_obj, exact ? kInf : -kInf, kInf, &in_only)) {
     if (feasible) *feasible = false;
+    if (refused) *refused = in_only == 3;
     return false;
   }
   // MILP_INT_CLOSE_STRICT=0: feasible closes (the old rule).
   static const bool strict = knob("MILP_INT_CLOSE_STRICT", 1) > 0;
-  return !strict || chk_obj <= lp_obj + 1e-6 * std::max(1.0, std::abs(chk_obj + p_.offset));
+  const bool attained = !strict || chk_obj <= lp_obj + 1e-6 * std::max(1.0, std::abs(chk_obj + p_.offset));
+  if (exact && in_only == 1 && !attained) {
+    // With every integer column fixed in the node, the repaired point is the subtree's optimum (the repair fixes
+    // the integers every point of the subtree has, and re-solves the rest): offered, and the node closes. Branching
+    // has nothing left to split there, and the fixed-integer LP over the node's bounds can fail where the repair
+    // did not (T-0107's scaled fuzz, tight_row seed 1077003 case 11631: a binary fixed at 0 and off by 3.3e-7
+    // gave the node LP -18.93 against -9.565 exactly; the re-solve failed numerically and the result was NUMERIC).
+    bool all_fixed = true;
+    for (Index k = 0; k < p_.num_cols() && all_fixed; ++k) all_fixed = !p_.is_int[k] || w.lb[k] == w.ub[k];
+    if (all_fixed) {
+      try_incumbent(w, chk, "LP");
+      return true;
+    }
+    if (moved) *moved = true;
+    return false;
+  }
+  return attained;
+}
+
+Index Search::rounding_column(const Worker& w, const std::vector<double>& x) const {
+  Index best = -1;
+  double best_score = 0.0;
+  for (Index k = 0; k < p_.num_cols(); ++k) {
+    if (!p_.is_int[k] || !(x[k] > w.lb[k] && x[k] < w.ub[k])) continue;
+    const double d = std::abs(x[k] - std::round(x[k]));
+    if (d == 0.0) continue;
+    double a = std::abs(p_.cost[k]);
+    for (Index q = p_.A.begin(k); q < p_.A.end(k); ++q) a = std::max(a, std::abs(p_.A.value[q]));
+    const double score = d * std::max(a, 1.0);
+    if (score > best_score) best_score = score, best = k;
+  }
+  return best;
+}
+
+int Search::split_children(Worker& w, Node& node, Node* children, Index j, double v, double bound) {
+  Node down, up;
+  for (Node* c : {&down, &up}) {
+    c->bound = bound;
+    c->estimate = bound;
+    c->depth = node.depth + 1;
+    c->parent = node.id;
+    c->id = next_node_id(w);
+    c->branch_var = -1;  // no pseudocost update
+    c->sym = nullptr;    // the trivial group is always valid
+  }
+  const PathRef base = branch_segment(w, node, false);
+  set_child_change(down, base, {j, w.lb[j], std::floor(v)}, nullptr);
+  set_child_change(up, base, {j, std::ceil(v), w.ub[j]}, nullptr);
+  children[0] = std::move(down);
+  children[1] = std::move(up);
+  return 2;
 }
 
 int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
@@ -6009,6 +6518,8 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
   DualSimplex fresh;
   fresh.load(p_.A, p_.cost, w.lb, w.ub, p_.row_lb, p_.row_ub);
   fresh.set_safe_strict(!p_.bilinear.empty());
+  fresh.set_integer_columns(p_.is_int);
+  fresh.set_objective_offset(p_.offset);
   LpOptions o;
   o.tol = params_.tol;
   o.perturb = false;
@@ -6017,6 +6528,7 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
   const long long it0 = fresh.iterations();
   const LpStatus st = fresh.solve(o);
   lp_iters_ += fresh.iterations() - it0;
+  if (st == LpStatus::Infeasible && fresh.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
   if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) return 0;
   double bound = node.bound;
   Index j = -1;
@@ -6037,7 +6549,8 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
       std::vector<double> sol(x.begin(), x.end());
       // Integral: the subtree's optimum is this point if it is feasible at the LP's objective (and the LP's
       // optimality is confirmed by its safe bound; else the domain split below).
-      if (integral_point_closes(w, sol, bound) && (!unsafe || bound >= cutoff(w))) return 0;
+      bool moved = false, refused = false;
+      if (integral_point_closes(w, sol, bound, nullptr, &moved, &refused) && (!unsafe || bound >= cutoff(w))) return 0;
       if (!p_.implications.empty()) {
         const Index z = violated_implication(w, x.data());
         if (z >= 0) return implication_branch(w, node, children, z, bound);
@@ -6045,6 +6558,13 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
       if (!p_.bilinear.empty()) {
         const int nc = spatial_branch(w, node, children, x.data(), bound, false);
         if (nc > 0) return nc;
+      }
+      // The LP's value needs integers off by their tolerance: branch on the one whose rounding moves the most
+      // (both children exclude its value here; without such a column, the domain split below). MILP_INT_SLACK: the
+      // same for a point refused because its rounded integers break the model.
+      if (moved || refused) {
+        j = rounding_column(w, sol);
+        if (j >= 0) v = x[j], slack_branches_ += refused;
       }
     }
   }
@@ -6089,6 +6609,29 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
         ++fixed_recovered_;
         return 0;
       }
+      // MILP_INT_CLOSE_EXACT (T-0112): the same LP over the model's own column bounds and without the cutoff, as
+      // verified_point repairs a point, relaxes the subtree (the node's bounds only narrow the continuous columns).
+      // Its point is offered, and its objective bounds every point of the subtree: pruned if it reaches the cutoff.
+      // intclose4 (T-0107's tight_row 1077003/11631): with every integer fixed, the node's exactly integral point
+      // was the subtree's optimum and the incumbent, so the LP above stood on its cutoff and failed numerically at
+      // both tolerances; the node was dropped and the result NUMERIC. Linear models only.
+      static const bool exact = knob("MILP_INT_CLOSE_EXACT", 1) > 0;
+      if (exact && p_.quad_rows.empty() && p_.bilinear.empty()) {
+        for (const double tol : {1e-9, 1e-7}) {
+          if (solve_fixed_ints(w.lb, p_.col_lb, p_.col_ub, tol, kInf, pt) != LpStatus::Optimal ||
+              p_.max_violation(pt) > kFeasTol) {
+            continue;
+          }
+          try_incumbent(w, pt, "LP");
+          if (p_.objective(pt) - p_.offset >= cutoff(w)) {
+            ++fixed_recovered_;
+            log_.log(2, "  node %lld: LP failed with all integers fixed; the LP over the model's bounds prunes it\n",
+                     node.id);
+            return 0;
+          }
+          break;
+        }
+      }
       // The LP over the continuous columns is unsolvable: give the subtree up.
       numerical_ = true;
       std::lock_guard<std::mutex> lk(stop_mu_);
@@ -6099,22 +6642,7 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
     const double lo = std::max(w.lb[j], -1e9), hi = std::min(w.ub[j], lo + 2e9);
     v = std::floor(0.5 * (lo + hi)) + 0.5;
   }
-  Node down, up;
-  for (Node* c : {&down, &up}) {
-    c->bound = bound;
-    c->estimate = bound;
-    c->depth = node.depth + 1;
-    c->parent = node.id;
-    c->id = next_node_id(w);
-    c->branch_var = -1;  // no pseudocost update
-    c->sym = nullptr;    // the trivial group is always valid
-  }
-  const PathRef base = branch_segment(w, node, false);
-  set_child_change(down, base, {j, w.lb[j], std::floor(v)}, nullptr);
-  set_child_change(up, base, {j, std::ceil(v), w.ub[j]}, nullptr);
-  children[0] = std::move(down);
-  children[1] = std::move(up);
-  return 2;
+  return split_children(w, node, children, j, v, bound);
 }
 
 Index Search::violated_implication(const Worker& w, const double* x) const {
@@ -8496,13 +9024,13 @@ void Search::concurrent_root(DualSimplex& lp) {
     root_lp_equiv_iters_ = lp.iterations() - it0;
     root_barrier_time_ = t_barrier;
     lp = blp;
-    root_lp_lb_ = std::max(root_lp_lb_, lp.objective());  // before set_basis (barrier_basis_weights)
+    note_root_lp_bound(lp);  // before set_basis (barrier_basis_weights)
     if (mip) barrier_basis_weights(lp);
     log_.log(1, "Concurrent LP: barrier finished first (%.2fs: %d iterations, crossover and %lld simplex iterations;"
              " dual simplex %lld iterations)\n", t_barrier, bs.ipm.iterations, bs.cleanup_iterations, root_lp_equiv_iters_);
   } else if (simplex_done) {
     root_lp_race_iters_ = lp.iterations() - it0;
-    if (sst == LpStatus::Optimal) root_lp_lb_ = std::max(root_lp_lb_, lp.objective());
+    if (sst == LpStatus::Optimal) note_root_lp_bound(lp);
     log_.log(1, "Concurrent LP: dual simplex finished first (%.2fs)\n", t_simplex);
   }
 }
@@ -8571,7 +9099,7 @@ bool Search::folded_root(DualSimplex& lp) {
   const double t_clean0 = timer_.elapsed();
   const LpStatus st = lp.solve(lo);
   const double t_clean = timer_.elapsed() - t_clean0;
-  if (st == LpStatus::Optimal) root_lp_lb_ = std::max(root_lp_lb_, lp.objective());
+  if (st == LpStatus::Optimal) note_root_lp_bound(lp);
   log_.log(1, "Root LP by folding: %d rows, %d cols -> %d rows, %d cols (%d splitters, %.2fs), %lld iterations, %.2fs; crossover"
            " %d superbasics (%lld pivots), dual push %d candidates (%lld pivots), %.2fs; simplex %s, %lld iterations, %.2fs; %.2fs in"
            " total\n", m, n, f.num_row_classes, f.num_col_classes, f.rounds, t_fold, fl.iterations(), t_lp, cs.superbasics,
@@ -8592,7 +9120,7 @@ void Search::barrier_root(DualSimplex& lp) {
   if (bs.used) root_barrier_time_ = bs.total_time;
   // The root LP bound also when the cut loop's warm re-solve (a fresh factorization of the crossover basis)
   // does not finish in time; before set_basis (barrier_basis_weights).
-  if (bs.used && st == LpStatus::Optimal) root_lp_lb_ = std::max(root_lp_lb_, lp.objective());
+  if (bs.used && st == LpStatus::Optimal) note_root_lp_bound(lp);
   if (bs.used) barrier_basis_weights(lp);
   if (!bs.used) {
     log_.log(1, "Barrier: %s (%s); solving the root LP with the dual simplex\n", to_string(bs.ipm.status),
@@ -8804,6 +9332,10 @@ MipResult Search::run() {
   // Everything this search runs stops once it is solved (trivial_solved; opportunistic mode).
   SearchStopScope stop_scope(params_.deterministic ? nullptr : &solved_stop_);
   debug_root_ = opts_.sub_mip_heuristics;
+  if (debug_int_slack_) {
+    std::fprintf(stderr, "INTSLACK-SEARCH rows %lld cols %lld %s\n", static_cast<long long>(p_.num_rows()),
+                 static_cast<long long>(p_.num_cols()), opts_.sub_mip_heuristics ? "main" : "sub");
+  }
   // Sub-MIP heuristics keep the old permanent node cut rows (short searches; pool separation at
   // every node would mostly add LP work there).
   if (!opts_.sub_mip_heuristics) use_pool_ = false;
@@ -8897,6 +9429,8 @@ MipResult Search::run() {
   }
   root_lp_.load(p_.A, p_.cost, p_.col_lb, p_.col_ub, p_.row_lb, p_.row_ub);
   root_lp_.set_safe_strict(!p_.bilinear.empty());  // the workers' LPs are copies
+  root_lp_.set_integer_columns(p_.is_int);           // MILP_FARKAS_TOL leaves their bounds as they are
+  root_lp_.set_objective_offset(p_.offset);
   root_lp_.set_seed(params_.seed);
   cut_data_.build(p_);
   pool_ = std::make_unique<NodePool>(threads_, this, &path_bytes_);
@@ -9010,7 +9544,7 @@ MipResult Search::run() {
           opts_.progress->fetch_add(lp.iterations() - root_progress_);
           root_progress_ = lp.iterations();
         }
-        root_lp_lb_ = std::max(root_lp_lb_, lp.objective());  // optimal LPs only: a global bound
+        note_root_lp_bound(lp);  // optimal LPs only: a global bound
         if (lurk) record_lurking(lp);
         if (clh_on_) clh_point(lp);
       };
@@ -9606,6 +10140,15 @@ MipResult Search::run() {
     if (impl_branches_.load() > 0) {
       log_.log(1, "Logical implications: %lld branchings\n", impl_branches_.load());
     }
+    if (slack_refused_.load() > 0 || slack_branches_.load() > 0 || slack_relaxed_.load() > 0 ||
+        slack_reduced_.load() > 0 || slack_resolved_.load() > 0) {
+      log_.log(1,
+               "Points integral only within the tolerance (MILP_INT_SLACK): %lld refused, %lld branchings, "
+               "%lld repaired with the rows relaxed, %lld taken within the rows' rounding error; %lld fixed-integer "
+               "LPs re-solved without the integers, %lld of them failed again\n",
+               slack_refused_.load(), slack_branches_.load(), slack_relaxed_.load(), slack_resolved_.load(),
+               slack_reduced_.load(), slack_reduced_failed_.load());
+    }
     if (!p_.bilinear.empty()) {
       log_.log(1, "Products: %zu, %lld spatial branchings, %lld McCormick rows in %lld node rounds\n", p_.bilinear.size(),
                spatial_branches_.load(), spatial_rows_.load(), spatial_rounds_.load());
@@ -9634,9 +10177,42 @@ MipResult Search::run() {
     const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
     if (ck.unbounded_checked > checks0_.unbounded_checked) {
       const long long failed = ck.unbounded_failed - checks0_.unbounded_failed;
-      log_.log(failed > 0 ? 1 : 2, "Unbounded rays: %lld checked, %lld rejected\n",
-               ck.unbounded_checked - checks0_.unbounded_checked, failed);
+      const long long held = ck.unbounded_held - checks0_.unbounded_held;
+      if (held > 0) {
+        log_.log(1, "Unbounded rays: %lld checked, %lld rejected (%lld by entries taken for zero that hold a row; %lld pivots on them)\n",
+                 ck.unbounded_checked - checks0_.unbounded_checked, failed, held,
+                 ck.unbounded_held_pivots - checks0_.unbounded_held_pivots);
+      } else {
+        log_.log(failed > 0 ? 1 : 2, "Unbounded rays: %lld checked, %lld rejected\n",
+                 ck.unbounded_checked - checks0_.unbounded_checked, failed);
+      }
     }
+    if (DualSimplex::farkas_tol_mode() != 0) {  // MILP_FARKAS_TOL (T-0135); benchmarks/run.py sums the runs' lines
+      log_.log(1, "Farkas within tolerance: %lld infeasible LPs examined, %lld proved nothing within the primal "
+               "tolerance, %lld nodes closed on them, %lld strong-branching children; %lld re-solved, %lld optimal, "
+               "%lld pivots\n", ck.farkas_tol_checked - checks0_.farkas_tol_checked,
+               ck.farkas_tol_within - checks0_.farkas_tol_within, ck.farkas_tol_nodes - checks0_.farkas_tol_nodes,
+               ck.farkas_tol_children - checks0_.farkas_tol_children,
+               ck.farkas_tol_resolves - checks0_.farkas_tol_resolves,
+               ck.farkas_tol_optimal - checks0_.farkas_tol_optimal,
+               ck.farkas_tol_iterations - checks0_.farkas_tol_iterations);
+    }
+    // Also when the search ended at the root (T-0124's cases mostly do).
+    const long long fired = ck.range_fired - checks0_.range_fired, proofs = ck.proof_resolves - checks0_.proof_resolves;
+    if (ck.range_checked > checks0_.range_checked || proofs > 0) {
+      log_.log(fired + proofs > 0 ? 1 : 2,
+               "LP range repair (MILP_LP_RANGE_REPAIR): %lld optimal solves checked against their safe bound, %lld"
+               " above it, %lld repaired; %lld unverified infeasibility proofs, %lld solved as optimal; %lld pivots\n",
+               ck.range_checked - checks0_.range_checked, fired, ck.range_repaired - checks0_.range_repaired, proofs,
+               ck.proof_optimal - checks0_.proof_optimal,
+               ck.range_iterations - checks0_.range_iterations + ck.proof_iterations - checks0_.proof_iterations);
+    }
+    // MILP_LP_IMPLIED_RANGE (on by default; 0: never counted, no line).
+    const long long ib = ck.implied_bounds - checks0_.implied_bounds, ip = ck.implied_pivots - checks0_.implied_pivots;
+    if (ib > 0 || ip > 0)
+      log_.log(2, "LP implied bounds (MILP_LP_IMPLIED_RANGE): %lld safe bounds and Farkas checks with %lld terms at an"
+               " implied bound; %lld clean-up pivots on entries below 1e-9 where the ray was no ray\n",
+               ib, ck.implied_terms - checks0_.implied_terms, ip);
   }
   fj_finish();
   report_progress();
@@ -9666,8 +10242,8 @@ MipResult Search::run() {
   if (res.has_solution) {
     res.x = inc_x_;
     res.objective = inc + p_.offset;
-    final_polish(res);
   }
+  if (!refused_x_.empty()) res.refused_x = refused_x_, res.refused_objective = refused_obj_;
   // The root LP bound holds for the whole problem, also when the search stopped before the root node's
   // children reached the pool (cut loop, root node LP or heuristics at the time limit: the trivial bound was
   // reported then, triptim1 -2.039 instead of 22.8681). Above the incumbent only through reductions against it:
@@ -9681,6 +10257,7 @@ MipResult Search::run() {
   if (solved_.load()) lb = std::min(lb, floor_lb);
   if (root_unbounded_) {
     res.status = res.has_solution ? Status::Unbounded : Status::InfeasibleOrUnbounded;
+    if (res.has_solution) final_polish(res, inc, -kInf);
     res.bound = -kInf;
     return res;
   }
@@ -9707,6 +10284,21 @@ MipResult Search::run() {
   if (res.has_solution) lb = std::min(lb, inc);
   res.bound = lb + p_.offset;
   if (numerical_) log_.log(1, "Warning: some node LPs failed numerically; result may be inexact\n");
+  if (res.restart) {
+    // Not the answer (the status is not final: the caller restarts from res.x), polished as before.
+    if (res.has_solution) final_polish(res, inc, lb);
+  } else if (res.has_solution) {
+    double taken = 0.0;
+    const double obj = final_polish(res, inc, lb, &taken);
+    // OPTIMAL only within its claim: the answer's objective within claimed_tol of the final bound, beyond it only by
+    // a polish loss the incumbent's violations were worth (taken). A last check of everything above, without a switch
+    // (T-0122: the final polish returned OPTIMAL with a gap of 6%).
+    if (res.status == Status::Optimal && !(obj - lb <= claimed_tol(obj) + taken)) {
+      log_.log(1, "Warning: objective %.12g and bound %.12g are farther apart than the gap tolerance; status NUMERIC,"
+               " not OPTIMAL\n", p_.display_sense * res.objective, p_.display_sense * res.bound);
+      res.status = Status::NumericalError;
+    }
+  }
   return res;
 }
 

@@ -21,6 +21,7 @@ bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, st
   if (any_cont) {
     DualSimplex lp;
     lp.load(p.A, p.cost, lb, ub, p.row_lb, p.row_ub);
+    lp.set_integer_columns(p.is_int);  // MILP_FARKAS_TOL leaves the rounded integers exact (residue #4354)
     LpOptions opt;
     // With the cost perturbation, as every other LP solve (MILP_POLISH_PERTURB=0: without, as before). The
     // solve starts from the slack basis, and unperturbed that is slow on a degenerate LP with many continuous
@@ -124,6 +125,38 @@ bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverPar
   mr->objective = obj;
   mr->bound = std::min(mr->bound, obj);
   return true;
+}
+
+bool refused_point_holds(const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
+                         const Logger& log, const MipResult& mr) {
+  if (mr.refused_x.empty()) return false;
+  if (!mr.has_solution) {
+    // No solution at all, though the reduced problem had points within its tolerance: the configuration p's
+    // tolerance admits may be one the reduced rows exclude, and none of the refused points need be it
+    // (near_integral 1077001/1633: the refused points miss p by 2.2e-4 rounded, the optimum within 1e-6 is
+    // another configuration). Not after a time or memory limit (the re-solve would have nothing left).
+    if (mr.status != Status::Infeasible && mr.status != Status::NumericalError && mr.status != Status::NodeLimit)
+      return false;
+    log.log(1, "WARNING: the presolved search found no solution and refused points integral only within the "
+            "tolerance (best objective %.10g); re-solving without presolve\n", p.display_sense * mr.refused_objective);
+    return true;
+  }
+  const bool finished = mr.status == Status::Optimal || mr.status == Status::NumericalError;
+  if (!finished) return false;  // a stopped search keeps its incumbent
+  const double scale = std::max(1.0, std::abs(mr.refused_objective));
+  if (mr.has_solution && !(mr.refused_objective < mr.objective - 1e-6 * scale)) return false;
+  const std::vector<double> x0 = pre.postsolve(mr.refused_x);
+  for (const double tol : {1e-9, 1e-6}) {
+    std::vector<double> x = x0;
+    if (!polish_point(p, timer, params.time_limit, x, tol)) continue;
+    const double obj = p.objective(x);
+    if (mr.has_solution && !(obj < mr.objective - 1e-6 * scale)) return false;
+    log.log(1, "WARNING: a point the presolved search refused (integral only within the tolerance there) holds the "
+            "original rows with its integers rounded (objective %.10g, violation %.3g); re-solving without presolve\n",
+            p.display_sense * obj, p.max_violation(x));
+    return true;
+  }
+  return false;
 }
 
 }  // namespace milp

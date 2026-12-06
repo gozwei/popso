@@ -489,9 +489,21 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     if (mr2.status != Status::Optimal && mr2.status != Status::Infeasible && is_finite(mr.bound))
       mr2.bound = std::max(mr2.bound, mr.bound);
     mr2.bound = std::min(mr2.bound, mr2.objective);
+    if (mr.refused_objective < mr2.refused_objective) {
+      mr2.refused_x = std::move(mr.refused_x);  // q2 has q's columns
+      mr2.refused_objective = mr.refused_objective;
+    }
     mr = std::move(mr2);
   }
   loan.give_back();
+  if (refused_point_holds(p, pre, params, timer, log, mr)) {
+    // MILP_INT_SLACK=1: the reduced problem lost a point of p; its bound and verdict do not hold for p.
+    out->bound = -kInf;
+    out->presolve = summary;
+    return false;
+  }
+  // Handed on in p's columns (a restart or the symmetry-breaking rows solve p as a presolved problem of its own).
+  if (!mr.refused_x.empty()) mr.refused_x = pre.postsolve(mr.refused_x);
   if (!postsolve_result(p, pre, params, timer, log, &mr)) {
     out->bound = mr.bound;  // still a valid bound for the caller's re-solve
     out->presolve = summary;

@@ -17,7 +17,8 @@
 // A line "mark <what> ..." names a way of computing that leaves the events as they were (tools/lp_identity.py
 // counts it as a path and leaves it out of the comparison): "mark bu k=<k>" (level 2), k unit vectors' btrans
 // solved together (the new rows' DSE weights, LuFactor::btran_unit_weights), their k "bt" lines following as the
-// single btrans write them.
+// single btrans write them; "mark rc" (level 1), DualSimplex::range_repair's check of an optimal solve against its
+// safe bound (a btran of the row duals and the Lagrangian, read only: its lines are muted, see Mute).
 // Lines of a thread other than the first one that writes are tagged "T<k> " (runs meant for comparison use one
 // thread). The trace is buffered per thread and written at the end of every LP solve, when a buffer passes 1 MB
 // and when a thread ends.
@@ -79,6 +80,16 @@ void line(const char* fmt, ...)
     ;
 // Writes this thread's buffered lines.
 void flush();
+
+// While a Mute lives, line() writes nothing on this thread: for a computation that leaves the solver's state as it
+// was and names itself with a "mark" line instead (written outside the Mute).
+extern thread_local int t_mute;
+struct Mute {
+  Mute() { ++t_mute; }
+  ~Mute() { --t_mute; }
+  Mute(const Mute&) = delete;
+  Mute& operator=(const Mute&) = delete;
+};
 
 // The path an LU solve took (bits below), set by lu.cpp while on(2) and reported with the solve's event.
 extern thread_local unsigned t_path;

@@ -475,6 +475,7 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
         opt.objective_cutoff = cutoff;
         if (dive_budget >= 0) opt.iteration_limit = std::max<long long>(100, dive_budget - used);
         opt.time_limit = std::max(0.0, dive_time - (timer.elapsed() - t_dive));
+        opt.farkas_tol_resolve = false;  // as in dive(): this Infeasible only rejects the fixings
         const LpStatus ls = lp.solve(opt);
         ok = ls == LpStatus::Optimal && lp.objective() < cutoff;
         if (!ok && ls != LpStatus::Infeasible && ls != LpStatus::CutoffReached) {

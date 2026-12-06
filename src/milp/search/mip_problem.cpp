@@ -185,6 +185,46 @@ double MipProblem::max_violation(const std::vector<double>& x, double* int_viol,
   return std::max(viol, iv);
 }
 
+double MipProblem::max_violation_resolved(const std::vector<double>& x, double k, double tol) const {
+  double viol = 0.0, iv = 0.0;
+  std::vector<double> act(num_rows(), 0.0), sabs(num_rows(), 0.0);
+  std::vector<Index> nnz(num_rows(), 0);
+  for (Index j = 0; j < num_cols(); ++j) {
+    viol = std::max({viol, col_lb[j] - x[j], x[j] - col_ub[j]});
+    if (is_int[j]) iv = std::max(iv, std::abs(x[j] - std::round(x[j])));
+    for (Index p = A.begin(j); p < A.end(j); ++p) {
+      const double t = A.value[p] * x[j];
+      act[A.index[p]] += t;
+      sabs[A.index[p]] += std::abs(t);
+      ++nnz[A.index[p]];
+    }
+  }
+  for (const LiftedRow& lr : lifted_rows) {
+    double e = 0.0;
+    for (const auto& [t, c] : lr.terms) {
+      const double xy = x[bilinear[t].x] * x[bilinear[t].y], w = x[bilinear[t].w];
+      e += c * (xy - w);
+      sabs[lr.row] += std::abs(c) * (std::abs(xy) + std::abs(w));
+      nnz[lr.row] += 2;
+    }
+    act[lr.row] = std::isfinite(e) ? act[lr.row] + e : std::numeric_limits<double>::quiet_NaN();
+  }
+  for (Index i = 0; i < num_rows(); ++i) {
+    const double v = std::max(row_lb[i] - act[i], act[i] - row_ub[i]) - row_allowance(sabs[i], nnz[i], k, tol);
+    viol = v <= viol ? viol : std::isnan(v) ? kInf : v;
+  }
+  for (const Implication& im : implications) {
+    if (std::abs(x[im.z] - im.zval) < 0.5) viol = std::max(viol, std::abs(x[im.col]));
+  }
+  for (const QuadRow& q : quad_rows) {
+    const double v = q.violation(x.data());
+    viol = v <= viol ? viol : std::isnan(v) ? kInf : v;
+  }
+  for (const Bilinear& b : bilinear) viol = std::max(viol, b.violation(x.data()));
+  if (std::isnan(viol)) viol = kInf;
+  return std::max(viol, iv);
+}
+
 bool MipProblem::apply_implications(std::vector<double>& lb, std::vector<double>& ub, std::vector<Index>* changed) const {
   for (bool again = true; again;) {
     again = false;

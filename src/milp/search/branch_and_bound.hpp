@@ -102,6 +102,11 @@ struct MipResult {
   std::vector<double> debug_point;  // the debug point of this search (after canonicalization), for a restart
   PseudocostSnapshot pc;  // with a restart request: the pseudocosts (MILP_RESTART_PC=0: none)
   PresolveSummary presolve;  // solver.cpp: the first presolve of the problem solved
+  // MILP_INT_SLACK=1 (T-0141): the best point the search refused because it holds only through its integers'
+  // offsets (the rounded integers break the rows), and its objective (internal, incl. offset); empty if none.
+  // In the searched problem's columns; solver.cpp checks it against the rows before presolve.
+  std::vector<double> refused_x;
+  double refused_objective = kInf;
 };
 
 // Incumbent shared between concurrent (racing) searches.

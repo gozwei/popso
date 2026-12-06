@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <string_view>
 #include <thread>
 
 #include "milp/core/interrupt.hpp"
@@ -158,7 +159,9 @@ double dual_tol_factor(double rs) { return kUnscaledDual ? std::min(1.0, 1.0 / r
 
 // DualSimplex::check_counts (statistics only).
 std::atomic<long long> g_farkas_checked{0}, g_farkas_failed{0}, g_farkas_retried_ok{0};
-std::atomic<long long> g_unbounded_checked{0}, g_unbounded_failed{0};
+std::atomic<long long> g_farkas_tol_checked{0}, g_farkas_tol_within{0}, g_farkas_tol_nodes{0}, g_farkas_tol_children{0};
+std::atomic<long long> g_farkas_tol_resolves{0}, g_farkas_tol_optimal{0}, g_farkas_tol_iterations{0};
+std::atomic<long long> g_unbounded_checked{0}, g_unbounded_failed{0}, g_unbounded_held{0}, g_unbounded_held_pivots{0};
 std::atomic<long long> g_unscaled_solves{0}, g_unscaled_iterations{0};
 // The primal clean-ups after the perturbation's removal: their number, their pivots, those whose longest run of
 // zero steps reached 20 / 50 / 200 pivots, and those handed over to primal2_loop (MILP_LP_PRIMAL2=2).
@@ -173,9 +176,17 @@ std::atomic<long long> g_weight_calls{0}, g_weight_ns{0}, g_weight_given{0};  //
 std::atomic<long long> g_border_rows{0}, g_border_fallbacks{0}, g_reduce_rows{0}, g_reduce_fallbacks{0};
 std::atomic<long long> g_edited_refactors{0}, g_edited_refactors_unupdated{0};
 std::atomic<int> g_lu_border_override{-1};
+std::atomic<int> g_farkas_tol_override{-1};  // DualSimplex::set_farkas_tol
 std::atomic<long long> g_row_weight_solves{0};  // exact weights of single basic logicals (dse_new_)
 // Objective cutoff tests (CheckCounts::cutoff_*).
 std::atomic<long long> g_cut_stops{0}, g_cut_stop_iterations{0}, g_cut_bounds{0}, g_cut_bounds_failed{0};
+// MILP_LP_RANGE_REPAIR (CheckCounts::range_*, proof_*).
+std::atomic<long long> g_range_checked{0}, g_range_fired{0}, g_range_repaired{0}, g_range_iterations{0};
+std::atomic<long long> g_proof_resolves{0}, g_proof_optimal{0}, g_proof_iterations{0};
+// MILP_LP_IMPLIED_RANGE (CheckCounts::implied_*) and its test override (-1: the environment).
+std::atomic<long long> g_implied_bounds{0}, g_implied_terms{0}, g_implied_pivots{0};
+std::atomic<int> g_implied_override{-1};
+constexpr char kUnverifiedProof[] = "unverified infeasibility proof";
 }  // namespace
 
 bool DualSimplex::lu_border() {
@@ -1480,13 +1491,18 @@ LpStatus DualSimplex::solve(const LpOptions& opt) {
   iter_start_ = total_iterations_;
   next_checkpoint_ = opt.checkpoint_every;
   has_farkas_ = false;
+  farkas_tol_within_ = false;
   has_ray_ = false;
   unscaled_from_ = -1;
+  range_rejected_ = false;
   if (lptrace::on()) [[unlikely]]
     trace_solve_begin(opt);
   LpStatus st = run(opt);
   if (st == LpStatus::Infeasible && farkas_check_enabled()) st = verify_infeasible(opt);
   if (st != LpStatus::Infeasible) has_farkas_ = false;
+  if ((st == LpStatus::Optimal || (st == LpStatus::NumericalError && std::string_view(fail_reason_) == kUnverifiedProof)) &&
+      range_repair_enabled())
+    st = range_repair(opt, st);
   if (lptrace::on()) [[unlikely]]
     trace_solve_end(st);
   if (unscaled_from_ >= 0) {
@@ -1505,6 +1521,18 @@ bool DualSimplex::farkas_check_enabled() {
   static const bool on = lp_knob("MILP_FARKAS_CHECK", 1.0) != 0.0;
   return on;
 }
+
+int DualSimplex::farkas_tol_mode() {
+  static const int env = static_cast<int>(lp_knob("MILP_FARKAS_TOL", 0.0));
+  const int o = g_farkas_tol_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o;
+}
+
+void DualSimplex::set_farkas_tol(int mode) { g_farkas_tol_override.store(mode, std::memory_order_relaxed); }
+
+void DualSimplex::count_farkas_tol_node() { g_farkas_tol_nodes.fetch_add(1, std::memory_order_relaxed); }
+
+void DualSimplex::count_farkas_tol_child() { g_farkas_tol_children.fetch_add(1, std::memory_order_relaxed); }
 
 bool DualSimplex::basic_weights(Index nvars, std::vector<float>& out) const {
   out.clear();
@@ -1592,8 +1620,17 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.farkas_checked = g_farkas_checked.load(std::memory_order_relaxed);
   c.farkas_failed = g_farkas_failed.load(std::memory_order_relaxed);
   c.farkas_retried_ok = g_farkas_retried_ok.load(std::memory_order_relaxed);
+  c.farkas_tol_checked = g_farkas_tol_checked.load(std::memory_order_relaxed);
+  c.farkas_tol_within = g_farkas_tol_within.load(std::memory_order_relaxed);
+  c.farkas_tol_nodes = g_farkas_tol_nodes.load(std::memory_order_relaxed);
+  c.farkas_tol_children = g_farkas_tol_children.load(std::memory_order_relaxed);
+  c.farkas_tol_resolves = g_farkas_tol_resolves.load(std::memory_order_relaxed);
+  c.farkas_tol_optimal = g_farkas_tol_optimal.load(std::memory_order_relaxed);
+  c.farkas_tol_iterations = g_farkas_tol_iterations.load(std::memory_order_relaxed);
   c.unbounded_checked = g_unbounded_checked.load(std::memory_order_relaxed);
   c.unbounded_failed = g_unbounded_failed.load(std::memory_order_relaxed);
+  c.unbounded_held = g_unbounded_held.load(std::memory_order_relaxed);
+  c.unbounded_held_pivots = g_unbounded_held_pivots.load(std::memory_order_relaxed);
   c.unscaled_solves = g_unscaled_solves.load(std::memory_order_relaxed);
   c.unscaled_iterations = g_unscaled_iterations.load(std::memory_order_relaxed);
   c.cleanups = g_cleanups.load(std::memory_order_relaxed);
@@ -1629,6 +1666,16 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.cutoff_stop_iterations = g_cut_stop_iterations.load(std::memory_order_relaxed);
   c.cutoff_bounds = g_cut_bounds.load(std::memory_order_relaxed);
   c.cutoff_bounds_failed = g_cut_bounds_failed.load(std::memory_order_relaxed);
+  c.range_checked = g_range_checked.load(std::memory_order_relaxed);
+  c.range_fired = g_range_fired.load(std::memory_order_relaxed);
+  c.range_repaired = g_range_repaired.load(std::memory_order_relaxed);
+  c.range_iterations = g_range_iterations.load(std::memory_order_relaxed);
+  c.proof_resolves = g_proof_resolves.load(std::memory_order_relaxed);
+  c.proof_optimal = g_proof_optimal.load(std::memory_order_relaxed);
+  c.proof_iterations = g_proof_iterations.load(std::memory_order_relaxed);
+  c.implied_bounds = g_implied_bounds.load(std::memory_order_relaxed);
+  c.implied_terms = g_implied_terms.load(std::memory_order_relaxed);
+  c.implied_pivots = g_implied_pivots.load(std::memory_order_relaxed);
   return c;
 }
 
@@ -1644,12 +1691,124 @@ bool DualSimplex::farkas_verified() const {
     big = std::max(big, std::abs(sb_y_[i]));
   }
   // tau: entries the dual ratio test ignores are below 1e-9 (|alpha|); relative, as the ray has no scale.
-  return big > 0.0 && farkas_bound(sb_y_, 1e-9 * big) > 0.0;
+  if (!(big > 0.0)) return false;
+  farkas_margin_ = farkas_bound(sb_y_, 1e-9 * big);
+  return farkas_margin_ > 0.0;
+}
+
+LpStatus DualSimplex::farkas_tol_verdict(const LpOptions& opt) {
+  // Right after farkas_verified passed: sb_y_ holds y, sb_r_ holds A^T y (unscaled). Widening a row's side by t_i
+  // lowers the ray's bound by |y_i| t_i, a column's bound by |(A^T y)_j| t_j (the box's minimum moves with it).
+  if (farkas_tol_mode() == 0) return LpStatus::Infeasible;
+  g_farkas_tol_checked.fetch_add(1, std::memory_order_relaxed);
+  const double ptol = opt.tol.primal_feas;
+  double budget = 0.0;
+  for (Index i = 0; i < m_; ++i) budget += std::abs(sb_y_[i]) * (ptol * ftol_[n_ + i] / rscale_[i]);
+  for (Index j = 0; j < n_; ++j) {
+    if (!int_col(j)) budget += std::abs(sb_r_[j]) * (ptol * ftol_[j]);  // integers stay (set_integer_columns)
+  }
+  if (farkas_margin_ <= budget) {
+    farkas_tol_within_ = true;
+    g_farkas_tol_within.fetch_add(1, std::memory_order_relaxed);
+    if (farkas_tol_mode() >= 2 && opt.farkas_tol_resolve) {
+      return farkas_tol_resolve(opt, budget > 0.0 ? farkas_margin_ / budget : 1.0);
+    }
+  }
+  return LpStatus::Infeasible;
+}
+
+// MILP_FARKAS_TOL=2 (T-0135). The dual simplex closes an LP on a ray that is exact (the LP has no point) while
+// the LP has points within the tolerance its own optimality test accepts: fuzz substitution 1150005 #6210's
+// reduced root (the leaving row 1.085e-6 beyond its bound against 1e-6, where a nonbasic row of the ray may
+// itself stand 2.5e-7 beyond its side), sparsify 1230102 #1525's root, #10379's strong-branching child. Such
+// an LP has no exact point, so whatever is returned stands beyond some bound; its points within the tolerance
+// are those of the LP with every bound widened by its tolerance t_j (ptol ftol_j).
+//
+// The dual simplex goes on from the basis it stopped at (dual feasible) on the LP widened by s t_j (every bound
+// but a MIP's integer columns', set_integer_columns: they count in neither the ray's budget nor this), solved with
+// the primal tolerance (1 - s) ptol, so its optimum has every variable within t_j of its true bounds: nonbasics
+// s t_j beyond, basics at most s t_j + (1 - s) t_j. The widening's share s: twice what the ray needs (need =
+// farkas_bound / its budget, the share at which this ray proves nothing; at least 1e-3), at most kWiden; if
+// another ray proves that LP empty, once more with kWiden, or halfway from need to 1 where that is more (at most
+// 0.99): sparsify #1525's point needs about 0.7 t, #10379's strong-branching child's ray 0.938 of its budget. The
+// result is that optimum as it stands: x_ and the objective of the widened LP (a relaxation of the true LP,
+// so its objective is a valid bound; s small keeps it close: #6210 -9.5000006 against -9.5), with the true
+// bounds back and values_ok_ false (the next solve places the nonbasics anew). It is returned as Optimal only
+// if every variable is within t_j of its true bounds and the basis is dual feasible; anything else (the
+// widened LP infeasible, a limit, a failure) restores the solver as it was and closes the LP as before, never
+// a NumericalError. Pivots: up to 1000 + 2m beyond the solve's, not bounded by the caller's iteration limit
+// (a strong-branching probe's), as an unfinished re-solve closes the LP as before.
+LpStatus DualSimplex::farkas_tol_resolve(const LpOptions& opt, double need) {
+  const double ptol = opt.tol.primal_feas;
+  constexpr double kWiden = 0.9;  // the largest share of the tolerance
+  double s = std::min(kWiden, std::max(1e-3, 2.0 * need));
+  g_farkas_tol_resolves.fetch_add(1, std::memory_order_relaxed);
+  const DualSimplex keep(*this);
+  const long long it0 = total_iterations_;
+  add_work(static_cast<long long>(A_.nnz()) + n_ + m_);  // the copy
+  LpOptions copt = opt;
+  copt.iteration_limit = (total_iterations_ - iter_start_) + 1000 + 2LL * m_;
+  LpStatus rs = LpStatus::Infeasible;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (attempt == 1) {
+      const double s1 = std::max(kWiden, std::min(0.99, 0.5 * (1.0 + need)));
+      if (rs != LpStatus::Infeasible || s >= s1) break;
+      s = s1;  // another ray proves the narrow widening empty, or this one needs nearly all of it
+    }
+    copt.tol.primal_feas = ptol * (1.0 - s);  // the widened LP's basics stay within ptol of the true bounds
+    for (Index j = 0; j < n_ + m_; ++j) {
+      const double h = int_col(j) ? 0.0 : s * ptol * ftol_[j];
+      lb_[j] = is_finite(keep.lb_[j]) ? keep.lb_[j] - h : keep.lb_[j];
+      ub_[j] = is_finite(keep.ub_[j]) ? keep.ub_[j] + h : keep.ub_[j];
+    }
+    values_ok_ = false;
+    has_farkas_ = false;
+    rs = run(copt);
+  }
+  lb_ = keep.lb_;
+  ub_ = keep.ub_;
+  wlb_ = lb_;
+  wub_ = ub_;
+  bool ok = rs == LpStatus::Optimal;
+  double worst = 0.0;  // the largest distance beyond a true bound, in tolerances
+  for (Index j = 0; ok && j < n_ + m_; ++j) {
+    const double t = ptol * ftol_[j];
+    const double beyond = std::max(lb_[j] - x_[j], x_[j] - ub_[j]);
+    if (!(beyond <= t)) ok = false;  // NaN too
+    worst = std::max(worst, beyond / t);
+  }
+  if (ok) ok = count_dual_infeasibilities(false, true) == 0;
+  const long long its = total_iterations_ - it0;
+  g_farkas_tol_iterations.fetch_add(its, std::memory_order_relaxed);
+  static const bool trace = std::getenv("MILP_LP_TRACE") != nullptr;
+  if (trace)
+    std::fprintf(stderr,
+                 "LPTRACE Farkas within tolerance: need %.3g, widened by %.3g t: %s after %lld it, objective %.12g, worst "
+                 "%.3g t, %s\n",
+                 need, s, to_string(rs), its, objective() + obj_offset_, worst, ok ? "optimal" : "closed as infeasible");
+  if (lptrace::on()) [[unlikely]]
+    lptrace::line("ftol s=%.17g st=%s it=%lld ok=%d", s, to_string(rs), its, static_cast<int>(ok));
+  if (!ok) {
+    const long long iters = total_iterations_, work = work_;
+    *this = keep;
+    total_iterations_ = iters;
+    work_ = work;
+    return LpStatus::Infeasible;
+  }
+  // x_ is the widened LP's point (nonbasics on the widened bounds): the next solve places them anew.
+  values_ok_ = false;
+  moves_.clear();
+  has_farkas_ = false;
+  has_ray_ = false;
+  farkas_tol_within_ = false;
+  fail_reason_ = "";
+  g_farkas_tol_optimal.fetch_add(1, std::memory_order_relaxed);
+  return LpStatus::Optimal;
 }
 
 LpStatus DualSimplex::verify_infeasible(const LpOptions& opt) {
   g_farkas_checked.fetch_add(1, std::memory_order_relaxed);
-  if (farkas_verified()) return LpStatus::Infeasible;
+  if (farkas_verified()) return farkas_tol_verdict(opt);
   if (factor_updated()) {
     // Once more from a fresh factorization (an updated one may have drifted).
     has_factor_ = false;
@@ -1658,7 +1817,7 @@ LpStatus DualSimplex::verify_infeasible(const LpOptions& opt) {
     const bool ok = st == LpStatus::Infeasible ? farkas_verified() : st == LpStatus::Optimal || st == LpStatus::CutoffReached;
     if (ok) {
       g_farkas_retried_ok.fetch_add(1, std::memory_order_relaxed);
-      return st;
+      return st == LpStatus::Infeasible ? farkas_tol_verdict(opt) : st;
     }
     if (st != LpStatus::Infeasible) {  // a limit or a failure of its own
       g_farkas_failed.fetch_add(1, std::memory_order_relaxed);
@@ -1667,12 +1826,17 @@ LpStatus DualSimplex::verify_infeasible(const LpOptions& opt) {
   }
   g_farkas_failed.fetch_add(1, std::memory_order_relaxed);
   has_farkas_ = false;
-  return fail("unverified infeasibility proof");
+  return fail(kUnverifiedProof);
 }
 
 bool DualSimplex::unbounded_check_enabled() {
   static const bool on = lp_knob("MILP_UNBOUNDED_CHECK", 1.0) != 0.0;
   return on;
+}
+
+bool DualSimplex::unb_ray_old() {
+  static const bool old = lp_knob("MILP_UNB_RAY_OLD", 0.0) != 0.0;
+  return old;
 }
 
 bool DualSimplex::primal_ray(std::vector<double>& d) const {
@@ -1687,6 +1851,8 @@ bool DualSimplex::unbounded_verified(const LpOptions& opt) {
   const Index q = unb_q_;
   const double dir = unb_dir_;
   unb_q_ = -1;
+  unb_drop_.clear();
+  unb_held_.clear();
   // Fresh factorization (an updated one may have drifted, or the loop pivoted into a near-singular basis),
   // values and reduced costs: also what the solve goes on from if the ray fails.
   bool ok = !factor_updated() || refactor();  // false: singular, columns were replaced (another basis)
@@ -1735,17 +1901,47 @@ bool DualSimplex::unbounded_verified(const LpOptions& opt) {
     }
   };
   add_column(q, dir);
+  // dropped: the entries counted as zero (towards a finite bound by at most tau), whose positions are kept unless
+  // the old rule is asked for (MILP_UNB_RAY_OLD=1: their size alone decides).
+  const bool judge = !unb_ray_old();
   for (Index k = 0; k < alpha_.count && ok; ++k) {
     const Index p = alpha_.nz[k];
     const double dj = -dir * alpha[p];
     if (dj == 0.0) continue;
     const Index j = basic_[p];
     if ((dj > tau && is_finite(ub_[j])) || (dj < -tau && is_finite(lb_[j])) || !std::isfinite(dj)) ok = false;
+    else if (judge && (dj > 0.0 ? is_finite(ub_[j]) : is_finite(lb_[j]))) unb_drop_.push_back(p);
     obj += cost_[j] * dj;
     obj_abs += std::abs(cost_[j] * dj);
     add_column(j, dj);
   }
   for (Index i = 0; i < m_ && ok; ++i) ok = std::abs(r[i]) <= 1e-9 * (big + s[i]);
+  if (ok && !unb_drop_.empty()) {
+    // The ray certified is d with the dropped entries set to zero, so none of them may be what holds a row: each of
+    // its terms in the rows at most 1e-9 of the row's terms plus 1e-9 of the largest row's (the ray's own scale in
+    // the rows, not big, its largest entry). A free column whose coefficients are 1e-9 of the others' in its rows
+    // makes every term of its ray small there, and tau took the entry that holds the row for zero (T-0147: the
+    // equation 0.534 f = 2e9 y0 + ..., where binary y0 moves by 2.7e-10 per unit of f, 0.54 in the row).
+    double row_big = 0.0;
+    for (Index i = 0; i < m_; ++i) row_big = std::max(row_big, s[i]);
+    double obj_drop = 0.0;
+    for (const Index p : unb_drop_) {
+      const Index j = basic_[p];
+      const double dj = -dir * alpha[p];
+      bool holds = false;
+      if (j < n_) {
+        for (Index e = A_.begin(j); e < A_.end(j) && !holds; ++e)
+          holds = std::abs(A_.value[e] * dj) > 1e-9 * (s[A_.index[e]] + row_big);
+      } else {
+        holds = std::abs(dj) > 1e-9 * (s[j - n_] + row_big);
+      }
+      if (holds) unb_held_.push_back(j);
+      obj_drop += cost_[j] * dj;
+    }
+    // Descent along the certified ray too.
+    const double obj_kept = obj - obj_drop;
+    ok = unb_held_.empty() && obj_kept < -opt.tol.dual_feas * dftol_[q] && obj_kept < -1e-9 * obj_abs;
+  }
   std::fill(r.begin(), r.end(), 0.0);
   std::fill(s.begin(), s.end(), 0.0);
   // Descent beyond the pricing's tolerance and beyond the cancellation in the sum.
@@ -1753,6 +1949,11 @@ bool DualSimplex::unbounded_verified(const LpOptions& opt) {
   add_work(2 * touched + 2 * m_);
   if (!ok) {
     g_unbounded_failed.fetch_add(1, std::memory_order_relaxed);
+    if (!unb_held_.empty()) {
+      // The primal loop goes on from this basis: its next ratio test of q lets the held entries block.
+      g_unbounded_held.fetch_add(1, std::memory_order_relaxed);
+      unb_held_q_ = q, unb_held_dir_ = dir, unb_held_it_ = total_iterations_;
+    }
     return false;
   }
   ray_.assign(n_, 0.0);
@@ -1761,12 +1962,30 @@ bool DualSimplex::unbounded_verified(const LpOptions& opt) {
     const Index j = basic_[alpha_.nz[k]];
     if (j < n_) ray_[j] = -dir * alpha[alpha_.nz[k]];
   }
+  for (const Index p : unb_drop_) {
+    if (basic_[p] < n_) ray_[basic_[p]] = 0.0;
+  }
   has_ray_ = true;
   return true;
 }
 
+bool DualSimplex::unb_held_now(Index q, double dir) {
+  if (unb_held_.empty()) return false;
+  unb_held_pos_.clear();
+  if (q == unb_held_q_ && dir == unb_held_dir_ && total_iterations_ == unb_held_it_) {
+    // Positions: a refactorization since the refusal may have renumbered them.
+    for (Index p = 0; p < m_; ++p) {
+      if (std::find(unb_held_.begin(), unb_held_.end(), basic_[p]) != unb_held_.end()) unb_held_pos_.push_back(p);
+    }
+  }
+  if (unb_held_pos_.size() == unb_held_.size()) return true;
+  unb_held_.clear();  // stale
+  return false;
+}
+
 LpStatus DualSimplex::run(const LpOptions& opt) {
   wcost_ = cost_;
+  unb_held_.clear();  // a refused ray's held entries belong to the solve that refused it
   g_solves.fetch_add(1, std::memory_order_relaxed);
   // Rows added since the factorization: bordered on, unless the factor is refactorized below anyway (the
   // values are never current then).
@@ -2867,14 +3086,28 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt) {
     lu_.ftran(alpha_, dens_col_);
     note_density(dens_col_, alpha_);
     const std::vector<double>& alpha = alpha_.dense;
-    // Harris two-pass ratio test.
+    // Harris two-pass ratio test. Entries up to 1e-9 do not block, except in the ratio test that implied_q_ asks
+    // for (one-shot; the second pass still takes the largest pivot within theta_max).
+    double piv = 1e-9;
+    if (q == implied_q_ && dir == implied_dir_) piv = 0.0, implied_q_ = -1;
     double theta_max = kInf;
     for (Index k = 0; k < alpha_.count; ++k) {
       const Index p = alpha_.nz[k];
       const double a = dir * alpha[p];
       const Index j = basic_[p];
-      if (a > 1e-9 && is_finite(wlb_[j])) theta_max = std::min(theta_max, (x_[j] - wlb_[j] + ptol * ftol_[j]) / a);
-      else if (a < -1e-9 && is_finite(wub_[j])) theta_max = std::min(theta_max, (wub_[j] - x_[j] + ptol * ftol_[j]) / -a);
+      if (a > piv && is_finite(wlb_[j])) theta_max = std::min(theta_max, (x_[j] - wlb_[j] + ptol * ftol_[j]) / a);
+      else if (a < -piv && is_finite(wub_[j])) theta_max = std::min(theta_max, (wub_[j] - x_[j] + ptol * ftol_[j]) / -a);
+    }
+    // The ray of q in this direction from this basis was refused because entries below 1e-9 hold a row: they block
+    // (both passes) whatever their size.
+    const bool held = unb_held_now(q, dir);
+    if (held) {
+      for (const Index p : unb_held_pos_) {
+        const double a = dir * alpha[p];
+        const Index j = basic_[p];
+        if (a > 0.0 && a <= 1e-9 && is_finite(wlb_[j])) theta_max = std::min(theta_max, (x_[j] - wlb_[j] + ptol * ftol_[j]) / a);
+        else if (a < 0.0 && a >= -1e-9 && is_finite(wub_[j])) theta_max = std::min(theta_max, (wub_[j] - x_[j] + ptol * ftol_[j]) / -a);
+      }
     }
     const double range = wub_[q] - wlb_[q];
     if (!is_finite(range) && (!is_finite(theta_max) || test_unbounded())) {
@@ -2903,8 +3136,8 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt) {
       const Index j = basic_[p];
       double ratio;
       bool lower;
-      if (a > 1e-9 && is_finite(wlb_[j])) ratio = (x_[j] - wlb_[j]) / a, lower = true;
-      else if (a < -1e-9 && is_finite(wub_[j])) ratio = (wub_[j] - x_[j]) / -a, lower = false;
+      if (a > piv && is_finite(wlb_[j])) ratio = (x_[j] - wlb_[j]) / a, lower = true;
+      else if (a < -piv && is_finite(wub_[j])) ratio = (wub_[j] - x_[j]) / -a, lower = false;
       else continue;
       if (ratio > theta_max) continue;
       if (bland) {
@@ -2914,7 +3147,29 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt) {
         best_a = std::abs(a), r = p, theta = ratio, leave_lower = lower;
       }
     }
+    if (held) {
+      // The held entries as candidates (after the others: a larger pivot within theta_max is preferred).
+      for (const Index p : unb_held_pos_) {
+        const double a = dir * alpha[p];
+        const Index j = basic_[p];
+        double ratio;
+        bool lower;
+        if (a > 0.0 && a <= 1e-9 && is_finite(wlb_[j])) ratio = (x_[j] - wlb_[j]) / a, lower = true;
+        else if (a < 0.0 && a >= -1e-9 && is_finite(wub_[j])) ratio = (wub_[j] - x_[j]) / -a, lower = false;
+        else continue;
+        if (ratio > theta_max) continue;
+        if (bland) {
+          const double rt = std::max(ratio, 0.0);
+          if (r < 0 || rt < theta || (rt == theta && j < basic_[r])) r = p, theta = rt, leave_lower = lower;
+        } else if (std::abs(a) > best_a) {
+          best_a = std::abs(a), r = p, theta = ratio, leave_lower = lower;
+        }
+      }
+      unb_held_.clear();
+      if (r >= 0 && std::abs(alpha[r]) <= 1e-9) g_unbounded_held_pivots.fetch_add(1, std::memory_order_relaxed);
+    }
     if (r < 0) return fail("primal ratio test");
+    if (piv == 0.0 && std::abs(alpha[r]) <= 1e-9) g_implied_pivots.fetch_add(1, std::memory_order_relaxed);
     theta = std::max(theta, 0.0);
     if (theta <= 1e-12) ++dbg_pzero_, primal_zero_run_ = std::max(primal_zero_run_, ++zero_run);
     else zero_run = 0;
@@ -3067,8 +3322,12 @@ LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
   // variables stood outside their bounds, by up to 7.6e5; the dual loop then needed 45522 iterations.
   double piv = 1e-9;
   bool leave_lower = true;
+  // The ray of the entering variable in this direction from this basis was refused because entries up to piv hold
+  // a row (unbounded_verified): in the true values they block (both passes) whatever their size.
+  bool held = false;
   const auto ratio_test = [&](const double* val, const double* lo, const double* hi, bool virt) {
     const double* av = alpha_.dense.data();
+    const bool with_held = held && !virt;
     double theta_max = kInf;
     for (Index k = 0; k < alpha_.count; ++k) {
       const Index p = alpha_.nz[k];
@@ -3078,6 +3337,14 @@ LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
         if (is_finite(lo[j])) theta_max = std::min(theta_max, (val[j] - lo[j] + (virt ? kVirtualTol : ptol * ftol_[j])) / a);
       } else if (a < -piv) {
         if (is_finite(hi[j])) theta_max = std::min(theta_max, (hi[j] - val[j] + (virt ? kVirtualTol : ptol * ftol_[j])) / -a);
+      }
+    }
+    if (with_held) {
+      for (const Index p : unb_held_pos_) {
+        const double a = dir * av[p];
+        const Index j = basic_[p];
+        if (a > 0.0 && a <= piv && is_finite(lo[j])) theta_max = std::min(theta_max, (val[j] - lo[j] + ptol * ftol_[j]) / a);
+        else if (a < 0.0 && a >= -piv && is_finite(hi[j])) theta_max = std::min(theta_max, (hi[j] - val[j] + ptol * ftol_[j]) / -a);
       }
     }
     Index r = -1;
@@ -3094,6 +3361,19 @@ LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
       else continue;
       if (ratio > theta_max) continue;
       if (std::abs(a) > best_a) best_a = std::abs(a), r = p, ratio_r = ratio, leave_lower = lower;
+    }
+    if (with_held) {
+      for (const Index p : unb_held_pos_) {
+        const double a = dir * av[p];
+        const Index j = basic_[p];
+        double ratio;
+        bool lower;
+        if (a > 0.0 && a <= piv && is_finite(lo[j])) ratio = (val[j] - lo[j]) / a, lower = true;
+        else if (a < 0.0 && a >= -piv && is_finite(hi[j])) ratio = (hi[j] - val[j]) / -a, lower = false;
+        else continue;
+        if (ratio > theta_max) continue;
+        if (std::abs(a) > best_a) best_a = std::abs(a), r = p, ratio_r = ratio, leave_lower = lower;
+      }
     }
     return r;
   };
@@ -3230,6 +3510,7 @@ LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
     if (p2_w_[q] > 3.0 * gamma) ++bad_weights;
     dir = dq < 0 ? 1.0 : -1.0;
     piv = 1e-9 * std::max(1.0, amax);
+    held = unb_held_now(q, dir);
     // ---- Ratio test ----
     Index r = -1;
     bool virt = false, left = false, flip = false;
@@ -3276,6 +3557,11 @@ LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
       const bool lower_v = leave_lower;
       if (true_test() && !flip && std::abs(alpha[r]) >= kPivotGain * std::abs(alpha[rv])) virt = false, degen = false, ++size_pivots;
       else r = rv, ratio_r = ratio_v, leave_lower = lower_v, flip = false;
+    }
+    if (held) {
+      if (!virt && !flip && r >= 0 && std::abs(alpha[r]) <= piv) g_unbounded_held_pivots.fetch_add(1, std::memory_order_relaxed);
+      unb_held_.clear();
+      held = false;
     }
     if (flip) {
       // The entering variable moves to its other bound.
@@ -3913,10 +4199,12 @@ bool DualSimplex::safe_bound_enabled() {
   return on;
 }
 
-double DualSimplex::safe_bound(const std::vector<double>& y, double tau) const { return lagrangian_safe(y, tau, true); }
+double DualSimplex::safe_bound(const std::vector<double>& y, double tau) const {
+  return lagrangian_safe(y, tau, true, safe_strict_);
+}
 
 double DualSimplex::farkas_bound(const std::vector<double>& y, double tau) const {
-  return lagrangian_safe(y, tau, false);
+  return lagrangian_safe(y, tau, false, safe_strict_);
 }
 
 void DualSimplex::set_safe_strict(bool on) {
@@ -3924,7 +4212,7 @@ void DualSimplex::set_safe_strict(bool on) {
   safe_strict_ = on && !kOff;
 }
 
-double DualSimplex::lagrangian_safe(const std::vector<double>& y, double tau, bool with_cost) const {
+double DualSimplex::lagrangian_safe(const std::vector<double>& y, double tau, bool with_cost, bool strict) const {
   // Rounding: every product and sum is in round-to-nearest; the error terms use eps = 2u (DBL_EPSILON),
   // twice the unit roundoff, which also covers the rounding of the error terms themselves. Scaling is by
   // powers of two, so the unscaled data (At_ times 1 / rscale_, bounds / rscale_) is exact.
@@ -3935,14 +4223,22 @@ double DualSimplex::lagrangian_safe(const std::vector<double>& y, double tau, bo
   sb_cnt_.assign(n_, 0);
   Sum2 sum;
   double S = 0.0, E = 0.0;  // sum of |terms|; error terms
+  double C = 0.0;           // the part of E charged for dual infeasibilities within tau (sb_charge_)
+  sb_value_ = -kInf;
+  sb_charge_ = 0.0;
+  sb_round_ = kInf;
+  const bool implied = implied_range_enabled();  // the safe bound and the Farkas check alike
+  long long implied_terms = 0;
   for (Index i = 0; i < m_ && i < static_cast<Index>(y.size()); ++i) {
     const double yi = y[i];
     if (yi == 0.0) continue;
     const double side = yi > 0.0 ? -var_upper(n_ + i) : -var_lower(n_ + i);  // row lower / upper side
     if (!std::isfinite(side)) {
       if (!(std::abs(yi) <= tau)) continue;  // y_i = 0 (also a NaN)
-      if (safe_strict_ && std::abs(yi) > 1e-13) return -kInf;
-      E += std::abs(yi) * std::max(1.0, std::abs(var_value(n_ + i)));
+      if (strict && std::abs(yi) > 1e-13) return -kInf;
+      const double c = std::abs(yi) * std::max(1.0, std::abs(var_value(n_ + i)));
+      E += c;
+      C += c;
     } else {
       const double t = yi * side;
       sum.add(t);
@@ -3977,12 +4273,19 @@ double DualSimplex::lagrangian_safe(const std::vector<double>& y, double tau, bo
     } else if (uf && rj + ej <= 0.0) {
       b = u;
       E += ej * std::abs(u);
+    } else if (implied && std::abs(rj) <= tau && std::abs(rj) > ej && status_[j] != VarStatus::Basic &&
+               std::isfinite(b = implied_side(j, rj < 0.0))) {
+      // MILP_LP_IMPLIED_RANGE: the sign of r_j is certain and its side infinite (else a branch above), so min r x
+      // over the implied side is r~ b - e_j |b|, a proof where the charge below is a tolerance (T-0148).
+      E += ej * std::abs(b);
+      ++implied_terms;
     } else if (std::abs(rj) <= tau) {
-      if (safe_strict_ && std::abs(rj) > 1e-13 * (1.0 + std::abs(cj) + sb_a_[j]) + 10.0 * ej) return -kInf;
+      if (strict && std::abs(rj) > 1e-13 * (1.0 + std::abs(cj) + sb_a_[j]) + 10.0 * ej) return -kInf;
       double mag = std::max(1.0, std::abs(x_[j]));
       if (lf) mag = std::max(mag, std::abs(l));
       if (uf) mag = std::max(mag, std::abs(u));
       E += (std::abs(rj) + ej) * mag;
+      C += std::abs(rj) * mag;
       continue;
     } else {
       return -kInf;
@@ -3997,7 +4300,19 @@ double DualSimplex::lagrangian_safe(const std::vector<double>& y, double tau, bo
   E += 2.0 * eps * S + 2.0 * eps * std::abs(s) + ne * ne * S + static_cast<double>(sum.n) * tiny;
   E *= 1.0 + eps;
   const double bound = s - E;
+  if (implied_terms > 0) {
+    g_implied_bounds.fetch_add(1, std::memory_order_relaxed);
+    g_implied_terms.fetch_add(implied_terms, std::memory_order_relaxed);
+  }
+  if (std::isfinite(bound)) sb_value_ = s, sb_charge_ = C, sb_round_ = E - C;
   return std::isfinite(bound) ? bound : -kInf;
+}
+
+double DualSimplex::safe_excess(double tau) const {
+  row_duals(sb_y_);
+  lagrangian_safe(sb_y_, tau, true, false);
+  if (!(sb_value_ > -kInf)) return kInf;
+  return objective() - (sb_value_ - sb_charge_);
 }
 
 double DualSimplex::safe_objective(double tau, bool* below) const {
@@ -4006,9 +4321,252 @@ double DualSimplex::safe_objective(double tau, bool* below) const {
   if (!safe_bound_enabled()) return obj;
   row_duals(sb_y_);
   const double sb = safe_bound(sb_y_, tau);
-  if (sb >= obj - 1e-6 * std::max(1.0, std::abs(obj))) return obj;
+  if (sb >= obj - 1e-6 * std::max(1.0, std::abs(obj)) && !(range_rejected_ && sb < obj)) return obj;
   if (below) *below = true;
   return sb;
+}
+
+int DualSimplex::range_repair_mode() {
+  static const int mode = static_cast<int>(lp_knob("MILP_LP_RANGE_REPAIR", 1.0));
+  return mode;
+}
+
+bool DualSimplex::range_repair_enabled() { return range_repair_mode() != 0; }
+
+bool DualSimplex::implied_range_enabled() {
+  static const bool env = lp_knob("MILP_LP_IMPLIED_RANGE", 1.0) != 0.0;  // on by default; 0 restores the old
+  const int o = g_implied_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void DualSimplex::set_implied_range(int mode) { g_implied_override.store(mode, std::memory_order_relaxed); }
+
+double DualSimplex::implied_side(Index j, bool up) const {
+  // Scaled rows (powers of two: the bound on x_j is the unscaled one). Rounding as in lagrangian_safe: eps = 2u.
+  constexpr double eps = std::numeric_limits<double>::epsilon();
+  constexpr double tiny = std::numeric_limits<double>::denorm_min();
+  double best = up ? kInf : -kInf;
+  for (Index p = A_.begin(j); p < A_.end(j); ++p) {
+    const Index i = A_.index[p];
+    const double a = A_.value[p];
+    if (a == 0.0) continue;
+    // a x_j + sum_k v_k x_k lies in [-ub_[n+i], -lb_[n+i]]. hi: a x_j <= upper side - min_k (the others' least
+    // activity), the bound up for a > 0 and down for a < 0; else a x_j >= lower side - (their largest).
+    const bool hi = (a > 0.0) == up;
+    const double side = hi ? -lb_[n_ + i] : -ub_[n_ + i];
+    if (!is_finite(side)) continue;
+    double s = 0.0, S = std::abs(side);
+    Index k = 0;
+    bool finite = true;
+    for (Index e = At_.begin(i); e < At_.end(i); ++e) {
+      const Index c = At_.index[e];
+      if (c == j) continue;
+      const double v = At_.value[e];
+      if (v == 0.0) continue;
+      const double bnd = (v > 0.0) == hi ? lb_[c] : ub_[c];  // the least (hi) or largest activity's bound
+      if (!is_finite(bnd)) {
+        finite = false;
+        break;
+      }
+      const double t = v * bnd;
+      s += t;
+      S += std::abs(t);
+      ++k;
+    }
+    if (!finite) continue;
+    // side - s within (k + 2) eps S of its true value (k products and sums, the subtraction; S >= |side - s|), plus
+    // the products' underflow; then a x_j <= num (hi) or >= num, and the quotient widened by its two roundings.
+    const double err = ((static_cast<double>(k) + 2.0) * eps * S + static_cast<double>(k) * tiny) * (1.0 + eps);
+    const double num = hi ? (side - s) + err : (side - s) - err;
+    double bound = num / a;
+    bound += (up ? 1.0 : -1.0) * (2.0 * eps * std::abs(bound) + tiny);
+    if (!std::isfinite(bound)) continue;
+    best = up ? std::min(best, bound) : std::max(best, bound);
+  }
+  return best;
+}
+
+double DualSimplex::move_range(Index j) const {
+  const double l = lb_[j], u = ub_[j];
+  if (is_finite(l) && is_finite(u)) return u - l;
+  if (j < n_ && status_[j] != VarStatus::Basic && implied_range_enabled()) {
+    // The side it would move to (AtLower: up, AtUpper: down, free: against d_j) is infinite here.
+    const bool up = status_[j] == VarStatus::AtLower || (status_[j] != VarStatus::AtUpper && d_[j] < 0.0);
+    if (!(up ? is_finite(u) : is_finite(l))) {
+      const double b = implied_side(j, up);
+      if (is_finite(b)) return std::max(up ? b - x_[j] : x_[j] - b, 0.0);
+    }
+  }
+  double r = std::max(1.0, std::abs(x_[j]));
+  if (is_finite(l)) r = std::max(r, std::abs(l));
+  if (is_finite(u)) r = std::max(r, std::abs(u));
+  return r;
+}
+
+bool DualSimplex::long_range(Index j, double dtol, double tol, double range) const {
+  if (range_repair_mode() == 2) return true;  // the wider form: every variable counts
+  return dtol * dftol_[j] * range >= kRangeLong * tol;
+}
+
+double DualSimplex::range_gain(double dtol, double tol) const {
+  double g = 0.0;
+  for (Index j = 0; j < n_ + m_; ++j) {
+    const VarStatus vs = status_[j];
+    if (vs == VarStatus::Basic || lb_[j] == ub_[j]) continue;
+    const double dj = d_[j];
+    const double w = vs == VarStatus::AtLower ? -dj : vs == VarStatus::AtUpper ? dj : std::abs(dj);
+    if (!(w > 0.0)) continue;
+    const double range = move_range(j);
+    if (long_range(j, dtol, tol, range)) g += w * range;
+  }
+  return g;
+}
+
+bool DualSimplex::has_long_box(double dtol, double tol) const {
+  for (Index j = 0; j < n_ + m_; ++j)
+    if (lb_[j] != ub_[j] && is_finite(lb_[j]) && is_finite(ub_[j]) && long_range(j, dtol, tol, ub_[j] - lb_[j])) return true;
+  return false;
+}
+
+// T-0124. The dual simplex's tolerances are absolute: a reduced cost of -2.9e-8 inside the dual tolerance on a
+// column whose range is 3.1e8 is 8.9 of objective (W3's presolved root LP reported -0.70 with -9.606 the
+// optimum), and its ratio test drops pivots below 1e-9 that move a row by their range (lz1 of residue model
+// 8827's node LP with every integer fixed: 1.9e-10 times 2.9e6, so the row's last 1.3e-7 of infeasibility was
+// "proved" by a ray that farkas_bound rejects). Both repairs below price with the reduced cost times the range
+// and act only on those two results, and only where a long variable makes the absolute tolerances coarse
+// (long_range: its dual tolerance times its range at least kRangeLong times the objective's tolerance, so that
+// one variable inside the dual tolerance can move the LP value by more than the gap the search promises). The
+// objective above its safe bound by more than the tolerance is not rare by itself: on the 240 set's roots it
+// came in 1667 solves of 11 models (s250r10, supportcase42, s100, uccase9, ...; T-0124's count), mostly
+// carried by many variables with ratios below 16, where the search already takes the safe bound; there the
+// value stays inside the gap, and the wider form that repairs it too (MILP_LP_RANGE_REPAIR=2) changes the
+// search and rejects most of its attempts (s250r10's root: 1351 of 1356). One LP of neos-4413714-turia's root
+// cut loop has a variable at 389: repaired, to the optimum that an independent solve at 1e-10 gives. The
+// margin and residue cases have ratios of 1e2 to 3e7. An ordinary solve runs as before (the cheap range_gain
+// test, no work counted). A repair
+// that does not pass the tests restores the solver as it was (a copy taken when it starts; only the iteration
+// and work counts keep what it did).
+LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
+  const double dtol = opt.tol.dual_feas, ptol = opt.tol.primal_feas;
+  const bool proof = st != LpStatus::Optimal;
+  const double obj0 = objective();
+  const double tol0 = kRangeTol * std::max(1.0, std::abs(obj0 + obj_offset_));
+  double ex0 = 0.0;
+  if (!proof) {
+    if (!values_ok_ || !moves_.empty()) return st;
+    // range_gain is what the safe bound's Lagrangian loses by the long nonbasic variables (up to rounding and
+    // the rows' charges): the excess's cheap stand-in where the tolerances are coarse against the magnitudes.
+    // Not counted as work: ordinary solves stay bit for bit.
+    if (!(range_gain(dtol, tol0) > 0.5 * tol0)) return st;
+    // Beyond the tolerance and beyond the bound on the Lagrangian's rounding errors (on a large objective
+    // constant that is the arithmetic's resolution: 3e-5 at 2e11). Read only (its btran's trace line is muted).
+    g_range_checked.fetch_add(1, std::memory_order_relaxed);
+    {
+      const lptrace::Mute mute;
+      ex0 = safe_excess(dtol);
+    }
+    if (lptrace::on()) [[unlikely]]
+      lptrace::line("mark rc");
+    if (!(ex0 > tol0 + sb_round_)) return st;
+    g_range_fired.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    // Only an LP with a long boxed variable (the objective here is the dual's when it stopped; the values of
+    // a variable with an infinite bound after an infeasible stop are no measure of the data). The wider form
+    // re-solves every unverified proof.
+    if (range_repair_mode() != 2 && !has_long_box(dtol, tol0)) return st;
+    g_proof_resolves.fetch_add(1, std::memory_order_relaxed);
+  }
+  const DualSimplex keep(*this);
+  const long long it0 = total_iterations_;
+  add_work(static_cast<long long>(A_.nnz()) + n_ + m_);  // the copy and the excess
+  if (proof) {
+    // From the basis the dual simplex stopped at, with the true costs and bounds.
+    wcost_ = cost_;
+    wlb_ = lb_;
+    wub_ = ub_;
+    for (Index j = 0; j < n_ + m_; ++j) place_nonbasic(j);
+    moves_.clear();
+    if (!has_factor_ || factor_updated()) refactor();
+    compute_primal();
+    compute_duals();
+  }
+  // The pricing: a nonbasic variable is dual infeasible when its reduced cost times its range passes g (a tenth
+  // of the tolerance on the objective; for phase 1, of the primal tolerance on its infeasibilities too), not
+  // below a millionth of the dual tolerance (the noise of a computed reduced cost).
+  const double g = 0.1 * (proof ? std::min(tol0, ptol) : tol0);
+  for (Index j = 0; j < n_ + m_; ++j) {
+    if (lb_[j] == ub_[j]) continue;
+    const double t = std::max(g / move_range(j), 1e-6 * dtol * dftol_[j]);
+    if (t < dtol * dftol_[j]) dftol_[j] = t / dtol;
+  }
+  LpOptions copt = opt;
+  const long long cap = (total_iterations_ - iter_start_) + 1000 + 2LL * m_;
+  copt.iteration_limit = opt.iteration_limit >= 0 ? std::min(opt.iteration_limit, cap) : cap;
+  LpStatus rs = proof ? primal_cold(copt) : primal_loop(copt);
+  // MILP_LP_IMPLIED_RANGE: an Unbounded along a structural with a finite implied side that way is no ray (T-0148's
+  // objint #8757: x3 down from -4.4e8, implied -1.44e9 by a row whose entry in the column is 1e-9 of the other's);
+  // the clean-up goes on with a ratio test that lets every entry block (implied_q_). A few times at most.
+  int implied_retries = 0;
+  while (!proof && rs == LpStatus::Unbounded && implied_retries < 8 && implied_range_enabled()) {
+    const Index q = unb_q_;
+    if (q < 0 || q >= n_ || !is_finite(implied_side(q, unb_dir_ > 0.0))) break;
+    implied_q_ = q, implied_dir_ = unb_dir_;
+    unb_q_ = -1;
+    ++implied_retries;
+    rs = primal_loop(copt);
+  }
+  implied_q_ = -1;
+  dftol_ = keep.dftol_;
+  // The tests of the final verdict on fresh values, and the objective within the tolerance of what its duals
+  // prove.
+  bool ok = rs == LpStatus::Optimal;
+  double ex1 = kInf, tol1 = tol0;
+  const char* why = ok ? "" : " (the clean-up's status)";
+  if (ok) {
+    wcost_ = cost_;
+    wlb_ = lb_;
+    wub_ = ub_;
+    for (Index j = 0; j < n_ + m_; ++j) place_nonbasic(j);
+    moves_.clear();
+    if (!has_factor_ || factor_updated()) refactor();
+    compute_primal();
+    compute_duals();
+    for (Index p = 0; p < m_ && ok; ++p) {
+      const Index j = basic_[p];
+      ok = x_[j] >= lb_[j] - ptol * ftol_[j] && x_[j] <= ub_[j] + ptol * ftol_[j];  // also false on a NaN
+    }
+    if (!ok) why = " (primal infeasible)";
+    ok = ok && count_dual_infeasibilities(false, true) == 0;
+    if (!ok && !*why) why = " (dual infeasible)";
+    if (ok) {
+      ex1 = safe_excess(dtol);
+      tol1 = kRangeTol * std::max(1.0, std::abs(objective() + obj_offset_)) + sb_round_;
+      ok = ex1 <= tol1;
+    }
+  }
+  const long long its = total_iterations_ - it0;
+  (proof ? g_proof_iterations : g_range_iterations).fetch_add(its, std::memory_order_relaxed);
+  static const bool trace = std::getenv("MILP_LP_TRACE") != nullptr;
+  if (trace)
+    std::fprintf(stderr, "LPTRACE range repair (%s): %s after %lld it (%d implied retries), objective %.12g -> %.12g, excess %.3g -> %.3g (tol %.3g), %s%s\n",
+                 proof ? "unverified proof" : "optimal", to_string(rs), its, implied_retries, obj0 + obj_offset_,
+                 objective() + obj_offset_, ex0, ex1, tol1, ok ? "accepted" : "rejected", why);
+  if (lptrace::on()) [[unlikely]]
+    lptrace::line("rr %s st=%s it=%lld ok=%d", proof ? "proof" : "opt", to_string(rs), its, static_cast<int>(ok));
+  if (!ok) {
+    const long long iters = total_iterations_, work = work_;
+    *this = keep;
+    total_iterations_ = iters;
+    work_ = work;
+    range_rejected_ = !proof;  // safe_objective gives the safe bound
+    return st;
+  }
+  values_ok_ = true;
+  has_farkas_ = false;
+  has_ray_ = false;
+  fail_reason_ = "";
+  (proof ? g_proof_optimal : g_range_repaired).fetch_add(1, std::memory_order_relaxed);
+  return LpStatus::Optimal;
 }
 
 // ---- MILP_DEBUG_LP_TRACE (lp_trace.hpp) ----

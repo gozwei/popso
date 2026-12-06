@@ -5,6 +5,9 @@ Runs benchmarks/run.py for build A and build B (interleaved per seed, so slow
 drifts in machine load affect both; A first on odd-numbered seeds of the list, B first
 on the others), then reports:
   * wrong answers per side (any wrong answer fails the comparison),
+  * runs that died per side ("CRASH n": a signal or an exit code the solver does not document; counted as unsolved
+    in the times, but listed by arm, instance and seed, and like a wrong answer no pass: "NOT A PASS" on the
+    verdict line and exit code 1, in either arm; T-0120),
   * solved counts,
   * shifted geometric mean time (shift 1 s, unsolved = time limit) per side,
   * the speed ratio B/A with a 90% bootstrap confidence interval over instances,
@@ -79,6 +82,21 @@ BENCH = Path(__file__).resolve().parent
 RUN = BENCH / "run.py"
 sys.path.insert(0, str(BENCH))
 from lib.primal import pgap as primal_gap  # noqa: E402
+from lib.proc import crash_of  # noqa: E402
+
+
+def crash_msg(r):
+    """The message of a run that died (T-0120), else None: run.py's class CRASH, or a run recorded by an older run.py
+    (class "error", a signal or an undocumented exit code in its returncode: a unit runs the run.py of the queue's
+    commit, a cached baseline may be older). A queue unit that came back without a result is not one (its returncode
+    is the unit's, not the solver's)."""
+    if r.get("class") == "CRASH":
+        return r.get("message") or "died"
+    if r.get("class") == "error" and not str(r.get("message", "")).startswith("queue unit failed"):
+        c = crash_of(r.get("returncode"))
+        if c:
+            return f"died: {c} (recorded as an error: {r.get('message', '')})"
+    return None
 
 
 def cache_file(solver, extra, seed, args, env_extra):
@@ -220,6 +238,8 @@ def run_plan_queue(plan, args):
                     "--gap", shlex.quote(str(args.gap)), "--pair", '"$POPSO_UNIT_TMP/pair"', "--pair-side", label,
                     "--out-dir", f'"$POPSO_UNIT_OUT/{label}"', "--tag", f'"$POPSO_NODE_JOB-{label}"']
                 cmd += ["--trace"] if args.primal else []
+                if args.work_limit is not None:  # (as run_side; before T-0131 the queued arms ran without it)
+                    cmd += ["--work-limit", f"{args.work_limit:.15g}"]
                 parts.append(" ".join(cmd + [shlex.quote(f)]) + f" & p{label}=$!")
             parts.append("wait $pA; a=$?; wait $pB; b=$?; echo \"node_run: arms exit A $a, B $b\"; "
                          "exit $(( a > b ? a : b ))")
@@ -232,12 +252,29 @@ def run_plan_queue(plan, args):
     sp = f"s{seeds[0]}" + (f"-{seeds[-1]}" if len(seeds) > 1 else "")
     name = (args.queue_name + (f"-{args.queue_jobs}" if args.queue_jobs > 1 else "") if args.queue_name else
             f"ab-{arms['A'][0][:7]}-{arms['B'][0][:7]}-{time.strftime('%Y%m%d-%H%M%S')}-{sp}")
+    tags = [t for t in args.queue_tags.split(",") if t]
+    again = {"cls": args.queue_class, "prio": args.queue_prio, "tags": tags, "machine": args.queue_machine,
+             "info": {"what": f"ab.py {len(files)} instance(s) x {len(seeds)} seed(s), -t {args.time_limit:g}"}}
+    # a pair's memory from the recorded peaks of its instance (untimed classes; tools/jobq.py, declare_memory)
+    full = None
+    if not args.queue_full_mem:
+        full, rep = jobq.declare_memory(units, args.queue_class, tags, args.queue_machine)
+        for ln in jobq.declaration_lines(units, full, rep, tags, "pair"):
+            print(f"[ab] {ln}", flush=True)
+    if args.queue_dry_run:
+        print(f"[ab] --queue-dry-run: the job {name} would have these {len(units)} pairs "
+              f"({args.queue_class}, {args.queue_prio}, tags {','.join(tags) or '-'}):", flush=True)
+        for i, u in enumerate(units):
+            was = int(full[i]["mb"]) if full else int(u["mb"])
+            print(f"[ab]   #{i:<4} {u['label']:<36} threads {u['threads']:>2}  mb {u['mb']:>6}"
+                  + (f" (full {was})" if was != u["mb"] else " (full)") + f"  hold {u.get('hold')}", flush=True)
+        if units:
+            print("[ab] the first pair's command:\n" + units[0]["cmd"], flush=True)
+        raise SystemExit(0)
     try:
         attached = args.queue_attach and jobq.same_job(name, units)
         if not attached:
-            jobq.submit(units, name, args.queue_class, args.queue_prio, [t for t in args.queue_tags.split(",") if t],
-                        {"what": f"ab.py {len(files)} instance(s) x {len(seeds)} seed(s), -t {args.time_limit:g}"},
-                        args.queue_machine)
+            jobq.submit(units, name, **again)
     except jobq.QueueError as e:
         raise SystemExit(f"[ab] --queue: {e}")
     print(f"[ab] queue job {name}{' (attached: it was queued already)' if attached else ''}: "
@@ -258,15 +295,16 @@ def run_plan_queue(plan, args):
                 why = "cancelled" if u["exit"] is None else f"exit {u['exit']}"
                 rec = {"instance": run_inst_name(f), "file": f, "time": 0.0, "class": "error", "status": None,
                        "objective": None, "returncode": u["exit"],
-                       "message": f"queue unit failed ({why}; tools/jobq.py log {name} {u['idx']})"}
+                       "message": f"queue unit failed ({why}; tools/jobq.py log "
+                                  + (f"{u['retry']} 0" if u.get("retry") else f"{name} {u['idx']}") + ")"}
             rec["machine"] = u["machine"]
             got[(seed, label, f)] = rec
 
     def progress(n):
         print(f"[ab] queue: {n['done']} of {len(units)} pairs done, {n['running']} running, "
               f"{n['waiting'] + n['sent']} waiting", flush=True)
-    try:
-        final = jobq.collect(name, on_unit, progress=progress)
+    try:  # a pair stopped over a lowered declaration runs again in full (job <name>-m<idx>): its result counts
+        final = jobq.collect(name, on_unit, progress=progress, full=full, again=again)
     except BaseException:
         jobq.cancel(name)
         print(f"[ab] queue job {name} cancelled", flush=True)
@@ -401,6 +439,12 @@ def machine_report(runs, names, limit, ratios=True, out=print):
     return rep
 
 
+def job_crash(d):
+    """A finished comparison's crashes ("crash" in its --out file; none in files written before T-0120)."""
+    c = d.get("crash") or {}
+    return {s: c.get(s, []) for s in ("A", "B")}
+
+
 def pool_jobs(files, move=0.10):
     """--pool: one comparison over the seeds of several finished ones (their --out files: the same instances, other
     seeds, e.g. a screen and its repeat on new seeds). An instance's time over all seeds is the shifted geomean of
@@ -414,7 +458,7 @@ def pool_jobs(files, move=0.10):
         extra = len(d["per_instance"]) - len(names)
         print(f"{Path(f).stem}: seeds {','.join(map(str, d['seeds']))}  {len(d['per_instance'])} instances  "
               f"solved A {d['solved']['A']}  B {d['solved']['B']}  wrong A {len(d['wrong']['A'])}  "
-              f"B {len(d['wrong']['B'])}  ratio {d['ratio']:.3f}  90% CI [{d['ci90'][0]:.3f}, {d['ci90'][1]:.3f}]"
+              f"B {len(d['wrong']['B'])}  CRASH A {len(job_crash(d)['A'])}  B {len(job_crash(d)['B'])}  ratio {d['ratio']:.3f}  90% CI [{d['ci90'][0]:.3f}, {d['ci90'][1]:.3f}]"
               + (f"  ({extra} instances not in every job: left out)" if extra else ""))
     seeds = [s for _, d in jobs for s in d["seeds"]]
     if len(set(seeds)) < len(seeds):
@@ -427,12 +471,14 @@ def pool_jobs(files, move=0.10):
     ratio, lo, hi = ratio_ci(per, names, random.Random(0))
     solved = {s: sum(d["solved"][s] for _, d in jobs) for s in ("A", "B")}
     wrong = {s: [w for _, d in jobs for w in d["wrong"][s]] for s in ("A", "B")}
+    crash = {s: [w for _, d in jobs for w in job_crash(d)[s]] for s in ("A", "B")}
     print(f"\npooled: instances {len(names)} x seeds {nseeds}")
     for s in ("A", "B"):
-        print(f"  {s}: solved {solved[s]}/{len(names) * nseeds}  wrong {len(wrong[s])}  "
+        print(f"  {s}: solved {solved[s]}/{len(names) * nseeds}  wrong {len(wrong[s])}  CRASH {len(crash[s])}  "
               f"shifted geomean {sgm([per[n][0 if s == 'A' else 1] for n in names]):.3f}s")
     verdict = "FASTER" if hi < 1.0 else "SLOWER" if lo > 1.0 else "no significant difference"
-    print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}")
+    print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}"
+          + not_a_pass(wrong, crash))
 
     def r(d, n):
         a, b = d["per_instance"][n]
@@ -445,10 +491,28 @@ def pool_jobs(files, move=0.10):
         for n in same:
             print(f"  {n:34s} " + "   ".join(f"A {d['per_instance'][n][0]:7.2f}s B {d['per_instance'][n][1]:7.2f}s"
                                              for _, d in jobs))
-    for s in ("A", "B"):
-        for name, seed, msg in wrong[s]:
-            print(f"!!! WRONG {s} {name} seed {seed}: {msg}")
-    return 1 if wrong["B"] else 0
+    report_failures(wrong, crash)
+    return 1 if wrong["B"] or crash["A"] or crash["B"] else 0
+
+
+def not_a_pass(wrong, crash):
+    """The verdict line's tail: a wrong answer in B or a crash in either arm makes the comparison no pass (T-0120)."""
+    nc = len(crash["A"]) + len(crash["B"])
+    if not wrong["B"] and not nc:
+        return ""
+    return "   !!! NOT A PASS: " + ", ".join(x for x in (
+        f"{len(wrong['B'])} wrong in B" if wrong["B"] else "",
+        f"{nc} CRASH(ES) (A {len(crash['A'])}, B {len(crash['B'])})" if nc else "") if x)
+
+
+def report_failures(wrong, crash):
+    """The closing lines: each wrong answer and each run that died, by arm, instance and seed."""
+    for side in ("A", "B"):
+        for name, seed, msg in wrong[side]:
+            print(f"!!! WRONG {side} {name} seed {seed}: {msg}")
+    for side in ("A", "B"):
+        for name, seed, msg in crash[side]:
+            print(f"!!! CRASH {side} {name} seed {seed}: {msg}")
 
 
 def is_solved(r):
@@ -825,8 +889,13 @@ def main():
                               "commits --a-commit and --b-commit), with this checkout's committed run.py; -j and "
                               "--sequential do not apply. In default mode the job's class is timed (the "
                               "timed-capable machines only; a pair reserves 2 x --mem-limit in a machine's slot pool, "
-                              "as two runs of a pool job do); with --det count. Over several machines the summary "
-                              "also gives the ratio per machine, and a warning when their intervals do not overlap")
+                              "as two runs of a pool job do); with --det count. A pair of an untimed class (count, "
+                              "check) declares the memory its instance took in the queue's recorded runs on the "
+                              "machines' platform (1.5x, at least 1 GB per arm) when that is below the full "
+                              "2 x (1.25 x --mem-limit + 384 MB); a pair the runner stops over the lower figure runs "
+                              "again in full, as the job <name>-m<idx>, and only that run counts (tools/jobq.py "
+                              "peaks). Over several machines the summary also gives the ratio per machine, and a "
+                              "warning when their intervals do not overlap")
     q.add_argument("--queue", action="store_true", help="run the comparison through the job queue")
     q.add_argument("--a-commit", default="HEAD", help="--queue: the commit of arm A (default HEAD)")
     q.add_argument("--b-commit", default="HEAD", help="--queue: the commit of arm B (default HEAD)")
@@ -841,6 +910,12 @@ def main():
     q.add_argument("--queue-attach", action="store_true",
                    help="collect the job named --queue-name if it is in the queue already (the same units) instead "
                         "of submitting it (a client started again: tools/jobq.py client)")
+    q.add_argument("--queue-full-mem", action="store_true",
+                   help="every pair declares its full memory, 2 x (1.25 x --mem-limit + 384 MB), whatever the "
+                        "recorded peaks say")
+    q.add_argument("--queue-dry-run", action="store_true",
+                   help="print the pairs the job would have (memory declared, full and held) and the first one's "
+                        "command, and stop: nothing is submitted")
     ap.add_argument("instances", nargs="*")
     args = ap.parse_args()
     if args.queue:
@@ -869,7 +944,8 @@ def main():
     times = {"A": defaultdict(list), "B": defaultdict(list)}
     solved = {"A": 0, "B": 0}
     wrong = {"A": [], "B": []}
-    pint = {"A": defaultdict(list), "B": defaultdict(list)}  # primal integrals per instance (--primal)
+    crash = {"A": [], "B": []}  # (instance, seed, message) of the runs that died (crash_msg)
+    pint ={"A": defaultdict(list), "B": defaultdict(list)}  # primal integrals per instance (--primal)
     fgap = {"A": defaultdict(list), "B": defaultdict(list)}  # final primal gaps per instance (--primal)
     bruns = {"A": defaultdict(list), "B": defaultdict(list)}  # final objective and bound per run (--bounds)
     runs = {}  # (side, instance, seed) -> run.py record (--det)
@@ -910,6 +986,9 @@ def main():
             ok = is_solved(r)
             if r["class"] == "WRONG":
                 wrong[side].append((name, seed, r.get("message", "")))
+            died = crash_msg(r)
+            if died:  # counted as unsolved in the times, and reported like a wrong answer
+                crash[side].append((name, seed, died))
             solved[side] += ok
             times[side][name].append(min(r["time"], args.time_limit) if ok else args.time_limit)
             if r.get("primal_integral") is not None:
@@ -946,10 +1025,11 @@ def main():
         npairs = len(names) * len(seeds)
         print(f"instances {len(names)} x seeds {len(seeds)}   (time limit {args.time_limit:g}s, threads {args.threads})")
     for side in ("A", "B"):
-        print(f"  {side}: solved {solved[side]}/{npairs}  wrong {len(wrong[side])}  "
+        print(f"  {side}: solved {solved[side]}/{npairs}  wrong {len(wrong[side])}  CRASH {len(crash[side])}  "
               f"shifted geomean {sgm(a_all if side == 'A' else b_all):.3f}s")
     verdict = "FASTER" if hi < 1.0 else "SLOWER" if lo > 1.0 else "no significant difference"
-    print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}")
+    print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}"
+          + not_a_pass(wrong, crash))
     machines = machine_report(runs, names, args.time_limit, not args.det) if args.queue else None
     det = None
     if args.det:
@@ -1040,17 +1120,15 @@ def main():
                                            f"(A only {len(never['B'] - never['A'])}, B only "
                                            f"{len(never['A'] - never['B'])})", one, bruns)}
 
-    for side in ("A", "B"):
-        for name, seed, msg in wrong[side]:
-            print(f"!!! WRONG {side} {name} seed {seed}: {msg}")
+    report_failures(wrong, crash)
     if args.out:
         Path(args.out).write_text(json.dumps({
             "a": args.a, "b": args.b, "a_args": args.a_args, "b_args": args.b_args, "seeds": seeds,
-            "ratio": ratio, "ci90": [lo, hi], "per_instance": per, "wrong": wrong, "solved": solved,
+            "ratio": ratio, "ci90": [lo, hi], "per_instance": per, "wrong": wrong, "crash": crash, "solved": solved,
             **({"primal": primal} if primal else {}), **({"final_gap": final} if final else {}),
             **({"bounds": bounds} if bounds else {}), **({"det": det} if det else {}),
             **({"queue": machines} if machines else {})}, indent=1))
-    sys.exit(1 if wrong["B"] else 0)
+    sys.exit(1 if wrong["B"] or crash["A"] or crash["B"] else 0)
 
 
 if __name__ == "__main__":

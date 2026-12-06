@@ -13,7 +13,9 @@ reader) and compares status/objective with the reference results.
     .venv/bin/python benchmarks/run.py --solver build/popso --set miplib_wide -t 120 --threads 4
 
 Wrong answers (infeasible solution, wrong status, objective mismatch vs the
-reference) are reported loudly and make the exit code 1.
+reference) are reported loudly and make the exit code 1; so is a run that dies (class CRASH: a signal, or an
+exit code the solver does not document, lib/proc.py crash_of), which is never counted as unsolved. The
+summary's "errors" includes the crashes, and "CRASH n" follows WRONG.
 
 Writes benchmarks/results/<timestamp>_<git-sha>.json and .csv.  While running,
 every finished instance is appended to <timestamp>_<git-sha>.jsonl (removed once
@@ -46,7 +48,7 @@ REPO = BENCH.parent
 sys.path.insert(0, str(BENCH))
 
 from lib import mps  # noqa: E402
-from lib.proc import kill_all, run_capped  # noqa: E402
+from lib.proc import crash_of, kill_all, run_capped  # noqa: E402
 from lib import primal  # noqa: E402
 from lib.solu import apply_corrections  # noqa: E402
 import slots  # noqa: E402
@@ -62,6 +64,7 @@ WRONG = "WRONG"            # wrong answer -> loud failure
 ERROR = "error"            # crash, missing/garbled .sol file, killed after time limit
 NOREF = "noref"            # solved, solution verified, but no reference to compare with
 MEMLIMIT = "memlimit"      # solver stopped at (MEMORY_LIMIT) or was killed above the memory cap
+CRASH = "CRASH"            # the solver died (a signal, an undocumented exit code) -> loud failure, like WRONG
 
 
 def sgm(times, shift=1.0):
@@ -386,6 +389,17 @@ def log_stats(log_path):
     m = re.search(r"^Farkas proofs: (\d+) infeasible LPs checked, (\d+) failed, (\d+) passed", text, re.M)
     if m:  # printed at verbosity 1 when a ray failed its check (or passed only after a refactorization)
         rec["farkas_checks"], rec["farkas_failed"], rec["farkas_retried"] = (int(m.group(k)) for k in (1, 2, 3))
+    ms = re.findall(r"^Farkas within tolerance: (\d+) infeasible LPs examined, (\d+) proved nothing within the primal "
+                    r"tolerance, (\d+) nodes closed on them(?:, (\d+) strong-branching children; (\d+) re-solved, "
+                    r"(\d+) optimal, (\d+) pivots)?", text, re.M)
+    if ms:  # MILP_FARKAS_TOL set (T-0135): verdicts examined, those within the tolerance, nodes and strong-branching
+        # children closed on them; with 2 the re-solves, those that became optimal and their pivots (one line per
+        # search: the restarts' summed)
+        keys = ("farkas_tol_checked", "farkas_tol_within", "farkas_tol_nodes", "farkas_tol_children",
+                "farkas_tol_resolves", "farkas_tol_optimal", "farkas_tol_pivots")
+        for k, key in enumerate(keys):
+            if k < 3 or any(m[k] for m in ms):
+                rec[key] = sum(int(m[k] or 0) for m in ms)
     m = re.search(r"^Unbounded rays: (\d+) checked, (\d+) rejected", text, re.M)
     if m:  # an LP's Unbounded claims and their ray checks (verbosity 2; 1 when one was rejected)
         rec["unbounded_checks"], rec["unbounded_failed"] = int(m.group(1)), int(m.group(2))
@@ -413,6 +427,18 @@ def log_stats(log_path):
     if root is not None:
         rec["unperturb_root"], rec["unperturb"] = root, whole
     return rec
+
+
+def log_tail(log_path, width=200):
+    """The last non-empty line of a run's log (where a crashed run stopped), cut to `width`."""
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 8192))
+            lines = [ln.strip() for ln in fh.read().decode(errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return ""
+    return lines[-1][:width] if lines else ""
 
 
 def run_one(path, args, solver_cmd, tmpdir, refs):
@@ -493,6 +519,13 @@ def run_one(path, args, solver_cmd, tmpdir, refs):
     if reason == "memlimit":
         rec.update({"class": MEMLIMIT, "status": MEMLIMIT,
                     "message": f"killed: RSS above {args.mem_limit * 1.25:.0f} MB (memory limit not respected)"})
+        return rec
+    crash = crash_of(rc)
+    if crash:
+        # A death is never "unsolved at the limit" (T-0117: SIGSEGVs went unseen for eight days that way).
+        tail = log_tail(log_path)
+        rec.update({"class": CRASH, "crash": crash, "log_tail": tail,
+                    "message": f"died: {crash}" + (f"; the log ends: {tail}" if tail else "; empty log")})
         return rec
     if not sol_path.exists():
         rec.update({"class": ERROR, "message": f"no .sol file written (exit code {rc})"})
@@ -642,6 +675,8 @@ def queue_plan(args, files):
            "--verify-mem-limit", str(vmem), "--verify-timeout", f"{args.verify_timeout:g}"] + extra
     cmd += ["--no-solver-mem-flag"] if args.no_solver_mem_flag else []
     cmd += ["--trace"] if args.trace else []
+    # (before T-0131 the units ran without it, while the header recorded it)
+    cmd += ["--work-limit", f"{args.work_limit:.15g}"] if args.work_limit is not None else []
     grace = max(10.0, 0.2 * args.time_limit)
     units = [{"cmd": shlex.join(cmd) + ' --out-dir "$POPSO_UNIT_OUT" --tag "$POPSO_NODE_JOB" ' + shlex.quote(r),
               "threads": args.threads, "mb": mb, "timeout": args.time_limit + grace + args.verify_timeout + 120,
@@ -652,6 +687,20 @@ def queue_plan(args, files):
     sha = subprocess.run(["git", "rev-parse", "--short", sha12], cwd=REPO, capture_output=True,
                          text=True).stdout.strip()
     return {"jobq": jobq, "sha12": sha12, "sha": sha, "units": units, "files": list(files)}
+
+
+def queue_declare(args, queue):
+    """The units' memory from the recorded peaks of their instances (untimed classes, without --queue-mem and
+    --queue-full-mem; tools/jobq.py, declare_memory), in place, with a summary. Returns the units at their full
+    memory by idx (jobq.collect's full), or None."""
+    if args.queue_mem or args.queue_full_mem:
+        return None
+    jobq = queue["jobq"]
+    full, rep = jobq.declare_memory(queue["units"], args.queue_class, [t for t in args.queue_tags.split(",") if t],
+                                    args.queue_machine)
+    for ln in jobq.declaration_lines(queue["units"], full, rep, [t for t in args.queue_tags.split(",") if t]):
+        print(ln, flush=True)
+    return full
 
 
 def queue_job_name(args, queue, meta, stamp):
@@ -682,9 +731,11 @@ def run_queued(args, files, queue, meta, stamp, record):
     jobq = queue["jobq"]
     name = queue["meta"]["job"]  # (queue_job_name: in the header from the start)
     what = f"run.py {len(files)} instance(s), -t {args.time_limit:g}, {args.solver}"
+    again = {"cls": args.queue_class, "prio": args.queue_prio, "tags": [t for t in args.queue_tags.split(",") if t],
+             "info": {"what": what}, "machine": args.queue_machine}
+    full = queue_declare(args, queue)  # (after --resume dropped the recorded instances: idx = index in files)
     try:
-        jobq.submit(queue["units"], name, args.queue_class, args.queue_prio,
-                    [t for t in args.queue_tags.split(",") if t], {"what": what}, args.queue_machine)
+        jobq.submit(queue["units"], name, **again)
     except jobq.QueueError as e:
         print(f"--queue: {e}", file=sys.stderr)
         raise SystemExit(2)
@@ -712,7 +763,8 @@ def run_queued(args, files, queue, meta, stamp, record):
             rec = {"instance": inst_name(f), "file": repo_rel(f), "time": 0.0, "returncode": u["exit"],
                    "peak_rss_mb": 0.0, "status": None, "objective": None, "class": ERROR,
                    "message": f"queue unit failed ({why}" + (f"; {u['note']}" if u.get("note") else "")
-                              + f"): {last} (log: tools/jobq.py log {name} {u['idx']})"}
+                              + f"): {last} (log: tools/jobq.py log "
+                              + (f"{u['retry']} 0" if u.get("retry") else f"{name} {u['idx']}") + ")"}
         rec["machine"] = u["machine"]
         if u["machine"]:
             machines.add(u["machine"])
@@ -722,8 +774,8 @@ def run_queued(args, files, queue, meta, stamp, record):
     def progress(n):
         print(f"queue: {n['done']} of {len(files)} done, {n['running']} running, "
               f"{n['waiting'] + n['sent']} waiting", file=sys.stderr, flush=True)
-    try:
-        final = jobq.collect(name, on_unit, progress=progress)
+    try:  # a unit stopped over a lowered declaration runs again in full (job <name>-m<idx>): its result counts
+        final = jobq.collect(name, on_unit, progress=progress, full=full, again=again)
     except BaseException:
         jobq.cancel(name)
         print(f"queue job {name} cancelled", file=sys.stderr)
@@ -853,7 +905,16 @@ def main(argv=None):
     q.add_argument("--queue-name", help="the job's name (default run-<sha>-<time>[-<tag>])")
     q.add_argument("--queue-mem", type=int,
                    help="memory of a unit in MB, also its cap (default 1.25 x --mem-limit + 384: the solver's "
-                        "watchdog limit and the harness; the verifier gets the same cap at most)")
+                        "watchdog limit and the harness; the verifier gets the same cap at most). Without it a "
+                        "unit of an untimed class (count, check) declares the memory its instance took in the "
+                        "queue's recorded runs on the machines' platform (1.5x, at least 1 GB) when that is below "
+                        "the default; a unit the runner stops over the lower figure runs again with the default, "
+                        "as the job <name>-m<idx>, and only that run counts (tools/jobq.py peaks)")
+    q.add_argument("--queue-full-mem", action="store_true",
+                   help="every unit declares the default (or --queue-mem), whatever the recorded peaks say")
+    q.add_argument("--queue-dry-run", action="store_true",
+                   help="print the units the job would have (memory declared, full and held) and the first one's "
+                        "command, and stop: nothing is submitted or written")
     args = ap.parse_args(argv)
 
     if not args.solver and not args.list:
@@ -874,6 +935,20 @@ def main(argv=None):
         queue = queue_plan(args, files)
         if queue is None:
             return 2
+        if args.queue_dry_run:
+            full = queue_declare(args, queue)
+            us = queue["units"]
+            print(f"--queue-dry-run: the job would have these {len(us)} units ({args.queue_class}, "
+                  f"{args.queue_prio}, tags {args.queue_tags or '-'}):")
+            for i, u in enumerate(us):
+                was = int(full[i]["mb"]) if full else int(u["mb"])
+                print(f"  #{i:<4} {u['label']:<36} threads {u['threads']:>2}  mb {u['mb']:>6}"
+                      + (f" (full {was})" if was != u["mb"] else " (full)") + f"  hold {u.get('hold')}")
+            if us:
+                print("the first unit's command:\n" + us[0]["cmd"])
+            return 0
+    elif args.queue_dry_run or args.queue_full_mem:
+        ap.error("--queue-dry-run and --queue-full-mem go with --queue")
 
     refs = load_references(args.reference, args.miplib_solu)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -962,8 +1037,8 @@ def main(argv=None):
         line = (f"{r['instance']:<40} {r['class']:<8} {str(r['status']):<11} {f(r['objective']):>18} "
                 f"{f(r.get('ref_objective')) if r.get('ref_status') == OPTIMAL else str(r.get('ref_status', '-')):>18} "
                 f"{r['time']:>8.2f} {(f'{ht:.2f}' if ht is not None else '-'):>8}")
-        if r["class"] == WRONG:
-            line += f"   <<<<<< WRONG: {r['message']}"
+        if r["class"] in (WRONG, CRASH):
+            line += f"   <<<<<< {r['class']}: {r['message']}"
         elif r["class"] == ERROR:
             line += f"   << {r['message']}"
         print(line, flush=True)
@@ -1020,6 +1095,7 @@ def main(argv=None):
         by[r["class"]] = by.get(r["class"], 0) + 1
     solved = by.get(OK, 0) + by.get(NOREF, 0)
     wrong = [r for r in recs if r["class"] == WRONG]
+    crashed = [r for r in recs if r["class"] == CRASH]
 
     def eff_time(r):
         return min(r["time"], tl) if r["class"] in (OK, NOREF) else tl
@@ -1038,7 +1114,8 @@ def main(argv=None):
         "wrong": len(wrong),
         "unsolved": by.get(UNSOLVED, 0),
         "memlimit": by.get(MEMLIMIT, 0),
-        "errors": by.get(ERROR, 0),
+        "errors": by.get(ERROR, 0) + len(crashed),  # crashes included (the gate's "errors 0")
+        "crash": len(crashed),
         "classes": by,
         "sgm_time": sgm(ours),
         "sgm_shift": 1.0,
@@ -1057,8 +1134,8 @@ def main(argv=None):
     fallbacks = [r["instance"] for r in recs if r.get("presolve_fallback")]
     summary["presolve_fallbacks"] = len(fallbacks)
     print(f"instances {n}  solved {solved}  unsolved {by.get(UNSOLVED, 0)}  memlimit {by.get(MEMLIMIT, 0)}  "
-          f"errors {by.get(ERROR, 0)}  "
-          f"WRONG {len(wrong)}" + (f"  PRESOLVE FALLBACKS {len(fallbacks)}" if fallbacks else ""))
+          f"errors {by.get(ERROR, 0) + len(crashed)}  "
+          f"WRONG {len(wrong)}  CRASH {len(crashed)}" + (f"  PRESOLVE FALLBACKS {len(fallbacks)}" if fallbacks else ""))
     if fallbacks:
         print(f"!!! presolve fallback (postsolved point violated the model, solved again without presolve): "
               f"{', '.join(fallbacks[:20])}")
@@ -1094,7 +1171,7 @@ def main(argv=None):
                 w.writerow(r)
         print(f"results: {out_dir / (base + '.json')}")
     if not args.keep_sols:
-        failing = {r["instance"] for r in recs if r["class"] in (WRONG, ERROR)}
+        failing = {r["instance"] for r in recs if r["class"] in (WRONG, ERROR, CRASH)}
         for f in tmpdir.glob("*"):
             if f.stem not in failing:
                 f.unlink()
@@ -1103,11 +1180,16 @@ def main(argv=None):
         except OSError:
             print(f"logs of failing runs kept in {tmpdir}")
 
-    if wrong:
+    if wrong or crashed:
         print("\n" + "!" * 78)
-        print(f"!!! {len(wrong)} WRONG ANSWER(S):")
-        for r in wrong:
-            print(f"!!!   {r['instance']}: {r['message']}")
+        if wrong:
+            print(f"!!! {len(wrong)} WRONG ANSWER(S):")
+            for r in wrong:
+                print(f"!!!   {r['instance']}: {r['message']}")
+        if crashed:
+            print(f"!!! {len(crashed)} CRASH(ES) (the solver died; logs kept in {_shown(tmpdir)}):")
+            for r in crashed:
+                print(f"!!!   {r['instance']}: {r['message']}")
         print("!" * 78)
         return 1
     if args.strict and solved < n:

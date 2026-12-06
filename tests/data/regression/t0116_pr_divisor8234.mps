@@ -1,0 +1,67 @@
+NAME
+ROWS
+ N  OBJ
+ E  r0
+ E  r1
+ E  r2
+ E  r3
+ L  r4
+ G  r5
+COLUMNS
+    MARKER0  'MARKER'  'INTORG'
+    u0  OBJ  2
+    u0  r0  -12
+    u0  r1  28335.582419593404
+    u1  OBJ  -3
+    u1  r0  24
+    u1  r4  -23.99999952000001
+    u2  OBJ  2
+    u3  OBJ  2
+    u3  r5  2
+    w0  OBJ  -2
+    w0  r0  -1
+    w0  r1  -7083.895604898351
+    w1  OBJ  -3
+    w1  r1  7083.895604898351
+    w1  r3  178.2104077594436
+    x0  OBJ  -4
+    x0  r2  759154.347879719
+    x0  r3  -178.2104077594436
+    x1  r2  759154.347879719
+    x2  OBJ  -4
+    x2  r2  759154.347879719
+    x2  r3  178.2104077594436
+    x3  OBJ  -1
+    x3  r2  759154.347879719
+    x3  r3  356.4208155188872
+    x4  OBJ  3
+    x4  r2  759154.347879719
+    x4  r3  534.6312232783308
+    MARKER1  'MARKER'  'INTEND'
+RHS
+    RHS  OBJ  -249925894
+    RHS  r0  1999486951
+    RHS  r1  1136051422.0531535
+    RHS  r2  759154.347879719
+    RHS  r3  -227218.2698932906
+    RHS  r4  -1999999940.0000012
+    RHS  r5  -50
+BOUNDS
+ LO BND  u0  42168
+ UP BND  u0  42172
+ LO BND  u1  83333331
+ UP BND  u1  83333335
+ LO BND  u2  19
+ UP BND  u2  25
+ LO BND  u3  -25
+ UP BND  u3  -21
+ LO BND  w0  6982
+ UP BND  w0  7035
+ LO BND  w1  -1328
+ UP BND  w1  -1269
+ BV BND  x0
+ BV BND  x1
+ BV BND  x2
+ BV BND  x3
+ BV BND  x4
+ENDATA

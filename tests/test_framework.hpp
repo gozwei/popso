@@ -62,8 +62,11 @@ inline Context& context() {
 
 struct RequireFailed {};
 
+// Flushes stdout first: in a log that takes both streams, the failure and the lines a test writes to stderr after it
+// then stand between whole lines of stdout, not inside one (the fuzz logs are read per line: tools/fuzz_compare.py).
 inline void report_failure(const char* file, int line, const std::string& what) {
   ++context().failures;
+  std::fflush(stdout);
   std::fprintf(stderr, "  %s:%d: FAILED: %s\n", file, line, what.c_str());
 }
 

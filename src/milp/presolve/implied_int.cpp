@@ -68,7 +68,8 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
   // row_dist: where the row puts x_j (a side, the others integer-like), a bound on its distance from an integer:
   // the side's fraction, each ratio's fraction times its column's range, and each integral ratio times its
   // column's own distance (an implied integer found before is only near an integer).
-  std::vector<double> row_dist(static_cast<size_t>(fracs ? m : 0), kInf);
+  // Kept for every caller: a chain's next link is tested with these (eval_row).
+  std::vector<double> row_dist(static_cast<size_t>(m), kInf);
   auto eval_row = [&](Index i) {
     row_done[i] = 1;
     Index j = -1;
@@ -82,9 +83,15 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
     for (Index k = R.begin(i); k < R.end(i) && ratios; ++k) {
       const Index c = R.index[k];
       if (c == j) continue;
+      // Each term may move x_j off an integer by at most 1e-9: its ratio's fraction times the column's range, plus
+      // the integral ratio times the column's own distance (an implied integer found before is only near an
+      // integer). The fraction alone was tested: x1 = 0.9999999992 y passed (8e-10), x2 = 2000 x1 + v passed too
+      // (ratio 2000 integral) though x2 was 1.6e-6 off an integer, and its bound 3999.9999988 was rounded to 3999,
+      // cutting off y = 1 (-1.58 against -1.9; default settings, since v0.5.0; T-0123).
       const double r = R.value[k] / aj, f = frac(r, col_range(p, c));
-      ratios = f <= 1e-9;
-      d += f + (std::round(r) == 0.0 ? 0.0 : std::abs(std::round(r)) * dist[c]);
+      const double t = f + (std::round(r) == 0.0 ? 0.0 : std::abs(std::round(r)) * dist[c]);
+      ratios = t <= 1e-9;
+      d += t;
     }
     if (!ratios) return;
     const double lo = p.row_lb[i], hi = p.row_ub[i];
@@ -93,7 +100,7 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
     row_eq[i] = lo == hi && std::isfinite(lo) && lo_ok;
     row_dual[i] = lo_ok && hi_ok;
     row_lo[i] = lo_ok, row_hi[i] = hi_ok;
-    if (fracs) row_dist[i] = d + std::max(lo_ok ? lo_f : 0.0, hi_ok ? hi_f : 0.0);
+    row_dist[i] = d + std::max(lo_ok ? lo_f : 0.0, hi_ok ? hi_f : 0.0);
   };
   auto bound_ok = [&](double b) { return !std::isfinite(b) || std::abs(b - std::round(b)) <= bound_tol; };
   // Worklist of columns to (re)check: initially every non-intlike column; a column is queued again when
@@ -144,12 +151,10 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
       dual_ok = dual_ok && row_dual[i];
       if (below) down = down && (a > 0.0 ? row_lo[i] : row_hi[i]);
       if (above) up = up && (a > 0.0 ? row_hi[i] : row_lo[i]);
-      if (fracs) {
-        if (row_eq[i]) d_primal = std::min(d_primal, row_dist[i]);
-        d_dual = std::max(d_dual, row_dist[i]);
-        if (below) d_down = std::max(d_down, row_dist[i]);
-        if (above) d_up = std::max(d_up, row_dist[i]);
-      }
+      if (row_eq[i]) d_primal = std::min(d_primal, row_dist[i]);
+      d_dual = std::max(d_dual, row_dist[i]);
+      if (below) d_down = std::max(d_down, row_dist[i]);
+      if (above) d_up = std::max(d_up, row_dist[i]);
     }
     const bool one_ok = (down && stop_down) || (up && stop_up);
     if (!primal && !dual_ok && !one_ok) continue;
@@ -178,12 +183,23 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
   return impl;
 }
 
-Index mark_implied_integers(MipProblem& p, bool dual, ImpliedIntStats* stats) {
+Index mark_implied_integers(MipProblem& p, bool dual, ImpliedIntStats* stats, double max_frac) {
   std::vector<double> fracs;
   std::vector<char> impl = detect_implied_integers(p, dual, 1e-6, stats, -1, &fracs);
   Index cnt = 0;
   for (Index j = 0; j < p.num_cols(); ++j) {
     if (!impl[j]) continue;
+    // Each term of the row that puts x_j is limited to 1e-9, their sum is not: 2500 ratios 1 - 9.9e-13 of
+    // integers up to 1000 put x_j up to 2.5e-6 off an integer, and its lower bound -1.9e-6 (x_j = S - 1.9e6 -
+    // 9.9e-13 S at S = 1.9e6) was rounded to 0, cutting off the optimum (1 against -1.9e-6; default settings,
+    // since v0.5.0; T-0138). Such a column is not integral within the tolerances the search keeps for it: not
+    // flagged. The columns detected after it through its row carry its distance (an integral ratio times it) or
+    // only a term that is itself at most 1e-9, so they pass or fail on their own. Input flags stay.
+    if (fracs[j] > max_frac && !p.is_implied_int(j)) {
+      impl[j] = 0;
+      if (stats) ++stats->far;
+      continue;
+    }
     double l = p.col_lb[j], u = p.col_ub[j];
     if (std::isfinite(l)) l = std::ceil(l - 1e-6);
     if (std::isfinite(u)) u = std::floor(u + 1e-6);

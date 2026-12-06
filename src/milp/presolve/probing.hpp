@@ -55,6 +55,14 @@ struct ProbingOptions {
   // Rows whose coefficients and side are multiples of 1/1024 (0.25, 0.5, ...) with integral bounds count as
   // exact like integral ones: no rounding margin in their liftings (0.25 + 0.75 gives 1, not 0.9999999996).
   bool lift_dyadic = false;
+  // The propagation relaxes each bound it derives for a continuous column outward (1e-11 of the magnitudes), so a
+  // probe's activity sits that much short of an integer on integral data. With exact_slack each such bound also
+  // keeps the value without that slack, recomputed over the other columns' values without theirs, and a bound on
+  // its rounding error (0 where the arithmetic is exact: data on the grid of 1/1024, as integral data): a lifting
+  // may round up to an integer the activity over those values (less the errors) allows, and an equivalence takes a
+  // continuous column as pinned when its domain without the slack is a point within a few ulp
+  // (PresolveOptions::probe_exact_slack; MILP_PROBE_EXACT_SLACK=1 switches it on).
+  bool exact_slack = false;
   size_t max_conflicts = 0;  // keep and propagate up to this many conflicting literal pairs (incl. seeds)
   const std::vector<std::pair<Index, Index>>* seeds = nullptr;  // known conflicts (binaries of p)
   // Batched probing (0 or 1: off, one candidate at a time): `batch` candidates are probed side by side from the
@@ -70,6 +78,10 @@ struct ProbingOptions {
   // A probe that gives a row its first lifting of the pass counts as useful for the idle stop (presolve.cpp:
   // MILP_PROBE_LIFT_USEFUL, in the passes after the first).
   bool lift_useful = false;
+  // Per row of p (or null: none), an absolute amount the row's sides may be off by already: the rounding that the
+  // presolve's steps carried into them (Presolver::carry_). It widens the row's infeasibility test and the
+  // rounding of the bounds it implies, never the sides themselves (the liftings read those; T-0116).
+  const std::vector<double>* row_tol = nullptr;
 };
 
 // work_limit: roughly the number of matrix entries visited.

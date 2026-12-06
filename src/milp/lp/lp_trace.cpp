@@ -69,6 +69,7 @@ thread_local char t_name[48];
 
 extern const int g_level = read_level();
 thread_local unsigned t_path = 0;
+thread_local int t_mute = 0;
 
 int state_every() { return g_level >= 3 ? 1 : g_level == 2 ? 20 : 100; }
 
@@ -109,7 +110,7 @@ uint64_t dvec(const double* v, Index n, Index* count) {
 }
 
 void line(const char* fmt, ...) {
-  if (g_level <= 0) return;
+  if (g_level <= 0 || t_mute > 0) return;
   Buffer& b = t_buf;
   if (b.tag < 0) b.tag = g_threads.fetch_add(1);
   char tmp[512];
