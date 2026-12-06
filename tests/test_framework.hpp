@@ -35,6 +35,12 @@ constexpr bool kSanitized = MILP_TEST_SANITIZED != 0;
 // n, or n / div (at least 1) in a sanitizer build.
 constexpr int sanitized_count(int n, int div) { return kSanitized ? (n / div > 0 ? n / div : 1) : n; }
 
+// The memory cap of the regression tests' solves (SolveParams::mem_limit_mb): a guard against a runaway search,
+// not what the tests check. The search tests it on the whole process's resident size, and a sanitizer build runs
+// every test in one process that grows to more than 2 GB (the public CI's linux-sanitizers job of v0.15.2: 1.8 to
+// 2.3 GB, eight tests stopped at MEMORY_LIMIT; T-0176). There the solver's default (4096 MB) applies instead.
+constexpr long long kTestMemLimitMb = kSanitized ? 4096 : 1024;
+
 struct TestCase {
   const char* name;
   const char* file;

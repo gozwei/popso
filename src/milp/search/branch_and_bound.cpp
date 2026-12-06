@@ -10187,7 +10187,7 @@ MipResult Search::run() {
                  ck.unbounded_checked - checks0_.unbounded_checked, failed);
       }
     }
-    if (DualSimplex::farkas_tol_mode() != 0) {  // MILP_FARKAS_TOL (T-0135); benchmarks/run.py sums the runs' lines
+    if (DualSimplex::farkas_tol_mode() != 0) {  // MILP_FARKAS_TOL (T-0135; 2 by default, 0: no line); run.py sums them
       log_.log(1, "Farkas within tolerance: %lld infeasible LPs examined, %lld proved nothing within the primal "
                "tolerance, %lld nodes closed on them, %lld strong-branching children; %lld re-solved, %lld optimal, "
                "%lld pivots\n", ck.farkas_tol_checked - checks0_.farkas_tol_checked,
@@ -10206,6 +10206,16 @@ MipResult Search::run() {
                ck.range_checked - checks0_.range_checked, fired, ck.range_repaired - checks0_.range_repaired, proofs,
                ck.proof_optimal - checks0_.proof_optimal,
                ck.range_iterations - checks0_.range_iterations + ck.proof_iterations - checks0_.proof_iterations);
+    }
+    // The wider form's (=2, T-0142) attempts: given up before the copy, not repeated, rejected after the copy.
+    const long long repeats = ck.range_repeats - checks0_.range_repeats + ck.proof_repeats - checks0_.proof_repeats;
+    if (DualSimplex::range_repair_mode() == 2 && (fired + proofs + repeats > 0)) {
+      log_.log(1,
+               "LP range repair, wider form: %lld given up (no variable to enter), %lld optimal and %lld proofs not"
+               " attempted again; rejected after an attempt: %lld optimal, %lld proofs\n",
+               ck.range_gaveup - checks0_.range_gaveup, ck.range_repeats - checks0_.range_repeats,
+               ck.proof_repeats - checks0_.proof_repeats, ck.range_rejected - checks0_.range_rejected,
+               ck.proof_rejected - checks0_.proof_rejected);
     }
     // MILP_LP_IMPLIED_RANGE (on by default; 0: never counted, no line).
     const long long ib = ck.implied_bounds - checks0_.implied_bounds, ip = ck.implied_pivots - checks0_.implied_pivots;

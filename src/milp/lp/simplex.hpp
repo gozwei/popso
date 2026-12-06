@@ -238,7 +238,10 @@ class DualSimplex {
   // times its range is at least kRangeLong times the objective's tolerance, kRangeTol of max(1, |objective +
   // offset|) (T-0124's cases: 1e2 to 3e7 times; on the 240 set's roots the excess came mostly from ratios
   // below 16). MILP_LP_RANGE_REPAIR=2 (off) is the wider form: every variable counts, every unverified proof
-  // is re-solved; =0 turns the repair off.
+  // is re-solved; =0 turns the repair off. The wider form's attempts are cheaper (T-0142): it gives up before
+  // the copy when the clean-up's first pricing finds no variable to enter (the excess spread over many small
+  // reduced costs: s250r10's root), does not attempt again an LP it rejected (range_signature), and a proof
+  // re-solve that fails skips primal_cold's steepest-edge weights.
   // (a) Optimal, but the objective above what its own duals prove by more than the objective's tolerance
   // (safe_excess), and the long nonbasic variables' reduced costs inside the dual tolerance carry it
   // (range_gain): a primal clean-up that prices with the reduced cost times the range, accepted only if the
@@ -283,8 +286,9 @@ class DualSimplex {
   // fresh factorization, then the solve returns NumericalError ("unverified infeasibility proof"), which callers
   // treat as an unsolved LP (no pruning). MILP_FARKAS_CHECK=0: rays are not verified.
   static bool farkas_check_enabled();
-  // MILP_FARKAS_TOL (0 by default: nothing is computed). 1 counts the verified rays that prove the LP infeasible
-  // exactly but not with every row and column widened by the primal tolerance of the solve's feasibility tests:
+  // MILP_FARKAS_TOL (2 by default since T-0171; 0: nothing is computed, as before). 1 counts the verified rays
+  // that prove the LP infeasible exactly but not with every row and column widened by the primal tolerance of the
+  // solve's feasibility tests:
   // farkas_bound at most sum_i |y_i| t_i + sum_j |(A^T y)_j| t_j (t in unscaled terms: ptol on a column,
   // ptol min(1, s_i) / s_i on a row scaled by s_i). Such an LP may have points within the tolerance (a model
   // feasible only inside it: the search lost them at the root, T-0135). 1 counts only (check_counts: farkas_tol_*).
@@ -372,6 +376,10 @@ class DualSimplex {
     // proofs re-solved, those that ended Optimal, their pivots.
     long long range_checked = 0, range_fired = 0, range_repaired = 0, range_iterations = 0;
     long long proof_resolves = 0, proof_optimal = 0, proof_iterations = 0;
+    // MILP_LP_RANGE_REPAIR=2 only (T-0142): optimal solves above their safe bound given up before the copy (no
+    // variable to enter at the clean-up's pricing), solves not attempted again (optimal ones and proofs: the
+    // state of an attempt rejected before), and the attempts rejected after the copy (optimal, proofs).
+    long long range_gaveup = 0, range_repeats = 0, proof_repeats = 0, range_rejected = 0, proof_rejected = 0;
     // MILP_LP_IMPLIED_RANGE: Lagrangians (lagrangian_safe calls) with a term taken at an implied bound, such terms;
     // the clean-up's Unbounded verdicts that an implied bound turned into a pivot on an entry below 1e-9.
     long long implied_bounds = 0, implied_terms = 0, implied_pivots = 0;
@@ -469,6 +477,13 @@ class DualSimplex {
   // MILP_LP_RANGE_REPAIR (range_repair_enabled): solve()'s repair of an Optimal result above its safe bound
   // or of an unverified infeasibility proof; returns the solve's status (st if not repaired, state restored).
   LpStatus range_repair(const LpOptions& opt, LpStatus st);
+  // MILP_LP_RANGE_REPAIR=2: whether the clean-up's first pricing pass (primal_loop's, with the thresholds
+  // range_repair sets: reduced cost times range above g) finds a variable to enter.
+  bool range_candidate(double dtol, double g) const;
+  // MILP_LP_RANGE_REPAIR=2: a hash of what decides a repair's outcome (sizes, objective, statuses, bounds and
+  // costs); range_reject_sig_ holds the one of the last attempt rejected (0: none). A collision only skips a
+  // repair (the solve then reports its safe bound, as after a rejection).
+  uint64_t range_signature(bool proof) const;
   // The distance a nonbasic variable can move for the repair's pricing: u - l if boxed, else as the safe
   // bound's charge, max(1, |x|, |l|, |u|) over the finite ones. MILP_LP_IMPLIED_RANGE: a nonbasic structural whose
   // side it would move to (by its status, a free one by the sign of d_j) is infinite: the distance from x_j to the
@@ -666,6 +681,8 @@ class DualSimplex {
   mutable double sb_value_ = 0.0, sb_charge_ = 0.0, sb_round_ = 0.0;
   double obj_offset_ = 0.0;  // set_objective_offset
   bool range_rejected_ = false;  // the last solve: Optimal above its safe bound, the range repair rejected
+  uint64_t range_reject_sig_ = 0;  // range_signature of the last rejected attempt (MILP_LP_RANGE_REPAIR=2)
+  bool cold_weights_ = true;  // primal_cold computes the steepest-edge weights also when it fails
   bool has_factor_ = false;
   long long total_iterations_ = 0;
   long long work_ = 0;  // work()

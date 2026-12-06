@@ -42,7 +42,7 @@ TEST(regression_case2419_optimum) {
         params.deterministic = det != 0;
         params.presolve = presolve != 0;
         params.time_limit = 60.0;
-        params.mem_limit_mb = 1024;
+        params.mem_limit_mb = milp_test::kTestMemLimitMb;
         const SolveResult r = solve(m, params);
         CHECK(r.status == Status::Optimal);
         if (!CHECK_NEAR(r.objective, 21.1, 1e-6)) {
@@ -83,7 +83,7 @@ TEST(regression_intclose_optimum) {
           params.deterministic = det != 0;
           params.presolve = presolve != 0;
           params.time_limit = 60.0;
-          params.mem_limit_mb = 1024;
+          params.mem_limit_mb = milp_test::kTestMemLimitMb;
           const SolveResult r = solve(m, params);
           CHECK(r.status == Status::Optimal);
           if (!CHECK_NEAR(r.objective, c.optimum, 1e-4 * std::abs(c.optimum))) {
@@ -132,7 +132,7 @@ TEST(regression_int_slack_optimum) {
           params.deterministic = det != 0;
           params.presolve = presolve != 0;
           params.time_limit = 60.0;
-          params.mem_limit_mb = 1024;
+          params.mem_limit_mb = milp_test::kTestMemLimitMb;
           const SolveResult r = solve(m, params);
           CHECK(r.status == Status::Optimal);
           if (!CHECK_NEAR(r.objective, c.optimum, 1e-6 * std::max(1.0, std::abs(c.optimum)))) {
@@ -185,7 +185,7 @@ TEST(regression_int_slack_rounding_error) {
             params.deterministic = det != 0;
             params.presolve = presolve != 0;
             params.time_limit = 60.0;
-            params.mem_limit_mb = 1024;
+            params.mem_limit_mb = milp_test::kTestMemLimitMb;
             const SolveResult r = solve(m, params);
             const bool right = r.status == Status::Optimal &&
                                std::abs(r.objective - c.optimum) <= 1e-6 * std::max(1.0, std::abs(c.optimum));
@@ -229,7 +229,7 @@ TEST(regression_prune_margin_shifted_columns) {
         params.deterministic = det != 0;
         params.presolve = presolve != 0;
         params.time_limit = 60.0;
-        params.mem_limit_mb = 1024;
+        params.mem_limit_mb = milp_test::kTestMemLimitMb;
         const SolveResult r = solve(m, params);
         CHECK(r.status == Status::Optimal);
         const double bar = det != 0 ? params.mip_rel_gap : 1e-3;
@@ -261,7 +261,7 @@ TEST(regression_root_floor_dropped_subtree) {
           params.deterministic = det != 0;
           params.presolve = presolve != 0;
           params.time_limit = 60.0;
-          params.mem_limit_mb = 1024;
+          params.mem_limit_mb = milp_test::kTestMemLimitMb;
           const SolveResult r = solve(m, params);
           const double tol = params.mip_rel_gap * std::abs(opt);
           const bool ok = r.status == Status::Optimal ? std::abs(r.objective - opt) <= tol : r.bound <= opt + tol;
@@ -346,7 +346,7 @@ TEST(regression_prune_margin_offset) {
             params.deterministic = det != 0;
             params.presolve = presolve != 0;
             params.time_limit = 60.0;
-            params.mem_limit_mb = 1024;
+            params.mem_limit_mb = milp_test::kTestMemLimitMb;
             const SolveResult r = solve(m, params);
             if (r.status != Status::Optimal || !(std::abs(r.objective - want) <= params.mip_rel_gap * std::abs(want))) {
               ++bad;
@@ -381,7 +381,7 @@ TEST(regression_final_polish_keeps_claim) {
           params.deterministic = det != 0;
           params.presolve = presolve != 0;
           params.time_limit = 60.0;
-          params.mem_limit_mb = 1024;
+          params.mem_limit_mb = milp_test::kTestMemLimitMb;
           const SolveResult r = solve(m, params);
           const double tol = params.mip_rel_gap * std::abs(opt);
           const bool ok = r.status == Status::Optimal
@@ -417,7 +417,7 @@ TEST(regression_final_polish_takes_worth) {
         params.deterministic = det != 0;
         params.presolve = presolve != 0;
         params.time_limit = 60.0;
-        params.mem_limit_mb = 1024;
+        params.mem_limit_mb = milp_test::kTestMemLimitMb;
         const SolveResult r = solve(m, params);
         const double tol = presolve ? 5e-4 : 1e-5;
         const bool ok = r.status == Status::Optimal && std::abs(r.objective - opt) <= tol * std::abs(opt) &&
@@ -450,7 +450,7 @@ TEST(regression_final_polish_keeps_tolerance_point) {
         params.deterministic = det != 0;
         params.presolve = presolve != 0;
         params.time_limit = 60.0;
-        params.mem_limit_mb = 1024;
+        params.mem_limit_mb = milp_test::kTestMemLimitMb;
         const SolveResult r = solve(m, params);
         const bool ok = r.status == Status::Optimal && std::abs(r.objective - opt) <= 1e-4 * std::abs(opt) &&
                         r.bound <= opt + 1e-6 * std::abs(opt);
@@ -549,7 +549,7 @@ TEST(regression_t0116_presolve_verdicts_within_rounding) {
       params.verbosity = 0;
       params.threads = 1;
       params.time_limit = 60.0;
-      params.mem_limit_mb = 1024;
+      params.mem_limit_mb = milp_test::kTestMemLimitMb;
       const SolveResult r = solve(m, params);
       const Slack want = on == '0' ? Slack::Same : on == '1' ? c.slack : c.slack2;
       if (want == Slack::Infeasible) {
@@ -588,19 +588,19 @@ TEST(regression_t0116_probing_verdicts_within_rounding) {
     params.verbosity = 0;
     params.threads = 1;
     params.time_limit = 60.0;
-    params.mem_limit_mb = 1024;
+    params.mem_limit_mb = milp_test::kTestMemLimitMb;
     const SolveResult r = solve(m, params);
     CHECK(r.status == Status::Optimal);
     if (!CHECK_NEAR(r.objective, c.opt, 1e-6 * std::max(1.0, std::abs(c.opt)))) std::printf("  %s: %.10g\n", c.file, r.objective);
   }
 }
 
-// T-0135 (MILP_FARKAS_TOL=2, off): models whose optimum holds only within the 1e-6 feasibility tolerance (no
-// integer point is exactly feasible). The dual simplex closed the LP that holds the point on an exact Farkas ray
-// that proves nothing within the tolerance: the root LP (fuzz substitution 1150005 #6210's and sparsify 1230102
-// #1525's reduced models; ord2, a 3-row model of ordinary magnitudes whose row r1 the optimum misses by 5e-7) or a
-// strong-branching child (sparsify #10379's). Without presolve, 1 and 2 threads, opportunistic and deterministic;
-// switch off: INFEASIBLE (or 1.16903 on #10379), not checked here.
+// T-0135 (MILP_FARKAS_TOL=2, the default since T-0171): models whose optimum holds only within the 1e-6
+// feasibility tolerance (no integer point is exactly feasible). The dual simplex closed the LP that holds the point
+// on an exact Farkas ray that proves nothing within the tolerance: the root LP (fuzz substitution 1150005 #6210's
+// and sparsify 1230102 #1525's reduced models; ord2, a 3-row model of ordinary magnitudes whose row r1 the optimum
+// misses by 5e-7) or a strong-branching child (sparsify #10379's). Without presolve, 1 and 2 threads, opportunistic
+// and deterministic; MILP_FARKAS_TOL=0: INFEASIBLE (or 1.16903 on #10379), not checked here.
 TEST(regression_t0135_points_within_the_tolerance) {
   struct Case {
     const char* file;
@@ -618,7 +618,7 @@ TEST(regression_t0135_points_within_the_tolerance) {
         params.deterministic = det != 0;
         params.presolve = false;
         params.time_limit = 60.0;
-        params.mem_limit_mb = 1024;
+        params.mem_limit_mb = milp_test::kTestMemLimitMb;
         const SolveResult r = solve(m, params);
         CHECK(r.status == Status::Optimal);
         if (!CHECK_NEAR(r.objective, c.opt, 2e-6 * std::max(1.0, std::abs(c.opt)))) {
@@ -654,7 +654,7 @@ TEST(regression_t0147_ray_entry_holding_its_row) {
         params.deterministic = det != 0;
         params.presolve = presolve != 0;
         params.time_limit = 60.0;
-        params.mem_limit_mb = 1024;
+        params.mem_limit_mb = milp_test::kTestMemLimitMb;
         const SolveResult r = solve(m, params);
         if (!CHECK(r.status == Status::Optimal) ||
             !CHECK(std::abs(r.objective - opt) <= params.mip_rel_gap * std::abs(opt))) {
@@ -673,7 +673,7 @@ TEST(regression_t0147_ray_entry_holding_its_row) {
       params.deterministic = det != 0;
       params.presolve = presolve != 0;
       params.time_limit = 60.0;
-      params.mem_limit_mb = 1024;
+      params.mem_limit_mb = milp_test::kTestMemLimitMb;
       const SolveResult r = solve(u, params);
       const bool ok = r.status == Status::Unbounded || (!det && r.status == Status::InfeasibleOrUnbounded);
       if (!CHECK(ok)) {
@@ -702,7 +702,7 @@ TEST(regression_t0147_timewindow_ray_blocked_by_binary) {
         params.threads = threads;
         params.presolve = presolve != 0;
         params.time_limit = 60.0;
-        params.mem_limit_mb = 1024;
+        params.mem_limit_mb = milp_test::kTestMemLimitMb;
         const SolveResult r = solve(m, params);
         if (!CHECK(r.status == Status::Optimal) ||
             !CHECK(std::abs(r.objective - c.opt) <= params.mip_rel_gap * std::abs(c.opt))) {

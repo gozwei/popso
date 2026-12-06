@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Fixed: a feasible model could be reported INFEASIBLE, or a worse solution returned as optimal, when an LP of
+  the search had solutions only within the feasibility tolerance** (default settings; `MILP_FARKAS_TOL=0` restores
+  the old behaviour). The dual simplex closed such an LP on a proof of infeasibility that holds for the exact
+  constraints but not once they are relaxed by the feasibility tolerance (1e-6) that the rest of the solver
+  accepts. The search then closed a node or a strong-branching child that held the optimum, on models whose
+  optimum meets some constraint only within the tolerance: with default settings, models with large numbers whose
+  rows presolve's rounding left short by less than 1e-6; with presolve off, also small models of ordinary
+  magnitudes that are feasible only within the tolerance. Such an LP is now solved again with the bounds of its
+  continuous variables widened by less than the tolerance, and its solution is used when every variable stays
+  within the tolerance of its bounds; integer variables keep their bounds. The search's log (verbosity 1) has a
+  new line, "Farkas within tolerance: …", that counts such LPs. This is v0.15.2's opt-in `MILP_FARKAS_TOL=2`, now
+  the default. Of v0.15.2's first known issue, it fixes the LP's proofs; a cut derived from an equation that
+  holds only within the tolerance can still lose the optimum. In the scaled presolve fuzz on three new seeds (17
+  families, 36000 models each), 10 cases that failed are now right, and no answer that was right became wrong;
+  the search fuzz is unchanged. Cost: on the 240 models of the MIPLIB 2017 benchmark set, deterministic, 21 take
+  another path, 94 are solved either way, and the work over all 240 is 1.001 [0.999, 1.003]. On those 21 (three
+  seeds, 120 s), the time is 0.995 [0.980, 1.010]: 18 runs are solved against 19, with glass4 solved once more
+  and mas74, which takes about the time limit, twice less.
+
 ## v0.15.2 — 2026-12-05
 
 A patch release: fixes for wrong answers with default settings on models whose coefficients, bounds,

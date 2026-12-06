@@ -183,6 +183,7 @@ std::atomic<long long> g_cut_stops{0}, g_cut_stop_iterations{0}, g_cut_bounds{0}
 // MILP_LP_RANGE_REPAIR (CheckCounts::range_*, proof_*).
 std::atomic<long long> g_range_checked{0}, g_range_fired{0}, g_range_repaired{0}, g_range_iterations{0};
 std::atomic<long long> g_proof_resolves{0}, g_proof_optimal{0}, g_proof_iterations{0};
+std::atomic<long long> g_range_gaveup{0}, g_range_repeats{0}, g_proof_repeats{0}, g_range_rejected{0}, g_proof_rejected{0};
 // MILP_LP_IMPLIED_RANGE (CheckCounts::implied_*) and its test override (-1: the environment).
 std::atomic<long long> g_implied_bounds{0}, g_implied_terms{0}, g_implied_pivots{0};
 std::atomic<int> g_implied_override{-1};
@@ -1523,7 +1524,7 @@ bool DualSimplex::farkas_check_enabled() {
 }
 
 int DualSimplex::farkas_tol_mode() {
-  static const int env = static_cast<int>(lp_knob("MILP_FARKAS_TOL", 0.0));
+  static const int env = static_cast<int>(lp_knob("MILP_FARKAS_TOL", 2.0));  // 2 by default (T-0171); 0: off
   const int o = g_farkas_tol_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o;
 }
@@ -1673,6 +1674,11 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.proof_resolves = g_proof_resolves.load(std::memory_order_relaxed);
   c.proof_optimal = g_proof_optimal.load(std::memory_order_relaxed);
   c.proof_iterations = g_proof_iterations.load(std::memory_order_relaxed);
+  c.range_gaveup = g_range_gaveup.load(std::memory_order_relaxed);
+  c.range_repeats = g_range_repeats.load(std::memory_order_relaxed);
+  c.proof_repeats = g_proof_repeats.load(std::memory_order_relaxed);
+  c.range_rejected = g_range_rejected.load(std::memory_order_relaxed);
+  c.proof_rejected = g_proof_rejected.load(std::memory_order_relaxed);
   c.implied_bounds = g_implied_bounds.load(std::memory_order_relaxed);
   c.implied_terms = g_implied_terms.load(std::memory_order_relaxed);
   c.implied_pivots = g_implied_pivots.load(std::memory_order_relaxed);
@@ -3757,10 +3763,11 @@ LpStatus DualSimplex::primal_cold(const LpOptions& opt) {
                    t_timer.elapsed() - solve_start_);
   }
   // The dual steepest-edge weights of the basis reached (one solve per row), for the dual simplex that goes on
-  // from it, in this solve or in the next.
+  // from it, in this solve or in the next. Not after a failure when the caller restores its state then
+  // (cold_weights_ false: the wider range repair's proof re-solves, most of which fail).
   dse_.assign(m_, 1.0);
   dse_ok_ = false;
-  if (st != LpStatus::TimeLimit && st != LpStatus::IterationLimit) {
+  if (st != LpStatus::TimeLimit && st != LpStatus::IterationLimit && (cold_weights_ || st == LpStatus::Optimal)) {
     for (Index p = 0; p < m_; ++p) {
       unit_btran(p);
       double w = 0.0;
@@ -4428,6 +4435,37 @@ bool DualSimplex::has_long_box(double dtol, double tol) const {
   return false;
 }
 
+bool DualSimplex::range_candidate(double dtol, double g) const {
+  // primal_loop's pricing test, infeas > dtol * dftol_[j], with dftol_ as range_repair sets it.
+  for (Index j = 0; j < n_ + m_; ++j) {
+    const VarStatus vs = status_[j];
+    if (vs == VarStatus::Basic || wlb_[j] == wub_[j]) continue;
+    double f = dftol_[j];
+    if (lb_[j] != ub_[j]) {
+      const double t = std::max(g / move_range(j), 1e-6 * dtol * dftol_[j]);
+      if (t < dtol * dftol_[j]) f = t / dtol;
+    }
+    const double dj = d_[j];
+    const double infeas = vs == VarStatus::AtLower ? -dj : vs == VarStatus::AtUpper ? dj : std::abs(dj);
+    if (infeas > 0.0 && infeas > dtol * f) return true;
+  }
+  return false;
+}
+
+uint64_t DualSimplex::range_signature(bool proof) const {
+  lptrace::Seq s;
+  s.add_index(proof);
+  s.add_index(m_);
+  s.add_index(n_);
+  s.add_index(static_cast<int64_t>(A_.nnz()));
+  s.add(objective());
+  s.add_ints(status_.data(), status_.size());
+  s.add_doubles(lb_.data(), lb_.size());
+  s.add_doubles(ub_.data(), ub_.size());
+  s.add_doubles(cost_.data(), cost_.size());
+  return s.h == 0 ? 1 : s.h;
+}
+
 // T-0124. The dual simplex's tolerances are absolute: a reduced cost of -2.9e-8 inside the dual tolerance on a
 // column whose range is 3.1e8 is 8.9 of objective (W3's presolved root LP reported -0.70 with -9.606 the
 // optimum), and its ratio test drops pivots below 1e-9 that move a row by their range (lz1 of residue model
@@ -4449,15 +4487,29 @@ bool DualSimplex::has_long_box(double dtol, double tol) const {
 LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
   const double dtol = opt.tol.dual_feas, ptol = opt.tol.primal_feas;
   const bool proof = st != LpStatus::Optimal;
+  const bool wide = range_repair_mode() == 2;
   const double obj0 = objective();
   const double tol0 = kRangeTol * std::max(1.0, std::abs(obj0 + obj_offset_));
+  static const bool trace = std::getenv("MILP_LP_TRACE") != nullptr;
   double ex0 = 0.0;
+  uint64_t sig = 0;
   if (!proof) {
     if (!values_ok_ || !moves_.empty()) return st;
     // range_gain is what the safe bound's Lagrangian loses by the long nonbasic variables (up to rounding and
     // the rows' charges): the excess's cheap stand-in where the tolerances are coarse against the magnitudes.
     // Not counted as work: ordinary solves stay bit for bit.
     if (!(range_gain(dtol, tol0) > 0.5 * tol0)) return st;
+    // The wider form does not attempt again an LP it rejected: the search solves the same LP again and again,
+    // and the outcome would be the same (s250r10's root on 55ce72c: 781 attempts, 88 distinct by objective and
+    // excess, 681 the same as the one before; T-0142).
+    if (wide) {
+      sig = range_signature(false);
+      if (sig == range_reject_sig_) {
+        g_range_repeats.fetch_add(1, std::memory_order_relaxed);
+        range_rejected_ = true;  // safe_objective gives the safe bound
+        return st;
+      }
+    }
     // Beyond the tolerance and beyond the bound on the Lagrangian's rounding errors (on a large objective
     // constant that is the arithmetic's resolution: 3e-5 at 2e11). Read only (its btran's trace line is muted).
     g_range_checked.fetch_add(1, std::memory_order_relaxed);
@@ -4469,11 +4521,32 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
       lptrace::line("mark rc");
     if (!(ex0 > tol0 + sb_round_)) return st;
     g_range_fired.fetch_add(1, std::memory_order_relaxed);
+    // The wider form gives up when the clean-up would stop at its first pricing (no refactorization due first):
+    // the excess is spread over many variables, each below the clean-up's threshold (a tenth of the tolerance
+    // over its range), and the attempt would end rejected after 0 pivots (s250r10's root on 55ce72c: 772 of
+    // its 773 rejected attempts; T-0142). No copy, no work counted.
+    if (wide && !(lu_.num_updates() >= refactor_interval(opt) || lu_.wants_refactor()) &&
+        !range_candidate(dtol, 0.1 * tol0)) {
+      g_range_gaveup.fetch_add(1, std::memory_order_relaxed);
+      if (trace)
+        std::fprintf(stderr, "LPTRACE range repair (optimal): given up (no variable to enter), objective %.12g, excess %.3g (tol %.3g)\n",
+                     obj0 + obj_offset_, ex0, tol0 + sb_round_);
+      range_reject_sig_ = sig;
+      range_rejected_ = true;
+      return st;
+    }
   } else {
     // Only an LP with a long boxed variable (the objective here is the dual's when it stopped; the values of
     // a variable with an infinite bound after an infeasible stop are no measure of the data). The wider form
-    // re-solves every unverified proof.
-    if (range_repair_mode() != 2 && !has_long_box(dtol, tol0)) return st;
+    // re-solves every unverified proof, but not one it re-solved in vain before.
+    if (!wide && !has_long_box(dtol, tol0)) return st;
+    if (wide) {
+      sig = range_signature(true);
+      if (sig == range_reject_sig_) {
+        g_proof_repeats.fetch_add(1, std::memory_order_relaxed);
+        return st;
+      }
+    }
     g_proof_resolves.fetch_add(1, std::memory_order_relaxed);
   }
   const DualSimplex keep(*this);
@@ -4502,7 +4575,9 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
   LpOptions copt = opt;
   const long long cap = (total_iterations_ - iter_start_) + 1000 + 2LL * m_;
   copt.iteration_limit = opt.iteration_limit >= 0 ? std::min(opt.iteration_limit, cap) : cap;
+  cold_weights_ = !wide;
   LpStatus rs = proof ? primal_cold(copt) : primal_loop(copt);
+  cold_weights_ = true;
   // MILP_LP_IMPLIED_RANGE: an Unbounded along a structural with a finite implied side that way is no ray (T-0148's
   // objint #8757: x3 down from -4.4e8, implied -1.44e9 by a row whose entry in the column is 1e-9 of the other's);
   // the clean-up goes on with a ratio test that lets every entry block (implied_q_). A few times at most.
@@ -4546,7 +4621,6 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
   }
   const long long its = total_iterations_ - it0;
   (proof ? g_proof_iterations : g_range_iterations).fetch_add(its, std::memory_order_relaxed);
-  static const bool trace = std::getenv("MILP_LP_TRACE") != nullptr;
   if (trace)
     std::fprintf(stderr, "LPTRACE range repair (%s): %s after %lld it (%d implied retries), objective %.12g -> %.12g, excess %.3g -> %.3g (tol %.3g), %s%s\n",
                  proof ? "unverified proof" : "optimal", to_string(rs), its, implied_retries, obj0 + obj_offset_,
@@ -4559,6 +4633,8 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
     total_iterations_ = iters;
     work_ = work;
     range_rejected_ = !proof;  // safe_objective gives the safe bound
+    (proof ? g_proof_rejected : g_range_rejected).fetch_add(1, std::memory_order_relaxed);
+    if (wide) range_reject_sig_ = sig;
     return st;
   }
   values_ok_ = true;

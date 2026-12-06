@@ -64,7 +64,7 @@ void check_mip(const char* name, SolverParams params, double planted) {
   params.threads = 1;
   params.deterministic = true;
   params.time_limit = 60.0;
-  params.mem_limit_mb = 1024;
+  params.mem_limit_mb = milp_test::kTestMemLimitMb;
   const SolveResult r = solve(m, params);
   const double allowed = std::max(params.mip_rel_gap * std::abs(r.objective), params.mip_abs_gap) + 1e-9 * std::max(1.0, std::abs(planted));
   std::printf("  %s: %s, objective %.10g (planted %.10g)\n", name, to_string(r.status), r.objective, planted);

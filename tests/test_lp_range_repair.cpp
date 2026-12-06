@@ -87,7 +87,7 @@ TEST(lp_range_repair_tight_row_case6428_mip) {
   params.mip_rel_gap = 0.0;
   params.mip_abs_gap = 1e-9;
   params.time_limit = 60.0;
-  params.mem_limit_mb = 1024;
+  params.mem_limit_mb = milp_test::kTestMemLimitMb;
   const SolveResult r = solve(m, params);
   CHECK(r.status == Status::Optimal);
   if (!CHECK_NEAR(r.objective, 38.80788921, 2e-6 * 38.80788921)) std::printf("  %.10g\n", r.objective);
@@ -103,7 +103,7 @@ TEST(lp_range_repair_margin_case502_mip) {
     params.threads = 1;
     params.presolve = presolve != 0;
     params.time_limit = 60.0;
-    params.mem_limit_mb = 1024;
+    params.mem_limit_mb = milp_test::kTestMemLimitMb;
     const SolveResult r = solve(m, params);
     CHECK(r.status == Status::Optimal);
     if (!CHECK_NEAR(r.objective, 45.6143463, 1e-6 * 45.6143463))

@@ -14,11 +14,12 @@
 #include "milp/core/memory.hpp"
 #include "test_framework.hpp"
 
-#if MILP_TEST_SANITIZED && defined(__APPLE__)
+#if MILP_TEST_SANITIZED
 // ASan's default quarantine (256 MB of freed blocks held back to catch late uses) made the process's physical
 // footprint on macOS grow by about 0.4 GB per long test, past the solver's default memory limit of 4 GB over a
 // whole run: the searches of later tests stopped at MEMORY_LIMIT (19 failed tests, T-0084). With 16 MB it stays
-// near 150 MB. ASAN_OPTIONS given at run time still win. Linux keeps the default (its runs pass).
+// near 150 MB. On Linux the resident size reached 2.3 GB in the public CI of v0.15.2 (T-0176), so the same
+// setting applies there. ASAN_OPTIONS given at run time still win.
 extern "C" const char* __asan_default_options() { return "quarantine_size_mb=16"; }
 #endif
 
