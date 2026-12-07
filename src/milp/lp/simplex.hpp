@@ -418,6 +418,9 @@ class DualSimplex {
     long long lagr_terms = 0, lagr_none = 0;
     // MILP_LP_CYCLE_EXIT: dual loops stopped because they came back to a state they had been in (cycle_exit_enabled).
     long long cycle_exits = 0;
+    // MILP_LP_REFINE: optimal verdicts whose basic values were checked, those refined, and of those the ones whose
+    // refined values left a bound (the dual simplex went on from them).
+    long long refine_checked = 0, refine_applied = 0, refine_infeasible = 0;
   };
   // MILP_LP_CYCLE_EXIT (1, the default since T-0191; =0 restores the loop as before). A dual loop that comes back,
   // bit for bit, to the state it had after an earlier refactorization of its own (the basis, the statuses, the primal and dual
@@ -441,6 +444,20 @@ class DualSimplex {
   static bool cycle_exit_enabled();
   // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
   static void set_cycle_exit(int mode);
+  // MILP_LP_REFINE (T-0206; off by default, 0 is the solver as before): at the final optimality verdict of a solve,
+  // after the existing residual test (primal_residuals_small, relative to each row's terms), one step of iterative
+  // refinement of the basic values: the residual of [A I] x = 0 per row computed exactly (fma products, error-free
+  // sums), dx_B = B^-1 r on the current factorization, and x_B += dx_B when that lowers the objective by more than
+  // kRefineTol relative (c_B^T dx_B = -y^T r: the objective error the values carry). A refined point that leaves a
+  // bound goes back to the dual simplex like any primal infeasible verdict. T-0206: lp1937 (scaled_tight_row 1430001
+  // #1937's LP), basic values from the loop's updates put aj2 at 4.47e-6 instead of 0 (a residual of 4.3e-7 in a
+  // row whose terms are 4.8e9: within the test), which through r0 took 3.2e-3 from av2 (cost -5093), and the LP
+  // returned -65.75 over its optimum -82.14 (a dual-feasible basis, exact optimum); the safe bound's rounding
+  // allowance there is 569, so it cannot see it. The search closed the root above the MIP optimum.
+  static bool refine_enabled();
+  // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
+  static void set_refine(int mode);
+  static constexpr double kRefineTol = 1e-9;
   static constexpr long long kCycleWatchFrom = 1000;  // iterations of a dual loop before its first sample
   static constexpr long long kCycleConfirm = 100;     // matches at one period before the loop stops
   // Tests only: dual_loop's cycle test (cycle_sample, one watch) over `samples` samples of the solver's current
@@ -546,6 +563,9 @@ class DualSimplex {
   // MILP_LP_RANGE_REPAIR (range_repair_enabled): solve()'s repair of an Optimal result above its safe bound
   // or of an unverified infeasibility proof; returns the solve's status (st if not repaired, state restored).
   LpStatus range_repair(const LpOptions& opt, LpStatus st);
+  // MILP_LP_REFINE (refine_enabled): one refinement step of the basic values; true when they were changed.
+  bool refine_primal();
+  std::vector<double> ref_s_, ref_c_;  // refine_primal's row sums and their error terms (then r and dx_B)
   // MILP_LP_RANGE_REPAIR=2: whether the clean-up's first pricing pass (primal_loop's, with the thresholds
   // range_repair sets: reduced cost times range above g) finds a variable to enter.
   bool range_candidate(double dtol, double g) const;

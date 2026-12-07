@@ -1897,7 +1897,15 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
   auto verify = [&](SolveResult& r) {
     const double worst = rel_violation(r.x);
     r.objective = model.objective_value(r.x);
-    if (!(worst <= 1.5e-6) || !std::isfinite(r.objective)) {
+    // MILP_INC_FINITE (T-0203): nor a value beyond 1e30 or an objective not finite (a point on an improving ray, e.g.
+    // at DBL_MAX: no optimum). The objective's magnitude is the search's test (it knows the direction and the bounds).
+    if (incumbent_finite_check() && beyond_incumbent_limits(r.x, r.objective, false)) {
+      log.log(1, "ERROR: the solution's objective %.10g or a value is beyond %.0e (MILP_INC_FINITE); discarded\n",
+              r.objective, kIncumbentLimit);
+      r.has_solution = false;
+      r.x.clear();
+      r.status = Status::NumericalError;
+    } else if (!(worst <= 1.5e-6) || !std::isfinite(r.objective)) {
       // The products' tolerances added up in some row.
       log.log(1, "ERROR: the solution violates a row of the model by %.2e (relative to the row's terms); discarded\n", worst);
       r.has_solution = false;

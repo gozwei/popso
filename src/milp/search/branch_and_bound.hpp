@@ -232,6 +232,33 @@ long long pool_evidence_limit(long long base_iters, long long node_iters, bool s
 // (infeasible, or the cutoff reached), -1 nothing (stopped early: iteration or time limit, numerical trouble).
 int pool_evidence_outcome(LpStatus st, double objective, double cutoff);
 
+// MILP_INC_FINITE (T-0203; default 1, on; 0 restores the old behaviour; read at each call, so tests can set it):
+// the search takes no incumbent, and the nonconvex solve's final check (solver.cpp, verify) keeps no solution,
+// which has a value that is not finite or at the readers' infinity for bounds (1e30) or beyond, or whose objective
+// is not finite; the search also refuses an objective that improves beyond -kIncumbentLimit (minimization) when
+// the columns' bounds do not bound the objective (a cost on a column whose bound is open in the improving
+// direction, whatever MILP_TRIVIAL_BOUND says). Nonconvex
+// models with open bounds follow an improving ray by spatial branching, and the 'products' heuristic took its
+// points at any magnitude: +-DBL_MAX counts as finite, so an incumbent there emptied the tree and an unbounded model
+// answered OPTIMAL 1.797693134e+308 (nc_fuzz seed 9503 --open-bounds: nc160, and nc47 with MILP_INT_SLACK=2); a
+// point at 5.99e307 that met the lifted rows only within MILP_INT_SLACK=3's allowance (which grows with sum |a x|)
+// replaced a bounded model's optimum 8, and the final check then discarded it (nc49: NUMERIC, no point).
+// A refused node LP point still closes its node, so its objective keeps limiting the bound: the search then
+// answers neither OPTIMAL above it nor INFEASIBLE (NUMERIC; a model whose solutions all lie beyond the limit in an
+// open improving direction). Worse objectives beyond 1e30, and any objective the bounds limit, are taken as before
+// (review of T-0203: covering MILPs with costs of 1e29 answered INFEASIBLE when every objective beyond 1e30 was
+// refused). On by evidence: the 240 set deterministic, off against on, no pair changed (94/94 solved; 228 runs
+// identical in nodes, LP iterations and work, no objective or bound beyond 2e9: the refusals there could only have
+// been of values, and none moved a run);
+// the search fuzz (3 seeds x MILP_LMIP default/0) the same failures; nc_fuzz (4 seeds x 200) no mismatch, no
+// OPTIMAL beyond 1e30, NUMERIC 11 -> 1.
+inline constexpr double kIncumbentLimit = 1e30;
+bool incumbent_finite_check();
+// Whether the point x with the (minimization) objective obj is beyond those limits (whatever the switch): a value
+// not finite or at kIncumbentLimit or beyond, an objective not finite, or, when open_objective (nothing bounds the
+// objective from below), an objective below -kIncumbentLimit.
+bool beyond_incumbent_limits(const std::vector<double>& x, double obj, bool open_objective);
+
 MipResult branch_and_bound(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
                            const SearchOptions& opts = {});
 

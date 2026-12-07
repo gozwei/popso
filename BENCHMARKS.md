@@ -227,7 +227,9 @@ This run (popso v0.15.0) used a second machine:
   v0.15.1 (0.997, 90% interval 0.989-1.006) and solved 289 of 720 runs against 292. v0.16.0 (more such fixes),
   over seeds 1, 2 and 3, solved 97, 94 and 92 against v0.15.2's 100, 94 and 93 (283 of 720 runs against 287,
   within noise), shifted geometric mean 46.7 s against 47.0 s: the same time (0.995, 90% interval 0.985-1.004),
-  no wrong answer.
+  no wrong answer. v0.16.1 (two more such fixes) runs the same search as v0.16.0 on the 240 models
+  (deterministic: 223 runs identical, the other 17 unsolved at the time or memory limit in both), so v0.16.0's
+  numbers stand for it.
 
 ![MIPLIB 2017 benchmark set: instances solved vs. time](docs/miplib_benchmark.svg)
 

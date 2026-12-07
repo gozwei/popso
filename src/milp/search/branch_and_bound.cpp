@@ -617,6 +617,12 @@ class Search : public BasisOwner {
       }
       trivial_lb_ = b;
     }
+    // MILP_INC_FINITE: whether a column's open bound leaves the objective unbounded below (whatever
+    // MILP_TRIVIAL_BOUND says).
+    for (Index j = 0; j < p.num_cols() && !obj_open_; ++j) {
+      const double c = p.cost[j];
+      obj_open_ = (c > 0.0 && !(p.col_lb[j] > -kInf)) || (c < 0.0 && !(p.col_ub[j] < kInf));
+    }
   }
   MipResult run();
   void load_debug_solution() {
@@ -1126,6 +1132,29 @@ class Search : public BasisOwner {
   // search fuzz identical; T-0123's r7 -1 on x86-64 as on arm64 (=2: 0).
   const int int_slack_ = static_cast<int>(knob("MILP_INT_SLACK", 3));
   const double slack_k_ = knob("MILP_INT_SLACK_K", 2.0);
+  // MILP_INC_FINITE (T-0203, branch_and_bound.hpp): no incumbent beyond kIncumbentLimit or not finite, from any
+  // source (the workers' try_incumbent, accept_incumbent); the points so refused that would have been taken, those
+  // of them that were node LP points, and the least objective of the latter: such a point still closes its node
+  // (integral_point_closes and the all-integers-fixed re-solves), so the subtree's bound lives on there (finish,
+  // the bound reported to on_incumbent). A refused heuristic point closes nothing.
+  const bool inc_finite_ = incumbent_finite_check();
+  std::atomic<long long> inc_refused_{0};
+  std::atomic<long long> inc_refused_lp_{0};
+  std::atomic<double> refused_lp_bound_{kInf};
+  bool obj_open_ = false;  // a cost on a column whose bound is open in the improving direction (the constructor)
+  // Refuses (and counts) the point if the switch is on and it is beyond the limits; obj is p_'s without the offset.
+  bool refuse_beyond_limits(const std::vector<double>& x, double obj, const char* source) {
+    if (!inc_finite_ || !beyond_incumbent_limits(x, obj, obj_open_)) return false;
+    ++inc_refused_;
+    if (source && std::strcmp(source, "LP") == 0) {
+      ++inc_refused_lp_;
+      const double b = std::isnan(obj) ? -kInf : obj;
+      double cur = refused_lp_bound_.load();
+      while (b < cur && !refused_lp_bound_.compare_exchange_weak(cur, b)) {
+      }
+    }
+    return true;
+  }
   mutable std::atomic<long long> slack_resolved_{0};  // MILP_INT_SLACK=2: points taken within the rows' rounding error
   mutable std::atomic<long long> slack_refused_{0};  // MILP_INT_SLACK: points refused (verified_point)
   std::atomic<long long> slack_branches_{0};          // MILP_INT_SLACK: branchings on such a point's column
@@ -2594,6 +2623,7 @@ bool Search::try_incumbent(Worker& w, const std::vector<double>& x_in, const cha
   const double below = std::min(w.incumbent, external_cutoff_);
   if (!verified_point(x_in, x, &obj, below, below)) return false;
   if (obj >= w.incumbent || obj >= external_cutoff_) return false;
+  if (refuse_beyond_limits(x, obj, source)) return false;
   w.incumbent = obj;
   w.cutoff = std::min(w.cutoff, prune_threshold(obj));
   w.inc_x = x;
@@ -2624,6 +2654,7 @@ bool Search::try_incumbent(const std::vector<double>& x_in, const char* source) 
       std::lock_guard<std::mutex> lk(stop_mu_);
       plb = std::min(plb, lost_bound_);
     }
+    plb = std::min(plb, refused_lp_bound_.load());  // nodes closed by a refused point (MILP_INC_FINITE)
     const double rb = root_bound_.load();
     const double lb = std::max(is_finite(plb) ? std::max(plb, rb) : rb, trivial_lb_);
     opts_.on_incumbent(reported, std::min(lb, obj) + p_.offset);
@@ -2635,6 +2666,7 @@ bool Search::try_incumbent(const std::vector<double>& x_in, const char* source) 
 
 bool Search::accept_incumbent(std::vector<double>& x, double obj, const char* source) {
   if (obj >= incumbent_.load() || obj >= external_cutoff_) return false;
+  if (refuse_beyond_limits(x, obj, source)) return false;
   incumbent_.store(obj);
   ++inc_version_;
   cutoff_.store(prune_threshold(obj));
@@ -10365,6 +10397,11 @@ MipResult Search::run() {
     // MILP_LP_CYCLE_EXIT (on by default since T-0191; =0: never counted, no line).
     const long long ce = ck.cycle_exits - checks0_.cycle_exits;
     if (ce > 0) log_.log(2, "LP cycles stopped (MILP_LP_CYCLE_EXIT): %lld dual loops back at a state 100 times\n", ce);
+    // MILP_LP_REFINE (T-0206, off by default: never counted, no line).
+    const long long rc = ck.refine_checked - checks0_.refine_checked;
+    if (rc > 0)
+      log_.log(2, "LP values refined (MILP_LP_REFINE): %lld of %lld optimal verdicts, %lld of them then infeasible\n",
+               ck.refine_applied - checks0_.refine_applied, rc, ck.refine_infeasible - checks0_.refine_infeasible);
   }
   fj_finish();
   report_progress();
@@ -10409,6 +10446,15 @@ MipResult Search::run() {
   // closed never reached the pool, so the bound is the root's, not the incumbent (QCQP fuzz case: -19.17998 reported
   // as its own bound, the optimum -19.18046 lay within the 1e-4 gap below it).
   if (solved_.load()) lb = std::min(lb, floor_lb);
+  // Here, not with the tree's statistics: a search that ends at the root refuses points too.
+  if (inc_refused_.load() > 0) {
+    log_.log(1, "Incumbents refused beyond %.0e or not finite (MILP_INC_FINITE): %lld, %lld of them node LP points\n",
+             kIncumbentLimit, inc_refused_.load(), inc_refused_lp_.load());
+    if (inc_refused_lp_.load() > 0) {
+      log_.log(1, "  their nodes closed: the bound goes no further than %.10g (no OPTIMAL short of it, no INFEASIBLE)\n",
+               p_.display_sense * (refused_lp_bound_.load() + p_.offset));
+    }
+  }
   if (root_unbounded_) {
     res.status = res.has_solution ? Status::Unbounded : Status::InfeasibleOrUnbounded;
     if (res.has_solution) final_polish(res, inc, -kInf);
@@ -10428,8 +10474,9 @@ MipResult Search::run() {
     res.status = res.has_solution ? Status::Optimal : Status::Infeasible;
     if (!res.has_solution) lb = kInf;
   }
-  // The trivial bound and the root LP bound hold in dropped subtrees too.
-  if (const double lost = std::max(lost_bound_, floor_lb); lost < lb) {
+  // The trivial bound and the root LP bound hold in dropped subtrees too. Nodes closed by a refused point
+  // (MILP_INC_FINITE) count as dropped: no OPTIMAL above the point, no INFEASIBLE (NUMERIC).
+  if (const double lost = std::max(std::min(lost_bound_, refused_lp_bound_.load()), floor_lb); lost < lb) {
     lb = lost;
     if (res.status == Status::Optimal && !gap_closed(lb)) res.status = Status::NumericalError;
     if (res.status == Status::Infeasible) res.status = Status::NumericalError;
@@ -10469,6 +10516,17 @@ int pool_evidence_outcome(LpStatus st, double objective, double cutoff) {
   if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) return 0;
   if (st != LpStatus::Optimal) return -1;
   return objective < cutoff ? 1 : 0;
+}
+
+bool incumbent_finite_check() { return knob("MILP_INC_FINITE", 1) > 0; }
+
+bool beyond_incumbent_limits(const std::vector<double>& x, double obj, bool open_objective) {
+  if (!std::isfinite(obj)) return true;  // NaN and +-inf
+  if (open_objective && obj < -kIncumbentLimit) return true;
+  for (const double v : x) {
+    if (!(std::abs(v) < kIncumbentLimit)) return true;
+  }
+  return false;
 }
 
 RestartDecision root_restart_decision(const SearchOptions& o, bool deterministic, Index ints, Index newly_fixed,

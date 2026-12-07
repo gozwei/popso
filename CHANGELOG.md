@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+## v0.16.1 — 2026-12-07
+
+A release of two correctness fixes, for two wrong answers with default settings that v0.16.0 named as known issues
+and that are older than it. Presolve could answer INFEASIBLE on a feasible model with very large coefficients. A
+nonconvex quadratic model with variables that have no bound could be answered OPTIMAL with the objective 1.8e308,
+or lose a solution it had found. Upgrading is recommended.
+
+**Cost.** None measured: in deterministic runs of the 240 models of the MIPLIB 2017 benchmark set against
+v0.16.0, no model's search changed. 223 ran identically (the same nodes, LP iterations and answer); the other
+17 stop at the time or memory limit unsolved in both versions, where the stopping point depends on timing.
+
+**Known issues**, all on models with very large numbers unless said otherwise:
+- A feasible model can still be reported INFEASIBLE, or the optimum lost, when a cut is derived from an equation
+  that integer points meet only within the feasibility tolerance (1e-6), for example an equation with data of about
+  1e9. `MILP_CUT_ROWTOL=1` (off by default) derives the cuts as if such rows were widened by the tolerance and cures
+  the known cases, at about 4% more time on the MIPLIB 2017 benchmark set.
+- The implied-bound cuts, and the variable bounds that c-MIR cuts and flow covers substitute, come from a
+  difference of numbers as large as 2e9 divided by a coefficient as small as 1e-8; its rounding can move such a
+  bound a few units past the optimum (no wrong answer of this kind is known). `MILP_IMPLBD_MARGIN=1` (off by
+  default) relaxes them by the rounding error; it slows some models.
+- The LP can still stop above its optimum, and the search lose the optimum, when the range of a variable with no
+  bound on one side follows only from several constraints together: on constructed models only, none found in the
+  MIPLIB 2017 benchmark set or the search fuzz tests. `MILP_LP_IMPLIED_PROP=1` (off by default) cures the known
+  cases.
+- The LP can stop above its optimum through rounding at values near 1e9: its updated values can carry an error
+  that passes its checks, relative to rows with terms of about 1e9, and through a large coefficient moves the
+  objective by whole units; the search can then lose the optimum (a generated model of the scaled fuzz tests, wrong
+  in v0.15.2 and v0.16.0 too). `MILP_LP_REFINE=1` (off by default) refines the LP's values with an exact residual
+  at its final verdict and cures the known cases.
+- A solve can end without an answer (NUMERIC): when no solution passes the final 1e-6 check because of rounding
+  errors at large magnitudes, or when a proof of infeasibility does not verify (at times with the optimum as the
+  solution). A model that refuses very many such points can run to the time limit. This is rare.
+- Nonconvex quadratic models with variables that have no bound (any magnitudes): an unbounded model is mostly
+  still not recognised as UNBOUNDED: the solve runs to its time limit with a finite point whose objective is below
+  1e30. Of 600 random such models, 71 are unbounded: 61 ran to the time limit (objectives up to 9.9e29), 8 were
+  reported UNBOUNDED and 2 INF_OR_UNBD. Read such an objective as unbounded, or give such variables
+  bounds. A few such models end without an answer (NUMERIC: 1 of the 600; on 400 of them v0.16.0 had 11; its
+  solution misses a constraint by slightly more than the 1e-6 tolerance).
+- Presolve can still move a point of such a model across the 1e-6 tolerance: the presolved model's optimum can
+  then be one integer unit off, or lose the optimum. The final check usually catches the latter and solves the
+  model again without presolve, but a few generated models ended with a worse value or INFEASIBLE.
+- `--deterministic` repeats its results on one platform, but the search path, and on models with very large
+  numbers the answer, can differ between macOS on Apple silicon and Linux x86-64 builds.
+
+**Changes in this release:**
+
 - **Fixed: presolve could declare a model infeasible although it has solutions, when an integer variable has a
   very large coefficient in a constraint** (default settings; `MILP_DUALBD_ROWEPS=0` restores the old behaviour).
   Presolve caps an integer variable whose cost pulls it down at the smallest value its constraints need, rounded
@@ -12,6 +58,25 @@
   constraint's own units. In the presolve fuzz tests on three new seeds (29 tests, 12000 models each), 2 models
   that were wrongly declared infeasible are now solved right, and no answer that was right changed. No cost: on
   the 240 models of the MIPLIB 2017 benchmark set the presolved models are all unchanged (92 of them use this step).
+- **Fixed: a nonconvex quadratic model with variables that have no bound could be reported OPTIMAL with the
+  objective 1.8e308, or end without an answer (NUMERIC) although it has a finite optimum** (default settings;
+  `MILP_INC_FINITE=0` restores the old behaviour; a known issue of v0.16.0). On such models the search can follow
+  a variable with no bound to astronomically large values, and it took solutions there: one at 1.8e308 (the largest
+  number a double holds, which still counts as finite) ended the search and was reported as the optimum of a model
+  that is unbounded, and on a model with the optimum 8 a solution at 6e307, which met the constraints only within
+  the allowance for rounding errors at that size, replaced the solution 8 and was then refused by the final check.
+  The search now takes no solution with a value that is not finite or at 1e30 or beyond, nor one whose objective
+  is not finite or improves beyond 1e30 (below -1e30 when minimizing, above 1e30 when maximizing) while a variable
+  with a cost has no bound in the improving direction; no answer carries such a solution. Other objectives beyond
+  1e30 are taken as before: one that the variables' bounds limit, or one beyond 1e30 on the worse side (a covering
+  model with costs of 1e29 answers OPTIMAL 1.1e31, as with `MILP_INC_FINITE=0`). Where the search refuses a node's
+  own solution, it answers neither OPTIMAL nor INFEASIBLE: a model whose optimum lies beyond 1e30 along a variable
+  with no bound may end NUMERIC, and the log counts the refused solutions. On 400 random such models (two
+  seeds) the wrong OPTIMAL (1 model) is gone, the models that ended NUMERIC fall from 11 to 1, and no answer that
+  was right changed; on 400 random nonconvex models with bounds nothing changed. No cost: on the 240 models of the
+  MIPLIB 2017 benchmark set no solve changed (deterministic mode), and the search fuzz tests give the same results.
+  An unbounded nonconvex model is still not recognised as UNBOUNDED: the solve runs to its time limit, now with a
+  solution whose objective is below 1e30.
 - **New switch, off by default: `MILP_LP_IMPLIED_PROP=1`.** When a variable with no bound on one side has a reduced
   cost inside the tolerance, the LP measures how far it could move by the bound that its constraints imply. Until
   now only a bound from a single constraint was found; when the range follows only from several constraints
@@ -22,12 +87,17 @@
   (1.7 million LP solves) it changes no LP by more than the tolerance, and in the search fuzz tests (18 million LP
   solves) the case does not occur, while the propagation costs time where it runs (8 s of a 35 s root on
   neos-2746589-doon).
-
-**Known issues** (changed since v0.16.0):
-- The LP can still stop above its optimum, and the search lose the optimum, when the range of a variable with no
-  bound on one side follows only from several constraints together: on constructed models only, none found in the
-  MIPLIB 2017 benchmark set or the search fuzz tests. `MILP_LP_IMPLIED_PROP=1` (off by default) cures the known
-  cases.
+- **Known issue (still open): a feasible model can be reported INFEASIBLE, or a worse solution returned, when a
+  cut is derived from an equation that integer points meet only within the feasibility tolerance (1e-6)**
+  (v0.15.2's first known issue, its cut half). Gomory and c-MIR cuts from such a row can remove every integer
+  point that satisfies it only within the tolerance. `MILP_CUT_ROWTOL=1` (off by default) builds every cut to
+  stay valid for all points that the source rows' tolerances admit, and fixes such cases: in the search fuzz
+  (presolve off, six seeds of 12000 models in 7 families, with and without `MILP_LMIP=0`), the Gomory, c-MIR,
+  cover and clique cuts that removed the known optimum go from 34 to 2, and the wrong answers from 166 to 148.
+  It stays off because it costs time: on the MIPLIB 2017 benchmark set (102 models, three seeds, 120 s,
+  4 threads), the time is 1.037 [1.003, 1.079] and 281 runs are solved against 286 (neos-3402294-bobin 21 s
+  against the time limit, nw04 1.5 times slower; swath3 a third faster). No wrong answer was seen with either
+  setting there. (T-0178, T-0194)
 
 ## v0.16.0 — 2026-12-07
 

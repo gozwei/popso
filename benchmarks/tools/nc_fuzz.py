@@ -4,11 +4,14 @@ statuses and objectives must agree (relative 1e-4 by default, popso run with --g
 
     .venv/bin/python benchmarks/tools/nc_fuzz.py [--n 200] [--seed 1] [--popso build/popso]
                                                 [--popso-args "--gap 1e-6"] [--tol 1e-4] [--open-bounds] [--out DIR]
+                                                [--cases]
 
 2-6 bounded columns (continuous / integer / binary), a linear objective with indefinite quadratic terms in two
 thirds of the cases, 0-3 quadratic rows with random terms and sides (<=, >=, both, equality), 0-3 linear rows. A
 case counts as a mismatch when one solver proves optimality and the other reports another optimum or infeasibility;
-cases SCIP does not finish in its time limit are skipped. Exit status 1 on any mismatch.
+cases SCIP does not finish in its time limit are skipped. Exit status 1 on any mismatch. --cases prints a line per
+case, "case <k> popso <status> <objective> scip <status> <objective>" ("case <k> scip rejects" when SCIP cannot read
+the model, which popso then does not solve), so that two runs compare model by model.
 """
 
 from __future__ import annotations
@@ -91,6 +94,7 @@ def main(argv=None):
     ap.add_argument("--tol", type=float, default=1e-4)
     ap.add_argument("--open-bounds", action="store_true", help="some columns with one bound or none")
     ap.add_argument("--out", help="directory for the models (default: a temporary one)")
+    ap.add_argument("--cases", action="store_true", help="a line per case: popso's and SCIP's status and objective")
     args = ap.parse_args(argv)
     out = args.out or tempfile.mkdtemp(prefix="nc_fuzz_")
     os.makedirs(out, exist_ok=True)
@@ -109,10 +113,15 @@ def main(argv=None):
             m.optimize()
         except Exception:  # SCIP rejects the model (e.g. "error in input data" on an unbounded product)
             skipped += 1
+            if args.cases:
+                print(f"case {k} scip rejects", flush=True)
             continue
         st = m.getStatus()
         pst, pob = popso_result(args.popso, args.popso_args.split(), path)
         tally[pst] = tally.get(pst, 0) + 1
+        if args.cases:
+            sob = m.getObjVal() if m.getNSols() > 0 else None
+            print(f"case {k} popso {pst} {pob} scip {st} {sob}", flush=True)
         if st == "optimal" and abs(m.getObjVal()) >= 1e9:
             # SCIP's "optimal" at its infinity (1e20), or at the 1e10 it gives a free column of a nonlinear row
             # (the generated coefficients are single digits: such a value means an unbounded model).

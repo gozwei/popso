@@ -197,6 +197,9 @@ std::atomic<int> g_lagr_override{-1};
 // MILP_LP_CYCLE_EXIT (CheckCounts::cycle_exits) and its test override (-1: the environment).
 std::atomic<long long> g_cycle_exits{0};
 std::atomic<int> g_cycle_override{-1};
+// MILP_LP_REFINE (CheckCounts::refine_*) and its test override (-1: the environment).
+std::atomic<long long> g_refine_checked{0}, g_refine_applied{0}, g_refine_infeasible{0};
+std::atomic<int> g_refine_override{-1};
 constexpr char kUnverifiedProof[] = "unverified infeasibility proof";
 }  // namespace
 
@@ -218,6 +221,14 @@ bool DualSimplex::cycle_exit_enabled() {
 }
 
 void DualSimplex::set_cycle_exit(int mode) { g_cycle_override.store(mode, std::memory_order_relaxed); }
+
+bool DualSimplex::refine_enabled() {
+  static const bool env = lp_knob("MILP_LP_REFINE", 0.0) != 0.0;
+  const int o = g_refine_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void DualSimplex::set_refine(int mode) { g_refine_override.store(mode, std::memory_order_relaxed); }
 
 namespace {
 
@@ -1074,6 +1085,60 @@ bool DualSimplex::primal_residuals_small() {
   return ok;
 }
 
+bool DualSimplex::refine_primal() {
+  g_refine_checked.fetch_add(1, std::memory_order_relaxed);
+  // The residual r = -[A I] x per row: each product exact (its rounding error from an fma), every addition
+  // error-free (Sum2's two-sum) with the errors summed aside, so r_i is the exact residual up to the compensated
+  // sum's second-order term, however much its terms cancel.
+  ref_s_.assign(m_, 0.0);
+  ref_c_.assign(m_, 0.0);
+  double* s = ref_s_.data();
+  double* c = ref_c_.data();
+  auto add = [s, c](Index i, double t) {
+    const double a = s[i] + t;
+    const double bb = a - s[i];
+    c[i] += (s[i] - (a - bb)) + (t - bb);
+    s[i] = a;
+  };
+  for (Index j = 0; j < n_; ++j) {
+    const double v = x_[j];
+    if (v == 0.0) continue;
+    for (Index p = A_.begin(j); p < A_.end(j); ++p) {
+      const double a = A_.value[p];
+      const double pr = a * v;
+      const Index i = A_.index[p];
+      add(i, pr);
+      c[i] += std::fma(a, v, -pr);
+    }
+  }
+  bool any = false;
+  for (Index i = 0; i < m_; ++i) {
+    add(i, x_[n_ + i]);
+    s[i] = -(s[i] + c[i]);
+    any = any || s[i] != 0.0;
+  }
+  if (!any) return false;
+  // dx_B = B^-1 r on the current factorization; its objective move c_B^T dx_B is -y^T r, the objective error the
+  // values carry. Taken only when it lowers the objective beyond kRefineTol: then the objective was above that of
+  // the basis (an invalid bound where the basis is dual feasible); elsewhere the values stay as they were.
+  lu_.ftran(ref_s_);
+  double dz = 0.0;
+  for (Index p = 0; p < m_; ++p) dz += cost_[basic_[p]] * s[p];
+  const double z = objective() + obj_offset_;
+  if (!(dz < -kRefineTol * std::max(1.0, std::abs(z)))) return false;
+  for (Index p = 0; p < m_; ++p) x_[basic_[p]] += s[p];
+  infeas_dirty_ = true;
+  cut_obj_ok_ = false;
+  g_refine_applied.fetch_add(1, std::memory_order_relaxed);
+  if (lptrace::on()) [[unlikely]] {
+    lptrace::Seq h;
+    h.add_doubles(x_.data(), x_.size());
+    lptrace::line("rf n=%lld dz=%016llx x=%016llx", total_iterations_,
+                  static_cast<unsigned long long>(std::bit_cast<uint64_t>(dz)), static_cast<unsigned long long>(h.h));
+  }
+  return true;
+}
+
 Index DualSimplex::count_dual_infeasibilities(bool flip_boxed, bool unscaled) {
   Index count = 0, any = 0, scaled = 0;
   bool flipped = false;
@@ -1781,6 +1846,9 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.lagr_terms = g_lagr_terms.load(std::memory_order_relaxed);
   c.lagr_none = g_lagr_none.load(std::memory_order_relaxed);
   c.cycle_exits = g_cycle_exits.load(std::memory_order_relaxed);
+  c.refine_checked = g_refine_checked.load(std::memory_order_relaxed);
+  c.refine_applied = g_refine_applied.load(std::memory_order_relaxed);
+  c.refine_infeasible = g_refine_infeasible.load(std::memory_order_relaxed);
   return c;
 }
 
@@ -2604,11 +2672,15 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
         if (trace) std::fprintf(stderr, "LPTRACE round %d: dual infeasible after recompute (fresh %d ok %d)\n", round, (int)fresh, (int)ok);
         continue;
       }
+      // MILP_LP_REFINE (T-0206): the residual test above is relative to each row's terms, so it passes values whose
+      // objective is still off (refine_primal); one step of refinement measures that and removes it.
+      const bool refined = refine_enabled() && refine_primal();
       bool primal_ok = true;
       for (Index p = 0; p < m_ && primal_ok; ++p) {
         const Index j = basic_[p];
         primal_ok = x_[j] >= lb_[j] - opt.tol.primal_feas * ftol_[j] && x_[j] <= ub_[j] + opt.tol.primal_feas * ftol_[j];
       }
+      if (refined && !primal_ok) g_refine_infeasible.fetch_add(1, std::memory_order_relaxed);
       if (primal_ok) {
         values_ok_ = true;
         return LpStatus::Optimal;
