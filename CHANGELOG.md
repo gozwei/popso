@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- **Fixed: presolve could declare a model infeasible although it has solutions, when an integer variable has a
+  very large coefficient in a constraint** (default settings; `MILP_DUALBD_ROWEPS=0` restores the old behaviour).
+  Presolve caps an integer variable whose cost pulls it down at the smallest value its constraints need, rounded
+  up to an integer after allowing 1e-9 for rounding error. That 1e-9 was counted in the variable's units, so
+  through a coefficient of 1.8e6 it let a constraint fall short by 1.8e-3, far beyond the feasibility tolerance:
+  on the model where this was found, a need of 9.3e-10 was rounded down to 0, the variable was fixed at 0, and
+  the model was declared infeasible (seen with v0.15.2 and v0.16.0). The allowance is now at most 1e-9 in each
+  constraint's own units. In the presolve fuzz tests on three new seeds (29 tests, 12000 models each), 2 models
+  that were wrongly declared infeasible are now solved right, and no answer that was right changed. No cost: on
+  the 240 models of the MIPLIB 2017 benchmark set the presolved models are all unchanged (92 of them use this step).
+- **New switch, off by default: `MILP_LP_IMPLIED_PROP=1`.** When a variable with no bound on one side has a reduced
+  cost inside the tolerance, the LP measures how far it could move by the bound that its constraints imply. Until
+  now only a bound from a single constraint was found; when the range follows only from several constraints
+  together, the variable counted as moving one unit, and the LP could stop above its optimum. The switch finds such
+  bounds by propagating bounds through all constraints and cures the two constructed models where this was seen
+  (with presolve, which removes such a variable there, they were already right). It stays off because the case was
+  not found anywhere else: in the root LPs of the 240 models of the MIPLIB 2017 benchmark set and 119 test models
+  (1.7 million LP solves) it changes no LP by more than the tolerance, and in the search fuzz tests (18 million LP
+  solves) the case does not occur, while the propagation costs time where it runs (8 s of a 35 s root on
+  neos-2746589-doon).
+
+**Known issues** (changed since v0.16.0):
+- The LP can still stop above its optimum, and the search lose the optimum, when the range of a variable with no
+  bound on one side follows only from several constraints together: on constructed models only, none found in the
+  MIPLIB 2017 benchmark set or the search fuzz tests. `MILP_LP_IMPLIED_PROP=1` (off by default) cures the known
+  cases.
+
 ## v0.16.0 — 2026-12-07
 
 A release of correctness fixes: more wrong answers and hangs with default settings on models whose coefficients,

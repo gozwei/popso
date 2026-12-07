@@ -1260,6 +1260,10 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // Probing's slack given back: opt-in, every iteration with MILP_PROBE_EXACT_SLACK=1; else in cases 1 and 3 of
   // every 5 (both settings among the cases 0..3 that the directed tests run, and among every fourth case).
   opt.probe_exact_slack = exact_slack_env() || it % 5 == 1 || it % 5 == 3;
+  // Dual bound's rounding allowance in row units: MILP_DUALBD_ROWEPS=0 / 1 sets it in every case; else on in cases
+  // 2 and 3 of every 4 (both settings among the cases 0..3 and with either substitution_bounded).
+  static const int dualbd_env = [] { const char* v = std::getenv("MILP_DUALBD_ROWEPS"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.dual_bound_row_eps = dualbd_env >= 0 ? dualbd_env != 0 : (it / 2) % 2 == 1;
   return opt;
 }
 
@@ -2691,6 +2695,115 @@ TEST(presolve_dual_bound_integer_rounds_outward) {
                                     " UP BND  z  1\n"
                                     "ENDATA\n"),
                     120.000001, "dualbound1");
+}
+
+TEST(presolve_dual_bound_integer_allowance_in_row_units) {
+  // The rounding allowance of an integer column's dual bound in the binding row's units (PresolveOptions::
+  // dual_bound_row_eps, MILP_DUALBD_ROWEPS; T-0205). scaled_lifting 1430003 #4516 (max, optimum 10.8536904629):
+  // after the aggregation through link6, link5 is -1.7668e6 b11 <= -0.00164 with b7 = 1, b11's cost locks it
+  // downwards and w = 9.29e-10; ceil(w - 1e-9) = 0 fixed b11 = 0, short by 1.6e-3 in link5, and the empty row
+  // made the model INFEASIBLE (v0.15.2 and v0.16.0, default settings). In row units the allowance is 5.7e-16: ub 1.
+  const Model m = read_mps_string("NAME case4516\n"
+                                  "OBJSENSE\n"
+                                  "    MAX\n"
+                                  "ROWS\n"
+                                  " N  OBJ\n"
+                                  " L  r0\n"
+                                  " L  r1\n"
+                                  " L  r2\n"
+                                  " L  r3\n"
+                                  " L  link4\n"
+                                  " L  link5\n"
+                                  " E  link6\n"
+                                  "COLUMNS\n"
+                                  "    MARKER0  'MARKER'  'INTORG'\n"
+                                  "    b11  OBJ  3\n"
+                                  "    b11  link6  5383.704530755317\n"
+                                  "    b10  OBJ  2\n"
+                                  "    b9  OBJ  3\n"
+                                  "    b8  OBJ  4\n"
+                                  "    b7  OBJ  -5\n"
+                                  "    b7  link5  -1941983.9531482337\n"
+                                  "    b6  OBJ  -5\n"
+                                  "    b6  r3  4488.434123119489\n"
+                                  "    b5  r1  1\n"
+                                  "    b5  r2  -3002.484268664247\n"
+                                  "    b4  OBJ  -3\n"
+                                  "    b3  OBJ  -2\n"
+                                  "    b3  r1  1\n"
+                                  "    b3  r3  4488.434123119489\n"
+                                  "    b3  link4  -12.69663526904844\n"
+                                  "    b2  OBJ  1\n"
+                                  "    b2  r0  8\n"
+                                  "    b1  OBJ  -2\n"
+                                  "    MARKER1  'MARKER'  'INTEND'\n"
+                                  "    o3  OBJ  0.012448608474962389\n"
+                                  "    o3  link4  0.012448608474962389\n"
+                                  "    o3  link5  2167.691589265004\n"
+                                  "    o3  link6  6.60532084137965\n"
+                                  "    o2  OBJ  -0.02621135546319161\n"
+                                  "    o2  r0  0.07863406638957483\n"
+                                  "    o2  r2  6.0537832645076515\n"
+                                  "    MARKER2  'MARKER'  'INTORG'\n"
+                                  "    o1  OBJ  -1\n"
+                                  "    MARKER3  'MARKER'  'INTEND'\n"
+                                  "RHS\n"
+                                  "    RHS  OBJ  12002.590050366269\n"
+                                  "    RHS  r0  15\n"
+                                  "    RHS  r1  1\n"
+                                  "    RHS  r3  4488.434123119489\n"
+                                  "    RHS  link4  11472.89341509722\n"
+                                  "    RHS  link5  1998058016.0452106\n"
+                                  "    RHS  link6  6094336.366013493\n"
+                                  "BOUNDS\n"
+                                  " BV BND  b11\n"
+                                  " BV BND  b10\n"
+                                  " BV BND  b9\n"
+                                  " BV BND  b8\n"
+                                  " BV BND  b7\n"
+                                  " BV BND  b6\n"
+                                  " BV BND  b5\n"
+                                  " BV BND  b4\n"
+                                  " BV BND  b3\n"
+                                  " BV BND  b2\n"
+                                  " BV BND  b1\n"
+                                  " LO BND  o3  921435.5221659364\n"
+                                  " UP BND  o3  922640.4761196389\n"
+                                  " UP BND  o2  648.5738604351446\n"
+                                  " LO BND  o1  -532\n"
+                                  " UP BND  o1  -522\n"
+                                  "ENDATA\n");
+  const double opt = 10.8536904629;
+  SolverParams params = fuzz_params();
+  params.deterministic = true;  // as the scaled tests
+  for (const bool on : {false, true}) {
+    PresolveOptions po;
+    po.dual_bound_row_eps = on;
+    MipProblem p;
+    Presolver pre;
+    CHECK(MipProblem::from_model(m, &p));
+    const PresolveStatus ps = pre.run(p, po, kQuiet);
+    if (!on) {
+      // The old rounding (MILP_DUALBD_ROWEPS=0) still cuts the optimum. This documents the case, not a requirement:
+      // a later fix elsewhere in presolve that stops this model reaching it may drop the check.
+      CHECK(ps == PresolveStatus::Infeasible);
+      continue;
+    }
+    CHECK(ps == PresolveStatus::Reduced);
+    const SolveResult b = presolved_solve(m, po, params);
+    CHECK(b.status == Status::Optimal);
+    CHECK_NEAR(b.objective, opt, 1e-6);
+  }
+  CHECK(PresolveOptions{}.dual_bound_row_eps);  // the default
+  // The whole pipeline with default settings (the solver reads PresolveOptions::from_env: the variable unset).
+  const char* had = std::getenv("MILP_DUALBD_ROWEPS");
+  const std::string saved = had ? had : "";
+  set_presolve_env("MILP_DUALBD_ROWEPS", nullptr);
+  params.presolve = true;
+  const SolveResult c = solve(m, params);
+  set_presolve_env("MILP_DUALBD_ROWEPS", had ? saved.c_str() : nullptr);
+  CHECK(c.status == Status::Optimal);
+  CHECK_NEAR(c.objective, opt, 1e-6);
 }
 
 TEST(presolve_dominated_column_absolute_shortfall) {

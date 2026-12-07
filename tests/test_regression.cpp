@@ -642,6 +642,10 @@ TEST(regression_t0135_points_within_the_tolerance) {
 // The cycle is the arithmetic of one platform (macOS arm64). On Linux x86-64 (gcc, gcc with FMA, clang) the model
 // never cycles and both settings end at the node limit with the optimum found and a valid bound (gap 0 asked for):
 // there the test asserts only the answers. lp_cycle_exit_samples (test_lp.cpp) checks the cycle test everywhere.
+// The exit-off solve's time limit does not tell a cycle from a slow build (T-0207: under ASan+UBSan on Linux it
+// stops at 0.5 s without a cycle, and the exit-on solve ends at the node limit with nothing to fire), so it only
+// prints what happened. The exit-on solve decides: where the exit fires, the answer is OPTIMAL; a cycle it missed
+// runs into the 60 s time limit, which no accepted answer has.
 TEST(regression_t0191_dual_loop_cycle) {
   const Model m = read_regression("t0191_near_parallel10186.mps");
   constexpr double kOpt = -17.89733855, kTol = 1e-8 * 17.9;
@@ -667,12 +671,13 @@ TEST(regression_t0191_dual_loop_cycle) {
     const auto t0 = std::chrono::steady_clock::now();
     const SolveResult t = solve(m, params);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    const bool cycles = t.status == Status::TimeLimit;
+    // A cycle, or a build too slow to finish in 0.5 s (sanitizers): not told apart here.
+    const bool stopped = t.status == Status::TimeLimit;
     if (!CHECK(secs < 5.0)) std::printf("  deterministic %d: the time limit of 0.5 s ended the solve after %.2f s\n", det, secs);
-    if (!cycles && !CHECK(right(t, false)))
+    if (!stopped && !CHECK(right(t, false)))
       std::printf("  deterministic %d, exit off: %s %.10g bound %.10g\n", det, to_string(t.status), t.objective, t.bound);
-    // MILP_LP_CYCLE_EXIT (the default unless the environment says otherwise): where the loop cycles it stops, and
-    // the search ends OPTIMAL within its node limit.
+    // MILP_LP_CYCLE_EXIT (the default unless the environment says otherwise): where the loop cycles it stops (the
+    // counter moves), and the search ends OPTIMAL within its node limit; a missed cycle ends at the time limit.
     DualSimplex::set_cycle_exit(-1);
     if (std::getenv("MILP_LP_CYCLE_EXIT") == nullptr) CHECK(DualSimplex::cycle_exit_enabled());
     DualSimplex::set_cycle_exit(1);
@@ -680,12 +685,13 @@ TEST(regression_t0191_dual_loop_cycle) {
     const long long exits = DualSimplex::check_counts().cycle_exits;
     const SolveResult r = solve(m, params);
     const bool fired = DualSimplex::check_counts().cycle_exits > exits;
-    if (cycles) CHECK(fired);
-    if (!CHECK(right(r, cycles)))
-      std::printf("  deterministic %d, exit on (cycle %s, exit %s): %s %.10g bound %.10g\n", det,
-                  cycles ? "reached" : "not reached", fired ? "fired" : "not fired", to_string(r.status), r.objective,
-                  r.bound);
-    if (det == 1 && !cycles) std::printf("  the cycle is not reached on this platform: answers checked only\n");
+    if (!CHECK(right(r, fired)))
+      std::printf("  deterministic %d, exit on (exit %s; exit off %s): %s %.10g bound %.10g\n", det,
+                  fired ? "fired" : "not fired", stopped ? "stopped at 0.5 s" : "ended", to_string(r.status),
+                  r.objective, r.bound);
+    if (det == 1 && !fired)
+      std::printf("  the cycle is not reached on this platform (exit off %s): answers checked only\n",
+                  stopped ? "stopped at 0.5 s" : "ended");
   }
   DualSimplex::set_cycle_exit(-1);
 }

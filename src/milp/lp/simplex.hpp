@@ -272,6 +272,16 @@ class DualSimplex {
   static int implied_range_mode();  // 0, 1 or 2 (the default)
   // Tests: 0 / 1 / 2 override the environment for the whole process, -1 returns to it.
   static void set_implied_range(int mode);
+  // MILP_LP_IMPLIED_PROP (T-0166, off by default): where no single row bounds a column's infinite side (implied_side
+  // infinite), the bound that the rows imply together: bound propagation over all rows from the columns' and rows'
+  // bounds (prop_side), each step widened outward by a bound on its rounding errors, so valid for every point of the
+  // LP's feasible set. implied_side then returns it, and all of MILP_LP_IMPLIED_RANGE's uses see it (move_range, the
+  // safe bound's Lagrangian and the Farkas check, the repair's clean-up). Only while MILP_LP_IMPLIED_RANGE is on.
+  // T-0166's cases: min -f, y - 5 f = 0, z - 1e9 f = 0, f >= 0, y in [0, 1], z free stopped at 0 (optimum -0.2) with
+  // z nonbasic at 0 and d_z = -1e-9 inside the dual tolerance: z <= 2e8 needs both rows (f <= 0.2 from the first).
+  static bool implied_prop_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_implied_prop(int mode);
   // MILP_LP_LAGR_RANGE (T-0180, on by default; 0 restores the shortcut as before): the objective cutoff's Lagrangian
   // (lagrangian_bound) charges a column with |d_j| < 1e-11 (|d_j| + e_j) max(1, |x_j|, its finite bounds), which
   // bounds d_j x_j only where the side d_j's sign points to is finite. With the switch, a column whose sign is
@@ -400,6 +410,9 @@ class DualSimplex {
     // the clean-up's pivots on an entry below the ratio test's floor that an implied bound let block (after an
     // Unbounded verdict in optimal repairs; =2 also implied_block_ in proof repairs).
     long long implied_bounds = 0, implied_terms = 0, implied_pivots = 0;
+    // MILP_LP_IMPLIED_PROP: bound propagations run (one per state of the bounds and rows that needed one), their
+    // rounds, and the finite bounds they gave where no single row bounds the column (implied_side's calls).
+    long long prop_builds = 0, prop_rounds = 0, prop_bounds = 0;
     // MILP_LP_LAGR_RANGE: the cutoff Lagrangians' terms taken at an implied bound, and those Lagrangians made -inf
     // because a column needed one and its rows imply none.
     long long lagr_terms = 0, lagr_none = 0;
@@ -550,7 +563,26 @@ class DualSimplex {
   // largest), the tightest over its rows, widened outward by a bound on the rounding errors of the sums, the
   // subtraction and the division: valid for every point of the LP's feasible set. +-inf if no row bounds it (every
   // row has an infinite side or another column unbounded on the side needed). Costs the lengths of j's rows.
+  // MILP_LP_IMPLIED_PROP: where no row does, prop_side's bound (+-inf if that too is infinite).
   double implied_side(Index j, bool up) const;
+  // The one-row bound alone (implied_side without MILP_LP_IMPLIED_PROP).
+  double row_side(Index j, bool up) const;
+  // MILP_LP_IMPLIED_PROP: the bound on structural j's upper (up) or lower side that bound propagation over all rows
+  // implies (build_prop), +-inf if none. The propagation runs at the first call after the bounds or the rows changed
+  // (prop_ok_ false: load, set_col_bounds, set_row_bounds, add_rows, remove_rows, farkas_tol_resolve), and costs
+  // up to kPropRounds passes over the matrix; the calls after it read its result.
+  double prop_side(Index j, bool up) const;
+  // Rounds of bound propagation over all rows (Gauss-Seidel, in row order) from the true bounds, at most kPropRounds,
+  // until a round gives no column a first finite bound nor tightens one by more than kPropGain of its magnitude
+  // (smaller tightenings are kept). Each bound: as lagr_side's from a row's least or largest activity over the
+  // current bounds (the finite terms' sum, or that sum without the column's own term), widened outward by the
+  // bound on the rounding errors of the sum, the subtractions and the quotient: a bound valid for every point of the
+  // LP's feasible set makes the next one valid too.
+  void build_prop() const;
+  static constexpr int kPropRounds = 10;
+  static constexpr double kPropGain = 1e-3;
+  mutable std::vector<double> prop_lb_, prop_ub_;  // build_prop's bounds on the structurals
+  mutable bool prop_ok_ = false;
   // MILP_LP_LAGR_RANGE: implied_side's bound for a structural (the same rows and sides, from the rows' activities
   // that lagrangian_bound builds once per call when a column first needs them, with j's term taken out of the sum;
   // the rounding bound counts j's term too), and for a logical n + i the bound that row i's activity over the

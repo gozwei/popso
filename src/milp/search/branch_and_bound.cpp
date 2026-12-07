@@ -10351,6 +10351,12 @@ MipResult Search::run() {
                " implied bound; %lld clean-up pivots on entries below the ratio tests' floor (columns with an implied"
                " side)\n",
                ib, ck.implied_terms - checks0_.implied_terms, ip);
+    // MILP_LP_IMPLIED_PROP (off by default; off: never counted, no line).
+    const long long pb = ck.prop_builds - checks0_.prop_builds;
+    if (pb > 0)
+      log_.log(2, "LP implied bounds through several rows (MILP_LP_IMPLIED_PROP): %lld propagations, %lld rounds; %lld"
+               " uses of a finite bound where no single row bounds the column\n",
+               pb, ck.prop_rounds - checks0_.prop_rounds, ck.prop_bounds - checks0_.prop_bounds);
     // MILP_LP_LAGR_RANGE (on by default since T-0180; =0: never counted, no line).
     const long long lt = ck.lagr_terms - checks0_.lagr_terms, ln = ck.lagr_none - checks0_.lagr_none;
     if (lt > 0 || ln > 0)

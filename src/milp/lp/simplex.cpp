@@ -188,6 +188,9 @@ std::atomic<long long> g_range_gaveup{0}, g_range_repeats{0}, g_proof_repeats{0}
 // MILP_LP_IMPLIED_RANGE (CheckCounts::implied_*) and its test override (-1: the environment).
 std::atomic<long long> g_implied_bounds{0}, g_implied_terms{0}, g_implied_pivots{0};
 std::atomic<int> g_implied_override{-1};
+// MILP_LP_IMPLIED_PROP (CheckCounts::prop_*) and its test override (-1: the environment).
+std::atomic<long long> g_prop_builds{0}, g_prop_rounds{0}, g_prop_bounds{0};
+std::atomic<int> g_prop_override{-1};
 // MILP_LP_LAGR_RANGE (CheckCounts::lagr_*) and its test override (-1: the environment).
 std::atomic<long long> g_lagr_terms{0}, g_lagr_none{0};
 std::atomic<int> g_lagr_override{-1};
@@ -281,6 +284,7 @@ LpStatus DualSimplex::cutoff_stop() {
 void DualSimplex::load(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
                        const std::vector<double>& col_ub, const std::vector<double>& row_lb,
                        const std::vector<double>& row_ub) {
+  prop_ok_ = false;
   n_ = A.num_major;
   m_ = A.num_minor;
   // Geometric row scaling by powers of two (exact; makes badly scaled rows tractable). The rows are kept scaled
@@ -502,6 +506,7 @@ void DualSimplex::apply_moves() {
 Basis DualSimplex::get_basis() const { return Basis{status_}; }
 
 void DualSimplex::set_col_bounds(Index j, double lb, double ub) {
+  prop_ok_ = false;
   lb_[j] = wlb_[j] = lb;
   ub_[j] = wub_[j] = ub;
   const double old = x_[j];
@@ -511,6 +516,7 @@ void DualSimplex::set_col_bounds(Index j, double lb, double ub) {
 
 void DualSimplex::set_row_bounds(Index i, double lb, double ub) {
   const Index j = n_ + i;
+  prop_ok_ = false;
   lb_[j] = wlb_[j] = -ub * rscale_[i];
   ub_[j] = wub_[j] = -lb * rscale_[i];
   const double old = x_[j];
@@ -1769,6 +1775,9 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.implied_bounds = g_implied_bounds.load(std::memory_order_relaxed);
   c.implied_terms = g_implied_terms.load(std::memory_order_relaxed);
   c.implied_pivots = g_implied_pivots.load(std::memory_order_relaxed);
+  c.prop_builds = g_prop_builds.load(std::memory_order_relaxed);
+  c.prop_rounds = g_prop_rounds.load(std::memory_order_relaxed);
+  c.prop_bounds = g_prop_bounds.load(std::memory_order_relaxed);
   c.lagr_terms = g_lagr_terms.load(std::memory_order_relaxed);
   c.lagr_none = g_lagr_none.load(std::memory_order_relaxed);
   c.cycle_exits = g_cycle_exits.load(std::memory_order_relaxed);
@@ -1857,12 +1866,14 @@ LpStatus DualSimplex::farkas_tol_resolve(const LpOptions& opt, double need) {
       lb_[j] = is_finite(keep.lb_[j]) ? keep.lb_[j] - h : keep.lb_[j];
       ub_[j] = is_finite(keep.ub_[j]) ? keep.ub_[j] + h : keep.ub_[j];
     }
+    prop_ok_ = false;
     values_ok_ = false;
     has_farkas_ = false;
     rs = run(copt);
   }
   lb_ = keep.lb_;
   ub_ = keep.ub_;
+  prop_ok_ = false;
   wlb_ = lb_;
   wub_ = ub_;
   bool ok = rs == LpStatus::Optimal;
@@ -3989,6 +4000,7 @@ void DualSimplex::add_rows(Index count, const std::vector<Index>& start, const s
                            const std::vector<double>& value, const std::vector<double>& lb,
                            const std::vector<double>& ub) {
   if (count == 0) return;
+  prop_ok_ = false;
   g_row_adds.fetch_add(1, std::memory_order_relaxed);
   // Rebuild CSR then CSC with the new rows appended (scaled internally).
   static const bool no_scale = std::getenv("MILP_NO_LP_SCALING") != nullptr;
@@ -4118,6 +4130,7 @@ void DualSimplex::settle_factor() {
 
 void DualSimplex::remove_rows(const std::vector<Index>& rows) {
   if (rows.empty()) return;
+  prop_ok_ = false;
   g_row_removes.fetch_add(1, std::memory_order_relaxed);
   dse_new_.clear();
   std::vector<char> del(m_, 0);
@@ -4471,7 +4484,130 @@ int DualSimplex::implied_range_mode() {
 
 void DualSimplex::set_implied_range(int mode) { g_implied_override.store(mode, std::memory_order_relaxed); }
 
+bool DualSimplex::implied_prop_enabled() {
+  static const bool env = lp_knob("MILP_LP_IMPLIED_PROP", 0.0) != 0.0;  // off by default (T-0166)
+  const int o = g_prop_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void DualSimplex::set_implied_prop(int mode) { g_prop_override.store(mode, std::memory_order_relaxed); }
+
 double DualSimplex::implied_side(Index j, bool up) const {
+  const double b = row_side(j, up);
+  if (is_finite(b) || !implied_prop_enabled()) return b;
+  const double p = prop_side(j, up);
+  if (is_finite(p)) g_prop_bounds.fetch_add(1, std::memory_order_relaxed);
+  return p;
+}
+
+double DualSimplex::prop_side(Index j, bool up) const {
+  if (!prop_ok_) build_prop();
+  return up ? prop_ub_[j] : prop_lb_[j];
+}
+
+void DualSimplex::build_prop() const {
+  // Scaled rows and their logicals' scaled bounds, as in implied_side and lagr_side. Rounding: eps = 2u.
+  constexpr double eps = std::numeric_limits<double>::epsilon();
+  constexpr double tiny = std::numeric_limits<double>::denorm_min();
+  prop_ok_ = true;
+  prop_lb_.assign(lb_.begin(), lb_.begin() + n_);
+  prop_ub_.assign(ub_.begin(), ub_.begin() + n_);
+  std::vector<double>& L = prop_lb_;
+  std::vector<double>& U = prop_ub_;
+  long long rounds = 0;
+  for (int round = 0; round < kPropRounds; ++round) {
+    ++rounds;
+    bool changed = false;
+    // A tighter bound t on a side whose bound is b: kept if tighter; a change (another round) if b was infinite or
+    // t passes b by more than kPropGain of max(1, |b|).
+    auto tighten = [&](double& b, double t, bool upper) {
+      if (!std::isfinite(t)) return;
+      if (upper ? !(t < b) : !(t > b)) return;
+      if (!is_finite(b) || std::abs(t - b) > kPropGain * std::max(1.0, std::abs(b))) changed = true;
+      b = t;
+    };
+    for (Index i = 0; i < m_; ++i) {
+      // The row's activity lies in [rlo, rhi] = [-ub_[n+i], -lb_[n+i]].
+      const double rlo = -ub_[n_ + i], rhi = -lb_[n_ + i];
+      const bool flo = is_finite(rlo), fhi = is_finite(rhi);
+      if (!flo && !fhi) continue;
+      // The least (lo) and largest (hi) activity over the current bounds: the finite terms' sum, their magnitudes,
+      // the count of infinite terms and the column of the last one; k nonzero entries.
+      double lo = 0.0, hi = 0.0, alo = 0.0, ahi = 0.0;
+      int nlo = 0, nhi = 0, k = 0;
+      Index jlo = -1, jhi = -1;
+      for (Index e = At_.begin(i); e < At_.end(i); ++e) {
+        const Index c = At_.index[e];
+        const double v = At_.value[e];
+        if (v == 0.0) continue;
+        ++k;
+        const double bl = v > 0.0 ? L[c] : U[c], bh = v > 0.0 ? U[c] : L[c];
+        if (is_finite(bl)) {
+          const double t = v * bl;
+          lo += t;
+          alo += std::abs(t);
+        } else {
+          ++nlo, jlo = c;
+        }
+        if (is_finite(bh)) {
+          const double t = v * bh;
+          hi += t;
+          ahi += std::abs(t);
+        } else {
+          ++nhi, jhi = c;
+        }
+      }
+      // From the upper side: v x_c <= rhi - (the others' least activity); from the lower: v x_c >= rlo - (their
+      // largest). Usable when every other term is finite.
+      const bool use_hi = fhi && nlo <= 1, use_lo = flo && nhi <= 1;
+      if (!use_hi && !use_lo) continue;
+      // k products and their sum, c's term and its subtraction, the subtraction from the side: within (k + 3) eps of
+      // the side's and the terms' magnitudes (c's included), plus the products' underflow (as lagr_side).
+      const double kk = static_cast<double>(k);
+      const double err_hi = ((kk + 3.0) * eps * (std::abs(rhi) + alo) + (kk + 1.0) * tiny) * (1.0 + eps);
+      const double err_lo = ((kk + 3.0) * eps * (std::abs(rlo) + ahi) + (kk + 1.0) * tiny) * (1.0 + eps);
+      for (Index e = At_.begin(i); e < At_.end(i); ++e) {
+        const Index c = At_.index[e];
+        const double v = At_.value[e];
+        if (v == 0.0) continue;
+        // c's own terms in the activities, read before c's bounds change below (the sums hold these).
+        const double bl = v > 0.0 ? L[c] : U[c], bh = v > 0.0 ? U[c] : L[c];
+        if (use_hi && (nlo == 0 || jlo == c)) {
+          // c's own term in the least activity: finite when nlo == 0 (then taken out), else the one infinite term.
+          const double others = nlo == 0 ? lo - v * bl : lo;
+          if (nlo == 0 || !is_finite(bl)) {
+            double t = ((rhi - others) + err_hi) / v;  // v x_c <= num: x_c <= num / v (v > 0) or >= (v < 0)
+            if (v > 0.0) {
+              t += 2.0 * eps * std::abs(t) + tiny;
+              tighten(U[c], t, true);
+            } else {
+              t -= 2.0 * eps * std::abs(t) + tiny;
+              tighten(L[c], t, false);
+            }
+          }
+        }
+        if (use_lo && (nhi == 0 || jhi == c)) {
+          const double others = nhi == 0 ? hi - v * bh : hi;
+          if (nhi == 0 || !is_finite(bh)) {
+            double t = ((rlo - others) - err_lo) / v;  // v x_c >= num: x_c >= num / v (v > 0) or <= (v < 0)
+            if (v > 0.0) {
+              t -= 2.0 * eps * std::abs(t) + tiny;
+              tighten(L[c], t, false);
+            } else {
+              t += 2.0 * eps * std::abs(t) + tiny;
+              tighten(U[c], t, true);
+            }
+          }
+        }
+      }
+    }
+    if (!changed) break;
+  }
+  g_prop_builds.fetch_add(1, std::memory_order_relaxed);
+  g_prop_rounds.fetch_add(rounds, std::memory_order_relaxed);
+}
+
+double DualSimplex::row_side(Index j, bool up) const {
   // Scaled rows (powers of two: the bound on x_j is the unscaled one). Rounding as in lagrangian_safe: eps = 2u.
   constexpr double eps = std::numeric_limits<double>::epsilon();
   constexpr double tiny = std::numeric_limits<double>::denorm_min();

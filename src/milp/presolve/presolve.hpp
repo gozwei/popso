@@ -127,6 +127,12 @@ struct PresolveOptions {
   // Rows whose coefficients share one absolute value other than 1 are divided by it (PresolveWork::unit_rows;
   // MILP_UNIT_ROWS=1 switches it on).
   bool unit_rows = false;
+  // The integer rounding of dual bound strengthening takes off at most 1e-9 in the binding row's units
+  // (1e-9 / max(1, |a|) in the column's), not 1e-9 in the column's: through a coefficient of 1.77e6 the absolute
+  // 1e-9 rounded a need of 9.3e-10 down to 0 and cut every feasible point (scaled_lifting 1430003 #4516, wrong
+  // INFEASIBLE; T-0205). MILP_DUALBD_ROWEPS=0 restores the old rounding. (Not the opt-in continuous rounding's:
+  // its k is a lower bound of the new row, where a smaller allowance tightens instead of loosening.)
+  bool dual_bound_row_eps = true;
   bool implied_int = true;       // implied-integer detection on the reduced problem (presolve/implied_int.hpp)
   bool implied_int_dual = true;  // ... including the dual rule
   // ... only columns whose distance from an integer (the sum of the terms' fractions) is at most 1e-9 (T-0138).

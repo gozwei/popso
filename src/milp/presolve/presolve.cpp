@@ -1931,6 +1931,10 @@ class PresolveWork {
     const double own = down ? lb_[j] : ub_[j];  // x_j's contribution at that bound is part of the snapshot
     if (!small_bound(own)) return 0;
     double v = down ? -kInf : kInf;
+    // An integer column's need less the rounding allowance of each row, in that row's units (PresolveOptions::
+    // dual_bound_row_eps): the rounded bound leaves no row short by more than 1e-9.
+    const bool row_eps = is_int_[j] && opt_.dual_bound_row_eps;
+    double vi = v;
     for (const Entry& e : cols_[j]) {
       const Index i = e.idx;
       if (!row_alive_[i]) continue;
@@ -1948,14 +1952,20 @@ class PresolveWork {
         w = (rub_[i] - (maxact_[i] - a * own)) / a;
       }
       v = down ? std::max(v, w) : std::min(v, w);
+      if (row_eps) {
+        const double eps = 1e-9 / std::max(1.0, std::abs(a));
+        vi = down ? std::max(vi, w - eps) : std::min(vi, w + eps);
+      }
     }
     const double tol = 1e-9 * (1.0 + std::abs(v));
     // An integer column's bound is v rounded outward; only rounding error may be taken off first, absolutely. A
     // relative 1e-9 rounded v = 1e8 + 0.05 down to ub = 1e8, which no longer reaches the rows' need, and a costlier
-    // column filled the gap (wrong since v0.5.0, default settings; T-0106's dualbound1, T-0101).
+    // column filled the gap (wrong since v0.5.0, default settings; T-0106's dualbound1, T-0101). Absolute in the
+    // column's units it is still |a| 1e-9 in a row's: w = 9.3e-10 through a = -1.77e6 rounded to 0, short by
+    // 1.6e-3 in the row (row_eps takes it in the row's units; T-0205).
     if (down) {
       if (is_int_[j]) {
-        v = std::ceil(v - 1e-9);
+        v = row_eps ? std::ceil(vi) : std::ceil(v - 1e-9);
       } else {
         v = relax_up(v, tol);  // an integral value stays integral (csched008's makespan: 190, not 190 + 1.9e-7)
         if (std::isfinite(ub_[j]) && v > ub_[j] - 1e-3 * std::max(1.0, std::abs(ub_[j]))) return 0;
@@ -1968,7 +1978,7 @@ class PresolveWork {
       ub_[j] = v;
     } else {
       if (is_int_[j]) {
-        v = std::floor(v + 1e-9);
+        v = row_eps ? std::floor(vi) : std::floor(v + 1e-9);
       } else {
         v = -relax_up(-v, tol);
         if (std::isfinite(lb_[j]) && v < lb_[j] + 1e-3 * std::max(1.0, std::abs(lb_[j]))) return 0;
@@ -3893,6 +3903,7 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_LIFT_DYADIC")) o.lift_dyadic = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PROBE_EXACT_SLACK")) o.probe_exact_slack = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_UNIT_ROWS")) o.unit_rows = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_DUALBD_ROWEPS")) o.dual_bound_row_eps = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_DOMCOL_RESUME")) o.dominated_resume = std::atoi(e) != 0;
   if (const char* on = std::getenv("MILP_PRESOLVE_ON")) {
     if ((std::string(",") + on + ",").find(",subst_bounded,") != std::string::npos) o.substitution_bounded = true;
