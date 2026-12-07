@@ -32,6 +32,7 @@ class CoverSeparator : public Separator {
   };
   void separate_side(const SepaContext& ctx, Index row, double sign, std::vector<Cut>& out);
   std::vector<Item> items_;
+  bool rowtol_ = false;  // MILP_CUT_ROWTOL's cover part, read once per call
 };
 
 bool is_binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; }
@@ -39,6 +40,7 @@ bool is_binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j]
 void CoverSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   const MipProblem& p = ctx.p;
   const SparseMatrix& R = ctx.lp.scaled_row_matrix();  // the pattern only
+  rowtol_ = (cut_row_tol() & kRowTolCover) != 0;
   for (Index i = 0; i < ctx.num_problem_rows; ++i) {
     // Need at least two binaries, one of them fractional.
     Index nbin = 0;
@@ -60,6 +62,10 @@ void CoverSeparator::separate_side(const SepaContext& ctx, Index row, double sig
   const SparseMatrix& R = ctx.lp.scaled_row_matrix();  // entry * us: the model's coefficient, exactly
   const double us = ctx.lp.row_unscale(row);
   double b = sign > 0 ? p.row_ub[row] : -p.row_lb[row];
+  // MILP_CUT_ROWTOL (cut.hpp): integer points meet an inexact row only within kCutRowTol, so the knapsack's
+  // capacity is b + kCutRowTol there. The cover then needs an excess above eps + kCutRowTol, and the lifting's
+  // slack eps / (|C| + 1) per item keeps the cut valid at that capacity.
+  if (rowtol_ && !cut_row_exact(p, ctx.lp, row)) b += kCutRowTol;
   items_.clear();
   for (Index k = R.begin(row); k < R.end(row); ++k) {
     const Index j = R.index[k];

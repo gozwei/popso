@@ -5,7 +5,8 @@
 // and is accepted because the objective and the safe bound then agree. Each LP below: optimal, the objective
 // within 1e-6 (relative) of the reference, and the safe bound agreeing with it (DualSimplex::safe_excess).
 // Without the repair (MILP_LP_RANGE_REPAIR=0) every one of them fails: W3 -0.7009, case 8827 "unverified
-// infeasibility proof", case 73 7.0297, case 502 45.6254, case 6428 38.80823047.
+// infeasibility proof", case 73 7.0297, case 502 45.6254, case 6428 38.80823047. The tests run the default form
+// (=2, the wider one, since T-0177; =1 before).
 
 #include <algorithm>
 #include <cmath>

@@ -4,8 +4,8 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-04 for popso v0.15.0: the 240-instance MIPLIB run is v0.15.0's, and "popso over
-time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
+_Last updated 2026-12-07 for popso v0.16.0: the 240-instance MIPLIB table and plot are v0.15.0's, with
+v0.16.0 against v0.15.2 measured on the same set beside them, and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
 the quadratic sections name their versions._
 
 ## Setup
@@ -221,6 +221,13 @@ This run (popso v0.15.0) used a second machine:
   geometric mean, 90% interval 0.5-3%). v0.14.0, measured here before at its release, solved 98, 97
   and 96 with the same seeds (47.5, 46.7 and 47.6 s). The tables and the plot come from
   [`tools/bench_report.py`](tools/bench_report.py).
+- Later releases, each against the one before, side by side on the same machine (the table and the plot stay
+  v0.15.0's). v0.15.1 and v0.15.2 fix wrong answers on models with very large numbers: v0.15.1 solved 106 against
+  v0.15.0's 110 in one deterministic run (2% more time), and v0.15.2, over seeds 1, 2 and 3, took the time of
+  v0.15.1 (0.997, 90% interval 0.989-1.006) and solved 289 of 720 runs against 292. v0.16.0 (more such fixes),
+  over seeds 1, 2 and 3, solved 97, 94 and 92 against v0.15.2's 100, 94 and 93 (283 of 720 runs against 287,
+  within noise), shifted geometric mean 46.7 s against 47.0 s: the same time (0.995, 90% interval 0.985-1.004),
+  no wrong answer.
 
 ![MIPLIB 2017 benchmark set: instances solved vs. time](docs/miplib_benchmark.svg)
 

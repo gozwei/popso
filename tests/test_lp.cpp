@@ -720,3 +720,35 @@ TEST(lp_cutoff_inc_same_pivots_and_never_a_later_stop) {
   CHECK(earlier > 10);
   std::printf("  cutoff_inc: %d same, %d stops, %d earlier\n", same, stops, earlier);
 }
+
+// MILP_LP_CYCLE_EXIT (T-0191): dual_loop's cycle test on a solved LP's state, the loop's flags being the part
+// that changes between samples. The numerical cycle of T-0191's model is the arithmetic of one platform (macOS
+// arm64; on Linux x86-64 that model solves without it), so this test checks the test itself on every platform: a
+// state that comes back at one period stops the loop after kCycleConfirm matches in a row, a state that never
+// comes back or comes back at changing intervals never does.
+TEST(lp_cycle_exit_samples) {
+  std::mt19937 rng(11);
+  DualSimplex s;
+  for (int t = 0;; ++t) {
+    REQUIRE(t < 100);
+    const RandomLp lp = random_lp(rng, 12, 20);
+    s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+    if (s.solve(LpOptions{}) == LpStatus::Optimal) break;
+  }
+  const long long kC = DualSimplex::kCycleConfirm;
+  // The same state at every sample (period 1): the first sample is saved, the next kC match it.
+  CHECK(s.test_cycle_samples(100000, [](long long) { return 0LL; }) == kC);
+  // Period 3: Brent's saved sample moves at samples 1 and 3; the first match is at 6, the kC-th at 6 + 3 (kC - 1).
+  CHECK(s.test_cycle_samples(100000, [](long long k) { return k % 3; }) == 6 + 3 * (kC - 1));
+  // A period-3 cycle that changes after kC - 2 matches: not confirmed then, but later on the new cycle.
+  const long long r = s.test_cycle_samples(100000, [](long long k) { return k < 300 ? k % 3 : 1000 + k % 3; });
+  CHECK(r > 300);
+  CHECK(r < 300 + 3 * kC + 64);
+  // Never the same state twice.
+  CHECK(s.test_cycle_samples(100000, [](long long k) { return k; }) == -1);
+  // Back to a state at intervals 2, 3, 2, 3, ... (the state does not decide what follows it): never confirmed.
+  CHECK(s.test_cycle_samples(100000, [](long long k) {
+          static constexpr long long p[5] = {0, 1, 0, 2, 3};
+          return p[k % 5];
+        }) == -1);
+}

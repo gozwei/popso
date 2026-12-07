@@ -400,6 +400,11 @@ def log_stats(log_path):
         for k, key in enumerate(keys):
             if k < 3 or any(m[k] for m in ms):
                 rec[key] = sum(int(m[k] or 0) for m in ms)
+    ms = re.findall(r"^Conflict proofs keeping a tiny term on an unbounded column: (\d+), (\d+) of them accepted",
+                    text, re.M)
+    if ms:  # T-0185 (not with MILP_CONFLICT_FREEDROP=0): LP proofs that kept such a term, those accepted (per search)
+        rec["conf_free_kept"] = sum(int(m[0]) for m in ms)
+        rec["conf_free_kept_ok"] = sum(int(m[1]) for m in ms)
     m = re.search(r"^Unbounded rays: (\d+) checked, (\d+) rejected", text, re.M)
     if m:  # an LP's Unbounded claims and their ray checks (verbosity 2; 1 when one was rejected)
         rec["unbounded_checks"], rec["unbounded_failed"] = int(m.group(1)), int(m.group(2))

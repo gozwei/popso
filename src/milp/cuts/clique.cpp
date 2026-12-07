@@ -40,7 +40,11 @@ void CliqueSeparator::build(const MipProblem& p, const DualSimplex& lp, Index m0
   built_ = true;
   lit_cliques_.assign(2 * static_cast<size_t>(p.num_cols()), {});
   std::vector<std::pair<double, Index>> items;
+  // MILP_CUT_ROWTOL (cut.hpp): integer points meet an inexact row only within kCutRowTol, so two literals of it
+  // conflict only when their weights exceed the capacity by more than that.
+  const bool rowtol = (cut_row_tol() & kRowTolClique) != 0;
   for (Index i = 0; i < m0; ++i) {
+    const double tol = rowtol && !cut_row_exact(p, lp, i) ? kCutRowTol : 0.0;
     for (double sign : {1.0, -1.0}) {
       const double side = sign > 0 ? p.row_ub[i] : -p.row_lb[i];
       if (!is_finite(side)) continue;
@@ -66,7 +70,7 @@ void CliqueSeparator::build(const MipProblem& p, const DualSimplex& lp, Index m0
       }
       if (!ok || items.size() < 2) continue;
       std::sort(items.begin(), items.end(), [](const auto& u, const auto& v) { return u.first > v.first; });
-      const double eps = 1e-9 * std::max(1.0, std::abs(b));
+      const double eps = std::max(1e-9 * std::max(1.0, std::abs(b)), tol);
       size_t len = 1;
       while (len < items.size() && items[len - 1].first + items[len].first > b + eps) ++len;
       if (len < 2) continue;

@@ -125,6 +125,22 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   }();
   int dense_run = 0, dense_rows = 0;
   const bool may_stop = dense_stop > 0 && all_dense_;
+  // MILP_CUT_ROWTOL (cut.hpp): the cut is derived for the model with the inexact model rows' sides widened by
+  // t = kCutRowTol. GMI is a disjunctive cut: on the side x_B <= floor(beta) the row gives sum a_j y_j >= f0 and
+  // the cut follows by dividing by f0, on the side x_B >= ceil(beta) sum -a_j y_j >= 1 - f0 and by 1 - f0. A
+  // logical that may now deviate costs on each side:
+  //  - an equation's (fixed, y in [-t, t], not in the cut): |a| t / f0, |a| t / (1 - f0);
+  //  - an inequality's at its bound (continuous, y >= -t, g = max(a / f0, -a / (1 - f0))): with y < 0 the step
+  //    g y >= a y / f0 (resp. -a y / (1 - f0)) fails by (g - a / f0) t = |a| t / (f0 (1 - f0)) on the first side
+  //    when a < 0, on the second when a > 0 (g t / f0 resp. g t / (1 - f0), not g t: f0 = 0.1, a = (1, -1), the
+  //    point y = (0.1 - t, -t) violates the cut by 11.1 t).
+  // The cut is relaxed by the larger side's sum. Beta is a sum of products a_j b_j (b_j: the value y_j is
+  // shifted by); its rounding error, up to 4 ulp of sum |a_j b_j| (T-0157's case 6858: data about 1e9, terms
+  // about 5e7), moves it like a fixed logical. Logicals of cut rows need nothing: the cuts are valid themselves.
+  // Integer logicals (an exact row at an integral bound) need nothing either.
+  const int rowtol = cut_row_tol();
+  const bool tol_terms = (rowtol & kRowTolGmi) != 0, round_term = (rowtol & kRowTolGmiRound) != 0;
+  const Index m0 = ctx.num_problem_rows;
   std::vector<Index> nz;
   for (const auto& [score, jb] : cand) {
     if (may_stop && dense_run >= dense_stop && work_ >= 10000000) break;
@@ -134,6 +150,7 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     work_ += lp.tableau_row_work();
     // First pass: beta and validity of the row (positions outside anz_ are zero).
     double beta = 0.0, amax = 0.0;
+    double eq_tol = 0.0, beta_mag = 0.0;  // MILP_CUT_ROWTOL: sum |a| over inexact equations; sum |a_j b_j|
     bool ok = true;
     Index nstruct = 0;
     for (Index j : anz_) {
@@ -145,6 +162,10 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
       const double l = lp.var_lower(j), u = lp.var_upper(j);
       if (l == u) {
         beta -= a * l;
+        if (rowtol) {
+          beta_mag += std::abs(a * l);
+          if (j >= n && j - n < m0 && !(int_row_[j - n] && l == std::round(l))) eq_tol += std::abs(a);
+        }
         continue;
       }
       if (j < n && ++nstruct > max_struct) {
@@ -158,6 +179,7 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
       const double b = st == VarStatus::AtUpper ? u : l;
       if (!is_finite(b)) ok = false;
       beta -= a * b;
+      if (rowtol) beta_mag += std::abs(a * b);
     }
     dense_run = !ok && nstruct > max_struct ? dense_run + 1 : 0;
     dense_rows += !ok && nstruct > max_struct;
@@ -169,6 +191,7 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     // Second pass: GMI coefficients g_j for y_j, accumulated in x space.
     //   sum_j g_j y_j >= 1,  y_j = sign_j (x_j - bound_j).
     double rhs = 1.0;  // of the >= cut in x space
+    double ineq_neg = 0.0, ineq_pos = 0.0;  // MILP_CUT_ROWTOL: sum |a| over inexact inequalities' logicals by sign of a
     auto add = [&](Index j, double v) {
       if (!mark_[j]) mark_[j] = 1, nz.push_back(j);
       coef_[j] += v;
@@ -197,6 +220,7 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
         g = a > 0 ? a / f0 : -a / (1.0 - f0);
       }
       if (g == 0.0) continue;
+      if (rowtol && !integer && j >= n && j - n < m0) (a < 0 ? ineq_neg : ineq_pos) += std::abs(a);
       // g * y_j = g * sign * x_j - g * sign * bound.
       rhs += g * sign * bound;
       const double gx = g * sign;
@@ -208,6 +232,16 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
         const double us = lp.row_unscale(i);
         for (Index k = R.begin(i); k < R.end(i); ++k) add(R.index[k], -gx * (R.value[k] * us));
       }
+    }
+    if (rowtol) {
+      const double f1 = 1.0 - f0;
+      double relax = 0.0;
+      if (tol_terms) {
+        const double down = eq_tol / f0 + ineq_neg / (f0 * f1), up = eq_tol / f1 + ineq_pos / (f0 * f1);
+        relax += kCutRowTol * std::max(down, up);
+      }
+      if (round_term) relax += 4.0 * std::ldexp(beta_mag, -52) / std::min(f0, f1);
+      rhs -= relax;
     }
     Cut c;
     c.origin = "gomory";

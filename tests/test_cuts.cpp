@@ -427,6 +427,157 @@ TEST(cuts_cover_knapsack) {
   for (const Cut& c : cuts) CHECK(cut_max_violation(p, c) <= 1e-9);
 }
 
+// MILP_CUT_ROWTOL (T-0178, cut.hpp): a model row is exact when its coefficients are integers on integer columns
+// (integers, and implied integers with integral bounds) and its finite sides are integral; every other row is
+// inexact. The LP's row scaling (powers of two) is undone exactly, a large integral coefficient included.
+TEST(cuts_row_exact) {
+  ModelBuilder b;
+  const Index x = b.add_col("x", 0.0, 0, 5, VarType::Integer);
+  const Index y = b.add_col("y", 0.0, -2, 7, VarType::Integer);
+  const Index c = b.add_col("c", 0.0, 0, 4);    // continuous
+  const Index zi = b.add_col("zi", 0.0, 0, 3);  // implied integer, integral bounds
+  const Index zf = b.add_col("zf", 0.0, 0, 2.5);  // implied integer, a fractional bound
+  struct RowCase {
+    double lo, up;
+    std::vector<std::pair<Index, double>> terms;
+    bool exact;
+  };
+  const std::vector<RowCase> rows = {
+      {-kInf, 7.0, {{x, 2.0}, {y, 3.0}}, true},
+      {-4.0, -4.0, {{x, 2.0}, {y, 3.0}}, true},              // equation
+      {-1.0, 9.0, {{x, 2.0}, {y, -3.0}}, true},              // ranged
+      {5.0, kInf, {{x, 123456789.0}, {y, 3.0}}, true},       // scaled by the LP
+      {-kInf, 7.0, {{x, 2.0}, {y, 1.5}}, false},             // fractional coefficient
+      {-kInf, 7.0, {{x, 3e-7}, {y, 1.0}}, false},            // tiny fractional coefficient
+      {-kInf, 7.5, {{x, 2.0}, {y, 3.0}}, false},             // fractional side
+      {-0.5, 7.0, {{x, 2.0}, {y, 3.0}}, false},              // fractional other side
+      {3.999999, 3.999999, {{x, 3.0}, {y, 2.0}}, false},     // equation with a fractional side
+      {-kInf, 7.0, {{x, 2.0}, {c, 1.0}}, false},             // continuous column
+      {-kInf, 7.0, {{x, 2.0}, {zi, 1.0}}, true},             // implied integer with integral bounds
+      {-kInf, 7.0, {{x, 2.0}, {zf, 1.0}}, false},            // implied integer with a fractional bound
+  };
+  for (const RowCase& rc : rows) {
+    const Index r = b.add_row("r", rc.lo, rc.up);
+    for (const auto& [j, a] : rc.terms) b.add_coef(r, j, a);
+  }
+  MipProblem p = make_problem(b.build());
+  p.implied_int.assign(p.num_cols(), 0);
+  p.implied_int[zi] = p.implied_int[zf] = 1;
+  DualSimplex lp;
+  lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+  for (Index i = 0; i < static_cast<Index>(rows.size()); ++i) {
+    if (!CHECK(cut_row_exact(p, lp, i) == rows[i].exact)) std::printf("  row %d\n", static_cast<int>(i));
+  }
+}
+
+namespace {
+
+// The root cut loop on p with MILP_CUT_ROWTOL = rowtol: the most any of its cuts cuts off one of the points
+// (sum val x - rhs; <= 0: every point kept), and the number of cuts.
+double rowtol_cut_depth(const MipProblem& p, const CutLoopOptions& opt, const char* rowtol,
+                        const std::vector<std::vector<double>>& points, int* ncuts) {
+  milp_test::ScopedEnv env("MILP_CUT_ROWTOL", rowtol);
+  DualSimplex lp;
+  lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+  Logger log(0);
+  Timer timer;
+  std::vector<Cut> cuts;
+  cut_loop(p, lp, opt, log, timer, kInf, &cuts);
+  *ncuts = static_cast<int>(cuts.size());
+  double depth = -kInf;
+  for (const Cut& cut : cuts) {
+    for (const std::vector<double>& x : points) {
+      double s = 0.0;
+      for (size_t k = 0; k < cut.idx.size(); ++k) s += cut.val[k] * x[cut.idx[k]];
+      depth = std::max(depth, s - cut.rhs);
+    }
+  }
+  return depth;
+}
+
+// The integer points meet an inexact row of p only within the row tolerance 1e-6 (T-0157): with the switch off
+// (0) the separator's cuts cut some of them off, with its part on (`bit`) or all of it (1) they keep every one.
+void check_rowtol_keeps_points(const char* what, const MipProblem& p, const CutLoopOptions& opt, const char* bit,
+                               const std::vector<std::vector<double>>& points) {
+  int n_off = 0, n_bit = 0, n_all = 0;
+  const double off = rowtol_cut_depth(p, opt, "0", points, &n_off);
+  const double on_bit = rowtol_cut_depth(p, opt, bit, points, &n_bit);
+  const double on_all = rowtol_cut_depth(p, opt, "1", points, &n_all);
+  bool ok = CHECK(off > 1e-8);
+  ok = CHECK(on_bit <= 1e-12) && ok;
+  ok = CHECK(on_all <= 1e-12) && ok;
+  if (!ok) {
+    std::printf("  %s: off %d cuts, depth %g; MILP_CUT_ROWTOL=%s %d cuts, depth %g; =1 %d cuts, depth %g\n", what,
+                n_off, off, bit, n_bit, on_bit, n_all, on_all);
+  }
+}
+
+}  // namespace
+
+// GMI: min -x0 s.t. 3 x0 + 2 x1 + 2 x2 = rhs, x integer in [0, 5], rhs 3.9999997 or 3.9999991. No integer point
+// meets the equation exactly; (0, 2, 0), (0, 1, 1) and (0, 0, 2) meet it within 3e-7 resp. 9e-7, inside the
+// tolerance. The LP vertex has x0 = rhs / 3, and the GMI cut from it (x1 + x2 >= 2 + 3 (4 - rhs) / 2 in effect)
+// cuts off all three points.
+TEST(cuts_rowtol_gmi_keeps_tolerance_points) {
+  for (const double rhs : {3.9999997, 3.9999991}) {
+    ModelBuilder b;
+    for (int j = 0; j < 3; ++j) b.add_col("x" + std::to_string(j), j == 0 ? -1.0 : 0.0, 0, 5, VarType::Integer);
+    const Index r = b.add_row("e", rhs, rhs);
+    b.add_coef(r, 0, 3.0), b.add_coef(r, 1, 2.0), b.add_coef(r, 2, 2.0);
+    const MipProblem p = make_problem(b.build());
+    check_rowtol_keeps_points("gomory", p, only(true, false, false), "2", {{0, 2, 0}, {0, 1, 1}, {0, 0, 2}});
+  }
+}
+
+// T-0157's search fuzz case 1110001 #9392 (tests/data/regression/t0157_zerohalf_case9392.mps): equations with data
+// about 1e9 that the planted optimum meets only within 2.6e-7.
+TEST(cuts_rowtol_t0157_case9392_keeps_planted_point) {
+  const MipProblem p =
+      make_problem(read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0157_zerohalf_case9392.mps"));
+  const std::vector<std::vector<double>> planted = {{1, 0, 289253, 47619048, 34482762, 3}};
+  check_rowtol_keeps_points("gomory 9392", p, only(true, false, false), "6", planted);
+}
+
+// c-MIR: max 5 x0 + 4 x1 + 4 x2 s.t. 5 x0 + 3 x1 + 3 x2 <= 4.9999995, x integer in [0, 3]. (1, 0, 0) exceeds the
+// capacity by 5e-7 only; the c-MIR cut with delta 3 (x0 + x1 + x2 <= 1 with x0's coefficient 1 + 5e-7) cuts it
+// off by about 3.7e-7 without the switch.
+TEST(cuts_rowtol_mir_keeps_tolerance_points) {
+  ModelBuilder b;
+  for (int j = 0; j < 3; ++j) b.add_col("x" + std::to_string(j), j == 0 ? 5.0 : 4.0, 0, 3, VarType::Integer);
+  const Index r = b.add_row("k", -kInf, 4.9999995);
+  b.add_coef(r, 0, 5.0), b.add_coef(r, 1, 3.0), b.add_coef(r, 2, 3.0);
+  b.model().sense = ObjSense::Maximize;
+  const MipProblem p = make_problem(b.build());
+  check_rowtol_keeps_points("mir", p, only(false, false, true), "8", {{1, 0, 0}});
+}
+
+// Knapsack cover: max 5 x0 + 5 x1 + 4 x2 s.t. 5 x0 + 5 x1 + 3 x2 <= 9.9999995, binaries; LP (1, 0.4, 1). The
+// items 0 and 1 exceed the capacity by 5e-7 only: the cover x0 + x1 <= 1 cuts off (1, 1, 0), which meets the row
+// within the tolerance.
+TEST(cuts_rowtol_cover_keeps_tolerance_points) {
+  ModelBuilder b;
+  for (int j = 0; j < 3; ++j) b.add_col("x" + std::to_string(j), j == 2 ? 4.0 : 5.0, 0, 1, VarType::Binary);
+  const Index r = b.add_row("k", -kInf, 9.9999995);
+  for (int j = 0; j < 3; ++j) b.add_coef(r, j, j == 2 ? 3.0 : 5.0);
+  b.model().sense = ObjSense::Maximize;
+  const MipProblem p = make_problem(b.build());
+  check_rowtol_keeps_points("cover", p, only(false, true, false), "16", {{1, 1, 0}});
+}
+
+// Cliques from rows: max x0 + x1 + x2 + 0.8 x3 s.t. 5 x0 + 5 x1 + 5 x2 + 3 x3 <= 9.9999995, binaries; LP
+// (1, 0.4, 0, 1). Two of x0, x1, x2 exceed the capacity by 5e-7 only: with the old margin they conflict, and the
+// clique x0 + x1 + x2 <= 1 cuts off their pairs, which meet the row within the tolerance.
+TEST(cuts_rowtol_clique_keeps_tolerance_points) {
+  ModelBuilder b;
+  for (int j = 0; j < 4; ++j) b.add_col("x" + std::to_string(j), j == 3 ? 0.8 : 1.0, 0, 1, VarType::Binary);
+  const Index r = b.add_row("k", -kInf, 9.9999995);
+  for (int j = 0; j < 4; ++j) b.add_coef(r, j, j == 3 ? 3.0 : 5.0);
+  b.model().sense = ObjSense::Maximize;
+  const MipProblem p = make_problem(b.build());
+  check_rowtol_keeps_points("clique", p, only(false, false, false, true), "32",
+                            {{1, 1, 0, 0}, {1, 0, 1, 0}, {0, 1, 1, 0}});
+}
+
 TEST(cuts_clique_from_conflicts) {
   // max x0 + x1 + x2  s.t. x0 + x1 <= 1, x1 + x2 <= 1, x0 + x2 <= 1: LP 1.5, clique x0 + x1 + x2 <= 1.
   ModelBuilder b;

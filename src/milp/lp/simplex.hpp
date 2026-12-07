@@ -233,15 +233,16 @@ class DualSimplex {
   // rounding error term (its charges for dual infeasibilities within tau kept; not strict, see set_safe_strict);
   // kInf if the safe bound is -inf. How far the reported objective is above what its own duals prove.
   double safe_excess(double tau) const;
-  // MILP_LP_RANGE_REPAIR (T-0124, on): the guarded repair of solve() for the two results of the absolute
-  // tolerances on large magnitudes. Both act only on an LP with a long variable: one whose dual tolerance
+  // MILP_LP_RANGE_REPAIR (T-0124, on; =2 since T-0177): the guarded repair of solve() for the two results of the
+  // absolute tolerances on large magnitudes. Both act only on an LP with a long variable: one whose dual tolerance
   // times its range is at least kRangeLong times the objective's tolerance, kRangeTol of max(1, |objective +
   // offset|) (T-0124's cases: 1e2 to 3e7 times; on the 240 set's roots the excess came mostly from ratios
-  // below 16). MILP_LP_RANGE_REPAIR=2 (off) is the wider form: every variable counts, every unverified proof
-  // is re-solved; =0 turns the repair off. The wider form's attempts are cheaper (T-0142): it gives up before
-  // the copy when the clean-up's first pricing finds no variable to enter (the excess spread over many small
-  // reduced costs: s250r10's root), does not attempt again an LP it rejected (range_signature), and a proof
-  // re-solve that fails skips primal_cold's steepest-edge weights.
+  // below 16): that is MILP_LP_RANGE_REPAIR=1, the default until T-0177. MILP_LP_RANGE_REPAIR=2 (the default
+  // since T-0177) is the wider form: every variable counts, every unverified proof is re-solved; =1 restores
+  // the long variables only, =0 turns the repair off. The wider form's attempts are cheaper (T-0142): it gives
+  // up before the copy when the clean-up's first pricing finds no variable to enter (the excess spread over
+  // many small reduced costs: s250r10's root), does not attempt again an LP it rejected (range_signature), and
+  // a proof re-solve that fails skips primal_cold's steepest-edge weights.
   // (a) Optimal, but the objective above what its own duals prove by more than the objective's tolerance
   // (safe_excess), and the long nonbasic variables' reduced costs inside the dual tolerance carry it
   // (range_gain): a primal clean-up that prices with the reduced cost times the range, accepted only if the
@@ -251,7 +252,7 @@ class DualSimplex {
   // hand with the same pricing, accepted as Optimal under the same tests; else the state before and the
   // NumericalError.
   static bool range_repair_enabled();
-  static int range_repair_mode();  // MILP_LP_RANGE_REPAIR: 0 off, 1 long variables (default), 2 the wider form
+  static int range_repair_mode();  // MILP_LP_RANGE_REPAIR: 0 off, 1 long variables, 2 the wider form (default)
   // MILP_LP_IMPLIED_RANGE (T-0151, on by default; 0 restores the old measure): a nonbasic structural whose bound on
   // the side it would move to is infinite is measured up to the bound that one of its rows implies there (from the
   // other columns' bounds and the row's sides, with an outward bound on the rounding errors), where one exists.
@@ -264,9 +265,24 @@ class DualSimplex {
   // 0: none of this (bit for bit as before).
   // T-0148's cases: a reduced cost of -2.8e-8 inside the dual tolerance on a column at 0 that one equation lets move
   // to 4.9e5 hid 0.0139 of objective, and move_range's 1 kept the repair silent.
+  // 2 (T-0167, the default): 1, and in proof repairs (primal_cold) (c) for every entering structural of the
+  // clean-up, from its first ratio test (implied_block_); optimal repairs as under 1 (after an Unbounded end only).
+  // 1: T-0151's form (v0.15.2's default), (c) only after an Unbounded end, in optimal repairs.
   static bool implied_range_enabled();
-  // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
+  static int implied_range_mode();  // 0, 1 or 2 (the default)
+  // Tests: 0 / 1 / 2 override the environment for the whole process, -1 returns to it.
   static void set_implied_range(int mode);
+  // MILP_LP_LAGR_RANGE (T-0180, on by default; 0 restores the shortcut as before): the objective cutoff's Lagrangian
+  // (lagrangian_bound) charges a column with |d_j| < 1e-11 (|d_j| + e_j) max(1, |x_j|, its finite bounds), which
+  // bounds d_j x_j only where the side d_j's sign points to is finite. With the switch, a column whose sign is
+  // certain (|d_j| above its rounding error e_j) and whose bound on that side is infinite takes the term d_j b at
+  // the bound b that one of its rows implies there (lagr_side: structurals as implied_side, logicals from their row's
+  // activity), and the Lagrangian is -inf (no stop) where none does. T-0177's cases: a free column with
+  // d_j = -1.6e-13 and 7.7e-12 at x_j = 0 that its rows put at 1e7..1e10 and -1e9: the charge hid 2e-3 and 7.7e-3,
+  // the root closed at -9 over the optimum -10.
+  static bool lagr_range_enabled();
+  // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
+  static void set_lagr_range(int mode);
   static constexpr double kRangeTol = 1e-6;
   // The default relative gap (SolverParams::mip_rel_gap, 1e-4) over the objective's tolerance: from there on
   // one variable inside the dual tolerance can move the LP value by more than the gap the search promises.
@@ -381,9 +397,49 @@ class DualSimplex {
     // state of an attempt rejected before), and the attempts rejected after the copy (optimal, proofs).
     long long range_gaveup = 0, range_repeats = 0, proof_repeats = 0, range_rejected = 0, proof_rejected = 0;
     // MILP_LP_IMPLIED_RANGE: Lagrangians (lagrangian_safe calls) with a term taken at an implied bound, such terms;
-    // the clean-up's Unbounded verdicts that an implied bound turned into a pivot on an entry below 1e-9.
+    // the clean-up's pivots on an entry below the ratio test's floor that an implied bound let block (after an
+    // Unbounded verdict in optimal repairs; =2 also implied_block_ in proof repairs).
     long long implied_bounds = 0, implied_terms = 0, implied_pivots = 0;
+    // MILP_LP_LAGR_RANGE: the cutoff Lagrangians' terms taken at an implied bound, and those Lagrangians made -inf
+    // because a column needed one and its rows imply none.
+    long long lagr_terms = 0, lagr_none = 0;
+    // MILP_LP_CYCLE_EXIT: dual loops stopped because they came back to a state they had been in (cycle_exit_enabled).
+    long long cycle_exits = 0;
   };
+  // MILP_LP_CYCLE_EXIT (1, the default since T-0191; =0 restores the loop as before). A dual loop that comes back,
+  // bit for bit, to the state it had after an earlier refactorization of its own (the basis, the statuses, the primal and dual
+  // values, the working costs and bounds, the ratio test's directions, the density estimates that choose the
+  // solves' paths, the cutoff test's state and the iteration count modulo its period), and does so again at the
+  // same period kCycleConfirm times in a row, returns NumericalError ("dual simplex cycles"), which every caller
+  // already handles (the search's recovery ladder, then branching without the LP), instead of running until a
+  // limit stops it or for ever. T-0191: scaled fuzz near_parallel 1410003 #10186, a node LP that alternated two
+  // pivots for two hours without an iteration limit (q3 at its branched bound 2^22 leaves 1.1e-4 above it, the
+  // logical of a cut row with coefficients of 754356 enters on a pivot flagged unstable; the refactorization's
+  // values put that logical 0.19 below its bound, it leaves, q3 enters, and so on). The steepest-edge weights are
+  // not in the state: they drift by rounding along such a cycle (2e-8 relative per million pivots there) and choose
+  // between the rows infeasible at a pricing, so a drift could in principle end a cycle after very many turns
+  // (with them in the state no cycle is ever found); hence off at first, and on by default only after the 240 set
+  // (deterministic, off against on) changed no pair through an exit (swath3's pair also differs between repeat
+  // runs without it) and the fuzz no case. The test runs only where no
+  // limit of the solve ends such a loop deterministically (no iteration or work limit: those end it as before),
+  // and not while a larger perturbation is pending (the cold or stalled solve's boost changes the costs once); it
+  // starts after kCycleWatchFrom iterations of the loop and compares at most one saved state per sample (Brent's
+  // cycle finding over the samples).
+  static bool cycle_exit_enabled();
+  // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
+  static void set_cycle_exit(int mode);
+  static constexpr long long kCycleWatchFrom = 1000;  // iterations of a dual loop before its first sample
+  static constexpr long long kCycleConfirm = 100;     // matches at one period before the loop stops
+  // Tests only: dual_loop's cycle test (cycle_sample, one watch) over `samples` samples of the solver's current
+  // state, with the loop's flags at sample k (from 0) given by flags(k), the only part that changes between them.
+  // Returns the sample at which the cycle is confirmed (the loop would stop there), or -1.
+  template <class F>
+  long long test_cycle_samples(long long samples, F flags) {
+    CycleWatch w;
+    for (long long k = 0; k < samples; ++k)
+      if (cycle_sample(w, flags(k))) return k;
+    return -1;
+  }
   // MILP_LU_BORDER=1: add_rows / remove_rows keep the factorization (LuFactor::add_rows / remove_rows; rows
   // added are bordered on at the next use of the factor) instead of dropping it.
   static bool lu_border();
@@ -495,12 +551,30 @@ class DualSimplex {
   // subtraction and the division: valid for every point of the LP's feasible set. +-inf if no row bounds it (every
   // row has an infinite side or another column unbounded on the side needed). Costs the lengths of j's rows.
   double implied_side(Index j, bool up) const;
+  // MILP_LP_LAGR_RANGE: implied_side's bound for a structural (the same rows and sides, from the rows' activities
+  // that lagrangian_bound builds once per call when a column first needs them, with j's term taken out of the sum;
+  // the rounding bound counts j's term too), and for a logical n + i the bound that row i's activity over the
+  // column bounds implies (s_i = -activity). +-inf if none.
+  double lagr_side(Index j, bool up);
+  bool lr_built_ = false;
+  std::vector<double> lr_lo_, lr_hi_, lr_alo_, lr_ahi_;
+  std::vector<int> lr_nlo_, lr_nhi_, lr_k_;
   // MILP_LP_IMPLIED_RANGE, the range repair's clean-up: its Unbounded along a structural whose implied side in that
   // direction is finite is no ray (an entry below primal_loop's 1e-9 holds the row that implies the bound). Then
   // the next ratio test of that column in that direction (one-shot) lets entries of any size block, and the clean-up
-  // goes on. implied_q_ = -1: none.
+  // goes on. implied_q_ = -1: none. (Optimal repairs only.)
   Index implied_q_ = -1;
   double implied_dir_ = 0.0;
+  // MILP_LP_IMPLIED_RANGE=2, set during a proof repair's clean-up (primal_cold) only: an entering variable that
+  // implied_entering accepts has entries of any size block in primal2_loop's ratio test (its floor, 1e-9 of the
+  // column's largest, does not apply to it). Its step is as long as its implied range, and an entry below the floor
+  // moves a row by that step times the entry: past its bound (scaled timewindow 1430001 #1: the proof repair stepped
+  // t2 by 1.3e8 past an entry of 1.4e-10, a primal infeasible end). Harris' first pass still keeps an entry whose
+  // ratio, with the tolerance, is beyond the step from blocking.
+  bool implied_block_ = false;
+  // A structural q entering in direction dir (> 0: up) whose side that way is infinite and its implied side
+  // (implied_side) finite.
+  bool implied_entering(Index q, double dir) const;
   // A long variable: its dual tolerance (dtol, times its factor) times move_range(j) (range) is at least kRangeLong
   // times tol (the objective's tolerance): its absolute tolerance can hide that much objective.
   bool long_range(Index j, double dtol, double tol, double range) const;
@@ -530,6 +604,25 @@ class DualSimplex {
   std::vector<Index> p2_moved_;
   bool limits_hit(const LpOptions& opt, LpStatus* st) const;
   double lagrangian_bound();
+  // dual_loop's cycle test (cycle_exit_enabled): the loop's state at a sample (after a refactorization of its own,
+  // the infeasibility list rebuilt), and Brent's cycle finding over the samples of one call.
+  struct CycleState {
+    std::vector<Index> basic;
+    std::vector<VarStatus> status;
+    std::vector<double> x, d, wcost, wlb, wub;
+    std::vector<int8_t> move;
+    double dens[4] = {0.0, 0.0, 0.0, 0.0};
+    double cut_obj = 0.0;  // compared only while current (flags)
+    long long flags = 0;   // the loop's flags and counters (dual_loop)
+  };
+  struct CycleWatch {
+    CycleState saved;  // Brent's tortoise
+    bool have = false;
+    long long power = 1, lam = 0;
+    long long period = 0, hits = 0;  // the samples between the matches, and the matches in a row at that period
+  };
+  // One sample: true once the state has matched the saved one kCycleConfirm times in a row at one period.
+  bool cycle_sample(CycleWatch& w, long long flags);
 
   // renumber: let basis positions follow the factorization's pivot rows (saves a permutation in
   // every solve); callers that hold positions across the call pass false.

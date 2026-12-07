@@ -27,7 +27,8 @@ bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, st
 // (see the implementation).
 //
 // Returns false (and clears the solution) if the point cannot be repaired: p should then be solved
-// without presolve.
+// without presolve. When polish_point gave a point of p that is only worse than the search's objective (an
+// optimal answer), that point is left in mr->resolve_start for the re-solve to start from.
 bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
                       const Logger& log, MipResult* mr);
 
@@ -39,5 +40,11 @@ bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverPar
 // handed on, T-0135), so the reduced problem may have lost points of p: p should then be solved without presolve.
 bool refused_point_holds(const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
                          const Logger& log, const MipResult& mr);
+
+// The search's point on pre.reduced() (reduced_x) in p's columns, for the re-solve without presolve to start from
+// when the search's answer is discarded (MipResult::resolve_start, T-0162): postsolved with its integers rounded, and
+// repaired by polish_point when that misses p by more than 1e-6. Empty if it cannot be made to hold p.
+std::vector<double> postsolved_start(const MipProblem& p, const Presolver& pre, const Timer& timer, double time_limit,
+                                     const std::vector<double>& reduced_x);
 
 }  // namespace milp

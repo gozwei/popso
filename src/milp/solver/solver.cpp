@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -124,6 +125,72 @@ MipResult search(const MipProblem& q, const SolverParams& params, const Logger& 
   }
   if (out.has_solution) out.bound = std::min(out.bound, out.objective);
   return out;
+}
+
+// The search of p without presolve after solve_presolved returned false, with its result `first` (racing as search()
+// if `race`, else one branch_and_bound). When first.discarded (a presolved search ran and its answer was dropped:
+// refused_point_holds, or a postsolved point that fails p), the re-solve continues that search instead of starting
+// over (T-0162):
+//  - its point (first.resolve_start) is the start when it is better than o.start, and the answer when the re-solve
+//    ends with no solution (before, the re-solve started from the user's start only, and a time limit could leave
+//    it with no solution where the presolved search had one). A re-solve with a solution keeps its own, even a
+//    worse one: that point holds p within 1e-6 only, and the search's final polish may have traded it for the exact
+//    point at what the tolerance bought (scaled fuzz, tight_row 1410002 #683: -235.0705 with a violation of 1.2e-7,
+//    the exact optimum -235.0538);
+//  - the re-solve gets what is left of the node limit (it had a new one: a node limit counted twice), and its nodes
+//    and LP iterations include the first search's. The time limit and o.work_stop are absolute already;
+//  - with nothing left of a limit the re-solve is not run, and its status is that limit's.
+// MILP_DEBUG_RESOLVE_WAIT=<seconds> (development: tests of the time limit here) waits that long first.
+MipResult solve_without_presolve(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
+                                 SearchOptions o, const MipResult& first, bool race) {
+  if (!first.discarded) return race ? search(p, params, log, timer, o) : branch_and_bound(p, params, log, timer, o);
+  if (const char* v = std::getenv("MILP_DEBUG_RESOLVE_WAIT")) {
+    std::this_thread::sleep_for(std::chrono::duration<double>(std::atof(v)));
+  }
+  const std::vector<double>& kept = first.resolve_start;
+  const double kept_obj = kept.empty() ? kInf : p.objective(kept);
+  const double start_obj =
+      o.start.empty() ? kInf : is_finite(o.start_objective) ? o.start_objective : p.objective(o.start);
+  const bool use_kept = !kept.empty() && kept_obj < start_obj;
+  if (use_kept) {
+    o.start = kept;
+    o.start_objective = kept_obj;
+  }
+  SolverParams rp = params;
+  Status limit = Status::Unknown;
+  if (timer.elapsed() >= params.time_limit) {
+    limit = Status::TimeLimit;
+  } else if (params.deterministic && o.work_stop >= 0 && work::now() >= o.work_stop) {
+    limit = Status::IterationLimit;  // SolverParams::work_limit, as the search reports it
+  } else if (params.node_limit >= 0) {
+    rp.node_limit = std::max(0LL, params.node_limit - first.nodes);
+    if (rp.node_limit == 0) limit = Status::NodeLimit;
+  }
+  MipResult mr;
+  if (limit == Status::Unknown) {
+    mr = race ? search(p, rp, log, timer, o) : branch_and_bound(p, rp, log, timer, o);
+  } else {
+    mr.status = limit;
+    log.log(1, "Re-solve without presolve: %s reached before it (%lld nodes so far); %s\n", to_string(limit),
+            first.nodes, use_kept ? "the presolved search's point is the answer" : "no solution");
+  }
+  mr.nodes += first.nodes;
+  mr.lp_iterations += first.lp_iterations;
+  if (use_kept && !mr.has_solution) {
+    // No re-solve, or one with no solution: the start is the answer. A search that ends infeasible had it as its
+    // cutoff.
+    mr.has_solution = true;
+    mr.x = kept;
+    mr.objective = kept_obj;
+    if (mr.status == Status::Infeasible) {
+      mr.status = Status::Optimal;
+      mr.bound = kept_obj;
+    } else if (mr.status == Status::InfeasibleOrUnbounded) {
+      mr.status = Status::Unbounded;
+    }
+  }
+  if (mr.has_solution && mr.status != Status::Unbounded) mr.bound = std::min(mr.bound, mr.objective);
+  return mr;
 }
 
 // Symmetry-breaking rows (search/sst.hpp) for the presolved problem q: detection, then SST rows
@@ -388,7 +455,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
                 qs.max_violation(o.debug_point));
         o.debug_point.clear();
       }
-      if (!solve_presolved(qs, params, log, timer, &mr, o)) mr = search(qs, params, log, timer, o);
+      if (!solve_presolved(qs, params, log, timer, &mr, o)) mr = solve_without_presolve(qs, params, log, timer, o, mr, true);
     } else {
       o.sst_done = true;
       mr = search(q, params, log, timer, o);
@@ -468,7 +535,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     o2.no_zerohalf = !restart_zh && mr.root_lp_work < 1e6;
     o2.root_lns = !mr.root_lns_ran || mr.root_lns_improved;
     MipResult mr2;
-    if (!solve_presolved(q2, params, log, timer, &mr2, o2)) mr2 = search(q2, params, log, timer, o2);
+    if (!solve_presolved(q2, params, log, timer, &mr2, o2)) mr2 = solve_without_presolve(q2, params, log, timer, o2, mr2, true);
     mr2.nodes += mr.nodes;
     mr2.lp_iterations += mr.lp_iterations;
     mr2.root_bound = mr.root_bound;
@@ -496,17 +563,27 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     mr = std::move(mr2);
   }
   loan.give_back();
-  if (refused_point_holds(p, pre, params, timer, log, mr)) {
-    // MILP_INT_SLACK=1: the reduced problem lost a point of p; its bound and verdict do not hold for p.
-    out->bound = -kInf;
+  // The search's answer discarded: what the caller's re-solve without presolve continues from
+  // (solve_without_presolve): the search's nodes and LP iterations, and a point of p from it.
+  auto discard = [&](std::vector<double> start) {
     out->presolve = summary;
+    out->discarded = true;
+    out->nodes = mr.nodes;
+    out->lp_iterations = mr.lp_iterations;
+    out->resolve_start = std::move(start);
+  };
+  if (refused_point_holds(p, pre, params, timer, log, mr)) {
+    // MILP_INT_SLACK=1: the reduced problem lost a point of p; its bound and verdict do not hold for p. Its incumbent
+    // is still a point of p, if it holds p's rows once postsolved.
+    discard(mr.has_solution ? postsolved_start(p, pre, timer, params.time_limit, mr.x) : std::vector<double>{});
+    out->bound = -kInf;
     return false;
   }
   // Handed on in p's columns (a restart or the symmetry-breaking rows solve p as a presolved problem of its own).
   if (!mr.refused_x.empty()) mr.refused_x = pre.postsolve(mr.refused_x);
   if (!postsolve_result(p, pre, params, timer, log, &mr)) {
+    discard(std::move(mr.resolve_start));  // a polished point of p, if any
     out->bound = mr.bound;  // still a valid bound for the caller's re-solve
-    out->presolve = summary;
     return false;
   }
   *out = std::move(mr);
@@ -786,7 +863,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     plain.on_trace = opts.on_trace;
     plain.work_stop = opts.work_stop;
     plain.heap_base = opts.heap_base;
-    mr = branch_and_bound(p, params, log, timer, plain);
+    mr = solve_without_presolve(p, params, log, timer, plain, mr, false);
     mr.presolve = presolved;
     if (presolved_bound > mr.bound && !(mr.has_solution && presolved_bound > mr.objective)) {
       mr.bound = presolved_bound;

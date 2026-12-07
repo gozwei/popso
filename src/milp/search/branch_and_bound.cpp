@@ -1112,8 +1112,8 @@ class Search : public BasisOwner {
   // coefficient of 4e8 gave 1.4 units of slack on r3, the root closed at 6.921 (exact optimum 16.8108). The best
   // refused point goes to the caller (MipResult::refused_x): a presolved problem's rows can be stricter than the
   // original ones, and solver.cpp then re-solves without presolve (refused_point_holds).
-  // MILP_INT_SLACK=2 (T-0164, the default): the same, but a row counts as broken only by more than the larger of the
-  // tolerance and the rounding error its computed activity may carry, k (nnz + 1) eps sum_j |a_ij x_j|
+  // MILP_INT_SLACK=2 (T-0164, the default until T-0172): the same, but a row counts as broken only by more than the
+  // larger of the tolerance and the rounding error its computed activity may carry, k (nnz + 1) eps sum_j |a_ij x_j|
   // (MipProblem::row_allowance, k = MILP_INT_SLACK_K, 2): the refusal (the rounded point, or a repair LP's point,
   // within that is no reason to refuse: x_in is taken, as with the switch off) and solve_fixed_reduced's verdict on
   // rows of fixed integers alone. =1 kept the absolute 1e-6 there and refused the optimum on rows whose activities
@@ -1121,7 +1121,10 @@ class Search : public BasisOwner {
   // (b4fb23a: 1 to 3), with answers 1.0 worse or INFEASIBLE. T-0164's table: the optima refused there need k median
   // 0.07, 99% 4.7 (the largest that k = 2 takes, 1.94); the lift bed's points below the exact optimum need k 7.7 and
   // more, the scaled timewindow 1430001 #8935's 3.4. The larger, not the sum (1e-6 + k r): see row_allowance.
-  const int int_slack_ = static_cast<int>(knob("MILP_INT_SLACK", 2));
+  // MILP_INT_SLACK=3 (T-0172, the default): as =2, and the point itself (x_in, before rounding) is judged by the same
+  // allowance, not by 1e-6 absolute (see verified_point). Against =2: 240 set deterministic, no pair changed; the
+  // search fuzz identical; T-0123's r7 -1 on x86-64 as on arm64 (=2: 0).
+  const int int_slack_ = static_cast<int>(knob("MILP_INT_SLACK", 3));
   const double slack_k_ = knob("MILP_INT_SLACK_K", 2.0);
   mutable std::atomic<long long> slack_resolved_{0};  // MILP_INT_SLACK=2: points taken within the rows' rounding error
   mutable std::atomic<long long> slack_refused_{0};  // MILP_INT_SLACK: points refused (verified_point)
@@ -1139,6 +1142,9 @@ class Search : public BasisOwner {
   // offsets), and a line at the start of each search (INTSLACK-SEARCH), to stderr.
   const bool debug_int_slack_ = knob("MILP_DEBUG_INT_SLACK", 0) > 0;
   void debug_refusal(const std::vector<double>& x_in, const std::vector<double>& x) const;
+  // MILP_INT_SLACK=3: whether the rounded point x breaks, by more than its allowance, a row that x_in itself meets
+  // only within its allowance (past 1e-6 absolute); see verified_point.
+  bool breaks_allowance_row(const std::vector<double>& x_in, const std::vector<double>& x) const;
   // Two children of node splitting column j at the non-integral value v (j <= floor(v), j >= ceil(v)), each with
   // the given bound and no stored basis or pseudocost update; returns 2.
   int split_children(Worker& w, Node& node, Node* children, Index j, double v, double bound);
@@ -1487,7 +1493,8 @@ class Search : public BasisOwner {
   std::shared_ptr<const std::vector<VarStatus>> ref_basis_;
   BasisRef store_basis(const Basis& b, Index size, const std::vector<std::pair<int, VarStatus>>* pool_nb,
                        const std::vector<float>* weights = nullptr,
-                       const std::vector<std::pair<int, float>>* pool_w = nullptr);
+                       const std::vector<std::pair<int, float>>* pool_w = nullptr,
+                       const std::vector<std::shared_ptr<const Cut>>* own = nullptr);
   void basis_released(const PackedBasis& b) override;
   // Bound paths (Node): the segment a branching node's children share (its own change, then its
   // reduced-cost fixings if with_rcfix; its path itself when there is neither), and a child's own
@@ -1600,7 +1607,11 @@ class Search : public BasisOwner {
   std::vector<int> ncp_refs_;                    // per id: stored bases holding the cut (pool_hold)
   std::vector<std::shared_ptr<const Cut>> ncp_held_;  // deleted cuts still held by stored bases
   std::atomic<long long> ncp_held_nnz_{0};
-  void pool_hold(const PackedBasis& b, int delta);
+  // Statistics (verbosity 2): held copies taken from the storing worker's LP (pool_hold), warm starts that found
+  // no cut for a pool row of their basis and started cold (pool_prepare; none since T-0192).
+  std::atomic<long long> ncp_reheld_{0}, ncp_held_miss_{0};
+  // own: the storing worker's cuts by id (Worker::pool), which hold every row of its LP; null at the root.
+  void pool_hold(const PackedBasis& b, int delta, const std::vector<std::shared_ptr<const Cut>>* own = nullptr);
   std::shared_ptr<const Cut> pool_held_cut(int id);
   long long ncp_nnz_ = 0, ncp_max_nnz_ = 0;
   size_t ncp_max_ = 0, ncp_live_ = 0;
@@ -1637,6 +1648,10 @@ class Search : public BasisOwner {
   size_t conf_capacity_ = 0;
   Index conf_max_nnz_ = 0;
   std::atomic<long long> conf_learned_{0}, conf_pruned_{0}, prop_conf_learned_{0}, prop_conf_lits_{0};
+  // T-0185 (not with MILP_CONFLICT_FREEDROP=0): LP proofs in which the rule kept a tiny term on a column with an
+  // infinite bound, and
+  // those of them accepted (the rest are lost: clean_cut rejected them, or they no longer prove the node).
+  std::atomic<long long> conf_free_kept_{0}, conf_free_kept_ok_{0};
   bool prop_conflicts_ = std::getenv("MILP_NO_PROPCONF") == nullptr;
   std::atomic<long long> trail_mismatch_{0};
   // Cut-based conflict analysis (genres.hpp), MILP_GENRES: 0 off, 1 with the clauses (default), 2 clauses
@@ -2339,6 +2354,41 @@ void Search::debug_refusal(const std::vector<double>& x_in, const std::vector<do
   }
 }
 
+bool Search::breaks_allowance_row(const std::vector<double>& x_in, const std::vector<double>& x) const {
+  const Index m = p_.num_rows();
+  std::vector<double> act(m, 0.0), act_in(m, 0.0), sabs(m, 0.0);
+  std::vector<Index> nnz(m, 0);
+  for (Index j = 0; j < p_.num_cols(); ++j) {
+    for (Index q = p_.A.begin(j); q < p_.A.end(j); ++q) {
+      const Index i = p_.A.index[q];
+      const double a = p_.A.value[q];
+      act[i] += a * x[j];
+      act_in[i] += a * x_in[j];
+      sabs[i] += std::abs(a * x[j]);
+      ++nnz[i];
+    }
+  }
+  for (const MipProblem::LiftedRow& lr : p_.lifted_rows) {  // as MipProblem::max_violation_resolved
+    double e = 0.0, e_in = 0.0;
+    for (const auto& [t, c] : lr.terms) {
+      const Bilinear& b = p_.bilinear[t];
+      const double xy = x[b.x] * x[b.y], w = x[b.w];
+      e += c * (xy - w);
+      e_in += c * (x_in[b.x] * x_in[b.y] - x_in[b.w]);
+      sabs[lr.row] += std::abs(c) * (std::abs(xy) + std::abs(w));
+      nnz[lr.row] += 2;
+    }
+    act[lr.row] += e;
+    act_in[lr.row] += e_in;
+  }
+  for (Index i = 0; i < m; ++i) {
+    const double v = std::max(p_.row_lb[i] - act[i], act[i] - p_.row_ub[i]);
+    const double v_in = std::max(p_.row_lb[i] - act_in[i], act_in[i] - p_.row_ub[i]);
+    if (v_in > kFeasTol && v - MipProblem::row_allowance(sabs[i], nnz[i], slack_k_, kFeasTol) > kFeasTol) return true;
+  }
+  return false;
+}
+
 bool Search::verified_point(const std::vector<double>& x_arg, std::vector<double>& x, double* obj,
                             double repair_below, double polish_below, int* in_only) const {
   if (in_only) *in_only = 0;
@@ -2386,11 +2436,26 @@ bool Search::verified_point(const std::vector<double>& x_arg, std::vector<double
       if (fs == LpStatus::Optimal && int_slack_ >= 2 && p_.max_violation_resolved(y, slack_k_, kFeasTol) <= kFeasTol)
         within_obj = std::min(within_obj, p_.objective(y) - p_.offset);
     };
-    const bool in_ok = v_in <= kFeasTol;
     // Quadratic rows: a point that only violates them (its linear rows, bounds and integers within tolerance once
     // rounded) gets its continuous part from the fixed-integer outer approximation (solve_fixed_ints).
     const bool quad_only = !p_.quad_rows.empty() && (p_.max_violation(x, nullptr, &lin), lin <= kFeasTol);
-    if (in_ok ? obj_in < repair_below : (v_in <= kPolishTol || quad_only) && obj_in < polish_below) {
+    // MILP_INT_SLACK=3 (T-0172): x_in by the same measure as its rounded point, each row within the larger of 1e-6
+    // and its rounding error; =2 judged x_in at 1e-6 absolute. On a row whose terms reach 1e13 (one ulp of the sum
+    // 0.0078) that verdict is noise: T-0123's r7 on x86, the y = 1 node LP points (integers 4e-9 off, rows 1 to 2
+    // ulp past e, allowance 0.1) were dropped as violating the model, not refused, so no branching excluded their
+    // integers' values, and the search ended at 0 with a y = 0 point taken within e's rounding error (-1 by =2's
+    // own measure). A point within the allowance only (in_abs false) is then repaired as one within kPolishTol is
+    // (polish_below), then taken as x_in that passes the absolute check is; else refused only where its rounding
+    // breaks, beyond the allowance, a row x_in itself needs the allowance for (breaks_allowance_row: r7, e broken by
+    // 3.9 where x_in is 0.0039 past it), and otherwise rejected as by =2 (in_only 0, no refusal). Refusing such a
+    // point for a break elsewhere lost the optimum: scaled near_parallel 1430002 #4290 presolved, x_in 4.7e-4 past
+    // row 0 (sum |a x| 8.8e12) and a binary 6e-7 short of 1 breaking row 4 (sum 7422) by 1.8e-6 once rounded; the
+    // presolved model has the optimum -20.299 only with that offset, both children of the refusal's split closed,
+    // and a RENS point at -19.268 was the answer (no fallback in the presolved solve; =2: no answer by 2000 nodes).
+    const bool in_abs = v_in <= kFeasTol;
+    const bool in_ok = in_abs || (int_slack_ >= 3 && !quad_only &&
+                                  p_.max_violation_resolved(x_in, slack_k_, kFeasTol) <= kFeasTol);
+    if (in_abs ? obj_in < repair_below : (in_ok || v_in <= kPolishTol || quad_only) && obj_in < polish_below) {
       std::vector<double> ints;
       uint64_t key = 0, xkey = 0;
       bool cached = false;
@@ -2453,16 +2518,21 @@ bool Search::verified_point(const std::vector<double>& x_arg, std::vector<double
       // MILP_INT_SLACK: x_in holds only through its integers' offsets (the rounded point breaks the linear rows or
       // bounds, which x_in meets): not a solution. Quadratic rows alone (quad_only) keep the old rule. =2: unless
       // the rounded point breaks them by no more than their rounding error, or a repair LP's point does at x_in's
-      // objective (within 1e-6 of it; a worse one says the offsets bought objective); then x_in is taken.
+      // objective (within 1e-6 of it; a worse one says the offsets bought objective); then x_in is taken. =3: x_in
+      // meets the rows within their allowance only (in_abs false): taken so too; refused only for a row it needs the
+      // allowance for (see above).
       const double rv = int_slack_ >= 2 && !quad_only ? p_.max_violation_resolved(x, slack_k_, kFeasTol) : kInf;
       const bool by_repair = within_obj <= obj_in + 1e-6 * std::max(1.0, std::abs(obj_in));
       if (debug_int_slack_ && int_slack_ >= 2 && !quad_only && (rv <= kFeasTol || within_obj < kInf)) {
         std::lock_guard<std::mutex> lk(refused_mu_);
-        std::fprintf(stderr, "INTSLACK-WITHIN rounded %d repair %d obj_in %.17g obj_repair %.17g viol %.6g\n",
-                     rv <= kFeasTol, by_repair, obj_in, within_obj, p_.max_violation(x));
+        std::fprintf(stderr, "INTSLACK-WITHIN rounded %d repair %d obj_in %.17g obj_repair %.17g viol %.6g viol_in %.6g\n",
+                     rv <= kFeasTol, by_repair, obj_in, within_obj, p_.max_violation(x), v_in);
       }
       if (int_slack_ >= 2 && !quad_only && (rv <= kFeasTol || by_repair)) {
         ++slack_resolved_;
+      } else if (!in_abs && !breaks_allowance_row(x_in, x)) {
+        if (in_only) *in_only = 0;
+        return false;
       } else if (int_slack_ > 0 && !quad_only) {
         ++slack_refused_;
         if (debug_int_slack_) debug_refusal(x_in, x);
@@ -3004,10 +3074,20 @@ void Search::pool_purge() {
 
 // Stored bases hold their nonbasic pool cuts: a cut deleted from the pool while held moves to
 // ncp_held_ and is freed when the last basis referring to it goes.
-void Search::pool_hold(const PackedBasis& b, int delta) {
+// A basis stored with a cut that is neither in the pool nor held (deleted with no basis referring to it, or its
+// held copy freed when the last one went, maybe earlier in the same round: the storing worker's LP still has the
+// row) holds the worker's own copy (T-0192). Without it, the warm start of that basis found no cut and started
+// cold, and in deterministic mode whether the copy was still there depended on the order in which two threads
+// stored and released bases within a round.
+void Search::pool_hold(const PackedBasis& b, int delta, const std::vector<std::shared_ptr<const Cut>>* own) {
   std::lock_guard<std::mutex> lk(ncp_mu_);
   b.for_each_pool([&](int id, VarStatus) {
     ncp_refs_[id] += delta;
+    if (delta > 0 && own && !ncp_[id] && !ncp_held_[id] && static_cast<size_t>(id) < own->size() && (*own)[id]) {
+      ncp_held_[id] = (*own)[id];
+      ncp_held_nnz_ += static_cast<long long>(ncp_held_[id]->idx.size());
+      ++ncp_reheld_;
+    }
     if (ncp_refs_[id] == 0 && ncp_held_[id]) {
       ncp_held_nnz_ -= static_cast<long long>(ncp_held_[id]->idx.size());
       ncp_held_[id].reset();
@@ -3021,10 +3101,11 @@ std::shared_ptr<const Cut> Search::pool_held_cut(int id) {
 }
 
 BasisRef Search::store_basis(const Basis& b, Index size, const std::vector<std::pair<int, VarStatus>>* pool_nb,
-                             const std::vector<float>* weights, const std::vector<std::pair<int, float>>* pool_w) {
+                             const std::vector<float>* weights, const std::vector<std::pair<int, float>>* pool_w,
+                             const std::vector<std::shared_ptr<const Cut>>* own) {
   PackedBasis* pb = PackedBasis::make(b, size, ref_basis_.get(), pool_nb, weights, pool_w);
   basis_bytes_ += pb->bytes();
-  if (pb->npool() > 0) pool_hold(*pb, 1);
+  if (pb->npool() > 0) pool_hold(*pb, 1, own);
   return BasisRef(pb, this);
 }
 
@@ -3173,7 +3254,8 @@ void Search::pool_prepare(Worker& w, const Node& node) {
     for (const auto& [id, st] : w.nb) {
       if (w.pool_pos[id] >= 0 || w.pool[id]) continue;
       w.pool[id] = pool_held_cut(id);
-      if (!w.pool[id]) {  // cannot happen
+      if (!w.pool[id]) {  // cannot happen (since T-0192: the node's own basis holds the cut)
+        ++ncp_held_miss_;
         lp.reset_basis();
         return;
       }
@@ -3692,19 +3774,31 @@ void Search::learn_conflict(Worker& w, LpStatus st, bool use_trail) {
   if (!conflicts_ || !w.conf || !w.learn_node) return;
   ConflictOptions o;
   o.max_nnz = conf_max_nnz_;
+  // T-0185 (on by default; MILP_CONFLICT_FREEDROP=0 restores the old drop): drop a tiny term on a column with an
+  // infinite bound only when it is a cancellation residue (ConflictOptions::free_drop_residue).
+  static const bool free_drop_residue = knob("MILP_CONFLICT_FREEDROP", 1) > 0;
+  o.free_drop_residue = free_drop_residue;
+  int free_kept = 0;  // terms the rule kept in this proof (counted only with the rule on)
+  if (free_drop_residue) o.free_kept = &free_kept;
   Conflict c;
   const double co = cutoff(w);
+  bool ok = false;
   if (st == LpStatus::Infeasible) {
     if (!w.lp.farkas_proof(w.mult)) return;
-    if (!infeasibility_conflict(w.lp, w.mult, p_.cost, p_.is_int, w.glb, w.gub, o, c)) return;
-    c.cutoff = co;  // global bounds may stem from reduced-cost fixing (valid below the cutoff only)
+    ok = infeasibility_conflict(w.lp, w.mult, p_.cost, p_.is_int, w.glb, w.gub, o, c);
+    if (ok) c.cutoff = co;  // global bounds may stem from reduced-cost fixing (valid below the cutoff only)
   } else {
     // c x <= cutoff plus the rows weighted by -y: (c - A^T y) x <= cutoff - y^T b.
     if (!is_finite(co)) return;
     w.mult = w.lp.row_duals();
     for (double& v : w.mult) v = -v;
-    if (!derive_conflict(w.lp, w.mult, 1.0, p_.cost, co, p_.is_int, w.glb, w.gub, o, c)) return;
+    ok = derive_conflict(w.lp, w.mult, 1.0, p_.cost, co, p_.is_int, w.glb, w.gub, o, c);
   }
+  if (free_kept > 0) {
+    ++conf_free_kept_;
+    if (ok) ++conf_free_kept_ok_;
+  }
+  if (!ok) return;
   if (use_trail && prop_conflicts_ && !w.trail.last.empty() && !w.trail.overflow) {
     // The proof's infeasibility, explained through the node's propagation
     // back to the branching decisions, gives a (usually short) clause.
@@ -6240,7 +6334,8 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
       }
       std::sort(w.nb.begin(), w.nb.end());
       const bool pw = w.wts_ok && (poolrow_w() & kPoolRowWStored);
-      packed = store_basis(*basis, p_.num_cols() + w.m_base, &w.nb, w.wts_ok ? &w.wts : nullptr, pw ? &w.pwts : nullptr);
+      packed = store_basis(*basis, p_.num_cols() + w.m_base, &w.nb, w.wts_ok ? &w.wts : nullptr, pw ? &w.pwts : nullptr,
+                           &w.pool);
     } else {
       packed = store_basis(*basis, -1, nullptr, w.wts_ok ? &w.wts : nullptr);
     }
@@ -6484,6 +6579,12 @@ Index Search::rounding_column(const Worker& w, const std::vector<double>& x) con
     if (!p_.is_int[k] || !(x[k] > w.lb[k] && x[k] < w.ub[k])) continue;
     const double d = std::abs(x[k] - std::round(x[k]));
     if (d == 0.0) continue;
+    // MILP_INT_SLACK=3 (T-0172): a value a few ulps off its integer is integral as far as the LP can tell; its
+    // rounding moves its rows by no more than their rounding error. Branching on it splits nothing, and the child
+    // that excludes its value by an ulp can come out LP infeasible: in 053bf70's refusal of scaled near_parallel
+    // 1430002 #4290 presolved, x = 20964300 + 3.7e-9 times 2e5 outscored the binary 6e-7 off that broke its row,
+    // and the child x <= 20964300 was LP infeasible.
+    if (int_slack_ >= 3 && d <= 4.0 * std::numeric_limits<double>::epsilon() * std::abs(x[k])) continue;
     double a = std::abs(p_.cost[k]);
     for (Index q = p_.A.begin(k); q < p_.A.end(k); ++q) a = std::max(a, std::abs(p_.A.value[q]));
     const double score = d * std::max(a, 1.0);
@@ -7729,6 +7830,12 @@ void Search::run_deterministic() {
   long long jw_n[3] = {0, 0, 0};
   double jw_s[3] = {0.0, 0.0, 0.0};
   static const bool trace = std::getenv("MILP_DET_TRACE") != nullptr;
+  // MILP_DEBUG_DET_DELAY=<microseconds> (debug, off; T-0190/T-0192): the main thread waits that long at the start of
+  // each round (of the rounds MILP_DEBUG_DET_DELAY_SEED=<n> picks; 0: every round), so the helper threads take other
+  // virtual workers than usual. Only the timing changes: the search, its counts and the MILP_DET_TRACE lines but
+  // their times must stay the same.
+  static const long long det_delay_us = static_cast<long long>(knob("MILP_DEBUG_DET_DELAY", 0));
+  static const unsigned long long det_delay_seed = static_cast<unsigned long long>(knob("MILP_DEBUG_DET_DELAY_SEED", 0));
   std::vector<double> tr_busy(V), tr_sub(V);
   std::vector<long long> tr_nodes(V), tr_iters(V);
   long long rounds = 0, idle_slots = 0, jobs_run = 0, jobs_dropped = 0, jobs_discarded = 0;
@@ -8010,6 +8117,10 @@ void Search::run_deterministic() {
     cv.notify_all();
     {
       // The main thread takes node tasks only (never a job: it runs the barrier).
+      if (det_delay_us > 0) {
+        const unsigned long long h = (static_cast<unsigned long long>(rounds) + 1) * 0x9E3779B97F4A7C15ULL ^ det_delay_seed;
+        if (det_delay_seed == 0 || ((h >> 29) & 1)) std::this_thread::sleep_for(std::chrono::microseconds(det_delay_us));
+      }
       std::unique_lock<std::mutex> lk(mu);
       while (next_task < V) {
         const int v = next_task++;
@@ -8173,6 +8284,13 @@ void Search::run_deterministic() {
     // ~round_nodes average nodes of work per thread per round, split over its virtual workers.
     round_budget = std::clamp<long long>(static_cast<long long>(round_nodes * T / V * tree_node_cost()), 200 * T / V,
                                          50000);
+    if (trace) {
+      // The shared state after the round's merge (no times: equal in every run).
+      std::fprintf(stderr, "RS %lld inc %.17g lb %.17g open %zu work %lld lpit %lld nodes %lld jobs_run %lld jobq %zu"
+                   " fjc %lld held %lld miss %lld\n", rounds, incumbent_.load(), pool_->lower_bound(), pool_->size(),
+                   static_cast<long long>(work::now()), lp_iters_.load(), nodes_.load(), jobs_run, jobs.size(),
+                   fj_counted_, ncp_held_nnz_.load(), ncp_held_miss_.load());
+    }
     maybe_log(false);
     serial += secs(ts, Clock::now());
   }
@@ -9881,6 +9999,10 @@ MipResult Search::run() {
     maybe_log(true);
     log_.log(2, "Tree weight %.6g from %lld leaves (%.6g open), %lld nodes; last size estimate %.3g nodes\n",
              tw_.weight(), tw_.leaves(), pool_->open_weight(), nodes_.load(), est_nhat_);
+    if (conf_free_kept_.load() > 0) {  // not with MILP_CONFLICT_FREEDROP=0
+      log_.log(1, "Conflict proofs keeping a tiny term on an unbounded column: %lld, %lld of them accepted\n",
+               conf_free_kept_.load(), conf_free_kept_ok_.load());
+    }
     if (conf_learned_.load() > 0) {
       log_.log(1, "Conflicts: %lld learned (%lld from propagation), %lld nodes pruned by conflict propagation\n",
                conf_learned_.load(), prop_conf_learned_.load(), conf_pruned_.load());
@@ -9933,6 +10055,10 @@ MipResult Search::run() {
                  " %lld node rounds without a bound change, %lld pool rows removed without ever binding\n", live,
                  seen.size(), ncp_dups_, ncp_flat_rounds_.load(), ncp_never_bind_.load());
       }
+    }
+    if (use_pool_) {
+      log_.log(2, "  cut pool holds: %lld deleted cuts held from a worker's LP, %lld warm starts without a held cut"
+               " (cold)\n", ncp_reheld_.load(), ncp_held_miss_.load());
     }
     if (mem_peak_.load() > 0) {
       log_.log(mem_drains_.load() > 0 || mem_stripped_.load() > 0 ? 1 : 2,
@@ -10207,7 +10333,8 @@ MipResult Search::run() {
                ck.proof_optimal - checks0_.proof_optimal,
                ck.range_iterations - checks0_.range_iterations + ck.proof_iterations - checks0_.proof_iterations);
     }
-    // The wider form's (=2, T-0142) attempts: given up before the copy, not repeated, rejected after the copy.
+    // The wider form's (=2, T-0142; the default since T-0177) attempts: given up before the copy, not repeated,
+    // rejected after the copy.
     const long long repeats = ck.range_repeats - checks0_.range_repeats + ck.proof_repeats - checks0_.proof_repeats;
     if (DualSimplex::range_repair_mode() == 2 && (fired + proofs + repeats > 0)) {
       log_.log(1,
@@ -10221,8 +10348,17 @@ MipResult Search::run() {
     const long long ib = ck.implied_bounds - checks0_.implied_bounds, ip = ck.implied_pivots - checks0_.implied_pivots;
     if (ib > 0 || ip > 0)
       log_.log(2, "LP implied bounds (MILP_LP_IMPLIED_RANGE): %lld safe bounds and Farkas checks with %lld terms at an"
-               " implied bound; %lld clean-up pivots on entries below 1e-9 where the ray was no ray\n",
+               " implied bound; %lld clean-up pivots on entries below the ratio tests' floor (columns with an implied"
+               " side)\n",
                ib, ck.implied_terms - checks0_.implied_terms, ip);
+    // MILP_LP_LAGR_RANGE (on by default since T-0180; =0: never counted, no line).
+    const long long lt = ck.lagr_terms - checks0_.lagr_terms, ln = ck.lagr_none - checks0_.lagr_none;
+    if (lt > 0 || ln > 0)
+      log_.log(2, "LP cutoff Lagrangians (MILP_LP_LAGR_RANGE): %lld terms at an implied bound; %lld bounds -inf"
+               " (a column with no implied bound on the side its reduced cost needs)\n", lt, ln);
+    // MILP_LP_CYCLE_EXIT (on by default since T-0191; =0: never counted, no line).
+    const long long ce = ck.cycle_exits - checks0_.cycle_exits;
+    if (ce > 0) log_.log(2, "LP cycles stopped (MILP_LP_CYCLE_EXIT): %lld dual loops back at a state 100 times\n", ce);
   }
   fj_finish();
   report_progress();
@@ -10239,6 +10375,8 @@ MipResult Search::run() {
   res.mem_drain_exits = mem_drain_exits_;
   res.mem_drain_rise = drain_rise_;
   res.mem_purged = mem_purged_;
+  res.pool_reheld = ncp_reheld_.load();
+  res.pool_held_misses = ncp_held_miss_.load();
   const double inc = incumbent_.load();
   res.has_solution = is_finite(inc);
   // MILP_RESTART_IMPROVED_GAP (default 1; 0: beyond 1e-9 relative): an improvement counts only beyond the

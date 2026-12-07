@@ -45,10 +45,14 @@ bool derive_conflict(const DualSimplex& lp, const std::vector<double>& mu, doubl
   const Index n = lp.num_cols(), m = lp.num_rows();
   if (static_cast<Index>(mu.size()) != m) return false;
   std::vector<double> g(n, 0.0);
+  // free_drop_residue: h[j] sums the magnitudes of g[j]'s summands (a cancellation residue is tiny against it).
+  std::vector<double> h(opt.free_drop_residue ? n : 0, 0.0);
   double rhs = 0.0;
   if (lambda > 0.0) {
     if (!is_finite(cutoff)) return false;
     for (Index j = 0; j < n; ++j) g[j] = lambda * cost[j];
+    if (opt.free_drop_residue)
+      for (Index j = 0; j < n; ++j) h[j] = std::abs(g[j]);
     rhs = lambda * cutoff;
   }
   double maxmu = 0.0;
@@ -64,6 +68,8 @@ bool derive_conflict(const DualSimplex& lp, const std::vector<double>& mu, doubl
     rhs += u * b;
     const double us = lp.row_unscale(i);
     for (Index k = R.begin(i); k < R.end(i); ++k) g[R.index[k]] += u * (R.value[k] * us);
+    if (opt.free_drop_residue)
+      for (Index k = R.begin(i); k < R.end(i); ++k) h[R.index[k]] += std::abs(u * (R.value[k] * us));
   }
   double gmax = 0.0;
   for (double v : g) gmax = std::max(gmax, std::abs(v));
@@ -73,10 +79,12 @@ bool derive_conflict(const DualSimplex& lp, const std::vector<double>& mu, doubl
   // at this node: always for continuous ones, for integers if the proof would
   // be too dense otherwise (they are kept when possible to propagate them).
   Cut c;
+  int kept = 0;  // free_drop_residue: tiny terms on columns with an infinite bound kept (not residues)
   for (int pass = 0; pass < 2; ++pass) {
     const bool relax_ints = pass == 1 || opt.relax_ints;
     c.idx.clear();
     c.val.clear();
+    kept = 0;
     double r = rhs;
     for (Index j = 0; j < n; ++j) {
       const double a = g[j];
@@ -89,13 +97,20 @@ bool derive_conflict(const DualSimplex& lp, const std::vector<double>& mu, doubl
           continue;
         }
       }
-      if (std::abs(a) <= 1e-11 * gmax && !is_finite(gb)) continue;  // round-off on a free column
+      // Round-off on a free column. Dropping a x_j is valid only if a is round-off: with an infinite bound on the
+      // side it needs, nothing bounds a x_j from below. free_drop_residue keeps a term that is not a cancellation
+      // residue (a real reduced cost; T-0181), and clean_cut keeps it or rejects the proof.
+      if (std::abs(a) <= 1e-11 * gmax && !is_finite(gb)) {
+        if (!opt.free_drop_residue || std::abs(a) <= 1e-13 * h[static_cast<size_t>(j)]) continue;
+        ++kept;
+      }
       c.idx.push_back(j);
       c.val.push_back(a);
     }
     c.rhs = r;
     if (relax_ints || static_cast<Index>(c.idx.size()) <= opt.max_nnz) break;
   }
+  if (opt.free_kept) *opt.free_kept += kept;
   if (c.idx.empty()) {
     // All variables substituted: the proof is a contradiction 0 <= rhs < 0
     // under global bounds (only possible if the node's subtree is globally infeasible).

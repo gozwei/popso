@@ -81,12 +81,14 @@ bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverPar
     // presolved one by round-off (n5-3: 8429 vs 8428.999991). Accept it within a relative 1e-6,
     // and at any objective when the search stopped at a limit (a feasible point beats none).
     std::vector<double> fixed = mr->x;
-    if (!polish_point(p, timer, params.time_limit, fixed) ||
-        (mr->status == Status::Optimal && !(p.objective(fixed) <= mr->objective + 1e-6 * scale))) {
+    const bool polished = polish_point(p, timer, params.time_limit, fixed);
+    if (!polished || (mr->status == Status::Optimal && !(p.objective(fixed) <= mr->objective + 1e-6 * scale))) {
       log.log(1, "WARNING: postsolved solution violates the original problem by %.3g; re-solving without presolve\n",
               viol);
       mr->has_solution = false;
       mr->x.clear();
+      // A polished point holds p, only worse than the search's objective: the re-solve starts from it (T-0162).
+      if (polished) mr->resolve_start = std::move(fixed);
       return false;
     }
     log.log(1, "Postsolved solution violated the original problem by %.3g; repaired by an LP over the continuous "
@@ -134,7 +136,9 @@ bool refused_point_holds(const MipProblem& p, const Presolver& pre, const Solver
     // No solution at all, though the reduced problem had points within its tolerance: the configuration p's
     // tolerance admits may be one the reduced rows exclude, and none of the refused points need be it
     // (near_integral 1077001/1633: the refused points miss p by 2.2e-4 rounded, the optimum within 1e-6 is
-    // another configuration). Not after a time or memory limit (the re-solve would have nothing left).
+    // another configuration). Not after a time or memory limit (the re-solve would have nothing left). After the
+    // node limit the re-solve has nothing left either and is not run (solver.cpp, solve_without_presolve), but the
+    // reduced problem's bound is not reported for p.
     if (mr.status != Status::Infeasible && mr.status != Status::NumericalError && mr.status != Status::NodeLimit)
       return false;
     log.log(1, "WARNING: the presolved search found no solution and refused points integral only within the "
@@ -157,6 +161,16 @@ bool refused_point_holds(const MipProblem& p, const Presolver& pre, const Solver
     return true;
   }
   return false;
+}
+
+std::vector<double> postsolved_start(const MipProblem& p, const Presolver& pre, const Timer& timer, double time_limit,
+                                     const std::vector<double>& reduced_x) {
+  std::vector<double> x = pre.postsolve(reduced_x);
+  for (Index j = 0; j < p.num_cols(); ++j) {
+    if (p.is_int[j]) x[j] = std::round(x[j]);
+  }
+  if (p.max_violation(x) <= 1e-6 || polish_point(p, timer, time_limit, x)) return x;
+  return {};
 }
 
 }  // namespace milp

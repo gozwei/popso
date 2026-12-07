@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string_view>
 #include <thread>
@@ -187,6 +188,12 @@ std::atomic<long long> g_range_gaveup{0}, g_range_repeats{0}, g_proof_repeats{0}
 // MILP_LP_IMPLIED_RANGE (CheckCounts::implied_*) and its test override (-1: the environment).
 std::atomic<long long> g_implied_bounds{0}, g_implied_terms{0}, g_implied_pivots{0};
 std::atomic<int> g_implied_override{-1};
+// MILP_LP_LAGR_RANGE (CheckCounts::lagr_*) and its test override (-1: the environment).
+std::atomic<long long> g_lagr_terms{0}, g_lagr_none{0};
+std::atomic<int> g_lagr_override{-1};
+// MILP_LP_CYCLE_EXIT (CheckCounts::cycle_exits) and its test override (-1: the environment).
+std::atomic<long long> g_cycle_exits{0};
+std::atomic<int> g_cycle_override{-1};
 constexpr char kUnverifiedProof[] = "unverified infeasibility proof";
 }  // namespace
 
@@ -200,6 +207,62 @@ bool DualSimplex::lu_border() {
 }
 
 void DualSimplex::set_lu_border(int mode) { g_lu_border_override.store(mode, std::memory_order_relaxed); }
+
+bool DualSimplex::cycle_exit_enabled() {
+  static const bool env = lp_knob("MILP_LP_CYCLE_EXIT", 1.0) != 0.0;
+  const int o = g_cycle_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void DualSimplex::set_cycle_exit(int mode) { g_cycle_override.store(mode, std::memory_order_relaxed); }
+
+namespace {
+
+template <class T>
+bool same_bits(const std::vector<T>& a, const std::vector<T>& b) {
+  return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+}
+
+}  // namespace
+
+bool DualSimplex::cycle_sample(CycleWatch& w, long long flags) {
+  CycleState& s = w.saved;
+  const double dens[4] = {dens_rho_, dens_col_, dens_tau_, dens_flip_};
+  const double cut = cut_obj_ok_ ? cut_obj_ : 0.0;  // not read until recomputed otherwise
+  if (w.have) {
+    ++w.lam;
+    // Bits, not values: -0.0 and 0.0 are different states here (a sign can choose a branch later).
+    if (s.flags == flags && std::memcmp(s.dens, dens, sizeof dens) == 0 &&
+        std::memcmp(&s.cut_obj, &cut, sizeof cut) == 0 && same_bits(s.basic, basic_) && same_bits(s.x, x_) &&
+        same_bits(s.d, d_) && same_bits(s.status, status_) && same_bits(s.move, move_) &&
+        same_bits(s.wcost, wcost_) && same_bits(s.wlb, wlb_) && same_bits(s.wub, wub_)) {
+      // Back to the saved state: the next match of a cycle comes the same number of samples later.
+      if (w.hits > 0 && w.lam != w.period) w.hits = 0;
+      w.period = w.lam;
+      w.lam = 0;
+      return ++w.hits >= kCycleConfirm;
+    }
+    if (w.lam < w.power) return false;
+    w.power *= 2;
+    w.lam = 0;
+    w.hits = 0;
+  }
+  // Brent's tortoise moves to this sample: the samples at 1, 2, 4, 8, ... past the first (a copy each, so the
+  // copies cost as much as the comparisons in all).
+  w.have = true;
+  s.basic = basic_;
+  s.status = status_;
+  s.x = x_;
+  s.d = d_;
+  s.wcost = wcost_;
+  s.wlb = wlb_;
+  s.wub = wub_;
+  s.move = move_;
+  std::memcpy(s.dens, dens, sizeof dens);
+  s.cut_obj = cut;
+  s.flags = flags;
+  return false;
+}
 
 bool DualSimplex::cutoff_inc_default() {
   static const bool on = [] {
@@ -1431,8 +1494,15 @@ bool DualSimplex::limits_hit(const LpOptions& opt, LpStatus* st) const {
 double DualSimplex::lagrangian_bound() {
   // Valid lower bound for any multipliers y: min over the box of (c - A^T y)^T x. The cutoff stop
   // (CutoffReached) rests on it, so it carries the rounding error terms of safe_bound (scaling by powers of
-  // two changes no rounding: the same bound as on the unscaled data); |d_j| < 1e-11 counts as zero.
+  // two changes no rounding: the same bound as on the unscaled data); |d_j| < 1e-11 counts as zero, charged
+  // (|d_j| + e_j) max(1, |x_j|, its finite bounds), which bounds d_j x_j only where the side d_j's sign points to
+  // is finite. MILP_LP_LAGR_RANGE (on by default; 0: that charge on every such column, as before T-0180): where that
+  // side is infinite and the sign certain (|d_j| > e_j), the term d_j b at the bound b one of the rows implies there
+  // (lagr_side), and -inf if none does.
   constexpr double eps = std::numeric_limits<double>::epsilon();
+  const bool lagr = lagr_range_enabled();
+  lr_built_ = false;
+  long long lagr_terms = 0;
   tau_.clear();
   std::vector<double>& y = tau_.dense;
   for (Index p = 0; p < m_; ++p) y[p] = cost_[basic_[p]];
@@ -1456,6 +1526,22 @@ double DualSimplex::lagrangian_bound() {
     }
     const double l = lb_[j], u = ub_[j];
     if (std::abs(dj) < 1e-11) {
+      if (lagr && std::abs(dj) > ej && !is_finite(dj > 0.0 ? l : u)) {
+        // min of r_j x_j over the LP's feasible set, r_j within e_j of d_j (so of its sign): r_j b >= d_j b - e_j |b|
+        // at the bound b implied on that side.
+        const double b = lagr_side(j, dj < 0.0);
+        if (!is_finite(b)) {
+          g_lagr_none.fetch_add(1, std::memory_order_relaxed);
+          finite = false;
+          break;
+        }
+        ++lagr_terms;
+        E += ej * std::abs(b);
+        const double t = dj * b;
+        sum.add(t);
+        S += std::abs(t);
+        continue;
+      }
       double mag = std::max(1.0, std::abs(x_[j]));
       if (is_finite(l)) mag = std::max(mag, std::abs(l));
       if (is_finite(u)) mag = std::max(mag, std::abs(u));
@@ -1473,6 +1559,7 @@ double DualSimplex::lagrangian_bound() {
     S += std::abs(t);
   }
   std::fill(y.begin(), y.end(), 0.0);
+  if (lagr_terms > 0) g_lagr_terms.fetch_add(lagr_terms, std::memory_order_relaxed);
   if (!finite) return -kInf;
   const double s = sum.value(), ne = static_cast<double>(sum.n) * eps;
   E += 2.0 * eps * S + 2.0 * eps * std::abs(s) + ne * ne * S;
@@ -1682,6 +1769,9 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.implied_bounds = g_implied_bounds.load(std::memory_order_relaxed);
   c.implied_terms = g_implied_terms.load(std::memory_order_relaxed);
   c.implied_pivots = g_implied_pivots.load(std::memory_order_relaxed);
+  c.lagr_terms = g_lagr_terms.load(std::memory_order_relaxed);
+  c.lagr_none = g_lagr_none.load(std::memory_order_relaxed);
+  c.cycle_exits = g_cycle_exits.load(std::memory_order_relaxed);
   return c;
 }
 
@@ -2590,17 +2680,41 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
   const bool cut_inc = cutoff_inc_ && !phase1 && opt.objective_cutoff < kInf;
   cut_obj_ok_ = false;
   cut_failed_ = false;
+  // MILP_LP_CYCLE_EXIT (cycle_exit_enabled): not where an iteration or work limit ends the loop (deterministically,
+  // as before).
+  const bool cycle_watch = cycle_exit_enabled() && opt.iteration_limit < 0 && work_limit_ < 0;
+  const long long cycle_from = total_iterations_ + kCycleWatchFrom;
+  CycleWatch watch;
   for (;;) {
     LpStatus lim;
     if (limits_hit(opt, &lim)) return lim;
+    bool refactored = false;
     if (lu_.num_updates() >= refactor_interval(opt) || lu_.wants_refactor()) {
       if (lptrace::on()) [[unlikely]]
         trace_refactor(opt);
       if (!refactor()) move_ok = false;  // columns were replaced: statuses changed
       compute_primal();
       compute_duals();
+      refactored = true;
     }
     if (infeas_dirty_) rebuild_infeasible(ptol);
+    if (refactored && cycle_watch && total_iterations_ >= cycle_from) {
+      if (phase1 || boost_at_ < 0) {
+        // Everything the loop reads from here on is in the state (with the factor, a function of the basis) but
+        // the steepest-edge weights (see cycle_exit_enabled).
+        const long long flags = (total_iterations_ % 10) | (static_cast<long long>(mismatch_retries) << 4) |
+                                (static_cast<long long>(move_ok) << 8) | (static_cast<long long>(cut_obj_ok_) << 9) |
+                                (static_cast<long long>(cut_failed_) << 10) | (static_cast<long long>(dse_ok_) << 11);
+        if (cycle_sample(watch, flags)) {
+          g_cycle_exits.fetch_add(1, std::memory_order_relaxed);
+          if (opt.verbosity >= 3)
+            std::printf("  dual%s cycles: a state seen before at it %lld\n", phase1 ? "1" : "2", total_iterations_);
+          return fail("dual simplex cycles");
+        }
+      } else {
+        watch = CycleWatch();  // the boost changes the costs: start again after it
+      }
+    }
     static const bool trace = std::getenv("MILP_LP_TRACE") != nullptr;
     if (trace && (total_iterations_ - iter_start_) % 5000 == 0) {
       double tobj = 0.0, wobj = 0.0;
@@ -3516,6 +3630,7 @@ LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
     if (p2_w_[q] > 3.0 * gamma) ++bad_weights;
     dir = dq < 0 ? 1.0 : -1.0;
     piv = 1e-9 * std::max(1.0, amax);
+    if (implied_block_ && implied_entering(q, dir)) piv = 0.0;
     held = unb_held_now(q, dir);
     // ---- Ratio test ----
     Index r = -1;
@@ -3564,6 +3679,8 @@ LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
       if (true_test() && !flip && std::abs(alpha[r]) >= kPivotGain * std::abs(alpha[rv])) virt = false, degen = false, ++size_pivots;
       else r = rv, ratio_r = ratio_v, leave_lower = lower_v, flip = false;
     }
+    if (piv == 0.0 && !flip && r >= 0 && std::abs(alpha[r]) <= 1e-9 * std::max(1.0, amax))
+      g_implied_pivots.fetch_add(1, std::memory_order_relaxed);
     if (held) {
       if (!virt && !flip && r >= 0 && std::abs(alpha[r]) <= piv) g_unbounded_held_pivots.fetch_add(1, std::memory_order_relaxed);
       unb_held_.clear();
@@ -4334,16 +4451,22 @@ double DualSimplex::safe_objective(double tau, bool* below) const {
 }
 
 int DualSimplex::range_repair_mode() {
-  static const int mode = static_cast<int>(lp_knob("MILP_LP_RANGE_REPAIR", 1.0));
+  static const int mode = static_cast<int>(lp_knob("MILP_LP_RANGE_REPAIR", 2.0));
   return mode;
 }
 
 bool DualSimplex::range_repair_enabled() { return range_repair_mode() != 0; }
 
-bool DualSimplex::implied_range_enabled() {
-  static const bool env = lp_knob("MILP_LP_IMPLIED_RANGE", 1.0) != 0.0;  // on by default; 0 restores the old
+bool DualSimplex::implied_range_enabled() { return implied_range_mode() != 0; }
+
+int DualSimplex::implied_range_mode() {
+  // 2 by default (T-0167's clean-up rule); 1 restores T-0151's form (v0.15.2); 0 the old measure. Any other value: 2.
+  static const int env = [] {
+    const double v = lp_knob("MILP_LP_IMPLIED_RANGE", 2.0);
+    return v == 0.0 ? 0 : v == 1.0 ? 1 : 2;
+  }();
   const int o = g_implied_override.load(std::memory_order_relaxed);
-  return o < 0 ? env : o != 0;
+  return o < 0 ? env : o;
 }
 
 void DualSimplex::set_implied_range(int mode) { g_implied_override.store(mode, std::memory_order_relaxed); }
@@ -4385,6 +4508,111 @@ double DualSimplex::implied_side(Index j, bool up) const {
     // the products' underflow; then a x_j <= num (hi) or >= num, and the quotient widened by its two roundings.
     const double err = ((static_cast<double>(k) + 2.0) * eps * S + static_cast<double>(k) * tiny) * (1.0 + eps);
     const double num = hi ? (side - s) + err : (side - s) - err;
+    double bound = num / a;
+    bound += (up ? 1.0 : -1.0) * (2.0 * eps * std::abs(bound) + tiny);
+    if (!std::isfinite(bound)) continue;
+    best = up ? std::min(best, bound) : std::max(best, bound);
+  }
+  return best;
+}
+
+bool DualSimplex::implied_entering(Index q, double dir) const {
+  if (q < 0 || q >= n_) return false;
+  const bool up = dir > 0.0;
+  if (up ? is_finite(ub_[q]) : is_finite(lb_[q])) return false;
+  return is_finite(implied_side(q, up));
+}
+
+bool DualSimplex::lagr_range_enabled() {
+  static const bool env = lp_knob("MILP_LP_LAGR_RANGE", 1.0) != 0.0;  // on by default (T-0180); 0: the old shortcut
+  const int o = g_lagr_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void DualSimplex::set_lagr_range(int mode) { g_lagr_override.store(mode, std::memory_order_relaxed); }
+
+double DualSimplex::lagr_side(Index j, bool up) {
+  // Scaled rows and their logicals' scaled bounds, as in implied_side. Rounding: eps = 2u.
+  constexpr double eps = std::numeric_limits<double>::epsilon();
+  constexpr double tiny = std::numeric_limits<double>::denorm_min();
+  if (!lr_built_) {
+    // Per row: the least (lo) and largest (hi) activity over the column bounds, the sum of the finite terms, their
+    // count of infinite ones and the sum of the finite terms' magnitudes; the number of nonzero entries.
+    lr_built_ = true;
+    lr_lo_.assign(m_, 0.0);
+    lr_hi_.assign(m_, 0.0);
+    lr_alo_.assign(m_, 0.0);
+    lr_ahi_.assign(m_, 0.0);
+    lr_nlo_.assign(m_, 0);
+    lr_nhi_.assign(m_, 0);
+    lr_k_.assign(m_, 0);
+    for (Index i = 0; i < m_; ++i) {
+      double lo = 0.0, hi = 0.0, alo = 0.0, ahi = 0.0;
+      int nlo = 0, nhi = 0, k = 0;
+      for (Index e = At_.begin(i); e < At_.end(i); ++e) {
+        const Index c = At_.index[e];
+        const double v = At_.value[e];
+        if (v == 0.0) continue;
+        ++k;
+        const double bl = v > 0.0 ? lb_[c] : ub_[c], bh = v > 0.0 ? ub_[c] : lb_[c];
+        if (is_finite(bl)) {
+          const double t = v * bl;
+          lo += t;
+          alo += std::abs(t);
+        } else {
+          ++nlo;
+        }
+        if (is_finite(bh)) {
+          const double t = v * bh;
+          hi += t;
+          ahi += std::abs(t);
+        } else {
+          ++nhi;
+        }
+      }
+      lr_lo_[i] = lo, lr_hi_[i] = hi, lr_alo_[i] = alo, lr_ahi_[i] = ahi;
+      lr_nlo_[i] = nlo, lr_nhi_[i] = nhi, lr_k_[i] = k;
+    }
+  }
+  if (j >= n_) {
+    // A logical: s_i = -(row i's activity), so s_i <= -(least activity) (up) or >= -(largest activity). The sum of
+    // k products within (k + 2) eps of its magnitudes plus their underflow; the negation is exact.
+    const Index i = j - n_;
+    if ((up ? lr_nlo_[i] : lr_nhi_[i]) != 0) return up ? kInf : -kInf;
+    const double k = static_cast<double>(lr_k_[i]);
+    const double err = ((k + 2.0) * eps * (up ? lr_alo_[i] : lr_ahi_[i]) + k * tiny) * (1.0 + eps);
+    double bound = up ? -lr_lo_[i] + err : -lr_hi_[i] - err;
+    bound += (up ? 1.0 : -1.0) * (eps * std::abs(bound) + tiny);
+    return std::isfinite(bound) ? bound : (up ? kInf : -kInf);
+  }
+  double best = up ? kInf : -kInf;
+  for (Index p = A_.begin(j); p < A_.end(j); ++p) {
+    const Index i = A_.index[p];
+    const double a = A_.value[p];
+    if (a == 0.0) continue;
+    // As implied_side: a x_j <= upper side - the others' least activity (hi: the bound up for a > 0, down for
+    // a < 0), else a x_j >= lower side - their largest. The others' activity: the row's finite sum without j's own
+    // term, or the finite sum itself when j's term is the one infinite term.
+    const bool hi = (a > 0.0) == up;
+    const double side = hi ? -lb_[n_ + i] : -ub_[n_ + i];
+    if (!is_finite(side)) continue;
+    const double bj = (a > 0.0) == hi ? lb_[j] : ub_[j];  // j's own bound in that activity
+    const int ninf = hi ? lr_nlo_[i] : lr_nhi_[i];
+    double others;
+    if (is_finite(bj)) {
+      if (ninf != 0) continue;
+      others = (hi ? lr_lo_[i] : lr_hi_[i]) - a * bj;
+    } else {
+      if (ninf != 1) continue;
+      others = hi ? lr_lo_[i] : lr_hi_[i];
+    }
+    // k products and their sum, j's term and its subtraction, the subtraction from the side: within (k + 3) eps of
+    // the side's and the terms' magnitudes (j's included), plus the products' underflow; the quotient widened by its
+    // two roundings.
+    const double k = static_cast<double>(lr_k_[i]);
+    const double err =
+        ((k + 3.0) * eps * (std::abs(side) + (hi ? lr_alo_[i] : lr_ahi_[i])) + (k + 1.0) * tiny) * (1.0 + eps);
+    const double num = hi ? (side - others) + err : (side - others) - err;
     double bound = num / a;
     bound += (up ? 1.0 : -1.0) * (2.0 * eps * std::abs(bound) + tiny);
     if (!std::isfinite(bound)) continue;
@@ -4576,13 +4804,23 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
   const long long cap = (total_iterations_ - iter_start_) + 1000 + 2LL * m_;
   copt.iteration_limit = opt.iteration_limit >= 0 ? std::min(opt.iteration_limit, cap) : cap;
   cold_weights_ = !wide;
+  // MILP_LP_IMPLIED_RANGE=2, proof repairs: a column that enters toward a finite implied side has every entry block,
+  // from its first ratio test (implied_block_). Scaled timewindow 1430001 #1's unverified proof: t2 up by 1.3e8 past
+  // an entry of 1.4e-10 in b0_1's row (-0.0185, primal infeasible); the root LP, exact 469.46, was dropped. Not in
+  // optimal repairs: there the rule ran failing clean-ups to the iteration cap (search fuzz conflict 1510003 #10969:
+  // 58 repairs, all rejected, about 1000 pivots each where =1 ends them Unbounded), whose work moved the search onto
+  // an invalid node cut and a wrong optimum.
+  const int implied_mode = implied_range_mode();
+  implied_block_ = implied_mode == 2 && proof;
   LpStatus rs = proof ? primal_cold(copt) : primal_loop(copt);
+  implied_block_ = false;
   cold_weights_ = true;
-  // MILP_LP_IMPLIED_RANGE: an Unbounded along a structural with a finite implied side that way is no ray (T-0148's
-  // objint #8757: x3 down from -4.4e8, implied -1.44e9 by a row whose entry in the column is 1e-9 of the other's);
-  // the clean-up goes on with a ratio test that lets every entry block (implied_q_). A few times at most.
+  // MILP_LP_IMPLIED_RANGE=1 and 2, optimal repairs: an Unbounded along a structural with a finite implied side that
+  // way is no ray (T-0148's objint #8757: x3 down from -4.4e8, implied -1.44e9 by a row whose entry in the column is
+  // 1e-9 of the other's); the clean-up goes on with a ratio test that lets every entry block (implied_q_). A few
+  // times at most.
   int implied_retries = 0;
-  while (!proof && rs == LpStatus::Unbounded && implied_retries < 8 && implied_range_enabled()) {
+  while (!proof && rs == LpStatus::Unbounded && implied_retries < 8 && implied_mode != 0) {
     const Index q = unb_q_;
     if (q < 0 || q >= n_ || !is_finite(implied_side(q, unb_dir_ > 0.0))) break;
     implied_q_ = q, implied_dir_ = unb_dir_;

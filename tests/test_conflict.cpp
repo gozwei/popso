@@ -218,6 +218,64 @@ TEST(conflict_dual_proofs_valid_random) {
   CHECK_EQ(bad, 0);
 }
 
+// T-0185 (T-0181): a tiny term on a column with an infinite bound is dropped from a dual proof only when it is a
+// cancellation residue (ConflictOptions::free_drop_residue, on by default; MILP_CONFLICT_FREEDROP=0 turns it off in
+// the search). Columns x, y binary at 0 at the node, f free.
+TEST(conflict_free_column_tiny_term_dropped_only_as_residue) {
+  const std::vector<char> is_int{1, 1, 0};
+  const std::vector<double> glb{0.0, 0.0, -kInf}, gub{1.0, 1.0, kInf};
+  const std::vector<double> cost{0.0, 0.0, 0.0};
+  ConflictOptions off, on;
+  CHECK(on.free_drop_residue);  // the default
+  off.free_drop_residue = false;
+  {
+    // x + y + 2e-12 f >= 1, and mu = -1: -x - y - 2e-12 f <= -1. f's coefficient is the row's own, not round-off:
+    // (x, y, f) = (0, 0, 5e11) is feasible. Dropping it gives x + y >= 1, which that point violates.
+    SparseMatrix A = SparseMatrix::from_triplets(3, 1, {0, 1, 2}, {0, 0, 0}, {1.0, 1.0, 2e-12});  // by column
+    DualSimplex lp;
+    lp.load(A, cost, {0.0, 0.0, -kInf}, {0.0, 0.0, kInf}, {1.0}, {kInf});
+    const std::vector<double> mu{-1.0};
+    const std::vector<double> point{0.0, 0.0, 5e11};
+    Conflict c;
+    REQUIRE(derive_conflict(lp, mu, 0.0, cost, kInf, is_int, glb, gub, off, c));  // the old drop
+    CHECK(c.violated_by(point));
+    // The rule keeps the term; clean_cut keeps it (and the node is not proved: f is free there) or rejects the proof.
+    Conflict d;
+    int kept = 0;
+    on.free_kept = &kept;
+    const bool on_ok = derive_conflict(lp, mu, 0.0, cost, kInf, is_int, glb, gub, on, d);
+    on.free_kept = nullptr;
+    CHECK_EQ(kept, 1);
+    if (on_ok) {
+      CHECK(!d.violated_by(point));
+      CHECK(std::find(d.idx.begin(), d.idx.end(), Index{2}) != d.idx.end());
+    }
+    // The same in a cutoff proof whose coefficient sums two terms of one sign (T-0181's #11382): objective
+    // -1e-12 f <= cutoff 0 and the row with mu = -1 give -x - y - 3e-12 f <= -1.
+    const std::vector<double> cost2{0.0, 0.0, -1e-12};
+    Conflict e;
+    REQUIRE(derive_conflict(lp, mu, 1.0, cost2, 0.0, is_int, glb, gub, off, e));
+    CHECK(e.violated_by(point));
+    Conflict e2;
+    if (derive_conflict(lp, mu, 1.0, cost2, 0.0, is_int, glb, gub, on, e2)) CHECK(!e2.violated_by(point));
+  }
+  {
+    // A cancellation residue: x + y + f >= 1 (mu -1) and f <= 0 (mu 1 + 1e-15) leave g_f about 1e-15 against
+    // summands of magnitude 2: dropped under both settings, the same proof x + y >= 1 (valid: x + y >= 1 - f >= 1).
+    SparseMatrix A = SparseMatrix::from_triplets(3, 2, {0, 1, 2, 2}, {0, 0, 0, 1}, {1.0, 1.0, 1.0, 1.0});
+    DualSimplex lp;
+    lp.load(A, cost, {0.0, 0.0, -kInf}, {0.0, 0.0, kInf}, {1.0, -kInf}, {kInf, 0.0});
+    const std::vector<double> mu{-1.0, 1.0 + 1e-15};
+    Conflict a, b;
+    REQUIRE(derive_conflict(lp, mu, 0.0, cost, kInf, is_int, glb, gub, off, a));
+    REQUIRE(derive_conflict(lp, mu, 0.0, cost, kInf, is_int, glb, gub, on, b));
+    CHECK(a.idx == b.idx);
+    CHECK(a.val == b.val);
+    CHECK_EQ(a.rhs, b.rhs);
+    CHECK(std::find(b.idx.begin(), b.idx.end(), Index{2}) == b.idx.end());
+  }
+}
+
 TEST(conflict_pool_propagates_and_ages) {
   const std::vector<char> is_int(4, 1);
   const std::vector<double> glb(4, 0.0), gub(4, 1.0);

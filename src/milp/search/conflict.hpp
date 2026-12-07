@@ -34,6 +34,14 @@ struct ConflictOptions {
   Index max_nnz = 1 << 30;
   bool relax_ints = false;      // replace all variables at their global bound (sparsest proof)
   double min_violation = 1e-6;  // the proof must exceed the rhs by this (relative) amount
+  // T-0185 (on by default; MILP_CONFLICT_FREEDROP=0 in the search turns it off): a tiny term (|g_j| <= 1e-11
+  // max|g|) on a column whose bound relevant for the proof is infinite globally is dropped only when it is a
+  // cancellation residue, |g_j| <= 1e-13 times the sum of its summands' magnitudes (lambda |c_j| + sum_i
+  // |mu_i a_ij|); otherwise it is kept, and clean_cut keeps it or rejects the proof. Off: every such term is
+  // dropped, which is invalid when g_j is a real reduced cost and the column takes large values (T-0181: search
+  // fuzz conflict 1780003 #11382).
+  bool free_drop_residue = true;
+  int* free_kept = nullptr;  // if set (with free_drop_residue): incremented by the number of such terms kept
 };
 
 // Derives a conflict from multipliers mu of the rows of `lp` (all rows,

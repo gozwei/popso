@@ -1207,6 +1207,9 @@ void dump_case(const Scaled& s, const char* name, int it) {
 
 // One case: solve, judge, tally.
 void run_case(const Scaled& s, const char* name, int it, bool only, Tally& t) {
+  // Flushed, so a unit stopped by its limit ends on the running case (T-0193).
+  std::printf("  search %s case %d start\n", name, it);
+  std::fflush(stdout);
   const double zint = internal_objective(s.m, s.x);
   const double mag = objective_magnitude(s.m, s.x);
   const Outcome o = solve_with_point(s.m, s.x, zint, mag);

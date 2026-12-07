@@ -100,6 +100,18 @@ class MirSeparator : public Separator {
   // Integer columns, and implied integers (MipProblem::implied_int) with integral bounds: some optimal
   // solution has them integral, so the c-MIR rounding may treat them as integers.
   bool is_int(Index j) const { return own_->cls_[j] == kClsInt; }
+  // MILP_CUT_ROWTOL (cut.hpp): the logical of a problem row that integer points meet only within kCutRowTol may lie
+  // that far beyond its bounds. The base then holds only up to T = kCutRowTol * sum |agg_j| over those logicals
+  // (fixed or not); as a continuous term -s, s in [0, T], it moves the c-MIR cut by T / (1 - f0) (the divisor
+  // cancels; the sign of each logical's own term does not matter, T bounds it either way) and the aggregated
+  // knapsack's capacity by T. row_tol_: T of the current transformation.
+  bool inexact(Index j) const {
+    const Index i = j - n_;
+    return j >= n_ && i < static_cast<Index>(own_->row_inexact_.size()) && own_->row_inexact_[i];
+  }
+  const bool rowtol_ = (cut_row_tol() & kRowTolMir) != 0;
+  std::vector<char> row_inexact_;  // per problem row (rowtol_), in the call's owner
+  double row_tol_ = 0.0;
   bool is_int_column(Index j) const {
     const MipProblem& p = ctx_->p;
     if (p.is_int[j]) return true;
@@ -470,6 +482,7 @@ double MirSeparator::evaluate_cached(double delta, double beta) {
   }
   work_count_ += static_cast<long long>(ints_.size() + cont_.size());
   if (norm <= 1e-12) return -1.0;
+  if (row_tol_ > 0.0) return (act - rhs - row_tol_ * s) / std::sqrt(norm);
   return (act - rhs) / std::sqrt(norm);
 }
 
@@ -498,6 +511,7 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
     }
     work_count_ += static_cast<long long>(ints_.size() + cont_.size());
     if (norm <= 1e-12) return -1.0;
+    if (row_tol_ > 0.0) return (act - rhs - row_tol_ * s) / std::sqrt(norm);
     return (act - rhs) / std::sqrt(norm);
   }
   cut->idx.clear();
@@ -549,6 +563,11 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
   double norm = 0.0;
   for (Index j : cut->idx) norm += dense_[j] * dense_[j], dense_[j] = 0.0;
   if (norm <= 1e-12) return -1.0;
+  if (row_tol_ > 0.0) {
+    const double move = row_tol_ / (1.0 - f0);
+    cut->rhs += move;
+    return (act - rhs - move) / std::sqrt(norm);
+  }
   return (act - rhs) / std::sqrt(norm);
 }
 
@@ -626,6 +645,7 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
   const double* xv = ctx_->x;
   cont_.clear();
   ints_.clear();
+  row_tol_ = 0.0;
   for (Index j : inz_) icoef_[j] = 0.0, imark_[j] = 0;
   inz_.clear();
   // Locals: the char stores below (imark_) may alias any member, which the loop would reload otherwise.
@@ -643,6 +663,7 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
   // Continuous variables: substitute the closest (variable) bound, kept per call (term_slot_ / terms_), in the
   // order and with the expressions of transform_ref.
   work_count_ += static_cast<long long>(nz_.size());
+  double tol = 0.0;  // rowtol_: sum |a| over the inexact rows' logicals
   for (Index j : nz_) {
     const double a = agg[j];
     if (a == 0.0) continue;
@@ -655,6 +676,7 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
       }
       if (slot == kTermFixed) {
         b -= a * lower(j);
+        if (rowtol_ && inexact(j)) tol += std::abs(a);
         continue;
       }
     }
@@ -665,6 +687,7 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
       *vb_skipped = vbs;
       return kNaN;
     }
+    if (rowtol_ && inexact(j)) tol += std::abs(a);
     const ContTerm& src = e.t[s];
     ContTerm& t = cont_.emplace_back(src);
     // c = a (x' = x - l, x - d - c y) or -a (x' = u - x, d + c y - x).
@@ -677,6 +700,7 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
     }
   }
   *vb_skipped = vbs;
+  row_tol_ = kCutRowTol * tol;
   // Integer variables: complement towards the closest bound.
   const MipProblem& p = ctx_->p;
   for (Index j : inz_) {
@@ -701,6 +725,7 @@ double MirSeparator::transform_checked(double b, int mode, bool* vb_skipped) {
   bool vb_new = *vb_skipped;
   const double b_new = transform(b, mode, &vb_new);
   const long long w_new = work_count_;
+  const double tol_new = row_tol_;
   const std::vector<ContTerm> cont = cont_;
   const std::vector<IntTerm> ints = ints_;
   const std::vector<Index> inz = inz_;
@@ -711,6 +736,7 @@ double MirSeparator::transform_checked(double b, int mode, bool* vb_skipped) {
   const char* what = nullptr;
   if (bits(b_new) != bits(b_ref)) what = "b";
   if (!what && (w_new != work_count_ || vb_new != *vb_skipped)) what = "work count or vb_skipped";
+  if (!what && !std::isnan(b_ref) && bits(tol_new) != bits(row_tol_)) what = "row_tol_ (MILP_CUT_ROWTOL)";
   if (!what && cont.size() != cont_.size()) what = "cont_ size";
   for (size_t k = 0; !what && k < cont.size(); ++k) {
     const ContTerm &s = cont[k], &r = cont_[k];
@@ -750,6 +776,8 @@ double MirSeparator::transform_ref(double b, int mode, bool* vb_skipped) {
   };
   // Continuous variables: substitute the closest (variable) bound.
   work_count_ += static_cast<long long>(nz_.size());
+  row_tol_ = 0.0;
+  double tol = 0.0;  // rowtol_: sum |a| over the inexact rows' logicals
   for (Index j : nz_) {
     const double a = agg_[j];
     if (a == 0.0) continue;
@@ -759,10 +787,12 @@ double MirSeparator::transform_ref(double b, int mode, bool* vb_skipped) {
     }
     if (lower(j) == upper(j)) {
       b -= a * lower(j);
+      if (rowtol_ && inexact(j)) tol += std::abs(a);
       continue;
     }
     ContTerm t;
     if (!is_finite(bound_distance(j, &t, mode == 0 ? 0 : (a > 0 ? 1 : -1)))) return kNaN;
+    if (rowtol_ && inexact(j)) tol += std::abs(a);
     if (mode == 0 && j < n_ && (t.kind == BoundKind::VarLower ? a > 0 : t.kind == BoundKind::VarUpper && a < 0)) {
       *vb_skipped = true;  // mode 1 would choose differently
     }
@@ -786,6 +816,7 @@ double MirSeparator::transform_ref(double b, int mode, bool* vb_skipped) {
     t.xs = std::max(t.xs, 0.0);
     cont_.push_back(t);
   }
+  row_tol_ = kCutRowTol * tol;
   // Integer variables: complement towards the closest bound.
   const MipProblem& p = ctx_->p;
   for (Index j : inz_) {
@@ -896,11 +927,13 @@ bool MirSeparator::try_knapsack(Cut* cut, double b0) {
     icoef_[j] += v;
   };
   double b = b0;
+  double tol = 0.0;  // rowtol_: sum |a| over the inexact rows' logicals (the capacity grows by kCutRowTol times it)
   work_count_ += static_cast<long long>(nz_.size());
   for (Index j : nz_) {
     const double a = agg_[j];
     if (a == 0.0) continue;
     const double l = lower(j), u = upper(j);
+    if (rowtol_ && inexact(j)) tol += std::abs(a);
     if (l == u) {
       b -= a * l;
       continue;
@@ -982,6 +1015,7 @@ bool MirSeparator::try_knapsack(Cut* cut, double b0) {
     if (!is_finite(bound)) return false;
     b -= a * bound;
   }
+  if (tol > 0.0) b += kCutRowTol * tol;
   if (kw_.size() < 2 || !std::isfinite(b) || b < 0.0) return false;
   double rhs = 0.0;
   if (!knapsack_cover_cut(kw_, kz_, b, kcoef_, rhs)) return false;
@@ -1575,8 +1609,16 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
       // logical has a huge range (neos-4413714-turia, a budget row with rhs 9e8: node cuts
       // violated by the known optimum by up to 0.004, the search reported the bound 46.47 above
       // the optimum 45.37). MILP_TMIR_DROP=1: the old drop.
+      // That rounding level is the row's, not the column's: an entry of 4e-14 on a logical at 5e8 is a term of
+      // 2e-5, and the base inequality without it was violated by that much at the optimum (search fuzz, implied
+      // 1780003 #9434: node cuts closed the optimum's node, OPTIMAL -11050.48 against -17516.45; conflict 1780001
+      // #11498, a free column at -2.9e8: 0 against -9). MILP_TMIR_DROPVAL
+      // (T-0188, the default; =0 restores the old drop): such an entry is left out only when |t_j| max(1, |x_j|)
+      // <= 1e-9 (x_j its LP value); otherwise it stays in the row (the bound substitution takes its finite bound; a
+      // free column gives no cut).
       double b = 0.0;
       static const bool old_drop = std::getenv("MILP_TMIR_DROP") != nullptr;
+      const bool dropval = tmir_dropval_enabled();
       const double tiny = 1e-11 * std::max(1.0, amax);
       for (Index j : tnz_) {
         const double v = tab_[j];
@@ -1589,7 +1631,7 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
             b -= a * bnd;
             continue;
           }
-          if (std::abs(v) <= 1e-4 * tiny) continue;
+          if (std::abs(v) <= 1e-4 * tiny && (!dropval || std::abs(v) * std::max(1.0, std::abs(x[j])) <= 1e-9)) continue;
         }
         mark_[j] = 1;
         nz_.push_back(j);
@@ -1790,6 +1832,10 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     cls_[j] = is_int_column(j) ? kClsInt : ctx.data.vlb[j].size() + ctx.data.vub[j].size() >= kBdCacheMin ? kClsVb : kClsCont;
   }
   for (Index j = n_; j < n_ + m; ++j) lo_[j] = lp.var_lower(j), up_[j] = lp.var_upper(j), cls_[j] = kClsCont;
+  if (rowtol_) {  // MILP_CUT_ROWTOL: the problem rows integer points meet only within the tolerance (cut rows: none)
+    row_inexact_.resize(m0);
+    for (Index i = 0; i < m0; ++i) row_inexact_[i] = !cut_row_exact(p, lp, i);
+  }
   for (Index i = 0; i < mr; ++i) {
     ContTerm t;
     row_dist_[i] = bound_distance(n_ + i, &t);

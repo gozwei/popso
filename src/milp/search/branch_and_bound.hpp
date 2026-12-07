@@ -82,6 +82,9 @@ struct MipResult {
   long long mem_drain_exits = 0;  // drain phases left again (the memory fell below the exit threshold)
   double mem_drain_rise = 0.0;    // lower-bound rise over the finished drain phases (internal objective)
   long long mem_purged = 0;       // queued nodes purged at an improved cutoff (memory pressure)
+  // Node cut pool (statistics): cuts deleted from the pool and no longer held that a stored basis held again from
+  // the storing worker's LP, and warm starts that found no cut for a pool row of their basis (started cold; T-0192).
+  long long pool_reheld = 0, pool_held_misses = 0;
   // Deterministic mode with the counted heap (SearchOptions::heap_base): the memory-limit stop came from the
   // resident-size safety net (not reproducible), not from the counted bytes.
   bool mem_resident_stop = false;
@@ -107,6 +110,12 @@ struct MipResult {
   // In the searched problem's columns; solver.cpp checks it against the rows before presolve.
   std::vector<double> refused_x;
   double refused_objective = kInf;
+  // solver.cpp, solve_presolved returning false after its search (the search's answer discarded, the problem to be
+  // solved again without presolve): discarded is set, nodes and lp_iterations are that search's, and resolve_start is a
+  // point of the problem solve_presolved was given, from that search, with its integers integral and its rows held
+  // within 1e-6 (empty: none), for the re-solve to start from (T-0162).
+  bool discarded = false;
+  std::vector<double> resolve_start;
 };
 
 // Incumbent shared between concurrent (racing) searches.

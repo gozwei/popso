@@ -15,6 +15,7 @@
 #include "milp/core/heap_count.hpp"
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
+#include "milp/io/mps_reader.hpp"
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/solver.hpp"
@@ -333,5 +334,45 @@ TEST(deterministic_memory_counted_heap) {
     CHECK(b.status == Status::MemoryLimit);
     CHECK_EQ(a.nodes, b.nodes);
     CHECK_EQ(a.lp_iterations, b.lp_iterations);
+  }
+}
+
+// The node cut pool keeps a cut deleted from the pool while a stored basis refers to it. A basis stored with a cut
+// that is no longer held (deleted with no basis referring to it, or its copy freed when the last one went, maybe
+// earlier in the same round of the deterministic search) holds the storing worker's own copy, so a node that later
+// starts from that basis finds every pool row of it (T-0192). Before, it found none and started its LP cold, and in
+// deterministic mode whether the copy was still there depended on the order of two threads within a round (T-0190:
+// glass4 at 2 threads, 873265 or 797217 nodes). A pool of 64 cuts turns over fast enough for gap_medium_1 to reach
+// the case within a few thousand nodes: without the fix these runs start 15 (1 thread) and 10 (2 threads) warm
+// starts cold.
+TEST(deterministic_pool_held_cut) {
+  Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/benchmarks/instances/gap_medium_1.mps");
+  MipProblem p;
+  CHECK(MipProblem::from_model(m, &p));
+  milp_test::ScopedEnv env("MILP_POOL_MAX", "64");  // read per search
+  const bool verbose = std::getenv("MILP_TEST_VERBOSE") != nullptr;
+  Logger log(0);
+  for (int threads : {1, 2}) {
+    auto run = [&] {
+      SolverParams sp;
+      sp.verbosity = 0;
+      sp.threads = threads;
+      sp.deterministic = true;
+      sp.seed = 1;
+      sp.node_limit = 4000;
+      Timer timer;
+      return branch_and_bound(p, sp, log, timer);
+    };
+    const MipResult a = run();
+    const MipResult b = run();
+    if (verbose) {
+      std::printf("  gap_medium_1, pool of 64, %d threads: %lld nodes, %lld cuts held again, %lld cold warm starts\n",
+                  threads, a.nodes, a.pool_reheld, a.pool_held_misses);
+    }
+    CHECK(a.pool_reheld > 0);  // the case is reached
+    CHECK_EQ(a.pool_held_misses, 0LL);
+    CHECK_EQ(a.nodes, b.nodes);
+    CHECK_EQ(a.lp_iterations, b.lp_iterations);
+    CHECK_EQ(a.pool_reheld, b.pool_reheld);
   }
 }

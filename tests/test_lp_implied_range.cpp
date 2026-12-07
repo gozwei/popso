@@ -9,6 +9,9 @@
 // the hidden objective. In the repair's primal clean-up, an "unbounded" column with a finite implied bound has no ray.
 // The cases below come from the search fuzz (T-0110: objint 1110002, conflict 1110003) and from T-0146's timewindow
 // cases. With MILP_LP_IMPLIED_RANGE=0 ("off" below), every one of them ends above the optimum.
+// MILP_LP_IMPLIED_RANGE=2 (T-0167, the default since; =1 restores T-0151's form) has such a column's entries below
+// the ratio test's floor block from its first ratio test in a proof repair's clean-up (optimal repairs as under =1):
+// the last tests (timewindow 1430001 #1 and #10709) end NUMERIC under =1.
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +38,12 @@ Model read_regression(const char* name) {
 struct ImpliedOn {
   ImpliedOn() { DualSimplex::set_implied_range(1); }
   ~ImpliedOn() { DualSimplex::set_implied_range(-1); }
+};
+
+// MILP_LP_IMPLIED_RANGE=2 (T-0167) for the scope, then back to the environment.
+struct ImpliedBlock {
+  ImpliedBlock() { DualSimplex::set_implied_range(2); }
+  ~ImpliedBlock() { DualSimplex::set_implied_range(-1); }
 };
 
 // The model's LP relaxation with the default options: optimal, not above the exact optimum (the value of a rational
@@ -87,6 +96,23 @@ SolverParams fuzz_params() {
 TEST(lp_implied_range_default_on) {
   if (std::getenv("MILP_LP_IMPLIED_RANGE") != nullptr) return;
   CHECK(DualSimplex::implied_range_enabled());
+  CHECK(DualSimplex::implied_range_mode() == 2);  // with T-0167's clean-up rule
+}
+
+// The test override's values: 0 off, 1 T-0151's form, 2 with T-0167's clean-up rule (both enabled).
+TEST(lp_implied_range_mode_values) {
+  {
+    ImpliedBlock two;
+    CHECK(DualSimplex::implied_range_mode() == 2);
+    CHECK(DualSimplex::implied_range_enabled());
+  }
+  DualSimplex::set_implied_range(0);
+  CHECK(DualSimplex::implied_range_mode() == 0);
+  CHECK(!DualSimplex::implied_range_enabled());
+  DualSimplex::set_implied_range(1);
+  CHECK(DualSimplex::implied_range_mode() == 1);
+  CHECK(DualSimplex::implied_range_enabled());
+  DualSimplex::set_implied_range(-1);
 }
 
 // objint 1110002 #23's LP relaxation (T-0148): a column at 0 with d_j = -2.8e-8 (inside 1e-7) that one equation
@@ -110,6 +136,19 @@ TEST(lp_implied_range_objint8757_clean_up) {
   check_mip("t0151_objint8757.mps", fuzz_params(), 1.787252904);
   const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
   std::printf("  implied terms %lld, clean-up pivots below 1e-9 %lld\n", c1.implied_terms - c0.implied_terms,
+              c1.implied_pivots - c0.implied_pivots);
+  CHECK(c1.implied_pivots > c0.implied_pivots);
+}
+
+// The same with MILP_LP_IMPLIED_RANGE=2 (T-0167): an optimal repair, so =1's form (the retry after the Unbounded
+// end) still repairs it; =2's rule (implied_block_) is for proof repairs only.
+TEST(lp_implied_range_objint8757_clean_up_block) {
+  ImpliedBlock two;
+  check_lp("t0151_objint8757.mps", 1.6205862379500091);
+  const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+  check_mip("t0151_objint8757.mps", fuzz_params(), 1.787252904);
+  const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+  std::printf("  implied terms %lld, clean-up pivots below the floor %lld\n", c1.implied_terms - c0.implied_terms,
               c1.implied_pivots - c0.implied_pivots);
   CHECK(c1.implied_pivots > c0.implied_pivots);
 }
@@ -156,4 +195,26 @@ TEST(lp_implied_range_timewindow6920_farkas) {
   p.mip_abs_gap = 1e-9;
   p.node_limit = 20000;
   check_mip("t0151_timewindow6920.mps", p, 358.0500583801);
+}
+
+// The scaled presolve fuzz's timewindow 1430001 #1 (11 rows, 9 columns). Its LP relaxation, exact 469.4638583, is
+// feasible. The dual simplex stops with a ray that has r_j = -6.9e-10 on t2 (lower bound 1.9e8, no upper bound),
+// inside the tolerance. Off (=0), the old charge (0.13 against a margin of 0.149) passes that false proof; the MIP
+// ends OPTIMAL only because the first incumbent, 627.03, is the optimum. =1: the implied term (t2 <= 1.82e9 by row
+// p4) refuses the proof, and the proof repair's primal clean-up has t2 enter upward with a step of 1.3e8 past an
+// entry of 1.4e-10 in b0_1's row (b0_1 ends at -0.0185): the repair is rejected, the LP and the MIP (no presolve)
+// end NUMERIC. =2 (T-0167): that entry blocks (implied_block_), the repair is accepted at the optimum.
+TEST(lp_implied_range_timewindow1_proof_repair) {
+  ImpliedBlock two;
+  check_lp("t0151_timewindow1.mps", 469.46385828062586);
+  check_mip("t0151_timewindow1.mps", fuzz_params(), 627.03);
+}
+
+// Timewindow 1430001 #10709 at default settings (with presolve). The presolved point violates the original by
+// 0.00166, and the pipeline re-solves without presolve, whose root LP ends on an unverified infeasibility proof as
+// #1's: =1 NUMERIC (with the optimum as incumbent), =0 and =2 OPTIMAL 550.2175584 (exact 550.217558380127).
+TEST(lp_implied_range_timewindow10709_default) {
+  ImpliedBlock two;
+  check_mip("t0167_timewindow10709.mps", SolverParams{}, 550.217558380127);
+  check_mip("t0167_timewindow10709.mps", fuzz_params(), 550.217558380127);
 }

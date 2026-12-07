@@ -47,6 +47,13 @@ void ImpliedBoundSeparator::build(const MipProblem& p) {
   // alone give 1972.
   static const Index kMaxRowLen = [] { const char* v = std::getenv("MILP_IMPLBD_ROWLEN"); return v ? static_cast<Index>(std::atoi(v)) : Index{500}; }();
   constexpr size_t kMaxImplications = 2000000;
+  // MILP_IMPLBD_MARGIN (T-0188): s_v = b - rest - ay v is a difference of numbers as large as the row's terms; on rows
+  // of 2e9 (shifted integer columns) its rounding, a few ulps of 2e9, divided by a small |ax| (1.5e-8) moved the
+  // implied bound 1e-5 to 8 units past an optimum tight on the row (search fuzz, implied 1110003 #9797 and six
+  // more cases). On (=1; off by default, see cut.hpp: a model that closed in 2
+  // nodes runs to the time limit): s_0 and s_1 are relaxed outward by their rounding error bound
+  // (implied_bound_margin) before the division, and the implication is kept only if it still beats x's bound.
+  const bool margin = implbd_margin_enabled();
   for (Index i = 0; i < p.num_rows() && imps_.size() < kMaxImplications; ++i) {
     const Index rb = R.begin(i), re = R.end(i);
     if (re - rb < 2 || re - rb > kMaxRowLen) continue;
@@ -54,7 +61,7 @@ void ImpliedBoundSeparator::build(const MipProblem& p) {
       const double b = sign > 0 ? p.row_ub[i] : -p.row_lb[i];
       if (!is_finite(b)) continue;
       // Minimal activity of the row; rows with unbounded terms are skipped.
-      double minact = 0.0;
+      double minact = 0.0, mag = std::abs(b);
       bool finite = true;
       for (Index k = rb; k < re && finite; ++k) {
         const Index j = R.index[k];
@@ -62,8 +69,10 @@ void ImpliedBoundSeparator::build(const MipProblem& p) {
         const double bnd = a > 0 ? p.col_lb[j] : p.col_ub[j];
         finite = is_finite(bnd);
         minact += a * bnd;
+        mag += std::abs(a * bnd);
       }
       if (!finite) continue;
+      const double err = margin ? implied_bound_margin(re - rb, mag) : 0.0;
       for (Index ky = rb; ky < re; ++ky) {
         const Index y = R.index[ky];
         if (!binary(p, y)) continue;
@@ -76,7 +85,8 @@ void ImpliedBoundSeparator::build(const MipProblem& p) {
           const double xmin = ax > 0 ? ax * p.col_lb[x] : ax * p.col_ub[x];
           const double rest = minact - ymin - xmin;  // minimal activity without x and y
           // ax * x <= b - rest - ay * y  for y in {0, 1}
-          const double s0 = b - rest, s1 = b - rest - ay;
+          double s0 = b - rest, s1 = b - rest - ay;
+          if (margin) s0 += err, s1 += err;
           if (ax > 0) {
             const double ub = p.col_ub[x];
             const double c0 = std::min(s0 / ax, ub), c1 = std::min(s1 / ax, ub);

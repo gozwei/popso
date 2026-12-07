@@ -2355,15 +2355,21 @@ TEST(presolve_sparsify_near_cancelling_coefficient) {
   // so -1 is the answer of a tolerance, the one on the integers' offsets that =0 has. MILP_INT_SLACK=1 (T-0141)
   // refuses about 70000 points of sparsify5 that are integral only within the tolerance and break e once rounded (its
   // terms of 3e13), so the search without presolve takes about 115000 nodes (-1 in the end), over the comparison's
-  // node limit. =2 (T-0164, the default) the same: the offsets times 1e9 break e by far more than its rounding error
-  // (12376 refused, none taken, in the first 20000 nodes). r7 at =2 on x86-64 (Linux, the three compilers): an
-  // all-integer leaf takes x3 = x4 = 19586 with y = 0, which breaks e by 0.022 on terms of 3.9e13, within e's rounding
-  // error (0.1), and the open nodes close against it: 0 (=1 there: -1 after 3107 nodes; on arm64 the root's point
-  // gives -1 in all three settings).
+  // node limit. =2 (T-0164) the same: the offsets times 1e9 break e by far more than its rounding error (12376
+  // refused, none taken, in the first 20000 nodes). r7 at =2 on x86-64 (Linux, the three compilers): an all-integer
+  // leaf takes x3 = x4 = 19586 with y = 0, which breaks e by 0.022 on terms of 3.9e13, within e's rounding error
+  // (0.1), and the open nodes close against it: 0 (=1 there: -1 after 3107 nodes; on arm64 the root's point gives -1
+  // in all three settings). The y = 1 node LP points were dropped there as violating the model: 1 to 3 ulp of e's sum
+  // (0.0039 each) past it, by =2's absolute check of the LP point. =3 (T-0172, the default) judges that point by e's
+  // allowance too, as its rounded point, so -1 is its own optimum (y = 1 points within 2.3e-5 of e, allowance 0.1) on
+  // every platform: r7 runs at the default (the variable unset, whatever the environment has).
   g_viol_rel = 1e-12;
   {
-    milp_test::ScopedEnv env("MILP_INT_SLACK", "0");
+    milp_test::ScopedEnv env("MILP_INT_SLACK", nullptr);
     check_same_answer(sparsify5(" L  z\n", "", "    x3  z  1\n    x4  z  2\n", "    RHS  z  70000\n"), -1.0, "r7");
+  }
+  {
+    milp_test::ScopedEnv env("MILP_INT_SLACK", "0");
     check_same_answer(sparsify5(), -1.0, "sparsify5");
   }
   g_viol_rel = 0.0;
@@ -5624,23 +5630,64 @@ TEST(objective_cliques_solve_matches_enumeration) {
 //   largest finite bound (T-0101's directed test), integrality by 1e-6. B's invalid points are what the pipeline's
 //   check catches and re-solves (presolve relaxed the model): counted and printed as re-solves, a signal, not a
 //   failure. An invalid point of C fails.
-// - A point is exact when, with its integer columns rounded, every row and bound holds to 1e-9 + 1e-13 of its
-//   magnitude. A point that holds only by the tolerances may be better than every exact one by any amount (an
-//   integer 1e-7 off times a coefficient 1e6). An optimum's exact objective: its own if its point is exact, else
-//   that of the continuous columns re-solved with the integers fixed at its rounded values, if that point is exact,
-//   else that of the same re-solve with the rows' sides and the continuous bounds moved inward by 2e-6 (where they
-//   leave room), if that point is exact; else it has none. For an answer of the scaled model, the exact point so
-//   found must also be exact in the reference, mapped back through the case's column transforms, with 8 ulps of the
-//   transformed terms on top (their rounding); else it has none (T-0140: the scaled model's 1e-13 of a shift of
-//   8.9e7 counted a miss of 1.26e-6 in an O(1) row as exact). MILP_FUZZ_SCALED_JUDGE=1 leaves that check out.
-// - An answer y (B or C) agrees with x (A or R) when the statuses are compatible and, for optima, the objectives are
-//   within 2e-6 relative (the standard fuzz's comparison) plus 1e-13 of the objective's magnitude |offset| +
-//   sum |c_j y_j| (a shift of 1e9 under a cost of 1e3 makes terms of 1e12 whose rounding moves the sum by 1e-4,
-//   whatever presolve does). It agrees at the tolerance level when the better of the two has no exact objective or
-//   its exact objective is not better than the other by more than that, when y is optimal and x infeasible, or when
-//   y is infeasible and x's optimum (R's, else A's) has no exact objective.
-// - A failure (a wrong answer): B or C agrees with neither A nor R. So an INFEASIBLE from presolve against an exact
-//   optimum always fails, and so does a worse objective of presolve against an exact better point.
+// - The judge (T-0152, the default). Every answer is judged in the scaled model, R's point mapped into it. At its
+//   magnitudes an ulp of a row and the 1e-6 feasibility tolerance are of one size, so the exact optima at TOL 0 and
+//   with the rows relaxed by 1e-6 differ by more than the comparison's slack (an integer unit bought by 1e-6, or
+//   1e-6 times a dual of 1e3), and an answer anywhere between them is right (T-0146: 116 of its 167 failing cases).
+//   - An answer's certificate: a point at its integer values (rounded) that is exactly feasible in the doubles, with
+//     its exact objective (t152_certify): the answer's own point, else the vertex of the LP at those integer values,
+//     else that of the LP tightened by 4 or 64 ulps of the rows, or by 2e-6. A point is exact when its rows, summed
+//     nearly exactly, hold, or are closed exactly by moving continuous columns inside their bounds (judge_point).
+//     Its floor: what one rounding of each of its activities is worth through the duals of that LP (T-0153's
+//     representation floor, sum_i |y_i| 2 eps sum_k |a_ik x_k|): a right answer computed in double may be worse than
+//     the exact point by that much.
+//   - The band check (t152_band): the LP at an answer's integer values with every row relaxed by 1e-6. An answer
+//     better than its optimum by more than the slack and the floor, or whose LP is infeasible or whose rounded
+//     integers leave their bounds, or misses by more than 1e-6 a row whose columns those integers fix (on its
+//     compensated sum: the solver's own LP may take that miss within its tolerances), needs more than the solver's
+//     tolerances: beyond the band. The LP's optimum counts only at its point moved inside its bounds and found exact
+//     in the relaxed LP (judge_point); else the answer is not shown inside, which fails a better B or C as beyond
+//     does but proves no solve without presolve wrong (main, lift_round 1430003 #10793: the LP's -63.18 only beyond
+//     its bounds and rows, -55.68 the exact optimum of the doubles at TOL 0, 1e-6 and 1e-5).
+//   - y (B or C) agrees with x (A or R) when the statuses are compatible and, for optima, the objectives are within
+//     2e-6 relative (the standard fuzz's comparison) plus 1e-13 of the objective's magnitude |offset| + sum |c_j y_j|
+//     (a shift of 1e9 under a cost of 1e3 makes terms of 1e12 whose rounding moves the sum by 1e-4, whatever presolve
+//     does). Else the better of two optima proves the other wrong when its certificate's objective is better than the
+//     other's by more than that slack plus the floor. A better B or C disagrees ("beyond the band") only when both
+//     judges say so: its certificate does not back its claim and the band check puts it beyond, and T-0140's judge
+//     (below) fails it (its exact objective, within 1e-13 of the magnitudes, is better than the other by more than
+//     the slack). The band alone is no verdict on B: the test takes B's points within 5e-10 of the rows' magnitudes
+//     (presolve's margins), and what such a miss buys is tolerance-level (T-0107); on seeds 1430001-3 the band alone
+//     failed 9431 such answers that T-0140's judge passed (tight_row 2274 to 2322 per seed: presolve -1344.08 against
+//     -1339.34, a miss of 0.0045 at 3.9e8), and the two together keep T-0140's failures whose gain needs more than
+//     the TOL 1e-6 band (near_parallel 1430001 #1306: -178.87 against an exact -175.87, an integer row of 2.85e9
+//     missed by 3.2e-5). An optimum against an INFEASIBLE: the INFEASIBLE is proven wrong when the optimum has a
+//     certificate; else, as in T-0140's judge, it is tolerance-level. Anything else is tolerance-level. The judge is
+//     about the doubles: an integer point that misses an integer row by a fraction of an ulp is not exact, though the
+//     rationals the transforms rounded hold (random 1430003 #11451: the presolve arm's 79.63 is the doubles' exact
+//     optimum at TOL 0; the no-presolve arm's 82.63 misses r10 by 1.4e-8 at 2e9).
+//   - A failure: B or C proven wrong by A, unless it agrees with R; proven wrong by R, unless it agrees with A (then
+//     the solve without presolve has the same fault: the search's at these magnitudes, not presolve's, as for "ref
+//     differs" below); else agreeing with neither, as in T-0140's judge (printed "(beyond the band)" when one of the
+//     two is a better answer beyond the band). On seeds 1430001-3 a proof that overrode the other comparison failed
+//     answers that T-0140's judge passed: B equal to A with both beaten by R's point (timewindow 1430003 #1909:
+//     184.44 against R's 179.44), and B better than A beyond the band, whose exact objective at its integers is A's
+//     and differs from R's by just over the slack (tight_row 1430001 #391: -10.96, exact -5.081533 against A's
+//     -5.081533 and R's -5.081522). B better than A but beaten by R's point still fails (timewindow 1430002 #5708:
+//     B 617.17, A 866.18, R's exact 547.52). B or C proving A or R wrong is printed as "a solve without presolve is
+//     wrong (not a presolve failure)".
+//   MILP_FUZZ_JUDGE_TRACE=1 prints each comparison that is not close on stderr ("JUDGE ..."); MILP_FUZZ_JUDGE_ULPS=K
+//   lets each row of an exact point miss by K ulps of its continuous terms on top of its summation's error (0).
+// - T-0140's judge (MILP_FUZZ_SCALED_JUDGE=2; =1 without its check in the reference): a point is exact when, with its
+//   integer columns rounded, every row and bound holds to 1e-9 + 1e-13 of its magnitude. An optimum's exact
+//   objective: its own if its point is exact, else that of the continuous columns re-solved with the integers fixed
+//   at its rounded values, else that of the same re-solve moved inward by 2e-6, if exact; else it has none. For an
+//   answer of the scaled model, that point must also be exact in the reference, mapped back, with 8 ulps of the
+//   transformed terms on top. y agrees with x when the objectives are close as above; at the tolerance level when
+//   the better of the two has no exact objective or is not better than the other by more than that, when y is
+//   optimal and x infeasible, or when y is infeasible and x's optimum has no exact objective. A failure: B or C
+//   agrees with neither A nor R. At the scaled magnitudes 1e-13 of 2e9 accepts points that use the tolerances as
+//   exact, and the arm that returned the exact optimum at TOL 0 failed against them.
 // Where A disagrees with R, the solve without presolve is what moved at the large magnitudes: counted and printed
 // ("ref differs"), not a failure of presolve. The search itself has such faults at these magnitudes (T-0107's notes:
 // an integral LP point closing a node on an unrounded binary, the prune margin without the objective's offset), so
@@ -6449,11 +6496,16 @@ bool exact_objective(const Model& m, const SolveResult& r, double* obj, std::vec
   return found(lt);
 }
 
-// MILP_FUZZ_SCALED_JUDGE=1: the scaled model's answers are judged exact in the scaled model, as before T-0140.
-bool fuzz_scaled_judge() {
-  static const bool on = [] { const char* v = std::getenv("MILP_FUZZ_SCALED_JUDGE"); return v && std::atoi(v) != 0; }();
-  return on;
+// The judge of the scaled tests (MILP_FUZZ_SCALED_JUDGE): 0, the default, T-0152's (see t152_certify); 2 T-0140's
+// (exact within 1e-13 of the magnitude, in the scaled model and in the reference: exact_objective, exact_in_ref); 1
+// the one before T-0140 (in the scaled model only).
+int fuzz_judge() {
+  static const int v = [] { const char* e = std::getenv("MILP_FUZZ_SCALED_JUDGE"); return e ? std::atoi(e) : 0; }();
+  return v;
 }
+
+// MILP_FUZZ_SCALED_JUDGE=1: the scaled model's answers are judged exact in the scaled model, as before T-0140.
+bool fuzz_scaled_judge() { return fuzz_judge() == 1; }
 
 // A point of s.m in s.ref's columns: x_j = (x'_j - shift_j) / scale_j.
 std::vector<double> to_ref(const ScaledModel& s, const std::vector<double>& xs) {
@@ -6494,6 +6546,437 @@ bool exact_in_ref(const ScaledModel& s, const std::vector<double>& xs) {
   return true;
 }
 
+// T-0152's judge (the default; MILP_FUZZ_SCALED_JUDGE=2 is T-0140's; see the scaled tests' overview). At the scaled
+// models' magnitudes (rows of 1e6 to 1e9, terms up to 2e9) a row's rounding and the 1e-6 feasibility tolerance are of
+// one size: an ulp of 2e9 is 2.4e-7. T-0140's test (1e-9 + 1e-13 of the magnitude, ~800 ulps) took points that use
+// the tolerances (1e-7 to 1e-4 at those magnitudes) as exact, and failed the arm that returned the exact optimum
+// against them. A residual test of the double point alone cannot tell an exact vertex (some ulps off) from a
+// tolerance point (T-0146's scratch with 1e-9 + ulps passed lift_round 1430001 #1683's -21.7 against an exact -29.74).
+// So exactness is that of a real point: a point is exact when its rows hold on sums that are nearly exact (products
+// split by fma, Neumaier's sum), or when continuous columns moved by real amounts close them exactly (judge_point).
+// A right answer computed in double may be worse than the exact optimum by what one rounding of its activities is
+// worth (T-0153: on a row of activity 4e8 one ulp is 6e-8, worth 1e-5 to 1e-4 relative through a dual of 1e3 to
+// 1e4): the floor, rep_floor. An exact objective v proves another answer wrong only when that answer is worse than v
+// by more than the comparison's slack plus v's floor; an answer is beyond the band when it is better than the TOL
+// 1e-6 LP at its integer values by more than that (t152_band).
+// MILP_FUZZ_JUDGE_ULPS=K: K ulps of a row's continuous terms (and of a continuous bound) on top of the summation's
+// error (default 0).
+double judge_ulps() {
+  static const double k = [] { const char* e = std::getenv("MILP_FUZZ_JUDGE_ULPS"); return e ? std::atof(e) : 0.0; }();
+  return k;
+}
+
+// MILP_FUZZ_JUDGE_TRACE=1: on stderr, each comparison of T-0152's judge that is not close ("JUDGE ..."), the LPs and
+// points behind its certificates ("JUDGE-LP", "JUDGE-POINT"), and each presolve arm's violations ("JUDGE-ARM").
+bool judge_trace() {
+  static const bool on = [] { const char* v = std::getenv("MILP_FUZZ_JUDGE_TRACE"); return v && std::atoi(v) != 0; }();
+  return on;
+}
+
+// Each row's activity at x as an unevaluated sum s_i + c_i (products split by fma, Neumaier's summation: within about
+// an ulp of the residual plus n eps^2 of the terms), and the magnitude of its continuous columns' terms,
+// sum_j |a_ij x_j| over the continuous j. With the integer columns at integers, the integer terms are exact: their
+// part of a row's residual is the model's, not rounding (covering 1430003 #1773: the 88 of the no-presolve arm misses
+// an integer row of the scaled model by 0.2 ulps of its magnitude; exact optimum 85, and 88 at 1e-6).
+struct RowSums {
+  std::vector<double> s, c, mag, all, sum_err;  // all: every term's magnitude; sum_err: the summation's error bound
+};
+
+RowSums row_sums(const Model& m, const std::vector<double>& x) {
+  const size_t n = static_cast<size_t>(m.num_rows());
+  const std::vector<double> zero(n, 0.0);
+  RowSums r{zero, zero, zero, zero, zero};
+  std::vector<int> terms(n, 0);
+  auto add = [&r](size_t i, double v) {
+    const double t = r.s[i] + v;
+    r.c[i] += std::abs(r.s[i]) >= std::abs(v) ? (r.s[i] - t) + v : (v - t) + r.s[i];
+    r.s[i] = t;
+  };
+  for (Index j = 0; j < m.num_cols(); ++j) {
+    const bool integral = is_integral_type(m.col_type[j]);
+    for (Index p = m.A.begin(j); p < m.A.end(j); ++p) {
+      const size_t i = static_cast<size_t>(m.A.index[p]);
+      const double a = m.A.value[p], pr = a * x[j];
+      add(i, pr);
+      add(i, std::fma(a, x[j], -pr));
+      if (!integral) r.mag[i] += std::abs(pr);
+      r.all[i] += std::abs(pr);
+      ++terms[i];
+    }
+  }
+  const double eps = std::numeric_limits<double>::epsilon();
+  for (size_t i = 0; i < n; ++i) r.sum_err[i] = 4.0 * (2 * terms[i] + 2) * eps * eps * r.all[i];
+  return r;
+}
+
+// The rounding a row of an exact point may show: K ulps of its continuous terms, and the summation's error.
+double judge_row_allow(const RowSums& r, Index i) {
+  const size_t k = static_cast<size_t>(i);
+  return judge_ulps() * std::numeric_limits<double>::epsilon() * r.mag[k] + r.sum_err[k];
+}
+
+// How far row i's activity (row_sums) plus a move d is beyond one side (lower: below row_lb; > 0: beyond it).
+double side_miss(const Model& m, const RowSums& r, Index i, bool lower, double d = 0.0) {
+  const size_t k = static_cast<size_t>(i);
+  const double b = lower ? m.row_lb[i] : m.row_ub[i];
+  if (!is_finite(b)) return -kInf;
+  const double s = r.s[k], t = s - b;
+  const double e = std::abs(s) >= std::abs(b) ? (s - t) - b : (-b - t) + s;  // s - b = t + e exactly
+  const double res = t + (e + r.c[k] + d);
+  return lower ? -res : res;
+}
+
+// The objective at x, summed as row_sums does.
+double judge_objective(const Model& m, const std::vector<double>& x) {
+  double s = m.obj_offset, c = 0.0;
+  auto add = [&](double v) {
+    const double t = s + v;
+    c += std::abs(s) >= std::abs(v) ? (s - t) + v : (v - t) + s;
+    s = t;
+  };
+  for (Index j = 0; j < m.num_cols(); ++j) {
+    const double pr = m.obj[j] * x[j];
+    add(pr);
+    add(std::fma(m.obj[j], x[j], -pr));
+  }
+  return s + c;
+}
+
+// A point of m as T-0152's judge sees it, its integer columns rounded: whether a real point next to it is exactly
+// feasible, and that point's objective. Rows are tested on their compensated sums (row_sums): beyond its sides by
+// no more than judge_row_allow (with K = 0: the summation's error), a row holds. A row beyond them by more (an
+// equality of continuous columns rarely holds in double) is repaired when it can be: one continuous column of it
+// moves by the real amount that closes the miss exactly. The column is unused, has room for twice the move inside its
+// bounds, and enters no row repaired before; an equality it enters that held becomes one to repair (substitution
+// 1430002 #8150: r1's only free column also enters r0). Rows are repaired in a triangular order: each step the row
+// with the fewest columns that may repair it, by the column entering the fewest rows still to repair. Every other row
+// a moved column enters must keep its sides with all the moves (their sum tested with four times its rounding). The
+// repaired point exists in the reals and is exactly feasible; its objective is the point's plus the moves' costs.
+// Not exact: a column beyond its bounds, or a row no column repairs (blocked). worst: the largest miss over its
+// allowance before repairs (for the trace).
+struct JudgePoint {
+  std::vector<double> x;
+  RowSums rows;
+  bool exact = false;
+  double obj = 0.0, worst = 0.0;
+  int repaired = 0;
+  Index blocked = -1;  // not exact: the row no column repairs, or a moved row that misses (-2: a bound)
+};
+
+JudgePoint judge_point(const Model& m, const std::vector<double>& x_in) {
+  const double eps = std::numeric_limits<double>::epsilon(), k = judge_ulps() * eps;
+  const double tiny = std::numeric_limits<double>::min();
+  const Index n = m.num_cols(), nr = m.num_rows();
+  JudgePoint p;
+  p.x = x_in;
+  bool bounds = true;
+  for (Index j = 0; j < n; ++j) {
+    const bool integral = is_integral_type(m.col_type[j]);
+    if (integral) p.x[j] = std::round(p.x[j]);
+    if (is_finite(m.col_lb[j])) {
+      const double allow = tiny + (integral ? 0.0 : k * std::abs(m.col_lb[j]));
+      p.worst = std::max(p.worst, (m.col_lb[j] - p.x[j]) / allow);
+      bounds = bounds && p.x[j] >= m.col_lb[j] - (allow - tiny);
+    }
+    if (is_finite(m.col_ub[j])) {
+      const double allow = tiny + (integral ? 0.0 : k * std::abs(m.col_ub[j]));
+      p.worst = std::max(p.worst, (p.x[j] - m.col_ub[j]) / allow);
+      bounds = bounds && p.x[j] <= m.col_ub[j] + (allow - tiny);
+    }
+  }
+  p.rows = row_sums(m, p.x);
+  std::vector<double> need(static_cast<size_t>(nr), 0.0);  // the activity's move a row needs (> 0: up)
+  std::vector<std::vector<std::pair<Index, double>>> rows(static_cast<size_t>(nr));
+  for (Index j = 0; j < n; ++j) {
+    for (Index q = m.A.begin(j); q < m.A.end(j); ++q) rows[m.A.index[q]].push_back({j, m.A.value[q]});
+  }
+  // 0: a row that holds, 1: to be repaired, 2: repaired (its side met exactly; no later move may enter it), 3: an
+  // equality that holds (a move that enters it makes it one to be repaired)
+  std::vector<char> state(static_cast<size_t>(nr), 0), used(static_cast<size_t>(n), 0);
+  std::vector<Index> targets;
+  for (Index i = 0; i < nr; ++i) {
+    const double allow = judge_row_allow(p.rows, i), lo = side_miss(m, p.rows, i, true),
+                 hi = side_miss(m, p.rows, i, false);
+    p.worst = std::max(p.worst, std::max(lo, hi) / (tiny + allow));
+    if (std::max(lo, hi) <= allow) {
+      if (m.row_lb[i] == m.row_ub[i]) state[i] = 3, need[i] = lo;
+      continue;
+    }
+    need[i] = lo > allow ? lo : -hi;
+    state[i] = 1;
+    targets.push_back(i);
+  }
+  p.obj = judge_objective(m, p.x);
+  if (!bounds) return p.blocked = -2, p;
+  std::vector<double> moved(static_cast<size_t>(nr), 0.0), moved_mag = moved;  // the moves so far, per row
+  // Whether continuous column j (coefficient a in row i) may repair row i: unused, room for twice its move, and no
+  // entry in a repaired row. *hits: the rows besides i it enters that are (or become) to be repaired.
+  auto may = [&](Index i, Index j, double a, int* hits) {
+    if (is_integral_type(m.col_type[j]) || used[j] || a == 0.0) return false;
+    const double d = (need[i] - moved[i]) / a;
+    if (d < 0 ? !(p.x[j] - m.col_lb[j] >= -2.0 * d) : !(m.col_ub[j] - p.x[j] >= 2.0 * d)) return false;
+    *hits = 0;
+    for (Index q = m.A.begin(j); q < m.A.end(j); ++q) {
+      const Index r = m.A.index[q];
+      if (r == i) continue;
+      if (state[r] == 2) return false;
+      *hits += state[r] == 1 || state[r] == 3;
+    }
+    return true;
+  };
+  // Each step repairs the row with the fewest columns that may repair it, by the one of them entering the fewest
+  // rows to be repaired (then the move that costs least objective, then the largest coefficient): an equality whose
+  // only free column enters another equality goes first, the other one is repaired by its own column after it. The
+  // cost: a move of a column with a cost 1e3 times its row's coefficient makes the certificate worse than the exact
+  // optimum by 2.8e-6 where another column costs nothing (tight_row 1430002 #6587).
+  const double sign = m.sense == ObjSense::Minimize ? 1.0 : -1.0;
+  for (;;) {
+    Index bi = -1, bj = -1;
+    double ba = 0.0;
+    size_t bcount = 0;
+    for (Index i : targets) {
+      if (state[i] != 1) continue;
+      size_t count = 0;
+      Index cj = -1;
+      double ca = 0.0, ccost = 0.0;
+      int chits = 0;
+      for (const auto& [j, a] : rows[i]) {
+        int hits = 0;
+        if (!may(i, j, a, &hits)) continue;
+        ++count;
+        const double cost = sign * m.obj[j] * ((need[i] - moved[i]) / a);
+        if (cj < 0 || hits < chits ||
+            (hits == chits && (cost < ccost || (cost == ccost && std::abs(a) > std::abs(ca))))) {
+          cj = j, ca = a, chits = hits, ccost = cost;
+        }
+      }
+      if (count == 0) return p.blocked = i, p;  // a row no column repairs
+      if (bi < 0 || count < bcount) bi = i, bj = cj, ba = ca, bcount = count;
+    }
+    if (bi < 0) break;
+    const double d = (need[bi] - moved[bi]) / ba;
+    state[bi] = 2;
+    used[bj] = 1;
+    ++p.repaired;
+    p.obj += m.obj[bj] * d;
+    for (Index q = m.A.begin(bj); q < m.A.end(bj); ++q) {
+      const Index r = m.A.index[q];
+      if (r == bi) continue;
+      moved[r] += m.A.value[q] * d;
+      moved_mag[r] += std::abs(m.A.value[q] * d);
+      if (state[r] == 3) state[r] = 1, targets.push_back(r);
+    }
+  }
+  for (Index i = 0; i < nr; ++i) {
+    if (moved_mag[i] == 0.0 || state[i] == 2) continue;
+    const double margin = judge_row_allow(p.rows, i) - 4.0 * eps * moved_mag[i];
+    if (side_miss(m, p.rows, i, true, moved[i]) > margin || side_miss(m, p.rows, i, false, moved[i]) > margin) {
+      return p.blocked = i, p;
+    }
+  }
+  p.exact = true;
+  return p;
+}
+
+// The LP of m at x's integer values: the integer columns fixed at x's rounded values, clamped into their bounds, and
+// made continuous (an LP, with duals). False when a rounded value had to be clamped.
+bool fixed_lp(const Model& m, const std::vector<double>& x, Model* fixed) {
+  *fixed = m;
+  bool inside = true;
+  for (Index j = 0; j < m.num_cols(); ++j) {
+    if (!is_integral_type(m.col_type[j])) continue;
+    const double v = std::round(x[j]), c = std::min(std::max(v, m.col_lb[j]), m.col_ub[j]);
+    inside = inside && v == c;
+    fixed->col_lb[j] = fixed->col_ub[j] = c;
+    fixed->col_type[j] = VarType::Continuous;
+  }
+  return inside;
+}
+
+// An LP of T-0152's judge, solved as the scaled tests solve (with duals if asked); on a numerical error once more with
+// presolve (an LP at the integer values of timewindow 1430002 #5708 ends in one without).
+SolveResult solve_judge_lp(const Model& m, bool duals = false) {
+  SolverParams params = scaled_params();
+  params.duals = duals ? 1 : 0;
+  SolveResult r = solve(m, params);
+  if (r.status != Status::NumericalError) return r;
+  params.presolve = true;
+  return solve(m, params);
+}
+
+SolveResult solve_with_duals(const Model& m) { return solve_judge_lp(m, true); }
+
+bool lp_optimum(const SolveResult& l) { return l.status == Status::Optimal && l.has_solution; }
+
+// T-0153's representation floor at a point p of m, with the duals y, d of an LP l of m at p's integer values: what one
+// rounding of each activity of a point computed in double is worth, sum_i |y_i| (allow_i + 2 eps sum_j |a_ij x_j|) over
+// the rows and sum_j |d_j| (K + 2) eps |x_j| over the continuous columns.
+// Without duals (the solver drops them when their basis's objective misses the solution's by 1e-6 relative, as the
+// rounding of terms of 1e9 does): the gain of the LP lp (of m, at some integer values) with every row's sides and every
+// continuous column's bounds moved outward by those amounts, at the point of its optimum l.
+double rep_floor(const Model& m, const SolveResult& l, const JudgePoint& p, const Model* lp = nullptr) {
+  const double eps = std::numeric_limits<double>::epsilon(), k = judge_ulps() * eps;
+  auto row_move = [&](Index i) {
+    return judge_row_allow(p.rows, i) + 2.0 * eps * p.rows.all[static_cast<size_t>(i)];
+  };
+  auto col_move = [&](Index j) { return (k + 2.0 * eps) * std::abs(p.x[j]); };
+  if (!l.has_duals) {
+    if (!lp) return 0.0;
+    Model wide = *lp;
+    for (Index i = 0; i < m.num_rows(); ++i) {
+      if (is_finite(wide.row_lb[i])) wide.row_lb[i] -= row_move(i);
+      if (is_finite(wide.row_ub[i])) wide.row_ub[i] += row_move(i);
+    }
+    for (Index j = 0; j < m.num_cols(); ++j) {
+      if (is_integral_type(m.col_type[j])) continue;
+      if (is_finite(wide.col_lb[j])) wide.col_lb[j] -= col_move(j);
+      if (is_finite(wide.col_ub[j])) wide.col_ub[j] += col_move(j);
+    }
+    const SolveResult w = solve_judge_lp(wide);
+    if (!(w.status == Status::Optimal && w.has_solution)) return 0.0;
+    return std::max(0.0, m.sense == ObjSense::Minimize ? l.objective - w.objective : w.objective - l.objective);
+  }
+  double f = 0.0;
+  for (Index i = 0; i < m.num_rows(); ++i) f += std::abs(l.row_dual[i]) * row_move(i);
+  for (Index j = 0; j < m.num_cols(); ++j) {
+    if (!is_integral_type(m.col_type[j])) f += std::abs(l.reduced_cost[j]) * col_move(j);
+  }
+  return f;
+}
+
+// T-0152's certificate: an exactly feasible point of m (judge_point) at an answer's integer values, its objective and
+// its floor (rep_floor), and which point it was.
+struct Certificate {
+  bool found = false;
+  double obj = 0.0, floor = 0.0;
+  const char* how = "none";
+  double worst = -1.0;  // judge_point's ratio for the answer's own point (the trace)
+};
+
+// The best exact point at x's integer values (rounded, clamped into their bounds) among x itself, the vertex of the LP
+// at those values (fixed_lp), and, when neither is exact, the vertices of that LP with the sides of every row with a
+// continuous column moved inward by 4 and by 64 ulps of its magnitude sum_j |a_ij x_j|, then by 2e-6 with every
+// continuous column's bounds (where they leave room): a vertex computed in double misses its rows by some ulps, and
+// the tightened LP's lands inside them (a row of fixed integers alone is left as it is: tightened, it makes the LP
+// infeasible, random 1430003 #11451). Its floor is rep_floor with the fixed LP's duals (without them, its widened
+// LP). False when none of them is exact, or the fixed LP has no optimum.
+bool t152_certify(const Model& m, const std::vector<double>& x, Certificate* c) {
+  Model fixed;
+  fixed_lp(m, x, &fixed);
+  const SolveResult l = solve_with_duals(fixed);
+  c->worst = judge_point(m, x).worst;
+  if (judge_trace()) {
+    std::fprintf(stderr, "JUDGE-LP fixed: %s, duals %d\n", to_string(l.status), l.has_duals ? 1 : 0);
+  }
+  if (!lp_optimum(l)) return false;
+  const bool minimize = m.sense == ObjSense::Minimize;
+  bool& found = c->found;
+  auto take = [&](const std::vector<double>& point, const char* how) {
+    const JudgePoint p = judge_point(m, point);
+    if (judge_trace()) {
+      const Index b = p.blocked;
+      std::fprintf(stderr, "JUDGE-POINT %s: exact %d worst %.3g repaired %d blocked %d (miss %.3g of %.3g) obj %.12g\n",
+                   how, p.exact ? 1 : 0, p.worst, p.repaired, static_cast<int>(b),
+                   b >= 0 ? std::max(side_miss(m, p.rows, b, true), side_miss(m, p.rows, b, false)) : 0.0,
+                   b >= 0 ? p.rows.all[static_cast<size_t>(b)] : 0.0, p.obj);
+    }
+    if (!p.exact || (found && (minimize ? p.obj >= c->obj : p.obj <= c->obj))) return;
+    found = true;
+    c->obj = p.obj;
+    c->floor = rep_floor(m, l, p, &fixed);
+    c->how = how;
+  };
+  take(x, "own");
+  take(l.x, "fixed");
+  if (found) return true;
+  const double eps = std::numeric_limits<double>::epsilon();
+  const RowSums at = row_sums(m, l.x);
+  std::vector<char> free_row(static_cast<size_t>(m.num_rows()), 0);  // a row with a continuous column
+  for (Index j = 0; j < m.num_cols(); ++j) {
+    if (is_integral_type(m.col_type[j])) continue;
+    for (Index q = m.A.begin(j); q < m.A.end(j); ++q) free_row[m.A.index[q]] |= m.A.value[q] != 0.0;
+  }
+  for (const double ulps : {4.0, 64.0, 0.0}) {
+    Model tight = fixed;
+    for (Index i = 0; i < m.num_rows(); ++i) {
+      const double t = ulps > 0.0 ? ulps * eps * at.all[static_cast<size_t>(i)] : 2e-6;
+      if (!free_row[i] || !(tight.row_ub[i] - tight.row_lb[i] > 2.0 * t)) continue;
+      if (is_finite(tight.row_lb[i])) tight.row_lb[i] += t;
+      if (is_finite(tight.row_ub[i])) tight.row_ub[i] -= t;
+    }
+    for (Index j = 0; j < m.num_cols() && ulps == 0.0; ++j) {
+      if (is_integral_type(m.col_type[j]) || !(tight.col_ub[j] - tight.col_lb[j] > 4e-6)) continue;
+      if (is_finite(tight.col_lb[j])) tight.col_lb[j] += 2e-6;
+      if (is_finite(tight.col_ub[j])) tight.col_ub[j] -= 2e-6;
+    }
+    const SolveResult lt = solve_judge_lp(tight);
+    if (lp_optimum(lt)) take(lt.x, ulps == 4.0 ? "tight4" : ulps == 64.0 ? "tight64" : "tight");
+    if (found) return true;
+  }
+  return false;
+}
+
+bool infeasible_status(Status s) { return s == Status::Infeasible || s == Status::InfeasibleOrUnbounded; }
+
+// T-0152's band check of an answer of m with point x and objective obj: the LP at x's integer values (fixed_lp) with
+// every row's sides moved outward by 1e-6, T-0146's optimum at TOL 1e-6 for those values. The answer is beyond the
+// band when a rounded integer value is beyond its bounds, a row of fixed columns misses a side by more than 1e-6
+// (below), that LP is infeasible, or obj is better than its optimum by more than slack plus the optimum's floor
+// (rep_floor): the answer's point needs more than the solver's tolerances.
+// A row whose columns are all fixed at those values (the integer columns, and continuous ones with equal bounds) has
+// one activity in that LP, summed exactly enough by row_sums; the solver's LP may still call the LP optimal on a
+// point within its own tolerances (main 1512932, near_parallel 1430001 #1306: a row of 2.85e9 missed by 3.2e-5 at
+// the presolve arm's integers, whose -178.87 beats the exact optimum -175.87 at TOL 1e-6 by three integer units).
+// So does it on rows of continuous columns and on bounds: its optimum counts only at a point that holds the relaxed
+// rows exactly (the LP's point moved inside its bounds, then judge_point in that LP: compensated sums, repairs), else
+// the answer is not shown inside (main, lift_round 1430003 #10793: the LP reaches -63.18 only beyond its bounds and
+// rows; the exact optima of the doubles at TOL 0, 1e-6 and 1e-5 are all -55.68). That fails a better presolve answer
+// as beyond does (with T-0140's judge), but proves no answer without presolve wrong.
+// 1: beyond, 2: not shown inside (no exact point at the LP's optimum), 0: inside, -1: not known (the LP has no
+// answer). band: the LP's optimum (inside: the exact point's).
+template <class Slack>
+int t152_band(const Model& m, const std::vector<double>& x, double obj, const Slack& slack, double* band) {
+  Model relaxed;
+  if (!fixed_lp(m, x, &relaxed)) return 1;
+  std::vector<double> at = x;
+  std::vector<char> free_row(static_cast<size_t>(m.num_rows()), 0);
+  for (Index j = 0; j < m.num_cols(); ++j) {
+    if (is_integral_type(m.col_type[j])) {
+      at[j] = relaxed.col_lb[j];
+    } else if (m.col_lb[j] == m.col_ub[j]) {
+      at[j] = m.col_lb[j];
+    } else {
+      for (Index q = m.A.begin(j); q < m.A.end(j); ++q) free_row[m.A.index[q]] |= m.A.value[q] != 0.0;
+    }
+  }
+  const RowSums fixed_rows = row_sums(m, at);
+  for (Index i = 0; i < m.num_rows(); ++i) {
+    const double allow = 1e-6 + judge_row_allow(fixed_rows, i);
+    if (!free_row[i] && (side_miss(m, fixed_rows, i, true) > allow || side_miss(m, fixed_rows, i, false) > allow)) {
+      return 1;
+    }
+  }
+  for (Index i = 0; i < m.num_rows(); ++i) {
+    if (is_finite(relaxed.row_lb[i])) relaxed.row_lb[i] -= 1e-6;
+    if (is_finite(relaxed.row_ub[i])) relaxed.row_ub[i] += 1e-6;
+  }
+  const SolveResult l = solve_with_duals(relaxed);
+  if (infeasible_status(l.status)) return 1;
+  if (!lp_optimum(l)) return -1;
+  *band = l.objective;
+  std::vector<double> lx = l.x;  // inside the bounds (the LP's own tolerance takes them too); the rows say the rest
+  for (Index j = 0; j < relaxed.num_cols(); ++j) lx[j] = std::min(std::max(lx[j], relaxed.col_lb[j]), relaxed.col_ub[j]);
+  const JudgePoint at_band = judge_point(relaxed, lx);
+  if (judge_trace()) {
+    std::fprintf(stderr, "JUDGE-BAND lp %.12g: exact %d worst %.3g repaired %d blocked %lld obj %.12g\n", l.objective,
+                 at_band.exact, at_band.worst, at_band.repaired, static_cast<long long>(at_band.blocked), at_band.obj);
+  }
+  if (!at_band.exact) return 2;
+  *band = at_band.obj;
+  const double gain = m.sense == ObjSense::Minimize ? at_band.obj - obj : obj - at_band.obj;
+  return gain > slack(obj, at_band.obj) + rep_floor(m, l, judge_point(m, l.x), &relaxed) ? 1 : 0;
+}
+
 // exact_objective for an answer y of the scaled model s.m: as in s.m, and only if the exact point found there (y's
 // own or a re-solve's), mapped back, is exact in the reference s.ref as well. The 1e-13 of the scaled magnitude in
 // exact_point is there for the rounding of terms that large, not for a miss of the model's own rows (T-0140). This
@@ -6506,9 +6989,10 @@ bool scaled_exact_objective(const ScaledModel& s, const SolveResult& y, double* 
   return fuzz_scaled_judge() || exact_in_ref(s, point);
 }
 
-bool infeasible_status(Status s) { return s == Status::Infeasible || s == Status::InfeasibleOrUnbounded; }
-
-enum class Agreement { No, Yes, Tolerance };
+// No: the answers differ (a presolve failure unless the other comparison agrees). Beyond (T-0152's judge): y is better
+// than x beyond the band, and T-0140's judge fails it; as No. Wrong (T-0152's judge): x's certificate proves y wrong,
+// a failure unless the other comparison is Yes. Better: x is proven wrong (not a presolve failure).
+enum class Agreement { No, Yes, Tolerance, Wrong, Better, Beyond };
 
 // The magnitude of m's objective at x: |offset| + sum |c_j x_j|. The scaled model's objective is a sum of terms that
 // large (a column shifted by 1e9 with a cost 1e3), so the rounding of its data and of the sum moves it by some ulps
@@ -6519,10 +7003,102 @@ double objective_magnitude(const Model& m, const std::vector<double>& x) {
   return s;
 }
 
+// A point of s.ref in s.m's columns: x'_j = scale_j x_j + shift_j.
+std::vector<double> to_scaled(const ScaledModel& s, const std::vector<double>& x) {
+  std::vector<double> xs = x;
+  for (size_t j = 0; j < xs.size(); ++j) xs[j] = s.col_scale[j] * x[j] + s.col_shift[j];
+  return xs;
+}
+
+// rep_floor at x's own point with the duals of the LP at x's integer values (0 when that LP has none).
+double floor_at(const Model& m, const std::vector<double>& x) {
+  Model fixed;
+  fixed_lp(m, x, &fixed);
+  const SolveResult l = solve_with_duals(fixed);
+  return lp_optimum(l) ? rep_floor(m, l, judge_point(m, x), &fixed) : 0.0;
+}
+
+const char* answer(const SolveResult& r, char* buf, size_t n);
+
+// T-0152's agreement of y (B or C) with x (R, x_ref, or A), both judged in s.m, the model B, C and A solve (R's point
+// mapped into it): see above.
+Agreement agreement152(const ScaledModel& s, bool x_ref, const SolveResult& x, const SolveResult& y) {
+  const Model& m = s.m;
+  if (compatible(x.status, y.status) && x.status != Status::Optimal) return Agreement::Yes;
+  const bool minimize = m.sense == ObjSense::Minimize;
+  const bool xo = x.status == Status::Optimal && x.has_solution, yo = y.status == Status::Optimal && y.has_solution;
+  const std::vector<double> xs = xo && x_ref ? to_scaled(s, x.x) : x.x;
+  const double mag = 1e-13 * (yo ? objective_magnitude(m, y.x) : xo ? objective_magnitude(m, xs) : 0.0);
+  auto slack = [mag](double u, double v) { return 2e-6 * std::max({1.0, std::abs(u), std::abs(v)}) + mag; };
+  Certificate cert;
+  double floor = 0.0, band = 0.0;
+  int beyond = -2;  // t152_band's answer (-2: not run)
+  const char* who = "";
+  // The better answer p's certificate against the worse objective w: whether p's exact point is better than w
+  // beyond the slack and the floors (p's and w's own).
+  auto proves = [&](const std::vector<double>& p, const std::vector<double>* wx, double w) {
+    if (!t152_certify(m, p, &cert)) return false;
+    floor = std::max(cert.floor, wx ? floor_at(m, *wx) : 0.0);
+    return (minimize ? cert.obj < w : cert.obj > w) && std::abs(cert.obj - w) > slack(cert.obj, w) + floor;
+  };
+  auto certified = [&] { return cert.found; };
+  // Whether the certificate backs an answer's claim: its exact objective is not worse than the claim beyond the slack
+  // and its floor. An answer it does not back gets the band check.
+  auto backs = [&](double claim) {
+    return cert.found && !((minimize ? cert.obj > claim : cert.obj < claim) &&
+                           std::abs(cert.obj - claim) > slack(cert.obj, claim) + cert.floor);
+  };
+  // T-0140's verdict on the better answer y against the worse objective w: it fails y when y's exact objective
+  // (scaled_exact_objective: within 1e-13 of the magnitudes, in s.m and in s.ref) is better than w beyond the slack.
+  // A better y beyond the band is proven wrong only with it (see above: the band alone fails B's points that use
+  // presolve's margins). t140: -1 not asked, 0 passes, 1 fails; v140 its exact objective.
+  int t140 = -1;
+  double v140 = 0.0;
+  auto t140_fails = [&](double w) {
+    t140 = scaled_exact_objective(s, y, &v140) && (minimize ? v140 < w : v140 > w) && std::abs(v140 - w) > slack(v140, w);
+    return t140 == 1;
+  };
+  Agreement verdict = Agreement::No;
+  if (compatible(x.status, y.status)) {  // both optimal
+    if (!xo || !yo) return Agreement::No;
+    if (std::abs(x.objective - y.objective) <= slack(x.objective, y.objective)) return Agreement::Yes;
+    if (minimize == (x.objective < y.objective)) {
+      who = "x";
+      if (proves(xs, &y.x, y.objective)) verdict = Agreement::Wrong;
+      else if (!backs(x.objective) && (beyond = t152_band(m, xs, x.objective, slack, &band)) == 1) verdict = Agreement::Better;
+      else verdict = Agreement::Tolerance;
+    } else {
+      who = "y";
+      if (proves(y.x, &xs, x.objective)) verdict = Agreement::Better;
+      else if (!backs(y.objective) && (beyond = t152_band(m, y.x, y.objective, slack, &band)) >= 1 &&
+               t140_fails(x.objective)) verdict = Agreement::Beyond;
+      else verdict = Agreement::Tolerance;
+    }
+  } else if (y.status == Status::Optimal && infeasible_status(x.status)) {
+    who = "y";
+    verdict = yo && t152_certify(m, y.x, &cert) ? Agreement::Better : Agreement::Tolerance;
+  } else if (x.status == Status::Optimal && infeasible_status(y.status)) {
+    who = "x";
+    verdict = xo && t152_certify(m, xs, &cert) ? Agreement::Wrong : Agreement::Tolerance;
+  }
+  if (judge_trace()) {
+    static const char* const names[] = {"No", "Yes", "Tolerance", "Wrong", "Better", "Beyond"};
+    char xa[64], ya[64];
+    std::fprintf(stderr,
+                 "JUDGE %s %s vs arm %s: better %s, certificate %s (own %.3g) v %.12g floor %.3g slack %.3g band %d "
+                 "%.12g t140 %d %.12g -> %s\n",
+                 x_ref ? "ref" : "scaled", answer(x, xa, sizeof xa), answer(y, ya, sizeof ya), who, cert.how, cert.worst,
+                 certified() ? cert.obj : 0.0, floor, slack(x.objective, y.objective), beyond, band, t140, v140,
+                 names[static_cast<int>(verdict)]);
+  }
+  return verdict;
+}
+
 // Whether answer y of the scaled model s.m (B or C; its point, if optimal, within the allowance) agrees with answer x
 // of s.ref (R, x_ref) or of s.m (A): see above. x_tol: the optimum (R's, else A's) has no exact point. An answer of
-// s.m is judged exact in s.ref (scaled_exact_objective).
+// s.m is judged exact in s.ref (scaled_exact_objective). T-0152's judge: agreement152.
 Agreement agreement(const ScaledModel& s, bool x_ref, const SolveResult& x, const SolveResult& y, bool x_tol) {
+  if (fuzz_judge() == 0) return agreement152(s, x_ref, x, y);
   const Model& mx = x_ref ? s.ref : s.m;
   const Model& m = s.m;
   if (compatible(x.status, y.status)) {
@@ -6606,9 +7182,11 @@ Status compare_scaled(const ScaledModel& s, int it, const char* name, ScaledTall
   const std::string kinds = scale_kinds(s.kinds);
   double ignored;  // x_tol (see agreement()) is needed, and costs a solve, only where an answer is infeasible
   const bool some_infeasible = infeasible_status(a.status) || infeasible_status(b.status) || infeasible_status(c.status);
-  const bool x_tol = some_infeasible && (r.status == Status::Optimal ? !exact_objective(s.ref, r, &ignored)
-                                                                      : a.status == Status::Optimal && !scaled_exact_objective(s, a, &ignored));
-  if (agreement(s, true, r, a, x_tol) == Agreement::No) {
+  const bool x_tol = fuzz_judge() != 0 && some_infeasible &&
+                     (r.status == Status::Optimal ? !exact_objective(s.ref, r, &ignored)
+                                                  : a.status == Status::Optimal && !scaled_exact_objective(s, a, &ignored));
+  const Agreement ra = agreement(s, true, r, a, x_tol);
+  if (ra != Agreement::Yes && ra != Agreement::Tolerance) {
     ++t.ref_differs;
     std::printf("  %s case %d [%s]: no presolve %s, unscaled %s (not a presolve failure)\n", name, it, kinds.c_str(),
                 answer(a, ar, sizeof ar), answer(r, rr, sizeof rr));
@@ -6618,6 +7196,11 @@ Status compare_scaled(const ScaledModel& s, int it, const char* name, ScaledTall
     if (y.status == Status::NodeLimit || y.status == Status::NumericalError) return;
     if (y.status == Status::Optimal && y.has_solution) {
       const double e = excess_violation(s.m, y.x);
+      if (judge_trace()) {
+        const Model::Violation v = s.m.violation(y.x);
+        std::fprintf(stderr, "JUDGE-ARM %s: excess %.3g, violation row %.3g bound %.3g integrality %.3g\n", arm, e,
+                     v.row, v.bound, v.integrality);
+      }
       if (e > 0.0) {
         if (arm[0] == 'f') {  // the full pipeline checks its point: a violation is its failure
           CHECK(e <= 0.0);
@@ -6632,16 +7215,23 @@ Status compare_scaled(const ScaledModel& s, int it, const char* name, ScaledTall
       }
     }
     const Agreement ya = agreement(s, false, a, y, x_tol), yr_ = agreement(s, true, r, y, x_tol);
-    if (ya == Agreement::Yes || yr_ == Agreement::Yes) return;
-    if (ya == Agreement::Tolerance || yr_ == Agreement::Tolerance) {
+    // T-0152's judge: proven wrong by A unless y agrees with R, by R unless y agrees with A.
+    const bool wrong = (ya == Agreement::Wrong && yr_ != Agreement::Yes) || (yr_ == Agreement::Wrong && ya != Agreement::Yes);
+    auto differs = [](Agreement v) { return v == Agreement::No || v == Agreement::Wrong || v == Agreement::Beyond; };
+    if (!wrong && (ya == Agreement::Yes || yr_ == Agreement::Yes)) return;
+    if (!wrong && !(differs(ya) && differs(yr_))) {
       tolerance = true;
-      std::printf("  %s case %d [%s]: %s %s, no presolve %s, unscaled %s (tolerance-level)\n", name, it, kinds.c_str(),
-                  arm, answer(y, yr, sizeof yr), answer(a, ar, sizeof ar), answer(r, rr, sizeof rr));
+      const bool better = ya == Agreement::Better || yr_ == Agreement::Better;
+      std::printf("  %s case %d [%s]: %s %s, no presolve %s, unscaled %s%s\n", name, it, kinds.c_str(), arm,
+                  answer(y, yr, sizeof yr), answer(a, ar, sizeof ar), answer(r, rr, sizeof rr),
+                  better ? ": a solve without presolve is wrong (not a presolve failure)" : " (tolerance-level)");
       return;
     }
-    CHECK(false);  // agrees with neither the scaled nor the unscaled solve without presolve: a wrong answer
-    std::fprintf(stderr, "  %s case %d [%s]: %s %s, no presolve %s, unscaled %s\n", name, it, kinds.c_str(), arm,
-                 answer(y, yr, sizeof yr), answer(a, ar, sizeof ar), answer(r, rr, sizeof rr));
+    CHECK(false);  // agrees with neither the scaled nor the unscaled solve without presolve, or proven wrong
+    const bool beyond = ya == Agreement::Beyond || yr_ == Agreement::Beyond;
+    std::fprintf(stderr, "  %s case %d [%s]: %s %s, no presolve %s, unscaled %s%s\n", name, it, kinds.c_str(), arm,
+                 answer(y, yr, sizeof yr), answer(a, ar, sizeof ar), answer(r, rr, sizeof rr),
+                 wrong ? " (proven wrong)" : beyond ? " (beyond the band)" : "");
   };
   judge(b, "presolve");
   judge(c, "full pipeline");
@@ -6691,6 +7281,9 @@ void run_scaled(const char* name, unsigned seed, Gen gen, bool dual_eq_half = fa
     const ScaledModel s = scale_model(std::move(m0), rng);
     if (only >= 0 && it != only) continue;
     if (dual_eq_half) set_presolve_env("MILP_PRESOLVE_DUAL_EQ", it % 2 == 0 ? "1" : nullptr);
+    // Flushed, so a unit stopped by its limit ends on the running case (T-0193).
+    std::printf("  scaled %s case %d start\n", name, it);
+    std::fflush(stdout);
     const Status st = compare_scaled(s, it, name, t);
     if (st == Status::NodeLimit) continue;
     if (st == Status::Optimal) {

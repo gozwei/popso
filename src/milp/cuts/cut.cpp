@@ -2,6 +2,7 @@
 #include "milp/core/heap_count.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -19,7 +20,31 @@ namespace {
 
 bool is_binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; }
 
+// The switches' test overrides (-1: the environment).
+std::atomic<int> g_tmir_dropval_override{-1}, g_implbd_margin_override{-1};
+
+bool env_switch(const char* name, bool def) {
+  const char* v = std::getenv(name);
+  return v && *v ? std::atoi(v) != 0 : def;
+}
+
 }  // namespace
+
+bool tmir_dropval_enabled() {
+  static const bool env = env_switch("MILP_TMIR_DROPVAL", true);
+  const int o = g_tmir_dropval_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void set_tmir_dropval(int mode) { g_tmir_dropval_override.store(mode, std::memory_order_relaxed); }
+
+bool implbd_margin_enabled() {
+  static const bool env = env_switch("MILP_IMPLBD_MARGIN", false);
+  const int o = g_implbd_margin_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void set_implbd_margin(int mode) { g_implbd_margin_override.store(mode, std::memory_order_relaxed); }
 
 bool CutData::add_vb(Index x, const VarBound& vb, bool upper) {
   if (!derived_ok(vb.constant, vb.constant + vb.coef)) {
@@ -83,6 +108,8 @@ void CutData::build(const MipProblem& p) {
   constexpr Index kMaxRowLen = 64;
   long long work = 0;
   const long long work_limit = 20 * static_cast<long long>(p.A.index.size()) + 100000;
+  // MILP_IMPLBD_MARGIN: s_v relaxed outward by its rounding error bound, as in implbd's implications (implied.cpp).
+  const bool margin = implbd_margin_enabled();
   for (Index i = 0; i < p.num_rows() && work < work_limit; ++i) {
     const Index rb = rows.begin(i), re = rows.end(i);
     if (re - rb < 3 || re - rb > kMaxRowLen) continue;
@@ -96,7 +123,7 @@ void CutData::build(const MipProblem& p) {
     for (double sign : {1.0, -1.0}) {  // the row side as  sum (sign * a) x <= b
       const double b = sign > 0 ? p.row_ub[i] : -p.row_lb[i];
       if (!is_finite(b)) continue;
-      double minact = 0.0;
+      double minact = 0.0, mag = std::abs(b);
       bool finite = true;
       for (Index k = rb; k < re && finite; ++k) {
         const Index j = rows.index[k];
@@ -104,8 +131,10 @@ void CutData::build(const MipProblem& p) {
         const double bnd = a > 0 ? p.col_lb[j] : p.col_ub[j];
         finite = is_finite(bnd);
         minact += a * bnd;
+        mag += std::abs(a * bnd);
       }
       if (!finite) continue;
+      const double err = margin ? implied_bound_margin(re - rb, mag) : 0.0;
       work += static_cast<long long>(nbin) * ncont;
       for (Index ky = rb; ky < re; ++ky) {
         const Index y = rows.index[ky];
@@ -118,7 +147,8 @@ void CutData::build(const MipProblem& p) {
           const double ax = sign * rows.value[kx];
           const double xmin = ax > 0 ? ax * p.col_lb[x] : ax * p.col_ub[x];
           const double rest = minact - ymin - xmin;  // minimal activity without x and y
-          const double s0 = b - rest, s1 = b - rest - ay;  // ax x <= s_v when y = v
+          double s0 = b - rest, s1 = b - rest - ay;  // ax x <= s_v when y = v
+          if (margin) s0 += err, s1 += err;
           if (ax > 0) {
             const double ub = p.col_ub[x];
             const double c0 = std::min(s0 / ax, ub), c1 = std::min(s1 / ax, ub);
@@ -234,6 +264,27 @@ void CutData::probe(const MipProblem& p, const double* x, long long work_limit, 
     conflict_lit[pos[a]++] = b;
     conflict_lit[pos[b]++] = a;
   }
+}
+
+int cut_row_tol() {
+  // Read on every call (a test sets it between solves); the separators read it once per call or per build.
+  const char* v = std::getenv("MILP_CUT_ROWTOL");
+  const int k = v ? std::atoi(v) : 0;
+  return k & 1 ? static_cast<int>(kRowTolAll) : k & kRowTolAll;
+}
+
+bool cut_row_exact(const MipProblem& p, const DualSimplex& lp, Index i) {
+  auto integral = [](double b) { return !is_finite(b) || b == std::round(b); };
+  if (!integral(p.row_lb[i]) || !integral(p.row_ub[i])) return false;
+  const SparseMatrix& R = lp.scaled_row_matrix();  // entry * row_unscale(row): the model's coefficient, exactly
+  const double us = lp.row_unscale(i);
+  for (Index k = R.begin(i); k < R.end(i); ++k) {
+    const Index j = R.index[k];
+    const double a = R.value[k] * us;
+    if (a != std::round(a)) return false;
+    if (!p.is_int[j] && !(p.is_implied_int(j) && integral(p.col_lb[j]) && integral(p.col_ub[j]))) return false;
+  }
+  return true;
 }
 
 bool clean_cut(Cut& c, const std::vector<double>& lb, const std::vector<double>& ub, Index max_nnz) {

@@ -1,0 +1,140 @@
+// T-0188: two cut rules for models whose columns sit at 1e8 to 1e9 (shifted integer and affine columns), both found by
+// the search fuzz (T-0187). MILP_TMIR_DROPVAL is on by default
+// (=0 restores the old code), MILP_IMPLBD_MARGIN off (=1 on; see cut.hpp for why); each test sets its rule off and on
+// through its override, so they hold whatever the environment says.
+// - MILP_TMIR_DROPVAL (mir.cpp, separate_tableau): the tableau c-MIR's base row left out an entry below the row's
+//   rounding level (1e-4 x 1e-11 max |t|) whose relaxing-side bound is infinite. Implied 1780003 #9434: the logical of
+//   a row with rhs -5.0255e8 sits at 5.0255e8 with t = -4.03e-14, a term of -2.0e-5 that the base inequality lost; the
+//   node cuts built on it closed the node holding the optimum, OPTIMAL -11050.48 against the planted -17516.45. On, the
+//   entry is left out only when |t_j| max(1, |x_j|) <= 1e-9.
+// - MILP_IMPLBD_MARGIN (implied.cpp and CutData::build's implied variable-bound store): s_v = b - rest - ay v is a
+//   difference of numbers of 2e9 whose rounding, divided by |ax| = 1.5e-8, moved the bound past the optimum, tight on
+//   the row. Implied 1110003 #9797: row im1 (-0.00093 y0 - 5 v1 + 4 v2 - 1.5366e-8 x1 <= -1.6e9) implied
+//   x1 >= -104654.899 at y0 = 0 where the optimum has x1 = -104663.195. On, s_v is relaxed outward by its rounding
+//   error bound 2.3e-16 (len + 2) (|b| + sum |a_k bnd_k|) before the division.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "milp/core/model.hpp"
+#include "milp/cuts/cut.hpp"
+#include "milp/io/mps_reader.hpp"
+#include "milp/lp/simplex.hpp"
+#include "milp/search/mip_problem.hpp"
+#include "milp/solver/solver.hpp"
+#include "test_framework.hpp"
+
+using namespace milp;
+
+namespace {
+
+std::string regression_file(const char* name) { return std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + name; }
+
+// A point as the search fuzz writes it (MILP_DEBUG_SOL's format: one value per line).
+std::vector<double> read_point(const std::string& file) {
+  std::ifstream in(file);
+  std::vector<double> x;
+  double v;
+  while (in >> v) x.push_back(v);
+  return x;
+}
+
+// Sets both switches for the scope (0 off, 1 on), then back to the environment.
+struct Switches {
+  Switches(int dropval, int margin) {
+    set_tmir_dropval(dropval);
+    set_implbd_margin(margin);
+  }
+  ~Switches() {
+    set_tmir_dropval(-1);
+    set_implbd_margin(-1);
+  }
+};
+
+bool binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; }
+
+}  // namespace
+
+// The implications of #9797 at its planted optimum x*: the variable-bound store's bounds on binaries and the cuts
+// implbd separates at x* (each one violated there by more than 1e-6). Off: both hold x1 >= -104654.899 + ... y0, 8.3
+// units past x*. On: none violated, and the store still has bounds on binaries (the margin, 287 units on x1, keeps
+// them tighter than the columns' own bounds).
+TEST(cuts_implbd_margin_implied9797) {
+  const Model m = read_mps(regression_file("t0188_implied9797.mps"));
+  const std::vector<double> xs = read_point(regression_file("t0188_implied9797.sol"));
+  MipProblem p;
+  CHECK(MipProblem::from_model(m, &p));
+  if (!CHECK_EQ(static_cast<Index>(xs.size()), p.num_cols())) return;
+  for (int mode = 0; mode < 2; ++mode) {
+    Switches sw(0, mode);
+    CutData d;
+    d.build(p);
+    int stored = 0, store_violated = 0;
+    for (Index j = 0; j < p.num_cols(); ++j) {
+      for (int side = 0; side < 2; ++side) {
+        for (const VarBound& vb : side ? d.vlb[j] : d.vub[j]) {
+          if (!binary(p, vb.y)) continue;
+          ++stored;
+          const double bound = vb.constant + vb.coef * xs[vb.y];
+          const double viol = side ? bound - xs[j] : xs[j] - bound;
+          if (viol > 1e-6) ++store_violated;
+        }
+      }
+    }
+    const auto sep = make_implied_bound_separator();
+    DualSimplex lp;  // (implbd reads no LP)
+    std::vector<double> xv = xs;
+    xv.resize(static_cast<size_t>(p.num_cols() + p.num_rows()), 0.0);
+    const SepaContext ctx{p, lp, xv.data(), p.num_rows(), d};
+    std::vector<Cut> out;
+    sep->separate(ctx, out);
+    double worst = 0.0;
+    for (const Cut& c : out) worst = std::max(worst, c.activity(xs.data()) - c.rhs);
+    std::printf("  MILP_IMPLBD_MARGIN %d: %d stored bounds on binaries, %d violated at x*; %zu implbd cuts violated at x* "
+                "(largest %.3g)\n",
+                mode, stored, store_violated, out.size(), worst);
+    if (mode == 0) {
+      CHECK(store_violated > 0);
+      CHECK(!out.empty());
+    } else {
+      CHECK(stored > 0);
+      CHECK_EQ(store_violated, 0);
+      CHECK(out.empty());
+    }
+  }
+}
+
+// #9434 solved as the search fuzz solves it (no presolve, one thread, deterministic, 20000 nodes, the fuzz's helper
+// budgets), MILP_IMPLBD_MARGIN off (on, the search takes another path and also ends right). Off: OPTIMAL -11050.48.
+// On: OPTIMAL at the planted optimum (within the gap), the bound never above it.
+TEST(cuts_tmir_dropval_implied9434) {
+  const Model m = read_mps(regression_file("t0188_implied9434.mps"));
+  const double planted = -17516.451247;
+  milp_test::ScopedEnv budget;
+  if (!std::getenv("MILP_FJ_FIRST_RELEASE")) budget.set("MILP_FJ_FIRST_RELEASE", "1e5");
+  if (!std::getenv("MILP_CDS_FIRST")) budget.set("MILP_CDS_FIRST", "1e6");
+  for (int mode = 0; mode < 2; ++mode) {
+    Switches sw(mode, 0);
+    SolverParams prm;
+    prm.verbosity = 0;
+    prm.threads = 1;
+    prm.presolve = false;
+    prm.node_limit = 20000;
+    prm.deterministic = true;
+    prm.time_limit = 60.0;
+    prm.mem_limit_mb = milp_test::kTestMemLimitMb;
+    const SolveResult r = solve(m, prm);
+    std::printf("  MILP_TMIR_DROPVAL %d: %s, objective %.10g, bound %.10g (planted %.10g)\n", mode, to_string(r.status),
+                r.objective, r.bound, planted);
+    if (mode == 0) continue;
+    const double tol = 1e-6 * std::max(1.0, std::abs(planted));
+    CHECK(r.status == Status::Optimal);
+    CHECK(r.objective <= planted + std::max(tol, prm.mip_rel_gap * std::abs(planted)));
+    CHECK(r.bound <= planted + tol);
+  }
+}

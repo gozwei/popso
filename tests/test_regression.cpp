@@ -2,6 +2,7 @@
 // solved in every mode against its known optimum, plus a check of the step that went wrong.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -104,11 +105,11 @@ TEST(regression_intclose_optimum) {
 // (presolved): every point of the reduced problem is such a point (the presolved rows are stricter than the original
 // ones, T-0135) and the reduced search ends INFEASIBLE; the model holds -222.9497564 within 1e-6 (infeasible in exact
 // arithmetic), so the refused point sends it to the solve without presolve. With and without presolve, 1 and 2
-// threads, opportunistic and deterministic. MILP_INT_SLACK=2 (T-0164, the default) the same: the rounded points break
-// the rows by far more than their rounding error. lift_round 1077003/10332 (T-0124's bed): the repair LP with the rows
-// relaxed by 0.999e-6 holds the rounded integers at x_in's objective, -1.758, missing r3 by 1.028e-6 (exactly) on sum
-// |a x| = 2.6e8, within the rounding error there; =2 took x_in for it (exact optimum 1.026309285, also with the rows
-// relaxed by 1e-6). The rounding allowance is not given on top of the relaxed rows.
+// threads, opportunistic and deterministic. MILP_INT_SLACK=2 (T-0164) and =3 (T-0172, the default) the same: the
+// rounded points break the rows by far more than their rounding error. lift_round 1077003/10332 (T-0124's bed): the
+// repair LP with the rows relaxed by 0.999e-6 holds the rounded integers at x_in's objective, -1.758, missing r3 by
+// 1.028e-6 (exactly) on sum |a x| = 2.6e8, within the rounding error there; =2 took x_in for it (exact optimum
+// 1.026309285, also with the rows relaxed by 1e-6). The rounding allowance is not given on top of the relaxed rows.
 TEST(regression_int_slack_optimum) {
   struct Case {
     const char* file;
@@ -118,8 +119,8 @@ TEST(regression_int_slack_optimum) {
                         {"t0141_lift_round6470.mps", -19.39724503},
                         {"t0141_near_integral2666.mps", -222.9497564},
                         {"t0164_lift_round10332.mps", 1.026309285}};
-  for (int k = 0; k < 8; ++k) {
-    const char* slack = k < 4 ? "1" : "2";
+  for (int k = 0; k < 12; ++k) {
+    const char* slack = k < 4 ? "1" : k < 8 ? "2" : "3";
     const Case& c = cases[k % 4];
     milp_test::ScopedEnv env("MILP_INT_SLACK", slack);
     const Model m = read_regression(c.file);
@@ -145,8 +146,9 @@ TEST(regression_int_slack_optimum) {
   }
 }
 
-// MILP_INT_SLACK=2 (T-0164, the default): a point whose rounded integers break a row by no more than the row's rounding
-// error is a solution, and an all-integer row broken by no more than that does not make a leaf infeasible. Two models
+// MILP_INT_SLACK=2 (T-0164; =3, T-0172's default, too): a point whose rounded integers break a row by no more than the
+// row's rounding error is a solution, and an all-integer row broken by no more than that does not make a leaf
+// infeasible. Two models
 // of the scaled presolve fuzz (near_integral, seed 1430001), both holding their optimum within 1e-6 (exact enumeration)
 // and infeasible in exact arithmetic. 4956: with presolve, the optimum's rounded point breaks a presolved row by
 // 1.14e-5 on sum |a x| = 6.2e10, where the row cannot represent its value to better than 1.1e-4; MILP_INT_SLACK=1
@@ -512,23 +514,23 @@ TEST(regression_case2419_probe_derived_bounds) {
 // MILP_INT_SLACK=1 (T-0141): near_integral3235 and tight_row8828 are infeasible exactly, also with the rows relaxed by
 // 1e-6 (exact_mip.py). The optima above hold only through integers that are integral within the tolerance, whose
 // offsets carry slack the rows need. The switch refuses such points: 3235 is INFEASIBLE, 8828 INFEASIBLE or NUMERIC,
-// never OPTIMAL at -3.878157082. MILP_INT_SLACK=2 (T-0164, the default) refuses only beyond the larger of 1e-6 and
-// the rows' rounding error, max(1e-6, 2 (nnz + 1) eps sum |a x|): 8828 as with =1, and 3235 too. The unscaled model's
+// never OPTIMAL at -3.878157082. MILP_INT_SLACK=2 (T-0164) refuses only beyond the larger of 1e-6 and the rows'
+// rounding error, max(1e-6, 2 (nnz + 1) eps sum |a x|): 8828 as with =1, and 3235 too. The unscaled model's
 // optimum is -6588.928368, but the scaled row's data cannot hold it: the rounded optimum misses row e0 by 1.858e-6
 // (exactly) on sum |a x| = 6.7e8 with 4 nonzeros, beyond max(1e-6, 1.49e-6) (the rule would need k = 2.50), so
 // INFEASIBLE is the right answer for the model as given. The sum 1e-6 + 2 r took it (k 1.16), and with it a point
 // 182 below the optimum in the scaled fuzz's timewindow 1430001 #8935 once presolve had halved its row (k 1.90; the
-// larger refuses it up to k 3.4).
+// larger refuses it up to k 3.4). =3 (T-0172, the default) as =2.
 TEST(regression_t0116_presolve_verdicts_within_rounding) {
-  enum class Slack { Same, Infeasible, NoOptimum };  // the answer with MILP_INT_SLACK=1 or 2
+  enum class Slack { Same, Infeasible, NoOptimum };  // the answer with MILP_INT_SLACK=1, or 2 and 3
   struct Case {
     const char* file;
     double opt;
     Slack slack;   // MILP_INT_SLACK=1
-    Slack slack2;  // MILP_INT_SLACK=2
+    Slack slack2;  // MILP_INT_SLACK=2 and 3
   };
   const Logger quiet(0);
-  for (const char* slack : {"0", "1", "2"}) {
+  for (const char* slack : {"0", "1", "2", "3"}) {
     milp_test::ScopedEnv env("MILP_INT_SLACK", slack);
     const char on = slack[0];
     const Slack S = Slack::Same;
@@ -631,6 +633,100 @@ TEST(regression_t0135_points_within_the_tolerance) {
   DualSimplex::set_farkas_tol(-1);
 }
 
+// T-0191: scaled fuzz near_parallel 1410003 #10186, the unscaled model without presolve (the fuzz's unit ran into its
+// two-hour limit on it). At node 3 the node LP's dual loop alternates two pivots without end: q3 at its branched
+// bound 2^22 leaves 1.1e-4 above it, the logical of a cut row with coefficients of 754356 enters on a pivot flagged
+// unstable, the refactorization's values put that logical 0.19 below its bound, it leaves, q3 enters again. With
+// MILP_LP_CYCLE_EXIT=0 (as before T-0191) only a time limit ends the solve, and it does; with 1 (the default) the
+// loop stops as a numerical failure, the node's recovery solves the LP, and the search ends OPTIMAL in 5 nodes.
+// The cycle is the arithmetic of one platform (macOS arm64). On Linux x86-64 (gcc, gcc with FMA, clang) the model
+// never cycles and both settings end at the node limit with the optimum found and a valid bound (gap 0 asked for):
+// there the test asserts only the answers. lp_cycle_exit_samples (test_lp.cpp) checks the cycle test everywhere.
+TEST(regression_t0191_dual_loop_cycle) {
+  const Model m = read_regression("t0191_near_parallel10186.mps");
+  constexpr double kOpt = -17.89733855, kTol = 1e-8 * 17.9;
+  SolverParams params;
+  params.verbosity = 0;
+  params.threads = 1;
+  params.presolve = false;
+  params.mip_rel_gap = 0.0;
+  params.mip_abs_gap = 1e-9;
+  params.node_limit = 2000;
+  params.mem_limit_mb = milp_test::kTestMemLimitMb;
+  // The optimum, or the node limit with the optimum as incumbent and a bound that does not cut it off.
+  const auto right = [&](const SolveResult& r, bool optimal_only) {
+    const bool found = r.has_solution && std::abs(r.objective - kOpt) <= kTol;
+    if (r.status == Status::Optimal) return found;
+    return !optimal_only && r.status == Status::NodeLimit && found && r.bound <= kOpt + kTol;
+  };
+  for (int det = 0; det < 2; ++det) {
+    params.deterministic = det != 0;
+    // The loop as before: where it cycles, the time limit stops the search inside it.
+    DualSimplex::set_cycle_exit(0);
+    params.time_limit = 0.5;
+    const auto t0 = std::chrono::steady_clock::now();
+    const SolveResult t = solve(m, params);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const bool cycles = t.status == Status::TimeLimit;
+    if (!CHECK(secs < 5.0)) std::printf("  deterministic %d: the time limit of 0.5 s ended the solve after %.2f s\n", det, secs);
+    if (!cycles && !CHECK(right(t, false)))
+      std::printf("  deterministic %d, exit off: %s %.10g bound %.10g\n", det, to_string(t.status), t.objective, t.bound);
+    // MILP_LP_CYCLE_EXIT (the default unless the environment says otherwise): where the loop cycles it stops, and
+    // the search ends OPTIMAL within its node limit.
+    DualSimplex::set_cycle_exit(-1);
+    if (std::getenv("MILP_LP_CYCLE_EXIT") == nullptr) CHECK(DualSimplex::cycle_exit_enabled());
+    DualSimplex::set_cycle_exit(1);
+    params.time_limit = 60.0;
+    const long long exits = DualSimplex::check_counts().cycle_exits;
+    const SolveResult r = solve(m, params);
+    const bool fired = DualSimplex::check_counts().cycle_exits > exits;
+    if (cycles) CHECK(fired);
+    if (!CHECK(right(r, cycles)))
+      std::printf("  deterministic %d, exit on (cycle %s, exit %s): %s %.10g bound %.10g\n", det,
+                  cycles ? "reached" : "not reached", fired ? "fired" : "not fired", to_string(r.status), r.objective,
+                  r.bound);
+    if (det == 1 && !cycles) std::printf("  the cycle is not reached on this platform: answers checked only\n");
+  }
+  DualSimplex::set_cycle_exit(-1);
+}
+
+// T-0157 (MILP_CUT_ROWTOL, T-0178): T-0110's search fuzz, zero-half family, seeds 1110001 #9392 and 1110002 #2509,
+// #4907, #6858. Equations with data about 1e9 that the integer points meet only within 5e-8 to 2.6e-7, inside the
+// row tolerance; a GMI cut derived as if they held exactly removed every such point (violation 7e-8 to 5.4e-7), the
+// LP after it was infeasible and the answer INFEASIBLE (or -1, suboptimal) in most arms. With the switch on the
+// cuts are relaxed by the rows' tolerances and beta's rounding: the optimum, with and without presolve, 1 and 2
+// threads, opportunistic and deterministic.
+TEST(regression_t0157_cuts_keep_tolerance_points) {
+  struct Case {
+    const char* file;
+    double opt;
+  };
+  milp_test::ScopedEnv env("MILP_CUT_ROWTOL", "1");
+  for (const Case& c : {Case{"t0157_zerohalf_case9392.mps", -1.00235307051}, Case{"t0157_zerohalf_case2509.mps", -1.00617973609},
+                        Case{"t0157_zerohalf_case4907.mps", -1.0}, Case{"t0157_zerohalf_case6858.mps", -1.00200206134}}) {
+    const Model m = read_regression(c.file);
+    for (int presolve = 0; presolve < 2; ++presolve) {
+      for (int threads = 1; threads <= 2; ++threads) {
+        for (int det = 0; det < 2; ++det) {
+          SolverParams params;
+          params.verbosity = 0;
+          params.threads = threads;
+          params.deterministic = det != 0;
+          params.presolve = presolve != 0;
+          params.time_limit = 60.0;
+          params.mem_limit_mb = milp_test::kTestMemLimitMb;
+          const SolveResult r = solve(m, params);
+          const bool ok = r.status == Status::Optimal && std::abs(r.objective - c.opt) <= 2e-6 * std::abs(c.opt);
+          if (!CHECK(ok)) {
+            std::printf("  %s, presolve %d, %d threads, deterministic %d: %s %.10g\n", c.file, presolve, threads, det,
+                        to_string(r.status), r.objective);
+          }
+        }
+      }
+    }
+  }
+}
+
 // T-0110's search fuzz, conflict family seed 1110001 #10458 (T-0147): a free f (cost 2e-7) only in
 // -2e9 y0 + 5.79e8 y3 + 0.534 f = 20655 over binaries, so the binaries bound f. A primal ratio test found no row to
 // block f (y0's entry, 2.7e-10 per unit of f, below the absolute 1e-9), and the ray check took the same entry for
@@ -709,6 +805,127 @@ TEST(regression_t0147_timewindow_ray_blocked_by_binary) {
           std::printf("  %s, presolve %d, %d threads: status %d, %.10g\n", c.file, presolve, threads,
                       static_cast<int>(r.status), r.objective);
         }
+      }
+    }
+  }
+}
+
+// The scaled presolve fuzz, seed 1410003 (T-0141, T-0162): four models on which the presolved search's answer is
+// dropped and the model solved again without presolve (refused_point_holds). implint 8360, 10000 and 5104: the
+// presolved search refuses a point better than its answer that holds the model with its integers rounded; sparsify
+// 10252: it ends with no solution after refusing points. Exact optima (exact enumeration) 22, -23.5, 10 (MAX) and -18.
+// With and without presolve, 1 and 2 threads, opportunistic and deterministic, no limit: the re-solve, which now
+// starts from the presolved search's point and counts its nodes, still ends at the optimum.
+TEST(regression_t0162_resolve_optimum) {
+  struct Case {
+    const char* file;
+    double opt;
+  };
+  const Case cases[] = {{"t0162_implint8360.mps", 22.0},
+                        {"t0162_implint10000.mps", -23.5},
+                        {"t0162_implint5104.mps", 10.0},
+                        {"t0162_sparsify10252.mps", -18.0}};
+  for (const Case& c : cases) {
+    const Model m = read_regression(c.file);
+    for (int presolve = 0; presolve < 2; ++presolve) {
+      for (int threads = 1; threads <= 2; ++threads) {
+        for (int det = 0; det < 2; ++det) {
+          SolverParams params;
+          params.verbosity = 0;
+          params.threads = threads;
+          params.deterministic = det != 0;
+          params.presolve = presolve != 0;
+          params.time_limit = 60.0;
+          params.mem_limit_mb = milp_test::kTestMemLimitMb;
+          const SolveResult r = solve(m, params);
+          if (!CHECK(r.status == Status::Optimal) || !CHECK_NEAR(r.objective, c.opt, 1e-6 * std::abs(c.opt))) {
+            std::printf("  %s, presolve %d, %d threads, deterministic %d: status %d, %.10g\n", c.file, presolve,
+                        threads, det, static_cast<int>(r.status), r.objective);
+          }
+        }
+      }
+    }
+  }
+}
+
+// T-0162: the time limit passing before the re-solve without presolve. implint 5104 (MAX, optimum 10): the presolved
+// search ends with the incumbent 8 and refuses the optimum, which holds the model with its integers rounded, so its
+// answer is dropped and the model solved again without presolve. MILP_DEBUG_RESOLVE_WAIT makes the solve wait past
+// the time limit before that re-solve (the presolved search takes 2 ms). The answer is the presolved search's point,
+// 8, with TIME_LIMIT. Before, the re-solve started from the user's start only and the solve ended TIME_LIMIT with no
+// solution. 1 and 2 threads, opportunistic and deterministic.
+TEST(regression_t0162_resolve_after_time_limit_keeps_point) {
+  const double limit = milp_test::kSanitized ? 1.0 : 0.2;
+  char wait[32];
+  std::snprintf(wait, sizeof wait, "%g", limit + 0.05);
+  milp_test::ScopedEnv env("MILP_DEBUG_RESOLVE_WAIT", wait);
+  const Model m = read_regression("t0162_implint5104.mps");
+  for (int threads = 1; threads <= 2; ++threads) {
+    for (int det = 0; det < 2; ++det) {
+      SolverParams params;
+      params.verbosity = 0;
+      params.threads = threads;
+      params.deterministic = det != 0;
+      params.time_limit = limit;
+      params.mem_limit_mb = milp_test::kTestMemLimitMb;
+      const SolveResult r = solve(m, params);
+      if (!CHECK(r.status == Status::TimeLimit) || !CHECK(r.has_solution) || !CHECK_NEAR(r.objective, 8.0, 1e-6)) {
+        std::printf("  %d threads, deterministic %d: status %d, solution %d, %.10g\n", threads, det,
+                    static_cast<int>(r.status), r.has_solution ? 1 : 0, r.objective);
+      }
+    }
+  }
+}
+
+// T-0162: the node limit shared by the presolved search and the re-solve without presolve. sparsify 10252 (optimum
+// -18): with a node limit of 2 or 3 the presolved search stops at it with no solution after refusing points, so its
+// answer is dropped. Nothing is left of the limit for the re-solve: NODE_LIMIT, with no more nodes reported than the
+// limit. Before, the re-solve had a node limit of its own (the user's limit counted twice), ended OPTIMAL -18, and
+// reported its own nodes only. 1 thread (2 threads may stop a node past the limit), opportunistic and deterministic.
+TEST(regression_t0162_resolve_shares_node_limit) {
+  const Model m = read_regression("t0162_sparsify10252.mps");
+  for (long long limit = 2; limit <= 3; ++limit) {
+    for (int det = 0; det < 2; ++det) {
+      SolverParams params;
+      params.verbosity = 0;
+      params.threads = 1;
+      params.deterministic = det != 0;
+      params.node_limit = limit;
+      params.time_limit = 60.0;
+      params.mem_limit_mb = milp_test::kTestMemLimitMb;
+      const SolveResult r = solve(m, params);
+      if (!CHECK(r.status == Status::NodeLimit) || !CHECK(r.stats.nodes <= limit)) {
+        std::printf("  node limit %lld, deterministic %d: status %d, %.10g, %lld nodes\n", limit, det,
+                    static_cast<int>(r.status), r.objective, r.stats.nodes);
+      }
+    }
+  }
+}
+
+// T-0162: the re-solve's own answer stands when it has one. The scaled presolve fuzz, tight_row seed 1410002, case
+// 683 (MIN): the presolved search's point, postsolved, misses the model by 0.0197; polished, it holds the model within
+// 1.2e-7 at -235.0705, worse than the presolved objective, so the model is solved again without presolve from that
+// point. The re-solve's final polish trades it for the exact point, -235.0538 (the unscaled model's optimum is
+// -235.0548): the answer at the fuzz's settings (gap 0). A first version of the change put the start back as the
+// answer because its objective was better: the tolerance's gain, reported as OPTIMAL. 1 and 2 threads,
+// opportunistic and deterministic.
+TEST(regression_t0162_resolve_keeps_polished_answer) {
+  const Model m = read_regression("t0162_tight_row683.mps");
+  for (int threads = 1; threads <= 2; ++threads) {
+    for (int det = 0; det < 2; ++det) {
+      SolverParams params;
+      params.verbosity = 0;
+      params.threads = threads;
+      params.deterministic = det != 0;
+      params.mip_rel_gap = 0.0;
+      params.mip_abs_gap = 1e-9;
+      params.time_limit = 60.0;
+      params.mem_limit_mb = milp_test::kTestMemLimitMb;
+      const SolveResult r = solve(m, params);
+      if (!CHECK(r.status == Status::Optimal) || !CHECK(r.has_solution) || !CHECK(r.objective >= -235.0555) ||
+          !CHECK(r.objective <= -235.053)) {
+        std::printf("  %d threads, deterministic %d: status %d, solution %d, %.10g\n", threads, det,
+                    static_cast<int>(r.status), r.has_solution ? 1 : 0, r.objective);
       }
     }
   }

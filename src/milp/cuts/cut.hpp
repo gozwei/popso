@@ -124,6 +124,23 @@ class Separator {
   virtual bool begin_tableau(const SepaContext&) { return false; }
 };
 
+// MILP_TMIR_DROPVAL (T-0188, on by default; 0 restores the old drop): the tableau c-MIR's base row leaves out an
+// entry below its drop level whose relaxing-side bound is infinite only when |t_j| max(1, |x_j|) <= 1e-9 (mir.cpp,
+// separate_tableau). set_tmir_dropval(mode): a test's override, 0 off, 1 on, -1 the environment (read once per
+// process).
+bool tmir_dropval_enabled();
+void set_tmir_dropval(int mode);
+// MILP_IMPLBD_MARGIN (T-0188, off by default; 1 on): the implied bounds of single rows (implbd's implications and
+// CutData's implied variable-bound store) are relaxed outward by implied_bound_margin() before the division by the
+// column's coefficient. Off because on, the model of regression_t0162_resolve_keeps_polished_answer (gap 0) runs to
+// the time limit instead of closing in 2 nodes: the relaxed bound no longer cuts off a point that meets a tight row
+// only within its rounding, and the search does not close the gap left. set_implbd_margin(mode): as set_tmir_dropval.
+bool implbd_margin_enabled();
+void set_implbd_margin(int mode);
+// The rounding error bound of s = b - (minimal activity of the rest of a row) for a row of len entries,
+// mag = |b| + sum_k |a_k bnd_k| over its minimal activity's terms: 2.3e-16 (len + 2) mag.
+inline double implied_bound_margin(Index len, double mag) { return 2.3e-16 * static_cast<double>(len + 2) * mag; }
+
 std::unique_ptr<Separator> make_gomory_separator();
 std::unique_ptr<Separator> make_cover_separator();
 // flowcover: also lifted flow cover cuts on the aggregations (off for node separation by default).
@@ -150,6 +167,29 @@ int quad_oa_cuts(const MipProblem& p, const double* x, double tol, std::vector<C
 // rhs = |C| - 1 give sum coef_k z_k <= rhs, violated by zs by more than 1e-6.
 bool knapsack_cover_cut(const std::vector<double>& w, const std::vector<double>& zs, double b,
                         std::vector<double>& coef, double& rhs);
+
+// Cuts valid at the row tolerance (T-0157, T-0178; MILP_CUT_ROWTOL, default 0: off). The solver accepts a point
+// that meets every model row within kCutRowTol (absolute, model units). Integer points meet an exact row (integer
+// coefficients on integer columns, integral finite sides) exactly or miss it by 1 or more, but an inexact row only
+// within that tolerance: a cut derived as if such a row held exactly can remove all its integer points (T-0157:
+// GMI cuts from an equation with data about 1e9 that integer points miss by 5e-8 to 2.6e-7, violated there by 7e-8
+// to 5.4e-7; the LP after the cut was infeasible and the answer INFEASIBLE). With the switch on, the cuts are
+// derived for the model with each inexact source row's sides widened by its tolerance: GMI and c-MIR cuts are
+// relaxed by the deviations carried through their rounding (GMI also by beta's rounding error), knapsack covers
+// and row cliques need their excess above it. MILP_CUT_ROWTOL = 1: all; otherwise a mask of the parts (below).
+enum : int {
+  kRowTolGmi = 2,         // GMI: inexact equations' and inequalities' logicals
+  kRowTolGmiRound = 4,    // GMI: beta's rounding (4 ulp of sum |alpha_j b_j|)
+  kRowTolMir = 8,         // c-MIR (paths, tableau rows, network cut-sets) and the aggregated knapsack covers
+  kRowTolCover = 16,      // knapsack covers of single rows (cover.cpp)
+  kRowTolClique = 32,     // cliques from rows (clique.cpp)
+  kRowTolAll = 62,
+};
+int cut_row_tol();  // the parts switched on (0: off), read from the environment on every call
+constexpr double kCutRowTol = 1e-6;
+// Exact model row i of the LP (see above); integer columns as the GMI and c-MIR round them: integers, and implied
+// integers with integral bounds.
+bool cut_row_exact(const MipProblem& p, const DualSimplex& lp, Index i);
 
 // Numerical cleanup of a cut against global column bounds [lb, ub]:
 // fixed variables are moved to the rhs, coefficients tiny relative to the
