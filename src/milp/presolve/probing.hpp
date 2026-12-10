@@ -61,8 +61,11 @@ struct ProbingOptions {
   // its rounding error (0 where the arithmetic is exact: data on the grid of 1/1024, as integral data): a lifting
   // may round up to an integer the activity over those values (less the errors) allows, and an equivalence takes a
   // continuous column as pinned when its domain without the slack is a point within a few ulp
-  // (PresolveOptions::probe_exact_slack; MILP_PROBE_EXACT_SLACK=1 switches it on).
+  // (PresolveOptions::probe_exact_slack, level 2 by default: exact_slack on, exact_slack_lift off).
   bool exact_slack = false;
+  // With exact_slack: the liftings use the bounds without the slack too (off: only the equivalences do, and the
+  // liftings keep the rule without exact_slack; MILP_PROBE_EXACT_SLACK=2).
+  bool exact_slack_lift = true;
   size_t max_conflicts = 0;  // keep and propagate up to this many conflicting literal pairs (incl. seeds)
   const std::vector<std::pair<Index, Index>>* seeds = nullptr;  // known conflicts (binaries of p)
   // Batched probing (0 or 1: off, one candidate at a time): `batch` candidates are probed side by side from the

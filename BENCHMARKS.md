@@ -4,8 +4,9 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-07 for popso v0.16.0: the 240-instance MIPLIB table and plot are v0.15.0's, with
-v0.16.0 against v0.15.2 measured on the same set beside them, and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
+_Last updated 2026-12-09 for popso v0.17.0: the 240-instance MIPLIB table and plot are v0.15.0's (popso at a
+relative gap of 1e-6, HiGHS and SCIP at 1e-9), with each later release against the one before measured on the
+same set beside them (v0.17.0 against v0.16.1), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
 the quadratic sections name their versions._
 
 ## Setup
@@ -229,7 +230,10 @@ This run (popso v0.15.0) used a second machine:
   within noise), shifted geometric mean 46.7 s against 47.0 s: the same time (0.995, 90% interval 0.985-1.004),
   no wrong answer. v0.16.1 (two more such fixes) runs the same search as v0.16.0 on the 240 models
   (deterministic: 223 runs identical, the other 17 unsolved at the time or memory limit in both), so v0.16.0's
-  numbers stand for it.
+  numbers stand for it. v0.17.0 (more such fixes), over seeds 1, 2 and 3, solved 94, 98 and 96 against v0.16.1's
+  96, 96 and 95 (288 of 720 runs against 287), shifted geometric mean 46.6 s against 46.7 s: the same time
+  (0.997, 90% interval 0.981-1.011), no wrong answer. That run measured the release candidate before its last
+  four fixes; in deterministic runs they change the search on 9 of the 240 models, with the same answers.
 
 ![MIPLIB 2017 benchmark set: instances solved vs. time](docs/miplib_benchmark.svg)
 

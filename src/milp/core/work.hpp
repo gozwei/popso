@@ -13,25 +13,67 @@
 // deterministic mode the count of a solve is then a function of the computation only. Work on threads whose
 // count nobody collects is not counted (the feasibility-jump thread's steps after the last point where the search
 // synchronized with it: BranchAndBound's fj_sync).
+//
+// A thread may also carry a work stop (StopScope): a count at which the loops that poll stop_reached() (the
+// simplex's iterations, the cut loop's rounds, the root's phases) stop as at a time limit. The deterministic
+// search's root sets it (SearchOptions::work_stop, T-0315): the root's sequential code runs on the search thread,
+// so the count at each poll, and with it the point where the root stops, is a function of the computation
+// only. Inside a Collect the stop is off: such a task may run on any thread, and which tasks the calling
+// thread runs (and with them its count within a task) depends on the scheduling. Where the root hands work to
+// such a task, it gives the task a stop of its own relative to the task's start (a lane of root heuristic tasks, the
+// feasibility-jump helper's sub-MIPs, a sub-MIP's one-thread tree: stop_left). Without SearchOptions::work_stop
+// no stop is ever set.
+
+#include <limits>
 
 namespace milp::work {
 
 namespace detail {
 inline thread_local long long count = 0;
-}
+inline thread_local long long stop = std::numeric_limits<long long>::max();  // StopScope
+}  // namespace detail
 
 inline void add(long long w) { detail::count += w; }
 inline long long now() { return detail::count; }
 
+// True once this thread's count has reached its work stop (StopScope; never without one).
+inline bool stop_reached() { return detail::count >= detail::stop; }
+
+// The work left to this thread's work stop (0 once reached; -1: no stop), for a thread that continues this one's
+// computation alone (a search's single tree thread).
+inline long long stop_left() {
+  if (detail::stop == std::numeric_limits<long long>::max()) return -1;
+  return detail::count >= detail::stop ? 0 : detail::stop - detail::count;
+}
+
+// Sets this thread's work stop to the count `at` for the object's lifetime (at < 0: none; an enclosing stop that
+// comes earlier is kept).
+class StopScope {
+ public:
+  explicit StopScope(long long at) : saved_(detail::stop) {
+    if (at >= 0 && at < detail::stop) detail::stop = at;
+  }
+  ~StopScope() { detail::stop = saved_; }
+  StopScope(const StopScope&) = delete;
+  StopScope& operator=(const StopScope&) = delete;
+
+ private:
+  long long saved_;
+};
+
 // Moves the work done on this thread during the object's lifetime into *dst (added there, taken off this
-// thread's count): a task that may run on any thread, its work added by whoever collects dst.
+// thread's count): a task that may run on any thread, its work added by whoever collects dst. No work stop
+// meanwhile (see above).
 class Collect {
  public:
-  explicit Collect(long long* dst) : dst_(dst), start_(now()) {}
+  explicit Collect(long long* dst) : dst_(dst), start_(now()), stop_(detail::stop) {
+    detail::stop = std::numeric_limits<long long>::max();
+  }
   ~Collect() {
     const long long d = now() - start_;
     detail::count -= d;
     *dst_ += d;
+    detail::stop = stop_;
   }
   Collect(const Collect&) = delete;
   Collect& operator=(const Collect&) = delete;
@@ -39,6 +81,7 @@ class Collect {
  private:
   long long* dst_;
   long long start_;
+  long long stop_;
 };
 
 }  // namespace milp::work

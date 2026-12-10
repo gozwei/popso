@@ -31,6 +31,14 @@ struct GroupPropOptions {
   bool shave = true;          // shaving of integer cost columns
   int max_shave_cols = 64;    // no shaving when more columns than this have a cost
   int max_shave_steps = 16;   // per column
+  // A row read with its own tolerance (T-0373; PresolveOptions::group_tol, MILP_GROUP_TOL=1, off by default): an
+  // integer column's bound from a row keeps every point the row's feasibility test keeps, the row's tolerance
+  // (1e-6 max(1, |side|) plus its carried allowance) in the column's units, divided by |a|, as presolve's
+  // propagate() reads it. Off: 1e-6 of the bound's own magnitude, whatever |a|; a row missed within its tolerance
+  // by 1.1e-8 then gave a column with the coefficient -1.1e-8 the bound -1, and shaving cut off the optimum
+  // (scaled_divisor 2161003 #825: -15 for -20).
+  bool row_tol = false;
+  const std::vector<double>* carry = nullptr;  // per row: the allowance presolve's steps carried in (row_tol only)
 };
 
 struct GroupPropResult {
@@ -42,6 +50,7 @@ struct GroupPropResult {
   Index tightened = 0;         // bounds of other integer columns tightened
   Index shaved = 0;            // bound steps by shaving
   Index shave_probes = 0;
+  long long row_tol_kept = 0;  // row_tol: integer bounds it left looser than 1e-6 of the bound would have (probes too)
 };
 
 // The rows of p must be feasible for its bounds as far as the caller knows; quadratic rows, implications and

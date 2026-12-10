@@ -109,6 +109,7 @@ class ConflictPool {
   long long last_work() const { return last_work_; }
   long long last_clause_work() const { return last_clause_work_; }
   long long last_clause_hits() const { return last_clause_hits_; }  // bounds implied / failures by clauses
+  long long last_hits() const { return last_hits_; }  // conflicts (linear and clauses) that tightened or failed
   const Conflict* culprit() const { return culprit_; }  // conflict that failed in the last propagate()
 
  private:
@@ -131,7 +132,7 @@ class ConflictPool {
   std::vector<char> queued_;
   std::vector<Index> queue_;
   size_t capacity_ = 0, alive_ = 0;
-  long long last_work_ = 0, last_clause_work_ = 0, last_clause_hits_ = 0;
+  long long last_work_ = 0, last_clause_work_ = 0, last_clause_hits_ = 0, last_hits_ = 0;
   const Conflict* culprit_ = nullptr;
 };
 

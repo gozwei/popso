@@ -1,5 +1,5 @@
 // Test runner: `popso_tests [substring]` runs all tests whose name contains
-// the substring, one line per test with its wall seconds and the process's resident size after it
+// the substring (`--exact NAME...`: those tests; `--list`: the names), one line per test with its wall seconds and the process's resident size after it
 // (milp::resident_bytes: the memory checks of the search read the same). Returns nonzero if any test fails. A test that leaves a MILP_* environment
 // variable different from before it ran fails (switches must not leak into the next tests:
 // use milp_test::ScopedEnv).
@@ -9,6 +9,7 @@
 #include <cstring>
 #include <exception>
 #include <map>
+#include <set>
 #include <string>
 
 #include "milp/core/memory.hpp"
@@ -49,10 +50,19 @@ std::map<std::string, std::string> milp_env() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const char* filter = argc > 1 ? argv[1] : "";
+  // `--list`: every test's name, one per line, in the order they run; `--exact NAME...`: exactly those tests
+  // (tools/ci_linux.sh --quick runs each test as its own process, many side by side: T-0341).
+  if (argc == 2 && std::strcmp(argv[1], "--list") == 0) {
+    for (const auto& t : milp_test::registry()) std::printf("%s\n", t.name);
+    return 0;
+  }
+  const bool exact = argc > 1 && std::strcmp(argv[1], "--exact") == 0;
+  const char* filter = exact ? "" : argc > 1 ? argv[1] : "";
+  std::set<std::string> names;
+  if (exact) names.insert(argv + 2, argv + argc);
   int run = 0, failed = 0;
   for (const auto& t : milp_test::registry()) {
-    if (*filter && !std::strstr(t.name, filter)) continue;
+    if (exact ? !names.count(t.name) : *filter && !std::strstr(t.name, filter)) continue;
     ++run;
     const auto start = std::chrono::steady_clock::now();
     const int before = milp_test::context().failures;
@@ -92,6 +102,7 @@ int main(int argc, char** argv) {
   }
   std::printf("\n%d tests, %d passed, %d failed (%d checks, %d failed)\n", run, run - failed, failed,
               milp_test::context().checks, milp_test::context().failures);
-  if (run == 0) std::printf("no tests matched filter '%s'\n", filter);
+  if (run == 0 && exact) std::printf("no tests matched the names given\n");
+  if (run == 0 && !exact) std::printf("no tests matched filter '%s'\n", filter);
   return failed == 0 && run > 0 ? 0 : 1;
 }

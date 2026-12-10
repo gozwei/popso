@@ -16,13 +16,14 @@ namespace milp {
 struct Conflict;
 
 struct BoundTrail {
-  enum Kind : uint8_t { kDecision, kRow, kConflict };
+  // kImpl: a stored implication of a 0-1 literal (MILP_IMPL_PROP; search/impl_store.hpp).
+  enum Kind : uint8_t { kDecision, kRow, kConflict, kImpl };
   enum Fail : uint8_t { kNone, kFailRow, kFailConflict, kFailCrossing };
   struct Entry {
     Index col;
     uint8_t upper;  // 1: upper bound x <= val, 0: lower bound x >= val
     uint8_t kind;
-    Index row;               // kRow: the row that implied it
+    Index row;               // kRow: the row that implied it; kImpl: the literal 2 b + v (binary column b at v)
     double val;
     const Conflict* conf;    // kConflict: the conflict that implied it
     int prev;                // previous entry of the same bound (-1: the global bound)

@@ -2,6 +2,7 @@
 // bases (with Forrest-Tomlin / product-form updates, dense kernels, singular bases, renumbered
 // positions).
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -534,6 +535,32 @@ HVector as_read(const HVector& v) {
   HVector c = v;
   for (double& x : c.dense) x = std::abs(x) > 1e-14 ? x : 0.0;
   return c;
+}
+
+// The last Forrest-Tomlin row etas of a (solved) and b (from the btran, eta_from_btran), entry by entry: the largest
+// difference relative to max(1, a's largest entry); an entry in one of them only counts with its value. *dup: a row
+// listed twice in b's eta (each copy is applied: a wrong eta). A different row r: infinity.
+double row_eta_difference(const LuFactor& a, const LuFactor& b, bool* dup) {
+  std::vector<std::pair<Index, double>> ea, eb;
+  const Index ra = a.last_row_eta(ea), rb = b.last_row_eta(eb);
+  *dup = false;
+  if (ra != rb) return INFINITY;
+  std::sort(ea.begin(), ea.end());
+  std::sort(eb.begin(), eb.end());
+  for (size_t k = 1; k < eb.size(); ++k) *dup = *dup || eb[k].first == eb[k - 1].first;
+  double big = 1.0, diff = 0.0;
+  for (auto [i, v] : ea) big = std::max(big, std::abs(v));
+  size_t ia = 0, ib = 0;
+  while (ia < ea.size() || ib < eb.size()) {
+    if (ib == eb.size() || (ia < ea.size() && ea[ia].first < eb[ib].first)) {
+      diff = std::max(diff, std::abs(ea[ia++].second));
+    } else if (ia == ea.size() || eb[ib].first < ea[ia].first) {
+      diff = std::max(diff, std::abs(eb[ib++].second));
+    } else {
+      diff = std::max(diff, std::abs(ea[ia++].second - eb[ib++].second));
+    }
+  }
+  return diff / big;
 }
 
 // A tall LP's basis: mostly logical columns (unit or -2.5 at their own row: the sink steps of the factor), the
@@ -1327,4 +1354,362 @@ TEST(lu_reach_forests_and_reached_steps_bit_identical) {
   CHECK(updates > 200);
   CHECK(added > 100);
   CHECK(removed > 50);
+}
+
+TEST(lu_ft_row_eta_from_btran) {
+  // MILP_LU_ETA_BTRAN (eta_from_btran) in the dual simplex's order: the unit btran of the leaving position with
+  // keep_row_eta, the ftran of the entering column, the update of that position. Three copies of each factor:
+  // without the switch, passing keep_row_eta changes nothing (bit for bit against a factor never asked to keep);
+  // with it the updates take their row etas from the btran and the solves agree with the solving factor to
+  // rounding. A kept vector is not used by the update of another position or after a refactorization.
+  // The btran keeps by the reach's list (hyper-sparse) or by the bitmap's record (no list, a unit vector on a long
+  // enough factor); after the dense loops nothing is kept and the update solves.
+  std::mt19937 rng(41);
+  long long from_btran = 0, kept_by[3] = {};
+  int updates = 0, other_position = 0, refactored_between = 0, trials_ft_dense = 0, etas_compared = 0;
+  double worst = 0.0, worst_res = 0.0, worst_eta = 0.0;
+  for (int trial = 0; trial < 80; ++trial) {
+    const Index m = 30 + static_cast<Index>(rng() % (trial % 3 != 2 ? 600 : 250));
+    std::vector<Col> cols = random_basis(rng, m, trial % 4 == 1);
+    const uint64_t fp = fingerprint(cols);
+    const int mode = trial % 3;  // hyper_mode: 0 the solves choose, 1 dense loops (and the bitmap), 2 hyper-sparse
+    const bool ft_dense = trial % 5 == 3;
+    trials_ft_dense += ft_dense;
+    LuFactor ref, off, on;
+    auto tally = [&] {
+      from_btran += on.eta_btran_count();
+      for (int k = 0; k < 3; ++k) kept_by[k] += on.eta_btran_kept(k);
+    };
+    auto refactor = [&] {
+      tally();
+      LuFactor fresh;
+      fresh.ft_dense = ft_dense;
+      fresh.hyper_mode = mode;
+      factorize(fresh, cols);
+      ref = off = on = fresh;
+      ref.eta_from_btran = off.eta_from_btran = false;
+      on.eta_from_btran = true;
+    };
+    refactor();
+    auto where = [&](int u, const char* what) {
+      std::fprintf(stderr, "  (trial %d, m %d, instance %016llx, update %d, %s)\n", trial, static_cast<int>(m),
+                   static_cast<unsigned long long>(fp), u, what);
+    };
+    // Largest difference of on's solve from ref's, relative to the larger of 1 and ref's largest entry.
+    auto rel = [&](const HVector& a, const HVector& b) {
+      double mx = 1.0, e = 0.0;
+      for (Index i = 0; i < m; ++i) {
+        mx = std::max(mx, std::abs(a.dense[i]));
+        e = std::max(e, std::abs(a.dense[i] - b.dense[i]));
+      }
+      return e / mx;
+    };
+    for (int u = 0; u < 60; ++u) {
+      // The entering column and the positions where it is a usable pivot (a probe ftran without the spike, on
+      // all three copies to keep them in step).
+      Col a;
+      for (int k = 0; k < 1 + static_cast<int>(rng() % 4); ++k)
+        a.push_back({static_cast<Index>(rng() % m), static_cast<double>(static_cast<int>(rng() % 7) - 3)});
+      HVector h0;
+      h0.resize(m);
+      for (auto [r, v] : a) {
+        if (h0.dense[r] == 0.0) h0.nz[h0.count++] = r;
+        h0.dense[r] += v;
+      }
+      HVector h1 = h0, h2 = h0;
+      std::vector<Index> pivots;
+      {
+        HVector t0 = h0, t1 = h0, t2 = h0;
+        ref.ftran(t0, -1.0, false);
+        off.ftran(t1, -1.0, false);
+        on.ftran(t2, -1.0, false);
+        double amax = 0.0;
+        for (Index i = 0; i < m; ++i) amax = std::max(amax, std::abs(t0.dense[i]));
+        for (Index i = 0; i < m; ++i)
+          if (std::abs(t0.dense[i]) >= std::max(0.1 * amax, 1e-3)) pivots.push_back(i);
+      }
+      if (pivots.empty()) continue;
+      const Index p = pivots[rng() % pivots.size()];
+      HVector r0;
+      r0.resize(m);
+      r0.dense[p] = 1.0;
+      r0.nz[r0.count++] = p;
+      HVector r1 = r0, r2 = r0;
+      ref.btran(r0);
+      off.btran(r1, -1.0, true);
+      on.btran(r2, -1.0, true);
+      if (!CHECK(identical(r0, r1, true))) where(u, "btran, switch off");
+      worst = std::max(worst, rel(r0, r2));
+      // One in eight: the update replaces another position; one in ten: a refactorization comes between.
+      const int kind = static_cast<int>(rng() % 40);
+      const bool other = kind < 5 && pivots.size() > 1, refac = kind >= 36;
+      Index q = p;
+      while (other && q == p) q = pivots[rng() % pivots.size()];
+      if (refac) {
+        refactor();
+        ++refactored_between;
+      }
+      ref.ftran(h0);
+      off.ftran(h1);
+      on.ftran(h2);
+      if (!CHECK(identical(h0, h1, true))) where(u, "ftran, switch off");
+      worst = std::max(worst, rel(h0, h2));
+      double amax = 0.0;
+      for (Index i = 0; i < m; ++i) amax = std::max(amax, std::abs(h0.dense[i]));
+      if (std::abs(h0.dense[q]) < std::max(0.1 * amax, 1e-3) || std::abs(h2.dense[q]) < std::max(0.1 * amax, 1e-3))
+        continue;
+      const long long used = on.eta_btran_count();
+      const Index etas_ref = ref.num_row_etas(), etas_on = on.num_row_etas();
+      ref.update(q, h0);
+      off.update(q, h1);
+      on.update(q, h2);
+      ++updates;
+      CHECK_EQ(off.eta_btran_count(), 0LL);
+      if (other || refac) {
+        if (!CHECK_EQ(on.eta_btran_count(), used)) where(u, other ? "kept vector used for another position"
+                                                                  : "kept vector used after a refactorization");
+        other_position += other;
+      } else {
+        CHECK(on.eta_btran_count() <= used + 1);
+      }
+      // This update's row eta (from the btran or solved) against the solving factor's.
+      if (ref.num_row_etas() == etas_ref + 1 && on.num_row_etas() == etas_on + 1) {
+        bool dup = false;
+        const double d = row_eta_difference(ref, on, &dup);
+        ++etas_compared;
+        worst_eta = std::max(worst_eta, d);
+        if (!CHECK(!dup && d <= 1e-8)) where(u, dup ? "a row twice in the row eta" : "row eta differs");
+      }
+      Col ac;
+      for (Index r = 0; r < m; ++r) {
+        double v = 0.0;
+        for (auto [rr, vv] : a)
+          if (rr == r) v += vv;
+        if (v != 0.0) ac.push_back({r, v});
+      }
+      cols[q] = ac;
+      CHECK_EQ(off.wants_refactor(), ref.wants_refactor());
+      if (ref.wants_refactor() || on.wants_refactor()) refactor();
+    }
+    tally();
+    // Solves of the updated factors: off bit for bit as ref, on to rounding; on's residual against the basis.
+    for (int s = 0; s < 3; ++s) {
+      const int nnz = s == 2 ? static_cast<int>(m / 3) : 1 + static_cast<int>(rng() % 4);
+      HVector f0 = sparse_rhs(rng, m, nnz), b0 = sparse_rhs(rng, m, nnz);
+      const HVector rhs = f0;
+      HVector f1 = f0, f2 = f0, b1 = b0, b2 = b0;
+      ref.ftran(f0);
+      off.ftran(f1);
+      on.ftran(f2);
+      ref.btran(b0);
+      off.btran(b1);
+      on.btran(b2);
+      if (!CHECK(identical(f0, f1, true) && identical(b0, b1, true))) where(60, "solves, switch off");
+      worst = std::max({worst, rel(f0, f2), rel(b0, b2)});
+      std::vector<double> bx(m, 0.0);
+      for (Index c = 0; c < m; ++c)
+        for (auto [r, v] : cols[c]) bx[r] += v * f2.dense[c];
+      double res = 0.0, scale = 1.0;
+      for (Index i = 0; i < m; ++i) {
+        res = std::max(res, std::abs(bx[i] - rhs.dense[i]));
+        scale = std::max(scale, std::abs(rhs.dense[i]));
+      }
+      worst_res = std::max(worst_res, res / scale);
+      if (!CHECK(res <= 1e-7 * scale)) where(60, "residual, switch on");
+    }
+  }
+  std::fprintf(stderr,
+               "  row etas from the btran: %lld of %d updates (%d of another position, %d after a refactorization), "
+               "largest difference from the solving factor %.3g, largest residual %.3g; row etas compared %d, largest "
+               "difference %.3g; unit btrans kept by the reach %lld, by the bitmap %lld, not kept (dense loops) %lld\n",
+               from_btran, updates, other_position, refactored_between, worst, worst_res, etas_compared, worst_eta,
+               kept_by[1], kept_by[2], kept_by[0]);
+  CHECK(trials_ft_dense > 10);
+  CHECK(updates > 1500);
+  CHECK(etas_compared > 1500);
+  CHECK(from_btran > 1000);
+  CHECK(kept_by[1] > 300);
+  CHECK(kept_by[2] > 150);
+  CHECK(kept_by[0] > 100);
+  CHECK(other_position > 100);
+  CHECK(refactored_between > 50);
+  if (!CHECK(worst <= 1e-8)) std::fprintf(stderr, "  worst relative difference %.3g\n", worst);
+}
+
+TEST(lu_ft_row_eta_from_btran_dense_block) {
+  // MILP_LU_ETA_BTRAN with ft_dense (MILP_LU_FT_DENSE): positions of the dense kernel block leave, and leave again
+  // after their update. Their old block step is then dead (pivot 1, its row and column cleared) and passes the unit
+  // row's value through; the row belongs to the Forrest-Tomlin step that replaced it, so the kept vector must list
+  // it once (T-0257's review: the bitmap's record listed it twice, the eta then held the entry twice). Every
+  // update's row eta against the solving factor's, entry by entry, and the solves of the updated factors.
+  std::mt19937 rng(57);
+  long long dead_dense = 0, from_btran = 0, bitmap = 0, reach = 0;
+  int with_block = 0, compared = 0, leave_again = 0;
+  double worst = 0.0, worst_solve = 0.0;
+  for (int trial = 0; trial < 40; ++trial) {
+    const Index m = 400 + static_cast<Index>(rng() % 400);
+    // Nonsingular by construction: k columns that are 70% dense in k rows (the dense kernel block), the others upper
+    // triangular outside the block's rows (a diagonal and one or two entries in earlier rows, none of the block),
+    // so the triangular phase takes them as column singletons, steps with U rows before the block: unit btrans of
+    // their positions take the bitmap. Half of the block's columns also have an entry in an earlier row outside the
+    // block: the U rows of those steps reach the block.
+    const Index k = 60 + static_cast<Index>(rng() % 40), r0 = 100 + static_cast<Index>(rng() % (m - k - 100));
+    auto outside = [&](Index below) {  // a row before `below` outside the block's rows, or -1
+      for (int tries = 0; tries < 4 && below > 0; ++tries) {
+        const Index r = static_cast<Index>(rng() % below);
+        if (r < r0 || r >= r0 + k) return r;
+      }
+      return Index{-1};
+    };
+    std::vector<Col> cols(m);
+    for (Index c = 0; c < m; ++c) {
+      if (c >= r0 && c < r0 + k) {
+        for (Index i = 0; i < k; ++i) {
+          if (i == c - r0) cols[c].push_back({c, 9.0 + static_cast<double>(rng() % 7)});
+          else if (rng() % 10 < 7) cols[c].push_back({r0 + i, 0.5 + static_cast<double>(rng() % 100) / 37.0});
+        }
+        const Index r = rng() % 2 ? outside(r0) : Index{-1};
+        if (r >= 0) cols[c].push_back({r, static_cast<double>(static_cast<int>(rng() % 5) - 2) + 0.5});
+        continue;
+      }
+      cols[c].push_back({c, 2.0 + static_cast<double>(rng() % 5)});
+      Index last = -1;
+      for (int e = 1 + static_cast<int>(rng() % 2); e > 0; --e) {
+        const Index r = outside(c);
+        if (r >= 0 && r != last) cols[c].push_back({r, static_cast<double>(static_cast<int>(rng() % 5) - 2) + 0.25});
+        last = r;
+      }
+    }
+    const int mode = trial % 4 == 3 ? 0 : 1;  // hyper_mode: 1 the dense loops (the bitmap for unit vectors), 0 auto
+    LuFactor ref, on;
+    std::vector<Index> block, again;  // the block's positions; those replaced since the last refactorization
+    auto refactor = [&] {
+      from_btran += on.eta_btran_count();
+      reach += on.eta_btran_kept(1);
+      bitmap += on.eta_btran_kept(2);
+      dead_dense += on.eta_btran_dead_dense();
+      LuFactor fresh;
+      fresh.ft_dense = true;
+      fresh.hyper_mode = mode;
+      std::vector<Col> copy = cols;
+      factorize(fresh, copy);
+      ref = on = fresh;
+      ref.eta_from_btran = false;
+      on.eta_from_btran = true;
+      block.clear();
+      again.clear();
+      if (fresh.dense_dim() > 0)
+        for (Index p = 0; p < m; ++p)
+          if (cols[p].size() >= 30) block.push_back(p);
+    };
+    refactor();
+    if (block.empty()) continue;
+    ++with_block;
+    for (int u = 0; u < 80 && !block.empty(); ++u) {
+      Col a;
+      const Index base = cols[block[0]][0].first;
+      for (int k = 0; k < 1 + static_cast<int>(rng() % 5); ++k) {
+        const Index r = (rng() % 2) ? std::min<Index>(m - 1, base + static_cast<Index>(rng() % 50))
+                                    : static_cast<Index>(rng() % m);
+        a.push_back({r, static_cast<double>(static_cast<int>(rng() % 7) - 3) + 0.5});
+      }
+      HVector h0;
+      h0.resize(m);
+      for (auto [r, v] : a) {
+        if (h0.dense[r] == 0.0) h0.nz[h0.count++] = r;
+        h0.dense[r] += v;
+      }
+      HVector h1 = h0;
+      double amax = 0.0;
+      {
+        HVector t0 = h0, t1 = h0;
+        ref.ftran(t0, -1.0, false);
+        on.ftran(t1, -1.0, false);
+        for (Index i = 0; i < m; ++i) amax = std::max(amax, std::abs(t0.dense[i]));
+        // The leaving position, among the usable pivots: one replaced before (its old block step is dead), one of
+        // the block (makes dead steps), or another (an ordinary step: its unit btran may reach the block's rows,
+        // dead ones included, through the bitmap).
+        std::vector<Index> usable[3];  // replaced before, the block, other
+        for (Index c = 0; c < m; ++c) {
+          if (std::abs(t0.dense[c]) < std::max(0.1 * amax, 1e-3) || std::abs(t1.dense[c]) < std::max(0.1 * amax, 1e-3))
+            continue;
+          const bool replaced = std::find(again.begin(), again.end(), c) != again.end();
+          usable[replaced ? 0 : std::find(block.begin(), block.end(), c) != block.end() ? 1 : 2].push_back(c);
+        }
+        const int pick = static_cast<int>(rng() % 6);
+        int want = pick < 1 ? 0 : pick < 3 ? 1 : 2;
+        for (int t = 0; t < 3 && usable[want].empty(); ++t) want = (want + 1) % 3;
+        if (usable[want].empty()) continue;
+        const Index p = usable[want][rng() % usable[want].size()];
+        leave_again += std::find(again.begin(), again.end(), p) != again.end();
+        // The dual loop's order: the unit btran of the leaving position (kept), the entering column's ftran, the update.
+        HVector r0;
+        r0.resize(m);
+        r0.dense[p] = 1.0;
+        r0.nz[r0.count++] = p;
+        HVector r1 = r0;
+        ref.btran(r0);
+        on.btran(r1, -1.0, true);
+        ref.ftran(h0);
+        on.ftran(h1);
+        const Index etas_ref = ref.num_row_etas(), etas_on = on.num_row_etas();
+        ref.update(p, h0);
+        on.update(p, h1);
+        CHECK(!ref.product_form());
+        CHECK(!on.product_form());
+        if (ref.num_row_etas() == etas_ref + 1 && on.num_row_etas() == etas_on + 1) {
+          bool dup = false;
+          const double d = row_eta_difference(ref, on, &dup);
+          ++compared;
+          worst = std::max(worst, d);
+          if (!CHECK(!dup && d <= 1e-8))
+            std::fprintf(stderr, "  (trial %d, m %d, update %d, position %d: %s, difference %.3g)\n", trial,
+                         static_cast<int>(m), u, static_cast<int>(p), dup ? "a row twice" : "differs", d);
+        }
+        if (std::find(block.begin(), block.end(), p) != block.end() &&
+            std::find(again.begin(), again.end(), p) == again.end())
+          again.push_back(p);
+        Col ac;
+        for (Index r = 0; r < m; ++r) {
+          double v = 0.0;
+          for (auto [rr, vv] : a)
+            if (rr == r) v += vv;
+          if (v != 0.0) ac.push_back({r, v});
+        }
+        cols[p] = ac;
+        if (ref.wants_refactor() || on.wants_refactor()) refactor();
+      }
+    }
+    // Solves of the updated factors agree to rounding.
+    for (int s = 0; s < 3 && !block.empty(); ++s) {
+      const int nnz = s == 2 ? static_cast<int>(m / 3) : 1 + static_cast<int>(rng() % 4);
+      HVector f0 = sparse_rhs(rng, m, nnz), b0 = sparse_rhs(rng, m, nnz);
+      HVector f1 = f0, b1 = b0;
+      ref.ftran(f0);
+      on.ftran(f1);
+      ref.btran(b0);
+      on.btran(b1);
+      double mx = 1.0, e = 0.0;
+      for (Index i = 0; i < m; ++i) {
+        mx = std::max({mx, std::abs(f0.dense[i]), std::abs(b0.dense[i])});
+        e = std::max({e, std::abs(f0.dense[i] - f1.dense[i]), std::abs(b0.dense[i] - b1.dense[i])});
+      }
+      worst_solve = std::max(worst_solve, e / mx);
+    }
+    from_btran += on.eta_btran_count();
+    reach += on.eta_btran_kept(1);
+    bitmap += on.eta_btran_kept(2);
+    dead_dense += on.eta_btran_dead_dense();
+  }
+  std::fprintf(stderr,
+               "  %d trials with a dense block: %d row etas compared (%lld from the btran; leaving again %d), largest "
+               "difference %.3g, solves %.3g; unit btrans kept by the reach %lld, by the bitmap %lld; dead block "
+               "steps passed through %lld\n",
+               with_block, compared, from_btran, leave_again, worst, worst_solve, reach, bitmap, dead_dense);
+  CHECK(with_block > 20);
+  CHECK(compared > 1000);
+  CHECK(from_btran > 500);
+  CHECK(bitmap > 200);
+  CHECK(dead_dense > 100);
+  if (!CHECK(worst_solve <= 1e-8)) std::fprintf(stderr, "  worst solve difference %.3g\n", worst_solve);
 }

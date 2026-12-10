@@ -273,6 +273,20 @@ int cut_row_tol() {
   return k & 1 ? static_cast<int>(kRowTolAll) : k & kRowTolAll;
 }
 
+bool cut_row_carry() {
+  // Only with no relaxing part on (=64 alone): a relaxed side carries nothing more.
+  const char* v = std::getenv("MILP_CUT_ROWTOL");
+  const int k = v ? std::atoi(v) : 0;
+  return (k & (kRowTolCarry | kRowTolLazy)) != 0 && (k & (1 | kRowTolAll)) == 0;
+}
+
+bool cut_row_lazy() {
+  // As DualSimplex's own reading (simplex.cpp, carry_lazy_env).
+  const char* v = std::getenv("MILP_CUT_ROWTOL");
+  const int k = v ? std::atoi(v) : 0;
+  return (k & kRowTolLazy) != 0 && (k & (1 | kRowTolAll)) == 0;
+}
+
 bool cut_row_exact(const MipProblem& p, const DualSimplex& lp, Index i) {
   auto integral = [](double b) { return !is_finite(b) || b == std::round(b); };
   if (!integral(p.row_lb[i]) || !integral(p.row_ub[i])) return false;
@@ -371,6 +385,7 @@ bool clean_cut(Cut& c, const std::vector<double>& lb, const std::vector<double>&
   std::frexp(maxabs, &e);
   for (double& v : val) v = std::ldexp(v, -e);
   rhs = std::ldexp(rhs, -e);
+  c.tol = std::ldexp(c.tol, -e);  // MILP_CUT_ROWTOL=64's carried d_c, in the scaled cut's units
   if (!std::isfinite(rhs) || std::abs(rhs) > 1e9) return false;
   // Safety margin against rounding errors in the derivation.
   double sum = std::abs(rhs);

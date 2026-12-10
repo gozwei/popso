@@ -31,6 +31,15 @@ class CliqueSeparator : public Separator {
   bool built_ = false;
   std::vector<std::vector<Index>> cliques_;    // literal lists (2j: x_j, 2j+1: 1 - x_j)
   std::vector<std::vector<Index>> lit_cliques_;  // literal -> clique ids
+  // MILP_CUT_ROWTOL=64 (counting only): per clique, whether its weakest pair no longer conflicts with the row's
+  // capacity widened by kCutRowTol (an inexact row; as MILP_CUT_ROWTOL=1 would test it). A cut whose clique has a
+  // pair that conflicts only through such cliques carries d_c = |K| - 1 (the trivial bound), else 0.
+  std::vector<char> clique_weak_;
+  bool any_weak_ = false;
+  std::vector<int> carry_stamp_;
+  int carry_gen_ = 0;
+  double clique_carry(const std::vector<Index>& K, bool probed, const std::vector<Index>& cs,
+                      const std::vector<Index>& cl);
 };
 
 bool binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; }
@@ -43,8 +52,12 @@ void CliqueSeparator::build(const MipProblem& p, const DualSimplex& lp, Index m0
   // MILP_CUT_ROWTOL (cut.hpp): integer points meet an inexact row only within kCutRowTol, so two literals of it
   // conflict only when their weights exceed the capacity by more than that.
   const bool rowtol = (cut_row_tol() & kRowTolClique) != 0;
+  const bool carry = cut_row_carry();
+  clique_weak_.clear();
+  any_weak_ = false;
   for (Index i = 0; i < m0; ++i) {
     const double tol = rowtol && !cut_row_exact(p, lp, i) ? kCutRowTol : 0.0;
+    const double carry_t = carry && !cut_row_exact(p, lp, i) ? kCutRowTol : 0.0;
     for (double sign : {1.0, -1.0}) {
       const double side = sign > 0 ? p.row_ub[i] : -p.row_lb[i];
       if (!is_finite(side)) continue;
@@ -79,6 +92,13 @@ void CliqueSeparator::build(const MipProblem& p, const DualSimplex& lp, Index m0
       const Index id = static_cast<Index>(cliques_.size());
       for (Index l : cl) lit_cliques_[l].push_back(id);
       cliques_.push_back(std::move(cl));
+      if (carry) {
+        // The weakest pair (the two lightest items) at the capacity b + T.
+        const double eps_t = std::max(1e-9 * std::max(1.0, std::abs(b)), carry_t);
+        const bool weak = carry_t > 0.0 && !(items[len - 2].first + items[len - 1].first > b + eps_t);
+        clique_weak_.push_back(weak ? 1 : 0);
+        any_weak_ = any_weak_ || weak;
+      }
     }
   }
 }
@@ -248,6 +268,7 @@ void CliqueSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
       Cut c;
       c.origin = "clique";
       c.rhs = 1.0;
+      if (any_weak_) c.tol = clique_carry(K, probed, cs, cl);  // MILP_CUT_ROWTOL=64 (counting only)
       for (Index l : K) {
         c.idx.push_back(l / 2);
         if (l & 1) {
@@ -262,6 +283,32 @@ void CliqueSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     }
   }
   work_ += ext_work;
+}
+
+double CliqueSeparator::clique_carry(const std::vector<Index>& K, bool probed, const std::vector<Index>& cs,
+                                     const std::vector<Index>& cl) {
+  // Not counted in work_: the switch only counts.
+  bool touched = false;
+  for (Index l : K) {
+    for (Index c : lit_cliques_[l]) touched = touched || clique_weak_[c];
+  }
+  if (!touched) return 0.0;
+  carry_stamp_.resize(lit_cliques_.size(), 0);
+  for (size_t a = 0; a + 1 < K.size(); ++a) {
+    const Index u = K[a];
+    ++carry_gen_;
+    for (Index c : lit_cliques_[u]) {
+      if (clique_weak_[c]) continue;
+      for (Index v : cliques_[c]) carry_stamp_[v] = carry_gen_;
+    }
+    if (probed) {
+      for (Index k = cs[u]; k < cs[u + 1]; ++k) carry_stamp_[cl[k]] = carry_gen_;
+    }
+    for (size_t b = a + 1; b < K.size(); ++b) {
+      if (K[b] != u && carry_stamp_[K[b]] != carry_gen_) return static_cast<double>(K.size()) - 1.0;
+    }
+  }
+  return 0.0;
 }
 
 }  // namespace

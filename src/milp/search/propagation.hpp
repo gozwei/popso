@@ -29,6 +29,12 @@ class DomainPropagator {
   long long work_limit = 0;  // max nonzeros touched per call (0 = 20 * nnz + 1000)
   long long last_work = 0;   // nonzeros touched by the last call
   bool continuous = false;   // also tighten continuous columns (by at least 1e-3 of their domain width)
+  // The row's rounding too: the infeasibility test and the slack of the implied bounds also cover the rounding of
+  // its activity sums, (length + 8) * 1e-15 of the sum of |a l| + |a u| over its finite bounds. Off: as before (a
+  // residual activity that cancels large terms, as a free continuous column whose bounds came from coefficients of
+  // 1e-11, can be off by more than the slack, and the row then "fails"). The implication store's probes set it: a
+  // failed probe becomes a global fixing (MILP_IMPL_PROP, T-0322).
+  bool robust = false;
   // With `continuous`: rows that failed or tightened an integer column using a continuous bound
   // tightened earlier in the same call (did the continuous propagation pay off?).
   long long last_cont_useful = 0;

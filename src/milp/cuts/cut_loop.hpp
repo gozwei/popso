@@ -18,6 +18,8 @@ namespace milp {
 struct CutLoopStats {
   int rounds = 0;
   int cuts_added = 0;
+  int cuts_carried = 0;     // MILP_CUT_ROWTOL=64 (counting only): of cuts_added, those with Cut::tol > 0
+  double max_carry = 0.0;   // and their largest tol
   double bound_before = -kInf;  // LP objective (without offset) before cuts
   double bound_after = -kInf;
   // The rounds' LP re-solves: dual simplex iterations and wall-clock seconds.
@@ -47,6 +49,8 @@ struct CutLoopStats {
 // `fix_fn` (optional): CutLoopOptions::fix_fn.
 // `time_share` false: no share of the time left (CutLoopOptions::time_share), only the time limit (deterministic
 // mode, where a share that binds on a slower machine changes the counts).
+// `obj_integral`: CutLoopOptions::obj_integral (the cheap rounds' gap stop, MILP_CHEAP_GAP; `cutoff_fn` is its cutoff).
+// `debug_point` (optional): CutLoopOptions::debug_point.
 CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverParams& params, const Logger& log,
                            const Timer& timer, double cutoff, CutData* data = nullptr, bool sub_mip = false,
                            std::vector<Cut>* dropped = nullptr,
@@ -58,7 +62,8 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            int threads = 1,
                            const std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)>&
                                fix_fn = {},
-                           bool time_share = true);
+                           bool time_share = true, bool obj_integral = false,
+                           const std::vector<double>* debug_point = nullptr);
 
 struct CutLoopOptions {
   int max_rounds = 30;
@@ -97,6 +102,18 @@ struct CutLoopOptions {
   // cheap while the separation is not (app1-1: c-MIR ~60 ms per round, 200 rounds, bound -9.6 -> -8.5 over
   // the last 160).
   double cheap_sep_factor = 0.0;
+  // > 0 (MILP_CHEAP_GAP, opt-in; T-0278): with an incumbent (cheap_gap_cutoff_fn finite), the cheap rounds also stop
+  // once the last cheap_gap_rounds rounds raised the bound by less than this share of the gap left to the cutoff
+  // (cutoff - bound). app1-1: the optimum is known at 0.4 s, and its 200 cheap rounds of ~20 ms each (c-MIR) close
+  // 0.1 to 3% of the gap per 20 rounds after round 40 to 70. neos-3381206-awhea's long cheap tail closes 6% to 60%
+  // of it per 20 rounds (2% to 7% against a poor incumbent) and is what lifts its bound past 452 (optimum 453).
+  // cheap_gap_step (MILP_CHEAP_GAP_STEP, default on) with obj_integral: the rounds go on while the gain of the last
+  // cheap_gap_rounds rounds would carry the bound past the next integer (the step a pruning test can use).
+  double cheap_gap = 0.0;
+  int cheap_gap_rounds = 20;
+  bool cheap_gap_step = true;
+  bool obj_integral = false;  // c^T x (without the offset) is integral at every feasible point
+  std::function<double()> cheap_gap_cutoff_fn;  // the search's cutoff (objective without offset; +inf: none)
   int cheap_min_rounds = 10;
   int cheap_work = 20;
   double cheap_rel = 1e-4;
@@ -163,6 +180,11 @@ struct CutLoopOptions {
   // degen_moves bit 4 and flat_cuts need at least this share of the free integer columns fractional at the
   // initial LP (MILP_FLAT_FRAC; 0: no such test).
   double flat_frac = 0.15;
+  // Diagnostics (MILP_DEBUG_SOL): the known optimal point the cuts are checked against, as the search holds it
+  // (canonicalized for its orbitopes; empty when the search dropped it). nullptr: read from the file. The search
+  // passes its own: cuts derived from bounds that the orbitopes fixed (root strong branching's global fixings)
+  // are valid for the representative it keeps, not for the file's copy (search fuzz, symmetric, 2711003 #9708).
+  const std::vector<double>* debug_point = nullptr;
 };
 
 // The loop behind root_cut_loop. If `all_cuts` is given, every cut added to

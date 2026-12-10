@@ -90,11 +90,12 @@ void TreeDiveHistory::record(long long iters, bool win, bool limit_hit) {
 }
 
 long long tree_dive_budget(const TreeDiveHistory& h, long long iters, long long dived, bool adapt, double adapt_max,
-                           bool* wait) {
+                           bool* wait, double adapt_min) {
   if (wait) *wait = false;
   double share = 0.1;
   if (adapt) {
     share = std::min(adapt_max, 0.05 * (1.0 + 10.0 * static_cast<double>(h.wins + 1) / static_cast<double>(h.calls + 1)));
+    if (adapt_min > 0.0) share = std::max(share, adapt_min);
   }
   const long long budget = 1000 + static_cast<long long>(share * static_cast<double>(iters)) - dived;
   if (budget <= 0 || !adapt) return budget;

@@ -8,9 +8,23 @@
 #include <vector>
 
 #include "milp/lp/simplex.hpp"
+#include "milp/presolve/presolve.hpp"
 #include "milp/search/mip_problem.hpp"
 
 namespace milp {
+
+// The options of a nested presolve: a sub-MIP's (solve_sub_mip) and lp_rens' check of its fixings
+// (sub_mip_presolve_infeasible). They are the top-level presolve's (`parent`, PresolveOptions::from_env() at the
+// call sites, as solver.cpp's), so that a switch set either way reaches every presolve that its default reaches,
+// with the nested overrides in the function body, one line each with its reason (T-0289: the nested presolves
+// were built from the struct's defaults, so a flipped default acted in them although the arm measured with the
+// switch set by environment never had it there, and the switch set to its old value did not turn it off there).
+// The callers set stop and time_limit afterwards.
+PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent);
+
+// Presolve with sub_mip_presolve_options(PresolveOptions::from_env()) proves p restricted to [lb, ub] infeasible
+// (lp_rens' check of a fixing; false for problems presolve does not handle: logical implications, nonlinear).
+bool sub_mip_presolve_infeasible(const MipProblem& p, const std::vector<double>& lb, const std::vector<double>& ub);
 
 // Outcome of the sub-MIPs solved by one heuristic call (accumulated over retries).
 struct SubMipStats {
@@ -21,6 +35,7 @@ struct SubMipStats {
   long long dive_iterations = 0, fp_iterations = 0;  // of lp_iterations: the sub-MIPs' dives and pumps
   int dive_wins = 0, fp_runs = 0, fp_wins = 0;       // their new incumbents in the sub-MIPs; pumps run
   Index fixed = 0, ints = 0;  // integer variables fixed / total in the last sub-MIP
+  int presolve_infeasible = 0;  // of solves: proven infeasible by the sub-MIP's presolve (statistics; tests)
 };
 
 struct SubMipLimits {

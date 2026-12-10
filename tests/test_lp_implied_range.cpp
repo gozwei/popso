@@ -128,16 +128,25 @@ TEST(lp_implied_range_objint23_lp) {
 // the planted 1.787252904) needs the clean-up's part. The root repair's primal clean-up ended Unbounded along x3
 // (lower bound -4.4e8, none below). The only row that holds x3 has an entry of 1e-9 times the other's in the
 // ray, below the ratio test's 1e-9. x3's implied lower bound (-1.44e9) makes the clean-up's next ratio test let
-// that entry block.
+// that entry block. With MILP_REPAIR_TINY_BLOCK (T-0380, the default since T-0381) that entry blocks in the
+// optimal repair's clean-up before the Unbounded end, so =1's retry is not needed: the implied retry is checked with
+// that switch off, the answer in both settings.
 TEST(lp_implied_range_objint8757_clean_up) {
   ImpliedOn on;
-  check_lp("t0151_objint8757.mps", 1.6205862379500091);
-  const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
-  check_mip("t0151_objint8757.mps", fuzz_params(), 1.787252904);
-  const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
-  std::printf("  implied terms %lld, clean-up pivots below 1e-9 %lld\n", c1.implied_terms - c0.implied_terms,
-              c1.implied_pivots - c0.implied_pivots);
-  CHECK(c1.implied_pivots > c0.implied_pivots);
+  for (const int tiny : {1, 0}) {
+    DualSimplex::set_repair_tiny_block(tiny);
+    check_lp("t0151_objint8757.mps", 1.6205862379500091);
+    const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+    check_mip("t0151_objint8757.mps", fuzz_params(), 1.787252904);
+    const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+    std::printf("  MILP_REPAIR_TINY_BLOCK=%d: implied terms %lld, clean-up pivots below 1e-9 %lld, tiny entries"
+                " blocked %lld\n",
+                tiny, c1.implied_terms - c0.implied_terms, c1.implied_pivots - c0.implied_pivots,
+                c1.tiny_blocks - c0.tiny_blocks);
+    CHECK(tiny ? c1.implied_pivots + c1.tiny_blocks > c0.implied_pivots + c0.tiny_blocks
+               : c1.implied_pivots > c0.implied_pivots);
+  }
+  DualSimplex::set_repair_tiny_block(-1);
 }
 
 // The same with MILP_LP_IMPLIED_RANGE=2 (T-0167): an optimal repair, so =1's form (the retry after the Unbounded
@@ -217,4 +226,44 @@ TEST(lp_implied_range_timewindow10709_default) {
   ImpliedBlock two;
   check_mip("t0167_timewindow10709.mps", SolverParams{}, 550.217558380127);
   check_mip("t0167_timewindow10709.mps", fuzz_params(), 550.217558380127);
+}
+
+namespace {
+
+// The MIP as check_mip solves it: OPTIMAL, and the reported bound not above the objective (beyond 1e-9 relative).
+void check_bound_below_objective(const char* name, SolverParams params) {
+  const Model m = read_regression(name);
+  params.verbosity = 0;
+  params.threads = 1;
+  params.deterministic = true;
+  params.time_limit = 60.0;
+  params.mem_limit_mb = milp_test::kTestMemLimitMb;
+  const SolveResult r = solve(m, params);
+  std::printf("  %s: %s, objective %.12g, bound %.12g (above it by %.3g)\n", name, to_string(r.status), r.objective,
+              r.bound, r.bound - r.objective);
+  CHECK(r.status == Status::Optimal);
+  CHECK(r.bound <= r.objective + 1e-9 * std::max(1.0, std::abs(r.objective)));
+}
+
+}  // namespace
+
+// T-0169: after the final polish lowered the incumbent below the bound the tree closed at (T-0153's exact point,
+// OPTIMAL within the worth of the incumbent's violations), the reported bound stayed the tree's. Without presolve,
+// timewindow3330 at gap 0 was OPTIMAL 545.7415168 with the bound 545.7446753 (3.2e-3 above; both modes of
+// MILP_LP_IMPLIED_RANGE), objint8757 1.78725290403 with the bound 1.78725290776 (under =1 only; =2 needs no polish).
+TEST(final_polish_bound_not_above_objective) {
+  if (std::getenv("MILP_POLISH_BOUND") != nullptr) return;  // read once per process; 0 restores the stale bound
+  SolverParams tw = fuzz_params();
+  tw.mip_rel_gap = 0.0;
+  tw.mip_abs_gap = 1e-9;
+  {
+    ImpliedOn on;
+    check_bound_below_objective("t0151_timewindow3330.mps", tw);
+    check_bound_below_objective("t0151_objint8757.mps", fuzz_params());
+  }
+  {
+    ImpliedBlock two;
+    check_bound_below_objective("t0151_timewindow3330.mps", tw);
+    check_bound_below_objective("t0151_objint8757.mps", fuzz_params());
+  }
 }

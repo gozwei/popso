@@ -1078,6 +1078,132 @@ TEST(cuts_mir_terms_match_reference) {
   CHECK_EQ(ninvalid, 0);
 }
 
+// T-0285: best_cut skips the c-MIR candidates whose violation a bound shows negative, with the same cuts and work
+// count. MILP_MIR_SKIP_CHECK=1 runs every best_cut (paths, also in chunks on threads, tableau rows, network cut-sets)
+// also as before and evaluates every skipped candidate: the run aborts on a skipped candidate with efficacy > 0 or
+// on any difference. Then the cut loops with the skip (default) and without (MILP_MIR_SKIP=0) give the same cuts and
+// bound to the bit.
+TEST(cuts_mir_skip_matches_reference) {
+  const long long skipped0 = mir_skip_checked();
+  {
+    milp_test::ScopedEnv env("MILP_MIR_SKIP_CHECK", "1");
+    env.set("MILP_ROOT_TMIR", "1");
+    std::mt19937 rng(137);
+    int ncuts = 0, ninvalid = 0;
+    for (int t = 0; t < iters(90); ++t) {
+      milp_test::ScopedEnv par("MILP_MIR_PAR", t % 3 == 2 ? "1" : nullptr);
+      MipProblem p = make_problem(t % 3 == 0 ? random_fcnf(rng) : t % 3 == 1 ? random_mcnd(rng) : random_mip(rng, true));
+      check_cuts_valid(p, only(true, true, true, true), &ncuts, &ninvalid);
+    }
+    std::printf("  c-MIR skip against the reference: %d cuts checked, %d invalid, %lld skipped candidates verified\n",
+                ncuts, ninvalid, mir_skip_checked() - skipped0);
+    g_origin_count.clear();
+    CHECK(ncuts > 300);
+    CHECK_EQ(ninvalid, 0);
+  }
+  milp_test::ScopedEnv env("MILP_ROOT_TMIR", "1");
+  env.set("MILP_FLOWCOVER", "1");
+  env.set("MILP_MIR_INTAGG", "1");
+  env.set("MILP_MIR_INTAGG_GENERAL", "0");
+  std::mt19937 rng(139);
+  int loops = 0, ncuts = 0, ndiff = 0;
+  for (int t = 0; t < iters(30); ++t) {
+    const MipProblem p = make_problem(t % 3 == 0 ? random_fcnf(rng, true) : t % 3 == 1 ? random_mcnd(rng) : random_mip(rng, true, true));
+    std::vector<Cut> ref;
+    double ref_bound = 0.0;
+    // Without the skip, with it, with it and the check.
+    for (int arm = 0; arm < 3; ++arm) {
+      milp_test::ScopedEnv s("MILP_MIR_SKIP", arm == 0 ? "0" : nullptr);
+      s.set("MILP_MIR_SKIP_CHECK", arm == 2 ? "1" : nullptr);
+      s.set("MILP_MIR_PAR", t % 2 ? "1" : nullptr);
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      Logger log(0);
+      Timer timer;
+      std::vector<Cut> cuts;
+      const CutLoopStats st = cut_loop(p, lp, only(true, true, true, true), log, timer, kInf, &cuts);
+      ++loops;
+      if (arm == 0) {
+        ref = std::move(cuts), ref_bound = st.bound_after, ncuts += static_cast<int>(ref.size());
+        continue;
+      }
+      bool same = cuts.size() == ref.size() && std::memcmp(&st.bound_after, &ref_bound, sizeof(double)) == 0;
+      for (size_t k = 0; same && k < cuts.size(); ++k) {
+        const Cut &a = cuts[k], &b = ref[k];
+        same = a.idx == b.idx && a.val.size() == b.val.size() &&
+               std::memcmp(a.val.data(), b.val.data(), a.val.size() * sizeof(double)) == 0 &&
+               std::memcmp(&a.rhs, &b.rhs, sizeof(double)) == 0 && std::strcmp(a.origin, b.origin) == 0;
+      }
+      if (!same) {
+        ++ndiff;
+        std::fprintf(stderr, "  model %d, arm %d: %zu cuts, bound %.17g; MILP_MIR_SKIP=0 %zu cuts, bound %.17g\n", t, arm,
+                     cuts.size(), st.bound_after, ref.size(), ref_bound);
+      }
+    }
+  }
+  std::printf("  c-MIR skip on and off: %d cut loops, %d cuts without the skip, %d differ, %lld skipped candidates "
+              "verified in all\n",
+              loops, ncuts, ndiff, mir_skip_checked() - skipped0);
+  CHECK(ncuts > 1000);
+  CHECK_EQ(ndiff, 0);
+  CHECK(mir_skip_checked() - skipped0 > 1000);
+}
+
+// T-0297: try_knapsack returns early when the aggregation has fewer than two binaries that could enter the knapsack.
+// MILP_MIR_KNAP_EXIT_CHECK=1 walks those aggregations anyway and aborts if one reaches two knapsack items; then the
+// cut loops with the exit (default) and without (MILP_MIR_KNAP_EXIT=0) give the same cuts and bound to the bit.
+TEST(cuts_mir_knap_exit_matches_walk) {
+  long long exits0 = 0, two0 = 0, exits = 0, two = 0;
+  mir_knap_exit_checked(&exits0, &two0);
+  milp_test::ScopedEnv env("MILP_ROOT_TMIR", "1");
+  env.set("MILP_FLOWCOVER", "1");
+  env.set("MILP_MIR_INTAGG", "1");
+  std::mt19937 rng(149);
+  int loops = 0, ncuts = 0, ndiff = 0;
+  for (int t = 0; t < iters(45); ++t) {
+    const MipProblem p = make_problem(t % 3 == 0 ? random_fcnf(rng, true) : t % 3 == 1 ? random_mcnd(rng) : random_mip(rng, true, true));
+    std::vector<Cut> ref;
+    double ref_bound = 0.0;
+    // Without the exit, with it, the check.
+    for (int arm = 0; arm < 3; ++arm) {
+      milp_test::ScopedEnv s("MILP_MIR_KNAP_EXIT", arm == 0 ? "0" : nullptr);
+      s.set("MILP_MIR_KNAP_EXIT_CHECK", arm == 2 ? "1" : nullptr);
+      s.set("MILP_MIR_PAR", t % 2 ? "1" : nullptr);
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      Logger log(0);
+      Timer timer;
+      std::vector<Cut> cuts;
+      const CutLoopStats st = cut_loop(p, lp, only(true, true, true, true), log, timer, kInf, &cuts);
+      ++loops;
+      if (arm == 0) {
+        ref = std::move(cuts), ref_bound = st.bound_after, ncuts += static_cast<int>(ref.size());
+        continue;
+      }
+      bool same = cuts.size() == ref.size() && std::memcmp(&st.bound_after, &ref_bound, sizeof(double)) == 0;
+      for (size_t k = 0; same && k < cuts.size(); ++k) {
+        const Cut &a = cuts[k], &b = ref[k];
+        same = a.idx == b.idx && a.val.size() == b.val.size() &&
+               std::memcmp(a.val.data(), b.val.data(), a.val.size() * sizeof(double)) == 0 &&
+               std::memcmp(&a.rhs, &b.rhs, sizeof(double)) == 0 && std::strcmp(a.origin, b.origin) == 0;
+      }
+      if (!same) {
+        ++ndiff;
+        std::fprintf(stderr, "  model %d, arm %d: %zu cuts, bound %.17g; MILP_MIR_KNAP_EXIT=0 %zu cuts, bound %.17g\n", t,
+                     arm, cuts.size(), st.bound_after, ref.size(), ref_bound);
+      }
+    }
+  }
+  mir_knap_exit_checked(&exits, &two);
+  std::printf("  knapsack exit on and off: %d cut loops, %d cuts without the exit, %d differ; %lld exits verified, %lld "
+              "walks with two or more items\n",
+              loops, ncuts, ndiff, exits - exits0, two - two0);
+  CHECK(ncuts > 500);
+  CHECK_EQ(ndiff, 0);
+  CHECK(exits - exits0 > 100);
+  CHECK(two - two0 > 100);
+}
+
 // A cut loop with threads > 1 runs a round's separators as tasks on the threads and c-MIR's start rows (after
 // the integer-elimination window) on all of them: the cuts added, their order and the bound must be those of
 // one thread, to the bit. MILP_DEBUG_SEPA_PAR=1 also separates every round of the threaded loops a second time
@@ -1549,6 +1675,95 @@ TEST(cuts_mir_parallel_thread_count_independent) {
   CHECK(total > 200);
 }
 
+// MILP_MIR_SKIP_REPEAT (T-0296): a path aggregation met again within the call is not tried for cuts again. Node
+// separation (round 0) with bit 2 (the path ends at its first repeat), the work budget not binding: the cuts are
+// those without the switch less the ones after a path's first repeat, in the same order. Bits 1 and 2 meet repeats
+// and take less work. With bit 4 (root cut loops too) the cuts do not depend on the thread count; without it the
+// root's cuts are the ones without the switch. Cut loops with the switch give valid cuts.
+TEST(cuts_mir_skip_repeat) {
+  auto eq = [](const Cut& a, const Cut& b) {
+    return a.idx == b.idx && a.val.size() == b.val.size() &&
+           std::memcmp(a.val.data(), b.val.data(), a.val.size() * sizeof(double)) == 0 &&
+           std::memcmp(&a.rhs, &b.rhs, sizeof(double)) == 0 && std::strcmp(a.origin, b.origin) == 0;
+  };
+  auto same = [&](const std::vector<Cut>& a, const std::vector<Cut>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t k = 0; k < a.size(); ++k) {
+      if (!eq(a[k], b[k])) return false;
+    }
+    return true;
+  };
+  auto subsequence = [&](const std::vector<Cut>& a, const std::vector<Cut>& b) {  // a in b, in order
+    size_t k = 0;
+    for (const Cut& c : b) k += k < a.size() && eq(a[k], c);
+    return k == a.size();
+  };
+  const long long rep0 = mir_repeats_met();
+  std::mt19937 rng(229);
+  long long work_off = 0, work_skip = 0, work_end = 0;
+  int models = 0, cuts_off = 0, cuts_skip = 0, cuts_end = 0, compared = 0;
+  for (int t = 0; t < iters(12); ++t) {
+    MipProblem p = make_problem(random_mir_rows(rng, 150 + 50 * (t % 4), true));
+    DualSimplex lp;
+    lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+    LpOptions o;
+    if (lp.solve(o) != LpStatus::Optimal) continue;
+    ++models;
+    CutData data;
+    data.build(p);
+    const double* x = lp.x();
+    std::vector<double> xs(x, x + p.num_cols() + lp.num_rows());
+    SepaContext ctx{p, lp, xs.data(), p.num_rows(), data, 0};
+    auto run = [&](const char* mode, int round, int threads, long long* work) {
+      set_env("MILP_MIR_SKIP_REPEAT", mode);
+      std::unique_ptr<Separator> sep = make_mir_separator();
+      set_env("MILP_MIR_SKIP_REPEAT", nullptr);
+      ctx.round = round, ctx.threads = threads;
+      std::vector<Cut> cuts;
+      sep->separate(ctx, cuts);
+      if (work) *work += sep->work();
+      return cuts;
+    };
+    const std::vector<Cut> off = run(nullptr, 0, 1, &work_off);
+    const std::vector<Cut> skip = run("1", 0, 1, &work_skip);
+    const std::vector<Cut> end = run("2", 0, 1, &work_end);
+    cuts_off += static_cast<int>(off.size()), cuts_skip += static_cast<int>(skip.size()), cuts_end += static_cast<int>(end.size());
+    CHECK(subsequence(end, off));
+    for (const char* mode : {"5", "6"}) {
+      const std::vector<Cut> one = run(mode, 1, 1, nullptr);
+      for (int threads : {2, 4}) {
+        CHECK(same(one, run(mode, 1, threads, nullptr)));
+        ++compared;
+      }
+    }
+    CHECK(same(run("1", 1, 4, nullptr), run(nullptr, 1, 4, nullptr)));
+  }
+  const long long met = mir_repeats_met() - rep0;
+  std::printf("  c-MIR repeats: %d models, %lld repeats met; node separation cuts / work: off %d / %lld, skip %d / %lld, "
+              "end %d / %lld; %d thread comparisons at the root\n",
+              models, met, cuts_off, work_off, cuts_skip, work_skip, cuts_end, work_end, compared);
+  CHECK(models > 8);
+  CHECK(met > 100);
+  CHECK(work_skip < work_off);
+  CHECK(work_end < work_off);
+  CHECK(cuts_end < cuts_off);
+  CHECK(compared > 30);
+  // Root cut loops with the rule (both ways, and with the key of rows and signs only): valid cuts.
+  std::mt19937 rng2(233);
+  for (const char* mode : {"5", "6", "13"}) {
+    milp_test::ScopedEnv env("MILP_MIR_SKIP_REPEAT", mode);
+    int ncuts = 0, ninvalid = 0;
+    for (int t = 0; t < iters(30); ++t) {
+      MipProblem p = make_problem(t % 3 == 0 ? random_fcnf(rng2) : t % 3 == 1 ? random_mcnd(rng2) : random_mip(rng2, true));
+      check_cuts_valid(p, only(true, true, true, true), &ncuts, &ninvalid);
+    }
+    g_origin_count.clear();
+    std::printf("  c-MIR repeats, MILP_MIR_SKIP_REPEAT=%s: %d cuts checked, %d invalid\n", mode, ncuts, ninvalid);
+    CHECK(ncuts > 100);
+    CHECK_EQ(ninvalid, 0);
+  }
+}
+
 TEST(cuts_knapsack_cover_lifting_valid) {
   // GNS-lifted covers checked against every 0/1 point of random knapsacks.
   std::mt19937 rng(17);
@@ -1737,6 +1952,41 @@ TEST(cuts_row_aging_keeps_validity) {
     ++checked;
   }
   CHECK(checked > 5);
+}
+
+TEST(cuts_cheap_gap_stops_cheap_rounds) {
+  // CutLoopOptions::cheap_gap (MILP_CHEAP_GAP, T-0278): the rounds after max_rounds stop once the last
+  // cheap_gap_rounds rounds gained less than cheap_gap x (cutoff - bound). Without a cutoff the loop is unchanged;
+  // a share of 1 against a far cutoff leaves no cheap round; the integer step exception never stops earlier.
+  std::mt19937 rng(47);
+  int checked = 0;
+  for (int t = 0; t < iters(120); ++t) {
+    Model m = random_mip(rng, t % 2 == 1, true);
+    MipProblem p = make_problem(m);
+    auto rounds = [&](double share, double cutoff, bool integral) {
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      Logger log(0);
+      Timer timer;
+      CutLoopOptions o;
+      o.max_rounds = 1;
+      o.max_rounds_cheap = 30;
+      o.cheap_gap = share;
+      o.cheap_gap_rounds = 1;
+      o.obj_integral = integral;
+      if (share > 0.0) o.cheap_gap_cutoff_fn = [cutoff] { return cutoff; };
+      return cut_loop(p, lp, o, log, timer, kInf).rounds;
+    };
+    const int off = rounds(0.0, kInf, false);
+    if (off <= 1) continue;
+    CHECK(rounds(1.0, kInf, false) == off);
+    CHECK(rounds(1.0, 1e9, false) == 1);
+    const int plain = rounds(0.5, 1e3, false);
+    CHECK(plain >= 1 && plain <= off);
+    CHECK(rounds(0.5, 1e3, true) >= plain);
+    ++checked;
+  }
+  CHECK(checked > 3);
 }
 
 TEST(cuts_end_to_end_matches_enumeration) {
@@ -2167,25 +2417,43 @@ Model random_lot_sizing(std::mt19937& rng) {
 // MILP_MIR_CUTROWS: cut rows of the LP as start rows and as rows added to an aggregation, at nodes too, each path
 // with the short cut rows and with all (15).
 // Every cut of the loop stays valid on lot sizing, fixed-charge network and general mixed models.
-TEST(cuts_mir_cut_rows_valid) {
+// One random stream of models in four parts, each its own test (the whole took 137 s on the Linux server, the tail
+// of every check, whose tests run as processes side by side: T-0349). The models are dealt to the parts in groups
+// of four (one of each kind), group g to part g mod 4, which spreads the slow stretches of the stream; every part
+// draws all the models from the same stream and checks its own, so the four together check exactly the models and
+// cuts the single test did (17843 cuts on the Mac), and each part asserts a quarter of the old count.
+namespace {
+constexpr int kMirCutRowsParts = 4;
+void mir_cut_rows_valid_part(int part) {
   set_env("MILP_MIR_CUTROWS", "15");
   std::mt19937 rng(20261125);
-  int ncuts = 0, ninvalid = 0;
-  for (int t = 0; t < iters(milp_test::sanitized_count(400, 8)); ++t) {
-    MipProblem p = make_problem(t % 4 == 3 ? random_fcnf(rng) : t % 4 == 2 ? random_mip(rng, true) : random_lot_sizing(rng));
+  int ncuts = 0, ninvalid = 0, nmodels = 0;
+  const int n = iters(milp_test::sanitized_count(400, 8));
+  for (int t = 0; t < n; ++t) {
+    Model m = t % 4 == 3 ? random_fcnf(rng) : t % 4 == 2 ? random_mip(rng, true) : random_lot_sizing(rng);
+    if (t / 4 % kMirCutRowsParts != part) continue;  // another part's model: drawn only to keep the stream
+    ++nmodels;
+    MipProblem p = make_problem(m);
     CutLoopOptions o = only(false, false, true);
     o.max_rounds = 20;
     check_cuts_valid(p, o, &ncuts, &ninvalid);
     check_cuts_valid(p, only(true, true, true, true), &ncuts, &ninvalid);
   }
   set_env("MILP_MIR_CUTROWS", nullptr);
-  std::printf("  c-MIR with cut rows: %d cuts checked, %d invalid (", ncuts, ninvalid);
+  std::printf("  c-MIR with cut rows, part %d of %d (%d of %d models): %d cuts checked, %d invalid (", part + 1,
+              kMirCutRowsParts, nmodels, n, ncuts, ninvalid);
   for (auto& [k, v] : g_origin_count) std::printf(" %s %d", k.c_str(), v);
   std::printf(" )\n");
   g_origin_count.clear();
-  CHECK(ncuts > milp_test::sanitized_count(1000, 8));
+  CHECK(ncuts > milp_test::sanitized_count(1000, 8) / kMirCutRowsParts);
   CHECK_EQ(ninvalid, 0);
 }
+}  // namespace
+
+TEST(cuts_mir_cut_rows_valid_1of4) { mir_cut_rows_valid_part(0); }
+TEST(cuts_mir_cut_rows_valid_2of4) { mir_cut_rows_valid_part(1); }
+TEST(cuts_mir_cut_rows_valid_3of4) { mir_cut_rows_valid_part(2); }
+TEST(cuts_mir_cut_rows_valid_4of4) { mir_cut_rows_valid_part(3); }
 
 // Lot sizing with capacities and two levels: the cuts that count are (l, S)-like inequalities, c-MIR cuts of a
 // balance row plus a cut of an earlier round (one period, or one level, per round). With the cut rows in the

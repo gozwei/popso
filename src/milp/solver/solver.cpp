@@ -120,6 +120,8 @@ MipResult search(const MipProblem& q, const SolverParams& params, const Logger& 
       out.has_solution = true;
       out.x = res[k].x;
       out.objective = res[k].objective;
+      out.polish_refused = res[k].polish_refused;  // of that answer (T-0358)
+      out.polish_x = res[k].polish_x;
     }
     if (out.status != Status::Optimal && out.status != Status::Infeasible) out.bound = std::max(out.bound, res[k].bound);
   }
@@ -193,6 +195,67 @@ MipResult solve_without_presolve(const MipProblem& p, const SolverParams& params
   return mr;
 }
 
+// MILP_POLISH_RESOLVE=1 (T-0358; off by default; read per solve, so tests can set it). `first` is the presolved
+// search's answer, postsolved into p's columns, whose final polish refused the exact point because the incumbent's
+// violations are beyond their rounding (MipResult::polish_refused; branch_and_bound.cpp, final_polish,
+// MILP_FINAL_POLISH_EXACT): the incumbent's objective may profit from them, and the exact optimum may lie between the
+// bound and the polished point with other integers, so the answer is OPTIMAL within the feasibility tolerance only.
+// With the switch p is solved again without presolve, as the postsolve check does when the postsolved point fails p
+// (solve_without_presolve): its start is the refused polished point (first.polish_x, its integers rounded and
+// repaired as postsolved_start does; none if it cannot be made to hold p), and it has what is left of the time, work
+// and node limits, never a new budget. Its answer is taken when it is OPTIMAL (with the presolved bound where that is
+// higher and not above the answer); otherwise (a limit reached before or during it, no solution, numerical trouble)
+// the presolved search's answer stands, with its status (OPTIMAL) and bound, as without the switch, and the re-solve's
+// nodes and LP iterations count. Scaled fuzz with MILP_REDUNDANT_ABS=1 (T-0356), the full pipeline: tight_row 2165003
+// #5191 answered -6.0038697, the incumbent 9.5e-7 beyond a row at 975 times its rounding (polished -6.0008263, the
+// optimum -6.000945 with other integers), and 2240003 #2802 -0.1090157 (1.8e-8 beyond, 18 times; the optimum
+// -0.1090008); without presolve both are exact. Main answered them exactly only by accident: its presolve dropped a
+// row there, and the postsolve check failed and re-solved.
+MipResult resolve_polish_refusal(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
+                                 SearchOptions o, MipResult first) {
+  const bool on = [] {
+    const char* v = std::getenv("MILP_POLISH_RESOLVE");
+    return v && std::atoi(v) > 0;
+  }();
+  if (!on) {
+    log.log(2, "Polish refusal on the presolved search: violations up to %.3g times their rounding (no re-solve; "
+            "MILP_POLISH_RESOLVE=1)\n", first.polish_refused);
+    return first;
+  }
+  if (first.status != Status::Optimal || !first.has_solution) return first;  // (the refusal comes with OPTIMAL only)
+  char left[160];
+  int k = std::snprintf(left, sizeof left, "%.3gs", std::max(0.0, params.time_limit - timer.elapsed()));
+  if (params.node_limit >= 0) {
+    k += std::snprintf(left + k, sizeof left - static_cast<size_t>(k), ", %lld nodes",
+                       std::max(0LL, params.node_limit - first.nodes));
+  }
+  if (params.deterministic && o.work_stop >= 0) {
+    std::snprintf(left + k, sizeof left - static_cast<size_t>(k), ", work %lld", std::max(0LL, o.work_stop - work::now()));
+  }
+  MipResult d;  // the presolved search, discarded for the re-solve (as solve_presolved's discard)
+  d.discarded = true;
+  d.nodes = first.nodes;
+  d.lp_iterations = first.lp_iterations;
+  d.resolve_start = start_of(p, timer, params.time_limit, first.polish_x);
+  log.log(1, "Polish refusal on the presolved search (MILP_POLISH_RESOLVE): objective %.12g, violations up to %.3g times "
+          "their rounding, the polished point %s; re-solving without presolve with what is left of the limits (%s)\n",
+          p.display_sense * first.objective, first.polish_refused,
+          d.resolve_start.empty() ? "misses the model (no start)" : "the start", left);
+  MipResult re = solve_without_presolve(p, params, log, timer, std::move(o), d, false);
+  if (re.status == Status::Optimal && re.has_solution) {
+    log.log(1, "Polish refusal re-solve: OPTIMAL %.12g (the presolved search's %.12g); taken\n",
+            p.display_sense * re.objective, p.display_sense * first.objective);
+    re.presolve = first.presolve;
+    if (first.bound > re.bound && first.bound <= re.objective) re.bound = first.bound;
+    return re;
+  }
+  log.log(1, "Polish refusal re-solve: %s, not finished; the presolved search's answer %.12g is kept (OPTIMAL)\n",
+          to_string(re.status), p.display_sense * first.objective);
+  first.nodes = re.nodes;  // the re-solve's include the presolved search's
+  first.lp_iterations = re.lp_iterations;
+  return first;
+}
+
 // Symmetry-breaking rows (search/sst.hpp) for the presolved problem q: detection, then SST rows
 // and fixings for the generators not handled by packing orbitopes in the search. Returns false
 // (and leaves *out alone) if nothing was added. Off with --symmetry off, MILP_NO_SYMMETRY=1 or
@@ -219,7 +282,7 @@ bool symmetry_rows(const MipProblem& q, const SolverParams& params, const Timer&
   const Symmetry sym = detect_symmetry(q, so);
   if (sym.empty()) return false;
   std::vector<char> used;
-  if (std::getenv("MILP_NO_ORBITOPE") == nullptr) detect_packing_orbitopes(q, sym, &used);
+  if (std::getenv("MILP_NO_ORBITOPE") == nullptr) detect_packing_orbitopes(q, sym, &used, orbitope_full());
   SstOptions sst;
   sst.mode = mode;
   sst.seed = params.seed;
@@ -389,6 +452,10 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   }
   MipResult mr;
   std::function<void(const std::vector<double>&, double)> q_hook;  // opts.on_incumbent in q's columns
+  // MILP_INT_SLACK_ORIG (T-0161, the default since T-0253): SearchOptions::refused_check in q's columns; empty with
+  // MILP_INT_SLACK_ORIG=0.
+  std::function<double(const std::vector<double>&)> q_check;
+  if (int_slack_orig()) q_check = refused_check(p, pre, timer, params.time_limit, opts.refused_check);
   std::vector<double> q_start;  // opts.start in q's columns
   double q_start_obj = kInf;    // its objective before the crush (SearchOptions::start_objective)
   if (q.num_cols() == 0) {
@@ -412,6 +479,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
       };
     }
     q_hook = o.on_incumbent;
+    o.refused_check = q_check;
     if (!o.start.empty() && static_cast<Index>(o.start.size()) != p.num_cols()) {
       // A start in other columns (a caller's bug; crush would read it as this problem's point) is dropped.
       log.log(1, "WARNING: start point with %zu values for %d columns ignored\n", o.start.size(), p.num_cols());
@@ -491,6 +559,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     }
     SearchOptions o2 = opts;
     o2.on_incumbent = q_hook;  // q2 has q's columns
+    o2.refused_check = q_check;
     o2.sst_done = true;  // symmetry-breaking rows only before the first search
     // Root and in-tree restarts are counted separately (MILP_MAX_RESTARTS / MILP_MAX_TREE_RESTARTS).
     // The estimation-driven tree restart: once per solve, apart from the fixing-driven ones.
@@ -546,6 +615,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
       mr2.has_solution = true;
       mr2.x = std::move(mr.x);
       mr2.objective = mr.objective;
+      mr2.claimed = mr.claimed;
       if (mr2.status == Status::Infeasible) {
         mr2.status = Status::Optimal;
         mr2.bound = mr.objective;
@@ -581,11 +651,15 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   }
   // Handed on in p's columns (a restart or the symmetry-breaking rows solve p as a presolved problem of its own).
   if (!mr.refused_x.empty()) mr.refused_x = pre.postsolve(mr.refused_x);
+  if (!mr.polish_x.empty()) mr.polish_x = pre.postsolve(mr.polish_x);  // the same (T-0358, solve_plain)
   if (!postsolve_result(p, pre, params, timer, log, &mr)) {
     discard(std::move(mr.resolve_start));  // a polished point of p, if any
     out->bound = mr.bound;  // still a valid bound for the caller's re-solve
     return false;
   }
+  // MILP_INT_SLACK_ORIG=1, the problem before the first presolve: a point refused_check took has its integers
+  // integral only within the tolerance; they are rounded here (the check found the rounded point holds).
+  if (q_check && !opts.refused_check) round_postsolved(p, params, timer, log, &mr);
   *out = std::move(mr);
   out->presolve = summary;
   return true;
@@ -632,13 +706,32 @@ bool presolve_tool(const Model& model, const MipProblem& p, const Logger& log, S
   r->status = ps == PresolveStatus::Infeasible ? Status::Infeasible
               : ps == PresolveStatus::Unbounded ? Status::InfeasibleOrUnbounded : Status::Unknown;
   if (ps != PresolveStatus::Reduced) return true;
+  // MILP_INT_ROW_SIDE (branch_and_bound.hpp; T-0386): the sides the search would read at an integer, counted in
+  // the reduced problem (the surveys read this line).
+  if (int_row_side()) {
+    log.log(1, "Search model: %d sides of integral rows within %g of an integer (MILP_INT_ROW_SIDE)\n",
+            round_integral_row_sides(pre.reduced(), kIntRowSideTol, nullptr), kIntRowSideTol);
+  }
   if (only && std::string(only) == "symmetry") {
     const Symmetry sym = detect_symmetry(pre.reduced());
     long long support = 0;
     for (const auto& g : sym.gens) support += static_cast<long long>(g.size());
-    log.log(1, "Symmetry: %d generators, %d columns moved, support %lld, order ~1e%.1f, work %lld, %.3fs%s\n",
-            sym.num_generators(), sym.moved_cols, support, sym.log10_order(), sym.work, sym.seconds,
-            sym.aborted ? " (aborted)" : "");
+    // Orbits of the generated group on the columns (those of two columns or more).
+    std::vector<Index> uf(pre.reduced().num_cols());
+    for (Index j = 0; j < static_cast<Index>(uf.size()); ++j) uf[j] = j;
+    auto find = [&](Index j) {
+      while (uf[j] != j) j = uf[j] = uf[uf[j]];
+      return j;
+    };
+    for (const auto& g : sym.gens) {
+      for (const auto& [a, b] : g) uf[find(a)] = find(b);
+    }
+    Index orbits = 0;
+    for (Index j = 0; j < static_cast<Index>(uf.size()); ++j) orbits += find(j) == j && sym.mov_start[j + 1] > sym.mov_start[j];
+    log.log(1, "Symmetry: %d generators, %d columns moved, %d orbits, support %lld, order ~1e%.1f, work %lld of %lld, "
+            "%.3fs, %d images given up at the node cap%s\n", sym.num_generators(), sym.moved_cols, orbits, support,
+            sym.log10_order(), sym.work, sym.work_limit, sym.seconds, sym.gave_up,
+            !sym.aborted ? "" : sym.work_stop ? " (aborted at the work limit)" : " (aborted at the time limit)");
   }
   const bool keep_names = std::getenv("MILP_PRESOLVE_NAMES") != nullptr;  // original column names in the dump
   const Model red = keep_names ? reduced_model(pre.reduced(), &model.col_names, &pre.col_map()) : reduced_model(pre.reduced());
@@ -853,21 +946,27 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
   }
   MatrixLoan loan;
   loan.p = &p, loan.source = &model.A;
-  if (!params.presolve || !solve_presolved(p, params, log, timer, &mr, opts, loan)) {
-    // A failed presolved solve may still leave a valid bound (postsolve failure).
-    const double presolved_bound = params.presolve && is_finite(mr.bound) ? mr.bound : -kInf;
-    const PresolveSummary presolved = mr.presolve;  // a presolve that gave up still ran
+  // The options of a search of p without presolve.
+  auto plain_options = [&] {
     SearchOptions plain;
     plain.start = start_x;
     plain.on_incumbent = opts.on_incumbent;
     plain.on_trace = opts.on_trace;
     plain.work_stop = opts.work_stop;
     plain.heap_base = opts.heap_base;
-    mr = solve_without_presolve(p, params, log, timer, plain, mr, false);
+    return plain;
+  };
+  if (!params.presolve || !solve_presolved(p, params, log, timer, &mr, opts, loan)) {
+    // A failed presolved solve may still leave a valid bound (postsolve failure).
+    const double presolved_bound = params.presolve && is_finite(mr.bound) ? mr.bound : -kInf;
+    const PresolveSummary presolved = mr.presolve;  // a presolve that gave up still ran
+    mr = solve_without_presolve(p, params, log, timer, plain_options(), mr, false);
     mr.presolve = presolved;
     if (presolved_bound > mr.bound && !(mr.has_solution && presolved_bound > mr.objective)) {
       mr.bound = presolved_bound;
     }
+  } else if (mr.polish_refused > 0.0) {
+    mr = resolve_polish_refusal(p, params, log, timer, plain_options(), std::move(mr));
   }
   if (!start_x.empty()) {
     // The start is feasible; the search may have lost it (presolve reductions can cut it off, and its

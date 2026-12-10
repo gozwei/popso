@@ -1,5 +1,5 @@
 #pragma once
-// Branching scores and the strong-branching stopping rule.
+// Branching scores, the strong-branching stopping rule and the reuse of probe LP points (SbReuse).
 //
 // Score corrections after P. Shah, S. S. Dey, "Improving Full Strong Branching Decisions by
 // Incorporating Additional Information", arXiv:2507.09455 (2025):
@@ -23,6 +23,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <vector>
 
 #include "milp/core/types.hpp"
 
@@ -96,6 +98,40 @@ ProbePair probe_pair(bool pair_stop, int n_dn, int n_up, Probe&& probe) {
   return r;
 }
 
+// The bound a strong-branching child gets from its probe's gain over the parent's LP objective obj (the root's
+// root_sb_bound_, its children, MILP_SB_BOUNDS): obj + gain, the gain max(z - obj, 0) with z the probe's safe bound,
+// valid with obj confirmed by the parent's safe bound. lazy (MILP_CUT_ROWTOL=128, T-0262): obj is the tight LP's
+// objective, D (the carried cut rows' charge) above the parent's bound, so a gain of 0 proves no more than that bound:
+// -inf, no lift. A positive gain is z's own (z > obj), valid as it stands.
+inline double sb_child_bound(double obj, double gain, bool lazy) {
+  if (lazy && !(gain > 0.0)) return -kInf;
+  return obj + gain;
+}
+
+// Reliability threshold of the strong-branching candidates (select_branch, MILP_SB_DYN 2) from a worker's probe
+// iterations sb against its budget: rel while sb is at most half the budget, falling linearly to min_rel at the
+// budget; beyond it min_rel (default: a candidate without an observation is probed for ever), or 0 with stop
+// (MILP_SB_STOP, T-0306): no candidate is probed, the choice rests on the pseudocosts (the average pseudocost of
+// the direction for a candidate without observations), as SCIP's relpscost and HiGHS do.
+inline int sb_reliability(double sb, double budget, int rel, int min_rel, bool stop) {
+  if (sb > budget) return stop ? 0 : min_rel;
+  if (sb > 0.5 * budget) return min_rel + static_cast<int>(std::lround((rel - min_rel) * (budget - sb) / (0.5 * budget)));
+  return rel;
+}
+
+// The probe iteration budget SCIP (branch_relpscost.c: sbiterquot 0.5, sbiterofs 100000, both times
+// sbiterquotrestart 0.25 while at most sbiterrestarts 2 restarts happened) and HiGHS (HighsSearch.cpp: 100000 +
+// iterations / 2, divided by 4 while restarts <= 2) share: 0.125 x node LP iterations + 25000, after more than two
+// restarts 0.5 x + 100000; root probes are not charged. popso's budget is per worker (deterministic mode stays
+// reproducible): one worker's share of `workers` is the budget of its own node LP iterations plus an equal part of
+// the root LP's (node_iters below the root, root_iters the root LP's initial solve and cut loop), with an equal
+// part of the offset, so that the workers' budgets add up to the shared one.
+inline double sb_budget_shared(double node_iters, double root_iters, int restarts, int workers) {
+  const double quot = restarts <= 2 ? 0.125 : 0.5, ofs = restarts <= 2 ? 25000.0 : 100000.0;
+  const double n = static_cast<double>(std::max(1, workers));
+  return quot * (node_iters + root_iters / n) + ofs / n;
+}
+
 // Probabilistic lookahead: the gains of the candidates probed at one node.
 class LookaheadSample {
  public:
@@ -153,5 +189,84 @@ class LookaheadSample {
   int k_ = 0, zeros_ = 0;
   double sum_ = 0.0, sum_log_ = 0.0, min_ = kInf;
 };
+
+// Strong-branching reuse (MILP_SB_REUSE, off), HiGHS's two rules (HiGHS 1.16 dev, mip/HighsSearch.cpp):
+//  (a) A probe LP solved to optimality with objective gain g over the node LP: a candidate that is integral at its
+//      floor in that LP point has a down child whose LP contains the point (a probe changes one column's bounds), so
+//      its down gain is at most g; at its ceiling, likewise its up gain (analyzeSolution, :417-536). A gain within
+//      the tolerance also counts as an observation of that direction, which then needs no probe at the node.
+//  (b) A side whose known gain is at most m = max(tol, 1e-3 x the largest min(down, up) gain of the reliable and
+//      probed candidates) needs no probe, and the candidate scores with both gains at most m (:344-393).
+// A candidate is not probed when neither side needs a probe, or when both its gains are known (caps, the pseudocost
+// of a side reliable by its observations) and its score with them is at most the best score (HiGHS probes only the
+// candidate of the best score, an unknown side counting as infinite).
+//
+// SbReuse holds the caps of one node's candidates, by their position in the node's loop; nothing outlives the node.
+class SbReuse {
+ public:
+  // The node's candidates by their values at the node, in the loop's order.
+  void reset(const std::vector<double>& node_vals) {
+    v_ = node_vals;
+    const size_t n = v_.size();
+    cap_dn_.assign(n, kInf), cap_up_.assign(n, kInf);
+    zero_dn_.assign(n, 0), zero_up_.assign(n, 0);
+  }
+  // Caps and zero-gain marks from earlier LP points no longer hold (the node's bounds changed); the observations
+  // already made stay with the pseudocosts.
+  void clear_caps() {
+    std::fill(cap_dn_.begin(), cap_dn_.end(), kInf), std::fill(cap_up_.begin(), cap_up_.end(), kInf);
+    std::fill(zero_dn_.begin(), zero_dn_.end(), 0), std::fill(zero_up_.begin(), zero_up_.end(), 0);
+  }
+  size_t size() const { return v_.size(); }
+  // A probe LP point with objective gain `gain`: xs[i] is candidate i's value at the point. Caps the candidates from
+  // position `from` on: integral at the floor (within itol) caps the down gain, at the ceiling the up gain; a gain
+  // within gtol marks the side (once per node) and calls obs(i, dir, gain). Returns the number of sides capped.
+  template <class Obs>
+  int add_point(size_t from, const double* xs, double gain, double itol, double gtol, Obs&& obs) {
+    int capped = 0;
+    for (size_t i = from; i < v_.size(); ++i) {
+      if (xs[i] <= std::floor(v_[i]) + itol) {
+        cap_dn_[i] = std::min(cap_dn_[i], gain), ++capped;
+        if (gain <= gtol && !zero_dn_[i]) zero_dn_[i] = 1, obs(i, -1, gain);
+      } else if (xs[i] >= std::ceil(v_[i]) - itol) {
+        cap_up_[i] = std::min(cap_up_[i], gain), ++capped;
+        if (gain <= gtol && !zero_up_[i]) zero_up_[i] = 1, obs(i, 1, gain);
+      }
+    }
+    return capped;
+  }
+  double cap_dn(size_t i) const { return cap_dn_[i]; }
+  double cap_up(size_t i) const { return cap_up_[i]; }
+  bool zero_dn(size_t i) const { return zero_dn_[i] != 0; }
+  bool zero_up(size_t i) const { return zero_up_[i] != 0; }
+
+ private:
+  std::vector<double> v_, cap_dn_, cap_up_;
+  std::vector<char> zero_dn_, zero_up_;
+};
+
+// Whether a candidate the loop would probe can do without. kd / ku: its known gains (kInf: unknown); rel_dn / rel_up:
+// sides that need no probe (reliable pseudocost, zero-gain observation); m: rule (b)'s threshold (negative: rule (b)
+// off); best: the best score so far, the reliable candidates' included; score(dn, up): the candidate's score.
+struct SbAnswer {
+  bool probe = true;    // false: not probed, scored with dn / up
+  bool rule_b = false;  // not probed only by rule (b)
+  double dn = kInf, up = kInf;
+};
+template <class Score>
+SbAnswer sb_answer(double kd, double ku, bool rel_dn, bool rel_up, double m, double best, Score&& score) {
+  auto settled = [&](double d, double u, bool rd, bool ru) {
+    return is_finite(d) && is_finite(u) && ((rd && ru) || score(d, u) <= best);
+  };
+  const bool clamp = m >= 0.0 && (kd <= m || ku <= m);
+  const bool by_a = settled(kd, ku, rel_dn, rel_up);
+  SbAnswer a;
+  a.dn = clamp ? std::min(kd, m) : kd;
+  a.up = clamp ? std::min(ku, m) : ku;
+  const bool by_b = clamp && settled(a.dn, a.up, rel_dn || kd <= m, rel_up || ku <= m);
+  a.probe = !by_a && !by_b;
+  a.rule_b = by_b && !by_a;
+  return a;
+}
 
 }  // namespace milp

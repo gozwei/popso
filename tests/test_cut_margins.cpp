@@ -138,3 +138,34 @@ TEST(cuts_tmir_dropval_implied9434) {
     CHECK(r.bound <= planted + tol);
   }
 }
+
+// T-0346, MILP_GMI_ROUND (gomory.cpp; on by default since T-0355, read on every call): T-0240's c11644 presolved model
+// (t0346_gmi_round_pre1.mps: 5 rows, 7 columns, c5 at 1.06e9, binary c4). The root GMI cut from c4's tableau row
+// (row r2) passes exactly through the optimum. Its side is a sum of two terms of 5.98e11 that cancel, and it came out
+// 4.16e-5 too large: the cut caps c6 4.2e-8 below its bound and the root bound rises to 0.1308703 (T-0344; main
+// answers 0.1307171859 since MILP_LP_REFINE=1). On, the side is relaxed by its computed rounding error (4.17e-5)
+// and the answer is the optimum 0.1306270262, without presolve (as the fuzz solves) and with it. Mode 2 is the
+// default (the variable unset), which must be on. Off is printed only.
+TEST(cuts_gmi_round_t0344_pre1) {
+  const Model m = read_mps(regression_file("t0346_gmi_round_pre1.mps"));
+  const double optimum = 0.13062702620667666;  // the optimum's point evaluated in exact arithmetic
+  for (int mode = 0; mode < 3; ++mode) {
+    milp_test::ScopedEnv env("MILP_GMI_ROUND", mode == 0 ? "0" : mode == 1 ? "1" : nullptr);
+    for (const bool presolve : {false, true}) {
+      SolverParams prm;
+      prm.verbosity = 0;
+      prm.threads = 1;
+      prm.presolve = presolve;
+      prm.deterministic = true;
+      prm.time_limit = 60.0;
+      prm.mem_limit_mb = milp_test::kTestMemLimitMb;
+      const SolveResult r = solve(m, prm);
+      std::printf("  MILP_GMI_ROUND %d, presolve %d: %s, objective %.10g, bound %.10g (optimum %.10g)\n", mode,
+                  presolve ? 1 : 0, to_string(r.status), r.objective, r.bound, optimum);
+      if (mode == 0) continue;
+      CHECK(r.status == Status::Optimal);
+      CHECK_NEAR(r.objective, optimum, 1e-8);
+      CHECK(r.bound <= optimum + 1e-8);
+    }
+  }
+}

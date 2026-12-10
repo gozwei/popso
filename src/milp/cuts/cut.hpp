@@ -25,6 +25,10 @@ struct Cut {
   double objpar = 0.0, intsupport = 0.0;  // set by the pool
   int pool_id = -1;         // cut loop bookkeeping: index in the pool of dropped cuts
   int sepa = -1;            // cut loop bookkeeping: the separator that found it (this round)
+  // MILP_CUT_ROWTOL=64 (counting only, T-0258): the relaxation d_c that MILP_CUT_ROWTOL=1 would subtract from
+  // the side (a x <= rhs + tol is valid for the model with its inexact rows widened by kCutRowTol); not applied.
+  // 0 for cuts from exact rows and without the switch.
+  double tol = 0.0;
 
   double activity(const double* x) const {
     double s = 0.0;
@@ -141,6 +145,16 @@ void set_implbd_margin(int mode);
 // mag = |b| + sum_k |a_k bnd_k| over its minimal activity's terms: 2.3e-16 (len + 2) mag.
 inline double implied_bound_margin(Index len, double mag) { return 2.3e-16 * static_cast<double>(len + 2) * mag; }
 
+// MILP_MIR_SKIP_CHECK=1 (mir.cpp, T-0285): the c-MIR candidates skipped by the bound on the violation and verified in
+// full so far in this process (every separator and thread), for the tests.
+long long mir_skip_checked();
+// MILP_MIR_KNAP_EXIT_CHECK=1 (mir.cpp, T-0297) so far in this process: try_knapsack calls the scan of the binaries
+// would end (each walked and verified), and walks that reached two knapsack items.
+void mir_knap_exit_checked(long long* exits, long long* kept_two);
+// MILP_MIR_SKIP_REPEAT (mir.cpp, T-0296): the path aggregations met again within a separator call (and not tried for
+// cuts again) so far in this process, for the tests.
+long long mir_repeats_met();
+
 std::unique_ptr<Separator> make_gomory_separator();
 std::unique_ptr<Separator> make_cover_separator();
 // flowcover: also lifted flow cover cuts on the aggregations (off for node separation by default).
@@ -186,6 +200,26 @@ enum : int {
   kRowTolAll = 62,
 };
 int cut_row_tol();  // the parts switched on (0: off), read from the environment on every call
+// MILP_CUT_ROWTOL bit 64 (T-0258, counting only, not in kRowTolAll): the separators compute each cut's d_c as =1
+// would for all parts and store it in Cut::tol without relaxing the side; the LP keeps it per cut row
+// (DualSimplex::set_row_carry) and the search counts the closing decisions whose margin is at most
+// D = sum |y_c| d_c (the charge of carrying the tolerance in the bound). Read on every call; no path changes.
+// True also under bit 128 (the separators' d_c is the lazy form's carry).
+bool cut_row_carry();
+constexpr int kRowTolCarry = 64;
+// MILP_CUT_ROWTOL bit 128 (T-0262, the lazy form; off; with no relaxing part): the cut stays tight in the LP and its
+// d_c is carried wherever a closing decision rests on it, which keeps =1's guarantee (no closing decision rests on a
+// cut that removes a point the solver would accept). a x <= b + d_c is valid for the widened model (=1's
+// derivation), so every certificate is checked against those sides: the safe bound and the cutoff stop take them
+// (the bound drops by D = sum |y_c| d_c, DualSimplex::set_row_carry); a Farkas proof must hold with them; where a
+// certificate holds only at the tight sides the LP widens its carried rows to b + d_c and goes on, then decides
+// (the LP =1 would have had for them). The search: a node that the bound without D would close but the bound with
+// it does not, or whose LP point is integral with D > 0, is solved again with the carried rows widened; reduced-cost
+// fixing takes the gap plus D; conflicts from LP proofs and propagation over cut rows take the sides b + d_c; rows
+// widened in a node are tightened at the next node's start. Derived cuts let a carried row's logical lie d_c
+// beyond its bound (gomory.cpp, mir.cpp, as under 64). Read on every call.
+bool cut_row_lazy();
+constexpr int kRowTolLazy = 128;
 constexpr double kCutRowTol = 1e-6;
 // Exact model row i of the LP (see above); integer columns as the GMI and c-MIR round them: integers, and implied
 // integers with integral bounds.

@@ -51,8 +51,9 @@ struct TreeDiveHistory {
 // `adapt` 5% x (1 + 10 (wins + 1) / (calls + 1)) (SCIP's diving rule) capped at `adapt_max`, and with
 // `adapt` a dive starts only when the budget covers a whole dive (the mean of the finished dives, and
 // after a limit hit twice that dive's iterations). <= 0: no dive now: the budget is used up, or (`wait`
-// set) it does not cover a whole dive yet.
+// set) it does not cover a whole dive yet. `adapt_min` (> 0: solution hunting, MILP_HUNT): the adapted share
+// does not fall below it.
 long long tree_dive_budget(const TreeDiveHistory& h, long long iters, long long dived, bool adapt, double adapt_max,
-                           bool* wait = nullptr);
+                           bool* wait = nullptr, double adapt_min = 0.0);
 
 }  // namespace milp

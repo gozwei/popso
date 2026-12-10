@@ -228,7 +228,7 @@ class GroupProp {
     const Index b = rows_.begin(i), e = rows_.end(i);
     work_ += e - b;
     const double rlb = p_.row_lb[i], rub = p_.row_ub[i];
-    double mn = 0.0, mx = 0.0;
+    double mn = 0.0, mx = 0.0, mag = 0.0;  // mag: the terms' magnitudes (row_tol's round-off term)
     int inf_mn = 0, inf_mx = 0;
     touched_.clear();
     ++stamp_;
@@ -250,8 +250,8 @@ class GroupProp {
         continue;
       }
       const double lo = a > 0.0 ? lb_[j] : ub_[j], hi = a > 0.0 ? ub_[j] : lb_[j];
-      if (std::isfinite(lo)) mn += a * lo; else ++inf_mn;
-      if (std::isfinite(hi)) mx += a * hi; else ++inf_mx;
+      if (std::isfinite(lo)) mn += a * lo, mag += std::abs(a * lo); else ++inf_mn;
+      if (std::isfinite(hi)) mx += a * hi, mag += std::abs(a * hi); else ++inf_mx;
     }
     for (Index g : touched_) {
       // 0 is a candidate when a free member is absent from the row, or none has to be chosen.
@@ -261,8 +261,12 @@ class GroupProp {
       }
       mn += gminc_[g];
       mx += gmaxc_[g];
+      mag += std::abs(gminc_[g]) + std::abs(gmaxc_[g]);
     }
-    const double tol_ub = 1e-6 * std::max(1.0, std::abs(rub)), tol_lb = 1e-6 * std::max(1.0, std::abs(rlb));
+    // row_tol: the allowance presolve carried into the row widens its feasibility test as in propagate().
+    const double carry = opt_.row_tol && opt_.carry ? (*opt_.carry)[i] : 0.0;
+    const double tol_ub = 1e-6 * std::max(1.0, std::abs(rub)) + carry;
+    const double tol_lb = 1e-6 * std::max(1.0, std::abs(rlb)) + carry;
     const bool use_ub = std::isfinite(rub) && inf_mn == 0, use_lb = std::isfinite(rlb) && inf_mx == 0;
     if (use_ub && mn > rub + tol_ub) return false;
     if (use_lb && mx < rlb - tol_lb) return false;
@@ -304,6 +308,25 @@ class GroupProp {
       // The usual bounds from the residual activities.
       const double lo = a > 0.0 ? lb_[j] : ub_[j], hi = a > 0.0 ? ub_[j] : lb_[j];
       double nl = lb_[j], nu = ub_[j];
+      // The rounding's tolerance in x_j's units: 1e-6 of v; with row_tol at least the side's tolerance (with the
+      // round-off of the activity, 1e-12 of its terms, as propagate()'s eps_fp) divided by |a|. row_tol_kept counts
+      // the bounds it leaves looser than 1e-6 of v alone would have.
+      auto upper = [&](double v, double tol, double side) {
+        const double old = std::floor(v + 1e-6 * std::max(1.0, std::abs(v)));
+        if (!opt_.row_tol) return old;
+        const double xtol = (tol + 1e-12 * (mag + std::max(1.0, std::abs(side)))) / std::abs(a);
+        const double u = std::floor(v + std::max(1e-6 * std::max(1.0, std::abs(v)), xtol));
+        res_.row_tol_kept += u != old && old < ub_[j];
+        return u;
+      };
+      auto lower = [&](double v, double tol, double side) {
+        const double old = std::ceil(v - 1e-6 * std::max(1.0, std::abs(v)));
+        if (!opt_.row_tol) return old;
+        const double xtol = (tol + 1e-12 * (mag + std::max(1.0, std::abs(side)))) / std::abs(a);
+        const double l = std::ceil(v - std::max(1e-6 * std::max(1.0, std::abs(v)), xtol));
+        res_.row_tol_kept += l != old && old > lb_[j];
+        return l;
+      };
       if (std::isfinite(rub)) {
         double res = 0.0;
         bool have = false;
@@ -311,8 +334,8 @@ class GroupProp {
         else if (inf_mn == 1 && !std::isfinite(lo)) res = mn, have = true;
         if (have) {
           const double v = (rub - res) / a;
-          if (a > 0.0) nu = std::min(nu, std::floor(v + 1e-6 * std::max(1.0, std::abs(v))));
-          else nl = std::max(nl, std::ceil(v - 1e-6 * std::max(1.0, std::abs(v))));
+          if (a > 0.0) nu = std::min(nu, upper(v, tol_ub, rub));
+          else nl = std::max(nl, lower(v, tol_ub, rub));
         }
       }
       if (std::isfinite(rlb)) {
@@ -322,8 +345,8 @@ class GroupProp {
         else if (inf_mx == 1 && !std::isfinite(hi)) res = mx, have = true;
         if (have) {
           const double v = (rlb - res) / a;
-          if (a > 0.0) nl = std::max(nl, std::ceil(v - 1e-6 * std::max(1.0, std::abs(v))));
-          else nu = std::min(nu, std::floor(v + 1e-6 * std::max(1.0, std::abs(v))));
+          if (a > 0.0) nl = std::max(nl, lower(v, tol_lb, rlb));
+          else nu = std::min(nu, upper(v, tol_lb, rlb));
         }
       }
       if (nl > lb_[j] || nu < ub_[j]) {

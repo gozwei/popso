@@ -63,8 +63,11 @@ bool derive_conflict(const DualSimplex& lp, const std::vector<double>& mu, doubl
     const double u = mu[i];
     if (std::abs(u) <= 1e-12 * maxmu) continue;  // dropping a multiplier keeps the aggregation valid
     // Row i: row_lb <= a_i x <= row_ub; the logical s_i = -a_i x has bounds [-row_ub, -row_lb].
-    const double b = u > 0 ? -lp.var_lower(n + i) : -lp.var_upper(n + i);
+    double b = u > 0 ? -lp.var_lower(n + i) : -lp.var_upper(n + i);
     if (!is_finite(b) || std::abs(b) > kBigBound) continue;
+    // MILP_CUT_ROWTOL=128: a tight carried cut row holds for the points the solver accepts only at b + d_c.
+    const double cr = lp.lazy_carry(i);
+    if (cr > 0.0) b = u > 0 ? std::nextafter(b + cr, kInf) : std::nextafter(b - cr, -kInf);  // outward, as widen_carried_rows
     rhs += u * b;
     const double us = lp.row_unscale(i);
     for (Index k = R.begin(i); k < R.end(i); ++k) g[R.index[k]] += u * (R.value[k] * us);
@@ -361,7 +364,7 @@ bool ConflictPool::propagate(const std::vector<char>& is_int, const std::vector<
                              const std::vector<double>& gub, std::vector<double>& lb, std::vector<double>& ub,
                              const std::vector<Index>& seeds, std::vector<Index>& tightened, long long now,
                              BoundTrail* trail) {
-  last_work_ = last_clause_work_ = last_clause_hits_ = 0;
+  last_work_ = last_clause_work_ = last_clause_hits_ = last_hits_ = 0;
   if (alive_ == 0 || (work_limit < 0 && clause_work_limit < 0)) return true;
   // Linear conflicts and clauses have separate work limits (clauses are cheap
   // to propagate with watched literals); work_limit < 0 disables the linear ones.
@@ -444,6 +447,7 @@ bool ConflictPool::propagate(const std::vector<char>& is_int, const std::vector<
       ok = propagate_conflict(*e.c, is_int, lb, ub, &tightened, &changed, trail, e.idle_room);
     }
     if (trail && (!ok || changed)) trail->hold(e.c);
+    if (!ok || changed) ++last_hits_;
     if (!ok) {
       e.last_used = now;
       culprit_ = e.c.get();
@@ -614,6 +618,16 @@ class PropAnalyzer {
     const bool up = e.upper != 0;
     const double v = need_[src];
     if (!is_int_[e.col]) return false;
+    if (e.kind == BoundTrail::kImpl) {
+      // The literal that implies it (binary b at v) holds by the clause's other literals or globally.
+      const Index b = e.row / 2;
+      const bool aup = e.row % 2 == 0;  // b = 0 is the upper bound b <= 0, b = 1 the lower bound b >= 1
+      const double av = static_cast<double>(e.row % 2);
+      if (implies(aup, global(b, aup), av)) return true;
+      double n;
+      ++min_work_;
+      return clause_bound(b, aup, src, &n) && implies(aup, n, av);
+    }
     if (e.kind != BoundTrail::kRow) {
       const Conflict& c = *e.conf;
       if (!c.is_clause()) return false;
@@ -681,6 +695,11 @@ class PropAnalyzer {
       }
       if (a == 0.0) return false;
       return explain_row(e.row, (a > 0) == (e.upper != 0), e.col, e.upper != 0, need_[src], src);
+    }
+    if (e.kind == BoundTrail::kImpl) {
+      // A stored implication: its literal (binary b at v) is the reason.
+      ++explain_work_;
+      return add_lit(e.row / 2, e.row % 2 == 0, static_cast<double>(e.row % 2), src);
     }
     return explain_conflict(*e.conf, e.col, e.upper != 0, need_[src], src);
   }

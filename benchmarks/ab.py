@@ -224,10 +224,15 @@ def run_plan_queue(plan, args):
     per_arm_mb = int(math.ceil(args.mem_limit * 1.25)) + 384
     grace = max(10.0, 0.2 * args.time_limit)
     needs = list(dict.fromkeys(arms.values()))
+    # --queue-serial: the arms one after the other (A, then B), the unit's threads and memory one arm's (jobq.SERIAL
+    # marks it: declare_memory takes the larger arm's peak, not the sum); its time limit covers both
+    serial = bool(getattr(args, "queue_serial", False))
+    together = 1 if serial else 2
     units, keys = [], []
     for seed in seeds:
         for f in files:
-            parts = ['mkdir -p "$POPSO_UNIT_OUT/A" "$POPSO_UNIT_OUT/B" "$POPSO_UNIT_TMP/pair"']
+            parts = ([jobq.SERIAL] if serial else []) + [
+                'mkdir -p "$POPSO_UNIT_OUT/A" "$POPSO_UNIT_OUT/B" "$POPSO_UNIT_TMP/pair"']
             for label in ("A", "B"):
                 _, _, extra, env = sides[(seed, label)]
                 sha, bdir = arms[label]
@@ -235,18 +240,21 @@ def run_plan_queue(plan, args):
                 cmd = (["env"] + [shlex.quote(kv) for kv in env.split()] if env.split() else []) + [
                     "python3", "benchmarks/run.py", "--solver", solver, "-t", shlex.quote(str(args.time_limit)),
                     "--threads", str(args.threads), "-j", "1", "--mem-limit", str(args.mem_limit),
-                    "--gap", shlex.quote(str(args.gap)), "--pair", '"$POPSO_UNIT_TMP/pair"', "--pair-side", label,
-                    "--out-dir", f'"$POPSO_UNIT_OUT/{label}"', "--tag", f'"$POPSO_NODE_JOB-{label}"']
+                    "--gap", shlex.quote(str(args.gap))]
+                cmd += [] if serial else ["--pair", '"$POPSO_UNIT_TMP/pair"', "--pair-side", label]
+                cmd += ["--out-dir", f'"$POPSO_UNIT_OUT/{label}"', "--tag", f'"$POPSO_NODE_JOB-{label}"']
                 cmd += ["--trace"] if args.primal else []
                 if args.work_limit is not None:  # (as run_side; before T-0131 the queued arms ran without it)
                     cmd += ["--work-limit", f"{args.work_limit:.15g}"]
-                parts.append(" ".join(cmd + [shlex.quote(f)]) + f" & p{label}=$!")
-            parts.append("wait $pA; a=$?; wait $pB; b=$?; echo \"node_run: arms exit A $a, B $b\"; "
-                         "exit $(( a > b ? a : b ))")
-            units.append({"cmd": "\n".join(parts), "threads": 2 * args.threads, "mb": 2 * per_arm_mb,
-                          "timeout": args.time_limit + grace + 900 + 180, "sha": harness, "needs": needs,
-                          "label": f"{Path(f).name} s{seed}",
-                          "hold": 2 * args.mem_limit if args.mem_limit else None})
+                # (" ; ": a word of its own, where jobq.unit_runs ends the run's arguments)
+                parts.append(" ".join(cmd + [shlex.quote(f)]) + (f" ; {label.lower()}=$?" if serial else
+                                                                 f" & p{label}=$!"))
+            parts.append(("" if serial else "wait $pA; a=$?; wait $pB; b=$?; ")
+                         + "echo \"node_run: arms exit A $a, B $b\"; exit $(( a > b ? a : b ))")
+            units.append({"cmd": "\n".join(parts), "threads": together * args.threads, "mb": together * per_arm_mb,
+                          "timeout": (2 if serial else 1) * (args.time_limit + grace) + 900 + 180, "sha": harness,
+                          "needs": needs, "label": f"{Path(f).name} s{seed}",
+                          "hold": together * args.mem_limit if args.mem_limit else None})
             keys.append((seed, f))
     args.queue_jobs = getattr(args, "queue_jobs", 0) + 1  # --more-seeds: a second job
     sp = f"s{seeds[0]}" + (f"-{seeds[-1]}" if len(seeds) > 1 else "")
@@ -291,6 +299,10 @@ def run_plan_queue(plan, args):
             if js:
                 d = json.loads(js[-1].read_text())
                 rec = d["results"][0] if d.get("results") else None
+            if rec is None and u["exit"] is None and jobq.is_skipped(u.get("note")):
+                # left out by tools/many_cut.py (T-0340): the pair counts at a ratio of exactly 1 (main)
+                rec = {"instance": run_inst_name(f), "file": f, "time": 0.0, "class": "skipped", "status": None,
+                       "objective": None, "returncode": None, "message": u["note"]}
             if rec is None:
                 why = "cancelled" if u["exit"] is None else f"exit {u['exit']}"
                 rec = {"instance": run_inst_name(f), "file": f, "time": 0.0, "class": "error", "status": None,
@@ -387,12 +399,13 @@ def ratio_ci(per, names, rng):
     return ratio, boots[int(0.05 * len(boots))], boots[int(0.95 * len(boots))]
 
 
-def machine_report(runs, names, limit, ratios=True, out=print):
+def machine_report(runs, names, limit, ratios=True, out=print, serial=False):
     """--queue: where the pairs ran (the machine in each run's record) and how far apart a pair's arms started (each
-    record's start time); with several machines also the ratio B/A per machine (over the pairs that ran there: per
-    instance the shifted geomean over its seeds there) with its interval, and a warning when two machines' intervals
-    do not overlap (the pooled ratio above then mixes machines that disagree); ratios=False (--det, counts): only
-    the machines and their pairs. For the --out file."""
+    record's start time; serial: --queue-serial, the arms one after the other, no such line); with several machines
+    also the ratio B/A per machine (over the pairs that ran there: per instance the shifted geomean over its seeds
+    there) with its interval, and a warning when two machines' intervals do not overlap (the pooled ratio above then
+    mixes machines that disagree); ratios=False (--det, counts): only the machines and their pairs. For the --out
+    file."""
     def t(r):
         return min(r["time"], limit) if is_solved(r) else limit
     by = defaultdict(lambda: {"A": defaultdict(list), "B": defaultdict(list)})
@@ -403,11 +416,14 @@ def machine_report(runs, names, limit, ratios=True, out=print):
             continue
         by[ra["machine"]]["A"][n].append(t(ra))
         by[ra["machine"]]["B"][n].append(t(rb))
-        if ra.get("started") and rb.get("started"):
+        if ra.get("started") and rb.get("started") and not serial:
             gaps.append(abs(ra["started"] - rb.get("started")))
     if not by:
         return None
     rep = {"machines": {}}
+    if serial:
+        rep["serial"] = True
+        out("  pairs one after the other (--queue-serial): arm A, then arm B in each unit")
     if gaps:
         gaps.sort()
         rep["pair_start_gap_s"] = {"max": gaps[-1], "median": gaps[len(gaps) // 2], "pairs": len(gaps)}
@@ -532,6 +548,14 @@ def at_work_limit(r, limit):
     return r.get("status") == "iterlimit" and r.get("class") == "unsolved" and r["time"] < limit
 
 
+def on_clock(r, limit):
+    """--det: the run ended on its -t clock (time limit; or its work limit reached only after the clock), neither
+    solved nor at its work limit nor at the memory limit. Where it ended depends on the machine's speed and what ran
+    beside it, not on the work count alone (T-0339: a node with more declared threads than cores in use)."""
+    return (not is_solved(r) and not memory_stop(r) and not at_work_limit(r, limit)
+            and r.get("status") in ("timelimit", "iterlimit"))
+
+
 def memory_stop(r):
     """--det: the run stopped at the memory limit (T-0063). In deterministic mode popso decides that stop on its
     counted heap at deterministic points, the same on machines of one system in most runs, but about 2 MB of the
@@ -642,6 +666,15 @@ def det_report(runs, names, first, more, sampled, args, out=print):
         + f", unsolved by both {count['unsolved']}"
         + (f" ({uns_limit} of them at the work limit in both arms with other counts, an arm stopped at the root's end)"
            if uns_limit else ""))
+    clock = [(p, "".join(side for side in ("A", "B") if on_clock(runs[(side,) + p], limit))) for p in pairs]
+    clock = [(p, arms) for p, arms in clock if arms]
+    res["clock_runs"] = [[n, s, arms] for (n, s), arms in clock]
+    if clock:
+        wl = getattr(args, "work_limit", None)
+        out(f"  runs that ended on the -t clock ({limit:g} s)" + (" before their work limit" if wl is not None else "")
+            + f" (where they stop depends on the machine and what ran beside it): {sum(len(a) for _, a in clock)} of "
+            f"{2 * len(pairs)} runs in {len(clock)} pairs: "
+            + ", ".join(f"{n} (seed {s}{'' if arms == 'AB' else ', ' + arms + ' only'})" for (n, s), arms in clock))
     memory = sorted(f"{n} (seed {s})" for (n, s), c in cls.items() if c == "memory")
     res["memory_instances"] = memory
     if memory:
@@ -913,6 +946,12 @@ def main():
     q.add_argument("--queue-full-mem", action="store_true",
                    help="every pair declares its full memory, 2 x (1.25 x --mem-limit + 384 MB), whatever the "
                         "recorded peaks say")
+    q.add_argument("--queue-serial", action="store_true",
+                   help="with --det (class count or check): a pair's arms one after the other in its unit (A, then "
+                        "B), not side by side: the unit takes --threads threads and one arm's memory (the larger "
+                        "arm's recorded peak), for twice the time. Counts do not need the arms together, and a unit "
+                        "half a node's size runs beside others where a whole-node one waits for a node to drain "
+                        "(T-0224)")
     q.add_argument("--queue-dry-run", action="store_true",
                    help="print the pairs the job would have (memory declared, full and held) and the first one's "
                         "command, and stop: nothing is submitted")
@@ -931,6 +970,9 @@ def main():
                          ("--b-starts", args.b_starts)):
             if val:
                 ap.error(f"{opt} does not go with --queue")
+    if args.queue_serial and not (args.queue and args.queue_class in ("count", "check")):
+        ap.error("--queue-serial goes with --queue and --det (class count or check): times are compared side by "
+                 "side")
     seeds = [int(s) for s in (args.seeds or ("1" if args.det else "1,2,3")).split(",")]
     if (args.more_seeds or args.check_untouched or args.work_limit is not None) and not args.det:
         ap.error("--more-seeds, --check-untouched and --work-limit need --det")
@@ -977,9 +1019,13 @@ def main():
             plan2 = make_plan(more, args2, len(seeds))
             results += run_plan(plan2, args2)
             plan += plan2
+    left = defaultdict(int)  # instance -> pairs left out by tools/many_cut.py (T-0340), counted at 1 below
     for (seed, (side, *_)), res in zip(plan, results):
         for r in res["results"]:
             name = r["instance"]
+            if r["class"] == "skipped":
+                left[name] += side == "A"
+                continue
             runs[(side, name, seed)] = r
             # Solved: agreeing with the reference, or optimal and verified where there is none (QPLIB / CBLIB
             # instances without references counted as unsolved before: every time the limit, every ratio 1).
@@ -1001,6 +1047,17 @@ def main():
                 bruns[side][name].append({"seed": seed, "solved": bool(ok), "objective": z, "bound": r.get("bound"),
                                           "ref": r.get("ref_objective")})
 
+    for name, k in left.items():
+        # A pair left out: both arms at the instance's mean log time over its pairs that ran (at the limit if none
+        # did), so its log-ratio is exactly 0 and the shifted geomeans keep their scale. Only the skipped pairs, from
+        # every pair that ran: tools/many.py (many-report, the read the rules take) also counts a left-out pair that
+        # ran anyway at 1 and takes the time from the decision seeds, so this summary can differ from it slightly; and
+        # its plain interval leaves out the untouched pairs of rule (b2) instead of holding them at 1 (T-0345), so for
+        # a job cut with a pre-pass this summary is neither of its readings.
+        la, lb = ([math.log(t + 1) for t in times[s].get(name, [])] for s in ("A", "B"))
+        m = (sum(la) + sum(lb)) / (len(la) + len(lb)) if la and lb else math.log(args.time_limit + 1)
+        for s in ("A", "B"):
+            times[s][name] += [math.exp(m) - 1] * k
     names = sorted(set(times["A"]) & set(times["B"]))
     if not names:
         raise SystemExit("[ab] no common instances")
@@ -1022,15 +1079,19 @@ def main():
               + (f", {seed_list(more)} on {nmore}" if more else "")
               + f"   (time limit {args.time_limit:g}s, threads {args.threads}, deterministic)")
     else:
-        npairs = len(names) * len(seeds)
-        print(f"instances {len(names)} x seeds {len(seeds)}   (time limit {args.time_limit:g}s, threads {args.threads})")
+        npairs = len(names) * len(seeds) - sum(left.values())
+        print(f"instances {len(names)} x seeds {len(seeds)}   (time limit {args.time_limit:g}s, threads {args.threads})"
+              + (f"; {sum(left.values())} pairs of {len(left)} instances left out by tools/many_cut.py, counted at "
+                 "a ratio of 1 here (not the rules' read: many-report's plain interval leaves out the untouched "
+                 "ones, T-0345)" if left else ""))
     for side in ("A", "B"):
         print(f"  {side}: solved {solved[side]}/{npairs}  wrong {len(wrong[side])}  CRASH {len(crash[side])}  "
               f"shifted geomean {sgm(a_all if side == 'A' else b_all):.3f}s")
     verdict = "FASTER" if hi < 1.0 else "SLOWER" if lo > 1.0 else "no significant difference"
     print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}"
           + not_a_pass(wrong, crash))
-    machines = machine_report(runs, names, args.time_limit, not args.det) if args.queue else None
+    machines = (machine_report(runs, names, args.time_limit, not args.det, serial=args.queue_serial)
+                if args.queue else None)
     det = None
     if args.det:
         mr, mlo, mhi = ratio_ci(measured, names, random.Random(0))
@@ -1124,6 +1185,9 @@ def main():
     if args.out:
         Path(args.out).write_text(json.dumps({
             "a": args.a, "b": args.b, "a_args": args.a_args, "b_args": args.b_args, "seeds": seeds,
+            # what tools/many.py checks before it takes this file as another job's pre-pass (T-0224)
+            "setup": {"a_env": args.a_env, "b_env": args.b_env, "set": args.set,
+                      **({"a_commit": args.a_commit, "b_commit": args.b_commit} if args.queue else {})},
             "ratio": ratio, "ci90": [lo, hi], "per_instance": per, "wrong": wrong, "crash": crash, "solved": solved,
             **({"primal": primal} if primal else {}), **({"final_gap": final} if final else {}),
             **({"bounds": bounds} if bounds else {}), **({"det": det} if det else {}),

@@ -150,6 +150,74 @@ TEST(deterministic_work_limit) {
 
 namespace {
 
+// Set covering (minimize): each column covers a row with probability 1/25, costs 1-100; a row no column covers gets
+// one. Its root (LP, cut rounds, heuristics, strong branching) costs far more work than the limits below.
+Model random_cover(std::mt19937& rng, int rows, int cols) {
+  ModelBuilder b;
+  for (int j = 0; j < cols; ++j) {
+    b.add_col("x" + std::to_string(j), 1.0 + static_cast<double>(rng() % 100), 0.0, 1.0, VarType::Binary);
+  }
+  for (int i = 0; i < rows; ++i) {
+    const Index row = b.add_row("r" + std::to_string(i), 1.0, kInf);
+    bool any = false;
+    for (int j = 0; j < cols; ++j) {
+      if (rng() % 25 == 0) b.add_coef(row, j, 1.0), any = true;
+    }
+    if (!any) b.add_coef(row, static_cast<Index>(rng() % static_cast<unsigned>(cols)), 1.0);
+  }
+  return b.build();
+}
+
+}  // namespace
+
+// SolverParams::work_limit inside the root (T-0315): a limit far below the root's work stops the root itself (its LP,
+// a cut round, a root heuristic), at the same point in every run (also with the CPU contended), within twice the
+// limit, with the limit's status and a valid bound. Before, the root ran to its end and the limit was first tested
+// after it (11 of T-0293's symmetric models ran to the clock at 3-8 times --work-limit).
+TEST(deterministic_work_limit_root) {
+  std::mt19937 rng(315);
+  const Model m = random_cover(rng, 300, 900);
+  const bool verbose = std::getenv("MILP_TEST_VERBOSE") != nullptr;
+  // The root alone (node limit 1): its work, the reference for the limits below.
+  SolverParams sp;
+  sp.verbosity = 0;
+  sp.threads = 2;
+  sp.deterministic = true;
+  sp.seed = 1;
+  sp.node_limit = 1;
+  const SolveResult root = solve(m, sp);
+  CHECK(root.stats.work > 0);
+  if (verbose) std::printf("  root: %lld work, bound %.6g, status %d\n", root.stats.work, root.bound, static_cast<int>(root.status));
+  // The root with a node limit of 1 costs 4.9e8, its first pass (before a restart) about 1.5e8 to 2e8. At 0.02 the
+  // stop ends the cut loop (in round 9's LP), at 0.05 to 0.2 the root heuristics (RENS's sub-MIP, its tree too,
+  // with the task's stop). Before T-0315 each of these ended at the root's end, 1.7e8 (3.5x at 0.1). Below about
+  // 0.01 the first step (presolve to the first LP) is more than the limit.
+  for (double share : {0.02, 0.05, 0.1, 0.2}) {
+    const double limit = share * static_cast<double>(root.stats.work);
+    const Run a = solve_det(m, 2, 1, limit);
+    const Run b = contended([&] { return solve_det(m, 2, 1, limit); });
+    if (verbose) {
+      std::printf("  limit %.0f (%.3f of the root): status %d, %lld nodes, %lld iterations, work %lld (%.2fx), bound %.6g, obj %.6g\n",
+                  limit, share, static_cast<int>(a.status), a.nodes, a.iters, a.work, static_cast<double>(a.work) / limit,
+                  a.bound, a.obj);
+    }
+    CHECK(a.status == Status::IterationLimit);
+    CHECK(a.status == b.status);
+    CHECK_EQ(a.nodes, b.nodes);
+    CHECK_EQ(a.iters, b.iters);
+    CHECK_EQ(a.work, b.work);
+    CHECK_EQ(a.obj, b.obj);
+    CHECK_EQ(a.bound, b.bound);
+    CHECK(static_cast<double>(a.work) >= limit);
+    CHECK(static_cast<double>(a.work) <= 2.0 * limit);
+    CHECK(a.nodes <= 1);
+    CHECK(a.bound <= root.bound + 1e-6);  // no better than the whole root's bound
+    if (is_finite(a.obj)) CHECK(a.bound <= a.obj + 1e-6);
+  }
+}
+
+namespace {
+
 // More instance types for the memory tests (same construction on every standard library).
 // General-integer knapsack (maximize): integers in [0, 3], weights and values correlated.
 Model random_gik(std::mt19937& rng, int n, int m) {

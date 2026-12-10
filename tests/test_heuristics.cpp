@@ -3,6 +3,7 @@
 // must be reproducible.
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <random>
 #include <string>
@@ -19,6 +20,7 @@
 #include "test_framework.hpp"
 
 using namespace milp;
+using milp_test::ScopedEnv;
 
 namespace {
 
@@ -815,4 +817,167 @@ TEST(search_without_root_cuts_keeps_optimum) {
     }
   }
   CHECK(solved >= 8);
+}
+
+// Nested presolve options (T-0289). Every switch that PresolveOptions::from_env() reads, at a value other than its
+// default, and the field it sets; `nested`: what sub_mip_presolve_options makes of it ("carried": the parent's value;
+// otherwise the override named in sub_mip_presolve_options).
+namespace {
+
+struct PresolveSwitch {
+  const char* name;
+  const char* value;
+  bool (*set)(const PresolveOptions&);  // the field has the switch's value
+  const char* nested;
+};
+
+const PresolveSwitch kPresolveSwitches[] = {
+    {"MILP_PROBING_EFFORT", "0.5", [](const PresolveOptions& o) { return o.probing_effort == 0.5; }, "scaled by 0.2"},
+    {"MILP_PROBING_PASSES", "1", [](const PresolveOptions& o) { return o.probing_passes == 1; }, "carried"},
+    {"MILP_PROBE_PAR", "2", [](const PresolveOptions& o) { return o.probing_batch == 2; }, "override: -1"},
+    {"MILP_GROUP_PROP", "0", [](const PresolveOptions& o) { return !o.group_prop; }, "carried"},
+    {"MILP_INT_DIV", "0", [](const PresolveOptions& o) { return !o.int_divisors; }, "carried"},
+    {"MILP_KEEP_MEMBERS", "0", [](const PresolveOptions& o) { return !o.keep_members; }, "carried"},
+    {"MILP_LIFT_LIVE", "0", [](const PresolveOptions& o) { return !o.lift_live; }, "carried"},
+    {"MILP_LIFT_CARRY", "1", [](const PresolveOptions& o) { return o.lift_carry; }, "carried"},
+    {"MILP_LIFT_DYADIC", "1", [](const PresolveOptions& o) { return o.lift_dyadic; }, "carried"},
+    {"MILP_PROBE_EXACT_SLACK", "0", [](const PresolveOptions& o) { return o.probe_exact_slack == 0; }, "carried"},
+    {"MILP_UNIT_ROWS", "1", [](const PresolveOptions& o) { return o.unit_rows; }, "carried"},
+    {"MILP_DUALBD_ROWEPS", "0", [](const PresolveOptions& o) { return !o.dual_bound_row_eps; }, "carried"},
+    {"MILP_REDUNDANT_ABS", "1", [](const PresolveOptions& o) { return o.redundant_abs; }, "carried"},
+    {"MILP_PRESOLVE_CARRY_GAIN", "0", [](const PresolveOptions& o) { return !o.carry_gain; }, "carried"},
+    {"MILP_PARALLEL_CROSS", "1", [](const PresolveOptions& o) { return o.parallel_cross; }, "carried"},
+    {"MILP_DOMCOL_RESUME", "1", [](const PresolveOptions& o) { return o.dominated_resume; }, "carried"},
+    {"MILP_AGG_PIVOT", "0", [](const PresolveOptions& o) { return !o.agg_pivot; }, "override: off"},
+    {"MILP_AGG_PIVOT_MAX", "50", [](const PresolveOptions& o) { return o.agg_pivot_max == 50.0; }, "carried"},
+    {"MILP_SPARSIFY_TOL", "1", [](const PresolveOptions& o) { return o.sparsify_tol; }, "carried"},
+    {"MILP_SINGLETON_CARRY", "0", [](const PresolveOptions& o) { return !o.singleton_carry; }, "carried"},
+    {"MILP_GROUP_TOL", "1", [](const PresolveOptions& o) { return o.group_tol; }, "carried"},
+    {"MILP_PRESOLVE_ON", "subst_bounded,probing_cliques",
+     [](const PresolveOptions& o) { return o.substitution_bounded && o.probing_cliques; }, "carried"},
+    {"MILP_PRESOLVE_OFF", "cost_cancel,forcing_price,subst_keep,implint_frac",
+     [](const PresolveOptions& o) { return !o.cost_cancel && !o.forcing_price && !o.subst_keep && !o.implied_int_frac; },
+     "carried"},
+    {"MILP_PRESOLVE_OFF", "all",
+     [](const PresolveOptions& o) {
+       return !o.bound_tightening && !o.coef_tightening && !o.parallel_rows && !o.dominated_cols && !o.dual_fixing &&
+              !o.aggregation && !o.substitution && !o.probing && !o.sparsify && !o.clique_merging && !o.implied_int &&
+              o.cost_cancel && o.forcing_price && o.subst_keep && o.implied_int_frac;
+     },
+     "carried"},
+};
+
+// No presolve switch set (whatever the environment of the test run).
+void clear_presolve_switches(ScopedEnv& env) {
+  for (const PresolveSwitch& s : kPresolveSwitches) env.set(s.name, nullptr);
+}
+
+// What sub_mip_presolve_options must give for `parent`: the parent with the overrides.
+PresolveOptions nested_expected(const PresolveOptions& parent) {
+  PresolveOptions o = parent;
+  o.probing_effort = 0.2 * parent.probing_effort;
+  o.threads = 1;
+  o.probing_batch = -1;
+  o.agg_pivot = false;
+  o.stop = nullptr;
+  o.time_limit = kInf;
+  return o;
+}
+
+// Binaries x, y, z with x + y >= 2 and y + z <= 0: infeasible, which presolve proves by its reductions (forcing
+// rows, bound tightening, parallel rows), not by the activity range of a single row. With `pad`, also `pad`
+// continuous columns in [0, 1] in one loose row, so that solve_sub_mip presolves the problem (at least 20000
+// nonzeros, MILP_SUBMIP_PRESOLVE_NNZ).
+MipProblem presolve_infeasible_problem(int pad) {
+  ModelBuilder b;
+  const Index x = b.add_col("x", 1, 0, 1, VarType::Binary), y = b.add_col("y", 1, 0, 1, VarType::Binary),
+              z = b.add_col("z", 1, 0, 1, VarType::Binary);
+  const Index r1 = b.add_row("r1", 2.0, kInf), r2 = b.add_row("r2", -kInf, 0.0);
+  b.add_coef(r1, x, 1.0), b.add_coef(r1, y, 1.0), b.add_coef(r2, y, 1.0), b.add_coef(r2, z, 1.0);
+  if (pad > 0) {
+    const Index r = b.add_row("pad", -kInf, 1e9);
+    for (int k = 0; k < pad; ++k) b.add_coef(r, b.add_col("w" + std::to_string(k), 0.0, 0, 1), 1.0);
+  }
+  return make_problem(b.build());
+}
+
+}  // namespace
+
+// With no switch set, from_env() is the default-constructed struct, field by field, and the nested presolve's
+// options are exactly those the sub-MIPs built before T-0289 (the defaults with a fifth of the probing effort and,
+// since T-0252, no threshold pivoting): the default program is unchanged.
+TEST(presolve_options_from_env_defaults) {
+  ScopedEnv env;
+  clear_presolve_switches(env);
+  CHECK(PresolveOptions::from_env() == PresolveOptions{});
+  PresolveOptions before;  // submip.cpp's construction before T-0289
+  before.probing_effort = 0.2;
+  before.agg_pivot = false;
+  CHECK(sub_mip_presolve_options(PresolveOptions::from_env()) == before);
+}
+
+// Each switch at its non-default value reaches the nested presolve's options, or is one of the overrides listed in
+// sub_mip_presolve_options; every other field is the parent's.
+TEST(sub_mip_presolve_options_carry_switches) {
+  for (const PresolveSwitch& s : kPresolveSwitches) {
+    ScopedEnv env;
+    clear_presolve_switches(env);
+    env.set(s.name, s.value);
+    const PresolveOptions parent = PresolveOptions::from_env();
+    if (!CHECK(s.set(parent) && !(parent == PresolveOptions{}))) std::printf("  %s=%s: from_env\n", s.name, s.value);
+    const PresolveOptions nested = sub_mip_presolve_options(parent);
+    if (!CHECK(nested == nested_expected(parent))) std::printf("  %s=%s: nested\n", s.name, s.value);
+    const std::string how = s.nested;
+    if (how == "carried") {
+      if (!CHECK(s.set(nested))) std::printf("  %s=%s: not carried\n", s.name, s.value);
+    } else if (how == "scaled by 0.2") {
+      CHECK(nested.probing_effort == 0.2 * 0.5);
+    }  // else an override, which nested_expected checked
+  }
+  // The overrides hold whatever the switch says (MILP_AGG_PIVOT=0's value is the override's own, so also the other
+  // way): threshold pivoting stays off and probing unbatched in nested presolves.
+  {
+    ScopedEnv env;
+    clear_presolve_switches(env);
+    env.set("MILP_AGG_PIVOT", "1");
+    env.set("MILP_PROBE_PAR", "2");
+    const PresolveOptions top = PresolveOptions::from_env();
+    CHECK(top.agg_pivot && top.probing_batch == 2);
+    const PresolveOptions nested = sub_mip_presolve_options(top);
+    CHECK(!nested.agg_pivot && nested.probing_batch == -1);
+  }
+  // A parent with the top level's threads, a stop flag and a time limit: the nested presolve has its own.
+  PresolveOptions parent;
+  std::atomic<bool> flag{false};
+  parent.threads = 8;
+  parent.stop = &flag;
+  parent.time_limit = 3.0;
+  parent.max_rounds = 7;
+  const PresolveOptions nested = sub_mip_presolve_options(parent);
+  CHECK(nested == nested_expected(parent));
+  CHECK(nested.threads == 1 && nested.stop == nullptr && nested.time_limit == kInf && nested.max_rounds == 7);
+}
+
+// The two nested presolves read the environment: MILP_PRESOLVE_OFF=all turns their reductions off as it turns off
+// the top level's (before T-0289 they ran with the struct's defaults whatever the switches said).
+TEST(sub_mip_presolve_switch_arrives) {
+  const MipProblem small = presolve_infeasible_problem(0);
+  const MipProblem large = presolve_infeasible_problem(20000);
+  REQUIRE(large.A.nnz() >= 20000);
+  for (const bool off : {false, true}) {
+    ScopedEnv env;
+    clear_presolve_switches(env);
+    if (off) env.set("MILP_PRESOLVE_OFF", "all");
+    // lp_rens' check of its fixings.
+    CHECK(sub_mip_presolve_infeasible(small, small.col_lb, small.col_ub) == !off);
+    // A sub-MIP's own presolve: the search proves the infeasibility instead when presolve's reductions are off.
+    SubMipStats st;
+    SubMipLimits lim;
+    lim.stats = &st;
+    lim.time_limit = 60.0;
+    std::vector<double> sol;
+    CHECK(!solve_sub_mip(large, large.col_lb, large.col_ub, kInf, lim, sol));
+    CHECK(st.solves == 1 && st.exhausted);
+    if (!CHECK(st.presolve_infeasible == (off ? 0 : 1))) std::printf("  off %d: %d\n", off, st.presolve_infeasible);
+  }
 }

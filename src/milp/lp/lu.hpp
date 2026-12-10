@@ -53,7 +53,9 @@ class LuFactor {
   // spike = false: the result is not kept as the Forrest-Tomlin spike (a solve between the entering
   // column's ftran and the update).
   void ftran(HVector& v, double density = -1.0, bool spike = true) const;
-  void btran(HVector& v, double density = -1.0) const;
+  // keep_row_eta (with eta_from_btran, on the unit vector of a position p, on a factor without product-form
+  // etas): the U stage's result is kept for the next update(p) (see eta_from_btran).
+  void btran(HVector& v, double density = -1.0, bool keep_row_eta = false) const;
   // The DSE weights of basic logicals of new rows (T-0074). unit_dense(density): btran(v, density) of a unit
   // vector takes the dense loops. Then btran_unit_weights gives w[i] = the sum of squares, in ascending row
   // order, of the entries above 1e-14 in magnitude of B^-T e_pos[i] (i < k): the same bits as btran of the unit
@@ -149,6 +151,36 @@ class LuFactor {
   // environment's MILP_LU_FT_DENSE=1, else off: such a pivot switches the factor to product-form etas).
   bool ft_dense = ft_dense_default();
   static bool ft_dense_default();
+  // The Forrest-Tomlin row eta of update(p) from the unit btran of position p instead of a triangular solve inside
+  // the update (T-0257). The row eta is mu with U22^T mu = u_r (u_r: the old step's U row right of the diagonal,
+  // U22: the later steps); the unit btran's U stage solves U^T y = e_r, whose part over the later steps is
+  // -mu / u_ss (u_ss: the pivot of p's step s). A btran(v, density, true) of the unit vector of p keeps y (before
+  // the row etas and L) when its U stage found the nonzeros on the way (the reach's list, or the steps the bitmap
+  // took: no scan of all rows), not after the dense loops; the next update(p), if nothing changed the factor in
+  // between, writes the eta as -y * u_ss, else it solves. Not bit-identical to the solve (the scaling rounds
+  // differently). Default: the environment's MILP_LU_ETA_BTRAN=1, else off.
+  // MILP_DEBUG_LU_ETA_BTRAN=1: such an update also solves for the eta and reports the largest difference at exit;
+  // =2: the btran keeps, the update solves and does not use it (the path of the switch off, with the keep's cost).
+  bool eta_from_btran = eta_btran_default();
+  static bool eta_btran_default();
+  long long eta_btran_count() const { return ueta_used_; }  // tests: updates whose row eta came from a btran
+  // tests: the unit btrans asked to keep (with the switch) by how their nonzeros were found: 0 not kept (the dense
+  // loops ran), 1 the reach's list, 2 the bitmap's record.
+  long long eta_btran_kept(int path) const { return ueta_paths_[path]; }
+  // tests: the dense steps made dead by an earlier update (ft_dense) that the bitmap's record passed over (their row
+  // is recorded once, by the Forrest-Tomlin step that replaced them).
+  long long eta_btran_dead_dense() const { return ueta_dead_dense_; }
+  // tests: the last Forrest-Tomlin row eta (its row r and the entries of mu, in the order stored), or row -1.
+  Index last_row_eta(std::vector<std::pair<Index, double>>& entries) const {
+    entries.clear();
+    if (r_row_.empty()) return -1;
+    const size_t e = r_row_.size() - 1;
+    for (Index q = r_start_[e]; q < r_start_[e + 1]; ++q) entries.push_back({r_index_[q], r_value_[q]});
+    return r_row_[e];
+  }
+  Index num_row_etas() const { return static_cast<Index>(r_row_.size()); }  // tests
+  // Forget the kept U stage (the dual loop at its end: the other loops' updates solve for their row etas).
+  void drop_kept_row_eta() { ueta_pos_ = -1; }
   Index dense_dim() const { return dense_n_; }  // size of the dense kernel block of the last factorization
   bool product_form() const { return ft_off_; }  // a product-form eta exists (no more Forrest-Tomlin updates)
 
@@ -175,7 +207,10 @@ class LuFactor {
   // nin >= 0 (count < 0): x is zero outside the rows list[0..nin), and list has room for m_ entries; the dense U^T
   // loops then leave out steps that cannot change a value. Those would only divide zeros, whose sign may then differ:
   // for callers that drop tiny values (btran(HVector&), add_rows).
-  bool btran_rows(double* x, Index* list, Index& count, int part = 0, Index nin = -1) const;
+  // keep_u: the nonzeros after the U stage (the U^T solve with the Forrest-Tomlin steps) are copied to ueta_*, from
+  // the reach's list or the rows the bitmap and the steps after it recorded; when the dense loops ran, none
+  // (ueta_count_ -1).
+  bool btran_rows(double* x, Index* list, Index& count, int part = 0, Index nin = -1, bool keep_u = false) const;
   // btran_unit_weights on k <= B vectors (row r's B values interleaved in a scratch block).
   template <int B>
   void btran_unit_block(const Index* pos, int k, double* w, HVector* last, uint64_t* hash, Index* cnt) const;
@@ -215,10 +250,17 @@ class LuFactor {
   bool build_reach_forest(ReachForest& F, const Index* gmap, const Index* start, const Index* index) const;
   bool forest_over(const ReachForest& F, const Index* list, Index count, Index thr) const;
   bool ft_update(Index p, double alpha_p);
+  // MILP_DEBUG_LU_ETA_BTRAN (its level: 0 off, 1 the check, 2 keep only): the solved row eta (u over
+  // list[0..count), row r excluded; u is zeroed) against the kept one (ueta_* times f), recorded for the report at exit.
+  static int eta_btran_debug();
+  // The debug report's count of the unit btrans by ueta_path_, and of the bitmap's that passed over a dead dense
+  // step (ft_dense) in their record.
+  static void eta_btran_note_path(int path, bool dead_dense);
+  void eta_btran_compare(double* u, const Index* list, Index count, Index r, double f) const;
   // MILP_DEBUG_LP_TRACE (lp_trace.hpp): the events of a factorization, an update (why: see pf_why) and a solve.
   void trace_factor(Index num_replaced, Index kernel_dim) const;
   int pf_why(Index p) const;
-  void trace_update(Index p, int why) const;
+  void trace_update(Index p, int why, bool from_btran = false) const;
   void trace_solve(const char* kind, const HVector& v, unsigned path) const;
   bool step_in_dense(Index s) const { return dense_n_ > 0 && s >= dense_begin_ && s < dense_begin_ + dense_n_; }
   bool row_in_dense(Index r) const { return step_in_dense(orig_step_of_row_[r]); }
@@ -304,6 +346,18 @@ class LuFactor {
   std::vector<double> ft_col_value_;
   std::vector<Index> r_row_, r_start_{0}, r_index_;
   std::vector<double> r_value_;
+  // eta_from_btran: the U stage's result y = U^-T e_r of the last btran(v, density, true) of position ueta_pos_
+  // (row space, its nonzeros: ueta_index_/ueta_value_[0..ueta_count_)), or ueta_pos_ -1 (none, or the factor
+  // changed since: every change resets it). ueta_path_: how the last keep found the nonzeros (0: not kept, the dense
+  // loops ran; 1: the reach's list; 2: the bitmap's record).
+  mutable Index ueta_pos_ = -1;
+  mutable Index ueta_count_ = -1;
+  mutable int ueta_path_ = 0;
+  mutable long long ueta_paths_[3] = {};  // the unit btrans asked to keep, by ueta_path_ (tests)
+  mutable long long ueta_dead_dense_ = 0;  // dead dense steps the bitmap's record left to their FT step (tests)
+  mutable std::vector<Index> ueta_index_;
+  mutable std::vector<double> ueta_value_;
+  long long ueta_used_ = 0;
   // Last ftran's first rhs after L and R (row space): its nonzeros are spike_idx_ unless
   // spike_all_ (then any row may be nonzero).
   mutable std::vector<double> spike_;

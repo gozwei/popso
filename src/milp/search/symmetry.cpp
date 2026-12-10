@@ -1,8 +1,11 @@
 #include "milp/search/symmetry.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <tuple>
 
 #include "milp/core/interrupt.hpp"
@@ -24,6 +27,29 @@ uint64_t hash_value(double v) {
   uint64_t b;
   std::memcpy(&b, &v, sizeof b);
   return mix64(b);
+}
+
+constexpr long long kNoLimit = std::numeric_limits<long long>::max();
+
+// The automatic work limit for a graph of `size` vertices plus edges: min(60 size + 3e7, 4e8) units. MILP_SYM_WORK
+// (T-0275, unset: this limit) multiplies it by a factor below 1e6 or replaces it by a number from 1e6 up ("inf": no
+// limit). On the 240 set the limit stops 19 of the 85 detections with generators, after 0.03 to 2.3 s (T-0248).
+long long auto_work_limit(long long size) {
+  const long long base = std::min<long long>(60 * size + 30000000LL, 400000000LL);
+  const char* v = std::getenv("MILP_SYM_WORK");
+  if (v == nullptr || *v == '\0') return base;
+  const double x = std::atof(v);
+  if (!(x > 0.0)) return base;
+  const double w = x < 1e6 ? x * static_cast<double>(base) : x;
+  return w >= 9e18 ? kNoLimit : static_cast<long long>(w);
+}
+
+// Search nodes per candidate image before it is given up: MILP_SYM_TRY_NODES (T-0275, default 256; 0 or less: no cap).
+long long try_node_cap() {
+  const char* v = std::getenv("MILP_SYM_TRY_NODES");
+  if (v == nullptr || *v == '\0') return 256;
+  const long long n = std::atoll(v);
+  return n > 0 ? n : kNoLimit;
 }
 
 // Vertices 0..n-1 are columns, n..n+m-1 rows. The ordered partition keeps
@@ -72,6 +98,7 @@ class Detector {
   bool key_less(Index a, Index b) const { return cnt_[a] != cnt_[b] ? cnt_[a] < cnt_[b] : sig_[a] < sig_[b]; }
   bool key_eq(Index a, Index b) const { return cnt_[a] == cnt_[b] && sig_[a] == sig_[b]; }
   bool descend(size_t t);
+  void prefer_local(std::vector<Index>& cell, Index s, Index v);
   bool check_leaf();
   bool verify();
   bool check_col(Index j);
@@ -94,8 +121,9 @@ class Detector {
   std::vector<uint64_t> sig_;
   std::vector<Index> cnt_, tv_, tc_, slots_, pieces_, queue_;
   std::vector<char> ctouch_, inq_;
-  long long work_ = 0, work_limit_ = 0, try_nodes_ = 0;
-  bool aborted_ = false;
+  long long work_ = 0, work_limit_ = 0, try_nodes_ = 0, node_cap_ = 256;
+  bool aborted_ = false, work_stop_ = false;
+  int gave_up_ = 0;
   long long next_clock_ = 0;  // work_ at the next look at the clock
   std::vector<Level> levels_;
   std::vector<Index> leaf_, gc_, gr_, uf_, failed_;
@@ -267,7 +295,7 @@ uint64_t Detector::refine() {
     tc_.clear();
     // The clock by work, not by cells: a few huge cells are few queue entries (supportcase12 without presolve,
     // 800k columns: 27 s at a 1 s cap, past the solve's time limit).
-    if (work_ > work_limit_) aborted_ = true;
+    if (work_ > work_limit_ && !aborted_) aborted_ = work_stop_ = true;
     if (work_ >= next_clock_) {
       next_clock_ = work_ + 1000000;
       if (timer_.elapsed() > o_.time_limit || interrupted()) aborted_ = true;
@@ -372,12 +400,31 @@ bool Detector::check_leaf() {
   return true;
 }
 
+// Local generators (SymmetryOptions::local). Below the level where the candidate left the first path, the
+// leaf's map is fixed on the singleton positions q: leaf_[q] -> lab_[q]. The image of the first path's vertex v
+// tried first is v itself (the identity here), and when v is already the image of another vertex, the start of
+// its chain of preimages (the vertex no one maps to yet), which closes the cycle: a transposition instead of
+// a long cycle. Otherwise the cell's order as without the switch. Products over independent factors of the
+// group (a cell order that moves the other factor too) become generators of one factor each.
+void Detector::prefer_local(std::vector<Index>& cell, Index s, Index v) {
+  Index y = v;
+  for (Index q = pos_[y]; cstart_[q] == q && cend_[q] == q + 1; q = pos_[y]) {
+    y = leaf_[q];
+    ++work_;
+  }
+  const Index k = pos_[y] - s;  // the cell's copy starts at position s
+  if (k <= 0 || k >= static_cast<Index>(cell.size())) return;
+  std::rotate(cell.begin(), cell.begin() + k, cell.begin() + k + 1);
+  work_ += k;
+}
+
 bool Detector::descend(size_t t) {
   if (t == levels_.size()) return check_leaf();
   const Level& L = levels_[t];
   const Index s = L.target;
   if (cend_[s] - s != L.size) return false;
-  const std::vector<Index> cell(lab_.begin() + s, lab_.begin() + cend_[s]);
+  std::vector<Index> cell(lab_.begin() + s, lab_.begin() + cend_[s]);
+  if (o_.local) prefer_local(cell, s, L.v);
   const size_t mark = trail_.size();
   for (Index w : cell) {
     if (aborted_ || try_nodes_ <= 0) return false;
@@ -397,6 +444,9 @@ void Detector::run(Symmetry& out) {
   for (const Level& L : levels_) out.base.push_back(L.v);
   out.work = work_;
   out.aborted = aborted_;
+  out.work_stop = work_stop_;
+  out.work_limit = work_limit_;
+  out.gave_up = gave_up_;
   out.mov_start.assign(n_ + 1, 0);
   for (const auto& g : out.gens) {
     for (const auto& [j, k] : g) ++out.mov_start[j + 1];
@@ -417,7 +467,8 @@ void Detector::run(Symmetry& out) {
 void Detector::search() {
   build();
   const long long size = static_cast<long long>(nv_) + astart_[nv_];
-  work_limit_ = o_.work_limit > 0 ? o_.work_limit : std::min<long long>(60 * size + 30000000LL, 400000000LL);
+  work_limit_ = o_.work_limit > 0 ? o_.work_limit : auto_work_limit(size);
+  node_cap_ = try_node_cap();
   refine();
   if (aborted_ || target() < 0) return;
   // First path: individualize the first vertex of the first non-singleton
@@ -449,18 +500,26 @@ void Detector::search() {
     for (Index u : cell) {
       if (aborted_ || static_cast<int>(gens_.size()) >= o_.max_generators || support_ >= o_.max_support) break;
       if (u == L.v || find(u) == find(L.v) || failed_[find(u)] == static_cast<Index>(l + 1)) continue;
-      try_nodes_ = 256;
+      try_nodes_ = node_cap_;
       cur_level_ = static_cast<int>(l);
       individualize(u);
       const uint64_t tr = refine();
       const bool ok = !aborted_ && tr == L.trace && cells_ == L.cells && descend(l + 1);
       if (!ok) failed_[find(u)] = static_cast<Index>(l + 1);
+      // Given up at the node cap (this also counts a search that ended on exactly its last node).
+      if (!ok && !aborted_ && try_nodes_ <= 0) ++gave_up_;
       undo_to(L.mark);
     }
   }
 }
 
 }  // namespace
+
+// Read per detection (one getenv), so that tests can set it.
+bool symmetry_local_default() {
+  const char* v = std::getenv("MILP_SYM_LOCAL");
+  return v != nullptr && std::atoi(v) > 0;
+}
 
 void Symmetry::build_chain(Index n) {
   const int G = num_generators();
@@ -528,7 +587,7 @@ bool Symmetry::transversal(int l, Index y, std::vector<Index>& t) const {
 }
 
 Index PermGroup::image(int g, Index j) const {
-  const auto& v = gens[g];
+  const auto& v = gen(g);
   auto it = std::lower_bound(v.begin(), v.end(), j, [](const std::pair<Index, Index>& e, Index c) { return e.first < c; });
   return it != v.end() && it->first == j ? it->second : j;
 }
@@ -536,8 +595,9 @@ Index PermGroup::image(int g, Index j) const {
 void PermGroup::orbit(Index j, std::vector<Index>& out, std::vector<char>& mark) const {
   out.assign(1, j);
   mark[j] = 1;
+  const int m = num_gens();
   for (size_t h = 0; h < out.size(); ++h) {
-    for (int g = 0; g < static_cast<int>(gens.size()); ++g) {
+    for (int g = 0; g < m; ++g) {
       const Index z = image(g, out[h]);
       if (!mark[z]) {
         mark[z] = 1;
@@ -548,8 +608,62 @@ void PermGroup::orbit(Index j, std::vector<Index>& out, std::vector<char>& mark)
   for (Index c : out) mark[c] = 0;
 }
 
+PermGroup PermGroup::filter(Index j) const {
+  // A filtered form only (ids index base's generators; a plain group has no ids): the search calls it with
+  // MILP_ORB_FIX=1, where the root's group and every node's group are filtered forms.
+  assert(base != nullptr);
+  PermGroup out;
+  out.base = base;
+  for (int g = 0; g < num_gens(); ++g) {
+    if (image(g, j) == j) out.ids.push_back(ids[static_cast<size_t>(g)]);
+  }
+  return out;
+}
+
+void PermGroup::orbits(Index n, OrbitPartition& o) const {
+  if (static_cast<Index>(o.of.size()) != n) {
+    o.of.assign(static_cast<size_t>(n), -1);
+    o.uf.resize(static_cast<size_t>(n));
+    for (Index c = 0; c < n; ++c) o.uf[c] = c;
+    o.cols.clear();
+  }
+  // Only the previous orbits' columns were touched (unions and path halving stay within moved columns).
+  for (Index c : o.cols) o.of[c] = -1, o.uf[c] = c;
+  o.cols.clear();
+  o.start.assign(1, 0);
+  auto find = [&o](Index a) {
+    while (o.uf[a] != a) {
+      o.uf[a] = o.uf[o.uf[a]];
+      a = o.uf[a];
+    }
+    return a;
+  };
+  const int m = num_gens();
+  for (int g = 0; g < m; ++g) {
+    // Every moved column appears as a first entry (a permutation's support is closed under it).
+    for (const auto& [a, b] : gen(g)) {
+      if (o.of[a] == -1) o.of[a] = -2, o.cols.push_back(a);
+      const Index ra = find(a), rb = find(b);
+      if (ra != rb) o.uf[std::max(ra, rb)] = std::min(ra, rb);  // the root is the orbit's smallest column
+    }
+  }
+  std::sort(o.cols.begin(), o.cols.end());
+  Index next = 0;
+  for (Index c : o.cols) {
+    const Index r = find(c);
+    o.of[c] = r == c ? next++ : o.of[r];  // r < c came first
+  }
+  o.start.assign(static_cast<size_t>(next) + 1, 0);
+  for (Index c : o.cols) ++o.start[static_cast<size_t>(o.of[c]) + 1];
+  for (size_t k = 1; k < o.start.size(); ++k) o.start[k] += o.start[k - 1];
+  o.tmp.resize(o.cols.size());
+  o.pos.assign(o.start.begin(), o.start.end() - 1);
+  for (Index c : o.cols) o.tmp[static_cast<size_t>(o.pos[static_cast<size_t>(o.of[c])]++)] = c;
+  o.cols.swap(o.tmp);
+}
+
 long long PermGroup::bytes() const {
-  long long b = 64;
+  long long b = 64 + static_cast<long long>(ids.size() * sizeof(int));
   for (const auto& g : gens) b += 32 + static_cast<long long>(g.size() * sizeof(g[0]));
   return b;
 }
@@ -557,9 +671,9 @@ long long PermGroup::bytes() const {
 PermGroup PermGroup::stabilizer(Index j, Index n, uint64_t seed, GroupScratch& s, int max_kept, int max_new) const {
   PermGroup out;
   std::vector<int> tg;  // generators moving j: they span the Schreier tree
-  for (int g = 0; g < static_cast<int>(gens.size()); ++g) {
+  for (int g = 0; g < num_gens(); ++g) {
     if (image(g, j) == j) {
-      if (static_cast<int>(out.gens.size()) < max_kept) out.gens.push_back(gens[g]);
+      if (static_cast<int>(out.gens.size()) < max_kept) out.gens.push_back(gen(g));
     } else if (tg.size() < 32) {
       tg.push_back(g);
     }
@@ -570,7 +684,7 @@ PermGroup PermGroup::stabilizer(Index j, Index n, uint64_t seed, GroupScratch& s
   for (int k = 0; k < T; ++k) {
     s.dense[k].resize(n);
     for (Index c = 0; c < n; ++c) s.dense[k][c] = c;
-    for (const auto& [a, b] : gens[tg[k]]) s.dense[k][a] = b;
+    for (const auto& [a, b] : gen(tg[k])) s.dense[k][a] = b;
   }
   s.parent.assign(n, -1);
   s.via.assign(n, -1);

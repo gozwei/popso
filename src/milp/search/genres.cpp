@@ -239,6 +239,21 @@ bool Resolver::reason(int k, Lin& r) {
     }
     return true;
   }
+  if (e.kind == BoundTrail::kImpl) {
+    // A stored implication  a = v  =>  x <= b (or x >= b), a binary: linear with x's global bound G (g):
+    //   x <= b:  v = 1:  x + (G - b) a <= G,   v = 0:  x - (G - b) a <= b;
+    //   x >= b:  v = 1: -x + (b - g) a <= -g,  v = 0: -x - (b - g) a <= -b.
+    const Index a = e.row / 2;
+    const bool one = e.row % 2 == 1;
+    const double b = e.val;
+    const double gb = e.upper ? gub_[e.col] : glb_[e.col];
+    if (!is_finite(gb) || std::abs(gb) > 1e12 || !(e.upper ? b < gb : b > gb)) return false;
+    const double d = std::abs(gb - b);
+    r.idx.push_back(e.col), r.val.push_back(e.upper ? 1.0 : -1.0);
+    r.idx.push_back(a), r.val.push_back(one ? d : -d);
+    r.rhs = one ? (e.upper ? gb : -gb) : (e.upper ? b : -b);
+    return true;
+  }
   return false;
 }
 

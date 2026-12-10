@@ -190,9 +190,10 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            int threads,
                            const std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)>&
                                fix_fn,
-                           bool time_share) {
+                           bool time_share, bool obj_integral, const std::vector<double>* debug_point) {
   if (cuts_disabled_by_env()) return CutLoopStats{};
   CutLoopOptions opt;
+  opt.debug_point = debug_point;
   opt.threads = threads;
   opt.fix_fn = fix_fn;
   opt.on_lp = on_lp;
@@ -247,6 +248,17 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
   if (const char* v = std::getenv("MILP_CHEAP_ROUNDS")) opt.max_rounds_cheap = std::atoi(v);
   // MILP_CHEAP_SEP = f (opt-in; 0: off): CutLoopOptions::cheap_sep_factor.
   if (const char* v = std::getenv("MILP_CHEAP_SEP")) opt.cheap_sep_factor = std::atof(v);
+  // MILP_CHEAP_GAP = f (opt-in; 0: off; T-0278): CutLoopOptions::cheap_gap against the search's cutoff (cutoff_fn:
+  // in deterministic mode the one at the start of the loop). MILP_CHEAP_GAP_ROUNDS: cheap_gap_rounds (default 20),
+  // MILP_CHEAP_GAP_STEP=0: no integer step exception (cheap_gap_step).
+  static const double cheap_gap = [] { const char* v = std::getenv("MILP_CHEAP_GAP"); return v && *v ? std::atof(v) : 0.0; }();
+  if (cheap_gap > 0.0 && cutoff_fn) {
+    opt.cheap_gap = cheap_gap;
+    opt.cheap_gap_cutoff_fn = cutoff_fn;
+    opt.obj_integral = obj_integral;
+    if (const char* v = std::getenv("MILP_CHEAP_GAP_ROUNDS")) opt.cheap_gap_rounds = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("MILP_CHEAP_GAP_STEP")) opt.cheap_gap_step = *v != '0';
+  }
   if (const char* v = std::getenv("MILP_MAX_CUTS")) opt.max_cuts_per_round = std::atoi(v);
   if (const char* v = std::getenv("MILP_CHEAP_RECENT_REL")) opt.cheap_recent_rel = std::atof(v);
   // MILP_CUT_AGE = k: slack cut rows stay for k further slack re-solves (0: removed at the first).
@@ -539,10 +551,12 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     return slack_rows.size();
   };
   const double itol = opt.tol.integrality;
-  std::vector<double> debug_sol = load_debug_solution(n);
+  std::vector<double> debug_sol = opt.debug_point ? *opt.debug_point : load_debug_solution(n);
+  if (static_cast<Index>(debug_sol.size()) != n) debug_sol.clear();
   drop_if_outside(p, debug_sol);
   int rc_fixed_total = 0;  // reduced-cost fixings in the LP (below)
   double rc_cutoff = kInf;
+  const bool lazy = cut_row_lazy();
   auto record = [&](const std::vector<Cut>& cuts) {
     if (all_cuts) all_cuts->insert(all_cuts->end(), cuts.begin(), cuts.end());
     for (const Cut& c : cuts) {
@@ -550,8 +564,13 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       // Reduced-cost fixings below the cutoff may exclude the debug solution legitimately.
       if (rc_fixed_total > 0 && p.objective(debug_sol) - p.offset >= rc_cutoff - 1e-9) break;
       const double viol = c.activity(debug_sol.data()) - c.rhs;
-      if (viol > 1e-6 * std::max(1.0, std::abs(c.rhs))) {
+      // MILP_CUT_ROWTOL=128: a cut is valid at rhs + d_c (the lazy form carries d_c wherever a decision rests on it).
+      const double allow = lazy ? c.tol : 0.0;
+      if (viol > allow + 1e-6 * std::max(1.0, std::abs(c.rhs))) {
         log.log(0, "DEBUG-SOL: %s cut violated by the debug solution (%g)\n", c.origin, viol);
+        if (cut_row_carry())  // MILP_CUT_ROWTOL=64 (counting only): whether the cut's carried d_c covers it
+          log.log(0, "CARRY-SOL: %s cut violated by the debug solution (%g): carried d_c %g%s\n", c.origin, viol,
+                  c.tol, c.tol >= viol ? ", covered" : ", not covered");
       }
     }
   };
@@ -566,7 +585,8 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     if (!opt.cutoff_fn) return;
     static const char* diag = std::getenv("MILP_CL_CUTOFF");  // diagnostics: a known cutoff (internal sense, no offset)
     const double co = diag ? std::min(std::atof(diag), opt.cutoff_fn()) : opt.cutoff_fn();
-    const double z = lp.objective(), slack = co - z;
+    const double z = lp.objective();
+    double slack = co - z;
     if (!is_finite(co) || !(slack >= 0.0)) return;
     bool unsafe = false;  // z is not confirmed by the LP's safe dual bound: z + d bounds nothing
     lp.safe_objective(opt.tol.dual_feas, &unsafe);
@@ -574,6 +594,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       log.log(2, "  reduced-cost fixing skipped: LP objective %.10g above its safe bound\n", p.display_sense * (z + p.offset));
       return;
     }
+    slack += lp.safe_carry();  // MILP_CUT_ROWTOL=128: z - D bounds the widened model (0 otherwise)
     rc_cutoff = std::min(rc_cutoff, co);
     for (Index j = 0; j < n; ++j) {
       if (!p.is_int[j]) continue;
@@ -714,14 +735,36 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     }
     return lp.iterations() - iters0 <= std::max<long long>(opt.cheap_work * init_iters, 20000);
   };
+  // CutLoopOptions::cheap_gap: true when the cheap rounds stop for their small gain against the gap to the cutoff.
+  // history[0] is the initial LP's bound, history[k] the bound after round k.
+  auto cheap_gap_stop = [&]() {
+    if (opt.cheap_gap <= 0.0 || !opt.cheap_gap_cutoff_fn) return false;
+    const size_t h = history.size(), w = static_cast<size_t>(opt.cheap_gap_rounds);
+    if (h <= w) return false;
+    const double co = opt.cheap_gap_cutoff_fn();
+    if (!is_finite(co)) return false;  // no incumbent: as before
+    const double gap = co - obj, gain = obj - history[h - 1 - w];
+    if (!(gap > 0.0) || gain >= opt.cheap_gap * gap) return false;
+    // Integral objective: a bound past the next integer is a whole step for the pruning tests (awhea: 451.8 -> 452.07
+    // with the optimum 453). Go on while the last rounds' gain would carry it there.
+    if (opt.cheap_gap_step && opt.obj_integral && std::ceil(obj - 1e-6) + 1e-6 - obj <= gain) return false;
+    log.log(2, "  cheap rounds: the last %d rounds gained %.4g of the gap %.4g to the cutoff (share %.3g < %.3g), no further round\n",
+            opt.cheap_gap_rounds, gain, gap, gain / gap, opt.cheap_gap);
+    return true;
+  };
   for (int round = 1; round <= std::max(opt.max_rounds, opt.max_rounds_cheap); ++round) {
     if (timer.elapsed() >= opt.time_limit) break;
     if ((opt.stop && opt.stop->load()) || interrupted()) break;
+    if (work::stop_reached()) {  // the deterministic root's work stop, or its tasks' (work::StopScope, T-0315)
+      log.log(2, "  work stop reached, no further round\n");
+      break;
+    }
     if (opt.gap_closed && opt.gap_closed(lp.objective())) {
       log.log(2, "  gap closed by the incumbent, no further round\n");
       break;
     }
     if (round > opt.max_rounds && !cheap()) break;
+    if (round > opt.max_rounds && cheap_gap_stop()) break;
     rc_fix();
     if (const int g = global_fix(); g == 2) {
       lp_optimal = false;
@@ -988,6 +1031,15 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     const Index first_new = lp.num_rows();
     const Basis basis_before = lp.get_basis();
     lp.add_rows(static_cast<Index>(cuts.size()), start, idx, val, lo, up);
+    // MILP_CUT_ROWTOL=64 (counting only): the rows carry their cuts' d_c (Cut::tol; 0 without the switch).
+    int round_carried = 0;
+    double round_max_carry = 0.0;
+    for (size_t k = 0; k < cuts.size(); ++k) {
+      if (!(cuts[k].tol > 0.0)) continue;
+      lp.set_row_carry(first_new + static_cast<Index>(k), cuts[k].tol);
+      ++round_carried;
+      round_max_carry = std::max(round_max_carry, cuts[k].tol);
+    }
     row_cuts.insert(row_cuts.end(), cuts.begin(), cuts.end());
     row_age.resize(row_cuts.size(), 0);
     if (trace) row_round.resize(row_cuts.size(), round);
@@ -1030,6 +1082,8 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       lp_optimal = false;
       // Valid cuts: the node is infeasible / cut off; keep the rows, B&B re-detects it.
       stats.cuts_added += static_cast<int>(cuts.size());
+      stats.cuts_carried += round_carried;
+      stats.max_carry = std::max(stats.max_carry, round_max_carry);
       record(cuts);
       stats.rounds = round;
       log.log(2, "  cut round %d: LP %s\n", round, to_string(st));
@@ -1061,6 +1115,8 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     }
     stats.rounds = round;
     stats.cuts_added += static_cast<int>(cuts.size());
+    stats.cuts_carried += round_carried;
+    stats.max_carry = std::max(stats.max_carry, round_max_carry);
     record(cuts);
     if (opt.on_lp) opt.on_lp(lp);
     obj = lp.objective();

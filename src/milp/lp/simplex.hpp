@@ -69,6 +69,9 @@ struct LpOptions {
   // stay: the root cut loop's re-solve after a round's cuts (cut_loop.cpp), a dive's steps (dive(), the sub-MIP's
   // fixing dive).
   bool farkas_tol_resolve = true;
+  // MILP_LP_REFINE's refinement of the basic values at the final optimality verdict (refine_primal) for this solve,
+  // also where the switch is off: the final polish's re-solve under MILP_FINAL_POLISH_REFINE (T-0174).
+  bool refine = false;
 };
 
 class DualSimplex {
@@ -217,13 +220,30 @@ class DualSimplex {
   // -inf unless |r_j| <= tau; such a r_j, and a dropped-side |y_i| <= tau (kept in r), count as zero
   // with |r_j| max(1, |x_j|) (|y_i| max(1, |a_i x|)) added to the error term: the bound is safe up to
   // dual infeasibilities of tau on unbounded variables, the LP's own dual tolerance.
+  // MILP_CUT_ROWTOL=128: with each tight carried row's side at b + d_c (see set_row_carry).
   double safe_bound(const std::vector<double>& y, double tau) const;
   // After an optimal solve: objective(), or safe_bound(row_duals(), tau) if that is lower by more than
   // 1e-6 relative (*below set; a dual infeasibility hidden by row scaling or the tolerances makes the
   // objective an invalid bound), or after a solve whose range repair was rejected (the objective was above
   // the safe bound on the displayed magnitude, which the 1e-6 relative to |c^T x| misses on a large
-  // objective constant). MILP_SAFE_BOUND=0: always objective().
+  // objective constant). MILP_SAFE_BOUND=0: always objective(). MILP_SAFE_HIDDEN (see there): also below when
+  // the charges hide certain wrong signs beyond the range repair's tolerance (the bound then less those charges).
+  // MILP_CUT_ROWTOL=128: *below and the choice keep the LP's own test (its bound without the carry); the value
+  // returned is then lowered by D (objective() - D rounded down, or the safe bound with the carry).
   double safe_objective(double tau, bool* below = nullptr) const;
+  // The parts of the last safe bound's Lagrangian (safe_objective, safe_bound, farkas_bound, safe_excess): its value
+  // before the error term (-inf after a -inf bound), and the part of the error term charged for dual infeasibilities
+  // within tau. Read only.
+  double safe_value() const { return sb_value_; }
+  double safe_charge() const { return sb_charge_; }
+  // The part of safe_charge() on nonbasic variables (structurals and logicals) whose r_j (y_i) has a sign that is
+  // certain, beyond the strict test's 1e-13 relative (set_safe_strict), on the side where their bound is infinite:
+  // the Lagrangian with these duals is -inf, and the charge, which equals the term dropped at the current value,
+  // hides how far they can move (MILP_SAFE_HIDDEN).
+  double safe_hidden() const { return sb_hidden_; }
+  // The last solve ended Optimal above what its duals prove and its range repair was rejected (safe_objective then
+  // gives the safe bound however close it is). Every solve resets it; save_state / restore_state do not carry it.
+  bool range_rejected() const { return range_rejected_; }
   static bool safe_bound_enabled();
   // The model's objective constant (the search's offset): the tests below measure objectives against their
   // displayed magnitude, max(1, |c^T x + offset|). Not reset by load(); copies keep it.
@@ -272,6 +292,36 @@ class DualSimplex {
   static int implied_range_mode();  // 0, 1 or 2 (the default)
   // Tests: 0 / 1 / 2 override the environment for the whole process, -1 returns to it.
   static void set_implied_range(int mode);
+  // MILP_LP_LOGICAL_RANGE (T-0357, off by default): MILP_LP_IMPLIED_RANGE's rule for the logicals. A row whose dual
+  // y_i is inside tau on the row's infinite side, its logical nonbasic, takes in the safe bound's Lagrangian (and the
+  // Farkas check) the term y_i times the side that the row's activity over the column bounds implies there (its
+  // least activity for y_i > 0, its largest for y_i < 0: logical_side, widened outward by its rounding errors), a
+  // proof, instead of the charge |y_i| max(1, |activity|), a tolerance; and move_range measures a nonbasic logical
+  // whose side it would move to is infinite up to that implied side. So safe_excess (the range repair's trigger and
+  // acceptance), safe_objective and the repair's pricing see the objective such a dual hides. Where the implied side
+  // is infinite (a column of the row unbounded on the side needed), the charge as before. Off: bit for bit as before.
+  // T-0357's case (T-0356, presolve fuzz near_parallel 2165003 #10659, c10659/partb.mps): with perturbation on, the
+  // dual simplex stopped 3.04 above the optimum -3.0972 with a G row (334.63 c7 + 0.0139 c6 >= 3.0997e10) at its
+  // lower side and y = -1.1e-8; the charge, 342.03, was exactly the safe bound's sum less the objective, so the
+  // excess read 0 and the repair stayed silent. The row's largest activity is 3.12774e10 (a range of 2.8e8), and
+  // |y| times that range is the gap.
+  static bool logical_range_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_logical_range(int mode);
+  // MILP_REPAIR_TINY_BLOCK (T-0380; on by default since T-0381, =0 switches it off): in the optimal range repair's
+  // primal clean-up only (primal_loop while tiny_block_ is set: not in proof repairs, not in any other
+  // primal_loop), an entry of the entering column at or below the ratio test's floor (0 < |alpha| <= 1e-9) blocks
+  // when the step (the entering variable's range or Harris's theta_max, the smaller) would push its basic variable
+  // past its bound by more than its tolerance (ptol ftol_j). The first such entry by its ratio with the tolerance
+  // leaves, at its exact ratio. Otherwise the ratio test is as before. Off: bit for bit as before.
+  // T-0376's case (scaled timewindow 2240003 #4507, wrong 552.878 for 545.169 since the MILP_AGG_PIVOT flip): the dual
+  // simplex stopped with t3's reduced cost -6e-8 inside the dual tolerance over its range of 2.7e8, 7.71 above the
+  // safe bound. The repair's clean-up entered t3; r4's logical had the entry -9.155e-10 and blocked 2795 units of t3
+  // before c1's bound, but under the floor it did not block, the step overshot r4 by 0.042 in row units, and the
+  // repair was rejected primal infeasible. With the rule, r4 leaves and the repair is accepted at the optimum.
+  static bool repair_tiny_block_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_repair_tiny_block(int mode);
   // MILP_LP_IMPLIED_PROP (T-0166, off by default): where no single row bounds a column's infinite side (implied_side
   // infinite), the bound that the rows imply together: bound propagation over all rows from the columns' and rows'
   // bounds (prop_side), each step widened outward by a bound on its rounding errors, so valid for every point of the
@@ -282,6 +332,23 @@ class DualSimplex {
   static bool implied_prop_enabled();
   // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
   static void set_implied_prop(int mode);
+  // MILP_SAFE_HIDDEN (T-0367; on by default since T-0381, =0 switches it off): where neither an implied bound
+  // (MILP_LP_IMPLIED_RANGE, one row) nor an implied side (MILP_LP_LOGICAL_RANGE) takes a nonbasic variable's term
+  // and its r_j (y_i) is inside tau with a certain sign on its infinite side, the charge |r_j| max(1, |x_j|, finite
+  // bounds) equals the term dropped at the current value, so safe_excess read 0 and the repair stayed silent however
+  // far the variable can move. With the switch (a) safe_excess adds those charges (safe_hidden: the variable moved
+  // by move_range's measure, as range_gain counts it), so the range repair fires on them and accepts only an LP
+  // without them beyond its tolerance; (b) safe_objective gives an LP whose hidden charges still exceed that
+  // tolerance (the repair did not run, was rejected, or left them) as below its objective, at the safe bound less
+  // those charges: the search's users of *below (reduced-cost fixing at the root, the nodes, the cut loop and the
+  // lurking bounds; the integral closure; strong branching's adoption) refuse it. Off: bit for bit as before.
+  // T-0367's case (presolve fuzz timewindow 3370002 #9892): the presolved root LP stopped at 431.2122666 (optimum
+  // 430.838) with c0 at its lower bound 1.55e9, no upper bound, r0 = -1.4e-8; c0's finite upper bound needs two
+  // rows (MILP_LP_IMPLIED_PROP finds it), the charge 21.86 hid the term, and root reduced-cost fixing then fixed a
+  // binary of the optimum to 0 (447.85).
+  static bool safe_hidden_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_safe_hidden(int mode);
   // MILP_LP_LAGR_RANGE (T-0180, on by default; 0 restores the shortcut as before): the objective cutoff's Lagrangian
   // (lagrangian_bound) charges a column with |d_j| < 1e-11 (|d_j| + e_j) max(1, |x_j|, its finite bounds), which
   // bounds d_j x_j only where the side d_j's sign points to is finite. With the switch, a column whose sign is
@@ -290,8 +357,15 @@ class DualSimplex {
   // activity), and the Lagrangian is -inf (no stop) where none does. T-0177's cases: a free column with
   // d_j = -1.6e-13 and 7.7e-12 at x_j = 0 that its rows put at 1e7..1e10 and -1e9: the charge hid 2e-3 and 7.7e-3,
   // the root closed at -9 over the optimum -10.
+  // =2 (T-0186, off by default): where no single row bounds that side (lagr_side infinite), and on a column with
+  // |d_j| >= 1e-11 (sign certain) whose bound on that side is infinite, the bound there that propagation over the
+  // rows and the objective row c^T x <= cutoff implies (cut_side). Valid for the cutoff test only: every point of the
+  // LP's feasible set with c^T x <= cutoff lies in the propagated box, so a Lagrangian over that box above the cutoff
+  // still proves that none exists. pk1: [0, inf) deviation columns bounded by x_k <= t (one row) and t <= cutoff (the
+  // objective); under =1 96361 of 117890 cutoff Lagrangians were -inf and its stops fell from 106951 to 21527.
   static bool lagr_range_enabled();
-  // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
+  static int lagr_range_mode();  // 0, 1 (the default) or 2
+  // Tests: 0 / 1 / 2 override the environment for the whole process, -1 returns to it.
   static void set_lagr_range(int mode);
   static constexpr double kRangeTol = 1e-6;
   // The default relative gap (SolverParams::mip_rel_gap, 1e-4) over the objective's tolerance: from there on
@@ -303,6 +377,58 @@ class DualSimplex {
   // bounds over the column box (the sign of y is not normalized). Returns
   // false if the last solve did not end with such a proof.
   bool farkas_proof(std::vector<double>& y) const;
+  // farkas_bound of the ray the last Infeasible result was verified with (MILP_FARKAS_CHECK).
+  double farkas_margin() const { return farkas_margin_; }
+  // The Lagrangian bound that confirmed the last CutoffReached (the stop needs it above the cutoff).
+  double cutoff_lagrangian() const { return cutoff_lagr_; }
+  // MILP_CUT_ROWTOL=64 (T-0258, counting only): per row, the relaxation d_c of its side that the cut in it would
+  // carry (Cut::tol, in the unscaled row's units; 0 for model rows and cuts from exact rows). Kept through
+  // add_rows (new rows 0 until set) and remove_rows; load clears it; empty unless a carry was set. Not used by
+  // any solve under 64 alone.
+  // MILP_CUT_ROWTOL=128 (T-0262, the lazy form; off by default, read when an LP gets its first carry): the cut
+  // stays tight in the LP and its carry is charged where a decision rests on the row. The safe bound and the
+  // Farkas check (lagrangian_safe) and the cutoff stop's Lagrangian (lagrangian_bound) take each carried row's side
+  // at b + d_c: they drop by D = sum |y_c| d_c (bounded above for its rounding). Where a certificate holds only
+  // without D (a cutoff stop, a ray), solve() widens the carried rows' sides by their carries (widen_carried_rows)
+  // and continues the dual simplex from the basis it has, then decides on that LP: what MILP_CUT_ROWTOL=1's LP would
+  // have had for those rows. The rows stay widened until tighten_carried_rows (the search: each node's start) or
+  // set_row_bounds on the row. A widened row carries nothing more (lazy_carry 0; row_carry keeps its d_c).
+  void set_row_carry(Index i, double d);
+  double row_carry(Index i) const { return i < static_cast<Index>(carry_.size()) ? std::abs(carry_[i]) : 0.0; }
+  bool has_carry() const { return !carry_.empty(); }
+  Index carried_rows() const;  // rows with a carry > 0
+  bool carry_lazy() const { return carry_lazy_; }
+  // The carry still charged on row i: its d_c while its sides are tight under the lazy form, else 0.
+  double lazy_carry(Index i) const {
+    return carry_lazy_ && i < static_cast<Index>(carry_.size()) && carry_[i] > 0.0 ? carry_[i] : 0.0;
+  }
+  // Row i's activity sides as the implied bounds (row_side, lagr_side, prop_rounds, so build_prop and
+  // build_cut_prop) take them, scaled: [-ub_[n_ + i], -lb_[n_ + i]]. MILP_CUT_ROWTOL=128: a tight carried row's
+  // finite sides moved out by its carry (d_c rscale_i, rounded outward), so that a bound derived from a cut holds for
+  // the model with the cut at b + d_c, as the safe bound's own terms do; the logical's bounds otherwise.
+  double side_hi(Index i) const;  // the upper side, -lb_[n_ + i]
+  double side_lo(Index i) const;  // the lower side, -ub_[n_ + i]
+  // Widens every tight carried row (lazy form only): each finite side moves out by its carry (rounded outward).
+  // Returns the number of rows widened. Between solves only.
+  Index widen_carried_rows();
+  // Restores the tight sides of the widened rows (the sides they had when widened).
+  void tighten_carried_rows();
+  bool carry_widened() const { return carry_wide_; }
+  // After safe_objective under the lazy form: the upper bound on D it subtracted (0: none), and the bound it would
+  // have returned without it (the LP's own: objective() where its safe bound confirms it, else that safe bound).
+  double safe_carry() const { return safe_carry_; }
+  double safe_uncarried() const { return safe_unc_; }
+  // D = sum_i |y_i| carry_i for unscaled row multipliers y (row_duals, farkas_proof): how much lower the
+  // Lagrangian of y is with each carried row's side widened by its carry.
+  double carried_charge(const std::vector<double>& y) const;
+  // A debug diagnostic (MILP_CUT_ROWTOL=64 with a debug solution): for a point x (size num_cols) and unscaled row
+  // multipliers y with d = c - A^T y, the terms of c x - Lagrangian(y) = sum_i y_i (a_i x - side_i) + sum_j d_j
+  // (x_j - bound_j) that are below 0, as positive sums: out[0] rows before first_cut, out[1] later rows without a
+  // carry, out[2] carried rows beyond their carry, out[3] carried rows within it, out[4] columns. The terms whose
+  // side is infinite (y_i or d_j of the wrong sign, within the dual tolerance): out[5] sum y_i a_i x over such rows,
+  // out[6] sum d_j x_j over such columns; out[7] the Lagrangian's finite part (sum y_i side_i + d_j bound_j over
+  // the rest), out[8] c x with the LP's costs: c x = out[7] + (the terms) exactly up to rounding. Rounded to nearest.
+  void wrong_side(const std::vector<double>& x, const std::vector<double>& y, Index first_cut, double out[9]) const;
   // safe_bound(y, tau) with zero costs: a lower bound on 0 over the LP's feasible set, so > 0 proves the LP
   // infeasible (Neumaier and Shcherbina's certificate for a ray y: the rows' sides y_i b_i minus the largest
   // (A^T y)^T x over the column box, with the same rounding error terms).
@@ -397,6 +523,11 @@ class DualSimplex {
     // Objective cutoff tests of the dual phase 2: solves stopped at the cutoff and their iterations, Lagrangian
     // bounds computed by the test and those at or below the cutoff (no stop).
     long long cutoff_stops = 0, cutoff_stop_iterations = 0, cutoff_bounds = 0, cutoff_bounds_failed = 0;
+    // Their time (ns, T-0261): all Lagrangian bounds of the test, those at or below the cutoff; the Farkas proofs'
+    // verification and the solves again after a refactorization (verify_infeasible); the re-solves within
+    // tolerance (MILP_FARKAS_TOL=2), and of that their copy and restore of the solver.
+    long long cutoff_bound_ns = 0, cutoff_failed_ns = 0, farkas_ns = 0, farkas_retry_ns = 0;
+    long long farkas_tol_ns = 0, farkas_tol_copy_ns = 0;
     // MILP_LP_RANGE_REPAIR: optimal solves checked against their safe bound (range_gain past the cheap test),
     // those above it (repair started), those repaired, and the pivots of all repairs; unverified infeasibility
     // proofs re-solved, those that ended Optimal, their pivots.
@@ -410,17 +541,32 @@ class DualSimplex {
     // the clean-up's pivots on an entry below the ratio test's floor that an implied bound let block (after an
     // Unbounded verdict in optimal repairs; =2 also implied_block_ in proof repairs).
     long long implied_bounds = 0, implied_terms = 0, implied_pivots = 0;
+    // MILP_LP_LOGICAL_RANGE: Lagrangians (lagrangian_safe calls) with a row term taken at an implied side, such terms.
+    long long logical_bounds = 0, logical_terms = 0;
+    // MILP_REPAIR_TINY_BLOCK: the clean-up's pivots on an entry at or below the floor that the rule let block, the
+    // optimal repairs with at least one such pivot, and those of them accepted.
+    long long tiny_blocks = 0, tiny_repairs = 0, tiny_repaired = 0;
     // MILP_LP_IMPLIED_PROP: bound propagations run (one per state of the bounds and rows that needed one), their
     // rounds, and the finite bounds they gave where no single row bounds the column (implied_side's calls).
     long long prop_builds = 0, prop_rounds = 0, prop_bounds = 0;
+    // MILP_SAFE_HIDDEN: range repairs that fired only by the hidden charges (optimal solves), safe_objective calls
+    // that gave an LP as below its objective for them.
+    long long hidden_fired = 0, hidden_below = 0;
     // MILP_LP_LAGR_RANGE: the cutoff Lagrangians' terms taken at an implied bound, and those Lagrangians made -inf
     // because a column needed one and its rows imply none.
     long long lagr_terms = 0, lagr_none = 0;
+    // MILP_LP_LAGR_RANGE=2: of those terms, the ones at a bound propagated with the objective row (cut_side); the
+    // propagations run (build_cut_prop) and their rounds.
+    long long lagr_cut_terms = 0, lagr_cut_builds = 0, lagr_cut_rounds = 0;
     // MILP_LP_CYCLE_EXIT: dual loops stopped because they came back to a state they had been in (cycle_exit_enabled).
     long long cycle_exits = 0;
     // MILP_LP_REFINE: optimal verdicts whose basic values were checked, those refined, and of those the ones whose
     // refined values left a bound (the dual simplex went on from them).
     long long refine_checked = 0, refine_applied = 0, refine_infeasible = 0;
+    // MILP_CUT_ROWTOL=128 (the lazy form): cutoff stops that held only without the carry and rays that proved the
+    // LP infeasible only without it (both: the carried rows widened and the dual simplex went on), the rows widened
+    // by them and by the callers (widen_carried_rows), and the iterations after those widenings in solve().
+    long long carry_stops = 0, carry_rays = 0, carry_rows = 0, carry_iterations = 0;
   };
   // MILP_LP_CYCLE_EXIT (1, the default since T-0191; =0 restores the loop as before). A dual loop that comes back,
   // bit for bit, to the state it had after an earlier refactorization of its own (the basis, the statuses, the primal and dual
@@ -444,8 +590,9 @@ class DualSimplex {
   static bool cycle_exit_enabled();
   // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
   static void set_cycle_exit(int mode);
-  // MILP_LP_REFINE (T-0206; off by default, 0 is the solver as before): at the final optimality verdict of a solve,
-  // after the existing residual test (primal_residuals_small, relative to each row's terms), one step of iterative
+  // MILP_LP_REFINE (T-0206; 1, the default since T-0214; =0 restores the solver as before): at the final optimality
+  // verdict of a solve, after the existing residual test (primal_residuals_small, relative to each row's terms), one
+  // step of iterative
   // refinement of the basic values: the residual of [A I] x = 0 per row computed exactly (fma products, error-free
   // sums), dx_B = B^-1 r on the current factorization, and x_B += dx_B when that lowers the objective by more than
   // kRefineTol relative (c_B^T dx_B = -y^T r: the objective error the values carry). A refined point that leaves a
@@ -528,7 +675,11 @@ class DualSimplex {
   // bound (-1).
   LpStatus infeasible(bool phase1, double sign);
   LpStatus verify_infeasible(const LpOptions& opt);  // farkas_bound check of an Infeasible result, one retry
-  bool farkas_verified() const;  // sets farkas_margin_
+  bool farkas_verified() const;  // sets farkas_margin_ (and farkas_unc_)
+  // MILP_CUT_ROWTOL=128: the last ray checked proves the LP infeasible at the carried rows' tight sides but not at
+  // b + d_c: the rows are widened and the dual simplex goes on (then verify_infeasible again on a new ray).
+  bool carry_ray_widens() const { return carry_lazy_ && farkas_unc_ > 0.0 && !(farkas_margin_ > 0.0); }
+  LpStatus carry_widen_ray(const LpOptions& opt);
   // A verified ray (MILP_FARKAS_TOL set): counts it, and those within the tolerance (farkas_tol_mode); with 2
   // re-solves those.
   LpStatus farkas_tol_verdict(const LpOptions& opt);
@@ -559,7 +710,13 @@ class DualSimplex {
   bool has_ray_ = false;
   // safe_bound / farkas_bound: the Lagrangian with the LP's costs or with zero costs; strict: safe_strict_'s
   // tests (safe_excess measures without them).
-  double lagrangian_safe(const std::vector<double>& y, double tau, bool with_cost, bool strict) const;
+  // MILP_CUT_ROWTOL=128: bound - D rounded down, D (*d_up) bounding from above the exact sum of terms products
+  // |y| d_c whose rounded sum is sum.
+  static double carried_down(double bound, double sum, long long terms, double* d_up);
+  static double down_by(double a, double d);  // at or below a - d
+  // carry (MILP_CUT_ROWTOL=128): each tight carried row's side at b + d_c; sb_unc_ gets the bound without that.
+  double lagrangian_safe(const std::vector<double>& y, double tau, bool with_cost, bool strict,
+                         bool carry = false) const;
   // MILP_LP_RANGE_REPAIR (range_repair_enabled): solve()'s repair of an Optimal result above its safe bound
   // or of an unverified infeasibility proof; returns the solve's status (st if not repaired, state restored).
   LpStatus range_repair(const LpOptions& opt, LpStatus st);
@@ -576,7 +733,8 @@ class DualSimplex {
   // The distance a nonbasic variable can move for the repair's pricing: u - l if boxed, else as the safe
   // bound's charge, max(1, |x|, |l|, |u|) over the finite ones. MILP_LP_IMPLIED_RANGE: a nonbasic structural whose
   // side it would move to (by its status, a free one by the sign of d_j) is infinite: the distance from x_j to the
-  // implied bound there (implied_side), where one is finite.
+  // implied bound there (implied_side), where one is finite. MILP_LP_LOGICAL_RANGE: the same for a nonbasic logical,
+  // up to its row's implied side (logical_side).
   double move_range(Index j) const;
   // MILP_LP_IMPLIED_RANGE: the bound on structural j's upper (up) or lower side that one of its rows implies from the
   // other columns' true bounds and the row's sides (a x_j <= side - the others' least activity, or >= side - their
@@ -587,6 +745,11 @@ class DualSimplex {
   double implied_side(Index j, bool up) const;
   // The one-row bound alone (implied_side without MILP_LP_IMPLIED_PROP).
   double row_side(Index j, bool up) const;
+  // MILP_LP_LOGICAL_RANGE: the bound on row i's logical s_i = -(row i's activity) (scaled, as lb_[n_ + i]) on its
+  // upper (up: -(the least activity)) or lower side (-(the largest)) over the columns' true bounds, widened outward by
+  // a bound on the rounding errors of the sum (as lagr_side's for a logical, computed here without its cache). +-inf
+  // if a column of the row is unbounded on the side needed. Costs the row's length.
+  double logical_side(Index i, bool up) const;
   // MILP_LP_IMPLIED_PROP: the bound on structural j's upper (up) or lower side that bound propagation over all rows
   // implies (build_prop), +-inf if none. The propagation runs at the first call after the bounds or the rows changed
   // (prop_ok_ false: load, set_col_bounds, set_row_bounds, add_rows, remove_rows, farkas_tol_resolve), and costs
@@ -599,6 +762,10 @@ class DualSimplex {
   // bound on the rounding errors of the sum, the subtractions and the quotient: a bound valid for every point of the
   // LP's feasible set makes the next one valid too.
   void build_prop() const;
+  // build_prop's rounds on the bounds L and U (structurals; entries past n_ are not read): over all rows and then,
+  // when on > 0, the row sum_k ov[k] x_{oi[k]} <= ohi, in each round. Returns the number of rounds run.
+  int prop_rounds(std::vector<double>& L, std::vector<double>& U, const Index* oi, const double* ov, Index on,
+                  double ohi) const;
   static constexpr int kPropRounds = 10;
   static constexpr double kPropGain = 1e-3;
   mutable std::vector<double> prop_lb_, prop_ub_;  // build_prop's bounds on the structurals
@@ -611,6 +778,20 @@ class DualSimplex {
   bool lr_built_ = false;
   std::vector<double> lr_lo_, lr_hi_, lr_alo_, lr_ahi_;
   std::vector<int> lr_nlo_, lr_nhi_, lr_k_;
+  // MILP_LP_LAGR_RANGE=2: the bound on column j's (a structural's or a logical's) upper (up) or lower side in
+  // build_cut_prop's box for that cutoff, +-inf if none. Valid only for the points with c^T x <= cutoff.
+  double cut_side(Index j, bool up, double cutoff);
+  // The box that bound propagation over the rows and the objective row sum_j c_j x_j <= cutoff gives (prop_rounds
+  // from the true bounds), and each logical's bounds from its row's least and largest activity over it (widened by
+  // their rounding errors, as lagr_side's). Every point of the LP's feasible set with c^T x <= cutoff lies in it. It
+  // runs at the first call after the bounds or the rows changed (cp_ok_ false where prop_ok_ is) or for another
+  // cutoff; the calls after it read its result.
+  void build_cut_prop(double cutoff);
+  std::vector<double> cp_lb_, cp_ub_;  // n_ + m_
+  std::vector<Index> cp_oi_;           // the objective row: the structurals with c_j != 0, and c_j
+  std::vector<double> cp_ov_;
+  bool cp_ok_ = false;
+  double cp_cutoff_ = 0.0;
   // MILP_LP_IMPLIED_RANGE, the range repair's clean-up: its Unbounded along a structural whose implied side in that
   // direction is finite is no ray (an entry below primal_loop's 1e-9 holds the row that implies the bound). Then
   // the next ratio test of that column in that direction (one-shot) lets entries of any size block, and the clean-up
@@ -624,6 +805,11 @@ class DualSimplex {
   // t2 by 1.3e8 past an entry of 1.4e-10, a primal infeasible end). Harris' first pass still keeps an entry whose
   // ratio, with the tolerance, is beyond the step from blocking.
   bool implied_block_ = false;
+  // MILP_REPAIR_TINY_BLOCK, set during an optimal range repair's clean-up (primal_loop, with its implied retries)
+  // only: primal_loop's ratio test lets an entry at or below its floor block where the step would push its variable
+  // past its bound by more than its tolerance (repair_tiny_block_enabled). tiny_blocked_ counts those pivots.
+  bool tiny_block_ = false;
+  long long tiny_blocked_ = 0;
   // A structural q entering in direction dir (> 0: up) whose side that way is infinite and its implied side
   // (implied_side) finite.
   bool implied_entering(Index q, double dir) const;
@@ -655,7 +841,7 @@ class DualSimplex {
   std::vector<char> p2_p1_;  // primal phase 1: 1 a basic variable below its lower bound, 2 above its upper bound
   std::vector<Index> p2_moved_;
   bool limits_hit(const LpOptions& opt, LpStatus* st) const;
-  double lagrangian_bound();
+  double lagrangian_bound(double cutoff);
   // dual_loop's cycle test (cycle_exit_enabled): the loop's state at a sample (after a refactorization of its own,
   // the infeasibility list rebuilt), and Brent's cycle finding over the samples of one call.
   struct CycleState {
@@ -724,11 +910,20 @@ class DualSimplex {
   bool cutoff_inc_ = cutoff_inc_default();
   bool cut_obj_ok_ = false, cut_failed_ = false;
   double cut_obj_ = 0.0;
-  LpStatus cutoff_stop();  // counts the stop
+  LpStatus cutoff_stop(double lagrangian);  // counts the stop; keeps the Lagrangian bound that confirmed it
+  double cutoff_lagr_ = -kInf;              // cutoff_lagrangian()
+  std::vector<double> carry_;               // set_row_carry (empty: none); < 0: the row is widened (lazy form)
+  // MILP_CUT_ROWTOL=128: the lazy form (read at the first carry); some row widened; the widened rows' tight
+  // logical bounds (lb_, ub_ when widened; sized on the first widening); a cutoff stop that held only without the
+  // carry (solve() widens and goes on); lagrangian_bound's value without the carry (-inf: no carry charged).
+  bool carry_lazy_ = false, carry_wide_ = false, carry_stop_ = false;
+  std::vector<std::pair<double, double>> wide_;
+  double lagr_unc_ = -kInf;
   std::vector<double> pert_col_;  // MILP_LP_PERTURB_COLSCALE: per-column magnitude factor (empty: 1)
   void compute_pert_scale();  // from the costs and bounds at load (row and bound changes keep it)
   void column(Index j, HVector& v) const;  // a_j scattered into v (row space)
-  void unit_btran(Index r);                // rho_ = row r of B^{-1}
+  // rho_ = row r of B^{-1}; keep_row_eta: for the update of position r (LuFactor::eta_from_btran, the dual loop)
+  void unit_btran(Index r, bool keep_row_eta = false);
   // MILP_DEBUG_DSE_NEW (off): the new rows' weights by the joint btran (LuFactor::btran_unit_weights) and by one
   // unit_btran per row, every weight, result and the last rho_ compared bit for bit; aborts at the first difference.
   static bool dse_new_check();
@@ -822,8 +1017,12 @@ class DualSimplex {
   mutable std::vector<int> sb_cnt_;
   // lagrangian_safe's last Lagrangian before its error term, the part of that term charged for dual
   // infeasibilities within tau, and the rest (its bound on the rounding errors); sb_value_ is -inf (sb_round_
-  // inf) after a -inf bound.
-  mutable double sb_value_ = 0.0, sb_charge_ = 0.0, sb_round_ = 0.0;
+  // inf) after a -inf bound; sb_hidden_: the part of the charge on nonbasic variables whose sign is certain
+  // (MILP_SAFE_HIDDEN; 0 after a -inf bound).
+  mutable double sb_value_ = 0.0, sb_charge_ = 0.0, sb_round_ = 0.0, sb_hidden_ = 0.0;
+  // MILP_CUT_ROWTOL=128: lagrangian_safe's last bound without the carry and the upper bound on D it subtracted;
+  // safe_objective's (safe_carry, safe_uncarried).
+  mutable double sb_unc_ = -kInf, sb_carry_ = 0.0, safe_carry_ = 0.0, safe_unc_ = -kInf;
   double obj_offset_ = 0.0;  // set_objective_offset
   bool range_rejected_ = false;  // the last solve: Optimal above its safe bound, the range repair rejected
   uint64_t range_reject_sig_ = 0;  // range_signature of the last rejected attempt (MILP_LP_RANGE_REPAIR=2)
@@ -847,6 +1046,7 @@ class DualSimplex {
   double farkas_sign_ = 1.0;    // see infeasible()
   bool has_farkas_ = false;
   mutable double farkas_margin_ = 0.0;  // farkas_bound of the last ray farkas_verified checked
+  mutable double farkas_unc_ = -kInf;   // MILP_CUT_ROWTOL=128: that margin without the carry (-inf: none charged)
   bool farkas_tol_within_ = false;      // farkas_within_tol()
   std::vector<char> int_cols_;          // set_integer_columns
   bool int_col(Index j) const { return j < n_ && j < static_cast<Index>(int_cols_.size()) && int_cols_[j]; }

@@ -33,6 +33,7 @@ class CoverSeparator : public Separator {
   void separate_side(const SepaContext& ctx, Index row, double sign, std::vector<Cut>& out);
   std::vector<Item> items_;
   bool rowtol_ = false;  // MILP_CUT_ROWTOL's cover part, read once per call
+  bool carry_ = false;   // MILP_CUT_ROWTOL=64 (counting only), read once per call
 };
 
 bool is_binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; }
@@ -41,6 +42,7 @@ void CoverSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   const MipProblem& p = ctx.p;
   const SparseMatrix& R = ctx.lp.scaled_row_matrix();  // the pattern only
   rowtol_ = (cut_row_tol() & kRowTolCover) != 0;
+  carry_ = cut_row_carry();
   for (Index i = 0; i < ctx.num_problem_rows; ++i) {
     // Need at least two binaries, one of them fractional.
     Index nbin = 0;
@@ -66,6 +68,10 @@ void CoverSeparator::separate_side(const SepaContext& ctx, Index row, double sig
   // capacity is b + kCutRowTol there. The cover then needs an excess above eps + kCutRowTol, and the lifting's
   // slack eps / (|C| + 1) per item keeps the cut valid at that capacity.
   if (rowtol_ && !cut_row_exact(p, ctx.lp, row)) b += kCutRowTol;
+  // MILP_CUT_ROWTOL=64 (counting only): the cut is built at b as without the switch; it holds at b + T as well
+  // when its cover's excess is above eps + T there (the lifting's slack is no larger than at b + T), and only up
+  // to the trivial sum of its coefficients otherwise.
+  const double carry_t = carry_ && !cut_row_exact(p, ctx.lp, row) ? kCutRowTol : 0.0;
   items_.clear();
   for (Index k = R.begin(row); k < R.end(row); ++k) {
     const Index j = R.index[k];
@@ -133,6 +139,11 @@ void CoverSeparator::separate_side(const SepaContext& ctx, Index row, double sig
   Cut c;
   c.origin = "cover";
   c.rhs = csize - 1.0;
+  if (carry_t > 0.0 && !(w - (b + carry_t) > 1e-9 * std::max(1.0, std::abs(b + carry_t)))) {
+    double sum_coef = 0.0;
+    for (double v : coef) sum_coef += v;
+    c.tol = std::max(0.0, sum_coef - c.rhs);  // in z space (the complements shift both sides alike)
+  }
   for (size_t k = 0; k < items_.size(); ++k) {
     if (coef[k] == 0.0) continue;
     if (items_[k].comp) {  // coef * (1 - x)

@@ -11,9 +11,11 @@
 
 #include "milp/core/model.hpp"
 #include "milp/cuts/cut.hpp"
+#include "milp/io/lp_reader.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/presolve/presolve.hpp"
+#include "milp/search/branch_and_bound.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
@@ -702,12 +704,13 @@ TEST(regression_t0191_dual_loop_cycle) {
 // LP after it was infeasible and the answer INFEASIBLE (or -1, suboptimal) in most arms. With the switch on the
 // cuts are relaxed by the rows' tolerances and beta's rounding: the optimum, with and without presolve, 1 and 2
 // threads, opportunistic and deterministic.
-TEST(regression_t0157_cuts_keep_tolerance_points) {
+namespace {
+void t0157_cases(const char* rowtol) {
   struct Case {
     const char* file;
     double opt;
   };
-  milp_test::ScopedEnv env("MILP_CUT_ROWTOL", "1");
+  milp_test::ScopedEnv env("MILP_CUT_ROWTOL", rowtol);
   for (const Case& c : {Case{"t0157_zerohalf_case9392.mps", -1.00235307051}, Case{"t0157_zerohalf_case2509.mps", -1.00617973609},
                         Case{"t0157_zerohalf_case4907.mps", -1.0}, Case{"t0157_zerohalf_case6858.mps", -1.00200206134}}) {
     const Model m = read_regression(c.file);
@@ -724,14 +727,21 @@ TEST(regression_t0157_cuts_keep_tolerance_points) {
           const SolveResult r = solve(m, params);
           const bool ok = r.status == Status::Optimal && std::abs(r.objective - c.opt) <= 2e-6 * std::abs(c.opt);
           if (!CHECK(ok)) {
-            std::printf("  %s, presolve %d, %d threads, deterministic %d: %s %.10g\n", c.file, presolve, threads, det,
-                        to_string(r.status), r.objective);
+            std::printf("  MILP_CUT_ROWTOL=%s: %s, presolve %d, %d threads, deterministic %d: %s %.10g\n", rowtol,
+                        c.file, presolve, threads, det, to_string(r.status), r.objective);
           }
         }
       }
     }
   }
 }
+}  // namespace
+
+TEST(regression_t0157_cuts_keep_tolerance_points) { t0157_cases("1"); }
+
+// T-0262: the same under the lazy form (MILP_CUT_ROWTOL=128): the cuts stay tight in the LP, the LP that proves the
+// node infeasible only at their tight sides is solved again at b + d_c, and its point is the optimum.
+TEST(regression_t0157_cuts_keep_tolerance_points_lazy) { t0157_cases("128"); }
 
 // T-0110's search fuzz, conflict family seed 1110001 #10458 (T-0147): a free f (cost 2e-7) only in
 // -2e9 y0 + 5.79e8 y3 + 0.534 f = 20655 over binaries, so the binaries bound f. A primal ratio test found no row to
@@ -766,7 +776,15 @@ TEST(regression_t0147_ray_entry_holding_its_row) {
       }
     }
   }
+  // MILP_ROOT_UNBD_FEAS (T-0170, on by default since T-0230; read once per process, so =0 only from outside): the
+  // root looks for a feasible point before answering, and UNBOUNDED is the only right status in both modes.
+  // MILP_TEST_UNBD_REPEAT=n: the unbounded solves n times (the count of T-0170: 360 loaded solves).
+  const char* feas_env = std::getenv("MILP_ROOT_UNBD_FEAS");
+  const bool strict = feas_env == nullptr || *feas_env == '\0' || std::atof(feas_env) > 0;
+  const char* rep_env = std::getenv("MILP_TEST_UNBD_REPEAT");
+  const int repeat = rep_env != nullptr ? std::max(1, std::atoi(rep_env)) : 1;
   const Model u = read_regression("t0147_conflict10458_unbounded.mps");
+  for (int rep = 0; rep < repeat; ++rep)
   for (int presolve = 0; presolve < 2; ++presolve) {
     for (int det = 0; det < 2; ++det) {
       SolverParams params;
@@ -777,7 +795,7 @@ TEST(regression_t0147_ray_entry_holding_its_row) {
       params.time_limit = 60.0;
       params.mem_limit_mb = milp_test::kTestMemLimitMb;
       const SolveResult r = solve(u, params);
-      const bool ok = r.status == Status::Unbounded || (!det && r.status == Status::InfeasibleOrUnbounded);
+      const bool ok = r.status == Status::Unbounded || (!det && !strict && r.status == Status::InfeasibleOrUnbounded);
       if (!CHECK(ok)) {
         std::printf("  unbounded, presolve %d, deterministic %d: status %d\n", presolve, det, static_cast<int>(r.status));
       }
@@ -821,7 +839,9 @@ TEST(regression_t0147_timewindow_ray_blocked_by_binary) {
 // presolved search refuses a point better than its answer that holds the model with its integers rounded; sparsify
 // 10252: it ends with no solution after refusing points. Exact optima (exact enumeration) 22, -23.5, 10 (MAX) and -18.
 // With and without presolve, 1 and 2 threads, opportunistic and deterministic, no limit: the re-solve, which now
-// starts from the presolved search's point and counts its nodes, still ends at the optimum.
+// starts from the presolved search's point and counts its nodes, still ends at the optimum. Threshold pivoting (on by
+// default since T-0252) keeps the optimum of implint 5104 and sparsify 10252 in the presolved model, so the presolved
+// solves also run with MILP_AGG_PIVOT=0, which keeps the re-solve path for all four.
 TEST(regression_t0162_resolve_optimum) {
   struct Case {
     const char* file;
@@ -833,7 +853,8 @@ TEST(regression_t0162_resolve_optimum) {
                         {"t0162_sparsify10252.mps", -18.0}};
   for (const Case& c : cases) {
     const Model m = read_regression(c.file);
-    for (int presolve = 0; presolve < 2; ++presolve) {
+    for (int presolve = 0; presolve < 3; ++presolve) {  // 2: presolve with MILP_AGG_PIVOT=0
+      milp_test::ScopedEnv pivot("MILP_AGG_PIVOT", presolve == 2 ? "0" : nullptr);
       for (int threads = 1; threads <= 2; ++threads) {
         for (int det = 0; det < 2; ++det) {
           SolverParams params;
@@ -859,12 +880,16 @@ TEST(regression_t0162_resolve_optimum) {
 // answer is dropped and the model solved again without presolve. MILP_DEBUG_RESOLVE_WAIT makes the solve wait past
 // the time limit before that re-solve (the presolved search takes 2 ms). The answer is the presolved search's point,
 // 8, with TIME_LIMIT. Before, the re-solve started from the user's start only and the solve ended TIME_LIMIT with no
-// solution. 1 and 2 threads, opportunistic and deterministic.
+// solution. 1 and 2 threads, opportunistic and deterministic. Threshold pivoting (on by default since T-0252) keeps
+// the optimum in the presolved model, and MILP_INT_SLACK_ORIG (on by default since T-0253) takes the refused optimum
+// (its rounded integers hold the original rows), so either one leaves no re-solve: the case runs with both off.
 TEST(regression_t0162_resolve_after_time_limit_keeps_point) {
   const double limit = milp_test::kSanitized ? 1.0 : 0.2;
   char wait[32];
   std::snprintf(wait, sizeof wait, "%g", limit + 0.05);
   milp_test::ScopedEnv env("MILP_DEBUG_RESOLVE_WAIT", wait);
+  milp_test::ScopedEnv pivot("MILP_AGG_PIVOT", "0");
+  milp_test::ScopedEnv orig("MILP_INT_SLACK_ORIG", "0");
   const Model m = read_regression("t0162_implint5104.mps");
   for (int threads = 1; threads <= 2; ++threads) {
     for (int det = 0; det < 2; ++det) {
@@ -888,7 +913,12 @@ TEST(regression_t0162_resolve_after_time_limit_keeps_point) {
 // answer is dropped. Nothing is left of the limit for the re-solve: NODE_LIMIT, with no more nodes reported than the
 // limit. Before, the re-solve had a node limit of its own (the user's limit counted twice), ended OPTIMAL -18, and
 // reported its own nodes only. 1 thread (2 threads may stop a node past the limit), opportunistic and deterministic.
+// Threshold pivoting (on by default since T-0252) keeps the optimum in the presolved model, so nothing is refused,
+// and MILP_INT_SLACK_ORIG (on by default since T-0253) takes the refused points whose rounded integers hold the
+// original rows, so the answer is kept: the case runs with both off.
 TEST(regression_t0162_resolve_shares_node_limit) {
+  milp_test::ScopedEnv pivot("MILP_AGG_PIVOT", "0");
+  milp_test::ScopedEnv orig("MILP_INT_SLACK_ORIG", "0");
   const Model m = read_regression("t0162_sparsify10252.mps");
   for (long long limit = 2; limit <= 3; ++limit) {
     for (int det = 0; det < 2; ++det) {
@@ -935,4 +965,544 @@ TEST(regression_t0162_resolve_keeps_polished_answer) {
       }
     }
   }
+}
+
+// T-0197 / T-0211 (MILP_INT_CLOSE rule 2): t0162_tight_row683 with MILP_IMPLBD_MARGIN=1. The margin keeps the
+// tolerance point -235.1752 at the root, and a node whose fresh LP optimum is the incumbent -235.0705033 has a safe
+// bound 0.14 lower by its rounding term alone (charge 0); without the switch that node went to the domain split of a
+// general integer with cost 6.8e-9 (TIME_LIMIT at 60 s, ~1e6 nodes per 10 s), with it the node closes as pruned:
+// OPTIMAL -235.0537583 in 4 nodes. 1 and 2 threads, opportunistic and deterministic.
+TEST(regression_t0211_int_close_safe_bound_rounding) {
+  const Model m = read_regression("t0162_tight_row683.mps");
+  const milp_test::ScopedEnv on("MILP_INT_CLOSE", nullptr);  // the default (on since T-0286)
+  set_implbd_margin(1);
+  for (int threads = 1; threads <= 2; ++threads) {
+    for (int det = 0; det < 2; ++det) {
+      SolverParams params;
+      params.verbosity = 0;
+      params.threads = threads;
+      params.deterministic = det != 0;
+      params.mip_rel_gap = 0.0;
+      params.mip_abs_gap = 1e-9;
+      params.time_limit = 10.0;
+      params.mem_limit_mb = milp_test::kTestMemLimitMb;
+      const SolveResult r = solve(m, params);
+      // "Under 1 s" as a node count (a time would not hold under the sanitizers): 3-4 nodes, against ~1e5 a second
+      // without the switch.
+      if (!CHECK(r.status == Status::Optimal) || !CHECK(r.has_solution) || !CHECK(r.objective >= -235.0555) ||
+          !CHECK(r.objective <= -235.053) || !CHECK(r.stats.nodes <= 100)) {
+        std::printf("  %d threads, deterministic %d: status %d, solution %d, %.10g, %lld nodes\n", threads, det,
+                    static_cast<int>(r.status), r.has_solution ? 1 : 0, r.objective, r.stats.nodes);
+      }
+    }
+  }
+  set_implbd_margin(-1);
+}
+
+// T-0197 / T-0211 (MILP_INT_CLOSE rule 1): scaled tight_row seed 1970001 case 506 (the scaled model). An offset of
+// -9.3e13 cancels c^T x down to 5979.6; the node LP's point is integral and exactly feasible, yet its objective by
+// the model (5979.640625) is one ulp of c^T x above the LP's (5979.625), more than 1e-6 of the displayed value, so
+// it was not "attained" and the search bisected a general integer of cost 7.9e-9 (NODE_LIMIT at the fuzz's 20000
+// nodes, with and without presolve). With the switch the difference is within the two sums' rounding: OPTIMAL at the
+// root. 1 and 2 threads, opportunistic and deterministic, without and with presolve.
+TEST(regression_t0211_int_close_objective_rounding) {
+  const Model m = read_regression("t0211_tight_row506.mps");
+  const milp_test::ScopedEnv on("MILP_INT_CLOSE", nullptr);  // the default (on since T-0286)
+  for (int presolve = 0; presolve < 2; ++presolve) {
+    for (int threads = 1; threads <= 2; ++threads) {
+      for (int det = 0; det < 2; ++det) {
+        SolverParams params;
+        params.verbosity = 0;
+        params.threads = threads;
+        params.deterministic = det != 0;
+        params.presolve = presolve != 0;
+        params.mip_rel_gap = 0.0;
+        params.mip_abs_gap = 1e-9;
+        params.node_limit = 20000;
+        params.time_limit = 10.0;
+        params.mem_limit_mb = milp_test::kTestMemLimitMb;
+        const SolveResult r = solve(m, params);
+        if (!CHECK(r.status == Status::Optimal) || !CHECK(r.has_solution) || !CHECK(r.objective >= 5979.62) ||
+            !CHECK(r.objective <= 5979.65)) {
+          std::printf("  presolve %d, %d threads, deterministic %d: status %d, solution %d, %.10g, %lld nodes\n",
+                      presolve, threads, det, static_cast<int>(r.status), r.has_solution ? 1 : 0, r.objective,
+                      r.stats.nodes);
+        }
+      }
+    }
+  }
+}
+
+// T-0211 (MILP_INT_CLOSE rule 2 refused): scaled tight_row seed 2110005 case 100 (the scaled model; row scaled, link
+// rows). The root's LP objective is -0.6245678, its integral point verified at -0.6262357 (1.7e-3 lower: a point of
+// the root's region below what the LP calls its optimum), the duals' Lagrangian 422 with a rounding term of 1.7e5; a
+// child's LP reaches -0.6267652. Rule (2) without its two-sided check closed the root (answer -0.6262357, where the
+// switch off gives -0.6264030 in 5 nodes); with it the root branches as without the switch, and a child closes on
+// rule (2) (3 nodes). The switch must leave the answer as it is off: deterministic, 1 and 2 threads, no presolve
+// (as the fuzz's no-presolve arm), both arms on the same machine.
+TEST(regression_t0211_int_close_point_below_lp) {
+  const Model m = read_regression("t0211_tight_row2110005_100.mps");
+  for (int threads = 1; threads <= 2; ++threads) {
+    SolveResult r[2];
+    for (int on = 0; on < 2; ++on) {
+      const milp_test::ScopedEnv env("MILP_INT_CLOSE", on ? nullptr : "0");  // on: the default since T-0286
+      SolverParams params;
+      params.verbosity = 0;
+      params.threads = threads;
+      params.deterministic = true;
+      params.presolve = false;
+      params.node_limit = 20000;
+      params.time_limit = 10.0;
+      params.mem_limit_mb = milp_test::kTestMemLimitMb;
+      r[on] = solve(m, params);
+    }
+    if (!CHECK(r[0].status == Status::Optimal) || !CHECK(r[1].status == Status::Optimal) ||
+        !CHECK(r[0].has_solution && r[1].has_solution) ||
+        !CHECK(std::abs(r[1].objective - r[0].objective) <= 1e-9 * std::max(1.0, std::abs(r[0].objective)))) {
+      std::printf("  %d threads: off status %d %.10g (%lld nodes), on status %d %.10g (%lld nodes)\n", threads,
+                  static_cast<int>(r[0].status), r[0].objective, r[0].stats.nodes, static_cast<int>(r[1].status),
+                  r[1].objective, r[1].stats.nodes);
+    }
+  }
+}
+
+// T-0295 (MILP_REDUCED_TOL, on by default since T-0304): search fuzz conflict 1580003 MILP_LMIP=0 #1650. At node 24 every
+// integer is fixed and the fixed-integer LP fails numerically (the fixed columns' 4e7 entries set the def row's scale,
+// f's 2.2e-4 falls under the pivot floor), so solve_fixed_reduced moves the integers' activity into the row sides:
+// kn0 keeps only f's -1.9e-15, and over f's box its activity passes the side by about 5.6e-10. The LP scales that row
+// by about 1/e and proved the miss infeasible exactly; the node holding the optimum closed: OPTIMAL -13 against -16.
+// The switch judges such a row by its continuous part's range at the model's tolerance (here: left out of the LP).
+// The search fuzz's settings (no presolve, 20000 nodes), 1 and 2 threads, opportunistic and deterministic: OPTIMAL
+// only at -16, no bound above it, never INFEASIBLE. The wrong answer needs MILP_LMIP=0 (read once per process: local
+// MIP finds -16 at the root otherwise), so with the default environment this checks only that the switch does no
+// harm; with MILP_LMIP=0 the switch off gives -13 in both deterministic runs and in most opportunistic ones (4 of 4
+// in a run of this test on macOS arm64).
+TEST(regression_t0295_reduced_lp_tiny_row) {
+  const Model m = read_regression("t0295_conflict1650.mps");
+  constexpr double kOpt = -16.0, kTol = 1e-6 * 16.0;
+  milp_test::ScopedEnv env("MILP_REDUCED_TOL", "1");
+  for (int threads = 1; threads <= 2; ++threads) {
+    for (int det = 0; det < 2; ++det) {
+      SolverParams params;
+      params.verbosity = 0;
+      params.threads = threads;
+      params.deterministic = det != 0;
+      params.presolve = false;
+      params.node_limit = 20000;
+      params.time_limit = 60.0;
+      params.mem_limit_mb = milp_test::kTestMemLimitMb;
+      const SolveResult r = solve(m, params);
+      const bool ok = r.status != Status::Infeasible && (r.status != Status::Optimal || r.objective <= kOpt + kTol) &&
+                      r.bound <= kOpt + kTol;
+      if (!CHECK(ok)) {
+        std::printf("  %d threads, deterministic %d: %s %.10g, bound %.10g\n", threads, det, to_string(r.status),
+                    r.objective, r.bound);
+      }
+    }
+  }
+}
+
+// T-0366 (MILP_REDUCED_POINT, on by default since T-0382; with MILP_REDUCED_TOL=1, also the default): scaled presolve fuzz sparsify 3370003 #11559
+// (maximize; optimum 36.75), and the model presolve makes of it (2 rows x 5 columns, minimize; optimum -36.75). The
+// node holding the optimum fixes every integer (c2 = 71070420, c3 = 1, c4 = 67601); its LP fails, and
+// solve_fixed_reduced keeps r1 as -0.0041 c1 = rhs', whose exact c1 lies 1.06e-5 above c1's upper bound (4.3e-8 in
+// r1's units). The LP holds the scaled row about 250x tighter and proves it infeasible: with both switches off the
+// node closed (OPTIMAL 32, -32 on the presolved model); MILP_REDUCED_TOL=1 alone gives no verdict there (NUMERIC 32,
+// bound 36.75). With MILP_REDUCED_POINT=1 the singleton rows become bounds, c1 is taken at its upper bound, and the
+// point passes the model check: OPTIMAL at the optimum. The fuzz's comparison settings (gap 0, abs gap 1e-9), 1 and
+// 2 threads, opportunistic and deterministic, on default settings (no switch set).
+TEST(regression_t0366_reduced_lp_singleton_row_point) {
+  struct Case {
+    const char* file;
+    bool presolve;
+    double opt;
+  };
+  const Case cases[] = {{"t0366_sparsify3370003_11559.mps", true, 36.75},
+                        {"t0366_sparsify11559_presolved.mps", false, -36.75}};
+  for (const Case& c : cases) {
+    const Model m = read_regression(c.file);
+    for (int threads = 1; threads <= 2; ++threads) {
+      for (int det = 0; det < 2; ++det) {
+        SolverParams params;
+        params.verbosity = 0;
+        params.threads = threads;
+        params.deterministic = det != 0;
+        params.presolve = c.presolve;
+        params.mip_rel_gap = 0.0;
+        params.mip_abs_gap = 1e-9;
+        params.node_limit = 20000;
+        params.time_limit = 30.0;
+        params.mem_limit_mb = milp_test::kTestMemLimitMb;
+        const SolveResult r = solve(m, params);
+        if (!CHECK(r.status == Status::Optimal) || !CHECK(r.has_solution) ||
+            !CHECK_NEAR(r.objective, c.opt, 1e-6 * std::abs(c.opt))) {
+          std::printf("  %s, %d threads, deterministic %d: %s %.10g, bound %.10g\n", c.file, threads, det,
+                      to_string(r.status), r.objective, r.bound);
+        }
+      }
+    }
+  }
+}
+
+// T-0159 (MILP_SPARSIFY_TOL=1): sparsify's r += lambda e moved a point's violation of r by lambda times its
+// violation of e, and the reduced problem checks the new row at the same 1e-6. The scaled near_integral fuzz's optima
+// hold e0 only within the tolerance (no presolve and the unscaled model give them): seed 2160001 #8318 misses e0 by
+// 1.4e-7, lambda 6.77 and the rounding of the new coefficients (5.9e6 times 2502) made the reduced r1 miss by
+// 1.66e-6, and the search ended one unit above the optimum (-138.5964772); #9356 lambda -42.76, the same
+// (-6656.325881); #3883 lambda 797.95 times 2.7e-7, INFEASIBLE. Default settings since sparsify (v0.6.0). T-0141's
+// 1077001 #8582 and #9163 the same with MILP_INT_SLACK=1 (-26.08971148, -225.7077619); the default MILP_INT_SLACK=3
+// takes their optima on the rows' rounding allowance. With the switch, which divides a row combined by |lambda| > 1
+// by a power of two 2^k >= 1 + |lambda|, all five keep their optima. MILP_INT_SLACK 1 and 3, 1 and 2 threads,
+// opportunistic and deterministic.
+TEST(regression_t0159_sparsify_keeps_points_within_tolerance) {
+  struct Case {
+    const char* file;
+    double opt;
+  };
+  const Case cases[] = {{"t0159_near_integral8318.mps", -139.596477232},
+                        {"t0159_near_integral9356.mps", -6657.3258809},
+                        {"t0159_near_integral3883.mps", -38.6649510054},
+                        {"t0159_near_integral8582.mps", -27.08971148},
+                        {"t0159_near_integral9163.mps", -226.7077619}};
+  milp_test::ScopedEnv tol("MILP_SPARSIFY_TOL", "1");
+  for (const char* slack : {"1", "3"}) {
+    milp_test::ScopedEnv env("MILP_INT_SLACK", slack);
+    for (const Case& c : cases) {
+      const Model m = read_regression(c.file);
+      for (int threads = 1; threads <= 2; ++threads) {
+        for (int det = 0; det < 2; ++det) {
+          SolverParams params;
+          params.verbosity = 0;
+          params.threads = threads;
+          params.deterministic = det != 0;
+          params.time_limit = 60.0;
+          params.mem_limit_mb = milp_test::kTestMemLimitMb;
+          const SolveResult r = solve(m, params);
+          if (!CHECK(r.status == Status::Optimal) ||
+              !CHECK_NEAR(r.objective, c.opt, 1e-6 * std::max(1.0, std::abs(c.opt)))) {
+            std::printf("  %s: slack %s, %d threads, deterministic %d: %s %.10g\n", c.file, slack, threads, det,
+                        to_string(r.status), r.objective);
+          }
+        }
+      }
+    }
+  }
+}
+
+// MILP_ROOT_UNSOLVED=1 (T-0149): a root LP that fails numerically after recovery is branched without, like any other
+// node's. Nine models of the search fuzz's conflict family (seeds 1110001-1110003; a binary with a coefficient of 2e9
+// and a free continuous column beside it in one row): presolve bounds that column from the row, the LP cannot pivot
+// on its entry (under the ratio tests' 1e-9 floor once the row is scaled by the 2e9, or under the LU's pivot
+// tolerance), and the root LP ends with an infeasibility proof that the Farkas check refuses. Off, the root was
+// dropped and the result NUMERIC with the planted objective (all nine at default settings on c31ca7b). On: OPTIMAL at
+// the planted optimum, with and without presolve, 1 and 2 threads, opportunistic and deterministic. Off is printed
+// only (another fix may solve the root LP).
+TEST(regression_t0149_root_lp_failure_branches) {
+  struct Case {
+    const char* file;
+    double optimum;
+  };
+  const Case cases[] = {{"t0149_conflict1110001_5102.mps", -8.304595498},
+                        {"t0149_conflict1110001_7423.mps", -15.00002013},
+                        {"t0149_conflict1110001_8684.mps", -17.0},
+                        {"t0149_conflict1110001_8904.mps", -22.47132988},
+                        {"t0149_conflict1110002_11342.mps", -14.14034618},
+                        {"t0149_conflict1110002_147.mps", -8.009330958},
+                        {"t0149_conflict1110003_11134.mps", -9.926565085},
+                        {"t0149_conflict1110003_6297.mps", -8.0},
+                        {"t0149_conflict1110003_9530.mps", -20.0}};
+  for (int on = 0; on < 2; ++on) {
+    milp_test::ScopedEnv env("MILP_ROOT_UNSOLVED", on ? "1" : "0");
+    int numeric = 0, runs = 0;
+    for (const Case& c : cases) {
+      const Model m = read_regression(c.file);
+      for (int presolve = 0; presolve < 2; ++presolve) {
+        for (int threads = 1; threads <= 2; ++threads) {
+          for (int det = 0; det < 2; ++det) {
+            SolverParams params;
+            params.verbosity = 0;
+            params.threads = threads;
+            params.deterministic = det != 0;
+            params.presolve = presolve != 0;
+            params.time_limit = 60.0;
+            params.mem_limit_mb = milp_test::kTestMemLimitMb;
+            const SolveResult r = solve(m, params);
+            ++runs;
+            numeric += r.status == Status::NumericalError;
+            if (on == 0) continue;
+            if (!CHECK(r.status == Status::Optimal) ||
+                !CHECK_NEAR(r.objective, c.optimum, 1e-6 * std::max(1.0, std::abs(c.optimum)))) {
+              std::printf("  %s: presolve %d, %d threads, deterministic %d: status %d, %.10g (optimum %.10g)\n", c.file,
+                          presolve, threads, det, static_cast<int>(r.status), r.objective, c.optimum);
+            }
+          }
+        }
+      }
+    }
+    std::printf("  MILP_ROOT_UNSOLVED=%d: %d of %d solves NUMERIC\n", on, numeric, runs);
+  }
+}
+
+// MILP_OBJINT_MARGIN=1 (T-0331; the default since T-0337, checked here unset, with T-0329's and T-0333's switches
+// at their defaults too): the integral-objective rule's margin grows with |c^T x|. gap_small_1 (optimum 1387)
+// plus an integer column with cost 1 fixed at K and the constant -K, without presolve (which removes the column):
+// c^T x is about K while the objective is 1387. Off, inc - 1 + 1e-6 rounds to inc - 1 from K ~ 3e10 on, and at
+// K = 1e12 the node whose bound was exactly the optimum was pruned against the incumbent 1388: OPTIMAL 1388, Bound
+// 1388, at the default gap and at gap 0 (T-0330, on the Mac; another platform's LP rounding may hide it). On: 1387
+// and a bound at or below it for K from 1e9 to 1e13 (beyond 5e12 the continuous rule). Off is printed only.
+TEST(regression_t0331_integral_rule_large_objective) {
+  const Model base = read_mps(std::string(MILP_SOURCE_DIR) + "/benchmarks/instances/gap_small_1.mps");
+  const double optimum = 1387.0;
+  for (int on = 0; on < 2; ++on) {
+    milp_test::ScopedEnv env("MILP_OBJINT_MARGIN", on ? nullptr : "0");  // on: the default since T-0337
+    for (const double k : {1e9, 1e10, 1e11, 1e12, 1e13}) {
+      Model m = base;
+      m.col_names.push_back("__shift");
+      m.obj.push_back(1.0);
+      m.col_lb.push_back(k);
+      m.col_ub.push_back(k);
+      m.col_type.push_back(VarType::Integer);
+      m.A.append(nullptr, nullptr, 0);
+      m.obj_offset -= k;
+      for (int gap0 = 0; gap0 < 2; ++gap0) {
+        for (int threads = 1; threads <= 2; ++threads) {
+          SolverParams params;
+          params.verbosity = 0;
+          params.threads = threads;
+          params.deterministic = threads == 1;
+          params.presolve = false;
+          if (gap0) params.mip_rel_gap = 0.0, params.mip_abs_gap = 1e-9;
+          params.time_limit = 60.0;
+          params.mem_limit_mb = milp_test::kTestMemLimitMb;
+          const SolveResult r = solve(m, params);
+          // 0.01: the objective and the bound pass through the constant K (ulp 2e-3 at 1e13).
+          const bool right = r.status == Status::Optimal && std::abs(r.objective - optimum) <= 0.01 &&
+                             r.bound <= optimum + 0.01;
+          if (on == 0) {
+            if (!right) std::printf("  off, K %g, gap0 %d, %d threads: status %d, %.10g, bound %.10g\n", k, gap0,
+                                    threads, static_cast<int>(r.status), r.objective, r.bound);
+            continue;
+          }
+          if (!CHECK(right)) {
+            std::printf("  K %g, gap0 %d, %d threads: status %d, %.10g, bound %.10g (optimum %g)\n", k, gap0, threads,
+                        static_cast<int>(r.status), r.objective, r.bound, optimum);
+          }
+        }
+      }
+    }
+  }
+}
+
+// T-0329 (MILP_REPAIR_MARGIN=1; the default since T-0337, checked here unset, with the other two switches of T-0337
+// at their defaults too): verified_point took x_in, whose integers sit off their values by up to the
+// integrality tolerance, when a repair LP's point with the integers rounded came within 1e-6 of x_in's objective
+// relative to c^T x, which leaves out the objective's constant. The scaled fuzz's implint_round models have columns
+// near 1e9 cancelled by a constant of 4.6e9 to 6.7e10: margins of 4.6e3 to 6.7e4, and points 0.555 (#5706), 0.192
+// (#6392) and 26.0 (#4046, 1.07e-7 of its objective) better than any point with their integers rounded were taken
+// (OPTIMAL 6.440202855, 1.811222601, -241889741.8, by every mode at gap 0, also at the default gap but #4046). The
+// switch bounds the margin by the objective's rounding error, 1e-6 of the objective with its constant and what
+// OPTIMAL claims (gap 0: 1e-9). Each model's answer at gap 0 lies between its exact optimum with the rows relaxed by
+// 1e-6 (lo) and with none (hi), within the objective's rounding (1e-4) and the pruning margin (1e-9 relative); at the
+// default gap not below lo by more than 1e-6 of it (#4046 takes its point there: 26.0 is within both). Presolve on
+// and off, 1 and 2 threads, opportunistic and deterministic; the switch off is printed, not checked.
+TEST(regression_t0329_repair_margin_objective_constant) {
+  struct Case {
+    const char* file;
+    double lo, hi;  // the exact optima at TOL 1e-6 and 0 (private/analysis/t0141/losses/exact.tsv)
+  };
+  const Case cases[] = {{"t0329_implint_round5706.mps", 6.99488768003, 6.99489828179},
+                        {"t0329_implint_round6392.mps", 2.00314148937, 2.00314300972},
+                        {"t0329_implint_round4046.mps", -241889715.802, -241889715.802}};
+  for (int on = 0; on < 2; ++on) {
+    milp_test::ScopedEnv env("MILP_REPAIR_MARGIN", on ? nullptr : "0");  // on: the default since T-0337
+    for (const Case& c : cases) {
+      const Model m = read_regression(c.file);
+      for (int gap0 = 0; gap0 < 2; ++gap0) {
+        for (int presolve = 0; presolve < 2; ++presolve) {
+          for (int threads = 1; threads <= 2; ++threads) {
+            for (int det = 0; det < 2; ++det) {
+              SolverParams params;
+              params.verbosity = 0;
+              params.threads = threads;
+              params.deterministic = det != 0;
+              params.presolve = presolve != 0;
+              if (gap0) params.mip_rel_gap = 0.0, params.mip_abs_gap = 1e-9;
+              params.node_limit = 20000;
+              params.time_limit = 60.0;
+              params.mem_limit_mb = milp_test::kTestMemLimitMb;
+              const SolveResult r = solve(m, params);
+              const double below = gap0 ? 1e-4 + 1e-9 * std::abs(c.lo) : 1e-6 * std::max(1.0, std::abs(c.lo));
+              const double above = gap0 ? 1e-4 + 1e-9 * std::abs(c.hi) : params.mip_rel_gap * std::abs(c.hi) + 1e-4;
+              const bool ok = r.status == Status::NumericalError ||
+                              (r.status == Status::Optimal && r.objective >= c.lo - below && r.objective <= c.hi + above);
+              if (on == 0) {
+                if (gap0 && presolve == 0 && threads == 1 && det == 1) {
+                  std::printf("  MILP_REPAIR_MARGIN=0 %s gap 0: %s %.10g (exact %.10g)\n", c.file,
+                              to_string(r.status), r.objective, c.lo);
+                }
+                continue;
+              }
+              if (!CHECK(ok)) {
+                std::printf("  %s: gap 0 %d, presolve %d, %d threads, deterministic %d: %s %.10g (exact %.10g to %.10g)\n",
+                            c.file, gap0, presolve, threads, det, to_string(r.status), r.objective, c.lo, c.hi);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// T-0333 (MILP_OBJ_MARGIN=1; the default since T-0337, checked here unset, with the other two switches of T-0337 at
+// their defaults too): integral_point_closes took a node's verified point (its integers rounded, the rest
+// re-solved) as the node's answer when it was worse than the node's LP by up to 1e-6 max(1, |objective + constant|):
+// 1e6 at a constant of 1e12, beyond what OPTIMAL claims at --gap 1e-9 (1e3; T-0330, flavour B). Here min z - x + 1e12,
+// x <= 1e12 z, z binary, x <= 1e5: the root LP's z = 1e-7 is integral within the tolerance, its point with z = 0 is
+// 1e5 worse, and the tree closed there: OPTIMAL 1e12 against the optimum 999999900001 (no presolve, LMIP off, which
+// otherwise finds z = 1 first). The switch bounds that margin by the claim and the objective's rounding, with the
+// scale of c^T x without the constant. Presolve on and off, 1 and 2 threads, opportunistic and deterministic, --gap
+// 1e-9 and the default gap; the answer within the claim; the switch off is printed, not checked.
+TEST(regression_t0333_objective_margin_constant) {
+  const Model m = read_regression("t0333_bigm_offset1e12.mps");
+  const double optimum = 999999900001.0;
+  milp_test::ScopedEnv lmip("MILP_LMIP", "0");
+  for (int on = 0; on < 2; ++on) {
+    milp_test::ScopedEnv env("MILP_OBJ_MARGIN", on ? nullptr : "0");  // on: the default since T-0337
+    for (int tight = 0; tight < 2; ++tight) {
+      for (int presolve = 0; presolve < 2; ++presolve) {
+        for (int threads = 1; threads <= 2; ++threads) {
+          for (int det = 0; det < 2; ++det) {
+            SolverParams params;
+            params.verbosity = 0;
+            params.threads = threads;
+            params.deterministic = det != 0;
+            params.presolve = presolve != 0;
+            if (tight) params.mip_rel_gap = 1e-9;
+            params.node_limit = 20000;
+            params.time_limit = 60.0;
+            params.mem_limit_mb = milp_test::kTestMemLimitMb;
+            const SolveResult r = solve(m, params);
+            // The claim, and the objective's rounding at 1e12 (ulp 1.2e-4).
+            const double claim = params.mip_rel_gap * optimum + 1e-3;
+            const bool ok = r.status == Status::Optimal && std::abs(r.objective - optimum) <= claim;
+            if (on == 0) {
+              if (tight && presolve == 0 && threads == 1 && det == 1) {
+                std::printf("  MILP_OBJ_MARGIN=0 gap 1e-9, no presolve: %s %.12g (optimum %.12g)\n", to_string(r.status),
+                            r.objective, optimum);
+              }
+              continue;
+            }
+            if (!CHECK(ok)) {
+              std::printf("  gap 1e-9 %d, presolve %d, %d threads, deterministic %d: %s %.12g (optimum %.12g)\n", tight,
+                          presolve, threads, det, to_string(r.status), r.objective, optimum);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// T-0386 (MILP_INT_ROW_SIDE, branch_and_bound.hpp): which sides round_integral_row_sides sets to an integer. Rows of
+// integer columns with integral coefficients whose side lies within 1e-6 of an integer, on either side of it, and
+// only those: not a row with a continuous column or a fractional coefficient, not a side 0.5 off an integer or
+// already integral.
+TEST(regression_t0386_integral_row_sides_rule) {
+  const Model m = read_lp_string(
+      "Minimize\n obj: x1 + x2 + x3 + y\nSubject To\n"
+      " e0: x1 + 2 x2 + 3 x3 = 6.0000001192092896\n"  // both sides (2^-23 above 6)
+      " u1: x1 + x2 <= 1.9999995\n"                   // the upper side, below 2
+      " l2: x1 + x2 >= 0.0000004\n"                   // the lower side, above 0
+      " r3: -1 <= x1 - x2 <= 2.0000002\n"             // the upper side (above 2); the lower is integral
+      " c4: x1 + x2 + y <= 1.9999995\n"               // a continuous column: not integral
+      " f5: x1 + 0.5 x2 <= 1.9999995\n"               // a fractional coefficient
+      " h6: x1 + x2 <= 1.5\n"                         // 0.5 off: the exact reading admits the same points
+      " t7: x1 + x2 <= 1.999998\n"                    // 2e-6 off: beyond the tolerance
+      "Bounds\n 0 <= x1 <= 3\n 0 <= x2 <= 3\n 0 <= x3 <= 3\n 0 <= y <= 1\nGeneral\n x1 x2 x3\nEnd\n");
+  MipProblem p;
+  REQUIRE(MipProblem::from_model(m, &p));
+  REQUIRE(p.num_rows() == 8);
+  CHECK(round_integral_row_sides(p, kIntRowSideTol, nullptr) == 5);
+  MipProblem q;
+  REQUIRE(round_integral_row_sides(p, kIntRowSideTol, &q) == 5);
+  const double lb[] = {6, -kInf, 0, -1, -kInf, -kInf, -kInf, -kInf};
+  const double ub[] = {6, 2, kInf, 2, 1.9999995, 1.9999995, 1.5, 1.999998};
+  for (Index i = 0; i < 8; ++i) {
+    if (!CHECK(q.row_lb[i] == lb[i] && q.row_ub[i] == ub[i])) {
+      std::printf("  row %d: [%.17g, %.17g], expected [%.17g, %.17g]\n", i, q.row_lb[i], q.row_ub[i], lb[i], ub[i]);
+    }
+  }
+  CHECK(q.A.nnz() == p.A.nnz() && q.cost == p.cost && q.col_lb == p.col_lb && q.col_ub == p.col_ub);
+  // Nothing to move: the copy is not written.
+  MipProblem none;
+  CHECK(round_integral_row_sides(q, kIntRowSideTol, &none) == 0 && none.num_rows() == 0);
+}
+
+// T-0386 (MILP_INT_ROW_SIDE, branch_and_bound.hpp): scaled fuzz divisor 3000001 #9566 (t0300-fzA). Presolve keeps
+// the optimum (0 in the unscaled reference; 3.18e-7 here, the objective's offset at 1.3e9) within its tolerance but
+// leaves the integral equation c2 + 2 c3 + 3 c4 + 4 c5 + 5 c6 + 6 c7 = 6.0000001192092896 (integer columns, 2^-23
+// above 6: one ulp of the side 666666667 before the integer shift). Read exactly it has no integer point; the
+// knapsack cover separator complemented its lower side to the capacity 14.99999988 instead of 15 and cut off the
+// optimum (activity 6): OPTIMAL 2.000000318 at 1 and 2 threads, opportunistic and deterministic (v0.16.1 too; right
+// at 4 threads by another path). The presolved model (t0386_divisor9566_presolved.mps, written by
+// MILP_PRESOLVE_DUMP) gives the same without presolve: the search's reading is at fault by itself. With the switch
+// the search reads that equation at 6 and both models give the optimum. The fuzz's comparison settings (gap 0, abs
+// gap 1e-9), 1 and 2 threads, opportunistic and deterministic. The switch off at 1 thread documents the case (another
+// fix elsewhere may drop that check): the wrong answer is the arithmetic of one platform (macOS arm64, where the fuzz
+// found it and the gate runs), and is pinned there. On Linux x86-64 (gcc, gcc with FMA, clang) two of the four off
+// solves give the optimum (0) by another path: there an off solve passes with either answer and says which.
+TEST(regression_t0386_integral_row_side_cover) {
+#if defined(__APPLE__) && defined(__aarch64__)
+  constexpr bool off_pinned = true;
+#else
+  constexpr bool off_pinned = false;
+#endif
+  struct Case {
+    const char* file;
+    bool presolve;
+  };
+  const Case cases[] = {{"t0386_divisor9566.mps", true}, {"t0386_divisor9566_presolved.mps", false}};
+  const double off_obj = 2.000000318;
+  for (const Case& c : cases) {
+    const Model m = read_regression(c.file);
+    for (int on = 0; on < 2; ++on) {
+      const milp_test::ScopedEnv env("MILP_INT_ROW_SIDE", on ? "1" : nullptr);
+      for (int threads = 1; threads <= 2; ++threads) {
+        for (int det = 0; det < 2; ++det) {
+          if (!on && threads > 1) continue;
+          SolverParams params;
+          params.verbosity = 0;
+          params.threads = threads;
+          params.deterministic = det != 0;
+          params.presolve = c.presolve;
+          params.mip_rel_gap = 0.0;
+          params.mip_abs_gap = 1e-9;
+          params.node_limit = 20000;
+          params.time_limit = 30.0;
+          params.mem_limit_mb = milp_test::kTestMemLimitMb;
+          const SolveResult r = solve(m, params);
+          if (!on && !off_pinned) {
+            const bool right = std::abs(r.objective) <= 1e-6, old = std::abs(r.objective - off_obj) <= 1e-6;
+            if (!CHECK(r.status == Status::Optimal && r.has_solution && (right || old))) {
+              std::printf("  %s, switch off, deterministic %d: %s %.10g, bound %.10g (neither 0 nor %.10g)\n", c.file,
+                          det, to_string(r.status), r.objective, r.bound, off_obj);
+            } else if (right) {
+              std::printf("  %s, switch off, deterministic %d: the optimum; the wrong answer is not reached here\n",
+                          c.file, det);
+            }
+            continue;
+          }
+          const double want = on ? 0.0 : off_obj;
+          if (!CHECK(r.status == Status::Optimal) || !CHECK(r.has_solution) ||
+              !CHECK_NEAR(r.objective, want, 1e-6)) {
+            std::printf("  %s, switch %d, %d threads, deterministic %d: %s %.10g, bound %.10g\n", c.file, on, threads,
+                        det, to_string(r.status), r.objective, r.bound);
+          }
+        }
+      }
+    }
+  }
+  const milp_test::ScopedEnv unset("MILP_INT_ROW_SIDE", nullptr);
+  CHECK(!int_row_side());  // the default (off)
 }

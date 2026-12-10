@@ -137,8 +137,13 @@ bool is_packing(const MipProblem& p, const SparseMatrix& R, const std::vector<In
 
 }  // namespace
 
+bool orbitope_full() {
+  const char* v = std::getenv("MILP_ORBITOPE_FULL");
+  return v && std::atoi(v) != 0;
+}
+
 std::vector<Orbitope> detect_packing_orbitopes(const MipProblem& p, const Symmetry& sym,
-                                               std::vector<char>* used_gen) {
+                                               std::vector<char>* used_gen, bool full) {
   std::vector<Orbitope> out;
   const Index n = p.num_cols();
   if (used_gen) used_gen->assign(sym.gens.size(), 0);
@@ -411,22 +416,35 @@ std::vector<Orbitope> detect_packing_orbitopes(const MipProblem& p, const Symmet
       cleanup();
       continue;
     }
-    // Matrix rows: the orbits that are set packing rows.
+    // Matrix rows: the orbits that are set packing rows (full: then the other binary ones).
     Orbitope o;
     o.cols = static_cast<Index>(blocks.size());
     o.swaps = std::move(swaps);
-    std::vector<Index> entries;
+    std::vector<Index> entries, others;
     for (size_t t : small_ids) {
       entries.clear();
       for (const auto& bl : blocks) entries.push_back(bl[t]);
-      if (!is_packing(p, R, entries, mark)) continue;
-      o.var.insert(o.var.end(), entries.begin(), entries.end());
-      ++o.rows;
+      if (is_packing(p, R, entries, mark)) {
+        o.var.insert(o.var.end(), entries.begin(), entries.end());
+        ++o.rows;
+        continue;
+      }
+      bool binary = full;
+      for (Index j : entries) binary = binary && p.is_int[j] && p.col_lb[j] >= 0.0 && p.col_ub[j] <= 1.0;
+      if (!binary) continue;
+      others.insert(others.end(), entries.begin(), entries.end());
+      ++o.extra;
     }
-    if (dbg) std::fprintf(stderr, "ORB comp of %zu cols: %zu x %zu blocks, %d packing rows\n", cols.size(),
-                          orbits.size(), blocks.size(), o.rows);
+    o.var.insert(o.var.end(), others.begin(), others.end());
+    if (dbg && full) {
+      std::fprintf(stderr, "ORB comp of %zu cols: %zu x %zu blocks, %d packing rows, %d other binary rows\n",
+                   cols.size(), orbits.size(), blocks.size(), o.rows, o.extra);
+    } else if (dbg) {
+      std::fprintf(stderr, "ORB comp of %zu cols: %zu x %zu blocks, %d packing rows\n", cols.size(), orbits.size(),
+                   blocks.size(), o.rows);
+    }
     cleanup();
-    if (o.rows == 0) continue;
+    if (o.rows + o.extra == 0) continue;
     if (used_gen) {
       for (int g : comp_gens[root]) (*used_gen)[g] = 1;
     }
@@ -435,10 +453,12 @@ std::vector<Orbitope> detect_packing_orbitopes(const MipProblem& p, const Symmet
   return out;
 }
 
-void orbitope_canonicalize(const Orbitope& o, std::vector<double>& x) {
+void orbitope_canonicalize(const Orbitope& o, std::vector<double>& x, const std::vector<Index>* order) {
   if (static_cast<Index>(o.swaps.size()) + 1 != o.cols) return;
+  const Index m = order ? static_cast<Index>(order->size()) : o.rows;
   auto less = [&](Index c) {  // column c lexicographically smaller than column c + 1
-    for (Index i = 0; i < o.rows; ++i) {
+    for (Index k = 0; k < m; ++k) {
+      const Index i = order ? (*order)[k] : k;
       const double a = std::round(x[o.at(i, c)]), b = std::round(x[o.at(i, c + 1)]);
       if (a != b) return a < b;
     }
@@ -503,6 +523,75 @@ bool orbitope_propagate(const Orbitope& o, std::vector<double>& lb, std::vector<
         fixed_one.push_back(1);
       }
     }
+  }
+  return true;
+}
+
+bool orbitope_propagate_lex(const Orbitope& o, const std::vector<Index>& order, std::vector<double>& lb,
+                            std::vector<double>& ub, std::vector<Index>& tightened, std::vector<char>& fixed_one,
+                            std::vector<char>& scratch) {
+  const Index m = static_cast<Index>(order.size()), p = o.cols;
+  if (m == 0 || p < 2) return true;
+  const size_t um = static_cast<size_t>(m);
+  // The entries' states (0 or 1: fixed, 2: free), column-major in the order's rows; then max_c for every column,
+  // then two columns for the min chain.
+  scratch.resize(2 * um * static_cast<size_t>(p) + 2 * um);
+  char* st = scratch.data();
+  char* mx = st + um * static_cast<size_t>(p);
+  char* mn = mx + um * static_cast<size_t>(p);
+  char* mn2 = mn + um;
+  for (Index c = 0; c < p; ++c) {
+    char* s = st + static_cast<size_t>(c) * um;
+    for (Index k = 0; k < m; ++k) {
+      const Index j = o.at(order[static_cast<size_t>(k)], c);
+      s[k] = ub[j] < 0.5 ? 0 : lb[j] > 0.5 ? 1 : 2;
+    }
+  }
+  // v: the lexicographically largest (big) or smallest vector within the bounds s not above (not below) w. False
+  // if there is none.
+  auto bound_by = [&](const char* s, const char* w, char* v, bool big) {
+    const char want = big ? 1 : 0;  // the free entries' value after the first row below (above) w
+    Index f = 0;
+    while (f < m && (s[f] == 2 || s[f] == w[f])) ++f;
+    if (f == m) {
+      std::copy(w, w + m, v);
+      return true;
+    }
+    // The last row k <= f where v can step below (above) w: w[k] = 1 (0) and the entry may be 0 (1).
+    Index k = f;
+    while (k >= 0 && !(w[k] == want && s[k] != want)) --k;
+    if (k < 0) return false;
+    std::copy(w, w + k, v);
+    v[k] = static_cast<char>(1 - want);
+    for (Index i = k + 1; i < m; ++i) v[i] = s[i] == 2 ? want : s[i];
+    return true;
+  };
+  for (Index k = 0; k < m; ++k) mx[k] = st[k] == 2 ? 1 : st[k];
+  for (Index c = 1; c < p; ++c) {
+    const size_t at = static_cast<size_t>(c) * um;
+    if (!bound_by(st + at, mx + at - um, mx + at, true)) return false;
+  }
+  const size_t last = static_cast<size_t>(p - 1) * um;
+  for (Index k = 0; k < m; ++k) mn[k] = st[last + k] == 2 ? 0 : st[last + k];
+  for (Index c = p - 1; c >= 0; --c) {
+    const size_t at = static_cast<size_t>(c) * um;
+    if (c < p - 1) {
+      if (!bound_by(st + at, mn2, mn, false)) return false;
+    }
+    // Column c takes exactly the values within its bounds between mn and mx[c]: their common leading rows are
+    // fixed.
+    const char* hi = mx + at;
+    Index k = 0;
+    for (; k < m && mn[k] == hi[k]; ++k) {
+      if (st[at + k] != 2) continue;
+      const Index j = o.at(order[static_cast<size_t>(k)], c);
+      if (mn[k]) lb[j] = 1.0;
+      else ub[j] = 0.0;
+      tightened.push_back(j);
+      fixed_one.push_back(mn[k]);
+    }
+    if (k < m && mn[k] > hi[k]) return false;  // (not when both chains exist: max_c >= max_{c+1} >= ... >= min_c)
+    std::swap(mn, mn2);  // mn2: min_c, for column c - 1
   }
   return true;
 }

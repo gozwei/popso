@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 namespace milp {
@@ -282,6 +283,7 @@ FactorWork& factor_work() {
 Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::vector<Index>& index,
                           const std::vector<double>& value, std::vector<std::pair<Index, Index>>* replaced) {
   aborted_ = false;
+  ueta_pos_ = -1;
   const double t0 = lu_stats_enabled() ? now_seconds() : 0.0;
   m_ = m0_ = m;
   border_steps_ = edits_ = 0;
@@ -2239,7 +2241,7 @@ Index LuFactor::first_step(const Index* rows, Index count) const {
   return s;
 }
 
-bool LuFactor::btran_rows(double* x, Index* list, Index& count, int part, Index nin) const {
+bool LuFactor::btran_rows(double* x, Index* list, Index& count, int part, Index nin, bool keep_u) const {
   SolveScratch& S = scratch();
   const bool listed = count >= 0;
   NzList L{list, 0, listed, S.inlist.data(), S.new_in()};
@@ -2267,6 +2269,21 @@ bool LuFactor::btran_rows(double* x, Index* list, Index& count, int part, Index 
           else nin = -1;
         }
       }
+    }
+    // keep_u without a list: the rows of the steps the U stage gives a value, rec[0..nrec), as the bitmap below and
+    // the dense block and Forrest-Tomlin steps take them (one entry per step: at most piv_row_.size(); with a list
+    // at most m_). The dense loops leave out the sparse steps without U row entries and pivot 1, whose rows may
+    // still be nonzero: there nrec becomes -1 (nothing kept).
+    Index* rec = nullptr;
+    Index nrec = -1;
+    if (keep_u) [[unlikely]] {
+      const size_t cap = std::max(piv_row_.size(), static_cast<size_t>(m_));
+      if (ueta_index_.size() < cap) {
+        ueta_index_.resize(cap);
+        ueta_value_.resize(cap);
+      }
+      rec = ueta_index_.data();
+      nrec = 0;
     }
     // U^T: sparse steps of the fresh factorization in order (each scatters its U row into later steps).
     const Index lin = L.count;  // the rows that may be nonzero (with a list)
@@ -2327,6 +2344,8 @@ bool LuFactor::btran_rows(double* x, Index* list, Index& count, int part, Index 
             if (a == 0.0) continue;
             a /= piv_val_[s];  // a step without U row entries: the division of the second loop below
             x[pr] = a;
+            if (nrec >= 0) [[unlikely]]
+              rec[nrec++] = pr;
             for (Index p = u_row_start_[s]; p < u_row_start_[s + 1]; ++p) {
               const Index c = u_row_index_[p];
               x[c] -= u_row_value_[p] * a;  // keep the form of the loop below: one fused multiply-subtract (fmsub)
@@ -2339,6 +2358,7 @@ bool LuFactor::btran_rows(double* x, Index* list, Index& count, int part, Index 
         if (!done) std::fill(W + w, W + nw, uint64_t{0});
       }
       if (!done) {
+        nrec = -1;
         for (auto it = std::lower_bound(it0, urow_steps_.end(), ufrom); it != urow_steps_.end(); ++it) {
           const Index k = *it;
           if (dead[k]) continue;
@@ -2367,6 +2387,13 @@ bool LuFactor::btran_rows(double* x, Index* list, Index& count, int part, Index 
         for (Index a = 0; a < n; ++a) {
           x[piv_row_[db + a]] = d[a];
           L.add(piv_row_[db + a]);
+          // A dead step of the block (ft_dense) passes its row's value through: the row belongs to the Forrest-Tomlin
+          // step that replaced it, which records it below when its value is nonzero (recording it here too would
+          // list it twice: T-0257's review). The reach's list (L) holds each row once anyway.
+          if (nrec >= 0) [[unlikely]] {
+            if (!step_dead_[db + a]) rec[nrec++] = piv_row_[db + a];
+            else ueta_dead_dense_ += !L.valid;
+          }
         }
       }
     }
@@ -2379,7 +2406,28 @@ bool LuFactor::btran_rows(double* x, Index* list, Index& count, int part, Index 
       const double a =
           (x[pr] - dot_gather(ft_col_value_.data() + q0, ft_col_index_.data() + q0, x, ft_col_len_[t])) / piv_val_[k];
       x[pr] = a;
-      if (a != 0.0) L.add(pr);
+      if (a != 0.0) {
+        L.add(pr);
+        if (nrec >= 0) [[unlikely]]
+          rec[nrec++] = pr;
+      }
+    }
+    if (keep_u) [[unlikely]] {
+      // y = U^-T x for eta_from_btran: its nonzeros, from the list of rows that may be nonzero (the reach) or the
+      // recorded rows (the bitmap; compacted in place), else none (ueta_count_ -1: the dense loops ran).
+      ueta_path_ = L.valid ? 1 : nrec >= 0 ? 2 : 0;
+      const Index* src = L.valid ? L.list : rec;
+      const Index nk = L.valid ? L.count : nrec;
+      Index c = 0;
+      for (Index k = 0; k < nk; ++k) {
+        const Index i = src[k];
+        const double a = x[i];
+        if (a == 0.0) continue;
+        ueta_index_[c] = i;
+        ueta_value_[c] = a;
+        ++c;
+      }
+      ueta_count_ = nk >= 0 ? c : -1;
     }
   }
   if (part == 1) {
@@ -2593,14 +2641,28 @@ void LuFactor::ftran(HVector& a, HVector& b, HVector& c, double da, double db, d
   ftran_multi(vs, d, 3, true, b_count_only && sink_solves ? 2 : 0);
 }
 
-void LuFactor::btran(HVector& v, double density) const {
+void LuFactor::btran(HVector& v, double density, bool keep_row_eta) const {
   scratch().ensure(m_, dense_n_);
+  // eta_from_btran: the unit vector of position p on a factor without product-form etas (btran applies those
+  // before the U stage: its result would not be U^-T e_r then).
+  Index keep = -1;
+  if (keep_row_eta && eta_from_btran) [[unlikely]] {
+    ueta_pos_ = -1;
+    if (eta_pos_.empty() && v.count == 1 && v.dense[v.nz[0]] == 1.0) keep = v.nz[0];
+  }
   from_positions(v);
   Index count = use_hyper(v.count, density) ? v.count : -1;  // -1: dense loops
   const Index nin = static_cast<Index>(v.nz.size()) >= m_ ? v.count : -1;  // tiny values are dropped below
   if (lptrace::on(2)) [[unlikely]]
     lptrace::t_path = count >= 0 ? unsigned{lptrace::kHyper} : 0u;
-  if (btran_rows(v.dense.data(), v.nz.data(), count, 0, nin)) {
+  const long long dead0 = ueta_dead_dense_;
+  const bool valid = btran_rows(v.dense.data(), v.nz.data(), count, 0, nin, keep >= 0);
+  if (keep >= 0) [[unlikely]] {
+    if (ueta_count_ >= 0) ueta_pos_ = keep;
+    ++ueta_paths_[ueta_path_];
+    if (eta_btran_debug() != 0) eta_btran_note_path(ueta_path_, ueta_dead_dense_ != dead0);
+  }
+  if (valid) {
     Index c = 0;
     double* x = v.dense.data();
     for (Index k = 0; k < count; ++k) {
@@ -2909,6 +2971,7 @@ void LuFactor::btran_unit_block(const Index* pos, int k, double* w, HVector* las
 }
 
 void LuFactor::renumber_positions(std::vector<Index>& old_pos) {
+  ueta_pos_ = -1;
   old_pos = pos_of_row_;
   if (identity_) return;
   const Index m = m_;
@@ -2940,6 +3003,12 @@ bool LuFactor::ft_update(Index p, double alpha_p) {
   const Index r = piv_row_[s], na = static_cast<Index>(ft_row_.size());
   SolveScratch& S = scratch();
   S.ensure(m_, dense_n_);
+  // eta_from_btran: the row eta from the kept U stage of the unit btran of p on this factor (update() resets
+  // ueta_pos_ after every update; so do factorize, renumber_positions, add_rows, remove_rows); else the solve below.
+  // With the debug check (MILP_DEBUG_LU_ETA_BTRAN=1) both: the kept one is used; =2: kept but not used (the solve).
+  const int debug = eta_from_btran ? eta_btran_debug() : 0;
+  const bool kept = eta_from_btran && ueta_pos_ == p && debug != 2;
+  const bool check = kept && debug == 1;
   // Row r of U right of the diagonal (row space), removed from the column-wise copies; it is the
   // right-hand side of U^T mu = u_r (solved in place in the zeroed scratch vector).
   HVector h;
@@ -2996,7 +3065,10 @@ bool LuFactor::ft_update(Index p, double alpha_p) {
   }
   // mu = U^-T u: the steps after s only (u is zero in the rows of s and earlier steps). The PF etas
   // and L parts of btran do not apply; run the U^T part on a factor view without them.
-  {
+  if (kept && !check) {
+    for (Index k = 0; k < h.count; ++k) u[h.nz[k]] = 0.0;  // u_r is not needed
+    h.count = 0;
+  } else {
     // U^T of the original sparse steps.
     NzList L{h.nz.data(), 0, true, S.inlist.data(), S.new_in()};
     const Index cnt0 = h.count;
@@ -3060,16 +3132,34 @@ bool LuFactor::ft_update(Index p, double alpha_p) {
   }
   // Row eta R = I - e_r mu^T, and the new pivot (row r of R times the spike).
   double piv = spike_[r], mu_max = 0.0;
-  for (Index k = 0; k < h.count; ++k) {
-    const Index i = h.nz[k];
-    const double v = u[i];
-    if (v == 0.0) continue;
-    u[i] = 0.0;
-    if (i == r || std::abs(v) < 1e-14) continue;
-    piv -= v * spike_[i];
-    mu_max = std::max(mu_max, std::abs(v));
-    r_index_.push_back(i);
-    r_value_.push_back(v);
+  if (kept) {
+    // mu = -y * u_ss over the later steps (y over row r is 1 / u_ss, over earlier steps 0).
+    const double f = -piv_val_[s];
+    if (check) [[unlikely]]
+      eta_btran_compare(u, h.nz.data(), h.count, r, f);  // zeroes u
+    const Index nk = ueta_count_;
+    for (Index k = 0; k < nk; ++k) {
+      const Index i = ueta_index_[k];
+      const double v = ueta_value_[k] * f;
+      if (i == r || std::abs(v) < 1e-14) continue;
+      piv -= v * spike_[i];
+      mu_max = std::max(mu_max, std::abs(v));
+      r_index_.push_back(i);
+      r_value_.push_back(v);
+    }
+    ++ueta_used_;
+  } else {
+    for (Index k = 0; k < h.count; ++k) {
+      const Index i = h.nz[k];
+      const double v = u[i];
+      if (v == 0.0) continue;
+      u[i] = 0.0;
+      if (i == r || std::abs(v) < 1e-14) continue;
+      piv -= v * spike_[i];
+      mu_max = std::max(mu_max, std::abs(v));
+      r_index_.push_back(i);
+      r_value_.push_back(v);
+    }
   }
   h.dense.swap(S.tmp);  // all zero again
   h.nz.swap(S.idx);
@@ -3161,11 +3251,118 @@ bool LuFactor::ft_update(Index p, double alpha_p) {
   return true;
 }
 
+bool LuFactor::eta_btran_default() {
+  static const bool on = [] {
+    const char* e = std::getenv("MILP_LU_ETA_BTRAN");
+    return e && *e && *e != '0';
+  }();
+  return on;
+}
+
+int LuFactor::eta_btran_debug() {
+  static const int level = [] {
+    const char* e = std::getenv("MILP_DEBUG_LU_ETA_BTRAN");
+    return e && *e ? std::atoi(e) : 0;
+  }();
+  return level;
+}
+
+namespace {
+// MILP_DEBUG_LU_ETA_BTRAN's totals, printed at exit.
+struct EtaBtranCheck {
+  std::mutex mu;
+  long long updates = 0, entries = 0, one_side = 0, over_1e12 = 0, over_1e8 = 0, piv_over_1e8 = 0;
+  long long keeps[3] = {};  // the unit btrans asked to keep: by ueta_path_ (none: the dense loops; reach; bitmap)
+  long long dead[3] = {};   // of those, the ones whose record passed over a dead dense step (the bitmap's only)
+  // max_piv: relative to the solve's pivot; max_piv_terms: relative to the scale of the dot product that forms it
+  // (|u_rr| + sum |mu_i spike_i|), which a pivot formed by cancellation is much smaller than; piv_cancel: that
+  // scale over the pivot, on the update with the largest max_piv.
+  double max_rel = 0.0, max_piv = 0.0, max_piv_terms = 0.0, piv_cancel = 0.0;
+  ~EtaBtranCheck() {
+    if (updates == 0 && keeps[0] + keeps[1] + keeps[2] == 0) return;
+    std::fprintf(stderr,
+                 "MILP_DEBUG_LU_ETA_BTRAN: %lld row etas from the btran checked against the solve (%lld entries): "
+                 "largest difference %.3g relative to the eta's largest entry (%lld above 1e-12, %lld above 1e-8), "
+                 "%lld entries above the drop tolerance in one of them only; new pivots: largest relative "
+                 "difference %.3g (%lld above 1e-8; terms over pivot there %.3g), largest relative to the terms "
+                 "%.3g; unit btrans kept by the reach %lld, by the bitmap %lld (%lld past a dead dense step), not "
+                 "kept (dense loops) %lld\n",
+                 updates, entries, max_rel, over_1e12, over_1e8, one_side, max_piv, piv_over_1e8, piv_cancel,
+                 max_piv_terms, keeps[1], keeps[2], dead[2], keeps[0]);
+  }
+};
+EtaBtranCheck g_eta_check;
+}  // namespace
+
+void LuFactor::eta_btran_note_path(int path, bool dead_dense) {
+  std::lock_guard<std::mutex> lk(g_eta_check.mu);
+  ++g_eta_check.keeps[path];
+  g_eta_check.dead[path] += dead_dense;
+}
+
+void LuFactor::eta_btran_compare(double* u, const Index* list, Index count, Index r, double f) const {
+  // The solve's eta and new pivot as ft_update forms them (its list order), and its largest entry.
+  double big = 0.0, piv_s = spike_[r], piv_k = spike_[r], terms = std::abs(spike_[r]);
+  for (Index k = 0; k < count; ++k) {
+    const Index i = list[k];
+    const double v = u[i];
+    if (i == r || v == 0.0) continue;
+    big = std::max(big, std::abs(v));
+    if (std::abs(v) >= 1e-14) {
+      piv_s -= v * spike_[i];
+      terms += std::abs(v * spike_[i]);
+    }
+  }
+  // Kept against solved entry by entry; a solved entry is zeroed once compared, what is left was not kept.
+  double diff = 0.0;
+  long long one = 0, n = 0;
+  const Index nk = ueta_count_;
+  for (Index k = 0; k < nk; ++k) {
+    const Index i = ueta_index_[k];
+    if (i == r) continue;
+    const double a = u[i], b = ueta_value_[k] * f;
+    diff = std::max(diff, std::abs(a - b));
+    one += (std::abs(a) >= 1e-14) != (std::abs(b) >= 1e-14);
+    if (std::abs(b) >= 1e-14) piv_k -= b * spike_[i];
+    u[i] = 0.0;
+    ++n;
+  }
+  for (Index k = 0; k < count; ++k) {
+    const Index i = list[k];
+    const double v = u[i];
+    u[i] = 0.0;
+    if (i == r || v == 0.0) continue;
+    diff = std::max(diff, std::abs(v));
+    one += std::abs(v) >= 1e-14;
+    ++n;
+  }
+  const double rel = big > 0.0 ? diff / big : (diff > 0.0 ? 1.0 : 0.0);
+  const double pdiff = std::abs(piv_k - piv_s);
+  const double prel = pdiff / std::max(std::abs(piv_s), 1e-300);
+  const double pterms = pdiff / std::max(terms, 1e-300);
+  std::lock_guard<std::mutex> lk(g_eta_check.mu);
+  ++g_eta_check.updates;
+  g_eta_check.entries += n;
+  g_eta_check.one_side += one;
+  g_eta_check.over_1e12 += rel > 1e-12;
+  g_eta_check.over_1e8 += rel > 1e-8;
+  g_eta_check.piv_over_1e8 += prel > 1e-8;
+  g_eta_check.max_rel = std::max(g_eta_check.max_rel, rel);
+  if (prel > g_eta_check.max_piv) {
+    g_eta_check.max_piv = prel;
+    g_eta_check.piv_cancel = terms / std::max(std::abs(piv_s), 1e-300);
+  }
+  g_eta_check.max_piv_terms = std::max(g_eta_check.max_piv_terms, pterms);
+}
+
 void LuFactor::update(Index p, const std::vector<double>& alpha) {
   const int why = lptrace::on() ? pf_why(p) : 0;
-  if (ft_update(p, alpha[p])) {
+  const long long used = ueta_used_;
+  const bool ft = ft_update(p, alpha[p]);
+  ueta_pos_ = -1;
+  if (ft) {
     if (lptrace::on()) [[unlikely]]
-      trace_update(p, 0);
+      trace_update(p, 0, ueta_used_ != used);
     return;
   }
   if (lu_stats_enabled() && forrest_tomlin && !ft_off_) (step_in_dense(step_of_pos_[p]) ? g_totals.pf_dense : g_totals.pf_other)++;
@@ -3187,9 +3384,12 @@ void LuFactor::update(Index p, const std::vector<double>& alpha) {
 
 void LuFactor::update(Index p, const HVector& alpha) {
   const int why = lptrace::on() ? pf_why(p) : 0;
-  if (ft_update(p, alpha.dense[p])) {
+  const long long used = ueta_used_;
+  const bool ft = ft_update(p, alpha.dense[p]);
+  ueta_pos_ = -1;
+  if (ft) {
     if (lptrace::on()) [[unlikely]]
-      trace_update(p, 0);
+      trace_update(p, 0, ueta_used_ != used);
     return;
   }
   if (lu_stats_enabled() && forrest_tomlin && !ft_off_) (step_in_dense(step_of_pos_[p]) ? g_totals.pf_dense : g_totals.pf_other)++;
@@ -3248,7 +3448,7 @@ int LuFactor::pf_why(Index p) const {
   return 0;
 }
 
-void LuFactor::trace_update(Index p, int why) const {
+void LuFactor::trace_update(Index p, int why, bool from_btran) const {
   lptrace::Seq h;
   if (why == 0 && !ft_row_.empty()) {
     // The new last step: its row, pivot and U column, and the row eta.
@@ -3262,8 +3462,13 @@ void LuFactor::trace_update(Index p, int why) const {
     const Index rb = r_start_[nr - 2], re = r_start_[nr - 1];
     h.add_ints(r_index_.data() + rb, static_cast<size_t>(re - rb));
     h.add_doubles(r_value_.data() + rb, static_cast<size_t>(re - rb));
-    lptrace::line("upd ft p=%d len=%d eta=%d unst=%d h=%016llx", p, e - b, re - rb, ft_unstable_ ? 1 : 0,
-                  static_cast<unsigned long long>(h.h));
+    // ftb: the row eta came from the btran (eta_from_btran), its nonzeros found by the reach or the bitmap.
+    if (from_btran)
+      lptrace::line("upd ftb p=%d len=%d eta=%d unst=%d h=%016llx via=%s", p, e - b, re - rb, ft_unstable_ ? 1 : 0,
+                    static_cast<unsigned long long>(h.h), ueta_path_ == 1 ? "reach" : "bitmap");
+    else
+      lptrace::line("upd ft p=%d len=%d eta=%d unst=%d h=%016llx", p, e - b, re - rb, ft_unstable_ ? 1 : 0,
+                    static_cast<unsigned long long>(h.h));
     return;
   }
   static const char* const kWhy[] = {"ft", "noft", "pf", "nospike", "dense"};
@@ -3301,6 +3506,7 @@ void LuFactor::trace_solve(const char* kind, const HVector& v, unsigned path) co
 // ---------------------------------------------------------------------------
 
 bool LuFactor::add_rows(Index count, const Index* start, const Index* pos, const double* val, double* weight) {
+  ueta_pos_ = -1;
   if (count <= 0) return true;
   if (aborted_ || m0_ == 0 || wants_refactor() || edits_ + count > m0_) return false;
   const Index m = m_;
@@ -3395,6 +3601,7 @@ bool LuFactor::add_rows(Index count, const Index* start, const Index* pos, const
 }
 
 bool LuFactor::remove_rows(const std::vector<Index>& rows, const std::vector<Index>& positions) {
+  ueta_pos_ = -1;
   const Index nd = static_cast<Index>(rows.size());
   if (nd == 0) return true;
   if (aborted_ || static_cast<Index>(positions.size()) != nd) return false;

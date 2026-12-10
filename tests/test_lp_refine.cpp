@@ -1,4 +1,5 @@
-// Refinement of the basic values at the LP's final optimality verdict (T-0206, MILP_LP_REFINE, off by default).
+// Refinement of the basic values at the LP's final optimality verdict (T-0206, MILP_LP_REFINE, on by default since
+// T-0214).
 //
 // scaled_tight_row 1430001 #1937 (presolve fuzz, T-0202): its LP relaxation (t0206_lp1937.mps) has its optimum at
 // -82.14441 (the stored doubles, rational arithmetic) on the basis the dual simplex ends on: aj2 basic in link2
@@ -56,10 +57,10 @@ SolveResult solve_as_fuzz(const Model& m, bool presolve) {
 
 }  // namespace
 
-// The default: off when the environment does not set MILP_LP_REFINE (read once per process).
-TEST(lp_refine_default_off) {
+// The default: on when the environment does not set MILP_LP_REFINE (read once per process; T-0214).
+TEST(lp_refine_default_on) {
   if (std::getenv("MILP_LP_REFINE") != nullptr) return;
-  CHECK(!DualSimplex::refine_enabled());
+  CHECK(DualSimplex::refine_enabled());
 }
 
 // The dual simplex alone: on, the objective is the LP optimum and one verdict was refined; off, it is printed.
@@ -100,6 +101,39 @@ TEST(lp_refine_lp1937_solver) {
   CHECK(r.status == Status::Optimal);
   CHECK(std::abs(r.objective - kLpOpt) <= 1e-6 * std::abs(kLpOpt));
   CHECK(r.bound <= kLpOpt + 1e-6 * std::abs(kLpOpt));
+}
+
+// MILP_FINAL_POLISH_REFINE (T-0174, off by default): the final polish's re-solve with its basic values refined.
+// scaled_tight_row 1077002 #8221 (t0174_tight_row8221.mps): r0 4028.59 aj1 - 4028.59 ay1 + az1 + av1 <=
+// 389998108.3260671, az1 >= 389998108.3237855, av1 costs -1351.96. The search ends with aj1 = ay1 = 0 and a point one
+// ulp (5.96e-8) beyond r0; the polish's one dual step, from av1 at its upper bound, left av1 2.58e-8 short of rhs - lb
+// (the rounding of az1 + av1 at 3.9e8), and with presolve the answer was OPTIMAL -3.47461447 (the polish's rule,
+// T-0153). The exact optimum of these integers on the doubles is az1 = lb, av1 = rhs - lb (both exact): -3.4746493195.
+// With the switch: that, with presolve; without presolve the search keeps its incumbent (not worse than it).
+TEST(final_polish_refine_tight_row8221) {
+  constexpr double kExact = -3.474649319454668;  // rational sum of c x at az1 = lb, av1 = rhs - lb
+  const Model m = read_regression("t0174_tight_row8221.mps");
+#ifdef _WIN32
+  _putenv_s("MILP_FINAL_POLISH_REFINE", "1");
+#else
+  setenv("MILP_FINAL_POLISH_REFINE", "1", 1);
+#endif
+  for (int pre = 0; pre < 2; ++pre) {
+    const SolveResult r = solve_as_fuzz(m, pre != 0);
+    std::printf("  presolve %d: %s, objective %.12g, bound %.12g (exact %.12g)\n", pre, to_string(r.status), r.objective,
+                r.bound, kExact);
+    CHECK(r.status == Status::Optimal);
+    CHECK(r.objective <= kExact + 1e-12);
+    // Linux (gcc, gcc -march=x86-64-v3, clang) ends 3.47e-5 below kExact: av1 (cost -1351.96) differs by 2.57e-8, under
+    // one ulp (5.96e-8) of the row activity 3.9e8, so the bound is a few such ulps times the cost, not 1e-12 (T-0239).
+    if (pre) CHECK(r.objective >= kExact - 1e-4);
+    CHECK(r.bound <= r.objective);
+  }
+#ifdef _WIN32
+  _putenv_s("MILP_FINAL_POLISH_REFINE", "");
+#else
+  unsetenv("MILP_FINAL_POLISH_REFINE");
+#endif
 }
 
 // The MIP with and without presolve: the optimum (presolve's reduced model has the same LP noise: -79.38 off).

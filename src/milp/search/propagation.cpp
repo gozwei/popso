@@ -198,9 +198,12 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
     auto implied_level = [&](Index j, int side) { return lvj[side] == j ? lv2[side] : lv1[side]; };
     const double rlo = row_lb_[i], rhi = row_ub_[i];
     const double scale = 1.0 + std::max(std::abs(minact), std::abs(maxact));
-    if ((mininf == 0 && minact > rhi + kFeasTol * scale) || (maxinf == 0 && maxact < rlo - kFeasTol * scale)) {
+    // `robust`: the rounding of the activity sums (see the header); 0 otherwise, which leaves the tests as they were.
+    const double rtol = robust ? (static_cast<double>(re - rb) + 8.0) * 1e-15 * asum : 0.0;
+    const bool hi_fail = mininf == 0 && minact - rtol > rhi + kFeasTol * scale;
+    if (hi_fail || (maxinf == 0 && maxact + rtol < rlo - kFeasTol * scale)) {
       if (known_idle) std::abort();  // MILP_PROP_CHECK only: the skip would have missed this
-      if (trail) trail->fail_row_at(i, mininf == 0 && minact > rhi + kFeasTol * scale);
+      if (trail) trail->fail_row_at(i, hi_fail);
       if (uses_cont) ++last_cont_useful;
       if (i == obj_row_) last_obj_useful = true;
       feasible = false;
@@ -272,7 +275,7 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
         rmax = is_finite(l) ? maxact - a * l : maxact;
       }
       double new_lb = l, new_ub = u;
-      const double slack = kFeasTol * (1.0 + std::abs(rmin) + std::abs(rmax));
+      const double slack = kFeasTol * (1.0 + std::abs(rmin) + std::abs(rmax)) + rtol;
       // Integers round; continuous bounds keep the slack and must move by a meaningful amount.
       auto down = [&](double v) { return is_int ? std::floor(v + 1e-9) : v; };
       auto up = [&](double v) { return is_int ? std::ceil(v - 1e-9) : v; };

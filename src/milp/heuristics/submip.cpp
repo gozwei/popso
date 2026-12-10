@@ -33,6 +33,24 @@ std::atomic<const std::vector<double>*> g_debug_point{nullptr};
 
 const std::vector<double>* sub_mip_debug_point(const std::vector<double>* x) { return g_debug_point.exchange(x); }
 
+PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent) {
+  PresolveOptions o = parent;
+  // Light probing: a fifth of the parent's effort (MILP_PROBING_EFFORT scales both; 0.2 at the default 1.0).
+  o.probing_effort = 0.2 * parent.probing_effort;
+  // A sub-MIP runs on one thread (the top level sets its presolve's threads after from_env()) ...
+  o.threads = 1;
+  // ... so no batched probing, which is for the top-level presolve's threads: the automatic -1 (the default),
+  // which gives no batches on one thread (MILP_PROBE_PAR does not reach here).
+  o.probing_batch = -1;
+  // Threshold pivoting stays off in nested presolves: T-0252 measured MILP_AGG_PIVOT=1 on a build whose sub-MIPs
+  // did not pivot, and a flip ships the program that was measured (project rules, 2026-12-07).
+  o.agg_pivot = false;
+  // The parent's stop and time limit are its own (the top level sets neither): the caller sets the sub-MIP's.
+  o.stop = nullptr;
+  o.time_limit = kInf;
+  return o;
+}
+
 bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std::vector<double>& ub, double cutoff,
                    const SubMipLimits& limits, std::vector<double>& sol) {
   const std::vector<double>* dbg = g_debug_point.load();
@@ -104,8 +122,7 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
   static const bool no_presolve = std::getenv("MILP_SUBMIP_NO_PRESOLVE") != nullptr;
   MipResult r;
   Presolver pre;
-  PresolveOptions po;
-  po.probing_effort = 0.2;
+  PresolveOptions po = sub_mip_presolve_options(PresolveOptions::from_env());
   // A sub-MIP's presolve also stops with the sub-MIP (FJ repair on supportcase19, 1.4M columns: 4 s past the
   // solve's end in parallel_cols).
   po.stop = limits.stop;
@@ -162,6 +179,7 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
     st->nodes += r.nodes;
     st->fixed = fixed;
     st->ints = ints;
+    st->presolve_infeasible += ps == PresolveStatus::Infeasible;
   }
   if (std::getenv("MILP_SUBMIP_DEBUG")) {
     std::fprintf(stderr, "sub-MIP: fixed %d/%d ints, status %s, nodes %lld, sol %d obj %.10g, %.2fs (presolve %.2fs)\n",
@@ -222,6 +240,7 @@ bool rens(const MipProblem& p, const double* lp_x, double cutoff, const SubMipLi
     st.nodes += local.nodes;
     st.fixed = local.fixed;
     st.ints = local.ints;
+    st.presolve_infeasible += local.presolve_infeasible;
   };
   bool quick_infeasible = true;  // every sub-MIP so far was infeasible at (or right after) its root
   for (double keep : {1.0, 0.7, 0.4}) {
@@ -313,24 +332,19 @@ bool rens(const MipProblem& p, const double* lp_x, double cutoff, const SubMipLi
   return ok;
 }
 
-namespace {
-
 // Presolve (with light probing) proves p restricted to [lb, ub] infeasible: the LP check misses
 // this when the fixings are at the LP point's own values (puriri: every sub-MIP with the integral
 // LP values fixed was infeasible in presolve, its LP feasible).
-bool presolve_infeasible(const MipProblem& p, const std::vector<double>& lb, const std::vector<double>& ub) {
+bool sub_mip_presolve_infeasible(const MipProblem& p, const std::vector<double>& lb, const std::vector<double>& ub) {
   if (!p.implications.empty() || p.nonlinear()) return false;
   MipProblem q = p;
   q.col_lb = lb;
   q.col_ub = ub;
   Presolver pre;
-  PresolveOptions po;
-  po.probing_effort = 0.2;
+  const PresolveOptions po = sub_mip_presolve_options(PresolveOptions::from_env());
   Logger log(0);
   return pre.run(q, po, log) == PresolveStatus::Infeasible;
 }
-
-}  // namespace
 
 bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const SubMipLimits& limits,
              std::vector<double>& sol, double target, int attempts, LpRensStats* out, bool stop_blind) {
@@ -371,6 +385,7 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
       o.exhausted = ss_total.exhausted;
       o.fixed = ss_total.fixed;
       o.ints = ss_total.ints;
+      o.presolve_infeasible += ss_total.presolve_infeasible;
     }
     return ok;
   };
@@ -490,7 +505,7 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
         }
         // The LP accepts fixings at its own values without moving; presolve (light probing) on
         // the restricted problem catches some of what it misses.
-        if (ok && !no_pcheck && ++pchecks <= kMaxPresolveChecks && presolve_infeasible(p, lb, ub)) {
+        if (ok && !no_pcheck && ++pchecks <= kMaxPresolveChecks && sub_mip_presolve_infeasible(p, lb, ub)) {
           ok = false;
           ++st.presolve_rejects;
         }
@@ -542,6 +557,7 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
     ss_total.exhausted = ss.exhausted;
     ss_total.fixed = ss.fixed;
     ss_total.ints = ss.ints;
+    ss_total.presolve_infeasible += ss.presolve_infeasible;
     ++st.attempts;
     st.last_rate = achieved;
     if (debug) {

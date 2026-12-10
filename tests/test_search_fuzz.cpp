@@ -2,9 +2,10 @@
 // fixings, conflicts) on models whose optimum is known by construction, solved without presolve, so that an invalid
 // cut, a wrong pruning or a wrong fixing shows even when the final answer happens to be right.
 //
-// The models. Each generator builds a model whose integer columns are a small core (at most 16384 assignments) and
-// whose other columns ("free") are each the only non-core column of their rows: for a fixed core, every free column
-// is optimal at an end of the interval its bounds and rows leave it (a closed form). Enumerating the core gives the
+// The models. Each generator builds a model whose integer columns are a small core (at most 16384 assignments; orbfix
+// up to 2^17) and whose other columns ("free") are each the only non-core column of their rows: for a fixed core,
+// every free column is optimal at an end of the interval its bounds and rows leave it (a closed form). Enumerating the
+// core gives the
 // optimum and an optimal point (planted), exact to 1e-9 + 1e-13 of each row's magnitude. A guard (in 3 of 4 cases)
 // then ties a core binary that the optimum sets to 1 to a market-split system (1 to 3 equations sum_k a_ik u_k =
 // b_i g over 6 to 12 binaries u of cost 0, with b the values at a random u* set to 1): the optimal value does not
@@ -34,11 +35,44 @@
 //   margin    choose one option of value base + delta_k (delta 1e-2..1e1) through v_k >= L_k y_k with costs 1e2..1e4:
 //             the shift makes the objective without its offset 1e11 or more, and a relative prune margin of that
 //             loses the better option (T-0107's W2, prune_threshold; T-0111).
+//   symmetric k identical blocks (2 or 3) of t tasks (2 or 3; weights 1..6, profits 1..5): x_ic (task i in block c)
+//             with a row per task (sum_c x_ic <= 1, or = 1 in a third of the cases: packing rows), a capacity row
+//             per block (sum_i w_i x_ic <= cap, or <= cap y_c with an opening binary y_c) and a load column
+//             L_c = sum_i w_i x_ic per block; beside them m identical items (binaries or integers 0..2, as many as
+//             the core leaves room for, up to 4) in a knapsack with an anchor binary whose cost outweighs the rest
+//             (the guard's column, so the guard keeps the symmetry). The group: the block permutations (a packing
+//             orbitope) times the item permutations (generators outside it): orbital branching and fixing,
+//             orbitopal fixing (T-0271). scale() moves the columns of an orbit and the rows they map to each other
+//             alike (Spec::col_lead, row_lead), so the scaled model keeps the symmetry unless a row is scaled by
+//             a negative factor (then not a packing row).
+//   fullorb   as symmetric, k identical blocks (2 or 3) of t tasks (2 to 4; costs -2..3), but most task rows are
+//             not packing rows: at least one block (three in eight), at most two, one or two, exactly two, no row,
+//             or (one in eight) at most one; tight capacities, opening binaries (3 in 4, costs 2..8) and load
+//             columns as in symmetric: a fractional LP as in bin packing. Per block perhaps a count integer
+//             v_c <= sum_i x_ic (0..2; a small orbit that is not binary); an anchor binary of a cost that outweighs
+//             the rest (the guard's column). The block permutations: an orbitope whose rows are the tasks' and the
+//             opening binaries' orbits, few or none of them packing rows (MILP_ORBITOPE_FULL's rows in branching
+//             order, and a branching on a count freezing them; T-0272).
+//   involution 1 to 3 blocks, each two identical copies of 2 or 3 items (binaries or integers 0..2; weights 1..6,
+//             profits 1..5) in a knapsack per copy with a load column per copy, in half of the blocks a row per
+//             item over both copies (x_0j + x_1j <= its bound), and a shared row over all items (other weights,
+//             the same in both copies) with the anchor: the group is one involution per block, the swap of its
+//             copies (for binaries with the item rows, a 2-column packing orbitope), which of the copies comes
+//             first drawn per item. The lexicographic reduction (MILP_LEXRED, T-0274) takes the involutions that
+//             are not orbitopes; a fixing that loses the optimum is a node exclusion line.
+//   orbfix    k copies (2 to 4) of a block of n binary items (4 to 8, at most 16 binaries: this family's core has up
+//             to 2^17 assignments): two knapsacks per copy (weights 1..9, capacities 3 to 5 tenths of the weights;
+//             in 3 of 4 cases the profits are the first knapsack's weights plus 0..3, else 1..9), in half of the
+//             cases a load column per copy, and a link row over all copies with the anchor. The group permutes the
+//             copies, with no packing rows: orbital fixing (MILP_ORB_FIX, T-0273) at nodes, from bounds that are not
+//             symmetric there (conflicts, inherited reduced-cost fixings; the reach is in the test's summary, most
+//             of it without cuts), its prune of a node whose orbit has a 0 and a 1, and its closure of the root's
+//             reduced-cost fixings; with MILP_ORBITOPE_FULL the copies are a full orbitope.
 //
 // The oracle. Each case is solved once (default settings but presolve off, one thread, a node limit of 20000, in
 // deterministic mode: one binary gives a case the same verdict in every run and alone; see search_params) with
-// MILP_DEBUG_SOL naming a file with the planted point; the solver's DEBUG-SOL lines (level 0, on stdout) are captured
-// and read. A case fails when
+// MILP_DEBUG_SOL naming a file with the planted point; the solver's DEBUG-SOL lines (level 0 on stdout, the sub-MIPs'
+// summaries on stderr) are captured in their order and read. A case fails when
 //   - the answer is worse than the planted optimum by more than the gap (rel 1e-4 of |objective|, abs 1e-10) plus
 //     1e-13 of the objective's magnitude (|offset| + sum |c_j x_j| at the planted point) plus 1e-9, or infeasible or
 //     unbounded although the planted point holds in the scaled model to 1e-6;
@@ -55,9 +89,10 @@
 //     worse than the optimum by more than the gap and the slack: a pruning that the gap allows cannot change the
 //     answer; nor can a node closed on its integral LP point (the next line makes that point the incumbent), a root
 //     "closed" and then solved again, or a branching by orbital fixing (see read_lines). In a sub-MIP (some have a
-//     proximity objective) they are counted, not judged; the main search is back at the sub-MIP's summary line or
-//     at the main search's next incumbent line. A "no child" line whose branching column has the optimum outside
-//     the node by more than 1e-6 is counted (its own test is relative: 100 at 1e8).
+//     proximity objective) they are counted, not judged; the main search is back at the summary line of each
+//     sub-MIP that loaded the point (or at the main search's next incumbent line). A "no child" line whose
+//     branching column has the optimum outside the node by more than 1e-6 is counted (its own test is relative: 100
+//     at 1e8).
 //     The slack: lines print 10 digits, so 1e-9 of the values plus 1e-6 plus 1e-13 of the objective's magnitude.
 // A better answer whose point is not exact is tolerance-level (counted); so is an infeasible answer where the
 // planted point violates the scaled model by more than 1e-6. A case at the node limit or with a numerical error is
@@ -71,7 +106,12 @@
 // environment (the local-MIP heuristic finds the guarded optimum more often; its knob is read once per process).
 // A change is compared with main on the same seeds, case by case: tools/fuzz_compare.py <main's job> <the change's
 // job>, "B only" (each seed and arm a row). MILP_FUZZ_DEFAULT_MODE=1 solves in the default mode, whose verdicts vary
-// from run to run.
+// from run to run. Each test also prints how many of its cases have symmetry (the symmetry detection on the scaled
+// model): generators, more than one component (columns moved together by a generator), a packing orbitope, an
+// orbitope with binary rows that are not packing rows (detected as with MILP_ORBITOPE_FULL), an involution for the
+// lexicographic reduction (search/lexred.hpp); and how many cases made orbital fixings (MILP_ORB_FIX; the searches'
+// counters, orbital_fixing_counts): at the root, of them closing the global bounds, at nodes, in probes, and with
+// nodes pruned.
 // Every random draw is its own statement, and only integer arithmetic, +, -, *, /, round, floor, ceil and nextafter
 // turn the draws into data: a seed draws the same models on every compiler and platform. MILP_FUZZ_DUMP=<dir> (an
 // existing directory): failing cases as search_<family>_case<it>.mps with the planted point (one value per line, the
@@ -97,6 +137,11 @@
 
 #include "milp/core/model.hpp"
 #include "milp/io/mps_reader.hpp"
+#include "milp/search/branch_and_bound.hpp"
+#include "milp/search/lexred.hpp"
+#include "milp/search/mip_problem.hpp"
+#include "milp/search/orbitope.hpp"
+#include "milp/search/symmetry.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
@@ -146,6 +191,8 @@ class Draw {
 
 enum Role { kCore, kFree, kGuard };
 
+constexpr long long kMaxAssignments = 16384;
+
 struct Spec {
   struct Col {
     std::string name;
@@ -161,13 +208,21 @@ struct Spec {
   std::vector<Col> cols;
   std::vector<Row> rows;
   std::vector<int> guard_pref;  // core binaries a guard takes first (the first one the optimum sets to 1)
+  // scale() moves each column and row as its lead (an earlier one of the same data) is moved: the columns of an orbit
+  // and the rows they map to each other keep the model's symmetry. Each its own lead by default.
+  std::vector<int> col_lead, row_lead;
+  // The core's assignments that plant() enumerates at most: kMaxAssignments but in the orbfix family (its trees reach
+  // orbital fixing at nodes more often with more binaries).
+  long long max_assignments = kMaxAssignments;
 
   int col(const std::string& name, double obj, double lb, double ub, VarType type, Role role) {
     cols.push_back({name, obj, lb, ub, type, role});
+    col_lead.push_back(static_cast<int>(cols.size()) - 1);
     return static_cast<int>(cols.size()) - 1;
   }
   int row(const std::string& name, double lb, double ub) {
     rows.push_back({name, lb, ub, {}});
+    row_lead.push_back(static_cast<int>(rows.size()) - 1);
     return static_cast<int>(rows.size()) - 1;
   }
   void coef(int i, int j, double v) { rows[static_cast<size_t>(i)].terms.emplace_back(j, v); }
@@ -182,8 +237,6 @@ struct Spec {
     return b.build();
   }
 };
-
-constexpr long long kMaxAssignments = 16384;
 
 // Exactness of a row at a point: 1e-9 plus 1e-13 of its magnitude sum |a_ij x_j| (rounding error).
 double row_tol(double mag) { return 1e-9 + 1e-13 * mag; }
@@ -207,7 +260,7 @@ Planted plant(const Spec& s) {
     if (c.type == VarType::Continuous || !is_finite(c.lb) || !is_finite(c.ub)) return pl.skip = "core column", pl;
     core.push_back(j);
     assignments *= static_cast<long long>(c.ub - c.lb) + 1;
-    if (assignments > kMaxAssignments) return pl.skip = "core too large", pl;
+    if (assignments > s.max_assignments) return pl.skip = "core too large", pl;
   }
   std::vector<int> row_free(m, -1);
   std::vector<double> row_free_a(m, 0.0);
@@ -653,6 +706,354 @@ Spec margin_model(Draw& d) {
   return s;
 }
 
+Spec symmetric_model(Draw& d) {
+  Spec s;
+  const int k = d.uni(2, 3);     // blocks
+  const int t = d.uni(2, 3);     // tasks
+  const int open = d.uni(0, 1);  // opening binaries
+  const int part = d.uni(0, 2);  // 0: each task in exactly one block
+  const int zint = d.uni(0, 1);  // items integers 0..2, else binaries
+  std::vector<int> w, p;
+  int sumw = 0, maxw = 0, sump = 0;
+  for (int i = 0; i < t; ++i) {
+    const int wi = d.uni(1, 6);
+    const int pi = d.uni(1, 5);
+    w.push_back(wi);
+    p.push_back(pi);
+    sumw += wi, maxw = std::max(maxw, wi), sump += pi;
+  }
+  const int cap_lo = part == 0 ? std::max(maxw, (sumw + k - 1) / k) : maxw;
+  const int cap = d.uni(cap_lo, std::max(cap_lo, sumw - 1));
+  const int fopen = d.uni(1, 6);
+  const int cl = d.uni(1, 2);
+  const int lub = d.uni(0, 1);
+  const int pz = d.uni(1, 5);
+  const int zub = zint ? 2 : 1;
+  int m = d.uni(2, 4);
+  // The core: t k assignment binaries, k opening ones, the anchor and m items, at most kMaxAssignments.
+  const int bits = t * k + (open ? k : 0) + 1;
+  for (;;) {
+    long long a = 1LL << bits;
+    for (int j = 0; j < m; ++j) a *= zub + 1;
+    if (a <= kMaxAssignments || m == 0) break;
+    --m;
+  }
+  std::vector<std::vector<int>> x(static_cast<size_t>(t), std::vector<int>(static_cast<size_t>(k)));
+  std::vector<int> y, load;
+  for (int c = 0; c < k; ++c) {
+    for (int i = 0; i < t; ++i) {
+      x[static_cast<size_t>(i)][static_cast<size_t>(c)] =
+          s.col("x" + std::to_string(i) + "_" + std::to_string(c), -p[static_cast<size_t>(i)], 0.0, 1.0,
+                VarType::Binary, kCore);
+    }
+    if (open) y.push_back(s.col("y" + std::to_string(c), fopen, 0.0, 1.0, VarType::Binary, kCore));
+    load.push_back(s.col("L" + std::to_string(c), 0.25 * cl, 0.0, lub ? cap : kInf, VarType::Continuous, kFree));
+    s.col_lead.back() = load[0];
+  }
+  for (int i = 0; i < t; ++i) {
+    const int r = s.row("task" + std::to_string(i), part == 0 ? 1.0 : -kInf, 1.0);
+    for (int c = 0; c < k; ++c) s.coef(r, x[static_cast<size_t>(i)][static_cast<size_t>(c)], 1.0);
+  }
+  int cap0 = -1, load0 = -1;
+  for (int c = 0; c < k; ++c) {
+    const size_t cc = static_cast<size_t>(c);
+    const int rc = s.row("cap" + std::to_string(c), -kInf, open ? 0.0 : cap);
+    const int rl = s.row("load" + std::to_string(c), 0.0, 0.0);
+    if (c == 0) cap0 = rc, load0 = rl;
+    s.row_lead[static_cast<size_t>(rc)] = cap0;
+    s.row_lead[static_cast<size_t>(rl)] = load0;
+    for (int i = 0; i < t; ++i) {
+      const size_t ii = static_cast<size_t>(i);
+      s.coef(rc, x[ii][cc], w[ii]);
+      s.coef(rl, x[ii][cc], -w[ii]);
+    }
+    if (open) s.coef(rc, y[cc], -cap);
+    s.coef(rl, load[cc], 1.0);
+  }
+  std::vector<int> z;
+  for (int j = 0; j < m; ++j) {
+    z.push_back(s.col("z" + std::to_string(j), -pz, 0.0, zub, zint ? VarType::Integer : VarType::Binary, kCore));
+    s.col_lead.back() = z[0];
+  }
+  const int anchor = s.col("a", -(sump + m * zub * pz + 1), 0.0, 1.0, VarType::Binary, kCore);
+  s.guard_pref.push_back(anchor);
+  if (m > 0) {
+    const int a = d.uni(1, 5);
+    const int aa = d.uni(1, 5);
+    const int room = d.uni(1, std::max(1, m * zub - 1));
+    const int r = s.row("items", -kInf, aa + a * room);
+    for (int j : z) s.coef(r, j, a);
+    s.coef(r, anchor, aa);
+  }
+  return s;
+}
+
+Spec fullorb_model(Draw& d) {
+  Spec s;
+  const int k = d.uni(2, 3);      // blocks
+  int t = d.uni(2, 4);            // tasks
+  int open = d.uni(0, 3) != 0;    // opening binaries
+  int cnt = d.uni(0, 1);          // count integers v_c <= sum_i x_ic (0..2)
+  // The core: t k assignment binaries, k opening ones, k counts and the anchor, at most kMaxAssignments.
+  for (;;) {
+    long long a = 1LL << (t * k + (open ? k : 0) + 1);
+    for (int c = 0; c < k && cnt; ++c) a *= 3;
+    if (a <= kMaxAssignments) break;
+    if (t > 3) {
+      --t;
+    } else if (cnt && open) {
+      cnt = 0;
+    } else if (t > 2) {
+      --t;
+    } else if (cnt) {
+      cnt = 0;
+    } else {
+      open = 0;
+    }
+  }
+  // Mostly covering rows and costs of 0 or more, tight capacities, costly blocks: the LP is fractional as in bin
+  // packing, and the tree has to branch.
+  std::vector<int> w, cost, kind;
+  int sumw = 0, maxw = 0, sumc = 0;
+  for (int i = 0; i < t; ++i) {
+    const int wi = d.uni(1, 6);
+    const int ci = d.uni(-2, 3);
+    const int ki = d.uni(0, 7);
+    w.push_back(wi);
+    cost.push_back(ci);
+    kind.push_back(ki >= 6 ? 0 : ki);  // 0 in three of eight
+    sumw += wi, maxw = std::max(maxw, wi), sumc += std::abs(ci);
+  }
+  const int cap_lo = std::max(maxw, (sumw + k - 1) / k);
+  const int cap = d.uni(cap_lo, cap_lo + maxw / 2);
+  const int fopen = d.uni(2, 8);
+  const int cv = d.uni(-3, 2);
+  const int cl = d.uni(1, 2);
+  const int lub = d.uni(0, 1);
+  std::vector<std::vector<int>> x(static_cast<size_t>(t), std::vector<int>(static_cast<size_t>(k)));
+  std::vector<int> y, v, load;
+  for (int c = 0; c < k; ++c) {
+    for (int i = 0; i < t; ++i) {
+      x[static_cast<size_t>(i)][static_cast<size_t>(c)] = s.col("x" + std::to_string(i) + "_" + std::to_string(c),
+                                                                cost[static_cast<size_t>(i)], 0.0, 1.0,
+                                                                VarType::Binary, kCore);
+    }
+    if (open) y.push_back(s.col("y" + std::to_string(c), fopen, 0.0, 1.0, VarType::Binary, kCore));
+    if (cnt) {
+      v.push_back(s.col("v" + std::to_string(c), cv, 0.0, 2.0, VarType::Integer, kCore));
+      s.col_lead.back() = v[0];
+    }
+    load.push_back(s.col("L" + std::to_string(c), 0.25 * cl, 0.0, lub ? cap : kInf, VarType::Continuous, kFree));
+    s.col_lead.back() = load[0];
+  }
+  for (int i = 0; i < t; ++i) {
+    // 0: at least one block, 1: at most two, 2: one or two, 3: exactly two, 4: no row, 5: at most one (packing).
+    const int ki = kind[static_cast<size_t>(i)];
+    if (ki == 4) continue;
+    const double lo = ki == 0 || ki == 2 ? 1.0 : ki == 3 ? 2.0 : -kInf;
+    const double hi = ki == 0 ? kInf : ki == 5 ? 1.0 : 2.0;
+    const int r = s.row("task" + std::to_string(i), lo, hi);
+    for (int c = 0; c < k; ++c) s.coef(r, x[static_cast<size_t>(i)][static_cast<size_t>(c)], 1.0);
+  }
+  int cap0 = -1, load0 = -1, cnt0 = -1;
+  for (int c = 0; c < k; ++c) {
+    const size_t cc = static_cast<size_t>(c);
+    const int rc = s.row("cap" + std::to_string(c), -kInf, open ? 0.0 : cap);
+    const int rl = s.row("load" + std::to_string(c), 0.0, 0.0);
+    if (c == 0) cap0 = rc, load0 = rl;
+    s.row_lead[static_cast<size_t>(rc)] = cap0;
+    s.row_lead[static_cast<size_t>(rl)] = load0;
+    for (int i = 0; i < t; ++i) {
+      const size_t ii = static_cast<size_t>(i);
+      s.coef(rc, x[ii][cc], w[ii]);
+      s.coef(rl, x[ii][cc], -w[ii]);
+    }
+    if (open) s.coef(rc, y[cc], -cap);
+    s.coef(rl, load[cc], 1.0);
+    if (cnt) {
+      const int rv = s.row("cnt" + std::to_string(c), -kInf, 0.0);
+      if (c == 0) cnt0 = rv;
+      s.row_lead[static_cast<size_t>(rv)] = cnt0;
+      s.coef(rv, v[cc], 1.0);
+      for (int i = 0; i < t; ++i) s.coef(rv, x[static_cast<size_t>(i)][cc], -1.0);
+    }
+  }
+  const int anchor = s.col("a", -(k * (sumc + 2 * std::abs(cv) + fopen) + 1), 0.0, 1.0, VarType::Binary, kCore);
+  s.guard_pref.push_back(anchor);
+  return s;
+}
+
+Spec involution_model(Draw& d) {
+  Spec s;
+  const int nb = d.uni(1, 3);  // blocks
+  std::vector<int> n, zub;     // per block: items, their upper bound
+  for (int q = 0; q < nb; ++q) {
+    n.push_back(d.uni(2, 3));
+    zub.push_back(d.uni(1, 2));
+  }
+  // The core: two copies of each block's items and the anchor, at most kMaxAssignments.
+  for (;;) {
+    long long a = 2;
+    for (int q = 0; q < nb; ++q) {
+      for (int j = 0; j < 2 * n[static_cast<size_t>(q)]; ++j) a *= zub[static_cast<size_t>(q)] + 1;
+    }
+    if (a <= kMaxAssignments) break;
+    size_t big = 0;  // the block of the most item values: one value less, or one item less
+    for (size_t q = 1; q < n.size(); ++q) {
+      if (n[q] * zub[q] > n[big] * zub[big]) big = q;
+    }
+    if (zub[big] > 1) --zub[big];
+    else --n[big];
+  }
+  int sump = 0, shared_max = 0;
+  std::vector<std::pair<int, int>> shared;  // (column, weight) of the shared row
+  for (int q = 0; q < nb; ++q) {
+    const size_t qq = static_cast<size_t>(q);
+    const std::string tq = std::to_string(q);
+    const int cl = d.uni(1, 2);
+    const int lub = d.uni(0, 1);
+    const int pair_row = d.uni(0, 1);  // a row per item over both copies: x_0j + x_1j <= zub
+    std::vector<int> w, p, sw;
+    int sumw = 0, maxw = 0;
+    for (int j = 0; j < n[qq]; ++j) {
+      const int wj = d.uni(1, 6);
+      const int pj = d.uni(1, 5);
+      const int sj = d.uni(1, 4);
+      w.push_back(wj);
+      p.push_back(pj);
+      sw.push_back(sj);
+      sumw += wj * zub[qq], maxw = std::max(maxw, wj), sump += 2 * pj * zub[qq];
+    }
+    const int cap = d.uni(maxw, std::max(maxw, sumw - 1));
+    // The two copies' item columns, side by side; which copy comes first is drawn per item (the order of the
+    // lexicographic reduction is by column).
+    std::vector<std::vector<int>> x(2, std::vector<int>(static_cast<size_t>(n[qq])));
+    for (int j = 0; j < n[qq]; ++j) {
+      const size_t jj = static_cast<size_t>(j);
+      const int first = d.uni(0, 1);
+      for (int k = 0; k < 2; ++k) {
+        const int c = k == 0 ? first : 1 - first;
+        x[static_cast<size_t>(c)][jj] = s.col("x" + tq + "_" + std::to_string(c) + "_" + std::to_string(j), -p[jj], 0.0,
+                                               zub[qq], zub[qq] > 1 ? VarType::Integer : VarType::Binary, kCore);
+        if (k == 1) s.col_lead.back() = x[static_cast<size_t>(first)][jj];
+        shared.emplace_back(x[static_cast<size_t>(c)][jj], sw[jj]);
+        shared_max += sw[jj] * zub[qq];
+      }
+    }
+    int load0 = -1, cap0 = -1, rl0 = -1;
+    for (int c = 0; c < 2; ++c) {
+      const size_t cc = static_cast<size_t>(c);
+      const int load = s.col("L" + tq + "_" + std::to_string(c), 0.25 * cl, 0.0, lub ? cap : kInf, VarType::Continuous,
+                             kFree);
+      if (c == 0) load0 = load;
+      s.col_lead.back() = load0;
+      const int rc = s.row("cap" + tq + "_" + std::to_string(c), -kInf, cap);
+      const int rl = s.row("load" + tq + "_" + std::to_string(c), 0.0, 0.0);
+      if (c == 0) cap0 = rc, rl0 = rl;
+      s.row_lead[static_cast<size_t>(rc)] = cap0;
+      s.row_lead[static_cast<size_t>(rl)] = rl0;
+      for (int j = 0; j < n[qq]; ++j) {
+        const size_t jj = static_cast<size_t>(j);
+        s.coef(rc, x[cc][jj], w[jj]);
+        s.coef(rl, x[cc][jj], -w[jj]);
+      }
+      s.coef(rl, load, 1.0);
+    }
+    if (pair_row) {
+      for (int j = 0; j < n[qq]; ++j) {
+        const size_t jj = static_cast<size_t>(j);
+        const int r = s.row("pair" + tq + "_" + std::to_string(j), -kInf, zub[qq]);  // gamma maps it onto itself
+        s.coef(r, x[0][jj], 1.0);
+        s.coef(r, x[1][jj], 1.0);
+      }
+    }
+  }
+  const int anchor = s.col("a", -(sump + 1), 0.0, 1.0, VarType::Binary, kCore);
+  s.guard_pref.push_back(anchor);
+  const int aa = d.uni(1, 5);
+  const int room = d.uni(1, std::max(1, shared_max - 1));
+  const int r = s.row("shared", -kInf, aa + room);
+  for (const auto& [j, a] : shared) s.coef(r, j, a);
+  s.coef(r, anchor, aa);
+  return s;
+}
+
+Spec orbfix_model(Draw& d) {
+  Spec s;
+  int k = d.uni(2, 4);  // copies
+  int n = d.uni(4, 8);  // items per copy
+  // The core: k n item binaries (at most 16) and the anchor, at most 2^17 assignments (Spec::max_assignments). Its
+  // enumeration is most of the family's time: at most 20 binaries reached nodes in 36 of 600 cases without cuts, 16 in
+  // 26 and 14 in 12, at 41, 7 and 4 s.
+  s.max_assignments = 1LL << 17;
+  while (k * n > 16) {
+    if (n > 4) --n;
+    else --k;
+  }
+  const int corr = d.uni(0, 3) != 0;  // profits w_j + delta (3 in 4): many ties, a long tree
+  const int delta = d.uni(0, 3);
+  const int load = d.uni(0, 1);  // a load column per copy
+  const int cl = d.uni(1, 2);
+  std::vector<int> w0, w1, p, lw;
+  int sum0 = 0, sum1 = 0, sump = 0, lsum = 0;
+  for (int j = 0; j < n; ++j) {
+    const int a = d.uni(1, 9);
+    const int b = d.uni(1, 9);
+    const int q = d.uni(1, 9);
+    const int l = d.uni(1, 5);
+    w0.push_back(a);
+    w1.push_back(b);
+    p.push_back(corr ? a + delta : q);
+    lw.push_back(l);
+    sum0 += a, sum1 += b, sump += p.back(), lsum += l;
+  }
+  const int f0 = d.uni(3, 5);  // capacities a third to a half of the weights (tenths)
+  const int f1 = d.uni(3, 5);
+  const int cap0 = sum0 * f0 / 10, cap1 = sum1 * f1 / 10;
+  std::vector<std::vector<int>> x(static_cast<size_t>(k), std::vector<int>(static_cast<size_t>(n)));
+  int r00 = -1, r10 = -1, rl0 = -1, load0 = -1;
+  for (int c = 0; c < k; ++c) {
+    const size_t cc = static_cast<size_t>(c);
+    const std::string tc = std::to_string(c);
+    for (int j = 0; j < n; ++j) {
+      const size_t jj = static_cast<size_t>(j);
+      x[cc][jj] = s.col("x" + tc + "_" + std::to_string(j), -p[jj], 0.0, 1.0, VarType::Binary, kCore);
+      s.col_lead.back() = x[0][jj];
+    }
+    const int r0 = s.row("kn0_" + tc, -kInf, cap0);
+    const int r1 = s.row("kn1_" + tc, -kInf, cap1);
+    if (c == 0) r00 = r0, r10 = r1;
+    s.row_lead[static_cast<size_t>(r0)] = r00;
+    s.row_lead[static_cast<size_t>(r1)] = r10;
+    for (int j = 0; j < n; ++j) {
+      const size_t jj = static_cast<size_t>(j);
+      s.coef(r0, x[cc][jj], w0[jj]);
+      s.coef(r1, x[cc][jj], w1[jj]);
+    }
+    if (load) {
+      const int lc = s.col("L" + tc, 0.25 * cl, 0.0, kInf, VarType::Continuous, kFree);
+      if (c == 0) load0 = lc;
+      s.col_lead.back() = load0;
+      const int rl = s.row("load" + tc, 0.0, 0.0);
+      if (c == 0) rl0 = rl;
+      s.row_lead[static_cast<size_t>(rl)] = rl0;
+      for (int j = 0; j < n; ++j) s.coef(rl, x[cc][static_cast<size_t>(j)], -w0[static_cast<size_t>(j)]);
+      s.coef(rl, lc, 1.0);
+    }
+  }
+  const int anchor = s.col("a", -(k * sump + 1), 0.0, 1.0, VarType::Binary, kCore);
+  s.guard_pref.push_back(anchor);
+  const int aa = d.uni(1, 5);
+  const int fl = d.uni(3, 5);
+  const int r = s.row("link", -kInf, aa + lsum * k * fl / 10);
+  for (int c = 0; c < k; ++c) {
+    const size_t cc = static_cast<size_t>(c);
+    for (int j = 0; j < n; ++j) s.coef(r, x[cc][static_cast<size_t>(j)], lw[static_cast<size_t>(j)]);
+  }
+  s.coef(r, anchor, aa);
+  return s;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The move to large magnitudes (a sequenced copy of T-0107's scale_model without its link rows; the planted point
 // is mapped with the columns).
@@ -666,6 +1067,7 @@ struct Scaled {
   std::vector<double> xref, x;  // the planted optimum in each
   double obj = 0.0;             // its objective
   unsigned kinds = 0;
+  std::vector<int> col_lead, row_lead;  // Spec's (empty: each its own)
 };
 
 // 10 to 1e9, half of the draws 1e8 to 1e9.
@@ -680,45 +1082,61 @@ void scale(Scaled& s, Draw& d) {
   m = r;
   s.x = s.xref;
   const Index n = r.num_cols(), nr = r.num_rows();
+  const size_t un = static_cast<size_t>(n), unr = static_cast<size_t>(nr);
+  const auto col_lead = [&](size_t j) { return s.col_lead.empty() ? j : static_cast<size_t>(s.col_lead[j]); };
+  const auto row_lead = [&](size_t i) { return s.row_lead.empty() ? i : static_cast<size_t>(s.row_lead[i]); };
   const int pc = d.uni(1, 4);
   const int pr = d.uni(0, 2);
-  std::vector<double> sc(static_cast<size_t>(n), 1.0), q(static_cast<size_t>(n), 0.0);
+  // Each column's largest |a_ij| and magnitude (bounds, planted value), over the columns it leads (Spec::col_lead).
+  std::vector<double> amax(un, 1.0), bmax(un, 1.0);
   for (Index j = 0; j < n; ++j) {
-    const int t = d.uni(1, 4);
-    if (t > pc) continue;
-    const size_t jj = static_cast<size_t>(j);
-    double amax = 1.0, bmax = std::max(1.0, std::abs(s.xref[jj]));
-    for (Index p = r.A.begin(j); p < r.A.end(j); ++p) amax = std::max(amax, std::abs(r.A.value[p]));
+    const size_t jj = static_cast<size_t>(j), lead = col_lead(jj);
+    for (Index p = r.A.begin(j); p < r.A.end(j); ++p) amax[lead] = std::max(amax[lead], std::abs(r.A.value[p]));
+    bmax[lead] = std::max(bmax[lead], std::abs(s.xref[jj]));
+    if (is_finite(r.col_lb[jj])) bmax[lead] = std::max(bmax[lead], std::abs(r.col_lb[jj]));
+    if (is_finite(r.col_ub[jj])) bmax[lead] = std::max(bmax[lead], std::abs(r.col_ub[jj]));
+  }
+  std::vector<double> sc(un, 1.0), q(un, 0.0), shifts(un, 0.0);
+  std::vector<int> kinds(un, -1);  // the move of each column (-1: none)
+  for (Index j = 0; j < n; ++j) {
+    const size_t jj = static_cast<size_t>(j), lead = col_lead(jj);
     const double l = r.col_lb[jj], u = r.col_ub[jj];
-    if (is_finite(l)) bmax = std::max(bmax, std::abs(l));
-    if (is_finite(u)) bmax = std::max(bmax, std::abs(u));
-    const bool binary = r.col_type[jj] == VarType::Binary ||
-                        (r.col_type[jj] == VarType::Integer && r.col_lb[jj] >= 0.0 && r.col_ub[jj] <= 1.0);
     double sf = 1.0, shift = 0.0;
-    int kind;
-    if (r.col_type[jj] == VarType::Continuous) {
-      const int pick = d.uni(0, 2);
-      kind = pick == 0 ? kScaleCol : pick == 1 ? kShiftCol : kAffineCol;
-      if (kind != kShiftCol) {
-        const double mg = d.mag(0, 5);
-        const double sg = d.sign(4);
-        sf = std::min(mg, 1e9 / bmax) * sg;
-      }
-      if (kind != kScaleCol) {
+    int kind = -1;
+    if (lead != jj) {  // as its lead (the same data): no draws
+      sf = sc[lead], shift = shifts[lead], kind = kinds[lead];
+      if (kind < 0) continue;
+    } else {
+      const int t = d.uni(1, 4);
+      if (t > pc) continue;
+      const bool binary = r.col_type[jj] == VarType::Binary ||
+                          (r.col_type[jj] == VarType::Integer && r.col_lb[jj] >= 0.0 && r.col_ub[jj] <= 1.0);
+      if (r.col_type[jj] == VarType::Continuous) {
+        const int pick = d.uni(0, 2);
+        kind = pick == 0 ? kScaleCol : pick == 1 ? kShiftCol : kAffineCol;
+        if (kind != kShiftCol) {
+          const double mg = d.mag(0, 5);
+          const double sg = d.sign(4);
+          sf = std::min(mg, 1e9 / bmax[jj]) * sg;
+        }
+        if (kind != kScaleCol) {
+          const double mg = shift_magnitude(d);
+          const double sg = d.sign(3);
+          shift = std::min(mg, 2e9 * std::abs(sf) / amax[jj]) * sg;
+        }
+      } else if (r.col_type[jj] == VarType::Integer && !binary) {
+        kind = kShiftInt;
+        sf = d.sign(4);
         const double mg = shift_magnitude(d);
         const double sg = d.sign(3);
-        shift = std::min(mg, 2e9 * std::abs(sf) / amax) * sg;
+        shift = std::round(std::min(mg, 2e9 / amax[jj])) * sg;
+      } else {
+        continue;
       }
-    } else if (r.col_type[jj] == VarType::Integer && !binary) {
-      kind = kShiftInt;
-      sf = d.sign(4);
-      const double mg = shift_magnitude(d);
-      const double sg = d.sign(3);
-      shift = std::round(std::min(mg, 2e9 / amax)) * sg;
-    } else {
-      continue;
     }
     sc[jj] = sf;
+    shifts[jj] = shift;
+    kinds[jj] = kind;
     q[jj] = shift / sf;
     double nl = is_finite(l) ? l * sf + shift : (sf > 0 ? -kInf : kInf);
     double nu = is_finite(u) ? u * sf + shift : (sf > 0 ? kInf : -kInf);
@@ -731,7 +1149,7 @@ void scale(Scaled& s, Draw& d) {
     s.kinds |= 1u << kind;
     if (std::abs(shift) >= 1e8) s.kinds |= 1u << kBigShift;
   }
-  std::vector<double> dside(static_cast<size_t>(nr), 0.0), mag(static_cast<size_t>(nr), 1.0);
+  std::vector<double> dside(unr, 0.0), mag(unr, 1.0);
   for (Index j = 0; j < n; ++j) {
     const size_t jj = static_cast<size_t>(j);
     double cm = 1.0;
@@ -744,12 +1162,17 @@ void scale(Scaled& s, Draw& d) {
       mag[i] = std::max(mag[i], std::abs(m.A.value[p]) * cm);
     }
   }
-  for (size_t i = 0; i < static_cast<size_t>(nr); ++i) {
+  for (size_t i = 0; i < unr; ++i) {
     if (is_finite(r.row_lb[i])) m.row_lb[i] = r.row_lb[i] + dside[i], mag[i] = std::max(mag[i], std::abs(m.row_lb[i]));
     if (is_finite(r.row_ub[i])) m.row_ub[i] = r.row_ub[i] + dside[i], mag[i] = std::max(mag[i], std::abs(m.row_ub[i]));
   }
-  std::vector<double> rs(static_cast<size_t>(nr), 1.0);
-  for (size_t i = 0; i < static_cast<size_t>(nr); ++i) {
+  for (size_t i = 0; i < unr; ++i) mag[row_lead(i)] = std::max(mag[row_lead(i)], mag[i]);
+  std::vector<double> rs(unr, 1.0);
+  for (size_t i = 0; i < unr; ++i) {
+    if (row_lead(i) != i) {  // as its lead: no draws
+      rs[i] = rs[row_lead(i)];
+      continue;
+    }
     const int t = d.uni(1, 3);
     if (t > pr) continue;
     const double mg = d.mag(0, 5);
@@ -813,26 +1236,37 @@ int fd_of(std::FILE* f) { return fileno(f); }
 int process_id() { return static_cast<int>(getpid()); }
 #endif
 
-// Sends the process's stdout to a temporary file until text() (the solver logs its level-0 lines there).
-class CaptureStdout {
+// Sends the process's stdout and stderr to one temporary file until text(). The solver logs its level-0 lines to
+// stdout; a sub-MIP prints its DEBUG-SOL summary (and RINS its fixings) to stderr (heuristics/submip.cpp), and the
+// oracle needs those in their place among the others (T-0158). The logger flushes every line and stderr is unbuffered,
+// so each line is one write, and both descriptors share the file's offset: the lines are in the order they were
+// printed. (A process that dies in a solve, as a checking switch's abort does, loses what it printed to stderr:
+// replay the case with the CLI.)
+class CaptureOutput {
  public:
-  CaptureStdout() {
+  CaptureOutput() {
     std::fflush(stdout);
+    std::fflush(stderr);
     file_ = std::tmpfile();
     if (!file_) return;
-    saved_ = fd_dup(fd_of(stdout));
-    if (saved_ >= 0 && fd_dup2(fd_of(file_), fd_of(stdout)) < 0) fd_close(saved_), saved_ = -1;
+    for (int k = 0; k < 2; ++k) {
+      const int fd = fd_of(k == 0 ? stdout : stderr);
+      saved_[k] = fd_dup(fd);
+      if (saved_[k] >= 0 && fd_dup2(fd_of(file_), fd) < 0) fd_close(saved_[k]), saved_[k] = -1;
+    }
   }
-  CaptureStdout(const CaptureStdout&) = delete;
-  CaptureStdout& operator=(const CaptureStdout&) = delete;
-  ~CaptureStdout() { text(); }
-  // Restores stdout; returns what was written to it.
+  CaptureOutput(const CaptureOutput&) = delete;
+  CaptureOutput& operator=(const CaptureOutput&) = delete;
+  ~CaptureOutput() { text(); }
+  // Restores stdout and stderr; returns what was written to them.
   std::string text() {
     std::fflush(stdout);
-    if (saved_ >= 0) {
-      fd_dup2(saved_, fd_of(stdout));
-      fd_close(saved_);
-      saved_ = -1;
+    std::fflush(stderr);
+    for (int k = 0; k < 2; ++k) {
+      if (saved_[k] < 0) continue;
+      fd_dup2(saved_[k], fd_of(k == 0 ? stdout : stderr));
+      fd_close(saved_[k]);
+      saved_[k] = -1;
     }
     std::string s;
     if (file_) {
@@ -848,7 +1282,7 @@ class CaptureStdout {
 
  private:
   std::FILE* file_ = nullptr;
-  int saved_ = -1;
+  int saved_[2] = {-1, -1};  // the process's stdout and stderr while captured
 };
 
 bool write_point(const std::string& file, const std::vector<double>& x) {
@@ -946,20 +1380,29 @@ bool no_child_inside(const char* p) {
 // fault in the main search when there is no incumbent yet or the incumbent is worse than the optimum by more
 // than the gap: a pruning the gap allows cannot change the answer (such cuts are counted apart, as a lead: a cut
 // made after the optimum's value was found is judged by nothing else). In a sub-MIP (its objective may be a
-// proximity one) such lines are counted only. The main search is back after the sub-MIP's summary line or at its
-// next incumbent line (both printed by the main search only). A node without children is reported closed before
-// its integral LP point (rounded, the rest re-solved) becomes the incumbent: a closure followed at once by an
-// incumbent line from the LP within the gap of the optimum is no fault (the closure cannot change the answer).
+// proximity one) such lines are counted only. A sub-MIP's lines run from its "loaded" line to its summary ("...
+// integers fixed, the optimum (...) is inside (...)"), which the thread that ran it prints on stderr when it ends
+// (T-0158). The main search is back when every sub-MIP that loaded the point has printed its summary: a count, since
+// the helper thread's sub-MIPs (repair, polish) run beside the main search and its own sub-MIPs. A summary that says
+// the optimum is outside ends nothing: that sub-MIP's bounds exclude the point, and its load's test is the tighter
+// one. A sub-MIP whose cutoff the point does not beat prints no summary; the main search's next incumbent line
+// (printed by the main search only) ends every window, as it did alone before T-0158. A node without children is
+// reported closed before its integral LP point (rounded, the rest re-solved) becomes the incumbent: a closure
+// followed at once by an incumbent line from the LP within the gap of the optimum is no fault (the closure cannot
+// change the answer).
 // The root is reported closed too when it is solved again (strong branching fixed columns globally, or the root
-// heuristics found an incumbent): a root closure followed by another main-search line about a node is no fault
-// (closing the root ends the tree). A node closed without a cutoff (as infeasible) is a fault in the main search
+// heuristics found an incumbent): the line then ends "(the root is solved again)" and is not judged (T-0213), and
+// an unmarked root closure followed by another main-search line about a node is no fault (closing the root ends
+// the tree). A global fixing's line ("excludes the optimum globally") prints the incumbent it was made under and is
+// judged by that one: the root reduced-cost fixing a new incumbent triggers prints before the incumbent's line. A node closed without a cutoff (as infeasible) is a fault in the main search
 // only: a sub-MIP closes nodes under its own objective's cutoff, on its integral points and on its limits without
 // a line. A branching whose children drop the point by orbital fixing ("orbit 1") is not judged: a symmetric copy
 // stays, and symmetry is not this fuzz's subject.
 Lines read_lines(const std::string& out, double zint, double offset, double mag, const SolverParams& prm) {
   Lines L;
   int searches = 0;
-  bool uncertain = false;
+  int open = 0;            // sub-MIPs that loaded the point and have not printed their summary yet
+  bool uncertain = false;  // open > 0: the lines may be a sub-MIP's
   double inc = std::nan("");  // the main search's incumbent, without the offset
   double pending_lp = std::nan("");  // set (the LP value) when the line before was a closure counted as a fault
   bool pending_listed = false;       // whether that closure is in fault_lines
@@ -983,8 +1426,19 @@ Lines read_lines(const std::string& out, double zint, double offset, double mag,
     if (std::strncmp(p, "loaded ", 7) == 0) {
       const long nv = std::strtol(p + 7, nullptr, 10);
       if (searches == 0) L.loaded = nv;
-      else uncertain = nv > 0;
+      else if (nv > 0) ++open, uncertain = true;
       ++searches;
+      continue;
+    }
+    // The lines on stderr (a sub-MIP's summary, RINS's fixings before its sub-MIP): read for the window only, so
+    // that a closure is still followed by its own next line (an LP incumbent).
+    if (std::strstr(p, "integers fixed, the optimum (")) {
+      ++L.count[kInfo];
+      if (open > 0 && std::strstr(p, ") is inside (") && --open == 0) uncertain = false;
+      continue;
+    }
+    if (std::strncmp(p, "RINS ", 5) == 0) {
+      ++L.count[kInfo];
       continue;
     }
     if (std::strstr(p, "the point violates the problem") || std::strncmp(p, "  row ", 6) == 0) {
@@ -1003,7 +1457,7 @@ Lines read_lines(const std::string& out, double zint, double offset, double mag,
       }
     }
     if (std::strncmp(p, "incumbent ", 10) == 0) {
-      uncertain = false;  // printed by the main search only
+      open = 0, uncertain = false;  // printed by the main search only
       char* e = nullptr;
       inc = std::strtod(p + 10, &e) - offset;
       if (std::isfinite(closed_lp) && std::strncmp(e, " (LP)", 5) == 0 && !beyond_gap(inc)) {
@@ -1011,8 +1465,6 @@ Lines read_lines(const std::string& out, double zint, double offset, double mag,
         if (pending_listed) L.fault_lines.pop_back();
         root_fault = -2;  // (the pending closure is the last line: if it was the root's, it is this one)
       }
-    } else if (std::strstr(p, "integers fixed, the optimum (")) {
-      uncertain = false;  // a sub-MIP's summary, printed by the main search after it
     }
     LineKind k = kUnknown;
     bool fault = true;
@@ -1037,7 +1489,9 @@ Lines read_lines(const std::string& out, double zint, double offset, double mag,
       if (finite_value(cutoff)) fault = gated(cutoff);
     } else if (std::strstr(p, "excludes the optimum globally")) {
       k = kExcludeGlobal;
-      fault = gated(inc);
+      // The incumbent the fixing was made under (the line prints it: a new incumbent's own line comes after the
+      // root reduced-cost fixing it triggers, T-0213); "inf" when there is none.
+      fault = std::strstr(p, "]) inc ") ? gated(after(p, "]) inc ")) : gated(inc);
     } else if (std::strstr(p, "excludes the optimum (col")) {
       k = kExcludeNode;
       fault = gated(inc);
@@ -1073,6 +1527,12 @@ Lines read_lines(const std::string& out, double zint, double offset, double mag,
       const double lp = after(p, "LP obj "), ci = after(p, " inc "), cutoff = after(p, " cutoff ");
       const double ref = finite_value(ci) ? ci : cutoff;
       if (finite_value(lp) && lp - zint > slack(lp)) ++L.lp_above;
+      if (std::strstr(p, "(the root is solved again)")) {
+        // The root's return for another pass (T-0213): not a closure, whatever follows (an LP incumbent that ends
+        // the tree, a sub-MIP's lines). The second pass prints its own line if it closes the root.
+        ++L.count[k], ++L.root_redo;
+        continue;
+      }
       // Without an incumbent or a cutoff: closed as infeasible (in the main search; a sub-MIP closes nodes under
       // its own objective's cutoff, on its integral points and on its limits, and says none of it).
       fault = finite_value(ref) || uncertain ? gated(ref) : true;
@@ -1084,8 +1544,7 @@ Lines read_lines(const std::string& out, double zint, double offset, double mag,
         root_fault = L.fault_lines.size() < 6 ? static_cast<int>(L.fault_lines.size()) : -1;
       }
     } else if (std::strstr(p, "gap closed") || std::strncmp(p, "incumbent ", 10) == 0 || std::strstr(p, "canonicalized") ||
-               std::strstr(p, "the debug point is") || std::strstr(p, "integers fixed, the optimum (") ||
-               std::strstr(p, "RINS ")) {
+               std::strstr(p, "the debug point is") || std::strstr(p, "RINS ")) {
       k = kInfo;
       fault = false;
     } else {
@@ -1138,7 +1597,7 @@ Outcome solve_with_point(const Model& m, const std::vector<double>& x, double zi
   std::string out;
   {
     milp_test::ScopedEnv env("MILP_DEBUG_SOL", written ? file.c_str() : nullptr);
-    CaptureStdout cap;
+    CaptureOutput cap;
     o.res = solve(m, prm);
     out = cap.text();
   }
@@ -1286,6 +1745,47 @@ unsigned fuzz_seed_or(unsigned def) {
   return env ? static_cast<unsigned>(std::atoi(env)) : def;
 }
 
+// The symmetry of the cases (the scaled models, as the search's root detection sees them without presolve): cases
+// with generators, with more than one component (columns moved together by a generator), with a packing orbitope,
+// with an orbitope that has binary rows other than packing rows (the detection of MILP_ORBITOPE_FULL), with an
+// involution that MILP_LEXRED would take (search/lexred.hpp: a component of its own, not an orbitope's).
+struct SymmetryTally {
+  int gens = 0, components = 0, orbitope = 0, full = 0, lexred = 0;
+};
+
+void count_symmetry(const Model& m, SymmetryTally& st) {
+  MipProblem p;
+  MipProblem::from_model(m, &p);
+  const Symmetry sym = detect_symmetry(p);
+  if (sym.empty()) return;
+  ++st.gens;
+  std::vector<Index> uf(static_cast<size_t>(p.num_cols()));
+  for (size_t j = 0; j < uf.size(); ++j) uf[j] = static_cast<Index>(j);
+  const auto root = [&](Index j) {
+    while (uf[static_cast<size_t>(j)] != j) {
+      const size_t jj = static_cast<size_t>(j);
+      uf[jj] = uf[static_cast<size_t>(uf[jj])];
+      j = uf[jj];
+    }
+    return j;
+  };
+  std::vector<char> moved(uf.size(), 0);
+  for (const auto& g : sym.gens) {
+    for (const auto& e : g) {  // a generator's support is in one component
+      moved[static_cast<size_t>(e.first)] = 1;
+      uf[static_cast<size_t>(root(e.first))] = root(g[0].first);
+    }
+  }
+  int comps = 0;
+  for (size_t j = 0; j < uf.size(); ++j) comps += moved[j] && root(static_cast<Index>(j)) == static_cast<Index>(j);
+  st.components += comps > 1;
+  std::vector<char> used(sym.gens.size(), 0);
+  st.orbitope += !detect_packing_orbitopes(p, sym, &used).empty();
+  st.lexred += !detect_lex_involutions(p, sym, &used).empty();
+  const std::vector<Orbitope> full = detect_packing_orbitopes(p, sym, nullptr, true);
+  st.full += std::any_of(full.begin(), full.end(), [](const Orbitope& o) { return o.extra > 0; });
+}
+
 template <class Gen>
 void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
   const int iters = fuzz_iterations(def_iters);
@@ -1313,6 +1813,12 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
   const char* only_env = std::getenv("MILP_FUZZ_ONLY");
   const int only = only_env ? std::atoi(only_env) : -1;
   Tally t;
+  SymmetryTally sym;
+  // Cases whose solves made orbital fixings (MILP_ORB_FIX, T-0273): the searches' counters before and after the
+  // case (its scaled model, and the unscaled one when the case failed).
+  struct {
+    int any = 0, root = 0, closure = 0, node = 0, probe = 0, pruned = 0;
+  } ofix;
   for (int it = 0; it < iters; ++it) {
     Spec spec = gen(d);
     const Planted pl = plant(spec);
@@ -1326,16 +1832,34 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
     const size_t before = spec.cols.size();
     add_guard(spec, d, s.xref);
     s.ref = spec.model();
+    s.col_lead = spec.col_lead;
+    s.row_lead = spec.row_lead;
     scale(s, d);
     if (only >= 0 && it != only) continue;
     t.guarded += spec.cols.size() > before;
+    count_symmetry(s.m, sym);
+    const OrbitalFixingCounts o0 = orbital_fixing_counts();
     run_case(s, name, it, only >= 0, t);
+    const OrbitalFixingCounts o1 = orbital_fixing_counts();
+    ofix.root += o1.root > o0.root;
+    ofix.closure += o1.closure > o0.closure;
+    ofix.node += o1.node > o0.node;
+    ofix.probe += o1.probe > o0.probe;
+    ofix.pruned += o1.pruned > o0.pruned;
+    ofix.any += o1.root + o1.node + o1.probe > o0.root + o0.node + o0.probe;
   }
   std::printf("  search %s: %d cases (%d optimal), %d failed (%d wrong answers, %d with fault lines, %d generator "
               "errors); %d tolerance-level; %d skipped (limits), %d not planted, %d guarded, %d with the point not "
               "loaded\n",
               name, t.cases, t.optimal, t.failed, t.wrong, t.line_failed, t.generator, t.tolerance, t.skipped,
               t.not_planted, t.guarded, t.not_loaded);
+  std::printf("  search %s symmetry: %d cases with generators, %d with more than one component, %d with a packing "
+              "orbitope, %d with an orbitope of other binary rows (MILP_ORBITOPE_FULL), %d with an involution for the "
+              "lexicographic reduction\n",
+              name, sym.gens, sym.components, sym.orbitope, sym.full, sym.lexred);
+  std::printf("  search %s orbital fixing (MILP_ORB_FIX): %d cases with fixings: %d at the root (%d closing the global "
+              "bounds), %d at nodes, %d in probes; %d with nodes pruned by an orbit with a 0 and a 1\n",
+              name, ofix.any, ofix.root, ofix.closure, ofix.node, ofix.probe, ofix.pruned);
   std::printf("  search %s lines not judged: %ld below a sub-MIP's cutoff, %ld with the incumbent within the gap, %ld "
               "outside the node by more than 1e-6 (no child), %ld closures by the node's integral LP point, %ld "
               "root closures that were a second root pass, %ld branchings with orbital fixing; %ld cuts violated "
@@ -1356,7 +1880,129 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
   if (only < 0) CHECK(t.cases > iters / 2);
 }
 
+// The oracle on captured output (T-0213; the lines as the solver prints them, offset 0).
+Lines oracle(const std::string& out, double zint) { return read_lines(out, zint, 0.0, std::abs(zint), search_params()); }
+
 }  // namespace
+
+// implied 2062001 #1450: accept_incumbent's root reduced-cost fixing prints its line before the new incumbent's,
+// so it is judged by the incumbent the line prints (within the gap), not by the one before (beyond it).
+TEST(search_fuzz_oracle_global_fixing_judged_by_its_incumbent) {
+  const double zint = -3827.198937;
+  const std::string head = "DEBUG-SOL: loaded 20 values\nDEBUG-SOL: incumbent -3813.34 (rounding) at 0.01s differs "
+                           "from the optimum in 3 integer columns (1 by more than 1)\n";
+  const std::string tail = "DEBUG-SOL: incumbent -3827.198928 (fractional diving) at 0.02s differs from the optimum "
+                           "in 0 integer columns (0 by more than 1)\n";
+  const Lines ok = oracle(head + "DEBUG-SOL: root reduced-cost fixing excludes the optimum globally (col 4 = 1, [0, 0]) "
+                                 "inc -3827.198928\n" + tail, zint);
+  CHECK_EQ(ok.count[kExcludeGlobal], 1);
+  CHECK_EQ(ok.faults[kExcludeGlobal], 0);
+  CHECK_EQ(ok.within_gap, 1);
+  // A real exclusion: the incumbent the fixing was made under is beyond the gap (a later better one does not help).
+  const Lines bad = oracle(head + "DEBUG-SOL: root reduced-cost fixing excludes the optimum globally (col 4 = 1, [0, 0]) "
+                                  "inc -3813.34\n" + tail, zint);
+  CHECK_EQ(bad.faults[kExcludeGlobal], 1);
+  CHECK_EQ(bad.fault_lines.size(), size_t{1});
+  // Without an incumbent ("inf"): a fault.
+  const Lines none = oracle("DEBUG-SOL: loaded 20 values\nDEBUG-SOL: global conflict propagation excludes the optimum "
+                            "globally (col 4 = 1, [0, 0]) inc inf\n" + tail, zint);
+  CHECK_EQ(none.faults[kExcludeGlobal], 1);
+  // The old line without the incumbent: judged by the last incumbent line, as before.
+  const Lines old = oracle(head + "DEBUG-SOL: root reduced-cost fixing excludes the optimum globally (col 4 = 1, [0, 0])\n" +
+                           tail, zint);
+  CHECK_EQ(old.faults[kExcludeGlobal], 1);
+}
+
+// zerohalf 2062001 #3173: the root returned for another pass (an incumbent of the root heuristics) is reported
+// closed with its LP below the cutoff; the line says so and is not judged, whatever follows (here the second pass's
+// incumbents end the tree, no node line comes).
+TEST(search_fuzz_oracle_root_solved_again_is_not_a_closure) {
+  const double zint = -4.00012080277;
+  const std::string head = "DEBUG-SOL: loaded 14 values\nDEBUG-SOL: incumbent -0.0001207590103 (vector-length diving) "
+                           "at 0.01s differs from the optimum in 8 integer columns (1 by more than 1)\n";
+  const std::string closed = "DEBUG-SOL: node 0 depth 0 containing the optimum closed; LP obj -7.000000001 cutoff "
+                             "-0.0001207600103 inc -0.0001207590103";
+  const std::string tail = "DEBUG-SOL: incumbent -4.000016093 (rounding) at 0.01s differs from the optimum in 2 "
+                           "integer columns (2 by more than 1)\nDEBUG-SOL: incumbent -4.000120759 (LP) at 0.01s differs "
+                           "from the optimum in 5 integer columns (0 by more than 1)\n";
+  const Lines ok = oracle(head + closed + " (the root is solved again)\n" + tail, zint);
+  CHECK_EQ(ok.count[kClosed], 1);
+  CHECK_EQ(ok.faults[kClosed], 0);
+  CHECK_EQ(ok.root_redo, 1);
+  CHECK(ok.fault_lines.empty());
+  // The same closure without the mark ends the tree with the incumbent beyond the gap: a fault.
+  const Lines bad = oracle(head + closed + "\n" + tail, zint);
+  CHECK_EQ(bad.faults[kClosed], 1);
+  CHECK_EQ(bad.root_redo, 0);
+  CHECK_EQ(bad.fault_lines.size(), size_t{1});
+  // Unmarked, followed by a main-search node line: the old rule still clears it.
+  const Lines later = oracle(head + closed + "\nDEBUG-SOL: node 40 depth 3 containing the optimum closed; LP obj "
+                             "-4.000120802 cutoff -4.000120763 inc -4.000120759\n", zint);
+  CHECK_EQ(later.root_redo, 1);
+}
+
+// The capture takes stderr too, in the order the lines were written (T-0158: the sub-MIPs' summaries are on stderr).
+TEST(search_fuzz_capture_takes_stderr_in_order) {
+  std::string s;
+  {
+    CaptureOutput cap;
+    std::printf("DEBUG-SOL: one\n");
+    std::fflush(stdout);
+    std::fprintf(stderr, "DEBUG-SOL: two\n");
+    std::printf("DEBUG-SOL: three\n");
+    std::fflush(stdout);
+    s = cap.text();
+  }
+  CHECK_EQ(s, std::string("DEBUG-SOL: one\nDEBUG-SOL: two\nDEBUG-SOL: three\n"));
+}
+
+// conflict 1110003 #1029: root sub-MIPs load the point and end without one ("no point, NUMERIC"); their summaries
+// (stderr) end their window, and the main search's lines after them are judged again (T-0158). Before, the window
+// stayed open until the main search's next incumbent line: here nodes 0-72.
+TEST(search_fuzz_oracle_main_search_judged_after_a_sub_mip) {
+  const double zint = -15.0;
+  const std::string main_load = "DEBUG-SOL: loaded 20 values\n";
+  const std::string sub_load = "DEBUG-SOL: loaded 20 values\n";
+  const std::string sub_line = "DEBUG-SOL: conflict (infeasible LP, 4 nnz) violated by the optimum (cutoff -14)\n";
+  auto summary = [](const char* label, const char* where) {
+    return std::string("DEBUG-SOL: ") + label + ": 12 of 20 integers fixed, the optimum (-15) is " + where +
+           " (0 integer, 0 continuous bounds exclude it); no point, NUMERIC, 3 nodes, 120 LP iterations, 0.01s\n";
+  };
+  const std::string main_line = "DEBUG-SOL: conflict (infeasible LP, 5 nnz) violated by the optimum (cutoff -14)\n";
+  // The sub-MIP's own line is counted; the main search's after the summary is a fault, without the sub-MIP's tag.
+  const Lines ok = oracle(main_load + sub_load + sub_line + summary("RENS", "inside") + main_line, zint);
+  CHECK_EQ(ok.sub_gated, 1);
+  CHECK_EQ(ok.faults[kConflict], 1);
+  CHECK_EQ(ok.count[kInfo], 1);
+  CHECK_EQ(ok.fault_lines.size(), size_t{1});
+  CHECK(ok.fault_lines.size() == 1 && ok.fault_lines[0].find("sub-MIP") == std::string::npos);
+  // Without the summary (stdout only, as captured before): both counted, nothing judged.
+  const Lines old = oracle(main_load + sub_load + sub_line + main_line, zint);
+  CHECK_EQ(old.sub_gated, 2);
+  CHECK_EQ(old.faults[kConflict], 0);
+  // Two sub-MIPs that loaded the point at once (the helper's repair or polish beside the main search's): the window
+  // ends at the second summary.
+  const Lines two = oracle(main_load + sub_load + sub_load + summary("sub-MIP", "inside") + main_line +
+                           summary("RINS", "inside") + main_line, zint);
+  CHECK_EQ(two.sub_gated, 1);
+  CHECK_EQ(two.faults[kConflict], 1);
+  // A summary saying the optimum is outside is one of a sub-MIP that did not load it: it ends nothing.
+  const Lines out = oracle(main_load + sub_load + summary("sub-MIP", "outside") + main_line, zint);
+  CHECK_EQ(out.sub_gated, 1);
+  CHECK_EQ(out.faults[kConflict], 0);
+  // The main search's incumbent line ends every window (a sub-MIP whose cutoff the point does not beat prints no
+  // summary).
+  const Lines inc = oracle(main_load + sub_load + sub_load + "DEBUG-SOL: incumbent -10 (RINS) at 0.01s differs from "
+                           "the optimum in 3 integer columns (0 by more than 1)\n" + main_line, zint);
+  CHECK_EQ(inc.sub_gated, 0);
+  CHECK_EQ(inc.faults[kConflict], 1);
+  // A summary between a closure and the LP incumbent after it (another thread's) leaves the two adjacent.
+  const Lines lp = oracle(main_load + "DEBUG-SOL: node 7 depth 3 containing the optimum closed; LP obj -15 cutoff inf "
+                          "inc inf\n" + summary("sub-MIP", "outside") + "DEBUG-SOL: incumbent -15 (LP) at 0.01s "
+                          "differs from the optimum in 0 integer columns (0 by more than 1)\n", zint);
+  CHECK_EQ(lp.faults[kClosed], 0);
+  CHECK_EQ(lp.integral_lp, 1);
+}
 
 TEST(search_random_scaled_objint_models) { run_search_fuzz("objint", 1100001u, 0, objint_model); }
 TEST(search_random_scaled_aggcover_models) { run_search_fuzz("aggcover", 1100002u, 0, aggcover_model); }
@@ -1365,3 +2011,7 @@ TEST(search_random_scaled_implied_models) { run_search_fuzz("implied", 1100004u,
 TEST(search_random_scaled_conflict_models) { run_search_fuzz("conflict", 1100005u, 0, conflict_model); }
 TEST(search_random_scaled_intclose_models) { run_search_fuzz("intclose", 1100006u, 0, intclose_model); }
 TEST(search_random_scaled_margin_models) { run_search_fuzz("margin", 1100007u, 0, margin_model); }
+TEST(search_random_scaled_symmetric_models) { run_search_fuzz("symmetric", 1100008u, 0, symmetric_model); }
+TEST(search_random_scaled_involution_models) { run_search_fuzz("involution", 1100009u, 0, involution_model); }
+TEST(search_random_scaled_fullorb_models) { run_search_fuzz("fullorb", 1100010u, 0, fullorb_model); }
+TEST(search_random_scaled_orbfix_models) { run_search_fuzz("orbfix", 1100011u, 0, orbfix_model); }

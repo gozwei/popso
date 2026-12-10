@@ -68,6 +68,9 @@ struct MipResult {
   bool has_solution = false;
   double objective = kInf;  // internal (minimization) objective incl. offset
   double bound = -kInf;     // internal lower bound incl. offset
+  // What OPTIMAL claims at the answer's objective (the search's claimed_tol: the gaps, the pruning margin; 1 - 1e-6
+  // for an integral objective); 0 if not set. Postsolve's margins read it with MILP_OBJ_MARGIN (T-0333).
+  double claimed = 0.0;
   std::vector<double> x;
   long long nodes = 0;
   long long lp_iterations = 0;
@@ -116,6 +119,13 @@ struct MipResult {
   // within 1e-6 (empty: none), for the re-solve to start from (T-0162).
   bool discarded = false;
   std::vector<double> resolve_start;
+  // The search's final polish refused the exact point of its OPTIMAL answer because the answer's violations are beyond
+  // their rounding (branch_and_bound.cpp, final_polish; MILP_FINAL_POLISH_EXACT): polish_refused is how far beyond (the
+  // worst violation as a multiple of its rounding, > 1; 0: no such refusal), polish_x the refused point (x's integers,
+  // its continuous columns re-solved at 1e-9; only with MILP_POLISH_RESOLVE=1, else empty) in the columns of x. Output
+  // only; solver.cpp re-solves without presolve from it with MILP_POLISH_RESOLVE=1 (T-0358).
+  double polish_refused = 0.0;
+  std::vector<double> polish_x;
 };
 
 // Incumbent shared between concurrent (racing) searches.
@@ -206,6 +216,16 @@ struct SearchOptions {
   // included), what found it and the timer's time: SolverParams::trace_incumbents. Copied with the
   // options into restarts and racing searches; sub-MIPs start from fresh options.
   std::function<void(double objective, const char* source, double time)> on_trace;
+  // MILP_INT_SLACK_ORIG=1 (T-0161; solver.cpp sets it for the search of a presolved problem, postsolve.hpp's
+  // refused_check): a point the search is about to refuse (MILP_INT_SLACK: it holds the rows only through its
+  // integers' offsets) is offered here in this problem's columns. The answer is the objective (internal, incl. the
+  // offset) of a point of the problem before presolve made from it (postsolved, its integers rounded, its continuous
+  // columns re-solved, holding the rows within 1e-6), kInf if there is none. A presolved row can be stricter than
+  // the rows it came from: substituting a column out of an equation drops that equation's tolerance, which the
+  // original optimum may need. When the answer is within 1e-6 (relative) of the point's own objective, the search
+  // takes the point as with the switch off. Called from several threads at once; the same answer for the same
+  // point. Copied into restarts and racing searches; sub-MIPs start from fresh options.
+  std::function<double(const std::vector<double>& x)> refused_check;
 };
 
 // Root restart rule (thresholds and budget in SearchOptions, set by solver.cpp's RestartRule): the
@@ -258,6 +278,59 @@ bool incumbent_finite_check();
 // not finite or at kIncumbentLimit or beyond, an objective not finite, or, when open_objective (nothing bounds the
 // objective from below), an objective below -kIncumbentLimit.
 bool beyond_incumbent_limits(const std::vector<double>& x, double obj, bool open_objective);
+
+// MILP_SPATIAL_RAY (T-0204; default 0, off; read when a search starts): a search with products (spatial branching,
+// MipProblem::bilinear) whose new incumbent moved from the previous one along columns whose bounds are open that way,
+// or improved by half the previous objective's magnitude, tests for an improving ray from it: the move on those
+// columns, and each of the (at most 3) columns that moved most on its own, as d in improving_ray. One that holds ends
+// the search with UNBOUNDED and the incumbent, as an unbounded root LP does. Nonconvex models with open bounds
+// follow such a ray by spatial branching (the open domain cut at at + max(1, |at|): the column doubles), and their
+// incumbents climbed until the time limit (nc_fuzz seed 9503 --open-bounds: nc47, nc160, nc175, nc6, nc58, nc86,
+// nc32; T-0201's report).
+bool spatial_ray_check();
+// Whether x0 + t d is feasible in p for every large integral t and its objective falls without bound: each bound,
+// row and quadratic row eventually within its sides by its value's polynomial in t (a leading coefficient within
+// the rounding of its terms counts as 0; the constant within 1e-6 relative to max(1, its terms)), the objective's
+// leading coefficient negative beyond its rounding, and the points at t = 1e4, 1e8 and 1e12 (over max |d|) feasible
+// by max_violation_resolved with falling objectives below x0's. The product columns (Bilinear::w) are their factors'
+// products and the epigraph columns (QuadRow::epigraph) their rows' values, whatever x0 and d hold there (the
+// factors must be other columns, the polynomials of degree 2 at most). Integer columns: x0 within 1e-6 of an integer
+// (rounded), d integral. False with implications or a quadratic objective (Q).
+bool improving_ray(const MipProblem& p, const std::vector<double>& x0, const std::vector<double>& d);
+
+// MILP_ORB_FIX (T-0273): the searches' orbital fixings so far in this process (every search and thread, added when
+// a search ends), for the tests: binaries fixed at the root (closure: those of them that root_rc_fixing fixed when
+// it closed the global bounds under the root group's orbits), at nodes and in strong-branching probes, and the nodes
+// pruned by an orbit with a 0 and a 1.
+struct OrbitalFixingCounts {
+  long long root = 0, closure = 0, node = 0, probe = 0, pruned = 0;
+};
+OrbitalFixingCounts orbital_fixing_counts();
+
+// MILP_INT_ROW_SIDE (T-0386; default 0, off; read when a search starts): the search reads an integral row's side
+// with the row's tolerance. In a row whose columns are all integers and whose coefficients are all integral, every
+// integer point's activity is an integer, and the search accepts a point that meets the row within kIntRowSideTol
+// (1e-6 absolute, the model check of accepted points). A side b within that tolerance of an integer k therefore
+// admits exactly the integer points that k admits, whichever side of k it lies on: a x <= k + d and a x <= k - d
+// (0 < d <= 1e-6) both admit the activities up to k, a x >= k - d and a x >= k + d those from k. Read exactly, as
+// the LP and the separators do, b = k - d (an upper side) or k + d (a lower side, or an equation) admits no point at
+// activity k: knapsack covers (cover.cpp) complement on it and cut such points off. Scaled fuzz divisor 3000001
+// #9566: presolve left c2 + 2 c3 + 3 c4 + 4 c5 + 5 c6 + 6 c7 = 6.0000001192092896 (2^-23 off 6, one ulp of a side at
+// 6.7e8 before a shift), integer columns; the cover separator complemented its lower side to the capacity
+// 14.99999988 instead of 15 and cut the optimum (activity 6): 2.000000318 for 0 at one thread and in deterministic
+// mode (v0.16.1 too), the presolved model alone the same without presolve. With the switch on, the search runs on a
+// copy of the problem with each such side set to k (round_integral_row_sides), so the LP and every separator,
+// propagator and closure read it at k; the points the search accepts there meet the old side within d. Sides within
+// the tolerance of no integer stay as they are: the exact reading admits the same integer points as the tolerance
+// reading there (an upper side k + f, 1e-6 < f < 1 - 1e-6, admits activities up to k either way), and an equation
+// on such a side has no integer point either way.
+bool int_row_side();
+constexpr double kIntRowSideTol = 1e-6;
+// The sides of p's integral rows (integer columns only, integral coefficients, at least one nonzero entry, no
+// lifted terms) that lie within tol of an integer but not on it, set to that integer in *out (a copy of p, written
+// only when a side moves; out may be null to count). Returns how many sides moved (an equation's two sides count
+// two).
+Index round_integral_row_sides(const MipProblem& p, double tol, MipProblem* out);
 
 MipResult branch_and_bound(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
                            const SearchOptions& opts = {});

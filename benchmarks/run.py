@@ -376,6 +376,13 @@ def log_stats(log_path):
         # The solver's own check caught a wrong presolved point and solved again without presolve: the
         # answer is right, a presolve reduction was not (the summary line counts these).
         rec["presolve_fallback"] = True
+    n = len(re.findall(r"^Polish refusal on the presolved search \(MILP_POLISH_RESOLVE\)", text, re.M))
+    if n:
+        # MILP_POLISH_RESOLVE=1 (T-0358): the final polish refused the exact point of the presolved search's answer and
+        # the solver solved again without presolve (with what was left of the limits); polish_resolve_kept: re-solves
+        # that did not end OPTIMAL, where the presolved answer was kept.
+        rec["polish_resolve"] = n
+        rec["polish_resolve_kept"] = len(re.findall(r"^Polish refusal re-solve: .* is kept", text, re.M))
     if re.search(r"^Memory limit by resident size", text, re.M):
         # Deterministic mode stopped by the resident-size safety net (not by its counted memory): where it stopped
         # depends on the machine (ab.py --det: a machine case).
@@ -405,6 +412,24 @@ def log_stats(log_path):
     if ms:  # T-0185 (not with MILP_CONFLICT_FREEDROP=0): LP proofs that kept such a term, those accepted (per search)
         rec["conf_free_kept"] = sum(int(m[0]) for m in ms)
         rec["conf_free_kept_ok"] = sum(int(m[1]) for m in ms)
+    ms = re.findall(r"^LP range repair \(MILP_LP_RANGE_REPAIR\): .*; (\d+) tiny entries blocked "
+                    r"\(MILP_REPAIR_TINY_BLOCK\) in (\d+) repairs, (\d+) of them accepted", text, re.M)
+    if ms:  # T-0380 (MILP_REPAIR_TINY_BLOCK on; the line at verbosity 1 when a repair fired): the optimal repairs'
+        # clean-up pivots on an entry at or below the floor that the rule let block, the repairs with one, those of
+        # them accepted (per search: the restarts' summed)
+        for k, key in enumerate(("tiny_blocks", "tiny_repairs", "tiny_repaired")):
+            rec[key] = sum(int(m[k]) for m in ms)
+    ms = re.findall(r"^Fixed-integer LPs without the integers by the model's tolerance \(MILP_REDUCED_TOL\): rows of a "
+                    r"tiny range (\d+) infeasible, (\d+) dropped, (\d+) widened; (\d+) infeasibility verdicts not proven",
+                    text, re.M)
+    if ms:  # T-0295 (verbosity 1, printed by a search whose tree ran and the rule acted; restarts summed)
+        for k, key in enumerate(("rtol_infeasible", "rtol_dropped", "rtol_widened", "rtol_unproven")):
+            rec[key] = sum(int(m[k]) for m in ms)
+    ms = re.findall(r"^Fixed-integer LPs without a verdict re-solved with their singleton rows as bounds "
+                    r"\(MILP_REDUCED_POINT\): (\d+), (\d+) points taken", text, re.M)
+    if ms:  # T-0366 (verbosity 1, printed by a search whose tree ran and the rule acted; restarts summed)
+        rec["rpoint_tried"] = sum(int(m[0]) for m in ms)
+        rec["rpoint_taken"] = sum(int(m[1]) for m in ms)
     m = re.search(r"^Unbounded rays: (\d+) checked, (\d+) rejected", text, re.M)
     if m:  # an LP's Unbounded claims and their ray checks (verbosity 2; 1 when one was rejected)
         rec["unbounded_checks"], rec["unbounded_failed"] = int(m.group(1)), int(m.group(2))
@@ -431,6 +456,41 @@ def log_stats(log_path):
         whole = add(whole, last)
     if root is not None:
         rec["unperturb_root"], rec["unperturb"] = root, whole
+    # MILP_CUT_ROWTOL=64 (T-0258, counting only): closing decisions against the carried cut row tolerance, one line per
+    # search (the restarts' summed; max_D and max_tol the largest, max_D_margin the margin printed with that max_D).
+    # Per kind [decisions, with a carried row, D >= margin]; the closures of boxes with the debug solution as sol_*.
+    carry = {}
+    for ln in re.findall(r"^Cut row tolerance carried \(MILP_CUT_ROWTOL=64\): (.*)$", text, re.M):
+        main, _, sol = ln.partition("debug_sol ")
+        for pre, part in (("", main), ("sol_", sol)):
+            for key, val in re.findall(r"(\w+)=([-+.\w/]+)", part):
+                key = pre + key
+                if "/" in val:
+                    v = [int(x) for x in val.split("/")]
+                    carry[key] = [a + b for a, b in zip(carry[key], v)] if key in carry else v
+                elif key.startswith("max_"):
+                    v = float(val)
+                    if v >= carry.get(key, float("-inf")):
+                        carry[key] = v
+                        m = re.search(r"\(margin (\S+)\)", part) if key == "max_D" else None
+                        if m:
+                            carry["max_D_margin"] = float(m.group(1))
+                else:
+                    carry[key] = carry.get(key, 0) + int(val)
+    if carry:
+        rec["carry"] = carry
+    # MILP_CUT_ROWTOL=128 (T-0262, the lazy form): node re-solves with the carried rows widened (and how many of them
+    # closed the node, their LP iterations), the LP's own widenings (at a cutoff stop, at a ray), rows widened and the
+    # iterations after them; one line per search, summed.
+    lazy = {}
+    for m in re.finditer(r"^Cut row tolerance carried, lazy \(MILP_CUT_ROWTOL=128\): node re-solves=(\d+) closed=(\d+)"
+                         r" iterations=(\d+); LP widenings at cutoff stops=(\d+) rays=(\d+), rows widened=(\d+),"
+                         r" iterations after them=(\d+)", text, re.M):
+        for key, val in zip(("resolves", "resolve_closed", "resolve_its", "lp_stops", "lp_rays", "lp_rows", "lp_its"),
+                            m.groups()):
+            lazy[key] = lazy.get(key, 0) + int(val)
+    if lazy:
+        rec["carry_lazy"] = lazy
     return rec
 
 
@@ -717,6 +777,21 @@ def queue_job_name(args, queue, meta, stamp):
     return name
 
 
+def job_progress_file(out_dir, name):
+    """--queue-attach: the progress file (.jsonl) an earlier client of the queue job `name` left in out_dir (the
+    newest, by its header's queue job), or None."""
+    found = []
+    for p in Path(out_dir).glob("*.jsonl"):
+        try:
+            with open(p) as fh:
+                head = json.loads(fh.readline()).get("meta") or {}
+        except (OSError, ValueError, AttributeError):
+            continue
+        if (head.get("queue") or {}).get("job") == name and not head.get("resumed"):
+            found.append((p.stat().st_mtime, p))
+    return max(found)[1] if found else None
+
+
 def rewrite_header(jsonl, meta):
     """Replaces the .jsonl's first line (the header) with meta, keeping the records (atomic)."""
     if not jsonl.exists():
@@ -739,12 +814,15 @@ def run_queued(args, files, queue, meta, stamp, record):
     again = {"cls": args.queue_class, "prio": args.queue_prio, "tags": [t for t in args.queue_tags.split(",") if t],
              "info": {"what": what}, "machine": args.queue_machine}
     full = queue_declare(args, queue)  # (after --resume dropped the recorded instances: idx = index in files)
-    try:
-        jobq.submit(queue["units"], name, **again)
-    except jobq.QueueError as e:
-        print(f"--queue: {e}", file=sys.stderr)
-        raise SystemExit(2)
-    print(f"queue job {name} ({len(files)} units; tools/jobq.py status / cancel {name})", flush=True)
+    attached = queue.get("attached", False)  # (main: --queue-attach found the job in the queue)
+    if not attached:
+        try:
+            jobq.submit(queue["units"], name, **again)
+        except jobq.QueueError as e:
+            print(f"--queue: {e}", file=sys.stderr)
+            raise SystemExit(2)
+    print(f"queue job {name}{' (attached: it was queued already)' if attached else ''} ({len(files)} units; "
+          f"tools/jobq.py status / cancel {name})", flush=True)
     machines = set()
 
     def on_unit(u):
@@ -908,6 +986,11 @@ def main(argv=None):
                                            "file)")
     q.add_argument("--queue-tags", default="", help="comma list of machine tags the units need")
     q.add_argument("--queue-name", help="the job's name (default run-<sha>-<time>[-<tag>])")
+    q.add_argument("--queue-attach", action="store_true",
+                   help="with --queue-name: if that job is in the queue already (the same units), collect it instead "
+                        "of submitting it (a client started again after it died: tools/jobq.py client). Every "
+                        "finished unit's result is taken again, the memory reruns go on, and the results go to the "
+                        "file the first client started (its .jsonl in --out-dir, rewritten), else to a new one")
     q.add_argument("--queue-mem", type=int,
                    help="memory of a unit in MB, also its cap (default 1.25 x --mem-limit + 384: the solver's "
                         "watchdog limit and the harness; the verifier gets the same cap at most). Without it a "
@@ -952,8 +1035,12 @@ def main(argv=None):
             if us:
                 print("the first unit's command:\n" + us[0]["cmd"])
             return 0
-    elif args.queue_dry_run or args.queue_full_mem:
-        ap.error("--queue-dry-run and --queue-full-mem go with --queue")
+        if args.queue_attach and not args.queue_name:
+            ap.error("--queue-attach needs --queue-name")
+        if args.queue_attach and args.resume:
+            ap.error("--queue-attach does not go with --resume (the resumed file has grown since: other units)")
+    elif args.queue_dry_run or args.queue_full_mem or args.queue_attach:
+        ap.error("--queue-dry-run, --queue-full-mem and --queue-attach go with --queue")
 
     refs = load_references(args.reference, args.miplib_solu)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1011,6 +1098,27 @@ def main(argv=None):
               f"skipped, {len(files)} to run")
     if queue and files:  # the job's name goes into the header now; its machines as units come back, and at the end
         queue["meta"]["job"] = queue_job_name(args, queue, meta, stamp)
+    if queue and files and args.queue_attach:
+        name = queue["meta"]["job"]
+        try:
+            queue["attached"] = queue["jobq"].same_job(name, queue["units"])
+        except queue["jobq"].QueueError as e:
+            print(f"--queue-attach: {e}", file=sys.stderr)
+            return 2
+        prev = job_progress_file(out_dir, name) if queue["attached"] and not args.no_save else None
+        if prev:  # the first client's file and header; its records are dropped: collect gives every unit again
+            try:
+                old_meta, _ = load_partial(prev)
+            except (OSError, ValueError) as e:
+                print(f"--queue-attach: cannot read {_shown(prev)} ({e}); the results go to a new file",
+                      file=sys.stderr)
+            else:
+                meta = old_meta
+                base = prev.name.removesuffix(".jsonl")
+                print(f"--queue-attach: the results go to the first client's {_shown(prev)} (rewritten)")
+        if queue["attached"]:
+            queue["meta"] = meta.setdefault("queue", queue["meta"])
+            queue["meta"]["attached"] = queue["meta"].get("attached", []) + [stamp]
     jsonl = out_dir / f"{base}.jsonl"
     if not args.no_save:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1144,6 +1252,13 @@ def main(argv=None):
     if fallbacks:
         print(f"!!! presolve fallback (postsolved point violated the model, solved again without presolve): "
               f"{', '.join(fallbacks[:20])}")
+    polish = [r for r in recs if r.get("polish_resolve")]
+    if polish:  # MILP_POLISH_RESOLVE=1 (T-0358)
+        kept = [r["instance"] for r in polish if r.get("polish_resolve_kept")]
+        summary["polish_resolves"], summary["polish_resolves_kept"] = len(polish), len(kept)
+        print(f"polish refusal re-solves (MILP_POLISH_RESOLVE): {len(polish)} instances "
+              f"({', '.join(r['instance'] for r in polish[:20])}), {len(kept)} not finished (presolved answer kept)"
+              + (f": {', '.join(kept[:20])}" if kept else ""))
     pis = [r["primal_integral"] for r in recs if r.get("primal_integral") is not None]
     if pis:
         summary["primal_integral_mean"] = sum(pis) / len(pis)

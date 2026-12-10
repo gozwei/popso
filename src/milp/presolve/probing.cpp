@@ -54,6 +54,7 @@ class Prober {
     lift_useful_ = opt.lift_useful;
     lift_dyadic_ = opt.lift_dyadic;
     exact_slack_ = opt.exact_slack;
+    exact_lift_ = opt.exact_slack && opt.exact_slack_lift;
     if (exact_slack_) {
       back_.assign(p.num_cols(), Back{});
       back0_.assign(p.num_cols(), Back{});
@@ -587,7 +588,7 @@ class Prober {
       double act = 0.0, act0 = 0.0, mag = std::abs(b);
       // exact_slack: the activity over the bounds without their slack, its magnitude, the errors carried over.
       double tact = 0.0, tmag = std::abs(b), terr = 0.0;
-      bool tgrid = exact_slack_ && on_grid(b);
+      bool tgrid = exact_lift_ && on_grid(b);
       // Exact arithmetic: integral data, or (lift_dyadic) multiples of 1/1024 below 1e9 with integral bounds, whose
       // products and sums are exact in a double.
       const double unit = lift_dyadic_ ? 1024.0 : 1.0;
@@ -603,7 +604,7 @@ class Prober {
         mag += std::abs(a * h0);
         exact = exact && a * unit == std::round(a * unit) && h == std::round(h) && h0 == std::round(h0) &&
                 std::abs(a * h0) < 1e9;
-        if (exact_slack_) {
+        if (exact_lift_) {
           double e;
           const double t = a > 0 ? tight_up(j, &e) : tight_lo(j, &e);
           tact += a * t, tmag += std::abs(a * t), terr += std::abs(a) * e;
@@ -634,7 +635,7 @@ class Prober {
       // rounded away.
       bool slack = false;
       const double r = std::round(delta);
-      if (exact_slack_) {
+      if (exact_lift_) {
         const double ulp = (static_cast<double>(re - rb) + 8.0) * std::numeric_limits<double>::epsilon();
         const double margin = terr * (1.0 + ulp) + (tgrid && tmag < kGridSum ? 0.0 : ulp * tmag);
         slack = (b - tact) - r >= margin;
@@ -1286,6 +1287,7 @@ class Prober {
   // (Back; set by give_back for the continuous bounds process_row derives, cleared by any other change of the
   // bound), the old values per trail entry, and the values of the x = 0 probe (with lb0_, ub0_).
   bool exact_slack_ = false;
+  bool exact_lift_ = false;  // exact_slack with ProbingOptions::exact_slack_lift: the liftings use it too
   std::vector<Back> back_, back0_, trail_back_;
   RowSums sums_{};  // of the row process_row propagates (taken before its first change of a continuous bound)
   int touch_id_ = 0;
