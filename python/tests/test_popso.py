@@ -639,6 +639,74 @@ class TestDualsAndControl(unittest.TestCase):
         self.assertAlmostEqual(r.objective, 14.0, places=5)
         self.assertEqual(len(r.objectives), 1)
 
+    def test_several_objectives_callback_stop(self):
+        # A stop asked on a stage's final call ends the solve: no later stage, no further call.
+        m = popso.Model("stop")
+        x = m.add_var(ub=10, vtype=popso.INTEGER, name="x")
+        y = m.add_var(ub=10, vtype=popso.INTEGER, name="y")
+        m.add_constr(x + y >= 3)
+        m.set_objective(x + y)
+        m.set_objective_attributes(priority=2)
+        m.add_objective(x - y, priority=1)
+        calls = []
+
+        def solve(stop):
+            calls.clear()
+            m.set_incumbent_callback(lambda obj, bound, xs: calls.append(obj) or stop(len(calls)))
+            return m.solve(threads=1, deterministic=True)
+
+        r = solve(lambda n: False)
+        self.assertEqual(r.status, "OPTIMAL")
+        self.assertAlmostEqual(r.objectives[1], -3.0, places=5)
+        total = len(calls)
+        self.assertGreaterEqual(total, 2)
+        r = solve(lambda n: True)
+        self.assertEqual((r.status, len(calls)), ("INTERRUPTED", 1))
+        self.assertEqual(len(r.objectives), 2)
+        # On the last stage's final call the solve is finished.
+        r = solve(lambda n: n == total)
+        self.assertEqual((r.status, len(calls)), ("OPTIMAL", total))
+
+        def boom(n):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            solve(boom)
+        self.assertEqual(len(calls), 1)
+
+    def test_several_objectives_interrupt(self):
+        # interrupt() as a stage finishes (its final call) ends the solve too: no later stage.
+        m = popso.Model("interrupt")
+        x = m.add_var(ub=10, vtype=popso.INTEGER, name="x")
+        y = m.add_var(ub=10, vtype=popso.INTEGER, name="y")
+        m.add_constr(x + y >= 3)
+        m.set_objective(x + y)
+        calls = []
+
+        def solve(at):
+            calls.clear()
+
+            def callback(obj, bound, xs):
+                calls.append(obj)
+                if len(calls) == at:
+                    m.interrupt()
+
+            m.set_incumbent_callback(callback)
+            return m.solve(threads=1, deterministic=True)
+
+        solve(0)
+        first = len(calls)  # the final call of the first stage
+        m.set_objective_attributes(priority=2)
+        m.add_objective(x - y, priority=1)
+        solve(0)
+        total = len(calls)
+        self.assertGreater(total, first)
+        r = solve(first)
+        self.assertEqual((r.status, len(calls)), ("INTERRUPTED", first))
+        self.assertAlmostEqual(r.objective, 3.0, places=5)
+        r = solve(total)
+        self.assertEqual((r.status, len(calls)), ("OPTIMAL", total))
+
 
 if __name__ == "__main__":
     unittest.main()

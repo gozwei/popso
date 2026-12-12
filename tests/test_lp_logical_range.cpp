@@ -1,4 +1,5 @@
-// A row's implied side for its logical (T-0357, MILP_LP_LOGICAL_RANGE, off by default): MILP_LP_IMPLIED_RANGE's rule
+// A row's implied side for its logical (T-0357, MILP_LP_LOGICAL_RANGE, on by default since T-0384):
+// MILP_LP_IMPLIED_RANGE's rule
 // (T-0151, structural columns) for the logicals. The dual simplex stops when every |d_j| is inside the dual tolerance
 // (1e-7). A row whose logical is nonbasic at its finite side, with a dual of the wrong sign inside that tolerance and
 // no side the other way, may still let its activity move far: its columns' bounds allow it 2.8e8 more, and so the
@@ -29,7 +30,7 @@ Model read_regression(const char* name) {
   return read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + name);
 }
 
-// MILP_LP_LOGICAL_RANGE on for the scope, then back to the environment (off unless it sets one), so the tests hold
+// MILP_LP_LOGICAL_RANGE on for the scope, then back to the environment (on unless it sets one), so the tests hold
 // in any run.
 struct LogicalOn {
   LogicalOn() { DualSimplex::set_logical_range(1); }
@@ -38,16 +39,31 @@ struct LogicalOn {
 
 }  // namespace
 
-// The default: off when the environment does not set MILP_LP_LOGICAL_RANGE (read once per process).
-TEST(lp_logical_range_default_off) {
+// The default: on (since T-0384) when the environment does not set MILP_LP_LOGICAL_RANGE (read once per process).
+TEST(lp_logical_range_default_on) {
   if (std::getenv("MILP_LP_LOGICAL_RANGE") != nullptr) return;
-  CHECK(!DualSimplex::logical_range_enabled());
-  DualSimplex::set_logical_range(1);
   CHECK(DualSimplex::logical_range_enabled());
   DualSimplex::set_logical_range(0);
   CHECK(!DualSimplex::logical_range_enabled());
+  DualSimplex::set_logical_range(1);
+  CHECK(DualSimplex::logical_range_enabled());
   DualSimplex::set_logical_range(-1);
-  CHECK(!DualSimplex::logical_range_enabled());
+  CHECK(DualSimplex::logical_range_enabled());
+}
+
+// partb's LP at the default (no override): the repair fires and ends at the optimum (T-0384's flip).
+TEST(lp_logical_range_partb_lp_default) {
+  if (std::getenv("MILP_LP_LOGICAL_RANGE") != nullptr) return;
+  const Model m = read_regression("t0357_partb.mps");
+  DualSimplex lp;
+  lp.load(m.A, m.obj, m.col_lb, m.col_ub, m.row_lb, m.row_ub);
+  lp.set_objective_offset(m.obj_offset);
+  const LpOptions opt;
+  const LpStatus st = lp.solve(opt);
+  const double exact = -3.0972236915758145;
+  const double obj = lp.objective() + m.obj_offset;
+  CHECK(st == LpStatus::Optimal);
+  CHECK_NEAR(obj, exact, 1e-6 * std::max(1.0, std::abs(exact)));
 }
 
 // #10659's LP part (5 rows, 6 columns; exact optimum -3.0972236915758145 by vertex enumeration in rationals). With

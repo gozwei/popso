@@ -429,6 +429,9 @@ TEST(duals_with_sparsify) {
   // the postsolved point), so they satisfy the KKT conditions of the user's rows. LPs (duals = 1) and MILPs with
   // fixed-MIP duals (duals = 2).
   set_env_value("MILP_PRESOLVE_ON", "sparsify");
+  // The objectives with and without presolve are compared at 1e-7; with the cuts at the row tolerance (the default)
+  // one of the two solves may return a point that uses it (2.6e-6 here: -18.2761931 for -18.2761905).
+  const milp_test::ScopedEnv exact_cuts("MILP_CUT_ROWTOL", "0");
   std::mt19937 rng(23);
   int checked = 0, sparsified = 0;
   for (int trial = 0; trial < 40; ++trial) {

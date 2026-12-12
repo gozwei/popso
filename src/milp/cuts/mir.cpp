@@ -227,6 +227,53 @@ Mode1Stats& mode1_stats() {
 // MILP_MIR_SKIP_REPEAT: the repeated aggregations met over the process (mir_repeats_met).
 std::atomic<long long> g_repeats{0};
 
+// MILP_MIR_CANCEL (T-0352; on by default since T-0469; the value is rel, 1 or unset means 1e-9, 0 is off): after transform has summed an integer
+// column's coefficient a_j, a coefficient with |a_j| <= rel * s_j, s_j the largest |term| summed into it, is
+// cancellation residue and is relaxed away: the term leaves the base at its bound, b -= a_j (a_j > 0 ? l_j : u_j),
+// and the transformation is given up when that bound is infinite. The terms of a_j are the aggregated rows'
+// entries times their weights (add_row; a tableau row's entry as one term) and, for each variable bound
+// x = d + c y (+-) x' substituted for a continuous x with base coefficient a_x, a_x c (its terms: those of a_x times
+// |c|).
+// Valid whatever rel: a_j x_j >= a_j l_j (a_j > 0) or a_j u_j (a_j < 0) on the column's domain, so the base without
+// the term, sum_rest <= b - a_j x_j <= b - a_j bnd_j, holds wherever the base did (a weakening by bounds, as for a
+// fixed column).
+// Why: T-0351 (search fuzz, symmetric 1880003 #8000; tests/data/regression/t0352_sub8000.mps, test_mir_cancel.cpp):
+// a variable bound derived from row load1 (implied-VB store or probing) was substituted back into load1 itself, whose
+// fixed columns had left 3 entries. Terms of 1.287e5 in x0_1's coefficient cancelled to 4.6e-6 and beta (terms of up
+// to 2e9) to 4.5e-6, both rounding residue; f0 = beta / a = 0.977 passed the window and MIR rounded the noise to a
+// unit: 0.6079 x0_1 <= 1e-10 cut the optimum (x0_1 = 1) by 0.61, root bound -21.5 against the optimum -23.5.
+// Why 1e-9: the residue is the rounding of the variable bound's d and c, which are quotients and differences of
+// numbers of the row's size (|b| 2e9, the margin's 2.3e-16 (len + 2) |b|), not of the coefficient's terms, so it
+// sits far above 2^-53 of them. In #8000 (the sub-MIP alone and in the fuzz) every coefficient below 1e-6 of its
+// terms was such residue: 9.1e-13 and 3.6e-11 (implied-VB store, margin on; 3.6e-11 is the cut's), 7.2e-11 (in the
+// fuzz), 8.3e-12 (probing's VB, the cut cutting the optimum by 0.56); the one real coefficient met was 2.0e-6 of its
+// terms (0.257 at 1.29e5). 1e-9 is 14x above the largest residue and 2000x below that coefficient; 1e-10 also cures
+// #8000, 1e-11 and 1e-12 keep the cut (1e-11 cures the probing case only). An integer term of at most 1e-9 s moves
+// the row by at most 1e-9 s (u - l), so the weakening costs the cuts about the rows' own rounding.
+double cancel_value(double r) {
+  if (!(r > 0.0)) return 0.0;  // 0, negative or not a number: off
+  return r >= 1.0 ? 1e-9 : r;
+}
+double cancel_env() {
+  static const double rel = [] {
+    const char* v = std::getenv("MILP_MIR_CANCEL");
+    return cancel_value(v && *v ? std::atof(v) : 1.0);
+  }();
+  return rel;
+}
+std::atomic<double> g_cancel_override{-1.0};
+struct CancelCounts {
+  std::atomic<long long> relaxed{0}, given_up{0};
+  ~CancelCounts() {
+    const char* v = std::getenv("MILP_MIR_CANCEL");  // the default prints nothing
+    const double rel = cancel_env();
+    if (!v || !*v || rel <= 0.0) return;
+    std::fprintf(stderr, "MILP_MIR_CANCEL: %lld integer coefficients relaxed, %lld transformations given up (rel %g)\n",
+                 relaxed.load(), given_up.load(), rel);
+  }
+};
+CancelCounts g_cancel_counts;  // at namespace scope: printed at exit also when no c-MIR ran
+
 enum class BoundKind : int8_t { Lower, Upper, VarLower, VarUpper };
 
 struct ContTerm {
@@ -246,6 +293,37 @@ struct IntTerm {
   double l, u, x;
   double v = 0.0;  // x-space coefficient of x_j in the continuous part (see prepare_norm)
 };
+
+// MILP_TMIR_EXACT: a sum kept error-free to second order. Its exact value is h + (the exact sum of the errors that l
+// adds up); abs is the sum of those errors' magnitudes and m their count, so l is within (2 m + 4) 2^-53 abs of that
+// sum (as gomory.cpp's MILP_GMI_ROUND). Each term is a value t with its own exact error et (an fma's, for a product).
+// The statements are separate: the compiler fuses nothing (no fma contraction across statements).
+struct ExactSum {
+  double h = 0.0, l = 0.0, abs = 0.0;
+  long long m = 0;
+  void add(double t, double et) {
+    const double s = h + t, z = s - h, es = (h - (s - z)) + (t - z);
+    h = s, l += et + es, abs += std::abs(et) + std::abs(es), ++m;
+  }
+  void prod(double a, double b) {
+    const double t = a * b;
+    add(t, std::fma(a, b, -t));
+  }
+  // The bound on the rounding of v = (a value within an ulp of h's exact difference to something) + l, and of l's own
+  // sum.
+  double err(double v) const {
+    return std::ldexp(std::abs(l) + std::abs(v), -52) + static_cast<double>(2 * m + 4) * std::ldexp(abs, -53);
+  }
+};
+
+// MILP_DEBUG_TMIR_EXACT=1: MILP_TMIR_EXACT's choices on stderr, per cut (round_cut).
+bool tmir_exact_debug() {
+  static const bool on = [] {
+    const char* v = std::getenv("MILP_DEBUG_TMIR_EXACT");
+    return v && std::atoi(v) != 0;
+  }();
+  return on;
+}
 
 class MirSeparator : public Separator {
  public:
@@ -393,6 +471,16 @@ class MirSeparator : public Separator {
   // Adds mult * (a_i x + s_i) to the aggregation.
   void add_row(Index i, double mult);
   void clear_agg();
+  // agg_[j] = 0 for an exact elimination (the sum is discarded, so its largest term too: MILP_MIR_CANCEL).
+  void zero_agg(Index j) {
+    agg_[j] = 0.0;
+    if (cancel_ > 0.0) ascale_[j] = 0.0;
+  }
+  // MILP_MIR_CANCEL (T-0352; see cancel_env): rel in this call (0: off); with it on, per variable the largest |term|
+  // add_row summed into agg_ (ascale_, n + m entries, 0 where agg_ was set directly) and per integer column the
+  // largest |term| transform summed into icoef_ (iscale_, valid where imark_ is set).
+  double cancel_ = 0.0;
+  std::vector<double> ascale_, iscale_;
   // Appends v * x_j to the cut, expanding logicals into structurals (rhs unchanged).
   void emit(Index j, double v, Cut* cut) const;
   // Path aggregation from row i0 (one side); appends at most one cut.
@@ -526,6 +614,25 @@ class MirSeparator : public Separator {
   // of B^-1 [A I] is an exact identity over structurals and logicals, so with global bounds
   // the c-MIR / lifted cover cuts from it are globally valid even at a node.
   void separate_tableau(std::vector<Cut>& out);
+  // MILP_TMIR_EXACT (T-0415; the reason at separate_tableau): the structural entries of the tableau row in tab_ /
+  // tnz_ again as accurate dot products, taken when the LP's differ from them by more than the row can afford (amax:
+  // max |t_j| over the row). Returns whether they were taken.
+  bool exact_structurals(double amax);
+  std::vector<double> thi_, tlo_;  // exact_structurals: the sums, high and low parts (zero between calls)
+  // MILP_TMIR_EXACT: the cut's own rounding (evaluate with a cut, in separate_tableau only). round_side_: the side's
+  // terms; base_sum_: the terms separate_tableau moved to the base's side; chi_ / clo_ / cabs_ / csum_ / ccnt_ over
+  // cnz_: per column of the cut, its terms' sum in the order of the cut's entries (high part), the sum's error (the
+  // products' and the sums'), those errors' magnitudes, the terms' magnitudes and count (zero between calls).
+  bool tround_ = false;
+  ExactSum round_side_, base_sum_;
+  std::vector<double> chi_, clo_, cabs_, csum_;
+  std::vector<int> ccnt_;
+  std::vector<Index> cnz_;
+  void round_coef(Index k, double v, double ev);
+  void round_emit(Index j, double v);
+  // The side's relaxation that covers the cut's rounding (0: the cut stays as computed, NaN: it is not covered and
+  // dropped); rewrites the cut when it relaxes. rhs0: the cut's side as computed.
+  double round_cut(double delta, double f0, double fl, double rhs0, Cut* cut);
   // Network cut-sets (as SCIP's mcf separator): for node sets S of the detected multi-commodity flow
   // network, the flow conservation rows of S (commodities with net demand into / supply out of S at the
   // LP point) plus the capacity rows of the arcs whose flow they leave with a negative coefficient; c-MIR
@@ -644,6 +751,13 @@ class MirSeparator : public Separator {
   }
   std::vector<ContTerm> cont_;
   std::vector<IntTerm> ints_;
+  // MILP_MIR_CANCEL: the integer columns transform relaxed away (in inz_, not in ints_): b has - a bnd for each, which
+  // round_cut takes again (T-0415's exact beta).
+  struct RelaxedTerm {
+    Index j;
+    double a, bnd;
+  };
+  std::vector<RelaxedTerm> relaxed_;
   std::vector<double> deltas_;
   struct Quot {
     double fl[2], fq[2];  // floor and fraction of a / delta, [1]: complemented (-a / delta)
@@ -803,13 +917,26 @@ void MirSeparator::add_row(Index i, double mult) {
     if (!mark_[j]) mark_[j] = 1, nz_.push_back(j);
     agg_[j] += v;
   };
-  for (Index k = R.begin(i); k < R.end(i); ++k) add(R.index[k], mult * (R.value[k] * us));
-  add(n_ + i, mult);
+  if (cancel_ > 0.0) {  // MILP_MIR_CANCEL: the largest term per variable too
+    double* as = ascale_.data();
+    auto add_s = [&](Index j, double v) {
+      add(j, v);
+      as[j] = std::max(as[j], std::abs(v));
+    };
+    for (Index k = R.begin(i); k < R.end(i); ++k) add_s(R.index[k], mult * (R.value[k] * us));
+    add_s(n_ + i, mult);
+  } else {
+    for (Index k = R.begin(i); k < R.end(i); ++k) add(R.index[k], mult * (R.value[k] * us));
+    add(n_ + i, mult);
+  }
   work_count_ += R.end(i) - R.begin(i);
 }
 
 void MirSeparator::clear_agg() {
   for (Index j : nz_) agg_[j] = 0.0, mark_[j] = 0;
+  if (cancel_ > 0.0) {
+    for (Index j : nz_) ascale_[j] = 0.0;
+  }
   nz_.clear();
 }
 
@@ -897,6 +1024,12 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
   cut->idx.clear();
   cut->val.clear();
   cut->rhs = rhs;
+  // MILP_TMIR_EXACT: the side's terms and the coefficients' again, with their errors (round_cut).
+  const bool tr = tround_;
+  if (tr) {
+    round_side_ = ExactSum{};
+    round_side_.prod(delta, std::floor(bd));
+  }
   for (const IntTerm& t : ints_) {
     const double a = t.comp ? -t.a : t.a;
     const double q = a / delta;
@@ -907,9 +1040,11 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
     if (t.comp) {  // z = u - x
       cut->idx.push_back(t.j), cut->val.push_back(-g);
       cut->rhs -= g * t.u;
+      if (tr) round_coef(t.j, -g, 0.0), round_side_.prod(-g, t.u);
     } else {  // z = x - l
       cut->idx.push_back(t.j), cut->val.push_back(g);
       cut->rhs += g * t.l;
+      if (tr) round_coef(t.j, g, 0.0), round_side_.prod(g, t.l);
     }
   }
   for (const ContTerm& t : cont_) {
@@ -920,20 +1055,32 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
       case BoundKind::Lower:  // x' = x - l
         emit(t.j, h, cut);
         cut->rhs += h * t.bound;
+        if (tr) round_emit(t.j, h), round_side_.prod(h, t.bound);
         break;
       case BoundKind::Upper:  // x' = u - x
         emit(t.j, -h, cut);
         cut->rhs -= h * t.bound;
+        if (tr) round_emit(t.j, -h), round_side_.prod(-h, t.bound);
         break;
       case BoundKind::VarLower:  // x' = x - d - c y
         emit(t.j, h, cut);
         cut->idx.push_back(t.y), cut->val.push_back(-h * t.vcoef);
         cut->rhs += h * t.bound;
+        if (tr) {
+          round_emit(t.j, h), round_side_.prod(h, t.bound);
+          const double v = -h * t.vcoef;
+          round_coef(t.y, v, std::fma(-h, t.vcoef, -v));
+        }
         break;
       case BoundKind::VarUpper:  // x' = d + c y - x
         emit(t.j, -h, cut);
         cut->idx.push_back(t.y), cut->val.push_back(h * t.vcoef);
         cut->rhs -= h * t.bound;
+        if (tr) {
+          round_emit(t.j, -h), round_side_.prod(-h, t.bound);
+          const double v = h * t.vcoef;
+          round_coef(t.y, v, std::fma(h, t.vcoef, -v));
+        }
         break;
     }
   }
@@ -942,14 +1089,205 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
   for (size_t k = 0; k < cut->idx.size(); ++k) dense_[cut->idx[k]] += cut->val[k];
   double norm = 0.0;
   for (Index j : cut->idx) norm += dense_[j] * dense_[j], dense_[j] = 0.0;
+  double relax = 0.0;  // MILP_TMIR_EXACT: the side's move covering the cut's rounding
+  if (tr) {
+    relax = norm <= 1e-12 ? 0.0 : round_cut(delta, f0, std::floor(bd), cut->rhs, cut);
+    for (Index k : cnz_) chi_[k] = 0.0, clo_[k] = 0.0, cabs_[k] = 0.0, csum_[k] = 0.0, ccnt_[k] = 0;
+    cnz_.clear();
+    if (std::isnan(relax)) return -1.0;
+  }
   if (norm <= 1e-12) return -1.0;
   if (row_tol_ > 0.0) {
     const double move = row_tol_ / (1.0 - f0);
     cut->rhs += move;
-    return (act - rhs - move) / std::sqrt(norm);
+    return (act - rhs - relax - move) / std::sqrt(norm);
   }
   cut->tol = carry_ ? carry_tol_ / (1.0 - f0) : 0.0;
-  return (act - rhs) / std::sqrt(norm);
+  return (act - rhs - relax) / std::sqrt(norm);
+}
+
+void MirSeparator::round_coef(Index k, double v, double ev) {
+  if (ccnt_[k] == 0) cnz_.push_back(k);
+  const double c0 = chi_[k], s = c0 + v, z = s - c0, es = (c0 - (s - z)) + (v - z);
+  chi_[k] = s, clo_[k] += ev + es, cabs_[k] += std::abs(ev) + std::abs(es), csum_[k] += std::abs(v), ++ccnt_[k];
+}
+
+void MirSeparator::round_emit(Index j, double v) {
+  if (j < n_) {
+    round_coef(j, v, 0.0);
+    return;
+  }
+  // As emit: -v a_ik, a_ik = R.value * row_unscale exactly (a power of two).
+  const SparseMatrix& R = ctx_->lp.scaled_row_matrix();
+  const Index i = j - n_;
+  const double us = ctx_->lp.row_unscale(i);
+  for (Index k = R.begin(i); k < R.end(i); ++k) {
+    const double a = R.value[k] * us, t = -v * a;
+    round_coef(R.index[k], t, std::fma(-v, a, -t));
+  }
+}
+
+// MILP_TMIR_EXACT (T-0415): the side of the cut covers the cut's own rounding, as MILP_GMI_ROUND (gomory.cpp, T-0346)
+// does for GMI. The cut is derived in four steps, each rounded:
+//  (1) the base sum_j t_j x_j <= b0 (separate_tableau: b0 from the tiny entries moved to the side with their bounds),
+//      transformed (transform): the continuous columns, fixed columns and logicals substituted by their (variable)
+//      bounds, b -= a bound, the integer columns' coefficients a_k summed (icoef_: the base's entry and the variable
+//      bounds' a c), those MILP_MIR_CANCEL relaxes taken out at their bounds (relaxed_); then beta = b - sum_k a_k
+//      bnd_k (z_k = x_k - l_k or u_k - x_k);
+//  (2) f0 = bd - floor(bd), bd = beta / delta;
+//  (3) g_k and h_j = c_j / (1 - f0) (the c-MIR function);
+//  (4) sum g_k z_k + sum h_j x'_j <= delta floor(bd) taken to x space: the side's terms g l, -g u, +-h bound, and the
+//      coefficients' terms g, h and, for a logical s_i = -a_i x, -h a_ik (the logical substituted), summed per column
+//      by whoever merges the cut's entries (clean_cut, in its own order).
+// Reference: the t_j, the bounds, f0, delta, the g_k and the h_j as computed, taken as exact. Against it:
+//  - beta: with beta_e the exact value of step (1) (the a_k too: an a_k off by e costs max over [l_k, u_k] of e x_k)
+//    and d = beta_e - delta (floor(bd) + f0), the base holds with delta (floor(bd) + f0) + d on its side; d > 0 is a
+//    continuous column at 1 with coefficient -d, which the c-MIR takes into the cut as -d / (1 - f0): rho =
+//    max(0, d) / (1 - f0). The base was off by 0.06 in T-0415's case (#11540): terms of 5.2e14 (rows at 1.2e10 and
+//    7.6e10 with multipliers 4.3e4 and 6.8e3), ulp 0.06, cancelling to the cut's side.
+//  - the side: RHS_e - rhs, RHS_e = delta floor(bd) + its terms in exact arithmetic;
+//  - the coefficients: with C_k the exact sum and d_k = C_k - coef_k (coef_k: the merged entry, in any order: with
+//    m_k >= 3 entries the order moves it by up to (m_k - 1) 2^-52 sum |terms|), the box [l_k, u_k] loses at most
+//    max(-d_k l_k, -d_k u_k) (#11540: p5's terms from the two rows' logicals, 3.8e6 each, left a residue of 1.9e-9
+//    = 2^-29 times p5's range of 3.5e8).
+// So sum coef_k x_k <= rhs + E holds wherever the exact cut holds in the box, with
+//    E = rho + (RHS_e - rhs) + sum_k max(-d_k l_k, -d_k u_k),
+// each term with the bound on its own computation's rounding. As MILP_GMI_ROUND: the cut is relaxed only when E
+// exceeds half of clean_cut's safety margin (0.5e-10 max |coef_k| over the columns not fixed), and dropped when E is
+// not finite. When relaxed, the cut is also written merged, each coefficient the rounded exact sum (hi + lo): its
+// d_k is then that rounding (at most half an ulp of the coefficient) and E is computed again with those.
+// Not covered (as MILP_GMI_ROUND): the rounding of the g_k and h_j themselves (a few ulp each, times the distance
+// from the bound); a coefficient's error on a column unbounded on the side that matters; clean_cut's moves to the
+// side; the base row's own error beyond exact_structurals'.
+double MirSeparator::round_cut(double delta, double f0, double fl, double rhs0, Cut* cut) {
+  const MipProblem& p = ctx_->p;
+  const double u52 = std::ldexp(1.0, -52), u53 = std::ldexp(1.0, -53);
+  // (1)-(2): d = beta_e - delta (fl + f0), its terms in one error-free sum. The base's columns in transform's
+  // classification; cont_ holds the substituted ones in the order of nz_.
+  ExactSum bs = base_sum_;
+  bool vb = false;
+  size_t ci = 0;
+  for (Index j : nz_) {
+    const double a = agg_[j];
+    if (a == 0.0 || is_int(j)) continue;
+    if (lower(j) == upper(j)) {
+      bs.prod(-a, lower(j));
+      continue;
+    }
+    if (ci >= cont_.size() || cont_[ci].j != j) return kNaN;  // not transform's terms: no cover
+    const ContTerm& t = cont_[ci++];
+    bs.prod(-a, t.bound);
+    vb |= t.kind == BoundKind::VarLower || t.kind == BoundKind::VarUpper;
+  }
+  // The integer columns' coefficients: exact unless a variable bound added to them (a c rounded, then summed).
+  double dint = 0.0;  // sum over them of max over [l_k, u_k] of (a_k - a_e) x_k, rounded up
+  if (vb) {
+    ci = 0;
+    std::vector<ExactSum> acc(inz_.size());
+    std::vector<Index> pos(n_, -1);  // rare (variable bounds in a tableau row's cut): kept simple
+    for (size_t q = 0; q < inz_.size(); ++q) pos[inz_[q]] = static_cast<Index>(q);
+    for (Index j : nz_) {
+      const double a = agg_[j];
+      if (a == 0.0) continue;
+      if (is_int(j)) {
+        if (pos[j] >= 0) acc[pos[j]].add(a, 0.0);
+        continue;
+      }
+      if (lower(j) == upper(j)) continue;
+      const ContTerm& t = cont_[ci++];
+      const bool vbt = t.kind == BoundKind::VarLower || t.kind == BoundKind::VarUpper;
+      if (vbt && pos[t.y] >= 0) acc[pos[t.y]].prod(a, t.vcoef);
+    }
+    for (size_t q = 0; q < inz_.size(); ++q) {
+      const Index k = inz_[q];
+      const ExactSum& s = acc[q];
+      const double dh = s.h - icoef_[k], d = dh + s.l, ed = s.err(d) + std::ldexp(std::abs(dh), -52);
+      if (d == 0.0 && ed == 0.0) continue;
+      double worst = 0.0;
+      for (const double dk : {d - ed, d + ed}) {  // a_k - a_e = -dk: worst at l_k for dk > 0, at u_k for dk < 0
+        if (dk == 0.0) continue;
+        const double b = dk > 0.0 ? p.col_lb[k] : p.col_ub[k];
+        if (!is_finite(b)) return kNaN;
+        worst = std::max(worst, -dk * b);
+      }
+      dint += worst;
+    }
+    dint *= 1.0 + 8.0 * u52;
+  }
+  for (Index k : inz_) {
+    const double a = icoef_[k];
+    if (a != 0.0 && p.col_lb[k] == p.col_ub[k]) bs.prod(-a, p.col_lb[k]);
+  }
+  // MILP_MIR_CANCEL's columns, relaxed at a bound as transform did: sum_rest <= beta_e - a_k bnd_k (a_k as computed;
+  // its error a_k - a_e is in dint, whose worst case is over [l_k, u_k]).
+  for (const RelaxedTerm& t : relaxed_) bs.prod(-t.a, t.bnd);
+  for (const IntTerm& t : ints_) bs.prod(-t.a, t.comp ? t.u : t.l);
+  bs.prod(-delta, fl);
+  bs.prod(-delta, f0);
+  const double d = bs.h + bs.l, ed = bs.err(d);
+  const double f1 = 1.0 - f0;
+  const double rho = std::max(0.0, d + ed + dint) / f1;
+  // (4) the side: RHS_e - rhs0.
+  const double dr = round_side_.h - rhs0, side = dr + round_side_.l, eside = round_side_.err(side) + u52 * std::abs(dr);
+  // The coefficients, as merged in any order (cterm), and as their rounded exact sums (cterm1).
+  double cterm = 0.0, cabs = 0.0, cterm1 = 0.0, cabs1 = 0.0, maxabs = 0.0;
+  int uncovered = 0;
+  auto worst_of = [&](Index k, double lo, double el, bool* open) {
+    double worst = 0.0;
+    for (const double dk : {lo - el, lo + el}) {  // the cut loses -dk x_k: at l_k for dk > 0, at u_k for dk < 0
+      if (dk == 0.0) continue;
+      const double b = dk > 0.0 ? p.col_lb[k] : p.col_ub[k];
+      if (!is_finite(b)) {
+        *open = true;
+        continue;
+      }
+      worst = std::max(worst, -dk * b);
+    }
+    return worst;
+  };
+  for (Index k : cnz_) {
+    if (p.col_lb[k] != p.col_ub[k]) maxabs = std::max(maxabs, std::abs(chi_[k]));
+    const int m = ccnt_[k];
+    const double lo = clo_[k], el = static_cast<double>(2 * m + 4) * u53 * cabs_[k];
+    const double order = m >= 3 ? static_cast<double>(m) * u52 * csum_[k] : 0.0;
+    bool open = false;
+    if (lo != 0.0 || el + order != 0.0) {
+      const double w = worst_of(k, lo, el + order, &open);
+      cterm += w, cabs += std::abs(w);
+    }
+    uncovered += open;
+    // c1 = hi + lo rounded; hi + lo = c1 + e1 exactly (TwoSum), so d_k is within e1 +- el.
+    const double c1 = chi_[k] + lo, z1 = c1 - chi_[k], e1 = (chi_[k] - (c1 - z1)) + (lo - z1);
+    bool open1 = false;
+    if (e1 != 0.0 || el != 0.0) {
+      const double w1 = worst_of(k, e1, el, &open1);
+      cterm1 += w1, cabs1 += std::abs(w1);
+    }
+  }
+  const double cnt = static_cast<double>(cnz_.size() + 8);
+  const double E = rho + (side + eside) + cterm + cnt * u52 * (rho + std::abs(side) + eside + cabs);
+  const double T = 0.5e-10 * maxabs;
+  const bool drop = !std::isfinite(E), relax = !drop && E > T;
+  double E1 = 0.0;
+  if (relax) {
+    E1 = rho + (side + eside) + cterm1 + cnt * u52 * (rho + std::abs(side) + eside + cabs1);
+    E1 = std::max(E1, 0.0);
+    cut->idx.clear(), cut->val.clear();
+    for (Index k : cnz_) {
+      const double c1 = chi_[k] + clo_[k];
+      if (c1 != 0.0) cut->idx.push_back(k), cut->val.push_back(c1);
+    }
+    cut->rhs = std::nextafter(rhs0 + E1, kInf);  // rounded up: at least E1 above
+  }
+  if (tmir_exact_debug()) {
+    std::fprintf(stderr,
+                 "TMIR-EXACT: f0 %.17g delta %.17g: E %.6g = rho %.6g (d %.6g) + side %.6g (+- %.3g) + coef %.6g; "
+                 "T %.6g; %s (E %.6g); %d coefficients uncovered; rhs %a\n",
+                 f0, delta, E, rho, d, side, eside, cterm, T, drop ? "dropped" : relax ? "relaxed" : "kept", E1,
+                 uncovered, cut->rhs);
+  }
+  if (drop) return kNaN;
+  return relax ? cut->rhs - rhs0 : 0.0;
 }
 
 void MirSeparator::prepare_norm() {
@@ -1026,6 +1364,7 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
   const double* xv = ctx_->x;
   cont_.clear();
   ints_.clear();
+  relaxed_.clear();
   row_tol_ = 0.0;
   for (Index j : inz_) icoef_[j] = 0.0, imark_[j] = 0;
   inz_.clear();
@@ -1036,9 +1375,17 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
   char* imark = imark_.data();
   const Index n = n_;
   bool vbs = *vb_skipped;
-  auto add_int = [&](Index j, double v) {
-    if (!imark[j]) imark[j] = 1, inz_.push_back(j);
+  // MILP_MIR_CANCEL: s, the term's size for the largest |term| of the column (iscale_).
+  const double rel = cancel_;
+  double* isc = rel > 0.0 ? iscale_.data() : nullptr;
+  const double* asc = rel > 0.0 ? ascale_.data() : nullptr;
+  auto add_int = [&](Index j, double v, double s) {
+    if (!imark[j]) {
+      imark[j] = 1, inz_.push_back(j);
+      if (isc) isc[j] = 0.0;
+    }
     icoef[j] += v;
+    if (isc) isc[j] = std::max(isc[j], s);
   };
   if (cont_.capacity() < nz_.size()) cont_.reserve(nz_.size());
   // Continuous variables: substitute the closest (variable) bound, kept per call (term_slot_ / terms_), in the
@@ -1053,7 +1400,7 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
     if (slot < 0) {
       if (slot == kTermNew) slot = term_class(j);
       if (slot == kTermInt) {
-        add_int(j, a);
+        add_int(j, a, isc ? std::max(std::abs(a), asc[j]) : 0.0);
         continue;
       }
       if (slot == kTermFixed) {
@@ -1080,7 +1427,7 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
     if (src.kind == BoundKind::VarLower || src.kind == BoundKind::VarUpper) {
       // Mode 1 would choose differently.
       if (mode == 0 && j < n && (src.kind == BoundKind::VarLower ? a > 0 : a < 0)) vbs = true;
-      add_int(src.y, a * src.vcoef);
+      add_int(src.y, a * src.vcoef, isc ? std::max(std::abs(a), asc[j]) * std::abs(src.vcoef) : 0.0);
     }
   }
   *vb_skipped = vbs;
@@ -1094,6 +1441,17 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
     const double l = p.col_lb[j], u = p.col_ub[j], x = xv[j];
     if (l == u) {
       b -= a * l;
+      continue;
+    }
+    if (isc && std::abs(a) <= rel * isc[j]) {  // MILP_MIR_CANCEL: cancellation residue, relaxed away at its bound
+      const double bnd = a > 0 ? l : u;
+      if (!is_finite(bnd)) {
+        g_cancel_counts.given_up.fetch_add(1, std::memory_order_relaxed);
+        return kNaN;
+      }
+      b -= a * bnd;
+      relaxed_.push_back({j, a, bnd});
+      g_cancel_counts.relaxed.fetch_add(1, std::memory_order_relaxed);
       continue;
     }
     if (!is_finite(l) && !is_finite(u)) return kNaN;
@@ -1114,6 +1472,7 @@ double MirSeparator::transform_checked(double b, int mode, bool* vb_skipped) {
   const std::vector<ContTerm> cont = cont_;
   const std::vector<IntTerm> ints = ints_;
   const std::vector<Index> inz = inz_;
+  const std::vector<RelaxedTerm> relaxed = relaxed_;
   std::vector<double> icoef;
   for (Index j : inz_) icoef.push_back(icoef_[j]);
   work_count_ = w0;
@@ -1129,6 +1488,11 @@ double MirSeparator::transform_checked(double b, int mode, bool* vb_skipped) {
         bits(s.c) != bits(r.c) || bits(s.xs) != bits(r.xs)) {
       what = "cont_ term";
     }
+  }
+  if (!what && relaxed.size() != relaxed_.size()) what = "relaxed_ size";
+  for (size_t k = 0; !what && k < relaxed.size(); ++k) {
+    const RelaxedTerm &s = relaxed[k], &r = relaxed_[k];
+    if (s.j != r.j || bits(s.a) != bits(r.a) || bits(s.bnd) != bits(r.bnd)) what = "relaxed_ term";
   }
   if (!what && (ints.size() != ints_.size() || inz != inz_)) what = "ints_ size or inz_";
   for (size_t k = 0; !what && k < ints.size(); ++k) {
@@ -1153,12 +1517,19 @@ double MirSeparator::transform_ref(double b, int mode, bool* vb_skipped) {
   const double* xv = ctx_->x;
   cont_.clear();
   ints_.clear();
+  relaxed_.clear();
   for (Index j : inz_) icoef_[j] = 0.0, imark_[j] = 0;
   inz_.clear();
-  auto add_int = [&](Index j, double v) {
-    if (!imark_[j]) imark_[j] = 1, inz_.push_back(j);
+  const double rel = cancel_;  // MILP_MIR_CANCEL, as transform (not counted: transform_checked runs both)
+  auto add_int = [&](Index j, double v, double s) {
+    if (!imark_[j]) {
+      imark_[j] = 1, inz_.push_back(j);
+      if (rel > 0.0) iscale_[j] = 0.0;
+    }
     icoef_[j] += v;
+    if (rel > 0.0) iscale_[j] = std::max(iscale_[j], s);
   };
+  auto scale = [&](Index j, double a) { return rel > 0.0 ? std::max(std::abs(a), ascale_[j]) : 0.0; };
   // Continuous variables: substitute the closest (variable) bound.
   work_count_ += static_cast<long long>(nz_.size());
   row_tol_ = 0.0;
@@ -1168,7 +1539,7 @@ double MirSeparator::transform_ref(double b, int mode, bool* vb_skipped) {
     const double a = agg_[j];
     if (a == 0.0) continue;
     if (is_int(j)) {
-      add_int(j, a);
+      add_int(j, a, scale(j, a));
       continue;
     }
     if (lower(j) == upper(j)) {
@@ -1194,11 +1565,11 @@ double MirSeparator::transform_ref(double b, int mode, bool* vb_skipped) {
         break;
       case BoundKind::VarLower:  // x = d + c y + x'
         t.c = a, t.xs = x - t.bound - t.vcoef * xv[t.y], b -= a * t.bound;
-        add_int(t.y, a * t.vcoef);
+        add_int(t.y, a * t.vcoef, scale(j, a) * std::abs(t.vcoef));
         break;
       case BoundKind::VarUpper:  // x = d + c y - x'
         t.c = -a, t.xs = t.bound + t.vcoef * xv[t.y] - x, b -= a * t.bound;
-        add_int(t.y, a * t.vcoef);
+        add_int(t.y, a * t.vcoef, scale(j, a) * std::abs(t.vcoef));
         break;
     }
     t.xs = std::max(t.xs, 0.0);
@@ -1214,6 +1585,13 @@ double MirSeparator::transform_ref(double b, int mode, bool* vb_skipped) {
     const double l = p.col_lb[j], u = p.col_ub[j], x = xv[j];
     if (l == u) {
       b -= a * l;
+      continue;
+    }
+    if (rel > 0.0 && std::abs(a) <= rel * iscale_[j]) {  // MILP_MIR_CANCEL (as transform)
+      const double bnd = a > 0 ? l : u;
+      if (!is_finite(bnd)) return kNaN;
+      b -= a * bnd;
+      relaxed_.push_back({j, a, bnd});
       continue;
     }
     if (!is_finite(l) && !is_finite(u)) return kNaN;
@@ -2243,7 +2621,7 @@ void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out, 
       return;
     }
     add_row(rbest, mbest);
-    agg_[jbest] = 0.0;  // exact elimination
+    zero_agg(jbest);  // exact elimination
     used_.push_back(rbest);
     row_used_[rbest] = 1;
     has_cut_row = has_cut_row || rbest >= m0;
@@ -2293,12 +2671,59 @@ void MirSeparator::aggregate_pairs(Index i0, double sign, std::vector<Cut>& out)
       clear_agg();
       add_row(i0, sign);
       add_row(r, -aj / tight_[t].val);
-      agg_[j] = 0.0;  // exact elimination
+      zero_agg(j);  // exact elimination
       Cut cut;
       if (try_cut(0.0, &cut)) out.push_back(std::move(cut)), ++pair_found_;
       if (static_cast<double>(work_count_) >= pair_budget_) return;
     }
   }
+}
+
+bool MirSeparator::exact_structurals(double amax) {
+  const DualSimplex& lp = ctx_->lp;
+  const SparseMatrix& R = lp.scaled_row_matrix();
+  // Every row's terms rho_i a_ik (rho_i: the logical's entry, exact; a_ik the model's coefficient, exactly
+  // R.value * row_unscale) summed per column with their errors: TwoProduct (fma) and TwoSum, the error in tlo_. tnz_
+  // holds every column of the rows with rho_i != 0 (pivot_row lists them all), the structurals first (ascending).
+  for (Index j : tnz_) {
+    if (j < n_) continue;
+    const double r = tab_[j];
+    if (r == 0.0) continue;
+    const Index i = j - n_;
+    const double us = lp.row_unscale(i);
+    for (Index k = R.begin(i); k < R.end(i); ++k) {
+      const Index c = R.index[k];
+      const double a = R.value[k] * us;
+      const double p = r * a, pe = std::fma(r, a, -p);
+      const double s = thi_[c] + p, z = s - thi_[c];
+      tlo_[c] += pe + ((thi_[c] - (s - z)) + (p - z));
+      thi_[c] = s;
+    }
+  }
+  // The LP's entries are taken as exact by the derivation (the identity sum_j t_j x_j = 0 holds within sum_j |e_j|
+  // |x_j|, e_j their errors): taken from here when that can matter, sum_j |e_j| max(1, |x_j|, |l_j|, |u_j|) (finite
+  // bounds) above 0.5e-10 amax (as round_cut's threshold). Otherwise the row stays as the LP computed it (the cuts
+  // as without the switch).
+  const double* x = ctx_->x;
+  double dev = 0.0;
+  for (Index j : tnz_) {
+    if (j >= n_) break;
+    const double e = (thi_[j] + tlo_[j]) - tab_[j];
+    if (e == 0.0) continue;
+    double w = std::max(1.0, std::abs(x[j]));
+    if (is_finite(lower(j))) w = std::max(w, std::abs(lower(j)));
+    if (is_finite(upper(j))) w = std::max(w, std::abs(upper(j)));
+    dev += std::abs(e) * w;
+  }
+  const bool take = dev > 0.5e-10 * amax;
+  for (Index j : tnz_) {
+    if (j >= n_) break;
+    if (take) tab_[j] = thi_[j] + tlo_[j];
+    thi_[j] = 0.0, tlo_[j] = 0.0;
+  }
+  if (tmir_exact_debug())
+    std::fprintf(stderr, "TMIR-EXACT: row deviation %.6g amax %.6g: %s\n", dev, amax, take ? "exact" : "LP's");
+  return take;
 }
 
 void MirSeparator::separate_tableau(std::vector<Cut>& out) {
@@ -2321,6 +2746,20 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
   if (cand.size() > kRows) cand.resize(kRows);
   tab_.assign(n_ + m, 0.0);
   tnz_.clear();
+  // MILP_TMIR_EXACT (T-0415, on): scaled_near_parallel 4120001 #11540 (rows r1 at 1.2e10 and r2 at 7.6e10, nearly
+  // parallel, both tight at the optimum) lost its optimum to a tmir cut violated there by 0.087. The row of b0 has
+  // the logicals' entries 4.3e4 and -6.8e3, terms of 5.2e14 that cancel; the LP's entry for p5 (2.68e8 at the
+  // optimum) was -1.27e-10 where the exact sum of its terms (up to 3.9e6) is -8.34e-11, so the identity was off by
+  // 0.0117 there (exact_structurals), and the cut's own arithmetic lost the rest: the side's terms of 5.2e14 (ulp
+  // 0.06) and p5's coefficient, a residue of 2^-29 of the two logicals' 3.8e6 terms, times p5's 2.68e8 (round_cut).
+  // Both taken only where they matter; elsewhere the cuts are those without the switch.
+  const bool exact = tmir_exact_enabled();
+  tround_ = exact;
+  if (exact) {
+    thi_.assign(n_, 0.0), tlo_.assign(n_, 0.0);
+    chi_.assign(n_, 0.0), clo_.assign(n_, 0.0), cabs_.assign(n_, 0.0), csum_.assign(n_, 0.0), ccnt_.assign(n_, 0);
+    cnz_.clear();
+  }
   const long long nnz = static_cast<long long>(p.A.index.size());
   const long long budget = static_cast<long long>(kWorkPerNnz * static_cast<double>(std::max<long long>(nnz, 20000)));
   for (const auto& [score, jb] : cand) {
@@ -2331,8 +2770,13 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
     work_count_ += 4 * static_cast<long long>(tnz_.size());
     double amax = 0.0;
     for (Index j : tnz_) amax = std::max(amax, std::abs(tab_[j]));
+    if (exact && exact_structurals(amax)) {
+      amax = 0.0;
+      for (Index j : tnz_) amax = std::max(amax, std::abs(tab_[j]));
+    }
     for (double sign : {1.0, -1.0}) {
       clear_agg();
+      if (exact) base_sum_ = ExactSum{};
       // The base is the identity sum_j t_j x_j = 0 (structurals and logicals) as sum agg_j x_j
       // <= b. A tiny entry is left out only with its bound: sum_rest <= -a x_j <= -a l_j (a > 0)
       // or -a u_j (a < 0); without a finite bound only at the rounding level of the row itself.
@@ -2360,6 +2804,7 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
           const double bnd = a > 0 ? lower(j) : upper(j);
           if (is_finite(bnd)) {
             b -= a * bnd;
+            if (exact) base_sum_.prod(-a, bnd);
             continue;
           }
           if (std::abs(v) <= 1e-4 * tiny && (!dropval || std::abs(v) * std::max(1.0, std::abs(x[j])) <= 1e-9)) continue;
@@ -2381,6 +2826,7 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
   }
   for (Index j : tnz_) tab_[j] = 0.0;
   tnz_.clear();
+  tround_ = false;
 }
 
 void MirSeparator::separate_mcf(std::vector<Cut>& out) {
@@ -2493,7 +2939,7 @@ void MirSeparator::separate_mcf(std::vector<Cut>& out) {
         if (c < 0 || cap_added[a] || agg_[j] >= -1e-9 || std::abs(N.col_cap[j]) < 1e-6) continue;
         cap_added[a] = 1, caps.push_back(a);
         add_row(c, -agg_[j] / N.col_cap[j]);
-        agg_[j] = 0.0;
+        zero_agg(j);
       }
       for (Index a : caps) cap_added[a] = 0;
       if (caps.empty()) continue;
@@ -2538,6 +2984,8 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   imark_.assign(n_, 0);
   nz_.clear();
   inz_.clear();
+  cancel_ = mir_cancel_rel();
+  if (cancel_ > 0.0) ascale_.assign(n_ + m, 0.0), iscale_.assign(n_, 0.0);
   const Index max_len = mir_row_len();
   Index tried = 0;
   work_count_ = 0;
@@ -2824,6 +3272,8 @@ void MirSeparator::prepare_helpers(int count) {
     h.depth_time_ = depth_time_, h.depth_acc_ = nullptr;
     h.agg_.assign(agg_.size(), 0.0);
     h.mark_.assign(mark_.size(), 0);
+    h.cancel_ = cancel_;
+    if (cancel_ > 0.0) h.ascale_.assign(agg_.size(), 0.0), h.iscale_.assign(n_, 0.0);
     h.icoef_.assign(n_, 0.0);
     h.dense_.assign(n_, 0.0);
     h.imark_.assign(n_, 0);
@@ -2979,6 +3429,14 @@ void mir_knap_exit_checked(long long* exits, long long* kept_two) {
   *exits = knap_check_counts().exits.load(), *kept_two = knap_check_counts().kept_two.load();
 }
 long long mir_repeats_met() { return g_repeats.load(); }
+double mir_cancel_rel() {
+  const double o = g_cancel_override.load(std::memory_order_relaxed);
+  return o < 0.0 ? cancel_env() : cancel_value(o);
+}
+void set_mir_cancel(double rel) { g_cancel_override.store(rel, std::memory_order_relaxed); }
+void mir_cancel_counts(long long* relaxed, long long* given_up) {
+  *relaxed = g_cancel_counts.relaxed.load(), *given_up = g_cancel_counts.given_up.load();
+}
 
 std::unique_ptr<Separator> make_mir_separator(bool flowcover) { return std::make_unique<MirSeparator>(false, flowcover); }
 std::unique_ptr<Separator> make_tableau_mir_separator() { return std::make_unique<MirSeparator>(true); }

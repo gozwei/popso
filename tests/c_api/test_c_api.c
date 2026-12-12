@@ -278,7 +278,8 @@ static void test_control_and_fixed_duals(void) {
   CHECK(popso_get_status(m) == POPSO_STATUS_OPTIMAL);
   CHECK(st.calls >= 1 && st.num_vars == 3);
   CHECK_NEAR(st.objectives[st.calls - 1], 13.0);
-  for (k = 1; k < st.calls && k < 64; ++k) CHECK(st.objectives[k] > st.objectives[k - 1]); /* maximization */
+  /* Maximization: strictly better but for the last call, the returned solution. */
+  for (k = 1; k + 1 < st.calls && k < 64; ++k) CHECK(st.objectives[k] > st.objectives[k - 1]);
   for (k = 0; k < st.calls && k < 64; ++k) CHECK(st.bounds[k] >= st.objectives[k] - 1e-9);
   /* Fixed-MIP duals: every variable is integer, so y = 0 and d = c. */
   CHECK(popso_has_duals(m) == 2);

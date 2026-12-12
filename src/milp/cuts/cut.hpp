@@ -134,17 +134,36 @@ class Separator {
 // process).
 bool tmir_dropval_enabled();
 void set_tmir_dropval(int mode);
-// MILP_IMPLBD_MARGIN (T-0188, off by default; 1 on): the implied bounds of single rows (implbd's implications and
-// CutData's implied variable-bound store) are relaxed outward by implied_bound_margin() before the division by the
-// column's coefficient. Off because on, the model of regression_t0162_resolve_keeps_polished_answer (gap 0) runs to
-// the time limit instead of closing in 2 nodes: the relaxed bound no longer cuts off a point that meets a tight row
-// only within its rounding, and the search does not close the gap left. set_implbd_margin(mode): as set_tmir_dropval.
+// MILP_TMIR_EXACT (T-0415, on by default since T-0422; 0 restores the old cuts): the tableau c-MIR cuts (mir.cpp,
+// separate_tableau, where the reason is) cover their rounding: the base row takes its structural entries as accurate dot products of the row's
+// multipliers and the model's columns where the LP's plain sums are off by more than the row affords, and the cut's
+// side is relaxed by the error of its own arithmetic (beta, the side, the coefficients merged), computed error-free,
+// when that exceeds half of clean_cut's margin (as MILP_GMI_ROUND for GMI). MILP_DEBUG_TMIR_EXACT=1: a line per row
+// and per cut on stderr. set_tmir_exact(mode): as set_tmir_dropval.
+bool tmir_exact_enabled();
+void set_tmir_exact(int mode);
+// MILP_IMPLBD_MARGIN (T-0188, on by default since T-0287; 0 restores the old bounds): the implied bounds of single rows
+// (implbd's implications and CutData's implied variable-bound store) are relaxed outward by implied_bound_margin()
+// before the division by the column's coefficient. It was off until MILP_INT_CLOSE (T-0211) was on: with the margin,
+// the model of regression_t0162_resolve_keeps_polished_answer (gap 0) ran to the time limit instead of closing in 2
+// nodes, because an integral node that only the safe bound's rounding term kept open was split again and again (T-0197).
+// set_implbd_margin(mode): as set_tmir_dropval.
 bool implbd_margin_enabled();
 void set_implbd_margin(int mode);
 // The rounding error bound of s = b - (minimal activity of the rest of a row) for a row of len entries,
 // mag = |b| + sum_k |a_k bnd_k| over its minimal activity's terms: 2.3e-16 (len + 2) mag.
 inline double implied_bound_margin(Index len, double mag) { return 2.3e-16 * static_cast<double>(len + 2) * mag; }
 
+// MILP_MIR_CANCEL (mir.cpp, T-0352; on by default since T-0469): the relative size rel at which an integer coefficient of a
+// c-MIR transformation counts as cancellation residue and is relaxed away at its bound. The variable's value is rel; 1
+// (or any value of 1 or more) or unset means 1e-9; 0 or not a number: off (0 returned). set_mir_cancel(rel): a test's
+// override, rel >= 0 as the variable's value (0 off, 1: 1e-9), < 0 the environment (read once per process).
+double mir_cancel_rel();
+void set_mir_cancel(double rel);
+// MILP_MIR_CANCEL so far in this process (every separator and thread): integer coefficients relaxed away, and
+// transformations given up because the relaxing bound was infinite. Printed on stderr at exit when the environment
+// sets the switch ("MILP_MIR_CANCEL: ...", benchmarks/run.py reads it).
+void mir_cancel_counts(long long* relaxed, long long* given_up);
 // MILP_MIR_SKIP_CHECK=1 (mir.cpp, T-0285): the c-MIR candidates skipped by the bound on the violation and verified in
 // full so far in this process (every separator and thread), for the tests.
 long long mir_skip_checked();
@@ -182,7 +201,8 @@ int quad_oa_cuts(const MipProblem& p, const double* x, double tol, std::vector<C
 bool knapsack_cover_cut(const std::vector<double>& w, const std::vector<double>& zs, double b,
                         std::vector<double>& coef, double& rhs);
 
-// Cuts valid at the row tolerance (T-0157, T-0178; MILP_CUT_ROWTOL, default 0: off). The solver accepts a point
+// Cuts valid at the row tolerance (T-0157, T-0178; MILP_CUT_ROWTOL: 128, the lazy form below, by default since
+// T-0442; 0: off; cut_rowtol_env in lp/simplex.hpp reads it). The solver accepts a point
 // that meets every model row within kCutRowTol (absolute, model units). Integer points meet an exact row (integer
 // coefficients on integer columns, integral finite sides) exactly or miss it by 1 or more, but an inexact row only
 // within that tolerance: a cut derived as if such a row held exactly can remove all its integer points (T-0157:
@@ -199,7 +219,7 @@ enum : int {
   kRowTolClique = 32,     // cliques from rows (clique.cpp)
   kRowTolAll = 62,
 };
-int cut_row_tol();  // the parts switched on (0: off), read from the environment on every call
+int cut_row_tol();  // the relaxing parts switched on (0: none, the default), read from the environment on every call
 // MILP_CUT_ROWTOL bit 64 (T-0258, counting only, not in kRowTolAll): the separators compute each cut's d_c as =1
 // would for all parts and store it in Cut::tol without relaxing the side; the LP keeps it per cut row
 // (DualSimplex::set_row_carry) and the search counts the closing decisions whose margin is at most
@@ -207,9 +227,9 @@ int cut_row_tol();  // the parts switched on (0: off), read from the environment
 // True also under bit 128 (the separators' d_c is the lazy form's carry).
 bool cut_row_carry();
 constexpr int kRowTolCarry = 64;
-// MILP_CUT_ROWTOL bit 128 (T-0262, the lazy form; off; with no relaxing part): the cut stays tight in the LP and its
-// d_c is carried wherever a closing decision rests on it, which keeps =1's guarantee (no closing decision rests on a
-// cut that removes a point the solver would accept). a x <= b + d_c is valid for the widened model (=1's
+// MILP_CUT_ROWTOL bit 128 (T-0262, the lazy form; the default; with no relaxing part): the cut stays tight in the LP
+// and its d_c is carried wherever a closing decision rests on it, which keeps =1's guarantee (no closing decision rests on
+// a cut that removes a point the solver would accept). a x <= b + d_c is valid for the widened model (=1's
 // derivation), so every certificate is checked against those sides: the safe bound and the cutoff stop take them
 // (the bound drops by D = sum |y_c| d_c, DualSimplex::set_row_carry); a Farkas proof must hold with them; where a
 // certificate holds only at the tight sides the LP widens its carried rows to b + d_c and goes on, then decides
@@ -218,6 +238,8 @@ constexpr int kRowTolCarry = 64;
 // fixing takes the gap plus D; conflicts from LP proofs and propagation over cut rows take the sides b + d_c; rows
 // widened in a node are tightened at the next node's start. Derived cuts let a carried row's logical lie d_c
 // beyond its bound (gomory.cpp, mir.cpp, as under 64). Read on every call.
+// MILP_CARRY_WAIVE (T-0483, off): a D of at most 1e-6 (=1), or 1e-6 max(1, |bound|) (=2), is not charged on
+// objective bounds (DualSimplex::set_carry_waive).
 bool cut_row_lazy();
 constexpr int kRowTolLazy = 128;
 constexpr double kCutRowTol = 1e-6;

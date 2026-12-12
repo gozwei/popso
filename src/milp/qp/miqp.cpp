@@ -79,7 +79,9 @@ double frac(double v) { return std::abs(v - std::round(v)); }
 class Miqp {
  public:
   Miqp(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer, const MiqpOptions& opt)
-      : p_(p), params_(params), log_(log), timer_(timer), opt_(opt), prop_(p) {}
+      : p_(p), params_(params), log_(log), timer_(timer), opt_(opt), prop_(p) {
+    prop_.robust = prop_robust_enabled();
+  }
 
   MiqpResult run();
 

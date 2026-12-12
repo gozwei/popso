@@ -9,6 +9,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <string_view>
 #include <unordered_set>
 #include <utility>

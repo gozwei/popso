@@ -1,12 +1,15 @@
 """Thin wrappers around the reference solvers (HiGHS, SCIP).
 
-Each `solve_<name>(path, time_limit, threads, want_solution)` returns a dict:
+Each `solve_<name>(path, time_limit, threads, want_solution, mem_mb, rel_gap, abs_gap)` returns a dict:
   status      one of lib.solfile statuses (optimal/infeasible/unbounded/
               inf_or_unbd/timelimit/unknown)
   objective   primal objective (None if no solution)
   bound       dual bound (None if unavailable)
+  gap         the relative gap the solver reports at its end (MIP only; None if unavailable)
   time        wall-clock seconds of the solve call (excl. reading)
   solution    {name: value} if want_solution and a solution exists
+
+`settings(name, ...)` gives the options a solve sets (reference.py writes them into its result files).
 """
 
 from __future__ import annotations
@@ -21,6 +24,24 @@ from lib.solfile import INF_OR_UNBD, INFEASIBLE, OPTIMAL, TIMELIMIT, UNBOUNDED, 
 # settings popso is run with, e.g. 1e-6 for spatial branch-and-bound, where 1e-9 is out of reach for any solver).
 REL_GAP = float(os.environ.get("POPSO_REF_GAP", 1e-9))
 ABS_GAP = float(os.environ.get("POPSO_REF_GAP", 1e-9))
+
+
+def settings(solver, time_limit, threads=1, mem_mb=None, rel_gap=None, abs_gap=None):
+    """The options solve_<solver> sets, by the solver's own names (gaps: REL_GAP / ABS_GAP when None). SCIP also
+    gets numerics/feastol on a model with a quadratic part (solve_scip), not listed here."""
+    rel_gap = REL_GAP if rel_gap is None else float(rel_gap)
+    abs_gap = ABS_GAP if abs_gap is None else float(abs_gap)
+    if solver == "highs":
+        return {"output_flag": False, "time_limit": float(time_limit), "mip_rel_gap": rel_gap,
+                "mip_abs_gap": abs_gap, "threads": int(threads)}
+    if solver == "scip":
+        # SCIP's branch-and-bound is single-threaded: threads is not passed
+        s = {"limits/time": float(time_limit), "limits/gap": rel_gap, "limits/absgap": abs_gap,
+             "randomization/randomseedshift": 0}
+        if mem_mb:
+            s["limits/memory"] = float(mem_mb) * 0.8
+        return s
+    raise ValueError(f"unknown solver {solver!r}")
 
 
 def _num(v):
@@ -51,21 +72,19 @@ def has_quadratic_objective(path):
     return False
 
 
-def solve_highs(path, time_limit, threads=1, want_solution=False, mem_mb=None):
+def solve_highs(path, time_limit, threads=1, want_solution=False, mem_mb=None, rel_gap=None, abs_gap=None):
     import highspy
 
     h = highspy.Highs()
-    h.setOptionValue("output_flag", False)
-    h.setOptionValue("time_limit", float(time_limit))
-    h.setOptionValue("mip_rel_gap", REL_GAP)
-    h.setOptionValue("mip_abs_gap", ABS_GAP)
-    h.setOptionValue("threads", int(threads))
+    opts = settings("highs", time_limit, threads, mem_mb, rel_gap, abs_gap)
+    for k, v in opts.items():
+        h.setOptionValue(k, v)
     st = h.readModel(str(path))
     if st == highspy.HighsStatus.kError:
         raise RuntimeError("HiGHS failed to read model")
     model = h.getModel()
     if model.hessian_.dim_ > 0 and any(t != highspy.HighsVarType.kContinuous for t in (model.lp_.integrality_ or [])):
-        return _highs_miqp(h, model, time_limit, want_solution)
+        return _highs_miqp(h, model, time_limit, want_solution, opts["mip_rel_gap"])
     t0 = time.perf_counter()
     h.run()
     elapsed = time.perf_counter() - t0
@@ -101,6 +120,7 @@ def solve_highs(path, time_limit, threads=1, want_solution=False, mem_mb=None):
            "raw_status": h.modelStatusToString(ms)}
     if is_mip:
         res["nodes"] = int(info.mip_node_count)
+        res["gap"] = _num(info.mip_gap)
     if want_solution and has_sol and obj is not None:
         sol = h.getSolution()
         names = [h.getColName(j)[1] for j in range(lp.num_col_)]
@@ -108,10 +128,10 @@ def solve_highs(path, time_limit, threads=1, want_solution=False, mem_mb=None):
     return res
 
 
-def _highs_miqp(h, model, time_limit, want_solution):
+def _highs_miqp(h, model, time_limit, want_solution, rel_gap):
     """HiGHS has no MIQP solver: a plain branch-and-bound in Python on HiGHS's QP solver (depth-first,
-    most fractional branching, pruning with a relative 1e-9 tolerance). Small models only; an
-    independent second opinion next to SCIP, whose nonlinear handling of the objective is slow on
+    most fractional branching, pruning with the relative tolerance rel_gap, 1e-9 by default). Small models
+    only; an independent second opinion next to SCIP, whose nonlinear handling of the objective is slow on
     some MIQPs."""
     import highspy
 
@@ -139,7 +159,7 @@ def _highs_miqp(h, model, time_limit, want_solution):
             failed = True  # unbounded or unsolved relaxation: no reference
             break
         obj = sense * h.getInfo().objective_function_value
-        if obj >= best - REL_GAP * max(1.0, abs(best)):
+        if obj >= best - rel_gap * max(1.0, abs(best)):
             continue
         x = list(h.getSolution().col_value)
         frac = [(abs(x[j] - round(x[j])), j) for j in ints if abs(x[j] - round(x[j])) > 1e-7]
@@ -166,16 +186,14 @@ def _highs_miqp(h, model, time_limit, want_solution):
     return res
 
 
-def solve_scip(path, time_limit, threads=1, want_solution=False, mem_mb=None):
+def solve_scip(path, time_limit, threads=1, want_solution=False, mem_mb=None, rel_gap=None, abs_gap=None):
     import pyscipopt
 
     m = pyscipopt.Model()
     m.hideOutput()
     m.readProblem(str(path))
-    m.setParam("limits/time", float(time_limit))
-    m.setParam("limits/gap", REL_GAP)
-    m.setParam("limits/absgap", ABS_GAP)
-    m.setParam("randomization/randomseedshift", 0)
+    for k, v in settings("scip", time_limit, threads, mem_mb, rel_gap, abs_gap).items():
+        m.setParam(k, v)
     if has_quadratic_objective(path):
         # The quadratic objective becomes a nonlinear constraint on an auxiliary variable: with the
         # default feasibility tolerance 1e-6 SCIP's "optimum" undercuts the true one by ~1e-7. Quadratic
@@ -185,8 +203,6 @@ def solve_scip(path, time_limit, threads=1, want_solution=False, mem_mb=None):
         ft = os.environ.get("POPSO_REF_SCIP_FEASTOL", "1e-9")
         if ft != "default":
             m.setParam("numerics/feastol", float(ft))
-    if mem_mb:
-        m.setParam("limits/memory", float(mem_mb) * 0.8)
     t0 = time.perf_counter()
     m.optimize()
     elapsed = time.perf_counter() - t0
@@ -208,6 +224,11 @@ def solve_scip(path, time_limit, threads=1, want_solution=False, mem_mb=None):
         bound = _num(m.getDualbound())
     res = {"status": status, "objective": obj, "bound": bound, "time": elapsed,
            "raw_status": raw, "nodes": int(m.getNNodes())}
+    if status in (OPTIMAL, TIMELIMIT) and obj is not None:
+        try:
+            res["gap"] = _num(m.getGap())  # "gaplimit": SCIP stopped at limits/gap or limits/absgap
+        except Exception:  # noqa: BLE001
+            res["gap"] = None
     if want_solution and obj is not None:
         best = m.getBestSol()
         res["solution"] = {v.name: m.getSolVal(best, v) for v in m.getVars(transformed=False)}

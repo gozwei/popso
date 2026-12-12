@@ -319,6 +319,8 @@ POPSO_API int popso_solve(popso_model* m);
 
 /* Asks a running popso_solve on m to stop soon (typically well within 0.1 s)
  * with status POPSO_STATUS_INTERRUPTED and the best solution found so far.
+ * With several objectives no later stage is solved; if none was left, the
+ * status is the solve's own (such as POPSO_STATUS_OPTIMAL).
  * Thread-safe and async-signal-safe (a single atomic store): call it from
  * another thread or from a signal handler. The request is cleared when
  * popso_solve starts, so a call while no solve runs has no effect on later
@@ -329,12 +331,20 @@ POPSO_API int popso_interrupt(popso_model* m);
 /* Incumbent callback: called for each new best solution during popso_solve
  * with its objective, the current best bound (both in the model's sense) and
  * the solution x (num_vars values, valid during the call only). Calls are
- * serialized (one at a time, though not always from the same thread), each
- * one with a strictly better objective; with the deterministic parameter they
- * come at deterministic points of the search. Returning nonzero stops the
- * solve (status POPSO_STATUS_INTERRUPTED). The callback must not call popso
- * functions on m other than popso_interrupt. Not called for quadratic
- * objectives. */
+ * serialized (one at a time, though not always from the same thread); with the
+ * deterministic parameter they come at deterministic points of the search.
+ * Every solution handed out during the search is feasible within the
+ * tolerances. Each call but the last has a strictly better objective than the
+ * one before; the last call is the solution the solve returns, as it is, which
+ * can be slightly worse than an earlier one (or equally good), because it has
+ * passed a final check and cleanup. With several objectives this holds for
+ * each stage.
+ * Returning nonzero stops the solve; no further call is made then (with
+ * several objectives no later stage is solved), so the returned solution can
+ * differ from the last one reported. The status is POPSO_STATUS_INTERRUPTED,
+ * or the solve's own (such as POPSO_STATUS_OPTIMAL) if it was finished by
+ * then, as on its final call. The callback must not call popso functions on m
+ * other than popso_interrupt. Not called for quadratic objectives. */
 typedef int (*popso_incumbent_callback)(void* user_data, double objective, double bound, const double* x,
                                         int num_vars);
 /* Sets (or with cb == NULL removes) the incumbent callback. */

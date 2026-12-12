@@ -1,7 +1,9 @@
 #include "milp/solver/multiobj.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -94,6 +96,22 @@ SolveResult solve_multi_objective(const Model& model, const SolverParams& params
   sm.obj_priority = 0;
   sm.obj_weight = 1.0;
 
+  // A stop the incumbent callback asked for ends the sequence after the stage it came in, also if that stage was
+  // solved by then (its final call): each stage's solve has its own stop flag. An exception is a stop, as in solve().
+  std::atomic<bool> stopped{false};
+  std::function<bool(const std::vector<double>&, double, double)> on_incumbent;
+  if (params_in.on_incumbent) {
+    on_incumbent = [&](const std::vector<double>& point, double objective, double bound) {
+      bool stop = true;
+      try {
+        stop = params_in.on_incumbent(point, objective, bound);
+      } catch (...) {
+      }
+      if (stop) stopped.store(true);
+      return stop;
+    };
+  }
+
   SolveResult out;
   out.status = Status::Unknown;
   std::vector<double> x = start;
@@ -104,6 +122,16 @@ SolveResult solve_multi_objective(const Model& model, const SolverParams& params
     const ObjectiveStage& st = stages[s];
     double offset = 0.0;
     blend(model, st, c, &offset);
+    const bool constant = std::all_of(c.begin(), c.end(), [](double v) { return v == 0.0; });
+    // The caller's interrupt likewise, if it came as the stage before was finishing (a stage it cut short has ended
+    // the sequence below). Not before the first stage: its solve obeys the flag and has the start to fall back on.
+    const bool interrupt = s > 0 && params_in.interrupt && params_in.interrupt->load();
+    if ((stopped.load() || interrupt) && !(constant && have_x)) {  // (a constant stage needs no solve)
+      log.log(1, "%s: %zu of %zu objective stages solved\n",
+              stopped.load() ? "Stopped by the incumbent callback" : "Interrupted", s, stages.size());
+      out.status = Status::Interrupted;
+      break;
+    }
     SolveResult::Stage info;
     info.priority = st.priority;
     if (log.verbosity() >= 1) {
@@ -111,7 +139,6 @@ SolveResult solve_multi_objective(const Model& model, const SolverParams& params
       for (int k : st.members) names += (names.empty() ? "" : ", ") + std::string(objective_name(model, k, scratch));
       log.log(1, "Objective stage %zu of %zu: priority %d (%s)\n", s + 1, stages.size(), st.priority, names.c_str());
     }
-    const bool constant = std::all_of(c.begin(), c.end(), [](double v) { return v == 0.0; });
     if (constant && have_x) {
       // Nothing to optimize, and no row to keep: every point has the stage's value.
       info.status = Status::Optimal;
@@ -121,6 +148,7 @@ SolveResult solve_multi_objective(const Model& model, const SolverParams& params
     }
     SolverParams params = params_in;
     params.duals = 0;
+    params.on_incumbent = on_incumbent;
     if (std::isfinite(params_in.time_limit)) {
       params.time_limit = params_in.time_limit - timer.elapsed();
       if (params.time_limit <= 0.0) {
@@ -169,7 +197,8 @@ SolveResult solve_multi_objective(const Model& model, const SolverParams& params
     out.status = Status::Optimal;
     if (s + 1 == stages.size() || constant) continue;
     // Keep this stage's value (the value at x, in the model's sense) within its tolerance.
-    const double v = r.objective;
+    // MILP_OBJ_EXACT changes the report only: the row is built from the plain sum, as with it at 0.
+    const double v = Model::exact_objective_report() ? sm.objective_value(x) : r.objective;
     // (plus a few units of round-off, so that the point found satisfies its own row as computed).
     const double tol = std::max(st.abs_tol, st.rel_tol * std::abs(v)) + 1e-12 * std::max(1.0, std::abs(v));
     const std::string name = "__objective_stage_" + std::to_string(s + 1);
@@ -180,7 +209,8 @@ SolveResult solve_multi_objective(const Model& model, const SolverParams& params
   if (have_x) {
     out.x = x;
     out.objective_values.resize(static_cast<size_t>(model.num_objectives()));
-    for (int k = 0; k < model.num_objectives(); ++k) out.objective_values[static_cast<size_t>(k)] = model.objective_value(k, x);
+    for (int k = 0; k < model.num_objectives(); ++k)
+      out.objective_values[static_cast<size_t>(k)] = model.reported_objective(k, x, model.objective_value(k, x));
     out.objective = out.objective_values[0];
     if (log.verbosity() >= 1) {
       for (int k = 0; k < model.num_objectives(); ++k)

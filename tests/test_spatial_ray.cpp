@@ -4,6 +4,8 @@
 // doubled an open column, the incumbents climbing until the time limit; and bounded ones whose incumbents were
 // tested and kept no ray.
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -208,16 +210,45 @@ TEST(spatial_ray_function_epigraph) {
   CHECK(!improving_ray(p, {0.0, 3.0, 9.0}, {1.0, 1e-3, 0.0}));   // -t + (3 + 1e-3 t)^2: the square leads
 }
 
-// The seven unbounded models: UNBOUNDED with a point, deterministic and seed 1.
+// x meets m within 1e-6: bounds and integrality absolutely, a row relative to its largest term.
+bool point_feasible(const Model& m, const std::vector<double>& x) {
+  if (x.size() != static_cast<size_t>(m.num_cols())) return false;
+  const Model::Violation v = m.violation(x);
+  if (!(v.bound <= 1e-6) || !(v.integrality <= 1e-6)) return false;
+  std::vector<double> act(m.num_rows(), 0.0), big(m.num_rows(), 1.0);
+  auto add = [&](Index row, double t) {
+    act[row] += t;
+    big[row] = std::max(big[row], std::abs(t));
+  };
+  for (Index j = 0; j < m.num_cols(); ++j)
+    for (Index p = m.A.begin(j); p < m.A.end(j); ++p) add(m.A.index[p], m.A.value[p] * x[j]);
+  for (size_t k = 0; k < m.qr_val.size(); ++k) add(m.qr_row[k], m.qr_val[k] * x[m.qr_i[k]] * x[m.qr_j[k]]);
+  for (Index i = 0; i < m.num_rows(); ++i)
+    if (!(std::max(m.row_lb[i] - act[i], act[i] - m.row_ub[i]) <= 1e-6 * big[i])) return false;
+  return true;
+}
+
+// The seven unbounded models: UNBOUNDED with a point that is feasible, deterministic and in the default mode, seed 1.
+// How far out the ray starts is checked in deterministic mode only (T-0384). In the default mode the order of the
+// nodes depends on the threads' timing, and on kNc86 the ray is found at the first incumbent from a bounded child of
+// a branching that has doubled x0: at |objective| 2^7 to 2^30 with MILP_LP_LOGICAL_RANGE=0, and to 2.7e11 with it on
+// (the default). The rule gives those children a finite bound where it was -inf, so best-first takes their unbounded
+// sibling, whose bound is -inf, for some doublings more. The answer is right either way: there the test asks for the
+// status, a feasible point and a time (0.2 s at most in 512 runs of either setting, 64 copies at once on 8 threads;
+// the median 1.3 times as long with the rule).
 TEST(spatial_ray_unbounded_models) {
   EnvScope env{{"MILP_SPATIAL_RAY", "1"}};
   const char* models[] = {kNc47, kNc160, kNc175, kNc6, kNc58, kNc86, kNc32};
   for (const char* m : models) {
     for (const bool det : {true, false}) {
+      const auto start = std::chrono::steady_clock::now();
       const SolveResult r = solve_nc(m, det, 1, 20.0);
+      const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
       CHECK(r.status == Status::Unbounded);
       CHECK(r.has_solution);
-      CHECK(std::abs(r.objective) < 1e9);  // the ray's start, not a point far along it
+      CHECK(point_feasible(read_lp_string(m), r.x));
+      CHECK(took.count() < 10.0);
+      if (det) CHECK(std::abs(r.objective) < 1e9);  // the ray's start, not a point far along it
     }
   }
 }

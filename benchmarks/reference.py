@@ -12,6 +12,14 @@ Python MPS reader (lib/mps.py), and writes benchmarks/reference/solutions.json.
     .venv/bin/python benchmarks/reference.py --recompute          # no solving
     .venv/bin/python benchmarks/reference.py --set miplib_benchmark --resume \
         --time-limit 120 --threads 4 --jobs 1                     # resumable overnight run
+    .venv/bin/python benchmarks/reference.py --set miplib_benchmark --rel-gap 1e-6 \
+        --out benchmarks/reference/x_gap1e-6.json                  # at popso's relative gap
+    .venv/bin/python benchmarks/reference.py --merge part1.json part2.json ... --out all.json
+
+The solvers stop at a relative gap of --rel-gap and an absolute gap of --abs-gap (default 1e-9 each,
+or POPSO_REF_GAP for both); the result file's meta records them, with each solver's options
+(settings) and version. --merge combines the files of partial runs (e.g. one per instance and
+solver, run as separate jobs with the same options) into --out and judges every instance again.
 
 Each (instance, solver) pair runs in its own subprocess with a hard timeout,
 single-threaded by default.  With --jobs > 1 several solves run in parallel,
@@ -31,6 +39,7 @@ import argparse
 import datetime as dt
 import glob
 import json
+import math
 import os
 import platform
 import signal
@@ -47,6 +56,7 @@ import slots  # noqa: E402
 from lib import mps  # noqa: E402
 from lib.solu import load_solu_json  # noqa: E402
 from lib.solfile import INF_OR_UNBD, INFEASIBLE, OPTIMAL, TIMELIMIT, UNBOUNDED  # noqa: E402
+from lib.verdict import band_check, in_band  # noqa: E402
 
 DEFAULT_OUT = BENCH / "reference" / "solutions.json"
 OBJ_RTOL = 1e-6
@@ -58,14 +68,14 @@ def rel_diff(a, b):
 
 # ---------------------------------------------------------------- worker
 
-def worker(solver, path, time_limit, threads, mem_mb):
+def worker(solver, path, time_limit, threads, mem_mb, rel_gap, abs_gap):
     from lib import refsolvers
     from lib.proc import limit_self
 
     limit_self(mem_mb)
     try:
         res = refsolvers.SOLVERS[solver](path, time_limit, threads, want_solution=True,
-                                         mem_mb=mem_mb)
+                                         mem_mb=mem_mb, rel_gap=rel_gap, abs_gap=abs_gap)
     except MemoryError:
         print(json.dumps({"status": "memlimit", "objective": None, "bound": None, "time": None}))
         return
@@ -80,6 +90,8 @@ def worker(solver, path, time_limit, threads, mem_mb):
             "max_viol": max(v.max_bound_viol, v.max_int_viol, v.max_row_viol, v.max_logic_viol),
             "worst": v.worst,
         }
+        if v.feasible:  # should it be better than the reference: in band or WRONG (run.py's load_references)
+            res["verify"]["band"] = band_check(model, sol)
     print(json.dumps(res))
 
 
@@ -109,13 +121,19 @@ def model_info(path, mem_mb):
     return d["stats"], d["sense"]
 
 
-def run_task(solver, path, time_limit, threads, mem_mb):
+def worker_cmd(solver, path, time_limit, threads, mem_mb, rel_gap, abs_gap):
+    """The command of one solve's subprocess (main's --worker); repr keeps the gaps' exact values."""
+    return [sys.executable, str(Path(__file__).resolve()), "--worker", solver, str(path),
+            "--time-limit", str(time_limit), "--threads", str(threads), "--mem-limit", str(mem_mb),
+            "--rel-gap", repr(float(rel_gap)), "--abs-gap", repr(float(abs_gap))]
+
+
+def run_task(solver, path, time_limit, threads, mem_mb, rel_gap, abs_gap):
     import tempfile
 
     from lib.proc import run_capped
 
-    cmd = [sys.executable, str(Path(__file__).resolve()), "--worker", solver, str(path),
-           "--time-limit", str(time_limit), "--threads", str(threads), "--mem-limit", str(mem_mb)]
+    cmd = worker_cmd(solver, path, time_limit, threads, mem_mb, rel_gap, abs_gap)
     # POPSO_SLOTS: each solve holds its threads and memory in the shared pool (slots.py), as run.py's do.
     with slots.slot(threads, mem_mb or 0), tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
         # grace: the worker also reads the model in Python (minutes for the largest MIPLIB files)
@@ -248,6 +266,10 @@ def judge(n, res, sense, expected, hand_only, solu):
             if r["status"] in (OPTIMAL, INFEASIBLE) and r["status"] != zs:
                 agree = False
                 notes.append(f"{s_}: status {r['status']} but MIPLIB solu says {zs}")
+            elif zs == OPTIMAL and r.get("objective") is not None and in_band(
+                    sense, r["objective"], z, OBJ_RTOL, (r.get("verify") or {}).get("band")):
+                notes.append(f"{s_}: {r['objective']} in band: better than MIPLIB solu {z}, its point feasible within "
+                             "1e-6")
             elif zs == OPTIMAL and r["status"] == OPTIMAL and rel_diff(r["objective"], z) > OBJ_RTOL:
                 agree = False
                 notes.append(f"{s_}: optimum {r['objective']} != MIPLIB solu {z}")
@@ -343,7 +365,20 @@ def versions():
     return v
 
 
-def main(argv=None):
+def gap_value(s):
+    """argparse type of --rel-gap / --abs-gap: a finite number >= 0."""
+    try:
+        v = float(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {s!r}") from None
+    if not math.isfinite(v) or v < 0:
+        raise argparse.ArgumentTypeError(f"a gap is a finite number >= 0, not {s!r}")
+    return v
+
+
+def build_parser():
+    from lib import refsolvers
+
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("instances", nargs="*", help="files, globs or directories")
     ap.add_argument("--solvers", default="highs,scip")
@@ -353,6 +388,12 @@ def main(argv=None):
                     help="concurrent solver processes (shared machine: keep <= 3)")
     ap.add_argument("--mem-limit", type=int, default=2048,
                     help="memory cap per solver process in MB (0 = none)")
+    ap.add_argument("--rel-gap", type=gap_value, default=refsolvers.REL_GAP,
+                    help="relative MIP gap the solvers stop at (HiGHS mip_rel_gap, SCIP limits/gap; "
+                         "default 1e-9, or POPSO_REF_GAP)")
+    ap.add_argument("--abs-gap", type=gap_value, default=refsolvers.ABS_GAP,
+                    help="absolute MIP gap the solvers stop at (HiGHS mip_abs_gap, SCIP limits/absgap; "
+                         "default 1e-9, or POPSO_REF_GAP)")
     ap.add_argument("--out", default=str(DEFAULT_OUT))
     ap.add_argument("--update", action="store_true",
                     help="merge into an existing output file instead of replacing it")
@@ -360,26 +401,123 @@ def main(argv=None):
                     help="no solving: re-derive the consensus of the entries in --out (all, or "
                          "the instances named by the positional arguments) from their stored "
                          "per-solver results")
+    ap.add_argument("--merge", nargs="+", metavar="FILE",
+                    help="no solving: combine these result files of partial runs (each instance and "
+                         "solver in one of them; the same time limit, threads, memory cap, gaps and "
+                         "versions) into --out, judging every instance again")
+    ap.add_argument("--note", help="with --merge: a line on how the parts were run, kept in the meta")
     ap.add_argument("--set", action="append", default=[],
                     help="instance list: a name in benchmarks/sets/ (e.g. miplib_benchmark) or a file "
                          "(as run.py --set); repeatable, combined with the positional arguments")
     ap.add_argument("--resume", action="store_true",
                     help="implies --update: skip (instance, solver) pairs whose result in --out comes "
-                         "from a run with the same --time-limit and --threads (see the entry's "
+                         "from a run with the same --time-limit, --threads and gaps (see the entry's "
                          "ref_runs); continues an interrupted run. The file is saved after every "
                          "instance")
     ap.add_argument("--worker", nargs=2, metavar=("SOLVER", "PATH"), help=argparse.SUPPRESS)
     ap.add_argument("--stats-worker", metavar="PATH", help=argparse.SUPPRESS)
-    args = ap.parse_args(argv)
+    return ap
+
+
+def solver_settings(solvers, time_limit, threads, mem_mb, rel_gap, abs_gap):
+    """{solver: the options its solves set} (lib/refsolvers.py's settings)."""
+    from lib import refsolvers
+    return {s: refsolvers.settings(s, time_limit, threads, mem_mb, rel_gap, abs_gap) for s in solvers}
+
+
+def run_done(run, time_limit, threads, rel_gap, abs_gap):
+    """True if a ref_runs record is of a run with these options (records from before the gap options
+    ran at 1e-9)."""
+    return (run.get("time_limit") == time_limit and run.get("threads") == threads
+            and run.get("rel_gap", 1e-9) == rel_gap and run.get("abs_gap", 1e-9) == abs_gap)
+
+
+MERGE_KEYS = ("time_limit", "threads", "mem_limit_mb", "rel_gap", "abs_gap", "versions")
+
+
+def merge(out_path, parts, note=None):
+    """--merge: the instances of the result files `parts` in one file, each judged again. The parts must
+    agree on MERGE_KEYS and the solvers' settings; an (instance, solver) pair found twice is an error."""
+    from generators import lp_sanity
+
+    metas, instances, where = [], {}, {}
+    for p in parts:
+        d = json.loads(Path(p).read_text())
+        m = d.get("meta", {})
+        if m.get("updates"):
+            print(f"--merge: {p} was updated by later runs (meta.updates): merge the files of single runs",
+                  file=sys.stderr)
+            return 1
+        metas.append((p, m))
+        for n, e in d.get("instances", {}).items():
+            if n not in instances:
+                instances[n] = {k: v for k, v in e.items() if k not in ("solvers", "ref_runs")}
+                instances[n]["solvers"] = {}
+            for s, r in e.get("solvers", {}).items():
+                if s in instances[n]["solvers"]:
+                    print(f"--merge: {n} has a {s} result in {where[n, s]} and in {p}", file=sys.stderr)
+                    return 1
+                instances[n]["solvers"][s] = r
+                where[n, s] = p
+            if "ref_runs" in e:
+                instances[n].setdefault("ref_runs", []).extend(e["ref_runs"])
+    if not metas:
+        return 1
+    p0, m0 = metas[0]
+    for p, m in metas[1:]:
+        diff = [k for k in MERGE_KEYS if m.get(k) != m0.get(k)]
+        diff += [f"settings of {s}" for s in set(m.get("settings", {})) & set(m0.get("settings", {}))
+                 if m["settings"][s] != m0["settings"][s]]
+        if diff:
+            print(f"--merge: {p} and {p0} differ in {', '.join(diff)}", file=sys.stderr)
+            return 1
+    expected = lp_sanity.expected_by_instance()
+    hand_only = lp_sanity.hand_derived_only_instances()
+    solu = load_solu()
+    for n, e in instances.items():
+        sense = -1 if e.get("sense") == "max" else 1
+        final, agree, notes = judge(n, e["solvers"], sense, expected, hand_only, solu)
+        e.update({"status": final["status"], "objective": final["objective"], "bound": final["bound"],
+                  "agree": agree, "notes": notes})
+    settings = {}
+    for _, m in metas:
+        settings.update(m.get("settings", {}))
+    meta = {"generated": min(m.get("generated", "") for _, m in metas),
+            **{k: m0.get(k) for k in ("time_limit", "threads", "jobs", "mem_limit_mb", "rel_gap", "abs_gap")},
+            "settings": dict(sorted(settings.items())), "versions": m0.get("versions"),
+            "merged": {"date": dt.datetime.now().isoformat(timespec="seconds"), "parts": len(metas),
+                       **({"note": note} if note else {})}}
+    data = {"meta": meta, "instances": dict(sorted(instances.items()))}
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(out_path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=False) + "\n")
+    tmp.replace(out_path)
+    bad = {n: e for n, e in instances.items() if not e["agree"]}
+    print(f"merged {len(metas)} file(s) into {out_path}: {len(instances)} instances; status counts: "
+          + ", ".join(f"{k}={v}" for k, v in sorted(_count(e["status"] for e in instances.values()).items())))
+    if bad:
+        print(f"\n!!! {len(bad)} instance(s) with solver disagreement / verification problems:")
+        for n, e in sorted(bad.items()):
+            for line in e["notes"]:
+                print(f"  {n}: {line}")
+        return 2
+    return 0
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
 
     if args.stats_worker:
         stats_worker(args.stats_worker)
         return 0
     if args.worker:
-        worker(args.worker[0], args.worker[1], args.time_limit, args.threads, args.mem_limit)
+        worker(args.worker[0], args.worker[1], args.time_limit, args.threads, args.mem_limit,
+               args.rel_gap, args.abs_gap)
         return 0
     if args.recompute:
         return recompute(Path(args.out), {inst_name(Path(p)) for p in args.instances})
+    if args.merge:
+        return merge(Path(args.out), args.merge, args.note)
 
     from generators import lp_sanity
     expected = lp_sanity.expected_by_instance()
@@ -414,14 +552,14 @@ def main(argv=None):
         data = json.loads(out_path.read_text())
 
     def done_solvers(n):
-        """Solvers whose result for n in --out comes from a run with this time limit and
-        thread count (--resume skips them)."""
+        """Solvers whose result for n in --out comes from a run with this time limit, thread
+        count and gaps (--resume skips them)."""
         e = data["instances"].get(n)
         if not e:
             return set()
         out = set()
         for r in e.get("ref_runs", []):
-            if r.get("time_limit") == args.time_limit and r.get("threads") == args.threads:
+            if run_done(r, args.time_limit, args.threads, args.rel_gap, args.abs_gap):
                 out |= set(r.get("solvers", [])) & set(e.get("solvers", {}))
         return out
 
@@ -431,15 +569,19 @@ def main(argv=None):
         skipped = [n for n, (_, ss) in todo.items() if not ss]
         todo = {n: v for n, v in todo.items() if v[1]}
         print(f"--resume: {len(skipped)} of {len(files)} instance(s) already done in {out_path} "
-              f"(time limit {args.time_limit:g}, threads {args.threads}), {len(todo)} to run", flush=True)
+              f"(time limit {args.time_limit:g}, threads {args.threads}, gaps {args.rel_gap:g} / "
+              f"{args.abs_gap:g}), {len(todo)} to run", flush=True)
     tasks = [(n, s, f) for n, (f, ss) in todo.items() for s in ss]
     run_info = {"date": dt.date.today().isoformat(), "time_limit": args.time_limit,
-                "threads": args.threads, "jobs": args.jobs, "mem_limit_mb": args.mem_limit}
+                "threads": args.threads, "jobs": args.jobs, "mem_limit_mb": args.mem_limit,
+                "rel_gap": args.rel_gap, "abs_gap": args.abs_gap}
+    settings = solver_settings(solvers, args.time_limit, args.threads, args.mem_limit, args.rel_gap,
+                               args.abs_gap)
     if update and data.get("meta", {}).get("generated"):
         # keep the meta of the full run; partial runs are recorded per entry (ref_runs)
         data["meta"].setdefault("updates", []).append(
-            {**run_info, "solvers": solvers, "instances": len(todo), "versions": versions(),
-             **({"resume": True} if args.resume else {})})
+            {**run_info, "solvers": solvers, "instances": len(todo), "settings": settings,
+             "versions": versions(), **({"resume": True} if args.resume else {})})
     else:
         data["meta"] = {
             "generated": dt.datetime.now().isoformat(timespec="seconds"),
@@ -447,7 +589,9 @@ def main(argv=None):
             "threads": args.threads,
             "jobs": args.jobs,
             "mem_limit_mb": args.mem_limit,
-            "rel_gap": 1e-9,
+            "rel_gap": args.rel_gap,
+            "abs_gap": args.abs_gap,
+            "settings": settings,
             "versions": versions(),
         }
 
@@ -499,14 +643,15 @@ def main(argv=None):
         save()
 
     print(f"{len(todo)} instances, {len(tasks)} solves ({solvers}) with {args.jobs} jobs, "
-          f"time limit {args.time_limit:g}s, threads {args.threads}; results saved to {out_path} "
-          f"after every instance", flush=True)
+          f"time limit {args.time_limit:g}s, threads {args.threads}, relative gap {args.rel_gap:g}, "
+          f"absolute gap {args.abs_gap:g}; results saved to {out_path} after every instance", flush=True)
     save()
     pending = {n: len(ss) for n, (_, ss) in todo.items()}
     ex = ThreadPoolExecutor(max_workers=args.jobs)
     signal.signal(signal.SIGTERM, _sigterm)
     try:
-        futs = {ex.submit(run_task, s, f, args.time_limit, args.threads, args.mem_limit): (n, s)
+        futs = {ex.submit(run_task, s, f, args.time_limit, args.threads, args.mem_limit, args.rel_gap,
+                          args.abs_gap): (n, s)
                 for n, s, f in tasks}
         for fut in as_completed(futs):
             n, s = futs[fut]

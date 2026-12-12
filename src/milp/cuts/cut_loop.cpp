@@ -385,7 +385,13 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     stats.bound_after = obj;
     return 1;
   };
-  if (const int g = global_fix(); g == 2 || (g == 1 && opt.gap_closed && opt.gap_closed(obj))) {
+  // MILP_SAFE_OBJINT (off: closing_tol is kInf): the LP's objective z ends the rounds only as far as its safe bound
+  // closes the gap too, since the node is closed on that one (the rounds left out would have to make up for it).
+  auto gap_closed_at = [&](double z) {
+    if (!opt.gap_closed || !opt.gap_closed(z)) return false;
+    return !is_finite(lp.closing_tol(z)) || opt.gap_closed(lp.safe_objective(opt.tol.dual_feas));
+  };
+  if (const int g = global_fix(); g == 2 || (g == 1 && gap_closed_at(obj))) {
     if (g == 1) log.log(2, "  gap closed by the incumbent, no round\n");
     return stats;
   }
@@ -590,11 +596,16 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     if (!is_finite(co) || !(slack >= 0.0)) return;
     bool unsafe = false;  // z is not confirmed by the LP's safe dual bound: z + d bounds nothing
     lp.safe_objective(opt.tol.dual_feas, &unsafe);
-    if (unsafe) {
+    // The bound in plain arithmetic, as the reduced costs are (MILP_LP_SAFE_EXACT: the error-free one may confirm z
+    // where it does not).
+    const DualSimplex::SafeVerdict& rc = lp.safe_plain();
+    if (rc.below && !rc.rounding_only) {
+      if (!unsafe) DualSimplex::count_exact_unfixed();
       log.log(2, "  reduced-cost fixing skipped: LP objective %.10g above its safe bound\n", p.display_sense * (z + p.offset));
       return;
     }
-    slack += lp.safe_carry();  // MILP_CUT_ROWTOL=128: z - D bounds the widened model (0 otherwise)
+    if (rc.below) slack = co - rc.uncarried;  // MILP_SAFE_OBJINT: from the safe bound
+    slack += rc.carry;  // MILP_CUT_ROWTOL=128: z - D bounds the widened model (0 otherwise)
     rc_cutoff = std::min(rc_cutoff, co);
     for (Index j = 0; j < n; ++j) {
       if (!p.is_int[j]) continue;
@@ -759,7 +770,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       log.log(2, "  work stop reached, no further round\n");
       break;
     }
-    if (opt.gap_closed && opt.gap_closed(lp.objective())) {
+    if (gap_closed_at(lp.objective())) {
       log.log(2, "  gap closed by the incumbent, no further round\n");
       break;
     }
@@ -769,7 +780,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     if (const int g = global_fix(); g == 2) {
       lp_optimal = false;
       break;
-    } else if (g == 1 && opt.gap_closed && opt.gap_closed(obj)) {
+    } else if (g == 1 && gap_closed_at(obj)) {
       log.log(2, "  gap closed by the incumbent, no further round\n");
       break;
     }

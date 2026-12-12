@@ -85,6 +85,13 @@ struct ProbingOptions {
   // presolve's steps carried into them (Presolver::carry_). It widens the row's infeasibility test and the
   // rounding of the bounds it implies, never the sides themselves (the liftings read those; T-0116).
   const std::vector<double>* row_tol = nullptr;
+  // The bound a row implies for a continuous column also allows the row's carry, row_tol / |a| in the column's
+  // units, as the rounding of an integer's bound does (off: the bound is exact up to the propagation's slack of
+  // 1e-11 of the magnitudes, and only the crossing test allows the carry). It keeps every point that misses the row
+  // by no more than its carry. exact_slack's value without slack, which the equivalences read, does not take it
+  // (most presolved rows carry a few ulp: it refused most equivalences of some models; PresolveOptions::probe_carry,
+  // MILP_PROBE_CARRY=1; T-0370).
+  bool carry_bounds = false;
 };
 
 // work_limit: roughly the number of matrix entries visited.

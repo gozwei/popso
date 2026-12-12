@@ -6,6 +6,8 @@
 // cutoff, so it is stored in a conflict pool and propagated at other nodes,
 // pruning subtrees that fail for the same reason without an LP solve.
 
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -93,8 +95,13 @@ int analyze_propagation_conflict(const BoundTrail& trail, const SparseMatrix& ro
 // time are dropped first.
 class ConflictPool {
  public:
-  ConflictPool(Index num_cols, size_t capacity)
-      : occ_(2 * static_cast<size_t>(num_cols)), wocc_(num_cols), capacity_(capacity) {}
+  // layout (T-0388, MILP_CONF_ARENA; -1 reads that variable, default 1 since T-0406): where propagation reads a conflict from.
+  // 0: the Conflict's own vectors (each visit touches the pool entry, the shared Conflict object and two or three
+  // heap blocks); 1: one record per conflict in a contiguous arena of the pool (header, values, columns), with the
+  // clause watches' keys in a dense array, compacted when the pool shrinks; 2: 1, run beside a pool of layout 0 on
+  // copies of the bounds at every propagate() and compared with it (aborts on the first difference; a check).
+  // The layouts give the same bounds, work and hits bit for bit.
+  ConflictPool(Index num_cols, size_t capacity, int layout = -1);
 
   void add(std::shared_ptr<const Conflict> c, long long now);
   // Propagates the conflicts that contain a seed column (and, transitively,
@@ -111,21 +118,41 @@ class ConflictPool {
   long long last_clause_hits() const { return last_clause_hits_; }  // bounds implied / failures by clauses
   long long last_hits() const { return last_hits_; }  // conflicts (linear and clauses) that tightened or failed
   const Conflict* culprit() const { return culprit_; }  // conflict that failed in the last propagate()
+  int layout() const { return layout_; }
 
  private:
   struct Entry {
     std::shared_ptr<const Conflict> c;
     long long last_used = 0;
-    int w0 = 0, w1 = 0;        // clauses: positions of the watched literals
-    Index wk0 = -1, wk1 = -1;  // and their bound keys 2 * column + (literal is x <= v)
-    double idle_room = -1.0;   // linear: the slack from which nothing can be tightened (-1: not computed yet)
+    int w0 = 0, w1 = 0;        // clauses: positions of the watched literals (layout 0)
+    Index wk0 = -1, wk1 = -1;  // and their bound keys 2 * column + (literal is x <= v) (layout 0)
+    double idle_room = -1.0;   // linear: the slack from which nothing can be tightened (-1: not computed yet; layout 0)
   };
+  // Layout 1: where entry id's record starts in arena_ (in 8-byte cells), its number of literals or terms, and
+  // whether it is a clause. Record: a linear conflict's rhs and idle_room (8 bytes each), or a clause's watched
+  // positions w0 and w1 (4 bytes each); then the n values (8 bytes each); then the n columns, for a clause the
+  // keys 2 * column + (literal is x <= v) (4 bytes each). Cells are read and written with memcpy.
+  struct Slot {
+    size_t off = 0;
+    int n = 0;
+    int clause = 0;
+  };
+  template <bool kArena>
+  bool propagate_impl(const std::vector<char>& is_int, const std::vector<double>& glb, const std::vector<double>& gub,
+                      std::vector<double>& lb, std::vector<double>& ub, const std::vector<Index>& seeds,
+                      std::vector<Index>& tightened, long long now, BoundTrail* trail);
   void shrink();
   void add_occ(Index id);
+  void put_record(Index id);
   bool watches(const Entry& e, Index j, int bit) const;
   bool propagate_watched(Index id, std::vector<double>& lb, std::vector<double>& ub, std::vector<Index>& tightened,
                          bool& changed, BoundTrail* trail, long long& work);
+  int layout_ = 0;
   std::vector<Entry> entries_;  // null c: removed
+  std::vector<Slot> slot_;                // layout 1: per entry
+  std::vector<std::array<Index, 2>> wk_;  // layout 1: per entry, the clause watches' keys (Entry::wk0, wk1)
+  std::vector<uint64_t> arena_;           // layout 1: the records
+  std::unique_ptr<ConflictPool> shadow_;  // layout 2: the pool of layout 0 it is compared with
   // Linear conflicts: at 2 * column the entries triggered by its lower bound, at 2 * column + 1 by its upper.
   std::vector<std::vector<Index>> occ_;
   std::vector<std::vector<Index>> wocc_;  // clause watches, per column: 2 * entry + (literal is x <= v)

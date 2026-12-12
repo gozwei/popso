@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <string>
@@ -528,6 +529,115 @@ TEST(conflict_clause_propagation) {
   l2[0] = 3.0, u2[1] = 0.0;
   CHECK(propagate_conflict(*c, is_int, l2, u2, nullptr, nullptr));
   CHECK_EQ(u2[2], 0.0);
+}
+
+TEST(conflict_pool_layouts_agree) {
+  // T-0388 (MILP_CONF_ARENA): the arena layout (1) gives what the vector layout (0) gives, bit for bit, on random
+  // pools of linear conflicts and clauses over integer and continuous columns (shrinks, moved watches, work limits,
+  // the trail). Layout 2 runs both itself and aborts on a difference.
+  std::mt19937 rng(388);
+  auto same = [](const std::vector<double>& x, const std::vector<double>& y) {
+    return x.size() == y.size() && std::memcmp(x.data(), y.data(), x.size() * sizeof(double)) == 0;
+  };
+  long long calls = 0, hits = 0, fails = 0, clause_hits = 0, limited = 0, pushes = 0;
+  const int rounds = scaled(80);
+  for (int round = 0; round < rounds; ++round) {
+    const Index n = 4 + static_cast<Index>(rng() % 14);
+    std::vector<char> is_int(n);
+    std::vector<double> glb(n), gub(n);
+    for (Index j = 0; j < n; ++j) {
+      is_int[j] = rng() % 5 != 0;
+      glb[j] = -static_cast<double>(rng() % 3);
+      gub[j] = glb[j] + 1.0 + static_cast<double>(rng() % 4);
+      if (!is_int[j] && rng() % 4 == 0) gub[j] = kInf;
+    }
+    const size_t cap = 3 + rng() % 10;
+    ConflictPool a(n, cap, 0), b(n, cap, 1), c(n, cap, 2);
+    REQUIRE(a.layout() == 0 && b.layout() == 1 && c.layout() == 2);
+    long long now = 0;
+    for (int step = 0; step < 80; ++step) {
+      if (rng() % 3 == 0) {
+        auto k = std::make_shared<Conflict>();
+        std::vector<Index> cols(static_cast<size_t>(n));
+        for (Index j = 0; j < n; ++j) cols[static_cast<size_t>(j)] = j;
+        std::shuffle(cols.begin(), cols.end(), rng);
+        cols.resize(1 + rng() % std::min<size_t>(static_cast<size_t>(n), 7));
+        std::sort(cols.begin(), cols.end());
+        const bool clause = rng() % 2 == 0;
+        for (Index j : cols) {
+          if (clause) {
+            if (!is_int[j]) continue;
+            k->idx.push_back(j);
+            k->upper.push_back(static_cast<char>(rng() % 2));
+            k->val.push_back(glb[j] + static_cast<double>(rng() % static_cast<unsigned>(gub[j] - glb[j] + 1.0)));
+          } else {
+            double v = static_cast<double>(static_cast<int>(rng() % 11) - 5);
+            if (v == 0.0) v = 1.0;
+            if (rng() % 4 == 0) v += 0.25 * static_cast<double>(rng() % 4);
+            k->idx.push_back(j);
+            k->val.push_back(v);
+          }
+        }
+        if (k->idx.empty()) continue;
+        if (!clause) k->rhs = static_cast<double>(static_cast<int>(rng() % 9) - 2) + (rng() % 2 ? 0.5 : 0.0);
+        a.add(k, now), b.add(k, now), c.add(k, now);
+        continue;
+      }
+      // A node: a few bounds tightened, then up to three passes of the pools.
+      ++now;
+      std::vector<double> lb = glb, ub = gub;
+      std::vector<Index> seeds;
+      for (int t = 1 + static_cast<int>(rng() % 4); t > 0; --t) {
+        const Index j = static_cast<Index>(rng() % static_cast<unsigned>(n));
+        if (!is_finite(gub[j])) {
+          lb[j] = glb[j] + 0.5;
+        } else if (rng() % 2) {
+          lb[j] = std::min(ub[j], lb[j] + static_cast<double>(rng() % 3) + (is_int[j] ? 0.0 : 0.5));
+        } else {
+          ub[j] = std::max(lb[j], ub[j] - static_cast<double>(rng() % 3) - (is_int[j] ? 0.0 : 0.5));
+        }
+        seeds.push_back(j);
+      }
+      const long long limits[] = {0, -1, 3 + static_cast<long long>(rng() % 40)};
+      const long long wl = limits[rng() % 3], cwl = limits[rng() % 3];
+      a.work_limit = b.work_limit = c.work_limit = wl;
+      a.clause_work_limit = b.clause_work_limit = c.clause_work_limit = cwl;
+      if (wl > 0 || cwl > 0) ++limited;
+      BoundTrail ta, tb;
+      ta.init(n, 1000), tb.init(n, 1000);
+      ta.level = tb.level = 1;
+      for (int pass = 0; pass < 3 && !seeds.empty(); ++pass) {
+        std::vector<double> la = lb, ua = ub, lc = lb, uc = ub;
+        std::vector<Index> sa, sb, sc;
+        const bool oka = a.propagate(is_int, glb, gub, la, ua, seeds, sa, now, &ta);
+        const bool okb = b.propagate(is_int, glb, gub, lb, ub, seeds, sb, now, &tb);
+        const bool okc = c.propagate(is_int, glb, gub, lc, uc, seeds, sc, now, nullptr);
+        ++calls;
+        REQUIRE(oka == okb && okc == okb);
+        REQUIRE(same(la, lb) && same(ua, ub) && same(lc, lb) && same(uc, ub));
+        REQUIRE(sa == sb && sc == sb);
+        REQUIRE(a.last_work() == b.last_work() && a.last_clause_work() == b.last_clause_work());
+        REQUIRE(a.last_hits() == b.last_hits() && a.last_clause_hits() == b.last_clause_hits());
+        REQUIRE(a.size() == b.size());
+        REQUIRE(ta.e.size() == tb.e.size() && ta.fail == tb.fail && ta.fail_conf == tb.fail_conf);
+        for (size_t i = 0; i < ta.e.size(); ++i) {
+          const BoundTrail::Entry &x = ta.e[i], &y = tb.e[i];
+          REQUIRE(x.col == y.col && x.upper == y.upper && x.kind == y.kind && x.conf == y.conf &&
+                  x.level == y.level && std::memcmp(&x.val, &y.val, sizeof(double)) == 0);
+        }
+        hits += b.last_hits(), clause_hits += b.last_clause_hits();
+        if (!okb) {
+          REQUIRE(a.culprit() == b.culprit());
+          ++fails;
+          break;
+        }
+        seeds = sb;
+      }
+      pushes += static_cast<long long>(tb.e.size());
+    }
+  }
+  // The comparison saw the paths: implications by both kinds, failures, work limits.
+  CHECK(calls > 1000 && hits > 100 && clause_hits > 50 && fails > 50 && limited > 100 && pushes > 100);
 }
 
 TEST(node_lp_failures_keep_subtrees) {

@@ -277,3 +277,98 @@ TEST(cut_rowtol_lazy_strong_branching_gain_zero_lifts_nothing) {
   CHECK(sb_child_bound(obj, gain, true) == -kInf);  // no lift: the child keeps the parent's bound
   CHECK(std::max(bnd, sb_child_bound(obj, gain, true)) <= widened);
 }
+
+// MILP_CARRY_WAIVE (T-0483, DualSimplex::set_carry_waive): a D of at most the tolerance is not charged on the
+// objective bound, a larger one whole; safe_bound itself stays charged. Copies (the workers' LPs) keep the tolerance.
+TEST(carry_waive_safe_bound) {
+  milp_test::ScopedEnv env("MILP_CUT_ROWTOL", "128");
+  constexpr double tol = DualSimplex::kCarryWaive;
+  for (const double d : {tol / 2, 2 * tol}) {
+    DualSimplex a;
+    CHECK_EQ(a.carry_waive(), 0.0);  // the default: none
+    a.set_carry_waive(tol);
+    load_one_cut(a, d);
+    DualSimplex s = a;
+    CHECK_EQ(s.carry_waive(), tol);
+    REQUIRE(s.solve(LpOptions{}) == LpStatus::Optimal);
+    const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+    bool below = true;
+    const double sb = s.safe_objective(1e-7, &below);
+    const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+    CHECK(!below);
+    const bool waived = d <= tol;
+    if (waived) {
+      CHECK_EQ(sb, s.objective());
+      CHECK_EQ(s.safe_carry(), 0.0);
+    } else {
+      CHECK(sb <= -1.0 - d);
+      CHECK(s.safe_carry() >= d);
+    }
+    CHECK_EQ(s.safe_uncarried(), s.objective());
+    CHECK_EQ(c1.waive_bounds - c0.waive_bounds, waived ? 1 : 0);
+    CHECK_EQ(c1.waive_charged - c0.waive_charged, waived ? 0 : 1);
+    CHECK(s.safe_bound(s.row_duals(), 1e-7) <= -1.0 - d);
+  }
+}
+
+// =2: the tolerance relative to the bound where that is above 1, the offset counted (the LP's optimum is -1).
+TEST(carry_waive_relative) {
+  milp_test::ScopedEnv env("MILP_CUT_ROWTOL", "128");
+  constexpr double tol = DualSimplex::kCarryWaive;
+  for (const bool relative : {false, true}) {
+    for (const double offset : {0.0, -16.0, 1.0}) {
+      const double size = relative ? std::max(1.0, std::abs(-1.0 + offset)) : 1.0;  // 1, 17, 1 (the bound 0)
+      for (const double f : {0.5, 2.0}) {
+        const double d = f * size * tol;
+        DualSimplex a;
+        a.set_carry_waive(tol, relative);
+        load_one_cut(a, d);
+        a.set_objective_offset(offset);
+        DualSimplex s = a;
+        CHECK_EQ(s.carry_waive_relative(), relative);
+        REQUIRE(s.solve(LpOptions{}) == LpStatus::Optimal);
+        CHECK_EQ(s.safe_objective(1e-7) == s.objective(), f < 1.0);
+      }
+    }
+  }
+}
+
+TEST(carry_waive_cutoff_stop) {
+  milp_test::ScopedEnv env("MILP_CUT_ROWTOL", "128");
+  constexpr double tol = DualSimplex::kCarryWaive, d = tol / 2;
+  for (const bool waive : {false, true}) {
+    DualSimplex s;
+    load_one_cut(s, d);
+    if (waive) s.set_carry_waive(tol);
+    s.set_cutoff_inc(true);
+    REQUIRE(s.solve(LpOptions{}) == LpStatus::Optimal);
+    LpOptions opt;
+    opt.objective_cutoff = -1.0 - d / 2;  // between the optimum with the carry and without it
+    const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+    const LpStatus st = s.solve(opt);
+    const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+    CHECK(st == (waive ? LpStatus::CutoffReached : LpStatus::Optimal));
+    CHECK_EQ(s.carry_widened(), !waive);
+    CHECK_EQ(c1.carry_stops - c0.carry_stops, waive ? 0 : 1);
+    CHECK_EQ(c1.waive_lagr - c0.waive_lagr, waive ? 1 : 0);
+    if (waive) CHECK(s.cutoff_lagrangian() > opt.objective_cutoff);
+  }
+}
+
+TEST(carry_waive_leaves_rays_and_conflict_sides_charged) {
+  // The ray test above with a carry inside the tolerance: infeasible at the tight side by d / 2 only.
+  milp_test::ScopedEnv env("MILP_CUT_ROWTOL", "128");
+  constexpr double d = 1e-3;
+  const SparseMatrix A = SparseMatrix::from_triplets(2, 2, {0, 0, 1, 1}, {0, 1, 0, 1}, {1.0, 1.0, 1.0, 1.0});
+  DualSimplex s;
+  s.load(A, {1.0, 1.0}, {0.0, 0.0}, {1.0, 1.0}, {-kInf, 1.0 + d / 2}, {1.0, kInf});
+  s.set_row_carry(0, d);
+  s.set_carry_waive(1.0);
+  CHECK_EQ(s.lazy_carry(0), d);                            // what a conflict and cut propagation take
+  CHECK(s.side_hi(0) * s.row_unscale(0) > 1.0 + 0.9 * d);  // the implied sides
+  const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+  REQUIRE(s.solve(LpOptions{}) == LpStatus::Optimal);
+  CHECK_NEAR(s.objective(), 1.0 + d / 2, 1e-12);
+  CHECK(s.carry_widened());
+  CHECK_EQ(DualSimplex::check_counts().carry_rays - c0.carry_rays, 1);
+}

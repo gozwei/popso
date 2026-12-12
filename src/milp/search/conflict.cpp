@@ -3,11 +3,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <queue>
 
 #include "milp/cuts/cut.hpp"
+#include "milp/search/propagation.hpp"
 
 namespace milp {
 
@@ -20,14 +23,44 @@ double bound_or_inf(double b) { return std::abs(b) > kBigBound ? (b > 0 ? kInf :
 // (solutions are accepted with small row violations).
 double conflict_tol(double rhs) { return 1e-6 * (1.0 + std::abs(rhs)); }
 
+template <class T>
+T load(const unsigned char* p) {
+  T v;
+  std::memcpy(&v, p, sizeof(T));
+  return v;
+}
+template <class T>
+void store(unsigned char* p, T v) {
+  std::memcpy(p, &v, sizeof(T));
+}
+
+// The terms of a linear conflict as propagation reads them (T-0388): from the Conflict's vectors (ConflictPool layout
+// 0 and propagate_conflict), or from a record of the pool's arena (layout 1; ConflictPool::Slot has its layout).
+struct VectorTerms {
+  const Conflict& c;
+  size_t size() const { return c.idx.size(); }
+  Index idx(size_t k) const { return c.idx[k]; }
+  double val(size_t k) const { return c.val[k]; }
+  double rhs() const { return c.rhs; }
+};
+struct ArenaTerms {
+  const unsigned char* r;  // the record
+  size_t n;
+  size_t size() const { return n; }
+  Index idx(size_t k) const { return load<Index>(r + 16 + 8 * n + 4 * k); }
+  double val(size_t k) const { return load<double>(r + 16 + 8 * k); }
+  double rhs() const { return load<double>(r); }
+};
+
 // Minimal activity of c over [lb, ub]; ninf counts infinite contributions.
-double min_activity(const Conflict& c, const std::vector<double>& lb, const std::vector<double>& ub, int* ninf,
+template <class T>
+double min_activity(const T& c, const std::vector<double>& lb, const std::vector<double>& ub, int* ninf,
                     size_t* inf_pos) {
   double act = 0.0;
   *ninf = 0;
-  for (size_t k = 0; k < c.idx.size(); ++k) {
-    const double a = c.val[k];
-    const double b = bound_or_inf(a > 0 ? lb[c.idx[k]] : ub[c.idx[k]]);
+  for (size_t k = 0; k < c.size(); ++k) {
+    const double a = c.val(k);
+    const double b = bound_or_inf(a > 0 ? lb[c.idx(k)] : ub[c.idx(k)]);
     if (!is_finite(b)) {
       ++*ninf;
       *inf_pos = k;
@@ -36,6 +69,18 @@ double min_activity(const Conflict& c, const std::vector<double>& lb, const std:
     }
   }
   return act;
+}
+
+// The rounding of min_activity's sum (MILP_PROP_ROBUST).
+template <class T>
+double min_activity_rounding(const T& c, const std::vector<double>& lb, const std::vector<double>& ub) {
+  double mag = 0.0;
+  for (size_t k = 0; k < c.size(); ++k) {
+    const double a = c.val(k);
+    const double b = bound_or_inf(a > 0 ? lb[c.idx(k)] : ub[c.idx(k)]);
+    if (is_finite(b)) mag += std::abs(a * b);
+  }
+  return activity_rounding(static_cast<double>(c.size()), mag);
 }
 }  // namespace
 
@@ -196,34 +241,38 @@ bool propagate_clause(const Conflict& c, std::vector<double>& lb, std::vector<do
   if (changed) *changed = true;
   return true;
 }
-}  // namespace
 
-bool propagate_conflict(const Conflict& c, const std::vector<char>& is_int, std::vector<double>& lb,
-                        std::vector<double>& ub, std::vector<Index>* tightened, bool* changed, BoundTrail* trail,
-                        double idle_room) {
-  if (c.is_clause()) return propagate_clause(c, lb, ub, tightened, changed, trail);
+// Activity-based propagation of a linear conflict, whose terms t reads (propagate_conflict); the trail records the
+// Conflict conflict() returns (called only then, so the pool's arena layout reads its entry only on a tightening).
+template <class T, class C>
+bool propagate_terms(const T& t, const C& conflict, const std::vector<char>& is_int, std::vector<double>& lb,
+                     std::vector<double>& ub, std::vector<Index>* tightened, bool* changed, BoundTrail* trail,
+                     double idle_room) {
   int ninf = 0;
   size_t inf_pos = 0;
-  const double minact = min_activity(c, lb, ub, &ninf, &inf_pos);
-  const double tol = conflict_tol(c.rhs);
-  if (ninf == 0 && minact > c.rhs + tol) return false;
+  const double minact = min_activity(t, lb, ub, &ninf, &inf_pos);
+  const double rhs = t.rhs();
+  double tol = conflict_tol(rhs);
+  const bool robust = prop_robust_enabled();
+  if (ninf == 0 && minact > rhs + tol && (!robust || minact > rhs + tol + min_activity_rounding(t, lb, ub))) return false;
   if (ninf >= 2) return true;
   // The slack covers the largest |a| (u - l) the columns can have (idle_room, from bounds that contain the current
   // ones, with a term for the rounding of a x at a bound): the loop below would move no bound, since each implied
   // bound lies at or beyond the column's own (the margin covers the rounding of the slack there).
   const bool known_idle =
-      ninf == 0 && (c.rhs + tol) - minact - 1e-12 * (std::abs(c.rhs + tol) + std::abs(minact)) >= idle_room;
+      ninf == 0 && (rhs + tol) - minact - 1e-12 * (std::abs(rhs + tol) + std::abs(minact)) >= idle_room;
 #ifndef MILP_PROP_CHECK
   if (known_idle) return true;
 #endif
-  for (size_t k = 0; k < c.idx.size(); ++k) {
+  if (robust) tol += min_activity_rounding(t, lb, ub);  // before the loop tightens a bound
+  for (size_t k = 0; k < t.size(); ++k) {
     if (ninf == 1 && k != inf_pos) continue;
-    const Index j = c.idx[k];
+    const Index j = t.idx(k);
     if (!is_int[j]) continue;
-    const double a = c.val[k];
+    const double a = t.val(k);
     const double own = ninf == 1 ? 0.0 : a * (a > 0 ? lb[j] : ub[j]);
     // a x_j <= rhs + tol - (minact - own)
-    const double slack = c.rhs + tol - (minact - own);
+    const double slack = rhs + tol - (minact - own);
     const double v = slack / a;
     if (known_idle && (a > 0 ? std::floor(v + 1e-9 * (1.0 + std::abs(v))) < ub[j] - 0.5
                              : std::ceil(v - 1e-9 * (1.0 + std::abs(v))) > lb[j] + 0.5)) {
@@ -234,7 +283,7 @@ bool propagate_conflict(const Conflict& c, const std::vector<char>& is_int, std:
       if (nu < ub[j] - 0.5) {
         if (nu < lb[j] - 0.5) return false;
         ub[j] = nu;
-        if (trail) trail->push(j, true, nu, BoundTrail::kConflict, -1, &c, reason_level(c, *trail, k));
+        if (trail) trail->push(j, true, nu, BoundTrail::kConflict, -1, &conflict(), reason_level(conflict(), *trail, k));
         if (tightened) tightened->push_back(j);
         if (changed) *changed = true;
       }
@@ -243,7 +292,7 @@ bool propagate_conflict(const Conflict& c, const std::vector<char>& is_int, std:
       if (nl > lb[j] + 0.5) {
         if (nl > ub[j] + 0.5) return false;
         lb[j] = nl;
-        if (trail) trail->push(j, false, nl, BoundTrail::kConflict, -1, &c, reason_level(c, *trail, k));
+        if (trail) trail->push(j, false, nl, BoundTrail::kConflict, -1, &conflict(), reason_level(conflict(), *trail, k));
         if (tightened) tightened->push_back(j);
         if (changed) *changed = true;
       }
@@ -251,19 +300,172 @@ bool propagate_conflict(const Conflict& c, const std::vector<char>& is_int, std:
   }
   return true;
 }
+}  // namespace
+
+bool propagate_conflict(const Conflict& c, const std::vector<char>& is_int, std::vector<double>& lb,
+                        std::vector<double>& ub, std::vector<Index>* tightened, bool* changed, BoundTrail* trail,
+                        double idle_room) {
+  if (c.is_clause()) return propagate_clause(c, lb, ub, tightened, changed, trail);
+  return propagate_terms(
+      VectorTerms{c}, [&]() -> const Conflict& { return c; }, is_int, lb, ub, tightened, changed, trail, idle_room);
+}
 
 namespace {
 // Which local bound of the k-th column can make the conflict propagate: 0 the lower, 1 the upper.
 int trigger_bit(const Conflict& c, size_t k) { return c.is_clause() ? (c.upper[k] ? 1 : 0) : (c.val[k] < 0 ? 1 : 0); }
+
+// The slack of a linear conflict from which propagation tightens nothing (Entry::idle_room): from the global bounds
+// (they only tighten, and the local ones lie within them) of its integer columns (the others are not tightened).
+template <class T>
+double idle_room_of(const T& t, const std::vector<char>& is_int, const std::vector<double>& glb,
+                    const std::vector<double>& gub) {
+  double span = 0.0, own = 0.0;
+  for (size_t k = 0; k < t.size(); ++k) {
+    if (!is_int[t.idx(k)]) continue;
+    const double gl = glb[t.idx(k)], gu = gub[t.idx(k)], a = std::abs(t.val(k));
+    if (std::abs(gl) > kBigBound || std::abs(gu) > kBigBound) {
+      span = kInf;
+      break;
+    }
+    span = std::max(span, a * (gu - gl));
+    own = std::max(own, a * std::max(std::abs(gl), std::abs(gu)));
+  }
+  return span + 1e-12 * own;
+}
+
+// A clause of the pool as its watched-literal propagation reads and moves it (T-0388): col, up (1: the literal is
+// x <= val) and val of literal k, and the watched positions w(0), w(1) with their bound keys. VectorClause: the
+// Conflict's vectors and the pool entry (layout 0); ArenaClause: the arena record and the dense keys (layout 1).
+struct VectorClause {
+  const Conflict& c;
+  int& w0;
+  int& w1;
+  Index& wk0;
+  Index& wk1;
+  int size() const { return static_cast<int>(c.idx.size()); }
+  Index col(int k) const { return c.idx[k]; }
+  int up(int k) const { return c.upper[k] ? 1 : 0; }
+  double val(int k) const { return c.val[k]; }
+  int w(int i) const { return i ? w1 : w0; }
+  void set_w(int i, int k) { (i ? w1 : w0) = k; }
+  void set_wk(int i, Index key) { (i ? wk1 : wk0) = key; }
+};
+struct ArenaClause {
+  unsigned char* r;  // the record
+  int n;
+  std::array<Index, 2>& wk;
+  int size() const { return n; }
+  Index key(int k) const { return load<Index>(r + 8 + 8 * static_cast<size_t>(n) + 4 * static_cast<size_t>(k)); }
+  Index col(int k) const { return key(k) >> 1; }
+  int up(int k) const { return key(k) & 1; }
+  double val(int k) const { return load<double>(r + 8 + 8 * static_cast<size_t>(k)); }
+  int w(int i) const { return load<int>(r + 4 * i); }
+  void set_w(int i, int k) { store<int>(r + 4 * i, k); }
+  void set_wk(int i, Index key) { wk[static_cast<size_t>(i)] = key; }
+};
+
+// Watched-literal propagation of the clause of entry id read through cl: moves the watches off literals that hold (a
+// moved watch is appended to the column's list in wocc), then negates the only literal that does not hold. Returns
+// false if every literal holds. The trail records the Conflict conflict() returns (called only then).
+template <class CL, class C>
+bool propagate_watched_clause(CL& cl, Index id, const C& conflict, std::vector<std::vector<Index>>& wocc,
+                              std::vector<double>& lb, std::vector<double>& ub, std::vector<Index>& tightened,
+                              bool& changed, BoundTrail* trail, long long& work) {
+  const int n = cl.size();
+  auto holds = [&](int k) { return cl.up(k) ? ub[cl.col(k)] <= cl.val(k) : lb[cl.col(k)] >= cl.val(k); };
+  work += 4;
+  if (n > 1) {
+    // Move watches away from literals that hold.
+    for (int i = 0; i < 2; ++i) {
+      if (!holds(cl.w(i))) continue;
+      work += n;
+      for (int k = 0; k < n; ++k) {
+        if (k == cl.w(0) || k == cl.w(1) || holds(k)) continue;
+        cl.set_w(i, k);
+        cl.set_wk(i, 2 * cl.col(k) + cl.up(k));
+        wocc[cl.col(k)].push_back(2 * id + cl.up(k));
+        break;
+      }
+    }
+  }
+  const int w0 = cl.w(0), w1 = cl.w(1);
+  const bool h0 = holds(w0), h1 = holds(w1);
+  if (h0 && h1) return false;  // every literal holds
+  if (!h0 && !h1) return true;
+  const int k = h0 ? w1 : w0;  // the only literal that does not hold: negate it
+  const Index j = cl.col(k);
+  const double v = cl.val(k);
+  if (cl.up(k)) {
+    if (lb[j] > v) return true;  // already false
+    lb[j] = v + 1.0;
+    if (trail) trail->push(j, false, lb[j], BoundTrail::kConflict, -1, &conflict(), reason_level(conflict(), *trail, k));
+  } else {
+    if (ub[j] < v) return true;
+    ub[j] = v - 1.0;
+    if (trail) trail->push(j, true, ub[j], BoundTrail::kConflict, -1, &conflict(), reason_level(conflict(), *trail, k));
+  }
+  tightened.push_back(j);
+  changed = true;
+  return true;
+}
+
+// Cells (8 bytes) of a record of ConflictPool's arena with n literals or terms.
+size_t record_cells(int n, int clause) { return ((clause ? 8 : 16) + 12 * static_cast<size_t>(n) + 7) / 8; }
+
+// MILP_CONF_ARENA (T-0388): ConflictPool's layout when its constructor is not given one (default 1 since T-0406;
+// 0 keeps the vector layout, 2 the shadow check).
+int arena_layout() {
+  static const int v = [] {
+    const char* s = std::getenv("MILP_CONF_ARENA");
+    return s ? std::atoi(s) : 1;
+  }();
+  return v;
+}
 }  // namespace
+
+ConflictPool::ConflictPool(Index num_cols, size_t capacity, int layout)
+    : occ_(2 * static_cast<size_t>(num_cols)), wocc_(num_cols), capacity_(capacity) {
+  layout_ = std::clamp(layout < 0 ? arena_layout() : layout, 0, 2);
+  if (layout_ == 2) shadow_ = std::make_unique<ConflictPool>(num_cols, capacity, 0);
+}
+
+void ConflictPool::put_record(Index id) {
+  const Entry& e = entries_[id];
+  const Conflict& c = *e.c;
+  Slot s;
+  s.off = arena_.size();
+  s.n = static_cast<int>(c.idx.size());
+  s.clause = c.is_clause() ? 1 : 0;
+  const size_t n = c.idx.size(), head = s.clause ? 8 : 16;
+  arena_.resize(arena_.size() + record_cells(s.n, s.clause), 0);
+  unsigned char* r = reinterpret_cast<unsigned char*>(arena_.data() + s.off);
+  if (s.clause) {
+    store<int>(r, e.w0);
+    store<int>(r + 4, e.w1);
+  } else {
+    store<double>(r, c.rhs);
+    store<double>(r + 8, e.idle_room);
+  }
+  for (size_t k = 0; k < n; ++k) store<double>(r + head + 8 * k, c.val[k]);
+  for (size_t k = 0; k < n; ++k) {
+    store<Index>(r + head + 8 * n + 4 * k, s.clause ? 2 * c.idx[k] + trigger_bit(c, k) : c.idx[k]);
+  }
+  slot_.push_back(s);
+  wk_.push_back({e.wk0, e.wk1});
+}
 
 void ConflictPool::add_occ(Index id) {
   const Entry& e = entries_[id];
   const Conflict& c = *e.c;
   if (c.is_clause()) {
     // Clauses are watched by two literals that do not hold (one for a unit clause).
-    wocc_[c.idx[e.w0]].push_back(2 * id + trigger_bit(c, e.w0));
-    if (e.w1 != e.w0) wocc_[c.idx[e.w1]].push_back(2 * id + trigger_bit(c, e.w1));
+    int w0 = e.w0, w1 = e.w1;
+    if (layout_ != 0) {
+      const unsigned char* r = reinterpret_cast<const unsigned char*>(arena_.data() + slot_[id].off);
+      w0 = load<int>(r), w1 = load<int>(r + 4);
+    }
+    wocc_[c.idx[w0]].push_back(2 * id + trigger_bit(c, w0));
+    if (w1 != w0) wocc_[c.idx[w1]].push_back(2 * id + trigger_bit(c, w1));
     return;
   }
   // Per column one list of the conflicts triggered by its lower bound and one of those triggered by its upper
@@ -276,6 +478,7 @@ void ConflictPool::add_occ(Index id) {
 }
 
 void ConflictPool::add(std::shared_ptr<const Conflict> c, long long now) {
+  if (shadow_) shadow_->add(c, now);
   const Index id = static_cast<Index>(entries_.size());
   const int w1 = c->idx.size() > 1 ? 1 : 0;
   entries_.push_back({std::move(c), now, 0, w1});
@@ -284,6 +487,7 @@ void ConflictPool::add(std::shared_ptr<const Conflict> c, long long now) {
     e.wk0 = 2 * e.c->idx[0] + trigger_bit(*e.c, 0);
     e.wk1 = 2 * e.c->idx[w1] + trigger_bit(*e.c, w1);
   }
+  if (layout_ != 0) put_record(id);
   add_occ(id);
   queued_.push_back(0);
   ++alive_;
@@ -306,6 +510,24 @@ void ConflictPool::shrink() {
   kept.reserve(ids.size());
   for (Index i : ids) kept.push_back(std::move(entries_[i]));
   entries_ = std::move(kept);
+  if (layout_ != 0) {
+    // The kept records, in entry order, into a new arena (the dropped ones' space is given back).
+    size_t cells = 0;
+    for (Index i : ids) cells += record_cells(slot_[i].n, slot_[i].clause);
+    std::vector<uint64_t> arena;
+    std::vector<Slot> slot;
+    std::vector<std::array<Index, 2>> wk;
+    arena.reserve(cells), slot.reserve(ids.size()), wk.reserve(ids.size());
+    for (Index i : ids) {
+      Slot s = slot_[i];
+      const auto from = arena_.begin() + static_cast<std::ptrdiff_t>(s.off);
+      s.off = arena.size();
+      arena.insert(arena.end(), from, from + static_cast<std::ptrdiff_t>(record_cells(s.n, s.clause)));
+      slot.push_back(s);
+      wk.push_back(wk_[i]);
+    }
+    arena_ = std::move(arena), slot_ = std::move(slot), wk_ = std::move(wk);
+  }
   for (auto& o : occ_) o.clear();
   for (auto& o : wocc_) o.clear();
   for (Index id = 0; id < static_cast<Index>(entries_.size()); ++id) add_occ(id);
@@ -322,48 +544,58 @@ bool ConflictPool::propagate_watched(Index id, std::vector<double>& lb, std::vec
                                      std::vector<Index>& tightened, bool& changed, BoundTrail* trail, long long& work) {
   Entry& e = entries_[id];
   const Conflict& c = *e.c;
-  const int n = static_cast<int>(c.idx.size());
-  auto holds = [&](int k) { return c.upper[k] ? ub[c.idx[k]] <= c.val[k] : lb[c.idx[k]] >= c.val[k]; };
-  work += 4;
-  if (n > 1) {
-    // Move watches away from literals that hold.
-    for (int* w : {&e.w0, &e.w1}) {
-      if (!holds(*w)) continue;
-      work += n;
-      for (int k = 0; k < n; ++k) {
-        if (k == e.w0 || k == e.w1 || holds(k)) continue;
-        *w = k;
-        const Index key = 2 * c.idx[k] + trigger_bit(c, k);
-        (w == &e.w0 ? e.wk0 : e.wk1) = key;
-        wocc_[c.idx[k]].push_back(2 * id + trigger_bit(c, k));
-        break;
-      }
-    }
-  }
-  const bool h0 = holds(e.w0), h1 = holds(e.w1);
-  if (h0 && h1) return false;  // every literal holds
-  if (!h0 && !h1) return true;
-  const int k = h0 ? e.w1 : e.w0;  // the only literal that does not hold: negate it
-  const Index j = c.idx[k];
-  const double v = c.val[k];
-  if (c.upper[k]) {
-    if (lb[j] > v) return true;  // already false
-    lb[j] = v + 1.0;
-    if (trail) trail->push(j, false, lb[j], BoundTrail::kConflict, -1, &c, reason_level(c, *trail, k));
-  } else {
-    if (ub[j] < v) return true;
-    ub[j] = v - 1.0;
-    if (trail) trail->push(j, true, ub[j], BoundTrail::kConflict, -1, &c, reason_level(c, *trail, k));
-  }
-  tightened.push_back(j);
-  changed = true;
-  return true;
+  VectorClause cl{c, e.w0, e.w1, e.wk0, e.wk1};
+  return propagate_watched_clause(
+      cl, id, [&]() -> const Conflict& { return c; }, wocc_, lb, ub, tightened, changed, trail, work);
 }
 
 bool ConflictPool::propagate(const std::vector<char>& is_int, const std::vector<double>& glb,
                              const std::vector<double>& gub, std::vector<double>& lb, std::vector<double>& ub,
                              const std::vector<Index>& seeds, std::vector<Index>& tightened, long long now,
                              BoundTrail* trail) {
+  if (layout_ == 0) return propagate_impl<false>(is_int, glb, gub, lb, ub, seeds, tightened, now, trail);
+  if (!shadow_) return propagate_impl<true>(is_int, glb, gub, lb, ub, seeds, tightened, now, trail);
+  // Layout 2: the pool of layout 0 first, on copies and without the trail (which records, and changes nothing that
+  // is implied), then this one; everything they return and every entry's state must agree bit for bit.
+  std::vector<double> slb = lb, sub = ub;
+  std::vector<Index> stight = tightened;
+  shadow_->work_limit = work_limit, shadow_->clause_work_limit = clause_work_limit;
+  const bool sok = shadow_->propagate(is_int, glb, gub, slb, sub, seeds, stight, now, nullptr);
+  const bool ok = propagate_impl<true>(is_int, glb, gub, lb, ub, seeds, tightened, now, trail);
+  const ConflictPool& s = *shadow_;
+  const char* what = nullptr;
+  if (ok != sok) what = "result";
+  else if (lb.size() != slb.size() || std::memcmp(lb.data(), slb.data(), lb.size() * sizeof(double)) != 0) what = "lb";
+  else if (ub.size() != sub.size() || std::memcmp(ub.data(), sub.data(), ub.size() * sizeof(double)) != 0) what = "ub";
+  else if (tightened != stight) what = "tightened";
+  else if (last_work_ != s.last_work_ || last_clause_work_ != s.last_clause_work_) what = "work";
+  else if (last_hits_ != s.last_hits_ || last_clause_hits_ != s.last_clause_hits_) what = "hits";
+  else if (!ok && culprit_ != s.culprit_) what = "culprit";
+  else if (entries_.size() != s.entries_.size() || alive_ != s.alive_) what = "size";
+  for (size_t id = 0; !what && id < entries_.size(); ++id) {
+    const Entry& e = s.entries_[id];
+    const Slot& sl = slot_[id];
+    const unsigned char* r = reinterpret_cast<const unsigned char*>(arena_.data() + sl.off);
+    if (entries_[id].c != e.c || entries_[id].last_used != e.last_used) what = "entry";
+    else if (sl.clause ? load<int>(r) != e.w0 || load<int>(r + 4) != e.w1 || wk_[id][0] != e.wk0 || wk_[id][1] != e.wk1
+                       : std::memcmp(r + 8, &e.idle_room, sizeof(double)) != 0)
+      what = "watches or idle room";
+  }
+  for (size_t j = 0; !what && j < wocc_.size(); ++j) {
+    if (wocc_[j] != s.wocc_[j]) what = "watch lists";
+  }
+  if (what) {
+    std::fprintf(stderr, "MILP_CONF_ARENA=2: the arena pool differs from the vector pool (%s)\n", what);
+    std::abort();
+  }
+  return ok;
+}
+
+template <bool kArena>
+bool ConflictPool::propagate_impl(const std::vector<char>& is_int, const std::vector<double>& glb,
+                                  const std::vector<double>& gub, std::vector<double>& lb, std::vector<double>& ub,
+                                  const std::vector<Index>& seeds, std::vector<Index>& tightened, long long now,
+                                  BoundTrail* trail) {
   last_work_ = last_clause_work_ = last_clause_hits_ = last_hits_ = 0;
   if (alive_ == 0 || (work_limit < 0 && clause_work_limit < 0)) return true;
   // Linear conflicts and clauses have separate work limits (clauses are cheap
@@ -403,7 +635,14 @@ bool ConflictPool::propagate(const std::vector<char>& is_int, const std::vector<
       size_t keep = 0;
       for (Index e : o) {
         const Index id = e >> 1;
-        if (!watches(entries_[id], j, static_cast<int>(e & 1))) continue;  // moved watch
+        bool watched;
+        if constexpr (kArena) {
+          const Index key = 2 * j + static_cast<int>(e & 1);
+          watched = wk_[id][0] == key || wk_[id][1] == key;
+        } else {
+          watched = watches(entries_[id], j, static_cast<int>(e & 1));
+        }
+        if (!watched) continue;  // moved watch
         o[keep++] = e;
         if (!queued_[id] && ((e & 1) ? ub_tight : lb_tight)) queued_[id] = 1, queue_.push_back(id);
       }
@@ -417,37 +656,47 @@ bool ConflictPool::propagate(const std::vector<char>& is_int, const std::vector<
     const Index id = queue_[head];
     queued_[id] = 0;
     if (!feasible) continue;  // drain the queue flags
-    Entry& e = entries_[id];
     const size_t before = tightened.size();
     bool changed = false;
     bool ok;
-    if (e.c->is_clause()) {
-      if (cwork > climit) continue;
-      ok = propagate_watched(id, lb, ub, tightened, changed, trail, cwork);
-      if (!ok || changed) ++last_clause_hits_;
-    } else {
-      if (work > limit) continue;
-      work += static_cast<long long>(e.c->idx.size()) + 4;
-      if (e.idle_room < 0.0) {
-        // Once per conflict, from the global bounds (they only tighten, and the local ones lie within them) of
-        // its integer columns (the others are not tightened).
-        double span = 0.0, own = 0.0;
-        for (size_t k = 0; k < e.c->idx.size(); ++k) {
-          if (!is_int[e.c->idx[k]]) continue;
-          const double gl = glb[e.c->idx[k]], gu = gub[e.c->idx[k]], a = std::abs(e.c->val[k]);
-          if (std::abs(gl) > kBigBound || std::abs(gu) > kBigBound) {
-            span = kInf;
-            break;
-          }
-          span = std::max(span, a * (gu - gl));
-          own = std::max(own, a * std::max(std::abs(gl), std::abs(gu)));
+    if constexpr (kArena) {
+      // The entry (its Conflict) is read only when the conflict implies a bound or fails.
+      const Slot& s = slot_[id];
+      unsigned char* r = reinterpret_cast<unsigned char*>(arena_.data() + s.off);
+      auto conflict = [&]() -> const Conflict& { return *entries_[id].c; };
+      if (s.clause) {
+        if (cwork > climit) continue;
+        ArenaClause cl{r, s.n, wk_[id]};
+        ok = propagate_watched_clause(cl, id, conflict, wocc_, lb, ub, tightened, changed, trail, cwork);
+        if (!ok || changed) ++last_clause_hits_;
+      } else {
+        if (work > limit) continue;
+        work += static_cast<long long>(s.n) + 4;
+        const ArenaTerms t{r, static_cast<size_t>(s.n)};
+        double idle_room = load<double>(r + 8);
+        if (idle_room < 0.0) {
+          idle_room = idle_room_of(t, is_int, glb, gub);  // once per conflict
+          store<double>(r + 8, idle_room);
         }
-        e.idle_room = span + 1e-12 * own;
+        ok = propagate_terms(t, conflict, is_int, lb, ub, &tightened, &changed, trail, idle_room);
       }
-      ok = propagate_conflict(*e.c, is_int, lb, ub, &tightened, &changed, trail, e.idle_room);
+    } else {
+      Entry& e = entries_[id];
+      if (e.c->is_clause()) {
+        if (cwork > climit) continue;
+        ok = propagate_watched(id, lb, ub, tightened, changed, trail, cwork);
+        if (!ok || changed) ++last_clause_hits_;
+      } else {
+        if (work > limit) continue;
+        work += static_cast<long long>(e.c->idx.size()) + 4;
+        if (e.idle_room < 0.0) e.idle_room = idle_room_of(VectorTerms{*e.c}, is_int, glb, gub);  // once per conflict
+        ok = propagate_conflict(*e.c, is_int, lb, ub, &tightened, &changed, trail, e.idle_room);
+      }
     }
-    if (trail && (!ok || changed)) trail->hold(e.c);
-    if (!ok || changed) ++last_hits_;
+    if (ok && !changed) continue;
+    Entry& e = entries_[id];
+    if (trail) trail->hold(e.c);
+    ++last_hits_;
     if (!ok) {
       e.last_used = now;
       culprit_ = e.c.get();
@@ -653,7 +902,7 @@ class PropAnalyzer {
     const double R = upper_side ? row_ub_[e.row] : -row_lb_[e.row];
     if (!is_finite(R) || std::abs(R) > kBigBound) return false;
     min_work_ += rows_.end(e.row) - rows_.begin(e.row);
-    double M = 0.0, gj = 0.0;
+    double M = 0.0, gj = 0.0, mag = 0.0;  // mag: scale of M's rounding
     for (Index k = rows_.begin(e.row); k < rows_.end(e.row); ++k) {
       const Index col = rows_.index[k];
       const double g = sgn * rows_.value[k];
@@ -666,10 +915,13 @@ class PropAnalyzer {
       if (clause_bound(col, kup, src, &n) && implies(kup, n, b)) b = n;
       if (!is_finite(b)) return false;
       M += g * b;
+      mag += std::abs(g * b);
     }
     if (up ? !(gj > 0) : !(gj < 0)) return false;
     const double margin = gj * (up ? v + 1.0 : v - 1.0) - (R - M);
-    return margin >= 1e-6 * (1.0 + std::abs(R) + std::abs(M));
+    double tol = 1e-6 * (1.0 + std::abs(R) + std::abs(M));
+    if (robust_) tol += activity_rounding(static_cast<double>(rows_.end(e.row) - rows_.begin(e.row)), mag);
+    return margin >= tol;
   }
   heap::scratch_vector<int> order_;  // swapped with the thread_local Scratch (past the counted heap)
   // Pops the latest literal: a decision is kept, an implied bound is replaced by its reason.
@@ -776,7 +1028,7 @@ class PropAnalyzer {
   // x_skip >= v (!up). The bounds of the other columns are relaxed towards
   // their global bounds as long as the implication still holds.
   bool explain_linear(double R, Index skip, bool up, double v, int t) {
-    double M = 0.0, gj = 0.0;
+    double M = 0.0, gj = 0.0, mag = 0.0;  // mag: scale of M's rounding
     cands_.clear();
     explain_work_ += static_cast<long long>(terms_.size());
     for (const auto& [k, g] : terms_) {
@@ -789,6 +1041,7 @@ class PropAnalyzer {
       const double b = bound_at(k, kup, t, &src);
       if (!is_finite(b)) return false;
       M += g * b;
+      mag += std::abs(g * b);
       if (src >= 0) cands_.push_back({src, k, kup, b, g});
     }
     double margin = 0.0;
@@ -803,6 +1056,8 @@ class PropAnalyzer {
     // The bounds must imply the failure / the bound (up to the propagators' tolerances).
     if ((skip < 0 || is_int_[skip]) && margin < -tol) return false;
     double budget = margin - tol;
+    // MILP_PROP_ROBUST: of the margin, what M's rounding may have made up is not there to relax the other bounds by.
+    if (robust_) budget -= activity_rounding(static_cast<double>(terms_.size()), mag);
     std::sort(cands_.begin(), cands_.end(), [](const Cand& a, const Cand& b) { return a.src > b.src; });
     for (const Cand& c : cands_) {
       double val = c.b;
@@ -884,6 +1139,7 @@ class PropAnalyzer {
   heap::scratch_vector<std::pair<Index, double>> terms_;
   heap::scratch_vector<Cand> cands_;
   double cutoff_ = kInf;
+  const bool robust_ = prop_robust_enabled();
 };
 
 }  // namespace

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(popso LANGUAGES CXX VERSION 0.17.0)
+project(popso LANGUAGES CXX VERSION 0.17.1)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -85,6 +85,17 @@ if(POPSO_BUILD_TESTS)
     add_test(NAME cli_tooling
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/cli/test_cli_tooling.py $<TARGET_FILE:popso>
                      ${CMAKE_SOURCE_DIR})
+    # Regressions under switches that are read once per process.
+    add_test(NAME cli_regressions
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/cli/test_regressions.py $<TARGET_FILE:popso>
+                     ${CMAKE_SOURCE_DIR})
+    # benchmarks/reference.py's options (--rel-gap / --abs-gap, --merge); no solver is run.
+    add_test(NAME reference_options
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/cli/test_reference_options.py
+                     ${CMAKE_SOURCE_DIR})
+    # The benchmark tools' verdicts (right, in band, WRONG: benchmarks/lib/verdict.py); no solver is run.
+    add_test(NAME verdicts
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/cli/test_verdicts.py ${CMAKE_SOURCE_DIR})
   endif()
 endif()
 

@@ -335,4 +335,13 @@ Index round_integral_row_sides(const MipProblem& p, double tol, MipProblem* out)
 MipResult branch_and_bound(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
                            const SearchOptions& opts = {});
 
+// MILP_INC_BELOW_BOUND (T-0399; T-0419): the search's test of a point below the proven bound, for a point from
+// outside the search (solve(): a user's start better than the search's answer). x is a feasible point of p with the
+// objective obj, bound the bound proved (both internal, incl. the offset). False: x was only tolerance-feasible (its
+// re-solve over its integers is not below the bound, at a loss x's violations explain) and the bound stands; x and
+// obj are as they were. True: x is as good as before, or not below the bound; where the re-solve is still below it,
+// x and obj are the re-solved point's, as the search takes it. Always true, at no cost, with the switch off.
+bool below_bound_point_holds(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
+                             double bound, std::vector<double>& x, double& obj);
+
 }  // namespace milp

@@ -394,11 +394,19 @@ popso_solve(m);              /* another thread may call popso_interrupt(m) */
 ```
 
 `popso_interrupt` is a single atomic store (async-signal-safe); the solve stops within a fraction of a
-second with status `POPSO_STATUS_INTERRUPTED` and the best solution so far. The request is cleared when
-`popso_solve` starts. Callback calls are serialized, have strictly improving objectives (in the
-model's sense) and come at deterministic points with the `deterministic` parameter; the solution is in
-the model's variables (presolve and reformulations undone). Returning nonzero stops the solve like
-`popso_interrupt`; after that there are no further calls.
+second with status `POPSO_STATUS_INTERRUPTED` and the best solution so far. With several objectives no
+later stage is solved; if none was left, the status is the solve's own (such as `POPSO_STATUS_OPTIMAL`).
+The request is cleared when `popso_solve` starts.
+
+Callback calls are serialized and come at deterministic points with the `deterministic` parameter. The
+solution is in the model's variables (presolve and reformulations undone); during the search it is
+feasible within the tolerances. Each call but the last has a strictly better objective (in the model's
+sense) than the one before. The last call is the solution the solve returns, as it is; it can be slightly
+worse than an earlier one (or equally good), because it has passed a final check and cleanup. Returning
+nonzero stops the solve like `popso_interrupt`; after that there are no further calls (and with several
+objectives no later stage is solved), so the returned solution can differ from the last one reported. The
+status is `POPSO_STATUS_INTERRUPTED`, or the solve's own (such as `POPSO_STATUS_OPTIMAL`) if it was
+finished by then, as on its final call.
 
 ### Python
 
@@ -424,7 +432,7 @@ m2 = popso.read_mps("model.mps.gz")             # plain or gzipped
 r = m.solve(duals=2)
 print(r.duals, r.reduced_costs, r.fixed_mip_duals)
 
-# Following the incumbents; returning True stops the solve (status "INTERRUPTED")
+# Following the incumbents; returning True stops the solve (status "INTERRUPTED" unless it was finished)
 m.set_incumbent_callback(lambda objective, bound, x: print(objective, bound))
 r = m.solve()
 

@@ -1,6 +1,7 @@
 #include "milp/search/propagation.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 
@@ -9,7 +10,19 @@ namespace milp {
 namespace {
 constexpr double kFeasTol = 1e-6;
 constexpr double kBigBound = 1e12;  // larger bounds are treated as infinite
+std::atomic<int> g_prop_robust_override{-1};  // a test's (-1: the environment)
 }  // namespace
+
+bool prop_robust_enabled() {
+  static const bool env = [] {
+    const char* v = std::getenv("MILP_PROP_ROBUST");
+    return v && *v && std::atoi(v) != 0;
+  }();
+  const int o = g_prop_robust_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void set_prop_robust(int mode) { g_prop_robust_override.store(mode, std::memory_order_relaxed); }
 
 namespace {
 // The costs as a row: indices and values of the nonzero ones.
@@ -199,7 +212,7 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
     const double rlo = row_lb_[i], rhi = row_ub_[i];
     const double scale = 1.0 + std::max(std::abs(minact), std::abs(maxact));
     // `robust`: the rounding of the activity sums (see the header); 0 otherwise, which leaves the tests as they were.
-    const double rtol = robust ? (static_cast<double>(re - rb) + 8.0) * 1e-15 * asum : 0.0;
+    const double rtol = robust ? activity_rounding(static_cast<double>(re - rb), asum) : 0.0;
     const bool hi_fail = mininf == 0 && minact - rtol > rhi + kFeasTol * scale;
     if (hi_fail || (maxinf == 0 && maxact + rtol < rlo - kFeasTol * scale)) {
       if (known_idle) std::abort();  // MILP_PROP_CHECK only: the skip would have missed this

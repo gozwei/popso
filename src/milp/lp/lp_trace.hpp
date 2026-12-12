@@ -20,7 +20,9 @@
 // single btrans write them; "mark rc" (level 1), DualSimplex::range_repair's check of an optimal solve against its
 // safe bound (a btran of the row duals and the Lagrangian, read only: its lines are muted, see Mute); "mark tb"
 // (level 1), the next pivot of the optimal range repair's clean-up is on an entry at or below the ratio test's floor
-// that MILP_REPAIR_TINY_BLOCK let block (the pivot itself is an event as any other).
+// that MILP_REPAIR_TINY_BLOCK let block (the pivot itself is an event as any other); "mark tp" (level 1), the next
+// dual pivot is on an entry under the dual ratio test's floor that MILP_FARKAS_STRICT let in (likewise); "mark fr"
+// (level 1), a Farkas ray that the check refused is evaluated once more error-free (MILP_FARKAS_RECHECK; read only).
 // Lines of a thread other than the first one that writes are tagged "T<k> " (runs meant for comparison use one
 // thread). The trace is buffered per thread and written at the end of every LP solve, when a buffer passes 1 MB
 // and when a thread ends.

@@ -2,6 +2,7 @@
 // identical results (node count, LP iterations, objective), also when other threads compete for
 // the CPU (the round scheduling, sub-MIP jobs and FJ synchronisation must not depend on timing).
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -275,13 +276,51 @@ MipResult solve_capped(const MipProblem& p, Logger& log, long long cap, int thre
   return branch_and_bound(p, sp, log, timer, opts);
 }
 
+// Where an answer's objective may lie: between the optimum with rows and bounds relaxed by the feasibility
+// tolerance 1e-6 (integers exact) and the exact optimum.
+struct Band {
+  double relaxed, optimum;
+};
+
+// random_msplit's band, by enumeration of the n binaries (Gray code). With d = |a_i x - b_i|, row i costs d;
+// relaxed by e, its side moves towards a_i x and both slacks go down to -e: it costs max(0, d - e) - 2e.
+Band msplit_band(const MipProblem& p, int n) {
+  const double e = 1e-6;
+  std::vector<double> act(static_cast<size_t>(p.num_rows()), 0.0);
+  Band band{kInf, kInf};
+  unsigned x = 0;
+  for (unsigned k = 1;; ++k) {
+    double exact = 0.0, relaxed = 0.0;
+    for (size_t i = 0; i < act.size(); ++i) {
+      const double d = std::abs(act[i] - p.row_lb[i]);
+      exact += d;
+      relaxed += std::max(0.0, d - e) - 2.0 * e;
+    }
+    band.optimum = std::min(band.optimum, exact);
+    band.relaxed = std::min(band.relaxed, relaxed);
+    if (k == 1u << n) return band;
+    Index j = 0;  // the binary that flips next
+    while (!(k >> j & 1u)) ++j;
+    x ^= 1u << j;
+    const double step = (x >> j & 1u) ? 1.0 : -1.0;
+    for (Index q = p.A.begin(j); q < p.A.end(j); ++q) act[p.A.index[q]] += step * p.A.value[q];
+  }
+}
+
 // A search whose tree outgrows the cap drains it and still proves the optimum: the opportunistic
 // 1-thread run and the deterministic 2- and 4-thread runs on every seed (deterministic decisions
 // are taken at round barriers only, so a round must not carry the tree past the stop threshold),
 // the deterministic ones reproducibly. Returns the number of capped runs that drained; *gradual:
 // those that left drain mode again with the bound risen during drain mode (the k deepest : 1 best
 // bound alternation).
-int check_memory_case(const char* name, const Model& m, long long cap, int seeds, int* gradual = nullptr) {
+// msplit_n > 0: the model is random_msplit's with that many binaries. Its continuous slacks let a point feasible
+// within 1e-6 cost a few 1e-6 less than the optimum, and which point a search ends with depends on its path (an
+// opportunistic one's also on when the local-search thread beside it delivers, with 1 thread too): on Linux the
+// reference once ended at 0.9999972674 and every capped run at 1 (T-0505). Two right answers may thus differ by more
+// than 1e-6, so each is judged by itself: the point feasible within 1e-6, the objective in the band. The other
+// models are pure integer and have one right objective.
+int check_memory_case(const char* name, const Model& m, long long cap, int seeds, int* gradual = nullptr,
+                      int msplit_n = 0) {
   const char* only = std::getenv("MILP_TEST_MEMCASE");  // debugging: run this case only
   if (only && std::string(only) != name) return 1 + 2 * seeds;
   MipProblem p;
@@ -289,15 +328,24 @@ int check_memory_case(const char* name, const Model& m, long long cap, int seeds
   const bool verbose = std::getenv("MILP_TEST_VERBOSE") != nullptr;
   Logger log(verbose && std::getenv("MILP_TEST_VERBOSE")[0] == '2' ? 2 : 0);
   const MipResult ref = solve_capped(p, log, -1, 1, false, 1);
-  CHECK(ref.status == Status::Optimal);
-  int drained = 0, grad = 0;
-  auto check = [&](const MipResult& r, int threads, bool det, unsigned seed) {
-    if (r.status != Status::Optimal || std::abs(r.objective - ref.objective) > 1e-6) {
-      std::printf("  %s: %d threads%s seed %u: status %d, %lld nodes, obj %.10g (optimum %.10g)\n", name, threads,
-                  det ? " deterministic" : "", seed, static_cast<int>(r.status), r.nodes, r.objective, ref.objective);
+  const Band band = msplit_n > 0 ? msplit_band(p, msplit_n) : Band{ref.objective - 1e-6, ref.objective};
+  auto judge = [&](const MipResult& r, const char* what, int threads, bool det, unsigned seed) {
+    const double viol = r.has_solution ? p.max_violation(r.x) : kInf;
+    const bool in_band = r.objective >= band.relaxed - 1e-12 && r.objective <= band.optimum + 1e-6;
+    const bool feasible = viol <= 1e-6 + 1e-12;  // 1e-12: the rounding of a row's activity (terms up to 99)
+    if (r.status != Status::Optimal || !in_band || !feasible) {
+      std::printf("  %s%s: %d threads%s seed %u: status %d, %lld nodes, obj %.10g (right: %.10g to %.10g), violation %.3g\n",
+                  name, what, threads, det ? " deterministic" : "", seed, static_cast<int>(r.status), r.nodes,
+                  r.objective, band.relaxed, band.optimum, viol);
     }
     CHECK(r.status == Status::Optimal);
-    CHECK(std::abs(r.objective - ref.objective) <= 1e-6);
+    CHECK(in_band);
+    CHECK(feasible);
+  };
+  judge(ref, " without the cap", 1, false, 1);
+  int drained = 0, grad = 0;
+  auto check = [&](const MipResult& r, int threads, bool det, unsigned seed) {
+    judge(r, "", threads, det, seed);
     drained += r.mem_drains > 0;
     grad += r.mem_drain_exits > 0 && r.mem_drain_rise > 0.0;
   };
@@ -332,7 +380,7 @@ int check_memory_case(const char* name, const Model& m, long long cap, int seeds
 }  // namespace
 
 // Memory limit: a search whose tree outgrows a tiny cap drops stored bases, drains the tree depth
-// first and still proves the optimum (same objective as without the cap), in both modes; the
+// first and still proves the optimum (a right answer, as without the cap), in both modes; the
 // deterministic one stays reproducible. Several seeds and thread counts (the drain must not depend
 // on a lucky seed) and instance types. The drain is gradual: runs leave drain mode again, with the
 // bound risen while in it (its best-bound pops).
@@ -363,7 +411,7 @@ TEST(memory_limit_drains_tree) {
     // 3 rows: no zero-slack split, the proof needs a tree (with 24 columns and 2 rows the local-MIP
     // heuristic finds a zero split at once and most runs end before the cap binds).
     std::mt19937 rng(3);
-    const int d = check_memory_case("msplit", random_msplit(rng, 20, 3), cap > 0 ? cap : 60000, seeds);
+    const int d = check_memory_case("msplit", random_msplit(rng, 20, 3), cap > 0 ? cap : 60000, seeds, nullptr, 20);
     CHECK(d >= 1 + seeds);
   }
 }

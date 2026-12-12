@@ -183,23 +183,52 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
   return impl;
 }
 
-Index mark_implied_integers(MipProblem& p, bool dual, ImpliedIntStats* stats, double max_frac) {
+Index mark_implied_integers(MipProblem& p, bool dual, ImpliedIntStats* stats, double max_frac, double row_tol) {
   std::vector<double> fracs;
   std::vector<char> impl = detect_implied_integers(p, dual, 1e-6, stats, -1, &fracs);
-  Index cnt = 0;
-  for (Index j = 0; j < p.num_cols(); ++j) {
-    if (!impl[j]) continue;
+  const Index n = p.num_cols();
+  for (Index j = 0; j < n; ++j) {
     // Each term of the row that puts x_j is limited to 1e-9, their sum is not: 2500 ratios 1 - 9.9e-13 of
     // integers up to 1000 put x_j up to 2.5e-6 off an integer, and its lower bound -1.9e-6 (x_j = S - 1.9e6 -
     // 9.9e-13 S at S = 1.9e6) was rounded to 0, cutting off the optimum (1 against -1.9e-6; default settings,
     // since v0.5.0; T-0138). Such a column is not integral within the tolerances the search keeps for it: not
     // flagged. The columns detected after it through its row carry its distance (an integral ratio times it) or
     // only a term that is itself at most 1e-9, so they pass or fail on their own. Input flags stay.
-    if (fracs[j] > max_frac && !p.is_implied_int(j)) {
+    if (impl[j] && fracs[j] > max_frac && !p.is_implied_int(j)) {
       impl[j] = 0;
       if (stats) ++stats->far;
-      continue;
     }
+  }
+  // The distance is measured in x_j, and the rows multiply it (row_tol; T-0375). A flagged column's bounds are
+  // rounded below, which moves the optimum's x_j by up to its distance onto the integer, and each of its rows by
+  // |a_ij| times that. x18 = 0.99999999933 y14 + w15 (an equation, all of it times 6.2e5) was flagged at distance
+  // 6.65e-10, its bounds [0.9999999993, 1.9999999994] were rounded to [1, 2], and the optimum's y14 = 1, w15 = 0
+  // then missed the equation by 4.1e-4: -13.95 for -16.94 (scaled_near_parallel 3990001 #8140; also 1590006 #190
+  // and 3800003 #10841; default settings, since v0.16.1 or earlier). A row moves by at most the sum of |a_ij| times
+  // the distances of its flagged columns, all of them put on their integers at once; a flag with a nonzero distance
+  // in a row where that sum exceeds row_tol is dropped. The column is then continuous for the search (bounds kept,
+  // not an integer for the cuts). The columns detected through it pass or fail on their own, as above. Input flags
+  // (a restart's presolve) are read again too: their rows may have changed.
+  if (row_tol < kInf) {
+    std::vector<double> moved(static_cast<size_t>(p.num_rows()), 0.0);
+    for (Index j = 0; j < n; ++j) {
+      if (!impl[j] || fracs[j] == 0.0) continue;
+      for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+        if (p.A.value[k] != 0.0) moved[p.A.index[k]] += std::abs(p.A.value[k]) * fracs[j];
+      }
+    }
+    for (Index j = 0; j < n; ++j) {
+      if (!impl[j] || fracs[j] == 0.0) continue;
+      bool ok = true;
+      for (Index k = p.A.begin(j); k < p.A.end(j) && ok; ++k) ok = p.A.value[k] == 0.0 || moved[p.A.index[k]] <= row_tol;
+      if (ok) continue;
+      impl[j] = 0;
+      if (stats) ++stats->row_far;
+    }
+  }
+  Index cnt = 0;
+  for (Index j = 0; j < n; ++j) {
+    if (!impl[j]) continue;
     double l = p.col_lb[j], u = p.col_ub[j];
     if (std::isfinite(l)) l = std::ceil(l - 1e-6);
     if (std::isfinite(u)) u = std::floor(u + 1e-6);

@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <utility>
 
 #include "milp/core/timer.hpp"
 
@@ -105,6 +106,27 @@ class LocalStopScope {
 
  private:
   const std::atomic<bool>* saved_;
+};
+
+// Lifts the current thread's search and local stop flags for the scope's lifetime: a short computation that decides
+// on a point the search has found and that the search's end must not cut short (an interrupted LP reports a time
+// limit). The user's interrupt flags and the deadline are kept.
+class SearchStopLift {
+ public:
+  SearchStopLift() : search_(detail::t_interrupt.search), local_(detail::t_interrupt.local) {
+    detail::t_interrupt.search = nullptr;
+    detail::t_interrupt.local = nullptr;
+  }
+  ~SearchStopLift() {
+    detail::t_interrupt.search = search_;
+    detail::t_interrupt.local = local_;
+  }
+  SearchStopLift(const SearchStopLift&) = delete;
+  SearchStopLift& operator=(const SearchStopLift&) = delete;
+
+ private:
+  const std::atomic<bool>* search_;
+  const std::atomic<bool>* local_;
 };
 
 // Sets the current thread's deadline to `seconds` from now (no later than an enclosing one; an

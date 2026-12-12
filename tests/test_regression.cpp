@@ -743,6 +743,83 @@ TEST(regression_t0157_cuts_keep_tolerance_points) { t0157_cases("1"); }
 // node infeasible only at their tight sides is solved again at b + d_c, and its point is the optimum.
 TEST(regression_t0157_cuts_keep_tolerance_points_lazy) { t0157_cases("128"); }
 
+// T-0442: the lazy form is the default. Two models of the presolve fuzz's scaled_divisor family where a cut removed
+// the optimum: t0442_divisor11670 (1077003 #11670, T-0400) answered -24 for -25 at 4 threads and deterministic, new in
+// v0.17.0; t0442_divisor11713 (3990016 #11713, T-0479) -26 for -27 at 1 thread and deterministic. The answers with the
+// switch at 0 are printed only: they hang on the last bits.
+TEST(regression_t0442_cut_rowtol_default) {
+  const char* v = std::getenv("MILP_CUT_ROWTOL");
+  if (!v || !*v) CHECK_EQ(cut_rowtol_env(), 128);  // the default
+  struct Case {
+    const char* file;
+    double opt;
+  };
+  for (const Case& c : {Case{"t0442_divisor11670.mps", -25.0}, Case{"t0442_divisor11713.mps", -27.0}}) {
+    const Model m = read_regression(c.file);
+    for (const char* rowtol : {"0", "128"}) {
+      milp_test::ScopedEnv env("MILP_CUT_ROWTOL", rowtol);
+      for (int threads : {1, 4}) {
+        for (bool det : {false, true}) {
+          SolverParams params;
+          params.verbosity = 0;
+          params.threads = threads;
+          params.deterministic = det;
+          params.time_limit = 60.0;
+          params.mem_limit_mb = milp_test::kTestMemLimitMb;
+          const SolveResult r = solve(m, params);
+          std::printf("  %s, MILP_CUT_ROWTOL=%s, %d threads%s: %s, objective %.10g (optimum %g)\n", c.file, rowtol,
+                      threads, det ? ", deterministic" : "", to_string(r.status), r.objective, c.opt);
+          if (rowtol[0] == '0') continue;
+          CHECK(r.status == Status::Optimal);
+          CHECK_NEAR(r.objective, c.opt, 1e-5);
+        }
+      }
+    }
+  }
+}
+
+// T-0483 (MILP_CARRY_WAIVE, off): the cases above with a small carried tolerance waived on objective bounds. The
+// zero-half models keep their optimum; on the divisor models (an integral objective) nothing is waived.
+static void carry_waive_cases(const char* value) {
+  milp_test::ScopedEnv env("MILP_CARRY_WAIVE", value);
+  const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+  t0157_cases("128");
+  const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+  std::printf("  zero-half: waived at %lld safe bounds and %lld cutoff bounds, charged %lld, largest D %.3g\n",
+              c1.waive_bounds - c0.waive_bounds, c1.waive_lagr - c0.waive_lagr, c1.waive_charged - c0.waive_charged,
+              c1.waive_max);
+  struct Case {
+    const char* file;
+    double opt;
+  };
+  milp_test::ScopedEnv lazy("MILP_CUT_ROWTOL", "128");
+  for (const Case& c : {Case{"t0442_divisor11670.mps", -25.0}, Case{"t0442_divisor11713.mps", -27.0}}) {
+    const Model m = read_regression(c.file);
+    for (int threads : {1, 4}) {
+      for (bool det : {false, true}) {
+        SolverParams params;
+        params.verbosity = 0;
+        params.threads = threads;
+        params.deterministic = det;
+        params.time_limit = 60.0;
+        params.mem_limit_mb = milp_test::kTestMemLimitMb;
+        const SolveResult r = solve(m, params);
+        std::printf("  %s, %d threads%s: %s, objective %.10g (optimum %g)\n", c.file, threads,
+                    det ? ", deterministic" : "", to_string(r.status), r.objective, c.opt);
+        CHECK(r.status == Status::Optimal);
+        CHECK_NEAR(r.objective, c.opt, 1e-5);
+      }
+    }
+  }
+  const DualSimplex::CheckCounts c2 = DualSimplex::check_counts();
+  CHECK_EQ(c2.waive_bounds - c1.waive_bounds, 0);
+  CHECK_EQ(c2.waive_lagr - c1.waive_lagr, 0);
+  CHECK_EQ(c2.waive_charged - c1.waive_charged, 0);
+}
+
+TEST(regression_t0483_carry_waive) { carry_waive_cases("1"); }
+TEST(regression_t0483_carry_waive_relative) { carry_waive_cases("2"); }
+
 // T-0110's search fuzz, conflict family seed 1110001 #10458 (T-0147): a free f (cost 2e-7) only in
 // -2e9 y0 + 5.79e8 y3 + 0.534 f = 20655 over binaries, so the binaries bound f. A primal ratio test found no row to
 // block f (y0's entry, 2.7e-10 per unit of f, below the absolute 1e-9), and the ray check took the same entry for
@@ -882,7 +959,8 @@ TEST(regression_t0162_resolve_optimum) {
 // 8, with TIME_LIMIT. Before, the re-solve started from the user's start only and the solve ended TIME_LIMIT with no
 // solution. 1 and 2 threads, opportunistic and deterministic. Threshold pivoting (on by default since T-0252) keeps
 // the optimum in the presolved model, and MILP_INT_SLACK_ORIG (on by default since T-0253) takes the refused optimum
-// (its rounded integers hold the original rows), so either one leaves no re-solve: the case runs with both off.
+// (its rounded integers hold the original rows), so either one leaves no re-solve; MILP_SIDE_EXACT (off by default)
+// keeps the optimum in the presolved model too: the case runs with the three off.
 TEST(regression_t0162_resolve_after_time_limit_keeps_point) {
   const double limit = milp_test::kSanitized ? 1.0 : 0.2;
   char wait[32];
@@ -890,6 +968,7 @@ TEST(regression_t0162_resolve_after_time_limit_keeps_point) {
   milp_test::ScopedEnv env("MILP_DEBUG_RESOLVE_WAIT", wait);
   milp_test::ScopedEnv pivot("MILP_AGG_PIVOT", "0");
   milp_test::ScopedEnv orig("MILP_INT_SLACK_ORIG", "0");
+  milp_test::ScopedEnv side("MILP_SIDE_EXACT", "0");
   const Model m = read_regression("t0162_implint5104.mps");
   for (int threads = 1; threads <= 2; ++threads) {
     for (int det = 0; det < 2; ++det) {
@@ -915,10 +994,12 @@ TEST(regression_t0162_resolve_after_time_limit_keeps_point) {
 // reported its own nodes only. 1 thread (2 threads may stop a node past the limit), opportunistic and deterministic.
 // Threshold pivoting (on by default since T-0252) keeps the optimum in the presolved model, so nothing is refused,
 // and MILP_INT_SLACK_ORIG (on by default since T-0253) takes the refused points whose rounded integers hold the
-// original rows, so the answer is kept: the case runs with both off.
+// original rows, so the answer is kept; MILP_SIDE_EXACT (off by default) keeps the optimum in the presolved model
+// too: the case runs with the three off.
 TEST(regression_t0162_resolve_shares_node_limit) {
   milp_test::ScopedEnv pivot("MILP_AGG_PIVOT", "0");
   milp_test::ScopedEnv orig("MILP_INT_SLACK_ORIG", "0");
+  milp_test::ScopedEnv side("MILP_SIDE_EXACT", "0");
   const Model m = read_regression("t0162_sparsify10252.mps");
   for (long long limit = 2; limit <= 3; ++limit) {
     for (int det = 0; det < 2; ++det) {
@@ -963,6 +1044,92 @@ TEST(regression_t0162_resolve_keeps_polished_answer) {
         std::printf("  %d threads, deterministic %d: status %d, solution %d, %.10g\n", threads, det,
                     static_cast<int>(r.status), r.has_solution ? 1 : 0, r.objective);
       }
+    }
+  }
+}
+
+// MILP_NUMERIC_RESOLVE=1 (T-0468): a presolved search that ends NUMERIC is solved again without presolve. The scaled
+// presolve fuzz with MILP_REDUNDANT_ABS=1 and MILP_POLISH_RESOLVE=1 (T-0447), seed 4470001: implint case 4229
+// (infeasible exactly, 0.99999981 within 1e-6) and tight_row case 10719 (-375.164503717 exactly, -663.9145 within
+// 1e-6). The LPs of the fixed-integer leaves of both presolved models fail: NUMERIC, with no point and with the point
+// -375.1645061. Without presolve both are OPTIMAL within the tolerance, and so they are here: at a point of the model,
+// no worse than the exact optimum and no better than the rows relaxed by 1e-6 allow.
+TEST(regression_t0468_numeric_resolves_without_presolve) {
+  struct Case {
+    const char* file;
+    double best, worst;
+  };
+  const milp_test::ScopedEnv abs("MILP_REDUNDANT_ABS", "1");
+  const milp_test::ScopedEnv polish("MILP_POLISH_RESOLVE", "1");
+  const milp_test::ScopedEnv on("MILP_NUMERIC_RESOLVE", "1");
+  for (const Case& c : {Case{"t0468_implint4229.mps", 0.99999, 1.00001}, Case{"t0468_tight_row10719.mps", -663.92, -375.164}}) {
+    const Model m = read_regression(c.file);
+    for (int mode = 0; mode < 3; ++mode) {  // 1 thread, 4 threads, 4 threads deterministic
+      SolverParams params;
+      params.verbosity = 0;
+      params.threads = mode == 0 ? 1 : 4;
+      params.deterministic = mode == 2;
+      params.mip_rel_gap = 0.0;
+      params.mip_abs_gap = 1e-9;
+      params.time_limit = 60.0;
+      params.mem_limit_mb = milp_test::kTestMemLimitMb;
+      const SolveResult r = solve(m, params);
+      if (!CHECK(r.status == Status::Optimal) || !CHECK(r.has_solution) || !CHECK(r.objective >= c.best) ||
+          !CHECK(r.objective <= c.worst) || !CHECK(m.violation(r.x).max() <= 1e-6)) {
+        std::printf("  %s, mode %d: status %d, solution %d, %.10g\n", c.file, mode, static_cast<int>(r.status),
+                    r.has_solution ? 1 : 0, r.objective);
+      }
+    }
+  }
+}
+
+// MILP_NUMERIC_RESOLVE=1 (T-0468): the re-solve shares the user's limits. tight_row 10719 (above), whose presolved
+// search ends NUMERIC in milliseconds with the point -375.1645061 (-663.9145 with clang on x86-64): past the time limit
+// before the re-solve (MILP_DEBUG_RESOLVE_WAIT) the answer is that point, TIME_LIMIT, with the presolved search's
+// bound. And implint 4229 at every node limit up to 12 (the presolved search takes 7, the re-solve 3): never more nodes
+// than the limit (one more: a search may finish the node it is in), and never a finished answer other than OPTIMAL.
+TEST(regression_t0468_numeric_resolve_shares_limits) {
+  const milp_test::ScopedEnv abs("MILP_REDUNDANT_ABS", "1");
+  const milp_test::ScopedEnv polish("MILP_POLISH_RESOLVE", "1");
+  const milp_test::ScopedEnv on("MILP_NUMERIC_RESOLVE", "1");
+  {
+    const double limit = milp_test::kSanitized ? 1.0 : 0.2;
+    char wait[32];
+    std::snprintf(wait, sizeof wait, "%g", limit + 0.05);
+    const milp_test::ScopedEnv env("MILP_DEBUG_RESOLVE_WAIT", wait);
+    const Model m = read_regression("t0468_tight_row10719.mps");
+    for (int det = 0; det < 2; ++det) {
+      SolverParams params;
+      params.verbosity = 0;
+      params.threads = 1 + det;
+      params.deterministic = det != 0;
+      params.mip_rel_gap = 0.0;
+      params.mip_abs_gap = 1e-9;
+      params.time_limit = limit;
+      params.mem_limit_mb = milp_test::kTestMemLimitMb;
+      const SolveResult r = solve(m, params);
+      if (!CHECK(r.status == Status::TimeLimit) || !CHECK(r.has_solution) || !CHECK(r.objective >= -663.92) ||
+          !CHECK(r.objective <= -375.164) || !CHECK(m.violation(r.x).max() <= 1e-6) || !CHECK(r.bound > -1e4) ||
+          !CHECK(r.bound <= r.objective)) {
+        std::printf("  deterministic %d: status %d, solution %d, %.10g, bound %.10g\n", det, static_cast<int>(r.status),
+                    r.has_solution ? 1 : 0, r.objective, r.bound);
+      }
+    }
+  }
+  const Model m = read_regression("t0468_implint4229.mps");
+  for (long long limit = 1; limit <= 12; ++limit) {
+    SolverParams params;
+    params.verbosity = 0;
+    params.threads = 1;
+    params.mip_rel_gap = 0.0;
+    params.mip_abs_gap = 1e-9;
+    params.node_limit = limit;
+    params.time_limit = 60.0;
+    params.mem_limit_mb = milp_test::kTestMemLimitMb;
+    const SolveResult r = solve(m, params);
+    const bool known = r.status == Status::NodeLimit || r.status == Status::NumericalError || r.status == Status::Optimal;
+    if (!CHECK(known) || !CHECK(r.stats.nodes <= limit + 1)) {
+      std::printf("  node limit %lld: status %d, %lld nodes\n", limit, static_cast<int>(r.status), r.stats.nodes);
     }
   }
 }
@@ -1144,16 +1311,18 @@ TEST(regression_t0366_reduced_lp_singleton_row_point) {
   }
 }
 
-// T-0159 (MILP_SPARSIFY_TOL=1): sparsify's r += lambda e moved a point's violation of r by lambda times its
+// T-0159 (MILP_SPARSIFY_TOL, on by default since T-0427): sparsify's r += lambda e moved a point's violation of r by lambda times its
 // violation of e, and the reduced problem checks the new row at the same 1e-6. The scaled near_integral fuzz's optima
 // hold e0 only within the tolerance (no presolve and the unscaled model give them): seed 2160001 #8318 misses e0 by
 // 1.4e-7, lambda 6.77 and the rounding of the new coefficients (5.9e6 times 2502) made the reduced r1 miss by
 // 1.66e-6, and the search ended one unit above the optimum (-138.5964772); #9356 lambda -42.76, the same
 // (-6656.325881); #3883 lambda 797.95 times 2.7e-7, INFEASIBLE. Default settings since sparsify (v0.6.0). T-0141's
 // 1077001 #8582 and #9163 the same with MILP_INT_SLACK=1 (-26.08971148, -225.7077619); the default MILP_INT_SLACK=3
-// takes their optima on the rows' rounding allowance. With the switch, which divides a row combined by |lambda| > 1
-// by a power of two 2^k >= 1 + |lambda|, all five keep their optima. MILP_INT_SLACK 1 and 3, 1 and 2 threads,
-// opportunistic and deterministic.
+// takes their optima on the rows' rounding allowance. 1077001 #4471 (lambda 5.51: 4.4e-8 became 1.49e-6) ended one
+// unit above its optimum at 1 thread (-154.93231) and #6376 (11.36: 4.2e-7 became 5.6e-6) in deterministic mode
+// (-48.78518707), at default settings in v0.17.0 (T-0425). With the switch, which divides a row combined by
+// |lambda| > 1 by a power of two 2^k >= 1 + |lambda|, all seven keep their optima: the default settings.
+// MILP_INT_SLACK 1 and 3, 1 and 2 threads, opportunistic and deterministic.
 TEST(regression_t0159_sparsify_keeps_points_within_tolerance) {
   struct Case {
     const char* file;
@@ -1163,8 +1332,10 @@ TEST(regression_t0159_sparsify_keeps_points_within_tolerance) {
                         {"t0159_near_integral9356.mps", -6657.3258809},
                         {"t0159_near_integral3883.mps", -38.6649510054},
                         {"t0159_near_integral8582.mps", -27.08971148},
-                        {"t0159_near_integral9163.mps", -226.7077619}};
-  milp_test::ScopedEnv tol("MILP_SPARSIFY_TOL", "1");
+                        {"t0159_near_integral9163.mps", -226.7077619},
+                        {"t0425_near_integral4471.mps", -155.932310042},
+                        {"t0425_near_integral6376.mps", -49.7851870739}};
+  milp_test::ScopedEnv tol("MILP_SPARSIFY_TOL", nullptr);
   for (const char* slack : {"1", "3"}) {
     milp_test::ScopedEnv env("MILP_INT_SLACK", slack);
     for (const Case& c : cases) {
@@ -1189,11 +1360,11 @@ TEST(regression_t0159_sparsify_keeps_points_within_tolerance) {
   }
 }
 
-// MILP_ROOT_UNSOLVED=1 (T-0149): a root LP that fails numerically after recovery is branched without, like any other
-// node's. Nine models of the search fuzz's conflict family (seeds 1110001-1110003; a binary with a coefficient of 2e9
-// and a free continuous column beside it in one row): presolve bounds that column from the row, the LP cannot pivot
-// on its entry (under the ratio tests' 1e-9 floor once the row is scaled by the 2e9, or under the LU's pivot
-// tolerance), and the root LP ends with an infeasibility proof that the Farkas check refuses. Off, the root was
+// MILP_ROOT_UNSOLVED=1 (T-0149; the default since T-0305, both arms set here): a root LP that fails numerically
+// after recovery is branched without, like any other node's. Nine models of the search fuzz's conflict family (seeds
+// 1110001-1110003; a binary with a coefficient of 2e9 and a free continuous column beside it in one row): presolve
+// bounds that column from the row, the LP cannot pivot on its entry (under the ratio tests' 1e-9 floor once the row
+// is scaled by the 2e9, or under the LU's pivot tolerance), and the root LP ends with an infeasibility proof that the Farkas check refuses. Off, the root was
 // dropped and the result NUMERIC with the planted objective (all nine at default settings on c31ca7b). On: OPTIMAL at
 // the planted optimum, with and without presolve, 1 and 2 threads, opportunistic and deterministic. Off is printed
 // only (another fix may solve the root LP).
@@ -1458,6 +1629,10 @@ TEST(regression_t0386_integral_row_side_cover) {
 #else
   constexpr bool off_pinned = false;
 #endif
+  // MILP_CUT_ROWTOL=128 (the default since T-0442) cures the case too: held off, to read MILP_INT_ROW_SIDE alone.
+  const milp_test::ScopedEnv exact_cuts("MILP_CUT_ROWTOL", "0");
+  // So does MILP_SIDE_RECORD=3 (the default since T-0487; arm64 only): held off for the same reason.
+  const milp_test::ScopedEnv fused_sides("MILP_SIDE_RECORD", "0");
   struct Case {
     const char* file;
     bool presolve;

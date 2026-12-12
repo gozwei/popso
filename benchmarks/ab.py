@@ -4,7 +4,8 @@
 Runs benchmarks/run.py for build A and build B (interleaved per seed, so slow
 drifts in machine load affect both; A first on odd-numbered seeds of the list, B first
 on the others), then reports:
-  * wrong answers per side (any wrong answer fails the comparison),
+  * wrong answers per side (any wrong answer fails the comparison), and beside them the runs in band (a verified
+    point better than the reference, lib/verdict.py: solved, no failure, but named at the end),
   * runs that died per side ("CRASH n": a signal or an exit code the solver does not document; counted as unsolved
     in the times, but listed by arm, instance and seed, and like a wrong answer no pass: "NOT A PASS" on the
     verdict line and exit code 1, in either arm; T-0120),
@@ -83,6 +84,7 @@ RUN = BENCH / "run.py"
 sys.path.insert(0, str(BENCH))
 from lib.primal import pgap as primal_gap  # noqa: E402
 from lib.proc import crash_of  # noqa: E402
+from lib.verdict import IN_BAND  # noqa: E402
 
 
 def crash_msg(r):
@@ -461,6 +463,12 @@ def job_crash(d):
     return {s: c.get(s, []) for s in ("A", "B")}
 
 
+def job_in_band(d):
+    """A finished comparison's in-band runs (T-0506; none in files written before it: those count as wrong there)."""
+    c = d.get("in_band") or {}
+    return {s: c.get(s, []) for s in ("A", "B")}
+
+
 def pool_jobs(files, move=0.10):
     """--pool: one comparison over the seeds of several finished ones (their --out files: the same instances, other
     seeds, e.g. a screen and its repeat on new seeds). An instance's time over all seeds is the shifted geomean of
@@ -474,7 +482,8 @@ def pool_jobs(files, move=0.10):
         extra = len(d["per_instance"]) - len(names)
         print(f"{Path(f).stem}: seeds {','.join(map(str, d['seeds']))}  {len(d['per_instance'])} instances  "
               f"solved A {d['solved']['A']}  B {d['solved']['B']}  wrong A {len(d['wrong']['A'])}  "
-              f"B {len(d['wrong']['B'])}  CRASH A {len(job_crash(d)['A'])}  B {len(job_crash(d)['B'])}  ratio {d['ratio']:.3f}  90% CI [{d['ci90'][0]:.3f}, {d['ci90'][1]:.3f}]"
+              f"B {len(d['wrong']['B'])}, in band A {len(job_in_band(d)['A'])}  B {len(job_in_band(d)['B'])}  "
+              f"CRASH A {len(job_crash(d)['A'])}  B {len(job_crash(d)['B'])}  ratio {d['ratio']:.3f}  90% CI [{d['ci90'][0]:.3f}, {d['ci90'][1]:.3f}]"
               + (f"  ({extra} instances not in every job: left out)" if extra else ""))
     seeds = [s for _, d in jobs for s in d["seeds"]]
     if len(set(seeds)) < len(seeds):
@@ -488,9 +497,11 @@ def pool_jobs(files, move=0.10):
     solved = {s: sum(d["solved"][s] for _, d in jobs) for s in ("A", "B")}
     wrong = {s: [w for _, d in jobs for w in d["wrong"][s]] for s in ("A", "B")}
     crash = {s: [w for _, d in jobs for w in job_crash(d)[s]] for s in ("A", "B")}
+    inband = {s: [w for _, d in jobs for w in job_in_band(d)[s]] for s in ("A", "B")}
     print(f"\npooled: instances {len(names)} x seeds {nseeds}")
     for s in ("A", "B"):
-        print(f"  {s}: solved {solved[s]}/{len(names) * nseeds}  wrong {len(wrong[s])}  CRASH {len(crash[s])}  "
+        print(f"  {s}: solved {solved[s]}/{len(names) * nseeds}  wrong {len(wrong[s])}, in band {len(inband[s])}  "
+              f"CRASH {len(crash[s])}  "
               f"shifted geomean {sgm([per[n][0 if s == 'A' else 1] for n in names]):.3f}s")
     verdict = "FASTER" if hi < 1.0 else "SLOWER" if lo > 1.0 else "no significant difference"
     print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}"
@@ -507,7 +518,7 @@ def pool_jobs(files, move=0.10):
         for n in same:
             print(f"  {n:34s} " + "   ".join(f"A {d['per_instance'][n][0]:7.2f}s B {d['per_instance'][n][1]:7.2f}s"
                                              for _, d in jobs))
-    report_failures(wrong, crash)
+    report_failures(wrong, crash, inband)
     return 1 if wrong["B"] or crash["A"] or crash["B"] else 0
 
 
@@ -521,8 +532,12 @@ def not_a_pass(wrong, crash):
         f"{nc} CRASH(ES) (A {len(crash['A'])}, B {len(crash['B'])})" if nc else "") if x)
 
 
-def report_failures(wrong, crash):
-    """The closing lines: each wrong answer and each run that died, by arm, instance and seed."""
+def report_failures(wrong, crash, inband):
+    """The closing lines: each in-band run (no failure, lib/verdict.py), each wrong answer and each run that died, by
+    arm, instance and seed."""
+    for side in ("A", "B"):
+        for name, seed, msg in inband[side]:
+            print(f"in band {side} {name} seed {seed}: {msg.removeprefix('in band: ')}")
     for side in ("A", "B"):
         for name, seed, msg in wrong[side]:
             print(f"!!! WRONG {side} {name} seed {seed}: {msg}")
@@ -987,6 +1002,7 @@ def main():
     solved = {"A": 0, "B": 0}
     wrong = {"A": [], "B": []}
     crash = {"A": [], "B": []}  # (instance, seed, message) of the runs that died (crash_msg)
+    inband = {"A": [], "B": []}  # the same of the runs in band (lib/verdict.py): not wrong, but named
     pint ={"A": defaultdict(list), "B": defaultdict(list)}  # primal integrals per instance (--primal)
     fgap = {"A": defaultdict(list), "B": defaultdict(list)}  # final primal gaps per instance (--primal)
     bruns = {"A": defaultdict(list), "B": defaultdict(list)}  # final objective and bound per run (--bounds)
@@ -1032,6 +1048,8 @@ def main():
             ok = is_solved(r)
             if r["class"] == "WRONG":
                 wrong[side].append((name, seed, r.get("message", "")))
+            elif r.get("verdict") == IN_BAND:
+                inband[side].append((name, seed, r.get("message", "")))
             died = crash_msg(r)
             if died:  # counted as unsolved in the times, and reported like a wrong answer
                 crash[side].append((name, seed, died))
@@ -1041,7 +1059,8 @@ def main():
                 pint[side][name].append(r["primal_integral"])
             if r.get("ref_objective") is not None and r["class"] != "WRONG":
                 z = r.get("objective_recomputed", r.get("objective"))
-                fgap[side][name].append(primal_gap(z, r["ref_objective"]))
+                # in band: better than the reference, so no gap (it would count as the other side's gain)
+                fgap[side][name].append(0.0 if r.get("verdict") == IN_BAND else primal_gap(z, r["ref_objective"]))
             if args.bounds:
                 z = r.get("objective_recomputed", r.get("objective")) if r["class"] != "WRONG" else None
                 bruns[side][name].append({"seed": seed, "solved": bool(ok), "objective": z, "bound": r.get("bound"),
@@ -1085,7 +1104,8 @@ def main():
                  "a ratio of 1 here (not the rules' read: many-report's plain interval leaves out the untouched "
                  "ones, T-0345)" if left else ""))
     for side in ("A", "B"):
-        print(f"  {side}: solved {solved[side]}/{npairs}  wrong {len(wrong[side])}  CRASH {len(crash[side])}  "
+        print(f"  {side}: solved {solved[side]}/{npairs}  wrong {len(wrong[side])}, in band {len(inband[side])}  "
+              f"CRASH {len(crash[side])}  "
               f"shifted geomean {sgm(a_all if side == 'A' else b_all):.3f}s")
     verdict = "FASTER" if hi < 1.0 else "SLOWER" if lo > 1.0 else "no significant difference"
     print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}"
@@ -1181,14 +1201,15 @@ def main():
                                            f"(A only {len(never['B'] - never['A'])}, B only "
                                            f"{len(never['A'] - never['B'])})", one, bruns)}
 
-    report_failures(wrong, crash)
+    report_failures(wrong, crash, inband)
     if args.out:
         Path(args.out).write_text(json.dumps({
             "a": args.a, "b": args.b, "a_args": args.a_args, "b_args": args.b_args, "seeds": seeds,
             # what tools/many.py checks before it takes this file as another job's pre-pass (T-0224)
             "setup": {"a_env": args.a_env, "b_env": args.b_env, "set": args.set,
                       **({"a_commit": args.a_commit, "b_commit": args.b_commit} if args.queue else {})},
-            "ratio": ratio, "ci90": [lo, hi], "per_instance": per, "wrong": wrong, "crash": crash, "solved": solved,
+            "ratio": ratio, "ci90": [lo, hi], "per_instance": per, "wrong": wrong, "in_band": inband,
+            "crash": crash, "solved": solved,
             **({"primal": primal} if primal else {}), **({"final_gap": final} if final else {}),
             **({"bounds": bounds} if bounds else {}), **({"det": det} if det else {}),
             **({"queue": machines} if machines else {})}, indent=1))

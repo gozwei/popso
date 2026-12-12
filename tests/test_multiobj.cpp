@@ -1,8 +1,11 @@
 // Tests for models with several objectives (solver/multiobj.hpp).
 
+#include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <random>
 #include <stdexcept>
+#include <thread>
 
 #include "milp/core/model.hpp"
 #include "milp/solver/multiobj.hpp"
@@ -297,6 +300,177 @@ TEST(multiobj_time_limit_ends_the_sequence) {
   const SolveResult r = solve(m, p);
   CHECK(r.status == Status::TimeLimit);
   CHECK(r.stages.size() <= static_cast<size_t>(1));
+}
+
+namespace {
+
+// min x + y, then x - y, then z; x + y >= 3, x + z >= 2, integers in [0, 10]: 3 at (0, 3), -3, 2.
+Model three_stages() {
+  ModelBuilder b;
+  const Index x = b.add_col("x", 1.0, 0.0, 10.0, VarType::Integer);
+  const Index y = b.add_col("y", 1.0, 0.0, 10.0, VarType::Integer);
+  const Index z = b.add_col("z", 0.0, 0.0, 10.0, VarType::Integer);
+  const Index c1 = b.add_row("c1", 3.0, kInf), c2 = b.add_row("c2", 2.0, kInf);
+  b.add_coef(c1, x, 1.0), b.add_coef(c1, y, 1.0);
+  b.add_coef(c2, x, 1.0), b.add_coef(c2, z, 1.0);
+  Model m = b.build();
+  m.obj_priority = 3;
+  m.objectives.push_back(objective("second", {x, y}, {1.0, -1.0}, 2));
+  m.objectives.push_back(objective("third", {z}, {1.0}, 1));
+  return m;
+}
+
+// Solves with a callback that does what `stop` says from the number of the call (1, 2, ...) and its objective.
+template <class Stop>
+SolveResult solve_with_callback(const Model& m, int* calls, Stop stop) {
+  SolverParams p = quiet();
+  p.deterministic = true;
+  *calls = 0;
+  p.on_incumbent = [&](const std::vector<double>&, double obj, double) { return stop(++*calls, obj); };
+  return solve(m, p);
+}
+
+}  // namespace
+
+// T-0449: a stop on the final call of a solved stage was ignored, the next stage ran and called again.
+TEST(multiobj_callback_stop_ends_the_sequence) {
+  const Model m = three_stages();
+  int calls = 0;
+  const SolveResult full = solve_with_callback(m, &calls, [](int, double) { return false; });
+  const int all_calls = calls;
+  CHECK(full.status == Status::Optimal);
+  REQUIRE(full.objective_values.size() == 3u);
+  CHECK_NEAR(full.objective_values[1], -3.0, 1e-6);
+  CHECK_NEAR(full.objective_values[2], 2.0, 1e-6);
+  CHECK(all_calls >= 3);  // at least the final call of each stage
+
+  // At once, in stage 1 of 3; an exception is a stop too.
+  for (const bool thrown : {false, true}) {
+    const SolveResult r = solve_with_callback(m, &calls, [&](int, double) {
+      if (thrown) throw std::runtime_error("stop");
+      return true;
+    });
+    CHECK(r.status == Status::Interrupted);
+    CHECK_EQ(calls, 1);
+    CHECK_EQ(r.stages.size(), static_cast<size_t>(1));
+    REQUIRE(r.has_solution);
+    CHECK(m.violation(r.x).max() <= 1e-6);
+  }
+  // In stage 2 of 3, the only one with a negative objective: the first stage's value is kept.
+  {
+    bool asked = false;
+    int after = 0;
+    const SolveResult r = solve_with_callback(m, &calls, [&](int, double obj) {
+      if (asked) ++after;
+      return asked = asked || obj < -0.5;
+    });
+    CHECK(asked);
+    CHECK_EQ(after, 0);
+    CHECK(r.status == Status::Interrupted);
+    CHECK_EQ(r.stages.size(), static_cast<size_t>(2));
+    REQUIRE(r.has_solution);
+    CHECK_NEAR(r.objective_values[0], 3.0, 1e-6);
+    CHECK(m.violation(r.x).max() <= 1e-6);
+  }
+  // On the final call of the last stage: the solve is finished.
+  {
+    const SolveResult r = solve_with_callback(m, &calls, [&](int call, double) { return call == all_calls; });
+    CHECK(r.status == Status::Optimal);
+    CHECK_EQ(calls, all_calls);
+    CHECK_EQ(r.stages.size(), static_cast<size_t>(3));
+    CHECK(r.x == full.x);
+  }
+}
+
+// A stage with a constant objective needs no solve: a stop before it leaves nothing undone.
+TEST(multiobj_callback_stop_before_a_constant_stage) {
+  Model m = three_stages();
+  m.objectives.clear();
+  m.objectives.push_back(objective("constant", {}, {}, 1, 1.0, 0.0, 0.0, 5.0));
+  int calls = 0;
+  solve_with_callback(m, &calls, [](int, double) { return false; });
+  const int all_calls = calls;
+  const SolveResult r = solve_with_callback(m, &calls, [&](int call, double) { return call == all_calls; });
+  CHECK(r.status == Status::Optimal);
+  CHECK_EQ(calls, all_calls);
+  CHECK_EQ(r.stages.size(), static_cast<size_t>(2));
+}
+
+// T-0453: an interrupt that came as a stage ended OPTIMAL was not seen between the stages: the next one ran. From
+// the final call of a stage, the last moment a caller can name; unlike the callback's stop it is only a flag.
+TEST(multiobj_interrupt_as_a_stage_finishes) {
+  const Model m = three_stages();
+  const auto go_on = [](int, double) { return false; };
+  // The number of the final call of each stage: the calls of the model with the first 1, 2, 3 objectives.
+  int final_call[3] = {0, 0, 0};
+  for (size_t k = 0; k < 3; ++k) {
+    Model part = m;
+    part.objectives.erase(part.objectives.begin() + static_cast<std::ptrdiff_t>(k), part.objectives.end());
+    CHECK(solve_with_callback(part, &final_call[k], go_on).status == Status::Optimal);
+  }
+  CHECK(0 < final_call[0] && final_call[0] < final_call[1] && final_call[1] < final_call[2]);
+
+  for (size_t k = 0; k < 3; ++k) {
+    for (const bool other_thread : {false, true}) {
+      std::atomic<bool> flag{false};
+      SolverParams p = quiet();
+      p.deterministic = true;
+      p.interrupt = &flag;
+      int calls = 0;
+      p.on_incumbent = [&](const std::vector<double>&, double, double) {
+        if (++calls == final_call[k]) {
+          if (other_thread) std::thread([&] { flag.store(true); }).join();
+          else flag.store(true);
+        }
+        return false;
+      };
+      const SolveResult r = solve(m, p);
+      // After the last stage nothing was left to do.
+      CHECK(r.status == (k < 2 ? Status::Interrupted : Status::Optimal));
+      CHECK_EQ(calls, final_call[k]);
+      CHECK_EQ(r.stages.size(), k + 1);
+      for (const SolveResult::Stage& s : r.stages) CHECK(s.status == Status::Optimal);
+      CHECK(flag.load());  // the caller's, never cleared by the solve
+      REQUIRE(r.has_solution);
+      CHECK(m.violation(r.x).max() <= 1e-6);
+      const double want[3] = {3.0, -3.0, 2.0};
+      for (size_t i = 0; i <= k; ++i) CHECK_NEAR(r.objective_values[i], want[i], 1e-6);
+    }
+  }
+}
+
+// As for the callback's stop: a constant stage is nothing left to do.
+TEST(multiobj_interrupt_before_a_constant_stage) {
+  Model m = three_stages();
+  m.objectives.clear();
+  int final_call = 0;
+  solve_with_callback(m, &final_call, [](int, double) { return false; });
+  m.objectives.push_back(objective("constant", {}, {}, 1, 1.0, 0.0, 0.0, 5.0));
+  std::atomic<bool> flag{false};
+  SolverParams p = quiet();
+  p.deterministic = true;
+  p.interrupt = &flag;
+  int calls = 0;
+  p.on_incumbent = [&](const std::vector<double>&, double, double) {
+    if (++calls == final_call) flag.store(true);
+    return false;
+  };
+  const SolveResult r = solve(m, p);
+  CHECK(flag.load());
+  CHECK(r.status == Status::Optimal);
+  CHECK_EQ(r.stages.size(), static_cast<size_t>(2));
+}
+
+// One objective: a stop on the final call of a solved model keeps OPTIMAL.
+TEST(callback_stop_on_the_final_call) {
+  Model m = three_stages();
+  m.objectives.clear();
+  int calls = 0;
+  solve_with_callback(m, &calls, [](int, double) { return false; });
+  const int all_calls = calls;
+  const SolveResult r = solve_with_callback(m, &calls, [&](int call, double) { return call == all_calls; });
+  CHECK(r.status == Status::Optimal);
+  CHECK_EQ(calls, all_calls);
 }
 
 TEST(multiobj_validation) {

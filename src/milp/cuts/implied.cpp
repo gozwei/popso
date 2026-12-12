@@ -50,9 +50,9 @@ void ImpliedBoundSeparator::build(const MipProblem& p) {
   // MILP_IMPLBD_MARGIN (T-0188): s_v = b - rest - ay v is a difference of numbers as large as the row's terms; on rows
   // of 2e9 (shifted integer columns) its rounding, a few ulps of 2e9, divided by a small |ax| (1.5e-8) moved the
   // implied bound 1e-5 to 8 units past an optimum tight on the row (search fuzz, implied 1110003 #9797 and six
-  // more cases). On (=1; off by default, see cut.hpp: a model that closed in 2
-  // nodes runs to the time limit): s_0 and s_1 are relaxed outward by their rounding error bound
-  // (implied_bound_margin) before the division, and the implication is kept only if it still beats x's bound.
+  // more cases). On (the default since T-0287; =0 restores the old bounds): s_0 and s_1 are relaxed outward by their
+  // rounding error bound (implied_bound_margin) before the division, and the implication is kept only if it still
+  // beats x's bound.
   const bool margin = implbd_margin_enabled();
   for (Index i = 0; i < p.num_rows() && imps_.size() < kMaxImplications; ++i) {
     const Index rb = R.begin(i), re = R.end(i);

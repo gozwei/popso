@@ -12,6 +12,7 @@
 #include <set>
 #include <string>
 
+#include "judge_process.hpp"
 #include "milp/core/memory.hpp"
 #include "test_framework.hpp"
 
@@ -56,6 +57,8 @@ int main(int argc, char** argv) {
     for (const auto& t : milp_test::registry()) std::printf("%s\n", t.name);
     return 0;
   }
+  // The process of a fuzz test's judge, started by the test itself (judge_process.hpp).
+  if (argc == 2 && std::strcmp(argv[1], "--judge-process") == 0) return milp_test::judge_main();
   const bool exact = argc > 1 && std::strcmp(argv[1], "--exact") == 0;
   const char* filter = exact ? "" : argc > 1 ? argv[1] : "";
   std::set<std::string> names;

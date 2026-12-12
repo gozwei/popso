@@ -10,7 +10,9 @@
 //
 // Limits: the time limit covers the whole sequence, the node limit each stage. A stage that stops at a limit
 // with a solution ends the sequence: that solution satisfies the rows of the earlier stages, the status is the
-// limit's. Deterministic mode is deterministic stage by stage.
+// limit's. Deterministic mode is deterministic stage by stage. A stop the incumbent callback asks for, or an
+// interrupt (SolverParams::interrupt), ends the sequence the same way, also if it comes as a stage finishes:
+// Interrupted, or Optimal if no stage was left to solve.
 
 #include <vector>
 

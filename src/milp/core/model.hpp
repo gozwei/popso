@@ -138,6 +138,18 @@ struct Model {
   // model's own, as objective_value; k >= 1: objectives[k - 1], with its offset, without its weight).
   int num_objectives() const { return 1 + static_cast<int>(objectives.size()); }
   double objective_value(int k, const std::vector<double>& x) const;
+  // The same summed error-free to twice the precision (products by fma, TwoSum): objective_value adds the terms to
+  // the constant in plain doubles, so where the two cancel its result carries the rounding of the large numbers
+  // (tight_row 1077003 #10851: a constant of 6.5e12, ulp 9.8e-4, and an objective of 0.1546 summed to 0.1541).
+  double exact_objective_value(int k, const std::vector<double>& x) const;
+  // MILP_OBJ_EXACT (T-0426; on since T-0429, 0: the plain sum; read per call): the objective of the final report
+  // (SolveResult::objective and objective_values, the C API, the incumbent callback) is the point's, summed
+  // error-free. v: the value as computed (objective_value's), returned with the switch at 0, and otherwise where it
+  // is right to a relative 1e-12 (the ordinary rounding: an objective that equals its bound stays equal to it). The
+  // bound is not touched: the objective may lie beyond it, or off it by more than the gap tolerance under OPTIMAL,
+  // by what the plain sum was wrong. The search does not read it (a nested solve's result has it as well).
+  static bool exact_objective_report();
+  double reported_objective(int k, const std::vector<double>& x, double v) const;
 
   // Maximum absolute violation of bounds, rows, integrality and logical
   // constraints (semi-continuous domains, SOS sets, active indicator rows;

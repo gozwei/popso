@@ -259,8 +259,8 @@ TEST(unbounded_random_root_ray_models) {
   std::printf("  search unbdroot: seed %u, %d cases, mixed mode\n", seed, iters);
   std::printf("  unbdroot: MILP_ROOT_UNBD_FEAS %s\n", on ? "on" : "off");
   Rand r(seed);
-  int cases = 0, failed = 0, wrong = 0, skipped = 0, unsettled = 0, feas = 0, unbounded = 0, infeasible = 0,
-      inf_or_unbd = 0;
+  int cases = 0, failed = 0, wrong = 0, skipped = 0, numeric = 0, unsettled = 0, feas = 0, unbounded = 0,
+      infeasible = 0, inf_or_unbd = 0;
   for (int it = 0; it < iters; ++it) {
     Case c = make_case(r);
     if (only >= 0 && it != only) continue;
@@ -276,6 +276,9 @@ TEST(unbounded_random_root_ray_models) {
     if (res.status == Status::TimeLimit || res.status == Status::NumericalError ||
         res.status == Status::MemoryLimit || res.status == Status::IterationLimit) {
       ++skipped;
+      numeric += res.status == Status::NumericalError;
+      std::printf("  search unbdroot case %d skipped: the search %s; planted %s\n", it, to_string(res.status),
+                  c.feasible ? "UNBOUNDED" : "INFEASIBLE");
       continue;
     }
     ++cases;
@@ -315,6 +318,7 @@ TEST(unbounded_random_root_ray_models) {
   std::printf("  search unbdroot: %d cases (0 optimal), %d failed (%d wrong answers); %d skipped (limits); %d feasible, "
               "%d unsettled (INF_OR_UNBD on a feasible model)\n",
               cases, failed, wrong, skipped, feas, unsettled);
+  std::printf("  search unbdroot skipped: %d cases (%d NUMERIC, %d at a limit)\n", skipped, numeric, skipped - numeric);
   std::printf("  unbdroot statuses: %d UNBOUNDED, %d INFEASIBLE, %d INF_OR_UNBD\n", unbounded, infeasible, inf_or_unbd);
   if (only < 0) CHECK(cases > iters / 2);
 }

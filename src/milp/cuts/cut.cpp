@@ -21,7 +21,7 @@ namespace {
 bool is_binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; }
 
 // The switches' test overrides (-1: the environment).
-std::atomic<int> g_tmir_dropval_override{-1}, g_implbd_margin_override{-1};
+std::atomic<int> g_tmir_dropval_override{-1}, g_implbd_margin_override{-1}, g_tmir_exact_override{-1};
 
 bool env_switch(const char* name, bool def) {
   const char* v = std::getenv(name);
@@ -38,8 +38,16 @@ bool tmir_dropval_enabled() {
 
 void set_tmir_dropval(int mode) { g_tmir_dropval_override.store(mode, std::memory_order_relaxed); }
 
+bool tmir_exact_enabled() {
+  static const bool env = env_switch("MILP_TMIR_EXACT", true);
+  const int o = g_tmir_exact_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void set_tmir_exact(int mode) { g_tmir_exact_override.store(mode, std::memory_order_relaxed); }
+
 bool implbd_margin_enabled() {
-  static const bool env = env_switch("MILP_IMPLBD_MARGIN", false);
+  static const bool env = env_switch("MILP_IMPLBD_MARGIN", true);
   const int o = g_implbd_margin_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o != 0;
 }
@@ -186,6 +194,7 @@ void CutData::probe(const MipProblem& p, const double* x, long long work_limit, 
   DomainPropagator prop(p);
   prop.work_limit = std::max<long long>(2 * nnz, 100000);  // per probe
   prop.continuous = true;  // e.g. time windows: a chain of arcs implies other arcs through the times
+  prop.robust = prop_robust_enabled();
   std::vector<double> lb = p.col_lb, ub = p.col_ub;
   std::vector<double> l0(n), u0(n), l1(n), u1(n);  // bounds after y = 0 / 1, valid where st == y
   std::vector<Index> st0(n, -1), st1(n, -1), t0, t1, seed(1);
@@ -268,22 +277,19 @@ void CutData::probe(const MipProblem& p, const double* x, long long work_limit, 
 
 int cut_row_tol() {
   // Read on every call (a test sets it between solves); the separators read it once per call or per build.
-  const char* v = std::getenv("MILP_CUT_ROWTOL");
-  const int k = v ? std::atoi(v) : 0;
+  const int k = cut_rowtol_env();
   return k & 1 ? static_cast<int>(kRowTolAll) : k & kRowTolAll;
 }
 
 bool cut_row_carry() {
   // Only with no relaxing part on (=64 alone): a relaxed side carries nothing more.
-  const char* v = std::getenv("MILP_CUT_ROWTOL");
-  const int k = v ? std::atoi(v) : 0;
+  const int k = cut_rowtol_env();
   return (k & (kRowTolCarry | kRowTolLazy)) != 0 && (k & (1 | kRowTolAll)) == 0;
 }
 
 bool cut_row_lazy() {
   // As DualSimplex's own reading (simplex.cpp, carry_lazy_env).
-  const char* v = std::getenv("MILP_CUT_ROWTOL");
-  const int k = v ? std::atoi(v) : 0;
+  const int k = cut_rowtol_env();
   return (k & kRowTolLazy) != 0 && (k & (1 | kRowTolAll)) == 0;
 }
 

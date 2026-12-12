@@ -12,6 +12,7 @@
 // Because a dual column's rows contain only columns found before it, the rules compose: some optimal
 // solution has every implied integer integral (SCIP's / HiGHS's implied integer detection).
 
+#include <limits>
 #include <vector>
 
 #include "milp/search/mip_problem.hpp"
@@ -21,6 +22,7 @@ namespace milp {
 struct ImpliedIntStats {
   Index primal = 0, dual = 0;  // newly detected columns by rule
   Index far = 0;               // of those, left unflagged by mark_implied_integers: distance beyond max_frac
+  Index row_far = 0;           // flags dropped by mark_implied_integers: rounding them moves a row beyond row_tol
 };
 
 // Flags per column (1 = implied integer; integer columns are 0). Columns already flagged in
@@ -47,8 +49,12 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual = true,
 // (snapping bounds within 1e-6 of an integer; a flag whose rounded bounds would cross is dropped)
 // and stores the flags in p.implied_int and their distance bounds (fracs above) in p.implied_frac.
 // A newly detected column whose distance bound exceeds max_frac is not flagged (T-0138; infinite: as before).
+// row_tol (T-0375; infinite: off, the default): a flag whose column, put on its integer, can move one of its rows
+// by more than row_tol is dropped. Row i moves by at most the sum over its flagged columns of |a_ij| times their
+// distance bound (fracs above); every flag with a nonzero distance in a row whose sum exceeds row_tol is dropped,
+// input flags as well (see the definition).
 // Returns the number of flagged columns.
 Index mark_implied_integers(MipProblem& p, bool dual = true, ImpliedIntStats* stats = nullptr,
-                            double max_frac = 1e-9);
+                            double max_frac = 1e-9, double row_tol = std::numeric_limits<double>::infinity());
 
 }  // namespace milp

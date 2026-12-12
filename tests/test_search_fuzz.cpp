@@ -75,7 +75,7 @@
 // summaries on stderr) are captured in their order and read. A case fails when
 //   - the answer is worse than the planted optimum by more than the gap (rel 1e-4 of |objective|, abs 1e-10) plus
 //     1e-13 of the objective's magnitude (|offset| + sum |c_j x_j| at the planted point) plus 1e-9, or infeasible or
-//     unbounded although the planted point holds in the scaled model to 1e-6;
+//     unbounded, although the planted point holds in the scaled model to 1e-6;
 //   - a better answer than the planted one is exact (its integers rounded, rows to 1e-9 + 1e-13 of their magnitude),
 //     and the unscaled model's answer is so too: the generator's enumeration is wrong (not counted as the solver's
 //     failure, but a test failure all the same);
@@ -94,6 +94,10 @@
 //     branching column has the optimum outside the node by more than 1e-6 is counted (its own test is relative: 100
 //     at 1e8).
 //     The slack: lines print 10 digits, so 1e-9 of the values plus 1e-6 plus 1e-13 of the objective's magnitude.
+// A worse answer where the planted point misses the scaled model (a bound, a row, integrality; its rows summed with
+// compensation) by more than 1e-6, the solver's tolerance, is "generator" (T-0489): the scaled model need not have the
+// planted value, so the answer is not judged. It is no failure: a line on stdout names the case, the miss and where,
+// and the test counts them.
 // A better answer whose point is not exact is tolerance-level (counted); so is an infeasible answer where the
 // planted point violates the scaled model by more than 1e-6. A case at the node limit or with a numerical error is
 // skipped (counted). The planted point is not loaded by the search when it violates the scaled model by more than
@@ -142,6 +146,7 @@
 #include "milp/search/mip_problem.hpp"
 #include "milp/search/orbitope.hpp"
 #include "milp/search/symmetry.hpp"
+#include "milp/solver/obj_shift.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
@@ -1588,9 +1593,27 @@ struct Outcome {
   Lines lines;
 };
 
+double internal_objective(const Model& m, const std::vector<double>& x) {
+  double z = 0.0;
+  for (Index j = 0; j < m.num_cols(); ++j) z += m.obj[static_cast<size_t>(j)] * x[static_cast<size_t>(j)];
+  return z;
+}
+
+int shifted_cases = 0;  // solves whose columns MILP_OBJ_SHIFT moved (solve_with_point)
+
 // Solves m with x as the debug point (see the file's comment).
-Outcome solve_with_point(const Model& m, const std::vector<double>& x, double zint, double mag) {
+Outcome solve_with_point(const Model& m, std::vector<double> x, double zint, double mag) {
   Outcome o;
+  // The point and the printed values are the searched problem's, whose columns MILP_OBJ_SHIFT moves.
+  double offset = m.obj_offset;
+  if (MipProblem p; objective_shift_enabled() && MipProblem::from_model(m, &p)) {
+    if (const ObjectiveShift shift = shift_objective(p, Logger(0)); shift.active()) {
+      shift.to_shifted(x);
+      offset = p.offset;
+      zint = internal_objective(m, x);
+      ++shifted_cases;
+    }
+  }
   const std::string file = temp_point_file();
   const bool written = write_point(file, x);
   const SolverParams prm = search_params();
@@ -1602,19 +1625,15 @@ Outcome solve_with_point(const Model& m, const std::vector<double>& x, double zi
     out = cap.text();
   }
   std::remove(file.c_str());
-  o.lines = read_lines(out, zint, m.obj_offset, mag, prm);
+  o.lines = read_lines(out, zint, offset, mag, prm);
   return o;
-}
-
-double internal_objective(const Model& m, const std::vector<double>& x) {
-  double z = 0.0;
-  for (Index j = 0; j < m.num_cols(); ++j) z += m.obj[static_cast<size_t>(j)] * x[static_cast<size_t>(j)];
-  return z;
 }
 
 struct Tally {
   int cases = 0, optimal = 0, skipped = 0, not_planted = 0, not_loaded = 0, failed = 0, wrong = 0, line_failed = 0;
+  int numeric = 0;  // of the skipped
   int tolerance = 0, generator = 0, guarded = 0;
+  int infeasible_plant = 0;  // an answer worse than a planted point that the scaled model does not have (T-0489)
   long sub_gated = 0, within_gap = 0, imprecise = 0, lp_above = 0, integral_lp = 0, root_redo = 0, symmetric = 0, cut_within_gap = 0;
   int kind_cases[kKinds] = {}, kind_failed[kKinds] = {};
   int lines[kLineKinds] = {}, line_faults[kLineKinds] = {};
@@ -1636,8 +1655,56 @@ const char* answer(const SolveResult& r, char* buf, size_t n) {
 
 bool limit_status(Status s) { return s != Status::Optimal && s != Status::Infeasible && s != Status::Unbounded && s != Status::InfeasibleOrUnbounded; }
 
-// The verdict on one answer (see the file's comment): 0 right, 1 wrong, 2 tolerance-level, 3 the generator's error,
-// -1 skipped.
+// The most that x misses m's bounds, integrality and rows by (0: nothing), and where. Each row's residual is summed
+// with the products split by fma and Neumaier's compensation, so it is exact to about an ulp: at 1e9 a plain sum's
+// rounding alone is near the 1e-6 it is compared with. (The models are linear.)
+struct Miss {
+  double by = 0.0;
+  std::string where = "nothing";
+};
+
+Miss point_miss(const Model& m, const std::vector<double>& x) {
+  Miss r;
+  auto note = [&r](double by, const char* what, Index k) {
+    if (by > r.by) r.by = by, r.where = what + std::to_string(k);
+  };
+  const size_t rows = static_cast<size_t>(m.num_rows());
+  // Per row: its terms, then one side at a time is taken off a copy of the sum.
+  struct Sum {
+    double s = 0.0, c = 0.0;
+    void add(double v) {
+      const double t = s + v;
+      c += std::abs(s) >= std::abs(v) ? (s - t) + v : (v - t) + s;
+      s = t;
+    }
+  };
+  std::vector<Sum> act(rows);
+  for (Index j = 0; j < m.num_cols(); ++j) {
+    const size_t jj = static_cast<size_t>(j);
+    note(std::max(m.col_lb[jj] - x[jj], x[jj] - m.col_ub[jj]), "column ", j);
+    if (is_integral_type(m.col_type[jj])) note(std::abs(x[jj] - std::round(x[jj])), "integer column ", j);
+    for (Index p = m.A.begin(j); p < m.A.end(j); ++p) {
+      const double a = m.A.value[p], pr = a * x[jj];
+      Sum& s = act[static_cast<size_t>(m.A.index[p])];
+      s.add(pr);
+      s.add(std::fma(a, x[jj], -pr));
+    }
+  }
+  for (size_t i = 0; i < rows; ++i) {
+    for (const bool lower : {true, false}) {
+      const double side = lower ? m.row_lb[i] : m.row_ub[i];
+      if (!is_finite(side)) continue;
+      Sum s = act[i];
+      s.add(-side);
+      const double over = s.s + s.c;
+      note(lower ? -over : over, "row ", static_cast<Index>(i));
+    }
+  }
+  return r;
+}
+
+// The verdict on one answer (see the file's comment): 0 right, 1 wrong, 2 tolerance-level, 3 the generator's error (an
+// exact better point), 4 the generator's point is not feasible in m (the answer is not judged), -1 skipped.
 int judge_answer(const Model& m, const std::vector<double>& xp, double z, double mag, const SolveResult& r) {
   if (limit_status(r.status)) return -1;
   const SolverParams prm = search_params();
@@ -1647,7 +1714,7 @@ int judge_answer(const Model& m, const std::vector<double>& xp, double z, double
   const double worse = r.objective - z;
   const double allowed = std::max(prm.mip_rel_gap * std::max(std::abs(r.objective), 1e-10), prm.mip_abs_gap) +
                          1e-13 * mag + 1e-9 + 1e-9 * std::abs(z);
-  if (worse > allowed) return 1;
+  if (worse > allowed) return point_miss(m, xp).by > 1e-6 ? 4 : 1;
   if (-worse > 2e-6 * std::max(1.0, std::abs(z)) + 1e-13 * mag) {
     return r.has_solution && exact_point(m, r.x) ? 3 : 2;
   }
@@ -1689,8 +1756,11 @@ void run_case(const Scaled& s, const char* name, int it, bool only, Tally& t) {
   if (verdict == 3 && judge_answer(s.ref, s.xref, s.obj, objective_magnitude(s.ref, s.xref), unscaled().res) != 3) {
     verdict = 2;
   }
-  if (verdict < 0) {
+  if (verdict < 0) {  // named, for tools/fuzz_compare.py: a case that an arm got right and the other skipped (T-0464)
     ++t.skipped;
+    t.numeric += o.res.status == Status::NumericalError;
+    std::printf("  search %s case %d skipped: the search %s; planted optimal %.12g\n", name, it, to_string(o.res.status),
+                s.obj);
     return;
   }
   ++t.cases;
@@ -1717,6 +1787,15 @@ void run_case(const Scaled& s, const char* name, int it, bool only, Tally& t) {
   }
   const char* dump_only = std::getenv("MILP_FUZZ_DUMP_CASE");
   if (failed || (dump_only && std::atoi(dump_only) == it)) dump_case(s, name, it);
+  if (verdict == 4) {  // named, for tools/fuzz_compare.py (T-0489); on stdout, as the skipped cases are
+    ++t.infeasible_plant;
+    const Miss miss = point_miss(s.m, s.x);
+    char a[64], ua[64];
+    std::printf("  search %s case %d generator: %s against the planted %.12g, whose point misses %s of the scaled model "
+                "by %.3g; unscaled: %s\n",
+                name, it, answer(o.res, a, sizeof a), s.obj, miss.where.c_str(), miss.by,
+                answer(unscaled().res, ua, sizeof ua));
+  }
   if (!failed) return;
   ++t.failed;
   t.wrong += verdict == 1;
@@ -1819,6 +1898,7 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
   struct {
     int any = 0, root = 0, closure = 0, node = 0, probe = 0, pruned = 0;
   } ofix;
+  const int shifted_before = shifted_cases;
   for (int it = 0; it < iters; ++it) {
     Spec spec = gen(d);
     const Planted pl = plant(spec);
@@ -1853,10 +1933,19 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
               "loaded\n",
               name, t.cases, t.optimal, t.failed, t.wrong, t.line_failed, t.generator, t.tolerance, t.skipped,
               t.not_planted, t.guarded, t.not_loaded);
+  std::printf("  search %s skipped: %d cases (%d NUMERIC, %d at a limit)\n", name, t.skipped, t.numeric,
+              t.skipped - t.numeric);
+  std::printf("  search %s generator: %d cases not judged (an answer worse than a planted point that misses the scaled "
+              "model by more than 1e-6)\n",
+              name, t.infeasible_plant);
   std::printf("  search %s symmetry: %d cases with generators, %d with more than one component, %d with a packing "
               "orbitope, %d with an orbitope of other binary rows (MILP_ORBITOPE_FULL), %d with an involution for the "
               "lexicographic reduction\n",
               name, sym.gens, sym.components, sym.orbitope, sym.full, sym.lexred);
+  if (objective_shift_enabled()) {
+    std::printf("  search %s objective shift (MILP_OBJ_SHIFT): %d solves with columns shifted\n", name,
+                shifted_cases - shifted_before);
+  }
   std::printf("  search %s orbital fixing (MILP_ORB_FIX): %d cases with fixings: %d at the root (%d closing the global "
               "bounds), %d at nodes, %d in probes; %d with nodes pruned by an orbit with a 0 and a 1\n",
               name, ofix.any, ofix.root, ofix.closure, ofix.node, ofix.probe, ofix.pruned);
@@ -1911,6 +2000,47 @@ TEST(search_fuzz_oracle_global_fixing_judged_by_its_incumbent) {
   const Lines old = oracle(head + "DEBUG-SOL: root reduced-cost fixing excludes the optimum globally (col 4 = 1, [0, 0])\n" +
                            tail, zint);
   CHECK_EQ(old.faults[kExcludeGlobal], 1);
+}
+
+// The verdict on a worse answer: wrong only when the planted point is one of the model's to 1e-6 (T-0489).
+TEST(search_fuzz_judge_planted_point_not_in_the_model) {
+  // min x0 over x0 + x1 + x2 - x3 >= 1, x1 and x2 integer.
+  ModelBuilder b;
+  const double big = 1e18;
+  const Index x0 = b.add_col("x0", 1.0, -big, big);
+  const Index x1 = b.add_col("x1", 0.0, 0.0, 10.0, VarType::Integer);
+  const Index x2 = b.add_col("x2", 0.0, 0.0, 10.0, VarType::Integer);
+  const Index x3 = b.add_col("x3", 0.0, -big, big);
+  const Index r0 = b.add_row("r0", 1.0, kInf);
+  b.add_coef(r0, x0, 1.0);
+  b.add_coef(r0, x1, 1.0);
+  b.add_coef(r0, x2, 1.0);
+  b.add_coef(r0, x3, -1.0);
+  const Model m = b.build();
+  SolveResult worse;
+  worse.status = Status::Optimal;
+  worse.objective = 5.0;
+  const auto verdict = [&](const std::vector<double>& x) { return judge_answer(m, x, 1.0, 1.0, worse); };
+  CHECK(verdict({1.0, 0.0, 0.0, 0.0}) == 1);           // feasible
+  CHECK(verdict({1.0 - 5e-7, 0.0, 0.0, 0.0}) == 1);    // within the tolerance
+  CHECK(verdict({1.0 - 1.5e-6, 0.0, 0.0, 0.0}) == 4);  // a row missed by more
+  CHECK(verdict({1.0, 0.0, 1e-5, 0.0}) == 4);          // integrality
+  CHECK(verdict({1.0, 0.0, 11.0, 0.0}) == 4);          // a bound
+  // 1e16 + 1 rounds to 1e16, so the plain sum of the row is 0; the exact one is 1, and the point is feasible.
+  CHECK(m.violation({1e16, 0.0, 1.0, 1e16}).row == 1.0);
+  CHECK(verdict({1e16, 0.0, 1.0, 1e16}) == 1);
+  CHECK(verdict({1e16, 0.0, 0.0, 1e16}) == 4);
+  CHECK(point_miss(m, {1.0 - 1.5e-6, 0.0, 0.0, 0.0}).where == "row 0");
+  CHECK(point_miss(m, {1.0, 0.0, 11.0, 0.0}).where == "column 2");
+  CHECK(point_miss(m, {1.0, 0.0, 1e-5, 0.0}).where == "integer column 2");
+  // A right answer and one without a verdict stay what they were, whatever the point.
+  SolveResult r = worse;
+  r.objective = 1.0;
+  CHECK(judge_answer(m, {0.0, 0.0, 0.0, 0.0}, 1.0, 1.0, r) == 0);
+  r.status = Status::Infeasible;
+  CHECK(judge_answer(m, {0.0, 0.0, 0.0, 0.0}, 1.0, 1.0, r) == 2);
+  r.status = Status::NodeLimit;
+  CHECK(judge_answer(m, {0.0, 0.0, 0.0, 0.0}, 1.0, 1.0, r) == -1);
 }
 
 // zerohalf 2062001 #3173: the root returned for another pass (an incumbent of the root heuristics) is reported

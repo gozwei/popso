@@ -31,12 +31,18 @@ Model read_regression(const char* name) {
   return read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + name);
 }
 
-// MILP_LP_LOGICAL_RANGE set for the scope, then back to the environment, so the tests hold in any run and at
-// either default.
+// MILP_LP_LOGICAL_RANGE set for the scope (-1: the default, no override), then back to the environment. The
+// switch is on by default since T-0384: the arm "on" runs at the default, and is skipped when the environment
+// sets the switch (the default is then not what this build ships).
 struct Logical {
   explicit Logical(int mode) { DualSimplex::set_logical_range(mode); }
   ~Logical() { DualSimplex::set_logical_range(-1); }
 };
+
+// The arms: the default (on since T-0384), then the switch off.
+constexpr int kModes[] = {-1, 0};
+
+bool skip_mode(int mode) { return mode < 0 && std::getenv("MILP_LP_LOGICAL_RANGE") != nullptr; }
 
 // The optimum of the model and of the presolved model's LP (HiGHS on both; SCIP and popso without presolve agree
 // on the model's), and the answer without the switch.
@@ -61,14 +67,17 @@ SolverParams params(int setting, bool presolve) {
 
 }  // namespace
 
-// The presolved model's LP in the dual simplex, the switch off and on. Off it stops at 36.0025310209 with the
+// The presolved model's LP in the dual simplex, at the default (on) and with the switch off. Off it stops at 36.0025310209 with the
 // repair silent (pinned: this documents the case; another cure may reach the optimum); on, the row's term is taken
 // at its implied side and the repair is accepted at the optimum.
 TEST(lp_logical_range_case7367_pre_lp) {
   const Model m = read_regression("t0372_pre7367_lp.mps");
   const LpOptions opt;
-  for (const int on : {0, 1}) {
-    Logical set(on);
+  for (const int mode : kModes) {
+    if (skip_mode(mode)) continue;
+    Logical set(mode);
+    const int on = mode != 0;
+    CHECK(DualSimplex::logical_range_enabled() == (on != 0));
     DualSimplex lp;
     lp.load(m.A, m.obj, m.col_lb, m.col_ub, m.row_lb, m.row_ub);
     lp.set_objective_offset(m.obj_offset);
@@ -95,15 +104,18 @@ TEST(lp_logical_range_case7367_pre_lp) {
 }
 
 // The model as the fuzz solves it (with presolve and without), the presolved model and its LP without presolve,
-// at the three settings: the optimum with the switch. Without it, the model with presolve and the presolved model
+// at the three settings: the optimum at the default (the switch on). With it off, the model with presolve and the presolved model
 // answer 36.00253102 at every setting (pinned, as above).
 TEST(lp_logical_range_case7367_mip) {
   struct Run {
     const char* file;
     bool presolve;
   };
-  for (const int on : {1, 0}) {
-    Logical set(on);
+  for (const int mode : kModes) {
+    if (skip_mode(mode)) continue;
+    Logical set(mode);
+    const int on = mode != 0;
+    CHECK(DualSimplex::logical_range_enabled() == (on != 0));
     for (const Run run : {Run{"t0372_case7367.mps", true}, Run{"t0372_case7367.mps", false},
                           Run{"t0372_pre7367.mps", false}, Run{"t0372_pre7367_lp.mps", false}}) {
       // The model without presolve: the search finds the optimum without the switch too.

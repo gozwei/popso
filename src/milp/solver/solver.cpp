@@ -38,6 +38,7 @@
 #include "milp/search/symmetry.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/duals.hpp"
+#include "milp/solver/obj_shift.hpp"
 #include "milp/solver/postsolve.hpp"
 #include "milp/solver/quad_presolve.hpp"
 #include "milp/solver/reformulate.hpp"
@@ -129,6 +130,30 @@ MipResult search(const MipProblem& q, const SolverParams& params, const Logger& 
   return out;
 }
 
+// The limit of which a solve that has used `nodes` nodes has nothing left, as its status; Unknown: none.
+Status limit_reached(const SolverParams& params, const Timer& timer, const SearchOptions& o, long long nodes) {
+  if (timer.elapsed() >= params.time_limit) return Status::TimeLimit;
+  if (params.deterministic && o.work_stop >= 0 && work::now() >= o.work_stop) {
+    return Status::IterationLimit;  // SolverParams::work_limit, as the search reports it
+  }
+  if (params.node_limit >= 0 && nodes >= params.node_limit) return Status::NodeLimit;
+  return Status::Unknown;
+}
+
+// What such a solve has left of its limits, for the log.
+std::string limits_left(const SolverParams& params, const Timer& timer, const SearchOptions& o, long long nodes) {
+  char left[160];
+  int k = std::snprintf(left, sizeof left, "%.3gs", std::max(0.0, params.time_limit - timer.elapsed()));
+  if (params.node_limit >= 0) {
+    k += std::snprintf(left + k, sizeof left - static_cast<size_t>(k), ", %lld nodes",
+                       std::max(0LL, params.node_limit - nodes));
+  }
+  if (params.deterministic && o.work_stop >= 0) {
+    std::snprintf(left + k, sizeof left - static_cast<size_t>(k), ", work %lld", std::max(0LL, o.work_stop - work::now()));
+  }
+  return left;
+}
+
 // The search of p without presolve after solve_presolved returned false, with its result `first` (racing as search()
 // if `race`, else one branch_and_bound). When first.discarded (a presolved search ran and its answer was dropped:
 // refused_point_holds, or a postsolved point that fails p), the re-solve continues that search instead of starting
@@ -159,15 +184,8 @@ MipResult solve_without_presolve(const MipProblem& p, const SolverParams& params
     o.start_objective = kept_obj;
   }
   SolverParams rp = params;
-  Status limit = Status::Unknown;
-  if (timer.elapsed() >= params.time_limit) {
-    limit = Status::TimeLimit;
-  } else if (params.deterministic && o.work_stop >= 0 && work::now() >= o.work_stop) {
-    limit = Status::IterationLimit;  // SolverParams::work_limit, as the search reports it
-  } else if (params.node_limit >= 0) {
-    rp.node_limit = std::max(0LL, params.node_limit - first.nodes);
-    if (rp.node_limit == 0) limit = Status::NodeLimit;
-  }
+  if (params.node_limit >= 0) rp.node_limit = std::max(0LL, params.node_limit - first.nodes);
+  const Status limit = limit_reached(params, timer, o, first.nodes);
   MipResult mr;
   if (limit == Status::Unknown) {
     mr = race ? search(p, rp, log, timer, o) : branch_and_bound(p, rp, log, timer, o);
@@ -223,15 +241,7 @@ MipResult resolve_polish_refusal(const MipProblem& p, const SolverParams& params
     return first;
   }
   if (first.status != Status::Optimal || !first.has_solution) return first;  // (the refusal comes with OPTIMAL only)
-  char left[160];
-  int k = std::snprintf(left, sizeof left, "%.3gs", std::max(0.0, params.time_limit - timer.elapsed()));
-  if (params.node_limit >= 0) {
-    k += std::snprintf(left + k, sizeof left - static_cast<size_t>(k), ", %lld nodes",
-                       std::max(0LL, params.node_limit - first.nodes));
-  }
-  if (params.deterministic && o.work_stop >= 0) {
-    std::snprintf(left + k, sizeof left - static_cast<size_t>(k), ", work %lld", std::max(0LL, o.work_stop - work::now()));
-  }
+  const std::string left = limits_left(params, timer, o, first.nodes);
   MipResult d;  // the presolved search, discarded for the re-solve (as solve_presolved's discard)
   d.discarded = true;
   d.nodes = first.nodes;
@@ -240,7 +250,7 @@ MipResult resolve_polish_refusal(const MipProblem& p, const SolverParams& params
   log.log(1, "Polish refusal on the presolved search (MILP_POLISH_RESOLVE): objective %.12g, violations up to %.3g times "
           "their rounding, the polished point %s; re-solving without presolve with what is left of the limits (%s)\n",
           p.display_sense * first.objective, first.polish_refused,
-          d.resolve_start.empty() ? "misses the model (no start)" : "the start", left);
+          d.resolve_start.empty() ? "misses the model (no start)" : "the start", left.c_str());
   MipResult re = solve_without_presolve(p, params, log, timer, std::move(o), d, false);
   if (re.status == Status::Optimal && re.has_solution) {
     log.log(1, "Polish refusal re-solve: OPTIMAL %.12g (the presolved search's %.12g); taken\n",
@@ -254,6 +264,70 @@ MipResult resolve_polish_refusal(const MipProblem& p, const SolverParams& params
   first.nodes = re.nodes;  // the re-solve's include the presolved search's
   first.lp_iterations = re.lp_iterations;
   return first;
+}
+
+// MILP_NUMERIC_RESOLVE=1 (T-0468; off by default; read per solve, so tests can set it). `first` is the presolved
+// search's answer, postsolved into p's columns, with status NUMERIC: LPs failed, nodes were dropped, and the answer
+// (a point of p, or none) is not proven. With the switch p is solved again without presolve, as the postsolve check
+// does when the postsolved point fails p (solve_without_presolve): from the presolved search's point, its integers
+// rounded and repaired (start_of), with what is left of the time, work and node limits, never a new budget; with
+// nothing left of one of them, or interrupted, there is no re-solve. The re-solve's answer is the solve's:
+//  - finished (OPTIMAL, INFEASIBLE, unbounded): its status, point and bound;
+//  - stopped (a limit, an interrupt): its status, with the better of the two points and the better of the two bounds;
+//  - NUMERIC too: NUMERIC, with the presolved search's bound and the better of the two points. The same where the
+//    re-solve finds p infeasible although the presolved search has a point that holds p within the tolerance: one
+//    that start_of could not round, else it was the re-solve's start and is its answer.
+// Nodes and LP iterations are those of both. The scaled presolve fuzz (seeds 4680001-3 x 12000 cases): 67 full
+// pipelines end NUMERIC; the switch answers the 26 that solve without presolve, all right, and leaves the 41 that do
+// not. With MILP_REDUNDANT_ABS=1 MILP_POLISH_RESOLVE=1 (T-0447) it answers implint 4470001 #4229 and tight_row 4470001
+// #10719 as the solver does without those two.
+MipResult resolve_numeric(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
+                          SearchOptions o, MipResult first) {
+  const bool on = [] {
+    const char* v = std::getenv("MILP_NUMERIC_RESOLVE");
+    return v && std::atoi(v) > 0;
+  }();
+  if (!on) {
+    log.log(2, "The presolved search ended NUMERIC (no re-solve; MILP_NUMERIC_RESOLVE=1)\n");
+    return first;
+  }
+  if (interrupted()) return first;
+  MipResult d;  // the presolved search, discarded for the re-solve (as solve_presolved's discard)
+  d.discarded = true;
+  d.nodes = first.nodes;
+  d.lp_iterations = first.lp_iterations;
+  if (first.has_solution) d.resolve_start = start_of(p, timer, params.time_limit, first.x);
+  if (const Status limit = limit_reached(params, timer, o, first.nodes); limit != Status::Unknown) {
+    log.log(1, "The presolved search ended NUMERIC (MILP_NUMERIC_RESOLVE): no re-solve without presolve, %s reached\n",
+            to_string(limit));
+    return first;
+  }
+  char point[64] = "no point";
+  if (first.has_solution) std::snprintf(point, sizeof point, "objective %.12g", p.display_sense * first.objective);
+  log.log(1, "The presolved search ended NUMERIC (MILP_NUMERIC_RESOLVE), %s%s; re-solving without presolve with what is "
+          "left of the limits (%s)\n", point,
+          !first.has_solution ? "" : d.resolve_start.empty() ? " (its rounded point misses the model: no start)" : " (the start)",
+          limits_left(params, timer, o, first.nodes).c_str());
+  MipResult re = solve_without_presolve(p, params, log, timer, std::move(o), d, false);
+  re.presolve = first.presolve;
+  const bool infeasible = re.status == Status::Infeasible || re.status == Status::InfeasibleOrUnbounded;
+  const bool numeric = re.status == Status::NumericalError || re.status == Status::Unknown ||
+                       (infeasible && first.has_solution && !re.has_solution);
+  const bool finished = !numeric && (infeasible || re.status == Status::Optimal || re.status == Status::Unbounded);
+  char again[64] = "";
+  if (re.has_solution) std::snprintf(again, sizeof again, " %.12g", p.display_sense * re.objective);
+  log.log(1, "NUMERIC re-solve: %s%s; %s\n", to_string(re.status), again,
+          numeric ? "the status stays NUMERIC" : finished ? "taken" : "stopped");
+  if (finished) return re;
+  if (numeric) re.status = Status::NumericalError, re.bound = first.bound;
+  if (!numeric && first.bound > re.bound) re.bound = first.bound;
+  if (first.has_solution && (!re.has_solution || first.objective < re.objective)) {
+    re.has_solution = true;
+    re.x = std::move(first.x);
+    re.objective = first.objective;
+  }
+  if (re.has_solution) re.bound = std::min(re.bound, re.objective);
+  return re;
 }
 
 // Symmetry-breaking rows (search/sst.hpp) for the presolved problem q: detection, then SST rows
@@ -693,7 +767,9 @@ Model reduced_model(const MipProblem& q, const std::vector<std::string>* orig_na
 // Presolve tooling (no search): MILP_PRESOLVE_ONLY=1 just presolves; MILP_PRESOLVE_DUMP=<file.mps> writes the
 // reduced problem; MILP_PRESOLVE_CHECK=<file.sol> postsolves a solution of that dump and reports its violation
 // and objective; MILP_PRESOLVE_ONLY=symmetry also reports symmetry detection. Returns false if no such variable is set.
-bool presolve_tool(const Model& model, const MipProblem& p, const Logger& log, SolveResult* r) {
+// p's columns are the model's moved by `shift`.
+bool presolve_tool(const Model& model, const MipProblem& p, const ObjectiveShift& shift, const Logger& log,
+                   SolveResult* r) {
   const char* only = std::getenv("MILP_PRESOLVE_ONLY");
   const char* dump = std::getenv("MILP_PRESOLVE_DUMP");
   const char* check = std::getenv("MILP_PRESOLVE_CHECK");
@@ -741,8 +817,9 @@ bool presolve_tool(const Model& model, const MipProblem& p, const Logger& log, S
     for (double& v : xr) {
       if (v != v) v = 0.0;
     }
-    const std::vector<double> x = pre.postsolve(xr);
+    std::vector<double> x = pre.postsolve(xr);
     const double viol = p.max_violation(x);
+    shift.to_model(x);
     std::printf("Postsolve check: violation %.3g, objective %.17g (reduced objective %.17g)\n", viol,
                 model.objective_value(x), red.objective_value(xr));
     r->has_solution = true;
@@ -753,23 +830,55 @@ bool presolve_tool(const Model& model, const MipProblem& p, const Logger& log, S
 }
 
 // Reports new incumbents to SolverParams::on_incumbent: in the user model's columns (the first
-// num_cols of the solved problem's), serialized, only strictly improving ones. A callback that asks
-// to stop (or throws) sets the interrupt flag.
+// num_cols of the solved problem's), serialized, only strictly improving ones, and last the solution
+// the solve returns. A callback that asks to stop (or throws) sets the interrupt flag.
+//
+// MILP_CB_CHECK (T-0434; default 2 since T-0436, 0: neither of these; read per solve). The search's points hold the
+// presolved rows; postsolved, they can violate the user's, and postsolve_result then refuses the point after the
+// search. Reported at once, such a point also kept every valid but worse one from being reported, the final one
+// included.
+//   1: a search point that violates the model is not reported and does not count as the best so far; a solve that the
+//      callback stopped and that ends without a solution returns the point of that call.
+//   2: and the solution the solve returns is reported whenever it is not the point last reported, also if it is worse
+//      (the final polish can cost what the tolerances had bought) or equally good. Not after a stop.
 class IncumbentReporter {
  public:
   IncumbentReporter(const Model& model, const SolverParams& params)
       : model_(model), sense_(model.sense == ObjSense::Maximize ? -1.0 : 1.0), fn_(params.on_incumbent),
-        flag_(params.interrupt) {}
-  void report(const std::vector<double>& x_in, double bound) {
+        flag_(params.interrupt) {
+    if (const char* v = std::getenv("MILP_CB_CHECK")) check_ = std::atoi(v);
+  }
+  // A point of the search.
+  void report(const std::vector<double>& x, double bound) { report(x, bound, false); }
+  // The solution the solve returns.
+  void report_final(const std::vector<double>& x, double bound) { report(x, bound, true); }
+  // MILP_CB_CHECK >= 1: the point the callback stopped on, if it did (empty: none). Read after the solve only.
+  std::vector<double> stop_point() const { return stopped_ && check_ >= 1 ? last_x_ : std::vector<double>(); }
+
+ private:
+  // Whether x holds the model as far as a returned solution has to: postsolve_result's 1e-6, or the 1e-5 up to which
+  // solve_model returns a solution of a model with logical constraints without a warning (through their big-M rows the
+  // searched problem's 1e-6 can become more than that in the constraint itself).
+  bool holds(const std::vector<double>& x) const {
+    // Model::violation's maxima pass over NaNs.
+    if (!std::all_of(x.begin(), x.end(), [](double v) { return std::isfinite(v); })) return false;
+    return model_.violation(x).max() <= (model_.has_logical() ? 1e-5 : 1e-6);
+  }
+  void report(const std::vector<double>& x_in, double bound, bool final) {
     std::vector<double> x(x_in);
     x.resize(static_cast<size_t>(model_.num_cols()));
-    const double obj = model_.objective_value(x);
+    if (check_ >= 1 && !final && !holds(x)) return;
+    const double v = model_.objective_value(x);
+    const double obj = model_.reported_objective(0, x, v);  // MILP_OBJ_EXACT, as the final result's; the bound by v
     std::lock_guard<std::mutex> lk(mu_);
-    if (stopped_ || !(sense_ * obj < best_)) return;
-    best_ = sense_ * obj;
+    if (stopped_) return;
+    const double key = sense_ * obj;
+    if (!(key < best_ || (check_ >= 2 && final && x != last_x_))) return;
+    best_ = key;
+    last_x_ = x;
     bool stop = true;
     try {
-      stop = fn_(x, obj, sense_ * std::min(bound, sense_ * obj));
+      stop = fn_(x, obj, sense_ * std::min(bound, sense_ * v));
     } catch (...) {
     }
     if (stop) {
@@ -778,11 +887,12 @@ class IncumbentReporter {
     }
   }
 
- private:
   const Model& model_;
   const double sense_;
   const std::function<bool(const std::vector<double>&, double, double)>& fn_;
   std::atomic<bool>* flag_;
+  int check_ = 2;  // MILP_CB_CHECK
+  std::vector<double> last_x_;  // the point of the last call
   std::mutex mu_;
   double best_ = kInf;
   bool stopped_ = false;
@@ -884,10 +994,11 @@ void add_duals(const MipProblem& p, const SolverParams& params, const Timer& tim
 }
 
 // Solves a plain MILP; `implications` (logical constraints without a big-M form) go into the
-// searched problem, and presolve is skipped when there are any.
+// searched problem, and presolve is skipped when there are any. allow_shift = false: without MILP_OBJ_SHIFT.
 SolveResult solve_plain(const Model& model, const std::vector<Implication>& implications, const SolverParams& params_in,
                         const std::vector<double>& start, const Timer& timer, const Logger& log,
-                        IncumbentReporter* reporter, IncumbentTracer* tracer, bool allow_duals) {
+                        IncumbentReporter* reporter, IncumbentTracer* tracer, bool allow_duals,
+                        bool allow_shift = true) {
   const long long work_start = work::now();
   // Deterministic mode: the memory limit on the counted heap from here on (SearchOptions::heap_base, T-0063).
   static const bool mem_count = [] {
@@ -908,8 +1019,18 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     log.log(1, "Presolve: skipped (%zu logical implications)\n", implications.size());
     params.presolve = false;
   }
+  // MILP_OBJ_SHIFT (obj_shift.hpp). From here to its undo() below, p and every point of it are in shifted columns.
+  ObjectiveShift shift;
+  if (allow_shift && objective_shift_enabled()) {
+    shift = shift_objective(p, log);
+    // Not through the log: nested solves are silent.
+    if (std::getenv("MILP_DEBUG_OBJ_SHIFT")) {
+      std::fprintf(stderr, "OBJ-SHIFT: a problem with %d columns, %zu shifted\n", static_cast<int>(p.num_cols()),
+                   shift.cols.size());
+    }
+  }
   const double sense = model.sense == ObjSense::Maximize ? -1.0 : 1.0;
-  if (params.presolve && presolve_tool(model, p, log, &r)) return r;
+  if (params.presolve && presolve_tool(model, p, shift, log, &r)) return r;
   MipResult mr;
   SearchOptions opts;
   opts.allow_restart = true;
@@ -922,7 +1043,12 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     opts.work_stop = work_start + static_cast<long long>(std::min(params.work_limit, 4e18));
   }
   if (reporter) {
-    opts.on_incumbent = [reporter](const std::vector<double>& x, double bound) { reporter->report(x, bound); };
+    opts.on_incumbent = [reporter, &shift](const std::vector<double>& x, double bound) {
+      if (!shift.active()) return reporter->report(x, bound);
+      std::vector<double> y = x;
+      shift.to_model(y);
+      reporter->report(y, bound);
+    };
   }
   if (tracer) opts.on_trace = tracer->hook();
   if (const char* v = std::getenv("MILP_CUTOFF")) opts.cutoff = sense * std::atof(v);  // diagnostics: known bound
@@ -935,11 +1061,14 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
       std::fclose(fp);
     }
     if (static_cast<Index>(opts.debug_point.size()) != p.num_cols()) opts.debug_point.clear();
+    if (!opts.debug_point.empty()) shift.to_shifted(opts.debug_point);
   }
   // User start: made feasible here (original columns), then followed through presolve as the first incumbent.
   std::vector<double> start_x;
   if (!start.empty()) {
-    StartOutcome so = prepare_start(p, start, params, timer);
+    std::vector<double> given = start;
+    if (static_cast<Index>(given.size()) == p.num_cols()) shift.to_shifted(given);
+    StartOutcome so = prepare_start(p, given, params, timer);
     log.log(1, "%s\n", so.message.c_str());
     start_x = std::move(so.x);
     opts.start = start_x;
@@ -965,14 +1094,30 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     if (presolved_bound > mr.bound && !(mr.has_solution && presolved_bound > mr.objective)) {
       mr.bound = presolved_bound;
     }
+  } else if (mr.status == Status::NumericalError) {
+    mr = resolve_numeric(p, params, log, timer, plain_options(), std::move(mr));
   } else if (mr.polish_refused > 0.0) {
     mr = resolve_polish_refusal(p, params, log, timer, plain_options(), std::move(mr));
   }
   if (!start_x.empty()) {
     // The start is feasible; the search may have lost it (presolve reductions can cut it off, and its
     // objective then only served as a cutoff). Nothing better found means it is the answer.
-    const double so = p.objective(start_x);
-    if (!mr.has_solution || so < mr.objective) {
+    double so = p.objective(start_x);
+    // MILP_INC_BELOW_BOUND (T-0419): a start below the proven bound is checked as the search checks its points. Only
+    // tolerance-feasible, it lowered the answer and the bound beyond the optimum (T-0399's slack 1077002 #3871:
+    // -0.00558, the optimum 0); the search's answer and bound stand then. Without an answer of the search the start
+    // stays: its bound may come from the start's own cutoff.
+    bool holds = true;
+    if (mr.has_solution && so < mr.objective) {
+      const double given = so;
+      holds = below_bound_point_holds(p, params, log, timer, mr.bound, start_x, so);
+      if (!holds) {
+        log.log(1, "Start solution: objective %.10g is within the tolerance but below the proven bound %.10g; the "
+                "search's answer %.10g stands (MILP_INC_BELOW_BOUND)\n", p.display_sense * given,
+                p.display_sense * mr.bound, p.display_sense * mr.objective);
+      }
+    }
+    if (holds && (!mr.has_solution || so < mr.objective)) {
       mr.has_solution = true;
       mr.objective = so;
       mr.x = start_x;
@@ -984,6 +1129,39 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
       }
     }
     if (mr.status != Status::Unbounded) mr.bound = std::min(mr.bound, mr.objective);
+  }
+  if (shift.active()) {
+    // Back to the model's columns. x = s + x' rounds, so the rows are judged again; a point that only fails them
+    // here is the shift's doing.
+    const double shifted_viol = mr.has_solution ? p.max_violation(mr.x) : 0.0;
+    shift.undo(p);
+    if (mr.has_solution) {
+      const double allowed = std::max(1e-6, shifted_viol);
+      std::vector<double> x = mr.x;
+      shift.to_model(x);
+      double viol = p.max_violation(x);
+      if (viol > allowed) {
+        x = mr.x;
+        shift.to_model(x, true);
+        viol = p.max_violation(x);
+      }
+      mr.x = std::move(x);
+      if (viol > allowed && !interrupted()) {
+        log.log(1, "Objective shift: the point violates the model by %.3g (%.3g shifted); solved again without it\n",
+                viol, shifted_viol);
+        // With what is left of the limits (the time is the timer's).
+        SolverParams again = params_in;
+        if (again.work_limit >= 0.0) {
+          again.work_limit = std::max(0.0, again.work_limit - static_cast<double>(work::now() - work_start));
+        }
+        if (again.node_limit >= 0) again.node_limit = std::max(0LL, again.node_limit - mr.nodes);
+        return solve_plain(model, implications, again, start, timer, log, reporter, tracer, allow_duals, false);
+      }
+      // Rounded, the point may be better than the optimum the search proved (by up to half an ulp of its largest
+      // term); the Bound does not exclude it.
+      const double z = model.reported_objective(0, mr.x, model.objective_value(mr.x));
+      mr.bound = std::min(mr.bound, sense * z);
+    }
   }
   r.status = mr.status;
   r.has_solution = mr.has_solution;
@@ -3055,12 +3233,25 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const long long work_start = work::now();
   SolveResult r = solve_model(model, params, start, reporter ? &*reporter : nullptr, tracer ? &*tracer : nullptr);
   r.stats.work = work::now() - work_start;
+  // A callback that stopped the solve on a valid point leaves a solution (MILP_CB_CHECK): the search may have taken
+  // one more point before it stopped, which postsolve refused, and the solve without presolve was then interrupted
+  // with none (scaled_tight_row 1077001 #2385).
+  if (reporter && !r.has_solution && !reporter->stop_point().empty() && r.status != Status::Infeasible &&
+      r.status != Status::Unbounded && r.status != Status::InfeasibleOrUnbounded) {
+    r.x = reporter->stop_point();
+    r.objective = model.objective_value(r.x);
+    r.bound = model.sense == ObjSense::Maximize ? std::max(r.bound, r.objective) : std::min(r.bound, r.objective);
+    r.has_solution = true;
+  }
+  // MILP_OBJ_EXACT: the point's objective, error-free. Here, where every route has ended: the bound and the status
+  // stay as the search proved them, against the objective as it computes it.
+  if (r.has_solution) r.objective = model.reported_objective(0, r.x, r.objective);
   if (tracer) {
     if (r.has_solution) tracer->record(r.objective, "final", r.stats.time);
     r.incumbent_trace = tracer->take();
   }
-  // The final solution (postsolved and polished) if it improves on the last one reported.
-  if (reporter && r.has_solution) reporter->report(r.x, model.sense == ObjSense::Maximize ? -r.bound : r.bound);
+  // The final solution (postsolved and polished) if it is not the one last reported (MILP_CB_CHECK < 2: if better).
+  if (reporter && r.has_solution) reporter->report_final(r.x, model.sense == ObjSense::Maximize ? -r.bound : r.bound);
   if (local_flag.load() || (params_in.interrupt && params_in.interrupt->load())) {
     switch (r.status) {
       case Status::TimeLimit:

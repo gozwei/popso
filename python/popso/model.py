@@ -987,15 +987,26 @@ class Model:
 
     def interrupt(self):
         """Asks a solve() running in another thread to stop soon (status "INTERRUPTED", with the best
-        solution so far). Safe to call from any thread; no effect when no solve is running."""
+        solution so far). With several objectives no later stage is solved; if none was left, the status
+        is the solve's own (such as "OPTIMAL"). Safe to call from any thread; no effect when no solve is
+        running."""
         self._check(lib.popso_interrupt(self._h))
 
     def set_incumbent_callback(self, fn):
         """Calls fn(objective, bound, x) for each new best solution during solve(): its objective, the
         best bound (both in the model's sense) and the values of all variables (a list indexed like
-        Var.index). A true return value stops the solve (status "INTERRUPTED"). Calls come one at a
-        time, possibly from solver threads; an exception stops the solve and is re-raised by solve().
-        fn=None removes the callback. Not called for quadratic objectives."""
+        Var.index). Every solution handed out during the search is feasible within the tolerances. Each
+        call but the last has a strictly better objective than the one before; the last call is the
+        solution solve() returns, as it is, which can be slightly worse than an earlier one (or equally
+        good), because it has passed a final check and cleanup. With several objectives this holds for
+        each stage.
+
+        A true return value stops the solve; no further call is made then (with several objectives no
+        later stage is solved), so the returned solution can differ from the last one reported. The
+        status is "INTERRUPTED", or the solve's own (such as "OPTIMAL") if it was finished by then, as
+        on its final call. Calls come one at a time, possibly from solver threads; an exception stops
+        the solve and is re-raised by solve(). fn=None removes the callback. Not called for quadratic
+        objectives."""
         if fn is None:
             self._check(lib.popso_set_incumbent_callback(self._h, INCUMBENT_CALLBACK(), None))
             self._callback = None

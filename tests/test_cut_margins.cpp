@@ -1,7 +1,7 @@
 // T-0188: two cut rules for models whose columns sit at 1e8 to 1e9 (shifted integer and affine columns), both found by
-// the search fuzz (T-0187). MILP_TMIR_DROPVAL is on by default
-// (=0 restores the old code), MILP_IMPLBD_MARGIN off (=1 on; see cut.hpp for why); each test sets its rule off and on
-// through its override, so they hold whatever the environment says.
+// the search fuzz (T-0187). Both are on by default (MILP_TMIR_DROPVAL since T-0188, MILP_IMPLBD_MARGIN since T-0287;
+// =0 restores the old code); each test sets its rule off and on through its override, so they hold whatever the
+// environment says.
 // - MILP_TMIR_DROPVAL (mir.cpp, separate_tableau): the tableau c-MIR's base row left out an entry below the row's
 //   rounding level (1e-4 x 1e-11 max |t|) whose relaxing-side bound is infinite. Implied 1780003 #9434: the logical of
 //   a row with rhs -5.0255e8 sits at 5.0255e8 with t = -4.03e-14, a term of -2.0e-5 that the base inequality lost; the
@@ -168,4 +168,94 @@ TEST(cuts_gmi_round_t0344_pre1) {
       CHECK(r.bound <= optimum + 1e-8);
     }
   }
+}
+
+// T-0415, MILP_TMIR_EXACT (mir.cpp, separate_tableau and round_cut; on by default): the presolve fuzz's
+// scaled_near_parallel 4120001 #11540 (6 rows, 11 integer columns; r1 at 1.2e10 and its near-parallel twin r2 at
+// 7.6e10, both tight at the optimum). The tableau c-MIR cut of b0's row was violated at the optimum by 0.087 (the
+// LP's entry of p5, a column at 2.68e8, off by 4.4e-11, and the cut's own rounding: terms of 5.2e14 on its side, a
+// residue of 2^-29 on p5's coefficient), and the search answered -156.19 (deterministic) / -153.17 for -157.19. On,
+// the answer is the optimum (presolve on as the CLI solves, off as the fuzz's other arm). Off is printed only. The
+// path is the arithmetic of one platform (macOS arm64, where the fuzz found it and the gate runs) and is pinned there:
+// on Linux x86-64 (gcc, gcc with FMA, clang) the presolved solve stops NUMERIC in both modes (objective the optimum,
+// bound -157.95 below it), so there an on solve passes as OPTIMAL or as a NUMERIC stop that is not wrong (its bound
+// at most the optimum) and says which. Every on solve: an OPTIMAL objective within the gap of the optimum, a bound
+// at most the optimum.
+TEST(cuts_tmir_exact_near_parallel11540) {
+#if defined(__APPLE__) && defined(__aarch64__)
+  constexpr bool pinned = true;
+#else
+  constexpr bool pinned = false;
+#endif
+  const Model m = read_mps(regression_file("t0415_near_parallel11540.mps"));
+  const double optimum = -157.18596979478352;  // the optimum's point evaluated in exact arithmetic
+  for (int mode = 0; mode < 2; ++mode) {
+    set_tmir_exact(mode);
+    for (const bool presolve : {true, false}) {
+      SolverParams prm;
+      prm.verbosity = 0;
+      prm.threads = 1;
+      prm.presolve = presolve;
+      prm.deterministic = true;
+      prm.time_limit = 60.0;
+      prm.mem_limit_mb = milp_test::kTestMemLimitMb;
+      const SolveResult r = solve(m, prm);
+      std::printf("  MILP_TMIR_EXACT %d, presolve %d: %s, objective %.10g, bound %.10g (optimum %.10g)\n", mode,
+                  presolve ? 1 : 0, to_string(r.status), r.objective, r.bound, optimum);
+      if (mode == 0) continue;
+      const double tol = 1e-6 * std::max(1.0, std::abs(optimum));
+      if (pinned || r.status != Status::NumericalError) {
+        CHECK(r.status == Status::Optimal);
+        CHECK(r.objective <= optimum + std::max(tol, prm.mip_rel_gap * std::abs(optimum)));
+      } else {
+        std::printf("    (not pinned on this platform: a NUMERIC stop, not wrong if its bound is at most the optimum)\n");
+      }
+      CHECK(r.bound <= optimum + tol);
+    }
+  }
+  set_tmir_exact(-1);
+}
+
+// T-0430, the same fault: the presolve fuzz's scaled_near_parallel 4280002 #436 (rows r1 at 6.7e9 and its
+// near-parallel twin r2 at 3.8e10). A node's tableau c-MIR cut was violated at the optimum by 0.136, and the search
+// called the model INFEASIBLE in every mode. On, the answer is the optimum. Off is printed only. Pinned to macOS
+// arm64 as the test above: on Linux x86-64 (gcc, gcc with FMA, clang) no solve finishes, on or off, with or without
+// presolve (60 s each; the incumbent is the optimum), so elsewhere only on is run, to a node limit, and passes where
+// it is not wrong: OPTIMAL at the optimum, or stopped with a bound at most the optimum. INFEASIBLE never passes.
+TEST(cuts_tmir_exact_near_parallel436) {
+#if defined(__APPLE__) && defined(__aarch64__)
+  constexpr bool pinned = true;
+#else
+  constexpr bool pinned = false;
+#endif
+  const Model m = read_mps(regression_file("t0430_near_parallel436.mps"));
+  const double optimum = -104.94433382701584;  // SCIP in exact arithmetic
+  for (int mode = pinned ? 0 : 1; mode < 2; ++mode) {
+    set_tmir_exact(mode);
+    for (const bool presolve : {true, false}) {
+      SolverParams prm;
+      prm.verbosity = 0;
+      prm.threads = 1;
+      prm.presolve = presolve;
+      prm.deterministic = true;
+      prm.time_limit = 60.0;
+      prm.mem_limit_mb = milp_test::kTestMemLimitMb;
+      if (!pinned) prm.node_limit = 20000;
+      const SolveResult r = solve(m, prm);
+      std::printf("  MILP_TMIR_EXACT %d, presolve %d: %s, objective %.10g, bound %.10g (optimum %.10g)\n", mode,
+                  presolve ? 1 : 0, to_string(r.status), r.objective, r.bound, optimum);
+      if (mode == 0) continue;
+      const double tol = 1e-6 * std::max(1.0, std::abs(optimum));
+      const bool stopped = r.status == Status::NumericalError || r.status == Status::NodeLimit ||
+                           r.status == Status::TimeLimit;
+      if (pinned || !stopped) {
+        CHECK(r.status == Status::Optimal);
+        CHECK(r.objective <= optimum + std::max(tol, prm.mip_rel_gap * std::abs(optimum)));
+      } else {
+        std::printf("    (not pinned on this platform: stopped, not wrong if its bound is at most the optimum)\n");
+      }
+      CHECK(r.bound <= optimum + tol);
+    }
+  }
+  set_tmir_exact(-1);
 }

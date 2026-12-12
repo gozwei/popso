@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
+
+#include "milp/core/exact_sum.hpp"
 
 namespace milp {
 
@@ -29,6 +32,35 @@ double Model::objective_value(int k, const std::vector<double>& x) const {
   double v = o.offset;
   for (size_t t = 0; t < o.cols.size(); ++t) v += o.coefs[t] * x[static_cast<size_t>(o.cols[t])];
   return v;
+}
+
+double Model::exact_objective_value(int k, const std::vector<double>& x) const {
+  if (k > 0) {
+    const Objective& o = objectives[static_cast<size_t>(k - 1)];
+    ExactSum s(o.offset);
+    for (size_t t = 0; t < o.cols.size(); ++t) s.add_product(o.coefs[t], x[static_cast<size_t>(o.cols[t])]);
+    return s.value();
+  }
+  ExactSum s(obj_offset);
+  for (Index j = 0; j < num_cols(); ++j) s.add_product(obj[j], x[j]);
+  for (size_t t = 0; t < q_val.size(); ++t) {
+    const Index i = q_row[t], j = q_col[t];
+    s.add_product((i == j ? 0.5 : 1.0) * q_val[t], x[i], x[j]);
+  }
+  return s.value();
+}
+
+bool Model::exact_objective_report() {
+  const char* v = std::getenv("MILP_OBJ_EXACT");
+  return !v || std::atoi(v) > 0;
+}
+
+double Model::reported_objective(int k, const std::vector<double>& x, double v) const {
+  if (!exact_objective_report() || x.size() < static_cast<size_t>(num_cols())) return v;
+  const double e = exact_objective_value(k, x);
+  // Not finite: an infinite value or an overflow, whose error terms mean nothing. NaN keeps v as well.
+  if (!std::isfinite(e) || std::abs(e - v) <= 1e-12 * std::abs(e)) return v;
+  return e;
 }
 
 bool Model::has_quadratic() const {

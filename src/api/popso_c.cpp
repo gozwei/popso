@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "milp/core/model.hpp"
@@ -603,7 +604,8 @@ int popso_get_objective_value(const popso_model* m, int index, double* value) {
       fail(POPSO_ERROR_INVALID_ARGUMENT, "objective index " + std::to_string(index) + " out of range");
     check_solved(m);
     if (!m->result.has_solution) fail(POPSO_ERROR_NO_SOLUTION, "no feasible solution is known");
-    *value = m->model.objective_value(index, m->result.x);
+    const auto& x = m->result.x;
+    *value = m->model.reported_objective(index, x, m->model.objective_value(index, x));
   });
 }
 

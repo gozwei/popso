@@ -1,0 +1,118 @@
+NAME
+ROWS
+ N  OBJ
+ E  r0
+ E  r1
+ E  r2
+ G  r3
+ E  r4
+ G  r5
+ G  r6
+ E  link7
+ L  link8
+ L  link9
+COLUMNS
+    MARKER0  'MARKER'  'INTORG'
+    u0  OBJ  -3
+    u0  r1  3
+    u0  r6  -2.3864558663743556
+    u1  OBJ  -3
+    u1  r0  23.864558663743555
+    u1  r2  -33119.55958571359
+    u2  OBJ  1
+    u2  r5  2.3864558663743556
+    u2  r6  2.3864558663743556
+    w0  OBJ  -2
+    w0  r0  2.3864558663743556
+    w0  r1  1
+    w0  r4  2.3864558663743556
+    w0  r5  2.3864558663743556
+    w0  r6  -2.3864558663743556
+    w1  OBJ  1
+    w1  r1  1
+    w1  r2  -8279.889896428398
+    w2  OBJ  -3
+    w2  r2  -8279.889896428398
+    w2  r6  -2.3864558663743556
+    x0  OBJ  1
+    x0  r3  1
+    x0  r4  4.772911732748711
+    x0  link9  9979.80802302509
+    x1  OBJ  -4
+    x1  r3  1
+    x1  r4  2.3864558663743556
+    x2  OBJ  3
+    x2  r3  1
+    x3  OBJ  -3
+    x3  r3  1
+    x3  r4  -2.3864558663743556
+    x4  OBJ  3
+    x4  r3  1
+    x4  r4  -4.772911732748711
+    x5  OBJ  1
+    x5  r3  1
+    x5  r4  -7.159367599123067
+    x6  OBJ  2
+    x6  r3  1
+    x6  r4  -9.545823465497422
+    x7  OBJ  -1
+    x7  r3  1
+    x7  r4  -11.932279331871777
+    x7  link8  1.0367586281306869
+    x8  OBJ  4
+    x8  r3  1
+    x8  r4  -14.318735198246134
+    x8  link7  -2.059161803533611
+    x9  OBJ  3
+    x9  r3  1
+    x9  r4  -16.70519106462049
+    x10  r3  1
+    x10  r4  -19.091646930994845
+    x11  OBJ  4
+    x11  r3  1
+    x11  r4  -21.4781027973692
+    MARKER1  'MARKER'  'INTEND'
+    y  r6  -2.3864558663743556
+    y  link7  1.5788408073295215
+    y  link8  1
+    y  link9  46497.612161723555
+RHS
+    RHS  OBJ  -1047025246
+    RHS  r0  1999999909.314677
+    RHS  r1  208904954
+    RHS  r2  -62480049.15844869
+    RHS  r3  1
+    RHS  r4  1999999887.836574
+    RHS  r5  1999916650.642411
+    RHS  r6  -1499615320.0195315
+    RHS  link8  1.9999998990668968
+    RHS  link9  9979.811694225442
+RANGES
+    RNG  r5  38.18329381942749
+BOUNDS
+ LO BND  u0  -209719286
+ UP BND  u0  -209719283
+ LO BND  u1  -2
+ UP BND  u1  4
+ LO BND  u2  -34873
+ UP BND  u2  -34870
+ LO BND  w0  838062784
+ UP BND  w0  838062848
+ LO BND  w1  -3
+ UP BND  w1  40
+ LO BND  w2  7537
+ UP BND  w2  7557
+ BV BND  x0
+ BV BND  x1
+ BV BND  x2
+ BV BND  x3
+ BV BND  x4
+ BV BND  x5
+ BV BND  x6
+ BV BND  x7
+ BV BND  x8
+ BV BND  x9
+ BV BND  x10
+ BV BND  x11
+ UP BND  y  2
+ENDATA

@@ -68,9 +68,16 @@ struct SolverParams {
   // solve() (a stop requested by on_incumbent uses an internal flag), so params can be reused.
   std::atomic<bool>* interrupt = nullptr;
   // Called for each new incumbent, in the model's columns: its objective and the current dual
-  // bound (both in the model's sense). Calls are serialized and the objectives strictly improve;
-  // in deterministic mode they come at deterministic points of the search. Returning true asks the
-  // solve to stop (as an interrupt: Status::Interrupted). Not for quadratic objectives.
+  // bound (both in the model's sense). Every point handed out during the search is feasible for the
+  // model within the tolerances. Calls are serialized; each but the last has a strictly better objective
+  // than the one before. The last is the solution solve() returns, as it is (not checked again): usually
+  // the best so far, but the final check and cleanup can leave it slightly worse than the call before, or
+  // another point of the same objective. With several objectives all this holds for each stage.
+  // In deterministic mode the calls come at deterministic points of the search. Returning true asks the
+  // solve to stop; no call is made after that, so the solution then returned need not be the one of the
+  // last call. The status is Status::Interrupted, as for an interrupt, unless the solve was finished by
+  // then, as on the final call of a solved model (then its own, such as Status::Optimal). With several
+  // objectives no later stage is solved either. Not for quadratic objectives.
   std::function<bool(const std::vector<double>& x, double objective, double bound)> on_incumbent;
   // Record SolveResult::incumbent_trace (popso --profile). It only notes what the search reports
   // (no postsolve, no callback), so a deterministic search is the same with and without it.

@@ -55,6 +55,7 @@ class Prober {
     lift_dyadic_ = opt.lift_dyadic;
     exact_slack_ = opt.exact_slack;
     exact_lift_ = opt.exact_slack && opt.exact_slack_lift;
+    carry_bounds_ = opt.carry_bounds;
     if (exact_slack_) {
       back_.assign(p.num_cols(), Back{});
       back0_.assign(p.num_cols(), Back{});
@@ -1172,8 +1173,19 @@ class Prober {
       // An integer's rounding also allows the row's carry (ct / |a|): rounded past the point, its bound cuts it off
       // or empties the domain (sparsify 9204). A continuous bound stays exact, as in presolve's own propagation;
       // only its crossing test below allows the carry (a verdict).
+      // carry_bounds_ (ProbingOptions::carry_bounds; T-0370): a continuous bound allows the carry too. Exact, it
+      // assumes the row's sides hold at the point exactly, while they hold only within the carry: sparsify left
+      // 3.64e-10 y <= 0.0592053830, 8.5e-9 short of the activity at y's upper bound B = 1.6e8 (the round-off of a
+      // combination at 1e8, inside the row's carry 1.2e-6), and the probe x = 0 read it as y <= B - 23.2. Another
+      // row gave y >= B - 5.93, the crossing test allowed the carry, and y was fixed at B - 5.93: a third row then
+      // emptied the probe and fixed x = 1, while the optimum has x = 0, y = B (scaled_lift_round 2240003 #9445). With
+      // the carry, the row's bound is B + 3277: no bound. The value exact_slack keeps (give_back) and the
+      // equivalences read stays without it, as with the switch off: there it refused 194 of traininstance6's 203
+      // equivalences and 12695 of radiationm40-10-02's 20571 (most presolved rows carry a few ulp of rounding), and
+      // none of the four cases needs it.
+      const double carried = carry_bounds_ && !integer ? ct / std::abs(a) : 0.0;
       auto slack = [&](double side) {
-        return integer ? kFeasTol * mag + 1e-9 + ct / std::abs(a) : 1e-11 * (mag + std::abs(side / a));
+        return integer ? kFeasTol * mag + 1e-9 + ct / std::abs(a) : 1e-11 * (mag + std::abs(side / a)) + carried;
       };
       double nl = -kInf, nu = kInf;
       if (use_hi && rmin_ok && std::isfinite(rmin) && std::abs(rmin) < kBigBound) {
@@ -1288,6 +1300,7 @@ class Prober {
   // bound), the old values per trail entry, and the values of the x = 0 probe (with lb0_, ub0_).
   bool exact_slack_ = false;
   bool exact_lift_ = false;  // exact_slack with ProbingOptions::exact_slack_lift: the liftings use it too
+  bool carry_bounds_ = false;  // ProbingOptions::carry_bounds
   std::vector<Back> back_, back0_, trail_back_;
   RowSums sums_{};  // of the row process_row propagates (taken before its first change of a continuous bound)
   int touch_id_ = 0;
