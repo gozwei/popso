@@ -56,6 +56,10 @@ class Prober {
     exact_slack_ = opt.exact_slack;
     exact_lift_ = opt.exact_slack && opt.exact_slack_lift;
     carry_bounds_ = opt.carry_bounds;
+    if (carry_bounds_ && opt.round_tol) {
+      round_tol_ = *opt.round_tol;
+      carry_round_ = true;
+    }
     if (exact_slack_) {
       back_.assign(p.num_cols(), Back{});
       back0_.assign(p.num_cols(), Back{});
@@ -1183,7 +1187,14 @@ class Prober {
       // equivalences read stays without it, as with the switch off: there it refused 194 of traininstance6's 203
       // equivalences and 12695 of radiationm40-10-02's 20571 (most presolved rows carry a few ulp of rounding), and
       // none of the four cases needs it.
-      const double carried = carry_bounds_ && !integer ? ct / std::abs(a) : 0.0;
+      // carry_round_ (ProbingOptions::round_tol; T-0522): only the carry's rounding, not the feasibility tolerances
+      // it holds too. Substituting x1 through r0 put 0.125 row_tol(r0) = 2.5e-7 into r1, feas_tol's share among it,
+      // and r1 read x6 <= 7.2500010001 for 7.25; the reduced optimum sat on that bound, and r5, a dropped row 16
+      // times r1, missed by 4.0e-6 (sparsify 4235003 #4603, T-0423's flip). The rounding stays: a lift's (1.2e-7 at
+      // 2.7e8) is all that keeps 7.4e-11 x >= 3.0e-8, the round-off a sparsify step left of two rows that agree, from
+      // reading x >= 0.008 and cutting off the optimum (scaled_lift_round 4270009 #9856; the sides' recorded rounding
+      // alone, elb_ / eub_, does not hold the lift's: 0.743 for -8.07).
+      const double carried = carry_bounds_ && !integer ? (carry_round_ ? round_tol_[i] : ct) / std::abs(a) : 0.0;
       auto slack = [&](double side) {
         return integer ? kFeasTol * mag + 1e-9 + ct / std::abs(a) : 1e-11 * (mag + std::abs(side / a)) + carried;
       };
@@ -1301,6 +1312,10 @@ class Prober {
   bool exact_slack_ = false;
   bool exact_lift_ = false;  // exact_slack with ProbingOptions::exact_slack_lift: the liftings use it too
   bool carry_bounds_ = false;  // ProbingOptions::carry_bounds
+  // ProbingOptions::round_tol (with carry_bounds, given: carry_round_): a continuous bound's allowance per row,
+  // instead of row_tol_.
+  bool carry_round_ = false;
+  std::vector<double> round_tol_;
   std::vector<Back> back_, back0_, trail_back_;
   RowSums sums_{};  // of the row process_row propagates (taken before its first change of a continuous bound)
   int touch_id_ = 0;

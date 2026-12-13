@@ -14,9 +14,9 @@ std::atomic<int> g_prop_robust_override{-1};  // a test's (-1: the environment)
 }  // namespace
 
 bool prop_robust_enabled() {
-  static const bool env = [] {
+  static const bool env = [] {  // on by default since T-0490 (unset or empty: on; 0: off)
     const char* v = std::getenv("MILP_PROP_ROBUST");
-    return v && *v && std::atoi(v) != 0;
+    return !(v && *v) || std::atoi(v) != 0;
   }();
   const int o = g_prop_robust_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o != 0;

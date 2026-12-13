@@ -2,6 +2,294 @@
 
 ## Unreleased
 
+## v0.17.2 — 2026-12-13
+
+A release of correctness fixes, again for models with very large numbers (coefficients, bounds or objective
+constants of about 1e8 and more). It cures the wrong answers that v0.17.0 and v0.17.1 brought in at default
+settings, in a full solve, all seen on generated models of the randomized tests: INFEASIBLE for -8.99 (new in
+v0.17.1) and INFEASIBLE for 0.5 (new in v0.17.0), both from a proof of infeasibility that held only within the
+tolerance, after presolve had substituted variables out; -9.209 for -13.814 at 2 and 4 threads (new in v0.17.0;
+a Gomory cut from an inexact row); and INFEASIBLE for -6.4375 (new in v0.17.0, on macOS on Apple silicon;
+presolve's aggregation). It also cures older wrong answers at default settings: on macOS on Apple silicon,
+-3.17e-08 for -7 (since v0.7.1 at least; presolve's aggregation); three models whose optimum sparsification of
+nearly parallel constraints cut off, in some runs only (since v0.15.1); five small models whose linear program
+stopped short of its optimum after presolve (since v0.11.0 at least); ten models whose optimum presolve's
+probing lost after coefficient lifting (all five of them checked in older releases are answered wrong since
+v0.16.0); two more closed on a proof of infeasibility that held only within the tolerance (since v0.7.1 at
+least), and one answered 203.05 for 197.93 in deterministic mode; 17 generated models of the search's randomized
+tests, solved without presolve, whose optimum the search closed on rounding errors; and, with the Local MIP
+heuristic off and without presolve, a cut from a row with a variable without bounds (-3.822 for -6, since
+v0.16.0). The entries below give each with its numbers. Of a stored collection of 1041 generated models with very
+large numbers from the randomized tests, neither v0.17.1 nor this release answers any wrong (deterministic
+runs); one model that v0.17.1 answers now ends NUMERIC, through the propagation fix (`MILP_PROP_ROBUST`). On the
+MIPLIB 2017 benchmark set no run of either version answers wrong. Upgrading is recommended.
+
+**Cost.** On the 240 models of the MIPLIB 2017 benchmark set (three seeds, 120 s, 4 threads, a gap of 1e-6), the
+time against v0.17.1 is 1.007 [0.986, 1.024] (no significant difference), and 284 of 720 runs are solved against
+286, with no wrong answer: lost are neos-1171737, pg5_34 and supportcase33 on seed 3 and netdiversion and
+supportcase40 on seed 1, gained glass4 and neos-911970 on seed 2 and tbfp-network on seed 1. On a set of 63
+models of ordinary size (three seeds, 120 s, 4 threads) the time is 0.988 [0.940, 1.040], with 188 of 189 runs
+solved against 185. In deterministic runs of the 240 models (2 threads, 600 s), 151 take another search path, 94
+are solved by both versions (net12 is lost, snp-02-004-104 gained), none answers wrong, and the work is 0.991
+times as much [0.975, 1.006]. Slower by name: in those deterministic runs CMS750_4 takes 1.81 times the work,
+through the aggregation fix (`MILP_AGG_ROUND=1`; its timed runs took 0.74, 0.37 and 0.52 times as long), and
+neos-2987310-joes 1.61, roll3000 1.59, drayage-100-23 1.47, supportcase7 1.46 and unitcal_7 1.35 times; in the
+timed runs comp07-2idx takes 1.62 times as long (above 1.3 on every seed), neos-4738912-atrato 1.76,
+neos-1171737 1.66 and neos-960392 1.62. traininstance6 takes 0.83, 2.39 and 0.77 times as long on the three
+seeds, with 0.70 of the work in the deterministic run. `MILP_AGG_ROUND=0` gives the old aggregation, at the old
+risk of wrong answers.
+
+Constructed models with very large numbers and nearly parallel constraints finish about as often as with
+v0.17.1, but not the same ones. In the randomized tests on Linux x86-64 at a gap of 0, 261 models that v0.17.1
+answers now stop at the node limit (236) or end NUMERIC (25), and 274 that v0.17.1 left there (226 at the node
+limit, 48 NUMERIC) are now answered; none of them gets a wrong answer in either version. At default settings,
+with 60 s: of 30 models sampled from the 261, each of which v0.17.1 finishes in under a second, this release
+leaves 11 unfinished at 1 thread and 2 at 4 threads (it has found the optimum; the proven bound stays short of
+it); of 30 sampled from the 274, it finishes 20 at 1 thread and 16 at 4 threads that v0.17.1 does not, and none
+of either sample the other way. The losses come from the Gomory cut fix (`MILP_GMI_REAGG=3`): of the lost sampled
+models, the 8 that stop the same way on macOS (1 thread) finish with `MILP_GMI_REAGG=0` as with v0.17.1,
+and none of them with the propagation fix, the ratio-test fix or the mixed-integer rounding fix turned off; in
+the randomized tests the propagation fix's own cost (see the known issues) is part of the 261, not measured
+apart. A step that gives most of them back (`MILP_LATTICE_PAIR`) is merged after this release, off by default.
+
+**Known issues**, all on models with very large numbers unless said otherwise:
+- Constructed models with nearly parallel constraints: some that v0.17.1 finishes no longer do, and the reverse
+  (the paragraph above).
+- An unbounded generated model is answered OPTIMAL in deterministic mode (UNBOUNDED in the default mode), and its
+  linear program alone is called optimal in every mode: a variable without a bound on its improving side has a
+  reduced cost (8.5e-8) that hides inside the dual tolerance (every release since v0.7.1).
+- With `MILP_FARKAS_TOL_MODEL` set to 0 or 1 (not the default), a generated model answers 3 for the optimum 6:
+  probing leaves a bound looser by a share of the 1e-6 tolerance, and a coefficient lift and sparsification then
+  leave a constraint of rounding error alone that cuts off the optimum by 6.8e-13. It is right at default settings;
+  `MILP_PROBE_CARRY=0` or `MILP_PROBE_CARRY_ROUND=1` avoids it.
+- In a run with more than one thread, the Local MIP heuristic's helper can hand over a point that misses a
+  constraint by 1.5e-6 after the root has proved the optimum; inside the randomized tests the solve of one
+  generated model's presolved model kept it (since v0.17.0); the full solve answers right.
+  `MILP_INC_BELOW_BOUND=1` (off by default) avoids it.
+- **The simplex method's range repair can accept a basis that is not optimal**, after presolve: a generated model
+  of the scaled fuzz tests answers -7.3479 for -7.3748 at default settings (since v0.10.2 at least); with
+  `--no-presolve` it is answered right. The bound that the repair misses is a constraint's infinite side, which the
+  ratio-test fix below (`MILP_LP_RATIO_RANGE`) does not measure; it has no cure yet.
+- With `--no-presolve`, a generated model with nearly parallel constraints answers 244.699 for the optimum 249.700
+  (since v0.11.0 at least; right with presolve): the solution's rounded point misses a constraint with terms above
+  3e10 by 2.8e-5, which the rounding allowance for terms of that size accepts.
+- **A single-threaded solve can run to its time limit on models with nearly parallel constraints**, through the
+  propagation fix below (`MILP_PROP_ROBUST`): its allowance for rounding keeps nodes open that cannot hold a solution
+  in exact arithmetic, and their linear programs end without a verified proof. One generated model that v0.17.0
+  solves in 44 nodes (0.16 s) runs 159,000 nodes in 20 s and stops at the limit. In the randomized tests on Linux
+  x86-64 at a gap of 0, against the program without that fix, 32 models that were answered stop at the node limit
+  and 13 end NUMERIC, where 27 and 18 others are now answered. `MILP_PROP_ROBUST=0` answers all 45 again, but
+  also brings back the wrong answers the fix cures.
+- With the Local MIP heuristic off (`MILP_LMIP=0`) and `--no-presolve`, three generated models answer -4 for -9, -2
+  for -6 and -7.8038 for -11.0000005 (since v0.7.1 at least; right at default settings): a node's linear program is
+  closed on a proof of infeasibility that holds only within the tolerance. `MILP_FARKAS_TOL_VERIFY=1` cures the first
+  two, and with `MILP_FARKAS_FREE_TOL=1` the third (both off by default, below).
+- v0.17.1's other known issues stay, except where an entry below closes one: a single-threaded solve that runs to
+  its time limit without finding any solution, a model whose optimum meets a constraint only within the tolerance,
+  the cut tolerance's costs (neos-3402294-bobin is still not solved in 120 s at a gap of 1e-6), an answer that
+  misses the optimum by an amount at the tolerance's scale (-0.1383747 for -0.1383594 on one generated model; the
+  other that v0.17.1 named, -1.67e-6 for -3.21e-5, is answered right now), a right answer whose reported
+  bound is lowered below it (-0.1091026 for -0.1090008), NUMERIC endings, the LP's range of a variable bounded only
+  by several constraints, nonconvex quadratic models without bounds, and answers that differ between platforms.
+  The model that answered -0.0056 for 0 with `--no-presolve` now answers within 2.2e-6 on macOS on Apple silicon
+  (Linux x86-64 not re-checked).
+
+**Changes in this release:**
+
+- **Fixed: presolve's probing could lose the optimum of a model with very large numbers** (values of about 1e8 and
+  more; default settings; `MILP_PROBE_CARRY=0` restores the old behaviour). Coefficient lifting and sparsification
+  can leave a constraint tighter than its exact form by their rounding. Probing read such a constraint as an exact
+  bound on a continuous variable, and could then fix an integer variable against the optimum. It now allows for the
+  rounding recorded for the constraint. Ten generated models of the scaled fuzz tests returned a worse solution as
+  optimal, among them 3.94 for -2.74, 42.7 for -25.7, 53.6 for 0.95 and 5.56 for -24.9 (of five checked in older
+  releases, all are answered wrong since v0.16.0, and v0.10.0, v0.11.0 and v0.15.0 answer four of them INFEASIBLE).
+  This closes the known issue of v0.17.1 and v0.17.0 about probing after coefficient lifting and sparsification. On
+  rare constructed models the solver now discards its presolve and solves the model again without it (none of 240
+  MIPLIB models). The cost: of the 240 models of the MIPLIB 2017 benchmark set, 47 presolve differently; in deterministic runs 96 are solved
+  instead of 93, none answers wrong, and the work is 0.987 times as much [0.974, 0.999]; over six seeds (120 s, 4
+  threads) the time is 1.0006 times as long [0.9962, 1.0049], and 549 of 990 runs are solved instead of 553 (the
+  four all pg5_34, within the spread of two identical programs); rocI-4-11 takes 0.81 times as long.
+
+- **Fixed: presolve's sparsification could cut off the optimum of a model with very large numbers, in some runs
+  only** (default settings since v0.15.1; `MILP_SPARSIFY_PARALLEL=0` restores the old behaviour). Combining two
+  nearly parallel constraints could leave a new constraint that was only their rounding error, with coefficients of
+  about 1e-10; the LP's scaling read it as a real bound. Sparsification no longer makes such a combination. Three
+  generated models answered 0.7431 for -8.0717, 10.318 for 6.362 and 58.745 for 33.918 whenever the Local MIP
+  heuristic did not find the optimum first (always with `MILP_LMIP=0`). With more than one thread the helper thread
+  usually found it first, so the answer could differ between runs of the same model. Of 240 MIPLIB models, eleven
+  meet such a combination in some presolve of the solve (sub-MIPs included); in deterministic runs none of them is
+  solved or lost because of it.
+
+- **Fixed (macOS on Apple silicon builds, since v0.7.1 at least): presolve could lose the optimum of a model with
+  very large numbers** (default settings; `MILP_AGG_ROUND=0` restores the old behaviour). When presolve eliminates a
+  continuous variable through an equation, it carries that variable's bound over to the other variable in the
+  equation. Where the terms of that bound nearly cancel, the bound came out a few rounding units tighter than the
+  exact one (Apple silicon computes it with a fused multiply-add; Linux and Windows on x86-64 round it differently
+  and gave the right answer), and probing then cut off the optimum. Presolve now widens such a bound by its
+  rounding. One generated model of the randomized tests answered -3.17e-08 for the optimum -7 at default settings;
+  it now answers -7. Another answered INFEASIBLE for the optimum -6.4375 (since v0.17.0; v0.7.1, v0.15.0, v0.16.0
+  and v0.16.1 answer it right); it is answered right now, and INFEASIBLE again with `MILP_AGG_ROUND=0`. Of 240
+  MIPLIB models, 9 presolve slightly differently, and 34 meet such a bound in some presolve of the solve (sub-MIPs
+  included); in deterministic runs none of them answers wrong. The cost: in those deterministic runs (2 threads,
+  600 s) 23 models take another search path and the 17 solved among the compared models stay solved; the work
+  over the 23 is 1.068 times as much, over the seven solved among them 1.249, and CMS750_4, a model solved in
+  seconds, takes 4.0 times the work (5.8e9 to 23.4e9); rd-rplusc-21 ends at the work limit without a solution,
+  where it had one.
+
+- **Fixed: a linear program could be called infeasible although it had a solution, when a variable without a bound
+  had a tiny entry in the infeasibility proof** (default settings; `MILP_FARKAS_STRICT=0` restores the old
+  behaviour). The proof was checked with such a variable near its current value; a solution with the variable much
+  further away was missed. The check now refuses such a proof and the simplex method lets the variable move; where
+  no proof is found, the node is branched on instead of closed. A proof refused this way is evaluated once more
+  without rounding errors and accepted if it then holds by more than the feasibility tolerance can explain
+  (`MILP_FARKAS_RECHECK=0` turns that off). Seen on generated models of the scaled fuzz tests with values of about
+  1e9: in deterministic mode on one thread one answered 203.05 for the optimum 197.93 (v0.17.0 and v0.17.1 too), and
+  another was answered INFEASIBLE in some runs at 1 thread. This closes the known issue of v0.17.1 about a proof of
+  infeasibility accepted although it holds only within the tolerance. The cost: in deterministic runs of all 240
+  models of the MIPLIB 2017 benchmark set, 18 take another search path, the same 94 are solved and none answers
+  wrong; the work over the 18 is 1.015 times as much (over all 240, 1.001; swath1, the slowest of the three solved
+  among them, 1.024). No timed comparison was made.
+
+- **Fixed: a linear program could be called infeasible although it had a point within the feasibility tolerance of
+  the model's own constraints, on models with very large numbers** (default settings; `MILP_FARKAS_TOL_MODEL=0`
+  restores the old behaviour). The simplex method scales the constraints and took the tolerance on the scaled ones:
+  on a constraint scaled up by 8 to 2048, a fraction of the model's 1e-6. A proof of infeasibility that holds only
+  within the tolerance was re-solved with the bounds widened by that smaller tolerance, and the program closed when no
+  point turned up; a proof beyond it was accepted at once. With it the node that held the optimum was closed. Such a
+  proof is now measured against the model's own tolerance as well, and the program re-solved with its bounds widened
+  by that; a point within the model's tolerance keeps it open. Four generated models of the scaled fuzz tests were
+  answered wrong at default settings: INFEASIBLE for -8.99 (since v0.17.1; sparsify 1430006 #3706), INFEASIBLE for 0.5
+  (since v0.17.0; sparsify 5640002 #4462), 0.5 for 0 and INFEASIBLE for 5 (since v0.7.1 at least; substitution 5610001
+  #4735 and 5620002 #9779); a linear program with two variables and points only within 1e-6 of its constraints was
+  answered INFEASIBLE. All five are answered right now. On a few generated models whose points lie only within the
+  tolerance, a solve now runs to its node limit where it answered INFEASIBLE before; more of them are solved where
+  they ended NUMERIC before. The cost: in deterministic runs of all 240 models of the MIPLIB 2017 benchmark set, 18
+  take another search path and 94 are solved, as before; on those 18 (six seeds, 120 s, 4 threads) the time is 1.017
+  times as long [0.993, 1.054] (traininstance6 is the slowest, 1.19 times as long over 18 seeds [0.98, 1.45]).
+
+- **Models with very large numbers and nearly parallel constraints finish more often** (default settings;
+  `MILP_LP_SAFE_EXACT=2`, `MILP_RAY_INT_TOL=0` and `MILP_CONF_GLOBAL_EMPTY=0` each restore v0.17.1's behaviour of
+  their part). A proof that a node's linear program is infeasible (a Farkas ray) is now also evaluated without
+  rounding errors (`MILP_LP_SAFE_EXACT=1`), with the tolerance of the integer variables allowed for in it
+  (`MILP_RAY_INT_TOL=1`). v0.17.1 left this off because such proofs could close nodes that hold a feasible point
+  whose integer variables are fractional by about 1e-8; those proofs are now refused. And a conflict learned in the
+  search that no point within the global bounds can meet now ends the search, with the best solution found as the
+  optimum (`MILP_CONF_GLOBAL_EMPTY=1`), where the search used to run on to its limit. Measured on this change alone,
+  before the propagation fix below (`MILP_PROP_ROBUST`) and the tolerance fix above (`MILP_FARKAS_TOL_MODEL`): in the
+  randomized tests on Linux x86-64 at a gap of 0, 859 models that v0.17.0 left at the node limit got their answer
+  (v0.17.1: 834), and 62 that it answered stopped at the limit (v0.17.1: 63; 11 more ended NUMERIC, as in v0.17.1);
+  none of them got a wrong answer. The two later fixes move these counts by a few tens either way, without a wrong
+  answer: the propagation fix leaves 32 answered models at the limit and 13 NUMERIC and answers 27 and 18 others; the
+  tolerance fix loses 5 and gains 25. At default settings of this release, with 60 s: of the 30 models sampled from
+  v0.17.1's 63, two stay unfinished that v0.17.0 finishes, both at 1 thread only (v0.17.1: 2; one of them is the
+  propagation fix's known issue above); of the 30 sampled from the 834, v0.17.0 finishes 19 at 1 thread and 24 at 4
+  threads, v0.17.1 29 and 29, this release 30 and 30. This closes v0.17.1's known issue about models
+  whose optimal solution is found at once but not proven (the solve ran to its time limit with the gap open), and
+  removes the reason `MILP_LP_SAFE_EXACT=1` was not the default. The known issue of a single-threaded solve that runs
+  to its time limit without finding any solution stays, and so does the one of a model whose optimum meets a
+  constraint only within the tolerance. On the 240 models of the MIPLIB 2017 benchmark set, in deterministic runs,
+  30 take another search path, the same 94 are solved, none answers wrong, and the work over the 30 is 0.998; the six
+  solved models among them take 0.93 times as long (six seeds, 120 s, 4 threads; 90% interval 0.88-0.98), none
+  slower than 1.03.
+
+- **Fixed: the search could close the node that holds the optimum on rounding errors, on models with very large
+  numbers** (default settings; `MILP_SAFE_OBJINT=0` and `MILP_PROP_ROBUST=0` restore the old behaviour of each
+  part). A solution one step worse than the optimum was returned as optimal. Two causes:
+  - when the objective takes only integer values, a node is closed once its bound is within 1e-6 of the next
+    better integer, but the bound, taken from the linear program, was trusted up to 1e-6 of its own value: at -10
+    an error of 1.3e-6 closed the root over the optimum (`MILP_SAFE_OBJINT`: the linear program's bound is now
+    trusted only within a tenth of that margin);
+  - propagation computed what a constraint leaves for a variable as the difference of huge terms (4.5e13 - 4.5e13),
+    whose rounding error made the variable's bounds cross and closed the node (`MILP_PROP_ROBUST`: the propagators
+    allow for the rounding of their sums).
+  Seen on 17 generated models of the search's randomized tests, solved without presolve (some only with the local
+  search off, `MILP_LMIP=0`): -9 for -10, -3 for -6, -4 for -5, -15 for -16 and others; v0.17.0 gives the same answers on
+  six of them. On generated models with nearly parallel constraints a solve can now stop at its limit or end NUMERIC
+  where it found the optimum before, and the reverse on others (the numbers are under the known issues above).
+  The cost: on 63 models of the MIPLIB 2017 benchmark set (nine seeds, 120 s, 4 threads) the time is 1.013 times
+  as long [0.992, 1.033], and 548 of 567 runs are solved instead of 546 (neos-911970 is the slowest, 1.7 times as
+  long). In deterministic runs of all 240 models, 133 take another search path and 93 are solved instead of 92.
+
+- **Fixed: a Gomory cut could cut off the optimum of a model with very large numbers** (default settings since
+  v0.17.0; `MILP_GMI_REAGG=0` restores the old behaviour, `MILP_GMI_REAGG=1` builds every Gomory cut from the
+  recomputed row). The cut is built from a row of the simplex tableau, and where the row's entries come from
+  cancelling large terms they can be inexact by far more than the cut's safety margin covers. Each Gomory cut is
+  now checked against the row recomputed from its multipliers without rounding error, and built from that row where
+  the two differ by more than the margin. A generated model with nearly parallel constraints and terms of about
+  3.5e13 answered -9.209 for the optimum -13.814 at 2 and 4 threads (at 1 thread the solve ran to its time limit);
+  it is answered right at 1, 2 and 4 threads now. Such a cut has been possible since v0.11.0; the wrong answer shows
+  since v0.17.0, whose refined LP solutions make the wrong point findable. This closes the known issue of v0.17.0
+  and v0.17.1 about Gomory cuts. The cost falls on generated models with nearly parallel constraints, where the
+  cuts from the recomputed rows are as tight but a solve can reach its node limit before it finds any solution: in
+  the randomized tests on Linux x86-64 at a gap of 0, 207 models that were answered now stop at the node limit (195)
+  or end NUMERIC (12), and 95 others are now answered, none wrong; against v0.17.1 this release answers 13 more of
+  those tests in all, and 24 fewer of the models with nearly parallel constraints. The 60 models sampled in the
+  entry above finish as before. In deterministic runs of all 240 models of the MIPLIB 2017 benchmark set, 68 build
+  a cut from a recomputed row, the same 94 are solved and none answers wrong; over 102 models (three seeds, 120 s,
+  4 threads) the time is 0.998 times as long [0.970, 1.023].
+
+- **Fixed: a linear program could stop at a point that is not optimal when a variable unbounded on one side had a
+  reduced cost of the wrong sign within the tolerance** (default settings; `MILP_LP_RATIO_RANGE=0` restores the old
+  behaviour). Each optimal solve is checked against the bound its duals prove, and a repair moves the variables
+  that the check finds too far from it. Where no constraint bounds such a variable on its open side, the check
+  counted the distance it can still move as 1, though only the simplex ratio test limits it, by up to millions on
+  the models seen; the small reduced cost times that distance was a real loss of objective, and the repair stayed
+  silent. The distance is now measured by the ratio test (one solve with the basis per such column, at most 16 per
+  check). Five small generated models of the scaled fuzz tests (one to five constraints) were answered after
+  presolve with a worse solution reported as optimal: 460.16 for 21.12, -3.4036 for -3.4107, -1.67e-6 for
+  -3.23e-5, 4.48e-8 for -5.79e-6 and -1.50e-7 for -1.34e-5 (every release since v0.11.0 at least; right with
+  `--no-presolve`). All five are answered right now, on macOS on Apple silicon and on x86-64. Of the six models
+  of the range-repair known issue this closes five; the sixth stays (the known issues above). The cost: in
+  deterministic runs of all 240 models of the MIPLIB 2017 benchmark set (2 threads, 600 s), the distance is
+  measured on 8 and the repair moves a solution on one (supportcase42); one (sct2) takes another search path, and
+  the others the same nodes and LP iterations; the same 94 are solved and none answers wrong. The work over the
+  12 models where the check runs is 0.997 times as much (supportcase42 0.966, sct2 0.9993, the others within
+  1.00002). No timed comparison was made.
+
+- **Fixed: a mixed-integer rounding cut could cut off the optimum when a variable without bounds had a tiny entry in
+  its row of the simplex tableau** (default settings; `MILP_TMIR_KEEPFREE=0` restores the old behaviour). The cut
+  is built from a tableau row with its tiny entries left out, which is safe where the entry times the variable's
+  value is negligible. A variable without bounds that is not in the basis has the value 0 there, so its entry was
+  always left out, however far the variable can move in other solutions. Such entries are now kept. With the Local
+  MIP heuristic off (`MILP_LMIP=0`) and `--no-presolve`, a generated model answered -3.822 for -6 (since v0.16.0;
+  v0.15.0 ended NUMERIC): an entry of -6.9e-14 on a variable at 9.67e8 in the optimum was left out. It is answered
+  right now, on macOS on Apple silicon and on x86-64. The cost:
+  in deterministic runs of all 240 models of the MIPLIB 2017 benchmark set (2 threads, 600 s), such an entry occurs
+  in one model (supportcase42, in 2550 rows, none of which gives a cut there); it takes the same search path with
+  1.00003 times the work, the others are unchanged, the same 94 are solved and none answers wrong. No timed
+  comparison was made.
+
+- **Faster on most x86-64 Linux processors: the Linux wheel carries an x86-64-v3 copy of the command and of the
+  library** (`MILP_X86_V3=0` keeps the baseline code). On a processor with x86-64-v3 (AVX2, BMI1/2, LZCNT, MOVBE:
+  Intel since Haswell, AMD since Zen), `popso` runs the copy and the Python package loads it; `popso --version` then
+  ends in "(x86-64-v3)". The search is the same: on the 144 models of the fast screen set over seeds 1 to 3, the
+  status, objective, nodes, LP iterations and work are identical in all 432 runs at 1 and at 4 threads, and the time
+  is 0.963 times as long at 1 thread and 0.961 at 4 threads (90% intervals 0.958-0.968 and 0.956-0.965; the slowest
+  models 1.02 to 1.07 times as long, with the same counts). Other processors run the baseline code, as before. The
+  copies double the wheel's size: from 5.4 MB to about 10.7 MB (installed, from 10 MB to 21 MB). A build from source
+  gets the copies with `-DPOPSO_X86_V3=ON` (gcc 12 or later, x86-64 Linux).
+
+- Opt-in switch, off by default: `MILP_PROBE_CARRY_ROUND=1` lets probing allow only the rounding a constraint
+  carries when it bounds a continuous variable, not the share of the 1e-6 feasibility tolerance that presolve's
+  substitutions and sparsification also carry into it. On the rare constructed models where the probing fix above
+  (`MILP_PROBE_CARRY`) makes the solver discard its presolve, the presolved solution then meets the original
+  constraints and is kept. The answers are the same; the default presolve is unchanged.
+- Opt-in switch, off by default: `MILP_FARKAS_TOL_VERIFY=1` keeps a node's linear program open when its proof of
+  infeasibility holds only within the feasibility tolerance and the re-solve with the bounds widened by that
+  tolerance ends with a proof that does not check. Such a program was closed anyway, and with it the node that
+  held the optimum, a point feasible within the tolerance through a variable without bounds whose tiny coefficient
+  the simplex method could not pivot on. Two generated models with very large numbers answered -4 for -9 and -2 for
+  -6 when the Local MIP heuristic did not find the optimum first (`MILP_LMIP=0`, without presolve, since v0.7.1 at
+  least; right at default settings). With the switch they are answered right.
+- Opt-in switch, off by default: `MILP_FARKAS_FREE_TOL=1` makes a linear program's proof of infeasibility allow
+  for the feasibility tolerance at a variable without bounds. The proof bounded such a variable by what a constraint
+  implies for it, from the constraint's exact side; a constraint whose coefficient on the variable is tiny lets the
+  variable move very far within the tolerance (5.5e-18: by 1.8e8 for a tolerance of 1e-9). The bound now comes from
+  the side widened by the constraint's tolerance. Also, the proof no longer drops such a variable's tiny but
+  certain reduced cost (3.5e-14, its error bound 3e-29) as rounding noise. A generated model with very large
+  numbers answered -7.8038 for -11.0000005 (`MILP_LMIP=0`, without presolve, since v0.7.1 at least; right at
+  default settings); with this switch and `MILP_FARKAS_TOL_VERIFY=1` it is answered right.
+
 ## v0.17.1 — 2026-12-11
 
 A release of correctness fixes, again mostly for models with very large numbers (coefficients, bounds or

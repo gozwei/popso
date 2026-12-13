@@ -28,6 +28,7 @@ struct CutLoopStats {
   double initial_lp_time = 0.0;  // the loop's first LP solve
   double sep_time = 0.0;         // all separators, wall-clock seconds
   long long global_fixed = 0;  // columns fixed by CutLoopOptions::fix_fn
+  SepaCounts sepa;             // the separators' counts (Separator::add_counts)
 };
 
 // `lp` holds the problem `p` (possibly with rows appended beyond p's rows).

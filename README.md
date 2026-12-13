@@ -45,7 +45,16 @@ brew install gozwei/popso/popso      # the popso command, the C library and pops
 
 The pip wheels cover Linux (x86_64), macOS 11+ (Apple silicon and Intel) and Windows (x86_64); on
 other platforms pip builds from source, which needs CMake and a C++20 compiler. The Homebrew formula
-builds the release from source. Then:
+builds the release from source.
+
+The Linux x86_64 wheel carries a second copy of the `popso` command and of the library, compiled for
+x86-64-v3 (AVX2, BMI1/2, LZCNT, MOVBE: Intel processors since Haswell, AMD since Zen). On a processor
+that has it, `popso` runs that copy and the Python package loads it, about 4% faster with the same
+results and the same search; `popso --version` then ends in "(x86-64-v3)". Other processors run the
+baseline x86-64 code. `MILP_X86_V3=0` in the environment keeps the baseline code on any processor. A
+build from source gets the copies with `-DPOPSO_X86_V3=ON` (gcc 12 or later, x86-64 Linux).
+
+Then:
 
 ```sh
 popso model.mps --time-limit 60      # MPS, LP or CBF files, plain or gzipped

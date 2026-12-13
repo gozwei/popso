@@ -1455,9 +1455,10 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // every 16384 (with either setting of fix_side_exact and the steps mixed above).
   static const int irow_env = [] { const char* v = std::getenv("MILP_IMPLINT_ROWDIST"); return v ? std::atoi(v) != 0 : -1; }();
   opt.implied_int_row_dist = irow_env >= 0 ? irow_env != 0 : (it / 8192) % 2 == 1;
-  // Probing's continuous bounds read with their rows' carry (T-0370, opt-in): MILP_PROBE_CARRY=0 / 1 sets it in every
-  // case; else on where an odd number of the four above (side_exact .. implied_int_row_dist, bits 1024..8192) are on:
-  // about half the cases below 12000 (a next bit, 16384, would not be reached), with either setting of each of them.
+  // Probing's continuous bounds read with their rows' carry (T-0370; the default since T-0423, the mix keeps both
+  // settings): MILP_PROBE_CARRY=0 / 1 sets it in every case; else on where an odd number of the four above (side_exact
+  // .. implied_int_row_dist, bits 1024..8192) are on: about half the cases below 12000 (a next bit, 16384, would not
+  // be reached), with either setting of each of them.
   static const int probecarry_env = [] { const char* v = std::getenv("MILP_PROBE_CARRY"); return v ? std::atoi(v) != 0 : -1; }();
   opt.probe_carry = probecarry_env >= 0 ? probecarry_env != 0 : ((it / 1024) ^ (it / 2048) ^ (it / 4096) ^ (it / 8192)) % 2 == 1;
   // A forcing row whose slack another row would pay for is not forced (T-0371; 2 is the default since T-0437, the mix
@@ -1472,6 +1473,28 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // either setting of subst_drop_cap, parallel_cross, fix_side_exact and the steps mixed above).
   static const int srecord_env = [] { const char* v = std::getenv("MILP_SIDE_RECORD"); return v ? std::atoi(v) & 3 : -1; }();
   opt.side_record = srecord_env >= 0 ? srecord_env : ((it / 16) ^ (it / 256) ^ (it / 4096)) % 2 == 1 ? 3 : 0;
+  // A side widened by its recorded rounding before propagation makes it a continuous column's bound (T-0520, opt-in):
+  // MILP_PROP_SIDE_CARRY=0 / 1 sets it in every case; else on where an odd number of bits 64, 512 and 8192 are set
+  // (about half the cases, with either setting of singleton_carry, group_tol, side_exact and the steps mixed above).
+  static const int pside_env = [] { const char* v = std::getenv("MILP_PROP_SIDE_CARRY"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.prop_side_carry = pside_env >= 0 ? pside_env != 0 : ((it / 64) ^ (it / 512) ^ (it / 8192)) % 2 == 1;
+  // No sparsify combination that leaves only the round-off of two near-parallel rows (T-0540; the default since
+  // T-0552): MILP_SPARSIFY_PARALLEL=0 / 1 sets it in every case; else on where an odd number of bits 4, 32 and 2048
+  // are set (about half the cases, with either setting of sparsify_protect, carry_gain, parallel_carry and the steps
+  // mixed above; off is the retired default, tools/fuzz_compare.py's RETIRED).
+  static const int spar_env = [] { const char* v = std::getenv("MILP_SPARSIFY_PARALLEL"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.sparsify_parallel = spar_env >= 0 ? spar_env != 0 : ((it / 4) ^ (it / 32) ^ (it / 2048)) % 2 == 1;
+  // An aggregation's continuous bounds widened by their rounding (T-0537, default since T-0549): MILP_AGG_ROUND=0 / 1
+  // sets it in every case; else on where an odd number of bits 4, 128 and 2048 are set (about half the cases, with either setting
+  // of agg_pivot, lift_carry, parallel_carry and the steps mixed above).
+  static const int aground_env = [] { const char* v = std::getenv("MILP_AGG_ROUND"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.agg_round = aground_env >= 0 ? aground_env != 0 : ((it / 4) ^ (it / 128) ^ (it / 2048)) % 2 == 1;
+  // Probing's continuous bounds allow only the rounding of the row's carry, with probe_carry (T-0522, opt-in):
+  // MILP_PROBE_CARRY_ROUND=0 / 1 sets it in every case; else on where an odd number of bits 8, 32 and 4096 are set
+  // (about half the cases, with either setting of probe_carry, sparsify_tol, carry_gain, fix_side_exact,
+  // sparsify_parallel, agg_round and the steps mixed above).
+  static const int pround_env = [] { const char* v = std::getenv("MILP_PROBE_CARRY_ROUND"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.probe_carry_round = pround_env >= 0 ? pround_env != 0 : ((it / 8) ^ (it / 32) ^ (it / 4096)) % 2 == 1;
   return opt;
 }
 
@@ -1497,13 +1520,16 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_DOMCOL_RESUME", [](PresolveOptions& o) { o.dominated_resume = true, o.dominated_resume_work = 10; }},
     {"MILP_PROBE_EXACT_SLACK", [](PresolveOptions& o) { o.probe_exact_slack = 0; }},
     {"MILP_PROBE_EXACT_SLACK", [](PresolveOptions& o) { o.probe_exact_slack = 1; }},
-    {"MILP_PROBE_CARRY", [](PresolveOptions& o) { o.probe_carry = true; }},
+    {"MILP_PROBE_CARRY", [](PresolveOptions& o) { o.probe_carry = false; }},
+    {"MILP_PROBE_CARRY_ROUND", [](PresolveOptions& o) { o.probe_carry_round = true; }},
     {"MILP_DUALBD_ROWEPS", [](PresolveOptions& o) { o.dual_bound_row_eps = false; }},
     {"MILP_REDUNDANT_ABS", [](PresolveOptions& o) { o.redundant_abs = true; }},
     {"MILP_IMPLIED_ABS", [](PresolveOptions& o) { o.implied_abs = true; }},
     {"MILP_AGG_PIVOT", [](PresolveOptions& o) { o.agg_pivot = false; }},
     {"MILP_AGG_PIVOT", [](PresolveOptions& o) { o.agg_pivot_bound = true; }},
+    {"MILP_AGG_ROUND", [](PresolveOptions& o) { o.agg_round = false; }},
     {"MILP_SPARSIFY_TOL", [](PresolveOptions& o) { o.sparsify_tol = false; }},
+    {"MILP_SPARSIFY_PARALLEL", [](PresolveOptions& o) { o.sparsify_parallel = false; }},
     {"MILP_SINGLETON_CARRY", [](PresolveOptions& o) { o.singleton_carry = false; }},
     {"MILP_SUBST_DROP_CAP", [](PresolveOptions& o) { o.subst_drop_cap = false; }},
     {"MILP_PRESOLVE_CARRY_GAIN", [](PresolveOptions& o) { o.carry_gain = false; }},
@@ -1512,6 +1538,7 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_SIDE_EXACT", [](PresolveOptions& o) { o.side_exact = true; }},
     {"MILP_PARALLEL_CARRY", [](PresolveOptions& o) { o.parallel_carry = false; }},
     {"MILP_FIX_SIDE_EXACT", [](PresolveOptions& o) { o.fix_side_exact = false; }},
+    {"MILP_PROP_SIDE_CARRY", [](PresolveOptions& o) { o.prop_side_carry = true; }},
     {"MILP_SIDE_RECORD", [](PresolveOptions& o) { o.side_record = 0; }},
     {"MILP_IMPLINT_ROWDIST", [](PresolveOptions& o) { o.implied_int_row_dist = false; }},
     {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 0; }},
@@ -1548,6 +1575,88 @@ PresolveOptions fuzz_case_options(int it, int sparsify = -1, const PresolveOptio
 void count_shipped(const PresolveOptions& opt) {
   ++g_alone_cases;
   g_alone_shipped += opt == PresolveOptions::from_env();
+}
+
+// The fields that fuzz_options and kSingleSwitches set, by the variable that sets each one alone (its field's name
+// where it has none, or shares it): the options line of a failing case names those that differ from the shipped
+// options (T-0535; presolve_fuzz_options_named checks that the list covers every field the mix changes).
+struct NamedField {
+  const char* name;
+  double (*get)(const PresolveOptions&);
+  void (*copy)(PresolveOptions&, const PresolveOptions&);
+};
+
+#define POPSO_NAMED_FIELD(name, f)                                                      \
+  NamedField {                                                                          \
+    name, [](const PresolveOptions& o) { return static_cast<double>(o.f); },            \
+        [](PresolveOptions& d, const PresolveOptions& s) { d.f = s.f; }                 \
+  }
+const NamedField kNamedFields[] = {
+    POPSO_NAMED_FIELD("substitution_bounded", substitution_bounded),
+    POPSO_NAMED_FIELD("probing_cliques", probing_cliques),
+    POPSO_NAMED_FIELD("sparsify", sparsify),
+    POPSO_NAMED_FIELD("sparsify_protect", sparsify_protect),
+    POPSO_NAMED_FIELD("magnitude_shift", magnitude_shift),
+    POPSO_NAMED_FIELD("MILP_INT_DIV", int_divisors),
+    POPSO_NAMED_FIELD("MILP_KEEP_MEMBERS", keep_members),
+    POPSO_NAMED_FIELD("MILP_LIFT_LIVE", lift_live),
+    POPSO_NAMED_FIELD("MILP_LIFT_DYADIC", lift_dyadic),
+    POPSO_NAMED_FIELD("MILP_LIFT_CARRY", lift_carry),
+    POPSO_NAMED_FIELD("MILP_UNIT_ROWS", unit_rows),
+    POPSO_NAMED_FIELD("MILP_DOMCOL_RESUME", dominated_resume),
+    POPSO_NAMED_FIELD("dominated_resume_work", dominated_resume_work),
+    POPSO_NAMED_FIELD("MILP_PROBE_EXACT_SLACK", probe_exact_slack),
+    POPSO_NAMED_FIELD("MILP_PROBE_CARRY", probe_carry),
+    POPSO_NAMED_FIELD("MILP_PROBE_CARRY_ROUND", probe_carry_round),
+    POPSO_NAMED_FIELD("MILP_DUALBD_ROWEPS", dual_bound_row_eps),
+    POPSO_NAMED_FIELD("MILP_REDUNDANT_ABS", redundant_abs),
+    POPSO_NAMED_FIELD("MILP_IMPLIED_ABS", implied_abs),
+    POPSO_NAMED_FIELD("agg_pivot", agg_pivot),
+    POPSO_NAMED_FIELD("agg_pivot_bound", agg_pivot_bound),
+    POPSO_NAMED_FIELD("MILP_AGG_PIVOT_MAX", agg_pivot_max),
+    POPSO_NAMED_FIELD("MILP_AGG_ROUND", agg_round),
+    POPSO_NAMED_FIELD("MILP_SPARSIFY_TOL", sparsify_tol),
+    POPSO_NAMED_FIELD("MILP_SPARSIFY_PARALLEL", sparsify_parallel),
+    POPSO_NAMED_FIELD("MILP_SINGLETON_CARRY", singleton_carry),
+    POPSO_NAMED_FIELD("MILP_SUBST_DROP_CAP", subst_drop_cap),
+    POPSO_NAMED_FIELD("MILP_PRESOLVE_CARRY_GAIN", carry_gain),
+    POPSO_NAMED_FIELD("MILP_PARALLEL_CROSS", parallel_cross),
+    POPSO_NAMED_FIELD("MILP_GROUP_TOL", group_tol),
+    POPSO_NAMED_FIELD("MILP_SIDE_EXACT", side_exact),
+    POPSO_NAMED_FIELD("MILP_PARALLEL_CARRY", parallel_carry),
+    POPSO_NAMED_FIELD("MILP_FIX_SIDE_EXACT", fix_side_exact),
+    POPSO_NAMED_FIELD("MILP_IMPLINT_ROWDIST", implied_int_row_dist),
+    POPSO_NAMED_FIELD("MILP_FORCING_LOCKS", forcing_locks),
+    POPSO_NAMED_FIELD("MILP_SIDE_RECORD", side_record),
+    POPSO_NAMED_FIELD("MILP_PROP_SIDE_CARRY", prop_side_carry),
+};
+#undef POPSO_NAMED_FIELD
+
+// Where case it of a randomized test takes its options from (fuzz_case_options): "mix <index>" (the combinations
+// of fuzz_options), "single <n>" (kSingleSwitches[n]) or "shipped".
+std::string fuzz_case_source(int it, const PresolveOptions* base) {
+  if (base) return "mix " + std::to_string(mix_index(it)) + " on the test's base";
+  const int share = it / 2 % 4, k = it / 8 * 2 + it % 2;
+  if (share == 3) return "mix " + std::to_string(mix_index(k));
+  if (share == 1) return "single " + std::to_string(k % kNumSingleSwitches);
+  return "shipped";
+}
+
+// The options line of a failing case whose options are not the shipped ones (T-0535), on stderr beside its failure
+// lines: "  [<name> ]case <it> options: <source>: <switch>=<value> (shipped <value>), ...". tools/fuzz_compare.py
+// reads it: a case whose options set a default that a flip retired is listed apart, not as "B only".
+void print_case_options(const char* name, int it, const PresolveOptions& opt, const PresolveOptions* base) {
+  const PresolveOptions shipped = PresolveOptions::from_env();
+  if (opt == shipped) return;
+  std::string s;
+  char buf[96];
+  for (const NamedField& f : kNamedFields) {
+    if (f.get(opt) == f.get(shipped)) continue;
+    std::snprintf(buf, sizeof buf, "%s%s=%g (shipped %g)", s.empty() ? "" : ", ", f.name, f.get(opt), f.get(shipped));
+    s += buf;
+  }
+  std::fprintf(stderr, "  %s%scase %d options: %s: %s\n", name ? name : "", name ? " " : "", it,
+               fuzz_case_source(it, base).c_str(), s.empty() ? "(a field not named)" : s.c_str());
 }
 
 // Presolve with opt, the reduced model solved with params, and the point postsolved (without the solver's safety
@@ -1760,7 +1869,11 @@ Status compare_with_presolve(const Model& m, int it) {
 
 // Case it of a randomized test: the options of fuzz_case_options.
 Status compare_random(const Model& m, int it, int sparsify = -1, const PresolveOptions* base = nullptr) {
-  return compare_with_options(m, it, fuzz_case_options(it, sparsify, base), true);
+  const PresolveOptions opt = fuzz_case_options(it, sparsify, base);
+  const int failures = milp_test::context().failures;
+  const Status st = compare_with_options(m, it, opt, true);
+  if (milp_test::context().failures > failures) print_case_options(nullptr, it, opt, base);
+  return st;
 }
 
 // MILP_FUZZ_SEED / MILP_FUZZ_ITERS override the defaults for longer fuzzing runs.
@@ -1899,6 +2012,35 @@ TEST(presolve_fuzz_options_run_the_shipped_combination) {
   const char* names[4] = {"MILP_SIDE_EXACT", "MILP_PARALLEL_CARRY", "MILP_FIX_SIDE_EXACT", "MILP_IMPLINT_ROWDIST"};
   for (int k = 0; k < 4; ++k) {
     if (!std::getenv(names[k])) CHECK(on[k] > mixed / 3 && on[k] < 2 * mixed / 3);
+  }
+}
+
+TEST(presolve_fuzz_options_named) {
+  // The options line of a failing case (print_case_options, T-0535) names every field in which the case's options
+  // differ from the shipped ones: copied field by field from kNamedFields, the shipped options become the case's.
+  const PresolveOptions shipped = PresolveOptions::from_env();
+  auto covered = [&](const PresolveOptions& o) {
+    PresolveOptions c = shipped;
+    for (const NamedField& f : kNamedFields) f.copy(c, o);
+    return c == o;
+  };
+  int missed = 0;
+  for (int it = 0; it < 16384; ++it) {
+    for (int sparsify = -1; sparsify <= 1; ++sparsify) missed += !covered(fuzz_options(it, sparsify, &shipped));
+  }
+  for (int it = 0; it < 8 * kNumSingleSwitches; ++it) missed += !covered(fuzz_case_options(it));
+  CHECK_EQ(missed, 0);
+  // Where a case's options come from: scaled_substitution 4620001 #5119 (T-0534) is the mix's index 6515.
+  CHECK(fuzz_case_source(5119, nullptr) == "mix 6515");
+  CHECK(fuzz_case_source(0, nullptr) == "shipped");
+  CHECK(fuzz_case_source(2, nullptr) == "single 0");
+  // tools/fuzz_compare.py's RETIRED reads the mix's implied_abs and subst_drop_cap from the case number in logs from
+  // before the options line: its formulas must stay these (#5119 draws implied_abs 0, #5102 neither retired value).
+  if (!std::getenv("MILP_IMPLIED_ABS") && !std::getenv("MILP_SUBST_DROP_CAP")) {
+    const PresolveOptions a = fuzz_case_options(5119), b = fuzz_case_options(5102), c = fuzz_case_options(5127);
+    CHECK(!a.implied_abs && a.subst_drop_cap);
+    CHECK(b.implied_abs && b.subst_drop_cap);
+    CHECK(c.implied_abs && !c.subst_drop_cap);
   }
 }
 
@@ -8269,6 +8411,7 @@ Status compare_scaled(const ScaledModel& s, int it, const char* name, ScaledTall
   judge(c, "full pipeline");
   t.tolerance += tolerance;
   const bool failed = milp_test::context().failures > failures;
+  if (failed) print_case_options(name, it, opt, nullptr);
   t.failed += failed;
   for (int k = 0; k < kScaleKinds; ++k) {
     if (!(s.kinds & (1u << k))) continue;
@@ -8592,6 +8735,7 @@ TEST(presolve_continuous_bound_not_applied_within_the_carry) {
     PresolveOptions po;
     po.carry_gain = on;
     po.lift_carry = false;  // on by default since T-0476, it cures the case too: no lift, no remnant row
+    po.sparsify_parallel = false;  // on by default since T-0552, it cures the case too: the remnant row is not made
     MipProblem p;
     REQUIRE(MipProblem::from_model(m, &p));
     Presolver pre;
@@ -9075,7 +9219,8 @@ TEST(presolve_probing_keeps_the_point_within_the_row_carry) {
   // -7.9e-17 y >= -1.4e-8, read by the LP as y <= 1.79e8 where the optimum has y = 1e9, missed by 6.5e-8): the root
   // LP is 6.41, 12.65 and 43.75 for the optima -2.74, -54.37 and 17.38, and the answer is right only because the
   // search's incumbent, within tolerance of those rows, meets that bound. With lift_carry too the root LP is at the
-  // optimum in all five; the full pipeline is checked both ways.
+  // optimum in all five; the full pipeline is checked both ways: at the default (both on since T-0423), and with
+  // MILP_LIFT_CARRY=0.
   struct Case {
     const char* file;
     double opt, off_obj;
@@ -9122,8 +9267,8 @@ TEST(presolve_probing_keeps_the_point_within_the_row_carry) {
     // The full pipeline takes the switches from the environment.
     for (const bool lift : {false, true}) {
       if (cs.lift_carry && !lift) continue;  // #7555: lift_carry is part of its case
-      const milp_test::ScopedEnv env("MILP_PROBE_CARRY", "1");
-      const milp_test::ScopedEnv env_lift("MILP_LIFT_CARRY", lift ? "1" : "0");
+      const milp_test::ScopedEnv env("MILP_PROBE_CARRY", nullptr);  // the default (on)
+      const milp_test::ScopedEnv env_lift("MILP_LIFT_CARRY", lift ? nullptr : "0");
       SolverParams full = params;
       full.presolve = true;
       const SolveResult r = solve(m, full);
@@ -9132,7 +9277,68 @@ TEST(presolve_probing_keeps_the_point_within_the_row_carry) {
       }
     }
   }
-  CHECK(!PresolveOptions{}.probe_carry);  // the default (off)
+  CHECK(PresolveOptions{}.probe_carry);  // the default (on since T-0423; MILP_PROBE_CARRY=0 switches it off)
+}
+
+TEST(presolve_probe_carry_round_leaves_the_tolerance_out) {
+  // PresolveOptions::probe_carry_round (MILP_PROBE_CARRY_ROUND, off; T-0522): probing's bound on a continuous column
+  // allows the rounding the row carries, not the feas_tol shares substitution and sparsify put into its carry. Plain
+  // fuzz milps 4235002 #7844 and sparsify 4235001 #11809 at the shipped settings: with the whole carry the reduced
+  // optimum sits on a bound read 1e-6 times a factor past its row, and the postsolved point misses an original row
+  // by 1.0006e-6 and 1.026e-6 (the full pipeline then re-solves without presolve); with the switch 1.2e-9 and 2.4e-9.
+  // scaled_lift_round 4270009 #9856, one of the wrong answers probe_carry cures, stays right with the switch: a
+  // lift's rounding (1.2e-7 at 2.7e8) is all that keeps 7.4e-11 x >= 3.0e-8, the round-off of two rows that agree,
+  // from reading x >= 0.008 (0.743 for -8.07 without the carry, and with the sides' recorded rounding alone).
+  // #9856 is solved as its scaled test solves it (scaled_params, deterministic): in the default mode the search of
+  // its reduced model reads both children of the root's one branching column infeasible (root bound 0.743, with the
+  // carry and with the switch alike), and the answer is -8.07 only when the helper thread's local MIP delivers it
+  // before the search ends; under load it does not (10 of 64 parallel runs on arm64, and on the Linux check: T-0522).
+  // The misses without the switch are arm64's round-off and pinned there only; the switch's arm is required
+  // everywhere.
+  struct Case {
+    const char* file;
+    double opt;
+    bool miss;    // the whole carry's point misses a row by more than 1e-6 (arm64)
+    bool scaled;  // a scaled fuzz case: scaled_params
+  };
+  for (const Case& c : {Case{"t0522_milps7844.mps", -7.7, true, false},
+                        Case{"t0522_sparsify11809.mps", -36.75, true, false},
+                        Case{"t0522_lift_round9856.mps", -8.07170148907, false, true}}) {
+    const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + c.file);
+    const SolverParams params = c.scaled ? scaled_params() : fuzz_params();
+    const double tol = 1e-6 * std::max(1.0, std::abs(c.opt));
+    for (const bool on : {false, true}) {
+      PresolveOptions po;
+      po.probe_carry_round = on;
+      const SolveResult b = presolved_solve(m, po, params);
+      if (!CHECK(b.status == Status::Optimal && b.has_solution)) {
+        std::fprintf(stderr, "  %s, switch %d: %s\n", c.file, on, to_string(b.status));
+        continue;
+      }
+      if (!CHECK_NEAR(b.objective, c.opt, tol)) std::fprintf(stderr, "  %s, switch %d: %.12g\n", c.file, on, b.objective);
+      const double v = m.violation(b.x).max();
+#if defined(__aarch64__)
+      const bool want_miss = c.miss && !on;
+#else
+      const bool want_miss = false;
+#endif
+      if (!CHECK(on || !c.miss ? v <= 1e-6 : !want_miss || v > 1e-6)) {
+        std::fprintf(stderr, "  %s, switch %d: violation %g\n", c.file, on, v);
+      }
+    }
+    // The full pipeline takes the switch from the environment, at one thread and at four.
+    SolverParams full = params;
+    full.presolve = true;
+    for (const int threads : {1, 4}) {
+      full.threads = threads;
+      const milp_test::ScopedEnv env("MILP_PROBE_CARRY_ROUND", "1");
+      const SolveResult r = solve(m, full);
+      if (CHECK(r.status == Status::Optimal && r.has_solution) && !CHECK_NEAR(r.objective, c.opt, tol)) {
+        std::fprintf(stderr, "  %s, %d threads: full pipeline %.12g\n", c.file, threads, r.objective);
+      }
+    }
+  }
+  CHECK(!PresolveOptions{}.probe_carry_round);  // the default (off)
 }
 
 TEST(presolve_equation_side_nearest_its_exact_side_before_a_substitution) {
@@ -9240,6 +9446,181 @@ TEST(presolve_side_exact_off_keeps_a_sliver_feasible) {
   }
 }
 
+TEST(presolve_propagation_widens_a_side_by_its_rounding) {
+  // Propagation widens a row's side by its recorded rounding before it bounds a continuous column
+  // (PresolveOptions::prop_side_carry, MILP_PROP_SIDE_CARRY; T-0520). Scaled fuzz substitution 4730013 #11686, an LP
+  // of four columns and no objective (any feasible point: 0), with side_exact on: substituting x0 out of r0 leaves
+  // r2's upper side 2.476e-7 tighter than exact, and its coefficient 1.0e-4 made that 5e-4 on x3's upper bound, which
+  // cut off every feasible point (T-0518). The off arm is the round-off of that substitution as the arm64 builds
+  // compute it; other builds may keep the points, so it is pinned there only. Since T-0566 the off arm needs
+  // MILP_FARKAS_TOL_MODEL=0 as well: at its default (2) the root LP's ray is within the model's tolerance only, the
+  // re-solve widened by it is optimal and the answer is 0 (arm64, both modes, 1 and 4 threads; T-0521's case).
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0520_substitution11686.mps");
+  auto expected = [](const SolveResult& r, bool on) {
+    const bool right = r.status == Status::Optimal && r.has_solution && std::abs(r.objective) <= 1e-6;
+#if defined(__aarch64__)
+    return on || DualSimplex::farkas_tol_model_mode() != 0 ? right : r.status == Status::Infeasible;
+#else
+    return right || (!on && r.status == Status::Infeasible);
+#endif
+  };
+  SolverParams params = scaled_params();
+  for (const int arm : {0, 1, 2}) {  // the switch off with MILP_FARKAS_TOL_MODEL 0, off with it at 2, on
+    const bool on = arm == 2;
+    DualSimplex::set_farkas_tol_model(arm == 0 ? 0 : 2);
+    PresolveOptions po;
+    po.side_exact = true;  // whatever the default
+    po.prop_side_carry = on;
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    Presolver pre;
+    pre.run(p, po, kQuiet);
+    if (!CHECK(on ? pre.stats().prop_side_carry >= 1 : pre.stats().prop_side_carry == 0)) {
+      std::fprintf(stderr, "  switch %d: %lld bounds widened\n", on, pre.stats().prop_side_carry);
+    }
+    const SolveResult b = presolved_solve(m, po, params);
+    if (!CHECK(expected(b, on))) {
+      std::fprintf(stderr, "  arm %d: presolve alone %s, %.12g\n", arm, to_string(b.status), b.objective);
+    }
+    if (b.has_solution) CHECK(scaled_violation(m, b.x) <= 1e-6);
+  }
+  params.presolve = true;
+  milp_test::ScopedEnv env;
+  env.set("MILP_SIDE_EXACT", "1");
+  for (const int arm : {0, 1, 2}) {
+    const bool on = arm == 2;
+    DualSimplex::set_farkas_tol_model(arm == 0 ? 0 : 2);
+    env.set("MILP_PROP_SIDE_CARRY", on ? "1" : "0");
+    for (const bool deterministic : {false, true}) {
+      for (const int threads : {1, 4}) {
+        params.deterministic = deterministic;
+        params.threads = threads;
+        const SolveResult r = solve(m, params);
+        if (!CHECK(expected(r, on))) {
+          std::fprintf(stderr, "  arm %d, %d threads, deterministic %d: %s, %.12g\n", arm, threads, deterministic,
+                       to_string(r.status), r.objective);
+        }
+      }
+    }
+  }
+  DualSimplex::set_farkas_tol_model(-1);
+  CHECK(!PresolveOptions{}.prop_side_carry);  // the default (off)
+}
+
+TEST(presolve_sparsify_refuses_a_round_off_row) {
+  // Sparsify makes no row that is only the round-off of two near-parallel rows (PresolveOptions::sparsify_parallel,
+  // MILP_SPARSIFY_PARALLEL; T-0540). Probing's lift makes a row parallel to an equation up to 1e-10, and r += lambda
+  // e kept only the round-off of both: in scaled_lift_round 4270009 #9856 the row 7.38e-11 x >= 2.98e-8, which the
+  // LP's row scaling reads as x >= 403.6 (T-0539); in 4350003 #7305 and t0362's #6683 rows of 5.3e-10 and 2.1e-10.
+  // Off, the reduced model has a row whose every coefficient is at most 1e-9 (the arm64 builds' round-off; pinned
+  // there only); with the switch, none, and presolve alone gives the optimum. The wrong answers themselves need the
+  // helper thread's local MIP off, read once per process: tests/cli/test_regressions.py.
+  struct Case {
+    const char* file;
+    double opt;
+  };
+  const Case cases[] = {{"t0522_lift_round9856.mps", -8.071701489},
+                        {"t0540_lift_round7305.mps", 6.362322925},
+                        {"t0362_lift_round6683.mps", 33.91797402}};
+  for (const Case& c : cases) {
+    const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + c.file);
+    for (const bool on : {false, true}) {
+      PresolveOptions po;
+      po.sparsify_parallel = on;
+      MipProblem p;
+      REQUIRE(MipProblem::from_model(m, &p));
+      Presolver pre;
+      pre.run(p, po, kQuiet);
+      const MipProblem& q = pre.reduced();
+      std::vector<double> rmax(q.num_rows(), 0.0);
+      for (Index j = 0; j < q.num_cols(); ++j) {
+        for (Index t = q.A.begin(j); t < q.A.end(j); ++t) {
+          rmax[q.A.index[t]] = std::max(rmax[q.A.index[t]], std::abs(q.A.value[t]));
+        }
+      }
+      const auto tiny = std::count_if(rmax.begin(), rmax.end(), [](double a) { return a > 0.0 && a <= 1e-9; });
+      bool ok = on ? pre.stats().sparsify_parallel >= 1 && tiny == 0 : pre.stats().sparsify_parallel == 0;
+#if defined(__aarch64__)
+      if (!on) ok = ok && tiny >= 1;
+#endif
+      if (!CHECK(ok)) {
+        std::fprintf(stderr, "  %s, switch %d: %lld combinations not made, %d rows of coefficients <= 1e-9\n", c.file,
+                     on, pre.stats().sparsify_parallel, static_cast<int>(tiny));
+      }
+      if (!on) continue;
+      const SolveResult b = presolved_solve(m, po, scaled_params());
+      if (!CHECK(b.status == Status::Optimal && std::abs(b.objective - c.opt) <= 1e-6 * std::max(1.0, std::abs(c.opt)))) {
+        std::fprintf(stderr, "  %s: presolve alone %s, %.12g (optimum %.12g)\n", c.file, to_string(b.status),
+                     b.objective, c.opt);
+      }
+    }
+  }
+  CHECK(PresolveOptions{}.sparsify_parallel);  // the default (on since T-0552)
+}
+
+TEST(presolve_aggregation_widens_carried_bounds_by_their_rounding) {
+  // An aggregation that keeps a continuous column widens the bounds it carries over by their rounding
+  // (PresolveOptions::agg_round, MILP_AGG_ROUND; T-0537). Scaled fuzz structured 5220001 #2220 (exact optimum
+  // -6.99999998414, -7 to 1e-6), default settings: singleton row 6 sets c0's upper bound 1.586e-8 inside the exact
+  // one; aggregating c0 out of -6.1343 c0 - 0.0016034 c2 = b carried it to c2 >= 6.07e-5 (ratio 3826) where c2 = 0 is
+  // feasible, and probing fixed b2 = b4 = 1: -3.17e-8 (T-0536). That needs b - a_j ub_j computed fused (clang on
+  // arm64): unfused it rounds to -0 and the answer is right without the switch. The off arm is pinned there only, and
+  // right on x86-64 builds without FMA (gcc and clang at their default target; T-0549's x86-64 replay).
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0537_structured2220.mps");
+  constexpr double kOpt = -7.0, kWrong = -3.172152542e-08;
+  auto expected = [&](const SolveResult& r, bool on) {
+    if (r.status != Status::Optimal || !r.has_solution) return false;
+    const bool right = std::abs(r.objective - kOpt) <= 1e-6;
+    const bool wrong = std::abs(r.objective - kWrong) <= 1e-6;
+#if defined(__aarch64__) && defined(__clang__)
+    return on ? right : wrong;
+#elif defined(__x86_64__) && !defined(__FMA__)
+    (void)wrong;
+    return right;
+#else
+    return right || (!on && wrong);
+#endif
+  };
+  SolverParams params = scaled_params();
+  for (const bool on : {false, true}) {
+    PresolveOptions po;
+    po.agg_round = on;
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    Presolver pre;
+    pre.run(p, po, kQuiet);
+    if (!CHECK(on ? pre.stats().agg_round >= 1 : pre.stats().agg_round == 0)) {
+      std::fprintf(stderr, "  switch %d: %lld bounds loosened\n", on, pre.stats().agg_round);
+    }
+    const SolveResult b = presolved_solve(m, po, params);
+    if (!CHECK(expected(b, on))) {
+      std::fprintf(stderr, "  switch %d: presolve alone %s, %.12g\n", on, to_string(b.status), b.objective);
+    }
+    if (b.has_solution) CHECK(scaled_violation(m, b.x) <= 1e-6);
+  }
+  params.presolve = true;
+  milp_test::ScopedEnv env;
+  // "0", "1", and nothing set (the default: on since T-0549).
+  for (const char* value : {"0", "1", static_cast<const char*>(nullptr)}) {
+    env.set("MILP_AGG_ROUND", value);
+    const bool on = value == nullptr || value[0] == '1';
+    for (const bool deterministic : {false, true}) {
+      for (const int threads : {1, 4}) {
+        params.deterministic = deterministic;
+        params.threads = threads;
+        const SolveResult r = solve(m, params);
+        if (!CHECK(expected(r, on))) {
+          std::fprintf(stderr, "  switch %s, %d threads, deterministic %d: %s, %.12g\n", value ? value : "unset",
+                       threads, deterministic, to_string(r.status), r.objective);
+        }
+      }
+    }
+  }
+  CHECK(PresolveOptions{}.agg_round);  // the default (on since T-0549; MILP_AGG_ROUND=0 switches it off)
+  env.set("MILP_AGG_ROUND", nullptr);
+  CHECK(PresolveOptions::from_env().agg_round);
+}
+
 TEST(presolve_side_record_is_of_the_side_stored) {
   // The recorded rounding of a side is that of the side stored (PresolveOptions::side_record, MILP_SIDE_RECORD;
   // T-0485). Scaled fuzz substitution 4780003 #9734, default settings, arm64 builds (clang): aggregating column 8 moves
@@ -9252,22 +9633,30 @@ TEST(presolve_side_record_is_of_the_side_stored) {
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0485_substitution9734.mps");
   const double opt = -11.7500000057, tol = 1e-6 * 11.75;
   SolverParams params = scaled_params();
-  for (const int mask : {0, 1, 2, 3}) {
-    PresolveOptions po;
-    po.side_exact = true;
-    po.side_record = mask;
-    const SolveResult b = presolved_solve(m, po, params);
-    const bool on = mask & 1;
-    const bool right = b.status == Status::Optimal && b.has_solution && std::abs(b.objective - opt) <= tol;
-    if (!CHECK(right || (!on && b.status == Status::Infeasible))) {
-      std::fprintf(stderr, "  mask %d: presolve alone %s, %.12g\n", mask, to_string(b.status), b.objective);
+  // agg_round (T-0537, the default since T-0549) cures it too, with the record's first fix off: the bound carried to
+  // column 6 is widened by its rounding (T-0537's replay).
+  for (const bool agg_round : {false, true}) {
+    for (const int mask : {0, 1, 2, 3}) {
+      PresolveOptions po;
+      po.side_exact = true;
+      po.side_record = mask;
+      po.agg_round = agg_round;
+      const SolveResult b = presolved_solve(m, po, params);
+      const bool on = (mask & 1) || agg_round;
+      const bool right = b.status == Status::Optimal && b.has_solution && std::abs(b.objective - opt) <= tol;
+      if (!CHECK(right || (!on && b.status == Status::Infeasible))) {
+        std::fprintf(stderr, "  mask %d, agg_round %d: presolve alone %s, %.12g\n", mask, agg_round,
+                     to_string(b.status), b.objective);
+      }
+      if (right) CHECK(scaled_violation(m, b.x) <= 1e-6);
     }
-    if (right) CHECK(scaled_violation(m, b.x) <= 1e-6);
   }
   params.presolve = true;
   // The record's mask and side_exact; nullptr: the default.
   using Setting = std::pair<const char*, const char*>;
-  for (const auto& [mask, side] : {Setting{nullptr, nullptr}, Setting{nullptr, "1"}, Setting{"1", "1"}, Setting{"3", "1"}}) {
+  // {"0", "1"}: the record off, right by agg_round's default (T-0549).
+  for (const auto& [mask, side] : {Setting{nullptr, nullptr}, Setting{nullptr, "1"}, Setting{"1", "1"}, Setting{"3", "1"},
+                                   Setting{"0", "1"}}) {
     milp_test::ScopedEnv env("MILP_SIDE_RECORD", mask);
     env.set("MILP_SIDE_EXACT", side);
     for (const bool deterministic : {false, true}) {

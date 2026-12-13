@@ -137,6 +137,13 @@ struct MipProblem {
   // returned less row_allowance(.., tol), so the result is <= tol exactly when each row's violation is within its
   // allowance.
   double max_violation_resolved(const std::vector<double>& x, double k, double tol) const;
+  // max_violation_resolved's counterpart for MILP_ACCEPT_EXACT (T-0547): each linear row's miss computed error-free
+  // (exact_dot.hpp's Dot2: every product split by an fma, every addition by TwoSum, the miss rounded once at the end;
+  // a lifted row's bilinear terms are added plainly, as max_violation adds them), less ulps ulp of the row's largest
+  // term |a_ij x_j| (ulps 0: nothing). So the result is <= tol exactly when each row misses by at most
+  // tol + ulps ulp(max_j |a_ij x_j|), without the k (nnz + 1) eps sum_j |a_ij x_j| that max_violation_resolved allows
+  // for a computed activity's rounding. Bounds, integrality, implications and quadratic rows as there.
+  double max_violation_exact(const std::vector<double>& x, double ulps) const;
   // The part of a row's allowance above tol: max(0, k (nnz + 1) eps sabs - tol), sabs = sum_j |a_ij x_j| over its nnz
   // terms. tol + row_allowance(..) = max(tol, k (nnz + 1) eps sabs). The larger of the two, not their sum: a row
   // scaled by a constant (presolve halves or doubles rows) keeps its verdict where the rounding error dominates,

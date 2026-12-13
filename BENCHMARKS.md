@@ -4,9 +4,9 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-11 for popso v0.17.1: the 240-instance MIPLIB table and plot are v0.15.0's (popso at a
+_Last updated 2026-12-13 for popso v0.17.2: the 240-instance MIPLIB table and plot are v0.15.0's (popso at a
 relative gap of 1e-6, HiGHS and SCIP at 1e-9), with each later release against the one before measured on the
-same set beside them (v0.17.1 against v0.17.0), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
+same set beside them (v0.17.2 against v0.17.1), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
 the quadratic sections name their versions._
 
 ## Setup
@@ -240,6 +240,9 @@ This run (popso v0.15.0) used a second machine:
   neos-3402294-bobin is lost on all three seeds, at this gap of 1e-6 (see the changelog's known issues). That run
   measured the release before its last two changes; in deterministic runs the first changes the search on 11 of
   the 240 models and the second on 1, each with the same 94 solved and no wrong answer.
+  v0.17.2 (more such fixes), over seeds 1, 2 and 3, solved 92, 97 and 95 against v0.17.1's 93, 95 and 98 (284 of
+  720 runs against 286), shifted geometric mean 47.8 s against 47.5 s: no significant difference (1.007, 90%
+  interval 0.986-1.024), no wrong answer and no answer counted as within the feasibility tolerance.
 
 ![MIPLIB 2017 benchmark set: instances solved vs. time](docs/miplib_benchmark.svg)
 

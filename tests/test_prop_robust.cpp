@@ -1,15 +1,17 @@
-// T-0459, MILP_PROP_ROBUST (off by default; propagation.hpp): the search's propagators, the linear conflicts' own
-// propagation and the clauses learned from a propagation failure cover the rounding of their activity sums. Found by
-// the search fuzz (T-0457; conflict 2305003 #4934, MILP_LMIP=0): rows with coefficients of 2e-9 and 9e-8 on a free
-// column f bound it by 8.9e11; row def (50.6 f = -256.57) then computes f's residual activity as 4.5e13 - 4.5e13 =
-// -0.0028 for 0, f's implied bounds cross by 5.5e-5, and the node holding the optimum -6 closed: OPTIMAL -3. (That
-// residual needs a fused multiply-add, the arm64 builds; the first tests below cancel a sum, on every platform.)
+// T-0459, MILP_PROP_ROBUST (on by default since T-0490; propagation.hpp): the search's propagators, the linear
+// conflicts' own propagation and the clauses learned from a propagation failure cover the rounding of their activity
+// sums. Found by the search fuzz (T-0457; conflict 2305003 #4934, MILP_LMIP=0): rows with coefficients of 2e-9 and
+// 9e-8 on a free column f bound it by 8.9e11; row def (50.6 f = -256.57) then computes f's residual activity as
+// 4.5e13 - 4.5e13 = -0.0028 for 0, f's implied bounds cross by 5.5e-5, and the node holding the optimum -6 closed:
+// OPTIMAL -3. (That residual needs a fused multiply-add, the arm64 builds; the first tests below cancel a sum, on
+// every platform.)
 //
 // The sums below: a * b rounds to c, off by delta = a b - c = -0.0039, so over the columns f = b and z = 1 the terms
 // a f - c z sum to 0 where the truth is delta.
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -38,6 +40,18 @@ struct PropRobust {
 };
 
 }  // namespace
+
+// The default: on when the environment does not set MILP_PROP_ROBUST (since T-0490; read once per process).
+TEST(prop_robust_default_on) {
+  if (std::getenv("MILP_PROP_ROBUST") != nullptr) return;
+  CHECK(prop_robust_enabled());
+  set_prop_robust(0);
+  CHECK(!prop_robust_enabled());
+  set_prop_robust(1);
+  CHECK(prop_robust_enabled());
+  set_prop_robust(-1);
+  CHECK(prop_robust_enabled());
+}
 
 // A row a f - c z <= delta, met exactly at f = b, z = 1 (both fixed): it fails as computed, and not with `robust`.
 TEST(prop_robust_row) {

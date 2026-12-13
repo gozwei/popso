@@ -26,7 +26,37 @@
 #include "milp/solver/profile.hpp"
 #include "milp/solver/solver.hpp"
 
+#if defined(POPSO_X86_V3_LAUNCH)
+#include <climits>
+#include <unistd.h>
+#endif
+
+#if defined(POPSO_X86_V3_COPY)
+#define POPSO_BUILD_NOTE " (x86-64-v3)"
+#else
+#define POPSO_BUILD_NOTE ""
+#endif
+
 namespace {
+
+#if defined(POPSO_X86_V3_LAUNCH)
+// CMake option POPSO_X86_V3 (T-0387): this program also exists as x86-64-v3 code, popso-x86-64-v3 beside it, built
+// from the same sources (CMakeLists.txt says why both compute the same bits). On a processor that has x86-64-v3 it
+// runs in this one's place: the same process, arguments, environment and descriptors (execv). MILP_X86_V3=0 keeps
+// the baseline program; so does a copy that is missing or cannot start (execv returns).
+void run_x86_64_v3_copy(char** argv) {
+  const char* env = std::getenv("MILP_X86_V3");
+  if ((env && std::strcmp(env, "0") == 0) || !__builtin_cpu_supports("x86-64-v3")) return;
+  char self[PATH_MAX];
+  const ssize_t n = readlink("/proc/self/exe", self, sizeof(self));
+  if (n <= 0 || n >= static_cast<ssize_t>(sizeof(self))) return;
+  std::string copy(self, static_cast<std::size_t>(n));
+  const std::size_t slash = copy.rfind('/');
+  if (slash == std::string::npos) return;
+  copy.replace(slash + 1, std::string::npos, "popso-x86-64-v3");
+  execv(copy.c_str(), argv);
+}
+#endif
 
 // Ctrl-C (SIGINT) stops the solve with the best solution so far; a second one ends the process.
 std::atomic<bool> g_interrupt{false};
@@ -114,6 +144,9 @@ long long parse_int_arg(const char* opt, const char* s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(POPSO_X86_V3_LAUNCH)
+  run_x86_64_v3_copy(argv);
+#endif
   std::string model_path, sol_path, start_path, duals_path, format, profile_path, anon_path, anon_map_path;
   milp::AnonOptions anon;
   bool anon_option = false, solve_too = false;
@@ -128,7 +161,7 @@ int main(int argc, char** argv) {
       print_usage(stdout);
       return 0;
     } else if (!std::strcmp(a, "--version")) {
-      std::printf("popso %s\n", POPSO_VERSION);
+      std::printf("popso %s" POPSO_BUILD_NOTE "\n", POPSO_VERSION);
       return 0;
     } else if (!std::strcmp(a, "--sol")) {
       sol_path = value();

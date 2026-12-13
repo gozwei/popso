@@ -14,6 +14,27 @@ else:
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
+# The processor features of x86-64-v3 as /proc/cpuinfo names them (pni: SSE3, abm: LZCNT), the ones glibc asks
+# for before it loads a library from glibc-hwcaps/x86-64-v3/. The kernel leaves out the AVX ones when it does not
+# save their registers.
+_X86_64_V3_FLAGS = {"cx16", "lahf_lm", "popcnt", "pni", "sse4_1", "sse4_2", "ssse3",
+                    "avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave"}
+
+
+def _x86_64_v3():
+    """A build with POPSO_X86_V3 has the library's x86-64-v3 copy in glibc-hwcaps/x86-64-v3/ beside it: it is
+    loaded first on an x86-64 Linux processor that has v3, unless MILP_X86_V3=0."""
+    if not sys.platform.startswith("linux") or os.environ.get("MILP_X86_V3") == "0":
+        return False
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("flags"):
+                    return _X86_64_V3_FLAGS <= set(line.split(":", 1)[1].split())
+    except OSError:
+        pass
+    return False
+
 
 def _candidates():
     """Places to look for the library, in order."""
@@ -25,13 +46,15 @@ def _candidates():
         else:
             yield env
         return  # an explicit choice is not second-guessed
-    for name in _LIB_NAMES:
-        yield os.path.join(_HERE, name)
     # A source checkout: python/popso/ -> <repo>/build[/Release]
     repo = os.path.dirname(os.path.dirname(_HERE))
-    for sub in ("build", os.path.join("build", "Release")):
+    dirs = [_HERE] + [os.path.join(repo, sub) for sub in ("build", os.path.join("build", "Release"))]
+    v3 = _x86_64_v3()
+    for d in dirs:
         for name in _LIB_NAMES:
-            yield os.path.join(repo, sub, name)
+            if v3:
+                yield os.path.join(d, "glibc-hwcaps", "x86-64-v3", name)
+            yield os.path.join(d, name)
     found = ctypes.util.find_library("popso")
     if found:
         yield found

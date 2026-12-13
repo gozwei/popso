@@ -22,7 +22,11 @@
 // (level 1), the next pivot of the optimal range repair's clean-up is on an entry at or below the ratio test's floor
 // that MILP_REPAIR_TINY_BLOCK let block (the pivot itself is an event as any other); "mark tp" (level 1), the next
 // dual pivot is on an entry under the dual ratio test's floor that MILP_FARKAS_STRICT let in (likewise); "mark fr"
-// (level 1), a Farkas ray that the check refused is evaluated once more error-free (MILP_FARKAS_RECHECK; read only).
+// (level 1), a Farkas ray that the check refused is evaluated once more error-free (MILP_FARKAS_RECHECK; read only);
+// "mark so" (level 1), safe_objective evaluates its safe bound error-free for MILP_SAFE_OFFSET_TOL (read only);
+// "mark rg" (level 1), columns' ratio steps measured for the range repair (MILP_LP_RATIO_RANGE, on by default since T-0550; their
+// ftrans are muted); "mark rd" (level 1), the optimal range repair's clean-up goes on after its steps were measured
+// again on its optimal basis (MILP_LP_RATIO_RANGE, T-0503; the pivots that follow are events as any other).
 // Lines of a thread other than the first one that writes are tagged "T<k> " (runs meant for comparison use one
 // thread). The trace is buffered per thread and written at the end of every LP solve, when a buffer passes 1 MB
 // and when a thread ends.

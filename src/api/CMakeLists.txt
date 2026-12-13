@@ -38,6 +38,28 @@ else()
   install(FILES ${CMAKE_SOURCE_DIR}/include/popso.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 endif()
 
+if(POPSO_X86_V3_BUILD)
+  # The library's x86-64-v3 copy (POPSO_X86_V3, the top-level CMakeLists.txt) as glibc-hwcaps/x86-64-v3/libpopso.so
+  # beside it: glibc 2.33 and later load it in its place on a v3 processor when they look the library up by its name
+  # (a program linked with it, dlopen of a bare name), and the Python package's _lib.py looks there first on one.
+  add_library(popso_shared_x86_64_v3 SHARED ${CMAKE_CURRENT_SOURCE_DIR}/popso_c.cpp)
+  target_include_directories(popso_shared_x86_64_v3 PUBLIC ${CMAKE_SOURCE_DIR}/include)
+  target_link_libraries(popso_shared_x86_64_v3 PRIVATE milp_lib_x86_64_v3)
+  target_compile_definitions(popso_shared_x86_64_v3 PRIVATE POPSO_BUILDING_LIBRARY POPSO_VERSION="${PROJECT_VERSION}")
+  target_compile_options(popso_shared_x86_64_v3 PRIVATE ${MILP_WARNINGS})
+  set_target_properties(popso_shared_x86_64_v3 PROPERTIES
+    OUTPUT_NAME popso
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/glibc-hwcaps/x86-64-v3)
+  add_dependencies(popso_shared popso_shared_x86_64_v3)
+  if(SKBUILD)
+    install(TARGETS popso_shared_x86_64_v3 LIBRARY DESTINATION popso/glibc-hwcaps/x86-64-v3)
+  else()
+    install(TARGETS popso_shared_x86_64_v3 LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/glibc-hwcaps/x86-64-v3)
+  endif()
+endif()
+
 if(POPSO_BUILD_TESTS)
   # The C test is compiled as C99, which also checks that the header is plain C.
   enable_language(C)

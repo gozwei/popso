@@ -307,6 +307,15 @@ struct OrbitalFixingCounts {
 };
 OrbitalFixingCounts orbital_fixing_counts();
 
+// MILP_ACCEPT_EXACT (T-0547): the points the incumbent acceptance's exact row miss and the rows' rounding allowance
+// (MILP_INT_SLACK's) judge differently so far in this process (every search and thread, counted as they happen;
+// nothing is counted with the switch off), by the point judged: x_in (the point as found), its rounded point, a
+// repair LP's point. refused: within the allowance and not by the exact miss; taken: the other way round.
+struct AcceptExactCounts {
+  long long refused[3] = {0, 0, 0}, taken[3] = {0, 0, 0};
+};
+AcceptExactCounts accept_exact_counts();
+
 // MILP_INT_ROW_SIDE (T-0386; default 0, off; read when a search starts): the search reads an integral row's side
 // with the row's tolerance. In a row whose columns are all integers and whose coefficients are all integral, every
 // integer point's activity is an integer, and the search accepts a point that meets the row within kIntRowSideTol

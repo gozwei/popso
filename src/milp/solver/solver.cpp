@@ -24,10 +24,12 @@
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/core/work.hpp"
+#include "milp/cuts/cut.hpp"
 #include "milp/heuristics/fpr.hpp"
 #include "milp/heuristics/lmip.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/io/solution.hpp"
+#include "milp/lp/simplex.hpp"
 #include "milp/presolve/presolve.hpp"
 #include "milp/qp/miqp.hpp"
 #include "milp/qp/qp.hpp"
@@ -3217,6 +3219,7 @@ SolveResult solve_model(const Model& model, const SolverParams& params, const st
 SolveResult solve(const Model& model, const SolverParams& params_in, const std::vector<double>& start) {
   // Several objectives: a sequence of ordinary solves (each comes back here with one objective).
   if (!model.objectives.empty()) return solve_multi_objective(model, params_in, start);
+  const TmirKeepfreeCounts keepfree0 = tmir_keepfree_counts();  // MILP_TMIR_KEEPFREE's reach in this solve (T-0551)
   // The interrupt flags of this solve: the caller's (never written here) and a local one, set when
   // the incumbent callback asks to stop (so the caller's flag stays clear for its next solve).
   std::atomic<bool> local_flag{false};
@@ -3230,9 +3233,55 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   if (params_in.on_incumbent && !model.has_quadratic()) reporter.emplace(model, cb_params);
   std::optional<IncumbentTracer> tracer;
   if (params_in.trace_incumbents) tracer.emplace(model.sense);
+  const long long agg_round0 = Presolver::agg_round_total();
   const long long work_start = work::now();
+  const long long sparsify_parallel0 = Presolver::sparsify_parallel_total();
+  const DualSimplex::CheckCounts farkas0 = DualSimplex::check_counts();
   SolveResult r = solve_model(model, params, start, reporter ? &*reporter : nullptr, tracer ? &*tracer : nullptr);
   r.stats.work = work::now() - work_start;
+  // Every presolve of this solve, the sub-MIPs' and a restart's included (process-wide: concurrent solves too; T-0549).
+  if (const long long n = Presolver::agg_round_total() - agg_round0; n > 0) {
+    Logger(params.verbosity).log(1, "Aggregation bounds loosened by their rounding (MILP_AGG_ROUND; every presolve of "
+                                    "the solve, sub-MIPs included): %lld\n", n);
+  }
+  // Every presolve of this solve, the sub-MIPs' and a restart's included (process-wide: concurrent solves too; T-0552).
+  if (const long long n = Presolver::sparsify_parallel_total() - sparsify_parallel0; n > 0) {
+    Logger(params.verbosity).log(1, "Sparsify combinations not made, the new row only round-off (MILP_SPARSIFY_PARALLEL;"
+                                    " every presolve of the solve, sub-MIPs included): %lld\n", n);
+  }
+  // MILP_FARKAS_TOL_VERIFY and MILP_FARKAS_TOL_MODEL (T-0562's line; T-0566 adds the last number): the widened
+  // re-solves refused, those widened by the model's tolerance (and of them the optimal ones, the LPs kept open), and
+  // the verdicts within the model's tolerance only (MILP_FARKAS_TOL_MODEL=2), in every LP of this solve, the
+  // sub-MIPs', a restart's, the solve without presolve and postsolve's included (process-wide, as above; counts
+  // only). MODEL acts only by a re-solve widened by the model's tolerance (a failed one keeps its pivots and work)
+  // and VERIFY only by a refusal, each counted every time it happens: where all are 0 the solve is the one with both
+  // off. The search's "Farkas within tolerance" line counts its own span only.
+  {
+    const DualSimplex::CheckCounts c = DualSimplex::check_counts();
+    const long long refused = c.farkas_tol_unverified - farkas0.farkas_tol_unverified;
+    const long long widened = c.farkas_tol_model - farkas0.farkas_tol_model;
+    const long long within = c.farkas_tol_model_within - farkas0.farkas_tol_model_within;
+    if (refused > 0 || widened > 0 || within > 0) {
+      Logger(params.verbosity).log(1, "Farkas within tolerance over the whole solve (MILP_FARKAS_TOL_VERIFY, "
+                                      "MILP_FARKAS_TOL_MODEL; every LP of the solve, sub-MIPs included): %lld widened "
+                                      "re-solves refused, %lld widened by the model's tolerance (%lld optimal), %lld "
+                                      "within it only\n",
+                                   refused, widened, c.farkas_tol_model_optimal - farkas0.farkas_tol_model_optimal,
+                                   within);
+    }
+  }
+  // MILP_FARKAS_RETRY_CAP: every LP of this solve, the root's, the tree's, a restart's, the sub-MIPs' and a pure LP's
+  // (process-wide: concurrent solves too; T-0559). Printed whenever the switch is on, at verbosity 2 when 0: with both
+  // counts 0 the solve took the path it takes without the switch.
+  if (DualSimplex::farkas_retry_cap_enabled()) {
+    const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
+    const long long retries = ck.farkas_retry_capped - farkas0.farkas_retry_capped;
+    const long long loops = ck.dinf_primal_capped - farkas0.dinf_primal_capped;
+    Logger(params.verbosity).log(retries + loops > 0 ? 1 : 2,
+                                 "LP solves stopped at a cap of MILP_FARKAS_RETRY_CAP (every LP of the solve, sub-MIPs"
+                                 " included): %lld Farkas retries, %lld primal loops after dual phase 1\n",
+                                 retries, loops);
+  }
   // A callback that stopped the solve on a valid point leaves a solution (MILP_CB_CHECK): the search may have taken
   // one more point before it stopped, which postsolve refused, and the solve without presolve was then interrupted
   // with none (scaled_tight_row 1077001 #2385).
@@ -3242,6 +3291,14 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
     r.objective = model.objective_value(r.x);
     r.bound = model.sense == ObjSense::Maximize ? std::max(r.bound, r.objective) : std::min(r.bound, r.objective);
     r.has_solution = true;
+  }
+  // Every tableau separation of this solve: the root's, the tree's, a restart's and the sub-MIPs' (process-wide:
+  // concurrent solves too; T-0551). Only the rows where MILP_TMIR_KEEPFREE decides: without any, its two values
+  // take the same path.
+  if (const TmirKeepfreeCounts kf = tmir_keepfree_counts(); kf.rows > keepfree0.rows) {
+    Logger(params.verbosity).log(2, "Tableau rows with a tiny entry of a free column (MILP_TMIR_KEEPFREE=%d decides;"
+                                    " every search of the solve, sub-MIPs included): %lld, %lld of them with a cut\n",
+                                 tmir_keepfree_enabled() ? 1 : 0, kf.rows - keepfree0.rows, kf.cuts - keepfree0.cuts);
   }
   // MILP_OBJ_EXACT: the point's objective, error-free. Here, where every route has ended: the bound and the status
   // stay as the search proved them, against the objective as it computes it.

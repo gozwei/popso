@@ -15,8 +15,9 @@ namespace milp {
 // A bound on the rounding of the activity sum of a row of len entries, mag = the sum of |a_k bnd_k| over its terms.
 inline double activity_rounding(double len, double mag) { return (len + 8.0) * 1e-15 * mag; }
 
-// MILP_PROP_ROBUST (T-0459, off by default; 1 on): the propagators whose failures close nodes or fix bounds globally
-// (the search's node and global ones, the cuts' probing, the MIQP search's) run with DomainPropagator::robust, and
+// MILP_PROP_ROBUST (T-0459; on by default since T-0490, 0 off): the propagators whose failures close nodes or fix
+// bounds globally (the search's node and global ones, the cuts' probing, the MIQP search's) run with
+// DomainPropagator::robust, and
 // conflict.cpp covers the same rounding in the conflicts' own propagation and in the clauses learned from a failure.
 // Off, a row whose residual activity cancels huge terms can close the node that holds the optimum: search fuzz
 // conflict 2305003 #4934, where a free column bounded by 8.9e11 from a coefficient of 2e-9 left a residual of -0.0028

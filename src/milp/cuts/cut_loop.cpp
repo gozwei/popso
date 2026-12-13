@@ -385,8 +385,9 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     stats.bound_after = obj;
     return 1;
   };
-  // MILP_SAFE_OBJINT (off: closing_tol is kInf): the LP's objective z ends the rounds only as far as its safe bound
-  // closes the gap too, since the node is closed on that one (the rounds left out would have to make up for it).
+  // MILP_SAFE_OBJINT (on by default; off, closing_tol is kInf): the LP's objective z ends the rounds only as far as its
+  // safe bound closes the gap too, since the node is closed on that one (the rounds left out would have to make up
+  // for it).
   auto gap_closed_at = [&](double z) {
     if (!opt.gap_closed || !opt.gap_closed(z)) return false;
     return !is_finite(lp.closing_tol(z)) || opt.gap_closed(lp.safe_objective(opt.tol.dual_feas));
@@ -1355,6 +1356,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     for (Cut& c : dropped) c.pool_id = -1;
     *dropped_out = std::move(dropped);
   }
+  for (const auto& s : seps) s->add_counts(stats.sepa);
   return stats;
 }
 

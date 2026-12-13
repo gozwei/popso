@@ -21,7 +21,10 @@ namespace {
 bool is_binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; }
 
 // The switches' test overrides (-1: the environment).
-std::atomic<int> g_tmir_dropval_override{-1}, g_implbd_margin_override{-1}, g_tmir_exact_override{-1};
+std::atomic<int> g_tmir_dropval_override{-1}, g_implbd_margin_override{-1}, g_tmir_exact_override{-1},
+    g_gmi_reagg_override{-1};
+
+int gmi_reagg_value(int v) { return v == 1 || v == 3 ? v : 0; }
 
 bool env_switch(const char* name, bool def) {
   const char* v = std::getenv(name);
@@ -38,6 +41,27 @@ bool tmir_dropval_enabled() {
 
 void set_tmir_dropval(int mode) { g_tmir_dropval_override.store(mode, std::memory_order_relaxed); }
 
+bool tmir_keepfree_enabled() {
+  static const bool env = env_switch("MILP_TMIR_KEEPFREE", true);
+  return env;
+}
+
+namespace {
+std::atomic<long long> g_keepfree_rows{0}, g_keepfree_cuts{0};
+}  // namespace
+
+TmirKeepfreeCounts tmir_keepfree_counts() {
+  TmirKeepfreeCounts c;
+  c.rows = g_keepfree_rows.load(std::memory_order_relaxed);
+  c.cuts = g_keepfree_cuts.load(std::memory_order_relaxed);
+  return c;
+}
+
+void count_tmir_keepfree(bool cut) {
+  g_keepfree_rows.fetch_add(1, std::memory_order_relaxed);
+  if (cut) g_keepfree_cuts.fetch_add(1, std::memory_order_relaxed);
+}
+
 bool tmir_exact_enabled() {
   static const bool env = env_switch("MILP_TMIR_EXACT", true);
   const int o = g_tmir_exact_override.load(std::memory_order_relaxed);
@@ -45,6 +69,17 @@ bool tmir_exact_enabled() {
 }
 
 void set_tmir_exact(int mode) { g_tmir_exact_override.store(mode, std::memory_order_relaxed); }
+
+int gmi_reagg_mode() {
+  static const int env = [] {
+    const char* v = std::getenv("MILP_GMI_REAGG");
+    return v && *v ? gmi_reagg_value(std::atoi(v)) : 3;  // 3 by default since T-0576
+  }();
+  const int o = g_gmi_reagg_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : gmi_reagg_value(o);
+}
+
+void set_gmi_reagg(int mode) { g_gmi_reagg_override.store(mode, std::memory_order_relaxed); }
 
 bool implbd_margin_enabled() {
   static const bool env = env_switch("MILP_IMPLBD_MARGIN", true);

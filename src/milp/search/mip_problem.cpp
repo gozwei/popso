@@ -4,6 +4,8 @@
 #include <cmath>
 #include <limits>
 
+#include "milp/lp/exact_dot.hpp"
+
 namespace milp {
 
 double QuadRow::activity(const double* x) const {
@@ -211,6 +213,63 @@ double MipProblem::max_violation_resolved(const std::vector<double>& x, double k
   }
   for (Index i = 0; i < num_rows(); ++i) {
     const double v = std::max(row_lb[i] - act[i], act[i] - row_ub[i]) - row_allowance(sabs[i], nnz[i], k, tol);
+    viol = v <= viol ? viol : std::isnan(v) ? kInf : v;
+  }
+  for (const Implication& im : implications) {
+    if (std::abs(x[im.z] - im.zval) < 0.5) viol = std::max(viol, std::abs(x[im.col]));
+  }
+  for (const QuadRow& q : quad_rows) {
+    const double v = q.violation(x.data());
+    viol = v <= viol ? viol : std::isnan(v) ? kInf : v;
+  }
+  for (const Bilinear& b : bilinear) viol = std::max(viol, b.violation(x.data()));
+  if (std::isnan(viol)) viol = kInf;
+  return std::max(viol, iv);
+}
+
+double MipProblem::max_violation_exact(const std::vector<double>& x, double ulps) const {
+  double viol = 0.0, iv = 0.0;
+  const Index m = num_rows();
+  // Each row's activity as Dot2 keeps it (hi + lo), and its largest term.
+  std::vector<double> hi(m, 0.0), lo(m, 0.0), big(m, 0.0);
+  for (Index j = 0; j < num_cols(); ++j) {
+    viol = std::max({viol, col_lb[j] - x[j], x[j] - col_ub[j]});
+    if (is_int[j]) iv = std::max(iv, std::abs(x[j] - std::round(x[j])));
+    for (Index p = A.begin(j); p < A.end(j); ++p) {
+      const Index i = A.index[p];
+      exact::dot2_add(hi[i], lo[i], A.value[p], x[j]);
+      big[i] = std::max(big[i], std::abs(A.value[p] * x[j]));
+    }
+  }
+  std::vector<double> lifted(m, 0.0);
+  for (const LiftedRow& lr : lifted_rows) {
+    double e = 0.0;
+    for (const auto& [t, c] : lr.terms) {
+      const double xy = x[bilinear[t].x] * x[bilinear[t].y], w = x[bilinear[t].w];
+      e += c * (xy - w);
+      big[lr.row] = std::max({big[lr.row], std::abs(c * xy), std::abs(c * w)});
+    }
+    lifted[lr.row] = std::isfinite(e) ? lifted[lr.row] + e : std::numeric_limits<double>::quiet_NaN();
+  }
+  for (Index i = 0; i < m; ++i) {
+    // lb - act and act - ub, each from c - sum (dot2_finish: the double-double's leading part, within about eps of
+    // the exact difference; its error bound is not needed here, so no sum |a x| and count are given).
+    double rh = 0.0, rl = 0.0, below = -kInf, above = -kInf;
+    if (std::isfinite(row_lb[i])) {
+      exact::dot2_finish(row_lb[i], hi[i], lo[i], 0.0, 0.0, rh, rl);
+      below = rh - lifted[i];
+    }
+    if (std::isfinite(row_ub[i])) {
+      exact::dot2_finish(row_ub[i], hi[i], lo[i], 0.0, 0.0, rh, rl);
+      above = lifted[i] - rh;
+    }
+    if (std::isnan(below) || std::isnan(above)) {  // std::max would drop a NaN in its second argument
+      viol = kInf;
+      continue;
+    }
+    const double allow =
+        ulps > 0.0 && big[i] > 0.0 && std::isfinite(big[i]) ? ulps * (std::nextafter(big[i], kInf) - big[i]) : 0.0;
+    const double v = std::max(below, above) - allow;
     viol = v <= viol ? viol : std::isnan(v) ? kInf : v;
   }
   for (const Implication& im : implications) {

@@ -1,5 +1,5 @@
-// The safe bound and an integral objective (T-0458, MILP_SAFE_OBJINT, off by default). The integral rule closes a node
-// whose bound is above the next better integer by more than 1e-6 absolute (objint_margin). The bound is
+// The safe bound and an integral objective (T-0458, MILP_SAFE_OBJINT, on by default since T-0490). The integral rule
+// closes a node whose bound is above the next better integer by more than 1e-6 absolute (objint_margin). The bound is
 // DualSimplex::safe_objective's, which trusted the LP's objective up to 1e-6 relative above the safe bound, and the
 // range repair that would lower such an objective started at the same tolerance: at an objective of -10 an excess of
 // 1.3e-6, below both, closed the root over the optimum. With the switch the LP knows the margin and both take a tenth
@@ -56,16 +56,16 @@ void load(DualSimplex& lp) {
 
 }  // namespace
 
-// The default: off when the environment does not set MILP_SAFE_OBJINT (read once per process).
-TEST(safe_objint_default_off) {
+// The default: on when the environment does not set MILP_SAFE_OBJINT (since T-0490; read once per process).
+TEST(safe_objint_default_on) {
   if (std::getenv("MILP_SAFE_OBJINT") != nullptr) return;
-  CHECK(!DualSimplex::safe_objint_enabled());
-  DualSimplex::set_safe_objint(1);
   CHECK(DualSimplex::safe_objint_enabled());
   DualSimplex::set_safe_objint(0);
   CHECK(!DualSimplex::safe_objint_enabled());
+  DualSimplex::set_safe_objint(1);
+  CHECK(DualSimplex::safe_objint_enabled());
   DualSimplex::set_safe_objint(-1);
-  CHECK(!DualSimplex::safe_objint_enabled());
+  CHECK(DualSimplex::safe_objint_enabled());
 }
 
 // The margin's tolerance: none without a margin; a tenth of max(abs, rel |z|); none again beyond max.

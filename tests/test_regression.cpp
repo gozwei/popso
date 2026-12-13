@@ -635,7 +635,103 @@ TEST(regression_t0135_points_within_the_tolerance) {
   DualSimplex::set_farkas_tol(-1);
 }
 
-// T-0191: scaled fuzz near_parallel 1410003 #10186, the unscaled model without presolve (the fuzz's unit ran into its
+// T-0561 (MILP_FARKAS_TOL_MODEL; 2 by default since T-0566; T-0560): scaled sparsify 1430006 #3706's presolved model,
+// whose root LP holds points only within the model's tolerance. The ray (rows scaled by 8 and 128 inside the solver)
+// proves the LP empty within the solve's scaled tolerance: exactly, its shortfall is 1.17e-6 against a budget of
+// 1.05e-6, so the re-solve widened by 0.9 of it (and any share) is Infeasible, and the LP was closed (INFEASIBLE; NUMERIC
+// 25.75 with MILP_FARKAS_TOL_VERIFY=1). Within the model's tolerance, ptol on every row in its own units, the budget is
+// 1.47e-5: the re-solve widened by 0.11 of that is optimal and the search finds -8.99 (the band's optimum -8.99000033).
+// With the switch (the default, where the environment does not set it, 1 and 2), whatever MILP_FARKAS_TOL_VERIFY says,
+// 1 and 2 threads, both modes; at 0 the switch's re-solves are not counted.
+TEST(regression_t0561_farkas_tol_model_sparsify3706) {
+  const Model m = read_regression("t0561_sparsify3706_presolved.mps");
+  DualSimplex::set_farkas_tol(2);
+  for (int on = -1; on <= 2; ++on) {
+    if (on < 0 && std::getenv("MILP_FARKAS_TOL_MODEL") != nullptr) continue;  // the default only where not set
+    DualSimplex::set_farkas_tol_model(on);
+    if (on < 0) CHECK_EQ(DualSimplex::farkas_tol_model_mode(), 2);
+    for (int verify = 0; verify < 2; ++verify) {
+      DualSimplex::set_farkas_tol_verify(verify);
+      for (int threads = 1; threads <= 2; ++threads) {
+        for (int det = 0; det < 2; ++det) {
+          SolverParams params;
+          params.verbosity = 0;
+          params.threads = threads;
+          params.deterministic = det != 0;
+          params.presolve = false;
+          params.time_limit = 60.0;
+          params.mem_limit_mb = milp_test::kTestMemLimitMb;
+          const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+          const SolveResult r = solve(m, params);
+          const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+          if (on == 0) {
+            CHECK_EQ(c1.farkas_tol_model, c0.farkas_tol_model);
+            continue;
+          }
+          CHECK(c1.farkas_tol_model_optimal > c0.farkas_tol_model_optimal);
+          if (!CHECK(r.status == Status::Optimal) || !CHECK_NEAR(r.objective, -8.99, 2e-6)) {
+            std::printf("  switch %d, verify %d, %d threads, deterministic %d: %s %.10g\n", on, verify, threads, det,
+                        to_string(r.status), r.objective);
+          }
+        }
+      }
+    }
+  }
+  DualSimplex::set_farkas_tol_verify(-1);
+  DualSimplex::set_farkas_tol_model(-1);
+  DualSimplex::set_farkas_tol(-1);
+}
+
+// T-0564 (MILP_FARKAS_TOL_MODEL=2, the default since T-0566; T-0563): scaled substitution 5610001 #4735's presolved
+// model (5 rows, objective 0.5 c1 + 695434, c1 integer in [-1390868, -1390866]). With c1 at -1390868 (objective 0) the
+// LP has no exact point (it misses by 9.7e-9) and its ray, on rows scaled by 256 to 2048 inside the solver, has a margin
+// of 3.49e-6 against the solve's scaled budget of 1.38e-6: not within, so the LP was closed without a re-solve
+// (MILP_FARKAS_TOL_MODEL=1's widening is never reached) and the answer was 0.5. Within the model's tolerance (budget
+// 5.6e-4) the ray needs 0.62%: with the switch at 2 (and the default, where the environment does not set it) the verdict
+// counts it as within, the re-solve widened by the model's tolerance is optimal and the answer is 0, whatever
+// MILP_FARKAS_TOL_VERIFY says, 1 and 2 threads, both modes. At 0 and 1 no verdict is within the model's tolerance only
+// (the answer, 0.5, is not checked here).
+TEST(regression_t0564_farkas_tol_model_within_substitution4735) {
+  const Model m = read_regression("t0564_substitution4735_presolved.mps");
+  DualSimplex::set_farkas_tol(2);
+  for (int mode = -1; mode <= 2; ++mode) {
+    if (mode < 0 && std::getenv("MILP_FARKAS_TOL_MODEL") != nullptr) continue;  // the default only where not set
+    DualSimplex::set_farkas_tol_model(mode);
+    if (mode < 0) CHECK_EQ(DualSimplex::farkas_tol_model_mode(), 2);
+    for (int verify = 0; verify < 2; ++verify) {
+      DualSimplex::set_farkas_tol_verify(verify);
+      for (int threads = 1; threads <= 2; ++threads) {
+        for (int det = 0; det < 2; ++det) {
+          SolverParams params;
+          params.verbosity = 0;
+          params.threads = threads;
+          params.deterministic = det != 0;
+          params.presolve = false;
+          params.time_limit = 60.0;
+          params.mem_limit_mb = milp_test::kTestMemLimitMb;
+          const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+          const SolveResult r = solve(m, params);
+          const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+          if (mode == 0 || mode == 1) {
+            CHECK_EQ(c1.farkas_tol_model_within, c0.farkas_tol_model_within);
+            continue;
+          }
+          CHECK(c1.farkas_tol_model_within > c0.farkas_tol_model_within);
+          CHECK(c1.farkas_tol_model_optimal > c0.farkas_tol_model_optimal);
+          if (!CHECK(r.status == Status::Optimal) || !CHECK_NEAR(r.objective, 0.0, 1e-6)) {
+            std::printf("  switch %d, verify %d, %d threads, deterministic %d: %s %.10g\n", mode, verify, threads, det,
+                        to_string(r.status), r.objective);
+          }
+        }
+      }
+    }
+  }
+  DualSimplex::set_farkas_tol_verify(-1);
+  DualSimplex::set_farkas_tol_model(-1);
+  DualSimplex::set_farkas_tol(-1);
+}
+
+// T-0191:scaled fuzz near_parallel 1410003 #10186, the unscaled model without presolve (the fuzz's unit ran into its
 // two-hour limit on it). At node 3 the node LP's dual loop alternates two pivots without end: q3 at its branched
 // bound 2^22 leaves 1.1e-4 above it, the logical of a cut row with coefficients of 754356 enters on a pivot flagged
 // unstable, the refactorization's values put that logical 0.19 below its bound, it leaves, q3 enters again. With

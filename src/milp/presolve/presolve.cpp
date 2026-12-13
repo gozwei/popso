@@ -8,6 +8,7 @@
 #include "milp/presolve/probing.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -57,7 +58,11 @@ inline double sum_err(double s, double t, double r) {
 // a b - fl(a b), exact (FMA).
 inline double prod_res(double a, double b) { return std::fma(a, b, -(a * b)); }
 
+std::atomic<long long> g_sparsify_parallel{0};  // Presolver::sparsify_parallel_total
+
 }  // namespace
+
+long long Presolver::sparsify_parallel_total() { return g_sparsify_parallel.load(std::memory_order_relaxed); }
 
 // TwoSum of s, fl(a b) and a fused r is inexact where the sum cancels: r is then the product's rounding itself. So: the
 // rounding of x = fl(s - fl(a b)) (the named p and x are not fused), and the distance x - r, which is exact (the two
@@ -67,6 +72,10 @@ double step_residual(double s, double a, double b, double r) {
   const double x = s - p;
   return (x - r) + (sum_err(s, -p, x) - prod_res(a, b));
 }
+
+// Presolver::agg_round_total: the bounds agg_round loosened, every presolve of the process (T-0549).
+static std::atomic<long long> g_agg_round_total{0};
+long long Presolver::agg_round_total() { return g_agg_round_total.load(std::memory_order_relaxed); }
 
 // Working copy of the problem with row- and column-wise storage. Removed
 // rows/columns are only flagged; their entries are purged lazily (compact()).
@@ -112,6 +121,7 @@ class PresolveWork {
     rlb_ = in.row_lb;
     rub_ = in.row_ub;
     carry_.assign(m_, 0.0);
+    ftol_.assign(m_, 0.0);
     elb_.assign(m_, 0.0);
     eub_.assign(m_, 0.0);
     cmargin_lo_.assign(n_, 0.0);
@@ -797,6 +807,12 @@ class PresolveWork {
     return ch;
   }
 
+  // prop_side_carry (PresolveOptions; T-0520): by how much propagate() widens a row's side before it bounds column j,
+  // given how far the exact side lies beyond the stored one (tight: eub_, or -elb_). Continuous columns only.
+  double side_rounding(Index j, double tight) const {
+    return opt_.prop_side_carry && !is_int_[j] && std::isfinite(tight) ? std::max(tight, 0.0) : 0.0;
+  }
+
   // Activity-based bound tightening, redundant and forcing rows.
   long long propagate() {
     long long ch = 0;
@@ -1049,15 +1065,21 @@ class PresolveWork {
         if (use_ub && (nmin_inf == 0 || lo_inf[k])) {
           // a x_j <= rub - (min activity of the others)
           const double res = nmin_inf == 0 ? minact - lo[k] : minact;
-          const double v = (rub_[i] - res) / a;
-          ch += a > 0 ? implied_ub(j, v, eps, xtol, carried) : implied_lb(j, v, eps, xtol, carried);
+          const double rec = side_rounding(j, eub_[i]);
+          const double v = ((rec > 0.0 ? rub_[i] + rec : rub_[i]) - res) / a;
+          const int c = a > 0 ? implied_ub(j, v, eps, xtol, carried) : implied_lb(j, v, eps, xtol, carried);
+          if (c > 0 && rec > 0.0) ++stats_.prop_side_carry;
+          ch += c;
         }
         if (status_ != PresolveStatus::Reduced) break;
         if (use_lb && (nmax_inf == 0 || hi_inf[k])) {
           // a x_j >= rlb - (max activity of the others)
           const double res = nmax_inf == 0 ? maxact - hi[k] : maxact;
-          const double v = (rlb_[i] - res) / a;
-          ch += a > 0 ? implied_lb(j, v, eps, xtol, carried) : implied_ub(j, v, eps, xtol, carried);
+          const double rec = side_rounding(j, -elb_[i]);
+          const double v = ((rec > 0.0 ? rlb_[i] - rec : rlb_[i]) - res) / a;
+          const int c = a > 0 ? implied_lb(j, v, eps, xtol, carried) : implied_ub(j, v, eps, xtol, carried);
+          if (c > 0 && rec > 0.0) ++stats_.prop_side_carry;
+          ch += c;
         }
       }
     }
@@ -1278,6 +1300,7 @@ class PresolveWork {
       rlb_[i] = lo;
       rub_[i] = hi;
       carry_[i] /= c;
+      ftol_[i] /= c;
       elb_[i] = eub_[i] = 0.0;  // integral sides of integer columns: the rounding left them
       ++stats_.coef_changes;
       ++ch;
@@ -2776,7 +2799,17 @@ class PresolveWork {
           rub_[keep] = u;
           elb_[keep] = el;
           eub_[keep] = eu;
-          carry_[keep] = std::max(carry_[keep], dtol - opt_.feas_tol);  // the sides may be drop's
+          // probe_carry_round: the merged row's rounding is the larger of the two rows' (each side is keep's or
+          // drop's), and the rest of its carry is tolerance. drop's rounding in keep's units is its carry there
+          // (dtol - feas_tol) less its tolerance there beyond keep's feas_tol, (feas_tol + ftol_[drop]) / |lambda| -
+          // feas_tol: (carry_[drop] - ftol_[drop]) / |lambda| plus the division's round-off. The larger tolerance
+          // share instead would leave keep's own side less than its rounding (keep's carry 2e-6 all rounding, drop =
+          // 0.5 keep without carry: 1e-6).
+          const double dcarry = dtol - opt_.feas_tol;
+          const double kround = carry_[keep] - ftol_[keep];
+          const double dround = dcarry - ((opt_.feas_tol + ftol_[drop]) / std::abs(lambda) - opt_.feas_tol);
+          carry_[keep] = std::max(carry_[keep], dcarry);  // the sides may be drop's
+          ftol_[keep] = std::max(0.0, carry_[keep] - std::max(kround, dround));
           remove_row(drop);
           ++stats_.parallel_rows;
           ++ch;
@@ -2885,6 +2918,7 @@ class PresolveWork {
                 -prod_res(f, rhs) - f * (f > 0 ? eql : equ));
       side_drop(r, std::fma(-f, coef, x.val), j);
       carry_[r] += std::abs(f) * eqtol;
+      if (skip >= 0) ftol_[r] += std::abs(f) * (opt_.feas_tol + ftol_[skip]);
       if (opt_.side_record & 1) {
         // The sides whose rounding side_move has recorded: the named product is not fused into the difference.
         const double frhs = f * rhs;
@@ -3436,6 +3470,22 @@ class PresolveWork {
       if (is_int_[k]) {
         kl = std::ceil(kl - xtol);
         ku = std::floor(ku + xtol);
+      } else if (opt_.agg_round) {
+        // agg_round (T-0537): the translated bounds widened by their rounding, x_j's bound's ulps and the quotient's
+        // (4 ulp of (|b| + |a_j| max |bound_j|) / |a_k|). A point at the widened bound puts x_j about 4 ulp of its
+        // magnitude beyond its bound, far inside the tolerance.
+        const double bmax = std::max(std::isfinite(lb_[j]) ? std::abs(lb_[j]) : 0.0,
+                                     std::isfinite(ub_[j]) ? std::abs(ub_[j]) : 0.0);
+        const double r = 4.0 * 0x1p-53 * (std::abs(b) + std::abs(aj) * bmax) / std::abs(ak);
+        // Bounds the widening loosened: those the unwidened one would have tightened.
+        const int loosened = (kl > lb_[k] ? 1 : 0) + (ku < ub_[k] ? 1 : 0);
+        stats_.agg_round += loosened;
+        if (loosened > 0) g_agg_round_total.fetch_add(loosened, std::memory_order_relaxed);
+        if (log_.verbosity() >= 4 && (kl > lb_[k] || ku < ub_[k])) {
+          log_.log(4, "  agg round: col %d -> col %d [%.17g, %.17g] widened by %g\n", j, k, kl, ku, r);
+        }
+        kl -= r;
+        ku += r;
       }
       tighten(k, kl, ku, xtol);
       if (status_ != PresolveStatus::Reduced) break;
@@ -3782,6 +3832,7 @@ class PresolveWork {
     const long long limit = 20 * nnz + 1000000;
     long long work = 0, combos = 0, removed = 0, protected_eqs = 0;
     long long scaled = 0;  // combined rows divided (sparsify_tol)
+    long long parallel_refused = 0, parallel_other = 0;  // sparsify_parallel (PresolveStats)
     // Continuous columns with a variable bound: in an inequality with integer columns whose continuous coefficients
     // all have one sign and the integer ones the other (x <= u y; sum of flows <= 7 y1 + 31 y2 + 255 y3). Equations
     // with such a column are not used (sparsify_protect): the cut separators aggregate through these columns
@@ -3904,6 +3955,27 @@ class PresolveWork {
       }
       if (!ok || cancel <= misses) return;
       if (nmax > kMaxSparsifyRange * nmin && nmax * omin > omax * nmin) return;
+      if (opt_.sparsify_parallel) {
+        // r and e near-parallel (sparsify_parallel; T-0540): with no column of r outside e and none of e outside r,
+        // a new row whose every coefficient is cancelled to within 1e-9 of its terms is the round-off of the two
+        // rows, and its side the round-off of theirs; the LP's row scaling makes that the whole row (#9856:
+        // 7.38e-11 x >= 2.98e-8 read as x >= 403.6). Not made. With columns of r outside e it is counted only.
+        bool near = true, kept = false;
+        for (Index t = 0; t < len && near; ++t) {
+          if (nv[t] == 0.0) continue;
+          kept = true;
+          near = std::abs(nv[t]) <= 1e-9 * std::max(std::abs(rv[t]), std::abs(lambda * er[t].val));
+        }
+        if (near && misses == 0 && kmax == 0.0) {
+          ++parallel_refused;
+          if (log_.verbosity() >= 4) {
+            log_.log(4, "  sparsify: row %d += %.12g row %d not made: the new row only round-off (%d kept)\n", r,
+                     lambda, e, static_cast<int>(kept));
+          }
+          return;
+        }
+        parallel_other += near && kept;
+      }
       // e's side times lambda goes into r (side_exact; T-0385): the side nearest e's exact side first. An integral
       // r reads lambda b at an integer.
       if (!r_int) exact_equation(e, b);
@@ -3943,6 +4015,7 @@ class PresolveWork {
                 dbe + lambda * (lambda > 0 ? eub_[e] : elb_[e]));
       for (Index t = 0; t < len; ++t) side_drop(r, nres[t], er[t].idx);
       carry_[r] += std::abs(lambda) * row_tol(e) + left;  // a point within e's tolerance (T-0116), dropped terms
+      ftol_[r] += std::abs(lambda) * (opt_.feas_tol + ftol_[e]);
       if (std::isfinite(rlb_[r])) rlb_[r] += db;
       if (std::isfinite(rub_[r])) rub_[r] += db;
       if (opt_.sparsify_tol && !r_int && std::abs(lambda) > 1.0) {
@@ -3953,10 +4026,12 @@ class PresolveWork {
         const double f = std::frexp(1.0 + std::abs(lambda), &k);
         if (f == 0.5) --k;  // 1 + |lambda| a power of two itself
         const double tol = row_tol(r);
+        const double rnd = std::ldexp(std::max(0.0, carry_[r] - ftol_[r]), -k);  // the rounding scales with the row
         for (Entry& x : row) x.val = std::ldexp(x.val, -k);
         if (std::isfinite(rlb_[r])) rlb_[r] = std::ldexp(rlb_[r], -k);
         if (std::isfinite(rub_[r])) rub_[r] = std::ldexp(rub_[r], -k);
         carry_[r] = std::max(0.0, std::ldexp(tol, -k) - opt_.feas_tol);
+        ftol_[r] = std::max(0.0, carry_[r] - rnd);
         elb_[r] = std::ldexp(elb_[r], -k);
         eub_[r] = std::ldexp(eub_[r], -k);
         ++scaled;
@@ -4013,10 +4088,18 @@ class PresolveWork {
     stats_.sparsify_removed += removed;
     stats_.sparsify_protected += protected_eqs;
     stats_.sparsify_scaled += scaled;
+    stats_.sparsify_parallel += parallel_refused;
+    if (parallel_refused > 0) g_sparsify_parallel.fetch_add(parallel_refused, std::memory_order_relaxed);
+    stats_.sparsify_parallel_other += parallel_other;
     log_.log(3, "Presolve sparsify: %lld rows combined, %lld nonzeros removed, %zu equations (%lld skipped for "
              "variable-bound columns), work %lld / %lld, %.3fs\n", combos, removed, src.size(), protected_eqs, work, limit,
              timer.elapsed());
     if (opt_.sparsify_tol) log_.log(3, "Presolve sparsify: %lld combined rows divided (MILP_SPARSIFY_TOL)\n", scaled);
+    if (opt_.sparsify_parallel) {
+      log_.log(3, "Presolve sparsify: %lld combinations not made, the new row only round-off; %lld made with every "
+               "coefficient kept in e's columns cancelled to within 1e-9 (MILP_SPARSIFY_PARALLEL)\n", parallel_refused,
+               parallel_other);
+    }
     return combos;
   }
 
@@ -4122,6 +4205,15 @@ class PresolveWork {
       if (row_alive_[i]) qtol.push_back(carry_[i]);
     }
     po.row_tol = &qtol;
+    // probe_carry_round (T-0522): a continuous bound allows only the carry's rounding, without its tolerances (ftol_).
+    std::vector<double> qround;
+    if (opt_.probe_carry && opt_.probe_carry_round) {
+      qround.reserve(q.num_rows());
+      for (Index i = 0; i < m_; ++i) {
+        if (row_alive_[i]) qround.push_back(std::max(0.0, carry_[i] - ftol_[i]));
+      }
+      po.round_tol = &qround;
+    }
     const ProbingResult pr = probe_binaries(q, limit, po);
     work::add(pr.work);  // matrix entries touched (by the probing threads too: their sum)
     stats_.probes += pr.probes;
@@ -4595,6 +4687,11 @@ class PresolveWork {
   // original rows may miss the row's present sides by that much, so each infeasibility verdict on the row allows
   // feas_tol + carry_[i] (in doubt, no verdict; T-0116).
   std::vector<double> carry_;
+  // The part of carry_[i] that is feasibility tolerance, not rounding: feas_tol + ftol_ of each equation substituted
+  // or added into the row, times its factor (at most carry_[i]; scaled with the row); a parallel row merged into it
+  // leaves it the carry less the larger of the two rows' roundings. The margins of the columns fixed in the row count
+  // as rounding. Read by probe_carry_round (T-0522).
+  std::vector<double> ftol_;
   // The rounding of row i's sides, signed: the exact sides of the original rows it stands for (combined with the
   // steps' factors, in the row's units, read in its stored coefficients) minus rlb_[i] / rub_[i]; elb_ at most and
   // eub_ at least that. Each arithmetic step on a side adds its error, computed exactly (sum_err, prod_res): the
@@ -4602,7 +4699,8 @@ class PresolveWork {
   // coefficient steps and lifts, the parallel row merged into it. The terms that the stored coefficients leave out
   // (their rounding in sparsify, substitution and parallel rows, round-off dropped) enter over their columns'
   // bounds (side_drop). A step that sets an integer row's sides anew (gcd, divisor, covering) clears it; the
-  // tolerances and margins of carry_ are not in it. Read by singleton_carry only (T-0365).
+  // tolerances and margins of carry_ are not in it. Read by singleton_carry (T-0365), parallel_carry and parallel_cross,
+  // side_exact, fix_side_exact and prop_side_carry (T-0520).
   std::vector<double> elb_, eub_;
   // How far a continuous column's true value may lie beyond its lower (upper) bound, in its units: the margin
   // propagation adds to an implied bound, the tolerance of a singleton row in the column's units, the gap a touching
@@ -4689,6 +4787,7 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_LIFT_LIVE")) o.lift_live = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_LIFT_CARRY")) o.lift_carry = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PROBE_CARRY")) o.probe_carry = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_PROBE_CARRY_ROUND")) o.probe_carry_round = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_LIFT_DYADIC")) o.lift_dyadic = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PROBE_EXACT_SLACK")) {
     const int v = std::atoi(e);
@@ -4708,11 +4807,14 @@ PresolveOptions PresolveOptions::from_env() {
     o.agg_pivot_bound = std::atoi(e) == 2;  // the error bound instead of the limit (T-0276)
   }
   if (const char* e = std::getenv("MILP_AGG_PIVOT_MAX")) o.agg_pivot_max = std::atof(e);
+  if (const char* e = std::getenv("MILP_AGG_ROUND")) o.agg_round = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_SPARSIFY_TOL")) o.sparsify_tol = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_SPARSIFY_PARALLEL")) o.sparsify_parallel = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_SINGLETON_CARRY")) o.singleton_carry = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_GROUP_TOL")) o.group_tol = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_SIDE_EXACT")) o.side_exact = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_FIX_SIDE_EXACT")) o.fix_side_exact = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_PROP_SIDE_CARRY")) o.prop_side_carry = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_SIDE_RECORD")) o.side_record = std::atoi(e) & 3;
   if (const char* e = std::getenv("MILP_FORCING_LOCKS")) o.forcing_locks = std::atoi(e);
   if (const char* e = std::getenv("MILP_IMPLINT_ROWDIST")) o.implied_int_row_dist = std::atoi(e) != 0;
@@ -4880,6 +4982,11 @@ PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, 
       log.log(2, "Presolve sparsify: %lld combined rows divided (MILP_SPARSIFY_TOL; summed over the runs)\n",
               stats_.sparsify_scaled);
     }
+    if (opt.sparsify_parallel) {
+      log.log(2, "Presolve sparsify: %lld combinations not made, the new row only round-off; %lld made with every "
+              "coefficient kept in e's columns cancelled to within 1e-9 (MILP_SPARSIFY_PARALLEL; summed over the "
+              "runs)\n", stats_.sparsify_parallel, stats_.sparsify_parallel_other);
+    }
   }
   if (stats_.singleton_carry > 0) {
     log.log(2, "Presolve singleton rows: %lld continuous bounds widened by their sides' rounding (MILP_SINGLETON_CARRY)\n",
@@ -4904,6 +5011,14 @@ PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, 
   if (stats_.fix_side_exact > 0) {
     log.log(2, "Presolve sides: %lld rows moved out to their exact sides after a fixing (MILP_FIX_SIDE_EXACT)\n",
             stats_.fix_side_exact);
+  }
+  if (stats_.prop_side_carry > 0) {
+    log.log(2, "Presolve propagation: %lld continuous bounds widened by their sides' rounding (MILP_PROP_SIDE_CARRY)\n",
+            stats_.prop_side_carry);
+  }
+  if (opt.agg_round) {
+    log.log(3, "Presolve aggregation: %lld continuous bounds carried over loosened by their rounding (MILP_AGG_ROUND)\n",
+            stats_.agg_round);
   }
   if (stats_.record_sides + stats_.record_sparsify + stats_.record_subst + stats_.record_equation + stats_.record_coef > 0) {
     log.log(2, "Presolve side records: %lld sides stored as recorded; corrected %lld sparsify, %lld substituted, %lld "

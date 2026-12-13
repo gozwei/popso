@@ -48,6 +48,14 @@ jobs:
             y = m.add_var(); m.add_constr(x + 2 * y <= 14); m.add_constr(3 * x - y >= 0);
             m.set_objective(3 * x + 4 * y, sense=popso.MAXIMIZE); r = m.solve();
             assert r.status == 'OPTIMAL' and abs(r.objective - 38) < 1e-6, (r.status, r.objective)"
+          # The Linux wheel carries the x86-64-v3 copies of the command and of the library (pyproject.toml, T-0557):
+          # its test checks that they are there, that each path (as installed, and MILP_X86_V3=0) runs the copy it
+          # should on this runner's processor, and that both solve the small model and one of the gate's identity
+          # models with the same counts.
+          CIBW_TEST_COMMAND_LINUX: >
+            popso --version &&
+            python {project}/tools/wheel_check.py --copy yes
+            --identity {project}/benchmarks/instances/cflp_medium_1.mps
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}

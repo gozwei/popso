@@ -1,5 +1,6 @@
-// The safe dual bound evaluated error-free (T-0212, MILP_LP_SAFE_EXACT, 2 by default since T-0526: the bound alone,
-// the Farkas check only at 1; src/milp/lp/exact_dot.hpp).
+// The safe dual bound evaluated error-free (T-0212, MILP_LP_SAFE_EXACT, 1 by default since T-0530 with
+// MILP_RAY_INT_TOL: the bound and the Farkas check; 2, the bound alone, from T-0526 to then;
+// src/milp/lp/exact_dot.hpp).
 //
 // The error bounds are checked against exact arithmetic: every double is an integer times a power of two, so sums
 // and products of doubles are dyadic rationals, held here exactly (Dyadic: a big integer and an exponent).
@@ -13,8 +14,10 @@
 // - safe_objective with MILP_SAFE_OBJINT's closing margin: below by the plain rounding term alone, not error-free.
 // - T-0197's t0162_tight_row683: the node LP's rounding term (0.158 plain), and the MIP with MILP_IMPLBD_MARGIN on,
 //   which churned to the time limit on it.
-// - The values (T-0526): 2, the default, is the bound alone; the Farkas check is error-free only at 1, whose rays
-//   closed every node of near_parallel 1430005 #2768 that held the solver's point.
+// - The values (T-0526): 2 is the bound alone; the Farkas check is error-free only at 1, whose rays, without
+//   MILP_RAY_INT_TOL, closed every node of near_parallel 1430005 #2768 that held the solver's point.
+// - MILP_RAY_INT_TOL (T-0524, on by default since T-0530): the tolerance of those rays counts the integer columns
+//   too; at 1 with it #2768 finishes as at 2.
 
 #include <algorithm>
 #include <cmath>
@@ -179,6 +182,19 @@ struct SafeExact {
   ~SafeExact() { DualSimplex::set_safe_exact(-1); }
 };
 
+// Switches MILP_RAY_INT_TOL to mode for the scope, then back to the environment.
+struct RayIntTol {
+  explicit RayIntTol(int mode) { DualSimplex::set_ray_int_tol(mode); }
+  ~RayIntTol() { DualSimplex::set_ray_int_tol(-1); }
+};
+
+// MILP_SAFE_OFFSET_TOL off for the scope, whatever the environment: where the model's constant cancels part of the
+// objective it evaluates the bound error-free with MILP_LP_SAFE_EXACT=0 too.
+struct NoOffsetTol {
+  NoOffsetTol() { DualSimplex::set_safe_offset_tol(0); }
+  ~NoOffsetTol() { DualSimplex::set_safe_offset_tol(-1); }
+};
+
 // A random double: mantissa in [1, 2), exponent in [lo, hi], random sign.
 double rnd(std::mt19937_64& rng, int lo, int hi) {
   std::uniform_real_distribution<double> m(1.0, 2.0);
@@ -189,13 +205,13 @@ double rnd(std::mt19937_64& rng, int lo, int hi) {
 
 }  // namespace
 
-// The default: 2 when the environment does not set MILP_LP_SAFE_EXACT (read once per process): the safe bound
-// error-free, the Farkas check plain (T-0526).
+// The default: 1 when the environment does not set MILP_LP_SAFE_EXACT (read once per process): the safe bound and
+// the Farkas check error-free (T-0530, with MILP_RAY_INT_TOL on; 2 from T-0526 to then).
 TEST(lp_safe_exact_default_on) {
   if (std::getenv("MILP_LP_SAFE_EXACT") != nullptr) return;
-  CHECK(DualSimplex::safe_exact_mode() == 2);
+  CHECK(DualSimplex::safe_exact_mode() == 1);
   CHECK(DualSimplex::safe_exact_enabled());
-  CHECK(!DualSimplex::safe_exact_rays());
+  CHECK(DualSimplex::safe_exact_rays());
 }
 
 // The values: 0 neither half, 1 both, 2 the bound alone; any other value overriding is 1, as any other value of the
@@ -422,13 +438,62 @@ TEST(lp_safe_exact_farkas_margin) {
   }
 }
 
+// MILP_RAY_INT_TOL (T-0524, on by default since T-0530) is on when the environment does not set it; 0 turns it off.
+TEST(lp_safe_exact_ray_int_tol_default_on) {
+  if (std::getenv("MILP_RAY_INT_TOL") != nullptr) return;
+  CHECK(DualSimplex::ray_int_tol_enabled());
+  {
+    RayIntTol off(0);
+    CHECK(!DualSimplex::ray_int_tol_enabled());
+  }
+  CHECK(DualSimplex::ray_int_tol_enabled());
+}
+
+// MILP_RAY_INT_TOL (T-0524): 1e8 x0 - x1 >= 16 with x0 in [0, 1e8] and x1 = 1e16 is infeasible by 16, which only the
+// error-free evaluation proves (terms of 1e16, as in lp_safe_exact_farkas_margin). ray_tolerance without x0 is 4 ulp
+// of 1e16 (8.9) and 1e-6 for the row and x1; x0 adds 1e-6 |1e8| = 100. A continuous x0 counts so at every setting: the
+// ray is refused. An integer x0 (set_integer_columns) counted for nothing, and the ray was taken for a proof
+// (MILP_LP_SAFE_EXACT=1); with the switch it counts as a continuous one does, and the ray is refused and counted
+// (CheckCounts::ray_int_refused). The switch accepts no ray that is refused without it. At 0 and 2 the Farkas check
+// is plain, and the switch is not asked.
+TEST(lp_safe_exact_ray_int_tol_lp) {
+  const double big = 1e16;
+  const SparseMatrix A = SparseMatrix::from_triplets(2, 1, {0, 1}, {0, 0}, {1e8, -1.0});  // CSC: 2 columns, 1 row
+  for (int mode = 0; mode < 3; ++mode) {
+    SafeExact sw(mode);
+    for (const int ints : {0, 1}) {
+      RayIntTol rt(ints);
+      for (const bool integer : {false, true}) {
+        DualSimplex s;
+        s.load(A, {0.0, 0.0}, {0.0, big}, {1e8, big}, {16.0}, {kInf});
+        if (integer) s.set_integer_columns({1, 0});
+        const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+        const LpStatus st = s.solve(LpOptions{});
+        const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+        const long long refused = c1.ray_int_refused - c0.ray_int_refused;
+        std::printf("  switch %d, MILP_RAY_INT_TOL %d, x0 %s: %s, error-free rays %lld, refused for the integers %lld\n",
+                    mode, ints, integer ? "integer" : "continuous", to_string(st), c1.exact_rays - c0.exact_rays,
+                    refused);
+        const bool proof = mode == 1 && integer && ints == 0;
+        CHECK((st == LpStatus::Infeasible) == proof);  // else a numerical error
+        CHECK(s.ray_rechecked() == proof);
+        CHECK((c1.exact_rays > c0.exact_rays) == (mode == 1));
+        CHECK((refused > 0) == (mode == 1 && integer && ints == 1));
+      }
+    }
+  }
+}
+
 // The search fuzz's search_involution 2120007 #924 (columns shifted by 4e8, optimum -25): a child's ray proves its LP
 // empty by less than 1e-6 on each row and column is worth, and the plain rounding term refuses it. Taken for a proof
 // because its error-free margin is above 0, the child with the optimum was closed: OPTIMAL -5.5 (T-0212).
+// MILP_RAY_INT_TOL (T-0524) only adds to that tolerance: the optimum stays with it too.
 TEST(lp_safe_exact_farkas_tolerance_mip) {
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0212_involution924.mps");
-  for (int mode = 0; mode < 3; ++mode) {
+  for (int run = 0; run < 4; ++run) {  // MILP_LP_SAFE_EXACT 0, 1, 2; 3: 1 with MILP_RAY_INT_TOL
+    const int mode = run == 3 ? 1 : run;
     SafeExact sw(mode);
+    RayIntTol rt(run == 3 ? 1 : 0);
     for (unsigned seed = 0; seed < 3; ++seed) {
       SolverParams p;
       p.verbosity = 0;
@@ -439,8 +504,8 @@ TEST(lp_safe_exact_farkas_tolerance_mip) {
       p.time_limit = 60.0;
       p.mem_limit_mb = milp_test::kTestMemLimitMb;
       const SolveResult r = solve(m, p);
-      std::printf("  switch %d, seed %u: %s, objective %.10g, %lld nodes\n", mode, seed, to_string(r.status),
-                  r.objective, r.stats.nodes);
+      std::printf("  switch %d%s, seed %u: %s, objective %.10g, %lld nodes\n", mode,
+                  run == 3 ? " MILP_RAY_INT_TOL 1" : "", seed, to_string(r.status), r.objective, r.stats.nodes);
       CHECK(r.status == Status::Optimal);
       CHECK_NEAR(r.objective, -25.0, 1e-5);
     }
@@ -451,6 +516,7 @@ TEST(lp_safe_exact_farkas_tolerance_mip) {
 // the safe bound for its own duals was 0.158 below the LP objective -235.0705 from the rounding term alone (az2 at
 // 7.2e8 in a box of width 0.0025, products y_i b_i up to 1e14). Error-free the term is about 1e-13.
 TEST(lp_safe_exact_t0162_node_lp) {
+  const NoOffsetTol pinned;
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0162_tight_row683.mps");
   std::vector<double> lb = m.col_lb, ub = m.col_ub;
   for (size_t j = 0; j < m.col_names.size(); ++j) {
@@ -540,6 +606,7 @@ TEST(lp_safe_exact_closing_margin) {
 // -235.0541 in 4 nodes. MILP_INT_CLOSE (T-0211, rule 2; on by default since T-0286) closes these nodes by itself, so
 // it is off here: the test is the switch's alone. The switch off runs to a node limit, not the clock.
 TEST(lp_safe_exact_t0162_margin_mip) {
+  const NoOffsetTol pinned;
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0162_tight_row683.mps");
   const milp_test::ScopedEnv no_close("MILP_INT_CLOSE", "0");
   set_implbd_margin(1);
@@ -604,4 +671,67 @@ TEST(lp_safe_exact_near_parallel2768) {
       CHECK(r.stats.nodes < 2000);
     }
   }
+}
+
+// T-0524: the same model at MILP_LP_SAFE_EXACT=1 with MILP_RAY_INT_TOL=1. The rays that closed every node holding its
+// optimum (c1 = 68183050.00000006) have an error-free margin of 1.1 times ray_tolerance without the integer columns and
+// a thirtieth of it with them: refused, the nodes are branched on, and the solve finishes as at 2 (T-0523's prototype:
+// 67 nodes, v0.17.0's count). Without the switch, at 1, a short run has no solution.
+TEST(lp_safe_exact_ray_int_tol_near_parallel2768) {
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0526_near_parallel2768.mps");
+  SafeExact sw(1);
+  const auto params = [](int threads, unsigned seed, long long nodes) {
+    SolverParams p;
+    p.verbosity = 0;
+    p.threads = threads;
+    p.seed = seed;
+    p.time_limit = 60.0;
+    p.node_limit = nodes;
+    p.mem_limit_mb = milp_test::kTestMemLimitMb;
+    return p;
+  };
+  {
+    RayIntTol off(0);
+    const SolveResult r = solve(m, params(1, 0, 300));
+    std::printf("  MILP_RAY_INT_TOL 0: %s, %s, %lld nodes\n", to_string(r.status),
+                r.has_solution ? "a solution" : "no solution", static_cast<long long>(r.stats.nodes));
+    CHECK(r.status != Status::Optimal);
+  }
+  RayIntTol on(1);
+  for (const int threads : {1, 4}) {
+    for (unsigned seed = 0; seed < (threads == 1 ? 3u : 1u); ++seed) {
+      const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+      const SolveResult r = solve(m, params(threads, seed, 5000));
+      const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+      std::printf("  MILP_RAY_INT_TOL 1, %d threads, seed %u: %s, objective %.10g, %lld nodes; %lld rays refused for"
+                  " the integers\n", threads, seed, to_string(r.status), r.objective,
+                  static_cast<long long>(r.stats.nodes), c1.ray_int_refused - c0.ray_int_refused);
+      CHECK(r.status == Status::Optimal);
+      CHECK_NEAR(r.objective, -2.683730859, 1e-6);
+      CHECK(r.stats.nodes < 2000);
+      CHECK(c1.ray_int_refused > c0.ray_int_refused);
+    }
+  }
+}
+
+// T-0530: the defaults (MILP_LP_SAFE_EXACT=1 with MILP_RAY_INT_TOL=1) are that pair: #2768 finishes with nothing set.
+TEST(lp_safe_exact_default_near_parallel2768) {
+  if (std::getenv("MILP_LP_SAFE_EXACT") != nullptr || std::getenv("MILP_RAY_INT_TOL") != nullptr) return;
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0526_near_parallel2768.mps");
+  SolverParams p;
+  p.verbosity = 0;
+  p.threads = 1;
+  p.time_limit = 60.0;
+  p.node_limit = 5000;
+  p.mem_limit_mb = milp_test::kTestMemLimitMb;
+  const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+  const SolveResult r = solve(m, p);
+  const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+  std::printf("  nothing set: %s, objective %.10g, %lld nodes; %lld rays refused for the integers\n",
+              to_string(r.status), r.objective, static_cast<long long>(r.stats.nodes),
+              c1.ray_int_refused - c0.ray_int_refused);
+  CHECK(r.status == Status::Optimal);
+  CHECK_NEAR(r.objective, -2.683730859, 1e-6);
+  CHECK(r.stats.nodes < 2000);
+  CHECK(c1.ray_int_refused > c0.ray_int_refused);
 }

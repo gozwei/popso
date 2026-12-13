@@ -250,8 +250,8 @@ class DualSimplex {
     double uncarried = 0.0;      // safe_uncarried()
     double carry = 0.0;          // safe_carry()
   };
-  // The last safe_objective in plain arithmetic: its result, except where MILP_LP_SAFE_EXACT evaluated the bound once
-  // more (this one is then below). What is computed from the LP in plain arithmetic goes by it: reduced-cost fixing,
+  // The last safe_objective in plain arithmetic: its result, except where MILP_LP_SAFE_EXACT or MILP_SAFE_OFFSET_TOL
+  // evaluated the bound once more (this one is then below). What is computed from the LP in plain arithmetic goes by it: reduced-cost fixing,
   // and the conflict of a node closed at the cutoff (T-0507; for rays: ray_rechecked()).
   const SafeVerdict& safe_plain() const { return plain_; }
   // The parts of the last safe bound's Lagrangian (safe_objective, safe_bound, farkas_bound, safe_excess): its value
@@ -262,15 +262,17 @@ class DualSimplex {
   // The part of safe_charge() on nonbasic variables (structurals and logicals) whose r_j (y_i) has a sign that is
   // certain, beyond the strict test's 1e-13 relative (set_safe_strict), on the side where their bound is infinite:
   // the Lagrangian with these duals is -inf, and the charge, which equals the term dropped at the current value,
-  // hides how far they can move (MILP_SAFE_HIDDEN).
+  // hides how far they can move (MILP_SAFE_HIDDEN). MILP_LP_RATIO_RANGE: such a structural's magnitude is at least its
+  // measured ratio step here (not in safe_charge()).
   double safe_hidden() const { return sb_hidden_; }
   // The last solve ended Optimal above what its duals prove and its range repair was rejected (safe_objective then
   // gives the safe bound however close it is). Every solve resets it; save_state / restore_state do not carry it.
   bool range_rejected() const { return range_rejected_; }
   static bool safe_bound_enabled();
-  // MILP_LP_SAFE_EXACT (T-0212; 2 by default since T-0526, 1 from T-0507 to then, =0 is the solver as before): the
-  // safe bound (=2 and =1) and the Farkas check, which shares it (=1 only: ray_margin, farkas_bound; at 2 it is plain,
-  // as at 0) evaluated error-free: each product split exactly by an fma, each reduced cost
+  // MILP_LP_SAFE_EXACT (T-0212; 1 by default since T-0530 with MILP_RAY_INT_TOL, 2 from T-0526 to then, 1 from T-0507
+  // to T-0526, =0 is the solver as before): the safe bound (=2 and =1) and the Farkas check, which shares it (=1
+  // only: ray_margin, farkas_bound; at 2 it is plain, as at 0) evaluated error-free: each product split exactly by an
+  // fma, each reduced cost
   // summed by Dot2 and kept as a double-double (exact_dot.hpp), so its rounding term is about eps times the Lagrangian
   // instead of eps times its terms. T-0197: t0162_tight_row683's node LPs (|y_i b_i| up to 1e14, a column at 7.2e8 in
   // a box of width 0.0025, objective -235) had a safe bound 0.158 below the LP objective from the rounding term alone,
@@ -282,14 +284,41 @@ class DualSimplex {
   // the plain ones); farkas_bound is the margin alone. The range repair's test (safe_excess) stays plain: with the
   // smaller term it re-solved LPs it leaves alone otherwise, to other vertices, and t0430_near_parallel436 and
   // t0477_near_parallel4189 went from 13 and 64 nodes to the time limit.
-  // Why 2 (T-0523): the error-free rays, accepted at 1.1 to 2.4 times ray_tolerance, closed every node holding the
-  // point the solver takes on near_parallel fuzz models (no solution in 60 s where v0.17.0 takes 0.2 s); the bound
-  // alone keeps the cures (T-0507's near_parallel 4960 and 9358, T-0508's).
+  // Why 2 was the default from T-0526 to T-0530 (T-0523): without MILP_RAY_INT_TOL the error-free rays, accepted at
+  // 1.1 to 2.4 times ray_tolerance, closed every node holding the point the solver takes on near_parallel fuzz models
+  // (no solution in 60 s where v0.17.0 takes 0.2 s); the bound alone keeps the cures (T-0507's near_parallel 4960
+  // and 9358, T-0508's). With MILP_RAY_INT_TOL those rays are refused, and 1 finishes them (T-0524).
   static int safe_exact_mode();  // 0, 1 or 2 (the environment's value, or the test override)
   static bool safe_exact_enabled();  // the safe bound error-free: 1 and 2
   static bool safe_exact_rays();     // the Farkas check error-free too: 1
   // Tests: 0 / 1 / 2 override the environment for the whole process, -1 returns to it.
   static void set_safe_exact(int mode);
+  // MILP_RAY_INT_TOL (T-0524, on by default since T-0530): ray_tolerance gives a MIP's integer columns
+  // (set_integer_columns) the slack the points the solver takes have there, the integrality tolerance (at least the
+  // rows' and continuous columns' tolerance), where without it they get none. It acts only where ray_tolerance is
+  // asked: the rays that only
+  // the error-free evaluation proves (MILP_LP_SAFE_EXACT=1, the default) and MILP_FARKAS_RECHECK. A larger
+  // tolerance accepts fewer of those rays, never more. T-0523: near_parallel fuzz models whose equations (terms of
+  // 1e13 to 1e14) the optimum meets only with an integer column fractional by about 6e-8 (1430005 #2768: c1 =
+  // 68183050.00000006) had every node holding such a point closed by rays at 1.1 to 2.4 times the tolerance without
+  // the integers; with them the tolerance is 2.7 to 35 times each ray's margin.
+  static bool ray_int_tol_enabled();
+  // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
+  static void set_ray_int_tol(int mode);
+  // MILP_SAFE_OFFSET_TOL (T-0145, off by default): safe_objective's trust in the LP objective where the objective's
+  // constant (set_objective_offset) cancels part of c^T x. It is 1e-6 relative to |c^T x|, so at c^T x = 1e12 with
+  // a constant of -1e12 the LP objective is taken for a bound up to 1e6 above what its duals prove, whatever the
+  // displayed objective. With the switch the tolerance there is 1e-6 max(1, min(|c^T x|, |c^T x + constant|)), the
+  // magnitude T-0111 gave the pruning margin and the range repair uses; a model whose constant cancels nothing is
+  // solved as without it. The plain bound is tested first; where it does not support the objective within that (its
+  // rounding term, about eps times the terms, is of the size of the tolerance on such models: T-0142), the
+  // error-free evaluation (MILP_LP_SAFE_EXACT's, whether that is on or not) with the constant in its sums decides,
+  // and its bound, taken down to the next double without the constant, is the value when the LP is below. An LP that
+  // only the error-free bound supports is safe_plain().below, as with MILP_LP_SAFE_EXACT (T-0507): its node closes at
+  // the cutoff, but nothing is learned and no reduced cost fixes anything.
+  static bool safe_offset_tol_enabled();
+  // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
+  static void set_safe_offset_tol(int mode);
   // The last safe_bound / farkas_bound's rounding term (its error term less the charges for dual infeasibilities
   // within tau); inf after a -inf bound.
   double safe_round() const { return sb_round_; }
@@ -297,14 +326,14 @@ class DualSimplex {
   // displayed magnitude, max(1, |c^T x + offset|). Not reset by load(); copies keep it.
   void set_objective_offset(double v) { obj_offset_ = v; }
   double objective_offset() const { return obj_offset_; }
-  // MILP_SAFE_OBJINT (T-0458, off by default): an LP whose objective takes only integer values at the model's integer
-  // points is closed against an absolute margin (the search's objint_margin, 1e-6), while safe_objective trusts the
-  // LP objective up to 1e-6 relative above its safe bound and the range repair starts (and accepts) at that too: any
-  // |objective| > 1 leaves room for an excess that closes a node holding the next integer. With the switch the search
-  // gives the LP the margin, max(abs, rel |z|) at the objective z (none beyond max: no integral rule there), and the
-  // two take the smaller of their own tolerance and a tenth of it; a tenth, so that the rest is left for the other
-  // errors of the comparison. abs = 0 (the default): no margin. Not reset by load(); copies keep it. Without the
-  // switch nothing calls the setter: bit for bit as before.
+  // MILP_SAFE_OBJINT (T-0458; on by default since T-0490, 0 off): an LP whose objective takes only integer values at
+  // the model's integer points is closed against an absolute margin (the search's objint_margin, 1e-6), while
+  // safe_objective trusts the LP objective up to 1e-6 relative above its safe bound and the range repair starts (and
+  // accepts) at that too: any |objective| > 1 leaves room for an excess that closes a node holding the next integer.
+  // With the switch the search gives the LP the margin, max(abs, rel |z|) at the objective z (none beyond max: no
+  // integral rule there), and the two take the smaller of their own tolerance and a tenth of it; a tenth, so that the
+  // rest is left for the other errors of the comparison. abs = 0 (the setter's default): no margin. Not reset by
+  // load(); copies keep it. With the switch off nothing calls the setter: bit for bit as before T-0458.
   // T-0457's case (search fuzz conflict 2305002 #2041): a free column's reduced cost of 1.3e-8, inside the dual
   // tolerance, times its implied range of 98: the root LP stopped at -9.999998711, its safe bound -10.000000001, and
   // the incumbent -9 (threshold -9.999999) closed the root over the optimum -10.
@@ -378,6 +407,26 @@ class DualSimplex {
   static bool logical_range_enabled();
   // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
   static void set_logical_range(int mode);
+  // MILP_LP_RATIO_RANGE (T-0435, on by default since T-0550; =0 turns it off): a nonbasic structural whose reduced cost has a certain wrong sign
+  // inside the dual tolerance on an infinite side, with no implied bound there (MILP_LP_IMPLIED_RANGE), is measured
+  // by the ratio test of its column at the optimal basis (measure_ratio_ranges: one ftran, the step to the first
+  // basic variable's bound) instead of by 1. At most kRatioCols columns per check, the largest reduced costs first,
+  // without those that one row's basic variables prove too short a step for the repair's pricing (ratio_step_below);
+  // where no basic variable blocks, or the step is shorter, the old measure. Used (a) by move_range, so by the range
+  // repair's trigger (range_gain) and its pricing; (b) in the hidden charge (MILP_SAFE_HIDDEN, needed on), so by
+  // safe_excess (the repair's trigger and acceptance) and safe_objective (*below, the value less that charge). The
+  // step is one basis's estimate and no proof: it never enters the Lagrangian or its error term, and where it counts
+  // it only lowers what is claimed. Off (=0): bit for bit as before T-0435.
+  // T-0432's case (scaled_slack 4130002 #5126, lp2.mps): 1.7e-6 y2 - w1 >= -0.2245 with y2 >= 0 unbounded and free
+  // of cost, w1 <= 4.34 at cost -0.05: y2's reduced cost -8.7e-8 over a step of 2.4e6 is 0.206 of objective, and the
+  // measure 1 kept the repair silent (-0.0112 for -0.2171).
+  static bool ratio_range_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_ratio_range(int mode);
+  static constexpr Index kRatioCols = 16;
+  // T-0503: the optimal repair's clean-up measures the steps again on its own optimal basis and goes on while a column
+  // passes the pricing, at most kRatioRounds times (range_repair).
+  static constexpr int kRatioRounds = 4;
   // MILP_REPAIR_TINY_BLOCK (T-0380; on by default since T-0381, =0 switches it off): in the optimal range repair's
   // primal clean-up only (primal_loop while tiny_block_ is set: not in proof repairs, not in any other
   // primal_loop), an entry of the entering column at or below the ratio test's floor (0 < |alpha| <= 1e-9) blocks
@@ -524,10 +573,10 @@ class DualSimplex {
   // fresh factorization, then the solve returns NumericalError ("unverified infeasibility proof"), which callers
   // treat as an unsolved LP (no pruning). MILP_FARKAS_CHECK=0: rays are not verified.
   static bool farkas_check_enabled();
-  // MILP_FARKAS_STRICT (T-0428, off by default): a ray is a proof only without the charges for infinite bounds. The
-  // ray's entries on a column's infinite side (|r_j| up to tau, beyond its rounding error, no implied bound:
-  // MILP_LP_IMPLIED_RANGE) are charged |r_j| max(1, |x_j|, the finite bound), which holds only while the column stays
-  // near its current value: one that moves further pays for the row. T-0428's cases: scaled timewindow 2381003
+  // MILP_FARKAS_STRICT (T-0428; on by default since T-0473): a ray is a proof only without the charges for infinite
+  // bounds. The ray's entries on a column's infinite side (|r_j| up to tau, beyond its rounding error, no implied
+  // bound: MILP_LP_IMPLIED_RANGE) are charged |r_j| max(1, |x_j|, the finite bound), which holds only while the column
+  // stays near its current value: one that moves further pays for the row. T-0428's cases: scaled timewindow 2381003
   // #6329's root probe (r = -1.16e-10 on a column at its lower bound 1.03e9 with no upper one; value 0.361, charge
   // 0.120, called a proof; a point has the column at 3.83e9), slack 1077003 #11484's root (-4.2e-10 on a column at
   // 7.07e7: INFEASIBLE, a point exists). With the switch:
@@ -539,15 +588,28 @@ class DualSimplex {
   //     kTinyTries a solve). #11484's column has all its scaled entries near 4e-10, so nothing else lets it enter;
   // (c) a ray that still fails ends as any unverified proof (NumericalError, not pruned), with ray_charged() true
   //     (the search counts it, and branches on the node without its LP: the root too, MILP_ROOT_UNSOLVED).
-  // Off: bit for bit as before.
+  // MILP_FARKAS_STRICT=0: bit for bit as before.
   static bool farkas_strict_enabled();
   // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
   static void set_farkas_strict(int mode);
   // The last solve failed on a ray that MILP_FARKAS_STRICT refused and that is a proof with its charges.
   bool ray_charged() const { return ray_charged_; }
-  // MILP_FARKAS_RECHECK (T-0477, off by default; acts with MILP_FARKAS_STRICT only). T-0473's fuzz lost two answers
-  // to MILP_FARKAS_STRICT: an LP whose charged ray came after one that only the check's rounding term refused, and a
-  // pivot of (b) on a ray that no charge keeps from being a proof (T-0475). With the switch:
+  // MILP_FARKAS_RETRY_CAP (T-0559; off): verify_infeasible's retry from a fresh factorization has the charged
+  // retry's iteration cap (its iterations so far + 1000 + 2m) when the refused ray was not charged as well, and at
+  // the cap the solve ends as an unverified proof (NumericalError). Without it such a retry has no limit: a tree
+  // worker's LP has no work limit, and momentum1's retry ran 554 s of 600 (T-0558). Below the cap the retry takes
+  // the path it takes without the switch (the dual loop's cycle watch stays on): check_counts().farkas_retry_capped
+  // counts the retries the cap stopped, so a solve that counts none is the one without the switch.
+  // The same switch caps run()'s primal loop after dual phase 1 (the basis dual infeasible with the true costs) at
+  // its iterations so far + 1000 + 2m, and the solve fails there (NumericalError): momentum1's node LP, re-solved by
+  // the search's recover_lp after a capped retry, ran in that loop to the clock (T-0559). check_counts()
+  // .dinf_primal_capped counts those; with both counts 0 the solve is the one without the switch.
+  static bool farkas_retry_cap_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_farkas_retry_cap(int mode);
+  // MILP_FARKAS_RECHECK (T-0477; on by default since T-0473; acts with MILP_FARKAS_STRICT only). T-0473's fuzz lost
+  // two answers to MILP_FARKAS_STRICT alone: an LP whose charged ray came after one that only the check's rounding term
+  // refused, and a pivot of (b) on a ray that no charge keeps from being a proof (T-0475). With the switch:
   // (1) where the charges would close the LP, its rays (the refused one, the one before the retry) are evaluated once
   //     more error-free (exact_dot.hpp) by the same strict rule; one is a proof if its margin is more than the model's
   //     primal tolerance of 1e-6 can be worth (with less the LP may have points within it, and the ray stays
@@ -570,12 +632,60 @@ class DualSimplex {
   // 2 also acts: such a verdict is re-solved by the dual simplex on the LP with every bound widened by a share of
   // its tolerance (farkas_tol_resolve); an optimum with every variable within its tolerance of the true bounds
   // is returned as Optimal (its point and objective are the widened LP's: a relaxation, so a valid bound),
-  // anything else restores the solver and returns Infeasible as before (never NumericalError). In the solve
+  // anything else restores the solver and returns Infeasible as before (NumericalError only with
+  // MILP_FARKAS_TOL_VERIFY, below: the widened LP Infeasible on a ray that does not verify). In the solve
   // itself, so every caller has it: node LPs, node cut rounds, strong branching, heuristics' leaf LPs, sub-MIPs;
   // not where a caller turns it off (LpOptions::farkas_tol_resolve: the root cut loop's rounds, dive steps).
   static int farkas_tol_mode();
   // Tests: a mode >= 0 overrides the environment for the whole process, -1 returns to it.
   static void set_farkas_tol(int mode);
+  // MILP_FARKAS_TOL_VERIFY (T-0554, off): with MILP_FARKAS_TOL=2, a re-solve whose widened LP ends Infeasible closes
+  // the LP only if that LP's ray verifies (farkas_verified on the widened bounds); otherwise the solver is restored and
+  // the solve ends NumericalError with an unverified proof (check_counts: farkas_tol_unverified). T-0553: search fuzz
+  // conflict 4900005 #8193 and 4900006 #6411, a strong-branching child closed on widened rays that proved nothing.
+  static bool farkas_tol_verify_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_farkas_tol_verify(int mode);
+  // MILP_FARKAS_TOL_MODEL (T-0561; 2 by default since T-0566, 0 turns it off): with MILP_FARKAS_TOL=2, a re-solve whose
+  // widened LP still ends Infeasible goes
+  // on once more (twice where the first needs it) with the bounds widened by a share of the model's tolerance, ptol on
+  // a row in its own units, instead of the solve's (ptol min(1, s_i) / s_i on a row scaled by s_i: on a row scaled up,
+  // less). Where the ray's rows are scaled up, only that LP may hold the points within the model's tolerance (T-0560:
+  // scaled_sparsify 1430006 #3706's root, rows scaled by 8 and 128). Its optimum is returned as Optimal if every
+  // variable is within the model's tolerance of its true bounds (check_counts: farkas_tol_model,
+  // farkas_tol_model_optimal).
+  // MILP_FARKAS_TOL_MODEL=2 (T-0564; the default since T-0566): 1, and the verdict's test of the ray itself takes the
+  // model's tolerance as well: a ray beyond the solve's budget but within the model's (its rows scaled up) is re-solved
+  // too, widened by the model's tolerance at once (check_counts: farkas_tol_model_within). T-0563: scaled substitution
+  // 5610001 #4735's presolved model, whose LP holding the optimum (rows scaled by 256 to 2048) was closed on a ray that
+  // needs 0.6% of the model's budget and 2.5 times the solve's.
+  static int farkas_tol_model_mode();       // 0, 1 or 2 (2 when not set; any other value set but 0 is 1)
+  static bool farkas_tol_model_enabled();  // farkas_tol_model_mode() != 0
+  // Tests: 0 / 1 / 2 override the environment for the whole process, -1 returns to it.
+  static void set_farkas_tol_model(int mode);
+  // MILP_FARKAS_FREE_TOL (T-0555, off): a Farkas proof keeps the points feasible within the primal tolerance through a
+  // column whose side is infinite (a free column), in two places:
+  // (1) a ray's (zero-cost) Lagrangian (lagrangian_safe without the costs) calls such a column's reduced cost certain
+  //     when it is above its rounding error and 1e-13 of its own terms, without the absolute floor of 1e-13 (a ray
+  //     has no scale; the floor is for the LP's own reduced costs), so MILP_FARKAS_STRICT's rule refuses the ray
+  //     instead of charging the column for its current value;
+  // (2) the implied side a row gives a column (row_side, and build_prop's sides under MILP_LP_IMPLIED_PROP) is taken
+  //     from the row's side widened by the row's primal tolerance (the last solve's LpOptions::tol.primal_feas times
+  //     the logical's factor), not the exact side: a tolerance on a row whose entry in the column is tiny lets the
+  //     column move by that tolerance over the entry. Every use of the implied side sees it (the safe bound and the
+  //     Farkas check alike, move_range, the clean-ups).
+  // A ray whose verdict the switch's rules may have changed (they acted on it, and it is refused, or MILP_FARKAS_TOL
+  // finds it within the primal tolerance) is evaluated again by the old rules and counted where those prove it
+  // (check_counts: free_tol_rays, refused; free_tol_within, beyond the tolerance's budget by the old rules; the
+  // solves with either, free_tol_solves, and of those the ones that ended Infeasible all the same,
+  // free_tol_closed). #5626's ray is of the second kind. Off: bit for bit as before. T-0553: search fuzz conflict
+  // 4900006 #5626, def 35006645.53 y2 - 1.2423e-6 f = 86.19 and kn0 17 y0 + 2 y1 + 17 y2 - 5.547e-18 f <= 19, f free; the
+  // optimum misses kn0 by 3.85e-10 at f = -6.938e7. Root strong branching's up child of y0 was closed on a ray of
+  // margin 2.462e-6 that left out r_f = -3.549e-14 (error bound 3e-29, under the floor) or, with the implied range,
+  // took f at the implied side -7605 (scaled) that kn0's exact side gives, while its tolerance lets f move by 1.8e8.
+  static bool farkas_free_tol_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_farkas_free_tol(int mode);
   // The last solve returned Infeasible on such a ray (MILP_FARKAS_TOL set; with 2, after its re-solve failed).
   bool farkas_within_tol() const { return farkas_tol_within_; }
   // A MIP's integer columns (one entry per structural column; shorter or empty: none). MILP_FARKAS_TOL holds their
@@ -615,11 +725,26 @@ class DualSimplex {
   // iterations from that point on (what the scaled test would have saved).
   struct CheckCounts {
     long long farkas_checked = 0, farkas_failed = 0, farkas_retried_ok = 0;
+    // MILP_FARKAS_RETRY_CAP: retries of a ray that was not charged stopped at the cap (ended unverified).
+    long long farkas_retry_capped = 0;
+    // MILP_FARKAS_RETRY_CAP: solves failed at the cap of run()'s primal loop after dual phase 1.
+    long long dinf_primal_capped = 0;
     // MILP_FARKAS_TOL: Infeasible verdicts examined, those whose ray proves nothing within the primal tolerance,
     // and the search's nodes and strong-branching children closed on such a verdict; with 2 the re-solves, those
     // returned as Optimal, and their pivots.
     long long farkas_tol_checked = 0, farkas_tol_within = 0, farkas_tol_nodes = 0, farkas_tol_children = 0;
     long long farkas_tol_resolves = 0, farkas_tol_optimal = 0, farkas_tol_iterations = 0;
+    // MILP_FARKAS_TOL_VERIFY: the re-solves that ended Infeasible on a ray that does not verify (NumericalError).
+    long long farkas_tol_unverified = 0;
+    // MILP_FARKAS_TOL_MODEL: the re-solves that went on widened by the model's tolerance, and those that became Optimal
+    // (the LPs the switch keeps open).
+    long long farkas_tol_model = 0, farkas_tol_model_optimal = 0;
+    // MILP_FARKAS_TOL_MODEL=2: the verdicts within the model's tolerance and not within the solve's (in farkas_tol_within).
+    long long farkas_tol_model_within = 0;
+    // MILP_FARKAS_FREE_TOL: rays refused by its rules that the old rules prove (farkas_verified, farkas_recheck),
+    // rays its rules put within MILP_FARKAS_TOL's budget (or the model's, MILP_FARKAS_TOL_MODEL=2) that the old rules
+    // prove beyond it, the solves with either, and of those the ones that ended Infeasible all the same.
+    long long free_tol_rays = 0, free_tol_within = 0, free_tol_solves = 0, free_tol_closed = 0;
     long long unbounded_checked = 0, unbounded_failed = 0;  // primal rays checked, rejected (unbounded_verified)
     // Of the rejected: those with entries counted as zero that hold a row (T-0147), and the pivots on such entries.
     long long unbounded_held = 0, unbounded_held_pivots = 0;
@@ -666,6 +791,13 @@ class DualSimplex {
     long long implied_bounds = 0, implied_terms = 0, implied_pivots = 0;
     // MILP_LP_LOGICAL_RANGE: Lagrangians (lagrangian_safe calls) with a row term taken at an implied side, such terms.
     long long logical_bounds = 0, logical_terms = 0;
+    // MILP_LP_RATIO_RANGE: checks (an optimal solve's, a repair's end) with at least one such column, the columns
+    // skipped (a row proves the step too short), the columns measured (one ftran each), the checks that stopped at a
+    // cap; the range repairs fired only by the measured steps, and those of them accepted.
+    long long ratio_solves = 0, ratio_skipped = 0, ratio_cols = 0, ratio_capped = 0, ratio_fired = 0,
+              ratio_repaired = 0;
+    // MILP_LP_RATIO_RANGE (T-0503): the optimal repairs' clean-up rounds after a measure on their own optimal basis.
+    long long ratio_rounds = 0;
     // MILP_REPAIR_TINY_BLOCK: the clean-up's pivots on an entry at or below the floor that the rule let block, the
     // optimal repairs with at least one such pivot, and those of them accepted.
     long long tiny_blocks = 0, tiny_repairs = 0, tiny_repaired = 0;
@@ -679,6 +811,9 @@ class DualSimplex {
     // safe_objective calls that gave an LP as below its objective only by it; of those, the ones whose excess is
     // within the bound on the Lagrangian's rounding errors.
     long long objint_fired = 0, objint_below = 0, objint_round = 0;
+    // MILP_SAFE_OFFSET_TOL: safe_objective calls where the constant cancels part of the objective, those evaluated
+    // error-free, and of these the ones that gave an LP as below its objective that 1e-6 |c^T x| would have trusted.
+    long long offset_tests = 0, offset_exact = 0, offset_below = 0;
     // MILP_LP_LAGR_RANGE: the cutoff Lagrangians' terms taken at an implied bound, and those Lagrangians made -inf
     // because a column needed one and its rows imply none.
     long long lagr_terms = 0, lagr_none = 0;
@@ -714,6 +849,9 @@ class DualSimplex {
     // below); nodes closed at the cutoff that no conflict was learned from and LPs without reduced-cost fixing, as
     // plain arithmetic does not confirm them (safe_plain); refused rays evaluated once more.
     long long exact_bounds = 0, exact_confirmed = 0, exact_unlearned = 0, exact_unfixed = 0, exact_rays = 0;
+    // MILP_RAY_INT_TOL (T-0524; 0 without it): rays whose error-free margin is above ray_tolerance without the
+    // integer columns' share and not above it with that share, so refused for it (ray_margin, farkas_recheck).
+    long long ray_int_refused = 0;
   };
   // Statistics only: the search learned no conflict as the ray was ray_rechecked().
   static void count_recheck_unlearned();
@@ -832,10 +970,29 @@ class DualSimplex {
   // ptol: the solve's primal tolerance (ray_tolerance, for the rays evaluated error-free).
   bool farkas_verified(double ptol) const;  // sets farkas_margin_, farkas_tau_, ray_rechecked_ (and farkas_unc_)
   bool farkas_recheck(double ptol) const;  // MILP_FARKAS_RECHECK: the ray farkas_verified refused, error-free
+  // MILP_FARKAS_FREE_TOL (statistics only): the margin of the ray sb_y_ by the old rules (free_old_), as the last
+  // evaluation of it computed it (free_recheck_: farkas_recheck's, error-free; else farkas_verified's, ray_margin),
+  // which is then repeated by the new rules, so that every member is as it left it (both quiet: no counter moves).
+  double free_old_margin(double ptol) const;
+  // farkas_verified / farkas_recheck refused the ray: counted (free_tol_rays, free_refused_) where the switch's rules
+  // acted on it and the old rules prove it (farkas_recheck's: beyond ray_tolerance).
+  void free_tol_refused(double ptol) const;
+  // MILP_FARKAS_FREE_TOL: its rules apply (the switch, outside free_old_margin's evaluation by the old rules).
+  bool free_rules() const { return !free_old_ && farkas_free_tol_enabled(); }
+  // The primal tolerance by which row_side and build_prop widen the rows' sides (times the logicals' ftol_): the last
+  // solve's under free_rules(), else 0.
+  double side_widen() const { return free_rules() ? free_ptol_ : 0.0; }
+  double free_ptol_ = Tolerances{}.primal_feas;  // solve() sets it (LpOptions::tol.primal_feas)
+  mutable bool free_old_ = false;    // free_old_margin: the evaluation by the old rules
+  mutable bool free_quiet_ = false;  // free_old_margin: no counter moves (lagrangian_safe, ray_margin, implied_side)
+  mutable bool free_acted_ = false;  // a ray evaluation since the last reset took a column by the switch's rules
+  mutable bool free_recheck_ = false;  // the last reset was farkas_recheck's (else farkas_verified's)
+  mutable bool free_refused_ = false;  // this solve refused a ray that the old rules prove (or within the budget)
   // MILP_FARKAS_STRICT: the ray farkas_verified just refused (sb_y_, farkas_tau_) is a proof with its charges.
   bool charged_proof(double ptol) const;
   double ray_margin(bool strict, double ptol, double* unc, bool* exact) const;
-  double ray_tolerance(double ptol, bool rounding) const;
+  // *ints (if given): the integer columns' share of the result (MILP_RAY_INT_TOL; 0 without it).
+  double ray_tolerance(double ptol, bool rounding, double* ints = nullptr) const;
   // MILP_FARKAS_STRICT: the column to enter where the dual ratio test of the pivot row (arow_, sign s) found none: of
   // those it left out under its floor, at or above kTinyFloor, whose bound the way they would move is infinite (and
   // no implied one, MILP_LP_IMPLIED_RANGE), the largest entry within the Harris bound of their ratios; -1 if none.
@@ -846,9 +1003,9 @@ class DualSimplex {
   bool carry_ray_widens() const { return carry_lazy_ && farkas_unc_ > 0.0 && !(farkas_margin_ > 0.0); }
   LpStatus carry_widen_ray(const LpOptions& opt);
   // A verified ray (MILP_FARKAS_TOL set): counts it, and those within the tolerance (farkas_tol_mode); with 2
-  // re-solves those.
+  // re-solves those (MILP_FARKAS_TOL_MODEL=2: also those within the model's tolerance only, model_only).
   LpStatus farkas_tol_verdict(const LpOptions& opt);
-  LpStatus farkas_tol_resolve(const LpOptions& opt, double need);
+  LpStatus farkas_tol_resolve(const LpOptions& opt, double need, bool model_only = false);
   // A primal loop's Unbounded (entering variable unb_q_, direction unb_dir_): refactorizes (if updated),
   // recomputes the values and the column, and checks the ray (unbounded_check_enabled). True: ray_ holds it.
   bool unbounded_verified(const LpOptions& opt);
@@ -879,6 +1036,8 @@ class DualSimplex {
   // |y| d_c whose rounded sum is sum.
   static double carried_down(double bound, double sum, long long terms, double* d_up);
   static double down_by(double a, double d);  // at or below a - d
+  // MILP_SAFE_OFFSET_TOL: the largest double at or below a - c (-inf if that is not finite).
+  static double minus_down(double a, double c);
   bool carry_waived(double d, double bound) const;  // MILP_CARRY_WAIVE: the bound's D = d is not charged (counts it)
   // carry (MILP_CUT_ROWTOL=128): each tight carried row's side at b + d_c; sb_unc_ gets the bound without that.
   // drop (MILP_FARKAS_STRICT): y_i on an infinite side of its row within tau counts as 0, as one beyond tau does
@@ -890,8 +1049,11 @@ class DualSimplex {
   // MILP_LP_RANGE_REPAIR (range_repair_enabled): solve()'s repair of an Optimal result above its safe bound
   // or of an unverified infeasibility proof; returns the solve's status (st if not repaired, state restored).
   LpStatus range_repair(const LpOptions& opt, LpStatus st);
-  // What safe_objective makes of the Lagrangian just evaluated (sb its bound, the parts lagrangian_safe left).
-  SafeVerdict safe_verdict(double sb) const;
+  // What safe_objective makes of the Lagrangian just evaluated (sb its bound, the parts lagrangian_safe left; exact:
+  // it was evaluated error-free).
+  SafeVerdict safe_verdict(double sb, bool exact) const;
+  // MILP_SAFE_OFFSET_TOL is on, and the constant cancels part of the LP objective obj.
+  bool offset_cancels(double obj) const;
   // MILP_LP_REFINE (refine_enabled): one refinement step of the basic values; true when they were changed.
   bool refine_primal();
   std::vector<double> ref_s_, ref_c_;  // refine_primal's row sums and their error terms (then r and dx_B)
@@ -906,8 +1068,16 @@ class DualSimplex {
   // bound's charge, max(1, |x|, |l|, |u|) over the finite ones. MILP_LP_IMPLIED_RANGE: a nonbasic structural whose
   // side it would move to (by its status, a free one by the sign of d_j) is infinite: the distance from x_j to the
   // implied bound there (implied_side), where one is finite. MILP_LP_LOGICAL_RANGE: the same for a nonbasic logical,
-  // up to its row's implied side (logical_side).
+  // up to its row's implied side (logical_side). MILP_LP_RATIO_RANGE: at least a structural's measured ratio step.
   double move_range(Index j) const;
+  // MILP_LP_RATIO_RANGE: the columns measured at the current optimal basis, ascending, and their ratio steps (> 0:
+  // up, < 0: down). Empty when off, and from the next solve, change of basis, bounds or rows on.
+  std::vector<Index> rr_col_;
+  std::vector<double> rr_step_;
+  void measure_ratio_ranges(const LpOptions& opt);
+  double ratio_step(Index j, bool up) const;  // 0 if not measured, or in the other direction
+  // A row proves that x_j's ratio step is at most `need`; *scanned: the row entries read, added.
+  bool ratio_step_below(Index j, bool up, double need, double ptol, long long* scanned) const;
   // MILP_LP_IMPLIED_RANGE: the bound on structural j's upper (up) or lower side that one of its rows implies from the
   // other columns' true bounds and the row's sides (a x_j <= side - the others' least activity, or >= side - their
   // largest), the tightest over its rows, widened outward by a bound on the rounding errors of the sums, the
@@ -936,12 +1106,15 @@ class DualSimplex {
   void build_prop() const;
   // build_prop's rounds on the bounds L and U (structurals; entries past n_ are not read): over all rows and then,
   // when on > 0, the row sum_k ov[k] x_{oi[k]} <= ohi, in each round. Returns the number of rounds run.
+  // widen (MILP_FARKAS_FREE_TOL, build_prop's only; 0 otherwise): each row's finite sides moved out by widen times
+  // its logical's ftol_.
   int prop_rounds(std::vector<double>& L, std::vector<double>& U, const Index* oi, const double* ov, Index on,
-                  double ohi) const;
+                  double ohi, double widen = 0.0) const;
   static constexpr int kPropRounds = 10;
   static constexpr double kPropGain = 1e-3;
   mutable std::vector<double> prop_lb_, prop_ub_;  // build_prop's bounds on the structurals
   mutable bool prop_ok_ = false;
+  mutable double prop_widen_ = 0.0;  // the side_widen() build_prop ran with (another rebuilds it)
   // MILP_LP_LAGR_RANGE: implied_side's bound for a structural (the same rows and sides, from the rows' activities
   // that lagrangian_bound builds once per call when a column first needs them, with j's term taken out of the sum;
   // the rounding bound counts j's term too), and for a logical n + i the bound that row i's activity over the
@@ -1194,10 +1367,14 @@ class DualSimplex {
   // infeasibilities within tau, and the rest (its bound on the rounding errors); sb_value_ is -inf (sb_round_
   // inf) after a -inf bound; sb_hidden_: the part of the charge on nonbasic variables whose sign is certain
   // (MILP_SAFE_HIDDEN; 0 after a -inf bound).
-  mutable double sb_value_ = 0.0, sb_charge_ = 0.0, sb_round_ = 0.0, sb_hidden_ = 0.0;
+  // sb_ratio_: the part of sb_hidden_ (beyond the charge) from the columns' ratio steps (MILP_LP_RATIO_RANGE).
+  mutable double sb_value_ = 0.0, sb_charge_ = 0.0, sb_round_ = 0.0, sb_hidden_ = 0.0, sb_ratio_ = 0.0;
   // MILP_CUT_ROWTOL=128: lagrangian_safe's last bound without the carry and the upper bound on D it subtracted.
   mutable double sb_unc_ = -kInf, sb_carry_ = 0.0;
   mutable SafeVerdict safe_, plain_;  // the last safe_objective; safe_plain()
+  // lagrangian_safe's last error-free bound with obj_offset_ added to the Lagrangian, without the carry, and its
+  // rounding term (MILP_SAFE_OFFSET_TOL; -inf / inf after a plain or a -inf one).
+  mutable double sb_off_bound_ = -kInf, sb_off_round_ = kInf;
   double obj_offset_ = 0.0;  // set_objective_offset
   double close_abs_ = 0.0, close_rel_ = 0.0, close_max_ = 0.0;  // set_closing_margin
   mutable double sb_bound_ = -kInf;  // lagrangian_safe's last bound without the carry (-inf after a -inf bound)
@@ -1233,6 +1410,9 @@ class DualSimplex {
   bool ray_charged_ = false;
   mutable bool ray_rechecked_ = false;  // MILP_FARKAS_RECHECK, MILP_LP_SAFE_EXACT: ray_rechecked()
   bool strict_hit_ = false;
+  // MILP_FARKAS_RETRY_CAP: the iteration limit verify_infeasible gave its retry where the solve had none (-1
+  // outside it); dual_loop's cycle watch treats that limit as none.
+  long long retry_cap_ = -1;
   int tiny_left_ = 0;
   std::vector<char> int_cols_;          // set_integer_columns
   bool int_col(Index j) const { return j < n_ && j < static_cast<Index>(int_cols_.size()) && int_cols_[j]; }

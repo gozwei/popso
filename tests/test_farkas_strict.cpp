@@ -1,8 +1,8 @@
 // A Farkas ray that is a proof only while a column without a bound stays near its value (T-0428, MILP_FARKAS_STRICT,
-// off). The Farkas check charges a ray's entry r_j within its tolerance on a column's infinite side at |r_j| times the
-// column's current value; a point with the column further away pays for the row. The entry is one the dual ratio test
-// leaves out (its floor is 1e-9), so the column never enters. With the switch the check refuses such a ray, and the
-// dual simplex lets the column in there.
+// on by default since T-0473). Off, the Farkas check charges a ray's entry r_j within its tolerance on a column's
+// infinite side at |r_j| times the column's current value; a point with the column further away pays for the row. The
+// entry is one the dual ratio test leaves out (its floor is 1e-9), so the column never enters. On, the check refuses
+// such a ray, and the dual simplex lets the column in there.
 // t0428_slack11484.mps (scaled slack 1077003 #11484, 6 rows, 6 columns): the root LP. y1 >= 7.07e7 has no upper bound,
 // and all its entries are near 4e-10 after the row scaling. The ray's value is 0.0595, y1's charge 0.0299: INFEASIBLE,
 // in some of the runs at one thread; a point exists.
@@ -12,7 +12,14 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <string>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "milp/core/model.hpp"
 #include "milp/io/mps_reader.hpp"
@@ -80,15 +87,15 @@ SolveResult check_mip(const char* name, double optimum, double tol, bool presolv
 
 }  // namespace
 
-// The default: off when the environment does not set MILP_FARKAS_STRICT (read once per process).
-TEST(farkas_strict_default_off) {
+// The default: on when the environment does not set MILP_FARKAS_STRICT (read once per process).
+TEST(farkas_strict_default_on) {
   if (std::getenv("MILP_FARKAS_STRICT") != nullptr) return;
-  CHECK(!DualSimplex::farkas_strict_enabled());
+  CHECK(DualSimplex::farkas_strict_enabled());
   {
-    const Strict on(1, 0);
-    CHECK(DualSimplex::farkas_strict_enabled());
+    const Strict off(0, 0);
+    CHECK(!DualSimplex::farkas_strict_enabled());
   }
-  CHECK(!DualSimplex::farkas_strict_enabled());
+  CHECK(DualSimplex::farkas_strict_enabled());
 }
 
 // #11484's LP relaxation. Off: infeasible on the charged ray (printed, not checked), no ray counted as refused. On:
@@ -195,17 +202,17 @@ TEST(farkas_strict_slack_mip) {
   }
 }
 
-// MILP_FARKAS_RECHECK (T-0477, off; acts with MILP_FARKAS_STRICT): where a refused ray would close the LP with its
-// charges, the rays are evaluated once more error-free, and one is a proof beyond the tolerance; the pivot on a tiny
-// entry only there too.
-TEST(farkas_recheck_default_off) {
+// MILP_FARKAS_RECHECK (T-0477; on by default since T-0473; acts with MILP_FARKAS_STRICT): where a refused ray
+// would close the LP with its charges, the rays are evaluated once more error-free, and one is a proof beyond the
+// tolerance; the pivot on a tiny entry only there too.
+TEST(farkas_recheck_default_on) {
   if (std::getenv("MILP_FARKAS_RECHECK") != nullptr) return;
-  CHECK(!DualSimplex::farkas_recheck_enabled());
+  CHECK(DualSimplex::farkas_recheck_enabled());
   {
-    const Strict on(1, 1);
-    CHECK(DualSimplex::farkas_recheck_enabled());
+    const Strict off(1, 0);
+    CHECK(!DualSimplex::farkas_recheck_enabled());
   }
-  CHECK(!DualSimplex::farkas_recheck_enabled());
+  CHECK(DualSimplex::farkas_recheck_enabled());
 }
 
 // sum_j x_j <= 1 and sum_j x_j + e z >= 1 + d + e, 40 columns x_j in [0, u], d = 5e-6, z >= 1 without an upper bound
@@ -354,5 +361,134 @@ TEST(farkas_recheck_lift_round_mip) {
     for (int seed = 0; seed < 10; ++seed)
       check_mip("t0477_lift_round2691.mps", -8.071428635, 8.1e-6, false, 1, true, seed);
     DualSimplex::set_farkas_tol(-1);
+  }
+}
+
+// MILP_FARKAS_RETRY_CAP (T-0559, off by default): verify_infeasible's retry of a ray that was not charged gets the
+// charged retry's cap, and run()'s primal loop after dual phase 1 gets one too. Below the caps the path is the one
+// without the switch. No small case reaches a cap: both are the iterations so far + 1000 + 2m, which takes an LP that
+// refactorizes its way through more than a thousand pivots of one loop (momentum1's node LPs, rocI-4-11 with
+// MILP_FARKAS_TOL_VERIFY=1: private/analysis/t0559). So these check that the switch changes nothing where no cap
+// is reached (the counts stay 0), and that solve() prints the count with the switch on, also for a solve that ends
+// at the root.
+namespace {
+
+struct RetryCap {
+  explicit RetryCap(int mode) { DualSimplex::set_farkas_retry_cap(mode); }
+  ~RetryCap() { DualSimplex::set_farkas_retry_cap(-1); }
+};
+
+#ifdef _WIN32
+int fd_dup(int fd) { return _dup(fd); }
+int fd_dup2(int a, int b) { return _dup2(a, b); }
+int fd_close(int fd) { return _close(fd); }
+int fd_of(std::FILE* f) { return _fileno(f); }
+#else
+int fd_dup(int fd) { return dup(fd); }
+int fd_dup2(int a, int b) { return dup2(a, b); }
+int fd_close(int fd) { return close(fd); }
+int fd_of(std::FILE* f) { return fileno(f); }
+#endif
+
+// What the solve printed to stdout (the logger's lines).
+std::string stdout_of(const std::function<void()>& f) {
+  std::fflush(stdout);
+  std::FILE* file = std::tmpfile();
+  if (!file) return {};
+  const int saved = fd_dup(fd_of(stdout));
+  if (saved < 0 || fd_dup2(fd_of(file), fd_of(stdout)) < 0) {
+    if (saved >= 0) fd_close(saved);
+    std::fclose(file);
+    return {};
+  }
+  f();
+  std::fflush(stdout);
+  fd_dup2(saved, fd_of(stdout));
+  fd_close(saved);
+  std::string s;
+  std::rewind(file);
+  char buf[4096];
+  size_t k;
+  while ((k = std::fread(buf, 1, sizeof buf, file)) > 0) s.append(buf, k);
+  std::fclose(file);
+  return s;
+}
+
+}  // namespace
+
+TEST(farkas_retry_cap_default_off) {
+  if (std::getenv("MILP_FARKAS_RETRY_CAP") != nullptr) return;
+  CHECK(!DualSimplex::farkas_retry_cap_enabled());
+  {
+    const RetryCap on(1);
+    CHECK(DualSimplex::farkas_retry_cap_enabled());
+  }
+  CHECK(!DualSimplex::farkas_retry_cap_enabled());
+}
+
+// farkas_strict_two_rows' LPs: with e = 4e-10 the refused ray is not charged and its retry (now capped) finds the
+// optimum; with 4e-12 the charged one fails as before. The same status and objective with the switch, no cap reached.
+TEST(farkas_retry_cap_two_rows) {
+  const Strict strict(1, 1);
+  for (const double e : {4e-10, -4e-10, 4e-12}) {
+    const SparseMatrix A = SparseMatrix::from_triplets(2, 2, {0, 0, 1}, {0, 1, 1}, {1.0, 1.0, e});
+    LpStatus st[2];
+    double obj[2];
+    for (const int cap : {0, 1}) {
+      const RetryCap rc(cap);
+      DualSimplex lp;
+      lp.load(A, {0.0, 1.0}, {0.0, 1.0}, {10.0, kInf}, {-kInf, 1.01}, {1.0, kInf});
+      const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+      st[cap] = lp.solve(LpOptions());
+      const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+      obj[cap] = st[cap] == LpStatus::Optimal ? lp.objective() : 0.0;
+      std::printf("  e %g, cap %d: %s\n", e, cap, to_string(st[cap]));
+      CHECK(c1.farkas_retry_capped == c0.farkas_retry_capped);
+      CHECK(c1.dinf_primal_capped == c0.dinf_primal_capped);
+    }
+    CHECK(st[0] == st[1]);
+    CHECK(obj[0] == obj[1]);
+  }
+}
+
+// A MIP whose root LP is integral (no tree: the search's statistics are not printed), farkas_strict_root_branched's
+// model (its root LP fails on a charged ray) and #11484 (det, one thread): the same answer, nodes and work with the
+// switch, and solve() prints the count line (0, at verbosity 2).
+TEST(farkas_retry_cap_mip_count_line) {
+  const Strict strict(1, 1);
+  const Model root = read_mps_string(
+      "NAME root\nROWS\n N OBJ\n L u\n G l\n G k\nCOLUMNS\n"
+      " M0 'MARKER' 'INTORG'\n x OBJ -1\n x u 1\n x l 1\n x k 1\n y OBJ -1\n y u 1\n y k -1\n M1 'MARKER' 'INTEND'\n"
+      " z OBJ 1e-12\n z l 4e-12\nRHS\n RHS u 1\n RHS l 1.01\n RHS k -5\n"
+      "BOUNDS\n UP BND x 10\n UP BND y 10\n LO BND z 1\nENDATA\n");
+  const Model integral = read_mps_string(
+      "NAME integral\nROWS\n N OBJ\n L u\nCOLUMNS\n M0 'MARKER' 'INTORG'\n x OBJ -2\n x u 1\n y OBJ -1\n y u 1\n"
+      " M1 'MARKER' 'INTEND'\nRHS\n RHS u 1\nBOUNDS\n UP BND x 1\n UP BND y 1\nENDATA\n");
+  const Model slack = read_regression("t0428_slack11484.mps");
+  for (const Model* m : {&integral, &root, &slack}) {
+    SolveResult r[2];
+    for (const int cap : {0, 1}) {
+      const RetryCap rc(cap);
+      SolverParams p;
+      p.presolve = false;
+      p.mip_rel_gap = 0.0;
+      p.mip_abs_gap = 1e-9;
+      p.verbosity = 2;
+      p.threads = 1;
+      p.deterministic = true;
+      p.time_limit = 60.0;
+      p.mem_limit_mb = milp_test::kTestMemLimitMb;
+      const std::string out = stdout_of([&] { r[cap] = solve(*m, p); });
+      const bool line = out.find("LP solves stopped at a cap of MILP_FARKAS_RETRY_CAP (every LP of the solve, sub-MIPs"
+                                 " included): 0 Farkas retries, 0 primal loops after dual phase 1") != std::string::npos;
+      std::printf("  %s, cap %d: %s, objective %.12g, %lld nodes, work %lld; count line %d\n", m == &integral ? "integral" : m == &root ? "root" : "slack",
+                  cap, to_string(r[cap].status), r[cap].objective, static_cast<long long>(r[cap].stats.nodes),
+                  static_cast<long long>(r[cap].stats.work), static_cast<int>(line));
+      CHECK(r[cap].status == Status::Optimal);
+      CHECK(line == (cap == 1));
+    }
+    CHECK(r[0].objective == r[1].objective);
+    CHECK(r[0].stats.nodes == r[1].stats.nodes);
+    CHECK(r[0].stats.work == r[1].stats.work);
   }
 }

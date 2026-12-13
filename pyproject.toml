@@ -39,6 +39,15 @@ sdist.exclude = ["benchmarks", "docs", "tests", "tools", ".github", "private", "
 POPSO_BUILD_TESTS = "OFF"
 POPSO_BUILD_SHARED = "ON"
 
+# x86-64 Linux: the command and the library a second time as x86-64-v3 code (POPSO_X86_V3; T-0387, T-0557), run in
+# place of the baseline ones on a processor that has it (MILP_X86_V3=0 keeps the baseline). Same answers, about 4%
+# less time. CMake ignores the option, with a warning, where the compiler is not gcc 12 or later.
+[[tool.scikit-build.overrides]]
+if.platform-system = "^linux"
+if.platform-machine = "^(x86_64|AMD64|amd64)$"
+inherit.cmake.define = "append"
+cmake.define.POPSO_X86_V3 = "ON"
+
 [tool.scikit-build.metadata.version]
 provider = "scikit_build_core.metadata.regex"
 input = "CMakeLists.txt"

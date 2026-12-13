@@ -75,7 +75,8 @@
 // summaries on stderr) are captured in their order and read. A case fails when
 //   - the answer is worse than the planted optimum by more than the gap (rel 1e-4 of |objective|, abs 1e-10) plus
 //     1e-13 of the objective's magnitude (|offset| + sum |c_j x_j| at the planted point) plus 1e-9, or infeasible or
-//     unbounded, although the planted point holds in the scaled model to 1e-6;
+//     unbounded, although the planted point holds in the scaled model (an answer: to rounding, see below; the other
+//     two: to 1e-6);
 //   - a better answer than the planted one is exact (its integers rounded, rows to 1e-9 + 1e-13 of their magnitude),
 //     and the unscaled model's answer is so too: the generator's enumeration is wrong (not counted as the solver's
 //     failure, but a test failure all the same);
@@ -95,9 +96,13 @@
 //     at 1e8).
 //     The slack: lines print 10 digits, so 1e-9 of the values plus 1e-6 plus 1e-13 of the objective's magnitude.
 // A worse answer where the planted point misses the scaled model (a bound, a row, integrality; its rows summed with
-// compensation) by more than 1e-6, the solver's tolerance, is "generator" (T-0489): the scaled model need not have the
-// planted value, so the answer is not judged. It is no failure: a line on stdout names the case, the miss and where,
-// and the test counts them.
+// compensation) by more than rounding is "generator" (T-0489, T-0517): the scaled model need not have the planted value,
+// so the answer is not judged. Rounding is 1e-9 + 1e-13 of the row's magnitude (|side| + sum |a_j x_j|; a bound's is the
+// bound), at most 1e-6: what the planting allows and what makes a better answer's point exact. A point that only the
+// tolerance admits is nothing the solver owes: conflict 5070023 #2598 misses a row with terms of 8.5e4 by 7.6e-8, and
+// the worse answer is the exact optimum. (T-0489's bound was 1e-6 alone.) It is no failure: a line on stdout names the
+// case, the miss, where, and the fault lines not judged (the search lost a point the model does not have), and the test
+// counts them.
 // A better answer whose point is not exact is tolerance-level (counted); so is an infeasible answer where the
 // planted point violates the scaled model by more than 1e-6. A case at the node limit or with a numerical error is
 // skipped (counted). The planted point is not loaded by the search when it violates the scaled model by more than
@@ -1655,18 +1660,21 @@ const char* answer(const SolveResult& r, char* buf, size_t n) {
 
 bool limit_status(Status s) { return s != Status::Optimal && s != Status::Infeasible && s != Status::Unbounded && s != Status::InfeasibleOrUnbounded; }
 
-// The most that x misses m's bounds, integrality and rows by (0: nothing), and where. Each row's residual is summed
+// The miss of x in m's bounds, integrality and rows that is the largest beside what rounding excuses there (the file's
+// comment): by how much (0: nothing), where, and whether it is beyond rounding. Each row's residual is summed
 // with the products split by fma and Neumaier's compensation, so it is exact to about an ulp: at 1e9 a plain sum's
 // rounding alone is near the 1e-6 it is compared with. (The models are linear.)
 struct Miss {
-  double by = 0.0;
+  double by = 0.0, part = 0.0;  // part: by / the rounding allowed
   std::string where = "nothing";
+  bool beyond() const { return part > 1.0; }
 };
 
 Miss point_miss(const Model& m, const std::vector<double>& x) {
   Miss r;
-  auto note = [&r](double by, const char* what, Index k) {
-    if (by > r.by) r.by = by, r.where = what + std::to_string(k);
+  auto note = [&r](double by, double mag, const char* what, Index k) {
+    const double part = by / std::min(1e-6, 1e-9 + 1e-13 * mag);
+    if (part > r.part) r.by = by, r.part = part, r.where = what + std::to_string(k);
   };
   const size_t rows = static_cast<size_t>(m.num_rows());
   // Per row: its terms, then one side at a time is taken off a copy of the sum.
@@ -1679,13 +1687,16 @@ Miss point_miss(const Model& m, const std::vector<double>& x) {
     }
   };
   std::vector<Sum> act(rows);
+  std::vector<double> mag(rows, 0.0);
   for (Index j = 0; j < m.num_cols(); ++j) {
     const size_t jj = static_cast<size_t>(j);
-    note(std::max(m.col_lb[jj] - x[jj], x[jj] - m.col_ub[jj]), "column ", j);
-    if (is_integral_type(m.col_type[jj])) note(std::abs(x[jj] - std::round(x[jj])), "integer column ", j);
+    note(m.col_lb[jj] - x[jj], std::abs(m.col_lb[jj]), "column ", j);
+    note(x[jj] - m.col_ub[jj], std::abs(m.col_ub[jj]), "column ", j);
+    if (is_integral_type(m.col_type[jj])) note(std::abs(x[jj] - std::round(x[jj])), 0.0, "integer column ", j);
     for (Index p = m.A.begin(j); p < m.A.end(j); ++p) {
       const double a = m.A.value[p], pr = a * x[jj];
       Sum& s = act[static_cast<size_t>(m.A.index[p])];
+      mag[static_cast<size_t>(m.A.index[p])] += std::abs(pr);
       s.add(pr);
       s.add(std::fma(a, x[jj], -pr));
     }
@@ -1697,7 +1708,7 @@ Miss point_miss(const Model& m, const std::vector<double>& x) {
       Sum s = act[i];
       s.add(-side);
       const double over = s.s + s.c;
-      note(lower ? -over : over, "row ", static_cast<Index>(i));
+      note(lower ? -over : over, mag[i] + std::abs(side), "row ", static_cast<Index>(i));
     }
   }
   return r;
@@ -1714,7 +1725,7 @@ int judge_answer(const Model& m, const std::vector<double>& xp, double z, double
   const double worse = r.objective - z;
   const double allowed = std::max(prm.mip_rel_gap * std::max(std::abs(r.objective), 1e-10), prm.mip_abs_gap) +
                          1e-13 * mag + 1e-9 + 1e-9 * std::abs(z);
-  if (worse > allowed) return point_miss(m, xp).by > 1e-6 ? 4 : 1;
+  if (worse > allowed) return point_miss(m, xp).beyond() ? 4 : 1;
   if (-worse > 2e-6 * std::max(1.0, std::abs(z)) + 1e-13 * mag) {
     return r.has_solution && exact_point(m, r.x) ? 3 : 2;
   }
@@ -1779,7 +1790,8 @@ void run_case(const Scaled& s, const char* name, int it, bool only, Tally& t) {
     t.root_redo += o.lines.root_redo, t.symmetric += o.lines.symmetric, t.cut_within_gap += o.lines.cut_within_gap;
   }
   t.tolerance += verdict == 2;
-  const bool failed = verdict == 1 || verdict == 3 || line_faults > 0;
+  // (Verdict 4: a point that misses the model by less than 1e-6 was loaded, but the model does not have it.)
+  const bool failed = verdict == 1 || verdict == 3 || (verdict != 4 && line_faults > 0);
   for (int k = 0; k < kKinds; ++k) {
     if (!(s.kinds & (1u << k))) continue;
     ++t.kind_cases[k];
@@ -1792,9 +1804,9 @@ void run_case(const Scaled& s, const char* name, int it, bool only, Tally& t) {
     const Miss miss = point_miss(s.m, s.x);
     char a[64], ua[64];
     std::printf("  search %s case %d generator: %s against the planted %.12g, whose point misses %s of the scaled model "
-                "by %.3g; unscaled: %s\n",
+                "by %.3g; unscaled: %s; %d fault lines not judged\n",
                 name, it, answer(o.res, a, sizeof a), s.obj, miss.where.c_str(), miss.by,
-                answer(unscaled().res, ua, sizeof ua));
+                answer(unscaled().res, ua, sizeof ua), line_faults);
   }
   if (!failed) return;
   ++t.failed;
@@ -1936,7 +1948,7 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
   std::printf("  search %s skipped: %d cases (%d NUMERIC, %d at a limit)\n", name, t.skipped, t.numeric,
               t.skipped - t.numeric);
   std::printf("  search %s generator: %d cases not judged (an answer worse than a planted point that misses the scaled "
-              "model by more than 1e-6)\n",
+              "model by more than rounding)\n",
               name, t.infeasible_plant);
   std::printf("  search %s symmetry: %d cases with generators, %d with more than one component, %d with a packing "
               "orbitope, %d with an orbitope of other binary rows (MILP_ORBITOPE_FULL), %d with an involution for the "
@@ -2002,7 +2014,7 @@ TEST(search_fuzz_oracle_global_fixing_judged_by_its_incumbent) {
   CHECK_EQ(old.faults[kExcludeGlobal], 1);
 }
 
-// The verdict on a worse answer: wrong only when the planted point is one of the model's to 1e-6 (T-0489).
+// The verdict on a worse answer: wrong only when the planted point is one of the model's to rounding (T-0489, T-0517).
 TEST(search_fuzz_judge_planted_point_not_in_the_model) {
   // min x0 over x0 + x1 + x2 - x3 >= 1, x1 and x2 integer.
   ModelBuilder b;
@@ -2022,7 +2034,12 @@ TEST(search_fuzz_judge_planted_point_not_in_the_model) {
   worse.objective = 5.0;
   const auto verdict = [&](const std::vector<double>& x) { return judge_answer(m, x, 1.0, 1.0, worse); };
   CHECK(verdict({1.0, 0.0, 0.0, 0.0}) == 1);           // feasible
-  CHECK(verdict({1.0 - 5e-7, 0.0, 0.0, 0.0}) == 1);    // within the tolerance
+  CHECK(verdict({1.0 - 1e-10, 0.0, 0.0, 0.0}) == 1);   // rounding
+  CHECK(verdict({1.0 - 5e-7, 0.0, 0.0, 0.0}) == 4);    // within the tolerance, far above rounding (1e-9)
+  // At terms of 1e6, rounding is 2e-7 (1e-13 of them); above 1e-6 nothing is excused, whatever the magnitude.
+  CHECK(verdict({1e6 + 1.0 - 1e-7, 0.0, 0.0, 1e6}) == 1);
+  CHECK(verdict({1e6 + 1.0 - 4e-7, 0.0, 0.0, 1e6}) == 4);
+  CHECK(verdict({1e9 + 1.0 - 2e-6, 0.0, 0.0, 1e9}) == 4);
   CHECK(verdict({1.0 - 1.5e-6, 0.0, 0.0, 0.0}) == 4);  // a row missed by more
   CHECK(verdict({1.0, 0.0, 1e-5, 0.0}) == 4);          // integrality
   CHECK(verdict({1.0, 0.0, 11.0, 0.0}) == 4);          // a bound

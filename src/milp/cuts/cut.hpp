@@ -105,6 +105,16 @@ struct SepaContext {
   Index row_cuts_first = 0;
 };
 
+// A separator's counts for its cut loop's statistics (CutLoopStats::sepa), added up over its calls.
+struct SepaCounts {
+  // MILP_GMI_REAGG (gomory.cpp): tableau rows recomputed (1: every row read; 3: those whose cut was checked); rows
+  // whose cut was built from the recomputed row (1: those where it differs from the LP's; 3: those whose difference
+  // the cut's margin does not cover); of these, rows given up (a residue on a column with no finite bound); the work
+  // of the rows recomputed (DualSimplex::tableau_row_work) and of their recomputing pass (the multipliers' rows'
+  // entries).
+  long long gmi_rows = 0, gmi_replaced = 0, gmi_skipped = 0, gmi_row_work = 0, gmi_extra_work = 0;
+};
+
 class Separator {
  public:
   virtual ~Separator() = default;
@@ -114,6 +124,8 @@ class Separator {
   // Work of the last separate() call in deterministic units (about the matrix entries it touched; 0: not
   // counted, a cheap separator).
   virtual long long work() const { return 0; }
+  // Adds the separator's counts so far to `c` (default: none).
+  virtual void add_counts(SepaCounts& c) const { (void)c; }
   // A root cut loop with SepaContext::threads > 1 runs the separators of a round as tasks on its threads (each
   // separator's cuts as if called alone; added to the pool in the separators' order). Separators that read
   // simplex tableau rows (DualSimplex::tableau_row: the LP's scratch vectors, and a refactorization if the
@@ -134,6 +146,19 @@ class Separator {
 // process).
 bool tmir_dropval_enabled();
 void set_tmir_dropval(int mode);
+// MILP_TMIR_KEEPFREE (T-0517, on by default since T-0551; =0 restores the old drop; read once per process): that base
+// row never leaves out an entry of a column with both bounds infinite, whose LP value says nothing about its values
+// elsewhere; the row then gives no cut.
+bool tmir_keepfree_enabled();
+// Its reach (statistics of the whole process, sub-MIPs included; T-0551): the tableau rows where it decides (a
+// tiny entry of a free column that the rule without it leaves out), and of them the rows that gave a cut (tmir or
+// tcover, either sign). With the switch on those rows give none; with it off they are the cuts it would withhold.
+// solve() prints what one solve added (verbosity 2, when not 0).
+struct TmirKeepfreeCounts {
+  long long rows = 0, cuts = 0;
+};
+TmirKeepfreeCounts tmir_keepfree_counts();
+void count_tmir_keepfree(bool cut);
 // MILP_TMIR_EXACT (T-0415, on by default since T-0422; 0 restores the old cuts): the tableau c-MIR cuts (mir.cpp,
 // separate_tableau, where the reason is) cover their rounding: the base row takes its structural entries as accurate dot products of the row's
 // multipliers and the model's columns where the LP's plain sums are off by more than the row affords, and the cut's
@@ -142,6 +167,17 @@ void set_tmir_dropval(int mode);
 // and per cut on stderr. set_tmir_exact(mode): as set_tmir_dropval.
 bool tmir_exact_enabled();
 void set_tmir_exact(int mode);
+// MILP_GMI_REAGG (T-0548; 3 by default since T-0576; read once per process): the Gomory separator (gomory.cpp, where
+// the reason is) takes the structural entries of each tableau row again from the row's multipliers, error-free. 1:
+// the cut is built from the recomputed row; 3 (unset or empty): only where the LP's row differs from it by more than
+// the cut's margin covers (elsewhere the cut is the one without the switch, bit for bit). 0 or any other value: off
+// (the old cuts). MILP_DEBUG_GMI_REAGG=1: a line per row on stderr. set_gmi_reagg(mode): a test's override (0, 1 or
+// 3), -1 the environment.
+int gmi_reagg_mode();
+void set_gmi_reagg(int mode);
+// MILP_GMI_REAGG: SepaCounts' Gomory fields over every Gomory separator of the process since it started (every cut
+// loop: roots, nodes, sub-MIPs, concurrent solves). A search's summary prints the difference since its start.
+SepaCounts gmi_reagg_process_counts();
 // MILP_IMPLBD_MARGIN (T-0188, on by default since T-0287; 0 restores the old bounds): the implied bounds of single rows
 // (implbd's implications and CutData's implied variable-bound store) are relaxed outward by implied_bound_margin()
 // before the division by the column's coefficient. It was off until MILP_INT_CLOSE (T-0211) was on: with the margin,

@@ -259,3 +259,60 @@ TEST(cuts_tmir_exact_near_parallel436) {
   }
   set_tmir_exact(-1);
 }
+
+// T-0548, MILP_GMI_REAGG (gomory.cpp; 3 by default since T-0576): the search fuzz's scaled_near_parallel 1430006 #1365
+// (3 rows, 7 integer columns; p4 and q5 with terms of 3.5e13 in the near-parallel rows r1 and r2). The root GMI cut
+// of y6's tableau row was built from p4's entry 2.98605e-8, whose exact value is 2.98023e-8 (two terms of 3.5e5
+// cancelling): times p4's bound 1.04e8 that moved beta by 6e-3, and the cut p4 >= -100461398 cut off the optimum
+// (p4 = -100657568). Off (0, the default of v0.17.0 and v0.17.1), deterministic with 2 and 4 threads, the answer is
+// OPTIMAL -9.20901074 (1 thread: no answer in 20 s). With the switch (1: every row recomputed from its multipliers,
+// 3: the rows whose error the cut's margin does not cover) the answer is the optimum, with and without presolve, at
+// 2 and 4 threads; -1 is the default (3 unless MILP_GMI_REAGG is set). Off is printed only (to a node limit).
+TEST(cuts_gmi_reagg_near_parallel1365) {
+  const Model m = read_mps_string(
+      "NAME near_parallel1365\nROWS\n N OBJ\n L r0\n E r1\n L r2\nCOLUMNS\n"
+      " M0 'MARKER' 'INTORG'\n"
+      " s0 r0 1\n s0 r1 2\n s0 r2 -2\n s1 r0 2\n s1 r1 2\n s1 r2 -2\n s2 r0 2\n s2 r1 2\n s2 r2 -2\n"
+      " s3 r0 1\n s3 r1 2\n s3 r2 -2\n p4 r1 -349047.9999999702\n p4 r2 349048\n q5 r1 -349048\n q5 r2 349048\n"
+      " y6 OBJ -4.604505370060949\n y6 r2 1\n M1 'MARKER' 'INTEND'\n"
+      "RHS\n RHS r0 8069\n RHS r1 -4000075566.9998293\n RHS r2 4000075567\n"
+      "BOUNDS\n UP BND s0 5\n LO BND s1 805\n UP BND s1 808\n UP BND s2 1\n LO BND s3 6445\n UP BND s3 6449\n"
+      " LO BND p4 -104395615\n UP BND p4 5730\n LO BND q5 5730\n UP BND q5 104407075\n UP BND y6 7\nENDATA\n");
+  // The optimum's point s = (0, 808, 1, 6449), p4 = -100657568, q5 = 100669028, y6 = 3.
+  const double optimum = -13.813516110182847;
+  // The default (T-0576): 3 when the environment does not set the switch.
+  const char* env = std::getenv("MILP_GMI_REAGG");
+  set_gmi_reagg(-1);
+  if (!env || !*env) CHECK(gmi_reagg_mode() == 3);
+  for (const int set : {-1, 0, 1, 3}) {
+    set_gmi_reagg(set);
+    const int mode = gmi_reagg_mode();
+    for (const int threads : {2, 4}) {
+      for (const bool presolve : {true, false}) {
+        SolverParams prm;
+        prm.verbosity = 0;
+        prm.threads = threads;
+        prm.presolve = presolve;
+        prm.deterministic = true;
+        prm.time_limit = 60.0;
+        prm.mem_limit_mb = milp_test::kTestMemLimitMb;
+        if (mode == 0) prm.node_limit = 2000;
+        const SepaCounts g0 = gmi_reagg_process_counts();
+        const SolveResult r = solve(m, prm);
+        const SepaCounts g1 = gmi_reagg_process_counts();
+        std::printf("  MILP_GMI_REAGG %d%s, %d threads, presolve %d: %s, objective %.10g, bound %.10g (optimum "
+                    "%.10g); rows %lld, replaced %lld\n", mode, set < 0 ? " (default)" : "", threads,
+                    presolve ? 1 : 0, to_string(r.status), r.objective, r.bound, optimum, g1.gmi_rows - g0.gmi_rows,
+                    g1.gmi_replaced - g0.gmi_replaced);
+        // The whole solve's count (gmi_reagg_process_counts): none off; with the switch, y6's row at least.
+        CHECK(mode == 0 ? g1.gmi_rows == g0.gmi_rows : g1.gmi_replaced > g0.gmi_replaced);
+        if (mode == 0) continue;
+        const double tol = 1e-6 * std::max(1.0, std::abs(optimum));
+        CHECK(r.status == Status::Optimal);
+        CHECK(std::abs(r.objective - optimum) <= std::max(tol, prm.mip_rel_gap * std::abs(optimum)));
+        CHECK(r.bound <= optimum + tol);
+      }
+    }
+  }
+  set_gmi_reagg(-1);
+}

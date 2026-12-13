@@ -2774,6 +2774,7 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
       amax = 0.0;
       for (Index j : tnz_) amax = std::max(amax, std::abs(tab_[j]));
     }
+    bool kf_row = false, kf_cut = false;  // MILP_TMIR_KEEPFREE decides in this row; a cut was made in it then
     for (double sign : {1.0, -1.0}) {
       clear_agg();
       if (exact) base_sum_ = ExactSum{};
@@ -2791,9 +2792,15 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
       // (T-0188, the default; =0 restores the old drop): such an entry is left out only when |t_j| max(1, |x_j|)
       // <= 1e-9 (x_j its LP value); otherwise it stays in the row (the bound substitution takes its finite bound; a
       // free column gives no cut).
+      // A nonbasic free column has the LP value 0, so that test passes whatever the column is worth elsewhere: search
+      // fuzz, conflict 5070022 #1595 (T-0515), an entry of -6.9e-14 on a free column at 9.67e8 at the optimum, a term
+      // of -6.6e-5 that the base inequality lost (OPTIMAL -3.82 against -6). MILP_TMIR_KEEPFREE (T-0517, the default
+      // since T-0551; =0 restores the old drop): an entry of a column with both bounds infinite stays in the row,
+      // whatever its size.
       double b = 0.0;
       static const bool old_drop = std::getenv("MILP_TMIR_DROP") != nullptr;
       const bool dropval = tmir_dropval_enabled();
+      const bool keepfree = tmir_keepfree_enabled();
       const double tiny = 1e-11 * std::max(1.0, amax);
       for (Index j : tnz_) {
         const double v = tab_[j];
@@ -2807,12 +2814,17 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
             if (exact) base_sum_.prod(-a, bnd);
             continue;
           }
-          if (std::abs(v) <= 1e-4 * tiny && (!dropval || std::abs(v) * std::max(1.0, std::abs(x[j])) <= 1e-9)) continue;
+          if (std::abs(v) <= 1e-4 * tiny && (!dropval || std::abs(v) * std::max(1.0, std::abs(x[j])) <= 1e-9)) {
+            const bool free_col = !is_finite(lower(j)) && !is_finite(upper(j));
+            kf_row = kf_row || free_col;
+            if (!(keepfree && free_col)) continue;
+          }
         }
         mark_[j] = 1;
         nz_.push_back(j);
         agg_[j] = sign * v;
       }
+      const size_t made = out.size();
       Cut cut;
       if (try_cut(b, &cut)) {
         cut.origin = "tmir";
@@ -2822,7 +2834,9 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
         cut.origin = "tcover";
         out.push_back(std::move(cut));
       }
+      kf_cut = kf_cut || (kf_row && out.size() > made);
     }
+    if (kf_row) count_tmir_keepfree(kf_cut);
   }
   for (Index j : tnz_) tab_[j] = 0.0;
   tnz_.clear();

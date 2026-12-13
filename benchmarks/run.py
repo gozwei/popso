@@ -462,15 +462,27 @@ def log_stats(log_path):
         rec["farkas_checks"], rec["farkas_failed"], rec["farkas_retried"] = (int(m.group(k)) for k in (1, 2, 3))
     ms = re.findall(r"^Farkas within tolerance: (\d+) infeasible LPs examined, (\d+) proved nothing within the primal "
                     r"tolerance, (\d+) nodes closed on them(?:, (\d+) strong-branching children; (\d+) re-solved, "
-                    r"(\d+) optimal, (\d+) pivots)?", text, re.M)
+                    r"(\d+) optimal, (\d+) pivots)?(?:, (\d+) refused[^,;]*)?(?:, (\d+) widened by the model's "
+                    r"tolerance \((\d+) optimal\))?(?:, (\d+) within it only)?", text, re.M)
     if ms:  # MILP_FARKAS_TOL set (T-0135): verdicts examined, those within the tolerance, nodes and strong-branching
         # children closed on them; with 2 the re-solves, those that became optimal and their pivots (one line per
-        # search: the restarts' summed)
+        # search: the restarts' summed); with MILP_FARKAS_TOL_VERIFY (T-0554) the re-solves refused; with
+        # MILP_FARKAS_TOL_MODEL (T-0561) those widened by the model's tolerance and how many of them became optimal;
+        # with MILP_FARKAS_TOL_MODEL=2 (T-0564) the verdicts within the model's tolerance only
         keys = ("farkas_tol_checked", "farkas_tol_within", "farkas_tol_nodes", "farkas_tol_children",
-                "farkas_tol_resolves", "farkas_tol_optimal", "farkas_tol_pivots")
+                "farkas_tol_resolves", "farkas_tol_optimal", "farkas_tol_pivots", "farkas_tol_refused",
+                "farkas_tol_model", "farkas_tol_model_optimal", "farkas_tol_model_within")
         for k, key in enumerate(keys):
             if k < 3 or any(m[k] for m in ms):
                 rec[key] = sum(int(m[k] or 0) for m in ms)
+    ms = re.findall(r"^Farkas rays at free columns \(MILP_FARKAS_FREE_TOL\): (\d+) rays refused that the old rules "
+                    r"prove, (\d+) within the primal tolerance that the old rules prove beyond it; in (\d+) LPs, "
+                    r"(\d+) of them infeasible all the same", text, re.M)
+    if ms:  # MILP_FARKAS_FREE_TOL on (T-0555): rays refused that the old rules prove, rays put within MILP_FARKAS_TOL's
+        # budget that the old rules prove beyond it, the LPs with either, and of those the ones that ended infeasible
+        # all the same (one line per search: the restarts' summed)
+        for k, key in enumerate(("free_tol_rays", "free_tol_within", "free_tol_solves", "free_tol_closed")):
+            rec[key] = sum(int(m[k]) for m in ms)
     ms = re.findall(r"^Conflict proofs keeping a tiny term on an unbounded column: (\d+), (\d+) of them accepted",
                     text, re.M)
     if ms:  # T-0185 (not with MILP_CONFLICT_FREEDROP=0): LP proofs that kept such a term, those accepted (per search)
@@ -514,6 +526,23 @@ def log_stats(log_path):
     if ms:  # T-0366 (verbosity 1, printed by a search whose tree ran and the rule acted; restarts summed)
         rec["rpoint_tried"] = sum(int(m[0]) for m in ms)
         rec["rpoint_taken"] = sum(int(m[1]) for m in ms)
+    ms = re.findall(r"^Aggregation bounds loosened by their rounding \(MILP_AGG_ROUND; every presolve of the solve, "
+                    r"sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0549 (verbosity 1, when non-zero; a nested solve prints its own share first: the last line is the whole)
+        rec["agg_round"] = int(ms[-1])
+    ms = re.findall(r"^Sparsify combinations not made, the new row only round-off \(MILP_SPARSIFY_PARALLEL; every "
+                    r"presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0552 (verbosity 1, when non-zero; a nested solve prints its own share first: the last line is the whole)
+        rec["sparsify_parallel"] = int(ms[-1])
+    ms = re.findall(r"^Farkas within tolerance over the whole solve \(MILP_FARKAS_TOL_VERIFY, MILP_FARKAS_TOL_MODEL; "
+                    r"every LP of the solve, sub-MIPs included\): (\d+) widened re-solves refused, (\d+) widened by "
+                    r"the model's tolerance \((\d+) optimal\)(?:, (\d+) within it only)?", text, re.M)
+    if ms:  # T-0562 / T-0566 (verbosity 1, when any is non-zero; a nested solve prints its own share first: the last
+        # line is the whole). Absent: neither MILP_FARKAS_TOL_VERIFY nor MILP_FARKAS_TOL_MODEL acted in the solve.
+        last = ms[-1]
+        rec["farkas_tol_refused_total"], rec["farkas_tol_model_total"], rec["farkas_tol_model_optimal_total"] = (
+            int(v) for v in last[:3])
+        rec["farkas_tol_model_within_total"] = int(last[3] or 0)
     m = re.search(r"^Unbounded rays: (\d+) checked, (\d+) rejected", text, re.M)
     if m:  # an LP's Unbounded claims and their ray checks (verbosity 2; 1 when one was rejected)
         rec["unbounded_checks"], rec["unbounded_failed"] = int(m.group(1)), int(m.group(2))
