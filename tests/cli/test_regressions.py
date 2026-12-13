@@ -272,6 +272,57 @@ class Regressions(unittest.TestCase):
                                 if arm64 and status == "OPTIMAL":
                                     self.assertAlmostEqual(objective, 0.5, delta=1e-6)
 
+    def test_farkas_tol_verify_exact_lift_round10332(self):
+        """T-0575 (MILP_FARKAS_TOL_VERIFY_EXACT, off; T-0571): lift_round #10332 (exact optimum 1.026309285; the
+        model of tests/test_regression.cpp's regression_int_slack_optimum). With MILP_FARKAS_TOL_VERIFY=1 (and
+        MILP_FARKAS_TOL_MODEL=2, T-0566's default) the widened re-solves of a leaf with every integer fixed end
+        Infeasible on rays whose plain margin is negative by rounding (-1.4e-11), refused; the leaf is dropped and the
+        answer is NUMERIC with the optimum as its point (arm64 and x86-64, T-0562: pinned on arm64). The ray is
+        positive error-free on the widened bounds (+1.6e-11): with the switch at 1 or 2 the LP closes on it and the
+        answer is OPTIMAL, with and without presolve, both modes, 1 and 4 threads, and the count of such closes."""
+        arm64 = platform.machine() in ("arm64", "aarch64")
+        for exact in ("1", "2", "0"):
+            for presolve in ([], ["--no-presolve"]):
+                for mode in ([], ["--deterministic"]):
+                    for threads in ("1", "4"):
+                        with self.subTest(exact=exact, presolve=presolve, mode=mode, threads=threads):
+                            out = run("t0164_lift_round10332.mps", ["--threads", threads, *presolve, *mode],
+                                      {"MILP_FARKAS_TOL_VERIFY": "1", "MILP_FARKAS_TOL_MODEL": "2",
+                                       "MILP_FARKAS_TOL_VERIFY_EXACT": exact})
+                            status, objective = answer(out)
+                            self.assertAlmostEqual(objective, 1.026309285, delta=1e-6)
+                            if exact != "0":
+                                self.assertEqual(status, "OPTIMAL")
+                                self.assertRegex(out, r"(?m)^Farkas within tolerance: .* refused \(the widened LP's "
+                                                      r"ray does not verify\), [1-9]\d* closed on the ray's error-free "
+                                                      r"margin")
+                            else:
+                                self.assertNotIn("closed on the ray's error-free margin", out)
+                                if arm64:
+                                    self.assertEqual(status, "NUMERIC")
+
+    def test_farkas_tol_verify_exact_conflict8193_6411(self):
+        """T-0575 (MILP_FARKAS_TOL_VERIFY_EXACT, off): the rays that MILP_FARKAS_TOL_VERIFY=1 refuses on the search
+        fuzz's conflict #8193 and #6411 (test_farkas_tol_verify_conflict8193_6411) are negative error-free as well
+        (-1.4e-7 and -2.8e-8 at worst; the child holds the optimum within the tolerance) and stay refused with the
+        switch at 1 and 2: the optima in every mode, and in deterministic mode refused re-solves and none closed on
+        the error-free margin."""
+        for model, optimum in (("t0554_conflict8193.mps", -9.0), ("t0554_conflict6411.mps", -6.0)):
+            for exact in ("1", "2"):
+                for mode in ([], ["--deterministic"]):
+                    for threads in ("1", "4"):
+                        with self.subTest(model=model, exact=exact, mode=mode, threads=threads):
+                            out = run(model, ["--no-presolve", "--threads", threads, *mode],
+                                      {"MILP_LMIP": "0", "MILP_FARKAS_TOL_VERIFY": "1", "MILP_FARKAS_TOL_MODEL": "2",
+                                       "MILP_FARKAS_TOL_VERIFY_EXACT": exact})
+                            status, objective = answer(out)
+                            self.assertEqual(status, "OPTIMAL")
+                            self.assertAlmostEqual(objective, optimum, delta=1e-6)
+                            if mode:
+                                self.assertRegex(out, r"(?m)^Farkas within tolerance: .* pivots, [1-9]\d* refused "
+                                                      r"\(the widened LP's ray does not verify\), 0 closed on the "
+                                                      r"ray's error-free margin")
+
     def test_farkas_tol_model_default_t0566(self):
         """T-0566 (MILP_FARKAS_TOL_MODEL=2 the default): three more models whose LP holding the optimum was closed on a
         ray within the model's tolerance but beyond the solve's scaled one (T-0565), right at default settings now:
@@ -324,6 +375,38 @@ class Regressions(unittest.TestCase):
                   {"MILP_CONF_GLOBAL_EMPTY": "0"})
         self.assertEqual(answer(out)[0], "NODE_LIMIT")
         self.assertNotIn("MILP_CONF_GLOBAL_EMPTY", out)
+
+    def test_probe_carry_round_structured5370(self):
+        """T-0570 (MILP_PROBE_CARRY_ROUND=1 the default; found by T-0574's presolve fuzz: scaled_structured 5740003
+        #5370, maximize, optimum 6 at b3 = p2 = 1, b4 = p1 = 0). With the whole carry (=0) probing's upper bound on c0
+        (coefficient 1.47e-5 in four rows) lay 1e-6 / 1.47e-5 = 0.068 further past its row (-687818017.700 for the
+        exact -687818017.774), and the lift of r3 on p1 came out 1e-6 smaller. The row sparsify then made of it and the
+        equation exceeded its side by 3.1e-6, past its carry of 3e-6, so MILP_LIFT_CARRY let a second lift through, and
+        the next sparsify step cancelled c0 and left only round-off: -4.05e-9 b4 + 4.05e-9 p1 <= -6.8e-13, which the
+        optimum misses by 6.8e-13. With MILP_FARKAS_TOL_MODEL at 0 or 1 the search's proofs of infeasibility read that
+        row exactly and the answer was OPTIMAL 3 with the bound 3 (arm64, both modes, 1, 2 and 4 threads, with and
+        without MILP_LMIP=0; pinned there); at its default (2) the optimum. With the rounding alone the lift is refused
+        and the row is not made: the optimum in every mode, and the line that counts where the switch acted."""
+        arm64 = platform.machine() in ("arm64", "aarch64")
+        for carry in (None, "0"):
+            for model_tol in (None, "0", "1"):
+                for mode in ([], ["--deterministic"]):
+                    for threads in ("1", "2", "4"):
+                        switches = {} if carry is None else {"MILP_PROBE_CARRY_ROUND": carry}
+                        if model_tol is not None:
+                            switches["MILP_FARKAS_TOL_MODEL"] = model_tol
+                        with self.subTest(switches=switches, mode=mode, threads=threads):
+                            out = run("t0570_structured5370.mps", ["--threads", threads, *mode], switches)
+                            status, objective = answer(out)
+                            self.assertEqual(status, "OPTIMAL")
+                            if carry is None:
+                                self.assertAlmostEqual(objective, 6.0, delta=1e-6)
+                                self.assertRegex(out, r"(?m)^Probing bounds from a row's rounding only "
+                                                      r"\(MILP_PROBE_CARRY_ROUND; .*\): [1-9]\d*$")
+                            else:
+                                self.assertNotIn("MILP_PROBE_CARRY_ROUND", out)
+                                if arm64:
+                                    self.assertAlmostEqual(objective, 6.0 if model_tol is None else 3.0, delta=1e-6)
 
 
 if __name__ == "__main__":

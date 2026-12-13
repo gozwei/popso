@@ -1461,7 +1461,7 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // be reached), with either setting of each of them.
   static const int probecarry_env = [] { const char* v = std::getenv("MILP_PROBE_CARRY"); return v ? std::atoi(v) != 0 : -1; }();
   opt.probe_carry = probecarry_env >= 0 ? probecarry_env != 0 : ((it / 1024) ^ (it / 2048) ^ (it / 4096) ^ (it / 8192)) % 2 == 1;
-  // A forcing row whose slack another row would pay for is not forced (T-0371; 2 is the default since T-0437, the mix
+  // A forcing row whose slack another row would pay for is not forced (T-0371; 3 is the default since T-0501, the mix
   // keeps every setting): MILP_FORCING_LOCKS=0..3 sets it in every case; else on where an odd number of bits
   // 256..2048 are set (about half the cases, with either setting of each step above), as 1 (T-0371's), 2 (T-0431's)
   // or 3 (T-0493's) where none, one or both of the bits 32 and 64 are set.
@@ -1489,10 +1489,11 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // of agg_pivot, lift_carry, parallel_carry and the steps mixed above).
   static const int aground_env = [] { const char* v = std::getenv("MILP_AGG_ROUND"); return v ? std::atoi(v) != 0 : -1; }();
   opt.agg_round = aground_env >= 0 ? aground_env != 0 : ((it / 4) ^ (it / 128) ^ (it / 2048)) % 2 == 1;
-  // Probing's continuous bounds allow only the rounding of the row's carry, with probe_carry (T-0522, opt-in):
-  // MILP_PROBE_CARRY_ROUND=0 / 1 sets it in every case; else on where an odd number of bits 8, 32 and 4096 are set
-  // (about half the cases, with either setting of probe_carry, sparsify_tol, carry_gain, fix_side_exact,
-  // sparsify_parallel, agg_round and the steps mixed above).
+  // Probing's continuous bounds allow only the rounding of the row's carry, with probe_carry (T-0522; the default
+  // since T-0570): MILP_PROBE_CARRY_ROUND=0 / 1 sets it in every case; else on where an odd number of bits 8, 32 and
+  // 4096 are set (about half the cases, with either setting of probe_carry, sparsify_tol, carry_gain, fix_side_exact,
+  // sparsify_parallel, agg_round and the steps mixed above; off is the retired default, tools/fuzz_compare.py's
+  // RETIRED).
   static const int pround_env = [] { const char* v = std::getenv("MILP_PROBE_CARRY_ROUND"); return v ? std::atoi(v) != 0 : -1; }();
   opt.probe_carry_round = pround_env >= 0 ? pround_env != 0 : ((it / 8) ^ (it / 32) ^ (it / 4096)) % 2 == 1;
   return opt;
@@ -1521,7 +1522,7 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_PROBE_EXACT_SLACK", [](PresolveOptions& o) { o.probe_exact_slack = 0; }},
     {"MILP_PROBE_EXACT_SLACK", [](PresolveOptions& o) { o.probe_exact_slack = 1; }},
     {"MILP_PROBE_CARRY", [](PresolveOptions& o) { o.probe_carry = false; }},
-    {"MILP_PROBE_CARRY_ROUND", [](PresolveOptions& o) { o.probe_carry_round = true; }},
+    {"MILP_PROBE_CARRY_ROUND", [](PresolveOptions& o) { o.probe_carry_round = false; }},
     {"MILP_DUALBD_ROWEPS", [](PresolveOptions& o) { o.dual_bound_row_eps = false; }},
     {"MILP_REDUNDANT_ABS", [](PresolveOptions& o) { o.redundant_abs = true; }},
     {"MILP_IMPLIED_ABS", [](PresolveOptions& o) { o.implied_abs = true; }},
@@ -1543,7 +1544,7 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_IMPLINT_ROWDIST", [](PresolveOptions& o) { o.implied_int_row_dist = false; }},
     {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 0; }},
     {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 1; }},
-    {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 3; }},
+    {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 2; }},
 };
 constexpr int kNumSingleSwitches = static_cast<int>(std::size(kSingleSwitches));
 
@@ -2286,7 +2287,7 @@ TEST(presolve_forcing_row_kept_where_another_row_pays_for_its_slack) {
       }
     }
   }
-  CHECK(PresolveOptions{}.forcing_locks == 2);  // the default (T-0437)
+  CHECK(PresolveOptions{}.forcing_locks == 3);  // the default (T-0501)
 }
 
 TEST(presolve_forcing_row_kept_for_a_move_above_the_least) {
@@ -9281,7 +9282,8 @@ TEST(presolve_probing_keeps_the_point_within_the_row_carry) {
 }
 
 TEST(presolve_probe_carry_round_leaves_the_tolerance_out) {
-  // PresolveOptions::probe_carry_round (MILP_PROBE_CARRY_ROUND, off; T-0522): probing's bound on a continuous column
+  // PresolveOptions::probe_carry_round (MILP_PROBE_CARRY_ROUND; T-0522, on since T-0570): probing's bound on a
+  // continuous column
   // allows the rounding the row carries, not the feas_tol shares substitution and sparsify put into its carry. Plain
   // fuzz milps 4235002 #7844 and sparsify 4235001 #11809 at the shipped settings: with the whole carry the reduced
   // optimum sits on a bound read 1e-6 times a factor past its row, and the postsolved point misses an original row
@@ -9326,19 +9328,23 @@ TEST(presolve_probe_carry_round_leaves_the_tolerance_out) {
         std::fprintf(stderr, "  %s, switch %d: violation %g\n", c.file, on, v);
       }
     }
-    // The full pipeline takes the switch from the environment, at one thread and at four.
+    // The full pipeline with nothing set (the default) and with the switch from the environment, at one thread and
+    // at four.
     SolverParams full = params;
     full.presolve = true;
-    for (const int threads : {1, 4}) {
-      full.threads = threads;
-      const milp_test::ScopedEnv env("MILP_PROBE_CARRY_ROUND", "1");
-      const SolveResult r = solve(m, full);
-      if (CHECK(r.status == Status::Optimal && r.has_solution) && !CHECK_NEAR(r.objective, c.opt, tol)) {
-        std::fprintf(stderr, "  %s, %d threads: full pipeline %.12g\n", c.file, threads, r.objective);
+    for (const char* value : {static_cast<const char*>(nullptr), "1"}) {
+      for (const int threads : {1, 4}) {
+        full.threads = threads;
+        const milp_test::ScopedEnv env("MILP_PROBE_CARRY_ROUND", value);
+        const SolveResult r = solve(m, full);
+        if (CHECK(r.status == Status::Optimal && r.has_solution) && !CHECK_NEAR(r.objective, c.opt, tol)) {
+          std::fprintf(stderr, "  %s, %s, %d threads: full pipeline %.12g\n", c.file, value ? value : "unset", threads,
+                       r.objective);
+        }
       }
     }
   }
-  CHECK(!PresolveOptions{}.probe_carry_round);  // the default (off)
+  CHECK(PresolveOptions{}.probe_carry_round);  // the default (on since T-0570; MILP_PROBE_CARRY_ROUND=0 switches it off)
 }
 
 TEST(presolve_equation_side_nearest_its_exact_side_before_a_substitution) {
@@ -9904,9 +9910,9 @@ TEST(presolve_forcing_row_keeps_the_tolerance_scale_optimum) {
         }
         CHECK(scaled_violation(m, b.x) <= 1e-6);
       }
-      // The full pipeline takes the switch from the environment (2: the default, nothing set), at one thread and four.
+      // The full pipeline takes the switch from the environment (3: the default, nothing set), at one thread and four.
       params.presolve = true;
-      const milp_test::ScopedEnv env("MILP_FORCING_LOCKS", on == 1 ? "1" : on == 3 ? "3" : nullptr);
+      const milp_test::ScopedEnv env("MILP_FORCING_LOCKS", on == 1 ? "1" : on == 2 ? "2" : nullptr);
       for (const int threads : {1, 4}) {
         params.threads = threads;
         const SolveResult r = solve(m, params);

@@ -100,12 +100,12 @@ struct PresolveOptions {
   // 1e-6 (T-0139). MILP_PRESOLVE_OFF=forcing_price: every column at its bound, as before ("all" leaves it on).
   bool forcing_price = true;
   // ... and a forcing row whose slack a continuous column could pass on to another row (one that its bound there
-  // makes tighter) is not forced: what that row pays for it is not known (PresolveWork::propagate; T-0371). 2, the
-  // default since T-0437: the slack without what propagation's margin on the columns' bounds adds to it, which is
-  // none of the model's (T-0431). MILP_FORCING_LOCKS=1: with that margin. MILP_FORCING_LOCKS=0: every such row is
-  // forced, as before. MILP_FORCING_LOCKS=3 (T-0493): as 2, but a slack that moves the other row by at most 1e-9
-  // (1 and 2: 1e-12) keeps no row.
-  int forcing_locks = 2;
+  // makes tighter) is not forced: what that row pays for it is not known (PresolveWork::propagate; T-0371). 3, the
+  // default since T-0501: the slack without what propagation's margin on the columns' bounds adds to it, which is
+  // none of the model's (T-0431), and only one that moves the other row by more than 1e-9 (T-0493). The other values
+  // of MILP_FORCING_LOCKS: 2, as 3 but by more than 1e-12; 1, as 2 but with that margin; 0, every such row is
+  // forced, as before.
+  int forcing_locks = 3;
   // Also substitute non-singleton continuous columns with a nonzero objective coefficient whose bounds the
   // equation does not imply (the bounds stay as the row's sides; MILP_PRESOLVE_ON=subst_bounded). Off: such a
   // column keeps its bounds and variable bounds for the cut separators (tr12-30: the stock columns of the
@@ -273,7 +273,8 @@ struct PresolveOptions {
   // #9445: 3.94 for -2.74; 3660001 #7555, 3800001 #9490 and 3860002 #480 alike).
   bool probe_carry = true;
   // With probe_carry: a row's bound on a continuous column allows only the rounding the row carries, not the
-  // feasibility tolerances its carry holds too (ProbingOptions::round_tol; MILP_PROBE_CARRY_ROUND, off; T-0522). A
+  // feasibility tolerances its carry holds too (ProbingOptions::round_tol; T-0522; on since T-0570,
+  // MILP_PROBE_CARRY_ROUND=0 switches it off). A
   // substitution or a sparsify step adds |f| row_tol(e) of the equation it used, feas_tol among it, and the probed
   // bound lay up to that share past the row: the reduced model's optimum sat on it, and the postsolved point missed
   // an original row by more than 1e-6 (sparsify 4235003 #4603: x6 <= 7.2500010001 where the row says 7.25, 4.0e-6 in
@@ -281,7 +282,7 @@ struct PresolveOptions {
   // threw their presolve away; T-0423). The sides' recorded rounding (elb_ / eub_) is not enough: it does not hold a
   // lift's, and scaled_lift_round 4270009 #9856 turned wrong again. The integers' rounding and the infeasibility
   // and crossing tests keep the whole carry.
-  bool probe_carry_round = false;
+  bool probe_carry_round = true;
   // Liftings and coefficient tightenings of rows whose coefficients are multiples of 1/1024 (with integral
   // bounds) are computed without a rounding margin, like those of integral rows: 0.25 + 0.75 gives 1, not
   // 0.9999999996, and the row stays a clique (ProbingOptions::lift_dyadic; MILP_LIFT_DYADIC=1 switches it on).
@@ -433,6 +434,9 @@ struct PresolveStats {
   long long forcing_moved = 0, forcing_kept = 0;  // forcing_price: columns fixed off their bound; rows not forced
   long long carry_skipped = 0;  // continuous implied bounds not applied: the row's carry reaches the old bound (carry_gain)
   long long probes = 0, probing_fixed = 0, probing_bounds = 0, probing_equivs = 0;
+  // probe_carry_round: continuous bounds probing derived (or dropped, or found crossing) from a row whose rounding
+  // differs from its carry (ProbingResult::round_acts; counted only with the switch on)
+  long long probing_round_acts = 0;
   long long probing_lifts = 0, probing_lift_fill = 0;  // lifted rows; of those, new entries
   long long probing_lift_carry = 0;  // lifts refused by lift_carry (the row redundant within its row_tol)
   long long probing_conflicts = 0;                     // implications between binaries kept (literal pairs)
@@ -494,6 +498,9 @@ class Presolver {
   // Sparsify combinations not made under sparsify_parallel (PresolveStats::sparsify_parallel) by every presolve of the
   // process so far: the top one, a restart's and the sub-MIPs' (the search prints its own share; T-0552). Counts only.
   static long long sparsify_parallel_total();
+  // Probing's evaluations where probe_carry_round acted (PresolveStats::probing_round_acts) in every presolve of the
+  // process so far, the sub-MIPs' included (T-0570). Counts only. Zero over a solve: the switch changed nothing in it.
+  static long long probe_carry_round_total();
   // Original column index of each reduced column.
   const std::vector<Index>& col_map() const { return col_map_; }
 

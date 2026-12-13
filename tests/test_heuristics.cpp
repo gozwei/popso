@@ -11,6 +11,7 @@
 #include "milp/core/model.hpp"
 #include "milp/heuristics/diving.hpp"
 #include "milp/heuristics/fj.hpp"
+#include "milp/heuristics/lattice.hpp"
 #include "milp/heuristics/lmip.hpp"
 #include "milp/heuristics/localsearch.hpp"
 #include "milp/heuristics/rounding.hpp"
@@ -785,6 +786,65 @@ TEST(sub_mip_heuristic_statistics) {
   CHECK(solved >= 1);
 }
 
+// The near-parallel gadget (T-0578): s + (8 - 2^-30) p - 8 q = 3 + 7 * 2^-30, p, q in [-1e6, 1e6], s in [0, 10].
+// At integers, with delta = p - q: 8 delta - 2^-30 p + s = 3 + 7 * 2^-30, so p = 2^30 (8 delta + s - 3) - 7: in
+// bounds only at 8 delta + s = 3, the point (s, p, q) = (3, -7, -7). The detection finds the pair in the gadget's
+// row only; the step finds the point from an LP-like x far from it, with the folded row exact.
+TEST(lattice_pair_detection_and_step) {
+  const double d = std::ldexp(1.0, -30);
+  ModelBuilder b;
+  const Index s = b.add_col("s", 1, 0, 10, VarType::Integer);
+  const Index p = b.add_col("p", -1, -1e6, 1e6, VarType::Integer);
+  const Index q = b.add_col("q", 0, -1e6, 1e6, VarType::Integer);
+  const Index t = b.add_col("t", 0, 0, 10, VarType::Integer);
+  const Index u = b.add_col("u", 0, 0, 10, VarType::Integer);
+  const Index c = b.add_col("c", 0, 0, 10);
+  const Index e = b.add_row("e", 3 + 7 * d, 3 + 7 * d);
+  b.add_coef(e, s, 1.0), b.add_coef(e, p, 8 - d), b.add_coef(e, q, -8.0);
+  // Not scanned or skipped: an inequality, a row with a continuous column, a rest whose coefficients are not
+  // multiples of the smallest (1.5 of 1), a pair with |a_j| < 1. All hold at t = u = 0, c = 5 with the point.
+  const Index r1 = b.add_row("ineq", -kInf, 100);
+  b.add_coef(r1, t, 8 - d), b.add_coef(r1, u, -8.0);
+  const Index r2 = b.add_row("cont", 5, 5);
+  b.add_coef(r2, t, 8 - d), b.add_coef(r2, u, -8.0), b.add_coef(r2, c, 1.0);
+  const Index r3 = b.add_row("rest", -7.5, -7.5);
+  b.add_coef(r3, t, 8 - d), b.add_coef(r3, u, -8.0), b.add_coef(r3, s, 1.0), b.add_coef(r3, q, 1.5);
+  const Index r4 = b.add_row("small", 0.75, 0.75);
+  b.add_coef(r4, t, 0.5 - d / 4), b.add_coef(r4, u, -0.5), b.add_coef(r4, s, 0.25);
+  MipProblem mp = make_problem(b.build());
+
+  const LatticePairs lp = find_lattice_pairs(mp);
+  REQUIRE(lp.pairs.size() == 1u);
+  CHECK_EQ(lp.rows, 1);
+  CHECK_EQ(lp.eq_rows, 3);  // e, rest, small
+  const LatticePair& lpair = lp.pairs[0];
+  CHECK_EQ(lpair.row, e);
+  CHECK_EQ(lpair.j, p);
+  CHECK_EQ(lpair.k, q);
+  CHECK_EQ(lpair.sg, 1.0);
+  CHECK_EQ(lpair.d, -d);
+  CHECK_EQ(lpair.G, 1.0);
+
+  // An x as the LP's: the row holds, the pair far from the window (moving (p, q) by t changes the row by d t).
+  std::vector<double> x(mp.num_cols(), 0.0);
+  x[s] = 2.6, x[p] = 1000.3, x[q] = 1000.2, x[t] = 5, x[u] = 5;
+  SubMipLimits lim;
+  lim.node_limit = 200;
+  lim.time_limit = 1e9;
+  lim.min_fixed_fraction = 0.0;
+  lim.work_limit = 1000000000;
+  lim.deterministic = true;
+  for (int rep = 0; rep < 2; ++rep) {
+    std::vector<double> sol;
+    LatticeStats st;
+    REQUIRE(lattice_pair_step(mp, lp, x.data(), kInf, lim, 6, sol, &st));
+    CHECK_EQ(st.tried, 1);
+    CHECK_EQ(sol[s], 3.0);
+    CHECK_EQ(sol[p], -7.0);
+    CHECK_EQ(sol[q], -7.0);
+  }
+}
+
 // A search without its root cut loop (SearchOptions::root_cuts = false, sub-MIPs with MILP_SUB_CUTS) still
 // solves to the same optimum.
 TEST(search_without_root_cuts_keeps_optimum) {
@@ -863,10 +923,10 @@ const PresolveSwitch kPresolveSwitches[] = {
     {"MILP_SIDE_RECORD", "0", [](const PresolveOptions& o) { return o.side_record == 0; }, "carried"},
     {"MILP_IMPLINT_ROWDIST", "0", [](const PresolveOptions& o) { return !o.implied_int_row_dist; }, "carried"},
     {"MILP_PROBE_CARRY", "0", [](const PresolveOptions& o) { return !o.probe_carry; }, "carried"},
-    {"MILP_PROBE_CARRY_ROUND", "1", [](const PresolveOptions& o) { return o.probe_carry_round; }, "carried"},
+    {"MILP_PROBE_CARRY_ROUND", "0", [](const PresolveOptions& o) { return !o.probe_carry_round; }, "carried"},
     {"MILP_FORCING_LOCKS", "0", [](const PresolveOptions& o) { return o.forcing_locks == 0; }, "carried"},
     {"MILP_FORCING_LOCKS", "1", [](const PresolveOptions& o) { return o.forcing_locks == 1; }, "carried"},
-    {"MILP_FORCING_LOCKS", "3", [](const PresolveOptions& o) { return o.forcing_locks == 3; }, "carried"},
+    {"MILP_FORCING_LOCKS", "2", [](const PresolveOptions& o) { return o.forcing_locks == 2; }, "carried"},
     {"MILP_PRESOLVE_ON", "subst_bounded,probing_cliques",
      [](const PresolveOptions& o) { return o.substitution_bounded && o.probing_cliques; }, "carried"},
     {"MILP_PRESOLVE_OFF", "cost_cancel,forcing_price,subst_keep,implint_frac",

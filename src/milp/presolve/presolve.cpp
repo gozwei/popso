@@ -59,10 +59,12 @@ inline double sum_err(double s, double t, double r) {
 inline double prod_res(double a, double b) { return std::fma(a, b, -(a * b)); }
 
 std::atomic<long long> g_sparsify_parallel{0};  // Presolver::sparsify_parallel_total
+std::atomic<long long> g_probe_carry_round{0};  // Presolver::probe_carry_round_total
 
 }  // namespace
 
 long long Presolver::sparsify_parallel_total() { return g_sparsify_parallel.load(std::memory_order_relaxed); }
+long long Presolver::probe_carry_round_total() { return g_probe_carry_round.load(std::memory_order_relaxed); }
 
 // TwoSum of s, fl(a b) and a fused r is inexact where the sum cancels: r is then the product's rounding itself. So: the
 // rounding of x = fl(s - fl(a b)) (the named p and x are not fused), and the distance x - r, which is exact (the two
@@ -4205,7 +4207,8 @@ class PresolveWork {
       if (row_alive_[i]) qtol.push_back(carry_[i]);
     }
     po.row_tol = &qtol;
-    // probe_carry_round (T-0522): a continuous bound allows only the carry's rounding, without its tolerances (ftol_).
+    // probe_carry_round (T-0522; on since T-0570): a continuous bound allows only the carry's rounding, without its
+    // tolerances (ftol_).
     std::vector<double> qround;
     if (opt_.probe_carry && opt_.probe_carry_round) {
       qround.reserve(q.num_rows());
@@ -4217,6 +4220,8 @@ class PresolveWork {
     const ProbingResult pr = probe_binaries(q, limit, po);
     work::add(pr.work);  // matrix entries touched (by the probing threads too: their sum)
     stats_.probes += pr.probes;
+    stats_.probing_round_acts += pr.round_acts;
+    if (pr.round_acts > 0) g_probe_carry_round.fetch_add(pr.round_acts, std::memory_order_relaxed);
     last_probe_work_ = pr.work;
     last_probe_limit_ = limit;
     probe_work_total_ += pr.work;

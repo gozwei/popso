@@ -11,6 +11,37 @@ namespace {
 constexpr double kFeasTol = 1e-6;
 constexpr double kBigBound = 1e12;  // larger bounds are treated as infinite
 std::atomic<int> g_prop_robust_override{-1};  // a test's (-1: the environment)
+std::atomic<int> g_prop_robust_dd_override{-1};
+std::atomic<long long> g_dd_rechecks{0}, g_dd_tighter{0}, g_dd_work{0};
+
+// The sum of a_k b_k over the entries [rb, re) of a row except column `skip`, b_k = value(k's column, a_k), with no
+// rounding error in its terms: Dot2 of Ogita, Rump and Oishi ("Accurate sum and dot product", SIAM J. Sci. Comput. 26,
+// 2005: each product split exactly by fma, the running sum by Knuth's TwoSum, their errors summed in ordinary
+// arithmetic). For m terms, u = 2^-53 and gamma_m = m u / (1 - m u), their bound: |result - exact| <= u |exact| +
+// gamma_m^2 sum |a_k b_k| (an underflowing product adds at most 2^-1074). *mag: the sum of |fl(a_k b_k)| as computed;
+// *terms: m.
+template <class F>
+double dot2(const SparseMatrix& rows, Index rb, Index re, Index skip, F value, double* mag, Index* terms) {
+  double s = 0.0, c = 0.0, m = 0.0;
+  Index n = 0;
+  for (Index k = rb; k < re; ++k) {
+    const Index jj = rows.index[k];
+    if (jj == skip) continue;
+    const double a = rows.value[k], b = value(jj, a);
+    const double p = a * b;
+    const double pe = std::fma(a, b, -p);  // a b = p + pe exactly
+    const double t = s + p;
+    const double z = t - s;
+    const double se = (s - (t - z)) + (p - z);  // s + p = t + se exactly
+    s = t;
+    c += se + pe;
+    m += std::abs(p);
+    ++n;
+  }
+  *mag = m;
+  *terms = n;
+  return s + c;
+}
 }  // namespace
 
 bool prop_robust_enabled() {
@@ -23,6 +54,25 @@ bool prop_robust_enabled() {
 }
 
 void set_prop_robust(int mode) { g_prop_robust_override.store(mode, std::memory_order_relaxed); }
+
+bool prop_robust_dd_enabled() {
+  static const bool env = [] {  // off by default (unset, empty or 0: off)
+    const char* v = std::getenv("MILP_PROP_ROBUST_DD");
+    return v && *v && std::atoi(v) != 0;
+  }();
+  const int o = g_prop_robust_dd_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void set_prop_robust_dd(int mode) { g_prop_robust_dd_override.store(mode, std::memory_order_relaxed); }
+
+PropRobustDdStats prop_robust_dd_stats() {
+  PropRobustDdStats s;
+  s.rechecks = g_dd_rechecks.load(std::memory_order_relaxed);
+  s.tighter = g_dd_tighter.load(std::memory_order_relaxed);
+  s.work = g_dd_work.load(std::memory_order_relaxed);
+  return s;
+}
 
 namespace {
 // The costs as a row: indices and values of the nonzero ones.
@@ -76,8 +126,11 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
                                  std::vector<Index>& tightened) {
   const SparseMatrix& rows = *rows_;
   static const double wf = [] { const char* v = std::getenv("MILP_PROP_WORK"); return v ? std::atof(v) : 20.0; }();
+  static const double ce = [] { const char* v = std::getenv("MILP_PROP_CONT_EPS"); return v ? std::atof(v) : 1e-3; }();
   const long long limit = work_limit > 0 ? work_limit : static_cast<long long>(wf * p_.A.nnz()) + 1000;
   long long work = 0;
+  const bool dd = robust && prop_robust_dd_enabled();  // MILP_PROP_ROBUST_DD: see the column loop
+  long long dd_n = 0, dd_t = 0, dd_w = 0;
   queue_.clear();
   // The objective row is dense on many models: processed at most once per call.
   bool obj_seen = false;
@@ -258,6 +311,7 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
     const double col_room = std::min(is_finite(rhi) && mininf == 0 ? rhi - minact : kInf,
                                      is_finite(rlo) && maxinf == 0 ? maxact - rlo : kInf) -
                             1e-12 * (asum + (is_finite(rhi) ? std::abs(rhi) : 0.0) + (is_finite(rlo) ? std::abs(rlo) : 0.0));
+    bool row_tightened = false;  // a column of this row moved in this visit (MILP_PROP_ROBUST_DD)
     for (Index k = rb; k < re && feasible; ++k) {
       const Index j = rows.index[k];
       const double a = rows.value[k];
@@ -302,6 +356,85 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
         if (a > 0) new_lb = std::max(new_lb, up(bound - slack / a));
         else new_ub = std::min(new_ub, down(bound + slack / -a));
       }
+      // MILP_PROP_ROBUST_DD (T-0569): a side whose bound from the plain slack tau (kFeasTol's) is tighter than the
+      // robust one (the rounding term rtol alone declines it) gets its residual again with no rounding error in its
+      // terms (dot2), and the bound from that, whose slack adds only what error is left. Only while no column of the
+      // row has moved in this visit: the residual is then taken from the scan's bounds, as rmin and rmax are, and the
+      // trail's levels hold (a row that tightens a column is queued again). T-0567, near_parallel 1430005 #8885: the
+      // presolved row 2 x0 + 602949.9999999404 x1 - 602950 x2 = 1827811033.0001976 at x1 = x2 = 50917797 leaves
+      // 913905518.0176 for x0 in exact arithmetic, so no integer fits (the nearest misses by 0.035). rmin rounds to
+      // -3.03515625 from -3.0349372, and rtol (len + 8) 1e-15 asum is 1.35 for an error of 2.2e-4: robust, x0 is
+      // fixed at 913905518 and the node stays open; here rt is 1.7e-6 and the node fails, as with the plain slack.
+      //
+      // The bound, for the upper side and a > 0 (the other three alike). Let R be the exact sum of a_k b_k over the
+      // other columns at their bounds on that side, d = dot2's value of it, M its sum of |fl(a_k b_k)|, m its terms,
+      // u = 2^-53. The plain propagation keeps every x_j with a x_j + R <= rhi + tau, so x_j <= (rhi - R + tau) / a
+      // must hold for the bound computed, B = fl(fl(fl(rhi - d) / a) + fl((tau + rt) / a)).
+      // - dot2: |d - R| <= u |R| + gamma_m^2 S with S = sum |a_k b_k| <= M (1 + u) / (1 - gamma_m), and |R| <=
+      //   |d| + |d - R|, so |d - R| <= (u |d| + gamma_m^2 S) / (1 - u).
+      // - The four roundings of B (rhi - d, the quotient, (tau + rt) / a, the sum; and the sum tau + rt) leave B short
+      //   of (rhi - d + tau + rt) / a by at most E / a, E = u (3 |rhi - d| + 2 (tau + rt)) (1 + 3u).
+      // - So B >= (rhi - R + tau) / a when rt >= |d - R| + E, i.e. rt (1 - 2.01u) >= 4.01u |d| + 3.01u |rhi| +
+      //   2.01u tau + 1.01 gamma_m^2 S. rt = 8u (|rhi| + |d| + tau) + 2 (m + 1)^2 u^2 M does that while m u <= 0.01
+      //   (gamma_m^2 S <= 1.04 m^2 u^2 M); the rounding of rt itself is a few u of it, inside the 8u.
+      // An integer's down / up (+-1e-9) only widen B. The robust bound holds too: the tighter of the two is kept.
+      // tests/test_prop_robust.cpp has #8885's row and the bounds the recheck accepts on #4934's (T-0459).
+      if (dd && rtol > 0.0 && !known_same && !row_tightened) {
+        const double tau = kFeasTol * (1.0 + std::abs(rmin) + std::abs(rmax));
+        auto recheck = [&](bool hi) {
+          const double rhs = hi ? rhi : rlo, r = hi ? rmin : rmax;
+          const bool to_ub = (a > 0) == hi;  // the side bounds x_j from above
+          const double cur = to_ub ? new_ub : new_lb;
+          // The plain bound: tighter than the robust one? A continuous column also needs it to move the bound by the
+          // step below (MILP_PROP_CONT_EPS): no smaller move is applied.
+          const double plain0 = (rhs - r) / a;
+          const double plain = to_ub ? down(plain0 + tau / std::abs(a)) : up(plain0 - tau / std::abs(a));
+          if (!(to_ub ? plain < cur : plain > cur)) return;
+          if (!is_int && is_finite(u) && is_finite(l) && std::abs(plain - (to_ub ? u : l)) < ce * std::max(u - l, 1e-3)) {
+            return;
+          }
+          double mag = 0.0;
+          Index m = 0;
+          // The residual's minimum (upper side) or maximum (lower side): each column at the bound that gives it.
+          const double d = dot2(rows, rb, re, j, [&](Index c, double ac) { return (ac > 0) == hi ? lb[c] : ub[c]; }, &mag, &m);
+          work += re - rb;
+          dd_w += re - rb;
+          ++dd_n;
+          if (!std::isfinite(d)) return;
+          constexpr double uu = 0x1p-53;
+          const double mm = static_cast<double>(m) + 1.0;
+          const double rt = 8.0 * uu * (std::abs(rhs) + std::abs(d) + tau) + 2.0 * mm * mm * uu * uu * mag;
+          const double q = (rhs - d) / a;
+          const double sl = (tau + rt) / std::abs(a);
+          const double v = to_ub ? down(q + sl) : up(q - sl);
+          if (!(to_ub ? v < cur : v > cur)) return;
+          ++dd_t;
+          if (debug_point && dd_debug_col < 0) {
+            // MILP_DEBUG_SOL: the point x* drops out although it lies in the other columns' bounds (so its residual
+            // is at least R on this side) and meets the row's side to tau (its activity by dot2): a fault here.
+            const double xj = debug_point[j], tol = 1e-6 * (1.0 + std::abs(xj));
+            const bool kept = xj >= l - tol && xj <= u + tol && (to_ub ? xj <= cur + tol : xj >= cur - tol);
+            const bool dropped = to_ub ? xj > v + tol : xj < v - tol;
+            bool inside = kept && dropped;
+            for (Index kk = rb; kk < re && inside; ++kk) {
+              const Index c = rows.index[kk];
+              if (c != j && !(debug_point[c] >= lb[c] && debug_point[c] <= ub[c])) inside = false;
+            }
+            if (inside) {
+              double mg = 0.0;
+              Index mt = 0;
+              const double act = dot2(rows, rb, re, -1, [&](Index c, double) { return debug_point[c]; }, &mg, &mt);
+              if (hi ? act <= rhi + tau : act >= rlo - tau) {
+                dd_debug_col = j, dd_debug_row = i;
+                dd_debug_lb = to_ub ? l : v, dd_debug_ub = to_ub ? v : u;
+              }
+            }
+          }
+          (to_ub ? new_ub : new_lb) = v;
+        };
+        if (is_finite(rhi) && rmin_ok) recheck(true);
+        if (is_finite(rlo) && rmax_ok) recheck(false);
+      }
       if (known_same && (new_lb > lb[j] || new_ub < ub[j])) std::abort();  // MILP_PROP_CHECK only
       if (new_lb > new_ub + (is_int ? 0.0 : kFeasTol * (1.0 + std::abs(new_lb)))) {
         if (trail) {
@@ -318,7 +451,6 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
       if (!is_int) {
         // Meaningful changes only (no long chains of tiny steps); infinite bounds always count.
         const double width = (is_finite(u) && is_finite(l)) ? u - l : kInf;
-        static const double ce = [] { const char* v = std::getenv("MILP_PROP_CONT_EPS"); return v ? std::atof(v) : 1e-3; }();
         const double eps = is_finite(width) ? ce * std::max(width, 1e-3) : ce * (1.0 + std::abs(new_lb > l ? new_lb : new_ub));
         if (new_lb < l + eps) new_lb = l;
         if (new_ub > u - eps) new_ub = u;
@@ -343,6 +475,7 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
         }
         tightened.push_back(j);
         tightened_col(j, l0, u0);
+        row_tightened = true;
         // The activity of this row changed too; it is re-queued by enqueue_col.
       }
     }
@@ -351,6 +484,12 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
   for (Index j : cont_marked_) cont_mark_[j] = 0;
   cont_marked_.clear();
   last_work = work;
+  if (dd_n > 0) {
+    dd_rechecks += dd_n, dd_tighter += dd_t;
+    g_dd_rechecks.fetch_add(dd_n, std::memory_order_relaxed);
+    g_dd_tighter.fetch_add(dd_t, std::memory_order_relaxed);
+    g_dd_work.fetch_add(dd_w, std::memory_order_relaxed);
+  }
   return feasible;
 }
 

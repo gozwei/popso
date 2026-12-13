@@ -25,6 +25,22 @@ inline double activity_rounding(double len, double mag) { return (len + 8.0) * 1
 bool prop_robust_enabled();
 void set_prop_robust(int mode);
 
+// MILP_PROP_ROBUST_DD (T-0569; off by default, 1 on): where a `robust` propagator's rounding term alone keeps an
+// implied bound from tightening (the bound from kFeasTol's slack only is tighter), the residual activity of that side
+// is computed again without rounding error in its terms (Dot2) and the bound taken from it, with a slack that covers
+// the error left (propagation.cpp has the derivation). T-0567: near_parallel 1430005 #8885, where the robust slack
+// (1.35) kept open nodes that are infeasible in exact arithmetic (by 0.035). set_prop_robust_dd(mode): a test's
+// override, 0 off, 1 on, -1 the environment (read once per process).
+bool prop_robust_dd_enabled();
+void set_prop_robust_dd(int mode);
+// MILP_PROP_ROBUST_DD's counts over the process (every propagator, sub-MIPs included): rechecks made (one per side of
+// a column), those whose bound is tighter than the robust one, and the nonzeros they read (also in the propagators'
+// work).
+struct PropRobustDdStats {
+  long long rechecks = 0, tighter = 0, work = 0;
+};
+PropRobustDdStats prop_robust_dd_stats();
+
 class DomainPropagator {
  public:
   // rows: shared_rows(p), to share one row copy among the propagators of a problem (a worker each); else an own copy.
@@ -48,6 +64,14 @@ class DomainPropagator {
   // 1e-11, can be off by more than the slack, and the row then "fails"). The implication store's probes set it: a
   // failed probe becomes a global fixing (MILP_IMPL_PROP, T-0322). The search's propagators: MILP_PROP_ROBUST.
   bool robust = false;
+  // MILP_PROP_ROBUST_DD (with `robust`): this propagator's rechecks and those tighter than the robust bound so far.
+  long long dd_rechecks = 0, dd_tighter = 0;
+  // MILP_DEBUG_SOL (the search's node propagation sets it while the node holds the point): the first recheck that
+  // bounds the point's column past it although the point lies in the bounds of the row's other columns and meets the
+  // row's side to its tolerance (a recheck that drops the point: dd_debug_col >= 0; the caller resets it to -1).
+  const double* debug_point = nullptr;
+  Index dd_debug_col = -1, dd_debug_row = -1;
+  double dd_debug_lb = 0.0, dd_debug_ub = 0.0;
   // With `continuous`: rows that failed or tightened an integer column using a continuous bound
   // tightened earlier in the same call (did the continuous propagation pay off?).
   long long last_cont_useful = 0;

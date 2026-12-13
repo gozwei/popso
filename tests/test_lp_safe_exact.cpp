@@ -31,6 +31,7 @@
 
 #include "milp/core/model.hpp"
 #include "milp/cuts/cut.hpp"
+#include "milp/heuristics/lattice.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/exact_dot.hpp"
 #include "milp/lp/simplex.hpp"
@@ -676,7 +677,9 @@ TEST(lp_safe_exact_near_parallel2768) {
 // T-0524: the same model at MILP_LP_SAFE_EXACT=1 with MILP_RAY_INT_TOL=1. The rays that closed every node holding its
 // optimum (c1 = 68183050.00000006) have an error-free margin of 1.1 times ray_tolerance without the integer columns and
 // a thirtieth of it with them: refused, the nodes are branched on, and the solve finishes as at 2 (T-0523's prototype:
-// 67 nodes, v0.17.0's count). Without the switch, at 1, a short run has no solution.
+// 67 nodes, v0.17.0's count). Without the switch, at 1, a short run has no solution. That arm runs with
+// MILP_LATTICE_PAIR=0: the lattice step (default since T-0590) finds the optimum at the root and the fault it shows
+// no longer appears.
 TEST(lp_safe_exact_ray_int_tol_near_parallel2768) {
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0526_near_parallel2768.mps");
   SafeExact sw(1);
@@ -692,7 +695,9 @@ TEST(lp_safe_exact_ray_int_tol_near_parallel2768) {
   };
   {
     RayIntTol off(0);
+    set_lattice_pair_mode(0);
     const SolveResult r = solve(m, params(1, 0, 300));
+    set_lattice_pair_mode(-1);
     std::printf("  MILP_RAY_INT_TOL 0: %s, %s, %lld nodes\n", to_string(r.status),
                 r.has_solution ? "a solution" : "no solution", static_cast<long long>(r.stats.nodes));
     CHECK(r.status != Status::Optimal);

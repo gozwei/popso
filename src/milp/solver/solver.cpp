@@ -26,6 +26,7 @@
 #include "milp/core/work.hpp"
 #include "milp/cuts/cut.hpp"
 #include "milp/heuristics/fpr.hpp"
+#include "milp/heuristics/lattice.hpp"
 #include "milp/heuristics/lmip.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/io/solution.hpp"
@@ -790,6 +791,9 @@ bool presolve_tool(const Model& model, const MipProblem& p, const ObjectiveShift
     log.log(1, "Search model: %d sides of integral rows within %g of an integer (MILP_INT_ROW_SIDE)\n",
             round_integral_row_sides(pre.reduced(), kIntRowSideTol, nullptr), kIntRowSideTol);
   }
+  // MILP_LATTICE_PAIR (T-0579): the near-parallel pairs the search would find in the reduced problem (its
+  // "Lattice pairs" line; the count jobs read it).
+  if (lattice_pair_mode() > 0) log_lattice_pairs(log, find_lattice_pairs(pre.reduced()));
   if (only && std::string(only) == "symmetry") {
     const Symmetry sym = detect_symmetry(pre.reduced());
     long long support = 0;
@@ -3236,7 +3240,8 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const long long agg_round0 = Presolver::agg_round_total();
   const long long work_start = work::now();
   const long long sparsify_parallel0 = Presolver::sparsify_parallel_total();
-  const DualSimplex::CheckCounts farkas0 = DualSimplex::check_counts();
+  const long long probe_carry_round0 = Presolver::probe_carry_round_total();
+  const DualSimplex::CheckCounts checks0 = DualSimplex::check_counts();
   SolveResult r = solve_model(model, params, start, reporter ? &*reporter : nullptr, tracer ? &*tracer : nullptr);
   r.stats.work = work::now() - work_start;
   // Every presolve of this solve, the sub-MIPs' and a restart's included (process-wide: concurrent solves too; T-0549).
@@ -3249,6 +3254,29 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
     Logger(params.verbosity).log(1, "Sparsify combinations not made, the new row only round-off (MILP_SPARSIFY_PARALLEL;"
                                     " every presolve of the solve, sub-MIPs included): %lld\n", n);
   }
+  // The same for probe_carry_round (T-0570): none, and the switch changed nothing in this solve.
+  if (const long long n = Presolver::probe_carry_round_total() - probe_carry_round0; n > 0) {
+    Logger(params.verbosity).log(1, "Probing bounds from a row's rounding only (MILP_PROBE_CARRY_ROUND; every presolve of"
+                                    " the solve, sub-MIPs included): %lld\n", n);
+  }
+  // MILP_LP_RATIO_RANGE=2 (T-0568): every LP of this solve, the sub-MIPs' and those after the search (postsolve's
+  // repair and polish) included (process-wide: concurrent solves too). Off and at 1: never counted, no line.
+  if (const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
+      ck.ratio_logical_checks > checks0.ratio_logical_checks) {
+    Logger(params.verbosity)
+        .log(1, "LP ratio steps of logicals (MILP_LP_RATIO_RANGE=2; every LP of the solve): %lld checks had %lld"
+                " logicals to measure, skipped %lld and measured %lld, %lld with a step; %lld range repairs with a"
+                " logical's step, %lld of those accepted; %lld repairs fired by the logicals' steps alone; %lld safe"
+                " bounds below their objective by them alone\n",
+             ck.ratio_logical_checks - checks0.ratio_logical_checks,
+             ck.ratio_logical_cands - checks0.ratio_logical_cands,
+             ck.ratio_logical_skipped - checks0.ratio_logical_skipped,
+             ck.ratio_logical_cols - checks0.ratio_logical_cols, ck.ratio_logical_steps - checks0.ratio_logical_steps,
+             ck.ratio_logical_repairs - checks0.ratio_logical_repairs,
+             ck.ratio_logical_repaired - checks0.ratio_logical_repaired,
+             ck.ratio_logical_fired - checks0.ratio_logical_fired,
+             ck.ratio_logical_below - checks0.ratio_logical_below);
+  }
   // MILP_FARKAS_TOL_VERIFY and MILP_FARKAS_TOL_MODEL (T-0562's line; T-0566 adds the last number): the widened
   // re-solves refused, those widened by the model's tolerance (and of them the optimal ones, the LPs kept open), and
   // the verdicts within the model's tolerance only (MILP_FARKAS_TOL_MODEL=2), in every LP of this solve, the
@@ -3258,15 +3286,15 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   // off. The search's "Farkas within tolerance" line counts its own span only.
   {
     const DualSimplex::CheckCounts c = DualSimplex::check_counts();
-    const long long refused = c.farkas_tol_unverified - farkas0.farkas_tol_unverified;
-    const long long widened = c.farkas_tol_model - farkas0.farkas_tol_model;
-    const long long within = c.farkas_tol_model_within - farkas0.farkas_tol_model_within;
+    const long long refused = c.farkas_tol_unverified - checks0.farkas_tol_unverified;
+    const long long widened = c.farkas_tol_model - checks0.farkas_tol_model;
+    const long long within = c.farkas_tol_model_within - checks0.farkas_tol_model_within;
     if (refused > 0 || widened > 0 || within > 0) {
       Logger(params.verbosity).log(1, "Farkas within tolerance over the whole solve (MILP_FARKAS_TOL_VERIFY, "
                                       "MILP_FARKAS_TOL_MODEL; every LP of the solve, sub-MIPs included): %lld widened "
                                       "re-solves refused, %lld widened by the model's tolerance (%lld optimal), %lld "
                                       "within it only\n",
-                                   refused, widened, c.farkas_tol_model_optimal - farkas0.farkas_tol_model_optimal,
+                                   refused, widened, c.farkas_tol_model_optimal - checks0.farkas_tol_model_optimal,
                                    within);
     }
   }
@@ -3275,8 +3303,8 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   // counts 0 the solve took the path it takes without the switch.
   if (DualSimplex::farkas_retry_cap_enabled()) {
     const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
-    const long long retries = ck.farkas_retry_capped - farkas0.farkas_retry_capped;
-    const long long loops = ck.dinf_primal_capped - farkas0.dinf_primal_capped;
+    const long long retries = ck.farkas_retry_capped - checks0.farkas_retry_capped;
+    const long long loops = ck.dinf_primal_capped - checks0.dinf_primal_capped;
     Logger(params.verbosity).log(retries + loops > 0 ? 1 : 2,
                                  "LP solves stopped at a cap of MILP_FARKAS_RETRY_CAP (every LP of the solve, sub-MIPs"
                                  " included): %lld Farkas retries, %lld primal loops after dual phase 1\n",

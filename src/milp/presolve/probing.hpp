@@ -48,6 +48,12 @@ struct ProbingResult {
   // New conflicting literal pairs a < b (literal 2 j + v: x_j = v; a and b are not both true).
   std::vector<std::pair<Index, Index>> conflicts;
   long long probes = 0, work = 0;
+  // ProbingOptions::round_tol given: the propagation's evaluations of a continuous column's bound from a row whose
+  // round_tol differs from its row_tol that set a bound, crossed the domain or dropped a bound past 1e12 (by every
+  // prober, the discarded probes' included; T-0570). Counts only. Where none did, the result is the same as without
+  // round_tol: a smaller allowance only tightens the candidates, so a row that changes nothing with it changes
+  // nothing with row_tol either.
+  long long round_acts = 0;
 };
 
 struct ProbingOptions {
@@ -96,7 +102,8 @@ struct ProbingOptions {
   // row's units, >= 0: the row's carry without the feasibility tolerances it holds (the feas_tol shares of the
   // equations substituted or added into the row), its rounding. A bound past the row by those shares let the reduced
   // optimum miss an original row by more than 1e-6. The integers' rounding and the infeasibility and crossing tests
-  // keep row_tol. The presolve sets it from PresolveOptions::probe_carry_round (MILP_PROBE_CARRY_ROUND, off; T-0522).
+  // keep row_tol. The presolve sets it from PresolveOptions::probe_carry_round (T-0522; on since T-0570,
+  // MILP_PROBE_CARRY_ROUND=0 switches it off).
   const std::vector<double>* round_tol = nullptr;
 };
 

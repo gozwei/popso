@@ -301,3 +301,99 @@ TEST(lp_ratio_range_default_case7394) {
   }
   DualSimplex::set_ratio_range(-1);
 }
+
+// T-0568 (MILP_LP_RATIO_RANGE=2): the logicals measured too. Scaled slack 5640001 #8275 (T-0565): its model
+// (t0568_case8275.mps) and what presolve leaves of it (t0568_red8275.mps): r0: c1 - 0.204 c2 >= 0, r1: c1 - c0 >=
+// -0.059, c0 in [0.059, 373814.85] at cost -7.18e-8, c1 >= 0 free of cost, c2 <= 0.4085 at cost -17.99. The repair
+// fires on c0 (its box) and its clean-up stops with r0's logical (lb -inf, ub 0) at its ub with d = +3.6e-8, under the
+// pricing's tolerance: moving it down raises c1 and lets c0 rise to its ub, 0.027 of objective. At 1 (the default since
+// T-0550) the logical is measured by 1 and the repair is accepted at -7.3479 (every release since v0.11.0); at 2 its
+// step is measured, the clean-up goes on one round and ends at the optimum, c0 and c2 at their upper bounds.
+namespace {
+
+constexpr double kOpt8275 = -17.98650115679021 * 0.40852489167573014 - 7.181629752300721e-08 * 373814.8491934844;
+
+struct LogicalCounts {
+  long long checks, steps, repairs, repaired;
+};
+
+LogicalCounts logical_counts() {
+  const DualSimplex::CheckCounts c = DualSimplex::check_counts();
+  return {c.ratio_logical_checks, c.ratio_logical_steps, c.ratio_logical_repairs, c.ratio_logical_repaired};
+}
+
+// The LP with r0 mirrored (-c1 + 0.204 c2 <= 0): the logical (lb 0, ub inf) at its lb, its step up.
+Model mirrored_8275() {
+  const Model red = read_regression("t0568_red8275.mps");
+  ModelBuilder b;
+  b.add_row("r0", -red.row_ub[0], -red.row_lb[0]);
+  b.add_row("r1", red.row_lb[1], red.row_ub[1]);
+  for (Index j = 0; j < red.num_cols(); ++j) {
+    b.add_col(red.col_names[j], red.obj[j], red.col_lb[j], red.col_ub[j]);
+    for (Index k = red.A.begin(j); k < red.A.end(j); ++k)
+      b.add_coef(red.A.index[k], j, red.A.index[k] == 0 ? -red.A.value[k] : red.A.value[k]);
+  }
+  return b.build();
+}
+
+}  // namespace
+
+// The switch's values: 2 measures the logicals, 1 does not, and neither does the default (read once per process).
+TEST(lp_ratio_range_logicals_mode) {
+  DualSimplex::set_ratio_range(2);
+  CHECK(DualSimplex::ratio_range_enabled());
+  CHECK(DualSimplex::ratio_range_logicals());
+  DualSimplex::set_ratio_range(1);
+  CHECK(DualSimplex::ratio_range_enabled());
+  CHECK(!DualSimplex::ratio_range_logicals());
+  DualSimplex::set_ratio_range(0);
+  CHECK(!DualSimplex::ratio_range_logicals());
+  DualSimplex::set_ratio_range(-1);
+  const char* e = std::getenv("MILP_LP_RATIO_RANGE");
+  if (e == nullptr || std::atof(e) < 2.0) CHECK(!DualSimplex::ratio_range_logicals());
+}
+
+// The presolved LP and its mirror in the dual simplex. At 1 (printed: another cure may reach the optimum) no logical
+// is measured; at 2 a logical's step is found and the repair it takes part in is accepted at the optimum.
+TEST(lp_ratio_range_logical_lp) {
+  for (const bool mirror : {false, true}) {
+    const Model m = mirror ? mirrored_8275() : read_regression("t0568_red8275.mps");
+    LogicalCounts d[3] = {};
+    Solved s[3];
+    for (int k = 1; k <= 2; ++k) {
+      const RatioRange set(k);
+      const LogicalCounts c0 = logical_counts();
+      std::printf("  mirror %d, MILP_LP_RATIO_RANGE=%d:", static_cast<int>(mirror), k);
+      s[k] = solve_lp(m);
+      const LogicalCounts c1 = logical_counts();
+      d[k] = {c1.checks - c0.checks, c1.steps - c0.steps, c1.repairs - c0.repairs, c1.repaired - c0.repaired};
+      std::printf("    logicals: %lld checks, %lld steps, %lld repairs, %lld accepted\n", d[k].checks, d[k].steps,
+                  d[k].repairs, d[k].repaired);
+    }
+    CHECK_EQ(d[1].checks, 0);
+    CHECK_EQ(d[1].repairs, 0);
+    CHECK(s[2].status == LpStatus::Optimal);
+    CHECK_NEAR(s[2].objective, kOpt8275, 1e-9);
+    CHECK(s[2].excess <= DualSimplex::kRangeTol);
+    CHECK(d[2].steps > 0);
+    CHECK(d[2].repaired > 0);
+  }
+}
+
+// The model and its presolved LP through the solver, with presolve and without, at the three settings.
+TEST(lp_ratio_range_logical_solver) {
+  const RatioRange on(2);
+  for (const char* file : {"t0568_red8275.mps", "t0568_case8275.mps"}) {
+    const Model m = read_regression(file);
+    for (const bool presolve : {true, false}) {
+      for (int setting = 0; setting < 3; ++setting) {
+        const SolveResult r = solve(m, params(setting, presolve));
+        std::printf("  %s, presolve %d, setting %d: %s, objective %.12g (optimum %.12g), bound %.12g\n", file,
+                    static_cast<int>(presolve), setting, to_string(r.status), r.objective, kOpt8275, r.bound);
+        CHECK(r.status == Status::Optimal);
+        CHECK_NEAR(r.objective, kOpt8275, 1e-8);
+        CHECK(r.bound <= kOpt8275 + 1e-8);
+      }
+    }
+  }
+}

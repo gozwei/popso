@@ -263,7 +263,7 @@ class DualSimplex {
   // certain, beyond the strict test's 1e-13 relative (set_safe_strict), on the side where their bound is infinite:
   // the Lagrangian with these duals is -inf, and the charge, which equals the term dropped at the current value,
   // hides how far they can move (MILP_SAFE_HIDDEN). MILP_LP_RATIO_RANGE: such a structural's magnitude is at least its
-  // measured ratio step here (not in safe_charge()).
+  // measured ratio step here (not in safe_charge()); =2 a logical's too.
   double safe_hidden() const { return sb_hidden_; }
   // The last solve ended Optimal above what its duals prove and its range repair was rejected (safe_objective then
   // gives the safe bound however close it is). Every solve resets it; save_state / restore_state do not carry it.
@@ -421,7 +421,18 @@ class DualSimplex {
   // of cost, w1 <= 4.34 at cost -0.05: y2's reduced cost -8.7e-8 over a step of 2.4e6 is 0.206 of objective, and the
   // measure 1 kept the repair silent (-0.0112 for -0.2171).
   static bool ratio_range_enabled();
-  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  // MILP_LP_RATIO_RANGE=2 (T-0568): the logicals too, by the same tests, where MILP_LP_LOGICAL_RANGE gives their row
+  // no implied side that way (its own measure in move_range); a logical's column is its unit column, its row the one
+  // that ratio_step_below reads. Used as a structural's step in move_range, and in the safe bound's charge of a row
+  // whose side is infinite (y_i within tau: the logical's reduced cost is -y_i), unscaled by 1 / rscale_i there. The
+  // logicals compete with the structurals for the kRatioCols ftrans. 0 and 1: bit for bit as before.
+  // T-0565's case (scaled_slack 5640001 #8275, -7.3479 for -7.3748 since v0.11.0 or before): presolved to r0: y1 -
+  // 0.204 w1 >= 0, r1: y1 - y2 >= -0.059, y2 in [0.059, 3.7e5] at cost -7.2e-8, y1 >= 0 free of cost. The repair's
+  // clean-up ended with r0's logical (lb -inf, ub 0) at its ub with d = +3.6e-8, below the pricing's tolerance:
+  // moving it down raises y1 and lets y2 rise to its ub, a step of 7.5e5, 0.027 of objective, and the measure 1 of
+  // the logical (and of the row's charge) accepted the repair at -7.3479.
+  static bool ratio_range_logicals();
+  // Tests: 0 / 1 / 2 override the environment for the whole process, -1 returns to it.
   static void set_ratio_range(int mode);
   static constexpr Index kRatioCols = 16;
   // T-0503: the optimal repair's clean-up measures the steps again on its own optimal basis and goes on while a column
@@ -639,6 +650,17 @@ class DualSimplex {
   static int farkas_tol_mode();
   // Tests: a mode >= 0 overrides the environment for the whole process, -1 returns to it.
   static void set_farkas_tol(int mode);
+  // primal_loop's rules in the clean-up after the perturbation's removal (all off by default; simplex.cpp,
+  // g_cleanup_rules): the zero steps in all after which it hands over to primal2_loop (MILP_LP_PRIMAL2_TOTAL; 0:
+  // never), the share of the entering column's largest entry up to which entries do not block
+  // (MILP_LP_CLEANUP_PIVOT), no negative limit in the ratio test's first pass (MILP_LP_CLEANUP_RATIO).
+  struct CleanupRules {
+    long long total = 0;
+    double pivot = 0.0;
+    bool ratio = false;
+  };
+  // Tests: other rules for the whole process (no solve may run meanwhile); returns the ones they replace.
+  static CleanupRules set_cleanup_rules(const CleanupRules& rules);
   // MILP_FARKAS_TOL_VERIFY (T-0554, off): with MILP_FARKAS_TOL=2, a re-solve whose widened LP ends Infeasible closes
   // the LP only if that LP's ray verifies (farkas_verified on the widened bounds); otherwise the solver is restored and
   // the solve ends NumericalError with an unverified proof (check_counts: farkas_tol_unverified). T-0553: search fuzz
@@ -646,6 +668,16 @@ class DualSimplex {
   static bool farkas_tol_verify_enabled();
   // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
   static void set_farkas_tol_verify(int mode);
+  // MILP_FARKAS_TOL_VERIFY_EXACT (T-0575, off; acts only with MILP_FARKAS_TOL_VERIFY): 1, a widened LP's ray that
+  // farkas_verified refuses is evaluated error-free on the widened bounds (lagrangian_safe, as ray_margin does), and
+  // closes the LP Infeasible where that margin is above 0, as without MILP_FARKAS_TOL_VERIFY (check_counts:
+  // farkas_tol_exact). T-0571: in 35 of T-0562's 37 presolve-fuzz answers lost to the switch, and in lift_round
+  // #10332, every refused ray proved its widened LP empty exactly; the plain margin was negative only by its rounding.
+  // 2: also the search's leaves with every integer fixed whose LP is still unsettled are decided by the LP with rows
+  // and continuous bounds relaxed by 1e-6 (the band; Search::unsolved_branch).
+  static int farkas_tol_verify_exact_mode();  // 0, 1 or 2 (any other value set but 0 is 1)
+  // Tests: 0 / 1 / 2 override the environment for the whole process, -1 returns to it.
+  static void set_farkas_tol_verify_exact(int mode);
   // MILP_FARKAS_TOL_MODEL (T-0561; 2 by default since T-0566, 0 turns it off): with MILP_FARKAS_TOL=2, a re-solve whose
   // widened LP still ends Infeasible goes
   // on once more (twice where the first needs it) with the bounds widened by a share of the model's tolerance, ptol on
@@ -736,6 +768,8 @@ class DualSimplex {
     long long farkas_tol_resolves = 0, farkas_tol_optimal = 0, farkas_tol_iterations = 0;
     // MILP_FARKAS_TOL_VERIFY: the re-solves that ended Infeasible on a ray that does not verify (NumericalError).
     long long farkas_tol_unverified = 0;
+    // MILP_FARKAS_TOL_VERIFY_EXACT: the re-solves closed Infeasible on a ray that verifies only error-free (above 0).
+    long long farkas_tol_exact = 0;
     // MILP_FARKAS_TOL_MODEL: the re-solves that went on widened by the model's tolerance, and those that became Optimal
     // (the LPs the switch keeps open).
     long long farkas_tol_model = 0, farkas_tol_model_optimal = 0;
@@ -798,6 +832,14 @@ class DualSimplex {
               ratio_repaired = 0;
     // MILP_LP_RATIO_RANGE (T-0503): the optimal repairs' clean-up rounds after a measure on their own optimal basis.
     long long ratio_rounds = 0;
+    // MILP_LP_RATIO_RANGE=2 (T-0568): checks with at least one logical among their candidates, those logicals, the
+    // ones a row proved short (no ftran), the ones measured (one ftran each) and those of them with a step (a basic
+    // variable blocks); the optimal range repairs (past the copy) during which a logical had a step, those of them
+    // accepted, and the range repairs fired only by the logicals' steps; safe_objective calls that gave an LP as
+    // below its objective only by the logicals' steps.
+    long long ratio_logical_checks = 0, ratio_logical_cands = 0, ratio_logical_skipped = 0, ratio_logical_cols = 0,
+              ratio_logical_steps = 0, ratio_logical_repairs = 0, ratio_logical_repaired = 0, ratio_logical_fired = 0,
+              ratio_logical_below = 0;
     // MILP_REPAIR_TINY_BLOCK: the clean-up's pivots on an entry at or below the floor that the rule let block, the
     // optimal repairs with at least one such pivot, and those of them accepted.
     long long tiny_blocks = 0, tiny_repairs = 0, tiny_repaired = 0;
@@ -952,13 +994,24 @@ class DualSimplex {
   // time limit (a sub-MIP's budget, SearchOptions::work_limit). Copies of the LP keep the count and the limit.
   void set_work_limit(long long limit) { work_limit_ = limit; }
   long long work_limit() const { return work_limit_; }
+  // MILP_NODE_LP_CAP (T-0513, off): the search's cap on one tree node's LP. Solves return TimeLimit once work() has
+  // reached `at` (-1: none) and capped() is then true. Unlike set_work_limit it leaves the dual loop's cycle watch on,
+  // so a solve that ends below the cap takes the path it takes without one. With `poll`, the loops also read the clock
+  // at the first iteration after each refactorization (otherwise every 16th iteration only: a loop that refactors at
+  // every pivot ran 16 refactorizations between readings). Copies of the LP keep both.
+  void set_node_cap(long long at, bool poll) {
+    cap_at_ = at;
+    cap_poll_ = poll;
+  }
+  // The last solve stopped at set_node_cap's count (its status is TimeLimit).
+  bool capped() const { return capped_; }
   // Why the last solve returned NumericalError ("" otherwise).
   const char* fail_reason() const { return fail_reason_; }
 
  private:
   LpStatus run(const LpOptions& opt);
   LpStatus dual_loop(const LpOptions& opt, bool phase1);
-  LpStatus primal_loop(const LpOptions& opt);
+  LpStatus primal_loop(const LpOptions& opt, const CleanupRules* rules = nullptr);  // rules: the clean-up only
   // MILP_LP_PRIMAL2: devex pricing, degenerate vertices by a virtual problem. mode 0: the clean-up; 1 and 2:
   // the two phases of primal_cold (no dual steepest-edge weights kept; 1: p2_p1_ marks the infeasible basics).
   LpStatus primal2_loop(const LpOptions& opt, int mode = 0);
@@ -1068,15 +1121,21 @@ class DualSimplex {
   // bound's charge, max(1, |x|, |l|, |u|) over the finite ones. MILP_LP_IMPLIED_RANGE: a nonbasic structural whose
   // side it would move to (by its status, a free one by the sign of d_j) is infinite: the distance from x_j to the
   // implied bound there (implied_side), where one is finite. MILP_LP_LOGICAL_RANGE: the same for a nonbasic logical,
-  // up to its row's implied side (logical_side). MILP_LP_RATIO_RANGE: at least a structural's measured ratio step.
+  // up to its row's implied side (logical_side). MILP_LP_RATIO_RANGE: at least a structural's measured ratio step
+  // (=2: a logical's too).
   double move_range(Index j) const;
   // MILP_LP_RATIO_RANGE: the columns measured at the current optimal basis, ascending, and their ratio steps (> 0:
-  // up, < 0: down). Empty when off, and from the next solve, change of basis, bounds or rows on.
+  // up, < 0: down). Empty when off, and from the next solve, change of basis, bounds or rows on. =2: logicals
+  // (j >= n_) too, so they come last (rr_logicals).
   std::vector<Index> rr_col_;
   std::vector<double> rr_step_;
+  bool rr_logicals() const { return !rr_col_.empty() && rr_col_.back() >= n_; }
+  // MILP_LP_RATIO_RANGE=2: the logicals' steps found by this object's measures, ever (range_repair's count).
+  long long rr_logical_steps_ = 0;
   void measure_ratio_ranges(const LpOptions& opt);
   double ratio_step(Index j, bool up) const;  // 0 if not measured, or in the other direction
-  // A row proves that x_j's ratio step is at most `need`; *scanned: the row entries read, added.
+  // A row proves that x_j's ratio step is at most `need`; *scanned: the row entries read, added. A logical (j >= n_):
+  // its own row, of entry 1.
   bool ratio_step_below(Index j, bool up, double need, double ptol, long long* scanned) const;
   // MILP_LP_IMPLIED_RANGE: the bound on structural j's upper (up) or lower side that one of its rows implies from the
   // other columns' true bounds and the row's sides (a x_j <= side - the others' least activity, or >= side - their
@@ -1367,8 +1426,10 @@ class DualSimplex {
   // infeasibilities within tau, and the rest (its bound on the rounding errors); sb_value_ is -inf (sb_round_
   // inf) after a -inf bound; sb_hidden_: the part of the charge on nonbasic variables whose sign is certain
   // (MILP_SAFE_HIDDEN; 0 after a -inf bound).
-  // sb_ratio_: the part of sb_hidden_ (beyond the charge) from the columns' ratio steps (MILP_LP_RATIO_RANGE).
+  // sb_ratio_: the part of sb_hidden_ (beyond the charge) from the columns' ratio steps (MILP_LP_RATIO_RANGE);
+  // sb_ratio_rows_: the part of sb_ratio_ from the logicals' (=2).
   mutable double sb_value_ = 0.0, sb_charge_ = 0.0, sb_round_ = 0.0, sb_hidden_ = 0.0, sb_ratio_ = 0.0;
+  mutable double sb_ratio_rows_ = 0.0;
   // MILP_CUT_ROWTOL=128: lagrangian_safe's last bound without the carry and the upper bound on D it subtracted.
   mutable double sb_unc_ = -kInf, sb_carry_ = 0.0;
   mutable SafeVerdict safe_, plain_;  // the last safe_objective; safe_plain()
@@ -1385,6 +1446,12 @@ class DualSimplex {
   long long total_iterations_ = 0;
   long long work_ = 0;  // work()
   long long work_limit_ = -1;  // set_work_limit()
+  long long cap_at_ = -1;      // set_node_cap()
+  bool cap_poll_ = false;      // set_node_cap()
+  mutable bool capped_ = false;  // capped(); reset by solve()
+  // refactor() calls so far, and their count when limits_hit last read the clock under cap_poll_.
+  long long refactors_ = 0;
+  mutable long long refactors_polled_ = 0;
   // Adds to work() and to the solve's work count (core/work.hpp) of the thread running the solve.
   void add_work(long long w) {
     work_ += w;
@@ -1392,7 +1459,8 @@ class DualSimplex {
   }
   Index primal_window_ = 0, primal_pos_ = 0;  // primal_loop: partial pricing (degenerate_moves); 0: full scans
   // primal_loop: with primal_stall_ > 0 it returns IterationLimit and sets primal_stalled_ after that many
-  // pivots in a row with a zero step (MILP_LP_PRIMAL2=2: the clean-up hands over to primal2_loop).
+  // pivots in a row with a zero step (MILP_LP_PRIMAL2=2: the clean-up hands over to primal2_loop), and so after
+  // CleanupRules::total zero steps of the call in all.
   long long primal_stall_ = 0, primal_zero_run_ = 0;  // primal_zero_run_: the longest such run since it was reset
   bool primal_stalled_ = false;
   void count_iteration_work(Index rho_count, Index col_count);
@@ -1419,7 +1487,8 @@ class DualSimplex {
   long long iter_start_ = 0;
   mutable long long next_checkpoint_ = 0;  // LpOptions::checkpoint: iterations of the solve at the next call
   // The limit that limits_hit() last stopped a solve by with TimeLimit: 0 the clock or the stop flag, 1 the work
-  // limit, 2 the checkpoint (the last two deterministic: the trace's end line names them, MILP_DEBUG_LP_TRACE).
+  // limit, 2 the checkpoint, 3 the node cap (set_node_cap) (the last three deterministic: the trace's end line names
+  // them, MILP_DEBUG_LP_TRACE).
   mutable signed char lim_kind_ = 0;
   double solve_start_ = 0.0;
   std::mt19937 rng_{12345};

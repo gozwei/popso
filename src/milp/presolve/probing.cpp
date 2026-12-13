@@ -282,6 +282,7 @@ class Prober {
     res.lb = lb_;
     res.ub = ub_;
     res.work = work_;
+    res.round_acts = round_acts_;
     return res;
   }
 
@@ -571,6 +572,7 @@ class Prober {
     res.lb = m.lb_;
     res.ub = m.ub_;
     res.work = total;
+    for (const auto& q : pr) res.round_acts += q->round_acts_;
     return res;
   }
 
@@ -1195,6 +1197,9 @@ class Prober {
       // reading x >= 0.008 and cutting off the optimum (scaled_lift_round 4270009 #9856; the sides' recorded rounding
       // alone, elb_ / eub_, does not hold the lift's: 0.743 for -8.07).
       const double carried = carry_bounds_ && !integer ? (carry_round_ ? round_tol_[i] : ct) / std::abs(a) : 0.0;
+      // The count of round_acts_ (T-0570): carry_round_ gives this row a smaller allowance than its carry.
+      const bool round_differs = carry_round_ && !integer && round_tol_[i] != ct;
+      bool big = false;  // with round_differs: a candidate dropped past kBigBound below
       auto slack = [&](double side) {
         return integer ? kFeasTol * mag + 1e-9 + ct / std::abs(a) : 1e-11 * (mag + std::abs(side / a)) + carried;
       };
@@ -1219,6 +1224,7 @@ class Prober {
         const double min_gain = 1e-3 * std::min(range, 1e6);
         if (!(nl > l + std::max(min_gain, 1e-7 * (1.0 + std::abs(l))) || nl > u - 1e-8 * (1.0 + std::abs(u)))) nl = -kInf;
         if (!(nu < u - std::max(min_gain, 1e-7 * (1.0 + std::abs(u))) || nu < l + 1e-8 * (1.0 + std::abs(l)))) nu = kInf;
+        big = round_differs && ((nl != -kInf && std::abs(nl) >= kBigBound) || (nu != kInf && std::abs(nu) >= kBigBound));
         if (std::abs(nl) >= kBigBound) nl = -kInf;
         if (std::abs(nu) >= kBigBound) nu = kInf;
         // Crossing within rounding errors: the column is fixed.
@@ -1226,6 +1232,10 @@ class Prober {
       }
       nl = std::max(nl, l);
       nu = std::min(nu, u);
+      // Every evaluation whose outcome the smaller allowance can have changed: the candidates only tighten with it
+      // (the same arithmetic on a smaller term), so where it sets no bound, finds no crossing and drops no bound
+      // past kBigBound, the carry would not have either.
+      if (round_differs && (big || nl > nu || nl > lb_[j] || nu < ub_[j])) ++round_acts_;
       if (nl > nu) {
         if (integer || nl - nu > kFeasTol * (1.0 + std::abs(nl)) + ct / std::abs(a)) return false;
         // Fixed inside the current domain: a midpoint below the lower bound (or above the upper one) would leave
@@ -1261,6 +1271,7 @@ class Prober {
   const MipProblem& p_;
   SparseMatrix rows_;  // CSR copy of A
   long long limit_, work_ = 0;
+  long long round_acts_ = 0;  // ProbingResult::round_acts (this prober's)
   size_t trail_cap_ = 0;
   std::vector<double> lb_, ub_, lb0_, ub0_;
   std::vector<double> row_tol_;  // ProbingOptions::row_tol (zeros without it)

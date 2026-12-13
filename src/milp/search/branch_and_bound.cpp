@@ -35,6 +35,7 @@
 #include "milp/heuristics/fj.hpp"
 #include "milp/heuristics/cdsearch.hpp"
 #include "milp/heuristics/fpr.hpp"
+#include "milp/heuristics/lattice.hpp"
 #include "milp/heuristics/lmip.hpp"
 #include "milp/heuristics/localsearch.hpp"
 #include "milp/heuristics/rounding.hpp"
@@ -72,6 +73,45 @@ OrbitalFixingTotals& orbital_fixing_totals() {
 
 // accept_exact_counts (branch_and_bound.hpp): [site][0] refused, [site][1] taken by MILP_ACCEPT_EXACT's measure.
 std::atomic<long long> g_accept_exact[3][2];
+
+// MILP_NODE_LP_CAP (Search::node_solve, node_capped), all searches of the process (sub-MIPs included): node LPs stopped
+// at the relative cap, at a task's share of the work left to the deterministic limit; nodes requeued, branched without
+// their LP after a second stop.
+std::atomic<long long> g_cap_rel{0}, g_cap_det{0}, g_cap_requeued{0}, g_cap_unsolved{0};
+
+// MILP_NODE_LP_CAP in a deterministic tree task: the work count (work::now()) at which the repair LPs stop
+// (solve_fixed_ints, solve_fixed_reduced: the fixed-integer LPs that check or repair a point; -1: none), and the count
+// of those stopped so. process() sets it to the task's share (Worker::det_stop_at): verified_point runs up to five such
+// LPs from scratch per point, bounded by an iteration limit only (in deterministic mode no 5 s cap), and an integral
+// node point that misses the model by its tolerance has it run twice (try_incumbent, integral_point_closes). On dano3_5
+// with T-0512's MILP_LP_PRIMAL2_TOTAL=500 one such node took 24 s and 3.6e10 of work past its task's share (the search
+// ended at 1.2 times the limit). A repair stopped so is a repair that failed, as at its iteration limit: the point is
+// not taken (or taken unrepaired where verified_point takes such points), and a node whose point it is is not closed on
+// it but branched (integral_point_closes is false). Lifted where such an LP's verdict closes or drops a node
+// (unsolved_branch with every integer fixed).
+thread_local long long t_repair_stop = -1;
+std::atomic<long long> g_cap_repair{0};
+
+// Sets t_repair_stop for the object's lifetime: to `at` (at < 0: the enclosing one; an enclosing one that comes earlier
+// is kept), or lifted (-1).
+class RepairStop {
+ public:
+  RepairStop(long long at, bool lift) : saved_(t_repair_stop) {
+    if (lift) t_repair_stop = -1;
+    else if (at >= 0 && (t_repair_stop < 0 || at < t_repair_stop)) t_repair_stop = at;
+  }
+  ~RepairStop() { t_repair_stop = saved_; }
+  RepairStop(const RepairStop&) = delete;
+  RepairStop& operator=(const RepairStop&) = delete;
+
+ private:
+  long long saved_;
+};
+
+// A repair LP's cap at t_repair_stop (none without one).
+void repair_cap(DualSimplex& lp) {
+  if (t_repair_stop >= 0) lp.set_node_cap(lp.work() + std::max(0LL, t_repair_stop - work::now()), false);
+}
 
 // Search parameter override from the environment (tuning experiments; defaults unchanged).
 double knob(const char* name, double def) {
@@ -931,6 +971,11 @@ class Search : public BasisOwner {
     long long units_base = 0;  // lp.work() when the worker took its copy of the root LP
     // Deterministic mode: the work count (core/work.hpp) of its tasks since the last barrier, added there.
     long long round_work = 0;
+    // MILP_NODE_LP_CAP (T-0513): cap_node while process() works on a tree node (node_solve caps the node's LPs);
+    // det_stop_at: in a deterministic tree task, the work count (work::now()) at which the task has used its share of
+    // the work left to the limit at the round's start (-1: none).
+    bool cap_node = false;
+    long long det_stop_at = -1;
     long long clause_work = 0, clause_calls = 0, clause_hits = 0, prop_work = 0;  // clause propagation budget
     double cont_calls = 0.0, cont_useful = 0.0;  // node propagations with continuous bounds / useful ones (decayed)
     double obj_calls = 0.0, obj_useful = 0.0;    // the same for the objective cutoff row
@@ -1131,7 +1176,7 @@ class Search : public BasisOwner {
   std::atomic<int> clh_skip_rens_{0}, clh_skip_dives_{0}, clh_skip_rins_{0};  // statistics: skipped after the loop
   // The root heuristics after the cut loop by kind (statistics, verbosity 2): runs, with a point, improved the
   // incumbent, seconds (thread time); and the wall time of their two phases (dives / RENS / pump, LNS rounds).
-  enum { kRhPump, kRhRens, kRhLpRens, kRhRins, kRhMutation, kRhFpr, kRhDive, kRhKinds = kRhDive + 4 };  // a dive per DiveRule
+  enum { kRhPump, kRhRens, kRhLpRens, kRhRins, kRhMutation, kRhFpr, kRhDive, kRhLattice = kRhDive + 4, kRhKinds };  // a dive per DiveRule
   struct RhAcct {
     int runs = 0, found = 0, wins = 0;
     double secs = 0.0;
@@ -1139,6 +1184,11 @@ class Search : public BasisOwner {
   RhAcct rh_acct_[kRhKinds];  // guarded by rh_mu_
   std::mutex rh_mu_;
   double rh_wall_tasks_ = 0.0, rh_wall_lns_ = 0.0;
+  // MILP_LATTICE_PAIR (T-0579; lattice.hpp): the pairs of p_, found once at the start of run() (main search only), and
+  // the step's counts over this search's roots (the "Lattice step" line at the end).
+  LatticePairs lattice_;
+  std::atomic<int> lattice_calls_{0}, lattice_found_{0}, lattice_tried_{0};
+  std::atomic<long long> lattice_nodes_{0};
   void clh_point(const DualSimplex& lp);
   void clh_result(int kind, bool found, bool win, double secs);
   void clh_end();
@@ -1238,6 +1288,22 @@ class Search : public BasisOwner {
 
   int process(Worker& w, Node& node, Node* children);
   int process_impl(Worker& w, Node& node, Node* children);
+  // process()'s result for a node whose LP stopped at its cap (MILP_NODE_LP_CAP): not closed, no children; the
+  // caller puts it back in the queue (node_capped). Its other results: 0 closed, 2 two children.
+  static constexpr int kRequeued = 3;
+  // MILP_NODE_LP_CAP = r (T-0513; 0, the default: off). Every LP solved for a tree node (its first solve, the cut
+  // rounds' re-solves, the recovery ladder, the carry re-solve, the fresh LP of a node branched without its own; inside
+  // each, the clean-up, the retries and the Farkas re-solves) stops at a work cap: node_cap_, r times the root LP's work
+  // (at least MILP_NODE_LP_CAP_MIN, 5e9 by default, as the root's cut re-solves' MILP_SLOW_ROOT_CUT), and in a
+  // deterministic tree task its share of the work left to the limit at the round's start (with --work-limit; a
+  // one-thread deterministic tree has the limit as its LPs' work stop already). Before, a node LP had no cap at all but
+  // the clock: irish-electricity's clean-ups (T-0494), turama's (T-0531) and momentum1's Farkas retry (T-0558) ran a
+  // deterministic search 3 to 5 times past --work-limit, the limit being tested only at the round barriers. The node's
+  // LPs also read the clock after each refactorization and stop on the search's external stop flag (a sub-MIP's: a
+  // job's stop at the end of a deterministic search, which waits for its started jobs).
+  static double node_lp_cap_rel();
+  LpStatus node_solve(Worker& w, DualSimplex& lp, const LpOptions& opt);
+  int node_capped(Worker& w, Node& node, Node* children);
   // Recovery ladder for a node LP that failed (numerical error, iteration limit, unbounded below the
   // root): the same basis with a fresh factorization, then a slack basis, without and with cost
   // perturbation. Returns the last status.
@@ -2507,6 +2573,13 @@ class Search : public BasisOwner {
   void trivial_solved(double obj, bool root = false);
   std::atomic<bool> root_unbounded_{false}, numerical_{false};
   std::atomic<long long> lp_failed_{0}, lp_recovered_{0}, lp_unsolved_{0}, fixed_recovered_{0};
+  // MILP_FARKAS_TOL_VERIFY_EXACT=2 (T-0575): leaves given to the band LP, and those it closed.
+  std::atomic<long long> band_leaves_{0}, band_closed_{0};
+  // MILP_NODE_LP_CAP (node_solve, node_capped): the cap of one node LP's work (-1: off; set at the tree's start) and
+  // the nodes put back in the queue once after a stop at it (by id). Their counts: g_cap_* (the process's).
+  long long node_cap_ = -1;
+  std::mutex cap_mu_;
+  std::unordered_set<long long> cap_stopped_;
   std::atomic<long long> impl_branches_{0};  // branchings on violated implications
   std::atomic<long long> spatial_branches_{0}, spatial_rows_{0}, spatial_rounds_{0};  // products
   // verified_point's fixed-integer re-solves: tried, succeeded, total LP iterations (statistics)
@@ -2594,8 +2667,13 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
     o.time_limit = std::max(0.0, params_.time_limit - timer_.elapsed());
     if (time_cap >= 0.0) o.time_limit = std::max(o.time_limit, time_cap);
   }
+  repair_cap(lp);  // MILP_NODE_LP_CAP: a deterministic tree task's share (t_repair_stop)
   LpStatus st = lp.solve(o);
   polish_iters_ += lp.iterations();
+  if (lp.capped()) {
+    ++g_cap_repair;
+    return st;  // stopped at the task's share: a failed repair (no reduced LP, no conic solve in its place)
+  }
   // MILP_INT_SLACK: an LP that failed numerically, once more over the continuous columns alone, the integers' activity
   // moved into the row sides. A fixed column with a large coefficient alone can make the dual simplex fail (T-0149's
   // class: search fuzz intclose 1410002 #1711, a binary fixed at 0 with 2e9 in its row, "unverified infeasibility
@@ -2636,6 +2714,10 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
     const long long it0 = lp.iterations();
     st = lp.solve(o);
     polish_iters_ += lp.iterations() - it0;
+    if (lp.capped()) {
+      ++g_cap_repair;
+      return st;  // as after the first solve
+    }
   }
   if (st == LpStatus::Optimal) {
     out = lp.col_values();
@@ -2822,8 +2904,13 @@ LpStatus Search::solve_fixed_reduced(const std::vector<double>& lb, const std::v
   lp.load(a, cost, clb, cub, rlb, rub);
   lp.set_objective_offset(p_.offset + fixed_cost);
   o.objective_cutoff -= fixed_cost;  // the LP's objective leaves the integers' part out (kInf stays)
+  repair_cap(lp);  // MILP_NODE_LP_CAP: as solve_fixed_ints' LP
   const LpStatus st = lp.solve(o);
   polish_iters_ += lp.iterations();
+  if (lp.capped()) {
+    ++g_cap_repair;
+    return st;  // a failed repair
+  }
   // MILP_REDUCED_POINT (T-0366): where MILP_REDUCED_TOL gives no verdict on the LP's Infeasible (below), a point the
   // model takes, if the rows of a single continuous column hide one. Not where the LP failed (NumericalError): on the
   // scaled tight_row 1077003 #789 (infeasible at 1e-6, T-0150) that re-solved 159966 reduced LPs, every point 1.4e-6
@@ -2883,8 +2970,10 @@ LpStatus Search::solve_fixed_reduced(const std::vector<double>& lb, const std::v
     lp2.set_objective_offset(p_.offset + fixed_cost);
     LpOptions o2 = o;
     o2.objective_cutoff = kInf;
+    repair_cap(lp2);  // MILP_NODE_LP_CAP: as solve_fixed_ints' LP
     const LpStatus st2 = lp2.solve(o2);
     polish_iters_ += lp2.iterations();
+    if (lp2.capped()) ++g_cap_repair;
     if (st2 != LpStatus::Optimal) return false;
     const std::vector<double> xr = lp2.col_values();
     for (size_t k = 0; k < nk; ++k) out[static_cast<size_t>(keep[k])] = xr[k];
@@ -5005,7 +5094,7 @@ LpStatus Search::pool_strip(Worker& w, const LpOptions& opt) {
   for (size_t k = 0; k < w.prow.size(); ++k) del[k] = w.lp.row_is_basic(w.m_base + static_cast<Index>(k));
   pool_remove_rows(w, del);
   const long long it0 = w.lp.iterations();
-  const LpStatus st = w.lp.solve(opt);
+  const LpStatus st = node_solve(w, w.lp, opt);
   lp_iters_ += w.lp.iterations() - it0;
   ncp_stripped_ += 1;
   return st;
@@ -6358,7 +6447,7 @@ sbr_again:
     o.objective_cutoff = cutoff(w);
     o.time_limit = params_.time_limit - timer_.elapsed();
     const long long it0 = lp.iterations();
-    const LpStatus st = lp.solve(o);
+    const LpStatus st = node_solve(w, lp, o);  // capped: not adopted (MILP_NODE_LP_CAP)
     lp_iters_ += lp.iterations() - it0;
     w.sb_iters += lp.iterations() - it0;
     sb_iters_ += lp.iterations() - it0;
@@ -7100,6 +7189,11 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     // there alone carries the count past the stop at the join, so a root that stays below it is not changed; one
     // that does not ends within nt x task_budget of where the tasks began. Each task with its own budget (the
     // first version) let 2 threads' four dives reach 1.98x --work-limit on neos-631710 and 2.29x on bab2.
+    // MILP_ROOT_LANE_SPLIT=1 (default 0: off; T-0533): each lane's stop is its share of what is left,
+    // task_budget / lanes, so the join ends within the stop (plus the last task's overrun) instead of up to nt
+    // times past it. neos-631710 (det, 2 threads, --work-limit 1e11): Work 1.7768e11 -> 1.0000e11, same
+    // objective and bound.
+    static const bool lane_split = knob("MILP_ROOT_LANE_SPLIT", 0) > 0;
     if (work::stop_reached()) return 0;
     const long long task_budget = work::stop_left();
     int lanes = 1;  // nt, set below
@@ -7130,7 +7224,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
         for (size_t k; (k = next++) < tasks.size();) run_task(k);
         return;
       }
-      work::StopScope lane_stop(work::now() + task_budget);
+      work::StopScope lane_stop(work::now() + (lane_split ? task_budget / lanes : task_budget));
       for (size_t k = static_cast<size_t>(t); k < tasks.size() && !work::stop_reached(); k += static_cast<size_t>(lanes)) {
         run_task(k);
       }
@@ -7518,6 +7612,40 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
                timer_.elapsed() - t0);
     });
   }
+  // MILP_LATTICE_PAIR (T-0579; lattice.hpp): the near-parallel lattice step around the root LP point, at a root
+  // without an incumbent in a problem with a pair (lattice_, found at the start of run()). A problem without one
+  // gets no task, so its root runs as with the switch off. Its place here is fixed (after RENS, before the LP
+  // sub-MIP, as T-0578 measured it); its limits are 200 nodes per sub-MIP, at most 6 sub-MIPs, and 1e9 units of LP
+  // work for them all (det_secs(1.0), in both modes), the clock (2 s, a tenth of the time left) only where
+  // capped() has one: a deterministic root gets the same point at any thread count.
+  if (lattice_pair_mode() > 0 && !lattice_.empty() && !no_submip && opts_.sub_mip_heuristics &&
+      !is_finite(incumbent(w))) {
+    const double cut = incumbent(w) + p_.offset;
+    tasks.push_back([&, cut](Result& r) {
+      r.kind = kRhLattice;
+      SubMipLimits lim = sub_limits();
+      lim.time_limit = capped(std::min(2.0, 0.1 * remaining()));
+      lim.node_limit = 200;
+      lim.min_fixed_fraction = 0.0;
+      lim.work_limit = det_secs(1.0);
+      std::vector<double> sol;
+      LatticeStats ls;
+      const double t0 = timer_.elapsed();
+      const bool ok = lattice_pair_step(p_, lattice_, hx.data(), cut, lim, 6, sol, &ls);
+      // The point is handed over as every task's: try_incumbent after the join (in opportunistic mode as soon as
+      // the task ends), so the ordinary acceptance judges it against p_, and the solve's ordinary final check
+      // against the original model. The error-free fold of the pair's terms was for the sub-MIP's rows only;
+      // nothing here vouches for the point.
+      if (ok) r.x = std::move(sol), r.source = "lattice pair";
+      ++lattice_calls_;
+      lattice_found_ += ok;
+      lattice_tried_ += ls.tried;
+      lattice_nodes_ += ls.nodes;
+      log_.log(3, "  root lattice pair: %s, %d pairs, %d candidates, %d sub-MIPs, %lld nodes, %lld work, %.2fs\n",
+               ok ? "found" : "failed", static_cast<int>(lattice_.pairs.size()), ls.candidates, ls.tried, ls.nodes,
+               ls.lp_work, timer_.elapsed() - t0);
+    });
+  }
   static const bool lp_rens_on = std::getenv("MILP_NO_LP_RENS") == nullptr;
   if (lp_rens_on && !no_submip && opts_.sub_mip_heuristics && !is_finite(incumbent(w))) {
     const double cut = incumbent(w) + p_.offset;
@@ -7852,7 +7980,16 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     w.prop->objective = obj_on;
     w.prop->last_obj_useful = false;
     const size_t changed_before = w.changed.size();
+    // MILP_PROP_ROBUST_DD's rechecks test the point themselves (propagation.hpp, debug_point).
+    w.prop->debug_point = dbg_in ? dsol.data() : nullptr;
+    w.prop->dd_debug_col = -1;
     const bool ok = propagate_node(w);
+    w.prop->debug_point = nullptr;
+    if (w.prop->dd_debug_col >= 0) {
+      const Index j = w.prop->dd_debug_col;
+      log_.log(0, "DEBUG-SOL: node %lld: MILP_PROP_ROBUST_DD's recheck of row %d excludes the optimum (col %d = %g, bounds "
+               "[%g, %g])\n", node.id, w.prop->dd_debug_row, j, dsol[j], w.prop->dd_debug_lb, w.prop->dd_debug_ub);
+    }
     if (cont_on) {
       w.cont_calls = 0.999 * w.cont_calls + 1.0;
       w.cont_useful = 0.999 * w.cont_useful + (w.prop->last_cont_useful > 0 ? 1.0 : 0.0);
@@ -8016,7 +8153,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     log_.log(0, "  dumped numerically failing node LP (%s) to %s\n", where, dump_numeric);
   };
   const long long ns0 = w.phase(kPhLp);
-  LpStatus st = lp.solve(opt);
+  LpStatus st = node_solve(w, lp, opt);
   const long long lp_ns = w.phase(kPhCuts) - ns0;
   if (debug_fail(node.id)) st = LpStatus::NumericalError;
   bool recovery_tried = false;
@@ -8068,6 +8205,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     count_outcome(st == LpStatus::Infeasible ? 3 : 4, node.depth);
     return 0;
   }
+  if (st == LpStatus::TimeLimit && w.cap_node && lp.capped()) return node_capped(w, node, children);
   if (st == LpStatus::TimeLimit) {
     std::lock_guard<std::mutex> lk(stop_mu_);
     stop_reason_ = lp_limit_status();
@@ -8174,7 +8312,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
         break;
       }
       ns1 = now_ns();
-      st = lp.solve(opt);
+      st = node_solve(w, lp, opt);
       cutlp_ns_ += now_ns() - ns1;
       dump_failed("after pool cuts", st);
       lp_iters_ += lp.iterations() - it2;
@@ -8237,7 +8375,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
       const long long it2 = lp.iterations();
       if (dump_numeric) start_basis = lp.get_basis();
       opt.time_limit = std::max(0.0, params_.time_limit - timer_.elapsed());
-      st = lp.solve(opt);
+      st = node_solve(w, lp, opt);
       dump_failed("after node cuts", st);
       lp_iters_ += lp.iterations() - it2;
       // Adaptive: keep separating only while it pays off (prunes the node or
@@ -8411,7 +8549,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
         break;
       }
       const long long it2 = lp.iterations();
-      st = lp.solve(opt);
+      st = node_solve(w, lp, opt);
       lp_iters_ += lp.iterations() - it2;
       static const bool oa_debug = std::getenv("MILP_OA_DEBUG") != nullptr;
       if (oa_debug) {
@@ -8451,6 +8589,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     // planted optimum.
     // Read here (a failed root LP is rare), so that tests can set it.
     const bool charged = lp.ray_charged();  // MILP_FARKAS_STRICT (T-0428): for its counts only
+    if (st == LpStatus::TimeLimit && w.cap_node && lp.capped()) return node_capped(w, node, children);
     if ((node.id == 0 && knob("MILP_ROOT_UNSOLVED", 1) <= 0) || st == LpStatus::TimeLimit) {
       // The root (no node to fall back on) or out of time: the subtree's bound still limits what we can prove.
       std::lock_guard<std::mutex> lk(stop_mu_);
@@ -9174,7 +9313,7 @@ int Search::carry_resolve(Worker& w, Node& node, Node* children, LpOptions& opt)
   LpStatus st = LpStatus::TimeLimit;
   if (opt.time_limit > 0.0) {
     const long long it0 = lp.iterations();
-    st = lp.solve(opt);
+    st = node_solve(w, lp, opt);
     const long long its = lp.iterations() - it0;
     lp_iters_ += its;
     carry_resolve_its_ += its;
@@ -9193,6 +9332,7 @@ int Search::carry_resolve(Worker& w, Node& node, Node* children, LpOptions& opt)
     count_outcome(st == LpStatus::Infeasible ? 3 : 4, node.depth);
     return 0;
   }
+  if (st == LpStatus::TimeLimit && w.cap_node && lp.capped()) return node_capped(w, node, children);
   if (st == LpStatus::TimeLimit) {
     std::lock_guard<std::mutex> lk(stop_mu_);
     stop_reason_ = Status::TimeLimit;
@@ -9221,7 +9361,7 @@ LpStatus Search::recover_lp(Worker& w, const LpOptions& opt, long long node_id) 
     retry.perturb = step == 2;
     retry.time_limit = params_.time_limit - timer_.elapsed();
     const long long it1 = lp.iterations();
-    st = lp.solve(retry);
+    st = node_solve(w, lp, retry);
     lp_iters_ += lp.iterations() - it1;
     if (st == LpStatus::Optimal || st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
       ++lp_recovered_;
@@ -9230,6 +9370,59 @@ LpStatus Search::recover_lp(Worker& w, const LpOptions& opt, long long node_id) 
     if (st == LpStatus::TimeLimit) return st;
   }
   return st;
+}
+
+double Search::node_lp_cap_rel() {
+  static const double r = knob("MILP_NODE_LP_CAP", 0.0);
+  return r;
+}
+
+LpStatus Search::node_solve(Worker& w, DualSimplex& lp, const LpOptions& opt) {
+  if (!w.cap_node) return lp.solve(opt);
+  long long budget = node_cap_;
+  bool det = false;
+  if (w.det_stop_at >= 0) {
+    const long long left = std::max(0LL, w.det_stop_at - work::now());
+    if (left < budget) budget = left, det = true;
+  }
+  lp.set_node_cap(lp.work() + budget, true);
+  LpStatus st;
+  if (opts_.stop_flag && !opt.stop) {
+    LpOptions o = opt;
+    o.stop = opts_.stop_flag;
+    st = lp.solve(o);
+  } else {
+    st = lp.solve(opt);
+  }
+  lp.set_node_cap(-1, false);
+  if (st == LpStatus::TimeLimit && lp.capped()) ++(det ? g_cap_det : g_cap_rel);
+  return st;
+}
+
+// A tree node's LP stopped at its cap (node_solve; w.lp.capped()). The node is not closed and not counted infeasible:
+// the first time it goes back to the queue (kRequeued: the caller pushes it), the second time it is branched without its
+// LP (unsolved_branch). Neither can lose the optimum. A requeued node is still open with the bound it came with (valid
+// for its subtree before its LP, and not raised from the stopped one): its subtree is searched later, and the search's
+// bound counts it meanwhile (the pool's, or at the end the final bound's). unsolved_branch closes the node only on a
+// verdict of its own (its fresh LP's infeasibility or cutoff, an integral point that is the subtree's optimum, the
+// all-integers-fixed LP's), and otherwise splits it into children whose domains cover the node's (an integer column's
+// domain on both sides of a value), each with at least the node's bound. A stop at the work left to the deterministic
+// limit (w.cap_det: the task's share of what was left at the round's start) is treated alike; there the search stops
+// at the round's barrier once the tasks have used what was left, with the node in the pool.
+int Search::node_capped(Worker& w, Node& node, Node* children) {
+  w.last_node = -1;  // the LP state is no longer the parent's
+  bool second;
+  {
+    std::lock_guard<std::mutex> lk(cap_mu_);
+    second = !cap_stopped_.insert(node.id).second;
+  }
+  if (second) {
+    ++g_cap_unsolved;
+    log_.log(2, "  node %lld: LP stopped at its cap again, branching without it\n", node.id);
+    return unsolved_branch(w, node, children);
+  }
+  ++g_cap_requeued;
+  return kRequeued;
 }
 
 bool Search::integral_point_closes(Worker& w, const std::vector<double>& sol, double lp_obj, bool* feasible,
@@ -9463,7 +9656,8 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
   o.objective_cutoff = cutoff(w);
   o.time_limit = params_.time_limit - timer_.elapsed();
   const long long it0 = fresh.iterations();
-  const LpStatus st = fresh.solve(o);
+  // MILP_NODE_LP_CAP: capped as the node's own LPs; stopped at the cap, it is the split below (no LP point).
+  const LpStatus st = node_solve(w, fresh, o);
   lp_iters_ += fresh.iterations() - it0;
   if (st == LpStatus::Infeasible && fresh.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
   if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) return 0;
@@ -9524,6 +9718,8 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
       // All integers fixed: the subtree is the LP over the continuous columns. Re-solve it from scratch
       // at a tightened primal tolerance (its point then passes the model check with margin), then at
       // the default one (whose infeasibility / cutoff verdict prunes like any node LP's).
+      // MILP_NODE_LP_CAP: no repair stop here (a node that none of these LPs settles is dropped).
+      const RepairStop no_repair_stop(-1, true);
       std::vector<double> pt;
       double relaxed = -kInf;  // the objective of an optimal LP over the tangent cuts: a bound for the subtree
       for (const double tol : {1e-9, params_.tol.primal_feas}) {
@@ -9569,6 +9765,43 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
             return 0;
           }
           break;
+        }
+      }
+      // MILP_FARKAS_TOL_VERIFY_EXACT=2 (T-0575, off; with MILP_FARKAS_TOL_VERIFY): the band decides the leaf. The LP
+      // over the continuous columns with every row and every continuous column's model bound relaxed by 1e-6 (the
+      // band; the model's bounds as above, a relaxation of the leaf's), at 1e-9. Infeasible or at the cutoff: the
+      // subtree holds no point within the band that improves on the incumbent, and is closed. A point: offered as
+      // above, closed if it reaches the cutoff; otherwise its objective bounds every point of the subtree within the
+      // band, and the subtree is given up with that bound. T-0571: near_parallel 1430005 #8875 (x86-64), 256 leaves
+      // whose widened rays are refused exactly too, all with an infeasible band LP.
+      if (DualSimplex::farkas_tol_verify_exact_mode() >= 2 && DualSimplex::farkas_tol_verify_enabled() &&
+          p_.quad_rows.empty() && p_.bilinear.empty()) {
+        constexpr double kBand = 1e-6;
+        std::vector<double> blb = p_.col_lb, bub = p_.col_ub;
+        for (Index k = 0; k < n; ++k) {
+          if (p_.is_int[k]) continue;  // fixed at the leaf's values by solve_fixed_ints
+          if (is_finite(blb[k])) blb[k] -= kBand;
+          if (is_finite(bub[k])) bub[k] += kBand;
+        }
+        ++band_leaves_;
+        const LpStatus sb = solve_fixed_ints(w.lb, blb, bub, 1e-9, cutoff(w), pt, -1.0, kBand);
+        if (sb == LpStatus::Infeasible || sb == LpStatus::CutoffReached) {
+          ++band_closed_;
+          ++fixed_recovered_;
+          log_.log(2, "  node %lld: LP failed with all integers fixed; the band LP prunes it (%s)\n", node.id,
+                   to_string(sb));
+          return 0;
+        }
+        if (sb == LpStatus::Optimal) {
+          if (p_.max_violation(pt) <= kFeasTol) try_incumbent(w, pt, "LP");
+          const double z = p_.objective(pt) - p_.offset;
+          if (z >= cutoff(w)) {
+            ++band_closed_;
+            ++fixed_recovered_;
+            log_.log(2, "  node %lld: LP failed with all integers fixed; the band LP's optimum prunes it\n", node.id);
+            return 0;
+          }
+          relaxed = std::max(relaxed, z);
         }
       }
       // The LP over the continuous columns is unsolvable: give the subtree up.
@@ -10322,7 +10555,10 @@ int Search::process(Worker& w, Node& node, Node* children) {
   last_outcome_ = -1;
   w.ph_on = node.id != 0;
   w.phase(kPhSetup);
+  w.cap_node = node_cap_ >= 0 && node.id != 0;  // MILP_NODE_LP_CAP: the node's LPs (node_solve)
+  const RepairStop repair_stop(w.cap_node ? w.det_stop_at : -1, false);  // ... and its repair LPs (t_repair_stop)
   const int nc = process_impl(w, node, children);
+  w.cap_node = false;
   w.phase(kPhTree);
   // The node's debug point (with MILP_ORBITOPE_FULL its own symmetric copy of the optimum: orb_point).
   const std::vector<double>& ds = dbg_point(w);
@@ -10399,7 +10635,7 @@ int Search::process(Worker& w, Node& node, Node* children) {
   if (ds.empty()) return nc;
   // Debug: report when the children of a node whose bounds contain the known optimum do not (a branching that
   // loses a part of the domain).
-  if (nc > 0) {
+  if (nc > 0 && nc != kRequeued) {
     bool contains = true;
     for (Index j = 0; j < p_.num_cols() && contains; ++j) {
       contains = ds[j] >= w.lb[j] - 1e-6 * std::max(1.0, std::abs(ds[j])) &&
@@ -10562,7 +10798,7 @@ void Search::worker_loop(int tid) {
     }
     pool_->set_worker_bound(tid, cur.bound);
     const int nc = process(w, cur, children);
-    if (nc != 2) tw_.close(cur.depth);
+    if (nc != 2 && nc != kRequeued) tw_.close(cur.depth);
     // Plunge control (as SCIP): keep diving into the preferred child only while
     // its bound stays within 25% of the gap above the global bound; otherwise
     // return to best-first selection. Always plunge a couple of levels.
@@ -10590,6 +10826,8 @@ void Search::worker_loop(int tid) {
       plunge_depth = 0;
       pool_->done(tid);
     } else {
+      // MILP_NODE_LP_CAP: a node whose LP stopped at its cap (node_capped) is still open: back in the queue.
+      if (nc == kRequeued) pool_->push(std::move(cur));
       plunge_depth = 0;
       have = false;
       pool_->done(tid);
@@ -10799,10 +11037,15 @@ void Search::run_deterministic() {
       if (has[t]) grow_cap[t] = grow / active + (k++ < grow % active ? 1 : 0);
     }
   };
+  // MILP_NODE_LP_CAP: each task's share of the work left to the limit at the round's start (-1: none). The tasks' work
+  // is added at the barrier, where the limit is tested; split over the V tasks, a round's LPs cannot take the search past
+  // the limit however long they would run (node_solve stops them, the task takes no further node).
+  long long task_left = -1;
   auto work = [&](int t) {
     const Clock::time_point t0 = Clock::now();
     Worker& w = *ws[t];
     work::Collect wc(&w.round_work);  // added to the count at the barrier (whichever thread runs the task)
+    w.det_stop_at = task_left >= 0 ? work::now() + task_left : -1;
     // Rest of the snapshot of the shared state (not written during the round), taken in parallel.
     {
       std::lock_guard<std::mutex> lk(inc_mu_);
@@ -10823,6 +11066,7 @@ void Search::run_deterministic() {
     // whose work the round budget does not see (the fixed-integer repairs of integral points that violate quadratic
     // rows, ~0.4 s each on portqc_hard_1) made one round run 91 s past a 60 s limit.
     auto more = [&](long long open_now) {
+      if (w.det_stop_at >= 0 && work::now() >= w.det_stop_at) return false;  // MILP_NODE_LP_CAP: its share used
       return processed == 0 || (processed < kMaxNodes && clock_of(w) - it0 < round_budget &&
                                 open_now - open0 < grow_cap[t] && timer_.elapsed() <= params_.time_limit);
     };
@@ -10836,9 +11080,12 @@ void Search::run_deterministic() {
           continue;
         }
         ++processed;
-        if (process(w, cur, children) == 2) {
+        const int nc = process(w, cur, children);
+        if (nc == 2) {
           local.push_back(std::move(children[1]));
           local.push_back(std::move(children[0]));
+        } else if (nc == kRequeued) {  // MILP_NODE_LP_CAP: open, to the queue at the barrier
+          w.pushed.push_back(std::move(cur));
         } else {
           tw_.close(cur.depth);
         }
@@ -10867,10 +11114,14 @@ void Search::run_deterministic() {
           continue;
         }
         ++processed;
-        if (process(w, cur, children) == 2) {
+        const int nc = process(w, cur, children);
+        if (nc == 2) {
           local.push_back(std::move(children[1]));
           std::push_heap(local.begin(), local.end(), worse);
           cur = std::move(children[0]);
+        } else if (nc == kRequeued) {  // MILP_NODE_LP_CAP: open, to the queue at the barrier
+          w.pushed.push_back(std::move(cur));
+          have = false;
         } else {
           tw_.close(cur.depth);
           have = false;
@@ -11013,6 +11264,8 @@ void Search::run_deterministic() {
       w.pc_log.clear();
       w.pushed.clear();
     }
+    // MILP_NODE_LP_CAP: the tasks' shares of the work left to the limit (rounded up: each at least 1).
+    task_left = node_cap_ >= 0 && opts_.work_stop >= 0 ? (std::max(0LL, opts_.work_stop - work::now()) + V - 1) / V : -1;
     ++rounds;
     const Clock::time_point tp = Clock::now();
     serial += secs(ts, tp);
@@ -11943,7 +12196,8 @@ void Search::fj_finish() {
   clh_finish();  // no task outlives the search
   if (opts_.sub_mip_heuristics) {
     static const char* const kNames[kRhKinds] = {"pump",           "RENS",             "LP sub-MIP",  "RINS",              "mutation",
-                                                 "FPR",            "fractional dive",  "coefficient dive", "guided dive", "vector-length dive"};
+                                                 "FPR",            "fractional dive",  "coefficient dive", "guided dive", "vector-length dive",
+                                                 "lattice pair"};
     std::string line;
     for (int k = 0; k < kRhKinds; ++k) {
       const RhAcct& a = rh_acct_[k];
@@ -12383,6 +12637,12 @@ MipResult Search::run() {
   t_start_ = timer_.elapsed();
   checks0_ = DualSimplex::check_counts();
   gmi0_ = gmi_reagg_process_counts();
+  // MILP_LATTICE_PAIR (T-0579): the near-parallel pairs of the problem, once per search (a restart's search has its
+  // own problem and finds its own). The main search only: sub-MIPs never run the step. Reads p_ and nothing else.
+  if (lattice_pair_mode() > 0 && opts_.sub_mip_heuristics) {
+    lattice_ = find_lattice_pairs(p_);
+    log_lattice_pairs(log_, lattice_);
+  }
   for (int s = 0; s < 3; ++s)
     for (int k = 0; k < 2; ++k) accept_exact0_[s][k] = g_accept_exact[s][k].load();
   // Everything this search runs stops once it is solved (trivial_solved; opportunistic mode).
@@ -12990,6 +13250,13 @@ MipResult Search::run() {
       pool_->set_key_grid(node_grid * std::max(1.0, std::abs(root_bound_)), node_intgrid && obj_integral_, node_grid_heaps);
     }
     hunt_start();
+    if (node_lp_cap_rel() > 0.0) {  // MILP_NODE_LP_CAP (node_solve): from the root LP's work (its cut rounds included)
+      static const double cap_min = knob("MILP_NODE_LP_CAP_MIN", 5e9);
+      node_cap_ = static_cast<long long>(std::min(4e18, std::max(cap_min, node_lp_cap_rel() * static_cast<double>(root_units_))));
+      std::lock_guard<std::mutex> lk(cap_mu_);
+      cap_stopped_.clear();
+      log_.log(2, "  node LP cap %.3g work units (MILP_NODE_LP_CAP)\n", static_cast<double>(node_cap_));
+    }
     if (det) {
       run_deterministic();
     } else {
@@ -13352,8 +13619,21 @@ MipResult Search::run() {
                ck.cleanup_run200 - checks0_.cleanup_run200, ck.cleanup_handed - checks0_.cleanup_handed);
     log_unperturb_counts("Unperturbation");
     if (lp_failed_.load() > 0 || lp_unsolved_.load() > 0) {
-      log_.log(1, "Node LP failures: %lld, recovered %lld, branched without LP %lld, all-integers-fixed re-solves %lld\n",
-               lp_failed_.load(), lp_recovered_.load(), lp_unsolved_.load(), fixed_recovered_.load());
+      // MILP_FARKAS_TOL_VERIFY_EXACT=2 (T-0575, off): the leaves given to the band LP, only with the switch.
+      char band[128] = "";
+      if (DualSimplex::farkas_tol_verify_exact_mode() >= 2 && DualSimplex::farkas_tol_verify_enabled()) {
+        std::snprintf(band, sizeof band, "; band LPs at failed leaves %lld, %lld of them closed", band_leaves_.load(),
+                      band_closed_.load());
+      }
+      log_.log(1,
+               "Node LP failures: %lld, recovered %lld, branched without LP %lld, all-integers-fixed re-solves %lld%s\n",
+               lp_failed_.load(), lp_recovered_.load(), lp_unsolved_.load(), fixed_recovered_.load(), band);
+    }
+    if (node_lp_cap_rel() > 0.0) {
+      log_.log(1, "Node LP caps (MILP_NODE_LP_CAP, sub-MIPs included): capped %lld (%lld at the relative cap, %lld at the "
+               "work left), requeued %lld, branched without LP %lld; repair LPs stopped at the work left %lld\n",
+               g_cap_rel.load() + g_cap_det.load(), g_cap_rel.load(), g_cap_det.load(), g_cap_requeued.load(),
+               g_cap_unsolved.load(), g_cap_repair.load());
     }
     if (int_closed_.load() > 0 || int_close_below_.load() > 0) {
       log_.log(1, "Integral nodes closed on their LP below the safe bound's rounding term (MILP_INT_CLOSE): %lld, the"
@@ -13459,6 +13739,13 @@ MipResult Search::run() {
              "rounded %lld, repair LP %lld), %lld taken that it refuses\n",
              accept_exact_, d[0][0] + d[1][0] + d[2][0], d[0][0], d[1][0], d[2][0], d[0][1] + d[1][1] + d[2][1]);
   }
+  if (prop_robust_enabled() && prop_robust_dd_enabled()) {  // also when the root closed the gap (the cut loop's
+    // probing and implication probes recheck too), so a solve with no tree still reports its count
+    const PropRobustDdStats dd = prop_robust_dd_stats();
+    log_.log(1, "Robust propagation rechecks (MILP_PROP_ROBUST_DD): %lld, %lld tighter than the robust bound, %lld "
+             "nonzeros read (every propagator of the process); the global propagator's: %lld, %lld tighter\n",
+             dd.rechecks, dd.tighter, dd.work, gprop_ ? gprop_->dd_rechecks : 0LL, gprop_ ? gprop_->dd_tighter : 0LL);
+  }
   {
     // Also when the root LP was unbounded (no tree, so not with the summary above).
     const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
@@ -13477,11 +13764,18 @@ MipResult Search::run() {
     if (DualSimplex::farkas_tol_mode() != 0) {  // MILP_FARKAS_TOL (T-0135; 2 by default, 0: no line); run.py sums them
       // MILP_FARKAS_TOL_VERIFY (T-0554, off): the re-solves refused, only with the switch (the line is as before
       // without it).
-      char refused[192] = "";
+      char refused[256] = "";
       int len = 0;
       if (DualSimplex::farkas_tol_verify_enabled()) {
         len = std::snprintf(refused, sizeof refused, ", %lld refused (the widened LP's ray does not verify)",
                             ck.farkas_tol_unverified - checks0_.farkas_tol_unverified);
+        // MILP_FARKAS_TOL_VERIFY_EXACT (T-0575, off): the refused rays closed on their error-free margin, only with
+        // the switch.
+        if (DualSimplex::farkas_tol_verify_exact_mode() != 0 && len >= 0 && len < static_cast<int>(sizeof refused)) {
+          len += std::snprintf(refused + len, sizeof refused - static_cast<size_t>(len),
+                               ", %lld closed on the ray's error-free margin",
+                               ck.farkas_tol_exact - checks0_.farkas_tol_exact);
+        }
       }
       // MILP_FARKAS_TOL_MODEL (T-0561; on since T-0566): the re-solves widened by the model's tolerance and those
       // optimal (the LPs the switch keeps open), only with the switch on.
@@ -13537,6 +13831,13 @@ MipResult Search::run() {
     if (ck.ray_int_refused > checks0_.ray_int_refused) {  // MILP_RAY_INT_TOL (T-0524; off: never counted)
       log_.log(1, "Farkas rays refused for the integer columns' tolerance (MILP_RAY_INT_TOL): %lld\n",
                ck.ray_int_refused - checks0_.ray_int_refused);
+    }
+    if (lattice_pair_mode() > 0 && opts_.sub_mip_heuristics) {
+      // MILP_LATTICE_PAIR (T-0579): the root step's calls (roots without an incumbent, in a problem with a pair), those
+      // with a point, its sub-MIPs and their nodes.
+      log_.log(1, "Lattice step: %d calls, %d found, %d sub-MIPs, %lld nodes (MILP_LATTICE_PAIR; %d pairs)\n",
+               lattice_calls_.load(), lattice_found_.load(), lattice_tried_.load(), lattice_nodes_.load(),
+               static_cast<int>(lattice_.pairs.size()));
     }
     if (gmi_reagg_mode() != 0 && opts_.sub_mip_heuristics) {
       // MILP_GMI_REAGG (T-0548): as the GMIREAGG line after ROOTSTAT, over every cut loop of the process since this
