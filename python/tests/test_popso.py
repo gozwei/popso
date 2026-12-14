@@ -55,8 +55,9 @@ class TestExpressions(unittest.TestCase):
         self.assertNotEqual(x, y)
         with self.assertRaises(TypeError):
             bool(x + y <= 1)
+        self.assertIsInstance(x * y, popso.QuadExpr)
         with self.assertRaises(TypeError):
-            x * y  # nonlinear
+            x * y * x  # degree 3
 
     def test_mixing_models_is_rejected(self):
         a, b = popso.Model(), popso.Model()
@@ -267,6 +268,444 @@ class TestLogical(unittest.TestCase):
             self.assertEqual(m2.var("z").vtype, popso.BINARY)
             r2 = m2.solve(threads=1)
             self.assertAlmostEqual(r2.objective, 6.0, places=6)  # a = 2 with z = 0
+
+
+
+class TestQuadratic(unittest.TestCase):
+    def test_quadexpr_operators(self):
+        m = popso.Model()
+        x, y = m.add_var(name="x"), m.add_var(name="y")
+        q = 2 * x * x + 3 * x * y - y + 1
+        self.assertIsInstance(q, popso.QuadExpr)
+        self.assertEqual(q.quad, {(0, 0): 2.0, (1, 0): 3.0})
+        self.assertEqual(q.linear.terms, {1: -1.0})
+        self.assertEqual(q.constant, 1.0)
+        p = (x + 1) * (y - 2)  # x y - 2 x + y - 2
+        self.assertEqual(p.quad, {(1, 0): 1.0})
+        self.assertEqual(p.linear.terms, {0: -2.0, 1: 1.0})
+        self.assertEqual(p.constant, -2.0)
+        self.assertEqual((x ** 2 - q).quad, {(0, 0): -1.0, (1, 0): -3.0})
+        self.assertEqual((q / 2).quad[(0, 0)], 1.0)
+        with self.assertRaises(TypeError):
+            x * y == 1  # noqa: B015 (a quadratic equality)
+        with self.assertRaises(TypeError):
+            x * y * x  # noqa: B018 (degree 3)
+
+    def test_quadratic_constraints(self):
+        m = popso.Model()
+        x = m.add_var(lb=-10, ub=10, name="x")
+        y = m.add_var(lb=-10, ub=10, name="y")
+        disk = m.add_constr(x * x + y ** 2 <= 2, name="disk")
+        self.assertEqual(m.get_qrow_terms(disk), [(0, 0, 1.0), (1, 1, 1.0)])
+        self.assertEqual(m.get_qrow_terms(0), [(0, 0, 1.0), (1, 1, 1.0)])
+        m.set_objective(x + y, sense=popso.MAXIMIZE)
+        r = m.solve(threads=1)
+        self.assertEqual(r.status, "OPTIMAL")
+        self.assertAlmostEqual(r.objective, 2.0, places=5)
+        self.assertLessEqual(r[x * x + y ** 2], 2.0 + 1e-6)
+        self.assertAlmostEqual(r.dual(disk), 0.5, places=5)  # maximizing: (1, 1) = 0.5 grad(x^2 + y^2)
+        # An epigraph with the quadratic on the right: t >= (z - 2.6)^2, z integer -> z = 3, t = 0.16.
+        e = popso.Model()
+        z = e.add_var(lb=0, ub=10, vtype=popso.INTEGER, name="z")
+        t = e.add_var(lb=-100, ub=100, name="t")
+        row = e.add_constr(t >= (z - 2.6) * (z - 2.6))  # reflected: (z - 2.6)^2 - t <= 0
+        self.assertEqual(e.get_qrow_terms(row), [(0, 0, 1.0)])
+        e.set_objective(t)
+        r = e.solve(threads=1)
+        self.assertEqual(r.status, "OPTIMAL")
+        self.assertAlmostEqual(r[z], 3.0, places=6)
+        self.assertAlmostEqual(r.objective, 0.16, places=6)
+        # Nonconvex (a convex quadratic bounded from below): spatial branch-and-bound (v0.10); a = b = -1.
+        n = popso.Model()
+        a, b = n.add_var(lb=-1, ub=1), n.add_var(lb=-1, ub=1)
+        n.add_constr(a * a + b * b >= 1)
+        n.set_objective(a + b)
+        rn = n.solve(threads=1)
+        self.assertEqual(rn.status, "OPTIMAL")
+        self.assertAlmostEqual(rn.objective, -2.0, places=5)
+        with self.assertRaises(IndexError):
+            n.get_qrow_terms(5)
+
+    def test_qp_and_miqp(self):
+        m = popso.Model()
+        x = m.add_var(lb=-10, ub=10, name="x")
+        y = m.add_var(lb=-10, ub=10, name="y")
+        m.add_constr(x + y >= 1)
+        # min (x - 1)^2 + (y - 2)^2 + x y  ->  x^2 + y^2 + x y - 2 x - 4 y + 5
+        obj = (x - 1) ** 2 + (y - 2) ** 2 + x * y
+        m.set_objective(obj)
+        self.assertEqual(sorted(m.get_q()), [(0, 0, 2.0), (1, 0, 1.0), (1, 1, 2.0)])
+        r = m.solve(threads=1)
+        self.assertEqual(r.status, "OPTIMAL")
+        # Unconstrained optimum: 2x + y = 2, x + 2y = 4 -> x = 0, y = 2 (feasible).
+        self.assertAlmostEqual(r[x], 0.0, places=5)
+        self.assertAlmostEqual(r[y], 2.0, places=5)
+        self.assertAlmostEqual(r.objective, r[obj], places=7)
+        self.assertAlmostEqual(r.objective, 1.0, places=6)
+        # Duals: the row is inactive; x - y <= -2.5 binds (x = -0.25, y = 2.25, dual -0.25).
+        self.assertEqual(len(r.duals), 1)
+        self.assertAlmostEqual(r.duals[0], 0.0, places=6)
+        self.assertAlmostEqual(r.reduced_cost(x), 0.0, places=6)
+        cap = m.add_constr(x - y <= -2.5, name="cap")
+        r = m.solve(threads=1)
+        self.assertAlmostEqual(r.objective, 1.0625, places=6)
+        self.assertAlmostEqual(r.dual(cap), -0.25, places=6)
+        self.assertAlmostEqual(r.duals[0], 0.0, places=6)
+        self.assertAlmostEqual(r.reduced_cost("y"), 0.0, places=6)
+        m.sense = popso.MAXIMIZE
+        m.set_objective(-1 * obj)
+        r = m.solve(threads=1)
+        self.assertAlmostEqual(r.objective, -1.0625, places=6)
+        self.assertAlmostEqual(r.dual(cap), 0.25, places=6)
+        mi = popso.Model()
+        a = mi.add_var(lb=-5, ub=5, vtype=popso.INTEGER, name="a")
+        b = mi.add_var(lb=-5, ub=5, name="b")
+        mi.set_objective((a - 0.6) ** 2 + (b - a - 0.3) ** 2)
+        r2 = mi.solve(threads=1)
+        self.assertEqual(r2.status, "OPTIMAL")
+        self.assertIsNone(r2.duals)
+        with self.assertRaises(ValueError):
+            r2.reduced_cost(a)
+        self.assertAlmostEqual(r2[a], 1.0, places=6)
+        self.assertAlmostEqual(r2.objective, 0.16, places=6)
+        # Replacing the objective by a linear one removes Q.
+        mi.set_objective(a + b)
+        self.assertEqual(mi.get_q(), [])
+
+    def test_nonconvex_and_files(self):
+        m = popso.Model()
+        x = m.add_var(lb=-1, ub=1, name="x")
+        m.set_objective(-1 * x * x)
+        # Not convex: spatial branch-and-bound (v0.10); the minimum of -x^2 on [-1, 1] is -1.
+        r0 = m.solve(threads=1)
+        self.assertEqual(r0.status, "OPTIMAL")
+        self.assertAlmostEqual(r0.objective, -1.0, places=5)
+        m.sense = popso.MAXIMIZE
+        r = m.solve(threads=1)
+        self.assertEqual(r.status, "OPTIMAL")
+        self.assertAlmostEqual(r.objective, 0.0, places=6)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "q.mps")
+            m.write_mps(path)
+            m2 = popso.read_mps(path)
+            self.assertEqual(m2.get_q(), [(0, 0, -2.0)])
+            lp = os.path.join(d, "q.lp")
+            with open(lp, "w") as f:
+                f.write("min\n obj: x + [ x ^ 2 + 4 x * y + 6 y ^ 2 ] / 2\nst\n c: x + y >= 1\nend\n")
+            m3 = popso.read_lp(lp)
+            self.assertEqual(sorted(m3.get_q()), [(0, 0, 1.0), (1, 0, 2.0), (1, 1, 6.0)])
+            self.assertEqual(m3.solve(threads=1).status, "OPTIMAL")
+
+
+def hard_model():
+    path = os.path.join(INSTANCES, "cflp_hard_1.mps")
+    if not os.path.exists(path):
+        return None
+    m = popso.read_mps(path)
+    m.params.threads = 2
+    return m
+
+
+class TestDualsAndControl(unittest.TestCase):
+    def lp(self):
+        """min -x - 2y s.t. x + y <= 4 (c0), x - y >= -2 (c1), 0 <= x <= 3, y >= 0: optimum -7 at (1, 3)."""
+        m = popso.Model("lp")
+        x, y = m.add_var(ub=3, name="x"), m.add_var(name="y")
+        c0 = m.add_constr(x + y <= 4, name="c0")
+        c1 = m.add_constr(x - y >= -2, name="c1")
+        m.set_objective(-x - 2 * y)
+        return m, x, y, c0, c1
+
+    def test_lp_duals(self):
+        m, x, y, c0, c1 = self.lp()
+        for presolve in (True, False):
+            r = m.solve(presolve=presolve, threads=1)
+            self.assertEqual(r.status, "OPTIMAL")
+            self.assertAlmostEqual(r.objective, -7.0)
+            # Stationarity d = c - A^T y; c0 is active at its upper bound (dual <= 0 when minimizing),
+            # c1 at its lower bound (dual >= 0).
+            self.assertAlmostEqual(r.dual(c0), -1.5)
+            self.assertAlmostEqual(r.dual(c1), 0.5)
+            self.assertAlmostEqual(r.reduced_cost(x), 0.0)
+            self.assertAlmostEqual(r.reduced_cost("y"), 0.0)
+            self.assertFalse(r.fixed_mip_duals)
+            self.assertEqual(sorted(r.var_basis + r.constr_basis).count(popso.BASIC), 2)
+            self.assertEqual(r.constr_basis, [popso.AT_UPPER, popso.AT_LOWER])
+        # Maximization flips the signs.
+        m.set_objective(x + 2 * y, sense=popso.MAXIMIZE)
+        r = m.solve()
+        self.assertAlmostEqual(r.dual(c0), 1.5)
+        self.assertAlmostEqual(r.dual(c1), -0.5)
+        # duals=0: none.
+        self.assertIsNone(m.solve(duals=0).duals)
+
+    def test_fixed_mip_duals(self):
+        m, x, y, z = small_model()
+        self.assertIsNone(m.solve().duals)  # MILP: only with duals=2
+        r = m.solve(duals=2)
+        self.assertEqual(r.status, "OPTIMAL")
+        self.assertTrue(r.fixed_mip_duals)
+        # All variables are integers: every row dual is 0, the reduced costs are the objective.
+        self.assertEqual(r.duals, [0.0, 0.0, 0.0])
+        self.assertEqual(r.reduced_costs, [5.0, 4.0, 3.0])
+        # A continuous variable w: max ... + 2w, w <= 1 + x (with x fixed at 2: w <= 3).
+        w = m.add_var(name="w")
+        c = m.add_constr(w - x <= 1)
+        m.set_objective(5 * x + 4 * y + 3 * z + 2 * w, sense=popso.MAXIMIZE)
+        r = m.solve(duals=2)
+        self.assertTrue(r.fixed_mip_duals)
+        self.assertAlmostEqual(r.dual(c), 2.0)
+        self.assertAlmostEqual(r.reduced_cost(w), 0.0)
+        self.assertAlmostEqual(r.reduced_cost(x), 5.0 + 2.0)  # d = c - A^T y = 5 - (-1)(2)
+
+    def test_interrupt_from_thread(self):
+        m = hard_model()
+        if m is None:
+            self.skipTest("benchmark instances not available")
+        threading.Timer(0.5, m.interrupt).start()
+        r = m.solve()
+        self.assertEqual(r.status, "INTERRUPTED")
+        self.assertLess(r.time, 3.0)
+        # An interrupt while no solve runs does not affect the next solve.
+        m.interrupt()
+        r = m.solve(node_limit=1)
+        self.assertEqual(r.status, "NODE_LIMIT")
+
+    def test_keyboard_interrupt(self):
+        m = hard_model()
+        if m is None:
+            self.skipTest("benchmark instances not available")
+        import _thread
+        threading.Timer(0.5, _thread.interrupt_main).start()
+        r = m.solve()  # Ctrl-C stops the solve; no KeyboardInterrupt escapes
+        self.assertEqual(r.status, "INTERRUPTED")
+        self.assertLess(r.time, 3.0)
+
+    def test_error_while_waiting_stops_the_helper_thread(self):
+        # Something other than KeyboardInterrupt escaping the main thread's wait: the native solve
+        # is interrupted and its helper thread finished before solve() raises (else the model could
+        # be freed under the running solve).
+        m = hard_model()
+        if m is None:
+            self.skipTest("benchmark instances not available")
+        import popso.model as pm
+        events = []
+
+        class FailingEvent(threading.Event):
+            def __init__(self):
+                super().__init__()
+                events.append(self)
+                self.calls = 0
+
+            def wait(self, timeout=None):
+                done = super().wait(timeout)
+                self.calls += 1
+                if self.calls == 3:
+                    raise RuntimeError("injected")
+                return done
+
+        class Shim:
+            Event = FailingEvent
+
+            def __getattr__(self, name):
+                return getattr(threading, name)
+
+        saved = pm.threading
+        pm.threading = Shim()
+        try:
+            with self.assertRaises(RuntimeError):
+                m.solve(time_limit=60)
+        finally:
+            pm.threading = saved
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0].is_set())  # the helper thread's solve has returned
+        r = m.solve(node_limit=1)  # the model stays usable
+        self.assertEqual(r.status, "NODE_LIMIT")
+
+    def test_incumbent_callback(self):
+        m = hard_model()
+        if m is None:
+            self.skipTest("benchmark instances not available")
+        seen = []
+        m.set_incumbent_callback(lambda obj, bound, x: seen.append((obj, bound, list(x))) or len(seen) >= 2)
+        r = m.solve(deterministic=True)
+        self.assertEqual(r.status, "INTERRUPTED")
+        self.assertEqual(len(seen), 2)
+        self.assertLess(seen[1][0], seen[0][0])  # minimization: strictly improving
+        for obj, bound, x in seen:
+            self.assertLessEqual(bound, obj + 1e-6)
+            self.assertEqual(len(x), m.num_vars)
+        # The search may still improve the incumbent before it stops (not reported after the stop request).
+        self.assertLessEqual(r.objective, seen[-1][0] + 1e-6 * abs(seen[-1][0]))
+        # Deterministic mode: the same sequence again.
+        seen2 = list(seen)
+        seen.clear()
+        m.solve(deterministic=True)
+        self.assertEqual([s[0] for s in seen], [s[0] for s in seen2[:len(seen)]])
+
+        # An exception stops the solve and is re-raised; the model stays usable.
+        def boom(obj, bound, x):
+            raise RuntimeError("boom")
+
+        m.set_incumbent_callback(boom)
+        with self.assertRaises(RuntimeError):
+            m.solve()
+        m.set_incumbent_callback(None)
+        small, *_ = small_model()
+        calls = []
+        small.set_incumbent_callback(lambda obj, bound, x: calls.append(obj))
+        self.assertAlmostEqual(small.solve().objective, 13.0)
+        self.assertGreaterEqual(len(calls), 1)
+        self.assertAlmostEqual(calls[-1], 13.0)
+        self.assertEqual(calls, sorted(calls))  # maximization: increasing
+
+    def test_incumbent_callback_removed_during_solve(self):
+        # Removing (or replacing) the callback from inside it must not free the ctypes object the
+        # running solve still calls (it crashed with a segmentation fault).
+        import gc
+        path = os.path.join(INSTANCES, "setcover_medium_1.mps")
+        if not os.path.exists(path):
+            self.skipTest("benchmark instances not available")
+        m = popso.read_mps(path)
+        calls = []
+
+        def cb(obj, bound, x):
+            calls.append(obj)
+            if len(calls) == 1:
+                m.set_incumbent_callback(None)
+                gc.collect()
+            return False
+
+        m.set_incumbent_callback(cb)
+        r = m.solve(threads=2, deterministic=True, time_limit=20)
+        self.assertEqual(r.status, "OPTIMAL")
+        self.assertGreater(len(calls), 1)  # the running solve keeps its callback
+        calls.clear()
+        m.solve(threads=2, deterministic=True, time_limit=20)
+        self.assertEqual(calls, [])  # removed for the next solve
+
+    def test_gzip_input(self):
+        import gzip
+        path = os.path.join(INSTANCES, "knapsack_small_1.mps")
+        if not os.path.exists(path):
+            self.skipTest("benchmark instances not available")
+        with tempfile.TemporaryDirectory() as d:
+            gz = os.path.join(d, "k.mps.gz")
+            with open(path, "rb") as f, gzip.open(gz, "wb") as g:
+                g.write(f.read())
+            a, b = popso.read_mps(path), popso.read_mps(gz)
+            self.assertEqual((a.num_vars, a.num_constrs), (b.num_vars, b.num_constrs))
+            self.assertAlmostEqual(a.solve(threads=1).objective, b.solve(threads=1).objective)
+
+    def test_several_objectives(self):
+        # max x + 2y + 3 (priority 2, may lose 0.5), then 2 (z - x) - (y - z) (priority 1, blended).
+        m = popso.Model("three")
+        x = m.add_var(ub=10, vtype=popso.INTEGER, name="x")
+        y = m.add_var(ub=5, name="y")
+        z = m.add_var(vtype=popso.BINARY, name="z")
+        m.add_constr(x + y + z <= 7)
+        m.add_constr(x - y >= -2)
+        m.set_objective(x + 2 * y + 3, sense=popso.MAXIMIZE)
+        self.assertEqual(m.num_objectives, 1)
+        m.set_objective_attributes(priority=2, abs_tol=0.5, rel_tol=0.01)
+        self.assertEqual(m.add_objective(z - x, priority=1, weight=2.0, name="second"), 1)
+        self.assertEqual(m.add_objective(y - z, priority=1, weight=-1.0, name="third"), 2)
+        self.assertEqual(m.num_objectives, 3)
+        with self.assertRaises(ValueError):
+            m.add_objective(x * y)
+        with self.assertRaises(popso.PopsoError):
+            m.add_objective(x, abs_tol=-1.0)
+        r = m.solve(threads=1, mip_gap=0.0)
+        self.assertEqual(r.status, "OPTIMAL")
+        self.assertEqual(len(r.objectives), 3)
+        self.assertAlmostEqual(r.objectives[0], 13.5, places=5)
+        self.assertAlmostEqual(r.objectives[1], -3.0, places=5)
+        self.assertAlmostEqual(r.objectives[2], 3.75, places=5)
+        self.assertAlmostEqual(r.objective, r.objectives[0])
+        self.assertAlmostEqual(r.bound, 14.0, places=5)
+        self.assertAlmostEqual(r[x], 3.0, places=5)
+        # Through an MPS file and back.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "three.mps")
+            m.write_mps(path)
+            back = popso.read_mps(path)
+            self.assertEqual(back.num_objectives, 3)
+            rb = back.solve(threads=1, mip_gap=0.0)
+            for a, b in zip(r.objectives, rb.objectives):
+                self.assertAlmostEqual(a, b, places=5)
+        m.clear_objectives()
+        self.assertEqual(m.num_objectives, 1)
+        r = m.solve(threads=1, mip_gap=0.0)
+        self.assertAlmostEqual(r.objective, 14.0, places=5)
+        self.assertEqual(len(r.objectives), 1)
+
+    def test_several_objectives_callback_stop(self):
+        # A stop asked on a stage's final call ends the solve: no later stage, no further call.
+        m = popso.Model("stop")
+        x = m.add_var(ub=10, vtype=popso.INTEGER, name="x")
+        y = m.add_var(ub=10, vtype=popso.INTEGER, name="y")
+        m.add_constr(x + y >= 3)
+        m.set_objective(x + y)
+        m.set_objective_attributes(priority=2)
+        m.add_objective(x - y, priority=1)
+        calls = []
+
+        def solve(stop):
+            calls.clear()
+            m.set_incumbent_callback(lambda obj, bound, xs: calls.append(obj) or stop(len(calls)))
+            return m.solve(threads=1, deterministic=True)
+
+        r = solve(lambda n: False)
+        self.assertEqual(r.status, "OPTIMAL")
+        self.assertAlmostEqual(r.objectives[1], -3.0, places=5)
+        total = len(calls)
+        self.assertGreaterEqual(total, 2)
+        r = solve(lambda n: True)
+        self.assertEqual((r.status, len(calls)), ("INTERRUPTED", 1))
+        self.assertEqual(len(r.objectives), 2)
+        # On the last stage's final call the solve is finished.
+        r = solve(lambda n: n == total)
+        self.assertEqual((r.status, len(calls)), ("OPTIMAL", total))
+
+        def boom(n):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            solve(boom)
+        self.assertEqual(len(calls), 1)
+
+    def test_several_objectives_interrupt(self):
+        # interrupt() as a stage finishes (its final call) ends the solve too: no later stage.
+        m = popso.Model("interrupt")
+        x = m.add_var(ub=10, vtype=popso.INTEGER, name="x")
+        y = m.add_var(ub=10, vtype=popso.INTEGER, name="y")
+        m.add_constr(x + y >= 3)
+        m.set_objective(x + y)
+        calls = []
+
+        def solve(at):
+            calls.clear()
+
+            def callback(obj, bound, xs):
+                calls.append(obj)
+                if len(calls) == at:
+                    m.interrupt()
+
+            m.set_incumbent_callback(callback)
+            return m.solve(threads=1, deterministic=True)
+
+        solve(0)
+        first = len(calls)  # the final call of the first stage
+        m.set_objective_attributes(priority=2)
+        m.add_objective(x - y, priority=1)
+        solve(0)
+        total = len(calls)
+        self.assertGreater(total, first)
+        r = solve(first)
+        self.assertEqual((r.status, len(calls)), ("INTERRUPTED", first))
+        self.assertAlmostEqual(r.objective, 3.0, places=5)
+        r = solve(total)
+        self.assertEqual((r.status, len(calls)), ("OPTIMAL", total))
 
 
 if __name__ == "__main__":

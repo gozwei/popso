@@ -26,8 +26,10 @@ class ImpliedBoundSeparator : public Separator {
  public:
   const char* name() const override { return "implbd"; }
   void separate(const SepaContext& ctx, std::vector<Cut>& out) override;
+  long long work() const override { return work_; }
 
  private:
+  long long work_ = 0;  // implications checked by the last call
   void build(const MipProblem& p);
   bool built_ = false;
   bool vb_store_ = !std::getenv("MILP_NO_IMPLBD_VB");
@@ -39,8 +41,19 @@ bool binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] ==
 void ImpliedBoundSeparator::build(const MipProblem& p) {
   built_ = true;
   const SparseMatrix R = p.A.transpose();
-  constexpr Index kMaxRowLen = 500;
+  // Rows up to MILP_IMPLBD_ROWLEN entries (default 500). neos-848589 (uncapacitated facility location, rows
+  // sum_j x_ij <= M y_i with 737 entries): its disaggregated rows x_ij <= d_j y_i come from these implications,
+  // and with the limit of 500 the root bound stays at 513 where the private reference's implied bound cuts
+  // alone give 1972.
+  static const Index kMaxRowLen = [] { const char* v = std::getenv("MILP_IMPLBD_ROWLEN"); return v ? static_cast<Index>(std::atoi(v)) : Index{500}; }();
   constexpr size_t kMaxImplications = 2000000;
+  // MILP_IMPLBD_MARGIN (T-0188): s_v = b - rest - ay v is a difference of numbers as large as the row's terms; on rows
+  // of 2e9 (shifted integer columns) its rounding, a few ulps of 2e9, divided by a small |ax| (1.5e-8) moved the
+  // implied bound 1e-5 to 8 units past an optimum tight on the row (search fuzz, implied 1110003 #9797 and six
+  // more cases). On (the default since T-0287; =0 restores the old bounds): s_0 and s_1 are relaxed outward by their
+  // rounding error bound (implied_bound_margin) before the division, and the implication is kept only if it still
+  // beats x's bound.
+  const bool margin = implbd_margin_enabled();
   for (Index i = 0; i < p.num_rows() && imps_.size() < kMaxImplications; ++i) {
     const Index rb = R.begin(i), re = R.end(i);
     if (re - rb < 2 || re - rb > kMaxRowLen) continue;
@@ -48,7 +61,7 @@ void ImpliedBoundSeparator::build(const MipProblem& p) {
       const double b = sign > 0 ? p.row_ub[i] : -p.row_lb[i];
       if (!is_finite(b)) continue;
       // Minimal activity of the row; rows with unbounded terms are skipped.
-      double minact = 0.0;
+      double minact = 0.0, mag = std::abs(b);
       bool finite = true;
       for (Index k = rb; k < re && finite; ++k) {
         const Index j = R.index[k];
@@ -56,8 +69,10 @@ void ImpliedBoundSeparator::build(const MipProblem& p) {
         const double bnd = a > 0 ? p.col_lb[j] : p.col_ub[j];
         finite = is_finite(bnd);
         minact += a * bnd;
+        mag += std::abs(a * bnd);
       }
       if (!finite) continue;
+      const double err = margin ? implied_bound_margin(re - rb, mag) : 0.0;
       for (Index ky = rb; ky < re; ++ky) {
         const Index y = R.index[ky];
         if (!binary(p, y)) continue;
@@ -70,7 +85,8 @@ void ImpliedBoundSeparator::build(const MipProblem& p) {
           const double xmin = ax > 0 ? ax * p.col_lb[x] : ax * p.col_ub[x];
           const double rest = minact - ymin - xmin;  // minimal activity without x and y
           // ax * x <= b - rest - ay * y  for y in {0, 1}
-          const double s0 = b - rest, s1 = b - rest - ay;
+          double s0 = b - rest, s1 = b - rest - ay;
+          if (margin) s0 += err, s1 += err;
           if (ax > 0) {
             const double ub = p.col_ub[x];
             const double c0 = std::min(s0 / ax, ub), c1 = std::min(s1 / ax, ub);
@@ -92,15 +108,16 @@ void ImpliedBoundSeparator::separate(const SepaContext& ctx, std::vector<Cut>& o
   const double* xv = ctx.x;
   auto check = [&](const auto& im) {
     const double bound = im.v0 + (im.v1 - im.v0) * xv[im.y];
+    // The test first: nearly every implication holds at the LP point, and building the cut before the test
+    // allocated its index array for each of them (neos-3046615-murg: 5% of the thread time in malloc / free).
+    if (im.upper ? xv[im.x] <= bound + 1e-6 : xv[im.x] >= bound - 1e-6) return;
     Cut c;
     c.origin = "implbd";
     c.idx = {im.x, im.y};
     if (im.upper) {
-      if (xv[im.x] <= bound + 1e-6) return;
       c.val = {1.0, -(im.v1 - im.v0)};  // x - (v1 - v0) y <= v0
       c.rhs = im.v0;
     } else {
-      if (xv[im.x] >= bound - 1e-6) return;
       c.val = {-1.0, im.v1 - im.v0};  // -x + (v1 - v0) y <= -v0
       c.rhs = -im.v0;
     }
@@ -108,10 +125,12 @@ void ImpliedBoundSeparator::separate(const SepaContext& ctx, std::vector<Cut>& o
   };
   for (const Implication& im : imps_) check(im);
   for (const ProbeImplication& im : ctx.data.probe_imps) check(im);
+  work_ = static_cast<long long>(imps_.size() + ctx.data.probe_imps.size());
   // Variable bounds of the store (two-variable rows, implied by single rows, probing) on binaries.
   const MipProblem& p = ctx.p;
   if (!vb_store_) return;
   for (Index j = 0; j < static_cast<Index>(ctx.data.vub.size()); ++j) {
+    work_ += 1 + static_cast<long long>(ctx.data.vlb[j].size() + ctx.data.vub[j].size());
     for (int side = 0; side < 2; ++side) {
       for (const VarBound& vb : side ? ctx.data.vlb[j] : ctx.data.vub[j]) {
         if (!binary(p, vb.y)) continue;

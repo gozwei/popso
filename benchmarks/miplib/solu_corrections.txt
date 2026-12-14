@@ -1,0 +1,10 @@
+# Corrections to the official MIPLIB 2017 .solu file (miplib2017-v37.solu, fetched by
+# download.py into miplib2017.solu, not tracked). Same format as the .solu file; the
+# comment lines right above an entry say why and since when. benchmarks/lib/solu.py
+# applies them for every reader of the known optima (run.py, reference.py, download.py,
+# the tools); a correction changes the reference value, never the checking.
+
+# Since 2026-11-02. The official 6741.38002393972 is only reached by violating integrality
+# or bounds by up to 8.2e-7 on 7 variables (inside a 1e-6 tolerance). With integrality
+# enforced at 1e-6, HiGHS 1.15, SCIP 10 and popso all prove 6742.200024.
+=opt= binkar10_1 6742.200024

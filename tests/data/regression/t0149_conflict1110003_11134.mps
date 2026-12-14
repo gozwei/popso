@@ -1,0 +1,76 @@
+NAME
+ROWS
+ N  OBJ
+ E  def
+ L  kn0
+ L  kn1
+ E  guard0
+ E  guard1
+COLUMNS
+    MARKER0  'MARKER'  'INTORG'
+    y0  OBJ  -4
+    y0  kn0  9
+    y0  kn1  2180488.436382211
+    y0  guard0  -304779721.11999947
+    y0  guard1  19202818.47751314
+    y1  OBJ  -4
+    y1  def  -246481305.79589003
+    y1  kn0  5
+    y1  kn1  7413660.6836995175
+    y2  OBJ  -6
+    y2  def  -20404947.198749155
+    y2  kn0  7
+    y2  kn1  4360976.872764422
+    y3  OBJ  -3
+    y3  kn0  19
+    y3  kn1  3052683.8109350954
+    y4  OBJ  -5
+    y4  def  -2e+09
+    y4  kn0  19
+    y4  kn1  5233172.247317307
+    MARKER1  'MARKER'  'INTEND'
+    f  OBJ  7.34349151117472e-11
+    f  def  0.020404918258233602
+    f  kn0  -4.246774771414946e-15
+    f  kn1  -7.640084141924557e-09
+    MARKER2  'MARKER'  'INTORG'
+    u0  guard0  7108564.92408162
+    u0  guard1  -324554.6784931798
+    u1  guard0  158165569.56081605
+    u1  guard1  -10493934.604612812
+    u2  guard0  42651389.54448972
+    u2  guard1  -9195715.890640095
+    u3  guard0  26657118.465306073
+    u3  guard1  -5246967.302306406
+    u4  guard0  130619880.47999977
+    u4  guard1  -10385749.711781753
+    u5  guard0  162608422.63836706
+    u5  guard1  -7627034.944589725
+    u6  guard0  117291321.24734673
+    u6  guard1  -7032018.034018896
+    u7  guard0  22214265.387755062
+    u7  guard1  -1352311.1603882492
+    u8  guard0  52425666.315101944
+    u8  guard1  -703201.8034018895
+    MARKER3  'MARKER'  'INTEND'
+RHS
+    RHS  def  -28.940515551787417
+    RHS  kn0  34.99996043499768
+    RHS  kn1  11774637.556463938
+BOUNDS
+ BV BND  y0
+ BV BND  y1
+ BV BND  y2
+ BV BND  y3
+ BV BND  y4
+ FR BND  f
+ BV BND  u0
+ BV BND  u1
+ BV BND  u2
+ BV BND  u3
+ BV BND  u4
+ BV BND  u5
+ BV BND  u6
+ BV BND  u7
+ BV BND  u8
+ENDATA

@@ -9,14 +9,19 @@
 
 static int failures = 0;
 static int checks = 0;
+static int trace = 0; /* C_API_TRACE=1: print every check's line (to find a crash) */
 
-#define CHECK(cond)                                                     \
-  do {                                                                  \
-    ++checks;                                                           \
-    if (!(cond)) {                                                      \
-      ++failures;                                                       \
+#define CHECK(cond)                                                       \
+  do {                                                                    \
+    int ok_;                                                              \
+    ++checks;                                                             \
+    if (trace) fprintf(stderr, "  line %d\n", __LINE__);                 \
+    ok_ = (cond) != 0;                                                    \
+    if (trace) fprintf(stderr, "  line %d done\n", __LINE__);            \
+    if (!ok_) {                                                           \
+      ++failures;                                                         \
       fprintf(stderr, "%s:%d: FAILED: %s\n", __FILE__, __LINE__, #cond); \
-    }                                                                   \
+    }                                                                     \
   } while (0)
 
 #define CHECK_OK(call) CHECK((call) == POPSO_OK)
@@ -200,6 +205,109 @@ static void test_infeasible_and_lp(void) {
   CHECK_OK(popso_get_solution(m, x, 2));
   CHECK_NEAR(x[0], 0.8);
   CHECK_NEAR(x[1], 0.6);
+  /* LP duals (default duals = 1): y = (0.4, 0.2), reduced costs 0, both rows at their lower bounds. */
+  {
+    double y[2], d[2], v;
+    int vs[2], rs[2];
+    CHECK_OK(popso_get_param(m, "duals", &v));
+    CHECK(v == 1.0);
+    CHECK(popso_has_duals(m) == 1);
+    CHECK_OK(popso_get_duals(m, y, 2));
+    CHECK_NEAR(y[0], 0.4);
+    CHECK_NEAR(y[1], 0.2);
+    CHECK_OK(popso_get_reduced_costs(m, d, 2));
+    CHECK(fabs(d[0]) < 1e-9 && fabs(d[1]) < 1e-9);
+    CHECK(popso_has_basis(m) == 1);
+    CHECK_OK(popso_get_basis(m, vs, rs));
+    CHECK(vs[0] == POPSO_BASIS_BASIC && vs[1] == POPSO_BASIS_BASIC);
+    CHECK(rs[0] == POPSO_BASIS_LOWER && rs[1] == POPSO_BASIS_LOWER);
+    CHECK_OK(popso_get_basis(m, NULL, rs));
+    /* Maximizing -x - y: the same point, duals of the opposite sign. */
+    {
+      const int all[2] = {0, 1};
+      const double neg[2] = {-1.0, -1.0};
+      CHECK_OK(popso_set_objective(m, 2, all, neg));
+      CHECK_OK(popso_set_objective_sense(m, POPSO_MAXIMIZE));
+    }
+    CHECK_OK(popso_solve(m));
+    CHECK_OK(popso_get_duals(m, y, 2));
+    CHECK_NEAR(y[0], -0.4);
+    CHECK_NEAR(y[1], -0.2);
+    CHECK_OK(popso_set_param(m, "duals", 0));
+    CHECK_OK(popso_solve(m));
+    CHECK(popso_has_duals(m) == 0 && popso_has_basis(m) == 0);
+    CHECK(popso_get_basis(m, vs, rs) == POPSO_ERROR_NO_SOLUTION);
+    CHECK(popso_set_param(m, "duals", 3) == POPSO_ERROR_INVALID_ARGUMENT);
+  }
+  popso_free(m);
+}
+
+/* Incumbent callback: records the objectives; stops after `stop_after` calls (0: never). */
+struct cb_state {
+  int calls;
+  int stop_after;
+  int num_vars;
+  double objectives[64];
+  double bounds[64];
+};
+
+static int record_incumbent(void* data, double objective, double bound, const double* x, int num_vars) {
+  struct cb_state* s = (struct cb_state*)data;
+  (void)x;
+  if (s->calls < 64) {
+    s->objectives[s->calls] = objective;
+    s->bounds[s->calls] = bound;
+  }
+  ++s->calls;
+  s->num_vars = num_vars;
+  return s->stop_after > 0 && s->calls >= s->stop_after;
+}
+
+static void test_control_and_fixed_duals(void) {
+  popso_model* m = build_small();
+  struct cb_state st;
+  double obj, y[3], d[3];
+  int k;
+  memset(&st, 0, sizeof st);
+  CHECK(popso_interrupt(NULL) == POPSO_ERROR_INVALID_ARGUMENT);
+  /* An interrupt while no solve runs does not affect the next solve. */
+  CHECK_OK(popso_interrupt(m));
+  CHECK_OK(popso_set_incumbent_callback(m, record_incumbent, &st));
+  CHECK_OK(popso_set_param(m, "duals", 2));
+  CHECK_OK(popso_solve(m));
+  CHECK(popso_get_status(m) == POPSO_STATUS_OPTIMAL);
+  CHECK(st.calls >= 1 && st.num_vars == 3);
+  CHECK_NEAR(st.objectives[st.calls - 1], 13.0);
+  /* Maximization: strictly better but for the last call, the returned solution. */
+  for (k = 1; k + 1 < st.calls && k < 64; ++k) CHECK(st.objectives[k] > st.objectives[k - 1]);
+  for (k = 0; k < st.calls && k < 64; ++k) CHECK(st.bounds[k] >= st.objectives[k] - 1e-9);
+  /* Fixed-MIP duals: every variable is integer, so y = 0 and d = c. */
+  CHECK(popso_has_duals(m) == 2);
+  CHECK_OK(popso_get_duals(m, y, 3));
+  CHECK_OK(popso_get_reduced_costs(m, d, 3));
+  CHECK(y[0] == 0.0 && y[1] == 0.0 && y[2] == 0.0);
+  CHECK_NEAR(d[0], 5.0);
+  CHECK_NEAR(d[2], 3.0);
+  CHECK_OK(popso_set_incumbent_callback(m, NULL, NULL));
+  st.calls = 0;
+  CHECK_OK(popso_solve(m));
+  CHECK(st.calls == 0);
+  popso_free(m);
+
+  /* A callback that asks to stop at the first incumbent of a harder model. */
+  m = popso_create();
+  if (popso_read_mps(m, POPSO_SOURCE_DIR "/benchmarks/instances/cflp_medium_1.mps") == POPSO_OK) {
+    memset(&st, 0, sizeof st);
+    st.stop_after = 1;
+    CHECK_OK(popso_set_param(m, "threads", 2));
+    CHECK_OK(popso_set_incumbent_callback(m, record_incumbent, &st));
+    CHECK_OK(popso_solve(m));
+    CHECK(popso_get_status(m) == POPSO_STATUS_INTERRUPTED);
+    CHECK(st.calls == 1);
+    CHECK_OK(popso_get_objective(m, &obj));
+    CHECK(obj <= st.objectives[0] + 1e-6 * fabs(obj));
+    CHECK(strcmp(popso_status_string(POPSO_STATUS_INTERRUPTED), "INTERRUPTED") == 0);
+  }
   popso_free(m);
 }
 
@@ -330,13 +438,247 @@ static void test_logical(void) {
   popso_free(m);
 }
 
+/* Quadratic objective: set / add / get, solve, nonconvex status, MPS round trip. */
+static void test_quadratic(void) {
+  popso_model* m = popso_create();
+  int x, y, n;
+  double obj;
+  CHECK_OK(popso_add_var(m, -10.0, 10.0, -2.0, POPSO_CONTINUOUS, "x", &x));
+  CHECK_OK(popso_add_var(m, -10.0, 10.0, -4.0, POPSO_CONTINUOUS, "y", &y));
+  {
+    /* Invalid entries are rejected before anything is solved. */
+    const int bad0 = 7, ok0 = 0;
+    const double v0 = 1.0;
+    CHECK(popso_add_q_entries(m, 1, &bad0, &ok0, &v0) == POPSO_ERROR_INVALID_ARGUMENT);
+    CHECK(popso_set_q(m, 1, &ok0, &bad0, &v0) == POPSO_ERROR_INVALID_ARGUMENT);
+    CHECK(popso_num_q_nonzeros(m) == 0);
+  }
+  {
+    /* x^2 + y^2 + x y: Q_xx = 2, Q_yy = 2, Q_xy = 1 (upper triangle given: stored lower). */
+    const int rows[3] = {0, 1, 0}, cols[3] = {0, 1, 1};
+    const double vals[3] = {2.0, 1.0, 1.0};
+    CHECK_OK(popso_set_q(m, 3, rows, cols, vals));
+    CHECK_OK(popso_add_q_entries(m, 1, &y, &y, &vals[1])); /* Q_yy = 1 + 1 */
+  }
+  CHECK(popso_num_q_nonzeros(m) == 3);
+  {
+    int r[3], c[3];
+    double v[3];
+    CHECK(popso_get_q(m, 2, r, c, v) == POPSO_ERROR_INVALID_ARGUMENT);
+    CHECK_OK(popso_get_q(m, 3, r, c, v));
+    CHECK(r[0] == 0 && c[0] == 0 && v[0] == 2.0);
+    CHECK(r[1] == 1 && c[1] == 0 && v[1] == 1.0);
+    CHECK(r[2] == 1 && c[2] == 1 && v[2] == 2.0);
+  }
+  /* min x^2 + y^2 + x y - 2 x - 4 y: x = 0, y = 2, objective -4. */
+  CHECK_OK(popso_solve(m));
+  CHECK(popso_get_status(m) == POPSO_STATUS_OPTIMAL);
+  CHECK_OK(popso_get_objective(m, &obj));
+  CHECK_NEAR(obj, -4.0);
+  {
+    /* Duals: none for rows yet, reduced costs 0 at the interior optimum; then x + y <= 1:
+     * x = -0.5, y = 1.5, row dual -1.5 (upper bound active, minimization), objective -3.25. */
+    double d[2], yr[1];
+    int row;
+    const int rc[2] = {0, 1};
+    const double rv[2] = {1.0, 1.0};
+    CHECK(popso_has_duals(m) == 1);
+    CHECK_OK(popso_get_reduced_costs(m, d, 2));
+    CHECK(fabs(d[0]) < 1e-6 && fabs(d[1]) < 1e-6);
+    CHECK(popso_get_reduced_costs(m, d, 1) == POPSO_ERROR_INVALID_ARGUMENT);
+    CHECK_OK(popso_add_row(m, 2, rc, rv, -POPSO_INFINITY, 1.0, "cap", &row));
+    CHECK(popso_has_duals(m) == 0);
+    CHECK(popso_get_duals(m, yr, 1) == POPSO_ERROR_NOT_SOLVED);
+    CHECK_OK(popso_solve(m));
+    CHECK_OK(popso_get_objective(m, &obj));
+    CHECK_NEAR(obj, -3.25);
+    CHECK_OK(popso_get_duals(m, yr, 1));
+    CHECK_NEAR(yr[0], -1.5);
+    CHECK_OK(popso_get_reduced_costs(m, d, 2));
+    CHECK(fabs(d[0]) < 1e-6 && fabs(d[1]) < 1e-6);
+    CHECK_OK(popso_set_row_bounds(m, row, -POPSO_INFINITY, POPSO_INFINITY));
+    CHECK_OK(popso_solve(m));
+  }
+  {
+    const char* mps = POPSO_BINARY_DIR "/c_api_test_q.mps";
+    popso_model* r = popso_create();
+    CHECK_OK(popso_write_mps(m, mps));
+    CHECK_OK(popso_read_mps(r, mps));
+    CHECK(popso_num_q_nonzeros(r) == 3);
+    CHECK_OK(popso_solve(r));
+    CHECK_OK(popso_get_objective(r, &obj));
+    CHECK_NEAR(obj, -4.0);
+    popso_free(r);
+    remove(mps);
+  }
+  {
+    /* An integer x: x in {0, 1}: x = 0, y = 2 still optimal; then a nonconvex objective. */
+    CHECK_OK(popso_set_var_type(m, x, POPSO_INTEGER));
+    CHECK_OK(popso_solve(m));
+    CHECK(popso_get_status(m) == POPSO_STATUS_OPTIMAL);
+    CHECK(popso_has_duals(m) == 0); /* MIQP: no duals */
+    {
+      double yr[1];
+      CHECK(popso_get_duals(m, yr, 1) == POPSO_ERROR_NO_SOLUTION);
+    }
+    const int r = 1, c = 1;
+    const double v = -5.0;
+    CHECK_OK(popso_add_q_entries(m, 1, &r, &c, &v));
+    /* Not convex any more: solved by spatial branch-and-bound since v0.10 (no NONCONVEX status). */
+    CHECK_OK(popso_solve(m));
+    CHECK(popso_get_status(m) != POPSO_STATUS_NONCONVEX);
+    CHECK(strcmp(popso_status_string(POPSO_STATUS_NONCONVEX), "NONCONVEX") == 0);
+    const int bad = 7;
+    CHECK(popso_add_q_entries(m, 1, &bad, &c, &v) == POPSO_ERROR_INVALID_ARGUMENT);
+  }
+  CHECK_OK(popso_set_q(m, 0, NULL, NULL, NULL));
+  CHECK(popso_num_q_nonzeros(m) == 0);
+  n = popso_num_q_nonzeros(NULL);
+  CHECK(n == -1);
+  popso_free(m);
+}
+
+static void test_quadratic_rows(void) {
+  /* max x + y s.t. x^2 + y^2 <= 2 (optimum 2 at (1, 1)); then y integer and x^2 + 3 y^2 <= 7 (x = 2, y = 1). */
+  popso_model* m = popso_create();
+  int x, y, row, n;
+  double obj, x_sol[2];
+  CHECK_OK(popso_add_var(m, -10.0, 10.0, 1.0, POPSO_CONTINUOUS, "x", &x));
+  CHECK_OK(popso_add_var(m, -10.0, 10.0, 1.0, POPSO_CONTINUOUS, "y", &y));
+  CHECK_OK(popso_set_objective_sense(m, POPSO_MAXIMIZE));
+  CHECK_OK(popso_add_row(m, 0, NULL, NULL, -POPSO_INFINITY, 2.0, "disk", &row));
+  {
+    const int v1[3] = {0, 1, 1}, v2[3] = {0, 1, 7};
+    const double c[3] = {0.5, 1.0, 1.0};
+    CHECK(popso_add_qrow_terms(m, row, 3, v1, v2, c) == POPSO_ERROR_INVALID_ARGUMENT); /* variable 7 */
+    CHECK(popso_add_qrow_terms(m, 5, 1, v1, v2, c) == POPSO_ERROR_INVALID_ARGUMENT);   /* row 5 */
+    CHECK(popso_num_qrow_terms(m, row) == 0);
+    CHECK_OK(popso_add_qrow_terms(m, row, 2, v1, v2, c));
+    CHECK_OK(popso_add_qrow_terms(m, row, 1, v1, v2, c)); /* x^2 twice: 0.5 + 0.5 */
+  }
+  CHECK(popso_num_qrow_terms(m, row) == 2);
+  CHECK(popso_num_qrow_terms(m, 3) == -1);
+  {
+    int a[2], b[2];
+    double c[2];
+    CHECK(popso_get_qrow_terms(m, row, 1, a, b, c) == POPSO_ERROR_INVALID_ARGUMENT);
+    CHECK_OK(popso_get_qrow_terms(m, row, 2, a, b, c));
+    CHECK(a[0] == 0 && b[0] == 0 && c[0] == 1.0);
+    CHECK(a[1] == 1 && b[1] == 1 && c[1] == 1.0);
+  }
+  CHECK_OK(popso_set_param(m, "threads", 1));
+  CHECK_OK(popso_solve(m));
+  CHECK(popso_get_status(m) == POPSO_STATUS_OPTIMAL);
+  CHECK_OK(popso_get_objective(m, &obj));
+  CHECK_NEAR(obj, 2.0);
+  CHECK(popso_has_duals(m) == 1);
+  {
+    double y[1];
+    CHECK_OK(popso_get_duals(m, y, 1));
+    CHECK(fabs(y[0] - 0.5) <= 1e-5); /* maximizing, upper side active: (1, 1) = 0.5 grad(x^2 + y^2) */
+  }
+  {
+    const int v1 = 1, v2 = 1;
+    const double c = 2.0;
+    CHECK_OK(popso_add_qrow_terms(m, row, 1, &v1, &v2, &c)); /* x^2 + 3 y^2 */
+  }
+  CHECK_OK(popso_set_row_bounds(m, row, -POPSO_INFINITY, 7.0));
+  CHECK_OK(popso_set_var_type(m, y, POPSO_INTEGER));
+  CHECK_OK(popso_solve(m));
+  CHECK(popso_get_status(m) == POPSO_STATUS_OPTIMAL);
+  CHECK_OK(popso_get_objective(m, &obj));
+  CHECK_NEAR(obj, 3.0);
+  CHECK_OK(popso_get_solution(m, x_sol, 2));
+  CHECK_NEAR(x_sol[0], 2.0);
+  CHECK_NEAR(x_sol[1], 1.0);
+  /* A lower side on a convex row is not convex: spatial branch-and-bound since v0.10 (no NONCONVEX status). */
+  CHECK_OK(popso_set_row_bounds(m, row, 1.0, POPSO_INFINITY));
+  CHECK_OK(popso_solve(m));
+  CHECK(popso_get_status(m) != POPSO_STATUS_NONCONVEX);
+  n = popso_num_qrow_terms(NULL, 0);
+  CHECK(n == -1);
+  popso_free(m);
+}
+
+static void test_objectives(void) {
+  /* max x + 2y + 3 (priority 2, may lose 0.5), then 2 (z - x) - (y - z) (priority 1, blended);
+   * x + y + z <= 7, x - y >= -2, x integer in [0, 10], y in [0, 5], z binary. */
+  popso_model* m = popso_create();
+  int x, y, z, idx = -1;
+  double v, sol[3];
+  const int c1[3] = {0, 1, 2}, c2[2] = {0, 1};
+  const double a1[3] = {1.0, 1.0, 1.0}, a2[2] = {1.0, -1.0};
+  const int o2[2] = {0, 2}, o3[2] = {1, 2};
+  const double w2[2] = {-1.0, 1.0}, w3[2] = {1.0, -1.0};
+  const int bad[1] = {9};
+  CHECK_OK(popso_add_var(m, 0.0, 10.0, 1.0, POPSO_INTEGER, "x", &x));
+  CHECK_OK(popso_add_var(m, 0.0, 5.0, 2.0, POPSO_CONTINUOUS, "y", &y));
+  CHECK_OK(popso_add_var(m, 0.0, 1.0, 0.0, POPSO_BINARY, "z", &z));
+  CHECK_OK(popso_add_row(m, 3, c1, a1, -POPSO_INFINITY, 7.0, "c1", NULL));
+  CHECK_OK(popso_add_row(m, 2, c2, a2, -2.0, POPSO_INFINITY, "c2", NULL));
+  CHECK_OK(popso_set_objective_sense(m, POPSO_MAXIMIZE));
+  CHECK_OK(popso_set_objective_constant(m, 3.0));
+  CHECK(popso_num_objectives(m) == 1);
+  CHECK(popso_num_objectives(NULL) == -1);
+  CHECK_OK(popso_set_objective_attributes(m, 2, 1.0, 0.5, 0.01));
+  CHECK_OK(popso_add_objective(m, 2, o2, w2, 0.0, 1, 2.0, 1e-6, 0.0, "second", &idx));
+  CHECK(idx == 1);
+  CHECK_OK(popso_add_objective(m, 2, o3, w3, 0.0, 1, -1.0, 1e-6, 0.0, "third", &idx));
+  CHECK(idx == 2);
+  CHECK(popso_num_objectives(m) == 3);
+  CHECK(popso_add_objective(m, 1, bad, w2, 0.0, 0, 1.0, 0.0, 0.0, NULL, NULL) == POPSO_ERROR_INVALID_ARGUMENT);
+  CHECK(popso_add_objective(m, 2, o2, w2, 0.0, 0, 1.0, -1.0, 0.0, NULL, NULL) == POPSO_ERROR_INVALID_ARGUMENT);
+  CHECK(popso_set_objective_attributes(m, 0, 1.0, 0.0, -2.0) == POPSO_ERROR_INVALID_ARGUMENT);
+  CHECK(popso_get_objective_value(m, 0, &v) == POPSO_ERROR_NOT_SOLVED);
+  CHECK_OK(popso_set_param(m, "verbosity", 0.0));
+  CHECK_OK(popso_set_param(m, "threads", 1.0));
+  CHECK_OK(popso_set_param(m, "mip_gap", 0.0));
+  CHECK_OK(popso_solve(m));
+  CHECK(popso_get_status(m) == POPSO_STATUS_OPTIMAL);
+  CHECK_OK(popso_get_objective_value(m, 0, &v));
+  CHECK_NEAR(v, 13.5);
+  CHECK_OK(popso_get_objective(m, &v));
+  CHECK_NEAR(v, 13.5);
+  CHECK_OK(popso_get_objective_value(m, 1, &v));
+  CHECK_NEAR(v, -3.0);
+  CHECK_OK(popso_get_objective_value(m, 2, &v));
+  CHECK_NEAR(v, 3.75);
+  CHECK(popso_get_objective_value(m, 3, &v) == POPSO_ERROR_INVALID_ARGUMENT);
+  CHECK_OK(popso_get_bound(m, &v));
+  CHECK_NEAR(v, 14.0);
+  CHECK_OK(popso_get_solution(m, sol, 3));
+  CHECK_NEAR(sol[0], 3.0);
+  CHECK_NEAR(sol[1], 3.75);
+  /* Without the further objectives: the first one alone, 14. */
+  CHECK_OK(popso_clear_objectives(m));
+  CHECK(popso_num_objectives(m) == 1);
+  CHECK_OK(popso_solve(m));
+  CHECK_OK(popso_get_objective(m, &v));
+  CHECK_NEAR(v, 14.0);
+  popso_free(m);
+}
+
+#define RUN(t)                     \
+  do {                             \
+    fprintf(stderr, "c_api: %s\n", #t); \
+    t();                           \
+  } while (0)
+
 int main(void) {
-  test_basics();
-  test_logical();
-  test_build_and_solve();
-  test_errors_and_params();
-  test_infeasible_and_lp();
-  test_files_and_start();
+  /* Unbuffered, so a crash still shows which test was running. */
+  setvbuf(stdout, NULL, _IONBF, 0);
+  setvbuf(stderr, NULL, _IONBF, 0);
+  trace = getenv("C_API_TRACE") != NULL;
+  RUN(test_basics);
+  RUN(test_quadratic);
+  RUN(test_quadratic_rows);
+  RUN(test_logical);
+  RUN(test_build_and_solve);
+  RUN(test_errors_and_params);
+  RUN(test_infeasible_and_lp);
+  RUN(test_files_and_start);
+  RUN(test_control_and_fixed_duals);
+  RUN(test_objectives);
   if (failures) {
     fprintf(stderr, "c_api: %d of %d checks failed\n", failures, checks);
     return 1;

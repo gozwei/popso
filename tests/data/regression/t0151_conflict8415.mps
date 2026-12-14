@@ -1,0 +1,88 @@
+NAME
+ROWS
+ N  OBJ
+ E  def
+ L  kn0
+ G  kn1
+ E  guard0
+ E  guard1
+ E  guard2
+COLUMNS
+    MARKER0  'MARKER'  'INTORG'
+    y0  OBJ  -8
+    y0  def  -1999999999.9999998
+    y0  kn0  119.09167590053659
+    y0  kn1  -21221.205782960653
+    y1  OBJ  -8
+    y1  def  -399956396.15112054
+    y1  kn0  92.62685903375069
+    y1  kn1  -17684.33815246721
+    y1  guard0  -535
+    y1  guard1  -43939.859372848565
+    y1  guard2  -2459921.272116337
+    y2  OBJ  -7
+    y2  def  450021452.2810811
+    y2  kn0  105.85926746714364
+    y2  kn1  -17684.33815246721
+    MARKER1  'MARKER'  'INTEND'
+    f  OBJ  5.2361020764244306e-11
+    f  def  0.39995229936230453
+    f  kn0  2.3589514755209805e-11
+    f  kn1  8.807619757290099e-09
+    MARKER2  'MARKER'  'INTORG'
+    u0  guard0  33
+    u0  guard1  6845.955832335706
+    u0  guard2  43156.51354590065
+    u1  guard0  177
+    u1  guard1  10408.64713283694
+    u1  guard2  480886.8652257501
+    u2  guard0  152
+    u2  guard1  4750.25506733498
+    u2  guard2  160295.6217419167
+    u3  guard0  48
+    u3  guard1  8382.803060002905
+    u3  guard2  813808.5411512693
+    u4  guard0  64
+    u4  guard1  11177.07074667054
+    u4  guard2  265104.2974962469
+    u5  guard0  83
+    u5  guard1  5099.538528168434
+    u5  guard2  727495.514059468
+    u6  guard0  43
+    u6  guard1  12853.631358671122
+    u6  guard2  906286.7844639136
+    u7  guard0  32
+    u7  guard1  8312.946367836214
+    u7  guard2  12330.4324416859
+    u8  guard0  108
+    u8  guard1  12504.347897837666
+    u8  guard2  875460.7033596989
+    u9  guard0  50
+    u9  guard1  7893.806214836069
+    u9  guard2  129469.54063770195
+    u10  guard0  133
+    u10  guard1  12713.917974337739
+    u10  guard2  487052.08144659305
+    MARKER3  'MARKER'  'INTEND'
+RHS
+    RHS  OBJ  2.960930219922677e-09
+    RHS  def  -4074.172166652503
+    RHS  kn0  211.56904695109
+    RHS  kn1  -31772.824829437417
+BOUNDS
+ BV BND  y0
+ BV BND  y1
+ BV BND  y2
+ FR BND  f
+ BV BND  u0
+ BV BND  u1
+ BV BND  u2
+ BV BND  u3
+ BV BND  u4
+ BV BND  u5
+ BV BND  u6
+ BV BND  u7
+ BV BND  u8
+ BV BND  u9
+ BV BND  u10
+ENDATA

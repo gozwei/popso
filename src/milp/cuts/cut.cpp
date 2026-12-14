@@ -1,11 +1,17 @@
 #include "milp/cuts/cut.hpp"
+#include "milp/core/heap_count.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <numeric>
 
+#include "milp/core/interrupt.hpp"
 #include "milp/search/propagation.hpp"
 
 namespace milp {
@@ -14,9 +20,80 @@ namespace {
 
 bool is_binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; }
 
+// The switches' test overrides (-1: the environment).
+std::atomic<int> g_tmir_dropval_override{-1}, g_implbd_margin_override{-1}, g_tmir_exact_override{-1},
+    g_gmi_reagg_override{-1};
+
+int gmi_reagg_value(int v) { return v == 1 || v == 3 ? v : 0; }
+
+bool env_switch(const char* name, bool def) {
+  const char* v = std::getenv(name);
+  return v && *v ? std::atoi(v) != 0 : def;
+}
+
 }  // namespace
 
+bool tmir_dropval_enabled() {
+  static const bool env = env_switch("MILP_TMIR_DROPVAL", true);
+  const int o = g_tmir_dropval_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void set_tmir_dropval(int mode) { g_tmir_dropval_override.store(mode, std::memory_order_relaxed); }
+
+bool tmir_keepfree_enabled() {
+  static const bool env = env_switch("MILP_TMIR_KEEPFREE", true);
+  return env;
+}
+
+namespace {
+std::atomic<long long> g_keepfree_rows{0}, g_keepfree_cuts{0};
+}  // namespace
+
+TmirKeepfreeCounts tmir_keepfree_counts() {
+  TmirKeepfreeCounts c;
+  c.rows = g_keepfree_rows.load(std::memory_order_relaxed);
+  c.cuts = g_keepfree_cuts.load(std::memory_order_relaxed);
+  return c;
+}
+
+void count_tmir_keepfree(bool cut) {
+  g_keepfree_rows.fetch_add(1, std::memory_order_relaxed);
+  if (cut) g_keepfree_cuts.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool tmir_exact_enabled() {
+  static const bool env = env_switch("MILP_TMIR_EXACT", true);
+  const int o = g_tmir_exact_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void set_tmir_exact(int mode) { g_tmir_exact_override.store(mode, std::memory_order_relaxed); }
+
+int gmi_reagg_mode() {
+  static const int env = [] {
+    const char* v = std::getenv("MILP_GMI_REAGG");
+    return v && *v ? gmi_reagg_value(std::atoi(v)) : 3;  // 3 by default since T-0576
+  }();
+  const int o = g_gmi_reagg_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : gmi_reagg_value(o);
+}
+
+void set_gmi_reagg(int mode) { g_gmi_reagg_override.store(mode, std::memory_order_relaxed); }
+
+bool implbd_margin_enabled() {
+  static const bool env = env_switch("MILP_IMPLBD_MARGIN", true);
+  const int o = g_implbd_margin_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void set_implbd_margin(int mode) { g_implbd_margin_override.store(mode, std::memory_order_relaxed); }
+
 bool CutData::add_vb(Index x, const VarBound& vb, bool upper) {
+  if (!derived_ok(vb.constant, vb.constant + vb.coef)) {
+    ++num_huge_derived;
+    return false;
+  }
   std::vector<VarBound>& list = upper ? vub[x] : vlb[x];
   // Bound values at y = 0 / 1 (binary y): a new bound dominated by one with the same y is skipped,
   // one it dominates is replaced.
@@ -42,7 +119,9 @@ void CutData::build(const MipProblem& p) {
   const Index n = p.num_cols();
   vlb.assign(n, {});
   vub.assign(n, {});
+  row_vb.assign(n, 0);
   num_implied_vbs = 0;
+  num_huge_derived = 0;
   if (const char* v = std::getenv("MILP_NO_IMPLIED_VB")) implied_vbs = !(*v && *v != '0');
   if (const char* v = std::getenv("MILP_NO_PROBE_VB")) probe_vbs = !(*v && *v != '0');
   const SparseMatrix rows = p.A.transpose();
@@ -53,6 +132,7 @@ void CutData::build(const MipProblem& p) {
     if (p.is_int[j]) std::swap(j, k), std::swap(a, c);
     // Need j continuous, k integer and not fixed.
     if (p.is_int[j] || !p.is_int[k] || p.col_lb[k] == p.col_ub[k]) continue;
+    row_vb[j] = 1;
     // a x + c y <= up  ->  a > 0: x <= up/a - (c/a) y (VUB), a < 0: VLB.
     if (is_finite(p.row_ub[i])) {
       VarBound vb{k, -c / a, p.row_ub[i] / a};
@@ -71,6 +151,8 @@ void CutData::build(const MipProblem& p) {
   constexpr Index kMaxRowLen = 64;
   long long work = 0;
   const long long work_limit = 20 * static_cast<long long>(p.A.index.size()) + 100000;
+  // MILP_IMPLBD_MARGIN: s_v relaxed outward by its rounding error bound, as in implbd's implications (implied.cpp).
+  const bool margin = implbd_margin_enabled();
   for (Index i = 0; i < p.num_rows() && work < work_limit; ++i) {
     const Index rb = rows.begin(i), re = rows.end(i);
     if (re - rb < 3 || re - rb > kMaxRowLen) continue;
@@ -84,7 +166,7 @@ void CutData::build(const MipProblem& p) {
     for (double sign : {1.0, -1.0}) {  // the row side as  sum (sign * a) x <= b
       const double b = sign > 0 ? p.row_ub[i] : -p.row_lb[i];
       if (!is_finite(b)) continue;
-      double minact = 0.0;
+      double minact = 0.0, mag = std::abs(b);
       bool finite = true;
       for (Index k = rb; k < re && finite; ++k) {
         const Index j = rows.index[k];
@@ -92,8 +174,10 @@ void CutData::build(const MipProblem& p) {
         const double bnd = a > 0 ? p.col_lb[j] : p.col_ub[j];
         finite = is_finite(bnd);
         minact += a * bnd;
+        mag += std::abs(a * bnd);
       }
       if (!finite) continue;
+      const double err = margin ? implied_bound_margin(re - rb, mag) : 0.0;
       work += static_cast<long long>(nbin) * ncont;
       for (Index ky = rb; ky < re; ++ky) {
         const Index y = rows.index[ky];
@@ -106,7 +190,8 @@ void CutData::build(const MipProblem& p) {
           const double ax = sign * rows.value[kx];
           const double xmin = ax > 0 ? ax * p.col_lb[x] : ax * p.col_ub[x];
           const double rest = minact - ymin - xmin;  // minimal activity without x and y
-          const double s0 = b - rest, s1 = b - rest - ay;  // ax x <= s_v when y = v
+          double s0 = b - rest, s1 = b - rest - ay;  // ax x <= s_v when y = v
+          if (margin) s0 += err, s1 += err;
           if (ax > 0) {
             const double ub = p.col_ub[x];
             const double c0 = std::min(s0 / ax, ub), c1 = std::min(s1 / ax, ub);
@@ -122,7 +207,7 @@ void CutData::build(const MipProblem& p) {
   }
 }
 
-void CutData::probe(const MipProblem& p, const double* x, long long work_limit) {
+void CutData::probe(const MipProblem& p, const double* x, long long work_limit, const std::function<bool()>& stop) {
   probed = true;
   const Index n = p.num_cols();
   auto binary = [&](Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; };
@@ -144,12 +229,16 @@ void CutData::probe(const MipProblem& p, const double* x, long long work_limit) 
   DomainPropagator prop(p);
   prop.work_limit = std::max<long long>(2 * nnz, 100000);  // per probe
   prop.continuous = true;  // e.g. time windows: a chain of arcs implies other arcs through the times
+  prop.robust = prop_robust_enabled();
   std::vector<double> lb = p.col_lb, ub = p.col_ub;
   std::vector<double> l0(n), u0(n), l1(n), u1(n);  // bounds after y = 0 / 1, valid where st == y
   std::vector<Index> st0(n, -1), st1(n, -1), t0, t1, seed(1);
   std::vector<uint64_t> pairs;
+  size_t probes = 0;
   for (Index y : order) {
     if (budget <= 0 || pairs.size() >= kMaxPairs) break;
+    // The results so far are valid; an interrupted solve stops soon (cflp_hard_1: ~1.4 s of probing).
+    if ((++probes & 63) == 0 && (interrupted() || (stop && stop()))) break;
     bool ok[2];
     for (int v = 0; v < 2; ++v) {
       std::vector<Index>& t = v ? t1 : t0;
@@ -196,8 +285,14 @@ void CutData::probe(const MipProblem& p, const double* x, long long work_limit) 
           continue;
         }
         if (probe_imps.size() >= kMaxImps) continue;
-        if (is_finite(c0u) && is_finite(c1u) && std::min(c0u, c1u) < hi - 1e-6) probe_imps.push_back({j, y, c0u, c1u, true});
-        if (is_finite(c0l) && is_finite(c1l) && std::max(c0l, c1l) > lo + 1e-6) probe_imps.push_back({j, y, c0l, c1l, false});
+        if (is_finite(c0u) && is_finite(c1u) && std::min(c0u, c1u) < hi - 1e-6) {
+          if (derived_ok(c0u, c1u)) probe_imps.push_back({j, y, c0u, c1u, true});
+          else ++num_huge_derived;
+        }
+        if (is_finite(c0l) && is_finite(c1l) && std::max(c0l, c1l) > lo + 1e-6) {
+          if (derived_ok(c0l, c1l)) probe_imps.push_back({j, y, c0l, c1l, false});
+          else ++num_huge_derived;
+        }
       }
     }
   }
@@ -215,15 +310,47 @@ void CutData::probe(const MipProblem& p, const double* x, long long work_limit) 
   }
 }
 
+int cut_row_tol() {
+  // Read on every call (a test sets it between solves); the separators read it once per call or per build.
+  const int k = cut_rowtol_env();
+  return k & 1 ? static_cast<int>(kRowTolAll) : k & kRowTolAll;
+}
+
+bool cut_row_carry() {
+  // Only with no relaxing part on (=64 alone): a relaxed side carries nothing more.
+  const int k = cut_rowtol_env();
+  return (k & (kRowTolCarry | kRowTolLazy)) != 0 && (k & (1 | kRowTolAll)) == 0;
+}
+
+bool cut_row_lazy() {
+  // As DualSimplex's own reading (simplex.cpp, carry_lazy_env).
+  const int k = cut_rowtol_env();
+  return (k & kRowTolLazy) != 0 && (k & (1 | kRowTolAll)) == 0;
+}
+
+bool cut_row_exact(const MipProblem& p, const DualSimplex& lp, Index i) {
+  auto integral = [](double b) { return !is_finite(b) || b == std::round(b); };
+  if (!integral(p.row_lb[i]) || !integral(p.row_ub[i])) return false;
+  const SparseMatrix& R = lp.scaled_row_matrix();  // entry * row_unscale(row): the model's coefficient, exactly
+  const double us = lp.row_unscale(i);
+  for (Index k = R.begin(i); k < R.end(i); ++k) {
+    const Index j = R.index[k];
+    const double a = R.value[k] * us;
+    if (a != std::round(a)) return false;
+    if (!p.is_int[j] && !(p.is_implied_int(j) && integral(p.col_lb[j]) && integral(p.col_ub[j]))) return false;
+  }
+  return true;
+}
+
 bool clean_cut(Cut& c, const std::vector<double>& lb, const std::vector<double>& ub, Index max_nnz) {
   if (!std::isfinite(c.rhs)) return false;
   // Cheap density test before sorting (dense Gomory candidates on wide models, neos-960392: the
   // sort dominated the root cut loop): merge in a scatter array and count the entries that survive
   // the cleaning below; reject if more than max_nnz.
   if (static_cast<Index>(c.idx.size()) > max_nnz && !lb.empty()) {
-    thread_local std::vector<double> acc;
-    thread_local std::vector<char> seen;
-    thread_local std::vector<Index> list;
+    thread_local heap::scratch_vector<double> acc;  // past the counted heap (core/heap_count.hpp)
+    thread_local heap::scratch_vector<char> seen;
+    thread_local heap::scratch_vector<Index> list;
     if (acc.size() < lb.size()) acc.resize(lb.size(), 0.0), seen.resize(lb.size(), 0);
     list.clear();
     for (size_t k = 0; k < c.idx.size(); ++k) {
@@ -299,6 +426,7 @@ bool clean_cut(Cut& c, const std::vector<double>& lb, const std::vector<double>&
   std::frexp(maxabs, &e);
   for (double& v : val) v = std::ldexp(v, -e);
   rhs = std::ldexp(rhs, -e);
+  c.tol = std::ldexp(c.tol, -e);  // MILP_CUT_ROWTOL=64's carried d_c, in the scaled cut's units
   if (!std::isfinite(rhs) || std::abs(rhs) > 1e9) return false;
   // Safety margin against rounding errors in the derivation.
   double sum = std::abs(rhs);
@@ -350,8 +478,100 @@ double norm2(const Cut& c) {
 
 }  // namespace
 
+int CutPoolOptions::dense_mode() {
+  static const int mode = [] { const char* v = std::getenv("MILP_CUT_DENSE_MODE"); return v ? std::atoi(v) : 6; }();
+  return mode;
+}
+
+void CutPoolOptions::set_dense(const MipProblem& p, bool root) {
+  static const double x = [] { const char* v = std::getenv("MILP_CUT_DENSE"); return v ? std::atof(v) : 8.0; }();
+  if (!(x > 0.0) || p.num_rows() == 0) return;
+  static const double floor_len = [] { const char* v = std::getenv("MILP_CUT_DENSE_FLOOR"); return v ? std::atof(v) : 10.0; }();
+  static const double share = [] { const char* v = std::getenv("MILP_CUT_DENSE_SHARE"); return v ? std::atof(v) : 0.5; }();
+  const int mode = dense_mode();
+  dense_root = root;
+  if ((mode == 1 && root) || (mode == 2 && !root)) return;
+  const double avg = static_cast<double>(p.A.index.size()) / static_cast<double>(p.num_rows());
+  double len = std::max(floor_len, x * avg);
+  if (mode == 5) len = std::max(len, std::sqrt(static_cast<double>(p.num_cols())));
+  dense_len = static_cast<Index>(len);
+  dense_share = share;
+  dense_gomory_only = mode == 3;
+}
+
+namespace {
+
+// MILP_CUT_DENSE_DIAG=1: per separator, the long cuts the density rule saw and dropped, root loops and node rounds
+// apart; printed at exit.
+struct DenseDiag {
+  struct Row {
+    const char* origin;
+    long long seen[2] = {0, 0}, lng[2] = {0, 0}, dropped[2] = {0, 0}, dropped_len[2] = {0, 0};
+    double dropped_eff[2] = {0.0, 0.0};  // sum of efficacy / the round's best
+  };
+  std::mutex mu;
+  std::vector<Row> rows;
+  Row& row(const char* origin) {
+    for (Row& r : rows) {
+      if (std::strcmp(r.origin, origin) == 0) return r;
+    }
+    rows.push_back(Row{origin});
+    return rows.back();
+  }
+  ~DenseDiag() {
+    for (const Row& r : rows) {
+      for (int k = 0; k < 2; ++k) {
+        if (r.seen[k] == 0) continue;
+        std::fprintf(stderr, "CUTDENSE %s %-9s seen %lld long %lld dropped %lld avg len %.0f avg rel eff %.2f\n",
+                     k ? "root" : "node", r.origin, r.seen[k], r.lng[k], r.dropped[k],
+                     r.dropped[k] ? static_cast<double>(r.dropped_len[k]) / static_cast<double>(r.dropped[k]) : 0.0,
+                     r.dropped[k] ? r.dropped_eff[k] / static_cast<double>(r.dropped[k]) : 0.0);
+      }
+    }
+  }
+};
+DenseDiag* dense_diag() {
+  static const bool on = std::getenv("MILP_CUT_DENSE_DIAG") != nullptr;
+  static DenseDiag d;
+  return on ? &d : nullptr;
+}
+
+bool tableau_cut(const Cut& c) {
+  return std::strcmp(c.origin, "gomory") == 0 || std::strcmp(c.origin, "tmir") == 0 || std::strcmp(c.origin, "zerohalf") == 0;
+}
+
+}  // namespace
+
 std::vector<Cut> CutPool::select() {
   double good = -kInf;
+  if (opt_.dense_len > 0 && !cuts_.empty()) {
+    double max_eff = 0.0;
+    for (const Cut& c : cuts_) max_eff = std::max(max_eff, c.efficacy);
+    DenseDiag* diag = dense_diag();
+    std::unique_lock<std::mutex> lk;
+    if (diag) lk = std::unique_lock<std::mutex>(diag->mu);
+    const int dk = opt_.dense_root ? 1 : 0;
+    size_t w = 0;
+    for (size_t k = 0; k < cuts_.size(); ++k) {
+      Cut& c = cuts_[k];
+      const Index len = static_cast<Index>(c.idx.size());
+      DenseDiag::Row* dr = diag ? &diag->row(c.origin) : nullptr;
+      if (dr) ++dr->seen[dk];
+      if (len > opt_.dense_len && (!opt_.dense_gomory_only || tableau_cut(c))) {
+        const double f = std::sqrt(static_cast<double>(opt_.dense_len) / static_cast<double>(len));
+        if (dr) ++dr->lng[dk];
+        if (c.efficacy * f < opt_.dense_share * max_eff) {
+          if (dr) ++dr->dropped[dk], dr->dropped_len[dk] += len, dr->dropped_eff[dk] += c.efficacy / max_eff;
+          continue;
+        }
+        c.score *= f;
+        c.efficacy *= f;  // the hybrid score below is built from it
+      }
+      if (w != k) cuts_[w] = std::move(cuts_[k]);
+      ++w;
+    }
+    cuts_.resize(w);
+  }
   if (opt_.hybrid && !cuts_.empty()) {
     double max_eff = 0.0;
     for (const Cut& c : cuts_) max_eff = std::max(max_eff, c.efficacy);
@@ -376,8 +596,15 @@ std::vector<Cut> CutPool::select() {
   std::vector<std::vector<Occ>> col_occ(cuts_.empty() ? 0 : p_.num_cols());
   std::vector<double> dots;
   std::vector<int> touched;
+  sstats_ = SelectStats{};
+  sstats_.candidates = static_cast<int>(cuts_.size());
+  int seen = 0;
   for (Cut& c : cuts_) {
-    if (static_cast<int>(sel.size()) >= opt_.max_cuts) break;
+    if (static_cast<int>(sel.size()) >= opt_.max_cuts) {
+      sstats_.over_limit = sstats_.candidates - seen;
+      break;
+    }
+    ++seen;
     const double nc = norm2(c);
     for (size_t k = 0; k < c.idx.size(); ++k) {
       const double v = c.val[k];
@@ -395,7 +622,10 @@ std::vector<Cut> CutPool::select() {
       dots[s] = 0.0;
     }
     touched.clear();
-    if (!ok) continue;
+    if (!ok) {
+      ++sstats_.parallel;
+      continue;
+    }
     const int id = static_cast<int>(sel.size());
     for (size_t k = 0; k < c.idx.size(); ++k) col_occ[c.idx[k]].push_back({id, c.val[k]});
     sel.push_back(std::move(c));

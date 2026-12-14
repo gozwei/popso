@@ -1,0 +1,38 @@
+NAME
+ROWS
+ N  OBJ
+ E  link
+ L  qup
+ G  qlo
+ L  big
+ G  cover
+COLUMNS
+    z  OBJ  -1.2502947239367282e-07
+    z  link  -5.665956073159529
+    z  big  -1
+    MARKER0  'MARKER'  'INTORG'
+    v  OBJ  13.05915048721511
+    v  link  154619.5006676771
+    v  qup  -55796.56039613488
+    v  qlo  -55796.56039613488
+    b  OBJ  138.9554038728626
+    b  big  19198.60697355918
+    b  cover  1
+    w  OBJ  189.9575676537119
+    w  cover  1
+    MARKER1  'MARKER'  'INTEND'
+    q  link  10.469426400368782
+    q  qup  1
+    q  qlo  1
+RHS
+    RHS  link  -4400586084.279927
+    RHS  big  -776671396.9535091
+    RHS  cover  1
+BOUNDS
+ LO BND  z  776671407.9830843
+ UP BND  z  776801797.425297
+ BV BND  v
+ BV BND  b
+ BV BND  w
+ UP BND  q  55796.56039613488
+ENDATA

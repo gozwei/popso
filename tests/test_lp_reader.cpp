@@ -389,8 +389,11 @@ TEST(lp_reader_keywords_only_at_line_start) {
 }
 
 TEST(lp_reader_errors) {
-  CHECK(error_contains("min\n x + [ x ^ 2 ] / 2\nst\n x >= 1\nend\n", "<string>:2: quadratic terms"));
-  CHECK(error_contains("min\n x\nst\n c: x ^ 2 <= 1\nend\n", "quadratic terms"));
+  CHECK(error_contains("min\n x\nst\n c: b = 1 -> x + [ x ^ 2 ] <= 1\nbinary\n b\nend\n", "quadratic terms ('[ ]') are only allowed"));
+  CHECK(error_contains("min\n x\nst\n c: x ^ 2 <= 1\nend\n", "quadratic terms must be written inside '[ ]'"));
+  CHECK(error_contains("min\n x + [ x ^ 3 ] / 2\nst\n x >= 1\nend\n", "only squares"));
+  CHECK(error_contains("min\n x + [ x ^ 2 + y ] / 2\nst\n x >= 1\nend\n", "linear terms are not allowed inside"));
+  CHECK(error_contains("min\n x + [ x ^ 2\nst\n x >= 1\nend\n", "missing ']'"));
   CHECK(error_contains("min\n x\nst\n x[1] >= 1\nend\n", "brackets are not allowed"));
   CHECK(error_contains("min\n x\nst\n c: b <-> x >= 1\nend\n", "equivalence constraints"));
   CHECK(error_contains("min\n x\nst\n c: b = 2 -> x >= 1\nend\n", "the indicator value must be 0 or 1"));
@@ -400,7 +403,8 @@ TEST(lp_reader_errors) {
   CHECK(error_contains("min\n x\nst\n x >= 1\nlazy constraints\n x <= 2\nend\n", "lazy constraints are not supported yet"));
   CHECK(error_contains("min\n x\nst\n x >= 1\nuser cuts\n x <= 2\nend\n", "user cuts are not supported yet"));
   CHECK(error_contains("min\n x\nst\n x >= 1\ngeneral constraints\nend\n", "general constraints are not supported"));
-  CHECK(error_contains("minimize multi-objectives\n obj1: x\nst\n x >= 1\nend\n", "multiple objectives"));
+  // Several objectives are read (tests/test_multiobj.cpp); the section needs at least one named objective.
+  CHECK(error_contains("minimize multi-objectives\nst\n x >= 1\nend\n", "after 'multi-objectives'"));
   CHECK(error_contains("min\n x\nst\n x >= 1\nmax\n y\nend\n", "multiple objective sections"));
   CHECK(error_contains("min\n x\nst\n c1: x + y\n c2: x >= 1\nend\n", "<string>:5: expected '<=', '>=' or '=' in constraint 'c1'"));
   CHECK(error_contains("min\n x\nst\n c1: x + y >= z\nend\n", "<string>:4: expected a number for the right-hand side"));
@@ -408,7 +412,7 @@ TEST(lp_reader_errors) {
   CHECK(error_contains("min\n x\nst\n c1: 1 <= x + y >= 2\nend\n", "two '<=' or two '>='"));
   CHECK(error_contains("min\n x\nst\n c1: x >= 1\n c1: x <= 2\nend\n", "<string>:5: duplicate constraint name 'c1'"));
   CHECK(error_contains("min\n x y\nst\n x >= 1\nend\n", "<string>:2: expected '+' or '-' before 'y'"));
-  CHECK(error_contains("min\n x\nst\n c: x + 3 * y >= 1\nend\n", "unexpected character '*'"));
+  CHECK(error_contains("min\n x\nst\n c: x + 3 * y >= 1\nend\n", "unexpected '*'"));
   CHECK(error_contains("min\n x\nst\n x >= 1\nbounds\n x <= y\nend\n", "<string>:6: expected a number for the bound"));
   CHECK(error_contains("min\n x\nst\n x >= 1\nbounds\n x >= inf\nend\n", "lower bound +inf"));
   CHECK(error_contains("min\n x\nst\n x >= 1\nbounds\n 2 x <= 5\nend\n", "expected '<=', '>=' or '=' in bound"));
@@ -542,4 +546,22 @@ TEST(lp_reader_crosscheck_dir) {
   }
   std::printf("lp_reader_crosscheck_dir: compared %d LP files with their MPS originals\n", compared);
   CHECK(compared > 0);
+}
+
+// Quadratic terms in constraints: "[ ... ]" on the left side, monomials as written (no 1/2, a divisor applies), signs
+// included; a row with only quadratic terms.
+TEST(lp_quadratic_constraints) {
+  const Model m = read_lp_string(
+      "min\n x + y\nst\n c1: x + y + [ x^2 + 2 x * y + 3 y^2 ] <= 4\n c2: - [ x * y ] / 2 >= -1\n c3: [ y ^ 2 ] <= 9\nend\n");
+  REQUIRE(m.num_rows() == 3);
+  CHECK(m.has_quadratic_rows());
+  const std::vector<double> act = m.row_activity(std::vector<double>{1.0, 2.0});
+  CHECK_NEAR(act[0], 3.0 + 1.0 + 4.0 + 12.0, 1e-12);
+  CHECK_NEAR(act[1], -1.0, 1e-12);
+  CHECK_NEAR(act[2], 4.0, 1e-12);
+  // A ranged quadratic row (convexity is the solver's business).
+  const Model r = read_lp_string("min\n x\nst\n c: 0 <= x + [ x ^ 2 ] <= 1\nend\n");
+  REQUIRE(r.num_rows() == 1);
+  CHECK(r.row_lb[0] == 0.0 && r.row_ub[0] == 1.0);
+  CHECK_NEAR(r.row_activity(std::vector<double>{2.0})[0], 6.0, 1e-12);
 }

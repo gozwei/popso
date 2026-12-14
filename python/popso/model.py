@@ -4,8 +4,9 @@ import ctypes
 import math
 import numbers
 import os
+import threading
 
-from ._lib import lib
+from ._lib import INCUMBENT_CALLBACK, lib
 
 INF = float("inf")
 
@@ -21,6 +22,12 @@ SOS2 = 2
 MINIMIZE = 1
 MAXIMIZE = -1
 
+# Basis status (Result.var_basis / Result.constr_basis).
+BASIC = 0
+AT_LOWER = 1
+AT_UPPER = 2
+AT_ZERO = 3  # nonbasic free variable (or free constraint) at zero
+
 _VTYPES = {
     CONTINUOUS: CONTINUOUS, INTEGER: INTEGER, BINARY: BINARY, SEMICONTINUOUS: SEMICONTINUOUS,
     SEMIINTEGER: SEMIINTEGER,
@@ -32,8 +39,8 @@ _SENSES = {MINIMIZE: MINIMIZE, MAXIMIZE: MAXIMIZE, "min": MINIMIZE, "max": MAXIM
            "minimize": MINIMIZE, "maximize": MAXIMIZE}
 
 PARAMS = ("time_limit", "threads", "mip_gap", "mip_abs_gap", "seed", "deterministic", "verbosity",
-          "mem_limit", "node_limit", "presolve", "racing", "lp_method")
-_INT_PARAMS = {"threads", "seed", "verbosity", "mem_limit", "node_limit", "racing", "lp_method"}
+          "mem_limit", "node_limit", "presolve", "racing", "lp_method", "duals")
+_INT_PARAMS = {"threads", "seed", "verbosity", "mem_limit", "node_limit", "racing", "lp_method", "duals"}
 # lp_method also accepts these names.
 LP_METHODS = {"auto": 0, "simplex": 1, "barrier": 2}
 _BOOL_PARAMS = {"deterministic", "presolve"}
@@ -116,12 +123,19 @@ class LinExpr:
         return NotImplemented if r is NotImplemented else -r
 
     def __mul__(self, k):
+        if isinstance(k, (Var, LinExpr)):
+            return QuadExpr._product(self, LinExpr._of(k))
         if not isinstance(k, numbers.Real):
-            return NotImplemented  # only linear expressions
+            return NotImplemented
         k = float(k)
         return LinExpr({j: c * k for j, c in self.terms.items()}, self.constant * k, self._model)
 
     __rmul__ = __mul__
+
+    def __pow__(self, e):
+        if e != 2:
+            return NotImplemented  # only squares
+        return QuadExpr._product(self, self)
 
     def __truediv__(self, k):
         if not isinstance(k, numbers.Real):
@@ -170,6 +184,121 @@ class LinExpr:
         return " + ".join(parts)
 
 
+class QuadExpr:
+    """A quadratic expression: sum(coef * x_i * x_j) + a linear part. Built by multiplying variables or
+    linear expressions (x * y, x * x, x ** 2, (x + y) * (x - 2 * z)). As an objective it must be convex
+    (concave when maximizing); compared with <=, >= it gives a quadratic constraint, which must be
+    convex (x ** 2 + y ** 2 <= 4, not >=; == is not allowed)."""
+
+    __slots__ = ("quad", "linear")
+
+    def __init__(self, quad=None, linear=None):
+        self.quad = dict(quad) if quad else {}  # (i, j) with i >= j -> coefficient of x_i * x_j
+        self.linear = linear if linear is not None else LinExpr()
+
+    @staticmethod
+    def _product(a, b):
+        if a._model is not None and b._model is not None and a._model is not b._model:
+            raise ValueError("cannot combine variables of different models")
+        q = {}
+        for i, ci in a.terms.items():
+            for j, cj in b.terms.items():
+                key = (max(i, j), min(i, j))
+                q[key] = q.get(key, 0.0) + ci * cj
+        model = a._model or b._model
+        lin = LinExpr(None, a.constant * b.constant, model)
+        if a.constant != 0.0:
+            lin = lin + LinExpr({j: c * a.constant for j, c in b.terms.items()}, 0.0, model)
+        if b.constant != 0.0:
+            lin = lin + LinExpr({j: c * b.constant for j, c in a.terms.items()}, 0.0, model)
+        return QuadExpr(q, lin)
+
+    @property
+    def _model(self):
+        return self.linear._model
+
+    @property
+    def constant(self):
+        return self.linear.constant
+
+    def _combine(self, other, sign):
+        if isinstance(other, QuadExpr):
+            q = dict(self.quad)
+            for k, c in other.quad.items():
+                q[k] = q.get(k, 0.0) + sign * c
+            lin = self.linear._combine(other.linear, sign)
+            return QuadExpr(q, lin)
+        o = LinExpr._of(other)
+        if o is None:
+            return NotImplemented
+        return QuadExpr(self.quad, self.linear._combine(o, sign))
+
+    def __add__(self, other):
+        return self._combine(other, 1.0)
+
+    __radd__ = __add__
+
+    def __sub__(self, other):
+        return self._combine(other, -1.0)
+
+    def __rsub__(self, other):
+        r = self._combine(other, -1.0)
+        return NotImplemented if r is NotImplemented else -r
+
+    def __mul__(self, k):
+        if not isinstance(k, numbers.Real):
+            return NotImplemented  # degree 2 at most
+        k = float(k)
+        return QuadExpr({key: c * k for key, c in self.quad.items()}, self.linear * k)
+
+    __rmul__ = __mul__
+
+    def __truediv__(self, k):
+        if not isinstance(k, numbers.Real):
+            return NotImplemented
+        return self * (1.0 / float(k))
+
+    def __neg__(self):
+        return self * -1.0
+
+    def __pos__(self):
+        return self
+
+    def _relation(self, other, kind):
+        if isinstance(other, QuadExpr):
+            d = self - other
+        else:
+            o = LinExpr._of(other)
+            if o is None:
+                return NotImplemented
+            d = self - o  # d <= 0 or d >= 0
+        rhs = -d.constant
+        d = QuadExpr(d.quad, LinExpr(d.linear.terms, 0.0, d._model))
+        return Constraint(d, -INF, rhs) if kind == "le" else Constraint(d, rhs, INF)
+
+    def __le__(self, other):
+        return self._relation(other, "le")
+
+    def __ge__(self, other):
+        return self._relation(other, "ge")
+
+    def __eq__(self, other):
+        raise TypeError("a quadratic equality is not convex (use <= or >=)")
+
+    __hash__ = None
+
+    def value(self, result):
+        """Value of the expression at a solve result's solution."""
+        x = result.x
+        return self.linear.value(result) + sum(c * x[i] * x[j] for (i, j), c in self.quad.items())
+
+    def __repr__(self):
+        name = (lambda j: self._model.var(j).name) if self._model else (lambda j: "x%d" % j)
+        parts = ["%g*%s*%s" % (c, name(i), name(j)) if i != j else "%g*%s^2" % (c, name(i))
+                 for (i, j), c in self.quad.items()]
+        return " + ".join(parts + [repr(self.linear)])
+
+
 class Var:
     """A model variable (a handle: index + model). Supports arithmetic into LinExpr."""
 
@@ -204,6 +333,9 @@ class Var:
         return self._expr() * k
 
     __rmul__ = __mul__
+
+    def __pow__(self, e):
+        return self._expr() ** e
 
     def __truediv__(self, k):
         return self._expr() / k
@@ -365,10 +497,30 @@ class Result:
 
     status: "OPTIMAL", "INFEASIBLE", "TIME_LIMIT", ...; objective / x are None without a solution.
     Index it with a Var, a variable name or an index: result[x], result["x"], result[0].
+
+    duals (one per constraint) and reduced_costs (one per variable), else None: LPs and continuous
+    QPs solved to optimality; for a MILP with a solution and the parameter duals=2, the duals of an
+    optimal basis of the LP with the integer variables fixed at the solution (fixed_mip_duals is then
+    True). If the solve stopped early, the solution's continuous part need not be optimal for that
+    fixed LP: the duals then belong to the fixed LP's optimum and need not be complementary to the
+    returned continuous values (the solution itself is not changed). Duals whose recovery fails a
+    consistency check (their basis does not reproduce the solution's objective) or is interrupted
+    are dropped (None).
+    d = c + Q x - A^T y; when minimizing, a dual is >= 0 at an active lower and <= 0 at an active
+    upper bound (opposite signs when maximizing). result.dual(c) and result.reduced_cost(x) look
+    single values up. var_basis / constr_basis: the optimal basis of LP and fixed-MIP duals
+    (popso.BASIC, AT_LOWER, AT_UPPER, AT_ZERO per variable / constraint), else None.
+
+    objectives: the value of every objective at the solution (one entry for an ordinary model; with
+    Model.add_objective the first is `objective`), None without a solution. With several objectives
+    `bound` is finite only when the first objective alone has the highest priority, and no duals are
+    returned.
     """
 
-    def __init__(self, model, status, objective, bound, gap, nodes, lp_iterations, time, x):
+    def __init__(self, model, status, objective, bound, gap, nodes, lp_iterations, time, x, duals=None,
+                 reduced_costs=None, fixed_mip_duals=False, var_basis=None, constr_basis=None, objectives=None):
         self._model = model
+        self.objectives = objectives
         self.status = status
         self.objective = objective
         self.bound = bound
@@ -377,6 +529,11 @@ class Result:
         self.lp_iterations = lp_iterations
         self.time = time
         self.x = x
+        self.duals = duals
+        self.reduced_costs = reduced_costs
+        self.fixed_mip_duals = fixed_mip_duals
+        self.var_basis = var_basis
+        self.constr_basis = constr_basis
 
     @property
     def has_solution(self):
@@ -389,12 +546,28 @@ class Result:
     def __getitem__(self, key):
         if self.x is None:
             raise ValueError("no solution (status %s)" % self.status)
+        if isinstance(key, QuadExpr):
+            return key.value(self)
         if isinstance(key, (LinExpr, Var)):
             return LinExpr._of(key).value(self)
         return self.x[self._model._var_index(key)]
 
     def value(self, key):
         return self[key]
+
+    def dual(self, constr):
+        """Dual value of a constraint (a Constr or a row index)."""
+        if self.duals is None:
+            raise ValueError("no dual values (LPs and continuous QPs solved to optimality, MILPs with duals=2; "
+                             "status %s)" % self.status)
+        return self.duals[constr.index if isinstance(constr, Constr) else int(constr)]
+
+    def reduced_cost(self, key):
+        """Reduced cost of a variable (a Var, a name or an index)."""
+        if self.reduced_costs is None:
+            raise ValueError("no reduced costs (LPs and continuous QPs solved to optimality, MILPs with duals=2; "
+                             "status %s)" % self.status)
+        return self.reduced_costs[self._model._var_index(key)]
 
     def as_dict(self):
         """{variable name: value} (empty without a solution)."""
@@ -410,13 +583,16 @@ class Result:
 # ---------------------------------------------------------------- model
 
 class Model:
-    """An LP/MILP model: min/max c^T x + constant s.t. lb <= A x <= ub, bounds and integrality."""
+    """An LP/MILP/QP/MIQP model: min/max c^T x (+ 1/2 x^T Q x) + constant s.t. lb <= A x <= ub, bounds and
+    integrality."""
 
     def __init__(self, name=None):
         h = lib.popso_create()
         if not h:
             raise MemoryError("popso: cannot create a model")
         self._h = h
+        self._callback = None      # the ctypes callback object (kept alive while set)
+        self._callback_error = None  # exception raised by the incumbent callback during solve()
         self.params = Params(self)
         if name:
             self.name = name
@@ -569,13 +745,33 @@ class Model:
             if lb is not None or ub is not None:
                 raise ValueError("lb/ub cannot be combined with a comparison")
             lhs, lb, ub = lhs.expr, lhs.lb, lhs.ub
+        quad = None
+        if isinstance(lhs, QuadExpr):
+            if lhs._model is not None and lhs._model is not self:
+                raise ValueError("expression of another model")
+            quad, lhs = lhs.quad, lhs.linear
         idx, val, const = self._coeffs(lhs)
         lb = -INF if lb is None else float(lb) - const
         ub = INF if ub is None else float(ub) - const
         out = ctypes.c_int()
         n = len(idx)
         self._check(lib.popso_add_row(self._h, n, _iarray(idx), _darray(val), lb, ub, _enc(name), ctypes.byref(out)))
+        if quad:
+            terms = [(i, j, c) for (i, j), c in quad.items() if c != 0.0]
+            self._check(lib.popso_add_qrow_terms(self._h, out.value, len(terms), _iarray([t[0] for t in terms]),
+                                                 _iarray([t[1] for t in terms]), _darray([t[2] for t in terms])))
         return Constr(self, out.value)
+
+    def get_qrow_terms(self, row):
+        """A row's quadratic terms as a list of (i, j, coef) meaning coef * x_i * x_j, i >= j (empty for a
+        linear row); row is a Constr or a row index."""
+        r = row.index if isinstance(row, Constr) else int(row)
+        n = lib.popso_num_qrow_terms(self._h, r)
+        if n < 0:
+            raise IndexError("row %d out of range" % r)
+        a, b, v = (ctypes.c_int * n)(), (ctypes.c_int * n)(), (ctypes.c_double * n)()
+        self._check(lib.popso_get_qrow_terms(self._h, r, n, a, b, v))
+        return [(a[k], b[k], v[k]) for k in range(n)]
 
     def add_sos(self, vars, weights=None, type=SOS1, name=None):
         """Adds an SOS1 (at most one nonzero) or SOS2 (at most two nonzeros, adjacent in the order of the
@@ -605,15 +801,74 @@ class Model:
         return out.value
 
     def set_objective(self, expr, sense=None):
-        """Sets the objective (an expression, Var, number or {var: coef} dict) and optionally the sense."""
+        """Sets the objective (an expression, Var, number or {var: coef} dict) and optionally the sense.
+        A QuadExpr (x * y, x ** 2, ...) gives a quadratic objective, which must be convex when
+        minimizing (concave when maximizing); any other objective removes the quadratic part."""
+        rows, cols, qv = [], [], []
+        if isinstance(expr, QuadExpr):
+            if expr._model is not None and expr._model is not self:
+                raise ValueError("expression of another model")
+            for (i, j), c in expr.quad.items():
+                if c != 0.0:
+                    # c x_i x_j = 1/2 x'Qx with Q_ij = Q_ji = c, or Q_ii = 2c.
+                    rows.append(i)
+                    cols.append(j)
+                    qv.append(2.0 * c if i == j else c)
+            expr = expr.linear
         if isinstance(expr, numbers.Real):
             idx, val, const = [], [], float(expr)
         else:
             idx, val, const = self._coeffs(expr)
         self._check(lib.popso_set_objective(self._h, len(idx), _iarray(idx), _darray(val)))
         self._check(lib.popso_set_objective_constant(self._h, const))
+        self._check(lib.popso_set_q(self._h, len(qv), _iarray(rows), _iarray(cols), _darray(qv)))
         if sense is not None:
             self.sense = sense
+
+    def set_objective_attributes(self, priority=0, weight=1.0, abs_tol=1e-6, rel_tol=0.0):
+        """Priority, weight and tolerances of the model's (first) objective when further objectives are
+        added with add_objective; see there."""
+        self._check(lib.popso_set_objective_attributes(self._h, int(priority), float(weight), float(abs_tol),
+                                                       float(rel_tol)))
+
+    def add_objective(self, expr, priority=0, weight=1.0, abs_tol=1e-6, rel_tol=0.0, name=None):
+        """Adds a further linear objective (an expression, Var, number or {var: coef} dict) and returns its
+        index (1, 2, ...; the objective of set_objective is number 0).
+
+        All objectives are optimized in the model's sense (a negative weight turns one around), in stages
+        by descending priority. Objectives of one priority are blended: the stage optimizes the sum of
+        weight * objective. A later stage may make an earlier stage's value worse by at most
+        max(abs_tol, rel_tol * |value|), with the largest tolerances of that stage's objectives. The time
+        limit covers all stages. Result.objectives holds the value of every objective."""
+        if isinstance(expr, QuadExpr):
+            raise ValueError("further objectives must be linear")
+        if isinstance(expr, numbers.Real):
+            idx, val, const = [], [], float(expr)
+        else:
+            idx, val, const = self._coeffs(expr)
+        index = ctypes.c_int(-1)
+        self._check(lib.popso_add_objective(self._h, len(idx), _iarray(idx), _darray(val), const, int(priority),
+                                            float(weight), float(abs_tol), float(rel_tol), _enc(name),
+                                            ctypes.byref(index)))
+        return index.value
+
+    def clear_objectives(self):
+        """Removes the objectives added with add_objective (the first objective stays)."""
+        self._check(lib.popso_clear_objectives(self._h))
+
+    @property
+    def num_objectives(self):
+        return lib.popso_num_objectives(self._h)
+
+    def get_q(self):
+        """The objective's quadratic part as the lower triangle of Q (objective c'x + 1/2 x'Qx):
+        a list of (row, column, value) with row >= column."""
+        n = lib.popso_num_q_nonzeros(self._h)
+        if n < 0:
+            self._check(1)
+        r, c, v = (ctypes.c_int * n)(), (ctypes.c_int * n)(), (ctypes.c_double * n)()
+        self._check(lib.popso_get_q(self._h, n, r, c, v))
+        return [(r[k], c[k], v[k]) for k in range(n)]
 
     @property
     def sense(self):
@@ -670,13 +925,104 @@ class Model:
     # -- solving
     def solve(self, **params):
         """Solves the model and returns a Result. Keyword arguments set parameters first
-        (e.g. solve(time_limit=10, threads=2))."""
+        (e.g. solve(time_limit=10, threads=2)).
+
+        Ctrl-C (KeyboardInterrupt) during the solve stops it like interrupt(): solve() returns the
+        result with status "INTERRUPTED" and the best solution found so far. (Called from the main
+        thread, the native solve runs on a helper thread so that the main thread can receive the
+        signal.) An exception raised by the incumbent callback stops the solve and is re-raised here."""
         for k, v in params.items():
             if k not in PARAMS:
                 raise TypeError("unknown parameter %r" % k)
             self.set_param(k, v)
-        self._check(lib.popso_solve(self._h))
+        self._callback_error = None
+        # The native solve keeps calling the callback it started with: keep its ctypes object alive
+        # until the solve returns, even if the callback is replaced or removed meanwhile.
+        callback = self._callback  # noqa: F841
+        if threading.current_thread() is threading.main_thread():
+            code = self._solve_interruptible()
+        else:
+            code = lib.popso_solve(self._h)
+        err, self._callback_error = self._callback_error, None
+        if err is not None:
+            raise err
+        self._check(code)
         return self.result()
+
+    def _solve_interruptible(self):
+        box = []
+        done = threading.Event()
+
+        def run():
+            try:
+                box.append(lib.popso_solve(self._h))
+            finally:
+                done.set()
+
+        # Waiting on an Event (not Thread.join, whose state a KeyboardInterrupt can corrupt in
+        # some Python versions).
+        threading.Thread(target=run, name="popso-solve", daemon=True).start()
+        interrupted = False
+        try:
+            while True:
+                try:
+                    while not done.wait(0.1):
+                        if interrupted:
+                            # Repeated: a request sent before the native solve started is cleared by it.
+                            lib.popso_interrupt(self._h)
+                    break
+                except KeyboardInterrupt:
+                    interrupted = True
+                    lib.popso_interrupt(self._h)
+        finally:
+            # Any other exception escaping the wait: the native solve must not outlive this call
+            # (the model could be freed under it), so stop it and wait for the helper thread.
+            while not done.is_set():
+                try:
+                    lib.popso_interrupt(self._h)
+                    done.wait(0.1)
+                except KeyboardInterrupt:
+                    pass
+        return box[0]
+
+    def interrupt(self):
+        """Asks a solve() running in another thread to stop soon (status "INTERRUPTED", with the best
+        solution so far). With several objectives no later stage is solved; if none was left, the status
+        is the solve's own (such as "OPTIMAL"). Safe to call from any thread; no effect when no solve is
+        running."""
+        self._check(lib.popso_interrupt(self._h))
+
+    def set_incumbent_callback(self, fn):
+        """Calls fn(objective, bound, x) for each new best solution during solve(): its objective, the
+        best bound (both in the model's sense) and the values of all variables (a list indexed like
+        Var.index). Every solution handed out during the search is feasible within the tolerances. Each
+        call but the last has a strictly better objective than the one before; the last call is the
+        solution solve() returns, as it is, which can be slightly worse than an earlier one (or equally
+        good), because it has passed a final check and cleanup. With several objectives this holds for
+        each stage.
+
+        A true return value stops the solve; no further call is made then (with several objectives no
+        later stage is solved), so the returned solution can differ from the last one reported. The
+        status is "INTERRUPTED", or the solve's own (such as "OPTIMAL") if it was finished by then, as
+        on its final call. Calls come one at a time, possibly from solver threads; an exception stops
+        the solve and is re-raised by solve(). fn=None removes the callback. Not called for quadratic
+        objectives."""
+        if fn is None:
+            self._check(lib.popso_set_incumbent_callback(self._h, INCUMBENT_CALLBACK(), None))
+            self._callback = None
+            return
+
+        def trampoline(_data, objective, bound, xp, n):
+            try:
+                return 1 if fn(objective, bound, xp[:n]) else 0
+            except BaseException as e:  # noqa: B036 - re-raised by solve()
+                if self._callback_error is None:
+                    self._callback_error = e
+                return 1
+
+        cb = INCUMBENT_CALLBACK(trampoline)
+        self._check(lib.popso_set_incumbent_callback(self._h, cb, None))
+        self._callback = cb
 
     def result(self):
         """The result of the last solve."""
@@ -695,16 +1041,33 @@ class Model:
             self._check(f(h, ctypes.byref(ll)))
             return ll.value
 
-        x = objective = None
+        x = objective = objectives = None
         if lib.popso_has_solution(h):
             objective = get_d(lib.popso_get_objective)
             n = self.num_vars
             buf = (ctypes.c_double * n)()
             self._check(lib.popso_get_solution(h, buf, n))
             x = list(buf)
+            objectives = []
+            for k in range(self.num_objectives):
+                self._check(lib.popso_get_objective_value(h, k, ctypes.byref(d)))
+                objectives.append(d.value)
+        duals = reduced_costs = var_basis = constr_basis = None
+        has_duals = lib.popso_has_duals(h)
+        if has_duals:
+            rows, n = self.num_constrs, self.num_vars
+            ybuf, dbuf = (ctypes.c_double * max(rows, 1))(), (ctypes.c_double * max(n, 1))()
+            self._check(lib.popso_get_duals(h, ybuf, rows))
+            self._check(lib.popso_get_reduced_costs(h, dbuf, n))
+            duals, reduced_costs = list(ybuf)[:rows], list(dbuf)[:n]
+            if lib.popso_has_basis(h):
+                vb, rb = (ctypes.c_int * max(n, 1))(), (ctypes.c_int * max(rows, 1))()
+                self._check(lib.popso_get_basis(h, vb, rb))
+                var_basis, constr_basis = list(vb)[:n], list(rb)[:rows]
         return Result(self, _dec(lib.popso_status_string(status)), objective, get_d(lib.popso_get_bound),
                       get_d(lib.popso_get_gap), get_ll(lib.popso_get_node_count),
-                      get_ll(lib.popso_get_lp_iterations), get_d(lib.popso_get_solve_time), x)
+                      get_ll(lib.popso_get_lp_iterations), get_d(lib.popso_get_solve_time), x, duals,
+                      reduced_costs, has_duals == 2, var_basis, constr_basis, objectives)
 
     def write_solution(self, filename):
         self._check(lib.popso_write_solution(self._h, _enc(os.fspath(filename))))

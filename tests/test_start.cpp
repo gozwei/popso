@@ -3,10 +3,13 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/io/mps_reader.hpp"
+#include "milp/search/branch_and_bound.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/solver.hpp"
 #include "milp/solver/start.hpp"
@@ -136,4 +139,123 @@ TEST(start_is_incumbent_under_node_limit) {
   for (Index j = 0; j < m.num_cols(); j += 2) half[j] = ref.x[j];
   const SolveResult h = solve(m, p, half);
   if (h.has_solution) CHECK(m.violation(h.x).max() <= 1e-6);
+}
+
+TEST(start_rejected_cutoff_from_its_own_objective) {
+  // A restart hands the search the incumbent before it, crushed through the restart's presolve, and its
+  // objective (SearchOptions::start_objective). A dual reduction may remove that point: the crushed point
+  // is then rejected, and the cutoff must come from the start's objective, not from the crushed point's
+  // (here 1, below the optimum 3: nothing would be found, and the caller would return its old incumbent
+  // as optimal; neos-3083819-nubu on x86).
+  // min x + y  s.t.  x + y >= 3,  x, y integer in [0, 10]: optimum 3.
+  MipProblem p;
+  {
+    ModelBuilder b;
+    const Index x = b.add_col("x", 1, 0, 10, VarType::Integer);
+    const Index y = b.add_col("y", 1, 0, 10, VarType::Integer);
+    const Index r = b.add_row("r", 3, kInf);
+    b.add_coef(r, x, 1);
+    b.add_coef(r, y, 1);
+    REQUIRE(MipProblem::from_model(b.build(), &p));
+  }
+  SolverParams sp = quiet_params();
+  Logger log(0);
+  for (const bool with_objective : {true, false}) {
+    SearchOptions opts;
+    opts.check_resident = false;
+    opts.feasibility_jump = false;
+    opts.start = {1.0, 0.0};  // violates the row; its objective here is 1
+    if (with_objective) opts.start_objective = 5.0;  // the incumbent's own objective
+    Timer timer;
+    const MipResult r = branch_and_bound(p, sp, log, timer, opts);
+    if (with_objective) {
+      CHECK(r.status == Status::Optimal);
+      REQUIRE(r.has_solution);
+      CHECK_NEAR(r.objective, 3.0, 1e-9);
+    } else {
+      CHECK(!r.has_solution);  // the point's own objective as the cutoff: below the optimum
+    }
+  }
+}
+
+TEST(start_repaired_after_presolve) {
+  // A start that violates the (presolved) problem in one row: the repair keeps its integers outside that row (z, w)
+  // and completes the rest by a sub-MIP, which becomes the first incumbent ("start repair"), in both modes.
+  // min x + y + z + 2 w  s.t.  x + y >= 3,  z + w >= 1,  integers in [0, 10]: optimum 4 (z = 1, w = 0).
+  MipProblem p;
+  {
+    ModelBuilder b;
+    const Index x = b.add_col("x", 1, 0, 10, VarType::Integer);
+    const Index y = b.add_col("y", 1, 0, 10, VarType::Integer);
+    const Index z = b.add_col("z", 1, 0, 10, VarType::Integer);
+    const Index w = b.add_col("w", 2, 0, 10, VarType::Integer);
+    const Index r = b.add_row("r", 3, kInf);
+    b.add_coef(r, x, 1);
+    b.add_coef(r, y, 1);
+    const Index s = b.add_row("s", 1, kInf);
+    b.add_coef(s, z, 1);
+    b.add_coef(s, w, 1);
+    REQUIRE(MipProblem::from_model(b.build(), &p));
+  }
+  for (const bool det : {false, true}) {
+    SolverParams sp = quiet_params();
+    sp.deterministic = det;
+    Logger log(0);
+    SearchOptions opts;
+    opts.check_resident = false;
+    opts.feasibility_jump = false;
+    opts.start = {1.0, 0.0, 1.0, 0.0};  // violates r
+    opts.start_objective = 9.0;         // the user's start was feasible before presolve, at 9
+    std::vector<std::string> sources;
+    opts.on_trace = [&](double, const char* source, double) { sources.emplace_back(source); };
+    Timer timer;
+    const MipResult r = branch_and_bound(p, sp, log, timer, opts);
+    CHECK(r.status == Status::Optimal);
+    REQUIRE(r.has_solution);
+    CHECK_NEAR(r.objective, 4.0, 1e-9);
+    REQUIRE(!sources.empty());
+    CHECK(sources.front() == "start repair");
+  }
+}
+
+TEST(start_round_off_snapped_to_bound) {
+  // The round-off snap of incumbents (Search::verified_point, MILP_INC_SNAP, on by default): a continuous column
+  // within 1e-9 of the bound its cost prefers goes onto that bound when the point stays feasible. cbs-cta: an
+  // incumbent with the objective 1.1e-8 instead of 0, from columns 1e-11 away from 0 with costs up to 928.
+  // min x + 928 y  s.t.  x + y = 3,  x integer in [0, 10],  y in [0, 10]: optimum 3 at (3, 0). The start has
+  // y = 1e-11 (feasible within the tolerance; the equation keeps one_opt from moving y alone); it reaches
+  // verified_point unchanged through SearchOptions::start (no presolve), and the first incumbent must be the
+  // snapped point, with the objective exactly 3. With MILP_INC_SNAP=0 it is 3 + 9.28e-9.
+  MipProblem p;
+  {
+    ModelBuilder b;
+    const Index x = b.add_col("x", 1, 0, 10, VarType::Integer);
+    const Index y = b.add_col("y", 928, 0, 10);
+    const Index r = b.add_row("r", 3, 3);
+    b.add_coef(r, x, 1);
+    b.add_coef(r, y, 1);
+    REQUIRE(MipProblem::from_model(b.build(), &p));
+  }
+  for (const bool det : {false, true}) {
+    SolverParams sp = quiet_params();
+    sp.deterministic = det;
+    Logger log(0);
+    SearchOptions opts;
+    opts.check_resident = false;
+    opts.feasibility_jump = false;
+    opts.start = {3.0, 1e-11};
+    std::vector<std::pair<std::string, double>> found;
+    opts.on_trace = [&](double obj, const char* source, double) { found.emplace_back(source, obj); };
+    Timer timer;
+    const MipResult r = branch_and_bound(p, sp, log, timer, opts);
+    REQUIRE(!found.empty());
+    CHECK(found.front().first == "start");
+    CHECK(found.front().second == 3.0);
+    CHECK(r.status == Status::Optimal);
+    REQUIRE(r.has_solution);
+    REQUIRE(r.x.size() == 2);
+    CHECK(r.objective == 3.0);
+    CHECK(r.x[0] == 3.0);
+    CHECK(r.x[1] == 0.0);
+  }
 }

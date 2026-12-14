@@ -1,0 +1,87 @@
+name: release
+
+# Wheels (the popso command + the Python bindings) for PyPI, built by cibuildwheel. A published GitHub release
+# builds and uploads them (PyPI Trusted Publishing: no token; the PyPI project's publisher is this workflow with the
+# environment "pypi"); a manual run builds and tests them, and uploads them too when `publish` is set (for a release
+# whose tag holds an older copy of this workflow).
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Upload the wheels to PyPI"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    if: github.repository == 'gozwei/popso'
+    name: wheels ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest (Apple silicon) builds both macOS wheels; the Intel one is cross-compiled (the Intel runner
+        # images were retired: macos-13 jobs never started).
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pypa/cibuildwheel@v2.23.3
+        env:
+          # One py3-none-<platform> wheel per platform (ctypes, no CPython extension): build it once.
+          CIBW_BUILD: cp312-*
+          CIBW_SKIP: "*-musllinux_* *-win32 *_i686"
+          CIBW_ARCHS_LINUX: x86_64
+          # manylinux_2_28 (glibc 2.28+, gcc 14): manylinux2014's gcc 10 has no std::bit_cast (v0.14.0's wheel failed).
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_ARCHS_MACOS: arm64 x86_64
+          CIBW_TEST_SKIP: "*-macosx_x86_64"
+          CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=11.0
+          CIBW_TEST_COMMAND: >
+            popso --version &&
+            python -c "import popso; m = popso.Model('t'); x = m.add_var(ub=10, vtype=popso.INTEGER);
+            y = m.add_var(); m.add_constr(x + 2 * y <= 14); m.add_constr(3 * x - y >= 0);
+            m.set_objective(3 * x + 4 * y, sense=popso.MAXIMIZE); r = m.solve();
+            assert r.status == 'OPTIMAL' and abs(r.objective - 38) < 1e-6, (r.status, r.objective)"
+          # The Linux wheel carries the x86-64-v3 copies of the command and of the library (pyproject.toml, T-0557):
+          # its test checks that they are there, that each path (as installed, and MILP_X86_V3=0) runs the copy it
+          # should on this runner's processor, and that both solve the small model and one of the gate's identity
+          # models with the same counts.
+          CIBW_TEST_COMMAND_LINUX: >
+            popso --version &&
+            python {project}/tools/wheel_check.py --copy yes
+            --identity {project}/benchmarks/instances/cflp_medium_1.mps
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  sdist:
+    if: github.repository == 'gozwei/popso'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx run build --sdist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  publish:
+    if: github.repository == 'gozwei/popso' && (github.event_name == 'release' || inputs.publish)
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1

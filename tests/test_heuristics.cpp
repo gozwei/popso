@@ -2,6 +2,8 @@
 // mutation and propagating dives. Every reported point must be feasible; FJ
 // must be reproducible.
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <random>
 #include <string>
@@ -9,12 +11,17 @@
 #include "milp/core/model.hpp"
 #include "milp/heuristics/diving.hpp"
 #include "milp/heuristics/fj.hpp"
+#include "milp/heuristics/lattice.hpp"
+#include "milp/heuristics/lmip.hpp"
 #include "milp/heuristics/localsearch.hpp"
+#include "milp/heuristics/rounding.hpp"
 #include "milp/heuristics/submip.hpp"
+#include "milp/search/branch_and_bound.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
+using milp_test::ScopedEnv;
 
 namespace {
 
@@ -73,6 +80,58 @@ MipProblem mixed(unsigned seed) {
 }
 
 }  // namespace
+
+// ZI rounding shifts within row slacks where both lock directions are blocked for simple rounding:
+// 0.5 <= x1 + x2 <= 1.5, x in {0, 1}^2, LP point (0.25, 0.25).
+TEST(zi_rounding_uses_row_slack) {
+  ModelBuilder b;
+  b.add_col("x1", 1.0, 0, 1, VarType::Binary);
+  b.add_col("x2", 1.0, 0, 1, VarType::Binary);
+  const Index r = b.add_row("r", 0.5, 1.5);
+  b.add_coef(r, 0, 1.0);
+  b.add_coef(r, 1, 1.0);
+  const MipProblem p = make_problem(b.build());
+  const double x[2] = {0.25, 0.25};
+  std::vector<double> out;
+  CHECK(!SimpleRounding(p).run(x, out));
+  long long work = 0;
+  CHECK(ZiRounding(p).run(x, out, &work));
+  CHECK(out[0] + out[1] == 1.0);
+  CHECK(work > 0);
+  // An equation leaves no slack: (0.5, 0.5) on x1 + x2 = 1 stays fractional.
+  ModelBuilder e;
+  e.add_col("x1", 1.0, 0, 1, VarType::Binary);
+  e.add_col("x2", 1.0, 0, 1, VarType::Binary);
+  const Index q = e.add_row("q", 1.0, 1.0);
+  e.add_coef(q, 0, 1.0);
+  e.add_coef(q, 1, 1.0);
+  const MipProblem pe = make_problem(e.build());
+  const double y[2] = {0.5, 0.5};
+  CHECK(!ZiRounding(pe).run(y, out));
+}
+
+// Every point ZI rounding returns is feasible (random mixed problems, random LP-like points inside the
+// bounds: only the feasible ones count).
+TEST(zi_rounding_points_feasible) {
+  int found = 0;
+  for (unsigned seed = 1; seed <= 200; ++seed) {
+    const MipProblem p = mixed(seed);
+    std::mt19937 rng(seed * 7u);
+    std::vector<double> x(p.num_cols());
+    for (Index j = 0; j < p.num_cols(); ++j) {
+      const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+      x[j] = p.col_lb[j] + u * (p.col_ub[j] - p.col_lb[j]);
+    }
+    std::vector<double> out;
+    if (!ZiRounding(p).run(x.data(), out)) continue;
+    ++found;
+    CHECK(p.max_violation(out) <= 1e-6);
+    for (Index j = 0; j < p.num_cols(); ++j) {
+      if (p.is_int[j]) CHECK(out[j] == std::round(out[j]));
+    }
+  }
+  CHECK(found > 0);
+}
 
 TEST(fj_set_cover_feasible_and_improving) {
   for (unsigned seed = 1; seed <= 20; ++seed) {
@@ -216,6 +275,116 @@ TEST(mutation_neighbourhood) {
   CHECK(st.solves == 0);
 }
 
+TEST(graph_mutation_neighbourhood) {
+  MipProblem p = set_cover(17, 40, 30);
+  std::vector<double> inc(p.num_cols(), 1.0);
+  SubMipStats st;
+  SubMipLimits lim;
+  lim.node_limit = 1000;
+  lim.stats = &st;
+  std::uint64_t fp = 0;
+  lim.fingerprint = &fp;
+  std::vector<double> sol;
+  REQUIRE(graph_mutation(p, inc, 0.5, 7, p.objective(inc), lim, sol));
+  CHECK(p.max_violation(sol) <= 1e-6);
+  CHECK(p.objective(sol) < p.objective(inc));
+  CHECK(st.solves == 1);
+  CHECK(st.fixed == 15);
+  // The same neighbourhood again (same seed): skipped by its fingerprint, without a solve.
+  const std::vector<std::uint64_t> skip{fp};
+  SubMipStats st2;
+  lim.stats = &st2;
+  lim.skip = &skip;
+  CHECK(!graph_mutation(p, inc, 0.5, 7, p.objective(inc), lim, sol));
+  CHECK(st2.solves == 0);
+}
+
+TEST(proximity_search_improves_by_target) {
+  MipProblem p = set_cover(19, 40, 30);
+  std::vector<double> inc(p.num_cols(), 1.0);
+  SubMipLimits lim;
+  lim.node_limit = 1000;
+  lim.solution_limit = 1;
+  std::vector<double> sol;
+  const double target = p.objective(inc) - 5.0;
+  REQUIRE(proximity(p, inc, target, lim, sol));
+  CHECK(p.max_violation(sol) <= 1e-6);
+  CHECK(p.objective(sol) <= target + 1e-6);
+  // Facility location (12 binaries, continuous flows) from "all open, each customer at its cheapest
+  // facility": the point must improve by the step; its flows are polished to the LP optimum for its
+  // open facilities, so the objective is at most the one with the flows the sub-MIP chose.
+  std::mt19937 rng(23);
+  ModelBuilder b;
+  const int nf = 12, nc = 6;
+  std::vector<double> fixed_cost(nf), demand(nc), ship(nf * nc);
+  for (int i = 0; i < nf; ++i) b.add_col("y" + std::to_string(i), fixed_cost[i] = 20.0 + rng() % 30, 0, 1, VarType::Binary);
+  for (int i = 0; i < nf; ++i) {
+    for (int k = 0; k < nc; ++k) b.add_col("x" + std::to_string(i) + "_" + std::to_string(k), ship[i * nc + k] = 1.0 + rng() % 9, 0, kInf);
+  }
+  for (int k = 0; k < nc; ++k) {
+    demand[k] = 1.0 + rng() % 5;
+    const Index r = b.add_row("d" + std::to_string(k), demand[k], demand[k]);
+    for (int i = 0; i < nf; ++i) b.add_coef(r, nf + i * nc + k, 1.0);
+  }
+  for (int i = 0; i < nf; ++i) {
+    for (int k = 0; k < nc; ++k) {
+      const Index r = b.add_row("c" + std::to_string(i) + "_" + std::to_string(k), -kInf, 0.0);  // x_ik <= d_k y_i
+      b.add_coef(r, nf + i * nc + k, 1.0);
+      b.add_coef(r, i, -demand[k]);
+    }
+  }
+  MipProblem q = make_problem(b.build());
+  std::vector<double> start(q.num_cols(), 0.0);
+  for (int i = 0; i < nf; ++i) start[i] = 1.0;
+  for (int k = 0; k < nc; ++k) {
+    int best = 0;
+    for (int i = 1; i < nf; ++i) best = ship[i * nc + k] < ship[best * nc + k] ? i : best;
+    start[nf + best * nc + k] = demand[k];
+  }
+  REQUIRE(q.max_violation(start) <= 1e-9);
+  SubMipLimits pl;
+  pl.node_limit = 1000;
+  pl.solution_limit = 1;
+  std::vector<double> better;
+  const double t = q.objective(start) - 1.0;
+  REQUIRE(proximity(q, start, t, pl, better));
+  CHECK(q.max_violation(better) <= 1e-6);
+  CHECK(q.objective(better) <= t + 1e-6);
+  // Polished: every customer is served by its cheapest open facility.
+  double flows = 0.0;
+  for (int k = 0; k < nc; ++k) {
+    double c = kInf;
+    for (int i = 0; i < nf; ++i) {
+      if (better[i] > 0.5) c = std::min(c, ship[i * nc + k]);
+    }
+    flows += c * demand[k];
+  }
+  double open = 0.0;
+  for (int i = 0; i < nf; ++i) open += better[i] > 0.5 ? fixed_cost[i] : 0.0;
+  CHECK(std::abs(q.objective(better) - (open + flows)) <= 1e-6);
+}
+
+TEST(sub_mip_solution_limit) {
+  // Stops at its first incumbent: the point is feasible, and the sub-MIP did not finish, unless that
+  // incumbent already meets the root LP bound (the root-gap stop ends the search optimal there).
+  MipProblem p = set_cover(29, 60, 40);
+  SubMipStats st, full_st;
+  SubMipLimits lim;
+  lim.node_limit = 100000;
+  lim.solution_limit = 1;
+  lim.stats = &st;
+  std::vector<double> sol, opt;
+  REQUIRE(solve_sub_mip(p, p.col_lb, p.col_ub, kInf, lim, sol));
+  CHECK(p.max_violation(sol) <= 1e-6);
+  SubMipLimits full = lim;
+  full.solution_limit = 0;
+  full.stats = &full_st;
+  REQUIRE(solve_sub_mip(p, p.col_lb, p.col_ub, kInf, full, opt));
+  CHECK(full_st.exhausted);
+  CHECK(st.nodes <= full_st.nodes);
+  if (st.exhausted) CHECK(std::abs(p.objective(sol) - p.objective(opt)) <= 1e-6);
+}
+
 TEST(propagating_dive_feasible_and_restores_bounds) {
   int found = 0;
   for (unsigned seed = 1; seed <= 40; ++seed) {
@@ -313,4 +482,576 @@ TEST(crossover_fixes_agreeing_columns) {
   CHECK(!crossover(p, {&a}, kInf, lim, sol));
   CHECK(!crossover(p, {&a, &a}, kInf, lim, sol));
   CHECK(st2.solves == 0);
+}
+
+// Local-MIP style search (heuristics/lmip.hpp): every reported point is feasible, objectives
+// strictly decrease, the run is reproducible for a seed and budget.
+TEST(lmip_set_cover_feasible_and_improving) {
+  for (unsigned seed = 1; seed <= 20; ++seed) {
+    MipProblem p = set_cover(seed, 60, 40);
+    LocalMipLimits lim;
+    lim.effort = 2000000;
+    lim.seed = seed;
+    double last = kInf;
+    int sols = 0;
+    bool ok = local_mip(p, lim, [&](const std::vector<double>& x, double obj) {
+      CHECK(p.max_violation(x) <= 1e-6);
+      CHECK(obj < last);
+      CHECK_NEAR(obj, p.objective(x) - p.offset, 1e-9);
+      last = obj;
+      ++sols;
+    });
+    CHECK(ok);
+    CHECK(sols >= 1);
+  }
+}
+
+TEST(lmip_mixed_feasible) {
+  int found = 0;
+  for (unsigned seed = 1; seed <= 60; ++seed) {
+    MipProblem p = mixed(seed);
+    LocalMipLimits lim;
+    lim.effort = 1000000;
+    lim.seed = seed;
+    found += local_mip(p, lim, [&](const std::vector<double>& x, double obj) {
+      CHECK(p.max_violation(x) <= 1e-6);
+      CHECK_NEAR(obj, p.objective(x) - p.offset, 1e-6);
+    });
+  }
+  CHECK(found >= 40);
+}
+
+TEST(lmip_start_and_cutoff) {
+  // From a feasible start with its value as the cutoff, only strictly better points are reported.
+  for (unsigned seed = 1; seed <= 10; ++seed) {
+    MipProblem p = set_cover(seed, 40, 30);
+    std::vector<double> start(p.num_cols(), 1.0);
+    const double c0 = p.objective(start) - p.offset;
+    LocalMipLimits lim;
+    lim.effort = 1000000;
+    lim.seed = seed;
+    lim.start = &start;
+    lim.cutoff = c0;
+    bool any = local_mip(p, lim, [&](const std::vector<double>& x, double obj) {
+      CHECK(p.max_violation(x) <= 1e-6);
+      CHECK(obj < c0);
+    });
+    CHECK(any);  // all-ones is far from optimal
+  }
+}
+
+TEST(lmip_deterministic) {
+  for (unsigned s : {7u, 8u}) {
+    MipProblem p = s == 7 ? set_cover(s, 200, 120) : mixed(s);
+    auto run = [&](std::vector<double>& out) {
+      LocalMipLimits lim;
+      lim.effort = 3000000;
+      lim.seed = 3;
+      LocalMipStats st;
+      local_mip(p, lim, [&](const std::vector<double>& x, double obj) {
+        out.push_back(obj);
+        out.insert(out.end(), x.begin(), x.end());
+      }, &st);
+      out.push_back(static_cast<double>(st.steps));
+      out.push_back(static_cast<double>(st.effort));
+    };
+    std::vector<double> a, b;
+    run(a);
+    run(b);
+    CHECK(a == b);
+  }
+}
+
+TEST(lmip_infeasible_terminates) {
+  // x fixed at 0 makes x + y >= 2 unsatisfiable: the search must stop on its effort budget.
+  ModelBuilder b;
+  b.add_col("x", 1, 0, 0, VarType::Integer);
+  b.add_col("y", 1, 0, 1, VarType::Binary);
+  const Index r = b.add_row("r", 2, kInf);
+  b.add_coef(r, 0, 1);
+  b.add_coef(r, 1, 1);
+  MipProblem p = make_problem(b.build());
+  LocalMipLimits lim;
+  lim.effort = 100000;
+  CHECK(!local_mip(p, lim, [](const std::vector<double>&, double) {}));
+  // With random restarts on stalls it still ends on the effort budget.
+  lim.stall_effort = 1000;
+  lim.stall_restart = true;
+  LocalMipStats st;
+  CHECK(!local_mip(p, lim, [](const std::vector<double>&, double) {}, &st));
+  CHECK(st.restarts >= 2);
+  CHECK(st.effort >= lim.effort && st.effort < lim.effort + 100000);
+}
+
+TEST(lmip_stall_restart_mixed_feasible) {
+  // Short stalls with restarts: every point reported is still feasible.
+  int found = 0;
+  for (unsigned seed = 1; seed <= 30; ++seed) {
+    MipProblem p = mixed(seed);
+    LocalMipLimits lim;
+    lim.effort = 500000;
+    lim.stall_effort = 5000;
+    lim.stall_restart = true;
+    lim.seed = seed;
+    found += local_mip(p, lim, [&](const std::vector<double>& x, double) { CHECK(p.max_violation(x) <= 1e-6); });
+  }
+  CHECK(found >= 20);
+}
+
+namespace {
+
+// Lights out on an n x n grid (enlight): pressing a cell toggles it and its neighbours; every light
+// starts on and must end off (press sum over the neighbourhood = 1 + 2 y); minimize the presses. Its
+// LP accepts fixings that are infeasible together.
+MipProblem lights_out(int n) {
+  ModelBuilder b;
+  auto x = [n](int i, int j) { return static_cast<Index>(i * n + j); };
+  for (int k = 0; k < n * n; ++k) b.add_col("x" + std::to_string(k), 1.0, 0.0, 1.0, VarType::Binary);
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j < n; ++j) {
+      const Index y = b.add_col("y" + std::to_string(x(i, j)), 0.0, 0.0, 2.0, VarType::Integer);
+      const Index r = b.add_row("c" + std::to_string(x(i, j)), 1.0, 1.0);
+      b.add_coef(r, x(i, j), 1.0);
+      if (i > 0) b.add_coef(r, x(i - 1, j), 1.0);
+      if (i + 1 < n) b.add_coef(r, x(i + 1, j), 1.0);
+      if (j > 0) b.add_coef(r, x(i, j - 1), 1.0);
+      if (j + 1 < n) b.add_coef(r, x(i, j + 1), 1.0);
+      b.add_coef(r, y, -2.0);
+    }
+  }
+  return make_problem(b.build());
+}
+
+}  // namespace
+
+// The root-LP sub-MIP's stop rule (stop_blind): a first sub-MIP that is exhausted ends the call (one
+// sub-MIP); otherwise the same as without it; points found are feasible either way.
+TEST(lp_rens_stop_after_blind_first_attempt) {
+  int stopped = 0;
+  for (int n : {6, 7, 8, 9, 10}) {
+    MipProblem p = lights_out(n);
+    DualSimplex lp;
+    lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+    REQUIRE(lp.solve(LpOptions{}) == LpStatus::Optimal);
+    SubMipLimits lim;
+    lim.node_limit = 200;
+    lim.time_limit = 1e9;
+    lim.iteration_limit = 200000;
+    std::vector<double> sol, sol_plain;
+    LpRensStats st, plain;
+    const bool ok = lp_rens(p, lp, kInf, lim, sol, 0.7, 4, &st, true);
+    const bool ok_plain = lp_rens(p, lp, kInf, lim, sol_plain, 0.7, 4, &plain, false);
+    if (ok) CHECK(p.max_violation(sol) <= 1e-6);
+    if (ok_plain) CHECK(p.max_violation(sol_plain) <= 1e-6);
+    CHECK(!plain.stopped_blind);
+    if (st.stopped_blind) {
+      ++stopped;
+      CHECK(!ok);
+      CHECK_EQ(st.attempts, 1);
+      CHECK(plain.attempts >= 1);
+    } else {
+      CHECK(ok == ok_plain);  // the first attempt did not end exhausted: the same call
+      CHECK_EQ(st.attempts, plain.attempts);
+    }
+  }
+  CHECK(stopped >= 1);
+}
+
+TEST(lp_rens_feasible_and_deterministic) {
+  // The root-LP sub-MIP must only report feasible points below the cutoff, leave the root LP as it
+  // was, and (iteration limits only) return the same point on a rerun.
+  int found = 0;
+  for (unsigned seed = 1; seed <= 30; ++seed) {
+    MipProblem p = seed % 2 ? mixed(seed) : set_cover(seed, 60, 40);
+    DualSimplex lp;
+    lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+    if (lp.solve(LpOptions{}) != LpStatus::Optimal) continue;
+    const double obj0 = lp.objective();
+    SubMipLimits lim;
+    lim.node_limit = 200;
+    lim.time_limit = 1e9;
+    lim.iteration_limit = 200000;
+    SubMipStats ss;
+    lim.stats = &ss;
+    std::vector<double> sol, sol2;
+    LpRensStats st;
+    const bool ok = lp_rens(p, lp, kInf, lim, sol, 0.7, 4, &st);
+    CHECK(lp.objective() == obj0);
+    for (Index j = 0; j < p.num_cols(); ++j) CHECK(lp.col_lower(j) == p.col_lb[j] && lp.col_upper(j) == p.col_ub[j]);
+    if (!ok) continue;
+    ++found;
+    CHECK(p.max_violation(sol) <= 1e-6);
+    CHECK(st.attempts >= 1);
+    CHECK(ss.solves >= 1);
+    // A cutoff at the found value: anything returned must be strictly better.
+    const double cut = p.objective(sol);
+    if (lp_rens(p, lp, cut, lim, sol2, 0.7, 4)) CHECK(p.objective(sol2) < cut);
+    std::vector<double> again;
+    REQUIRE(lp_rens(p, lp, kInf, lim, again, 0.7, 4));
+    CHECK(again == sol);
+  }
+  CHECK(found >= 10);
+}
+
+// Dive outcome: a dive cut by its iteration budget reports limit_hit (and no point); a dive with room
+// either finds a point or ends infeasible / at the cutoff, never at its limit.
+TEST(dive_outcome_limit_hit) {
+  int limited = 0, finished = 0;
+  for (unsigned seed = 1; seed <= 40; ++seed) {
+    MipProblem p = mixed(seed);
+    DualSimplex lp;
+    lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+    if (lp.solve(LpOptions{}) != LpStatus::Optimal) continue;
+    SimpleRounding rounding(p);
+    for (long long budget : {1LL, 100000LL}) {
+      REQUIRE(lp.solve(LpOptions{}) == LpStatus::Optimal);
+      DiveLimits lim;
+      lim.iteration_budget = budget;
+      std::vector<double> sol;
+      long long its = 0;
+      DiveOutcome out;
+      const bool ok = dive(p, lp, DiveRule::Fractional, rounding, nullptr, lim, sol, &its, nullptr, &out);
+      CHECK(out.steps >= 0);
+      if (ok) {
+        CHECK(p.max_violation(sol) <= 1e-6);
+        CHECK(!out.limit_hit);
+      }
+      if (budget > 1) {
+        CHECK(!out.limit_hit);
+        finished += out.steps > 0;
+      } else if (out.limit_hit) {
+        CHECK(!ok);
+        ++limited;
+      }
+    }
+  }
+  CHECK(limited >= 5);
+  CHECK(finished >= 5);
+}
+
+// Tree dive budget (MILP_DIVE_ADAPT): 10% of the LP iterations without it; with it SCIP's success
+// rule (capped at the old share) and whole dives only.
+TEST(tree_dive_budget_rule) {
+  TreeDiveHistory h;
+  bool wait = true;
+  CHECK_EQ(tree_dive_budget(h, 100000, 0, false, 0.1, &wait), 11000);
+  CHECK(!wait);
+  CHECK_EQ(tree_dive_budget(h, 100000, 12000, false, 0.1), -1000);  // used up
+  CHECK_EQ(tree_dive_budget(h, 100000, 0, true, 0.1), 11000);        // no dives yet: the cap
+  for (int k = 0; k < 99; ++k) h.record(100, false, false);
+  CHECK_EQ(h.calls, 99);
+  CHECK_EQ(h.done, 99);
+  // 99 dives without a new incumbent: 5% x (1 + 10 / 100) = 5.5%.
+  CHECK_EQ(tree_dive_budget(h, 1000000, 0, true, 0.1, &wait), 1000 + 55000);
+  CHECK(!wait);
+  h.record(100, true, false);  // a new incumbent: 5% x (1 + 20 / 101)
+  CHECK_EQ(tree_dive_budget(h, 1000000, 0, true, 1.0), 1000 + static_cast<long long>(0.05 * (1.0 + 20.0 / 101.0) * 1e6));
+  // Whole dives: the budget must cover the mean of the finished dives (100 here) ...
+  CHECK_EQ(tree_dive_budget(h, 0, 950, true, 0.1, &wait), 0);
+  CHECK(wait);
+  CHECK_EQ(tree_dive_budget(h, 0, 900, true, 0.1, &wait), 100);
+  CHECK(!wait);
+  // ... and after a limit hit twice that dive's iterations, until a dive finishes again.
+  h.record(400, false, true);
+  CHECK_EQ(h.need, 800);
+  CHECK_EQ(tree_dive_budget(h, 0, 300, true, 0.1, &wait), 0);
+  CHECK(wait);
+  CHECK_EQ(tree_dive_budget(h, 0, 200, true, 0.1, &wait), 800);
+  h.record(500, false, false);
+  CHECK_EQ(h.need, 0);
+  CHECK_EQ(tree_dive_budget(h, 0, 900, true, 0.1, &wait), 0);  // budget 100, finished mean 103
+  CHECK(wait);
+}
+
+// Sub-MIP statistics: the iterations of the sub-MIPs' own dives and pumps are part of their LP iterations.
+TEST(sub_mip_heuristic_statistics) {
+  int solved = 0;
+  for (unsigned seed = 1; seed <= 12; ++seed) {
+    MipProblem p = seed % 2 ? mixed(seed) : set_cover(seed, 60, 40);
+    DualSimplex lp;
+    lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+    if (lp.solve(LpOptions{}) != LpStatus::Optimal) continue;
+    SubMipStats ss;
+    SubMipLimits lim;
+    lim.node_limit = 200;
+    lim.time_limit = 1e9;
+    lim.min_fixed_fraction = 0.0;
+    lim.stats = &ss;
+    std::vector<double> sol;
+    rens(p, lp.x(), kInf, lim, sol);
+    CHECK(ss.dive_iterations + ss.fp_iterations <= ss.lp_iterations);
+    CHECK(ss.fp_wins <= ss.fp_runs);
+    solved += ss.solves;
+  }
+  CHECK(solved >= 1);
+}
+
+// The near-parallel gadget (T-0578): s + (8 - 2^-30) p - 8 q = 3 + 7 * 2^-30, p, q in [-1e6, 1e6], s in [0, 10].
+// At integers, with delta = p - q: 8 delta - 2^-30 p + s = 3 + 7 * 2^-30, so p = 2^30 (8 delta + s - 3) - 7: in
+// bounds only at 8 delta + s = 3, the point (s, p, q) = (3, -7, -7). The detection finds the pair in the gadget's
+// row only; the step finds the point from an LP-like x far from it, with the folded row exact.
+TEST(lattice_pair_detection_and_step) {
+  const double d = std::ldexp(1.0, -30);
+  ModelBuilder b;
+  const Index s = b.add_col("s", 1, 0, 10, VarType::Integer);
+  const Index p = b.add_col("p", -1, -1e6, 1e6, VarType::Integer);
+  const Index q = b.add_col("q", 0, -1e6, 1e6, VarType::Integer);
+  const Index t = b.add_col("t", 0, 0, 10, VarType::Integer);
+  const Index u = b.add_col("u", 0, 0, 10, VarType::Integer);
+  const Index c = b.add_col("c", 0, 0, 10);
+  const Index e = b.add_row("e", 3 + 7 * d, 3 + 7 * d);
+  b.add_coef(e, s, 1.0), b.add_coef(e, p, 8 - d), b.add_coef(e, q, -8.0);
+  // Not scanned or skipped: an inequality, a row with a continuous column, a rest whose coefficients are not
+  // multiples of the smallest (1.5 of 1), a pair with |a_j| < 1. All hold at t = u = 0, c = 5 with the point.
+  const Index r1 = b.add_row("ineq", -kInf, 100);
+  b.add_coef(r1, t, 8 - d), b.add_coef(r1, u, -8.0);
+  const Index r2 = b.add_row("cont", 5, 5);
+  b.add_coef(r2, t, 8 - d), b.add_coef(r2, u, -8.0), b.add_coef(r2, c, 1.0);
+  const Index r3 = b.add_row("rest", -7.5, -7.5);
+  b.add_coef(r3, t, 8 - d), b.add_coef(r3, u, -8.0), b.add_coef(r3, s, 1.0), b.add_coef(r3, q, 1.5);
+  const Index r4 = b.add_row("small", 0.75, 0.75);
+  b.add_coef(r4, t, 0.5 - d / 4), b.add_coef(r4, u, -0.5), b.add_coef(r4, s, 0.25);
+  MipProblem mp = make_problem(b.build());
+
+  const LatticePairs lp = find_lattice_pairs(mp);
+  REQUIRE(lp.pairs.size() == 1u);
+  CHECK_EQ(lp.rows, 1);
+  CHECK_EQ(lp.eq_rows, 3);  // e, rest, small
+  const LatticePair& lpair = lp.pairs[0];
+  CHECK_EQ(lpair.row, e);
+  CHECK_EQ(lpair.j, p);
+  CHECK_EQ(lpair.k, q);
+  CHECK_EQ(lpair.sg, 1.0);
+  CHECK_EQ(lpair.d, -d);
+  CHECK_EQ(lpair.G, 1.0);
+
+  // An x as the LP's: the row holds, the pair far from the window (moving (p, q) by t changes the row by d t).
+  std::vector<double> x(mp.num_cols(), 0.0);
+  x[s] = 2.6, x[p] = 1000.3, x[q] = 1000.2, x[t] = 5, x[u] = 5;
+  SubMipLimits lim;
+  lim.node_limit = 200;
+  lim.time_limit = 1e9;
+  lim.min_fixed_fraction = 0.0;
+  lim.work_limit = 1000000000;
+  lim.deterministic = true;
+  for (int rep = 0; rep < 2; ++rep) {
+    std::vector<double> sol;
+    LatticeStats st;
+    REQUIRE(lattice_pair_step(mp, lp, x.data(), kInf, lim, 6, sol, &st));
+    CHECK_EQ(st.tried, 1);
+    CHECK_EQ(sol[s], 3.0);
+    CHECK_EQ(sol[p], -7.0);
+    CHECK_EQ(sol[q], -7.0);
+  }
+}
+
+// A search without its root cut loop (SearchOptions::root_cuts = false, sub-MIPs with MILP_SUB_CUTS) still
+// solves to the same optimum.
+TEST(search_without_root_cuts_keeps_optimum) {
+  int solved = 0;
+  for (unsigned seed = 1; seed <= 16; ++seed) {
+    MipProblem p = seed % 2 ? mixed(seed) : set_cover(seed, 60, 40);
+    SolverParams sp;
+    sp.threads = 1;
+    sp.verbosity = 0;
+    sp.mip_rel_gap = 0.0;
+    sp.mip_abs_gap = 1e-9;
+    Logger log(0);
+    double obj[2] = {kInf, kInf};
+    Status st[2] = {Status::Unknown, Status::Unknown};
+    for (int cuts = 0; cuts < 2; ++cuts) {
+      SearchOptions opts;
+      opts.sub_mip_heuristics = false;
+      opts.check_resident = false;
+      opts.root_cuts = cuts == 1;
+      Timer timer;
+      const MipResult r = branch_and_bound(p, sp, log, timer, opts);
+      st[cuts] = r.status;
+      obj[cuts] = r.objective;
+      if (r.has_solution) CHECK(p.max_violation(r.x) <= 1e-6);
+    }
+    CHECK(st[0] == st[1]);
+    if (st[0] == Status::Optimal && st[1] == Status::Optimal) {
+      CHECK(std::abs(obj[0] - obj[1]) <= 1e-6 * std::max(1.0, std::abs(obj[1])));
+      ++solved;
+    }
+  }
+  CHECK(solved >= 8);
+}
+
+// Nested presolve options (T-0289). Every switch that PresolveOptions::from_env() reads, at a value other than its
+// default, and the field it sets; `nested`: what sub_mip_presolve_options makes of it ("carried": the parent's value;
+// otherwise the override named in sub_mip_presolve_options).
+namespace {
+
+struct PresolveSwitch {
+  const char* name;
+  const char* value;
+  bool (*set)(const PresolveOptions&);  // the field has the switch's value
+  const char* nested;
+};
+
+const PresolveSwitch kPresolveSwitches[] = {
+    {"MILP_PROBING_EFFORT", "0.5", [](const PresolveOptions& o) { return o.probing_effort == 0.5; }, "scaled by 0.2"},
+    {"MILP_PROBING_PASSES", "1", [](const PresolveOptions& o) { return o.probing_passes == 1; }, "carried"},
+    {"MILP_PROBE_PAR", "2", [](const PresolveOptions& o) { return o.probing_batch == 2; }, "override: -1"},
+    {"MILP_GROUP_PROP", "0", [](const PresolveOptions& o) { return !o.group_prop; }, "carried"},
+    {"MILP_INT_DIV", "0", [](const PresolveOptions& o) { return !o.int_divisors; }, "carried"},
+    {"MILP_KEEP_MEMBERS", "0", [](const PresolveOptions& o) { return !o.keep_members; }, "carried"},
+    {"MILP_LIFT_LIVE", "0", [](const PresolveOptions& o) { return !o.lift_live; }, "carried"},
+    {"MILP_LIFT_CARRY", "0", [](const PresolveOptions& o) { return !o.lift_carry; }, "carried"},
+    {"MILP_LIFT_DYADIC", "1", [](const PresolveOptions& o) { return o.lift_dyadic; }, "carried"},
+    {"MILP_PROBE_EXACT_SLACK", "0", [](const PresolveOptions& o) { return o.probe_exact_slack == 0; }, "carried"},
+    {"MILP_UNIT_ROWS", "1", [](const PresolveOptions& o) { return o.unit_rows; }, "carried"},
+    {"MILP_DUALBD_ROWEPS", "0", [](const PresolveOptions& o) { return !o.dual_bound_row_eps; }, "carried"},
+    {"MILP_REDUNDANT_ABS", "1", [](const PresolveOptions& o) { return o.redundant_abs; }, "carried"},
+    {"MILP_IMPLIED_ABS", "1", [](const PresolveOptions& o) { return o.implied_abs; }, "carried"},
+    {"MILP_PRESOLVE_CARRY_GAIN", "0", [](const PresolveOptions& o) { return !o.carry_gain; }, "carried"},
+    {"MILP_PARALLEL_CROSS", "1", [](const PresolveOptions& o) { return o.parallel_cross; }, "carried"},
+    {"MILP_PARALLEL_CARRY", "0", [](const PresolveOptions& o) { return !o.parallel_carry; }, "carried"},
+    {"MILP_DOMCOL_RESUME", "1", [](const PresolveOptions& o) { return o.dominated_resume; }, "carried"},
+    {"MILP_AGG_PIVOT", "0", [](const PresolveOptions& o) { return !o.agg_pivot; }, "override: off"},
+    {"MILP_AGG_PIVOT_MAX", "50", [](const PresolveOptions& o) { return o.agg_pivot_max == 50.0; }, "carried"},
+    {"MILP_AGG_ROUND", "0", [](const PresolveOptions& o) { return !o.agg_round; }, "carried"},
+    {"MILP_SPARSIFY_TOL", "0", [](const PresolveOptions& o) { return !o.sparsify_tol; }, "carried"},
+    {"MILP_SPARSIFY_PARALLEL", "0", [](const PresolveOptions& o) { return !o.sparsify_parallel; }, "carried"},
+    {"MILP_SINGLETON_CARRY", "0", [](const PresolveOptions& o) { return !o.singleton_carry; }, "carried"},
+    {"MILP_GROUP_TOL", "0", [](const PresolveOptions& o) { return !o.group_tol; }, "carried"},
+    {"MILP_SIDE_EXACT", "1", [](const PresolveOptions& o) { return o.side_exact; }, "carried"},
+    {"MILP_FIX_SIDE_EXACT", "0", [](const PresolveOptions& o) { return !o.fix_side_exact; }, "carried"},
+    {"MILP_PROP_SIDE_CARRY", "1", [](const PresolveOptions& o) { return o.prop_side_carry; }, "carried"},
+    {"MILP_SIDE_RECORD", "0", [](const PresolveOptions& o) { return o.side_record == 0; }, "carried"},
+    {"MILP_IMPLINT_ROWDIST", "0", [](const PresolveOptions& o) { return !o.implied_int_row_dist; }, "carried"},
+    {"MILP_PROBE_CARRY", "0", [](const PresolveOptions& o) { return !o.probe_carry; }, "carried"},
+    {"MILP_PROBE_CARRY_ROUND", "0", [](const PresolveOptions& o) { return !o.probe_carry_round; }, "carried"},
+    {"MILP_FORCING_LOCKS", "0", [](const PresolveOptions& o) { return o.forcing_locks == 0; }, "carried"},
+    {"MILP_FORCING_LOCKS", "1", [](const PresolveOptions& o) { return o.forcing_locks == 1; }, "carried"},
+    {"MILP_FORCING_LOCKS", "2", [](const PresolveOptions& o) { return o.forcing_locks == 2; }, "carried"},
+    {"MILP_PRESOLVE_ON", "subst_bounded,probing_cliques",
+     [](const PresolveOptions& o) { return o.substitution_bounded && o.probing_cliques; }, "carried"},
+    {"MILP_PRESOLVE_OFF", "cost_cancel,forcing_price,subst_keep,implint_frac",
+     [](const PresolveOptions& o) { return !o.cost_cancel && !o.forcing_price && !o.subst_keep && !o.implied_int_frac; },
+     "carried"},
+    {"MILP_PRESOLVE_OFF", "all",
+     [](const PresolveOptions& o) {
+       return !o.bound_tightening && !o.coef_tightening && !o.parallel_rows && !o.dominated_cols && !o.dual_fixing &&
+              !o.aggregation && !o.substitution && !o.probing && !o.sparsify && !o.clique_merging && !o.implied_int &&
+              o.cost_cancel && o.forcing_price && o.subst_keep && o.implied_int_frac;
+     },
+     "carried"},
+};
+
+// No presolve switch set (whatever the environment of the test run).
+void clear_presolve_switches(ScopedEnv& env) {
+  for (const PresolveSwitch& s : kPresolveSwitches) env.set(s.name, nullptr);
+}
+
+// What sub_mip_presolve_options must give for `parent`: the parent with the overrides.
+PresolveOptions nested_expected(const PresolveOptions& parent) {
+  PresolveOptions o = parent;
+  o.probing_effort = 0.2 * parent.probing_effort;
+  o.threads = 1;
+  o.probing_batch = -1;
+  o.agg_pivot = false;
+  o.stop = nullptr;
+  o.time_limit = kInf;
+  return o;
+}
+
+// Binaries x, y, z with x + y >= 2 and y + z <= 0: infeasible, which presolve proves by its reductions (forcing
+// rows, bound tightening, parallel rows), not by the activity range of a single row. With `pad`, also `pad`
+// continuous columns in [0, 1] in one loose row, so that solve_sub_mip presolves the problem (at least 20000
+// nonzeros, MILP_SUBMIP_PRESOLVE_NNZ).
+MipProblem presolve_infeasible_problem(int pad) {
+  ModelBuilder b;
+  const Index x = b.add_col("x", 1, 0, 1, VarType::Binary), y = b.add_col("y", 1, 0, 1, VarType::Binary),
+              z = b.add_col("z", 1, 0, 1, VarType::Binary);
+  const Index r1 = b.add_row("r1", 2.0, kInf), r2 = b.add_row("r2", -kInf, 0.0);
+  b.add_coef(r1, x, 1.0), b.add_coef(r1, y, 1.0), b.add_coef(r2, y, 1.0), b.add_coef(r2, z, 1.0);
+  if (pad > 0) {
+    const Index r = b.add_row("pad", -kInf, 1e9);
+    for (int k = 0; k < pad; ++k) b.add_coef(r, b.add_col("w" + std::to_string(k), 0.0, 0, 1), 1.0);
+  }
+  return make_problem(b.build());
+}
+
+}  // namespace
+
+// With no switch set, from_env() is the default-constructed struct, field by field, and the nested presolve's
+// options are exactly those the sub-MIPs built before T-0289 (the defaults with a fifth of the probing effort and,
+// since T-0252, no threshold pivoting): the default program is unchanged.
+TEST(presolve_options_from_env_defaults) {
+  ScopedEnv env;
+  clear_presolve_switches(env);
+  CHECK(PresolveOptions::from_env() == PresolveOptions{});
+  PresolveOptions before;  // submip.cpp's construction before T-0289
+  before.probing_effort = 0.2;
+  before.agg_pivot = false;
+  CHECK(sub_mip_presolve_options(PresolveOptions::from_env()) == before);
+}
+
+// Each switch at its non-default value reaches the nested presolve's options, or is one of the overrides listed in
+// sub_mip_presolve_options; every other field is the parent's.
+TEST(sub_mip_presolve_options_carry_switches) {
+  for (const PresolveSwitch& s : kPresolveSwitches) {
+    ScopedEnv env;
+    clear_presolve_switches(env);
+    env.set(s.name, s.value);
+    const PresolveOptions parent = PresolveOptions::from_env();
+    if (!CHECK(s.set(parent) && !(parent == PresolveOptions{}))) std::printf("  %s=%s: from_env\n", s.name, s.value);
+    const PresolveOptions nested = sub_mip_presolve_options(parent);
+    if (!CHECK(nested == nested_expected(parent))) std::printf("  %s=%s: nested\n", s.name, s.value);
+    const std::string how = s.nested;
+    if (how == "carried") {
+      if (!CHECK(s.set(nested))) std::printf("  %s=%s: not carried\n", s.name, s.value);
+    } else if (how == "scaled by 0.2") {
+      CHECK(nested.probing_effort == 0.2 * 0.5);
+    }  // else an override, which nested_expected checked
+  }
+  // The overrides hold whatever the switch says (MILP_AGG_PIVOT=0's value is the override's own, so also the other
+  // way): threshold pivoting stays off and probing unbatched in nested presolves.
+  {
+    ScopedEnv env;
+    clear_presolve_switches(env);
+    env.set("MILP_AGG_PIVOT", "1");
+    env.set("MILP_PROBE_PAR", "2");
+    const PresolveOptions top = PresolveOptions::from_env();
+    CHECK(top.agg_pivot && top.probing_batch == 2);
+    const PresolveOptions nested = sub_mip_presolve_options(top);
+    CHECK(!nested.agg_pivot && nested.probing_batch == -1);
+  }
+  // A parent with the top level's threads, a stop flag and a time limit: the nested presolve has its own.
+  PresolveOptions parent;
+  std::atomic<bool> flag{false};
+  parent.threads = 8;
+  parent.stop = &flag;
+  parent.time_limit = 3.0;
+  parent.max_rounds = 7;
+  const PresolveOptions nested = sub_mip_presolve_options(parent);
+  CHECK(nested == nested_expected(parent));
+  CHECK(nested.threads == 1 && nested.stop == nullptr && nested.time_limit == kInf && nested.max_rounds == 7);
+}
+
+// The two nested presolves read the environment: MILP_PRESOLVE_OFF=all turns their reductions off as it turns off
+// the top level's (before T-0289 they ran with the struct's defaults whatever the switches said).
+TEST(sub_mip_presolve_switch_arrives) {
+  const MipProblem small = presolve_infeasible_problem(0);
+  const MipProblem large = presolve_infeasible_problem(20000);
+  REQUIRE(large.A.nnz() >= 20000);
+  for (const bool off : {false, true}) {
+    ScopedEnv env;
+    clear_presolve_switches(env);
+    if (off) env.set("MILP_PRESOLVE_OFF", "all");
+    // lp_rens' check of its fixings.
+    CHECK(sub_mip_presolve_infeasible(small, small.col_lb, small.col_ub) == !off);
+    // A sub-MIP's own presolve: the search proves the infeasibility instead when presolve's reductions are off.
+    SubMipStats st;
+    SubMipLimits lim;
+    lim.stats = &st;
+    lim.time_limit = 60.0;
+    std::vector<double> sol;
+    CHECK(!solve_sub_mip(large, large.col_lb, large.col_ub, kInf, lim, sol));
+    CHECK(st.solves == 1 && st.exhausted);
+    if (!CHECK(st.presolve_infeasible == (off ? 0 : 1))) std::printf("  off %d: %d\n", off, st.presolve_infeasible);
+  }
 }

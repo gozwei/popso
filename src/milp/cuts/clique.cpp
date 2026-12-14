@@ -23,30 +23,51 @@ class CliqueSeparator : public Separator {
  public:
   const char* name() const override { return "clique"; }
   void separate(const SepaContext& ctx, std::vector<Cut>& out) override;
+  long long work() const override { return work_; }
 
  private:
-  void build(const MipProblem& p, const SparseMatrix& R, Index m0);
+  long long work_ = 0;  // literals and graph entries scanned by the last call
+  void build(const MipProblem& p, const DualSimplex& lp, Index m0);
   bool built_ = false;
   std::vector<std::vector<Index>> cliques_;    // literal lists (2j: x_j, 2j+1: 1 - x_j)
   std::vector<std::vector<Index>> lit_cliques_;  // literal -> clique ids
+  // MILP_CUT_ROWTOL=64 (counting only): per clique, whether its weakest pair no longer conflicts with the row's
+  // capacity widened by kCutRowTol (an inexact row; as MILP_CUT_ROWTOL=1 would test it). A cut whose clique has a
+  // pair that conflicts only through such cliques carries d_c = |K| - 1 (the trivial bound), else 0.
+  std::vector<char> clique_weak_;
+  bool any_weak_ = false;
+  std::vector<int> carry_stamp_;
+  int carry_gen_ = 0;
+  double clique_carry(const std::vector<Index>& K, bool probed, const std::vector<Index>& cs,
+                      const std::vector<Index>& cl);
 };
 
 bool binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; }
 
-void CliqueSeparator::build(const MipProblem& p, const SparseMatrix& R, Index m0) {
+void CliqueSeparator::build(const MipProblem& p, const DualSimplex& lp, Index m0) {
+  const SparseMatrix& R = lp.scaled_row_matrix();  // entry * row_unscale(row): the model's coefficient, exactly
   built_ = true;
   lit_cliques_.assign(2 * static_cast<size_t>(p.num_cols()), {});
   std::vector<std::pair<double, Index>> items;
+  // MILP_CUT_ROWTOL (cut.hpp): integer points meet an inexact row only within kCutRowTol, so two literals of it
+  // conflict only when their weights exceed the capacity by more than that.
+  const bool rowtol = (cut_row_tol() & kRowTolClique) != 0;
+  const bool carry = cut_row_carry();
+  clique_weak_.clear();
+  any_weak_ = false;
   for (Index i = 0; i < m0; ++i) {
+    const double tol = rowtol && !cut_row_exact(p, lp, i) ? kCutRowTol : 0.0;
+    const double carry_t = carry && !cut_row_exact(p, lp, i) ? kCutRowTol : 0.0;
     for (double sign : {1.0, -1.0}) {
       const double side = sign > 0 ? p.row_ub[i] : -p.row_lb[i];
       if (!is_finite(side)) continue;
       double b = side;
       items.clear();
       bool ok = true;
+      const double us = lp.row_unscale(i);
       for (Index k = R.begin(i); k < R.end(i) && ok; ++k) {
         const Index j = R.index[k];
-        const double a = sign * R.value[k];
+        const double a = sign * (R.value[k] * us);
         if (binary(p, j)) {
           if (a > 0) {
             items.emplace_back(a, 2 * j);
@@ -62,7 +83,7 @@ void CliqueSeparator::build(const MipProblem& p, const SparseMatrix& R, Index m0
       }
       if (!ok || items.size() < 2) continue;
       std::sort(items.begin(), items.end(), [](const auto& u, const auto& v) { return u.first > v.first; });
-      const double eps = 1e-9 * std::max(1.0, std::abs(b));
+      const double eps = std::max(1e-9 * std::max(1.0, std::abs(b)), tol);
       size_t len = 1;
       while (len < items.size() && items[len - 1].first + items[len].first > b + eps) ++len;
       if (len < 2) continue;
@@ -71,13 +92,21 @@ void CliqueSeparator::build(const MipProblem& p, const SparseMatrix& R, Index m0
       const Index id = static_cast<Index>(cliques_.size());
       for (Index l : cl) lit_cliques_[l].push_back(id);
       cliques_.push_back(std::move(cl));
+      if (carry) {
+        // The weakest pair (the two lightest items) at the capacity b + T.
+        const double eps_t = std::max(1e-9 * std::max(1.0, std::abs(b)), carry_t);
+        const bool weak = carry_t > 0.0 && !(items[len - 2].first + items[len - 1].first > b + eps_t);
+        clique_weak_.push_back(weak ? 1 : 0);
+        any_weak_ = any_weak_ || weak;
+      }
     }
   }
 }
 
 void CliqueSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   const MipProblem& p = ctx.p;
-  if (!built_) build(p, ctx.lp.row_matrix(), ctx.num_problem_rows);
+  work_ = 0;
+  if (!built_) build(p, ctx.lp, ctx.num_problem_rows);
   const std::vector<Index>& cs = ctx.data.conflict_start;
   const std::vector<Index>& cl = ctx.data.conflict_lit;
   const bool probed = !cs.empty() && !cl.empty();
@@ -97,6 +126,7 @@ void CliqueSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
       if (has_edges(l) && value(l) > 1e-6) frac.push_back(l), is_frac[l] = 1;
     }
   }
+  work_ = 2 * static_cast<long long>(n);
   if (std::getenv("MILP_CLIQUE_DEBUG")) std::fprintf(stderr, "clique: %zu cliques, %zu candidate literals, frac %d\n", cliques_.size(), frac.size(), (int)any_fractional);
   if (!any_fractional) return;
   if (frac.size() < 2) return;
@@ -107,11 +137,13 @@ void CliqueSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     std::vector<Index>& nb = nbrs[u];
     if (!nb.empty()) return nb;
     for (Index c : lit_cliques_[u]) {
+      work_ += static_cast<long long>(cliques_[c].size());
       for (Index v : cliques_[c]) {
         if (v != u && is_frac[v] && mark[v] != u) mark[v] = u, nb.push_back(v);
       }
     }
     if (probed) {
+      work_ += cs[u + 1] - cs[u];
       for (Index k = cs[u]; k < cs[u + 1]; ++k) {
         const Index v = cl[k];
         if (is_frac[v] && mark[v] != u) mark[v] = u, nb.push_back(v);
@@ -182,6 +214,19 @@ void CliqueSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     }
   };
   int made = 0;
+  // kc[w]: members of the clique K being grown that w is adjacent to (valid where kc_gen[w] == gen). A
+  // candidate joins when it is adjacent to all of K; only the members' neighbour lists are scanned (testing
+  // each candidate against its own list cost qap10 ~1-2.5 s per round). MILP_CLIQUE_COUNT=0: that test.
+  static const bool count_adj = [] { const char* v = std::getenv("MILP_CLIQUE_COUNT"); return !(v && *v == '0'); }();
+  std::vector<int> kc(count_adj ? 2 * static_cast<size_t>(n) : 0, 0), kc_gen(kc.size(), 0);
+  int gen = 0;
+  auto bump = [&](Index x) {
+    work_ += static_cast<long long>(neighbours(x).size());
+    for (Index w : neighbours(x)) {
+      if (kc_gen[w] != gen) kc_gen[w] = gen, kc[w] = 0;
+      ++kc[w];
+    }
+  };
   // Greedy growth depends on the start, so seed it with every pair {u, v}
   // (u's strongest neighbours first) and keep the distinct violated cliques.
   for (Index u : frac) {
@@ -191,10 +236,23 @@ void CliqueSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     for (size_t s0 = 0; s0 < seeds && made < 200; ++s0) {
       std::vector<Index> K{u, nu[s0]};
       double sum = value(u) + value(nu[s0]);
+      if (count_adj) {
+        ++gen;
+        bump(u);
+        bump(nu[s0]);
+      }
       for (Index v : nu) {
         if (v == nu[s0]) continue;
         // v must be adjacent to every member of K.
+        if (count_adj) {
+          if (kc_gen[v] != gen || kc[v] != static_cast<int>(K.size())) continue;
+          K.push_back(v);
+          sum += value(v);
+          bump(v);
+          continue;
+        }
         const std::vector<Index>& nv = neighbours(v);
+        work_ += static_cast<long long>(nv.size() + K.size());
         for (Index w : nv) adj_stamp[w] = v;
         bool all = true;
         for (Index k : K) all = all && adj_stamp[k] == v;
@@ -210,6 +268,7 @@ void CliqueSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
       Cut c;
       c.origin = "clique";
       c.rhs = 1.0;
+      if (any_weak_) c.tol = clique_carry(K, probed, cs, cl);  // MILP_CUT_ROWTOL=64 (counting only)
       for (Index l : K) {
         c.idx.push_back(l / 2);
         if (l & 1) {
@@ -223,6 +282,33 @@ void CliqueSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
       ++made;
     }
   }
+  work_ += ext_work;
+}
+
+double CliqueSeparator::clique_carry(const std::vector<Index>& K, bool probed, const std::vector<Index>& cs,
+                                     const std::vector<Index>& cl) {
+  // Not counted in work_: the switch only counts.
+  bool touched = false;
+  for (Index l : K) {
+    for (Index c : lit_cliques_[l]) touched = touched || clique_weak_[c];
+  }
+  if (!touched) return 0.0;
+  carry_stamp_.resize(lit_cliques_.size(), 0);
+  for (size_t a = 0; a + 1 < K.size(); ++a) {
+    const Index u = K[a];
+    ++carry_gen_;
+    for (Index c : lit_cliques_[u]) {
+      if (clique_weak_[c]) continue;
+      for (Index v : cliques_[c]) carry_stamp_[v] = carry_gen_;
+    }
+    if (probed) {
+      for (Index k = cs[u]; k < cs[u + 1]; ++k) carry_stamp_[cl[k]] = carry_gen_;
+    }
+    for (size_t b = a + 1; b < K.size(); ++b) {
+      if (K[b] != u && carry_stamp_[K[b]] != carry_gen_) return static_cast<double>(K.size()) - 1.0;
+    }
+  }
+  return 0.0;
 }
 
 }  // namespace

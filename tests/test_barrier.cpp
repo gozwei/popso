@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -106,6 +107,16 @@ LpStatus barrier(const Lp& lp, double* obj, BarrierStats* stats) {
 
 bool close(double a, double b) { return std::abs(a - b) <= 1e-7 * (1.0 + std::abs(b)); }
 
+// Sets (value != nullptr) or removes an environment variable.
+void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+  _putenv_s(name, value ? value : "");
+#else
+  if (value) setenv(name, value, 1);
+  else unsetenv(name);
+#endif
+}
+
 }  // namespace
 
 TEST(ipm_small_lp) {
@@ -190,6 +201,37 @@ TEST(ipm_infeasible_and_unbounded) {
   }
 }
 
+// A factorization that fails at the starting point ends the method (NumericalError here; TimeLimit when the stop
+// flag or an interrupt made it fail). In a MIP's concurrent root the dual simplex's stop came during the normal
+// equations' product, before the Cholesky factor was allocated, and the starting point's solves read that factor:
+// SIGSEGV (eilA101-2, T-0117). MILP_DEBUG_IPM_FACTOR_FAIL=k fails the k-th factorization before it starts, as that
+// stop does; k = 2 is the first iteration's, which was handled already.
+TEST(ipm_failed_factorization_ends_the_method) {
+  Lp lp = make_lp(2, 2, {{1, 2}, {3, 1}}, {-1, -1}, {0, 0}, {kInf, kInf}, {-kInf, -kInf}, {4, 6});
+  // A diagonal Hessian: the QP barrier, still with the normal equations.
+  const SparseMatrix Q = SparseMatrix::from_triplets(2, 2, std::vector<Index>{0, 1}, std::vector<Index>{0, 1}, {1.0, 1.0});
+  for (const char* k : {"1", "2"}) {
+    for (int kkt : {1, 2}) {
+      for (const SparseMatrix* q : {static_cast<const SparseMatrix*>(nullptr), &Q}) {
+        IpmOptions o;
+        o.kkt = kkt;
+        set_env("MILP_DEBUG_IPM_FACTOR_FAIL", k);
+        const IpmResult r = ipm_solve(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru, o, q);
+        set_env("MILP_DEBUG_IPM_FACTOR_FAIL", nullptr);
+        CHECK(r.status == IpmStatus::NumericalError);
+        CHECK(r.iterations == 0);
+        CHECK(r.augmented == (kkt == 2));
+        REQUIRE(r.x.size() == 2);
+        for (double v : r.x) CHECK(std::isfinite(v));
+      }
+    }
+  }
+  // The knob is read per analysis: without it the same LP is solved.
+  IpmOptions o;
+  o.kkt = 1;
+  CHECK(ipm_solve(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru, o).status == IpmStatus::Optimal);
+}
+
 TEST(ipm_random_lps_match_simplex) {
   std::mt19937 rng(2024);
   int optimal = 0;
@@ -217,11 +259,11 @@ TEST(ipm_random_lps_match_simplex) {
   CHECK(optimal > 60);
 }
 
-TEST(crossover_basis_is_optimal_basis) {
-  // The crossover basis alone (before cleanup) must be a valid basis: m basic variables, and
-  // the simplex from it must agree with a cold solve.
-  std::mt19937 rng(77);
-  for (int t = 0; t < 30; ++t) {
+// The crossover basis alone (before cleanup) must be a valid basis: m basic variables, and the simplex
+// from it must agree with a cold solve.
+static void check_crossover_bases(unsigned seed, int cases) {
+  std::mt19937 rng(seed);
+  for (int t = 0; t < cases; ++t) {
     const Index m = 5 + static_cast<Index>(rng() % 30), n = 5 + static_cast<Index>(rng() % 40);
     Lp lp = random_lp(rng, m, n, 0.2);
     double ref;
@@ -244,6 +286,51 @@ TEST(crossover_basis_is_optimal_basis) {
     REQUIRE(s.solve(lo) == LpStatus::Optimal);
     CHECK(close(s.objective(), ref));
   }
+}
+
+TEST(crossover_basis_is_optimal_basis) { check_crossover_bases(77, 30); }
+
+// A crossover switch (T-0044): the bases stay valid and the barrier's objective matches the simplex's.
+static void check_crossover_switch() {
+  check_crossover_bases(77, 30);
+  check_crossover_bases(4401, 30);
+  std::mt19937 rng(4402);
+  int optimal = 0;
+  for (int t = 0; t < 60; ++t) {
+    const Index m = 1 + static_cast<Index>(rng() % 40), n = 1 + static_cast<Index>(rng() % 60);
+    Lp lp = random_lp(rng, m, n, 0.05 + 0.3 * (rng() % 100) / 100.0);
+    double ref;
+    if (simplex_solve(lp, &ref) != LpStatus::Optimal) continue;
+    ++optimal;
+    double obj;
+    BarrierStats bs;
+    CHECK(barrier(lp, &obj, &bs) == LpStatus::Optimal);
+    CHECK(close(obj, ref));
+  }
+  CHECK(optimal > 30);
+}
+
+TEST(crossover_carry_y_keeps_the_optimum) {
+  // MILP_XO_CARRY_Y=1: the second dual push continues from the first one's duals.
+  milp_test::ScopedEnv env("MILP_XO_CARRY_Y", "1");
+  check_crossover_switch();
+}
+
+TEST(crossover_drop_keeps_the_optimum) {
+  // MILP_XO_DROP=1: near-active variables go to their bound before the ranking (alone and with the carry).
+  milp_test::ScopedEnv env("MILP_XO_DROP", "1");
+  check_crossover_switch();
+  milp_test::ScopedEnv carry("MILP_XO_CARRY_Y", "1");
+  check_crossover_switch();
+}
+
+TEST(crossover_pivcheck_keeps_the_optimum) {
+  // MILP_XO_PIVCHECK=1: the dual push refuses pivots small against their column (alone and with the others).
+  milp_test::ScopedEnv env("MILP_XO_PIVCHECK", "1");
+  check_crossover_switch();
+  milp_test::ScopedEnv carry("MILP_XO_CARRY_Y", "1");
+  milp_test::ScopedEnv drop("MILP_XO_DROP", "1");
+  check_crossover_switch();
 }
 
 TEST(barrier_lp_method_on_benchmark_lps) {

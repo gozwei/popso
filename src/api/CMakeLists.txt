@@ -6,6 +6,12 @@ target_include_directories(popso_shared PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(popso_shared PRIVATE milp_lib)
 target_compile_definitions(popso_shared PRIVATE POPSO_BUILDING_LIBRARY POPSO_VERSION="${PROJECT_VERSION}")
 target_compile_options(popso_shared PRIVATE ${MILP_WARNINGS})
+if(MSVC)
+  # The C API translates C++ exceptions into error codes inside its extern "C" functions. MSVC's
+  # default /EHsc assumes extern "C" functions never throw, which can turn such a throw into a
+  # fast-fail abort (0xc0000409); /EHc- keeps /EHs only.
+  target_compile_options(popso_shared PRIVATE /EHc-)
+endif()
 # libpopso.so / libpopso.dylib / popso.dll next to the popso executable; only the C API is exported.
 set_target_properties(popso_shared PROPERTIES
   OUTPUT_NAME popso
@@ -19,6 +25,39 @@ if(POPSO_SANITIZE AND NOT MSVC)
   # On Linux a shared library does not carry the sanitizer runtimes, the executable loading it
   # must: its consumers link with the same flags.
   target_link_options(popso_shared INTERFACE -fsanitize=address,undefined)
+endif()
+
+if(SKBUILD)
+  # Python wheel (pyproject.toml, scikit-build-core): the library inside the popso package, where _lib.py looks first.
+  install(TARGETS popso_shared RUNTIME DESTINATION popso LIBRARY DESTINATION popso)
+else()
+  install(TARGETS popso_shared
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  install(FILES ${CMAKE_SOURCE_DIR}/include/popso.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+endif()
+
+if(POPSO_X86_V3_BUILD)
+  # The library's x86-64-v3 copy (POPSO_X86_V3, the top-level CMakeLists.txt) as glibc-hwcaps/x86-64-v3/libpopso.so
+  # beside it: glibc 2.33 and later load it in its place on a v3 processor when they look the library up by its name
+  # (a program linked with it, dlopen of a bare name), and the Python package's _lib.py looks there first on one.
+  add_library(popso_shared_x86_64_v3 SHARED ${CMAKE_CURRENT_SOURCE_DIR}/popso_c.cpp)
+  target_include_directories(popso_shared_x86_64_v3 PUBLIC ${CMAKE_SOURCE_DIR}/include)
+  target_link_libraries(popso_shared_x86_64_v3 PRIVATE milp_lib_x86_64_v3)
+  target_compile_definitions(popso_shared_x86_64_v3 PRIVATE POPSO_BUILDING_LIBRARY POPSO_VERSION="${PROJECT_VERSION}")
+  target_compile_options(popso_shared_x86_64_v3 PRIVATE ${MILP_WARNINGS})
+  set_target_properties(popso_shared_x86_64_v3 PROPERTIES
+    OUTPUT_NAME popso
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/glibc-hwcaps/x86-64-v3)
+  add_dependencies(popso_shared popso_shared_x86_64_v3)
+  if(SKBUILD)
+    install(TARGETS popso_shared_x86_64_v3 LIBRARY DESTINATION popso/glibc-hwcaps/x86-64-v3)
+  else()
+    install(TARGETS popso_shared_x86_64_v3 LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/glibc-hwcaps/x86-64-v3)
+  endif()
 endif()
 
 if(POPSO_BUILD_TESTS)

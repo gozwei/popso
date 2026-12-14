@@ -7,6 +7,8 @@
 #include <random>
 #include <utility>
 
+#include "milp/core/interrupt.hpp"
+
 namespace milp {
 
 namespace {
@@ -61,7 +63,7 @@ class Fj {
   }
 
   bool run(const std::function<void(const std::vector<double>&, double)>& on_solution, FjStats* stats) {
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = clock_now();
     x_.resize(n_);
     for (Index j = 0; j < n_; ++j) x_[j] = clamp_var(j, 0.0);
     init_state();
@@ -72,13 +74,17 @@ class Fj {
     long long progress_effort = 0;  // effort at the last new solution / fewest violated rows
     while (effort_ < lim_.effort) {
       if ((++step & 1023) == 0) {
-        if (lim_.stop && lim_.stop->load(std::memory_order_relaxed)) break;
+        if ((lim_.stop && lim_.stop->load(std::memory_order_relaxed)) || interrupted()) break;
+        if (pending_ && effort_ - last_report_ >= lim_.report_effort) report(on_solution);
         if (lim_.checkpoint && !lim_.checkpoint(effort_)) break;
-        const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const double el = std::chrono::duration<double>(clock_now() - t0).count();
         if (el > lim_.time_limit) break;
       }
       if (effort_ - progress_effort > lim_.stall_effort) break;
       if (viol_.empty()) {
+        // Each point is published (an incumbent check of the whole model), so the time limit is checked per point
+        // too: savsched1's 496 improving points ran 6 s past the deadline between the step checks above.
+        if (interrupted() || std::chrono::duration<double>(clock_now() - t0).count() > lim_.time_limit) break;
         if (!found_point(on_solution)) break;
         progress_effort = effort_;
         best_nviol = viol_.size();
@@ -127,11 +133,13 @@ class Fj {
         w_[r] += 1.0;
       }
     }
+    if (pending_) report(on_solution);
     if (stats) {
       stats->effort = effort_;
       stats->moves = moves_;
       stats->restarts = restarts_;
       stats->solutions = solutions_;
+      stats->first_effort = first_effort_;
       stats->min_violated = solutions_ > 0 ? 0 : min_viol_;
     }
     return solutions_ > 0;
@@ -240,6 +248,12 @@ class Fj {
     effort_ += cstart_[j + 1] - cstart_[j];
   }
 
+  void report(const std::function<void(const std::vector<double>&, double)>& on_solution) {
+    on_solution(best_x_, best_obj_);
+    pending_ = false;
+    last_report_ = effort_;
+  }
+
   // All rows satisfied: report the point, then tighten the objective row.
   bool found_point(const std::function<void(const std::vector<double>&, double)>& on_solution) {
     // Recompute activities to remove drift before trusting the point.
@@ -254,8 +268,9 @@ class Fj {
     if (obj < best_obj_) {
       best_obj_ = obj;
       best_x_ = x_;
-      ++solutions_;
-      on_solution(x_, obj);
+      if (solutions_++ == 0) first_effort_ = effort_;
+      pending_ = true;
+      if (lim_.report_effort <= 0 || last_report_ < 0 || effort_ - last_report_ >= lim_.report_effort) report(on_solution);
     }
     if (!has_cost_) return false;
     const double delta = obj_integral_ ? 1.0 : std::max(1e-6, 1e-4 * std::abs(obj));
@@ -290,9 +305,11 @@ class Fj {
   std::vector<Index> pos_, viol_;
   std::vector<std::pair<double, double>> ev_;
   std::vector<double> best_x_;
+  long long last_report_ = -1;  // effort at the last report (FjLimits::report_effort)
+  bool pending_ = false;        // a better point than the last reported one
   double best_obj_ = kInf;
   bool obj_integral_ = false, has_cost_ = false;
-  long long effort_ = 0, moves_ = 0, restarts_ = 0, min_viol_ = 1LL << 60;
+  long long effort_ = 0, moves_ = 0, restarts_ = 0, min_viol_ = 1LL << 60, first_effort_ = -1;
   int solutions_ = 0;
 };
 

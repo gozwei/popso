@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <iterator>
 #include <unordered_map>
 #include <utility>
@@ -11,6 +12,7 @@ namespace milp {
 namespace {
 
 bool binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; }
+bool fixed_zero(const MipProblem& p, Index j) { return p.col_lb[j] == 0.0 && p.col_ub[j] == 0.0; }
 
 uint64_t edge_key(Index a, Index b) {
   if (a > b) std::swap(a, b);
@@ -110,7 +112,8 @@ Index merge_cliques(MipProblem& p, Index max_new_rows) {
 
 namespace milp {
 
-CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit) {
+CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit,
+                                       const std::vector<std::pair<Index, Index>>* edges) {
   CliqueExtension res;
   CliqueExtendStats& st = res.stats;
   const Index n = p.num_cols(), m = p.num_rows();
@@ -124,9 +127,16 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
     const Index rb = R.begin(i), re = R.end(i);
     if (re - rb < 2) continue;
     work += re - rb;
+    // Columns fixed at 0 do not count (probing fixes them before the rows are cleaned up: a packing row
+    // left with a single free member is still extended into a clique).
     bool unit = p.row_ub[i] == 1.0;
-    for (Index k = rb; k < re && unit; ++k) unit = R.value[k] == 1.0 && binary(p, R.index[k]);
-    if (unit) kind[i] = p.row_lb[i] >= 1.0 ? 2 : (p.row_lb[i] <= 0.0 ? 1 : 0);
+    Index free = 0;
+    for (Index k = rb; k < re && unit; ++k) {
+      if (fixed_zero(p, R.index[k])) continue;
+      unit = R.value[k] == 1.0 && binary(p, R.index[k]);
+      ++free;
+    }
+    if (unit && free > 0) kind[i] = p.row_lb[i] >= 1.0 ? 2 : (p.row_lb[i] <= 0.0 ? 1 : 0);
     for (int side = 0; side < 2; ++side) {
       const double s = side == 0 ? 1.0 : -1.0;
       const double b = side == 0 ? p.row_ub[i] : -p.row_lb[i];
@@ -157,6 +167,15 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
       work += static_cast<long long>(pos.size()) * 4;
     }
   }
+  if (edges) {
+    for (const auto& [u, v] : *edges) {
+      if (u == v || !binary(p, u) || !binary(p, v)) continue;
+      cidx.push_back(std::min(u, v));
+      cidx.push_back(std::max(u, v));
+      cstart.push_back(static_cast<Index>(cidx.size()));
+    }
+    work += static_cast<long long>(edges->size());
+  }
   const Index nq = static_cast<Index>(cstart.size()) - 1;
   st.cliques = nq;
   if (nq == 0) return res;
@@ -181,30 +200,41 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
     }
     return false;
   };
-  // Neighbourhood size of j (entries visited when enumerating its neighbours).
-  auto nbsize = [&](Index j) {
-    long long s = 0;
-    for (Index k = qstart[j]; k < qstart[j + 1]; ++k) s += cstart[qidx[k] + 1] - cstart[qidx[k]];
-    return s;
-  };
+  // Neighbourhood size of j (entries visited when enumerating its neighbours), once per column: summed per
+  // row it was sum_j deg(j)^2 uncounted steps (square47, 2294 rows of ~3700 binaries in ~240 rows each: 2e9).
+  std::vector<long long> nb(n, 0);
+  for (Index q = 0; q < nq; ++q) {
+    const long long len = cstart[q + 1] - cstart[q];
+    for (Index k = cstart[q]; k < cstart[q + 1]; ++k) nb[cidx[k]] += len;
+  }
 
   std::vector<Index> stamp(n, -1), last(n, -1), cnt(n, 0);
   std::vector<std::vector<Index>> ext(m);  // extension of packing row i
   std::vector<Index> cand, members;
-  for (Index i = 0; i < m && work < work_limit; ++i) {
+  Index skipped = 0;
+  for (Index i = 0; i < m; ++i) {
     if (!kind[i]) continue;
+    if (work >= work_limit) {
+      ++skipped;
+      continue;
+    }
     members.clear();
-    for (Index k = R.begin(i); k < R.end(i); ++k) members.push_back(R.index[k]);
+    for (Index k = R.begin(i); k < R.end(i); ++k) {
+      if (!fixed_zero(p, R.index[k])) members.push_back(R.index[k]);
+    }
     long long cost = 0;
     Index k0 = members[0];
     long long best = -1;
     for (Index j : members) {
-      const long long s = nbsize(j);
+      const long long s = nb[j];
       cost += s;
       if (best < 0 || s < best) best = s, k0 = j;
     }
-    if (work + cost > work_limit) continue;
-    work += cost;
+    if (work + cost > work_limit) {
+      ++skipped;
+      continue;
+    }
+    work += cost;  // the full count's cost, also when the row ends early below: the budget binds as it always did
     // Candidates: neighbours of k0 outside the row; count how many members each one is adjacent to.
     for (Index j : members) stamp[j] = -2 - i;  // members are excluded
     cand.clear();
@@ -220,17 +250,33 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
       }
     }
     if (cand.empty()) continue;
+    // A candidate must be adjacent to every member: cheapest members first, and the row is done as soon as no
+    // candidate is adjacent to all the members seen (the count over all members cost the sum of their
+    // neighbourhoods per row whatever the outcome: square47 used its whole budget on the first rows and found
+    // nothing). The surviving set does not depend on the order, and the work charged is the full count's, so
+    // results are the same as without the early end.
+    std::sort(members.begin(), members.end(), [&](Index a, Index b) { return nb[a] < nb[b] || (nb[a] == nb[b] && a < b); });
+    Index seen = 0;
+    bool alive = true;
     for (Index j : members) {
+      Index hits = 0;
       for (Index k = qstart[j]; k < qstart[j + 1]; ++k) {
         const Index q = qidx[k];
         for (Index t = cstart[q]; t < cstart[q + 1]; ++t) {
           const Index w = cidx[t];
           if (stamp[w] != i || last[w] == j) continue;
           last[w] = j;
+          hits += cnt[w] == seen;
           ++cnt[w];
         }
       }
+      ++seen;
+      if (hits == 0) {
+        alive = false;
+        break;
+      }
     }
+    if (!alive) continue;
     const Index need = static_cast<Index>(members.size());
     cand.erase(std::remove_if(cand.begin(), cand.end(), [&](Index w) { return cnt[w] != need; }), cand.end());
     if (cand.empty()) continue;
@@ -317,6 +363,7 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
     for (Index j : s) kept_of[j].push_back(i);
   }
   st.work = work;
+  st.skipped = skipped;
   for (Index i = 0; i < m; ++i) {
     if (removed[i]) {
       res.removed.push_back(i);

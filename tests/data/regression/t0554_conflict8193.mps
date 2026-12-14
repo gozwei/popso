@@ -1,0 +1,44 @@
+NAME
+ROWS
+ N  OBJ
+ E  def
+ L  kn0
+ E  guard0
+COLUMNS
+    MARKER0  'MARKER'  'INTORG'
+    y0  OBJ  -9
+    y0  kn0  7
+    y0  guard0  -288730577.9845823
+    y1  OBJ  -4
+    y1  kn0  4
+    y2  OBJ  -2
+    y2  def  1999999999.9999998
+    y2  kn0  6
+    MARKER1  'MARKER'  'INTEND'
+    f  def  0.0006445944438959847
+    f  kn0  1.1474070899804141e-15
+    MARKER2  'MARKER'  'INTORG'
+    u0  guard0  46785047.35861288
+    u1  guard0  47453405.17802163
+    u2  guard0  19382376.762853906
+    u3  guard0  106268893.28599212
+    u4  guard0  92901736.897817
+    u5  guard0  110947398.0218534
+    u6  guard0  18714018.94344515
+    MARKER3  'MARKER'  'INTEND'
+RHS
+    RHS  def  255310.1706385452
+    RHS  kn0  7.000000454438473
+BOUNDS
+ BV BND  y0
+ BV BND  y1
+ BV BND  y2
+ FR BND  f
+ BV BND  u0
+ BV BND  u1
+ BV BND  u2
+ BV BND  u3
+ BV BND  u4
+ BV BND  u5
+ BV BND  u6
+ENDATA

@@ -4,7 +4,11 @@ build-*/
 __pycache__/
 *.pyc
 .DS_Store
-benchmarks/miplib/
+benchmarks/miplib/*
+!benchmarks/miplib/solu_corrections.txt
+benchmarks/qplib/
+benchmarks/cblib/
+benchmarks/starts/
 benchmarks/results/tmp/
 *.sol.tmp
 .vscode/
@@ -20,3 +24,9 @@ python/popso/*.dylib
 python/popso/*.dll
 python/build/
 python/*.egg-info/
+
+# benchmark result files (a few older ones are tracked on purpose)
+benchmarks/results/
+*-e
+*.orig
+*.rej

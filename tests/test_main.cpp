@@ -1,18 +1,75 @@
 // Test runner: `popso_tests [substring]` runs all tests whose name contains
-// the substring. Returns nonzero if any test fails.
+// the substring (`--exact NAME...`: those tests; `--list`: the names), one line per test with its wall seconds and the process's resident size after it
+// (milp::resident_bytes: the memory checks of the search read the same). Returns nonzero if any test fails. A test that leaves a MILP_* environment
+// variable different from before it ran fails (switches must not leak into the next tests:
+// use milp_test::ScopedEnv).
 
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <exception>
+#include <map>
+#include <set>
+#include <string>
 
+#include "judge_process.hpp"
+#include "milp/core/memory.hpp"
 #include "test_framework.hpp"
 
+#if MILP_TEST_SANITIZED
+// ASan's default quarantine (256 MB of freed blocks held back to catch late uses) made the process's physical
+// footprint on macOS grow by about 0.4 GB per long test, past the solver's default memory limit of 4 GB over a
+// whole run: the searches of later tests stopped at MEMORY_LIMIT (19 failed tests, T-0084). With 16 MB it stays
+// near 150 MB. On Linux the resident size reached 2.3 GB in the public CI of v0.15.2 (T-0176), so the same
+// setting applies there. ASAN_OPTIONS given at run time still win.
+extern "C" const char* __asan_default_options() { return "quarantine_size_mb=16"; }
+#endif
+
+#ifdef _WIN32
+#include <stdlib.h>
+#define MILP_TEST_ENVIRON _environ
+#else
+extern char** environ;
+#define MILP_TEST_ENVIRON environ
+#endif
+
+namespace {
+
+// The MILP_* variables of the process with non-empty values (an empty value counts as unset, as
+// on Windows, where _putenv_s with "" removes the variable).
+std::map<std::string, std::string> milp_env() {
+  std::map<std::string, std::string> env;
+  for (char** e = MILP_TEST_ENVIRON; e && *e; ++e) {
+    if (std::strncmp(*e, "MILP_", 5) != 0) continue;
+    const char* eq = std::strchr(*e, '=');
+    if (!eq || eq[1] == '\0') continue;
+    env[std::string(*e, static_cast<size_t>(eq - *e))] = eq + 1;
+  }
+  return env;
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
-  const char* filter = argc > 1 ? argv[1] : "";
+  // `--list`: every test's name, one per line, in the order they run; `--exact NAME...`: exactly those tests
+  // (tools/ci_linux.sh --quick runs each test as its own process, many side by side: T-0341).
+  if (argc == 2 && std::strcmp(argv[1], "--list") == 0) {
+    for (const auto& t : milp_test::registry()) std::printf("%s\n", t.name);
+    return 0;
+  }
+  // The process of a fuzz test's judge, started by the test itself (judge_process.hpp).
+  if (argc == 2 && std::strcmp(argv[1], "--judge-process") == 0) return milp_test::judge_main();
+  const bool exact = argc > 1 && std::strcmp(argv[1], "--exact") == 0;
+  const char* filter = exact ? "" : argc > 1 ? argv[1] : "";
+  std::set<std::string> names;
+  if (exact) names.insert(argv + 2, argv + argc);
   int run = 0, failed = 0;
   for (const auto& t : milp_test::registry()) {
-    if (*filter && !std::strstr(t.name, filter)) continue;
+    if (exact ? !names.count(t.name) : *filter && !std::strstr(t.name, filter)) continue;
     ++run;
+    const auto start = std::chrono::steady_clock::now();
     const int before = milp_test::context().failures;
+    const std::map<std::string, std::string> env_before = milp_env();
     try {
       t.fn();
     } catch (const milp_test::RequireFailed&) {
@@ -22,12 +79,33 @@ int main(int argc, char** argv) {
     } catch (...) {
       milp_test::report_failure(t.file, 0, "unexpected unknown exception");
     }
+    const std::map<std::string, std::string> env_after = milp_env();
+    if (env_after != env_before) {
+      std::string what = "the test changed the environment:";
+      for (const auto& [k, v] : env_after) {
+        auto it = env_before.find(k);
+        if (it == env_before.end() || it->second != v) what += " " + k + "=" + v;
+      }
+      for (const auto& [k, v] : env_before) {
+        if (!env_after.count(k)) what += " " + k + " (unset, was " + v + ")";
+      }
+      milp_test::report_failure(t.file, 0, what);
+      // Restore, so the leak does not change the tests after this one.
+      for (const auto& [k, v] : env_after) {
+        if (!env_before.count(k)) milp_test::set_env_var(k.c_str(), nullptr);
+      }
+      for (const auto& [k, v] : env_before) milp_test::set_env_var(k.c_str(), v.c_str());
+    }
     const bool ok = milp_test::context().failures == before;
     if (!ok) ++failed;
-    std::printf("[%s] %s\n", ok ? " OK " : "FAIL", t.name);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::printf("[%s] %s (%.2f s, %lld MB resident)\n", ok ? " OK " : "FAIL", t.name, secs,
+                milp::resident_bytes() >> 20);
+    std::fflush(stdout);
   }
   std::printf("\n%d tests, %d passed, %d failed (%d checks, %d failed)\n", run, run - failed, failed,
               milp_test::context().checks, milp_test::context().failures);
-  if (run == 0) std::printf("no tests matched filter '%s'\n", filter);
+  if (run == 0 && exact) std::printf("no tests matched the names given\n");
+  if (run == 0 && !exact) std::printf("no tests matched filter '%s'\n", filter);
   return failed == 0 && run > 0 ? 0 : 1;
 }

@@ -28,12 +28,23 @@
 // inflow x_a <= u y_a with demand d yields x_a <= d y_a + outflow.
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <mutex>
+#include <string>
+#include <thread>
 
+#include "milp/core/interrupt.hpp"
+#include "milp/core/worker_pool.hpp"
 #include "milp/cuts/cut.hpp"
+#include "milp/cuts/mcf.hpp"
 
 namespace milp {
 
@@ -44,7 +55,224 @@ constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr int kMaxAggr = 12;          // rows added to a path after its start row
 constexpr int kCutsPerPath = 4;       // cuts taken from successive aggregations of one path
 constexpr double kWorkPerNnz = 4000;  // separation work budget per call, in units of nnz(A)
+// Rows longer than this are neither start rows nor aggregation rows (MILP_MIR_ROWLEN, default 500).
+Index mir_row_len() {
+  static const Index len = [] { const char* v = std::getenv("MILP_MIR_ROWLEN"); return v ? static_cast<Index>(std::atoi(v)) : Index{500}; }();
+  return len;
+}
 constexpr double kTightDist = 1e-4;   // rows farther from their bounds are never eliminated through
+constexpr size_t kParChunk = 64;      // start rows per chunk of separate_chunked (MILP_MIR_PAR_CHUNK)
+// MILP_MIR_MAXAGGR: rows added to a path after its start row (default kMaxAggr; a diagnostic).
+int mir_max_aggr() {
+  static const int v = [] { const char* e = std::getenv("MILP_MIR_MAXAGGR"); return e ? std::atoi(e) : kMaxAggr; }();
+  return v;
+}
+
+// Counts of the paths' aggregations by depth, the rows added to the start row (0: the start row alone; depths above
+// kDepthSlots - 1, with MILP_MIR_MAXAGGR > 24, in the last slot): for MILP_MIR_DEPTH_YIELD and MILP_MIR_DEPTH_STATS
+// (T-0291). work: the work count of the step that reached the depth and of its tries, without the columns' tight
+// lists (paid by the first start in order that uses one, so the same with and without separate_ordered); cuts: the
+// path's cuts (c-MIR, knapsack cover, flow cover), mir: its c-MIR cuts; rwork / rcuts: as work / cuts, with a probe's
+// counts beyond the call's cap taken dy_probe_ times (see MirSeparator::dy_on_).
+constexpr int kDepthSlots = 25;
+struct DepthCounts {
+  long long tries[kDepthSlots] = {}, work[kDepthSlots] = {}, cuts[kDepthSlots] = {}, mir[kDepthSlots] = {};
+  long long rwork[kDepthSlots] = {}, rcuts[kDepthSlots] = {}, ns[kDepthSlots] = {};
+  void add(const DepthCounts& o) {
+    for (int k = 0; k < kDepthSlots; ++k) {
+      tries[k] += o.tries[k], work[k] += o.work[k], cuts[k] += o.cuts[k], mir[k] += o.mir[k];
+      rwork[k] += o.rwork[k], rcuts[k] += o.rcuts[k], ns[k] += o.ns[k];
+    }
+  }
+};
+// MILP_MIR_DEPTH_STATS (a diagnostic, off; 1: totals, 2: also a line per call): the path separator's calls by phase
+// (root cut loops, nodes) over the process, printed on stderr at exit: calls, calls with a cap (MILP_MIR_DEPTH_YIELD),
+// calls that ended at the work budget, the time of the calls, and per depth the aggregations tried, their work, cuts
+// and time.
+int depth_stats_level() {
+  static const int v = [] { const char* e = std::getenv("MILP_MIR_DEPTH_STATS"); return e ? std::atoi(e) : 0; }();
+  return v;
+}
+struct DepthStats {
+  std::mutex mu;
+  struct Phase {
+    long long calls = 0, capped = 0, budget = 0, ns = 0, work = 0;
+    long long caps[kDepthSlots + 1] = {};
+    DepthCounts d;
+  } ph[2];
+  ~DepthStats() {
+    for (int q = 0; q < 2; ++q) {
+      const Phase& s = ph[q];
+      if (s.calls == 0) continue;
+      const char* nm = q ? "node" : "root";
+      long long tries = 0, work = 0, cuts = 0, mir = 0, ns = 0;
+      for (int k = 0; k < kDepthSlots; ++k) tries += s.d.tries[k], work += s.d.work[k], cuts += s.d.cuts[k], mir += s.d.mir[k], ns += s.d.ns[k];
+      std::fprintf(stderr,
+                   "MIRDEPTH %s: calls %lld capped %lld budget %lld ms %.1f work %lld | paths: tries %lld work %lld cuts %lld mir %lld "
+                   "ms %.1f aggr/mir %.2f\n",
+                   nm, s.calls, s.capped, s.budget, 1e-6 * static_cast<double>(s.ns), s.work, tries, work, cuts, mir,
+                   1e-6 * static_cast<double>(ns), static_cast<double>(tries) / static_cast<double>(std::max(1LL, mir)));
+      for (int k = 0; k < kDepthSlots; ++k) {
+        if (s.d.tries[k] == 0 && s.d.work[k] == 0) continue;
+        std::fprintf(stderr, "MIRDEPTH %s depth %d: tries %lld work %lld cuts %lld mir %lld ms %.1f\n", nm, k, s.d.tries[k],
+                     s.d.work[k], s.d.cuts[k], s.d.mir[k], 1e-6 * static_cast<double>(s.d.ns[k]));
+      }
+      std::fprintf(stderr, "MIRDEPTH %s caps:", nm);
+      for (int k = 0; k <= kDepthSlots; ++k) {
+        if (s.caps[k] > 0) std::fprintf(stderr, " %d:%lld", k, s.caps[k]);
+      }
+      std::fprintf(stderr, "\n");
+    }
+  }
+};
+DepthStats& depth_stats() {
+  static DepthStats s;
+  return s;
+}
+long long now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// MILP_MIR_SKIP_CHECK's counts over the process (every separator and thread), printed on stderr at exit: best_cut
+// calls and the cuts built; evaluate calls without a cut by the reference and with the skip; candidates skipped
+// (each verified in full) and outside evaluate's range; calls that ran prepare_norm by the reference and that needed
+// it with the skip; divisor passes repeated in full.
+struct SkipCheckCounts {
+  std::atomic<long long> calls{0}, cuts{0}, ref_evals{0}, evals{0}, skipped{0}, out{0}, ref_norms{0}, norms{0}, redos{0};
+  ~SkipCheckCounts() {
+    if (calls.load() == 0) return;
+    std::fprintf(stderr,
+                 "MILP_MIR_SKIP_CHECK: best_cut calls %lld, cuts %lld; evaluations %lld (reference %lld), skipped %lld, "
+                 "out of range %lld; prepare_norm %lld (reference %lld); divisor passes repeated %lld\n",
+                 calls.load(), cuts.load(), evals.load(), ref_evals.load(), skipped.load(), out.load(), norms.load(),
+                 ref_norms.load(), redos.load());
+  }
+};
+SkipCheckCounts& skip_check_counts() {
+  static SkipCheckCounts c;
+  return c;
+}
+
+// MILP_MIR_KNAP_EXIT_CHECK's counts over the process: try_knapsack calls, those the scan would end, and of the others
+// the walks that reached two knapsack items.
+struct KnapCheckCounts {
+  std::atomic<long long> calls{0}, exits{0}, kept{0}, kept_two{0};
+  ~KnapCheckCounts() {
+    if (calls.load() == 0) return;
+    std::fprintf(stderr,
+                 "MILP_MIR_KNAP_EXIT_CHECK: try_knapsack calls %lld, ended by the scan %lld (verified); walked %lld, "
+                 "two or more items %lld\n",
+                 calls.load(), exits.load(), kept.load(), kept_two.load());
+  }
+};
+KnapCheckCounts& knap_check_counts() {
+  static KnapCheckCounts c;
+  return c;
+}
+
+// MILP_MIR_MODE1_ADAPT (T-0299; default 0, off): try_cut's second transform (mode 1) in the path separator only
+// while it wins. 1: in node separation (the path separators of the tree's workers), 2: in the root cut loops too.
+// T-0292 (six models, one thread): mode 1 takes 5-36% of the path separator's time and gives the better cut in
+// 0.03% (dano3_5) to 4.6% (mc11) of its runs; a win cannot be known before the transform, so no bit-identical exit
+// exists. Each path separator keeps, over its calls, mode 1's runs and wins (its cut replaced mode 0's, efficacy
+// >= 1e-4). Once MILP_MIR_MODE1_WARMUP runs (2000) were counted, and after every such number of runs since, a rate
+// over all the counted runs under MILP_MIR_MODE1_RATE wins per run (0.005) pauses mode 1 until
+// MILP_MIR_MODE1_RETEST runs (20000) were skipped; then it runs (and counts) again. Decided per call, so the threaded
+// paths (separate_ordered, separate_chunked) give the sequential loop's cuts: their counts are merged in start
+// order. 2 fails T-0299's deterministic table (app1-1's root bound closes 72.5% of the gap instead of 94.4%: 3
+// nodes became more than 500); 1 leaves the root cut loops as they are. Rate over all runs, not per window: windows
+// of 2000 runs paused p200x1188c (7.7% of its runs win; wins come in clusters). MILP_MIR_MODE1_STATS=1 (a
+// diagnostic): the counts over the process on stderr at exit.
+struct Mode1Params {
+  int adapt = 0;
+  bool stats = false;
+  double rate = 0.005;
+  long long warmup = 2000, retest = 20000;
+  Mode1Params() {
+    auto get = [](const char* name) {
+      const char* v = std::getenv(name);
+      return v && *v ? v : nullptr;
+    };
+    if (const char* v = get("MILP_MIR_MODE1_ADAPT")) adapt = std::clamp(std::atoi(v), 0, 2);
+    if (const char* v = get("MILP_MIR_MODE1_STATS")) stats = *v != '0';
+    if (const char* v = get("MILP_MIR_MODE1_RATE")) rate = std::atof(v);
+    if (const char* v = get("MILP_MIR_MODE1_WARMUP")) warmup = std::max(1LL, std::atoll(v));
+    if (const char* v = get("MILP_MIR_MODE1_RETEST")) retest = std::max(1LL, std::atoll(v));
+  }
+};
+const Mode1Params& mode1_params() {
+  static const Mode1Params p;
+  return p;
+}
+// MILP_MIR_MODE1_STATS: per phase (0: node separation, 1: root cut loops) the path separators' calls, calls with
+// mode 1 paused, work, time, mode 1's runs, wins and runs skipped, and the pauses begun.
+struct Mode1Stats {
+  std::atomic<long long> calls[2]{}, paused[2]{}, work[2]{}, ns[2]{}, runs[2]{}, wins[2]{}, skipped[2]{}, pauses[2]{};
+  ~Mode1Stats() {
+    for (int ph = 1; ph >= 0; --ph) {
+      if (calls[ph].load() == 0) continue;
+      std::fprintf(stderr,
+                   "MILP_MIR_MODE1_STATS %s: calls %lld paused %lld work %lld ms %.1f mode1 runs %lld wins %lld skipped "
+                   "%lld pauses %lld\n",
+                   ph ? "root" : "node", calls[ph].load(), paused[ph].load(), work[ph].load(),
+                   static_cast<double>(ns[ph].load()) * 1e-6, runs[ph].load(), wins[ph].load(), skipped[ph].load(),
+                   pauses[ph].load());
+    }
+  }
+};
+Mode1Stats& mode1_stats() {
+  static Mode1Stats s;
+  return s;
+}
+// MILP_MIR_SKIP_REPEAT: the repeated aggregations met over the process (mir_repeats_met).
+std::atomic<long long> g_repeats{0};
+
+// MILP_MIR_CANCEL (T-0352; on by default since T-0469; the value is rel, 1 or unset means 1e-9, 0 is off): after transform has summed an integer
+// column's coefficient a_j, a coefficient with |a_j| <= rel * s_j, s_j the largest |term| summed into it, is
+// cancellation residue and is relaxed away: the term leaves the base at its bound, b -= a_j (a_j > 0 ? l_j : u_j),
+// and the transformation is given up when that bound is infinite. The terms of a_j are the aggregated rows'
+// entries times their weights (add_row; a tableau row's entry as one term) and, for each variable bound
+// x = d + c y (+-) x' substituted for a continuous x with base coefficient a_x, a_x c (its terms: those of a_x times
+// |c|).
+// Valid whatever rel: a_j x_j >= a_j l_j (a_j > 0) or a_j u_j (a_j < 0) on the column's domain, so the base without
+// the term, sum_rest <= b - a_j x_j <= b - a_j bnd_j, holds wherever the base did (a weakening by bounds, as for a
+// fixed column).
+// Why: T-0351 (search fuzz, symmetric 1880003 #8000; tests/data/regression/t0352_sub8000.mps, test_mir_cancel.cpp):
+// a variable bound derived from row load1 (implied-VB store or probing) was substituted back into load1 itself, whose
+// fixed columns had left 3 entries. Terms of 1.287e5 in x0_1's coefficient cancelled to 4.6e-6 and beta (terms of up
+// to 2e9) to 4.5e-6, both rounding residue; f0 = beta / a = 0.977 passed the window and MIR rounded the noise to a
+// unit: 0.6079 x0_1 <= 1e-10 cut the optimum (x0_1 = 1) by 0.61, root bound -21.5 against the optimum -23.5.
+// Why 1e-9: the residue is the rounding of the variable bound's d and c, which are quotients and differences of
+// numbers of the row's size (|b| 2e9, the margin's 2.3e-16 (len + 2) |b|), not of the coefficient's terms, so it
+// sits far above 2^-53 of them. In #8000 (the sub-MIP alone and in the fuzz) every coefficient below 1e-6 of its
+// terms was such residue: 9.1e-13 and 3.6e-11 (implied-VB store, margin on; 3.6e-11 is the cut's), 7.2e-11 (in the
+// fuzz), 8.3e-12 (probing's VB, the cut cutting the optimum by 0.56); the one real coefficient met was 2.0e-6 of its
+// terms (0.257 at 1.29e5). 1e-9 is 14x above the largest residue and 2000x below that coefficient; 1e-10 also cures
+// #8000, 1e-11 and 1e-12 keep the cut (1e-11 cures the probing case only). An integer term of at most 1e-9 s moves
+// the row by at most 1e-9 s (u - l), so the weakening costs the cuts about the rows' own rounding.
+double cancel_value(double r) {
+  if (!(r > 0.0)) return 0.0;  // 0, negative or not a number: off
+  return r >= 1.0 ? 1e-9 : r;
+}
+double cancel_env() {
+  static const double rel = [] {
+    const char* v = std::getenv("MILP_MIR_CANCEL");
+    return cancel_value(v && *v ? std::atof(v) : 1.0);
+  }();
+  return rel;
+}
+std::atomic<double> g_cancel_override{-1.0};
+struct CancelCounts {
+  std::atomic<long long> relaxed{0}, given_up{0};
+  ~CancelCounts() {
+    const char* v = std::getenv("MILP_MIR_CANCEL");  // the default prints nothing
+    const double rel = cancel_env();
+    if (!v || !*v || rel <= 0.0) return;
+    std::fprintf(stderr, "MILP_MIR_CANCEL: %lld integer coefficients relaxed, %lld transformations given up (rel %g)\n",
+                 relaxed.load(), given_up.load(), rel);
+  }
+};
+CancelCounts g_cancel_counts;  // at namespace scope: printed at exit also when no c-MIR ran
 
 enum class BoundKind : int8_t { Lower, Upper, VarLower, VarUpper };
 
@@ -66,24 +294,113 @@ struct IntTerm {
   double v = 0.0;  // x-space coefficient of x_j in the continuous part (see prepare_norm)
 };
 
+// MILP_TMIR_EXACT: a sum kept error-free to second order. Its exact value is h + (the exact sum of the errors that l
+// adds up); abs is the sum of those errors' magnitudes and m their count, so l is within (2 m + 4) 2^-53 abs of that
+// sum (as gomory.cpp's MILP_GMI_ROUND). Each term is a value t with its own exact error et (an fma's, for a product).
+// The statements are separate: the compiler fuses nothing (no fma contraction across statements).
+struct ExactSum {
+  double h = 0.0, l = 0.0, abs = 0.0;
+  long long m = 0;
+  void add(double t, double et) {
+    const double s = h + t, z = s - h, es = (h - (s - z)) + (t - z);
+    h = s, l += et + es, abs += std::abs(et) + std::abs(es), ++m;
+  }
+  void prod(double a, double b) {
+    const double t = a * b;
+    add(t, std::fma(a, b, -t));
+  }
+  // The bound on the rounding of v = (a value within an ulp of h's exact difference to something) + l, and of l's own
+  // sum.
+  double err(double v) const {
+    return std::ldexp(std::abs(l) + std::abs(v), -52) + static_cast<double>(2 * m + 4) * std::ldexp(abs, -53);
+  }
+};
+
+// MILP_DEBUG_TMIR_EXACT=1: MILP_TMIR_EXACT's choices on stderr, per cut (round_cut).
+bool tmir_exact_debug() {
+  static const bool on = [] {
+    const char* v = std::getenv("MILP_DEBUG_TMIR_EXACT");
+    return v && std::atoi(v) != 0;
+  }();
+  return on;
+}
+
 class MirSeparator : public Separator {
  public:
-  explicit MirSeparator(bool tableau = false, bool flowcover = true) : tableau_(tableau), use_flowcover_(flowcover) {}
-  const char* name() const override { return tableau_ ? "tmir" : "mir"; }
+  explicit MirSeparator(bool tableau = false, bool flowcover = true, bool mcf = false)
+      : tableau_(tableau), use_flowcover_(flowcover), mcf_(mcf) {}
+  const char* name() const override { return mcf_ ? "mcf" : tableau_ ? "tmir" : "mir"; }
   void separate(const SepaContext& ctx, std::vector<Cut>& out) override;
+  long long work() const override { return work_count_; }
+  bool uses_tableau() const override { return tableau_; }
+  bool uses_threads() const override { return !tableau_ && !mcf_; }
 
  private:
   // Variables 0..n-1 are structurals, n + i is the logical of LP row i.
-  double lower(Index j) const { return j < n_ ? ctx_->p.col_lb[j] : ctx_->lp.var_lower(j); }
-  double upper(Index j) const { return j < n_ ? ctx_->p.col_ub[j] : ctx_->lp.var_upper(j); }
-  bool is_int(Index j) const { return j < n_ && ctx_->p.is_int[j]; }
+  // (Read from the call's copies lo_ / up_ / cls_, set up in separate(): the transformation of every
+  // aggregation asks for each of its columns, and the logicals' bounds were calls into the LP.)
+  double lower(Index j) const { return own_->lo_[j]; }
+  double upper(Index j) const { return own_->up_[j]; }
+  // Integer columns, and implied integers (MipProblem::implied_int) with integral bounds: some optimal
+  // solution has them integral, so the c-MIR rounding may treat them as integers.
+  bool is_int(Index j) const { return own_->cls_[j] == kClsInt; }
+  // MILP_CUT_ROWTOL (cut.hpp): the logical of a problem row that integer points meet only within kCutRowTol may lie
+  // that far beyond its bounds. The base then holds only up to T = kCutRowTol * sum |agg_j| over those logicals
+  // (fixed or not); as a continuous term -s, s in [0, T], it moves the c-MIR cut by T / (1 - f0) (the divisor
+  // cancels; the sign of each logical's own term does not matter, T bounds it either way) and the aggregated
+  // knapsack's capacity by T. row_tol_: T of the current transformation.
+  bool inexact(Index j) const {
+    const Index i = j - n_;
+    return j >= n_ && i < static_cast<Index>(own_->row_inexact_.size()) && own_->row_inexact_[i];
+  }
+  const bool rowtol_ = (cut_row_tol() & kRowTolMir) != 0;
+  std::vector<char> row_inexact_;  // per problem row (rowtol_), in the call's owner
+  double row_tol_ = 0.0;
+  // MILP_CUT_ROWTOL=64 (counting only): T with the same rule, plus each cut row's logical times its row's carry (the
+  // LP keeps the cuts tight), into Cut::tol (T / (1 - f0); the aggregated covers: re-checked at capacity b + T)
+  // and nowhere else: row_tol_ stays 0, so efficacies, choices and sides are those without the switch.
+  const bool carry_ = cut_row_carry();
+  std::vector<double> row_carry_;  // per LP row (carry_), in the call's owner: kCutRowTol, a cut row's carry, or 0
+  double carry_tol_ = 0.0;         // T of the current transformation (carry_)
+  std::vector<double> kcoef2_;     // try_knapsack's cover at b + T (carry_)
+  double carry_of(Index j) const {
+    const Index i = j - n_;
+    return j >= n_ && i < static_cast<Index>(own_->row_carry_.size()) ? own_->row_carry_[i] : 0.0;
+  }
+  bool is_int_column(Index j) const {
+    const MipProblem& p = ctx_->p;
+    if (p.is_int[j]) return true;
+    return p.is_implied_int(j) && integral_bound(p.col_lb[j]) && integral_bound(p.col_ub[j]);
+  }
+  static bool integral_bound(double b) { return !is_finite(b) || b == std::round(b); }
 
   // Tries a c-MIR cut from the base inequality sum agg_j x_j <= b.
   bool try_cut(double b, Cut* cut);
+  // Mode 1's runs, wins and runs skipped (mode1_params): this object's in the current call (a helper's: in its
+  // current start, merged by the owner in start order).
+  struct Mode1Count {
+    long long runs = 0, wins = 0, skipped = 0;
+    Mode1Count& operator+=(const Mode1Count& o) {
+      runs += o.runs, wins += o.wins, skipped += o.skipped;
+      return *this;
+    }
+  };
+  Mode1Count m1_;
+  // The owner's state over its calls (MILP_MIR_MODE1_ADAPT): mode 1 skipped in this call (helpers read the
+  // owner's); paused, with the runs skipped since; the runs and wins counted, and the runs since the last decision.
+  bool m1_skip_ = false, m1_paused_ = false;
+  long long m1_pause_skipped_ = 0, m1_runs_ = 0, m1_wins_ = 0, m1_since_ = 0;
+  // MILP_MIR_MODE1_ADAPT acts in this call (1: node separation, round 0; 2: the root cut loops too).
+  bool mode1_adapts() const {
+    const int a = mode1_params().adapt;
+    return a == 2 || (a == 1 && ctx_->round <= 0);
+  }
+  // After a path separator's call: its counts into the totals (and the stats).
+  void mode1_update(long long work, std::chrono::steady_clock::time_point t0);
   // Lifted knapsack cover from the aggregation sum agg_j x_j <= 0 (SCIP's knapsackcover on
   // aggregated rows): continuous terms are replaced by the (variable) bound that lets them be
   // dropped, non-binary integers bounded out, binaries complemented to positive weights.
-  bool try_knapsack(Cut* cut);
+  bool try_knapsack(Cut* cut, double b0 = 0.0);
   // Lifted simple generalized flow cover (Gu, Nemhauser & Savelsbergh 1999; as SCIP's cuts.c) from
   // the aggregation sum agg_j x_j <= 0: single-node flow relaxation over binary arc variables
   // (variable bounds of continuous columns, binaries of the row; other columns with simple bounds
@@ -91,30 +408,241 @@ class MirSeparator : public Separator {
   bool try_flowcover(Cut* cut);
   // Distance of continuous x_j from its closest bound (incl. variable bounds) and that bound.
   // sign > 0 (< 0): only simple bounds and VUBs (VLBs), sign 0: all.
-  double bound_distance(Index j, ContTerm* t, int sign = 0) const;
+  // Columns with several variable bounds keep the result per call (bd_slot_ / bd_cache_): it depends on
+  // the LP point and the bounds only, and every aggregation of a path transforms the column again (swath3:
+  // the variable bound lists were 6% of the tree time).
+  double bound_distance(Index j, ContTerm* t, int sign = 0);
+  double bound_distance_raw(Index j, ContTerm* t, int sign) const;
   // Builds cont_/ints_ for the base sum agg_j x_j <= b; returns beta's b part (nan on failure).
   // Mode 0: closest bound; mode 1: variable bounds only where the x' term is kept (c < 0).
+  // A continuous column's term (bound, variable bound, x') depends on the LP point, the bounds and, in mode 1, the
+  // sign of its coefficient only, all fixed in a call: it is built once per call and sign (build_term) and every
+  // aggregation step of a path, and mode 1, only replays the ordered sums (b -= a * bound, icoef_) with the same
+  // expressions in the same order, so the transformation is the same to the bit (pg: the whole aggregated row was
+  // transformed again at every step, a quarter of the tree time). MILP_DEBUG_MIR_TERMS=1 (a diagnostic, off): every
+  // transformation also runs transform_ref, the column-by-column version from before, and aborts on the first
+  // difference (b, cont_, ints_, inz_ and icoef_, vb_skipped, the work count).
   double transform(double b, int mode, bool* vb_skipped);
-  // Best c-MIR cut over divisors and complementations of the current transformation.
+  double transform_ref(double b, int mode, bool* vb_skipped);
+  double transform_checked(double b, int mode, bool* vb_skipped);
+  struct TermEntry;
+  // term_slot_[j] on first use in a call: kTermInt, kTermFixed or a new entry of terms_.
+  Index term_class(Index j);
+  // Term t[s] of continuous column (or logical) j for bound sign s - 1 (s = 0: lower side only, 1: all, 2: upper
+  // side only, as bound_distance's sign), c unset.
+  void build_term(TermEntry& e, Index j, int s);
+  static constexpr Index kTermNew = -1, kTermInt = -2, kTermFixed = -3;
+  // Best c-MIR cut over divisors and complementations of the current transformation: best_cut_skip, with
+  // MILP_MIR_SKIP=0 best_cut_ref, with MILP_MIR_SKIP_CHECK=1 both (best_cut_checked).
   double best_cut(double b, Cut* cut);
+  // What a best_cut chose and did (the check mode's comparison and counts): the divisor and the efficacy after the
+  // complementation trials (set there), whether the cut was built; evaluate calls without a cut, candidates
+  // skipped by the bound, candidates outside evaluate's range not passed to it, whether a candidate was evaluated
+  // (prepare_norm needed), whether the divisor pass was repeated.
+  struct CutChoice {
+    double eff = -1.0, delta = 0.0;
+    bool built = false, norm = false, redo = false;
+    long long evals = 0, skipped = 0, out = 0;
+  };
+  // Every candidate evaluated, in order (best_cut before T-0285).
+  double best_cut_ref(double b, Cut* cut, CutChoice* ch = nullptr);
+  // The same cut, divisor, complementation and work count without evaluating the candidates whose violation a bound
+  // shows negative, and without prepare_norm when no candidate is left (T-0285; the argument is at the function).
+  double best_cut_skip(double b, Cut* cut, CutChoice* ch = nullptr);
+  double best_cut_checked(double b, Cut* cut);
+  // The divisor candidates into deltas_; false if there is none.
+  bool collect_deltas();
+  // beta of the transformed base sum a'_j z_j + sum c_j x'_j <= beta for the current complementation.
+  double beta_of(double b) const;
+  // The complementation trials at best_delta and the cut (both versions of best_cut end here).
+  double finish_cut(double b, double beta, double best_eff, double best_delta, Cut* cut, CutChoice* ch);
   // Efficacy of the cut for divisor delta; builds it into `cut` unless null (then only the efficacy,
   // in O(#terms) using the data from prepare_norm).
   double evaluate(double delta, double beta, Cut* cut);
+  // evaluate(delta, beta, nullptr) with the integer terms' quotients a / delta (floor and fraction, for both
+  // complementations) cached by cache_quotients(delta): the complementation trials of best_cut keep delta
+  // and change only beta, and the quotients were most of their cost (h80x6320d: ~700 terms per trial).
+  // The same arithmetic, so the same efficacies.
+  void cache_quotients(double delta);
+  double evaluate_cached(double delta, double beta);
   // The x-space continuous part of every cut of the current transformation is V / (1 - f0) with
   // V = sum_{c_j < 0} c_j x'_j(x) (fixed); stores ||V||^2 and V on the integer columns.
   void prepare_norm();
   // Adds mult * (a_i x + s_i) to the aggregation.
   void add_row(Index i, double mult);
   void clear_agg();
+  // agg_[j] = 0 for an exact elimination (the sum is discarded, so its largest term too: MILP_MIR_CANCEL).
+  void zero_agg(Index j) {
+    agg_[j] = 0.0;
+    if (cancel_ > 0.0) ascale_[j] = 0.0;
+  }
+  // MILP_MIR_CANCEL (T-0352; see cancel_env): rel in this call (0: off); with it on, per variable the largest |term|
+  // add_row summed into agg_ (ascale_, n + m entries, 0 where agg_ was set directly) and per integer column the
+  // largest |term| transform summed into icoef_ (iscale_, valid where imark_ is set).
+  double cancel_ = 0.0;
+  std::vector<double> ascale_, iscale_;
   // Appends v * x_j to the cut, expanding logicals into structurals (rhs unchanged).
   void emit(Index j, double v, Cut* cut) const;
   // Path aggregation from row i0 (one side); appends at most one cut.
-  void aggregate_path(Index i0, double sign, std::vector<Cut>& out);
+  void aggregate_path(Index i0, double sign, std::vector<Cut>& out, bool with_cuts = false, Index cut_len = 1 << 30);
+  bool path_saw_long_ = false;  // the last path with cut rows passed over a tight cut row longer than its cap
+  // MILP_MIR_DEPTH_YIELD=1 (T-0291, default off): a path is extended beyond depth d (rows added to its start row)
+  // only while deeper aggregations yield cuts for their work. dano3_5 spent 72% of the paths' time beyond depth 6
+  // for 2-10% of their cuts, mc11's and tr12-30's nodes 52-61% for 71-73% (T-0250): a fixed depth loses on one side.
+  // Each separator keeps the work and the cuts of its paths by depth over its calls (dy_w_ / dy_c_: at the end of a
+  // call, the old counts times dy_decay_ plus the call's rwork / rcuts). At the start of a call the cap is the
+  // smallest d of dy_depths_ for which the cuts per work beyond d fall below dy_ratio_ times those up to d (with cuts
+  // up to d and work beyond it in the counts); otherwise the full depth (the first call always). Every dy_probe_-th
+  // start of a capped call (by its position in the call's start order) still runs to the full depth, its counts
+  // beyond the cap taken dy_probe_ times, so the counts estimate a call at full depth and a cap is lifted when the
+  // deep aggregations yield again. The cap and the counts change between calls only: the paths of a call do not
+  // read each other's results, and separate_ordered keeps the sequential loop's cuts on any number of threads.
+  // Knobs (diagnostics): MILP_MIR_DY_DEPTHS (comma list, default "6"), MILP_MIR_DY_RATIO (1/32),
+  // MILP_MIR_DY_DECAY (0.5), MILP_MIR_DY_PROBE (8), MILP_MIR_DY_PHASE (where a cap may be set: 1 the root's
+  // rounds, 2 the nodes, 3 both), MILP_MIR_DY_MINCALLS (the earlier calls a cap needs, 1). The paths of the cut
+  // rows' second sweep (MILP_MIR_CUTROWS) are neither capped nor counted. T-0291's sweep (six models of T-0250,
+  // one thread, seed 1): depths 3,6 or a ratio of 1/8 lost root bound on n5-3, tr12-30 and neos-4954672-berkel
+  // (0.08-1.2% of the gap closed); depth 6 at 1/32 lost at most 0.003% on the six (berkel 0.27%, mean of 4 seeds)
+  // for path work 0.905 and Work 0.840 on the six.
+  bool dy_on_ = [] { const char* v = std::getenv("MILP_MIR_DEPTH_YIELD"); return v && *v && *v != '0'; }();
+  int dy_phase_ = [] { const char* v = std::getenv("MILP_MIR_DY_PHASE"); return v ? std::atoi(v) : 3; }();
+  int dy_min_calls_ = [] { const char* v = std::getenv("MILP_MIR_DY_MINCALLS"); return v ? std::max(1, std::atoi(v)) : 1; }();
+  int dy_calls_ = 0;  // the calls counted into dy_w_ / dy_c_
+  double dy_ratio_ = [] { const char* v = std::getenv("MILP_MIR_DY_RATIO"); return v ? std::atof(v) : 0.03125; }();
+  double dy_decay_ = [] { const char* v = std::getenv("MILP_MIR_DY_DECAY"); return v ? std::atof(v) : 0.5; }();
+  int dy_probe_ = [] { const char* v = std::getenv("MILP_MIR_DY_PROBE"); return v ? std::max(1, std::atoi(v)) : 8; }();
+  std::vector<int> dy_depths_ = [] {
+    const char* v = std::getenv("MILP_MIR_DY_DEPTHS");
+    std::vector<int> d;
+    for (const char* s = v ? v : "6"; *s;) {
+      char* e = nullptr;
+      const long k = std::strtol(s, &e, 10);
+      if (e == s) break;
+      if (k >= 0 && k < kDepthSlots - 1) d.push_back(static_cast<int>(k));
+      s = *e == ',' ? e + 1 : e;
+    }
+    std::sort(d.begin(), d.end());
+    return d;
+  }();
+  double dy_w_[kDepthSlots] = {}, dy_c_[kDepthSlots] = {};
+  int depth_cap_ = mir_max_aggr();      // this call's cap (mir_max_aggr() without one)
+  int path_cap_ = mir_max_aggr();       // the current path's (set_path_cap)
+  int path_probe_cap_ = 1 << 30;        // the current path is a probe beyond this depth
+  long long dy_probe_weight_ = 1;       // own_->dy_probe_ (helpers)
+  DepthCounts call_depth_;              // this call's counts (the sequential loop's paths, and the merged starts)
+  DepthCounts* depth_acc_ = nullptr;    // where the paths count (null: not counted)
+  bool depth_time_ = false;             // MILP_MIR_DEPTH_STATS: the time per depth too
+  long long tight_work_ = 0;            // work of tight lists in work_count_ (left out of the depth counts)
+  int depth_id_ = -1;                   // MILP_MIR_DEPTH_STATS=2: this separator's number in the lines per call
+  // The cap of start position s's paths in this call.
+  void set_path_cap(size_t s) {
+    const MirSeparator& o = *own_;
+    const bool probe = o.depth_cap_ < mir_max_aggr() && s % static_cast<size_t>(o.dy_probe_) == 0;
+    path_cap_ = probe ? mir_max_aggr() : o.depth_cap_;
+    path_probe_cap_ = probe ? o.depth_cap_ : 1 << 30;
+    dy_probe_weight_ = o.dy_probe_;
+  }
+  // The cap for a call from dy_w_ / dy_c_.
+  int depth_choose() const;
+  // The end of a call of the paths: the counts into dy_w_ / dy_c_ and the statistics.
+  void depth_end_call(int round, long long t0, bool budget_hit);
+  // Two-row aggregations through an integer column of the start row (MILP_MIR_PAIRS = 1: general integers,
+  // 2: binaries too; default off). MILP_MIR_PAIRS_WORK: a cap on their work per call in units of nnz(A);
+  // MILP_MIR_PAIRS_ROWS: partner rows tried per column.
+  void aggregate_pairs(Index i0, double sign, std::vector<Cut>& out);
+  int pair_mode_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS"); return v ? std::atoi(v) : 0; }();
+  double pair_work_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_WORK"); return v ? std::atof(v) : 4000.0; }();
+  int pair_rows_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_ROWS"); return v ? std::atoi(v) : 1 << 30; }();
+  double pair_budget_ = 0.0;
+  long long pair_tried_ = 0, pair_found_ = 0;
+  std::vector<std::pair<Index, double>> pair_cols_;
+  std::vector<char> pair_done_;
+  // A start row whose pairs gave no cut is passed over for 1, 3, 7, ... calls (roll3000: separation 3.85 ->
+  // 1.35 s at the same bound); pair_good_: it gave one at its last try; pair_cursor_: where the last call's
+  // turn through the other rows stopped.
+  std::vector<int> pair_next_, pair_fail_;
+  std::vector<char> pair_good_;
+  int pair_call_ = 0;
+  size_t pair_cursor_ = 0;
+  // Work per call relative to the paths' (MILP_MIR_PAIRS_REL, in flat loops MILP_MIR_PAIRS_FLATREL). roll3000,
+  // deterministic, three seeds, root bound / separation time: off 12430 / 0.47 s, 2: 12586 / 0.85 s, 5: 12598 /
+  // 1.10 s, no limit 12601 / 1.44 s. supportcase33 (a flat loop): off -455.7 / 0.36 s, 1: -441.7 / 0.43 s,
+  // 3: -443.5 / 0.52 s, 10: -439.8 / 0.54 s.
+  double pair_rel_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_REL"); return v ? std::atof(v) : 5.0; }();
+  double pair_flat_rel_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_FLATREL"); return v ? std::atof(v) : 1.0; }();
+  // The elimination candidates of column j (tight_beg_ / tight_end_ / tight_k_); charge: its work now (else
+  // tight_due_[j] is set: the first path that eliminates j pays it, see use_tight).
+  void build_tight(Index j, bool charge = true);
+  // Before a path eliminates column j: its list built and paid on first use. A helper of separate_ordered logs
+  // j instead (tight_log_); the lists it reads were built ahead, and their work is paid in start order.
+  void use_tight(Index j);
+  void pay_tight(Index j) {
+    const SparseMatrix& C = ctx_->lp.scaled_col_matrix();
+    tight_due_[j] = 0;
+    work_count_ += C.end(j) - C.begin(j);
+    tight_work_ += C.end(j) - C.begin(j);
+  }
+  std::vector<char> tight_due_;          // per column: list built, work not paid yet (separate_ordered)
+  std::vector<Index>* tight_log_ = nullptr;
+  // The start rows in fixed chunks of kParChunk (MILP_MIR_PAR=1, root cut loops): the starts of a chunk
+  // run independently, on SepaContext::threads threads (this separator and helpers with their own scratch
+  // state), each with the work at the chunk's start plus its own for the integer elimination budget; their
+  // cuts are merged in start order and the work budget is checked between chunks. The cuts depend on the
+  // chunk size (MILP_MIR_PAR_CHUNK), not on the thread count.
+  void separate_chunked(long long budget, Index max_starts, std::vector<Cut>& out);
+  // The start rows s0 .. end - 1 with the same cuts and work count as the sequential loop, on
+  // SepaContext::threads threads (root cut loops). Only after the integer elimination window (a path then
+  // reads no work count; aggregate_path): each helper runs whole starts (both sides) with its own scratch
+  // state, its work and the columns it eliminated kept per start. The results are then taken in start order
+  // while the work before the start is below the budget, as the loop checks it; a tight list built ahead is
+  // paid by the first start in that order that eliminates its column, where build_tight on first use would
+  // have paid it (the budget is checked between starts only, so its place inside the start does not matter).
+  // No start is begun once the finished starts' work alone reaches the budget: every later start lies behind
+  // all of them.
+  void separate_ordered(size_t s0, size_t end, long long budget, std::vector<Cut>& out);
+  // The first `count` helpers (created as needed) ready for this call's paths.
+  void prepare_helpers(int count);
+  struct OrderedStart {
+    std::vector<Cut> cuts;
+    std::vector<Index> tight;  // columns eliminated (use_tight), in path order
+    long long work = 0;        // the paths' work without the tight lists
+    Mode1Count m1;             // the paths' mode-1 counts
+    DepthCounts depth;         // the paths' depth counts (when counted)
+  };
+  std::vector<OrderedStart> ordered_;
   // Tableau rows of fractional basic integers as base equations (HiGHS' tableau separator): the row
   // of B^-1 [A I] is an exact identity over structurals and logicals, so with global bounds
   // the c-MIR / lifted cover cuts from it are globally valid even at a node.
   void separate_tableau(std::vector<Cut>& out);
-  bool tableau_ = false, use_flowcover_ = true;
+  // MILP_TMIR_EXACT (T-0415; the reason at separate_tableau): the structural entries of the tableau row in tab_ /
+  // tnz_ again as accurate dot products, taken when the LP's differ from them by more than the row can afford (amax:
+  // max |t_j| over the row). Returns whether they were taken.
+  bool exact_structurals(double amax);
+  std::vector<double> thi_, tlo_;  // exact_structurals: the sums, high and low parts (zero between calls)
+  // MILP_TMIR_EXACT: the cut's own rounding (evaluate with a cut, in separate_tableau only). round_side_: the side's
+  // terms; base_sum_: the terms separate_tableau moved to the base's side; chi_ / clo_ / cabs_ / csum_ / ccnt_ over
+  // cnz_: per column of the cut, its terms' sum in the order of the cut's entries (high part), the sum's error (the
+  // products' and the sums'), those errors' magnitudes, the terms' magnitudes and count (zero between calls).
+  bool tround_ = false;
+  ExactSum round_side_, base_sum_;
+  std::vector<double> chi_, clo_, cabs_, csum_;
+  std::vector<int> ccnt_;
+  std::vector<Index> cnz_;
+  void round_coef(Index k, double v, double ev);
+  void round_emit(Index j, double v);
+  // The side's relaxation that covers the cut's rounding (0: the cut stays as computed, NaN: it is not covered and
+  // dropped); rewrites the cut when it relaxes. rhs0: the cut's side as computed.
+  double round_cut(double delta, double f0, double fl, double rhs0, Cut* cut);
+  // Network cut-sets (as SCIP's mcf separator): for node sets S of the detected multi-commodity flow
+  // network, the flow conservation rows of S (commodities with net demand into / supply out of S at the
+  // LP point) plus the capacity rows of the arcs whose flow they leave with a negative coefficient; c-MIR
+  // and the aggregated knapsack cover on that base. Sets: single nodes and the components formed while
+  // contracting arcs in the order of decreasing capacity slack, then increasing capacity dual (so that
+  // the cut arcs are the tight, expensive ones).
+  void separate_mcf(std::vector<Cut>& out);
+  bool tableau_ = false, use_flowcover_ = true, mcf_ = false;
+  McfNetwork net_;
+  bool net_built_ = false;
   std::vector<double> tab_;
   std::vector<Index> tnz_;
 
@@ -127,15 +655,114 @@ class MirSeparator : public Separator {
   std::vector<Index> nz_, inz_, used_;
   std::vector<char> mark_, imark_, row_int_;  // row_int_: problem row has an integer column
   std::vector<char> row_used_;                // problem row is in the current path
+  // MILP_MIR_CUTROWS (default 0: off): the LP's cut rows take part in the aggregations. Bit 1: as rows added to
+  // a path; bit 2: as start rows too; bit 4: in node separation as well (root cut loops only otherwise). The
+  // paths over the problem rows run first and unchanged; a second sweep (with at most the first one's work)
+  // repeats the paths that met a tight cut row with those rows allowed, and tries for cuts from the first cut
+  // row on (replacing the problem rows' path by it lost as much as it gained: exp-1-500-5-5's root bound 65887,
+  // the optimum, -> 54658, app1-1 -4.0 -> -6.3, against istanbul-no-cutoff 110.9 -> 135.3, timtab1 539581 ->
+  // 551388). The
+  // (l, S) inequalities of lot sizing are c-MIR cuts of a flow balance row plus the cut of the periods after
+  // it (s_t + d y_t+1 >= d, eliminating the stock s_t), one period per round; from model rows alone the path
+  // over the balance rows gives s_t-1 + D y_t + D y_t+1 >= D only (b1c1s1: c-MIR alone 15313, the private
+  // reference's 20201, one of its aggregations worth four of ours).
+  int cut_rows_ = [] { const char* v = std::getenv("MILP_MIR_CUTROWS"); return v ? std::atoi(v) : 0; }();
+  Index mrows_ = 0;  // rows that may be aggregated: the problem's, or all LP rows (cut_rows_)
+  std::vector<char> cut_cand_;  // per start row: bit 1 / 2: the path of the upper / lower side met a tight cut row
   std::vector<std::pair<double, Index>> starts_;  // start rows of the paths, best first
   std::vector<double> row_dist_;              // distance of a problem row's logical from its bounds
+  std::vector<double> row_dual_;              // |LP dual| of a problem row, relative to ||c|| (path row choice)
+  bool dual_choice_ = [] { const char* v = std::getenv("MILP_MIR_DUALROW"); return !(v && *v == '0'); }();
   // Per column (built on first use in a call): positions k in its column of the problem rows whose
   // logical is within kTightDist of a bound, the only candidates for path elimination (app1-1 has
   // continuous columns in 1225 rows, scanned at every aggregation step otherwise).
-  std::vector<Index> tight_beg_, tight_end_, tight_k_;
+  // A candidate carries what the row choice reads (its row, the model's coefficient, the row's distance, dual
+  // score and integer flag), so the choice walks one array; rows it would always skip (longer than the limit,
+  // variable bound rows) are left out when the list is built.
+  struct TightRow {
+    Index r;
+    double val, dist, ds;
+    char has_int;
+    Index len;  // entries of the row
+  };
+  std::vector<Index> tight_beg_, tight_end_;
+  std::vector<TightRow> tight_;
+  struct BdEntry {
+    ContTerm t[3];
+    double d[3];
+    const VarBound* kvb[2];
+    double kbest[2];
+    unsigned char have = 0;  // bits 0-2: t / d by sign + 1; bits 3-4: the knapsack's choice by side
+  };
+  // Per variable of the call: integer (see is_int_column), continuous with at least kBdCacheMin variable
+  // bounds (bound distances kept in bd_cache_), other continuous (logicals too).
+  enum : char { kClsCont = 0, kClsInt = 1, kClsVb = 2 };
+  std::vector<char> cls_;
+  std::vector<double> lo_, up_;
+  std::vector<Index> bd_slot_;  // per column: its entry of bd_cache_ in this call, or -1
+  std::vector<BdEntry> bd_cache_;
+  static constexpr size_t kBdCacheMin = 1;  // variable bounds of a column from which the result is kept
+  // Per call: the terms of build_term by sign (x' after the max with 0); have bits 0-2: t[s] built, bits 3-5: no
+  // finite bound for sign s.
+  struct TermEntry {
+    unsigned char have = 0;
+    ContTerm t[3];
+  };
+  // Per variable (structurals and logicals) in this call: kTermNew (not seen), kTermInt (an integer column),
+  // kTermFixed (lower == upper) or its entry of terms_.
+  std::vector<Index> term_slot_;
+  std::vector<TermEntry> terms_;
+  bool term_check_ = [] { const char* v = std::getenv("MILP_DEBUG_MIR_TERMS"); return v && *v && *v != '0'; }();
+  // MILP_MIR_SKIP (T-0285; default on, 0: off, every candidate evaluated as before, for paired timings): best_cut
+  // skips the candidates a bound on the violation excludes (best_cut_skip). MILP_MIR_SKIP_CHECK=1 (a diagnostic,
+  // off): every best_cut runs best_cut_ref too, every skipped candidate is also evaluated, and the run aborts on a
+  // skipped candidate with efficacy > 0 or on any difference (efficacy, divisor, complementation, cut, work count);
+  // the counts are printed on stderr at exit.
+  bool skip_ = [] { const char* v = std::getenv("MILP_MIR_SKIP"); return !(v && *v == '0'); }();
+  bool skip_check_ = [] { const char* v = std::getenv("MILP_MIR_SKIP_CHECK"); return v && *v && *v != '0'; }();
+  // MILP_MIR_KNAP_EXIT (T-0297; default on, 0: off, for paired timings): try_knapsack returns, after its work charge,
+  // when knap_few_binaries finds fewer than two binaries that could enter the knapsack (n5-3: about a tenth of the
+  // c-MIR path separator's time went into walks that ended with fewer than two). MILP_MIR_KNAP_EXIT_CHECK=1 (a
+  // diagnostic, off): the walk runs anyway and the run aborts when it reaches two knapsack items after the scan said
+  // it could not; the counts are printed on stderr at exit.
+  bool knap_exit_ = [] { const char* v = std::getenv("MILP_MIR_KNAP_EXIT"); return !(v && *v == '0'); }();
+  bool knap_exit_check_ = [] { const char* v = std::getenv("MILP_MIR_KNAP_EXIT_CHECK"); return v && *v && *v != '0'; }();
+  // True when the aggregation has fewer than two binaries that try_knapsack's walk could put into the knapsack.
+  bool knap_few_binaries() const;
+  // MILP_MIR_SKIP_REPEAT (T-0296; default 0: off): a path aggregation built before in the same call (the same rows
+  // with the same signs of their multipliers, the same eliminated columns, the same with_cuts) is not tried for
+  // cuts again. T-0292: the tries on such repeats took 4.5-31% of the separator's time (tr12-30 26-31%), and
+  // their cuts had almost all been found before in the call. Not the same cuts: a repeat is built in another
+  // order, so its sums (and cuts) differ in the last bits. Bits: 1 skips the tries and goes on with the path;
+  // 2 ends the path there instead; 4: in the root cut loops too (node separation only otherwise), where the
+  // start rows then run on one thread (separate_ordered's helpers cannot know the starts before theirs);
+  // 8: the key without the eliminated columns (rows and signs only: pg's nodes then skip aggregations that are
+  // new, with other multipliers, and lose 3% of their cuts).
+  int repeat_mode_ = [] { const char* v = std::getenv("MILP_MIR_SKIP_REPEAT"); return v ? std::atoi(v) : 0; }();
+  bool repeat_on_ = false;               // in this call
+  long long repeats_ = 0;                // repeats met in this call (added to g_repeats at its end)
+  std::vector<std::uint64_t> seen_;      // keys of this call's aggregations (open addressing, 0: empty)
+  std::vector<std::uint32_t> seen_used_; // slots taken (clear_seen)
+  // True if `key` (nonzero) was there already; otherwise it is added.
+  bool seen_insert(std::uint64_t key);
+  void clear_seen() {
+    for (std::uint32_t i : seen_used_) seen_[i] = 0;
+    seen_used_.clear();
+  }
   std::vector<ContTerm> cont_;
   std::vector<IntTerm> ints_;
+  // MILP_MIR_CANCEL: the integer columns transform relaxed away (in inz_, not in ints_): b has - a bnd for each, which
+  // round_cut takes again (T-0415's exact beta).
+  struct RelaxedTerm {
+    Index j;
+    double a, bnd;
+  };
+  std::vector<RelaxedTerm> relaxed_;
   std::vector<double> deltas_;
+  struct Quot {
+    double fl[2], fq[2];  // floor and fraction of a / delta, [1]: complemented (-a / delta)
+  };
+  std::vector<Quot> quot_;
   std::vector<double> kw_, kz_, kcoef_;
   std::vector<Index> kj_;
   std::vector<char> kcomp_;
@@ -167,9 +794,93 @@ class MirSeparator : public Separator {
   std::vector<double> row_minact_, row_maxact_;  // activity range of the problem rows (global bounds)
   Cut cand_, vbuf_;
   double vnorm2_ = 0.0;
+  // separate_chunked (opt-in until an A/B: the cuts change with the chunk granularity).
+  bool par_ = [] { const char* v = std::getenv("MILP_MIR_PAR"); return v && *v && *v != '0'; }();
+  // The separator whose setup (row_dist_, row_dual_, row_int_, tight_*, row_minact_ / row_maxact_) the paths
+  // read: this one, or for a helper of separate_chunked / separate_ordered the one it works for.
+  const MirSeparator* own_ = this;
+  std::vector<std::unique_ptr<MirSeparator>> helpers_;
+  std::unique_ptr<WorkerPool> pool_;
+  std::vector<std::vector<Cut>> chunk_cuts_;  // per start of the chunk
+  std::vector<long long> chunk_work_;
+  std::vector<Mode1Count> chunk_m1_;
+  std::vector<DepthCounts> chunk_depth_;
 };
 
-double MirSeparator::bound_distance(Index j, ContTerm* t, int sign) const {
+int MirSeparator::depth_choose() const {
+  const int top = std::min(mir_max_aggr(), kDepthSlots - 1);
+  double wsum = 0.0, csum = 0.0;
+  for (int k = 0; k <= top; ++k) wsum += dy_w_[k], csum += dy_c_[k];
+  double wu = 0.0, cu = 0.0;  // up to d
+  int k = 0;
+  for (int d : dy_depths_) {
+    if (d >= top) break;
+    for (; k <= d; ++k) wu += dy_w_[k], cu += dy_c_[k];
+    const double wb = wsum - wu, cb = csum - cu;  // beyond d
+    if (cu > 0.0 && wb > 0.0 && cb * wu < dy_ratio_ * cu * wb) return d;
+  }
+  return mir_max_aggr();
+}
+
+void MirSeparator::depth_end_call(int round, long long t0, bool budget_hit) {
+  if (depth_acc_ == nullptr) return;
+  depth_acc_ = nullptr;
+  if (dy_on_) {
+    for (int k = 0; k < kDepthSlots; ++k) {
+      dy_w_[k] = dy_decay_ * dy_w_[k] + static_cast<double>(call_depth_.rwork[k]);
+      dy_c_[k] = dy_decay_ * dy_c_[k] + static_cast<double>(call_depth_.rcuts[k]);
+    }
+    ++dy_calls_;
+  }
+  const int level = depth_stats_level();
+  if (level <= 0) return;
+  const long long ns = now_ns() - t0;
+  const int q = round > 0 ? 0 : 1;
+  if (level >= 2) {
+    std::string line;
+    char buf[64];
+    // A line per call: the separator (a number per separator object in the process), phase and round, the cap,
+    // whether the work budget ended the call; per depth: tries/work/cuts/microseconds.
+    static std::atomic<int> next_id{0};
+    if (depth_id_ < 0) depth_id_ = next_id.fetch_add(1);
+    std::snprintf(buf, sizeof buf, "MIRDEPTH call s%d %s r%d cap %d budget %d:", depth_id_, q ? "node" : "root", round, depth_cap_,
+                  budget_hit ? 1 : 0);
+    line += buf;
+    for (int k = 0; k < kDepthSlots; ++k) {
+      if (call_depth_.tries[k] == 0 && call_depth_.work[k] == 0) continue;
+      std::snprintf(buf, sizeof buf, " %d:%lld/%lld/%lld/%lld", k, call_depth_.tries[k], call_depth_.work[k], call_depth_.cuts[k],
+                    call_depth_.ns[k] / 1000);
+      line += buf;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+  }
+  DepthStats& s = depth_stats();
+  std::lock_guard<std::mutex> lk(s.mu);
+  DepthStats::Phase& ph = s.ph[q];
+  ++ph.calls;
+  ph.capped += depth_cap_ < mir_max_aggr();
+  ph.budget += budget_hit;
+  ph.ns += ns;
+  ph.work += work_count_;
+  ++ph.caps[std::clamp(depth_cap_, 0, kDepthSlots)];
+  ph.d.add(call_depth_);
+}
+
+double MirSeparator::bound_distance(Index j, ContTerm* t, int sign) {
+  if (own_->cls_[j] != kClsVb) return bound_distance_raw(j, t, sign);
+  if (bd_slot_[j] < 0) bd_slot_[j] = static_cast<Index>(bd_cache_.size()), bd_cache_.emplace_back();
+  BdEntry& e = bd_cache_[bd_slot_[j]];
+  const int s = sign < 0 ? 0 : sign > 0 ? 2 : 1;
+  if (!(e.have >> s & 1)) {
+    e.d[s] = bound_distance_raw(j, &e.t[s], sign);
+    if (!is_finite(e.d[s])) e.t[s] = ContTerm{j, BoundKind::Lower, 0.0, -1, 0.0, 0.0, 0.0};  // never read
+    e.have = static_cast<unsigned char>(e.have | 1 << s);
+  }
+  *t = e.t[s];
+  return e.d[s];
+}
+
+double MirSeparator::bound_distance_raw(Index j, ContTerm* t, int sign) const {
   const double* xv = ctx_->x;
   const double x = xv[j];
   double best = kInf, best_key = kInf;
@@ -200,18 +911,32 @@ double MirSeparator::bound_distance(Index j, ContTerm* t, int sign) const {
 }
 
 void MirSeparator::add_row(Index i, double mult) {
-  const SparseMatrix& R = ctx_->lp.row_matrix();
+  const SparseMatrix& R = ctx_->lp.scaled_row_matrix();  // entry * us: the model's coefficient, exactly
+  const double us = ctx_->lp.row_unscale(i);
   auto add = [&](Index j, double v) {
     if (!mark_[j]) mark_[j] = 1, nz_.push_back(j);
     agg_[j] += v;
   };
-  for (Index k = R.begin(i); k < R.end(i); ++k) add(R.index[k], mult * R.value[k]);
-  add(n_ + i, mult);
+  if (cancel_ > 0.0) {  // MILP_MIR_CANCEL: the largest term per variable too
+    double* as = ascale_.data();
+    auto add_s = [&](Index j, double v) {
+      add(j, v);
+      as[j] = std::max(as[j], std::abs(v));
+    };
+    for (Index k = R.begin(i); k < R.end(i); ++k) add_s(R.index[k], mult * (R.value[k] * us));
+    add_s(n_ + i, mult);
+  } else {
+    for (Index k = R.begin(i); k < R.end(i); ++k) add(R.index[k], mult * (R.value[k] * us));
+    add(n_ + i, mult);
+  }
   work_count_ += R.end(i) - R.begin(i);
 }
 
 void MirSeparator::clear_agg() {
   for (Index j : nz_) agg_[j] = 0.0, mark_[j] = 0;
+  if (cancel_ > 0.0) {
+    for (Index j : nz_) ascale_[j] = 0.0;
+  }
   nz_.clear();
 }
 
@@ -220,15 +945,54 @@ void MirSeparator::emit(Index j, double v, Cut* cut) const {
     cut->idx.push_back(j), cut->val.push_back(v);
     return;
   }
-  const SparseMatrix& R = ctx_->lp.row_matrix();
+  const SparseMatrix& R = ctx_->lp.scaled_row_matrix();
   const Index i = j - n_;
-  for (Index k = R.begin(i); k < R.end(i); ++k) cut->idx.push_back(R.index[k]), cut->val.push_back(-v * R.value[k]);
+  const double us = ctx_->lp.row_unscale(i);
+  for (Index k = R.begin(i); k < R.end(i); ++k) cut->idx.push_back(R.index[k]), cut->val.push_back(-v * (R.value[k] * us));
 }
 
 // MIR cut for divisor delta over the current cont_/ints_ transformation, written
 // to `cut` (mapped back to x space). Returns its efficacy in x space (-1 if not
 // applicable): after variable bound substitution the transformed-space norm is
 // meaningless (with x <= 3950 y the cut x <= 2 y + ... has terms 3950 y - 3950 y').
+void MirSeparator::cache_quotients(double delta) {
+  quot_.resize(ints_.size());
+  for (size_t k = 0; k < ints_.size(); ++k) {
+    for (int c = 0; c < 2; ++c) {
+      const double q = (c ? -ints_[k].a : ints_[k].a) / delta;
+      quot_[k].fl[c] = std::floor(q);
+      quot_[k].fq[c] = q - quot_[k].fl[c];
+    }
+  }
+}
+
+double MirSeparator::evaluate_cached(double delta, double beta) {
+  const double bd = beta / delta;
+  if (std::abs(bd) > 1e8) return -1.0;
+  const double f0 = bd - std::floor(bd);
+  if (f0 < 1e-4 || f0 > 0.999) return -1.0;
+  const double rhs = delta * std::floor(bd);
+  double act = 0.0;
+  const double s = 1.0 / (1.0 - f0);
+  double norm = s * s * vnorm2_;
+  for (size_t k = 0; k < ints_.size(); ++k) {
+    const IntTerm& t = ints_[k];
+    const int c = t.comp ? 1 : 0;
+    const double g = delta * (quot_[k].fl[c] + std::max(0.0, quot_[k].fq[c] - f0) / (1.0 - f0));
+    if (g == 0.0) continue;
+    act += g * (t.comp ? t.u - t.x : t.x - t.l);
+    const double gx = t.comp ? -g : g, sv = s * t.v;
+    norm += (gx + sv) * (gx + sv) - sv * sv;
+  }
+  for (const ContTerm& t : cont_) {
+    if (t.c < 0) act += t.c * s * t.xs;
+  }
+  work_count_ += static_cast<long long>(ints_.size() + cont_.size());
+  if (norm <= 1e-12) return -1.0;
+  if (row_tol_ > 0.0) return (act - rhs - row_tol_ * s) / std::sqrt(norm);
+  return (act - rhs) / std::sqrt(norm);
+}
+
 double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
   const double bd = beta / delta;
   if (std::abs(bd) > 1e8) return -1.0;
@@ -254,11 +1018,18 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
     }
     work_count_ += static_cast<long long>(ints_.size() + cont_.size());
     if (norm <= 1e-12) return -1.0;
+    if (row_tol_ > 0.0) return (act - rhs - row_tol_ * s) / std::sqrt(norm);
     return (act - rhs) / std::sqrt(norm);
   }
   cut->idx.clear();
   cut->val.clear();
   cut->rhs = rhs;
+  // MILP_TMIR_EXACT: the side's terms and the coefficients' again, with their errors (round_cut).
+  const bool tr = tround_;
+  if (tr) {
+    round_side_ = ExactSum{};
+    round_side_.prod(delta, std::floor(bd));
+  }
   for (const IntTerm& t : ints_) {
     const double a = t.comp ? -t.a : t.a;
     const double q = a / delta;
@@ -269,9 +1040,11 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
     if (t.comp) {  // z = u - x
       cut->idx.push_back(t.j), cut->val.push_back(-g);
       cut->rhs -= g * t.u;
+      if (tr) round_coef(t.j, -g, 0.0), round_side_.prod(-g, t.u);
     } else {  // z = x - l
       cut->idx.push_back(t.j), cut->val.push_back(g);
       cut->rhs += g * t.l;
+      if (tr) round_coef(t.j, g, 0.0), round_side_.prod(g, t.l);
     }
   }
   for (const ContTerm& t : cont_) {
@@ -282,20 +1055,32 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
       case BoundKind::Lower:  // x' = x - l
         emit(t.j, h, cut);
         cut->rhs += h * t.bound;
+        if (tr) round_emit(t.j, h), round_side_.prod(h, t.bound);
         break;
       case BoundKind::Upper:  // x' = u - x
         emit(t.j, -h, cut);
         cut->rhs -= h * t.bound;
+        if (tr) round_emit(t.j, -h), round_side_.prod(-h, t.bound);
         break;
       case BoundKind::VarLower:  // x' = x - d - c y
         emit(t.j, h, cut);
         cut->idx.push_back(t.y), cut->val.push_back(-h * t.vcoef);
         cut->rhs += h * t.bound;
+        if (tr) {
+          round_emit(t.j, h), round_side_.prod(h, t.bound);
+          const double v = -h * t.vcoef;
+          round_coef(t.y, v, std::fma(-h, t.vcoef, -v));
+        }
         break;
       case BoundKind::VarUpper:  // x' = d + c y - x
         emit(t.j, -h, cut);
         cut->idx.push_back(t.y), cut->val.push_back(h * t.vcoef);
         cut->rhs -= h * t.bound;
+        if (tr) {
+          round_emit(t.j, -h), round_side_.prod(-h, t.bound);
+          const double v = h * t.vcoef;
+          round_coef(t.y, v, std::fma(h, t.vcoef, -v));
+        }
         break;
     }
   }
@@ -304,8 +1089,205 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
   for (size_t k = 0; k < cut->idx.size(); ++k) dense_[cut->idx[k]] += cut->val[k];
   double norm = 0.0;
   for (Index j : cut->idx) norm += dense_[j] * dense_[j], dense_[j] = 0.0;
+  double relax = 0.0;  // MILP_TMIR_EXACT: the side's move covering the cut's rounding
+  if (tr) {
+    relax = norm <= 1e-12 ? 0.0 : round_cut(delta, f0, std::floor(bd), cut->rhs, cut);
+    for (Index k : cnz_) chi_[k] = 0.0, clo_[k] = 0.0, cabs_[k] = 0.0, csum_[k] = 0.0, ccnt_[k] = 0;
+    cnz_.clear();
+    if (std::isnan(relax)) return -1.0;
+  }
   if (norm <= 1e-12) return -1.0;
-  return (act - rhs) / std::sqrt(norm);
+  if (row_tol_ > 0.0) {
+    const double move = row_tol_ / (1.0 - f0);
+    cut->rhs += move;
+    return (act - rhs - relax - move) / std::sqrt(norm);
+  }
+  cut->tol = carry_ ? carry_tol_ / (1.0 - f0) : 0.0;
+  return (act - rhs - relax) / std::sqrt(norm);
+}
+
+void MirSeparator::round_coef(Index k, double v, double ev) {
+  if (ccnt_[k] == 0) cnz_.push_back(k);
+  const double c0 = chi_[k], s = c0 + v, z = s - c0, es = (c0 - (s - z)) + (v - z);
+  chi_[k] = s, clo_[k] += ev + es, cabs_[k] += std::abs(ev) + std::abs(es), csum_[k] += std::abs(v), ++ccnt_[k];
+}
+
+void MirSeparator::round_emit(Index j, double v) {
+  if (j < n_) {
+    round_coef(j, v, 0.0);
+    return;
+  }
+  // As emit: -v a_ik, a_ik = R.value * row_unscale exactly (a power of two).
+  const SparseMatrix& R = ctx_->lp.scaled_row_matrix();
+  const Index i = j - n_;
+  const double us = ctx_->lp.row_unscale(i);
+  for (Index k = R.begin(i); k < R.end(i); ++k) {
+    const double a = R.value[k] * us, t = -v * a;
+    round_coef(R.index[k], t, std::fma(-v, a, -t));
+  }
+}
+
+// MILP_TMIR_EXACT (T-0415): the side of the cut covers the cut's own rounding, as MILP_GMI_ROUND (gomory.cpp, T-0346)
+// does for GMI. The cut is derived in four steps, each rounded:
+//  (1) the base sum_j t_j x_j <= b0 (separate_tableau: b0 from the tiny entries moved to the side with their bounds),
+//      transformed (transform): the continuous columns, fixed columns and logicals substituted by their (variable)
+//      bounds, b -= a bound, the integer columns' coefficients a_k summed (icoef_: the base's entry and the variable
+//      bounds' a c), those MILP_MIR_CANCEL relaxes taken out at their bounds (relaxed_); then beta = b - sum_k a_k
+//      bnd_k (z_k = x_k - l_k or u_k - x_k);
+//  (2) f0 = bd - floor(bd), bd = beta / delta;
+//  (3) g_k and h_j = c_j / (1 - f0) (the c-MIR function);
+//  (4) sum g_k z_k + sum h_j x'_j <= delta floor(bd) taken to x space: the side's terms g l, -g u, +-h bound, and the
+//      coefficients' terms g, h and, for a logical s_i = -a_i x, -h a_ik (the logical substituted), summed per column
+//      by whoever merges the cut's entries (clean_cut, in its own order).
+// Reference: the t_j, the bounds, f0, delta, the g_k and the h_j as computed, taken as exact. Against it:
+//  - beta: with beta_e the exact value of step (1) (the a_k too: an a_k off by e costs max over [l_k, u_k] of e x_k)
+//    and d = beta_e - delta (floor(bd) + f0), the base holds with delta (floor(bd) + f0) + d on its side; d > 0 is a
+//    continuous column at 1 with coefficient -d, which the c-MIR takes into the cut as -d / (1 - f0): rho =
+//    max(0, d) / (1 - f0). The base was off by 0.06 in T-0415's case (#11540): terms of 5.2e14 (rows at 1.2e10 and
+//    7.6e10 with multipliers 4.3e4 and 6.8e3), ulp 0.06, cancelling to the cut's side.
+//  - the side: RHS_e - rhs, RHS_e = delta floor(bd) + its terms in exact arithmetic;
+//  - the coefficients: with C_k the exact sum and d_k = C_k - coef_k (coef_k: the merged entry, in any order: with
+//    m_k >= 3 entries the order moves it by up to (m_k - 1) 2^-52 sum |terms|), the box [l_k, u_k] loses at most
+//    max(-d_k l_k, -d_k u_k) (#11540: p5's terms from the two rows' logicals, 3.8e6 each, left a residue of 1.9e-9
+//    = 2^-29 times p5's range of 3.5e8).
+// So sum coef_k x_k <= rhs + E holds wherever the exact cut holds in the box, with
+//    E = rho + (RHS_e - rhs) + sum_k max(-d_k l_k, -d_k u_k),
+// each term with the bound on its own computation's rounding. As MILP_GMI_ROUND: the cut is relaxed only when E
+// exceeds half of clean_cut's safety margin (0.5e-10 max |coef_k| over the columns not fixed), and dropped when E is
+// not finite. When relaxed, the cut is also written merged, each coefficient the rounded exact sum (hi + lo): its
+// d_k is then that rounding (at most half an ulp of the coefficient) and E is computed again with those.
+// Not covered (as MILP_GMI_ROUND): the rounding of the g_k and h_j themselves (a few ulp each, times the distance
+// from the bound); a coefficient's error on a column unbounded on the side that matters; clean_cut's moves to the
+// side; the base row's own error beyond exact_structurals'.
+double MirSeparator::round_cut(double delta, double f0, double fl, double rhs0, Cut* cut) {
+  const MipProblem& p = ctx_->p;
+  const double u52 = std::ldexp(1.0, -52), u53 = std::ldexp(1.0, -53);
+  // (1)-(2): d = beta_e - delta (fl + f0), its terms in one error-free sum. The base's columns in transform's
+  // classification; cont_ holds the substituted ones in the order of nz_.
+  ExactSum bs = base_sum_;
+  bool vb = false;
+  size_t ci = 0;
+  for (Index j : nz_) {
+    const double a = agg_[j];
+    if (a == 0.0 || is_int(j)) continue;
+    if (lower(j) == upper(j)) {
+      bs.prod(-a, lower(j));
+      continue;
+    }
+    if (ci >= cont_.size() || cont_[ci].j != j) return kNaN;  // not transform's terms: no cover
+    const ContTerm& t = cont_[ci++];
+    bs.prod(-a, t.bound);
+    vb |= t.kind == BoundKind::VarLower || t.kind == BoundKind::VarUpper;
+  }
+  // The integer columns' coefficients: exact unless a variable bound added to them (a c rounded, then summed).
+  double dint = 0.0;  // sum over them of max over [l_k, u_k] of (a_k - a_e) x_k, rounded up
+  if (vb) {
+    ci = 0;
+    std::vector<ExactSum> acc(inz_.size());
+    std::vector<Index> pos(n_, -1);  // rare (variable bounds in a tableau row's cut): kept simple
+    for (size_t q = 0; q < inz_.size(); ++q) pos[inz_[q]] = static_cast<Index>(q);
+    for (Index j : nz_) {
+      const double a = agg_[j];
+      if (a == 0.0) continue;
+      if (is_int(j)) {
+        if (pos[j] >= 0) acc[pos[j]].add(a, 0.0);
+        continue;
+      }
+      if (lower(j) == upper(j)) continue;
+      const ContTerm& t = cont_[ci++];
+      const bool vbt = t.kind == BoundKind::VarLower || t.kind == BoundKind::VarUpper;
+      if (vbt && pos[t.y] >= 0) acc[pos[t.y]].prod(a, t.vcoef);
+    }
+    for (size_t q = 0; q < inz_.size(); ++q) {
+      const Index k = inz_[q];
+      const ExactSum& s = acc[q];
+      const double dh = s.h - icoef_[k], d = dh + s.l, ed = s.err(d) + std::ldexp(std::abs(dh), -52);
+      if (d == 0.0 && ed == 0.0) continue;
+      double worst = 0.0;
+      for (const double dk : {d - ed, d + ed}) {  // a_k - a_e = -dk: worst at l_k for dk > 0, at u_k for dk < 0
+        if (dk == 0.0) continue;
+        const double b = dk > 0.0 ? p.col_lb[k] : p.col_ub[k];
+        if (!is_finite(b)) return kNaN;
+        worst = std::max(worst, -dk * b);
+      }
+      dint += worst;
+    }
+    dint *= 1.0 + 8.0 * u52;
+  }
+  for (Index k : inz_) {
+    const double a = icoef_[k];
+    if (a != 0.0 && p.col_lb[k] == p.col_ub[k]) bs.prod(-a, p.col_lb[k]);
+  }
+  // MILP_MIR_CANCEL's columns, relaxed at a bound as transform did: sum_rest <= beta_e - a_k bnd_k (a_k as computed;
+  // its error a_k - a_e is in dint, whose worst case is over [l_k, u_k]).
+  for (const RelaxedTerm& t : relaxed_) bs.prod(-t.a, t.bnd);
+  for (const IntTerm& t : ints_) bs.prod(-t.a, t.comp ? t.u : t.l);
+  bs.prod(-delta, fl);
+  bs.prod(-delta, f0);
+  const double d = bs.h + bs.l, ed = bs.err(d);
+  const double f1 = 1.0 - f0;
+  const double rho = std::max(0.0, d + ed + dint) / f1;
+  // (4) the side: RHS_e - rhs0.
+  const double dr = round_side_.h - rhs0, side = dr + round_side_.l, eside = round_side_.err(side) + u52 * std::abs(dr);
+  // The coefficients, as merged in any order (cterm), and as their rounded exact sums (cterm1).
+  double cterm = 0.0, cabs = 0.0, cterm1 = 0.0, cabs1 = 0.0, maxabs = 0.0;
+  int uncovered = 0;
+  auto worst_of = [&](Index k, double lo, double el, bool* open) {
+    double worst = 0.0;
+    for (const double dk : {lo - el, lo + el}) {  // the cut loses -dk x_k: at l_k for dk > 0, at u_k for dk < 0
+      if (dk == 0.0) continue;
+      const double b = dk > 0.0 ? p.col_lb[k] : p.col_ub[k];
+      if (!is_finite(b)) {
+        *open = true;
+        continue;
+      }
+      worst = std::max(worst, -dk * b);
+    }
+    return worst;
+  };
+  for (Index k : cnz_) {
+    if (p.col_lb[k] != p.col_ub[k]) maxabs = std::max(maxabs, std::abs(chi_[k]));
+    const int m = ccnt_[k];
+    const double lo = clo_[k], el = static_cast<double>(2 * m + 4) * u53 * cabs_[k];
+    const double order = m >= 3 ? static_cast<double>(m) * u52 * csum_[k] : 0.0;
+    bool open = false;
+    if (lo != 0.0 || el + order != 0.0) {
+      const double w = worst_of(k, lo, el + order, &open);
+      cterm += w, cabs += std::abs(w);
+    }
+    uncovered += open;
+    // c1 = hi + lo rounded; hi + lo = c1 + e1 exactly (TwoSum), so d_k is within e1 +- el.
+    const double c1 = chi_[k] + lo, z1 = c1 - chi_[k], e1 = (chi_[k] - (c1 - z1)) + (lo - z1);
+    bool open1 = false;
+    if (e1 != 0.0 || el != 0.0) {
+      const double w1 = worst_of(k, e1, el, &open1);
+      cterm1 += w1, cabs1 += std::abs(w1);
+    }
+  }
+  const double cnt = static_cast<double>(cnz_.size() + 8);
+  const double E = rho + (side + eside) + cterm + cnt * u52 * (rho + std::abs(side) + eside + cabs);
+  const double T = 0.5e-10 * maxabs;
+  const bool drop = !std::isfinite(E), relax = !drop && E > T;
+  double E1 = 0.0;
+  if (relax) {
+    E1 = rho + (side + eside) + cterm1 + cnt * u52 * (rho + std::abs(side) + eside + cabs1);
+    E1 = std::max(E1, 0.0);
+    cut->idx.clear(), cut->val.clear();
+    for (Index k : cnz_) {
+      const double c1 = chi_[k] + clo_[k];
+      if (c1 != 0.0) cut->idx.push_back(k), cut->val.push_back(c1);
+    }
+    cut->rhs = std::nextafter(rhs0 + E1, kInf);  // rounded up: at least E1 above
+  }
+  if (tmir_exact_debug()) {
+    std::fprintf(stderr,
+                 "TMIR-EXACT: f0 %.17g delta %.17g: E %.6g = rho %.6g (d %.6g) + side %.6g (+- %.3g) + coef %.6g; "
+                 "T %.6g; %s (E %.6g); %d coefficients uncovered; rhs %a\n",
+                 f0, delta, E, rho, d, side, eside, cterm, T, drop ? "dropped" : relax ? "relaxed" : "kept", E1,
+                 uncovered, cut->rhs);
+  }
+  if (drop) return kNaN;
+  return relax ? cut->rhs - rhs0 : 0.0;
 }
 
 void MirSeparator::prepare_norm() {
@@ -338,31 +1320,238 @@ void MirSeparator::prepare_norm() {
   for (Index j : v.idx) vnorm2_ += dense_[j] * dense_[j], dense_[j] = 0.0;
 }
 
+Index MirSeparator::term_class(Index j) {
+  Index& slot = term_slot_[j];
+  if (is_int(j)) {
+    slot = kTermInt;
+  } else if (lower(j) == upper(j)) {
+    slot = kTermFixed;
+  } else {
+    slot = static_cast<Index>(terms_.size());
+    terms_.emplace_back();
+  }
+  return slot;
+}
+
+void MirSeparator::build_term(TermEntry& e, Index j, int s) {
+  ContTerm& t = e.t[s];
+  e.have = static_cast<unsigned char>(e.have | 1 << s);
+  if (!is_finite(bound_distance(j, &t, s - 1))) {
+    e.have = static_cast<unsigned char>(e.have | 8 << s);
+    return;
+  }
+  // x' as transform_ref computes it (the same expressions, so the same contractions).
+  const double* xv = ctx_->x;
+  const double x = xv[j];
+  switch (t.kind) {
+    case BoundKind::Lower:
+      t.xs = x - t.bound;
+      break;
+    case BoundKind::Upper:
+      t.xs = t.bound - x;
+      break;
+    case BoundKind::VarLower:  // x = d + c y + x'
+      t.xs = x - t.bound - t.vcoef * xv[t.y];
+      break;
+    case BoundKind::VarUpper:  // x = d + c y - x'
+      t.xs = t.bound + t.vcoef * xv[t.y] - x;
+      break;
+  }
+  t.xs = std::max(t.xs, 0.0);
+}
+
 double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
   const double* xv = ctx_->x;
   cont_.clear();
   ints_.clear();
+  relaxed_.clear();
+  row_tol_ = 0.0;
   for (Index j : inz_) icoef_[j] = 0.0, imark_[j] = 0;
   inz_.clear();
-  auto add_int = [&](Index j, double v) {
-    if (!imark_[j]) imark_[j] = 1, inz_.push_back(j);
-    icoef_[j] += v;
+  // Locals: the char stores below (imark_) may alias any member, which the loop would reload otherwise.
+  const double* agg = agg_.data();
+  const Index* slots = term_slot_.data();
+  double* icoef = icoef_.data();
+  char* imark = imark_.data();
+  const Index n = n_;
+  bool vbs = *vb_skipped;
+  // MILP_MIR_CANCEL: s, the term's size for the largest |term| of the column (iscale_).
+  const double rel = cancel_;
+  double* isc = rel > 0.0 ? iscale_.data() : nullptr;
+  const double* asc = rel > 0.0 ? ascale_.data() : nullptr;
+  auto add_int = [&](Index j, double v, double s) {
+    if (!imark[j]) {
+      imark[j] = 1, inz_.push_back(j);
+      if (isc) isc[j] = 0.0;
+    }
+    icoef[j] += v;
+    if (isc) isc[j] = std::max(isc[j], s);
   };
+  if (cont_.capacity() < nz_.size()) cont_.reserve(nz_.size());
+  // Continuous variables: substitute the closest (variable) bound, kept per call (term_slot_ / terms_), in the
+  // order and with the expressions of transform_ref.
+  work_count_ += static_cast<long long>(nz_.size());
+  double tol = 0.0;  // rowtol_: sum |a| over the inexact rows' logicals
+  double ctol = 0.0;  // carry_: sum |a| carry over the logicals
+  for (Index j : nz_) {
+    const double a = agg[j];
+    if (a == 0.0) continue;
+    Index slot = slots[j];
+    if (slot < 0) {
+      if (slot == kTermNew) slot = term_class(j);
+      if (slot == kTermInt) {
+        add_int(j, a, isc ? std::max(std::abs(a), asc[j]) : 0.0);
+        continue;
+      }
+      if (slot == kTermFixed) {
+        b -= a * lower(j);
+        if (rowtol_ && inexact(j)) tol += std::abs(a);
+        if (carry_) ctol += std::abs(a) * carry_of(j);
+        continue;
+      }
+    }
+    const int s = mode == 0 ? 1 : (a > 0 ? 2 : 0);
+    TermEntry& e = terms_[slot];
+    if (!(e.have >> s & 1)) build_term(e, j, s);
+    if (e.have >> (3 + s) & 1) {
+      *vb_skipped = vbs;
+      return kNaN;
+    }
+    if (rowtol_ && inexact(j)) tol += std::abs(a);
+    if (carry_) ctol += std::abs(a) * carry_of(j);
+    const ContTerm& src = e.t[s];
+    ContTerm& t = cont_.emplace_back(src);
+    // c = a (x' = x - l, x - d - c y) or -a (x' = u - x, d + c y - x).
+    t.c = src.kind == BoundKind::Upper || src.kind == BoundKind::VarUpper ? -a : a;
+    b -= a * src.bound;
+    if (src.kind == BoundKind::VarLower || src.kind == BoundKind::VarUpper) {
+      // Mode 1 would choose differently.
+      if (mode == 0 && j < n && (src.kind == BoundKind::VarLower ? a > 0 : a < 0)) vbs = true;
+      add_int(src.y, a * src.vcoef, isc ? std::max(std::abs(a), asc[j]) * std::abs(src.vcoef) : 0.0);
+    }
+  }
+  *vb_skipped = vbs;
+  row_tol_ = kCutRowTol * tol;
+  carry_tol_ = ctol;
+  // Integer variables: complement towards the closest bound.
+  const MipProblem& p = ctx_->p;
+  for (Index j : inz_) {
+    const double a = icoef_[j];
+    if (a == 0.0) continue;
+    const double l = p.col_lb[j], u = p.col_ub[j], x = xv[j];
+    if (l == u) {
+      b -= a * l;
+      continue;
+    }
+    if (isc && std::abs(a) <= rel * isc[j]) {  // MILP_MIR_CANCEL: cancellation residue, relaxed away at its bound
+      const double bnd = a > 0 ? l : u;
+      if (!is_finite(bnd)) {
+        g_cancel_counts.given_up.fetch_add(1, std::memory_order_relaxed);
+        return kNaN;
+      }
+      b -= a * bnd;
+      relaxed_.push_back({j, a, bnd});
+      g_cancel_counts.relaxed.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    if (!is_finite(l) && !is_finite(u)) return kNaN;
+    const bool comp = !is_finite(l) || (is_finite(u) && u - x < x - l);
+    ints_.push_back({j, a, comp, l, u, x});
+  }
+  if (ints_.empty() || !std::isfinite(b)) return kNaN;
+  return b;
+}
+
+double MirSeparator::transform_checked(double b, int mode, bool* vb_skipped) {
+  auto bits = [](double v) { return std::bit_cast<uint64_t>(v); };
+  const long long w0 = work_count_;
+  bool vb_new = *vb_skipped;
+  const double b_new = transform(b, mode, &vb_new);
+  const long long w_new = work_count_;
+  const double tol_new = row_tol_;
+  const std::vector<ContTerm> cont = cont_;
+  const std::vector<IntTerm> ints = ints_;
+  const std::vector<Index> inz = inz_;
+  const std::vector<RelaxedTerm> relaxed = relaxed_;
+  std::vector<double> icoef;
+  for (Index j : inz_) icoef.push_back(icoef_[j]);
+  work_count_ = w0;
+  const double b_ref = transform_ref(b, mode, vb_skipped);
+  const char* what = nullptr;
+  if (bits(b_new) != bits(b_ref)) what = "b";
+  if (!what && (w_new != work_count_ || vb_new != *vb_skipped)) what = "work count or vb_skipped";
+  if (!what && !std::isnan(b_ref) && bits(tol_new) != bits(row_tol_)) what = "row_tol_ (MILP_CUT_ROWTOL)";
+  if (!what && cont.size() != cont_.size()) what = "cont_ size";
+  for (size_t k = 0; !what && k < cont.size(); ++k) {
+    const ContTerm &s = cont[k], &r = cont_[k];
+    if (s.j != r.j || s.kind != r.kind || bits(s.bound) != bits(r.bound) || s.y != r.y || bits(s.vcoef) != bits(r.vcoef) ||
+        bits(s.c) != bits(r.c) || bits(s.xs) != bits(r.xs)) {
+      what = "cont_ term";
+    }
+  }
+  if (!what && relaxed.size() != relaxed_.size()) what = "relaxed_ size";
+  for (size_t k = 0; !what && k < relaxed.size(); ++k) {
+    const RelaxedTerm &s = relaxed[k], &r = relaxed_[k];
+    if (s.j != r.j || bits(s.a) != bits(r.a) || bits(s.bnd) != bits(r.bnd)) what = "relaxed_ term";
+  }
+  if (!what && (ints.size() != ints_.size() || inz != inz_)) what = "ints_ size or inz_";
+  for (size_t k = 0; !what && k < ints.size(); ++k) {
+    const IntTerm &s = ints[k], &r = ints_[k];
+    if (s.j != r.j || bits(s.a) != bits(r.a) || s.comp != r.comp || bits(s.l) != bits(r.l) || bits(s.u) != bits(r.u) ||
+        bits(s.x) != bits(r.x) || bits(s.v) != bits(r.v)) {
+      what = "ints_ term";
+    }
+  }
+  for (size_t k = 0; !what && k < inz.size(); ++k) {
+    if (bits(icoef[k]) != bits(icoef_[inz[k]])) what = "icoef_";
+  }
+  if (what) {
+    std::fprintf(stderr, "MILP_DEBUG_MIR_TERMS: transform (mode %d, %zu columns) differs from transform_ref in %s\n", mode,
+                 nz_.size(), what);
+    std::abort();
+  }
+  return b_ref;
+}
+
+double MirSeparator::transform_ref(double b, int mode, bool* vb_skipped) {
+  const double* xv = ctx_->x;
+  cont_.clear();
+  ints_.clear();
+  relaxed_.clear();
+  for (Index j : inz_) icoef_[j] = 0.0, imark_[j] = 0;
+  inz_.clear();
+  const double rel = cancel_;  // MILP_MIR_CANCEL, as transform (not counted: transform_checked runs both)
+  auto add_int = [&](Index j, double v, double s) {
+    if (!imark_[j]) {
+      imark_[j] = 1, inz_.push_back(j);
+      if (rel > 0.0) iscale_[j] = 0.0;
+    }
+    icoef_[j] += v;
+    if (rel > 0.0) iscale_[j] = std::max(iscale_[j], s);
+  };
+  auto scale = [&](Index j, double a) { return rel > 0.0 ? std::max(std::abs(a), ascale_[j]) : 0.0; };
   // Continuous variables: substitute the closest (variable) bound.
   work_count_ += static_cast<long long>(nz_.size());
+  row_tol_ = 0.0;
+  double tol = 0.0;  // rowtol_: sum |a| over the inexact rows' logicals
+  double ctol = 0.0;  // carry_: sum |a| carry over the logicals
   for (Index j : nz_) {
     const double a = agg_[j];
     if (a == 0.0) continue;
     if (is_int(j)) {
-      add_int(j, a);
+      add_int(j, a, scale(j, a));
       continue;
     }
     if (lower(j) == upper(j)) {
       b -= a * lower(j);
+      if (rowtol_ && inexact(j)) tol += std::abs(a);
+      if (carry_) ctol += std::abs(a) * carry_of(j);
       continue;
     }
     ContTerm t;
     if (!is_finite(bound_distance(j, &t, mode == 0 ? 0 : (a > 0 ? 1 : -1)))) return kNaN;
+    if (rowtol_ && inexact(j)) tol += std::abs(a);
+    if (carry_) ctol += std::abs(a) * carry_of(j);
     if (mode == 0 && j < n_ && (t.kind == BoundKind::VarLower ? a > 0 : t.kind == BoundKind::VarUpper && a < 0)) {
       *vb_skipped = true;  // mode 1 would choose differently
     }
@@ -376,16 +1565,18 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
         break;
       case BoundKind::VarLower:  // x = d + c y + x'
         t.c = a, t.xs = x - t.bound - t.vcoef * xv[t.y], b -= a * t.bound;
-        add_int(t.y, a * t.vcoef);
+        add_int(t.y, a * t.vcoef, scale(j, a) * std::abs(t.vcoef));
         break;
       case BoundKind::VarUpper:  // x = d + c y - x'
         t.c = -a, t.xs = t.bound + t.vcoef * xv[t.y] - x, b -= a * t.bound;
-        add_int(t.y, a * t.vcoef);
+        add_int(t.y, a * t.vcoef, scale(j, a) * std::abs(t.vcoef));
         break;
     }
     t.xs = std::max(t.xs, 0.0);
     cont_.push_back(t);
   }
+  row_tol_ = kCutRowTol * tol;
+  carry_tol_ = ctol;
   // Integer variables: complement towards the closest bound.
   const MipProblem& p = ctx_->p;
   for (Index j : inz_) {
@@ -396,6 +1587,13 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
       b -= a * l;
       continue;
     }
+    if (rel > 0.0 && std::abs(a) <= rel * iscale_[j]) {  // MILP_MIR_CANCEL (as transform)
+      const double bnd = a > 0 ? l : u;
+      if (!is_finite(bnd)) return kNaN;
+      b -= a * bnd;
+      relaxed_.push_back({j, a, bnd});
+      continue;
+    }
     if (!is_finite(l) && !is_finite(u)) return kNaN;
     const bool comp = !is_finite(l) || (is_finite(u) && u - x < x - l);
     ints_.push_back({j, a, comp, l, u, x});
@@ -404,13 +1602,20 @@ double MirSeparator::transform(double b, int mode, bool* vb_skipped) {
   return b;
 }
 
-double MirSeparator::best_cut(double b, Cut* cut) {
-  auto beta_of = [&]() {
-    double beta = b;
-    for (const IntTerm& t : ints_) beta -= t.a * (t.comp ? t.u : t.l);
-    return beta;
-  };
-  // Divisor candidates: coefficients of integer variables strictly inside their bounds.
+double MirSeparator::beta_of(double b) const {
+  double beta = b;
+  for (const IntTerm& t : ints_) beta -= t.a * (t.comp ? t.u : t.l);
+  return beta;
+}
+
+bool MirSeparator::collect_deltas() {
+  // Divisor candidates: coefficients of integer variables strictly inside their bounds, up to 8
+  // (MILP_MIR_MAXDELTA; 64 gave binkar10_1 +5 and rococoC10-001000 +4 points of root gap, but miplib_dev
+  // at 60 s / 2 threads 1.06-1.11x slower vs 1.02x with 8, gap_large_1 4 -> 8 s).
+  static const size_t max_deltas = [] {
+    const char* v = std::getenv("MILP_MIR_MAXDELTA");
+    return v ? static_cast<size_t>(std::max(1, std::atoi(v))) : size_t{8};
+  }();
   std::vector<double>& deltas = deltas_;
   deltas.clear();
   double amax = 0.0;
@@ -421,30 +1626,189 @@ double MirSeparator::best_cut(double b, Cut* cut) {
     if (d < 1e-6 * amax || d < 1e-9) continue;
     bool dup = false;
     for (double e : deltas) dup = dup || std::abs(e - d) <= 1e-9 * d;
+    work_count_ += static_cast<long long>(deltas.size());
     if (!dup) deltas.push_back(d);
-    if (deltas.size() >= 8) break;
+    if (deltas.size() >= max_deltas) break;
   }
-  if (deltas.empty()) return -1.0;
+  return !deltas.empty();
+}
+
+double MirSeparator::best_cut(double b, Cut* cut) {
+  if (skip_check_) return best_cut_checked(b, cut);
+  return skip_ ? best_cut_skip(b, cut) : best_cut_ref(b, cut);
+}
+
+double MirSeparator::best_cut_ref(double b, Cut* cut, CutChoice* ch) {
+  if (!collect_deltas()) return -1.0;
   prepare_norm();
-  double beta = beta_of();
+  if (ch) ch->norm = true;
+  const double beta = beta_of(b);
   double best_eff = -1.0, best_delta = 0.0;
-  for (double d : deltas) {
+  for (double d : deltas_) {
     const double e = evaluate(d, beta, nullptr);
+    if (ch) ++ch->evals;
     if (e > best_eff + 1e-9) best_eff = e, best_delta = d;
   }
   if (best_eff <= 0.0) return -1.0;
   for (double div : {2.0, 4.0, 8.0}) {
     const double d = best_delta / div;
     const double e = evaluate(d, beta, nullptr);
+    if (ch) ++ch->evals;
     if (e > best_eff + 1e-9) best_eff = e, best_delta = d;
   }
+  return finish_cut(b, beta, best_eff, best_delta, cut, ch);
+}
+
+// T-0285. For a divisor delta, f0 = frac(beta / delta) and s = 1 / (1 - f0), evaluate's numerator (delta times the
+// violation of the cut at the LP point) is
+//   act - rhs = sum_j delta F(a'_j / delta) z_j - s C - delta floor(beta / delta),  C = sum_{c_j < 0} |c_j| x'_j,
+// minus s row_tol_ under MILP_CUT_ROWTOL, which only lowers it. q - F(q) lies in [0, f0] for every q, so
+// delta F(a' / delta) z <= a' z when z >= 0 and <= a' z + delta f0 |z| when z < 0 (an integer outside its bounds by
+// the LP tolerance), and beta - delta floor(beta / delta) = delta f0. Hence
+//   act - rhs <= delta f0 (1 + N) - T - s C,  T = beta - sum_j a'_j z_j,  N = sum_j max(0, l_j - x_j, x_j - u_j),
+// where T is b - sum a_j x_j whatever the complementation; T, N and C take one pass over the terms per call. A
+// candidate whose bound lies below -1e-9 M, M = 1 + |beta| + sum |a' z| + delta (1 + sum |z|) + s C, has efficacy
+// <= 0 also as evaluate rounds it: |delta F(a' / delta)| <= |a'| + delta, so M bounds the magnitudes of every sum
+// and product there and in the pass, and their rounding (with 1 - f0 >= 1e-3 and at most ~1e4 terms) stays below
+// 1e-11 M; f0 is computed as evaluate computes it (beta - delta floor(beta / delta) is delta f0 up to eps |beta|).
+// Such a candidate is charged what evaluate charges (one per term) and not evaluated; one outside evaluate's range
+// costs nothing in either. prepare_norm runs before the first candidate evaluated in full and is charged in any case
+// (the entries it emits, counted in the pass).
+// The passes keep their outcome. A candidate is taken when it beats the best by 1e-9, from -1. In the /2 /4 /8 pass
+// the best is positive, so a candidate with efficacy <= 0 is never taken. In the divisor pass a skipped candidate
+// can be taken only while the best is below -1e-9: from then on the full pass may hold another best, both at most
+// top = max(0, the efficacies evaluated so far), until a candidate above top + 1e-9, which both take. If they may
+// still differ after the pass and top > 0 (a best within about 1e-8 of 0, rare), the pass is repeated in full and not
+// charged again; with top = 0 both return -1. MILP_MIR_SKIP_CHECK=1 verifies all of it.
+double MirSeparator::best_cut_skip(double b, Cut* cut, CutChoice* ch) {
+  if (!collect_deltas()) return -1.0;
+  const double beta = beta_of(b);
+  double T = beta, A = 0.0, Z = 0.0, N = 0.0, C = 0.0;
+  for (const IntTerm& t : ints_) {
+    const double z = t.comp ? t.u - t.x : t.x - t.l;
+    const double az = (t.comp ? -t.a : t.a) * z;
+    T -= az;
+    A += std::abs(az);
+    Z += std::abs(z);
+    N += std::max(0.0, std::max(t.l - t.x, t.x - t.u));
+  }
+  const SparseMatrix& R = ctx_->lp.scaled_row_matrix();
+  long long norm_work = 0;  // the entries prepare_norm emits (its charge)
+  for (const ContTerm& t : cont_) {
+    if (t.c >= 0) continue;
+    C -= t.c * t.xs;
+    norm_work += t.j < n_ ? 1 : static_cast<long long>(R.end(t.j - n_) - R.begin(t.j - n_));
+    norm_work += t.kind == BoundKind::VarLower || t.kind == BoundKind::VarUpper;
+  }
+  work_count_ += norm_work;
+  const long long terms = static_cast<long long>(ints_.size() + cont_.size());
+  // 0: outside evaluate's range (it returns -1 at once), 1: excluded by the bound, 2: to be evaluated.
+  auto classify = [&](double d) {
+    const double bd = beta / d;
+    if (std::abs(bd) > 1e8) return 0;
+    const double f0 = bd - std::floor(bd);
+    if (f0 < 1e-4 || f0 > 0.999) return 0;
+    const double sc = C / (1.0 - f0);
+    return d * f0 * (1.0 + N) - T - sc < -1e-9 * (1.0 + std::abs(beta) + A + d * (1.0 + Z) + sc) ? 1 : 2;
+  };
+  bool norm_ready = false;
+  auto ready = [&] {
+    if (norm_ready) return;
+    const long long w = work_count_;  // charged above
+    prepare_norm();
+    work_count_ = w;
+    norm_ready = true;
+    if (skip_check_ && static_cast<long long>(vbuf_.idx.size()) != norm_work) {
+      std::fprintf(stderr, "MILP_MIR_SKIP_CHECK: prepare_norm emitted %zu entries, the pass counted %lld\n", vbuf_.idx.size(),
+                   norm_work);
+      std::abort();
+    }
+  };
+  auto full = [&](double d) {
+    ready();
+    if (ch) ch->norm = true, ++ch->evals;
+    return evaluate(d, beta, nullptr);
+  };
+  auto skip = [&](double d) {
+    work_count_ += terms;
+    if (!ch) return;
+    ++ch->skipped;
+    if (!skip_check_) return;
+    ready();
+    const long long w = work_count_;
+    const double e = evaluate(d, beta, nullptr);
+    work_count_ = w;
+    if (e > 0.0) {
+      std::fprintf(stderr,
+                   "MILP_MIR_SKIP_CHECK: a candidate the bound excludes has efficacy %.17g (delta %.17g, beta %.17g, "
+                   "T %.17g, N %.17g, C %.17g; %zu integer, %zu continuous terms)\n",
+                   e, d, beta, T, N, C, ints_.size(), cont_.size());
+      std::abort();
+    }
+  };
+  double best_eff = -1.0, best_delta = 0.0;
+  bool same = true;  // best_eff and best_delta are the full pass's
+  double top = 0.0;
+  for (double d : deltas_) {
+    const int k = classify(d);
+    if (k == 0) {
+      if (ch) ++ch->out;
+      continue;
+    }
+    if (k == 1) {
+      if (best_eff + 1e-9 < 0.0) same = false;
+      skip(d);
+      continue;
+    }
+    const double e = full(d);
+    if (!same && e > top + 1e-9) same = true;
+    if (e > best_eff + 1e-9) best_eff = e, best_delta = d;
+    top = std::max(top, e);
+  }
+  if (!same && top > 0.0) {
+    const long long w = work_count_;
+    best_eff = -1.0, best_delta = 0.0;
+    for (double d : deltas_) {
+      const double e = full(d);
+      if (e > best_eff + 1e-9) best_eff = e, best_delta = d;
+    }
+    work_count_ = w;
+    if (ch) ch->redo = true;
+  }
+  if (best_eff <= 0.0) return -1.0;
+  for (double div : {2.0, 4.0, 8.0}) {
+    const double d = best_delta / div;
+    const int k = classify(d);
+    if (k == 0) {
+      if (ch) ++ch->out;
+      continue;
+    }
+    if (k == 1) {
+      skip(d);
+      continue;
+    }
+    const double e = full(d);
+    if (e > best_eff + 1e-9) best_eff = e, best_delta = d;
+  }
+  return finish_cut(b, beta, best_eff, best_delta, cut, ch);
+}
+
+double MirSeparator::finish_cut(double b, double beta, double best_eff, double best_delta, Cut* cut, CutChoice* ch) {
   // Try complementing integers with LP values inside their bounds (beta updated incrementally:
   // recomputing it per candidate made this loop quadratic outside the work budget).
+  static const bool qcache = [] { const char* v = std::getenv("MILP_MIR_QCACHE"); return !(v && *v == '0'); }();
+  int trials = 0;  // the cache costs about two plain evaluations
+  for (const IntTerm& t : ints_) {
+    trials += !(t.x <= t.l + 1e-6 || t.x >= t.u - 1e-6 || !is_finite(t.l) || !is_finite(t.u));
+  }
+  const bool cached = qcache && trials >= 3;
+  if (cached) cache_quotients(best_delta);
   for (IntTerm& t : ints_) {
     if (t.x <= t.l + 1e-6 || t.x >= t.u - 1e-6 || !is_finite(t.l) || !is_finite(t.u)) continue;
     t.comp = !t.comp;
     const double beta2 = beta - t.a * (t.comp ? t.u - t.l : t.l - t.u);
-    const double e = evaluate(best_delta, beta2, nullptr);
+    const double e = cached ? evaluate_cached(best_delta, beta2) : evaluate(best_delta, beta2, nullptr);
+    if (ch) ++ch->evals;
     if (e > best_eff + 1e-9) {
       best_eff = e;
       beta = beta2;
@@ -452,19 +1816,70 @@ double MirSeparator::best_cut(double b, Cut* cut) {
       t.comp = !t.comp;
     }
   }
+  if (ch) ch->eff = best_eff, ch->delta = best_delta, ch->built = best_eff >= 1e-4;
   if (best_eff < 1e-4) return -1.0;
-  return evaluate(best_delta, beta_of(), cut);
+  return evaluate(best_delta, beta_of(b), cut);
+}
+
+double MirSeparator::best_cut_checked(double b, Cut* cut) {
+  auto bits = [](double v) { return std::bit_cast<uint64_t>(v); };
+  const long long w0 = work_count_;
+  std::vector<char> comp0, comp_ref;
+  for (const IntTerm& t : ints_) comp0.push_back(t.comp);
+  Cut ref;
+  CutChoice cr, cs;
+  const double e_ref = best_cut_ref(b, &ref, &cr);
+  const long long w_ref = work_count_;
+  for (const IntTerm& t : ints_) comp_ref.push_back(t.comp);
+  for (size_t k = 0; k < ints_.size(); ++k) ints_[k].comp = comp0[k] != 0;
+  work_count_ = w0;
+  const double e = best_cut_skip(b, cut, &cs);
+  const char* what = nullptr;
+  if (bits(e) != bits(e_ref)) what = "the efficacy returned";
+  if (!what && work_count_ != w_ref) what = "the work count";
+  if (!what && (bits(cs.eff) != bits(cr.eff) || bits(cs.delta) != bits(cr.delta) || cs.built != cr.built)) {
+    what = "the divisor or the best efficacy";
+  }
+  for (size_t k = 0; !what && k < ints_.size(); ++k) {
+    if (ints_[k].comp != (comp_ref[k] != 0)) what = "the complementation";
+  }
+  if (!what && cr.built) {
+    bool same = cut->idx == ref.idx && cut->val.size() == ref.val.size() && bits(cut->rhs) == bits(ref.rhs);
+    for (size_t k = 0; same && k < ref.val.size(); ++k) same = bits(cut->val[k]) == bits(ref.val[k]);
+    if (!same) what = "the cut";
+  }
+  if (what) {
+    std::fprintf(stderr,
+                 "MILP_MIR_SKIP_CHECK: best_cut with the skip differs from the reference in %s (efficacy %.17g / "
+                 "%.17g, work %lld / %lld, %zu divisors, %zu integer, %zu continuous terms)\n",
+                 what, e, e_ref, work_count_ - w0, w_ref - w0, deltas_.size(), ints_.size(), cont_.size());
+    std::abort();
+  }
+  SkipCheckCounts& c = skip_check_counts();
+  c.calls += 1, c.cuts += cs.built, c.ref_evals += cr.evals, c.evals += cs.evals, c.skipped += cs.skipped;
+  c.out += cs.out, c.ref_norms += cr.norm, c.norms += cs.norm, c.redos += cs.redo;
+  return e;
 }
 
 bool MirSeparator::try_cut(double b, Cut* cut) {
   double best = -1.0;
   bool vb_skipped = false;
   for (int mode = 0; mode < 2; ++mode) {
-    if (mode == 1 && !vb_skipped) break;
-    const double bt = transform(b, mode, &vb_skipped);
+    if (mode == 1) {
+      if (!vb_skipped) break;
+      if (own_->m1_skip_) {  // MILP_MIR_MODE1_ADAPT: paused in this call
+        ++m1_.skipped;
+        break;
+      }
+      ++m1_.runs;
+    }
+    const double bt = term_check_ ? transform_checked(b, mode, &vb_skipped) : transform(b, mode, &vb_skipped);
     if (std::isnan(bt)) continue;
     const double e = best_cut(bt, &cand_);
-    if (e > best) best = e, std::swap(*cut, cand_);
+    if (e > best) {
+      if (mode == 1 && e >= 1e-4) ++m1_.wins;
+      best = e, std::swap(*cut, cand_);
+    }
   }
   last_eff_ = best;
   if (best < 1e-4) return false;
@@ -472,21 +1887,67 @@ bool MirSeparator::try_cut(double b, Cut* cut) {
   return true;
 }
 
-bool MirSeparator::try_knapsack(Cut* cut) {
+// The walk's knapsack items (kw_) are columns of inz_ with the original bounds [0, 1], and inz_ holds only the integer
+// columns (is_int) of the aggregation that are not fixed and the y of the variable bounds the walk may choose for a
+// continuous column: those of vlb[j] for a > 0, of vub[j] for a < 0, and only for kClsVb columns (a continuous column
+// with no variable bound is kClsCont, logicals are kClsCont). Every candidate counted here is such a column, so fewer
+// than two candidates means fewer than two items whatever the walk chooses, and the walk returns false. What the walk
+// leaves behind is not read: inz_ / icoef_ / imark_ and kw_ ... are cleared by each of their users before use, and the
+// knapsack's choice kept in bd_cache_ (bits 3-4) is a function of the call's LP point and bounds, computed when first
+// needed, so a later walk computes the same.
+bool MirSeparator::knap_few_binaries() const {
+  const MipProblem& p = ctx_->p;
+  auto binary = [&](Index y) { return p.col_lb[y] == 0.0 && p.col_ub[y] == 1.0; };
+  Index first = -1;
+  for (Index j : nz_) {
+    const double a = agg_[j];
+    if (a == 0.0) continue;
+    const char cls = own_->cls_[j];
+    if (cls == kClsCont || lower(j) == upper(j)) continue;
+    if (cls == kClsInt) {
+      if (!binary(j) || j == first) continue;
+      if (first >= 0) return false;
+      first = j;
+      continue;
+    }
+    for (const VarBound& vb : a > 0 ? ctx_->data.vlb[j] : ctx_->data.vub[j]) {
+      if (!binary(vb.y) || vb.y == first) continue;
+      if (first >= 0) return false;
+      first = vb.y;
+    }
+  }
+  return true;
+}
+
+bool MirSeparator::try_knapsack(Cut* cut, double b0) {
   const double* xv = ctx_->x;
   const MipProblem& p = ctx_->p;
+  work_count_ += static_cast<long long>(nz_.size());
+  bool few = false;
+  if (knap_exit_ || knap_exit_check_) {
+    few = knap_few_binaries();
+    if (knap_exit_check_) {
+      KnapCheckCounts& c = knap_check_counts();
+      c.calls += 1, c.exits += few, c.kept += !few;
+    } else if (few) {
+      return false;
+    }
+  }
   for (Index j : inz_) icoef_[j] = 0.0, imark_[j] = 0;
   inz_.clear();
   auto add_int = [&](Index j, double v) {
     if (!imark_[j]) imark_[j] = 1, inz_.push_back(j);
     icoef_[j] += v;
   };
-  double b = 0.0;
-  work_count_ += static_cast<long long>(nz_.size());
+  double b = b0;
+  double tol = 0.0;  // rowtol_: sum |a| over the inexact rows' logicals (the capacity grows by kCutRowTol times it)
+  double ctol = 0.0;  // carry_: sum |a| carry over the logicals
   for (Index j : nz_) {
     const double a = agg_[j];
     if (a == 0.0) continue;
     const double l = lower(j), u = upper(j);
+    if (rowtol_ && inexact(j)) tol += std::abs(a);
+    if (carry_) ctol += std::abs(a) * carry_of(j);
     if (l == u) {
       b -= a * l;
       continue;
@@ -500,22 +1961,34 @@ bool MirSeparator::try_knapsack(Cut* cut) {
     const double x = xv[j];
     double best = kInf;
     const VarBound* vb_best = nullptr;
-    if (a > 0) {
-      if (is_finite(l)) best = x - l;
-      if (j < n_) {
-        for (const VarBound& vb : ctx_->data.vlb[j]) {
-          const double d = x - (vb.constant + vb.coef * xv[vb.y]) - 1e-6;
-          if (d < best) best = d, vb_best = &vb;
-        }
-      }
+    // Kept per call for columns with several variable bounds, as bound_distance does.
+    BdEntry* e = nullptr;
+    const int side = a > 0 ? 0 : 1;
+    if (own_->cls_[j] == kClsVb) {
+      if (bd_slot_[j] < 0) bd_slot_[j] = static_cast<Index>(bd_cache_.size()), bd_cache_.emplace_back();
+      e = &bd_cache_[bd_slot_[j]];
+    }
+    if (e && (e->have >> (3 + side) & 1)) {
+      best = e->kbest[side], vb_best = e->kvb[side];
     } else {
-      if (is_finite(u)) best = u - x;
-      if (j < n_) {
-        for (const VarBound& vb : ctx_->data.vub[j]) {
-          const double d = vb.constant + vb.coef * xv[vb.y] - x - 1e-6;
-          if (d < best) best = d, vb_best = &vb;
+      if (a > 0) {
+        if (is_finite(l)) best = x - l;
+        if (j < n_) {
+          for (const VarBound& vb : ctx_->data.vlb[j]) {
+            const double d = x - (vb.constant + vb.coef * xv[vb.y]) - 1e-6;
+            if (d < best) best = d, vb_best = &vb;
+          }
+        }
+      } else {
+        if (is_finite(u)) best = u - x;
+        if (j < n_) {
+          for (const VarBound& vb : ctx_->data.vub[j]) {
+            const double d = vb.constant + vb.coef * xv[vb.y] - x - 1e-6;
+            if (d < best) best = d, vb_best = &vb;
+          }
         }
       }
+      if (e) e->kbest[side] = best, e->kvb[side] = vb_best, e->have = static_cast<unsigned char>(e->have | 1 << (3 + side));
     }
     if (!is_finite(best)) return false;
     if (vb_best) {
@@ -528,8 +2001,17 @@ bool MirSeparator::try_knapsack(Cut* cut) {
   kw_.clear(), kz_.clear(), kj_.clear(), kcomp_.clear();
   for (Index j : inz_) {
     const double a = icoef_[j];
-    if (std::abs(a) <= 1e-9) continue;
+    if (a == 0.0) continue;
     const double l = p.col_lb[j], u = p.col_ub[j];
+    if (std::abs(a) <= 1e-9) {
+      // Left out of the knapsack at the bound that relaxes the row, like the general integers below. Dropped without
+      // it, -1e-9 z with z up to 1e9 took a whole unit off the capacity: the cover cut cut off the optimum (T-0109's
+      // aggcov2: -1 against -1.9 without presolve, default settings; since v0.5.0; T-0101).
+      const double bound = a > 0 ? l : u;
+      if (!is_finite(bound)) return false;
+      b -= a * bound;
+      continue;
+    }
     if (l == u) {
       b -= a * l;
       continue;
@@ -546,6 +2028,15 @@ bool MirSeparator::try_knapsack(Cut* cut) {
     const double bound = a > 0 ? l : u;  // a x >= a * bound
     if (!is_finite(bound)) return false;
     b -= a * bound;
+  }
+  if (tol > 0.0) b += kCutRowTol * tol;
+  if (knap_exit_check_ && kw_.size() >= 2) {
+    if (few) {
+      std::fprintf(stderr, "MILP_MIR_KNAP_EXIT_CHECK: the scan found fewer than two binaries, the walk %zu knapsack items\n",
+                   kw_.size());
+      std::abort();
+    }
+    knap_check_counts().kept_two += 1;
   }
   if (kw_.size() < 2 || !std::isfinite(b) || b < 0.0) return false;
   double rhs = 0.0;
@@ -567,6 +2058,21 @@ bool MirSeparator::try_knapsack(Cut* cut) {
   work_count_ += static_cast<long long>(kw_.size());
   if (norm <= 0.0 || (act - rhs) / std::sqrt(norm) < 1e-4) return false;
   cut->origin = "aggcover";
+  cut->tol = 0.0;
+  if (carry_ && ctol > 0.0) {
+    // The knapsack holds with capacity b + T. If it has a cover cut there (coefficients c2, side r2; valid, violated
+    // or not), sum c z <= sum c2 z + sum (c - c2)+ <= r2 + sum (c - c2)+ over z in [0, 1]; else only the trivial
+    // sum c+ holds. The excess over rhs is the cut's d_c (in z space; the complements shift both sides alike).
+    kcoef2_.clear();
+    double rhs2 = 0.0, over = 0.0, total = 0.0;
+    knapsack_cover_cut(kw_, kz_, b + ctol, kcoef2_, rhs2);
+    const bool valid2 = kcoef2_.size() == kw_.size();
+    for (size_t k = 0; k < kw_.size(); ++k) {
+      total += std::max(0.0, kcoef_[k]);
+      if (valid2) over += std::max(0.0, kcoef_[k] - kcoef2_[k]);
+    }
+    cut->tol = std::max(0.0, valid2 ? std::min(rhs2 + over, total) - rhs : total - rhs);
+  }
   return true;
 }
 
@@ -612,8 +2118,8 @@ bool MirSeparator::try_flowcover(Cut* cut) {
       // Logical s = -a_i x of a one-sided row: bounded by the row's activity range (SCIP bounds
       // the slack of the aggregated rows the same way).
       const Index i = j - n_;
-      slb = std::max(slb, -row_maxact_[i]);
-      sub = std::min(sub, -row_minact_[i]);
+      slb = std::max(slb, -own_->row_maxact_[i]);
+      sub = std::min(sub, -own_->row_minact_[i]);
     }
     if (slb <= -kMaxBound) slb = -kInf;
     if (sub >= kMaxBound) sub = kInf;
@@ -866,6 +2372,7 @@ bool MirSeparator::try_flowcover(Cut* cut) {
     }
   }
   cut->rhs = rhs;
+  cut->tol = 0.0;  // flow covers are not one of MILP_CUT_ROWTOL's parts
   if (cut->idx.empty() || !std::isfinite(rhs)) return false;
   for (size_t k = 0; k < cut->idx.size(); ++k) dense_[cut->idx[k]] += cut->val[k];
   double act = 0.0, norm = 0.0;
@@ -880,39 +2387,171 @@ bool MirSeparator::try_flowcover(Cut* cut) {
   return true;
 }
 
-void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out) {
-  const Index m0 = ctx_->num_problem_rows;
-  const SparseMatrix& R = ctx_->lp.row_matrix();
-  const SparseMatrix& C = ctx_->lp.col_matrix();
+void MirSeparator::use_tight(Index j) {
+  if (tight_log_) {
+    if (own_->tight_beg_[j] < 0) {
+      // separate_ordered builds every column a path can eliminate after the integer window: never here.
+      std::fprintf(stderr, "c-MIR: column %d has no tight list in an ordered path\n", static_cast<int>(j));
+      std::abort();
+    }
+    tight_log_->push_back(j);
+  } else if (own_->tight_beg_[j] < 0) {
+    build_tight(j);  // own_ == this here (separate_chunked builds them first)
+  } else if (own_ == this && tight_due_[j]) {
+    pay_tight(j);
+  }
+}
+
+void MirSeparator::build_tight(Index j, bool charge) {
+  const SparseMatrix& C = ctx_->lp.scaled_col_matrix();  // pattern as the model's; values scaled by row
+  const SparseMatrix& R = ctx_->lp.scaled_row_matrix();  // the pattern only
   const MipProblem& p = ctx_->p;
-  const Index max_len = 500;
+  const Index max_len = mir_row_len();
+  // The dual score is used for continuous columns without a variable bound from a two-variable row only
+  // (see aggregate_path).
+  const bool by_dual = dual_choice_ && !is_int(j) && !ctx_->data.row_vb[j];
+  tight_beg_[j] = static_cast<Index>(tight_.size());
+  for (Index k = C.begin(j); k < C.end(j); ++k) {
+    const Index r = C.index[k];
+    // MILP_MIR_TIGHT: the distance up to which a row counts as tight here (default kTightDist; a diagnostic: the
+    // paths still require a tight row, the pairs take every row of the list).
+    static const double tight_dist = [] { const char* v = std::getenv("MILP_MIR_TIGHT"); return v ? std::atof(v) : kTightDist; }();
+    if (r >= own_->mrows_ || row_dist_[r] > tight_dist) continue;
+    const Index rlen = R.end(r) - R.begin(r);
+    if (rlen > max_len) continue;
+    if (r >= ctx_->num_problem_rows) {
+      // Which cut rows (MILP_MIR_CUTROWS): MILP_MIR_CUTROWS_LEN, a cap on their length (default none), and
+      // MILP_MIR_CUTROWS_FAM, bits for the families: 1 c-MIR, 2 flow cover, 4 covers and implied bounds, 8 all
+      // the others and the rows of unknown family (default 15: all). b1c1s1: with the tableau cuts in the LP
+      // they are the tight row with the largest dual and the lot sizing cuts are not built on (root bound 17852
+      // with all, 20044 with the rows of at most 10 entries; the private reference 19708).
+      static const Index cut_len = [] { const char* v = std::getenv("MILP_MIR_CUTROWS_LEN"); return v ? static_cast<Index>(std::atoi(v)) : Index{1 << 30}; }();
+      static const int fam = [] { const char* v = std::getenv("MILP_MIR_CUTROWS_FAM"); return v ? std::atoi(v) : 15; }();
+      if (rlen > cut_len) continue;
+      int f = 8;
+      const Index kc = r - ctx_->row_cuts_first;
+      if (ctx_->row_cuts && kc >= 0 && kc < static_cast<Index>(ctx_->row_cuts->size())) {
+        const char* og = (*ctx_->row_cuts)[kc].origin;
+        f = !og ? 8 : !std::strcmp(og, "mir") ? 1 : !std::strcmp(og, "flowcover") ? 2
+            : (!std::strcmp(og, "aggcover") || !std::strcmp(og, "cover") || !std::strcmp(og, "implbd")) ? 4 : 8;
+      }
+      if ((fam & f) == 0) continue;
+    }
+    if (rlen == 2 && (p.is_int[R.index[R.begin(r)]] || p.is_int[R.index[R.begin(r) + 1]])) continue;  // VB row
+    tight_.push_back({r, C.value[k] / ctx_->lp.row_scale(r), row_dist_[r],
+                      by_dual ? row_dual_[r] + 1e-3 / (1.0 + static_cast<double>(rlen)) : 0.0, row_int_[r], rlen});
+  }
+  tight_end_[j] = static_cast<Index>(tight_.size());
+  if (charge) {
+    work_count_ += C.end(j) - C.begin(j);
+    tight_work_ += C.end(j) - C.begin(j);
+  } else {
+    tight_due_[j] = 1;
+  }
+}
+
+bool MirSeparator::seen_insert(std::uint64_t key) {
+  if (2 * (seen_used_.size() + 1) > seen_.size()) {  // load at most 1/2
+    std::vector<std::uint64_t> old(std::max<size_t>(1024, 2 * seen_.size()), 0);
+    old.swap(seen_);
+    seen_used_.clear();
+    for (std::uint64_t k : old) {
+      if (k != 0) seen_insert(k);
+    }
+  }
+  const size_t mask = seen_.size() - 1;
+  for (size_t i = key & mask;; i = (i + 1) & mask) {
+    if (seen_[i] == key) return true;
+    if (seen_[i] == 0) {
+      seen_[i] = key;
+      seen_used_.push_back(static_cast<std::uint32_t>(i));
+      return false;
+    }
+  }
+}
+
+// A term of an aggregation's key (MILP_MIR_SKIP_REPEAT): splitmix64's finalizer.
+std::uint64_t repeat_term(std::uint64_t x) {
+  x += 0x9e3779b97f4a7c15ull;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+std::uint64_t repeat_row(Index r, double mult) { return repeat_term(4 * static_cast<std::uint64_t>(r) + (mult > 0.0 ? 1 : 0)); }
+std::uint64_t repeat_col(Index j) { return repeat_term(4 * static_cast<std::uint64_t>(j) + 2); }
+
+void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out, bool with_cuts, Index cut_len) {
+  path_saw_long_ = false;
+  const Index m0 = ctx_->num_problem_rows;
+  bool has_cut_row = i0 >= m0;  // with_cuts: cuts are tried once the aggregation holds a cut row
+  const MirSeparator& o = *own_;
   clear_agg();
   for (Index r : used_) row_used_[r] = 0;
   used_.assign(1, i0);
   row_used_[i0] = 1;
+  // The depth counts (depth_acc_, problem rows' paths only): each aggregation's work and cuts since the last mark.
+  DepthCounts* dc = with_cuts ? nullptr : depth_acc_;
+  const int cap = with_cuts ? mir_max_aggr() : path_cap_;
+  long long wmark = work_count_ - tight_work_, tmark = dc && depth_time_ ? now_ns() : 0;
+  size_t omark = out.size();
+  int nmir = 0, mmark = 0;
+  auto count = [&](int k, bool tried) {
+    if (!dc) return;
+    const int s = std::min(k, kDepthSlots - 1);
+    const long long w = work_count_ - tight_work_ - wmark, c = static_cast<long long>(out.size() - omark);
+    dc->tries[s] += tried ? 1 : 0, dc->work[s] += w, dc->cuts[s] += c, dc->mir[s] += nmir - mmark;
+    const long long wt = k > path_probe_cap_ ? dy_probe_weight_ : 1;
+    dc->rwork[s] += wt * w, dc->rcuts[s] += wt * c;
+    if (depth_time_) {
+      const long long t = now_ns();
+      dc->ns[s] += t - tmark, tmark = t;
+    }
+    wmark += w, omark = out.size(), mmark = nmir;
+  };
   add_row(i0, sign);
   int found = 0;
   int int_steps = 0;  // integer columns eliminated on this path
+  // MILP_MIR_SKIP_REPEAT: the aggregation's key, a sum of terms (its rows with the sign of their multiplier, the
+  // eliminated columns), the same in whatever order a path met them.
+  std::uint64_t key = repeat_on_ ? repeat_row(i0, sign) + (with_cuts ? repeat_term(3) : 0) : 0;
   for (int naggr = 0;; ++naggr) {
     Cut cut;
+    bool try_cuts = !with_cuts || has_cut_row;  // else: the same aggregation as on the problem rows' path
+    if (try_cuts && repeat_on_) {
+      ++work_count_;
+      if (seen_insert(key != 0 ? key : 1)) {
+        ++repeats_;
+        if ((repeat_mode_ & 2) != 0) return;
+        try_cuts = false;
+      }
+    }
     // A cut does not end the path: larger aggregations give cut-set like cuts over several
     // nodes (h80x6320d, p200x1188c), often stronger than the first one found.
-    if (knapsack_ && try_knapsack(&cut)) out.push_back(std::move(cut));
+    if (try_cuts && knapsack_ && try_knapsack(&cut)) out.push_back(std::move(cut));
     // Flow cover and c-MIR of the same aggregation: one cut. Both together (2-3x the nodes) and the
     // more efficacious one (SCIP's SCIPcalcBestCut, 1.8x) made cflp_medium_1 slower over 6 seeds; the
     // flow cover only where c-MIR fails is neutral there and gave the best unitcal_7 root bound.
     Cut fc;
-    const double fc_eff = flowcover_ && try_flowcover(&fc) ? last_eff_ : -1.0;
     last_eff_ = -1.0;
-    const bool have_mir = try_cut(0.0, &cut);
+    const bool have_mir = try_cuts && try_cut(0.0, &cut);
+    const double mir_eff = last_eff_;
+    // The flow cover only where it can be taken: no c-MIR cut (or MILP_FC_WIN set); it doubled the c-MIR
+    // separation time on app1-1 when tried on every aggregation.
+    const double fc_eff = try_cuts && flowcover_ && (!have_mir || fc_win_ < 1e29) && try_flowcover(&fc) ? last_eff_ : -1.0;
+    last_eff_ = mir_eff;
+    bool full = false;
     if (fc_eff > 0.0 && (!have_mir || fc_eff > fc_win_ * last_eff_)) {
       out.push_back(std::move(fc));
-      if (++found >= kCutsPerPath) return;
+      full = ++found >= kCutsPerPath;
     } else if (have_mir) {
       out.push_back(std::move(cut));
-      if (++found >= kCutsPerPath) return;
+      ++nmir;
+      full = ++found >= kCutsPerPath;
     }
-    if (naggr >= kMaxAggr) return;
+    count(naggr, true);
+    if (full) return;
+    // cap: MILP_MIR_MAXAGGR, or the call's by MILP_MIR_DEPTH_YIELD (set_path_cap).
+    if (naggr >= cap) return;
     // Eliminate the continuous structural farthest from its simple bounds (a flow at its
     // variable upper bound x_a = u y_a still links two flow balance rows).
     Index jbest = -1;
@@ -936,44 +2575,155 @@ void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out) 
         if (d > int_elim_min_ && score > ibest) ibest = score, jbest = j;
       }
     }
-    if (jbest < 0) return;
+    if (jbest < 0) {
+      count(naggr + 1, false);
+      return;
+    }
     // Pick a tight problem row containing it. A column without variable bounds is bounded through
     // rows with integer columns if at all (n5-3: commodity flows x_ak in the arc capacity rows
     // sum_k x_ak <= 7 y1 + 31 y2 + 255 y3): prefer those then (a column with a VUB/VLB is
     // substituted by it in the transformation, and its path should follow the flow balances, as
     // in lot sizing: x_t <= M y_t, s_t-1 + x_t = d_t + s_t).
     Index rbest = -1;
-    double sbest = kInf, mbest = 0.0;
+    double sbest = kInf, mbest = 0.0, dbest_row = -1.0;
     const bool prefer_int = ctx_->data.vub[jbest].empty() && ctx_->data.vlb[jbest].empty();
-    if (tight_beg_[jbest] < 0) {
-      tight_beg_[jbest] = static_cast<Index>(tight_k_.size());
-      for (Index k = C.begin(jbest); k < C.end(jbest); ++k) {
-        const Index r = C.index[k];
-        if (r < m0 && row_dist_[r] <= kTightDist) tight_k_.push_back(k);
-      }
-      tight_end_[jbest] = static_cast<Index>(tight_k_.size());
-      work_count_ += C.end(jbest) - C.begin(jbest);
-    }
-    for (Index t = tight_beg_[jbest]; t < tight_end_[jbest]; ++t) {
-      const Index k = tight_k_[t];
-      const Index r = C.index[k];
+    use_tight(jbest);
+    // Among equally tight rows: the one with the largest LP dual (as SCIP's aggregation row score: the
+    // rows that prove the LP bound; neos17 pairs an observation row with a contradicting one), then
+    // the sparser one; otherwise the first tight row in column order. Not for integer eliminations
+    // (mzzv42z root 100 -> 98%) nor columns with a variable bound from a two-variable row (x <= u y:
+    // the balance rows of lot sizing / fixed charge paths are taken in order; by dual, mc11 went from
+    // 15-23 s to 24-120 s over 3 seeds, exp-1-500-5-5 1 -> 3 s). (TightRow::ds, set in build_tight.)
+    const double aj = agg_[jbest];
+    const TightRow* tend = o.tight_.data() + o.tight_end_[jbest];
+    for (const TightRow* t = o.tight_.data() + o.tight_beg_[jbest]; t != tend; ++t) {
+      const Index r = t->r;
       if (row_used_[r]) continue;
-      // Cheapest test first: the row must be tight (its logical at a bound).
-      const double mult = -agg_[jbest] / C.value[k];
-      double slack = row_dist_[r] * std::abs(mult);
+      // The row must be tight (its logical at a bound).
+      const double mult = -aj / t->val;
+      double slack = t->dist * std::abs(mult);
       if (slack > 1e-6) continue;
-      const Index rlen = R.end(r) - R.begin(r);
-      if (rlen > max_len) continue;
-      if (rlen == 2 && (p.is_int[R.index[R.begin(r)]] || p.is_int[R.index[R.begin(r) + 1]])) continue;  // VB row
-      if (prefer_int && !row_int_[r]) slack += 1.0;
-      if (slack < sbest) sbest = slack, rbest = r, mbest = mult;
+      if (r >= m0 && !with_cuts) {
+        if (own_ == this && i0 < static_cast<Index>(cut_cand_.size())) cut_cand_[i0] |= sign > 0.0 ? 1 : 2;  // sequential paths only
+        continue;
+      }
+      if (r >= m0 && t->len > cut_len) {
+        path_saw_long_ = true;
+        continue;
+      }
+      if (prefer_int && !t->has_int) slack += 1.0;
+      if (slack < sbest - 1e-12 || (slack <= sbest + 1e-12 && t->ds > dbest_row)) {
+        sbest = slack, rbest = r, mbest = mult, dbest_row = t->ds;
+      }
     }
-    if (rbest < 0) return;
+    if (rbest < 0) {
+      count(naggr + 1, false);
+      return;
+    }
     add_row(rbest, mbest);
-    agg_[jbest] = 0.0;  // exact elimination
+    zero_agg(jbest);  // exact elimination
     used_.push_back(rbest);
     row_used_[rbest] = 1;
+    has_cut_row = has_cut_row || rbest >= m0;
+    if (repeat_on_) key += repeat_row(rbest, mbest) + ((repeat_mode_ & 8) != 0 ? 0 : repeat_col(jbest));
   }
+}
+
+// Two-row aggregations through an integer column (MILP_MIR_PAIRS, default off): the start row and one tight
+// row that eliminates an integer column of the start row whose LP value is strictly between its bounds, each
+// tried for a c-MIR cut; every such column and every tight row, not one choice per step as on the paths.
+// roll3000 (integers in {0, 1, 2} linking demand rows, activation rows and covers): the c-MIR separator alone
+// reaches 12122 with the paths and 12510 with these pairs (the paths' integer elimination, one column and one
+// row per step, finds none of it; rows of up to 30 entries alone neither); root bound of the whole loop
+// 12430 -> 12611 (deterministic, mean of three seeds). Not in separate_chunked (MILP_MIR_PAR).
+void MirSeparator::aggregate_pairs(Index i0, double sign, std::vector<Cut>& out) {
+  clear_agg();
+  add_row(i0, sign);
+  pair_cols_.clear();
+  // Modes (MILP_MIR_PAIRS): 1 general integers, 2 binaries too, 4 continuous columns only, 5 / 6 = 1 / 2 with the
+  // continuous ones. Continuous: b1c1s1 (lot sizing with setup times), c-MIR alone by rows added to a start row,
+  // ours / the private reference: 0: 8677 / 8445, 1: 10928 / 18773, 12: 15313 / 20201. The paths add one row
+  // per step for one column; the reference's first step is worth 10000.
+  const bool ints = (pair_mode_ & 3) != 0, conts = (pair_mode_ & 4) != 0;
+  for (Index j : nz_) {
+    if (j >= n_ || agg_[j] == 0.0) continue;
+    if (is_int(j)) {
+      if (!ints || ((pair_mode_ & 3) == 1 && upper(j) - lower(j) <= 1.0)) continue;
+    } else if (!conts) {
+      continue;
+    }
+    if (std::min(ctx_->x[j] - lower(j), upper(j) - ctx_->x[j]) <= 1e-6) continue;
+    pair_cols_.push_back({j, agg_[j]});
+  }
+  // A pair is tried from its first start row only (the other order is the same aggregation), if that row saw
+  // this one as a partner: tight and not a variable bound row (build_tight).
+  const SparseMatrix& R = ctx_->lp.scaled_row_matrix();
+  const bool partner = row_dist_[i0] <= kTightDist && R.end(i0) - R.begin(i0) != 2;
+  for (const auto& [j, aj] : pair_cols_) {
+    use_tight(j);
+    int tried = 0;
+    for (Index t = tight_beg_[j]; t < tight_end_[j] && tried < pair_rows_; ++t) {
+      const Index r = tight_[t].r;
+      if (r >= ctx_->num_problem_rows) continue;  // cut rows (MILP_MIR_CUTROWS): the paths only
+      if (r == i0 || (pair_done_[r] && partner)) continue;
+      ++tried;
+      ++pair_tried_;
+      clear_agg();
+      add_row(i0, sign);
+      add_row(r, -aj / tight_[t].val);
+      zero_agg(j);  // exact elimination
+      Cut cut;
+      if (try_cut(0.0, &cut)) out.push_back(std::move(cut)), ++pair_found_;
+      if (static_cast<double>(work_count_) >= pair_budget_) return;
+    }
+  }
+}
+
+bool MirSeparator::exact_structurals(double amax) {
+  const DualSimplex& lp = ctx_->lp;
+  const SparseMatrix& R = lp.scaled_row_matrix();
+  // Every row's terms rho_i a_ik (rho_i: the logical's entry, exact; a_ik the model's coefficient, exactly
+  // R.value * row_unscale) summed per column with their errors: TwoProduct (fma) and TwoSum, the error in tlo_. tnz_
+  // holds every column of the rows with rho_i != 0 (pivot_row lists them all), the structurals first (ascending).
+  for (Index j : tnz_) {
+    if (j < n_) continue;
+    const double r = tab_[j];
+    if (r == 0.0) continue;
+    const Index i = j - n_;
+    const double us = lp.row_unscale(i);
+    for (Index k = R.begin(i); k < R.end(i); ++k) {
+      const Index c = R.index[k];
+      const double a = R.value[k] * us;
+      const double p = r * a, pe = std::fma(r, a, -p);
+      const double s = thi_[c] + p, z = s - thi_[c];
+      tlo_[c] += pe + ((thi_[c] - (s - z)) + (p - z));
+      thi_[c] = s;
+    }
+  }
+  // The LP's entries are taken as exact by the derivation (the identity sum_j t_j x_j = 0 holds within sum_j |e_j|
+  // |x_j|, e_j their errors): taken from here when that can matter, sum_j |e_j| max(1, |x_j|, |l_j|, |u_j|) (finite
+  // bounds) above 0.5e-10 amax (as round_cut's threshold). Otherwise the row stays as the LP computed it (the cuts
+  // as without the switch).
+  const double* x = ctx_->x;
+  double dev = 0.0;
+  for (Index j : tnz_) {
+    if (j >= n_) break;
+    const double e = (thi_[j] + tlo_[j]) - tab_[j];
+    if (e == 0.0) continue;
+    double w = std::max(1.0, std::abs(x[j]));
+    if (is_finite(lower(j))) w = std::max(w, std::abs(lower(j)));
+    if (is_finite(upper(j))) w = std::max(w, std::abs(upper(j)));
+    dev += std::abs(e) * w;
+  }
+  const bool take = dev > 0.5e-10 * amax;
+  for (Index j : tnz_) {
+    if (j >= n_) break;
+    if (take) tab_[j] = thi_[j] + tlo_[j];
+    thi_[j] = 0.0, tlo_[j] = 0.0;
+  }
+  if (tmir_exact_debug())
+    std::fprintf(stderr, "TMIR-EXACT: row deviation %.6g amax %.6g: %s\n", dev, amax, take ? "exact" : "LP's");
+  return take;
 }
 
 void MirSeparator::separate_tableau(std::vector<Cut>& out) {
@@ -996,6 +2746,20 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
   if (cand.size() > kRows) cand.resize(kRows);
   tab_.assign(n_ + m, 0.0);
   tnz_.clear();
+  // MILP_TMIR_EXACT (T-0415, on): scaled_near_parallel 4120001 #11540 (rows r1 at 1.2e10 and r2 at 7.6e10, nearly
+  // parallel, both tight at the optimum) lost its optimum to a tmir cut violated there by 0.087. The row of b0 has
+  // the logicals' entries 4.3e4 and -6.8e3, terms of 5.2e14 that cancel; the LP's entry for p5 (2.68e8 at the
+  // optimum) was -1.27e-10 where the exact sum of its terms (up to 3.9e6) is -8.34e-11, so the identity was off by
+  // 0.0117 there (exact_structurals), and the cut's own arithmetic lost the rest: the side's terms of 5.2e14 (ulp
+  // 0.06) and p5's coefficient, a residue of 2^-29 of the two logicals' 3.8e6 terms, times p5's 2.68e8 (round_cut).
+  // Both taken only where they matter; elsewhere the cuts are those without the switch.
+  const bool exact = tmir_exact_enabled();
+  tround_ = exact;
+  if (exact) {
+    thi_.assign(n_, 0.0), tlo_.assign(n_, 0.0);
+    chi_.assign(n_, 0.0), clo_.assign(n_, 0.0), cabs_.assign(n_, 0.0), csum_.assign(n_, 0.0), ccnt_.assign(n_, 0);
+    cnz_.clear();
+  }
   const long long nnz = static_cast<long long>(p.A.index.size());
   const long long budget = static_cast<long long>(kWorkPerNnz * static_cast<double>(std::max<long long>(nnz, 20000)));
   for (const auto& [score, jb] : cand) {
@@ -1006,28 +2770,205 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
     work_count_ += 4 * static_cast<long long>(tnz_.size());
     double amax = 0.0;
     for (Index j : tnz_) amax = std::max(amax, std::abs(tab_[j]));
+    if (exact && exact_structurals(amax)) {
+      amax = 0.0;
+      for (Index j : tnz_) amax = std::max(amax, std::abs(tab_[j]));
+    }
+    bool kf_row = false, kf_cut = false;  // MILP_TMIR_KEEPFREE decides in this row; a cut was made in it then
     for (double sign : {1.0, -1.0}) {
       clear_agg();
+      if (exact) base_sum_ = ExactSum{};
+      // The base is the identity sum_j t_j x_j = 0 (structurals and logicals) as sum agg_j x_j
+      // <= b. A tiny entry is left out only with its bound: sum_rest <= -a x_j <= -a l_j (a > 0)
+      // or -a u_j (a < 0); without a finite bound only at the rounding level of the row itself.
+      // Dropping entries up to 1e-11 max |t_j| without the bound made the cuts invalid where a
+      // logical has a huge range (neos-4413714-turia, a budget row with rhs 9e8: node cuts
+      // violated by the known optimum by up to 0.004, the search reported the bound 46.47 above
+      // the optimum 45.37). MILP_TMIR_DROP=1: the old drop.
+      // That rounding level is the row's, not the column's: an entry of 4e-14 on a logical at 5e8 is a term of
+      // 2e-5, and the base inequality without it was violated by that much at the optimum (search fuzz, implied
+      // 1780003 #9434: node cuts closed the optimum's node, OPTIMAL -11050.48 against -17516.45; conflict 1780001
+      // #11498, a free column at -2.9e8: 0 against -9). MILP_TMIR_DROPVAL
+      // (T-0188, the default; =0 restores the old drop): such an entry is left out only when |t_j| max(1, |x_j|)
+      // <= 1e-9 (x_j its LP value); otherwise it stays in the row (the bound substitution takes its finite bound; a
+      // free column gives no cut).
+      // A nonbasic free column has the LP value 0, so that test passes whatever the column is worth elsewhere: search
+      // fuzz, conflict 5070022 #1595 (T-0515), an entry of -6.9e-14 on a free column at 9.67e8 at the optimum, a term
+      // of -6.6e-5 that the base inequality lost (OPTIMAL -3.82 against -6). MILP_TMIR_KEEPFREE (T-0517, the default
+      // since T-0551; =0 restores the old drop): an entry of a column with both bounds infinite stays in the row,
+      // whatever its size.
+      double b = 0.0;
+      static const bool old_drop = std::getenv("MILP_TMIR_DROP") != nullptr;
+      const bool dropval = tmir_dropval_enabled();
+      const bool keepfree = tmir_keepfree_enabled();
+      const double tiny = 1e-11 * std::max(1.0, amax);
       for (Index j : tnz_) {
         const double v = tab_[j];
-        if (std::abs(v) <= 1e-11 * std::max(1.0, amax)) continue;
+        if (v == 0.0) continue;
+        if (std::abs(v) <= tiny) {
+          if (old_drop) continue;
+          const double a = sign * v;
+          const double bnd = a > 0 ? lower(j) : upper(j);
+          if (is_finite(bnd)) {
+            b -= a * bnd;
+            if (exact) base_sum_.prod(-a, bnd);
+            continue;
+          }
+          if (std::abs(v) <= 1e-4 * tiny && (!dropval || std::abs(v) * std::max(1.0, std::abs(x[j])) <= 1e-9)) {
+            const bool free_col = !is_finite(lower(j)) && !is_finite(upper(j));
+            kf_row = kf_row || free_col;
+            if (!(keepfree && free_col)) continue;
+          }
+        }
         mark_[j] = 1;
         nz_.push_back(j);
         agg_[j] = sign * v;
       }
+      const size_t made = out.size();
       Cut cut;
-      if (try_cut(0.0, &cut)) {
+      if (try_cut(b, &cut)) {
         cut.origin = "tmir";
         out.push_back(std::move(cut));
       }
-      if (knapsack_ && try_knapsack(&cut)) {
+      if (knapsack_ && try_knapsack(&cut, b)) {
         cut.origin = "tcover";
         out.push_back(std::move(cut));
       }
+      kf_cut = kf_cut || (kf_row && out.size() > made);
     }
+    if (kf_row) count_tmir_keepfree(kf_cut);
   }
   for (Index j : tnz_) tab_[j] = 0.0;
   tnz_.clear();
+  tround_ = false;
+}
+
+void MirSeparator::separate_mcf(std::vector<Cut>& out) {
+  if (!net_built_) {
+    const auto t0 = clock_now();
+    net_ = detect_mcf_network(ctx_->p);
+    net_built_ = true;
+    if (std::getenv("MILP_MCF_DEBUG")) {
+      const double secs = std::chrono::duration<double>(clock_now() - t0).count();
+      Index ncap = 0;
+      for (const auto& a : net_.arcs) ncap += a.cap_row >= 0;
+      std::fprintf(stderr, "MCF network: %d nodes, %d commodities, %zu flow rows, %zu arcs (%d capacitated), detection %.4fs\n",
+                   static_cast<int>(net_.num_nodes), static_cast<int>(net_.num_comms), net_.flow_rows.size(),
+                   net_.arcs.size(), static_cast<int>(ncap), secs);
+    }
+  }
+  if (net_.empty() || ctx_->round <= 0) return;
+  const McfNetwork& N = net_;
+  const Index V = N.num_nodes;
+  const double* x = ctx_->x;
+  DualSimplex& lp = ctx_->lp;
+  const long long nnz = static_cast<long long>(ctx_->p.A.index.size());
+  static const double work_per_nnz = [] { const char* v = std::getenv("MILP_MCF_WORK"); return v ? std::atof(v) : 200.0; }();
+  const long long budget = static_cast<long long>(work_per_nnz * static_cast<double>(std::max<long long>(nnz, 20000)));
+  // Contraction order of the arcs: uncapacitated first, then by decreasing relative slack of the capacity
+  // row, then by increasing |dual| of a tight capacity row.
+  std::vector<std::pair<double, Index>> order;
+  for (Index a = 0; a < static_cast<Index>(N.arcs.size()); ++a) {
+    const McfNetwork::Arc& arc = N.arcs[a];
+    if (arc.tail < 0 || arc.head < 0 || arc.tail == arc.head) continue;
+    double key;
+    if (arc.cap_row < 0) {
+      key = -1e30;
+    } else {
+      const Index c = arc.cap_row;
+      const double side = std::max(std::abs(ctx_->p.row_lb[c]) * is_finite(ctx_->p.row_lb[c]),
+                                   std::abs(ctx_->p.row_ub[c]) * is_finite(ctx_->p.row_ub[c]));
+      const double rel = row_dist_[c] / (1.0 + side);
+      key = rel > 1e-6 ? -1.0 - rel : std::abs(lp.reduced_cost(n_ + c));
+    }
+    order.emplace_back(key, a);
+  }
+  std::stable_sort(order.begin(), order.end());
+  // Node sets: singletons, then the components of the contraction (at most half of the nodes).
+  std::vector<Index> set_start{0}, set_nodes;
+  for (Index v = 0; v < V; ++v) set_nodes.push_back(v), set_start.push_back(static_cast<Index>(set_nodes.size()));
+  {
+    std::vector<Index> parent(V);
+    std::vector<std::vector<Index>> members(V);
+    for (Index v = 0; v < V; ++v) parent[v] = v, members[v].assign(1, v);
+    auto find = [&](Index a) {
+      while (parent[a] != a) a = parent[a] = parent[parent[a]];
+      return a;
+    };
+    const size_t max_listed = static_cast<size_t>(std::max<long long>(20 * nnz, 100000));
+    for (const auto& [key, a] : order) {
+      Index r1 = find(N.arcs[a].tail), r2 = find(N.arcs[a].head);
+      if (r1 == r2) continue;
+      if (members[r1].size() < members[r2].size()) std::swap(r1, r2);
+      parent[r2] = r1;
+      members[r1].insert(members[r1].end(), members[r2].begin(), members[r2].end());
+      std::vector<Index>().swap(members[r2]);
+      if (2 * members[r1].size() > static_cast<size_t>(V) || set_nodes.size() + members[r1].size() > max_listed) continue;
+      set_nodes.insert(set_nodes.end(), members[r1].begin(), members[r1].end());
+      set_start.push_back(static_cast<Index>(set_nodes.size()));
+    }
+  }
+  std::vector<double> supply(N.num_comms, 0.0);
+  std::vector<char> comm_listed(N.num_comms, 0);
+  std::vector<Index> comms;
+  std::vector<char> cap_added(N.arcs.size(), 0);
+  std::vector<Index> caps, cross;
+  const Index nsets = static_cast<Index>(set_start.size()) - 1;
+  for (Index s = 0; s < nsets && work_count_ < budget; ++s) {
+    // Net supply of each commodity in S at the LP point (flow row activity = -logical).
+    comms.clear();
+    for (Index t = set_start[s]; t < set_start[s + 1]; ++t) {
+      const Index v = set_nodes[t];
+      for (Index q = N.node_start[v]; q < N.node_start[v + 1]; ++q) {
+        const McfNetwork::FlowRow& fr = N.flow_rows[q];
+        if (!comm_listed[fr.comm]) comm_listed[fr.comm] = 1, comms.push_back(fr.comm);
+        supply[fr.comm] += fr.mult * -x[n_ + fr.row];
+      }
+      work_count_ += N.node_start[v + 1] - N.node_start[v];
+    }
+    for (double sigma : {1.0, -1.0}) {
+      // sigma = 1: sum_S (outflow - inflow) = supply; commodities with net demand (their inflow arcs need
+      // capacity). sigma = -1: the negation; commodities with net supply.
+      clear_agg();
+      bool any = false;
+      for (Index t = set_start[s]; t < set_start[s + 1]; ++t) {
+        const Index v = set_nodes[t];
+        for (Index q = N.node_start[v]; q < N.node_start[v + 1]; ++q) {
+          const McfNetwork::FlowRow& fr = N.flow_rows[q];
+          if (sigma * supply[fr.comm] > -1e-6) continue;
+          add_row(fr.row, sigma * fr.mult);
+          any = true;
+        }
+      }
+      if (!any) continue;
+      // Crossing flows with a negative coefficient: substitute their capacity rows.
+      cross.clear();
+      for (Index j : nz_) {
+        if (j < n_ && N.col_arc[j] >= 0 && agg_[j] < -1e-9) cross.push_back(j);
+      }
+      caps.clear();
+      for (Index j : cross) {
+        const Index a = N.col_arc[j];
+        const Index c = N.arcs[a].cap_row;
+        if (c < 0 || cap_added[a] || agg_[j] >= -1e-9 || std::abs(N.col_cap[j]) < 1e-6) continue;
+        cap_added[a] = 1, caps.push_back(a);
+        add_row(c, -agg_[j] / N.col_cap[j]);
+        zero_agg(j);
+      }
+      for (Index a : caps) cap_added[a] = 0;
+      if (caps.empty()) continue;
+      Cut cut;
+      if (try_cut(0.0, &cut)) {
+        cut.origin = "mcf";
+        out.push_back(std::move(cut));
+      }
+      if (knapsack_ && try_knapsack(&cut)) {
+        cut.origin = "mcf";
+        out.push_back(std::move(cut));
+      }
+    }
+    for (Index k : comms) supply[k] = 0.0, comm_listed[k] = 0;
+  }
 }
 
 void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
@@ -1035,6 +2976,9 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   DualSimplex& lp = ctx.lp;
   ctx_ = &ctx;
   n_ = p.num_cols();
+  work_count_ = 0;
+  if (mcf_ && (ctx.round <= 0 || (net_built_ && net_.empty()))) return;  // no network: skip the setup below
+  const long long call_t0 = depth_stats_level() > 0 ? now_ns() : 0;
   {
     const char* v = std::getenv("MILP_NO_AGGCOVER");
     knapsack_ = !(v && *v && v[0] != '0');
@@ -1046,7 +2990,7 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     fc_win_ = w ? std::atof(w) : 1e30;
   }
   const Index m = lp.num_rows(), m0 = ctx.num_problem_rows;
-  const SparseMatrix& R = lp.row_matrix();
+  const SparseMatrix& R = lp.scaled_row_matrix();  // entry * row_unscale(row): the model's coefficient, exactly
   agg_.assign(n_ + m, 0.0);
   mark_.assign(n_ + m, 0);
   icoef_.assign(n_, 0.0);
@@ -1054,28 +2998,62 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   imark_.assign(n_, 0);
   nz_.clear();
   inz_.clear();
-  const Index max_len = 500;
+  cancel_ = mir_cancel_rel();
+  if (cancel_ > 0.0) ascale_.assign(n_ + m, 0.0), iscale_.assign(n_, 0.0);
+  const Index max_len = mir_row_len();
   Index tried = 0;
   work_count_ = 0;
-  row_int_.assign(m0, 0);
-  row_used_.assign(m0, 0);
+  const bool cut_rows = (cut_rows_ & 3) != 0 && (ctx.round > 0 || (cut_rows_ & 4) != 0);
+  mrows_ = cut_rows ? m : m0;
+  const Index mr = mrows_;
+  cut_cand_.assign(par_ && ctx.round > 0 ? 0 : mr > m0 ? m0 : 0, 0);
+  row_int_.assign(mr, 0);
+  row_used_.assign(mr, 0);
   used_.clear();
-  row_dist_.resize(m0);
+  row_dist_.resize(mr);
   tight_beg_.assign(n_, -1);
   tight_end_.assign(n_, -1);
-  tight_k_.clear();
-  for (Index i = 0; i < m0; ++i) {
+  tight_.clear();
+  tight_due_.assign(n_, 0);
+  bd_slot_.assign(n_, -1);
+  bd_cache_.clear();
+  term_slot_.assign(n_ + m, kTermNew);
+  terms_.clear();
+  own_ = this;
+  lo_.resize(n_ + m), up_.resize(n_ + m), cls_.resize(n_ + m);
+  for (Index j = 0; j < n_; ++j) {
+    lo_[j] = p.col_lb[j], up_[j] = p.col_ub[j];
+    cls_[j] = is_int_column(j) ? kClsInt : ctx.data.vlb[j].size() + ctx.data.vub[j].size() >= kBdCacheMin ? kClsVb : kClsCont;
+  }
+  for (Index j = n_; j < n_ + m; ++j) lo_[j] = lp.var_lower(j), up_[j] = lp.var_upper(j), cls_[j] = kClsCont;
+  if (rowtol_) {  // MILP_CUT_ROWTOL: the problem rows integer points meet only within the tolerance (cut rows: none)
+    row_inexact_.resize(m0);
+    for (Index i = 0; i < m0; ++i) row_inexact_[i] = !cut_row_exact(p, lp, i);
+  }
+  if (carry_) {  // MILP_CUT_ROWTOL=64: the same rows, and the LP's cut rows with their carries
+    row_carry_.assign(m, 0.0);
+    for (Index i = 0; i < m; ++i) row_carry_[i] = i < m0 ? (cut_row_exact(p, lp, i) ? 0.0 : kCutRowTol) : lp.row_carry(i);
+  }
+  for (Index i = 0; i < mr; ++i) {
     ContTerm t;
     row_dist_[i] = bound_distance(n_ + i, &t);
+  }
+  if (dual_choice_) {
+    double cn = 0.0;
+    for (Index j = 0; j < n_; ++j) cn += p.cost[j] * p.cost[j];
+    cn = std::max(std::sqrt(cn), 1e-9);
+    row_dual_.resize(mr);
+    for (Index i = 0; i < mr; ++i) row_dual_[i] = std::min(1.0, std::abs(lp.reduced_cost(n_ + i)) / cn);
   }
   if (flowcover_ && !tableau_) {
     row_minact_.assign(m0, 0.0);
     row_maxact_.assign(m0, 0.0);
     for (Index i = 0; i < m0; ++i) {
       double lo = 0.0, hi = 0.0;
+      const double us = lp.row_unscale(i);
       for (Index k = R.begin(i); k < R.end(i); ++k) {
         const Index j = R.index[k];
-        const double v = R.value[k];
+        const double v = R.value[k] * us;
         lo += v * (v > 0 ? p.col_lb[j] : p.col_ub[j]);
         hi += v * (v > 0 ? p.col_ub[j] : p.col_lb[j]);
       }
@@ -1084,7 +3062,7 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     }
     work_count_ += static_cast<long long>(p.A.index.size());
   }
-  for (Index i = 0; i < m0; ++i) {
+  for (Index i = 0; i < mr; ++i) {
     for (Index k = R.begin(i); k < R.end(i) && !row_int_[i]; ++k) row_int_[i] = p.is_int[R.index[k]];
   }
   if (tableau_) {
@@ -1092,9 +3070,22 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     clear_agg();
     return;
   }
+  if (mcf_) {
+    separate_mcf(out);
+    clear_agg();
+    return;
+  }
+  // MILP_MIR_MODE1_ADAPT: mode 1 paused or not for the whole call (mode1_update after it).
+  const std::chrono::steady_clock::time_point t_call = mode1_params().stats ? std::chrono::steady_clock::now()
+                                                                            : std::chrono::steady_clock::time_point{};
+  m1_ = {};
+  m1_skip_ = mode1_adapts() && m1_paused_;
   const long long nnz = static_cast<long long>(p.A.index.size());
-  const long long budget = static_cast<long long>(kWorkPerNnz * static_cast<double>(std::max<long long>(nnz, 20000)));
-  int_budget_ = static_cast<long long>(int_work_per_nnz_ * static_cast<double>(std::max<long long>(nnz, 20000)));
+  const double scale = ctx.work_scale * static_cast<double>(std::max<long long>(nnz, 20000));
+  // MILP_MIR_WORK = w (default 4000): the work of one call in units of the matrix nonzeros (at least 20000).
+  static const double work_per_nnz = [] { const char* v = std::getenv("MILP_MIR_WORK"); return v ? std::atof(v) : kWorkPerNnz; }();
+  const long long budget = static_cast<long long>(work_per_nnz * scale);
+  int_budget_ = static_cast<long long>(int_work_per_nnz_ * scale);
   {
     // Pure integer models only (neos-4738912-atrato, mixed: 2.3x the root cuts for the same bound, tree 70 s ->
     // TL); on mixed models paths through continuous columns already link the rows.
@@ -1133,19 +3124,336 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   }
   if (scored) std::stable_sort(starts_.begin(), starts_.end());
   static const Index max_starts = [] { const char* v = std::getenv("MILP_MIR_STARTS"); return v ? std::atoi(v) : 1 << 30; }();
-  for (size_t s = 0; s < starts_.size() && tried < max_starts && work_count_ < budget; ++s) {
+  // MILP_MIR_SKIP_REPEAT: node separation (round 0), with bit 4 the root cut loops too; their paths then run on
+  // this thread (below), the same cuts at any thread count.
+  repeat_on_ = (repeat_mode_ & 3) != 0 && (ctx.round <= 0 || (repeat_mode_ & 4) != 0);
+  clear_seen();
+  repeats_ = 0;
+  // MILP_MIR_DEPTH_YIELD: this call's cap from the earlier calls' counts; the paths count by depth (also for
+  // MILP_MIR_DEPTH_STATS) and depth_end_call takes the counts after the start rows' loop.
+  const bool dy_phase_ok = (dy_phase_ & (ctx.round > 0 ? 1 : 2)) != 0;
+  depth_cap_ = dy_on_ && dy_phase_ok && dy_calls_ >= dy_min_calls_ ? depth_choose() : mir_max_aggr();
+  call_depth_ = DepthCounts{};
+  depth_acc_ = dy_on_ || depth_stats_level() > 0 ? &call_depth_ : nullptr;
+  depth_time_ = depth_stats_level() > 0;
+  tight_work_ = 0;
+  if (par_ && ctx.round > 0 && !repeat_on_) {
+    // Root cut loops only: node separation (round 0) stays sequential.
+    separate_chunked(budget, max_starts, out);
+    depth_end_call(ctx.round, call_t0, work_count_ >= budget);
+    clear_agg();
+    mode1_update(work_count_, t_call);
+    return;
+  }
+  // The stop flag and the deadline are polled per start (neos-5104907-jarama: a node's separation ran 0.6 s past
+  // the time limit).
+  // With threads (root cut loops), the starts after the integer elimination window run on them, the same cuts
+  // and work (separate_ordered; not with the cut rows' second sweep, which reads cut_cand_ of the paths).
+  const bool ordered = ctx.threads > 1 && mr == m0 && !repeat_on_;
+  for (size_t s = 0; s < starts_.size() && tried < max_starts && work_count_ < budget && !interrupted_or_expired(); ++s) {
+    if (ordered && !(int_elim_ && ctx.expensive && ctx.round > 0 && work_count_ < int_budget_)) {
+      separate_ordered(s, s + std::min(starts_.size() - s, static_cast<size_t>(max_starts - tried)), budget, out);
+      break;
+    }
     const Index i0 = starts_[s].second;
     ++tried;
-    if (is_finite(p.row_ub[i0])) aggregate_path(i0, 1.0, out);
-    if (is_finite(p.row_lb[i0])) aggregate_path(i0, -1.0, out);
+    set_path_cap(s);
+    if (is_finite(lo_[n_ + i0])) aggregate_path(i0, 1.0, out);   // the logical is -a x in [-row_ub, -row_lb]
+    if (is_finite(up_[n_ + i0])) aggregate_path(i0, -1.0, out);
+  }
+  depth_end_call(ctx.round, call_t0, work_count_ >= budget);
+  if (mr > m0) {
+    // MILP_MIR_CUTROWS: the second sweep, see cut_rows_. Start rows in the same order, then (bit 2) the tight cut
+    // rows themselves.
+    const long long budget2 = work_count_ + std::min<long long>(budget, std::max<long long>(work_count_, 1));
+    auto in_budget = [&] { return work_count_ < budget2 && !interrupted_or_expired(); };
+    for (size_t s = 0; s < starts_.size() && in_budget(); ++s) {
+      const Index i0 = starts_[s].second;
+      // Bit 8: each path twice, with the cut rows of at most MILP_MIR_CUTROWS_SHORT (10) entries and, where a
+      // longer one was passed over, with all of them.
+      static const Index short_len = [] { const char* v = std::getenv("MILP_MIR_CUTROWS_SHORT"); return v ? static_cast<Index>(std::atoi(v)) : Index{10}; }();
+      const Index len1 = (cut_rows_ & 8) != 0 ? short_len : Index{1 << 30};
+      for (int side = 0; side < 2; ++side) {
+        if ((cut_cand_[i0] & (1 << side)) == 0) continue;
+        const double sg = side == 0 ? 1.0 : -1.0;
+        aggregate_path(i0, sg, out, true, len1);
+        if (path_saw_long_) aggregate_path(i0, sg, out, true);
+      }
+    }
+    if ((cut_rows_ & 2) != 0) {
+      for (Index i0 = m0; i0 < mr && in_budget(); ++i0) {
+        const Index len = R.end(i0) - R.begin(i0);
+        if (len < 1 || len > max_len || row_dist_[i0] > kTightDist) continue;
+        if (is_finite(lo_[n_ + i0])) aggregate_path(i0, 1.0, out, true);
+        if (is_finite(up_[n_ + i0])) aggregate_path(i0, -1.0, out, true);
+      }
+    }
+  }
+  if (pair_mode_ > 0 && ctx.round > 0) {
+    // Root cut loops only, after the paths. Their work per call is at most pair_rel_ times the paths' (flat
+    // loops, SepaContext::expensive off: pair_flat_rel_ times; neos-3381206-awhea's rows of 500 entries
+    // used up the flat loop's work in three rounds) and pair_work_ per nonzero. Under such a budget the
+    // start rows that gave a cut at their last try come first, the others in turn from where the last
+    // call stopped; a start row without a cut is passed over for 1, 3, 7, ... calls.
+    const double rel = ctx.expensive ? pair_rel_ : pair_flat_rel_;
+    const double pair_cap = std::min(pair_work_ * scale, rel * static_cast<double>(std::max<long long>(work_count_, 1)));
+    pair_budget_ = static_cast<double>(work_count_) + pair_cap;
+    // The pairs take problem rows only (their per-row state is kept over the calls).
+    if (mr > m0) std::erase_if(starts_, [&](const auto& st) { return st.second >= m0; });
+    pair_done_.assign(m0, 0);
+    pair_tried_ = pair_found_ = 0;
+    if (static_cast<Index>(pair_next_.size()) != m0) {
+      pair_next_.assign(m0, 0), pair_fail_.assign(m0, 0), pair_good_.assign(m0, 0), pair_call_ = 0, pair_cursor_ = 0;
+    }
+    ++pair_call_;
+    const long long w0 = work_count_;
+    const size_t ns = starts_.size();
+    auto run = [&](Index i0) {
+      const long long found0 = pair_found_;
+      if (is_finite(p.row_ub[i0])) aggregate_pairs(i0, 1.0, out);
+      if (is_finite(p.row_lb[i0])) aggregate_pairs(i0, -1.0, out);
+      pair_done_[i0] = 1;
+      if (pair_found_ > found0) {
+        pair_fail_[i0] = 0, pair_good_[i0] = 1;
+      } else {
+        pair_fail_[i0] = std::min(pair_fail_[i0] + 1, 4), pair_good_[i0] = 0;
+        pair_next_[i0] = pair_call_ + (1 << pair_fail_[i0]);
+      }
+    };
+    auto in_budget = [&] { return static_cast<double>(work_count_) < pair_budget_ && !interrupted_or_expired(); };
+    for (size_t s = 0; s < ns && in_budget(); ++s) {
+      if (pair_good_[starts_[s].second]) run(starts_[s].second);
+    }
+    size_t visited = 0;
+    for (; visited < ns && in_budget(); ++visited) {
+      const Index i0 = starts_[(pair_cursor_ + visited) % ns].second;
+      // A row passed over is not marked done: its pairs stay open to the rows that are tried.
+      if (pair_done_[i0] || pair_call_ < pair_next_[i0]) continue;
+      run(i0);
+    }
+    pair_cursor_ = ns > 0 ? (pair_cursor_ + visited) % ns : 0;
+    if (std::getenv("MILP_MIR_PAIRS_STATS")) {
+      std::fprintf(stderr, "PAIRS round %d: %lld tried, %lld cuts, work %lld of %.0f (paths %lld)\n", ctx.round, pair_tried_,
+                   pair_found_, work_count_ - w0, pair_cap, w0);
+    }
   }
 
+  if (repeats_ > 0) g_repeats.fetch_add(repeats_, std::memory_order_relaxed);
   clear_agg();
+  mode1_update(work_count_, t_call);
+}
+
+void MirSeparator::mode1_update(long long work, std::chrono::steady_clock::time_point t0) {
+  const Mode1Params& prm = mode1_params();
+  bool paused_now = false;
+  if (mode1_adapts()) {
+    if (m1_paused_) {
+      m1_pause_skipped_ += m1_.skipped;
+      if (m1_pause_skipped_ >= prm.retest) m1_paused_ = false, m1_since_ = 0;
+    } else {
+      m1_runs_ += m1_.runs, m1_wins_ += m1_.wins, m1_since_ += m1_.runs;
+      if (m1_since_ >= prm.warmup) {
+        paused_now = static_cast<double>(m1_wins_) < prm.rate * static_cast<double>(m1_runs_);
+        if (paused_now) m1_paused_ = true, m1_pause_skipped_ = 0;
+        m1_since_ = 0;
+      }
+    }
+  }
+  if (prm.stats) {
+    Mode1Stats& s = mode1_stats();
+    const int ph = ctx_->round > 0 ? 1 : 0;
+    s.calls[ph] += 1, s.paused[ph] += m1_skip_, s.work[ph] += work;
+    s.ns[ph] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    s.runs[ph] += m1_.runs, s.wins[ph] += m1_.wins, s.skipped[ph] += m1_.skipped, s.pauses[ph] += paused_now;
+  }
+}
+
+void MirSeparator::prepare_helpers(int count) {
+  while (static_cast<int>(helpers_.size()) < count) {
+    helpers_.push_back(std::make_unique<MirSeparator>(tableau_, use_flowcover_, mcf_));
+  }
+  for (int t = 0; t < count; ++t) {
+    MirSeparator& h = *helpers_[t];
+    h.own_ = this;
+    h.ctx_ = ctx_;
+    h.n_ = n_;
+    h.knapsack_ = knapsack_, h.flowcover_ = flowcover_, h.fc_win_ = fc_win_;
+    h.int_budget_ = int_budget_;
+    h.int_elim_ = int_elim_, h.int_elim_min_ = int_elim_min_, h.int_elim_max_ = int_elim_max_;
+    h.int_elim_general_ = int_elim_general_, h.dual_choice_ = dual_choice_, h.term_check_ = term_check_;
+    h.skip_ = skip_, h.skip_check_ = skip_check_;
+    h.knap_exit_ = knap_exit_, h.knap_exit_check_ = knap_exit_check_;
+    h.depth_time_ = depth_time_, h.depth_acc_ = nullptr;
+    h.agg_.assign(agg_.size(), 0.0);
+    h.mark_.assign(mark_.size(), 0);
+    h.cancel_ = cancel_;
+    if (cancel_ > 0.0) h.ascale_.assign(agg_.size(), 0.0), h.iscale_.assign(n_, 0.0);
+    h.icoef_.assign(n_, 0.0);
+    h.dense_.assign(n_, 0.0);
+    h.imark_.assign(n_, 0);
+    h.bd_slot_.assign(n_, -1);
+    h.bd_cache_.clear();
+    h.term_slot_.assign(term_slot_.size(), kTermNew);
+    h.terms_.clear();
+    h.nz_.clear();
+    h.inz_.clear();
+    h.row_used_.assign(row_used_.size(), 0);
+    h.used_.clear();
+    h.tight_log_ = nullptr;
+  }
+}
+
+void MirSeparator::separate_ordered(size_t s0, size_t end, long long budget, std::vector<Cut>& out) {
+  // After the integer window a path eliminates continuous columns strictly inside their bounds only (the
+  // choice in aggregate_path, the same expression): their tight lists are built now, unpaid (tight_due_).
+  for (Index j = 0; j < n_; ++j) {
+    if (tight_beg_[j] >= 0 || is_int(j)) continue;
+    if (std::min(ctx_->x[j] - lower(j), upper(j) - ctx_->x[j]) > 1e-6) build_tight(j, false);
+  }
+  const int threads = std::max(1, ctx_->threads);
+  prepare_helpers(threads);
+  if (threads > 1 && (!pool_ || pool_->size() != threads)) pool_ = std::make_unique<WorkerPool>(threads);
+  const size_t len = end - s0;
+  if (ordered_.size() < len) ordered_.resize(len);
+  const long long base = work_count_;
+  std::atomic<size_t> next{0};
+  std::atomic<long long> finished{0};  // work of the starts finished so far
+  std::atomic<bool> stop{false};
+  // The stop flag and the deadline belong to the calling thread (the pool's threads keep those of their start).
+  const std::thread::id caller = std::this_thread::get_id();
+  auto run = [&](int t) {
+    MirSeparator& w = *helpers_[t];
+    w.work_count_ = base;  // at or above int_budget_ (or the window is off): no path reads it
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (std::this_thread::get_id() == caller && interrupted_or_expired()) {
+        stop.store(true, std::memory_order_relaxed);
+        break;
+      }
+      const size_t c = next.fetch_add(1);
+      if (c >= len) break;
+      OrderedStart& st = ordered_[c];
+      st.cuts.clear();
+      st.tight.clear();
+      w.tight_log_ = &st.tight;
+      if (depth_acc_) st.depth = DepthCounts{};
+      w.depth_acc_ = depth_acc_ ? &st.depth : nullptr;
+      w.set_path_cap(s0 + c);
+      const long long w0 = w.work_count_;
+      const Index i0 = starts_[s0 + c].second;
+      w.m1_ = {};
+      if (is_finite(lo_[n_ + i0])) w.aggregate_path(i0, 1.0, st.cuts);
+      if (is_finite(up_[n_ + i0])) w.aggregate_path(i0, -1.0, st.cuts);
+      st.work = w.work_count_ - w0;
+      st.m1 = w.m1_;
+      if (base + finished.fetch_add(st.work) + st.work >= budget) stop.store(true, std::memory_order_relaxed);
+    }
+    w.tight_log_ = nullptr;
+    w.depth_acc_ = nullptr;
+  };
+  if (threads > 1) {
+    pool_->run(threads, run);
+  } else {
+    run(0);
+  }
+  // Every start taken is finished; they are a prefix of s0 .. end - 1.
+  const size_t taken = std::min(next.load(), len);
+  size_t c = 0;
+  for (; c < taken && work_count_ < budget; ++c) {
+    OrderedStart& st = ordered_[c];
+    work_count_ += st.work;
+    m1_ += st.m1;
+    if (depth_acc_) depth_acc_->add(st.depth);
+    for (Index j : st.tight) {
+      if (tight_due_[j]) pay_tight(j);
+    }
+    for (Cut& cut : st.cuts) out.push_back(std::move(cut));
+    st.cuts.clear();
+  }
+  for (; c < taken; ++c) ordered_[c].cuts.clear();
+}
+
+void MirSeparator::separate_chunked(long long budget, Index max_starts, std::vector<Cut>& out) {
+  // The paths share only read-only state: the context's problem and LP (row / column matrices, bounds, x),
+  // the CutData and this separator's setup. tight_* is built on first use otherwise: all columns first.
+  for (Index j = 0; j < n_; ++j) {
+    if (tight_beg_[j] < 0) build_tight(j);
+  }
+  const int threads = std::max(1, ctx_->threads);
+  prepare_helpers(threads - 1);
+  if (threads > 1 && (!pool_ || pool_->size() != threads)) pool_ = std::make_unique<WorkerPool>(threads);
+  static const size_t chunk = [] {
+    const char* v = std::getenv("MILP_MIR_PAR_CHUNK");
+    return v ? static_cast<size_t>(std::max(1, std::atoi(v))) : kParChunk;
+  }();
+  chunk_cuts_.resize(chunk);
+  chunk_work_.resize(chunk);
+  chunk_m1_.resize(chunk);
+  Mode1Count m1 = m1_;  // this separator's m1_ is scratch of task 0 below
+  DepthCounts* const acc = depth_acc_;
+  if (acc) chunk_depth_.resize(chunk);
+  size_t s = 0;
+  Index tried = 0;
+  while (s < starts_.size() && tried < max_starts && work_count_ < budget && !interrupted_or_expired()) {
+    const size_t len = std::min({chunk, starts_.size() - s, static_cast<size_t>(max_starts - tried)});
+    const long long w0 = work_count_;
+    std::atomic<size_t> next{0};
+    // Task t runs on worker t's scratch state (this one or a helper), taking the chunk's starts in turn.
+    auto run = [&](int t) {
+      MirSeparator& w = t == 0 ? *this : *helpers_[t - 1];
+      for (size_t c = next.fetch_add(1); c < len; c = next.fetch_add(1)) {
+        const Index i0 = starts_[s + c].second;
+        std::vector<Cut>& cuts = chunk_cuts_[c];
+        cuts.clear();
+        w.work_count_ = w0;
+        w.m1_ = {};
+        if (acc) chunk_depth_[c] = DepthCounts{};
+        w.depth_acc_ = acc ? &chunk_depth_[c] : nullptr;
+        w.set_path_cap(s + c);
+        if (is_finite(lo_[n_ + i0])) w.aggregate_path(i0, 1.0, cuts);
+        if (is_finite(up_[n_ + i0])) w.aggregate_path(i0, -1.0, cuts);
+        chunk_work_[c] = w.work_count_ - w0;
+        chunk_m1_[c] = w.m1_;
+      }
+    };
+    if (threads > 1) {
+      pool_->run(threads, run);
+    } else {
+      run(0);
+    }
+    depth_acc_ = acc;  // worker 0 is this separator
+    for (int t = 0; t + 1 < threads; ++t) helpers_[t]->depth_acc_ = nullptr;
+    work_count_ = w0;
+    for (size_t c = 0; c < len; ++c) {
+      for (Cut& cut : chunk_cuts_[c]) out.push_back(std::move(cut));
+      chunk_cuts_[c].clear();
+      work_count_ += chunk_work_[c];
+      m1 += chunk_m1_[c];
+      if (acc) acc->add(chunk_depth_[c]);
+    }
+    s += len;
+    tried += static_cast<Index>(len);
+  }
+  m1_ = m1;
 }
 
 }  // namespace
 
+long long mir_skip_checked() { return skip_check_counts().skipped.load(); }
+void mir_knap_exit_checked(long long* exits, long long* kept_two) {
+  *exits = knap_check_counts().exits.load(), *kept_two = knap_check_counts().kept_two.load();
+}
+long long mir_repeats_met() { return g_repeats.load(); }
+double mir_cancel_rel() {
+  const double o = g_cancel_override.load(std::memory_order_relaxed);
+  return o < 0.0 ? cancel_env() : cancel_value(o);
+}
+void set_mir_cancel(double rel) { g_cancel_override.store(rel, std::memory_order_relaxed); }
+void mir_cancel_counts(long long* relaxed, long long* given_up) {
+  *relaxed = g_cancel_counts.relaxed.load(), *given_up = g_cancel_counts.given_up.load();
+}
+
 std::unique_ptr<Separator> make_mir_separator(bool flowcover) { return std::make_unique<MirSeparator>(false, flowcover); }
 std::unique_ptr<Separator> make_tableau_mir_separator() { return std::make_unique<MirSeparator>(true); }
+std::unique_ptr<Separator> make_mcf_separator() { return std::make_unique<MirSeparator>(false, false, true); }
 
 }  // namespace milp

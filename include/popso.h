@@ -1,5 +1,5 @@
 /*
- * popso C API: build or read an LP/MILP model, solve it and query the result.
+ * popso C API: build or read an LP, MILP, QP or MIQP model, solve it and query the result.
  *
  *   popso_model* m = popso_create();
  *   int x, y;
@@ -21,14 +21,34 @@
  *    read). Infinite bounds are given as +-POPSO_INFINITY or IEEE infinity
  *    (any |value| >= 1e30 counts as infinite); queries return IEEE infinity.
  *  - A handle may be used by one thread at a time; separate handles may be
- *    used from different threads concurrently. Note that the memory limit is
+ *    used from different threads concurrently. The exception is
+ *    popso_interrupt, which may be called from any thread (or a signal
+ *    handler) while another thread solves. Note that the memory limit is
  *    also checked against the resident size of the whole process.
  *  - Changing the model discards the last result.
+ *  - The objective may have a quadratic part 1/2 x^T Q x (popso_set_q).
+ *    Convex (Q positive semidefinite when minimizing, negative semidefinite
+ *    when maximizing): continuous QPs are solved by the barrier method (no
+ *    basis); with integer variables by branch-and-bound on QP relaxations.
+ *  - Rows may have quadratic terms (popso_add_qrow_terms). Convex rows (one
+ *    finite side, the quadratic part positive semidefinite when the finite
+ *    side is an upper bound, negative semidefinite for a lower bound) are
+ *    solved by outer approximation (gradient cuts) inside the
+ *    branch-and-bound; such models have no duals and no basis.
+ *  - A quadratic objective or row that is not convex is solved by spatial
+ *    branch-and-bound since v0.10 (McCormick relaxations of the products,
+ *    branching on their factors). The status POPSO_STATUS_NONCONVEX remains
+ *    for nonconvex models with logical constraints (indicators, SOS,
+ *    semi-continuous variables) and when the environment variable
+ *    MILP_SPATIAL=0 turns spatial branch-and-bound off.
  *  - Besides linear rows, a model may have semi-continuous and semi-integer
  *    variables, SOS1/SOS2 constraints and indicator constraints. They are
  *    reformulated with auxiliary binaries internally; solutions and queries
  *    refer to the variables of the model only.
  *  - The library is silent by default (verbosity 0); the log goes to stdout.
+ *
+ *  - Model files may be gzip-compressed (detected by their content, e.g.
+ *    model.mps.gz).
  *
  * The header is C99 and C++ compatible. Link against the shared library
  * `popso` (libpopso.so, libpopso.dylib or popso.dll). Define POPSO_STATIC
@@ -79,6 +99,13 @@ extern "C" {
 #define POPSO_SOS1 1 /* at most one member nonzero */
 #define POPSO_SOS2 2 /* at most two members nonzero, adjacent in the order of their weights */
 
+/* Basis status of a variable or row (popso_get_basis). A row is "at lower"
+ * when its activity is at its lower bound. */
+#define POPSO_BASIS_BASIC 0
+#define POPSO_BASIS_LOWER 1
+#define POPSO_BASIS_UPPER 2
+#define POPSO_BASIS_ZERO 3 /* nonbasic free variable (or free row) at zero */
+
 /* Objective sense. */
 #define POPSO_MINIMIZE 1
 #define POPSO_MAXIMIZE -1
@@ -93,9 +120,10 @@ extern "C" {
 #define POPSO_STATUS_NODE_LIMIT 6
 #define POPSO_STATUS_MEMORY_LIMIT 7
 #define POPSO_STATUS_ITERATION_LIMIT 8
-#define POPSO_STATUS_INTERRUPTED 9
+#define POPSO_STATUS_INTERRUPTED 9 /* popso_interrupt or the incumbent callback stopped the solve */
 #define POPSO_STATUS_NUMERICAL_ERROR 10
 #define POPSO_STATUS_UNKNOWN 11
+#define POPSO_STATUS_NONCONVEX 12 /* the quadratic objective or a quadratic row is not convex */
 
 typedef struct popso_model popso_model;
 
@@ -117,9 +145,9 @@ POPSO_API const char* popso_last_error(const popso_model* m);
 POPSO_API popso_model* popso_create(void);
 POPSO_API void popso_free(popso_model* m); /* NULL is ignored */
 
-/* Replaces the model by the contents of an MPS file (free or fixed format).
- * Parameters and the start solution are kept; the start is cleared if the
- * number of variables changes. */
+/* Replaces the model by the contents of an MPS file (free or fixed format,
+ * optionally gzip-compressed). Parameters and the start solution are kept;
+ * the start is cleared if the number of variables changes. */
 POPSO_API int popso_read_mps(popso_model* m, const char* filename);
 /* Replaces the model by the contents of a CPLEX LP-format file (same rules
  * as popso_read_mps). */
@@ -176,6 +204,59 @@ POPSO_API int popso_set_objective_constant(popso_model* m, double constant);
 POPSO_API int popso_set_obj_coef(popso_model* m, int var, double value);
 POPSO_API int popso_set_objective(popso_model* m, int nnz, const int* vars, const double* vals);
 
+/* Several objectives. The objective above is the first; popso_add_objective
+ * adds a further linear one (index 1, 2, ... in *index, which may be NULL).
+ * All are optimized in the model's sense (a negative weight turns one
+ * around), in stages by descending priority; objectives of one priority are
+ * blended (the stage optimizes the sum of weight * objective). A later stage
+ * may make an earlier stage's value worse by at most
+ * max(abs_tol, rel_tol * |value|), with the largest tolerances of that
+ * stage's objectives. Defaults of the first objective: priority 0, weight 1,
+ * abs_tol 1e-6, rel_tol 0. Linear objectives only (no popso_set_q).
+ * The time limit covers all stages. After a solve popso_get_objective gives
+ * the first objective's value, popso_get_objective_value any objective's;
+ * popso_get_bound is finite only when the first objective alone forms the
+ * first stage. No duals are returned. An incumbent callback is called during
+ * every stage, with that stage's blended objective and bound. */
+POPSO_API int popso_set_objective_attributes(popso_model* m, int priority, double weight, double abs_tol,
+                                             double rel_tol);
+POPSO_API int popso_add_objective(popso_model* m, int nnz, const int* vars, const double* vals, double constant,
+                                  int priority, double weight, double abs_tol, double rel_tol, const char* name,
+                                  int* index);
+/* Removes the further objectives (the first one and its attributes stay). */
+POPSO_API int popso_clear_objectives(popso_model* m);
+/* 1 + the number of further objectives; -1 for a NULL model. */
+POPSO_API int popso_num_objectives(const popso_model* m);
+/* Value of objective `index` (0 = the first) at the best solution. */
+POPSO_API int popso_get_objective_value(const popso_model* m, int index, double* value);
+
+/* Quadratic objective term 1/2 x^T Q x, Q symmetric. Entries are given as
+ * (rows[k], cols[k], vals[k]) from either triangle: an off-diagonal entry
+ * (i, j) sets both Q_ij and Q_ji (give each pair once), a diagonal entry Q_jj
+ * contributes 1/2 Q_jj x_j^2. Example: x^2 + 3 x y is Q_xx = 2, Q_xy = 3.
+ * Repeated entries are summed. popso_set_q replaces Q (nnz = 0 removes it),
+ * popso_add_q_entries adds to it. */
+POPSO_API int popso_set_q(popso_model* m, int nnz, const int* rows, const int* cols, const double* vals);
+POPSO_API int popso_add_q_entries(popso_model* m, int nnz, const int* rows, const int* cols, const double* vals);
+/* Number of nonzeros of Q's lower triangle (-1 on a bad handle). */
+POPSO_API int popso_num_q_nonzeros(popso_model* m);
+/* Copies Q's lower triangle (rows[k] >= cols[k], sorted by column, then row)
+ * into the arrays, which must hold popso_num_q_nonzeros() entries (size). */
+POPSO_API int popso_get_q(popso_model* m, int size, int* rows, int* cols, double* vals);
+
+/* Quadratic constraint terms: adds vals[k] * x_{vars1[k]} * x_{vars2[k]} to the
+ * activity of `row` for each k (plain monomial coefficients, no 1/2: the pair
+ * (i, j) with i != j is one term vals * x_i * x_j, (j, j) is vals * x_j^2).
+ * Repeated entries are summed. Example: row 0 as x^2 + 3 x y + 2 x <= 4 is
+ * popso_add_row with x: 2, upper bound 4, then terms (x, x, 1), (x, y, 3). */
+POPSO_API int popso_add_qrow_terms(popso_model* m, int row, int nnz, const int* vars1, const int* vars2,
+                                   const double* vals);
+/* Number of quadratic terms of a row, merged (-1 on a bad handle or row). */
+POPSO_API int popso_num_qrow_terms(const popso_model* m, int row);
+/* Copies a row's quadratic terms (vars1[k] >= vars2[k], sorted, duplicates
+ * merged) into the arrays, which must hold popso_num_qrow_terms() entries. */
+POPSO_API int popso_get_qrow_terms(const popso_model* m, int row, int size, int* vars1, int* vars2, double* vals);
+
 /* ---- Model queries (return -1 / NULL / NaN on a bad handle or index) ---- */
 
 POPSO_API int popso_num_vars(const popso_model* m);
@@ -210,7 +291,10 @@ POPSO_API int popso_find_var(popso_model* m, const char* name);
  *   presolve       1 = on (default), 0 = off
  *   racing         number of concurrently racing searches (default 1)
  *   lp_method      LP algorithm for pure LPs and the MIP root LP: 0 auto (default),
- *                  1 dual simplex, 2 barrier (interior point with crossover) */
+ *                  1 dual simplex, 2 barrier (interior point with crossover)
+ *   duals          dual values (popso_get_duals): 0 none, 1 for LPs (default),
+ *                  2 also fixed-MIP duals for MILPs (see popso_has_duals);
+ *                  continuous QPs always have them */
 POPSO_API int popso_set_param(popso_model* m, const char* name, double value);
 POPSO_API int popso_get_param(const popso_model* m, const char* name, double* value);
 
@@ -233,6 +317,39 @@ POPSO_API int popso_clear_start(popso_model* m);
  * status); an error code only if it could not run. */
 POPSO_API int popso_solve(popso_model* m);
 
+/* Asks a running popso_solve on m to stop soon (typically well within 0.1 s)
+ * with status POPSO_STATUS_INTERRUPTED and the best solution found so far.
+ * With several objectives no later stage is solved; if none was left, the
+ * status is the solve's own (such as POPSO_STATUS_OPTIMAL).
+ * Thread-safe and async-signal-safe (a single atomic store): call it from
+ * another thread or from a signal handler. The request is cleared when
+ * popso_solve starts, so a call while no solve runs has no effect on later
+ * solves. Returns POPSO_ERROR_INVALID_ARGUMENT for a NULL handle (without
+ * setting the error message). */
+POPSO_API int popso_interrupt(popso_model* m);
+
+/* Incumbent callback: called for each new best solution during popso_solve
+ * with its objective, the current best bound (both in the model's sense) and
+ * the solution x (num_vars values, valid during the call only). Calls are
+ * serialized (one at a time, though not always from the same thread); with the
+ * deterministic parameter they come at deterministic points of the search.
+ * Every solution handed out during the search is feasible within the
+ * tolerances. Each call but the last has a strictly better objective than the
+ * one before; the last call is the solution the solve returns, as it is, which
+ * can be slightly worse than an earlier one (or equally good), because it has
+ * passed a final check and cleanup. With several objectives this holds for
+ * each stage.
+ * Returning nonzero stops the solve; no further call is made then (with
+ * several objectives no later stage is solved), so the returned solution can
+ * differ from the last one reported. The status is POPSO_STATUS_INTERRUPTED,
+ * or the solve's own (such as POPSO_STATUS_OPTIMAL) if it was finished by
+ * then, as on its final call. The callback must not call popso functions on m
+ * other than popso_interrupt. Not called for quadratic objectives. */
+typedef int (*popso_incumbent_callback)(void* user_data, double objective, double bound, const double* x,
+                                        int num_vars);
+/* Sets (or with cb == NULL removes) the incumbent callback. */
+POPSO_API int popso_set_incumbent_callback(popso_model* m, popso_incumbent_callback cb, void* user_data);
+
 POPSO_API int popso_get_status(const popso_model* m); /* POPSO_STATUS_*, NOT_SOLVED before a solve */
 POPSO_API int popso_has_solution(const popso_model* m); /* 1 if a feasible solution is known */
 /* Objective value of the best solution (POPSO_ERROR_NO_SOLUTION if none). */
@@ -250,6 +367,36 @@ POPSO_API int popso_get_solution(const popso_model* m, double* x, int size);
 /* Writes the result as a "name value" solution file (status and objective in
  * '#' comment lines; values only if a solution is known). */
 POPSO_API int popso_write_solution(const popso_model* m, const char* filename);
+/* Dual values: row duals y and reduced costs d = c + Q x - A^T y.
+ * Minimization: y_i >= 0 at an active row lower bound, <= 0 at an upper one,
+ * d_j >= 0 at a variable's lower bound, <= 0 at its upper one; maximization:
+ * the opposite signs.
+ *  - LPs solved to optimality (parameter duals >= 1, the default): the duals of
+ *    an optimal basis of the original (unpresolved) LP, found from the optimal
+ *    solution after the solve; complementary to the returned solution.
+ *  - MILPs with a solution (parameter duals = 2): "fixed-MIP duals", the duals
+ *    of an optimal basis of the LP with every integer variable fixed at its
+ *    value in the solution. popso_has_duals returns 2 for these. If the solve
+ *    stopped early (limit, interrupt), the solution's continuous part need not
+ *    be optimal for that fixed LP: the duals belong to the fixed LP's optimum
+ *    and need not be complementary to the returned continuous values (the
+ *    solution itself is not changed).
+ *  - Continuous QPs solved to optimality: from the barrier's final iterate (no
+ *    basis), satisfying the KKT conditions to the solver's tolerance.
+ * Recovered LP / fixed-MIP duals whose basis does not reproduce the solution's
+ * objective (relative tolerance 1e-6) are dropped, as are duals whose recovery
+ * was interrupted or ran out of time (at least 1 s is allowed).
+ * Not for MIQPs and models with SOS, indicator or semi-continuous variables.
+ * popso_has_duals returns 0 if none are available; the getters then fail with
+ * POPSO_ERROR_NO_SOLUTION. */
+POPSO_API int popso_has_duals(const popso_model* m);
+POPSO_API int popso_get_duals(const popso_model* m, double* y, int size);          /* size >= rows */
+POPSO_API int popso_get_reduced_costs(const popso_model* m, double* d, int size);  /* size >= vars */
+/* The optimal basis the LP or fixed-MIP duals come from (POPSO_BASIS_*), one
+ * entry per variable and per row; either array may be NULL. popso_has_basis
+ * returns 1 if there is one (not for QPs). */
+POPSO_API int popso_has_basis(const popso_model* m);
+POPSO_API int popso_get_basis(const popso_model* m, int* var_status, int* row_status);
 
 #ifdef __cplusplus
 } /* extern "C" */

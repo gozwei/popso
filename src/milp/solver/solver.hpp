@@ -1,6 +1,9 @@
 #pragma once
 // Public entry point of the solver.
 
+#include <atomic>
+#include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -21,6 +24,7 @@ enum class Status {
   IterationLimit,
   Interrupted,
   NumericalError,
+  NonConvex,  // the quadratic objective is not convex (minimization) / concave (maximization)
 };
 
 const char* to_string(Status s);
@@ -37,16 +41,74 @@ struct SolverParams {
   double mip_rel_gap = 1e-4;  // relative gap termination
   double mip_abs_gap = 1e-10;
   long long node_limit = -1;  // -1 = unlimited
+  // Deterministic mode only: stop (status IterationLimit) once the solve's work count (SolveStats::work) has
+  // reached this, tested at the end of the root and at the search's round barriers; the time limit still applies.
+  // < 0: no limit. For MILPs (quadratic models apply it to each of their MILP solves, several objectives to each
+  // stage).
+  double work_limit = -1.0;
   long long mem_limit_mb = 4096;  // approximate cap on search-tree memory
   unsigned seed = 0;
   int racing = 1;             // concurrent differently-seeded searches sharing incumbents (opportunistic mode)
   bool deterministic = false;  // reproducible parallel search (same seed + threads -> same result); slower
   bool presolve = true;
+  // Symmetry handling: detection, symmetry-breaking rows, orbitopal fixing, orbital branching.
+  bool symmetry = true;
   LpMethod lp_method = LpMethod::Auto;
   // Logical constraints (semi-continuous, SOS, indicators): largest big-M coefficient of their
   // reformulation; beyond it (or without finite bounds) they are enforced by branching. 0: always branching.
   double logic_big_m = 1e6;
+  // Dual values (SolveResult::row_dual etc.): 0 none, 1 for LPs, 2 also the fixed-MIP duals of a
+  // MILP (duals of an optimal basis of the LP with the integer columns fixed at the incumbent; after
+  // an early stop they need not be complementary to the incumbent's continuous part, which is left
+  // as it is). Duals failing the objective consistency check are dropped. Continuous QPs get
+  // their duals in any case (they come with the barrier's solution). See solver/duals.hpp.
+  int duals = 0;
+  // Interrupt flag (core/interrupt.hpp): once set (from any thread or a signal handler), the solve
+  // stops soon with Status::Interrupted and the best solution found so far. Neither reset nor set by
+  // solve() (a stop requested by on_incumbent uses an internal flag), so params can be reused.
+  std::atomic<bool>* interrupt = nullptr;
+  // Called for each new incumbent, in the model's columns: its objective and the current dual
+  // bound (both in the model's sense). Every point handed out during the search is feasible for the
+  // model within the tolerances. Calls are serialized; each but the last has a strictly better objective
+  // than the one before. The last is the solution solve() returns, as it is (not checked again): usually
+  // the best so far, but the final check and cleanup can leave it slightly worse than the call before, or
+  // another point of the same objective. With several objectives all this holds for each stage.
+  // In deterministic mode the calls come at deterministic points of the search. Returning true asks the
+  // solve to stop; no call is made after that, so the solution then returned need not be the one of the
+  // last call. The status is Status::Interrupted, as for an interrupt, unless the solve was finished by
+  // then, as on the final call of a solved model (then its own, such as Status::Optimal). With several
+  // objectives no later stage is solved either. Not for quadratic objectives.
+  std::function<bool(const std::vector<double>& x, double objective, double bound)> on_incumbent;
+  // Record SolveResult::incumbent_trace (popso --profile). It only notes what the search reports
+  // (no postsolve, no callback), so a deterministic search is the same with and without it.
+  bool trace_incumbents = false;
   Tolerances tol;
+};
+
+// The presolve of the problem solved (the model after the logical reformulation, if any): its size
+// before and after the first presolve (later ones run at restarts) and that presolve's time. For
+// MILPs and LPs the MILP presolve, for quadratic objectives the QP presolve.
+struct PresolveSummary {
+  bool ran = false;
+  Index rows_before = 0, cols_before = 0, nnz_before = 0;
+  Index rows = 0, cols = 0, nnz = 0;
+  double time = 0.0;
+};
+
+// New incumbents of a solve (SolverParams::trace_incumbents). Local search can improve thousands of
+// times within milliseconds, so a run of improvements from the same source, each within 1% of the
+// elapsed time (at least 10 ms) of the one before, is one event: the first incumbent's time and
+// objective, how many there were and the last (best) one's.
+struct IncumbentEvent {
+  double time = 0.0;       // seconds since the solve began
+  double objective = 0.0;  // in the model's sense, as the search computed it (before postsolve)
+  // What found it: the search's names, e.g. "feasibility jump", "local mip", "RENS", "RINS", a dive
+  // ("... diving"), "LP" (an integral relaxation, root or node), "rounding", "start" (the user's),
+  // "restart"; "final": the solution returned, better than the last one traced (e.g. presolve
+  // solved the problem, or a continuous model).
+  std::string source;
+  int count = 1;
+  double last_time = 0.0, last_objective = 0.0;
 };
 
 struct SolveStats {
@@ -54,6 +116,12 @@ struct SolveStats {
   long long nodes = 0;
   long long lp_iterations = 0;
   double root_bound = -kInf;
+  long long barrier_iterations = 0;  // interior-point iterations (QP and MIQP relaxations)
+  int restarts = 0, tree_restarts = 0;  // root and in-tree restarts of the MILP search
+  PresolveSummary presolve;
+  // Work count of the solve (core/work.hpp: elementary operations, ~1 ns each): the same in every run of a
+  // deterministic solve with the same model, parameters and threads; an estimate in opportunistic mode.
+  long long work = 0;
 };
 
 struct SolveResult {
@@ -62,9 +130,43 @@ struct SolveResult {
   double objective = kInf;   // in the model's original sense
   double bound = -kInf;      // best dual bound, original sense
   std::vector<double> x;     // primal solution (if has_solution)
+  // Duals (continuous QPs and, with SolverParams::duals, LPs solved to optimality and fixed-MIP
+  // duals of MILPs with a solution; empty otherwise): row duals y and reduced costs
+  // d = grad f(x) - A^T y with f the model's objective (c + Q x). Minimization: y_i >= 0 at an
+  // active row lower bound, <= 0 at an upper one, d_j >= 0 at a column lower bound, <= 0 at an
+  // upper one, 0 in between; maximization: the opposite signs.
+  std::vector<double> row_dual;
+  std::vector<double> reduced_cost;
+  bool has_duals = false;  // row_dual and reduced_cost are set (the model may have no rows)
+  // LPs and fixed-MIP duals (SolverParams::duals) also give the optimal basis they come from:
+  // 0 basic, 1 at lower bound, 2 at upper bound, 3 nonbasic free (zero); a row is at its lower
+  // bound when its activity is at row_lb. Empty otherwise (continuous QPs have no basis).
+  std::vector<int8_t> col_basis, row_basis;
+  bool fixed_mip_duals = false;  // the duals are those of the MILP with its integers fixed
   SolveStats stats;
+  // Models with several objectives (Model::objectives; see solver/multiobj.hpp): the value of every objective
+  // at x (index 0: the model's own; `objective` repeats it) and the stages in the order solved, each with the
+  // status, value and bound of its blended objective. `bound` is the bound of the model's own objective when
+  // that objective alone is the first stage, infinite otherwise. No duals. Empty for ordinary models.
+  struct Stage {
+    int priority = 0;
+    Status status = Status::Unknown;
+    double objective = kInf, bound = -kInf;
+    double time = 0.0;
+    long long nodes = 0;
+  };
+  std::vector<double> objective_values;
+  std::vector<Stage> stages;
+  // With SolverParams::trace_incumbents: the incumbents in the order found (runs merged, see
+  // IncumbentEvent), each better than the one before by more than a relative 1e-9 (a restarted
+  // search accepts its start again, and racing searches report their own improvements).
+  std::vector<IncumbentEvent> incumbent_trace;
 };
 
+// Models with a quadratic objective (Model::q_*) are presolved by qp/qp_presolve.hpp and solved as
+// convex QPs by the barrier method (no basis: x, the objective and the duals; see qp/qp.hpp) or,
+// with integer columns, by the MIQP branch-and-bound of qp/miqp.hpp. A nonconvex objective gives
+// Status::NonConvex.
 SolveResult solve(const Model& model, const SolverParams& params);
 
 // Solves with a starting solution: one value per model column, NaN = not given

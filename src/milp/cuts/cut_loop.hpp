@@ -18,8 +18,17 @@ namespace milp {
 struct CutLoopStats {
   int rounds = 0;
   int cuts_added = 0;
+  int cuts_carried = 0;     // MILP_CUT_ROWTOL=64 (counting only): of cuts_added, those with Cut::tol > 0
+  double max_carry = 0.0;   // and their largest tol
   double bound_before = -kInf;  // LP objective (without offset) before cuts
   double bound_after = -kInf;
+  // The rounds' LP re-solves: dual simplex iterations and wall-clock seconds.
+  long long resolve_iterations = 0;
+  double resolve_time = 0.0;
+  double initial_lp_time = 0.0;  // the loop's first LP solve
+  double sep_time = 0.0;         // all separators, wall-clock seconds
+  long long global_fixed = 0;  // columns fixed by CutLoopOptions::fix_fn
+  SepaCounts sepa;             // the separators' counts (Separator::add_counts)
 };
 
 // `lp` holds the problem `p` (possibly with rows appended beyond p's rows).
@@ -33,12 +42,29 @@ struct CutLoopStats {
 // `dropped` (optional): receives the cuts removed from the LP for slack (globally valid; seed of
 // the node cut pool).
 // `cutoff_fn` (optional): the current cutoff for reduced-cost fixing in the LP between rounds.
+// `max_rounds` >= 0: at most this many rounds (no cheap extra rounds; restarted roots).
+// `gap_closed` (optional): true when an LP bound closes the gap to the current incumbent; no further
+// round then (MILP_CUT_GAP_STOP=0: ignored).
+// `lp_checkpoint` (optional): CutLoopOptions::initial_checkpoint, every `checkpoint_every` iterations.
+// `threads`: CutLoopOptions::threads.
+// `fix_fn` (optional): CutLoopOptions::fix_fn.
+// `time_share` false: no share of the time left (CutLoopOptions::time_share), only the time limit (deterministic
+// mode, where a share that binds on a slower machine changes the counts).
+// `obj_integral`: CutLoopOptions::obj_integral (the cheap rounds' gap stop, MILP_CHEAP_GAP; `cutoff_fn` is its cutoff).
+// `debug_point` (optional): CutLoopOptions::debug_point.
 CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverParams& params, const Logger& log,
                            const Timer& timer, double cutoff, CutData* data = nullptr, bool sub_mip = false,
                            std::vector<Cut>* dropped = nullptr,
                            const std::function<void(const DualSimplex&)>& on_lp = {},
                            const std::atomic<bool>* stop = nullptr,
-                           const std::function<double()>& cutoff_fn = {});
+                           const std::function<double()>& cutoff_fn = {}, int max_rounds = -1,
+                           const std::function<bool(double)>& gap_closed = {}, long long prior_iterations = 0,
+                           const std::function<bool(long long)>& lp_checkpoint = {}, long long checkpoint_every = 0,
+                           int threads = 1,
+                           const std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)>&
+                               fix_fn = {},
+                           bool time_share = true, bool obj_integral = false,
+                           const std::vector<double>* debug_point = nullptr);
 
 struct CutLoopOptions {
   int max_rounds = 30;
@@ -48,12 +74,47 @@ struct CutLoopOptions {
   // > 0: the flat extra rounds also stop once the loop (after the initial solve) took this multiple of the
   // initial solve's time (at least 1 s). Wall clock, so the root cut loop sets it in opportunistic mode only.
   double flat_time_factor = 0.0;
+  // > 0: the same cap in work units instead of time, in both modes (flat_time_factor is then ignored): the
+  // loop's work after the initial solve (LP iterations x (rows + columns) plus an estimate of the
+  // separation, see cut_loop.cpp) up to max(flat_work_min, flat_work_factor x the initial solve's work).
+  double flat_work_factor = 0.0;
+  double flat_work_min = 2e8;
+  // The loop's work counts the separators' own work counts (Separator::work()) instead of an estimate.
+  bool sepa_work = true;
+  // A plateau (rounds without bound change after the bound moved) ends the cheap rounds once its work
+  // exceeds the flat rounds' cap (flat_work_factor x the initial solve's work, at least flat_work_min).
+  bool plateau_work = true;
+  // A separator none of whose cuts was selected skips the next 2^(k-1) - 1 rounds after the k-th such call
+  // in a row (called every round again once a cut of it is selected). Only calls with at least backoff_work
+  // work count (Separator::work(), at least a pass over the problem's matrix; 1e7 is ~10 ms): cheap calls are
+  // not worth skipping, and skipping them changes the cuts of small models where cuts pay off (at 2e5, mc11's
+  // ~1 ms network cut calls backed off: tree 10-22 s -> 33-36 s on 2 seeds; rococoC10-001000 lost a late
+  // bound jump of its Gomory cuts).
+  bool backoff = true;
+  double backoff_work = 1e7;
   // Cheap rounds: while the loop's LP iterations stay below max(cheap_work x the initial solve's, 20000),
   // up to max_rounds_cheap rounds as long as the bound moved >= cheap_rel (relative) over the last 20.
   // (and at least cheap_min_rounds: the bound often stays flat for a few rounds first).
   // On LPs that are mostly not dual degenerate, only while the last 10 rounds gave at least cheap_recent of the
   // total bound gain: long flat tails there mostly add rows that slow the tree (mik-250-20-75-4).
   int max_rounds_cheap = 200;
+  // > 0: the cheap rounds (those after max_rounds) also stop once their work (LP and separation, the loop's
+  // work count) exceeds this multiple of the work of the rounds before them. Their LP iterations may be
+  // cheap while the separation is not (app1-1: c-MIR ~60 ms per round, 200 rounds, bound -9.6 -> -8.5 over
+  // the last 160).
+  double cheap_sep_factor = 0.0;
+  // > 0 (MILP_CHEAP_GAP, opt-in; T-0278): with an incumbent (cheap_gap_cutoff_fn finite), the cheap rounds also stop
+  // once the last cheap_gap_rounds rounds raised the bound by less than this share of the gap left to the cutoff
+  // (cutoff - bound). app1-1: the optimum is known at 0.4 s, and its 200 cheap rounds of ~20 ms each (c-MIR) close
+  // 0.1 to 3% of the gap per 20 rounds after round 40 to 70. neos-3381206-awhea's long cheap tail closes 6% to 60%
+  // of it per 20 rounds (2% to 7% against a poor incumbent) and is what lifts its bound past 452 (optimum 453).
+  // cheap_gap_step (MILP_CHEAP_GAP_STEP, default on) with obj_integral: the rounds go on while the gain of the last
+  // cheap_gap_rounds rounds would carry the bound past the next integer (the step a pruning test can use).
+  double cheap_gap = 0.0;
+  int cheap_gap_rounds = 20;
+  bool cheap_gap_step = true;
+  bool obj_integral = false;  // c^T x (without the offset) is integral at every feasible point
+  std::function<double()> cheap_gap_cutoff_fn;  // the search's cutoff (objective without offset; +inf: none)
   int cheap_min_rounds = 10;
   int cheap_work = 20;
   double cheap_rel = 1e-4;
@@ -63,18 +124,68 @@ struct CutLoopOptions {
   double time_share = 0.0;       // > 0: also allow this share of the time left after the initial LP solve,
   double total_time_limit = kInf;  // up to this absolute time
   int max_cuts_per_round = -1;   // -1: chosen from the problem size
+  bool keep_rows = false;        // never remove the rows the LP had on entry (only the loop's own cuts)
+  int cut_age = 0;               // a slack cut row stays for this many further slack re-solves (cut_loop.cpp)
+  // Dual simplex iterations the LP's optimal basis stands for when it was found before the loop by other
+  // means (a barrier root: its warm initial solve takes ~0 iterations); counted as the initial solve's in the
+  // budgets relative to it.
+  long long prior_iterations = 0;
+  // > 0 (MILP_SLOW_ROOT=1, on trial): a round's LP re-solve ends once it has used max(resolve_work_min,
+  // resolve_work_rel x the larger of the LP's work before the first round and the initial solve's iterations x
+  // (rows + columns), prior_iterations included) simplex work units (DualSimplex::work(), about 1 ns each); the round is then discarded like one that hit the time limit, and the loop ends.
+  double resolve_work_min = 0.0;
+  double resolve_work_rel = 1.0;
   long long probe_work = -1;     // probing work limit (matrix entries; -1: from the problem size)
   bool gomory = true, cover = true, mir = true, clique = true, implied_bound = true, zerohalf = true;
+  bool mcf = true;  // network cut-sets (MILP_MCF=0: off)
   Tolerances tol;
   // Called with the LP after every optimal solve of the loop (the initial one and each round's):
   // the root search records reduced costs of all these LP optima for reduced-cost fixing.
   std::function<void(const DualSimplex&)> on_lp;
+  // Optional: LpOptions::checkpoint of the initial solve (every checkpoint_every iterations).
+  std::function<bool(long long)> initial_checkpoint;
+  long long checkpoint_every = 0;
   // Optional: no further round once set (a sub-MIP whose caller stops, e.g. the FJ thread's
   // mutation sub-MIPs when the root restarts; its join waited for a whole sub-MIP root before).
   const std::atomic<bool>* stop = nullptr;
   // Optional: the current cutoff (objective without offset, +inf none): reduced-cost fixing in the LP
   // between rounds (see cut_loop.cpp; the fixed bounds are restored at the end).
   std::function<double()> cutoff_fn;
+  // Optional: true when the LP bound (without offset) closes the gap to the current incumbent: no further
+  // round (cbs-cta: the incumbent 0 = the root bound arrived at 1.8 s, 13 more rounds took 6 s).
+  std::function<bool(double)> gap_closed;
+  // Optional: bound tightenings valid for every point better than the current cutoff (the search's objective
+  // propagation with clique implications, search/obj_cliques.hpp): called with the LP's column bounds before
+  // each round, tightens them in place, appends the changed columns and returns their number. The changes stay
+  // in the LP (they are global bounds of the search, unlike the reduced-cost fixings above); the LP is re-solved.
+  std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)> fix_fn;
+  // SepaContext::threads of the rounds. More than one: a round's separators run as tasks on that many threads and
+  // c-MIR's start rows on all of them (cut_loop.cpp, separate_round); the cuts and their order do not depend on it.
+  int threads = 1;
+  // Degenerate moves (MILP_DEGEN_MOVES, default 0; root loops only, not sub-MIPs): on a dual degenerate LP,
+  // primal pivots inside the optimal face towards the rounding of the LP point (DualSimplex::degenerate_moves)
+  // after the initial solve (bit 1), after every round's re-solve (bit 2), or after the rounds only while the bound
+  // has not moved (bit 4: flat loops, the case the moves are for). The bound does not change; the
+  // point the cuts are separated from, and the vertex the tree starts from, has fewer fractional integer columns.
+  // At most 4 x the initial solve's iterations (at least 1000) pivots and the initial solve's work (at least 1e9
+  // units, about a second) over the loop; a pass that leaves more fractional columns is undone and ends the moves.
+  int degen_moves = 0;
+  // Flat cuts (MILP_FLAT_CUTS, default 0): bit 1: cuts that did not move the bound stay (those with a nonbasic
+  // logical) when the LP point has at most flat_keep times the fractional integer columns of the initial LP and
+  // they are at most flat_rows times the problem's rows; bit 2: the flat rounds go on past their work cap (up
+  // to flat_more times it) while that count reached a new low within the last two rounds.
+  int flat_cuts = 0;
+  double flat_keep = 0.5;
+  double flat_rows = 0.1;
+  double flat_more = 4.0;
+  // degen_moves bit 4 and flat_cuts need at least this share of the free integer columns fractional at the
+  // initial LP (MILP_FLAT_FRAC; 0: no such test).
+  double flat_frac = 0.15;
+  // Diagnostics (MILP_DEBUG_SOL): the known optimal point the cuts are checked against, as the search holds it
+  // (canonicalized for its orbitopes; empty when the search dropped it). nullptr: read from the file. The search
+  // passes its own: cuts derived from bounds that the orbitopes fixed (root strong branching's global fixings)
+  // are valid for the representative it keeps, not for the file's copy (search fuzz, symmetric, 2711003 #9708).
+  const std::vector<double>* debug_point = nullptr;
 };
 
 // The loop behind root_cut_loop. If `all_cuts` is given, every cut added to

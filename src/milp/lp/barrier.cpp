@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <utility>
 
+#include "milp/core/interrupt.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/lp/cholesky.hpp"
 
@@ -52,6 +54,7 @@ class NormalEquations {
     threads_ = threads;
     chol_.nnz_limit = nnz_limit;
     chol_.stop = stop;
+    chol_.interruptible = true;
     m_ = A.num_minor;
     n_ = A.num_major;
     dense_.assign(static_cast<size_t>(n_), 0);
@@ -101,7 +104,14 @@ class NormalEquations {
           log->log(2, "Barrier: dense columns: factor %.3g flops with, %.3g + %.3g without them\n",
                    full_ok ? full.flops() : kInf, flops_split, extra);
         }
-        if (!split) chol_ = std::move(full);
+        if (!split) {
+          // `full` takes the stop settings along (its own were only for the analysis): without them the
+          // factorizations ran to their end past a time limit (highschool1-aigio: 7 s past 40 s, more than
+          // 60 s past 300 s on a loaded machine, each factorization taking that long).
+          chol_ = std::move(full);
+          chol_.stop = stop;
+          chol_.interruptible = true;
+        }
       }
       if (split && clique >= 5e7) {
         const double k = static_cast<double>(cand.size());
@@ -154,9 +164,12 @@ class NormalEquations {
     return true;
   }
 
-  bool factor(const std::vector<double>& theta, double delta) {
+  // refine_delta: the dual regularization of the matrix the conjugate gradients solve with (the
+  // factorization uses delta).
+  bool factor(const std::vector<double>& theta, double delta, double refine_delta) {
     theta_ = &theta;
     delta_ = delta;
+    rdelta_ = refine_delta;
     const SparseMatrix& A = *A_;
     const SparseMatrix& At = *At_;
     // Rows covered (almost) only by dense columns make M_s nearly singular and the Woodbury
@@ -165,7 +178,17 @@ class NormalEquations {
     dense_diag_.assign(static_cast<size_t>(m_), 0.0);
     for (Index j : dense_cols_)
       for (Index t = A.begin(j); t < A.end(j); ++t) dense_diag_[A.index[t]] += A.value[t] * A.value[t] * theta[j];
+    // The product is polled as the factorization is (square47, 2294 rows of 3700 entries on average: seconds per
+    // product; a barrier that lost the root race or ran into the time limit was waited for that long).
+    long long since_poll = 0;
     for (Index i = 0; i < m_; ++i) {
+      if (since_poll > 4000000) {
+        since_poll = 0;
+        if ((chol_.stop && chol_.stop->load(std::memory_order_relaxed)) || interrupted_or_expired()) {
+          std::fill(work_.begin(), work_.end(), 0.0);
+          return false;
+        }
+      }
       for (Index k = At.begin(i); k < At.end(i); ++k) {
         const Index j = At.index[k];
         const double aij = At.value[k];
@@ -176,6 +199,7 @@ class NormalEquations {
         const Index* e = A.index.data() + A.end(j);
         const Index* p = std::lower_bound(b, e, i);
         for (const Index* q = p; q < e; ++q) work_[*q] += f * A.value[static_cast<size_t>(q - A.index.data())];
+        since_poll += e - p + 8;
       }
       work_[i] += delta + kDenseDiag * dense_diag_[i];
       for (Index k = start_[i]; k < start_[i + 1]; ++k) {
@@ -281,7 +305,7 @@ class NormalEquations {
       if (s == 0.0) continue;
       for (Index k = A.begin(j); k < A.end(j); ++k) out[A.index[k]] += A.value[k] * s;
     }
-    for (Index i = 0; i < m_; ++i) out[i] += delta_ * v[i];
+    for (Index i = 0; i < m_; ++i) out[i] += rdelta_ * v[i];
   }
 
   // Preconditioned conjugate gradients from y = P^-1 r. Returns the final relative residual.
@@ -306,7 +330,7 @@ class NormalEquations {
     double rz = dot(res, z);
     std::vector<double> best = y;
     double best_rel = rel;
-    for (int it = 0; it < max_it && rz > 0.0; ++it) {
+    for (int it = 0; it < max_it && rz > 0.0 && !interrupted_or_expired(); ++it) {
       multiply(p, q);
       const double pq = dot(p, q);
       if (!(pq > 0.0)) break;
@@ -349,7 +373,7 @@ class NormalEquations {
   std::vector<double> value_, work_;
   SparseCholesky chol_;
   const std::vector<double>* theta_ = nullptr;
-  double delta_ = 0.0;
+  double delta_ = 0.0, rdelta_ = 0.0;
   std::vector<double> cg_r_, cg_z_, cg_p_, cg_q_;
   std::vector<double> W_, S_, dense_diag_;
   static constexpr double kDenseDiag = 1e-8;
@@ -364,17 +388,24 @@ class NormalEquations {
 // the regularized matrix.
 class AugmentedSystem {
  public:
-  bool analyze(const SparseMatrix& A, int threads, const std::atomic<bool>* stop, const Logger* log) {
+  // Q: the strictly lower part of the objective Hessian (CSC, n x n; null: none). Its diagonal
+  // is part of the diagonal h given to factor().
+  bool analyze(const SparseMatrix& A, const SparseMatrix* Q, int threads, const std::atomic<bool>* stop,
+               const Logger* log) {
     A_ = &A;
+    Q_ = Q && Q->nnz() > 0 ? Q : nullptr;
     chol_.stop = stop;
+    chol_.interruptible = true;
     n_ = A.num_major;
     m_ = A.num_minor;
     const Index N = n_ + m_;
     start_.assign(1, 0);
     index_.clear();
-    index_.reserve(static_cast<size_t>(A.nnz()) + static_cast<size_t>(N));
+    index_.reserve(static_cast<size_t>(A.nnz()) + static_cast<size_t>(N) + static_cast<size_t>(Q_ ? Q_->nnz() : 0));
     for (Index j = 0; j < n_; ++j) {
       index_.push_back(j);
+      if (Q_)
+        for (Index k = Q_->begin(j); k < Q_->end(j); ++k) index_.push_back(Q_->index[k]);
       for (Index k = A.begin(j); k < A.end(j); ++k) index_.push_back(n_ + A.index[k]);
       start_.push_back(static_cast<Index>(index_.size()));
     }
@@ -383,8 +414,11 @@ class AugmentedSystem {
       start_.push_back(static_cast<Index>(index_.size()));
     }
     value_.assign(index_.size(), 0.0);
-    for (Index j = 0; j < n_; ++j)
-      for (Index k = A.begin(j); k < A.end(j); ++k) value_[start_[j] + 1 + (k - A.begin(j))] = A.value[k];
+    for (Index j = 0; j < n_; ++j) {
+      const Index nq = Q_ ? Q_->end(j) - Q_->begin(j) : 0;
+      for (Index t = 0; t < nq; ++t) value_[start_[j] + 1 + t] = -Q_->value[Q_->begin(j) + t];
+      for (Index k = A.begin(j); k < A.end(j); ++k) value_[start_[j] + 1 + nq + (k - A.begin(j))] = A.value[k];
+    }
     std::vector<int8_t> signs(static_cast<size_t>(N), 1);
     for (Index j = 0; j < n_; ++j) signs[j] = -1;
     chol_.threads = threads;
@@ -399,9 +433,11 @@ class AugmentedSystem {
   long long factor_nnz() const { return chol_.factor_nnz(); }
   Index dropped() const { return chol_.num_dropped(); }
 
-  bool factor(const std::vector<double>& h, double delta) {
+  // refine_delta: the dual regularization of the matrix the solves are refined against.
+  bool factor(const std::vector<double>& h, double delta, double refine_delta) {
     h_ = &h;
     delta_ = delta;
+    rdelta_ = refine_delta;
     for (Index j = 0; j < n_; ++j) value_[start_[j]] = -h[j];
     for (Index i = 0; i < m_; ++i) value_[start_[n_ + i]] = delta;
     return chol_.factorize(value_);
@@ -436,7 +472,7 @@ class AugmentedSystem {
     const SparseMatrix& A = *A_;
     const std::vector<double>& h = *h_;
     out.assign(static_cast<size_t>(n_ + m_), 0.0);
-    for (Index i = 0; i < m_; ++i) out[n_ + i] = delta_ * x[n_ + i];
+    for (Index i = 0; i < m_; ++i) out[n_ + i] = rdelta_ * x[n_ + i];
     for (Index j = 0; j < n_; ++j) {
       double s = -h[j] * x[j];
       const double xj = x[j];
@@ -444,36 +480,55 @@ class AugmentedSystem {
         s += A.value[k] * x[n_ + A.index[k]];
         out[n_ + A.index[k]] += A.value[k] * xj;
       }
-      out[j] = s;
+      out[j] += s;
+    }
+    if (Q_) {
+      for (Index j = 0; j < n_; ++j) {
+        for (Index k = Q_->begin(j); k < Q_->end(j); ++k) {
+          const Index i = Q_->index[k];
+          out[i] -= Q_->value[k] * x[j];
+          out[j] -= Q_->value[k] * x[i];
+        }
+      }
     }
   }
 
   const SparseMatrix* A_ = nullptr;
+  const SparseMatrix* Q_ = nullptr;
   Index n_ = 0, m_ = 0;
   std::vector<Index> start_, index_;
   std::vector<double> value_;
   SparseCholesky chol_;
   const std::vector<double>* h_ = nullptr;
-  double delta_ = 0.0;
+  double delta_ = 0.0, rdelta_ = 0.0;
   std::vector<double> b_, x_, r_;
 };
 
 // The regularized Newton system of the IPM (see barrier.hpp): normal equations or the augmented
-// system, whichever factors with less work (the augmented system is what a QP will need).
+// system, whichever factors with less work. A QP's Hessian joins the (1,1) block: its diagonal
+// is added to h, its off-diagonal part (if any) forces the augmented system.
 class KktSolver {
  public:
-  // kkt: 0 choose, 1 normal equations, 2 augmented system.
-  bool analyze(const SparseMatrix& A, const SparseMatrix& At, int kkt, int threads, const std::atomic<bool>* stop,
-               const Logger* log) {
+  // kkt: 0 choose, 1 normal equations, 2 augmented system. qdiag: the Hessian's diagonal (empty:
+  // none); qoff: its strictly lower part (null or empty: diagonal Hessian).
+  bool analyze(const SparseMatrix& A, const SparseMatrix& At, const std::vector<double>& qdiag, const SparseMatrix* qoff,
+               int kkt, int threads, const std::atomic<bool>* stop, const Logger* log) {
     A_ = &A;
     At_ = &At;
+    qdiag_ = qdiag;
     static const int env = [] {
       const char* v = std::getenv("MILP_BARRIER_KKT");  // testing: 1 normal equations, 2 augmented system
       return v ? std::atoi(v) : 0;
     }();
-    const int force = env != 0 ? env : kkt;
+    int force = env != 0 ? env : kkt;
+    // Testing: the k-th factorization after this analysis (1: the starting point's) fails before it starts, as one
+    // stopped in the normal equations' product does (MILP_DEBUG_IPM_FACTOR_FAIL=k; read per analysis).
+    const char* fail = std::getenv("MILP_DEBUG_IPM_FACTOR_FAIL");
+    debug_fail_at_ = fail ? std::atoi(fail) : 0;
+    factors_ = 0;
+    if (qoff && qoff->nnz() > 0) force = 2;  // normal equations need a diagonal Hessian
     Timer t;
-    const bool aug_ok = force != 1 && aug_.analyze(A, threads, stop, log);
+    const bool aug_ok = force != 1 && aug_.analyze(A, qoff, threads, stop, log);
     if (stop && stop->load()) return false;
     const double t_aug = t.elapsed();
     if (force == 2) {
@@ -488,8 +543,15 @@ class KktSolver {
       augmented_ = false;
       return ne_ok;
     }
-    // The augmented system is larger and indefinite; it needs a clear advantage.
-    augmented_ = !ne_ok || force == 2 || aug_.flops() < 0.5 * ne_.cost();
+    // The augmented system is larger and indefinite; it needs a clear advantage. Work per iteration: the
+    // factorization's flops plus the memory-bound passes over the factor (and A, for the normal equations) of the
+    // half dozen refined solves, which dominate when the factorization is cheap (supportcase19, 10712 x 1429458:
+    // 6.6e8 against 1.4e9 flops, but 0.45 s against 0.35 s per iteration, and the augmented system's
+    // regularization stalls there).
+    constexpr double kSolveWeight = 100.0;
+    const double aug_work = aug_.flops() + kSolveWeight * static_cast<double>(aug_.factor_nnz());
+    const double ne_work = ne_.cost() + kSolveWeight * static_cast<double>(ne_.factor_nnz() + A.nnz());
+    augmented_ = !ne_ok || force == 2 || aug_work < 0.5 * ne_work;
     if (log) log->log(2, "Barrier: using the %s\n", augmented_ ? "augmented system" : "normal equations");
     if (augmented_) ne_ = NormalEquations();
     else aug_ = AugmentedSystem();
@@ -497,15 +559,32 @@ class KktSolver {
   }
   bool augmented() const { return augmented_; }
   // h: the diagonal H + rho I (> 0); delta: dual regularization.
-  bool factor(const std::vector<double>& h, double delta) {
-    if (augmented_) return aug_.factor(h, delta);
+  // refine_delta: the dual regularization of the system the solves are refined against (delta is
+  // the factorization's; 0 makes the regularization a preconditioner only, the directions then
+  // satisfy A dx = r2 without the delta dy term).
+  bool factor(const std::vector<double>& h_in, double delta, double refine_delta) {
+    if (debug_fail_at_ > 0 && ++factors_ == debug_fail_at_) return false;
+    const std::vector<double>* hp = &h_in;
+    if (!qdiag_.empty()) {
+      hq_ = h_in;
+      for (size_t j = 0; j < hq_.size(); ++j) hq_[j] += qdiag_[j];
+      hp = &hq_;
+    }
+    const std::vector<double>& h = *hp;
+    if (augmented_) return aug_.factor(h, delta, refine_delta);
     theta_.resize(h.size());
     for (size_t j = 0; j < h.size(); ++j) theta_[j] = 1.0 / h[j];
-    return ne_.factor(theta_, delta);
+    return ne_.factor(theta_, delta, refine_delta);
   }
   // [-H A^T; A delta] [dx; dy] = [r1; r2].
   double solve(const std::vector<double>& r1, const std::vector<double>& r2, std::vector<double>& dx,
                std::vector<double>& dy) {
+    if (interrupted_or_expired()) {
+      // The solve is abandoned (the iteration loop stops next): a zero direction.
+      dx.assign(static_cast<size_t>(A_->num_major), 0.0);
+      dy.assign(static_cast<size_t>(A_->num_minor), 0.0);
+      return 0.0;
+    }
     if (augmented_) return aug_.solve(r1, r2, dx, dy);
     const SparseMatrix& A = *A_;
     const Index n = A.num_major;
@@ -534,22 +613,24 @@ class KktSolver {
   bool augmented_ = false;
   NormalEquations ne_;
   AugmentedSystem aug_;
-  std::vector<double> theta_, rhs_;
+  std::vector<double> theta_, rhs_, qdiag_, hq_;
+  int debug_fail_at_ = 0, factors_ = 0;  // MILP_DEBUG_IPM_FACTOR_FAIL
 };
 
 class Ipm {
  public:
   Ipm(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
       const std::vector<double>& col_ub, const std::vector<double>& row_lb, const std::vector<double>& row_ub,
-      const IpmOptions& opt)
-      : oA_(A), oc_(cost), ocl_(col_lb), ocu_(col_ub), orl_(row_lb), oru_(row_ub), opt_(opt) {}
+      const IpmOptions& opt, const SparseMatrix* Q)
+      : oA_(A), oc_(cost), ocl_(col_lb), ocu_(col_ub), orl_(row_lb), oru_(row_ub), opt_(opt),
+        oQ_(Q && Q->nnz() > 0 ? Q : nullptr) {}
 
   IpmResult run();
 
  private:
   bool build();  // standard form; false if trivially infeasible
   void scale();
-  void starting_point();
+  bool starting_point();  // false if its factorization failed
   void residuals();
   // Newton direction for complementarity right-hand sides cl, cu; with_res: include the
   // primal/dual/bound residuals (predictor, corrector) or not (centrality correctors).
@@ -559,11 +640,18 @@ class Ipm {
   void step_lengths(const std::vector<double>& dxl, const std::vector<double>& dxu, const std::vector<double>& dzl,
                     const std::vector<double>& dzu, double* ap, double* ad) const;
   void finish(IpmResult& res);
+  // out = Q x in the standard form (zero without a Hessian); x^T Q x.
+  void qmul(const std::vector<double>& x, std::vector<double>& out) const;
 
   const SparseMatrix& oA_;
   const std::vector<double>&oc_, &ocl_, &ocu_, &orl_, &oru_;
   IpmOptions opt_;
+  const SparseMatrix* oQ_;  // lower triangle of the original Hessian (null: LP)
   Timer timer_;
+  // Standard-form Hessian (scaled): diagonal and strictly lower part; empty for an LP.
+  std::vector<double> qdiag_;
+  SparseMatrix qoff_;
+  bool quadratic_ = false;
 
   // Standard form (scaled): min c^T x, A x = b, l <= x <= u.
   Index m_ = 0, n_ = 0;
@@ -574,6 +662,7 @@ class Ipm {
   // Maps: original column -> standard column (-1: fixed), original row -> standard row (-1: dropped).
   std::vector<Index> col_map_, row_map_;
   std::vector<double> fixed_val_;
+  double fixed_obj_ = 0.0;  // objective part of the fixed columns
   bool infeasible_ = false;
   Index nbounds_ = 0;
 
@@ -581,11 +670,14 @@ class Ipm {
   std::vector<double> x_, xl_, xu_, zl_, zu_, y_;
   // Residuals: rp = b - A x, rl = l - x + xl, ru = u - x - xu, rd = c - A^T y - zl + zu.
   std::vector<double> rp_, rl_, ru_, rd_;
+  std::vector<double> qx_;  // Q x of the current iterate (residuals())
   double mu_ = 0.0;
   double last_gap_ = kInf;
   KktSolver kkt_;
   std::vector<double> h_;
   double reg_p_ = 1e-10, reg_free_ = 1e-8, reg_d_ = 1e-10;
+  bool exact_ = false;      // QP: refine the solves against the unregularized system (run())
+  int reg_dominated_ = 0;   // consecutive iterations with the regularization error dominating
 };
 
 bool Ipm::build() {
@@ -598,6 +690,7 @@ bool Ipm::build() {
   for (Index j = 0; j < on; ++j) {
     if (ocl_[j] == ocu_[j] && is_finite(ocl_[j])) {
       fixed_val_[j] = ocl_[j];
+      fixed_obj_ += oc_[j] * ocl_[j];
       for (Index k = oA_.begin(j); k < oA_.end(j); ++k) fixed_act[oA_.index[k]] += oA_.value[k] * ocl_[j];
     } else {
       col_map_[j] = ncols++;
@@ -616,7 +709,9 @@ bool Ipm::build() {
       continue;
     }
     row_map_[i] = m_++;
-    b_.push_back(lo == hi ? lo - fixed_act[i] : -fixed_act[i]);
+    // Equality: A x = lo - (fixed part); otherwise A x - s = 0 with the slack's bounds shifted by
+    // the fixed part.
+    b_.push_back(lo == hi ? lo - fixed_act[i] : 0.0);
     if (lo != hi) slack_rows.push_back(i);
   }
   n_ = ncols + static_cast<Index>(slack_rows.size());
@@ -652,6 +747,31 @@ bool Ipm::build() {
     V.push_back(-1.0);
   }
   A_ = SparseMatrix::from_triplets(n_, m_, J, I, V);
+  if (oQ_) {
+    // Fixed columns: their Hessian entries move into the costs of the others (c_i += Q_ij x_j).
+    quadratic_ = true;
+    qdiag_.assign(static_cast<size_t>(n_), 0.0);
+    std::vector<Index> QJ, QI;
+    std::vector<double> QV;
+    for (Index j = 0; j < on; ++j) {
+      for (Index k = oQ_->begin(j); k < oQ_->end(j); ++k) {
+        const Index i = oQ_->index[k];
+        const double v = oQ_->value[k];
+        const Index ci = col_map_[i], cj = col_map_[j];
+        if (ci >= 0 && cj >= 0) {
+          if (ci == cj) qdiag_[ci] += v;
+          else QJ.push_back(std::min(ci, cj)), QI.push_back(std::max(ci, cj)), QV.push_back(v);
+        } else if (ci < 0 && cj < 0) {
+          fixed_obj_ += (i == j ? 0.5 : 1.0) * v * fixed_val_[i] * fixed_val_[j];
+        } else if (ci >= 0) {
+          c_[ci] += v * fixed_val_[j];
+        } else if (cj >= 0) {
+          c_[cj] += v * fixed_val_[i];
+        }
+      }
+    }
+    qoff_ = SparseMatrix::from_triplets(n_, n_, QJ, QI, QV);
+  }
   for (Index j = 0; j < n_; ++j) {
     if (l_[j] > u_[j]) infeasible_ = true;
   }
@@ -694,6 +814,25 @@ void Ipm::scale() {
     u_[j] /= cscale_[j];
   }
   for (Index i = 0; i < m_; ++i) b_[i] *= rscale_[i];
+  if (quadratic_) {
+    for (Index j = 0; j < n_; ++j) {
+      qdiag_[j] *= cscale_[j] * cscale_[j];
+      for (Index k = qoff_.begin(j); k < qoff_.end(j); ++k) qoff_.value[k] *= cscale_[j] * cscale_[qoff_.index[k]];
+    }
+  }
+}
+
+void Ipm::qmul(const std::vector<double>& x, std::vector<double>& out) const {
+  out.assign(static_cast<size_t>(n_), 0.0);
+  if (!quadratic_) return;
+  for (Index j = 0; j < n_; ++j) {
+    out[j] += qdiag_[j] * x[j];
+    for (Index k = qoff_.begin(j); k < qoff_.end(j); ++k) {
+      const Index i = qoff_.index[k];
+      out[i] += qoff_.value[k] * x[j];
+      out[j] += qoff_.value[k] * x[i];
+    }
+  }
 }
 
 void Ipm::residuals() {
@@ -706,9 +845,10 @@ void Ipm::residuals() {
   rl_.assign(static_cast<size_t>(n_), 0.0);
   ru_.assign(static_cast<size_t>(n_), 0.0);
   rd_.assign(static_cast<size_t>(n_), 0.0);
+  qmul(x_, qx_);
   double comp = 0.0;
   for (Index j = 0; j < n_; ++j) {
-    double s = c_[j];
+    double s = c_[j] + qx_[j];
     for (Index k = A_.begin(j); k < A_.end(j); ++k) s -= A_.value[k] * y_[A_.index[k]];
     if (has_l_[j]) {
       rl_[j] = l_[j] - x_[j] + xl_[j];
@@ -767,11 +907,16 @@ void Ipm::step_lengths(const std::vector<double>& dxl, const std::vector<double>
       if (dzu[j] < 0.0) b = std::min(b, -zu_[j] / dzu[j]);
     }
   }
+  // A QP's dual residual c + Q x - A^T y - z_l + z_u couples x and the duals: one common step.
+  if (quadratic_) a = b = std::min(a, b);
   *ap = a;
   *ad = b;
 }
 
-void Ipm::starting_point() {
+// The solves need the factorization: one stopped part-way may not even have allocated the factor (the normal
+// equations' product polls the stop flag before the Cholesky factorization starts, and the analysis frees the
+// factor's storage).
+bool Ipm::starting_point() {
   x_.assign(static_cast<size_t>(n_), 0.0);
   xl_.assign(static_cast<size_t>(n_), 0.0);
   xu_.assign(static_cast<size_t>(n_), 0.0);
@@ -780,16 +925,17 @@ void Ipm::starting_point() {
   y_.assign(static_cast<size_t>(m_), 0.0);
   // x = A^T (A A^T)^-1 b (least norm), y = (A A^T)^-1 A c, z = c - A^T y.
   std::vector<double> h(static_cast<size_t>(n_), 1.0);
-  kkt_.factor(h, reg_d_);
+  if (!kkt_.factor(h, reg_d_, reg_d_)) return false;
   std::vector<double> zero_n(static_cast<size_t>(n_), 0.0), dy, dx;
   kkt_.solve(zero_n, b_, dx, dy);  // dx = A^T (A A^T)^-1 b
   x_ = dx;
   // [-I A^T; A 0] [dx; y] = [c; 0]: dx = A^T y - c, A dx = 0, so y = (A A^T)^-1 A c.
   std::vector<double> zero_m(static_cast<size_t>(m_), 0.0);
   kkt_.solve(c_, zero_m, dx, y_);
-  std::vector<double> z(static_cast<size_t>(n_));
+  std::vector<double> z(static_cast<size_t>(n_)), qx;
+  qmul(x_, qx);
   for (Index j = 0; j < n_; ++j) {
-    double s = c_[j];
+    double s = c_[j] + qx[j];
     for (Index k = A_.begin(j); k < A_.end(j); ++k) s -= A_.value[k] * y_[A_.index[k]];
     z[j] = s;
   }
@@ -810,7 +956,7 @@ void Ipm::starting_point() {
     if (has_l_[j]) minx = std::min(minx, xl_[j]), minz = std::min(minz, zl_[j]);
     if (has_u_[j]) minx = std::min(minx, xu_[j]), minz = std::min(minz, zu_[j]);
   }
-  if (nbounds_ == 0) return;
+  if (nbounds_ == 0) return true;
   const double dxs = std::max(-1.5 * minx, 0.0), dzs = std::max(-1.5 * minz, 0.0);
   double sx = 0.0, sz = 0.0, xz = 0.0;
   for (Index j = 0; j < n_; ++j) {
@@ -833,10 +979,14 @@ void Ipm::starting_point() {
     if (has_l_[j]) xl_[j] = std::max(xl_[j] + ex, 1e-8), zl_[j] = std::max(zl_[j] + ez, 1e-8);
     if (has_u_[j]) xu_[j] = std::max(xu_[j] + ex, 1e-8), zu_[j] = std::max(zu_[j] + ez, 1e-8);
   }
+  return true;
 }
 
 IpmResult Ipm::run() {
   IpmResult res;
+  // The time limit as a deadline: also checked inside the factorizations and the CG loops, which
+  // take seconds per iteration on large problems (as the interrupt flag is).
+  DeadlineScope deadline(opt_.time_limit - timer_.elapsed());
   if (!build()) {
     res.status = IpmStatus::PrimalInfeasible;
     finish(res);
@@ -853,14 +1003,23 @@ IpmResult Ipm::run() {
     nbounds_ += has_l_[j] + has_u_[j];
   }
   const double t_an = timer_.elapsed();
-  if (!kkt_.analyze(A_, At_, opt_.kkt, opt_.threads, opt_.stop, opt_.log)) {
-    res.status = opt_.stop && opt_.stop->load() ? IpmStatus::TimeLimit : IpmStatus::NumericalError;
+  if (!kkt_.analyze(A_, At_, qdiag_, quadratic_ ? &qoff_ : nullptr, opt_.kkt, opt_.threads, opt_.stop, opt_.log)) {
+    res.status = (opt_.stop && opt_.stop->load()) || interrupted_or_expired() ? IpmStatus::TimeLimit : IpmStatus::NumericalError;
     finish(res);
     return res;
   }
   res.analysis_time = timer_.elapsed() - t_an;
   double factor_time = 0.0;
   res.factor_nnz = kkt_.factor_nnz();
+  if (opt_.max_factor_nnz > 0 && res.factor_nnz > opt_.max_factor_nnz) {
+    if (opt_.log) {
+      opt_.log->log(1, "Barrier: factor of %lld nonzeros above the memory budget (%lld); not used\n", res.factor_nnz,
+                    opt_.max_factor_nnz);
+    }
+    res.status = IpmStatus::NumericalError;
+    finish(res);
+    return res;
+  }
   res.dense_columns = kkt_.dense_columns();
   res.augmented = kkt_.augmented();
   if (kkt_.augmented()) {
@@ -870,7 +1029,13 @@ IpmResult Ipm::run() {
     reg_p_ = std::max(reg_p_, kAugmentedReg);
     reg_d_ = std::max(reg_d_, kAugmentedReg);
   }
-  starting_point();
+  if (!starting_point()) {
+    // As a failed factorization in the iterations. A MIP's concurrent root: the dual simplex finished during the
+    // normal equations' first product, and the solves read the factor that was never computed (SIGSEGV, T-0117).
+    res.status = (opt_.stop && opt_.stop->load()) || interrupted_or_expired() ? IpmStatus::TimeLimit : IpmStatus::NumericalError;
+    finish(res);
+    return res;
+  }
 
   const double bnorm = std::max(inf_norm(b_), [&] {
     double v = 0.0;
@@ -892,27 +1057,34 @@ IpmResult Ipm::run() {
   std::vector<double> cl(static_cast<size_t>(n_)), cu(static_cast<size_t>(n_));
   IpmStatus status = IpmStatus::IterationLimit;
   int small_steps = 0;
-  double best_merit = kInf;
+  double best_merit = kInf, best_infeas = kInf;
   int no_progress = 0;
   int iter = 0;
   double pinf0 = 0.0, dinf0 = 0.0, mu0 = 0.0;
+  double prev_pinf = kInf;  // the previous iteration's relative primal infeasibility
   // Best iterate so far (largest of the relative measures): when the method breaks down near the
   // end (round-off), a point within kNearOptimal is still good enough for the crossover.
   constexpr double kNearOptimal = 1e-6;
+  // Iterations without progress that end the method once the best iterate is within kNearOptimal
+  // (MILP_IPM_STALL, default 30, the patience everywhere else: 4 ends a stall at a relative gap of 2.6e-8 after
+  // 31 instead of 75 iterations on one LP, but measured 1.025 [1.007, 1.044] over the screening set).
+  static const int stall_near = [] { const char* v = std::getenv("MILP_IPM_STALL"); return v ? std::max(1, std::atoi(v)) : 30; }();
   struct Snapshot {
     std::vector<double> x, xl, xu, zl, zu, y;
     double merit = kInf;
   } best;
   for (;; ++iter) {
     residuals();
-    double pobj = dot(c_, x_), dobj = dot(b_, y_);
+    const double xqx = quadratic_ ? dot(x_, qx_) : 0.0;
+    double pobj = dot(c_, x_) + 0.5 * xqx, dobj = dot(b_, y_) - 0.5 * xqx;
     for (Index j = 0; j < n_; ++j) {
       if (has_l_[j]) dobj += l_[j] * zl_[j];
       if (has_u_[j]) dobj -= u_[j] * zu_[j];
     }
     const double pinf = std::max({inf_norm(rp_), inf_norm(rl_), inf_norm(ru_)}) / (1.0 + bnorm);
     const double dinf = inf_norm(rd_) / (1.0 + cnorm);
-    const double gap = std::abs(pobj - dobj) / (1.0 + std::abs(pobj));
+    const double gap =
+        std::abs(pobj - dobj) / (1.0 + std::abs(opt_.gap_with_offset ? pobj + fixed_obj_ + opt_.log_offset : pobj));
     last_gap_ = gap;
     if (opt_.log && opt_.log->verbosity() >= 2) {
       opt_.log->log(2, "%5d %15.8e %15.8e %8.2e %8.2e %8.2e %6.2fs\n", iter, pobj, dobj, pinf, dinf, mu_, timer_.elapsed());
@@ -925,7 +1097,7 @@ IpmResult Ipm::run() {
       status = IpmStatus::IterationLimit;
       break;
     }
-    if (timer_.elapsed() > opt_.time_limit || (opt_.stop && opt_.stop->load(std::memory_order_relaxed))) {
+    if (timer_.elapsed() > opt_.time_limit || (opt_.stop && opt_.stop->load(std::memory_order_relaxed)) || interrupted_or_expired()) {
       status = IpmStatus::TimeLimit;
       break;
     }
@@ -942,9 +1114,11 @@ IpmResult Ipm::run() {
       status = IpmStatus::DualInfeasible;
       break;
     }
+    // std::max passes a NaN over unless it comes first: test every part (QPLIB_10034: a NaN iterate with merit 0
+    // became the "best" one, reported optimal with objective nan).
     const double merit = std::max({pinf, dinf, gap});
     if (iter == 0) pinf0 = pinf, dinf0 = dinf, mu0 = mu_;
-    if (!std::isfinite(merit)) {
+    if (!std::isfinite(pinf) || !std::isfinite(dinf) || !std::isfinite(gap) || !std::isfinite(merit)) {
       status = IpmStatus::NumericalError;
       break;
     }
@@ -952,10 +1126,18 @@ IpmResult Ipm::run() {
       best.merit = merit;
       best.x = x_, best.xl = xl_, best.xu = xu_, best.zl = zl_, best.zu = zu_, best.y = y_;
     }
-    if (merit < 0.9 * best_merit) {
-      best_merit = merit;
+    // A QP's duality gap can stall for a while (both objectives drift) while the infeasibilities
+    // still fall steadily: that counts as progress too.
+    const double infeas = std::max(pinf, dinf);
+    if (merit < 0.9 * best_merit || (quadratic_ && infeas < 0.9 * best_infeas)) {
+      best_merit = std::min(best_merit, merit);
+      best_infeas = std::min(best_infeas, infeas);
       no_progress = 0;
-    } else if (++no_progress >= 30) {
+    } else if (++no_progress >= (best_merit <= kNearOptimal ? stall_near : 30)) {
+      // Near the optimum (the best iterate is good enough for the crossover) a few iterations without a tenth
+      // less are a stall, not a pause: triptim1 on x86 sat at a relative gap of 2.6e-8 with residuals of 1e-13
+      // from iteration 36 to 75 (99 s instead of 39 s; the tolerance is 1e-8) after 80 redundant rows were
+      // removed, and the method went on from the best iterate anyway.
       status = IpmStatus::NumericalError;
       break;
     }
@@ -969,8 +1151,8 @@ IpmResult Ipm::run() {
       h_[j] = (has_l_[j] || has_u_[j]) ? h + reg_p_ : reg_free_;
     }
     const double t_f = timer_.elapsed();
-    if (!kkt_.factor(h_, reg_d_)) {
-      status = opt_.stop && opt_.stop->load() ? IpmStatus::TimeLimit : IpmStatus::NumericalError;
+    if (!kkt_.factor(h_, reg_d_, exact_ ? 0.0 : reg_d_)) {
+      status = (opt_.stop && opt_.stop->load()) || interrupted_or_expired() ? IpmStatus::TimeLimit : IpmStatus::NumericalError;
       break;
     }
     factor_time += timer_.elapsed() - t_f;
@@ -1034,6 +1216,28 @@ IpmResult Ipm::run() {
       ap = ap2, ad = ad2;
     }
 
+    // Once the dual regularization's error in the primal equations (delta dy: the solves
+    // use the regularized matrix) has dominated a primal residual above the tolerance for five
+    // iterations, the solves are refined against the unregularized matrix from then on. With
+    // large optimal duals (YAO: |y| ~ 1e5 against costs ~ 1e-3) the primal residual otherwise
+    // stalls near delta |dy| while complementarity collapses (iteration limit). Not from the
+    // start: the refinement then costs extra solves (MIQP nodes of miqpport: +30% time).
+    // LPs too: supportcase19's root (normal equations) took full steps with dx -> 0 and
+    // delta |dy| = |r_p| from iteration 40 on, the residual and mu frozen ("numerical error"
+    // after 65 iterations); refined it is optimal after 32.
+    if (!exact_) {
+      const double rp = inf_norm(rp_);
+      // An LP only while the primal residual does not fall either (rail01, rail02 with the augmented system: the
+      // regularization dominates early while the residual still falls; refining there cost 25% more time).
+      const bool stuck = quadratic_ || pinf > 0.9 * prev_pinf;
+      prev_pinf = pinf;
+      if (stuck && reg_d_ * inf_norm(dy) > 0.5 * rp && rp > opt_.tol * (1.0 + bnorm)) ++reg_dominated_;
+      else reg_dominated_ = 0;
+      if (reg_dominated_ >= 5) {
+        exact_ = true;
+        if (opt_.log) opt_.log->log(2, "Barrier: refining against the unregularized system from now on\n");
+      }
+    }
     const double eta = 0.9995;
     ap = std::min(1.0, eta * ap);
     ad = std::min(1.0, eta * ad);
@@ -1095,8 +1299,19 @@ void Ipm::finish(IpmResult& res) {
   // Measures in the original problem.
   std::vector<double> act(static_cast<size_t>(om), 0.0);
   double pviol = 0.0, dviol = 0.0, obj = 0.0;
+  std::vector<double> oqx(static_cast<size_t>(on), 0.0);  // Q x in the original columns
+  if (oQ_) {
+    for (Index j = 0; j < on; ++j) {
+      for (Index k = oQ_->begin(j); k < oQ_->end(j); ++k) {
+        const Index i = oQ_->index[k];
+        oqx[i] += oQ_->value[k] * res.x[j];
+        if (i != j) oqx[j] += oQ_->value[k] * res.x[i];
+      }
+    }
+    for (Index j = 0; j < on; ++j) obj += 0.5 * oqx[j] * res.x[j];
+  }
   for (Index j = 0; j < on; ++j) {
-    double s = oc_[j];
+    double s = oc_[j] + oqx[j];
     for (Index k = oA_.begin(j); k < oA_.end(j); ++k) {
       act[oA_.index[k]] += oA_.value[k] * res.x[j];
       s -= oA_.value[k] * res.y[oA_.index[k]];
@@ -1124,8 +1339,8 @@ void Ipm::finish(IpmResult& res) {
 
 IpmResult ipm_solve(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
                     const std::vector<double>& col_ub, const std::vector<double>& row_lb,
-                    const std::vector<double>& row_ub, const IpmOptions& opt) {
-  Ipm ipm(A, cost, col_lb, col_ub, row_lb, row_ub, opt);
+                    const std::vector<double>& row_ub, const IpmOptions& opt, const SparseMatrix* Q) {
+  Ipm ipm(A, cost, col_lb, col_ub, row_lb, row_ub, opt, Q);
   return ipm.run();
 }
 

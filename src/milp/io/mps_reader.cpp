@@ -1,16 +1,21 @@
 #include "milp/io/mps_reader.hpp"
 
 #include <algorithm>
+#include <tuple>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <fstream>
+#include <new>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
 
 #include "milp/io/charconv_compat.hpp"
+#include "milp/io/gzip.hpp"
 
 namespace milp {
 namespace {
@@ -107,10 +112,13 @@ class NameTable {
   size_t size_ = 0;
 };
 
-enum class Section { None, Name, ObjSense, ObjName, Rows, Columns, Rhs, Ranges, Bounds, Sos, Indicators, End };
+enum class Section { None, Name, ObjSense, ObjName, Rows, Columns, Rhs, Ranges, Bounds, Sos, Indicators, Quad, End };
 
 constexpr Index kObjRow = -1;
 constexpr Index kDroppedRow = -2;
+// A further objective (an N row with the four attributes after its name): row value kExtraObj - k for
+// Model::objectives[k].
+constexpr Index kExtraObj = -3;
 
 struct RowInfo {
   char type = 'E';
@@ -121,14 +129,21 @@ struct RowInfo {
 
 class MpsParser {
  public:
-  MpsParser(string_view text, std::string source, std::vector<std::string>* warnings)
-      : text_(text),
-        source_(std::move(source)),
+  // size_hint: the (expected) size of the text, for the tables' first capacity. The text comes in by feed() (any
+  // pieces; lines may span them), then finish() builds the model; parse(text) does both at once.
+  MpsParser(size_t size_hint, std::string source, std::vector<std::string>* warnings)
+      : source_(std::move(source)),
         warnings_(warnings),
-        rows_(text.size() / 400 + 16),
-        cols_(text.size() / 200 + 16) {}
+        rows_(size_hint / 400 + 16),
+        cols_(size_hint / 200 + 16) {
+    trip_col_.reserve(size_hint / 24);
+    trip_row_.reserve(size_hint / 24);
+    trip_val_.reserve(size_hint / 24);
+  }
 
-  Model parse();
+  void feed(const char* data, size_t n);
+  Model finish();
+  Model parse(string_view text);
 
  private:
   [[noreturn]] void error(const std::string& msg) const {
@@ -153,6 +168,7 @@ class MpsParser {
   void parse_bounds();
   void parse_sos();
   void parse_indicators();
+  void parse_quadratic();
   void parse_sense(string_view tok);
 
   double number(string_view tok) const {
@@ -175,7 +191,7 @@ class MpsParser {
   bool accept_set(string_view set, string_view& chosen, bool& warned, const char* what) {
     if (set.empty()) return true;
     if (chosen.empty()) {
-      chosen = set;
+      chosen = keep(set);
       return true;
     }
     if (set == chosen) return true;
@@ -186,7 +202,13 @@ class MpsParser {
     return false;
   }
 
-  string_view text_;
+  std::string carry_;  // the unfinished line of the previous feed()
+  // Names that outlive their line (rows, columns, the objective row, set names): the text is streamed.
+  std::deque<std::string> arena_;
+  string_view keep(string_view s) {
+    arena_.emplace_back(s);
+    return arena_.back();
+  }
   std::string source_;
   std::vector<std::string>* warnings_;
   size_t line_no_ = 0;
@@ -202,6 +224,12 @@ class MpsParser {
   string_view obj_name_;  // from OBJNAME
   bool have_obj_ = false;
   double obj_offset_ = 0.0;
+  // Several objectives: N rows written as "N <name> <priority> <weight> <abstol> <reltol>".
+  std::vector<Objective> objectives_;
+  string_view obj_row_name_;
+  bool obj_attr_ = false;
+  int obj_priority_ = 0;
+  double obj_weight_ = 1.0, obj_abs_tol_ = 1e-6, obj_rel_tol_ = 0.0;
 
   NameTable rows_;
   std::vector<string_view> row_names_;
@@ -221,6 +249,17 @@ class MpsParser {
     size_t line;
   };
   std::vector<IndicatorSpec> indicators_;
+  // Quadratic objective (lower triangle triplets). quad_full_: the current section lists the whole
+  // matrix (QMATRIX, QSECTION), so an off-diagonal entry is half of its pair.
+  std::vector<Index> q_row_, q_col_;
+  std::vector<double> q_val_;
+  bool quad_full_ = false;
+  const char* quad_name_ = "QUADOBJ";
+  // The row of the current quadratic section: kObjRow (the objective), a constraint row (QCMATRIX, or QSECTION
+  // naming one) or kDroppedRow (a free row other than the objective: its terms are read and dropped).
+  Index quad_row_ = kObjRow;
+  std::vector<Index> qr_row_, qr_i_, qr_j_;  // quadratic constraint terms (Model::qr_*)
+  std::vector<double> qr_val_;
   std::vector<Index> trip_col_, trip_row_;
   std::vector<double> trip_val_;
   bool in_int_block_ = false;
@@ -231,19 +270,47 @@ class MpsParser {
   bool rhs_warned_ = false, ranges_warned_ = false, bounds_warned_ = false;
 };
 
-Model MpsParser::parse() {
-  trip_col_.reserve(text_.size() / 24);
-  trip_row_.reserve(text_.size() / 24);
-  trip_val_.reserve(text_.size() / 24);
-  const char* p = text_.data();
-  const char* end = p + text_.size();
+void MpsParser::feed(const char* data, size_t n) {
+  const char* p = data;
+  const char* end = data + n;
+  if (!carry_.empty()) {
+    // Complete the previous piece's last line.
+    const char* nl = static_cast<const char*>(std::memchr(p, '\n', n));
+    if (!nl) {
+      carry_.append(p, n);
+      return;
+    }
+    carry_.append(p, static_cast<size_t>(nl - p));
+    if (!seen_end_) {
+      ++line_no_;
+      process_line(carry_.data(), carry_.data() + carry_.size());
+    }
+    carry_.clear();
+    p = nl + 1;
+  }
   while (p < end && !seen_end_) {
     const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
-    const char* le = nl ? nl : end;
+    if (!nl) {
+      carry_.assign(p, static_cast<size_t>(end - p));
+      return;
+    }
     ++line_no_;
-    process_line(p, le);
-    p = nl ? nl + 1 : end;
+    process_line(p, nl);
+    p = nl + 1;
   }
+}
+
+Model MpsParser::parse(string_view text) {
+  feed(text.data(), text.size());
+  return finish();
+}
+
+Model MpsParser::finish() {
+  if (!carry_.empty() && !seen_end_) {
+    ++line_no_;
+    process_line(carry_.data(), carry_.data() + carry_.size());
+  }
+  carry_.clear();
   if (!seen_end_) warn("missing ENDATA");
   if (!obj_name_.empty() && !have_obj_) error("OBJNAME row '" + std::string(obj_name_) + "' not found in ROWS");
   if (!warnings_ && num_warnings_ > kMaxPrintedWarnings)
@@ -253,6 +320,25 @@ Model MpsParser::parse() {
   m.name = name_;
   m.sense = sense_;
   m.obj_offset = obj_offset_;
+  if (!objectives_.empty() || obj_attr_) {
+    // Entries of a column given twice for an objective are summed, as for the first objective.
+    for (Objective& o : objectives_) {
+      std::vector<std::pair<Index, double>> e;
+      for (size_t k = 0; k < o.cols.size(); ++k) e.emplace_back(o.cols[k], o.coefs[k]);
+      std::stable_sort(e.begin(), e.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+      o.cols.clear(), o.coefs.clear();
+      for (const auto& [j, v] : e) {
+        if (!o.cols.empty() && o.cols.back() == j) o.coefs.back() += v;
+        else o.cols.push_back(j), o.coefs.push_back(v);
+      }
+    }
+    m.objectives = std::move(objectives_);
+    m.obj_name = std::string(obj_row_name_);
+    m.obj_priority = obj_priority_;
+    m.obj_weight = obj_weight_;
+    m.obj_abs_tol = obj_abs_tol_;
+    m.obj_rel_tol = obj_rel_tol_;
+  }
   const size_t n = col_names_.size(), nr = row_info_.size();
   m.col_names.reserve(n);
   for (string_view s : col_names_) m.col_names.emplace_back(s);
@@ -286,6 +372,14 @@ Model MpsParser::parse() {
   }
   m.A = SparseMatrix::from_triplets(static_cast<Index>(n), static_cast<Index>(nr), trip_col_, trip_row_, trip_val_);
   m.sos = std::move(sos_);
+  m.q_row = std::move(q_row_);
+  m.q_col = std::move(q_col_);
+  m.q_val = std::move(q_val_);
+  m.qr_row = std::move(qr_row_);
+  m.qr_i = std::move(qr_i_);
+  m.qr_j = std::move(qr_j_);
+  m.qr_val = std::move(qr_val_);
+  m.compact_qrows();
   if (!indicators_.empty()) {
     // Rows named in INDICATORS are indicator constraints, not ordinary rows.
     const SparseMatrix R = m.A.transpose();
@@ -351,7 +445,7 @@ void MpsParser::process_line(const char* begin, const char* end) {
       parse_sense(tok_[0]);
       break;
     case Section::ObjName:
-      obj_name_ = tok_[0];
+      obj_name_ = keep(tok_[0]);
       break;
     case Section::Rows: parse_rows(); break;
     case Section::Columns: parse_columns(); break;
@@ -360,6 +454,7 @@ void MpsParser::process_line(const char* begin, const char* end) {
     case Section::Bounds: parse_bounds(); break;
     case Section::Sos: parse_sos(); break;
     case Section::Indicators: parse_indicators(); break;
+    case Section::Quad: parse_quadratic(); break;
     default: error("data line outside of a section");
   }
 }
@@ -384,7 +479,7 @@ bool MpsParser::handle_header(string_view line) {
   }
   if (iequals(kw, "OBJNAME")) {
     section_ = Section::ObjName;
-    if (ntok_ >= 2) obj_name_ = tok_[1];
+    if (ntok_ >= 2) obj_name_ = keep(tok_[1]);
     return true;
   }
   if (iequals(kw, "ENDATA")) {
@@ -405,7 +500,8 @@ bool MpsParser::handle_header(string_view line) {
                                       {"INDICATORS", Section::Indicators}};
   const bool in_data = section_ == Section::ObjSense || section_ == Section::ObjName || section_ == Section::Rows ||
                        section_ == Section::Columns || section_ == Section::Rhs || section_ == Section::Ranges ||
-                       section_ == Section::Bounds || section_ == Section::Sos || section_ == Section::Indicators;
+                       section_ == Section::Bounds || section_ == Section::Sos || section_ == Section::Indicators ||
+                       section_ == Section::Quad;
   for (const auto& d : kData) {
     if (!iequals(kw, d.name)) continue;
     if (ntok_ == 1) {
@@ -416,8 +512,40 @@ bool MpsParser::handle_header(string_view line) {
     if (in_data) return false;  // e.g. an unindented RHS entry with set name "RHS"
     error("unexpected fields after section " + std::string(kw));
   }
-  static const char* const kUnsupported[] = {"QUADOBJ",  "QSECTION", "QMATRIX", "QCMATRIX", "LAZYCONS", "USERCUTS",
-                                             "GENCONS",  "PWLOBJ",   "CSECTION", "BRANCH",   "SETS"};
+  // Quadratic objective: QUADOBJ (one triangle), QMATRIX and CPLEX's QSECTION (whole matrix).
+  if (iequals(kw, "QUADOBJ") || iequals(kw, "QMATRIX") || iequals(kw, "QSECTION")) {
+    const bool qsection = iequals(kw, "QSECTION");
+    if (ntok_ > (qsection ? 2 : 1)) {
+      if (in_data) return false;
+      error("unexpected fields after section " + std::string(kw));
+    }
+    quad_row_ = kObjRow;
+    if (qsection && ntok_ == 2) {
+      const Index* r = rows_.find(tok_[1]);
+      if (!r) error("QSECTION for unknown row '" + std::string(tok_[1]) + "'");
+      if (*r <= kExtraObj) error("QSECTION for the further objective '" + std::string(tok_[1]) + "' (only linear ones are supported)");
+      quad_row_ = *r;
+    }
+    section_ = Section::Quad;
+    quad_full_ = !iequals(kw, "QUADOBJ");
+    quad_name_ = iequals(kw, "QUADOBJ") ? "QUADOBJ" : qsection ? "QSECTION" : "QMATRIX";
+    return true;
+  }
+  if (iequals(kw, "QCMATRIX")) {
+    if (ntok_ != 2) {
+      if (in_data && ntok_ > 2) return false;  // a data line naming a column QCMATRIX
+      error("QCMATRIX: expected 'QCMATRIX <row>'");
+    }
+    const Index* r = rows_.find(tok_[1]);
+    if (!r) error("QCMATRIX for unknown row '" + std::string(tok_[1]) + "'");
+    if (*r == kObjRow || *r <= kExtraObj) error("QCMATRIX for the objective row (use QUADOBJ or QMATRIX)");
+    quad_row_ = *r;
+    section_ = Section::Quad;
+    quad_full_ = true;
+    quad_name_ = "QCMATRIX";
+    return true;
+  }
+  static const char* const kUnsupported[] = {"LAZYCONS", "USERCUTS", "GENCONS", "PWLOBJ", "CSECTION", "BRANCH", "SETS"};
   for (const char* u : kUnsupported) {
     if (iequals(kw, u)) error("unsupported MPS section '" + std::string(kw) + "'");
   }
@@ -436,24 +564,46 @@ void MpsParser::parse_sense(string_view tok) {
 }
 
 void MpsParser::parse_rows() {
-  if (ntok_ != 2) error("ROWS: expected '<type> <name>'");
   const string_view t = tok_[0];
   char type = t.size() == 1 ? t[0] : '?';
   if (type >= 'a' && type <= 'z') type = static_cast<char>(type - 'a' + 'A');
+  // An objective of a multi-objective model carries its priority, weight and tolerances on the row line.
+  const bool attr = type == 'N' && ntok_ == 6;
+  if (ntok_ != 2 && !attr) error("ROWS: expected '<type> <name>' (an N row may add '<priority> <weight> <abstol> <reltol>')");
   const string_view name = tok_[1];
   Index value;
   if (type == 'N') {
     const bool is_obj = obj_name_.empty() ? !have_obj_ : name == obj_name_;
     value = is_obj ? kObjRow : kDroppedRow;
     if (is_obj) have_obj_ = true;
+    if (is_obj) obj_row_name_ = keep(name);
+    if (attr) {
+      const double prio = number(tok_[2]), w = number(tok_[3]), at = number(tok_[4]), rt = number(tok_[5]);
+      if (prio != std::floor(prio) || std::abs(prio) > 1e9) error("ROWS: the priority of objective '" + std::string(name) + "' must be an integer");
+      if (!std::isfinite(w)) error("ROWS: the weight of objective '" + std::string(name) + "' must be finite");
+      if (!(at >= 0.0) || !(rt >= 0.0) || !std::isfinite(at) || !std::isfinite(rt))
+        error("ROWS: the tolerances of objective '" + std::string(name) + "' must be finite and not negative");
+      if (is_obj) {
+        obj_attr_ = true;
+        obj_priority_ = static_cast<int>(prio), obj_weight_ = w, obj_abs_tol_ = at, obj_rel_tol_ = rt;
+      } else {
+        value = kExtraObj - static_cast<Index>(objectives_.size());
+        Objective o;
+        o.name = std::string(name);
+        o.priority = static_cast<int>(prio), o.weight = w, o.abs_tol = at, o.rel_tol = rt;
+        objectives_.push_back(std::move(o));
+      }
+    }
   } else if (type == 'E' || type == 'L' || type == 'G') {
     value = static_cast<Index>(row_info_.size());
   } else {
     error("ROWS: invalid row type '" + std::string(t) + "'");
   }
-  if (!rows_.insert(name, value)) error("duplicate row '" + std::string(name) + "'");
+  if (rows_.find(name)) error("duplicate row '" + std::string(name) + "'");
+  const string_view kept = keep(name);
+  rows_.insert(kept, value);
   if (value >= 0) {
-    row_names_.push_back(name);
+    row_names_.push_back(kept);
     RowInfo r;
     r.type = type;
     row_info_.push_back(r);
@@ -471,8 +621,10 @@ void MpsParser::parse_columns() {
   const string_view name = tok_[0];
   if (cur_col_ < 0 || name != cur_col_name_) {
     const Index next = static_cast<Index>(col_names_.size());
-    if (cols_.insert(name, next)) {
-      col_names_.push_back(name);
+    if (!cols_.find(name)) {
+      const string_view kept = keep(name);
+      cols_.insert(kept, next);
+      col_names_.push_back(kept);
       obj_.push_back(0.0);
       lb_.push_back(0.0);
       ub_.push_back(kInf);
@@ -484,13 +636,19 @@ void MpsParser::parse_columns() {
     } else {
       cur_col_ = *cols_.find(name);  // non-contiguous column: entries are merged
     }
-    cur_col_name_ = name;
+    cur_col_name_ = col_names_[cur_col_];
   }
   for (int k = 1; k + 1 < ntok_; k += 2) {
     const Index r = row_index(tok_[k]);
     const double v = number(tok_[k + 1]);
     if (r == kObjRow) {
       obj_[cur_col_] += v;
+    } else if (r <= kExtraObj) {
+      if (v != 0.0) {
+        Objective& o = objectives_[static_cast<size_t>(kExtraObj - r)];
+        o.cols.push_back(cur_col_);
+        o.coefs.push_back(v);
+      }
     } else if (r >= 0 && v != 0.0) {
       trip_col_.push_back(cur_col_);
       trip_row_.push_back(r);
@@ -507,6 +665,7 @@ void MpsParser::parse_rhs() {
     const Index r = row_index(tok_[k]);
     const double v = number(tok_[k + 1]);
     if (r == kObjRow) obj_offset_ = -v;
+    else if (r <= kExtraObj) objectives_[static_cast<size_t>(kExtraObj - r)].offset = -v;
     else if (r >= 0) row_info_[r].rhs = to_inf(v);
   }
 }
@@ -660,23 +819,27 @@ void MpsParser::parse_indicators() {
   indicators_.push_back({r, j, value, line_no_});
 }
 
-std::string read_file(const std::string& path) {
-  if (path.size() >= 3 && path.compare(path.size() - 3, 3, ".gz") == 0)
-    throw MpsError(path + ": gzipped MPS files are not supported; decompress first");
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (!f) throw MpsError(path + ": cannot open file");
-  std::string data;
-  std::error_code ec;
-  const auto size = std::filesystem::file_size(path, ec);
-  if (!ec) data.reserve(static_cast<size_t>(size));
-  char buf[1 << 16];
-  size_t got;
-  while ((got = std::fread(buf, 1, sizeof(buf), f)) > 0) data.append(buf, got);
-  const bool bad = std::ferror(f) != 0;
-  std::fclose(f);
-  if (bad) throw MpsError(path + ": read error");
-  return data;
+// QUADOBJ / QMATRIX / QSECTION entry " <column> <column> <value>".
+void MpsParser::parse_quadratic() {
+  if (ntok_ != 3) error(std::string(quad_name_) + ": expected '<column> <column> <value>'");
+  const Index a = col_index(tok_[0], quad_name_), b = col_index(tok_[1], quad_name_);
+  double v = number(tok_[2]);
+  if (!std::isfinite(v)) error(std::string(quad_name_) + ": coefficient must be finite");
+  if (quad_row_ == kDroppedRow) return;
+  if (quad_row_ != kObjRow) {
+    // A constraint's x' Q x (no 1/2): the listed entries of x_a x_b add up (both (a, b) and (b, a) are listed).
+    qr_row_.push_back(quad_row_);
+    qr_i_.push_back(std::max(a, b));
+    qr_j_.push_back(std::min(a, b));
+    qr_val_.push_back(v);
+    return;
+  }
+  if (quad_full_ && a != b) v *= 0.5;  // (a, b) and (b, a) are both listed
+  q_row_.push_back(std::max(a, b));
+  q_col_.push_back(std::min(a, b));
+  q_val_.push_back(v);
 }
+
 
 // ---------------------------------------------------------------------------
 // Writer
@@ -710,20 +873,93 @@ void append_entry(std::string& out, const std::string& a, const std::string& b, 
   out += '\n';
 }
 
+// A ranged row lo <= a^T x <= hi as an MPS row type, rhs and range. Readers compute the second side
+// as rhs + |R| (G row) or rhs - |R| (L row), so R = hi - lo can miss it by an ulp (0.1 + (0.3 - 0.1)
+// is not 0.3). Tries ranges a few ulps around hi - lo on both row types and takes the first that
+// gives back exactly [lo, hi] (G with hi - lo first, the writer's old choice). Some rows have none:
+// lo + R and hi - R move in steps of ulp(R), which can step over the side (sides of opposite signs,
+// |R| above both; or a tie: lo half an ulp of hi off hi's grid, hi odd). Then the closest one,
+// off by at most ulp(R) / 2 <= one ulp of the larger side; returns false.
+bool ranged_row(double lo, double hi, char* type, double* rhs, double* range) {
+  const double d = hi - lo;
+  double up = d, down = d, best_err = kInf;
+  for (int k = 0; k <= 4; ++k) {
+    for (double r : {up, down}) {
+      if (!(r > 0.0) || !std::isfinite(r)) continue;
+      const double eg = std::abs(lo + r - hi), el = std::abs(hi - r - lo);
+      if (eg == 0.0 || el == 0.0) {
+        *type = eg == 0.0 ? 'G' : 'L', *rhs = eg == 0.0 ? lo : hi, *range = r;
+        return true;
+      }
+      if (eg < best_err) best_err = eg, *type = 'G', *rhs = lo, *range = r;
+      if (el < best_err) best_err = el, *type = 'L', *rhs = hi, *range = r;
+    }
+    up = std::nextafter(up, kInf);
+    down = std::nextafter(down, 0.0);
+  }
+  if (!(best_err < kInf)) *type = 'G', *rhs = lo, *range = d;
+  return false;
+}
+
 }  // namespace
 
 Model read_mps_string(const std::string& text, std::vector<std::string>* warnings) {
-  MpsParser parser(text, "<string>", warnings);
-  return parser.parse();
+  MpsParser parser(text.size(), "<string>", warnings);
+  return parser.parse(text);
 }
 
+// The file is streamed through the parser (gzip data decompressed in pieces): the whole text is never in memory
+// (QPLIB_10007: a dense QCMATRIX of 19 million lines, 1.58 GB peak when read at once).
 Model read_mps(const std::string& path, std::vector<std::string>* warnings) {
-  const std::string data = read_file(path);
-  MpsParser parser(data, path, warnings);
-  return parser.parse();
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw MpsError("cannot open '" + path + "'");
+  in.seekg(0, std::ios::end);
+  const auto fsize = static_cast<size_t>(std::max<std::streamoff>(0, in.tellg()));
+  in.seekg(0);
+  unsigned char magic[2] = {0, 0};
+  in.read(reinterpret_cast<char*>(magic), 2);
+  const bool gz = in.gcount() == 2 && is_gzip(magic, 2);
+  in.clear();
+  in.seekg(0);
+  MpsParser parser(gz ? 6 * fsize : fsize, path, warnings);
+  try {
+    if (gz) {
+      uint64_t total = 0;
+      gunzip(
+          [&](unsigned char* buf, size_t cap) {
+            in.read(reinterpret_cast<char*>(buf), static_cast<std::streamsize>(cap));
+            return static_cast<size_t>(in.gcount());
+          },
+          [&](const char* data, size_t n) {
+            // The output limit of gzip.hpp holds here too (a small corrupt or malicious file would otherwise make the
+            // parser run for a very long time), although nothing is kept.
+            total += n;
+            if (total > gzip_max_output()) {
+              throw MpsError(path + ": decompressed data exceeds the limit of " + std::to_string(gzip_max_output()) +
+                             " bytes");
+            }
+            parser.feed(data, n);
+          });
+    } else {
+      std::vector<char> buf(size_t{1} << 22);
+      while (in) {
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const auto got = static_cast<size_t>(in.gcount());
+        if (got == 0) break;
+        parser.feed(buf.data(), got);
+      }
+    }
+  } catch (const MpsError&) {
+    throw;
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& e) {
+    throw MpsError(path + ": " + e.what());
+  }
+  return parser.finish();
 }
 
-std::string write_mps_string(const Model& model_in) {
+std::string write_mps_string(const Model& model_in, Index* inexact_ranges) {
   // Indicator constraints are written as ordinary rows (appended) named in the INDICATORS section.
   Model with_ind;
   std::vector<std::pair<size_t, Index>> ind_rows;  // (indicator, row); vacuous ones (no finite side) are left out
@@ -768,6 +1004,37 @@ std::string write_mps_string(const Model& model_in) {
   std::unordered_set<std::string_view> row_set(rn.begin(), rn.end());
   std::string objname = "OBJ";
   for (int k = 1; row_set.count(objname); ++k) objname = "OBJ_" + std::to_string(k);
+  // Several objectives: every one an N row with its priority, weight and tolerances after the name.
+  const bool multi = !model.objectives.empty();
+  std::vector<std::string> on(model.objectives.size());
+  if (multi) {
+    std::unordered_set<std::string> used(rn.begin(), rn.end());
+    auto unique = [&](std::string nm) {
+      const std::string base = nm;
+      for (int k = 1; !used.insert(nm).second; ++k) nm = base + "_" + std::to_string(k);
+      return nm;
+    };
+    objname = unique(model.obj_name.empty() ? std::string("OBJ") : sanitize(model.obj_name, 'O', 0));
+    for (size_t k = 0; k < on.size(); ++k)
+      on[k] = unique(sanitize(model.objectives[k].name.empty() ? "OBJ" + std::to_string(k + 1) : model.objectives[k].name, 'O',
+                              static_cast<Index>(k + 1)));
+  }
+  auto objective_line = [](std::string& out, const std::string& nm, int priority, double weight, double abs_tol, double rel_tol) {
+    out += " N  " + nm + "  " + std::to_string(priority) + "  ";
+    append_num(out, weight);
+    out += "  ";
+    append_num(out, abs_tol);
+    out += "  ";
+    append_num(out, rel_tol);
+    out += '\n';
+  };
+  // Column-wise entries of the further objectives.
+  std::vector<std::vector<std::pair<int, double>>> extra(multi ? static_cast<size_t>(n) : 0);
+  for (size_t k = 0; k < model.objectives.size(); ++k) {
+    const Objective& o = model.objectives[k];
+    for (size_t t = 0; t < o.cols.size(); ++t)
+      if (o.coefs[t] != 0.0) extra[static_cast<size_t>(o.cols[t])].emplace_back(static_cast<int>(k), o.coefs[t]);
+  }
 
   std::string out;
   out.reserve(64 + 48 * static_cast<size_t>(model.num_nonzeros() + n + m));
@@ -775,13 +1042,22 @@ std::string write_mps_string(const Model& model_in) {
   if (!model.name.empty()) out += " " + sanitize(model.name, 'M', 0);
   out += "\n";
   if (model.sense == ObjSense::Maximize) out += "OBJSENSE\n    MAX\n";
-  out += "ROWS\n N  " + objname + "\n";
+  out += "ROWS\n";
+  if (multi) {
+    objective_line(out, objname, model.obj_priority, model.obj_weight, model.obj_abs_tol, model.obj_rel_tol);
+    for (size_t k = 0; k < on.size(); ++k)
+      objective_line(out, on[k], model.objectives[k].priority, model.objectives[k].weight, model.objectives[k].abs_tol,
+                     model.objectives[k].rel_tol);
+  } else {
+    out += " N  " + objname + "\n";
+  }
 
   std::vector<double> rhs(m, 0.0), range(m, 0.0);
+  Index inexact = 0;  // ranged rows MPS cannot give back exactly (ranged_row)
   std::vector<char> has_range(m, 0);
   for (Index i = 0; i < m; ++i) {
     const double lo = model.row_lb[i], hi = model.row_ub[i];
-    char t;
+    char t = 'N';  // set below (ranged_row sets it through the pointer)
     if (lo == hi) {
       t = 'E', rhs[i] = lo;
     } else if (lo == -kInf && hi == kInf) {
@@ -791,7 +1067,8 @@ std::string write_mps_string(const Model& model_in) {
     } else if (lo == -kInf) {
       t = 'L', rhs[i] = hi;
     } else {
-      t = 'G', rhs[i] = lo, range[i] = hi - lo, has_range[i] = 1;
+      if (!ranged_row(lo, hi, &t, &rhs[i], &range[i])) ++inexact;
+      has_range[i] = 1;
     }
     out += ' ';
     out += t;
@@ -811,12 +1088,16 @@ std::string write_mps_string(const Model& model_in) {
     }
     const bool empty = model.A.begin(j) == model.A.end(j);
     if (model.obj[j] != 0.0 || empty) append_entry(out, cn[j], objname, model.obj[j]);
+    if (multi)
+      for (const auto& [k, v] : extra[static_cast<size_t>(j)]) append_entry(out, cn[j], on[static_cast<size_t>(k)], v);
     for (Index p = model.A.begin(j); p < model.A.end(j); ++p) append_entry(out, cn[j], rn[model.A.index[p]], model.A.value[p]);
   }
   if (in_int) out += "    MARKER" + std::to_string(marker) + "  'MARKER'  'INTEND'\n";
 
   out += "RHS\n";
   if (model.obj_offset != 0.0) append_entry(out, "RHS", objname, -model.obj_offset);
+  for (size_t k = 0; k < on.size(); ++k)
+    if (model.objectives[k].offset != 0.0) append_entry(out, "RHS", on[k], -model.objectives[k].offset);
   for (Index i = 0; i < m; ++i)
     if (rhs[i] != 0.0) append_entry(out, "RHS", rn[i], rhs[i]);
 
@@ -870,6 +1151,46 @@ std::string write_mps_string(const Model& model_in) {
       else if (is_int) bound("PL", j);  // explicit for readers using the legacy [0,1] default
     }
   }
+  if (model.has_quadratic()) {
+    // One triangle (QUADOBJ); entries (row, column) with row >= column.
+    const SparseMatrix Q = model.q_lower();
+    out += "QUADOBJ\n";
+    for (Index j = 0; j < Q.num_major; ++j)
+      for (Index p = Q.begin(j); p < Q.end(j); ++p) append_entry(out, cn[j], cn[Q.index[p]], Q.value[p]);
+  }
+  if (model.has_quadratic_rows()) {
+    // One QCMATRIX section per row with quadratic terms: the symmetric matrix of x' Q x, an off-diagonal monomial
+    // coefficient split into its two entries (halving is exact), duplicates summed first.
+    std::vector<size_t> order(model.qr_val.size());
+    for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      return std::tie(model.qr_row[a], model.qr_i[a], model.qr_j[a]) < std::tie(model.qr_row[b], model.qr_i[b], model.qr_j[b]);
+    });
+    for (size_t t = 0; t < order.size();) {
+      const Index r = model.qr_row[order[t]];
+      bool header = false;
+      while (t < order.size() && model.qr_row[order[t]] == r) {
+        const Index i = model.qr_i[order[t]], j = model.qr_j[order[t]];
+        double v = 0.0;
+        for (; t < order.size() && model.qr_row[order[t]] == r && model.qr_i[order[t]] == i && model.qr_j[order[t]] == j; ++t) {
+          v += model.qr_val[order[t]];
+        }
+        if (v == 0.0) continue;
+        if (!header) {
+          out += "QCMATRIX   ";
+          out += rn[r];
+          out += '\n';
+          header = true;
+        }
+        if (i == j) {
+          append_entry(out, cn[i], cn[j], v);
+        } else {
+          append_entry(out, cn[i], cn[j], 0.5 * v);
+          append_entry(out, cn[j], cn[i], 0.5 * v);
+        }
+      }
+    }
+  }
   if (!model.sos.empty()) {
     out += "SOS\n";
     for (size_t s = 0; s < model.sos.size(); ++s) {
@@ -894,11 +1215,12 @@ std::string write_mps_string(const Model& model_in) {
     }
   }
   out += "ENDATA\n";
+  if (inexact_ranges) *inexact_ranges = inexact;
   return out;
 }
 
-void write_mps(const Model& model, const std::string& path) {
-  const std::string text = write_mps_string(model);
+void write_mps(const Model& model, const std::string& path, Index* inexact_ranges) {
+  const std::string text = write_mps_string(model, inexact_ranges);
   std::FILE* f = std::fopen(path.c_str(), "wb");
   if (!f) throw std::runtime_error(path + ": cannot open file for writing");
   const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size();

@@ -7,6 +7,7 @@
 #include "popso.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <exception>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "milp/core/model.hpp"
@@ -30,6 +32,8 @@
 
 using milp::Index;
 
+static_assert(std::atomic<bool>::is_always_lock_free, "popso_interrupt needs a lock-free atomic flag");
+
 struct popso_model {
   milp::Model model;
   // Pending matrix entries (row, column, value) not yet in model.A.
@@ -39,6 +43,9 @@ struct popso_model {
   std::vector<double> start;  // empty: none; else NaN = not given (resized to the model on solve)
   milp::SolveResult result;
   bool solved = false;
+  std::atomic<bool> interrupt{false};  // popso_interrupt
+  popso_incumbent_callback callback = nullptr;
+  void* callback_data = nullptr;
   std::unordered_map<std::string, Index> name_index;  // lazily built by popso_find_var
   bool name_index_valid = false;
   std::string error;
@@ -135,6 +142,7 @@ int from_status(milp::Status s) {
     case milp::Status::IterationLimit: return POPSO_STATUS_ITERATION_LIMIT;
     case milp::Status::Interrupted: return POPSO_STATUS_INTERRUPTED;
     case milp::Status::NumericalError: return POPSO_STATUS_NUMERICAL_ERROR;
+    case milp::Status::NonConvex: return POPSO_STATUS_NONCONVEX;
   }
   return POPSO_STATUS_UNKNOWN;
 }
@@ -261,6 +269,7 @@ const char* popso_status_string(int status) {
     case POPSO_STATUS_INTERRUPTED: return "INTERRUPTED";
     case POPSO_STATUS_NUMERICAL_ERROR: return "NUMERICAL_ERROR";
     case POPSO_STATUS_UNKNOWN: return "UNKNOWN";
+    case POPSO_STATUS_NONCONVEX: return "NONCONVEX";
     default: return "INVALID";
   }
 }
@@ -271,6 +280,7 @@ popso_model* popso_create(void) {
   try {
     popso_model* m = new popso_model();
     m->params.verbosity = 0;
+    m->params.duals = 1;
     return m;
   } catch (...) {
     g_error = "out of memory";
@@ -533,6 +543,220 @@ int popso_set_objective(popso_model* m, int nnz, const int* vars, const double* 
   });
 }
 
+int popso_set_objective_attributes(popso_model* m, int priority, double weight, double abs_tol, double rel_tol) {
+  return guarded(m, [&] {
+    if (!std::isfinite(weight)) fail(POPSO_ERROR_INVALID_ARGUMENT, "objective weight must be finite");
+    if (!(abs_tol >= 0.0) || !(rel_tol >= 0.0) || !std::isfinite(abs_tol) || !std::isfinite(rel_tol))
+      fail(POPSO_ERROR_INVALID_ARGUMENT, "objective tolerances must be finite and not negative");
+    m->model.obj_priority = priority;
+    m->model.obj_weight = weight;
+    m->model.obj_abs_tol = abs_tol;
+    m->model.obj_rel_tol = rel_tol;
+    touched(m);
+  });
+}
+
+int popso_add_objective(popso_model* m, int nnz, const int* vars, const double* vals, double constant, int priority,
+                        double weight, double abs_tol, double rel_tol, const char* name, int* index) {
+  return guarded(m, [&] {
+    if (nnz < 0 || (nnz > 0 && (!vars || !vals))) fail(POPSO_ERROR_INVALID_ARGUMENT, "add_objective: invalid entries");
+    if (!std::isfinite(constant) || !std::isfinite(weight))
+      fail(POPSO_ERROR_INVALID_ARGUMENT, "objective constant and weight must be finite");
+    if (!(abs_tol >= 0.0) || !(rel_tol >= 0.0) || !std::isfinite(abs_tol) || !std::isfinite(rel_tol))
+      fail(POPSO_ERROR_INVALID_ARGUMENT, "objective tolerances must be finite and not negative");
+    milp::Objective o;
+    std::vector<std::pair<int, double>> e;
+    for (int k = 0; k < nnz; ++k) {
+      check_var(m, vars[k]);
+      if (!std::isfinite(vals[k])) fail(POPSO_ERROR_INVALID_ARGUMENT, "objective coefficient must be finite");
+      e.emplace_back(vars[k], vals[k]);
+    }
+    std::stable_sort(e.begin(), e.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [j, v] : e) {
+      if (!o.cols.empty() && o.cols.back() == j) o.coefs.back() += v;
+      else o.cols.push_back(j), o.coefs.push_back(v);
+    }
+    o.offset = constant;
+    o.priority = priority;
+    o.weight = weight;
+    o.abs_tol = abs_tol;
+    o.rel_tol = rel_tol;
+    o.name = name ? name : "";
+    m->model.objectives.push_back(std::move(o));
+    if (index) *index = static_cast<int>(m->model.objectives.size());
+    touched(m);
+  });
+}
+
+int popso_clear_objectives(popso_model* m) {
+  return guarded(m, [&] {
+    m->model.objectives.clear();
+    touched(m);
+  });
+}
+
+int popso_num_objectives(const popso_model* m) { return m ? m->model.num_objectives() : -1; }
+
+int popso_get_objective_value(const popso_model* m, int index, double* value) {
+  return guarded(m, [&] {
+    if (!value) fail(POPSO_ERROR_INVALID_ARGUMENT, "null output pointer");
+    if (index < 0 || index >= m->model.num_objectives())
+      fail(POPSO_ERROR_INVALID_ARGUMENT, "objective index " + std::to_string(index) + " out of range");
+    check_solved(m);
+    if (!m->result.has_solution) fail(POPSO_ERROR_NO_SOLUTION, "no feasible solution is known");
+    const auto& x = m->result.x;
+    *value = m->model.reported_objective(index, x, m->model.objective_value(index, x));
+  });
+}
+
+namespace {
+
+void add_q_impl(popso_model* m, int nnz, const int* rows, const int* cols, const double* vals, const char* what) {
+  if (nnz < 0 || (nnz > 0 && (!rows || !cols || !vals))) fail(POPSO_ERROR_INVALID_ARGUMENT, std::string(what) + ": invalid entries");
+  for (int k = 0; k < nnz; ++k) {
+    check_var(m, rows[k]);
+    check_var(m, cols[k]);
+    if (!std::isfinite(vals[k])) fail(POPSO_ERROR_INVALID_ARGUMENT, std::string(what) + ": coefficient must be finite");
+  }
+  for (int k = 0; k < nnz; ++k) m->model.add_q(rows[k], cols[k], vals[k]);
+}
+
+// The Hessian in canonical form (lower triangle, duplicates merged, column-major order).
+void compact_q(popso_model* m) {
+  milp::Model& md = m->model;
+  const milp::SparseMatrix Q = md.q_lower();
+  md.q_row.clear();
+  md.q_col.clear();
+  md.q_val.clear();
+  for (Index j = 0; j < Q.num_major; ++j) {
+    for (Index k = Q.begin(j); k < Q.end(j); ++k) {
+      md.q_row.push_back(Q.index[k]);
+      md.q_col.push_back(j);
+      md.q_val.push_back(Q.value[k]);
+    }
+  }
+}
+
+}  // namespace
+
+int popso_set_q(popso_model* m, int nnz, const int* rows, const int* cols, const double* vals) {
+  return guarded(m, [&] {
+    milp::Model backup_q = milp::Model{};
+    backup_q.q_row.swap(m->model.q_row);
+    backup_q.q_col.swap(m->model.q_col);
+    backup_q.q_val.swap(m->model.q_val);
+    try {
+      add_q_impl(m, nnz, rows, cols, vals, "set_q");
+    } catch (...) {
+      m->model.q_row.swap(backup_q.q_row);
+      m->model.q_col.swap(backup_q.q_col);
+      m->model.q_val.swap(backup_q.q_val);
+      throw;
+    }
+    compact_q(m);
+    touched(m);
+  });
+}
+
+int popso_add_q_entries(popso_model* m, int nnz, const int* rows, const int* cols, const double* vals) {
+  return guarded(m, [&] {
+    add_q_impl(m, nnz, rows, cols, vals, "add_q_entries");
+    compact_q(m);
+    touched(m);
+  });
+}
+
+int popso_num_q_nonzeros(popso_model* m) {
+  if (!m) return -1;
+  int n = -1;
+  if (guarded(m, [&] {
+        compact_q(m);
+        n = static_cast<int>(m->model.q_val.size());
+      }) != POPSO_OK)
+    return -1;
+  return n;
+}
+
+int popso_get_q(popso_model* m, int size, int* rows, int* cols, double* vals) {
+  return guarded(m, [&] {
+    compact_q(m);
+    const int n = static_cast<int>(m->model.q_val.size());
+    if (size < n) fail(POPSO_ERROR_INVALID_ARGUMENT, "get_q: the arrays need " + std::to_string(n) + " entries");
+    if (n > 0 && (!rows || !cols || !vals)) fail(POPSO_ERROR_INVALID_ARGUMENT, "get_q: null array");
+    for (int k = 0; k < n; ++k) {
+      rows[k] = m->model.q_row[k];
+      cols[k] = m->model.q_col[k];
+      vals[k] = m->model.q_val[k];
+    }
+  });
+}
+
+namespace {
+
+// The quadratic terms of one row, duplicates merged and zeros dropped, sorted by (i, j) with i >= j.
+using QrowTerms = std::vector<std::pair<std::pair<Index, Index>, double>>;
+void qrow_terms(const popso_model* m, int row, QrowTerms& t) {
+  t.clear();
+  const milp::Model& md = m->model;
+  for (size_t k = 0; k < md.qr_val.size(); ++k) {
+    if (md.qr_row[k] == row) t.push_back({{md.qr_i[k], md.qr_j[k]}, md.qr_val[k]});
+  }
+  std::sort(t.begin(), t.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  size_t w = 0;
+  for (size_t k = 0; k < t.size(); ++k) {
+    if (w > 0 && t[w - 1].first == t[k].first) {
+      t[w - 1].second += t[k].second;
+    } else {
+      t[w++] = t[k];
+    }
+  }
+  t.resize(w);
+  t.erase(std::remove_if(t.begin(), t.end(), [](const auto& e) { return e.second == 0.0; }), t.end());
+}
+
+}  // namespace
+
+int popso_add_qrow_terms(popso_model* m, int row, int nnz, const int* vars1, const int* vars2, const double* vals) {
+  return guarded(m, [&] {
+    check_row(m, row);
+    if (nnz < 0 || (nnz > 0 && (!vars1 || !vars2 || !vals))) {
+      fail(POPSO_ERROR_INVALID_ARGUMENT, "add_qrow_terms: invalid entries");
+    }
+    for (int k = 0; k < nnz; ++k) {
+      check_var(m, vars1[k]);
+      check_var(m, vars2[k]);
+      if (!std::isfinite(vals[k])) fail(POPSO_ERROR_INVALID_ARGUMENT, "add_qrow_terms: coefficient must be finite");
+    }
+    for (int k = 0; k < nnz; ++k) {
+      if (vals[k] != 0.0) m->model.add_qrow(row, vars1[k], vars2[k], vals[k]);
+    }
+    touched(m);
+  });
+}
+
+int popso_num_qrow_terms(const popso_model* m, int row) {
+  if (!m || row < 0 || row >= m->model.num_rows()) return -1;
+  QrowTerms t;
+  qrow_terms(m, row, t);
+  return static_cast<int>(t.size());
+}
+
+int popso_get_qrow_terms(const popso_model* m, int row, int size, int* vars1, int* vars2, double* vals) {
+  return guarded(m, [&] {
+    check_row(m, row);
+    QrowTerms t;
+    qrow_terms(m, row, t);
+    const int n = static_cast<int>(t.size());
+    if (size < n) fail(POPSO_ERROR_INVALID_ARGUMENT, "get_qrow_terms: the arrays need " + std::to_string(n) + " entries");
+    if (n > 0 && (!vars1 || !vars2 || !vals)) fail(POPSO_ERROR_INVALID_ARGUMENT, "get_qrow_terms: null array");
+    for (int k = 0; k < n; ++k) {
+      vars1[k] = t[k].first.first;
+      vars2[k] = t[k].first.second;
+      vals[k] = t[k].second;
+    }
+  });
+}
+
 int popso_num_vars(const popso_model* m) { return m ? m->model.num_cols() : -1; }
 int popso_num_rows(const popso_model* m) { return m ? m->model.num_rows() : -1; }
 int popso_num_sos(const popso_model* m) { return m ? static_cast<int>(m->model.sos.size()) : -1; }
@@ -643,11 +867,13 @@ int popso_set_param(popso_model* m, const char* name, double value) {
       p.racing = static_cast<int>(as_int(1, 4096));
     } else if (n == "lp_method") {
       p.lp_method = static_cast<milp::LpMethod>(as_int(0, 2));
+    } else if (n == "duals") {
+      p.duals = static_cast<int>(as_int(0, 2));
     } else {
       fail(POPSO_ERROR_INVALID_ARGUMENT,
            "unknown parameter '" + n +
                "' (known: time_limit, threads, mip_gap, mip_abs_gap, seed, deterministic, verbosity, mem_limit, "
-               "node_limit, presolve, racing, lp_method)");
+               "node_limit, presolve, racing, lp_method, duals)");
     }
   });
 }
@@ -669,6 +895,7 @@ int popso_get_param(const popso_model* m, const char* name, double* value) {
     else if (n == "presolve") *value = p.presolve ? 1.0 : 0.0;
     else if (n == "racing") *value = p.racing;
     else if (n == "lp_method") *value = static_cast<double>(static_cast<int>(p.lp_method));
+    else if (n == "duals") *value = p.duals;
     else fail(POPSO_ERROR_INVALID_ARGUMENT, "unknown parameter '" + n + "'");
   });
 }
@@ -723,8 +950,32 @@ int popso_solve(popso_model* m) {
     m->model.validate();
     std::vector<double> start = m->start;
     if (!start.empty()) start.resize(m->model.num_cols(), kNaN);  // variables added after set_start
-    m->result = milp::solve(m->model, m->params, start);
+    milp::SolverParams params = m->params;
+    m->interrupt.store(false);
+    params.interrupt = &m->interrupt;
+    if (m->callback) {
+      const popso_incumbent_callback cb = m->callback;
+      void* data = m->callback_data;
+      params.on_incumbent = [cb, data](const std::vector<double>& x, double objective, double bound) {
+        return cb(data, objective, bound, x.data(), static_cast<int>(x.size())) != 0;
+      };
+    }
+    m->result = milp::solve(m->model, params, start);
     m->solved = true;
+  });
+}
+
+int popso_interrupt(popso_model* m) {
+  // Async-signal-safe: no error message, no allocation, one lock-free atomic store.
+  if (!m) return POPSO_ERROR_INVALID_ARGUMENT;
+  m->interrupt.store(true);
+  return POPSO_OK;
+}
+
+int popso_set_incumbent_callback(popso_model* m, popso_incumbent_callback cb, void* user_data) {
+  return guarded(m, [&] {
+    m->callback = cb;
+    m->callback_data = cb ? user_data : nullptr;
   });
 }
 
@@ -791,6 +1042,53 @@ int popso_get_solution(const popso_model* m, double* x, int size) {
     const Index n = m->model.num_cols();
     if (!x || size < n) fail(POPSO_ERROR_INVALID_ARGUMENT, "get_solution: buffer smaller than the number of variables");
     for (Index j = 0; j < n; ++j) x[j] = m->result.x[j];
+  });
+}
+
+int popso_has_duals(const popso_model* m) {
+  if (!m || !m->solved || !m->result.has_duals) return 0;
+  return m->result.fixed_mip_duals ? 2 : 1;
+}
+
+int popso_has_basis(const popso_model* m) {
+  if (!m || !m->solved || !m->result.has_duals) return 0;
+  const milp::SolveResult& r = m->result;
+  const bool sized = r.col_basis.size() == r.reduced_cost.size() && r.row_basis.size() == r.row_dual.size();
+  return sized && !(r.col_basis.empty() && r.row_basis.empty()) ? 1 : 0;
+}
+
+int popso_get_basis(const popso_model* m, int* var_status, int* row_status) {
+  return guarded(m, [&] {
+    check_solved(m);
+    if (!popso_has_basis(m)) fail(POPSO_ERROR_NO_SOLUTION, "no basis (LPs and fixed-MIP duals only, see popso_has_duals)");
+    if (var_status) {
+      for (size_t j = 0; j < m->result.col_basis.size(); ++j) var_status[j] = m->result.col_basis[j];
+    }
+    if (row_status) {
+      for (size_t i = 0; i < m->result.row_basis.size(); ++i) row_status[i] = m->result.row_basis[i];
+    }
+  });
+}
+
+int popso_get_duals(const popso_model* m, double* y, int size) {
+  return guarded(m, [&] {
+    check_solved(m);
+    if (!m->result.has_duals)
+      fail(POPSO_ERROR_NO_SOLUTION, "no dual values (LPs and continuous QPs solved to optimality; MILPs with the duals parameter 2)");
+    const Index rows = m->model.num_rows();
+    if (!y || size < rows) fail(POPSO_ERROR_INVALID_ARGUMENT, "get_duals: buffer smaller than the number of rows");
+    for (Index i = 0; i < rows; ++i) y[i] = m->result.row_dual[i];
+  });
+}
+
+int popso_get_reduced_costs(const popso_model* m, double* d, int size) {
+  return guarded(m, [&] {
+    check_solved(m);
+    if (!m->result.has_duals)
+      fail(POPSO_ERROR_NO_SOLUTION, "no reduced costs (LPs and continuous QPs solved to optimality; MILPs with the duals parameter 2)");
+    const Index n = m->model.num_cols();
+    if (!d || size < n) fail(POPSO_ERROR_INVALID_ARGUMENT, "get_reduced_costs: buffer smaller than the number of variables");
+    for (Index j = 0; j < n; ++j) d[j] = m->result.reduced_cost[j];
   });
 }
 

@@ -6,11 +6,14 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <new>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "milp/io/charconv_compat.hpp"
+#include "milp/io/gzip.hpp"
 
 namespace milp {
 namespace {
@@ -53,7 +56,7 @@ double to_inf(double v) {
   return v;
 }
 
-enum class T : uint8_t { Name, Number, Le, Ge, Eq, Plus, Minus, Colon, Arrow, Eof };
+enum class T : uint8_t { Name, Number, Le, Ge, Eq, Plus, Minus, Colon, Arrow, LBracket, RBracket, Caret, Star, Slash, Eof };
 
 struct Token {
   T type;
@@ -114,7 +117,10 @@ class LpParser {
   void parse_objective();
   // Parses a linear expression; stops at an operator, a label, a keyword or
   // the end. Returns the number of terms; `nvars` counts variable terms.
-  int parse_expr(double& constant, int& nvars);
+  // quad: a quadratic part "[ ... ] [/ 2]" is allowed (objective).
+  int parse_expr(double& constant, int& nvars, bool quad = false);
+  // "[ a x ^ 2 + b x * y ... ] [/ d]" after its sign; adds sign / d times the terms to Q.
+  void parse_quadratic(double sign);
   double parse_signed_number(const char* what);
   void parse_constraint();
   void parse_bound();
@@ -132,6 +138,12 @@ class LpParser {
 
   ObjSense sense_ = ObjSense::Minimize;
   double obj_offset_ = 0.0;
+  // Several objectives ("multi-objectives"): the further ones and the first one's name and attributes.
+  bool multi_ = false;
+  std::vector<Objective> objectives_;
+  std::string obj_name_;
+  int obj_priority_ = 0;
+  double obj_weight_ = 1.0, obj_abs_tol_ = 1e-6, obj_rel_tol_ = 0.0;
 
   std::unordered_map<string_view, Index> col_index_;
   std::vector<string_view> col_names_;
@@ -152,6 +164,19 @@ class LpParser {
   std::vector<Index> trip_col_, trip_row_;
   std::vector<double> trip_val_;
 
+  // Quadratic objective (lower triangle triplets, see Model).
+  std::vector<Index> q_row_, q_col_;
+  // Quadratic constraint terms (Model::qr_*): those of the constraint being read wait in cq_ until its row exists.
+  struct CQTerm {
+    Index i, j;
+    double a;
+  };
+  std::vector<CQTerm> cq_;
+  bool in_constraint_ = false;
+  std::vector<Index> qr_row_, qr_i_, qr_j_;
+  std::vector<double> qr_val_;
+  std::vector<double> q_val_;
+
   // Current expression terms (column, coefficient), in order of appearance.
   std::vector<std::pair<Index, double>> terms_;
   std::vector<double> acc_;     // dense accumulator indexed by column
@@ -169,6 +194,11 @@ std::string LpParser::describe(const Token& t) {
     case T::Minus: return "'-'";
     case T::Colon: return "':'";
     case T::Arrow: return "'->'";
+    case T::LBracket: return "'['";
+    case T::RBracket: return "']'";
+    case T::Caret: return "'^'";
+    case T::Star: return "'*'";
+    case T::Slash: return "'/'";
     case T::Eof: return "end of file";
   }
   return "?";
@@ -213,7 +243,12 @@ void LpParser::tokenize() {
     Token t{T::Eof, line_start, line, {}, 0.0};
     line_start = false;
     const char* s = p;
-    if (is_digit(c) || (c == '.' && p + 1 < end && is_digit(p[1]))) {
+    if (c == '/' && !toks_.empty() && toks_.back().type == T::RBracket) {
+      // "[ ... ] / 2": the divisor of a quadratic objective part ('/' also starts names).
+      ++p;
+      t.type = T::Slash;
+      t.text = string_view(s, 1);
+    } else if (is_digit(c) || (c == '.' && p + 1 < end && is_digit(p[1]))) {
       while (p < end && is_digit(*p)) ++p;
       if (p < end && *p == '.') {
         ++p;
@@ -284,11 +319,10 @@ void LpParser::tokenize() {
           else t.type = T::Minus;
           break;
         case ':': t.type = T::Colon; break;
-        case '[':
-        case ']':
-        case '^':
-          fail(std::string("quadratic terms ('") + c + "') are not supported yet");
-          break;  // (fail throws)
+        case '[': t.type = T::LBracket; break;
+        case ']': t.type = T::RBracket; break;
+        case '^': t.type = T::Caret; break;
+        case '*': t.type = T::Star; break;
         default: {
           char msg[64];
           if (static_cast<unsigned char>(c) >= 32 && c != 127) std::snprintf(msg, sizeof(msg), "unexpected character '%c'", c);
@@ -396,7 +430,76 @@ Index LpParser::col(string_view name) {
   return it->second;
 }
 
-int LpParser::parse_expr(double& constant, int& nvars) {
+void LpParser::parse_quadratic(double sign) {
+  ++pos_;  // '['
+  struct QTerm {
+    Index i, j;
+    double a;
+  };
+  std::vector<QTerm> qt;
+  for (int count = 0;; ++count) {
+    if (cur().type == T::RBracket) {
+      ++pos_;
+      break;
+    }
+    if (cur().type == T::Eof || at_keyword()) error("missing ']' after the quadratic terms");
+    double s = 1.0;
+    bool had_sign = false;
+    while (cur().type == T::Plus || cur().type == T::Minus) {
+      if (cur().type == T::Minus) s = -s;
+      had_sign = true;
+      ++pos_;
+    }
+    if (count > 0 && !had_sign) error("expected '+' or '-' before " + describe(cur()));
+    double a = s;
+    if (cur().type == T::Number) {
+      a *= cur().value;
+      if (!std::isfinite(a)) error("infinite quadratic coefficient");
+      ++pos_;
+    }
+    if (!is_var_name(pos_)) error("expected a variable in the quadratic terms, found " + describe(cur()));
+    const Index i = col(cur().text);
+    ++pos_;
+    Index j = i;
+    if (cur().type == T::Caret) {
+      ++pos_;
+      if (cur().type != T::Number || cur().value != 2.0) error("only squares ('^ 2') are allowed in the quadratic terms");
+      ++pos_;
+      j = i;
+    } else if (cur().type == T::Star) {
+      ++pos_;
+      if (!is_var_name(pos_)) error("expected a variable after '*', found " + describe(cur()));
+      j = col(cur().text);
+      ++pos_;
+    } else {
+      error("linear terms are not allowed inside '[ ]' (expected '^ 2' or '* <variable>' after '" +
+            std::string(col_names_[i]) + "')");
+    }
+    qt.push_back({i, j, a});
+  }
+  double div = 1.0;
+  if (cur().type == T::Slash) {
+    ++pos_;
+    if (cur().type != T::Number || !(cur().value > 0.0) || !std::isfinite(cur().value))
+      error("expected a positive number after '/', found " + describe(cur()));
+    div = cur().value;
+    ++pos_;
+  }
+  if (in_constraint_) {
+    // A constraint's monomials as written (no 1/2): a x_i x_j adds a to the coefficient of x_i x_j.
+    for (const QTerm& t : qt) cq_.push_back({t.i, t.j, sign * t.a / div});
+    return;
+  }
+  // Objective term a x_i x_j (after sign and divisor): Q_ii = 2a for a square, Q_ij = a otherwise.
+  for (const QTerm& t : qt) {
+    const double a = sign * t.a / div;
+    q_row_.push_back(std::max(t.i, t.j));
+    q_col_.push_back(std::min(t.i, t.j));
+    q_val_.push_back(t.i == t.j ? 2.0 * a : a);
+  }
+}
+
+int LpParser::parse_expr(double& constant, int& nvars, bool quad) {
   int count = 0;
   nvars = 0;
   for (;;) {
@@ -409,8 +512,19 @@ int LpParser::parse_expr(double& constant, int& nvars) {
       had_sign = true;
       ++pos_;
     }
+    if (cur().type == T::Caret || cur().type == T::Star) {
+      error(std::string("unexpected ") + describe(cur()) + ": quadratic terms must be written inside '[ ]'");
+    }
     if (count > 0 && !had_sign) error("expected '+' or '-' before " + describe(t));
     const Token& u = cur();
+    if (u.type == T::LBracket) {
+      if (!quad) error("quadratic terms ('[ ]') are only allowed in the objective and on a constraint's left side");
+      const size_t before = cq_.size();
+      parse_quadratic(sign);
+      if (in_constraint_) nvars += static_cast<int>(cq_.size() - before);
+      ++count;
+      continue;
+    }
     if (u.type == T::Number) {
       const double v = sign * u.value;
       ++pos_;
@@ -435,14 +549,66 @@ int LpParser::parse_expr(double& constant, int& nvars) {
 }
 
 void LpParser::parse_objective() {
-  // Multi-objective files ("Minimize multi-objectives") are not supported.
-  if (cur().type == T::Name && !cur().line_start && iequals(cur().text, "multi") && at(pos_ + 1).type == T::Minus)
-    error("multiple objectives are not supported yet");
+  // Several objectives: "Minimize multi-objectives", then per objective "<name>: Priority=<p> Weight=<w>
+  // AbsTol=<a> RelTol=<r>" (each attribute optional) and its linear expression.
+  if (cur().type == T::Name && !cur().line_start && iequals(cur().text, "multi") && at(pos_ + 1).type == T::Minus &&
+      at(pos_ + 2).type == T::Name && iequals(at(pos_ + 2).text, "objectives")) {
+    pos_ += 3;
+    int count = 0;
+    while (is_label(pos_)) {
+      Objective o;
+      o.name = std::string(cur().text);
+      pos_ += 2;
+      while (cur().type == T::Name && at(pos_ + 1).type == T::Eq) {
+        const string_view key = cur().text;
+        const bool prio = iequals(key, "priority"), weight = iequals(key, "weight"), at_ = iequals(key, "abstol"),
+                   rt = iequals(key, "reltol");
+        if (!prio && !weight && !at_ && !rt) break;
+        pos_ += 2;
+        const double v = parse_signed_number("objective attribute");
+        if (!std::isfinite(v)) error("infinite value of '" + std::string(key) + "' in objective '" + o.name + "'");
+        if (prio) {
+          if (v != std::floor(v) || std::abs(v) > 1e9) error("the priority of objective '" + o.name + "' must be an integer");
+          o.priority = static_cast<int>(v);
+        } else if (weight) {
+          o.weight = v;
+        } else {
+          if (v < 0.0) error("negative tolerance in objective '" + o.name + "'");
+          (at_ ? o.abs_tol : o.rel_tol) = v;
+        }
+      }
+      terms_.clear();
+      double constant = 0.0;
+      int nvars = 0;
+      parse_expr(constant, nvars, false);
+      if (!std::isfinite(constant)) error("infinite constant term in objective '" + o.name + "'");
+      if (count == 0) {
+        for (const auto& [j, v] : terms_) obj_[j] += v;
+        obj_offset_ += constant;
+        obj_name_ = o.name;
+        obj_priority_ = o.priority, obj_weight_ = o.weight, obj_abs_tol_ = o.abs_tol, obj_rel_tol_ = o.rel_tol;
+      } else {
+        std::sort(terms_.begin(), terms_.end());
+        for (const auto& [j, v] : terms_) {
+          if (!o.cols.empty() && o.cols.back() == j) o.coefs.back() += v;
+          else o.cols.push_back(j), o.coefs.push_back(v);
+        }
+        o.offset = constant;
+        objectives_.push_back(std::move(o));
+      }
+      terms_.clear();
+      ++count;
+    }
+    if (count == 0) error("expected '<name>: Priority=...' and an expression after 'multi-objectives', found " + describe(cur()));
+    multi_ = true;
+    if (cur().type != T::Eof && !at_keyword()) error("unexpected " + describe(cur()) + " in the objectives");
+    return;
+  }
   if (is_label(pos_)) pos_ += 2;
   terms_.clear();
   double constant = 0.0;
   int nvars = 0;
-  parse_expr(constant, nvars);
+  parse_expr(constant, nvars, true);
   for (const auto& [j, v] : terms_) obj_[j] += v;
   terms_.clear();
   if (!std::isfinite(constant)) error("infinite constant term in objective");
@@ -486,7 +652,14 @@ void LpParser::add_row(string_view name, uint32_t line, double lo, double hi) {
     row_names_.push_back(name);
     row_lb_.push_back(lo);
     row_ub_.push_back(hi);
+    for (const CQTerm& t : cq_) {
+      qr_row_.push_back(r);
+      qr_i_.push_back(std::max(t.i, t.j));
+      qr_j_.push_back(std::min(t.i, t.j));
+      qr_val_.push_back(t.a);
+    }
   }
+  cq_.clear();
   // Sum duplicate terms; keep the order of first appearance.
   if (acc_.size() < col_names_.size()) {
     acc_.resize(col_names_.size(), 0.0);
@@ -534,9 +707,13 @@ void LpParser::parse_constraint() {
     pos_ += 4;
   }
   terms_.clear();
+  cq_.clear();
   double c1 = 0.0;
   int nvars1 = 0;
-  const int n1 = parse_expr(c1, nvars1);
+  in_constraint_ = true;
+  const int n1 = parse_expr(c1, nvars1, ind_col_ < 0);
+  in_constraint_ = false;
+  if (!cq_.empty() && ind_col_ >= 0) error("quadratic terms are not allowed in an indicator constraint" + where());
   if (!is_op(cur().type)) {
     if (n1 == 0 && name.empty()) error("unexpected " + describe(cur()) + " in constraints section");
     error("expected '<=', '>=' or '='" + where() + ", found " + describe(cur()));
@@ -571,7 +748,10 @@ void LpParser::parse_constraint() {
   // "c1 op1 expr [op2 c2]": constant on the left (ranged constraints).
   double k = 0.0;
   int nvars2 = 0;
-  const int n2 = parse_expr(k, nvars2);
+  if (!cq_.empty()) error("a constraint with quadratic terms must be written 'expr op rhs'" + where());
+  in_constraint_ = true;
+  const int n2 = parse_expr(k, nvars2, true);
+  in_constraint_ = false;
   if (n2 == 0 || nvars2 == 0) error("expected a linear expression" + where() + ", found " + describe(cur()));
   if (!std::isfinite(k)) error("infinite constant term" + where());
   const double left = std::isfinite(c1) ? c1 - k : c1;
@@ -735,6 +915,14 @@ Model LpParser::parse() {
   m.name = name_;
   m.sense = sense_;
   m.obj_offset = obj_offset_;
+  if (multi_) {
+    m.objectives = std::move(objectives_);
+    m.obj_name = obj_name_;
+    m.obj_priority = obj_priority_;
+    m.obj_weight = obj_weight_;
+    m.obj_abs_tol = obj_abs_tol_;
+    m.obj_rel_tol = obj_rel_tol_;
+  }
   m.col_names.reserve(n);
   for (string_view s : col_names_) m.col_names.emplace_back(s);
   m.obj = std::move(obj_);
@@ -760,6 +948,14 @@ Model LpParser::parse() {
   m.A = SparseMatrix::from_triplets(static_cast<Index>(n), static_cast<Index>(nr), trip_col_, trip_row_, trip_val_);
   m.sos = std::move(sos_);
   m.indicators = std::move(indicators_);
+  m.q_row = std::move(q_row_);
+  m.qr_row = std::move(qr_row_);
+  m.qr_i = std::move(qr_i_);
+  m.qr_j = std::move(qr_j_);
+  m.qr_val = std::move(qr_val_);
+  m.compact_qrows();
+  m.q_col = std::move(q_col_);
+  m.q_val = std::move(q_val_);
   try {
     m.validate();
   } catch (const std::exception& e) {
@@ -805,21 +1001,14 @@ void LpParser::parse_sos(int default_type) {
 }
 
 std::string read_file(const std::string& path) {
-  if (path.size() >= 3 && path.compare(path.size() - 3, 3, ".gz") == 0)
-    throw LpError(path + ": gzipped LP files are not supported; decompress first");
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (!f) throw LpError(path + ": cannot open file");
-  std::string data;
-  std::error_code ec;
-  const auto size = std::filesystem::file_size(path, ec);
-  if (!ec) data.reserve(static_cast<size_t>(size));
-  char buf[1 << 16];
-  size_t got;
-  while ((got = std::fread(buf, 1, sizeof(buf), f)) > 0) data.append(buf, got);
-  const bool bad = std::ferror(f) != 0;
-  std::fclose(f);
-  if (bad) throw LpError(path + ": read error");
-  return data;
+  // Plain or gzip-compressed (detected by the magic bytes).
+  try {
+    return read_maybe_gzipped_file(path);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& e) {
+    throw LpError(e.what());
+  }
 }
 
 }  // namespace

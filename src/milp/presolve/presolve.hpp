@@ -8,11 +8,15 @@
 //   - activity-based bound tightening, redundant and forcing rows
 //   - coefficient strengthening on one-sided rows (integer columns)
 //   - parallel rows; parallel columns with proportional costs (merged)
-//   - dual fixing (lock-based); dominated columns
+//   - dual fixing (lock-based); dominated columns; dual aggregation of a binary onto its variable upper bound
 //   - doubleton equations (aggregation; integer pairs when integrality is preserved)
 //   - substitution of (implied) free columns and column singletons out of equations
-//   - probing on binaries: fixings, bound tightening, equivalences x = y / x = 1 - y
+//   - probing on binaries: fixings, bound tightening, equivalences x = y / x = 1 - y, lifted rows
+//     (repeated passes)
+//   - sparsification: equations added to other rows to cancel entries
+// Afterwards implied integers are detected and flagged in reduced().implied_int (their bounds rounded).
 
+#include <atomic>
 #include <utility>
 #include <vector>
 
@@ -30,17 +34,370 @@ struct PresolveOptions {
   bool parallel_rows = true;
   bool parallel_cols = true;
   bool dual_fixing = true;
+  // Binaries whose only up-lock is a variable-upper-bound row x <= y (or an aggregated one) substituted by y
+  // (PresolveWork::dual_aggregate; MILP_PRESOLVE_OFF=dual_agg).
+  bool dual_aggregation = true;
   bool dominated_cols = true;
+  // Dominated columns in slices (PresolveWork::dominated_cols; MILP_DOMCOL_RESUME=1 switches it on): each call
+  // resumes at the column where the last one stopped at its work limit, candidate rows longer than 1000 are
+  // examined too (their scan counted), and the step returns to the default pass once a total budget (100 base
+  // slices) is spent or the slices that removed too little (under 1 column per 1e6 work) have used 3 base slices.
+  // All limits are counted work. Off: one pass per round from column 0 with rows up to 1000 entries.
+  bool dominated_resume = false;
+  // The base slice's work in resume mode; 0: the default pass's limit at the first call (20 nnz + 1e6). Tests
+  // set it small so that small models take several slices.
+  long long dominated_resume_work = 0;
   bool aggregation = true;
   bool substitution = true;  // free column / column singleton substitution
+  // Aggregations and substitutions keep the presolved model's magnitudes at the input's (PresolveWork::
+  // keep_magnitude; MILP_PRESOLVE_OFF=magnitude): one that would put a side or an activity term beyond the
+  // input's largest (or a floor) first shifts the kept columns to a bound, and is skipped if that is not enough.
+  bool magnitude_guard = true;
+  // ... without the shift: such a reduction is skipped (MILP_PRESOLVE_OFF=magnitude_shift).
+  bool magnitude_shift = true;
+  // Threshold pivoting (PresolveWork::pivot_factor; T-0238; on by default since T-0252, MILP_AGG_PIVOT=0 switches
+  // it off): an aggregation or a substitution of x_j out of equation i is declined when it adds equation i into
+  // one of column j's other rows
+  // r with a factor |a_rj / a_ij| above agg_pivot_max (MILP_AGG_PIVOT_MAX, default 1000); a doubleton equation then
+  // eliminates its other column if it may. A point holds equation i only to some precision, and row r takes that
+  // miss times the factor: the scaled fuzz's near_parallel chain (x1 = (1 - f) y + w, x2 = M x1 + v, v integer)
+  // has its optimum within 1e-10 of the first equation only, which the aggregation of x1 multiplied by M (1029
+  // to 17438) into a miss of 2e-6 of the second; v was then 2e-6 off an integer, and the presolved model lost
+  // the optimum (1410002 #5931, #6528; 2161002 #3814). The limit: 100 changed 29 of the 240 set's presolved models
+  // (traininstance2 859 rows -> 3102) and, by the path it opened, lost the optimum of scaled substitution 2381001
+  // #2620 (factor 298.5) in another step; 1000 maps a point that holds the equation to 1e-9 to 1e-6 in row r.
+  // The faulty pivots' factors (T-0252): 1029.7 (#3814), 8110 (#6528), 17439 (#5931), 172766 (scaled sparsify
+  // 1410003 #10252), so 1e4 and above cure only some of them; 1000 cures all four, with #3814 just above it.
+  bool agg_pivot = true;
+  double agg_pivot_max = 1000.0;
+  // The error bound instead of the limit (MILP_AGG_PIVOT=2; T-0276; off, with agg_pivot on): substituting x_j out
+  // of equation i is declined when a point the answer is judged exact at, which holds equation i only to
+  // kAggJudgeTol = 1e-9 beyond the round-off of its terms, would miss one of x_j's other rows r by more than the
+  // presolved search holds it to: |a_rj / a_ij| 1e-9 > feas_tol (the limit 1000 above, derived instead of fitted).
+  // An exact integer relation (every other column integer with finite bounds, a_ik / a_ij and b_i / a_ij integers in
+  // the doubles, magnitudes below 2^53) is accepted at any factor: it carries no miss, x_j is then an implied integer
+  // substituted by integer arithmetic. private/analysis/t0276-agg-bound.md has the derivation and the cases.
+  bool agg_pivot_bound = false;
+  // An aggregation that keeps a continuous column x_k widens the bounds it carries over from x_j, (b - a_j bound_j) /
+  // a_k, by their rounding: 4 ulp of (|b| + |a_j| max |bound_j|) / |a_k| (finite bounds only; PresolveWork::aggregate;
+  // MILP_AGG_ROUND; T-0537, on by default since T-0549). x_j's bound is known only to an ulp or so (a singleton row's
+  // quotient is rounded to the nearest double, inward half the time), and the quotient has its own error; the factor
+  // |a_j / a_k| magnifies both. Off (MILP_AGG_ROUND=0, the old behaviour): no widening (the empty-domain test alone takes a tolerance). A singleton row left c0's upper bound
+  // 1.586e-8 inside the exact one, the ratio 3826 made that c2 >= 6.07e-5 where c2 = 0 is feasible, and probing then
+  // fixed two binaries the optimum has at 0 (scaled_structured 5220001 #2220: -3.17e-8 for -7, arm64 builds, since
+  // v0.7.1 or earlier; with a product and a difference fused, b - a_j ub_j is the exact residual; T-0536). Not x_j's
+  // whole margin: a point at the widened bound would then put x_j beyond its own bound after postsolve.
+  bool agg_round = true;
+  // A cost that an aggregation or substitution cancels to within 1e-14 of its terms becomes 0 (PresolveWork::
+  // substitute; T-0134). MILP_PRESOLVE_OFF=cost_cancel keeps the round-off (as before; "all" leaves it on).
+  bool cost_cancel = true;
+  // A coefficient that an aggregation or substitution cancels to within 1e-14 of its terms becomes 0 only if the
+  // term it leaves out is round-off or at most 1e-9 (its column's range times it); else it stays (PresolveWork::
+  // substitute; T-0138). MILP_PRESOLVE_OFF=subst_keep zeroes it at any range, as before ("all" leaves it on).
+  bool subst_keep = true;
+  // A forcing row's slack has a price: the continuous column that it pays most is fixed off its bound where the row
+  // is exact (the row its only one), and the row is not forced when the rest could cost the objective more than
+  // 1e-6 (T-0139). MILP_PRESOLVE_OFF=forcing_price: every column at its bound, as before ("all" leaves it on).
+  bool forcing_price = true;
+  // ... and a forcing row whose slack a continuous column could pass on to another row (one that its bound there
+  // makes tighter) is not forced: what that row pays for it is not known (PresolveWork::propagate; T-0371). 3, the
+  // default since T-0501: the slack without what propagation's margin on the columns' bounds adds to it, which is
+  // none of the model's (T-0431), and only one that moves the other row by more than 1e-9 (T-0493). The other values
+  // of MILP_FORCING_LOCKS: 2, as 3 but by more than 1e-12; 1, as 2 but with that margin; 0, every such row is
+  // forced, as before.
+  int forcing_locks = 3;
+  // Also substitute non-singleton continuous columns with a nonzero objective coefficient whose bounds the
+  // equation does not imply (the bounds stay as the row's sides; MILP_PRESOLVE_ON=subst_bounded). Off: such a
+  // column keeps its bounds and variable bounds for the cut separators (tr12-30: the stock columns of the
+  // inventory balances, with holding costs, became row slacks and the c-MIR path aggregation lost the
+  // (l,S)-like cuts; root 127730 -> 130056 without the substitution). Zero-cost columns are still substituted
+  // (empirical: neos-3627168-kasai's stocks, cost 0, solve 2-3x faster substituted).
+  bool substitution_bounded = false;
+  // A non-singleton column is implied free also when its other rows imply its bounds (given the other columns'
+  // bounds), not only the equation it is substituted from: that equation is then removed
+  // (MILP_PRESOLVE_OFF=subst_implied).
+  bool substitution_implied = true;
+  // Net nonzeros a substitution of a continuous non-singleton column may add when the equation stays as the
+  // column's bounds (only after the first probing pass), or is removed because the column's other rows imply
+  // them; integer columns may add none (MILP_PRESOLVE_OFF=subst_fill: 0, i.e. the matrix may not grow).
+  int substitution_fill = 8;
   bool probing = true;
+  // Lifting of one-sided rows by probing implications (probing.hpp; MILP_PRESOLVE_OFF=probing_lift).
+  bool probing_lift = true;
+  // Probing passes: another one (half the work limit of the previous) while a pass fixes, substitutes or
+  // lifts something (MILP_PRESOLVE_OFF=probing_passes: a single pass; MILP_PROBING_PASSES=<n>).
+  int probing_passes = 3;
+  // Implications between binaries found by probing are kept and propagated by later probes and passes
+  // (MILP_PRESOLVE_OFF=probing_implications). Opt-in (MILP_PRESOLVE_ON=probing_cliques): those of the form
+  // x = 1 => y = 0 join the conflict graph of the clique extension (puriri: LP 60353 without, 60337 with, and
+  // 72k vs 81k nonzeros; mzzv11 35.8% vs 35.5% of the root gap closed, 112k vs 130k nonzeros: the liftings
+  // already add the members that matter).
+  bool probing_implications = true;
+  bool probing_cliques = false;
+  // No substitution of binaries out of equations before the first probing pass (MILP_PRESOLVE_OFF=probing_keep).
+  bool probing_keep_binaries = true;
+  // Sparsification: equations added to rows that share columns with them when that cancels more entries than it
+  // adds (PresolveWork::sparsify; MILP_PRESOLVE_OFF=sparsify).
+  bool sparsify = true;
+  // ... without equations that contain a continuous column with a variable bound (an inequality with continuous
+  // columns of one sign and integer columns of the other): the cut separators aggregate through them
+  // (MILP_PRESOLVE_OFF=sparsify_protect).
+  bool sparsify_protect = true;
+  // ... with a row combined by |lambda| > 1 divided by the power of two 2^k >= 1 + |lambda| (exact), so that a point
+  // within the tolerance of r and e is within it of the new row (MILP_SPARSIFY_TOL=0 switches it off; T-0159).
+  // On by default since T-0427. Off: the new row as it is.
+  // r += lambda e moves a point's violation of r by lambda times its violation of e, and the reduced problem checks
+  // the new row at the same absolute tolerance: lambda 6.77 made e's 1.4e-7 9.5e-7 on r, and with the rounding of
+  // the new coefficients (5.9e6 times 2502) the planted optimum missed r by 1.66e-6 (scaled near_integral 2160001
+  // #8318: one unit above it; 797.95 times 2.7e-7 in #3883: INFEASIBLE). Rows of integer columns with integral
+  // coefficients are not divided: their combinations are integral rows too, which a point with integral integers
+  // meets exactly or misses by at least 1. Capping |lambda| at 1 instead cured the same cases but, the combinations
+  // not made, other steps reduced the models differently: 9 new tolerance-level cases in the scaled sparsify fuzz.
+  bool sparsify_tol = true;
+  // ... not when the new row would be only the round-off of two near-parallel rows (PresolveWork::sparsify;
+  // T-0540; the default since T-0552, MILP_SPARSIFY_PARALLEL=0 switches it off): r has no column outside e, e none
+  // outside r, and every coefficient the new row keeps is cancelled to within 1e-9 of its terms. The combination is
+  // not made. Off: probing
+  // lifted a row to e / 6.743 up to 7.4e-11, sparsify's r += -0.1483 e dropped the binary's 2.98e-8 as round-off and
+  // left 7.38e-11 x >= 2.98e-8, which the LP's row scaling read as x >= 403.6: the up child at the root, which holds
+  // the optimum, closed (scaled_lift_round 4270009 #9856: 0.7431 for -8.0717 when the helper thread's local MIP is
+  // not first; since v0.15.1; T-0539). The sparsify analogue of subst_drop_cap's cap_row.
+  bool sparsify_parallel = true;
+  // A singleton inequality's bound on a continuous column is widened by the rounding of its sides where the exact
+  // side is the looser one, in the column's units, before it is applied (PresolveWork::row_pass; elb_ / eub_ / |a|;
+  // MILP_SINGLETON_CARRY=0 switches it off; T-0365). elb_ / eub_ are the exact sides of the original rows the row
+  // stands for minus its sides, read in its stored coefficients: each step's rounding computed exactly (TwoSum,
+  // FMA), signed, and the terms its stored coefficients leave out (their rounding, round-off dropped) over their
+  // columns' bounds. The row's margin (xtol, recorded in cmargin_) is presolve's own bookkeeping, and the presolved
+  // model took the bound as written. Parallel rows merged r0 (an equation at 1.2e9) into r6, leaving out the
+  // round-off of their coefficients (2e-7 at x4 = -6.8e7), sparsify combined r1 with r6 (r1 += -0.2252 r6), probing
+  // fixed x4, and r1 became the singleton 0.0008 x5 in [0.125, 2.125], its exact upper side 8.5e-8 above:
+  // x5 <= 2655.75127813, the optimum's x5 is 7.6e-5 above it, and with x5 held there the kept r6 needed x1 = 1
+  // (scaled sparsify 3570001 #9077: -35.25 for -47.25 since MILP_AGG_PIVOT's flip, T-0252; T-0363). Not the whole
+  // carry (carry_, T-0116), nor xtol: the rest of the carry is tolerances (a point within a row added into this one,
+  // a fixed column's margin), and the LP's point sits on the widened bound and spends them (the standard presolve
+  // fuzz, the point within 1e-6 of the original rows: 150 cases missed it by up to 2.9e-5). Not a bound on the
+  // rounding either (2 eps per side magnitude): 1e-7 of x through an objective coefficient of -7985 put the presolved
+  // optimum beyond the judge's band (the long scaled fuzz: 8 cases, tight_row 3620002 #9842 among them); signed,
+  // the errors cancel. Not equations: a fix widened by ulps left its column in play, propagation then dropped
+  // another row as redundant and the point missed it by 1 (a re-solve); a fix charges its margin into the column's
+  // rows (fix_col). Off: the bound is the row's sides divided by a. On by default since T-0381.
+  bool singleton_carry = true;
   bool clique_merging = true;
   bool clique_extension = true;  // extend set-packing rows by the conflict graph of all rows
+  // Propagation over one-of groups and shaving of integer cost columns (presolve/group_prop.hpp;
+  // MILP_GROUP_PROP=0 switches it off).
+  bool group_prop = true;
+  // The one-of group propagation reads a row with the tolerance propagate() reads it with: an integer column's
+  // bound from row i keeps the points that miss the row by up to 1e-6 max(1, |side|) plus the allowance presolve
+  // carried into it (carry_), that tolerance divided by |a| in the column's units (GroupPropOptions::row_tol;
+  // MILP_GROUP_TOL=0 switches it off; T-0373). Off: 1e-6 of the bound's magnitude whatever |a|, while the
+  // infeasibility test of the same rows reads the side's tolerance: substitutions at 9.2e8 left the side 754 as
+  // 754.00000001106, coefficient tightening carried that into the coefficients, and the row became
+  // -1.0000000110618554 x3 - 1.1061855431648837e-08 x4 >= -1.0000000000024 (carried 6e-6). The optimum x3 = 1
+  // misses it by 1.1e-8; shaving tried x3 = 1, the row gave x4 <= floor(-0.9998) = -1, and x3 was fixed at 0
+  // (scaled_divisor 2161003 #825: -15 for -20, since v0.16.1 or earlier). Magnitudes of 1e3 suffice: a lift's margin
+  // left x1_0 with the coefficient 2.1e-7 (kept since subst_drop_cap), the optimum meets that row exactly, its
+  // activity rounds one ulp (4.5e-13) short, and the row gave x1_0 >= 4.5e-13 / 2.1e-7 = 2.2e-6, rounded up to 1
+  // (scaled_vub 4500001 #10289: 2.5 for 0, new in v0.17.0; T-0452). On by default since T-0456.
+  bool group_tol = true;
+  // An equation multiplied into other rows has the side nearest its exact side (PresolveWork::exact_equation;
+  // MILP_SIDE_EXACT=1 switches it on; T-0385). The exact side is the stored one plus its recorded rounding (elb_ /
+  // eub_, see singleton_carry). A substitution or aggregation of a continuous column from the equation, and sparsify
+  // adding it to a row that is not integral, first move its side to the stored side plus the middle of that rounding,
+  // rounded once (a row of integer columns with integral coefficients keeps its side). Off: the stored side goes into
+  // the other rows times the factor, and into postsolve: a magnitude shift at 2e9 left two equations' sides (2359.07,
+  // -13.66) 1.57e-7 and 2.85e-7 short, substitutions from them (factors 40.75 and 15.3) left a third row 6.4e-6 and
+  // 4.3e-6 tighter than its exact side, against the search's 1e-6, and the optimum, which meets the original rows
+  // within 5e-9, was cut off (scaled_sparsify 3000003 #9964: 7.75 for 5.25; scaled_implint 3670002 #5683: 8.56e-8
+  // times 978, 6 for 2; since v0.16.1 or earlier). On by default from T-0413 to T-0519 (in no
+  // release): a side moved by one ulp (2.4e-7 at 1.3e9), as intended, sent another row's rounding the other way,
+  // propagation divided that by a coefficient of 1e-4 into a bound, and the root LP called a model whose feasible
+  // set is 9.4e-9 wide infeasible (scaled_substitution 4730013 #11686: INFEASIBLE for 0; T-0518). The two cases
+  // above stay right without it, through other defaults since v0.17.0.
+  bool side_exact = false;
+  // A fixing that leaves a row's inequality side tighter than its exact side by more than 1e-12 of the side moves it
+  // out to the exact side (PresolveWork::widen_fixed_side; MILP_FIX_SIDE_EXACT=0 switches it off; T-0412). The exact
+  // side is the stored one plus its recorded rounding (elb_ / eub_, see singleton_carry), rounded outward; a row of
+  // integer columns with integral coefficients keeps its sides, and equations are side_exact's. Off: the rounding of
+  // a magnitude that a fixing cancels stays in the side, which nothing reads for a row of several columns: coefficient
+  // tightening ran on a row while it held a column at 1.6e8 (12.84 x7, 2e9), its side's update rounded at ulp(2e9)
+  // (1.15e-7), the column's removal by 3.2e-8 more, and the row of magnitude 22 left the optimum 4.7e-8 inside its
+  // exact side but 1.07e-7 outside the stored one; a lift then made the stored side's miss a constraint (a coefficient
+  // of 1.1e-7) and the search lost the optimum (scaled_covering 3960003 #1888: 28 for 24, since v0.16.1 or earlier).
+  // On by default since T-0413.
+  bool fix_side_exact = true;
+  // Where propagation makes a row's side a continuous column's bound, the side is first widened by its recorded
+  // rounding if its exact side is the looser one (elb_ / eub_, see singleton_carry; PresolveWork::propagate;
+  // MILP_PROP_SIDE_CARRY, off; T-0520). The row keeps its side. Off: propagation's own margin, 1e-12 of the row's
+  // magnitudes, does not see the rounding of a larger magnitude that a substitution cancelled: one from an equation at
+  // 2e9 left a row's upper side 2.476e-7 (an ulp there) tighter than exact, with side_exact on, which the coefficient
+  // 1.0e-4 made 5e-4 on x3's upper bound: every feasible point cut off, INFEASIBLE for the optimum 0
+  // (scaled_substitution 4730013 #11686; T-0518).
+  bool prop_side_carry = false;
+  // The recorded rounding of a side (elb_ / eub_, see singleton_carry) is that of the side stored, in builds that
+  // fuse a product and a sum too (clang on arm64; gcc builds do not, and there the switch changes nothing;
+  // MILP_SIDE_RECORD; T-0485). A mask: 1 the two places below, 2 three more, 3 all (the default since T-0487); 0 off.
+  // 1: off, a substitution records the rounding of side - fl(f rhs) and stores the fused side - f rhs, which can be
+  // the neighbouring number, and side_exact, which trusts the record, then moves an equation's side one ulp the wrong
+  // way: 7.5e-9 at 5.27e7, which a coefficient of 4.9e-4 made 1.5e-5 on the next column's bound, against its 1e-6:
+  // INFEASIBLE for -11.75 (scaled_substitution 4780003 #9734, with side_exact on). Sparsify counts the rounding of
+  // its product twice. On, the product is named in both, and not fused.
+  // 2: off, where a fused difference cancels, the record of a substituted coefficient, of a substituted equation's
+  // new sides and of a tightened coefficient's side counts the product's rounding twice. On, the record is exact, the
+  // values stored stay (step_residual). No wrong answer is known from these.
+  int side_record = 3;
+  // Integer columns whose values are all congruent modulo a divisor g are replaced by x = g x' + r
+  // (PresolveWork::int_divisors; MILP_INT_DIV=0 switches it off).
+  bool int_divisors = true;
+  // Of two complementary binaries x + y = 1 the member of a packing or partitioning row is the one kept by
+  // the doubleton aggregation (MILP_KEEP_MEMBERS=0 switches it off).
+  bool keep_members = true;
+  // Probing does not lift a row that the fixings of the same pass made redundant (MILP_LIFT_LIVE=0 switches it off).
+  bool lift_live = true;
+  // Probing does not lift a row whose max activity exceeds its side by no more than the row's tolerance and carried
+  // rounding (row_tol: feas_tol plus the rounding the steps carried into the row), with lift_live on or off. Such a
+  // row is redundant within its rounding, and a lift turns that rounding into a constraint: o1's fixing left
+  // 6.7957 b7 + 5.0968 b4 <= 11.8925321102, 1.19e-7 tighter than the exact side (carry 1.78e-6), the max activity
+  // 5.45e-8 above it; two lifts made it 5.69e-8 b7 + 5.55e-8 b4 <= 5.79e-8 ("not both"), and dominated columns
+  // fixed b7 = 0: -3 for the optimum -1 (scaled_lifting 3620003 #2226; T-0378). On by default since T-0476;
+  // MILP_LIFT_CARRY=0 switches it off.
+  bool lift_carry = true;
+  // Probing's propagation reads a row's bound on a continuous column with the row's carried rounding (carry_), that
+  // allowance divided by |a| in the column's units, as it already does for an integer's bound and for its
+  // infeasibility test (ProbingOptions::carry_bounds; T-0370; on since T-0423, MILP_PROBE_CARRY=0 switches it off).
+  // Off: the bound is exact apart from a slack of 1e-11 of the magnitudes. After a lift at 1.2e8, sparsify left
+  // 3.64e-10 y <= 0.0592053830, 8.5e-9 short of the activity at y's upper bound 1.6e8 (inside the row's carry 1.2e-6,
+  // 3300 in y's units); the probe x = 0 read it as a bound 23.2 below y's upper bound, fixed y off the optimum's
+  // value with another row's bound, a third row emptied the probe, and x was fixed at 1 (scaled_lift_round 2240003
+  // #9445: 3.94 for -2.74; 3660001 #7555, 3800001 #9490 and 3860002 #480 alike).
+  bool probe_carry = true;
+  // With probe_carry: a row's bound on a continuous column allows only the rounding the row carries, not the
+  // feasibility tolerances its carry holds too (ProbingOptions::round_tol; T-0522; on since T-0570,
+  // MILP_PROBE_CARRY_ROUND=0 switches it off). A
+  // substitution or a sparsify step adds |f| row_tol(e) of the equation it used, feas_tol among it, and the probed
+  // bound lay up to that share past the row: the reduced model's optimum sat on it, and the postsolved point missed
+  // an original row by more than 1e-6 (sparsify 4235003 #4603: x6 <= 7.2500010001 where the row says 7.25, 4.0e-6 in
+  // a dropped row 16 times the reduced one; at default settings milps 4235002 #7844 and sparsify 4235001 #11809
+  // threw their presolve away; T-0423). The sides' recorded rounding (elb_ / eub_) is not enough: it does not hold a
+  // lift's, and scaled_lift_round 4270009 #9856 turned wrong again. The integers' rounding and the infeasibility
+  // and crossing tests keep the whole carry.
+  bool probe_carry_round = true;
+  // Liftings and coefficient tightenings of rows whose coefficients are multiples of 1/1024 (with integral
+  // bounds) are computed without a rounding margin, like those of integral rows: 0.25 + 0.75 gives 1, not
+  // 0.9999999996, and the row stays a clique (ProbingOptions::lift_dyadic; MILP_LIFT_DYADIC=1 switches it on).
+  bool lift_dyadic = false;
+  // Probing gives back the outward slack of the continuous bounds its propagation derived, where that is provably
+  // valid: liftings round to an integer again on integral data, and continuous columns pinned up to that slack
+  // give equivalences (ProbingOptions::exact_slack). Levels: 0 off, 1 both, 2 the equivalences only (the liftings
+  // keep the rule without it: ProbingOptions::exact_slack_lift off). Default 2 since T-0223 (it gives back
+  // neos-1445765's equivalences lost in v0.15.1); MILP_PROBE_EXACT_SLACK=0 / 1 / 2 sets the level.
+  int probe_exact_slack = 2;
+  // Rows whose coefficients share one absolute value other than 1 are divided by it (PresolveWork::unit_rows;
+  // MILP_UNIT_ROWS=1 switches it on).
+  bool unit_rows = false;
+  // The integer rounding of dual bound strengthening takes off at most 1e-9 in the binding row's units
+  // (1e-9 / max(1, |a|) in the column's), not 1e-9 in the column's: through a coefficient of 1.77e6 the absolute
+  // 1e-9 rounded a need of 9.3e-10 down to 0 and cut every feasible point (scaled_lifting 1430003 #4516, wrong
+  // INFEASIBLE; T-0205). MILP_DUALBD_ROWEPS=0 restores the old rounding. (Not the opt-in continuous rounding's:
+  // its k is a lower bound of the new row, where a smaller allowance tightens instead of loosening.)
+  bool dual_bound_row_eps = true;
+  // A row (or one of its sides) is redundant only when the column bounds keep its activity within
+  // min(1e-9 max(1, |side|), 1e-2 feas_tol) of the side (1e-8 by default): the presolved model may relax it by
+  // well under the absolute feasibility tolerance of the original problem's check (a cap at feas_tol itself let a
+  // row 1e-6 off go, worth 0.003 of the objective at a multiplier of 7.8e4: scaled_tight_row 2165003 #4599;
+  // T-0240). Off: 1e-9 of the side, which at sides of 2.2e8 to 2e9 is
+  // 0.2 to 2, so rows the bounds let miss by 0.0185 to 0.269 went, and the presolved optimum was far below the
+  // model's (scaled_tight_row 1430001 #10141 -8.18 against -0.4615, #11391 -18.94 against -0.3910, 2062001 #4440
+  // 64.35 against 145.216; the postsolve check caught each and re-solved without presolve; T-0165)
+  // (PresolveWork::propagate; MILP_REDUNDANT_ABS=1 switches it on).
+  bool redundant_abs = false;
+  // A column's bound counts as implied by the rows (an implied-free substitution then drops it) only when the rows
+  // imply it to within min(1e-9 (1 + |bound|), 1e-2 feas_tol / max(1, the column's largest |coefficient|)), 1e-8 at
+  // most by default: a point of the presolved model may put the column that far beyond the bound, and the rows move
+  // by the coefficient times that when postsolve puts it back. Off: 1e-9 of the bound, 7e-3 at a bound of 7.1e6
+  // that a row implied only to 1.8e-4: the presolved optimum used the gap and missed a row by 3.5e-6
+  // (scaled_substitution 4410001 #1933: -0.81251 for -0.8125; the postsolve check catches it in the full pipeline,
+  // which solves again without presolve; T-0445)
+  // (PresolveWork::implied_tol, implied_err; MILP_IMPLIED_ABS=1 switches it on; T-0446).
+  bool implied_abs = false;
+  // A continuous column's implied bound is not applied when the implying row's carried allowance in the column's
+  // units (carry_ / |a|; T-0132) reaches the existing bound: w + carried >= ub (w - carried <= lb). The true point
+  // may lie that far beyond the new bound, so the bound gains nothing, and later propagation through the column
+  // used it without the margin (PresolveWork::implied_ub / implied_lb; MILP_PRESOLVE_CARRY_GAIN=0 switches it off;
+  // T-0362). Sparsify twice combined a row with a big-M equation (M 3.5e8, side 4.78e8) that probing had lifted it
+  // parallel to in between, and left 1.6556e-17 ly2 <= 2.12e-9 with a carry of 1.58e-6, 270 times the row's whole
+  // activity span: it implied ly2 <= 1.28e8 (the optimum's 4.78e8, inside the margin of 9.5e10 it recorded), and
+  // through the equation fixed two binaries that cut the optimum (scaled_lift_round 3580003 #6683: 58.745 for
+  // 33.918 since v0.15.2 or earlier; T-0361). Off: the bound is applied whenever it gains 1e-3 of the old one.
+  // Rows without a carry are untouched (their w + 0 >= ub is within the 1e-3 test). On by default since T-0381.
+  bool carry_gain = true;
+  // Parallel rows whose stored sides cross (in keep's units, l > u) are merged into the equation at the midpoint
+  // only when their exact sides cross too: l + el > u + eu, where el / eu are the sides' recorded rounding (elb_ /
+  // eub_: the steps' rounding and the terms their stored coefficients leave out) and, for the side taken from the
+  // dropped row, its division by lambda and the terms a_drop,k / lambda - a_keep,k that the merged row leaves out,
+  // over their columns' bounds. Then no point satisfies both rows exactly, and the midpoint is as good as any; else
+  // a point may, and both rows are kept (PresolveWork::parallel_rows; MILP_PARALLEL_CROSS=1 switches it on; T-0372).
+  // Two big-M rows whose x5 entries differed by 9.35e-9 (lambda 1 - 4.1e-9, which leaves 7.4e-13 y1 out, up to
+  // 8.3e-9 over y1 <= 11279.85) crossed by 6.3e-9 and were merged into an equation that at x5 = 1 needs y1 1.7e-5
+  // above its bound (3.1e-9 in row units), where the two rows leave y1 a band of 1.1e-5: tolerance-feasible only,
+  // and a root MIR cut, exact in the presolved model, then cut x5 = 1 and the optimum (scaled_covering 2240002
+  // #1777: 26.602 for 22.602; T-0369). Off: crossed sides within the tolerance always give the midpoint.
+  bool parallel_cross = false;
+  // A side that the merge of two parallel rows takes from the dropped row (in keep's units, divided by lambda,
+  // |lambda| <= 1) is given back the rounding by which the dropped row's exact side lies beyond it (its recorded
+  // rounding elb_ / eub_, the division's residual and the terms the merged row leaves out, over their columns'
+  // bounds), up to keep's own side: as singleton_carry does for a singleton row's bound (T-0365). An equation of the
+  // dropped row keeps its side (PresolveWork::parallel_rows; MILP_PARALLEL_CARRY=0 switches it off; T-0396). The
+  // division magnifies the rounding 1 / |lambda| times: c4 = 2.37e8 fixed into a row at 2e9 left its side
+  // 8.4241263866 (b3 + b5), 7e-8 below the exact 8.4241264565; merged into the parallel row 16332.6 (b3 + b5) <=
+  // 16332.6 (lambda 5.2e-4) the side became 1.35e-4 short, b3 + b5 = 1 (both exact rows tight) missed it by 8e-9
+  // relative and the optimum went (scaled_structured 3860001 #2759: 9 for 10; T-0394). Off: the stored side as it is.
+  // On by default since T-0413.
+  bool parallel_carry = true;
+  // A coefficient that an aggregation or substitution cancels to within 1e-9 of its terms is dropped, and the
+  // row's sides relaxed by its largest effect (|a| times the column's range), only when that relaxation is at most
+  // kDropTol (1e-9), as for the round-off within 1e-14 (subst_keep, T-0138); else it stays. Off: dropped at any
+  // relaxation. Probing's equivalence p = 201327466 - 18064 b put 1509764.167566204 - 83.57861874292966 x 18064 =
+  // -0.0014 (9.3e-10 of the terms) on the binary b in a row at 1.7e10: dropped, the row was relaxed by 0.0014, 1400
+  // times the feasibility tolerance, and the presolved optimum 76.45 missed the row by 0.00134 against the model's
+  // 77.45 (scaled_near_parallel 2130001 #6538; the postsolve check catches it in the full pipeline; T-0300).
+  // Kept only in a row that keeps a coefficient not cancelled: a row whose every coefficient cancels is the
+  // round-off of its terms, and kept, parallel_rows scaled it up 3.6e6 times into a side 4.1e-7 short of the
+  // integer 1, which cut the optimum (scaled_clique 3000003 #11105)
+  // (PresolveWork::substitute; on by default since T-0323, MILP_SUBST_DROP_CAP=0 switches it off).
+  bool subst_drop_cap = true;
+  bool implied_int = true;       // implied-integer detection on the reduced problem (presolve/implied_int.hpp)
+  bool implied_int_dual = true;  // ... including the dual rule
+  // ... only columns whose distance from an integer (the sum of the terms' fractions) is at most 1e-9 (T-0138).
+  // MILP_PRESOLVE_OFF=implint_frac flags them at any distance, as before ("all" leaves it on).
+  bool implied_int_frac = true;
+  // ... only columns that, put on their integers, move none of their rows by more than 1e-9: the sum over a row's
+  // flagged columns of |a_ij| times their distance (mark_implied_integers' row_tol; MILP_IMPLINT_ROWDIST=0 switches
+  // it off; T-0375). Off: the distance is read in x alone, and x18 at 6.65e-10 from 1 in an equation times 6.2e5 had
+  // its bounds rounded from [0.9999999993, 1.9999999994] to [1, 2], which cut off the optimum by 4.1e-4 in that row
+  // (scaled_near_parallel 3990001 #8140: -13.95 for -16.94; 1590006 #190, 3800003 #10841; since v0.16.1 or earlier).
+  // On by default since T-0413.
+  bool implied_int_row_dist = true;
   double probing_effort = 1.0;  // scales the probing work limit
+  // Batched probing (probing.hpp): candidates per batch (MILP_PROBE_PAR; 0: off; -1: min(4, threads), off on one
+  // thread) and the threads it may use (set by the top-level solve; sub-MIP presolves stay on their one thread).
+  int probing_batch = -1;
+  int threads = 1;
+  // Optional (sub-MIPs): no further round or step once *stop is set or time_limit seconds have passed since the
+  // start; the reductions so far are kept. The top-level presolve sets neither (work limits only).
+  const std::atomic<bool>* stop = nullptr;
+  double time_limit = kInf;
 
   // Defaults with switches from MILP_PRESOLVE_OFF, a comma-separated list of option names to disable
-  // (e.g. "probing,dominated"); "all" disables every reduction except the basic ones.
+  // (e.g. "probing,dominated"); "all" disables every reduction except the basic ones. With no MILP_* variable
+  // set it equals the default-constructed struct (test_heuristics.cpp, presolve_options_from_env_defaults). Every
+  // presolve takes its options from here: the top level's (solver.cpp) and the nested ones through
+  // sub_mip_presolve_options (heuristics/submip.hpp; T-0289).
   static PresolveOptions from_env();
+
+  // Field by field (the tests compare from_env() with the defaults and the nested options with the parent's).
+  friend bool operator==(const PresolveOptions&, const PresolveOptions&) = default;
 };
 
 enum class PresolveStatus {
@@ -53,17 +410,72 @@ struct PresolveStats {
   Index rows_before = 0, cols_before = 0, nnz_before = 0;
   Index rows_after = 0, cols_after = 0, nnz_after = 0;
   long long bound_changes = 0;
+  long long singleton_carry = 0;  // singleton rows whose continuous bound their rounding widened (singleton_carry)
   long long coef_changes = 0;
+  long long clique_coef = 0, nested_coef = 0, nested_rows = 0, cont_round = 0, cover_round = 0;  // the opt-in coefficient steps
+  long long nested_late = 0;  // of nested_rows: removed after the loop (MILP_PRESOLVE_NESTED_COEF bit 4)
+  long long dual_eq = 0;  // rows made equations by MILP_PRESOLVE_DUAL_EQ
   long long fixed_cols = 0;
   long long removed_rows = 0;
   long long parallel_rows = 0;
+  long long parallel_kept = 0;  // parallel row pairs with crossed sides kept apart: their exact sides do not cross (parallel_cross)
+  long long parallel_carry = 0;  // sides taken from a dropped parallel row given back their rounding (parallel_carry)
   long long parallel_cols = 0;
   long long dominated = 0;
   long long dual_bounds = 0;  // dual bound strengthening
   long long aggregations = 0;
+  long long dual_aggregations = 0;  // binaries substituted by their variable upper bound
   long long substitutions = 0;
+  long long subst_implied = 0, subst_fill = 0;  // of those: implied free by other rows; kept rows that grew
+  long long cost_cancels = 0;  // costs that aggregations and substitutions cancelled, set to 0 (cost_cancel)
+  long long subst_kept = 0;    // coefficients they cancelled to within 1e-14 and kept (subst_keep)
+  long long subst_capped = 0;  // ... to within 1e-9 and kept: dropping them relaxed the row too much (subst_drop_cap)
+  long long forcing_locked = 0;  // forcing_locks: rows not forced
+  long long forcing_moved = 0, forcing_kept = 0;  // forcing_price: columns fixed off their bound; rows not forced
+  long long carry_skipped = 0;  // continuous implied bounds not applied: the row's carry reaches the old bound (carry_gain)
   long long probes = 0, probing_fixed = 0, probing_bounds = 0, probing_equivs = 0;
+  // probe_carry_round: continuous bounds probing derived (or dropped, or found crossing) from a row whose rounding
+  // differs from its carry (ProbingResult::round_acts; counted only with the switch on)
+  long long probing_round_acts = 0;
+  long long probing_lifts = 0, probing_lift_fill = 0;  // lifted rows; of those, new entries
+  long long probing_lift_carry = 0;  // lifts refused by lift_carry (the row redundant within its row_tol)
+  long long probing_conflicts = 0;                     // implications between binaries kept (literal pairs)
+  int probing_passes = 0;
+  long long sparsify_rows = 0, sparsify_removed = 0;  // row combinations; nonzeros removed by them (net)
+  long long sparsify_protected = 0;                    // equations not used for their variable-bound columns
+  long long sparsify_scaled = 0;                       // combined rows divided (sparsify_tol)
+  // sparsify_parallel: combinations not made (the new row only round-off); made with r's columns outside e kept and
+  // every coefficient kept in e's columns cancelled to within 1e-9 (counted only with the switch on; the rule leaves
+  // them)
+  long long sparsify_parallel = 0, sparsify_parallel_other = 0;
+  int sparsify_runs = 0;
   long long clique_extended = 0, clique_dominated = 0, clique_fixed = 0;
+  long long group_fixed = 0, group_bounds = 0, group_shaved = 0;  // one-of group propagation (group_prop.hpp)
+  long long group_tol_kept = 0;  // integer bounds group_tol left looser than 1e-6 of the bound (probes included)
+  long long side_exact = 0;      // equations moved to the side nearest their exact side (side_exact)
+  long long fix_side_exact = 0;  // rows whose sides a fixing left tighter than exact, moved out (fix_side_exact)
+  long long prop_side_carry = 0;  // continuous bounds from propagation widened by the side's rounding (prop_side_carry)
+  // side_record: sides stored elsewhere than fused, and records corrected: sparsify's, a substituted coefficient's, a
+  // substituted equation's, a tightened coefficient's (all 0 in builds that do not fuse).
+  long long record_sides = 0, record_sparsify = 0, record_subst = 0, record_equation = 0, record_coef = 0;
+  int group_runs = 0;
+  long long int_divisors = 0;  // integer columns rescaled by a divisor
+  // keep_magnitude: reductions that crossed the line; columns shifted to a bound; reductions skipped. The input's
+  // largest magnitude, the line, and the largest magnitude a reduction would have produced (before any shift).
+  long long mag_cross = 0, mag_shifts = 0, mag_skips = 0;
+  double mag_input = 0.0, mag_line = 0.0, mag_max = 0.0;
+  // agg_pivot: candidates declined (an aggregation, or a column of an equation that substitute_equations tried);
+  // doubleton equations that eliminated their other column instead.
+  long long pivot_skips = 0, pivot_swaps = 0;
+  // agg_pivot_bound: candidates with a factor above agg_pivot_max that the bound accepted (exact integer relations
+  // among them), and those with a factor within it that the bound declined.
+  long long pivot_bound_above = 0, pivot_bound_exact = 0, pivot_bound_below = 0;
+  // agg_round: bounds of a kept continuous column that the widening loosened (the translated bound, unwidened, would
+  // have tightened the column's bound).
+  long long agg_round = 0;
+  long long implied_primal = 0, implied_dual = 0, implied_int = 0;  // new by rule; flagged in total
+  long long implied_far = 0;  // detected but not flagged: distance beyond 1e-9 (implied_int_frac)
+  long long implied_row_far = 0;  // flags dropped: their rounding moves a row by more than 1e-9 (implied_int_row_dist)
   int rounds = 0;
   double time = 0.0;
 };
@@ -80,11 +492,22 @@ class Presolver {
   std::vector<double> crush(const std::vector<double>& x) const;
 
   const PresolveStats& stats() const { return stats_; }
+  // Bounds loosened by agg_round (PresolveStats::agg_round) in every presolve of the process so far: the top one, a
+  // restart's and the sub-MIPs' (solve() prints its own share; T-0549). Counts only.
+  static long long agg_round_total();
+  // Sparsify combinations not made under sparsify_parallel (PresolveStats::sparsify_parallel) by every presolve of the
+  // process so far: the top one, a restart's and the sub-MIPs' (the search prints its own share; T-0552). Counts only.
+  static long long sparsify_parallel_total();
+  // Probing's evaluations where probe_carry_round acted (PresolveStats::probing_round_acts) in every presolve of the
+  // process so far, the sub-MIPs' included (T-0570). Counts only. Zero over a solve: the switch changed nothing in it.
+  static long long probe_carry_round_total();
   // Original column index of each reduced column.
   const std::vector<Index>& col_map() const { return col_map_; }
 
   // One postsolve step. Fixed: x[col] = rhs. Substitution: x[col] = (rhs - sum terms) / coef, clamped to
   // [lb, ub] (the column's bounds when it was substituted; a clamp only moves rounding errors into the row).
+  // A single term on the column itself is a rescaled integer column: x[col] = rhs + g x[col] with terms
+  // {{col, -g}} (crush inverts it).
   //
   // Split (merged parallel columns, other >= 0): x[other] holds y = x[other] + coef * x[col]; it is split into
   // x[col] in [lb, ub] and x[other] in [olb, oub] (integral values if integer).
@@ -107,5 +530,9 @@ class Presolver {
   std::vector<char> orig_is_int_;
   std::vector<Step> stack_;  // applied in reverse order by postsolve
 };
+
+// s - a b - r, exact, for r the stored value of s - a b: fl(s - fl(a b)), or fused into one rounding, fl(s - a b), as
+// clang on arm64 does within one expression (PresolveOptions::side_record).
+double step_residual(double s, double a, double b, double r);
 
 }  // namespace milp

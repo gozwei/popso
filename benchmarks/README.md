@@ -12,17 +12,27 @@ benchmarks/
     families.py           random instance families (model builders on lib/modeler.py)
     generate.py           driver: size table, deterministic seeds, writes MPS
   instances/              generated .mps files (committed)
+  instances/fast/         the fast screen set's generated instances (.mps.gz, generate.py --fast; committed)
   reference.py            HiGHS / SCIP reference solves -> reference/solutions.json
   reference/
     solutions.json        reference status/objective/bound/times per instance (committed)
-    miplib_solu.json      MIPLIB subset: known optimal values + HiGHS times (committed)
-  miplib/download.py      downloads + decompresses the MIPLIB 2017 subset (dir is gitignored)
+    miplib_solu.json      MIPLIB benchmark set (240): official .solu status/values, .gz sizes,
+                          subset HiGHS times (committed)
+  miplib/download.py      downloads the MIPLIB 2017 instances (dir is gitignored, but for:)
+  miplib/solu_corrections.txt  corrections to the official .solu values (committed; lib/solu.py
+                          applies them for every reader of the known optima)
+  sets/                   instance lists for run.py / reference.py / ab.py --set
   run.py                  benchmark runner for our solver (verifies every answer)
-  results/                run.py output: <timestamp>_<git-sha>.json/.csv
+  results/                run.py output: <timestamp>_<git-sha>.json/.csv (.jsonl while running)
   lib/                    shared helpers: MPS reader + verifier, modeler + MPS/LP writers, .sol I/O, solver wrappers
   tools/highs_cli.py      HiGHS-based stand-in implementing our CLI contract (harness tests)
   tools/lp_crosscheck.py  LP-reader check: every instance as LP must read to the same model as its MPS
                           file (--highs N / --scip N: also solve LP files written by HiGHS / SCIP)
+  tools/qc_fuzz.py        random convex MIQCQPs / MISOCPs (quadratic rows) vs SCIP (--kind qcqp|soc)
+  tools/qplib.py          QPLIB's convex instances as MPS (checked with QPLIB's solution points); --binary:
+                          its nonconvex instances over binaries (sets/qplib_binary)
+  tools/cblib.py          CBLIB's mixed-integer SOC instances (CBF) as MPS with quadratic cone rows
+  tools/merge_refs.py     merges reference.py output files (e.g. from another machine) into solutions.json
 ```
 
 ## Setup
@@ -193,11 +203,16 @@ running all 128 candidates (`download.py --candidates`, ~260 MB) with HiGHS
 instance, the official status/objective from `miplib2017-v37.solu`, size
 statistics, and the HiGHS status/time from the selection run.  `run.py
 --miplib` uses these as reference (only the subset in that file is run).
-Note: on `binkar10_1` HiGHS returns 6742.20 although the optimum is
-6741.38, i.e. HiGHS itself would be flagged WRONG there.  (SCIP and our
-solver also return 6742.20; the MIPLIB solution file for 6741.38 has
-integrality/bound violations of 8.2e-7, i.e. it exploits the 1e-6
-tolerances; rounding it gives 6742.2001.)
+Corrections: `miplib/solu_corrections.txt` (tracked, .solu format, a comment
+per entry saying why and since when) overrides official values we know to be
+off; `lib/solu.py` applies it in `download.py`, `run.py`, `reference.py` and
+the tools, and the official value stays in `miplib_solu.json` as
+`solu_official`.  `python3 benchmarks/lib/solu.py NAME` prints the corrected
+value.  A correction changes the reference value only, never the checking.
+Today one entry: `binkar10_1` is 6742.200024 (HiGHS, SCIP and popso prove it);
+the official 6741.38 comes from a MIPLIB solution with integrality/bound
+violations of 8.2e-7, i.e. it exploits the 1e-6 tolerances (rounding it gives
+6742.2001).
 
 ### Wide set (`sets/miplib_wide.txt`, 106 instances)
 
@@ -225,6 +240,80 @@ proven (also when a reference solver timed out), and reference times from
 `solutions.json` (4 threads) in preference to the 1-thread selection-run
 times in `miplib_solu.json`; a reference solver whose optimum contradicts
 the .solu value counts as unsolved.
+
+### Full benchmark set (`sets/miplib_benchmark.txt`, 240 instances)
+
+The official MIPLIB 2017 benchmark set (list from
+<https://miplib.zib.de/downloads/benchmark-v2.test>; status/values from
+`miplib2017-v37.solu`: 232 optimal, 7 infeasible, 1 best known
+(supportcase22, 110)).  The files stay gzipped (popso and `lib/mps.py` read
+`.mps.gz`): **~640 MB** to download (largest: square47 82 MB, square41 41 MB,
+neos-3402454-bohle 40 MB; uncompressed it would be several GB).
+
+```sh
+# 1. download (skips files already present; re-run it after failures)
+.venv/bin/python benchmarks/miplib/download.py --benchmark
+# 2. the run (~7-8 h at 120 s: <= 240 x (120 s + grace) plus verification)
+.venv/bin/python benchmarks/run.py --solver build/popso --set miplib_benchmark \
+    -t 120 --threads 4 --mem-limit 4096 --tag benchmark
+# 2b. after an interruption (crash, Ctrl-C, reboot): the same command plus
+#     --resume benchmarks/results/<stamp>_<sha>_benchmark.jsonl   (printed at the start)
+# 3. reference solves for the instances not covered yet (overnight; see below)
+.venv/bin/python benchmarks/reference.py --set miplib_benchmark --resume \
+    --time-limit 120 --threads 4 --jobs 1 --mem-limit 4096
+```
+
+* **Download checks.** The site publishes no checksums.  `download.py
+  --benchmark` accepts a file when its byte count matches the HTTP
+  Content-Length and the size recorded in `miplib_solu.json` (`gz_bytes`,
+  taken with HEAD requests by `download.py --solu-only --benchmark`), and the
+  whole gzip stream decompresses with valid CRCs.  Present files are skipped
+  when their size matches (`--verify` re-checks their CRC too).  Names
+  after `--benchmark` download only those.
+* **Incremental results / resume.** `run.py` appends every finished instance
+  to `results/<stamp>_<sha>[_tag].jsonl` (fsync'ed), so a crash loses at
+  most the instance in progress; the `.jsonl` is replaced by the usual
+  `.json`/`.csv` at the end.  `--resume FILE` (a `.jsonl`, or a finished
+  `.json`) skips the instances recorded there, appends to it and writes the
+  final files under its name; time limit, threads, gap, memory limit and
+  tolerances must match the original run (else it refuses), a different
+  commit only warns, and `meta.resumed` records each continuation.  `--redo
+  error,memlimit` with `--resume` re-runs instances of those classes.  Ctrl-C
+  or SIGTERM kills the running solver and prints the resume command; after a
+  SIGKILL of the runner the solver child finishes on its own time limit.
+* **Memory.** The solver gets `--mem-limit` plus the RSS watchdog (125%).
+  The Python verifier (reads the MPS file: ~6x the uncompressed size, e.g.
+  440 MB for supportcase22's 74 MB) runs in its own process under an RSS
+  cap, `--verify-mem-limit` (default 4096 MB) / `--verify-timeout` (900 s);
+  if it is exceeded the instance is an `error` with a `verifier:` message
+  (re-run with `--resume ... --redo error --verify-mem-limit 8192`).  The
+  largest instances (square41/47) probably need that.
+* **Classification against MIPLIB values.** `infeasible` instances: a
+  verified feasible solution is `WRONG` (whatever status the solver claims),
+  `INFEASIBLE` is `ok`.  `best_known` (unproven) values: a verified objective
+  better than the best known one is fine (`noref` if claimed optimal,
+  `improves_best_known` in the record); claiming optimality with a *worse*
+  objective, or infeasibility, is `WRONG`.  Proven optima behave as before
+  (better verified solution or worse "optimal" claim = `WRONG`).  When
+  `solutions.json` has a time-limit reference for a best-known instance, the
+  better of its incumbent and the .solu value is used.
+* **References.** The 106 wide-set instances already have HiGHS/SCIP runs at
+  120 s / 4 threads; `reference.py --resume` skips every (instance, solver)
+  pair whose entry has a `ref_runs` record with the same `--time-limit` and
+  `--threads`, so the command above solves only the other 134 (x 2 solvers,
+  <= 120 s each plus reading: up to ~9 h with `--jobs 1`, ~4.5 h with `--jobs
+  2` = 8 threads).  `solutions.json` is rewritten atomically after every
+  finished instance (never run two writers on it at once); after an
+  interruption the same command continues.  Entries whose existing results
+  come from other settings are re-solved and their solver results replaced
+  (as with `--update`).  `--set` works with any list and combines with
+  positional paths.  Both reference solvers read `.mps.gz`.
+* **The x86 reference run.** `reference/miplib_benchmark_x86.json` holds
+  HiGHS and SCIP on all 240 instances from the second machine of
+  BENCHMARKS.md (Intel i7-7700K, Linux; 120 s, 4 threads, 8 GB), in the
+  format of `solutions.json`.  `run.py --reference FILE`,
+  `readme_table.py --reference FILE` and `plot_profile.py --reference FILE`
+  use it instead of `solutions.json`.
 
 ## Running our solver
 
@@ -293,3 +382,8 @@ Reports wrong answers (exit code 1 if B has any), solved counts, shifted geometr
 is the standard development set (instances taking ~0.5–60 s). The solver's `--deterministic` flag gives
 reproducible parallel runs (identical trees for identical seed/threads) for debugging; speed comparisons use the
 default opportunistic mode over several seeds.
+
+`benchmarks/sets/fast.txt` (144 instances: 49 MIPLIB, 20 gate instances, 75 generated by `generate.py --fast`)
+holds instances the default solves in about 2-30 s with stable times, for a first screen of solve-time changes at
+`-t 60` (a three-seed A/B in about 21 minutes on 24 threads, resolving effects of about 3%); its header says how it
+was built and calibrated, and what each instance exercises (presolve, probing, cut families, strong branching, tree).

@@ -1,0 +1,189 @@
+# Fast screen set (T-0020, built 2026-12-01): 144 instances. For a first screen of solve-time changes
+# (benchmarks/ab.py --set fast -t 60 --threads 4, three seeds); the screen on miplib_decidable and the
+# confirmation on the 240 set stay the steps before a default changes.
+# Built in two steps:
+#  1. 160 instances that the default popso (deterministic, 4 threads, 60 s limit, Mac and cluster node) solved
+#     in 2-30 s with a search tree (more than 50 nodes) or a root of at least 1 s:
+#       54 MIPLIB 2017 benchmark instances (of the 102 that some 4-thread server run had solved within 90 s)
+#       21 gate instances (benchmarks/instances/, seed 1, medium to hard)
+#       85 generated: 17 families x 5 (generate.py --fast: per family one size and the first five seeds from 2
+#          that landed in the window; benchmarks/instances/fast/, references in reference/solutions.json)
+#  2. Pruned on 18 runs of the default on the benchmark server (default mode, 4 threads, -j 6, seeds 1-3, the
+#     A arms of six calibration screens): out (lines "#>") the 9 instances whose median time is above 30 s
+#     (two of them at the limit in most runs) and the 8 whose spread of log(t + 1) over the runs is above 0.5
+#     (bimodal: five binpack, jobshop_fast_5, cflp_fast_3, gap_fast_2; the median instance's spread is 0.15),
+#     16 in all. The ones below 2 s in default mode stay: they cost little, and they show effects (cbs-cta).
+#     Left: 49 MIPLIB, 20 gate, 75 generated. One run of the set: 1219 s of solve time (4 threads each), about
+#     4 minutes on 6 slots; a three-seed A/B about 21 minutes. Sum of the building run's times: 1234 s.
+# Calibration (six switches with known long-screen verdicts, T-0020): MILP_MIR_CUTROWS=9 1.041 [1.017, 1.065]
+# (long screen 1.047 [1.022, 1.073]); the other five between 0.984 and 1.010 (long screens 0.98-1.03, none a
+# pass). The six A sides (identical arms run at different times) differ by up to 2.5%, intervals are +-2%: an
+# effect needs to be about 3% before this set shows it; the 240 set's 0.982 for MILP_LU_FT_DENSE=1 it does not.
+# Times move with the machine and its load: rebuild after a release (instances that leave the window go).
+# Per line: the time and nodes of the building run and what the instance exercises (its --verbosity 2 log):
+#   pre     presolve removed >= 10% of rows, columns or nonzeros   coef    presolve changed coefficients
+#   probe   probing fixed or lifted something                      sym     symmetry handling acted
+#   gomory mir cover clique zerohalf mcf implbd: that cut family has rows in the final root LP
+#   sb      strong branching >= 25% of all LP iterations           tree    >= 1000 nodes
+#   root    at most one node, or the root >= 50% of the time       nodelp  node LPs >= 30% of the node time
+#   ncut    node cut rounds >= 20% of the node time                restart a root restart
+benchmarks/miplib/30n20b8.mps.gz                     #   4.2 s    2158 nodes  pre probe gomory mir clique implbd zerohalf sb tree ncut
+benchmarks/miplib/air05.mps.gz                       #  19.0 s     280 nodes  pre probe clique zerohalf sb root ncut restart
+benchmarks/miplib/app1-1.mps.gz                      #  13.0 s     141 nodes  pre coef probe gomory mir implbd sb root ncut
+benchmarks/miplib/beasleyC3.mps.gz                   #  15.2 s    3030 nodes  pre coef gomory mir mcf clique implbd sb tree nodelp ncut
+benchmarks/miplib/binkar10_1.mps.gz                  #   2.0 s    2650 nodes  pre cover mir sb tree nodelp ncut
+benchmarks/miplib/cbs-cta.mps.gz                     #   4.1 s       1 nodes  pre mir root
+benchmarks/miplib/CMS750_4.mps.gz                    #   5.0 s     472 nodes  pre gomory mir implbd zerohalf sb root ncut
+benchmarks/miplib/dano3_3.mps.gz                     #  18.9 s      42 nodes  probe gomory mir root nodelp ncut
+benchmarks/miplib/drayage-100-23.mps.gz              #   2.1 s       1 nodes  pre coef probe sym gomory mir clique implbd root
+benchmarks/miplib/drayage-25-23.mps.gz               #   6.7 s     156 nodes  pre coef probe sym gomory cover mir clique sb root ncut restart
+benchmarks/miplib/fhnw-binpack4-4.mps.gz             #   8.3 s  173723 nodes  pre probe sym gomory mir clique implbd tree nodelp
+benchmarks/miplib/fhnw-binpack4-48.mps.gz            #   2.1 s      64 nodes  pre probe gomory cover mir clique implbd sb root ncut
+benchmarks/miplib/fiball.mps.gz                      #   8.8 s    1310 nodes  pre probe sym gomory mir implbd sb tree ncut
+benchmarks/miplib/gfd-schedulen180f7d50m30k18.mps.gz #   6.7 s       0 nodes  pre coef probe sym root
+benchmarks/miplib/h80x6320d.mps.gz                   #  25.4 s     108 nodes  mir mcf implbd sb root ncut restart
+benchmarks/miplib/hypothyroid-k1.mps.gz              #  14.2 s       1 nodes  coef probe gomory cover mir clique implbd zerohalf root
+benchmarks/miplib/markshare_4_0.mps.gz               #   3.9 s 1095120 nodes  pre gomory cover mir tree nodelp
+benchmarks/miplib/mas76.mps.gz                       #   6.8 s  338157 nodes  gomory mir tree nodelp restart
+benchmarks/miplib/mc11.mps.gz                        #  23.5 s    7973 nodes  gomory mir mcf implbd sb tree nodelp ncut
+benchmarks/miplib/mik-250-20-75-4.mps.gz             #   3.2 s   17823 nodes  pre gomory mir tree nodelp restart
+benchmarks/miplib/mzzv11.mps.gz                      #  11.5 s     726 nodes  pre coef probe gomory cover mir clique implbd zerohalf sb ncut
+benchmarks/miplib/n2seq36q.mps.gz                    #  20.9 s    1300 nodes  pre probe sym gomory cover mir zerohalf sb tree root restart
+benchmarks/miplib/n5-3.mps.gz                        #  14.1 s    1225 nodes  pre coef probe sym gomory mir sb tree nodelp ncut
+benchmarks/miplib/neos-1122047.mps.gz                #   4.1 s       1 nodes  coef probe mir implbd root
+benchmarks/miplib/neos-1171448.mps.gz                #   2.7 s       1 nodes  coef probe sym gomory mir root
+benchmarks/miplib/neos-1445765.mps.gz                #  16.3 s      46 nodes  pre coef probe gomory clique sb root ncut restart
+benchmarks/miplib/neos-1582420.mps.gz                #  10.9 s    1640 nodes  pre mir zerohalf sb tree root ncut
+benchmarks/miplib/neos-2978193-inde.mps.gz           #  20.3 s   20273 nodes  sym gomory mir implbd tree nodelp
+benchmarks/miplib/neos-3381206-awhea.mps.gz          #  12.5 s   47978 nodes  sym gomory mir tree nodelp
+benchmarks/miplib/neos-3627168-kasai.mps.gz          #  16.9 s    5790 nodes  pre coef probe gomory mir implbd sb tree nodelp ncut
+benchmarks/miplib/neos-827175.mps.gz                 #   2.9 s       1 nodes  coef probe sym gomory cover mir clique implbd zerohalf root
+benchmarks/miplib/neos-911970.mps.gz                 #   2.0 s    4937 nodes  sym gomory mir implbd sb tree ncut
+benchmarks/miplib/neos-933966.mps.gz                 #  26.1 s     437 nodes  pre probe sym gomory clique zerohalf sb root
+benchmarks/miplib/neos-950242.mps.gz                 #   5.0 s       1 nodes  pre probe sym gomory clique zerohalf root
+benchmarks/miplib/neos-957323.mps.gz                 #  21.9 s     261 nodes  pre coef probe sym clique zerohalf sb root ncut
+#> benchmarks/miplib/neos5.mps.gz                     #  19.5 s  343017 nodes  sym gomory mir zerohalf tree nodelp
+benchmarks/miplib/nexp-150-20-8-5.mps.gz             #  20.3 s    1646 nodes  probe gomory cover mir mcf zerohalf sb tree root ncut restart
+benchmarks/miplib/ns1116954.mps.gz                   #  20.1 s       0 nodes  probe sym root
+benchmarks/miplib/ns1208400.mps.gz                   #  14.1 s    4569 nodes  pre sym gomory cover mir clique zerohalf sb tree
+#> benchmarks/miplib/ns1830653.mps.gz                 #  24.3 s    5985 nodes  pre coef probe gomory clique zerohalf tree nodelp
+benchmarks/miplib/nursesched-sprint02.mps.gz         #   5.4 s       2 nodes  probe sym gomory clique zerohalf root restart
+benchmarks/miplib/nw04.mps.gz                        #   7.9 s       2 nodes  gomory clique zerohalf root restart
+benchmarks/miplib/pg.mps.gz                          #   5.2 s    1099 nodes  mir sb tree root ncut restart
+benchmarks/miplib/physiciansched6-2.mps.gz           #   4.4 s       1 nodes  pre coef probe gomory cover mir clique implbd zerohalf root
+benchmarks/miplib/piperout-08.mps.gz                 #   3.1 s    1074 nodes  pre coef probe sym gomory cover mir clique implbd zerohalf sb tree
+benchmarks/miplib/pk1.mps.gz                         #   6.2 s  284437 nodes  gomory tree nodelp
+benchmarks/miplib/rmatr100-p10.mps.gz                #   9.1 s    1497 nodes  sb tree nodelp
+#> benchmarks/miplib/roll3000.mps.gz                  #  21.7 s    5072 nodes  pre coef probe gomory cover mir clique implbd zerohalf sb tree nodelp ncut
+benchmarks/miplib/seymour1.mps.gz                    #  15.3 s     969 nodes  pre probe sym gomory mir zerohalf sb nodelp ncut
+benchmarks/miplib/swath1.mps.gz                      #   4.4 s     948 nodes  pre gomory mir clique zerohalf sb root ncut restart
+#> benchmarks/miplib/swath3.mps.gz                    #  15.4 s   10540 nodes  pre gomory mir clique sb tree ncut restart
+benchmarks/miplib/timtab1.mps.gz                     #   5.0 s   15163 nodes  pre gomory mir implbd tree nodelp ncut
+benchmarks/miplib/traininstance6.mps.gz              #  15.6 s  177754 nodes  pre coef probe gomory cover mir clique implbd zerohalf tree nodelp
+#> benchmarks/miplib/unitcal_7.mps.gz                 #  23.9 s    1012 nodes  pre coef probe sym gomory mir clique implbd sb tree ncut
+#> benchmarks/instances/binpack_hard_1.mps            #   6.1 s   11595 nodes  sym gomory cover mir clique implbd zerohalf tree nodelp ncut
+benchmarks/instances/cflp_large_1.mps                #  25.6 s   12094 nodes  probe gomory mir zerohalf sb tree ncut
+benchmarks/instances/cflp_medium_1.mps               #   9.3 s    2724 nodes  probe mir zerohalf sb tree root ncut restart
+benchmarks/instances/cvrp_large_1.mps                #   2.1 s   16613 nodes  probe gomory mir tree nodelp
+benchmarks/instances/gap_large_1.mps                 #  12.0 s   28381 nodes  cover mir zerohalf tree nodelp ncut
+benchmarks/instances/jobshop_hard_1.mps              #   8.2 s    7345 nodes  coef probe gomory mir implbd sb tree nodelp ncut
+benchmarks/instances/jobshop_large_1.mps             #   7.0 s    5794 nodes  coef probe gomory mir implbd sb tree root nodelp ncut
+benchmarks/instances/jobshop_medium_1.mps            #   2.2 s      62 nodes  coef probe gomory mir implbd sb root ncut restart
+benchmarks/instances/lotsize_hard_1.mps              #  17.5 s   15279 nodes  pre probe gomory mir mcf implbd tree nodelp ncut
+benchmarks/instances/lotsize_large_1.mps             #   4.5 s    4680 nodes  pre gomory mir mcf implbd sb tree nodelp ncut
+benchmarks/instances/lotsize_medium_1.mps            #   2.5 s    4008 nodes  pre gomory mir mcf implbd sb tree nodelp ncut
+benchmarks/instances/mkp_hard_1.mps                  #   3.1 s  134672 nodes  gomory tree nodelp
+benchmarks/instances/netdesign_hard_1.mps            #   8.8 s     143 nodes  coef sb ncut
+benchmarks/instances/pwlnet_large_1.mps              #   3.2 s     387 nodes  pre probe cover mir clique implbd sb root ncut
+benchmarks/instances/randmilp_large_1.mps            #   5.3 s   85202 nodes  coef probe gomory mir tree nodelp
+benchmarks/instances/semilot_large_1.mps             #   3.4 s    2415 nodes  gomory sb tree ncut
+benchmarks/instances/setpack_hard_1.mps              #  26.3 s   22430 nodes  clique zerohalf sb tree nodelp ncut
+benchmarks/instances/timeidx_hard_1.mps              #   9.6 s       4 nodes  probe sym zerohalf root ncut restart
+benchmarks/instances/timeidx_large_1.mps             #   6.5 s      14 nodes  probe zerohalf sb root ncut restart
+benchmarks/instances/tsp_large_1.mps                 #  22.3 s   45334 nodes  probe gomory mir implbd zerohalf tree nodelp ncut restart
+benchmarks/instances/tsp_medium_1.mps                #   2.9 s    4769 nodes  probe gomory mir sb tree root ncut
+#> benchmarks/instances/fast/binpack_fast_15.mps.gz   #   3.7 s   10953 nodes  sym gomory cover mir clique implbd zerohalf tree nodelp ncut
+benchmarks/instances/fast/binpack_fast_16.mps.gz     #   3.8 s   11020 nodes  sym gomory cover mir clique implbd zerohalf tree nodelp ncut
+#> benchmarks/instances/fast/binpack_fast_24.mps.gz   #   3.8 s   10335 nodes  sym gomory cover mir clique implbd tree nodelp ncut
+#> benchmarks/instances/fast/binpack_fast_36.mps.gz   #   9.3 s   33264 nodes  sym gomory cover mir clique implbd zerohalf tree nodelp ncut
+#> benchmarks/instances/fast/binpack_fast_39.mps.gz   #  10.5 s  167219 nodes  sym gomory cover mir clique zerohalf tree
+benchmarks/instances/fast/cflp_fast_2.mps.gz         #  11.7 s    9082 nodes  probe cover mir sb tree nodelp ncut
+#> benchmarks/instances/fast/cflp_fast_3.mps.gz       #  14.2 s    8721 nodes  probe cover mir sb tree ncut
+benchmarks/instances/fast/cflp_fast_4.mps.gz         #   4.6 s    1684 nodes  probe mir zerohalf sb tree root ncut restart
+benchmarks/instances/fast/cflp_fast_5.mps.gz         #  11.9 s    6787 nodes  probe zerohalf sb tree root ncut restart
+benchmarks/instances/fast/cflp_fast_6.mps.gz         #   6.8 s    4626 nodes  probe cover mir zerohalf sb tree ncut
+benchmarks/instances/fast/cvrp_fast_10.mps.gz        #  13.0 s  434660 nodes  probe gomory mir implbd tree nodelp
+benchmarks/instances/fast/cvrp_fast_13.mps.gz        #   2.5 s   51245 nodes  probe gomory mir implbd tree nodelp
+benchmarks/instances/fast/cvrp_fast_15.mps.gz        #   7.5 s  186569 nodes  probe gomory mir implbd tree nodelp
+benchmarks/instances/fast/cvrp_fast_6.mps.gz         #   2.5 s   61967 nodes  probe gomory mir tree nodelp
+benchmarks/instances/fast/cvrp_fast_8.mps.gz         #   4.8 s  138007 nodes  probe gomory mir implbd tree nodelp
+#> benchmarks/instances/fast/gap_fast_2.mps.gz        #   7.8 s   71961 nodes  gomory mir zerohalf tree nodelp ncut
+benchmarks/instances/fast/gap_fast_3.mps.gz          #   3.4 s   15645 nodes  gomory cover mir zerohalf tree nodelp ncut
+benchmarks/instances/fast/gap_fast_4.mps.gz          #  12.5 s  106550 nodes  gomory cover mir zerohalf tree nodelp ncut
+benchmarks/instances/fast/gap_fast_7.mps.gz          #  10.6 s   78083 nodes  gomory cover mir tree nodelp ncut
+benchmarks/instances/fast/gap_fast_8.mps.gz          #   4.8 s   30193 nodes  cover mir tree nodelp ncut
+benchmarks/instances/fast/indsched_fast_10.mps.gz    #   2.4 s  217066 nodes  tree nodelp
+#> benchmarks/instances/fast/indsched_fast_11.mps.gz  #  26.3 s 1650401 nodes  tree nodelp
+benchmarks/instances/fast/indsched_fast_12.mps.gz    #   8.6 s  500349 nodes  tree nodelp
+#> benchmarks/instances/fast/indsched_fast_13.mps.gz  #  29.7 s 2113826 nodes  tree nodelp
+benchmarks/instances/fast/indsched_fast_16.mps.gz    #   7.8 s  520510 nodes  tree nodelp
+benchmarks/instances/fast/jobshop_fast_2.mps.gz      #   9.7 s    1022 nodes  coef probe gomory mir sb tree root ncut restart
+benchmarks/instances/fast/jobshop_fast_3.mps.gz      #   6.7 s     502 nodes  coef probe gomory mir sb root ncut restart
+benchmarks/instances/fast/jobshop_fast_4.mps.gz      #   2.1 s      40 nodes  coef probe gomory mir implbd sb root ncut restart
+#> benchmarks/instances/fast/jobshop_fast_5.mps.gz    #  29.3 s   58975 nodes  coef probe gomory mir implbd tree ncut restart
+benchmarks/instances/fast/jobshop_fast_6.mps.gz      #   6.9 s     586 nodes  coef probe gomory mir sb root ncut restart
+benchmarks/instances/fast/lotsize_fast_2.mps.gz      #  15.9 s   20319 nodes  pre probe gomory mir mcf implbd tree nodelp ncut
+benchmarks/instances/fast/lotsize_fast_4.mps.gz      #   4.9 s    3999 nodes  pre gomory mir mcf implbd sb tree nodelp ncut
+benchmarks/instances/fast/lotsize_fast_5.mps.gz      #   4.2 s     654 nodes  pre mir implbd sb root ncut restart
+benchmarks/instances/fast/lotsize_fast_6.mps.gz      #   4.7 s    1800 nodes  pre probe gomory mir mcf implbd sb tree ncut
+benchmarks/instances/fast/lotsize_fast_7.mps.gz      #   3.7 s    1946 nodes  pre gomory mir mcf implbd sb tree ncut
+benchmarks/instances/fast/mkp_fast_2.mps.gz          #  10.0 s  408405 nodes  gomory mir tree
+benchmarks/instances/fast/mkp_fast_3.mps.gz          #   6.2 s  284200 nodes  gomory mir tree nodelp restart
+benchmarks/instances/fast/mkp_fast_4.mps.gz          #   2.2 s   93040 nodes  gomory mir tree nodelp
+benchmarks/instances/fast/mkp_fast_5.mps.gz          #  17.1 s  682123 nodes  gomory tree
+benchmarks/instances/fast/mkp_fast_6.mps.gz          #   3.3 s  170323 nodes  gomory tree nodelp restart
+benchmarks/instances/fast/netdesign_fast_2.mps.gz    #  11.8 s     144 nodes  coef gomory sb root ncut
+benchmarks/instances/fast/netdesign_fast_3.mps.gz    #   7.5 s      39 nodes  coef sb root ncut
+benchmarks/instances/fast/netdesign_fast_4.mps.gz    #   4.7 s      26 nodes  sb root ncut restart
+benchmarks/instances/fast/netdesign_fast_5.mps.gz    #   4.0 s      28 nodes  mir sb root ncut restart
+benchmarks/instances/fast/netdesign_fast_6.mps.gz    #  25.1 s     313 nodes  coef mir sb root ncut
+benchmarks/instances/fast/pwlnet_fast_2.mps.gz       #   4.9 s     630 nodes  pre probe cover mir clique implbd sb root ncut restart
+benchmarks/instances/fast/pwlnet_fast_3.mps.gz       #   8.4 s     374 nodes  pre probe cover mir clique implbd sb root ncut restart
+benchmarks/instances/fast/pwlnet_fast_4.mps.gz       #   4.6 s     246 nodes  pre probe cover mir implbd sb root ncut restart
+benchmarks/instances/fast/pwlnet_fast_5.mps.gz       #  17.8 s     735 nodes  pre probe mir sb root ncut restart
+benchmarks/instances/fast/pwlnet_fast_6.mps.gz       #   3.0 s      90 nodes  pre probe mir clique implbd sb root ncut restart
+#> benchmarks/instances/fast/randmilp_fast_12.mps.gz  #  23.4 s  502638 nodes  coef probe gomory mir zerohalf tree nodelp
+benchmarks/instances/fast/randmilp_fast_13.mps.gz    #   5.7 s   77052 nodes  mir tree nodelp ncut
+benchmarks/instances/fast/randmilp_fast_5.mps.gz     #   2.3 s   31439 nodes  probe gomory mir implbd zerohalf tree nodelp ncut
+benchmarks/instances/fast/randmilp_fast_6.mps.gz     #   2.0 s   25221 nodes  coef probe gomory mir implbd zerohalf tree ncut
+benchmarks/instances/fast/randmilp_fast_8.mps.gz     #   3.6 s   66519 nodes  coef probe gomory mir tree
+benchmarks/instances/fast/semilot_fast_2.mps.gz      #   3.3 s    2009 nodes  gomory sb tree ncut
+benchmarks/instances/fast/semilot_fast_3.mps.gz      #   5.8 s    2059 nodes  gomory sb tree ncut restart
+benchmarks/instances/fast/semilot_fast_4.mps.gz      #   5.1 s    2728 nodes  gomory sb tree ncut
+benchmarks/instances/fast/semilot_fast_5.mps.gz      #   8.5 s    4757 nodes  gomory sb tree ncut
+benchmarks/instances/fast/semilot_fast_6.mps.gz      #  10.3 s    4927 nodes  gomory sb tree ncut
+benchmarks/instances/fast/setcover_fast_2.mps.gz     #   3.2 s     120 nodes  zerohalf sb root ncut restart
+benchmarks/instances/fast/setcover_fast_3.mps.gz     #   3.4 s      35 nodes  zerohalf sb root ncut restart
+benchmarks/instances/fast/setcover_fast_4.mps.gz     #   2.7 s      42 nodes  zerohalf sb root ncut restart
+benchmarks/instances/fast/setcover_fast_6.mps.gz     #   5.2 s     184 nodes  zerohalf sb root ncut restart
+benchmarks/instances/fast/setcover_fast_7.mps.gz     #   2.4 s      68 nodes  gomory zerohalf sb root ncut restart
+benchmarks/instances/fast/setpack_fast_2.mps.gz      #  20.3 s   22626 nodes  clique zerohalf sb tree nodelp ncut
+benchmarks/instances/fast/setpack_fast_3.mps.gz      #   5.6 s    3928 nodes  clique zerohalf sb tree nodelp ncut
+benchmarks/instances/fast/setpack_fast_4.mps.gz      #  14.6 s   14961 nodes  clique zerohalf sb tree nodelp ncut
+benchmarks/instances/fast/setpack_fast_5.mps.gz      #   3.7 s    1774 nodes  clique zerohalf sb tree ncut
+benchmarks/instances/fast/setpack_fast_6.mps.gz      #  11.9 s   13445 nodes  clique zerohalf sb tree nodelp ncut
+benchmarks/instances/fast/subsetsum_fast_2.mps.gz    #   6.5 s  712571 nodes  gomory mir tree
+benchmarks/instances/fast/subsetsum_fast_3.mps.gz    #   6.8 s  698117 nodes  gomory cover mir tree
+benchmarks/instances/fast/subsetsum_fast_4.mps.gz    #   7.1 s  677185 nodes  gomory mir tree
+benchmarks/instances/fast/subsetsum_fast_5.mps.gz    #   7.2 s  698451 nodes  gomory mir tree
+benchmarks/instances/fast/subsetsum_fast_6.mps.gz    #   6.0 s  736415 nodes  mir tree
+benchmarks/instances/fast/timeidx_fast_3.mps.gz      #   7.4 s     131 nodes  probe zerohalf sb root ncut restart
+benchmarks/instances/fast/timeidx_fast_5.mps.gz      #   5.4 s       5 nodes  zerohalf root restart
+benchmarks/instances/fast/timeidx_fast_6.mps.gz      #   6.0 s      13 nodes  gomory zerohalf sb root ncut restart
+benchmarks/instances/fast/timeidx_fast_7.mps.gz      #   4.6 s       2 nodes  probe sym gomory zerohalf root restart
+benchmarks/instances/fast/timeidx_fast_8.mps.gz      #   2.5 s       2 nodes  probe gomory zerohalf root restart
+benchmarks/instances/fast/tsp_fast_10.mps.gz         #   6.2 s    1455 nodes  probe gomory mir sb tree root ncut restart
+benchmarks/instances/fast/tsp_fast_11.mps.gz         #   4.3 s     570 nodes  probe gomory mir implbd sb root ncut restart
+benchmarks/instances/fast/tsp_fast_12.mps.gz         #   5.9 s    2678 nodes  probe mir implbd sb tree root ncut restart
+benchmarks/instances/fast/tsp_fast_4.mps.gz          #  22.5 s   42480 nodes  probe gomory mir implbd tree nodelp ncut restart
+benchmarks/instances/fast/tsp_fast_5.mps.gz          #   7.9 s    4882 nodes  probe gomory mir implbd sb tree root ncut restart

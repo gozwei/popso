@@ -21,11 +21,15 @@ struct FjLimits {
   const std::atomic<bool>* stop = nullptr;  // external abort flag
   // Called every ~1000 steps with the effort so far (may block); false stops FJ.
   std::function<bool(long long)> checkpoint;
+  // > 0: after the first, the best point is reported at most every this many effort units and at the end (each
+  // report is an incumbent check of the whole model: savsched1's 2335 improving points took 8.4 s of checks).
+  long long report_effort = 0;
 };
 
 struct FjStats {
   long long effort = 0, moves = 0, restarts = 0;
   int solutions = 0;
+  long long first_effort = -1;  // effort at the first solution
   long long min_violated = -1;  // fewest violated rows seen
   std::vector<double> closest;  // without a solution: a point with the fewest violated rows
 };
