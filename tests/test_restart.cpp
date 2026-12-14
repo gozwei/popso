@@ -376,3 +376,49 @@ TEST(restart_fuzz_keeps_optimum) {
   if (std::getenv("MILP_TEST_VERBOSE")) std::printf("  restart fuzz: %d solves, %d with restarts\n", compared, restarted);
   CHECK(restarted >= compared / 4);  // the restarts happen
 }
+
+// T-0614: scaled_vub 6020001 #6936 (T-0610; tests/data/regression/t0614_scaled_vub_case6936.mps, MIN, exact optimum 4).
+// The root closes only by the cut tolerance's carry (MILP_CUT_ROWTOL=128): it stays open by 3.3e-7 and restarts with
+// the incumbent 4. The restart's root cuts and bounds were made for points below the cutoff, so q2 does not hold the
+// incumbent (two cuts violated by 0.25 and 0.15); its crushed image completes to 7, the restarted root is pruned
+// against 4, and without the switch the answer is 7 at --gap 0 (deterministic at 1 and 4 threads; opportunistic at 4
+// threads too, 1 thread gives 4). MILP_RESTART_KEEP_INC=1 keeps the 4; the default since T-0620 (unset here), =0
+// restores the old answer. Run as a user runs it (CLI defaults, gap 0) and as the fuzz ran it (1 thread,
+// deterministic, abs gap 1e-9, node limit 20000, the helpers' budgets).
+TEST(restart_keep_incumbent_scaled_vub6936) {
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0614_scaled_vub_case6936.mps");
+  struct Run {
+    int threads;
+    bool det, fuzz;
+  };
+  for (const char* setting : {"0", "1", static_cast<const char*>(nullptr)}) {
+    const char* v = setting ? setting : "(unset)";
+    for (const Run run : {Run{1, true, false}, Run{4, true, false}, Run{1, false, false}, Run{4, false, false},
+                          Run{1, true, true}}) {
+      milp_test::ScopedEnv env("MILP_RESTART_KEEP_INC", setting);
+      if (run.fuzz) env.set("MILP_FJ_FIRST_RELEASE", "1e5").set("MILP_CDS_FIRST", "1e6");
+      SolverParams p;
+      p.verbosity = 0;
+      p.threads = run.threads;
+      p.deterministic = run.det;
+      p.mip_rel_gap = 0.0;
+      if (run.fuzz) p.mip_abs_gap = 1e-9, p.node_limit = 20000;
+      p.time_limit = 60.0;
+      p.mem_limit_mb = milp_test::kTestMemLimitMb;
+      const RestartKeepIncCounts c0 = restart_keep_inc_counts();
+      const SolveResult r = solve(m, p);
+      const RestartKeepIncCounts c1 = restart_keep_inc_counts();
+      std::printf("  MILP_RESTART_KEEP_INC=%s, %d threads, %s%s: %s %.10g, restarts %d, worse %lld, kept %lld\n", v,
+                  run.threads, run.det ? "deterministic" : "opportunistic", run.fuzz ? " (as the fuzz)" : "",
+                  to_string(r.status), r.objective, r.stats.restarts, c1.worse - c0.worse, c1.kept - c0.kept);
+      if (v[0] == '0') {
+        CHECK(c1.kept == c0.kept);
+        continue;
+      }
+      CHECK(c1.kept == c1.worse - c0.worse + c0.kept);  // every worse restart kept the earlier incumbent
+      CHECK(r.status == Status::Optimal);
+      CHECK_NEAR(r.objective, 4.0, 1e-9);
+      if (run.det) CHECK(c1.kept > c0.kept);  // the case still takes the path (deterministic: always)
+    }
+  }
+}

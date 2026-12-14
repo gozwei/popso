@@ -32,6 +32,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -687,6 +688,27 @@ class MirSeparator : public Separator {
   };
   std::vector<Index> tight_beg_, tight_end_;
   std::vector<TightRow> tight_;
+  // The path step's row choice without the walk over the whole list (tight_choice; T-0619: CMS750_4 under
+  // MILP_AGG_ROUND=2 has columns with about 200 tight rows, nearly all at their bound, each walked at every step
+  // that eliminates the column). Per column, positions in tight_ (built with the list): its rows with dist > 0 in
+  // list order (their slack depends on the multiplier), then of its rows with dist == 0 (slack 0 whatever the
+  // multiplier) the first kTightTop of each group by has_int (0: no integer column, 1: one) in the walk's order of
+  // preference, ds descending and then list order.
+  struct TightFast {
+    Index beg = 0;           // in tight_pos_: npos rows with dist > 0, then top[0] and top[1] rows with dist == 0
+    Index npos = 0;
+    Index top[2] = {0, 0};
+    Index size[2] = {0, 0};  // the column's rows with dist == 0 in each group
+    double vmin = 0.0;       // the least |val| of those rows
+    bool ok = false;         // usable: no cut rows, no NaN dist or ds, every dist == 0 row's val finite and nonzero
+  };
+  static constexpr Index kTightTop = 16;  // > the rows of a path (kMaxAggr + 1): a whole top used is rare
+  std::vector<TightFast> tight_fast_;
+  std::vector<Index> tight_pos_;
+  void build_tight_fast(Index j, bool by_dual);
+  // The row the walk over jbest's list in aggregate_path chooses, and its multiplier (rbest -1: none), from
+  // tight_fast_; false when it cannot tell (the walk decides).
+  bool tight_choice(Index j, double aj, bool prefer_int, Index* rbest, double* mbest) const;
   struct BdEntry {
     ContTerm t[3];
     double d[3];
@@ -2442,12 +2464,109 @@ void MirSeparator::build_tight(Index j, bool charge) {
                       by_dual ? row_dual_[r] + 1e-3 / (1.0 + static_cast<double>(rlen)) : 0.0, row_int_[r], rlen});
   }
   tight_end_[j] = static_cast<Index>(tight_.size());
+  build_tight_fast(j, by_dual);
   if (charge) {
     work_count_ += C.end(j) - C.begin(j);
     tight_work_ += C.end(j) - C.begin(j);
   } else {
     tight_due_[j] = 1;
   }
+}
+
+void MirSeparator::build_tight_fast(Index j, bool by_dual) {
+  TightFast& f = tight_fast_[j];
+  const Index beg = tight_beg_[j], end = tight_end_[j];
+  f = TightFast{};
+  f.beg = static_cast<Index>(tight_pos_.size());
+  f.ok = true;
+  f.vmin = kInf;
+  for (Index k = beg; k < end; ++k) {
+    const TightRow& t = tight_[k];
+    if (t.r >= ctx_->num_problem_rows || std::isnan(t.dist) || std::isnan(t.ds)) f.ok = false;
+    if (t.dist == 0.0) {
+      if (!std::isfinite(t.val) || t.val == 0.0) f.ok = false;
+      f.vmin = std::min(f.vmin, std::abs(t.val));
+      ++f.size[t.has_int ? 1 : 0];
+    } else {
+      tight_pos_.push_back(k);
+    }
+  }
+  f.npos = static_cast<Index>(tight_pos_.size()) - f.beg;
+  for (int g = 0; g < 2; ++g) {
+    const size_t s0 = tight_pos_.size();
+    for (Index k = beg; k < end; ++k) {
+      if (tight_[k].dist == 0.0 && (tight_[k].has_int != 0) == (g == 1)) tight_pos_.push_back(k);
+    }
+    const size_t keep = std::min<size_t>(kTightTop, tight_pos_.size() - s0);
+    if (by_dual) {  // else every ds is 0: list order
+      std::partial_sort(tight_pos_.begin() + static_cast<std::ptrdiff_t>(s0), tight_pos_.begin() + static_cast<std::ptrdiff_t>(s0 + keep),
+                        tight_pos_.end(), [&](Index a, Index b) {
+                          return tight_[a].ds > tight_[b].ds || (tight_[a].ds == tight_[b].ds && a < b);
+                        });
+    }
+    tight_pos_.resize(s0 + keep);
+    f.top[g] = static_cast<Index>(keep);
+  }
+}
+
+// The walk in aggregate_path takes, in list order, each unused row whose slack s = dist |aj / val| is at most 1e-6
+// (s + 1 when prefer_int and the row has no integer column: band 1, else band 0) when s < sbest - 1e-12, or
+// s <= sbest + 1e-12 and ds > dbest. A band 0 row always replaces a band 1 choice (s <= 1e-6 < 1 - 1e-12) and a
+// band 1 row never replaces a band 0 one, so the choice is the walk over the rows of band 0 if it has any, else
+// over those of band 1. Within band b the rows with dist == 0 have s == b exactly. If no row with dist > 0 of the
+// band has s <= b + 1e-9: the first row with dist == 0 replaces whatever the walk holds (b < s - 1e-12), and from
+// then on the walk holds s == b and takes only such rows with a larger ds: the choice is the first of them with
+// the largest ds. Without rows with dist == 0 in the band, it is the walk over the rows with dist > 0 alone.
+bool MirSeparator::tight_choice(Index j, double aj, bool prefer_int, Index* rbest, double* mbest) const {
+  const MirSeparator& o = *own_;
+  const TightFast& f = o.tight_fast_[j];
+  // |aj / val| finite for every row with dist == 0 (division rounds monotonically): s = 0, never NaN.
+  if (!f.ok || !std::isfinite(aj) || !std::isfinite(std::abs(aj) / f.vmin)) return false;
+  const Index* pos = o.tight_pos_.data() + f.beg;
+  double sp = kInf, dp = -1.0, mp = 0.0;
+  Index rp = -1;
+  bool near[2] = {false, false}, pass0 = false;
+  for (Index q = 0; q < f.npos; ++q) {  // the rows with dist > 0: as the walk, and the walk over them alone
+    const TightRow& t = o.tight_[pos[q]];
+    if (row_used_[t.r]) continue;
+    const double mult = -aj / t.val;
+    double slack = t.dist * std::abs(mult);
+    if (slack > 1e-6) continue;
+    const int b = prefer_int && !t.has_int ? 1 : 0;
+    if (b) slack += 1.0;
+    pass0 = pass0 || b == 0;
+    near[b] = near[b] || slack <= b + 1e-9;
+    if (slack < sp - 1e-12 || (slack <= sp + 1e-12 && t.ds > dp)) sp = slack, rp = t.r, mp = mult, dp = t.ds;
+  }
+  pos += f.npos;
+  Index z[2] = {-1, -1};  // per group: the first unused row of its top
+  for (int g = 0; g < 2; ++g) {
+    for (Index q = 0; q < f.top[g]; ++q) {
+      if (!row_used_[o.tight_[pos[q]].r]) {
+        z[g] = pos[q];
+        break;
+      }
+    }
+    if (z[g] < 0 && f.size[g] > f.top[g]) return false;  // the whole top is in the path
+    pos += f.top[g];
+  }
+  Index zb[2] = {-1, -1};  // per band: its first row with dist == 0 and the largest ds
+  if (prefer_int) {
+    zb[0] = z[1], zb[1] = z[0];
+  } else if (z[0] < 0 || z[1] < 0) {
+    zb[0] = z[0] < 0 ? z[1] : z[0];
+  } else {
+    const double d0 = o.tight_[z[0]].ds, d1 = o.tight_[z[1]].ds;
+    zb[0] = d0 > d1 || (d0 == d1 && z[0] < z[1]) ? z[0] : z[1];
+  }
+  const int b = zb[0] >= 0 || pass0 ? 0 : 1;
+  if (zb[b] < 0) {
+    *rbest = rp, *mbest = mp;
+  } else {
+    if (near[b]) return false;
+    *rbest = o.tight_[zb[b]].r, *mbest = -aj / o.tight_[zb[b]].val;
+  }
+  return true;
 }
 
 bool MirSeparator::seen_insert(std::uint64_t key) {
@@ -2595,25 +2714,29 @@ void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out, 
     // the balance rows of lot sizing / fixed charge paths are taken in order; by dual, mc11 went from
     // 15-23 s to 24-120 s over 3 seeds, exp-1-500-5-5 1 -> 3 s). (TightRow::ds, set in build_tight.)
     const double aj = agg_[jbest];
-    const TightRow* tend = o.tight_.data() + o.tight_end_[jbest];
-    for (const TightRow* t = o.tight_.data() + o.tight_beg_[jbest]; t != tend; ++t) {
-      const Index r = t->r;
-      if (row_used_[r]) continue;
-      // The row must be tight (its logical at a bound).
-      const double mult = -aj / t->val;
-      double slack = t->dist * std::abs(mult);
-      if (slack > 1e-6) continue;
-      if (r >= m0 && !with_cuts) {
-        if (own_ == this && i0 < static_cast<Index>(cut_cand_.size())) cut_cand_[i0] |= sign > 0.0 ? 1 : 2;  // sequential paths only
-        continue;
-      }
-      if (r >= m0 && t->len > cut_len) {
-        path_saw_long_ = true;
-        continue;
-      }
-      if (prefer_int && !t->has_int) slack += 1.0;
-      if (slack < sbest - 1e-12 || (slack <= sbest + 1e-12 && t->ds > dbest_row)) {
-        sbest = slack, rbest = r, mbest = mult, dbest_row = t->ds;
+    // The walk's choice without the walk where tight_choice can tell (the same row and multiplier: T-0619 ran both
+    // over the gate, 15 c-MIR models in four settings and CMS750_4, without a difference).
+    if (!tight_choice(jbest, aj, prefer_int, &rbest, &mbest)) {
+      const TightRow* tend = o.tight_.data() + o.tight_end_[jbest];
+      for (const TightRow* t = o.tight_.data() + o.tight_beg_[jbest]; t != tend; ++t) {
+        const Index r = t->r;
+        if (row_used_[r]) continue;
+        // The row must be tight (its logical at a bound).
+        const double mult = -aj / t->val;
+        double slack = t->dist * std::abs(mult);
+        if (slack > 1e-6) continue;
+        if (r >= m0 && !with_cuts) {
+          if (own_ == this && i0 < static_cast<Index>(cut_cand_.size())) cut_cand_[i0] |= sign > 0.0 ? 1 : 2;  // sequential paths only
+          continue;
+        }
+        if (r >= m0 && t->len > cut_len) {
+          path_saw_long_ = true;
+          continue;
+        }
+        if (prefer_int && !t->has_int) slack += 1.0;
+        if (slack < sbest - 1e-12 || (slack <= sbest + 1e-12 && t->ds > dbest_row)) {
+          sbest = slack, rbest = r, mbest = mult, dbest_row = t->ds;
+        }
       }
     }
     if (rbest < 0) {
@@ -3014,6 +3137,8 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   tight_beg_.assign(n_, -1);
   tight_end_.assign(n_, -1);
   tight_.clear();
+  tight_fast_.resize(n_);  // each entry set when its list is built
+  tight_pos_.clear();
   tight_due_.assign(n_, 0);
   bd_slot_.assign(n_, -1);
   bd_cache_.clear();

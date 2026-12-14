@@ -194,6 +194,10 @@ std::atomic<int> g_farkas_tol_model_override{-1};  // DualSimplex::set_farkas_to
 std::atomic<long long> g_free_tol_rays{0}, g_free_tol_within{0}, g_free_tol_solves{0}, g_free_tol_closed{0};
 std::atomic<int> g_free_tol_override{-1};  // DualSimplex::set_farkas_free_tol
 std::atomic<long long> g_unbounded_checked{0}, g_unbounded_failed{0}, g_unbounded_held{0}, g_unbounded_held_pivots{0};
+// MILP_LP_OPEN_RAY (T-0588): CheckCounts::open_ray_*.
+std::atomic<long long> g_open_ray_solves{0}, g_open_ray_candidates{0}, g_open_ray_tested{0}, g_open_ray_accepted{0},
+    g_open_ray_margin{0}, g_open_ray_refused{0}, g_open_ray_nodes{0};
+std::atomic<int> g_open_ray_override{-1};  // DualSimplex::set_open_ray
 std::atomic<long long> g_unscaled_solves{0}, g_unscaled_iterations{0};
 // The primal clean-ups after the perturbation's removal: their number, their pivots, those whose longest run of
 // zero steps reached 20 / 50 / 200 pivots, and those handed over to primal2_loop (MILP_LP_PRIMAL2=2,
@@ -1917,6 +1921,7 @@ LpStatus DualSimplex::solve(const LpOptions& opt) {
   ray_charged_ = false;
   ray_rechecked_ = false;
   strict_hit_ = false;
+  open_ray_hit_ = false;
   tiny_left_ = farkas_check_enabled() && farkas_strict_enabled() ? kTinyTries : 0;
   free_ptol_ = opt.tol.primal_feas;  // MILP_FARKAS_FREE_TOL: the rows' sides widened by it (side_widen)
   free_refused_ = false;
@@ -1944,6 +1949,8 @@ LpStatus DualSimplex::solve(const LpOptions& opt) {
   if ((st == LpStatus::Optimal || (st == LpStatus::NumericalError && std::string_view(fail_reason_) == kUnverifiedProof)) &&
       range_repair_enabled())
     st = range_repair(opt, st);
+  if (st == LpStatus::Optimal && open_ray_enabled()) [[unlikely]]
+    st = open_ray_check(opt, st);
   if (strict_hit_) [[unlikely]]
     count_strict(st);
   if (free_refused_) [[unlikely]] {  // MILP_FARKAS_FREE_TOL refused a ray that the old rules prove
@@ -1990,6 +1997,16 @@ bool DualSimplex::farkas_tol_verify_enabled() {
 void DualSimplex::set_farkas_tol_verify(int mode) {
   g_farkas_tol_verify_override.store(mode, std::memory_order_relaxed);
 }
+
+bool DualSimplex::open_ray_enabled() {
+  static const bool env = lp_knob("MILP_LP_OPEN_RAY", 1.0) != 0.0;  // on by default since T-0599 (T-0588); 0: off
+  const int o = g_open_ray_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void DualSimplex::set_open_ray(int mode) { g_open_ray_override.store(mode, std::memory_order_relaxed); }
+
+void DualSimplex::count_open_ray_node() { g_open_ray_nodes.fetch_add(1, std::memory_order_relaxed); }
 
 int DualSimplex::farkas_tol_verify_exact_mode() {
   // 0 by default (off, T-0575); 2: also the leaves' band LP; any other value but 0 is 1.
@@ -2140,6 +2157,13 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.unbounded_failed = g_unbounded_failed.load(std::memory_order_relaxed);
   c.unbounded_held = g_unbounded_held.load(std::memory_order_relaxed);
   c.unbounded_held_pivots = g_unbounded_held_pivots.load(std::memory_order_relaxed);
+  c.open_ray_solves = g_open_ray_solves.load(std::memory_order_relaxed);
+  c.open_ray_candidates = g_open_ray_candidates.load(std::memory_order_relaxed);
+  c.open_ray_tested = g_open_ray_tested.load(std::memory_order_relaxed);
+  c.open_ray_accepted = g_open_ray_accepted.load(std::memory_order_relaxed);
+  c.open_ray_margin = g_open_ray_margin.load(std::memory_order_relaxed);
+  c.open_ray_refused = g_open_ray_refused.load(std::memory_order_relaxed);
+  c.open_ray_nodes = g_open_ray_nodes.load(std::memory_order_relaxed);
   c.unscaled_solves = g_unscaled_solves.load(std::memory_order_relaxed);
   c.unscaled_iterations = g_unscaled_iterations.load(std::memory_order_relaxed);
   c.cleanups = g_cleanups.load(std::memory_order_relaxed);
@@ -3016,6 +3040,226 @@ bool DualSimplex::unbounded_verified(const LpOptions& opt) {
   }
   has_ray_ = true;
   return true;
+}
+
+LpStatus DualSimplex::open_ray_check(const LpOptions& opt, LpStatus st) {
+  // The candidates (open_ray_enabled), the best kOpenRayCands by sigma |d_q|. A column is read only while its entries
+  // leave it one: an entry of at least 2 |d_q| / tol puts sigma |d_q| within the tolerance (sigma < 2 / colmax).
+  struct Cand {
+    Index q;
+    double dir, sigma, score;
+  };
+  Cand best[kOpenRayCands];
+  int nb = 0;
+  long long cands = 0;
+  for (Index q = 0; q < n_; ++q) {
+    if (status_[q] == VarStatus::Basic) continue;
+    const double dq = d_[q];
+    if (dq == 0.0 || !std::isfinite(dq)) continue;
+    const double dir = dq < 0.0 ? 1.0 : -1.0;  // the improving direction (minimization)
+    if (dir > 0.0 ? is_finite(ub_[q]) : is_finite(lb_[q])) continue;
+    const double tol = opt.tol.dual_feas * dftol_[q];
+    const double limit = 2.0 * std::abs(dq) / tol;
+    double colmax = 0.0;
+    bool small = true;
+    for (Index e = A_.begin(q); e < A_.end(q) && small; ++e) {
+      const double a = std::abs(A_.value[e]);
+      small = a < limit;
+      colmax = std::max(colmax, a);
+    }
+    // An empty column is the pricing's own case; below 2^-1000 sigma would overflow.
+    if (!small || !(colmax >= 0x1p-1000)) continue;
+    int ex = 0;
+    std::frexp(colmax, &ex);  // colmax in [2^(ex - 1), 2^ex)
+    const double sigma = colmax < 1.0 ? std::ldexp(1.0, 1 - ex) : 1.0;
+    const double score = sigma * std::abs(dq);
+    if (!(score > tol)) continue;
+    ++cands;
+    if (nb < kOpenRayCands) {
+      best[nb++] = {q, dir, sigma, score};
+    } else if (score > best[nb - 1].score) {
+      best[nb - 1] = {q, dir, sigma, score};
+    } else {
+      continue;
+    }
+    for (int k = nb - 1; k > 0 && best[k].score > best[k - 1].score; --k) std::swap(best[k], best[k - 1]);
+  }
+  if (cands == 0) return st;
+  g_open_ray_solves.fetch_add(1, std::memory_order_relaxed);
+  g_open_ray_candidates.fetch_add(cands, std::memory_order_relaxed);
+  g_open_ray_tested.fetch_add(nb, std::memory_order_relaxed);
+  // The point the ray starts from: the verdict's, every basic variable within the primal tolerance of its bounds (the
+  // verdict's own test; the nonbasic ones are at a bound, or at zero when free).
+  bool point = true;
+  for (Index p = 0; p < m_ && point; ++p) {
+    const Index j = basic_[p];
+    const double t = opt.tol.primal_feas * ftol_[j];
+    point = x_[j] >= lb_[j] - t && x_[j] <= ub_[j] + t;  // also false on a NaN
+  }
+  add_work(m_);
+  if (point && lptrace::on()) [[unlikely]]
+    lptrace::line("mark or");
+  const lptrace::Mute mute;  // the ftrans are not the solve's
+  for (int k = 0; k < nb && point; ++k) {
+    bool margin = false;
+    if (open_ray_proven(opt, best[k].q, best[k].dir, best[k].sigma, &margin)) {
+      g_open_ray_accepted.fetch_add(1, std::memory_order_relaxed);
+      if (margin) g_open_ray_margin.fetch_add(1, std::memory_order_relaxed);
+      g_open_ray_refused.fetch_add(k, std::memory_order_relaxed);
+      open_ray_hit_ = true;
+      return LpStatus::Unbounded;
+    }
+  }
+  g_open_ray_refused.fetch_add(nb, std::memory_order_relaxed);
+  return st;
+}
+
+bool DualSimplex::open_ray_proven(const LpOptions& opt, Index q, double dir, double sigma, bool* margin) {
+  // The ray d over [A I] (scaled rows; the row scales are powers of two): d_q = dir sigma, the basic structurals
+  // d_B = -B^-1 (dir sigma a_q + sum_i t_i e_i) by the current factor, every other structural 0; the logicals are
+  // taken as s = -(A d) exactly, not from the solve. Proven, error-free, for that d:
+  //   (1) every structural moves only towards an infinite bound (exact sign tests; an entry of the solve towards a
+  //       finite bound is set to exactly 0 when at most 1e-9 of the largest, else the candidate is refused);
+  //   (2) every row's (A d)_i is exactly 0, or its sign is certain (all products and additions exact, or Dot2 with
+  //       dot2_finish's error bound) and the row's side that way is infinite (the logical moves towards an infinite
+  //       bound);
+  //   (3) c^T d (the logicals have no cost) is certainly below -dual_feas dftol_q: the objective falls by at least the
+  //       dual tolerance per unit of the sigma-scaled column.
+  // Round 0 has no margins (t = 0). A row whose sign is not proven (|(A d)_i| at most 1e-9 of its terms) and whose
+  // logical is nonbasic with one side infinite gets a margin t_i towards that side, so that the computed d moves the
+  // row clearly into its open side: 1e-12 of its terms in round 1, 1e-9 in round 2. Any other failure refuses.
+  constexpr int kRounds = 3;
+  if (static_cast<Index>(ory_col_.dense.size()) != m_) ory_col_.resize(m_);
+  if (static_cast<Index>(ory_d_.size()) != n_) ory_d_.assign(n_, 0.0);
+  if (static_cast<Index>(ory_hi_.size()) != m_) {
+    ory_hi_.assign(m_, 0.0);
+    ory_lo_.assign(m_, 0.0);
+    ory_abs_.assign(m_, 0.0);
+    ory_t_.assign(m_, 0.0);
+    ory_cnt_.assign(m_, 0);
+    ory_inexact_.assign(m_, 0);
+  }
+  const long long F = static_cast<long long>(lu_.factor_nnz()) + lu_.eta_nnz();
+  const long long per = F / std::max<Index>(1, m_) + 1;
+  const double thr = opt.tol.dual_feas * dftol_[q];
+  long long work = 0;
+  bool proven = false;
+  ory_trows_.clear();
+  for (int round = 0; round < kRounds; ++round) {
+    // The right-hand side sigma a_q + dir sum_i t_i e_i (d_B = -dir B^-1 of it).
+    ory_col_.clear();
+    for (const Index i : ory_trows_) {
+      ory_col_.dense[i] = dir * ory_t_[i];
+      ory_col_.nz[ory_col_.count++] = i;
+    }
+    for (Index e = A_.begin(q); e < A_.end(q); ++e) {
+      const Index i = A_.index[e];
+      if (ory_col_.dense[i] == 0.0) ory_col_.nz[ory_col_.count++] = i;
+      ory_col_.dense[i] += sigma * A_.value[e];
+    }
+    lu_.ftran(ory_col_, dens_col_, false);  // no spike kept, the running density left as it is
+    work += std::min(F, kWorkSolve * per * ory_col_.count) + ory_col_.count;
+    // (1) The structurals.
+    const std::vector<double>& alpha = ory_col_.dense;
+    double big = 1.0;
+    for (Index k = 0; k < ory_col_.count; ++k) big = std::max(big, std::abs(alpha[ory_col_.nz[k]]));
+    const double tau = 1e-9 * big;
+    bool ok = true;
+    ory_dnz_.clear();
+    ory_d_[q] = dir * sigma;
+    ory_dnz_.push_back(q);
+    for (Index k = 0; k < ory_col_.count && ok; ++k) {
+      const Index p = ory_col_.nz[k];
+      const Index j = basic_[p];
+      if (j >= n_) continue;  // a logical: -(A d)_i, judged on its row
+      const double dj = -dir * alpha[p];
+      if (dj == 0.0) continue;
+      if (!std::isfinite(dj)) {
+        ok = false;
+      } else if (dj > 0.0 ? is_finite(ub_[j]) : is_finite(lb_[j])) {
+        ok = std::abs(dj) <= tau;  // within tau: exactly 0 in d (the rows judge what that leaves)
+      } else {
+        ory_d_[j] = dj;
+        ory_dnz_.push_back(j);
+      }
+    }
+    // (2) and (3): Dot2 sums of the rows and the objective over the structurals of d.
+    double chi = 0.0, clo = 0.0, cabs = 0.0;
+    ory_rows_.clear();
+    for (size_t k = 0; k < ory_dnz_.size() && ok; ++k) {
+      const Index j = ory_dnz_[k];
+      const double dj = ory_d_[j];
+      exact::dot2_add(chi, clo, cost_[j], dj);
+      const double cp = cost_[j] * dj;
+      cabs += std::abs(cp);
+      for (Index e = A_.begin(j); e < A_.end(j); ++e) {
+        const Index i = A_.index[e];
+        const double a = A_.value[e];
+        if (ory_cnt_[i] == 0) ory_rows_.push_back(i);
+        const double prod = a * dj;
+        const double s = ory_hi_[i] + prod;
+        const double e1 = exact::two_sum_err(ory_hi_[i], prod, s);
+        const double e2 = std::fma(a, dj, -prod);
+        ory_lo_[i] += e1 + e2;
+        ory_hi_[i] = s;
+        ory_abs_[i] += std::abs(prod);
+        ++ory_cnt_[i];
+        // Rounded: an addition or the product (from 2^-960 on, the product's error is a double, so fma gives it).
+        if (e1 != 0.0 || e2 != 0.0 || !(std::abs(prod) >= 0x1p-960)) ory_inexact_[i] = 1;
+        // A scaled entry below the normal range may have lost bits in the row's scaling: not the model's row.
+        if (!(std::abs(a) >= std::numeric_limits<double>::min())) ok = false;
+      }
+      work += A_.end(j) - A_.begin(j);
+    }
+    double rh = 0.0, rl = 0.0;  // -c^T d = rh + rl within ce / 2
+    const double ce = exact::dot2_finish(0.0, chi, clo, cabs, static_cast<double>(ory_dnz_.size()), rh, rl);
+    ok = ok && rh - ce > thr;
+    bool again = false;
+    for (const Index i : ory_rows_) {
+      if (ok) {
+        const bool down = !is_finite(lb_[n_ + i]);  // (A d)_i > 0 allowed (the logical decreases)
+        const bool up = !is_finite(ub_[n_ + i]);    // (A d)_i < 0 allowed
+        int sign = 2;  // of (A d)_i; 2: not certain
+        if (!ory_inexact_[i]) {
+          sign = ory_hi_[i] > 0.0 ? 1 : ory_hi_[i] < 0.0 ? -1 : 0;  // exact: hi is the sum, lo is 0
+        } else {
+          double r_hi = 0.0, r_lo = 0.0;  // -(A d)_i
+          const double e = exact::dot2_finish(0.0, ory_hi_[i], ory_lo_[i], ory_abs_[i], ory_cnt_[i], r_hi, r_lo);
+          sign = r_hi + e < 0.0 ? 1 : r_hi - e > 0.0 ? -1 : 2;
+        }
+        if (!(sign == 0 || (down && up) || (sign > 0 && down) || (sign < 0 && up))) {
+          // A margin: the logical nonbasic, one side infinite, the row's sum within 1e-9 of its terms.
+          if (round + 1 < kRounds && status_[n_ + i] != VarStatus::Basic && (down || up) &&
+              std::abs(ory_hi_[i]) <= 1e-9 * ory_abs_[i]) {
+            const double old = std::abs(ory_t_[i]);
+            const double mag = std::max({(round == 0 ? 1e-12 : 1e-9) * ory_abs_[i], 1e3 * old, 4.0 * std::abs(ory_hi_[i])});
+            if (old == 0.0) ory_trows_.push_back(i);
+            ory_t_[i] = up ? mag : -mag;  // d of the logical: towards its infinite side
+            again = true;
+          } else {
+            ok = false;
+          }
+        }
+      }
+      ory_hi_[i] = ory_lo_[i] = ory_abs_[i] = 0.0;
+      ory_cnt_[i] = 0;
+      ory_inexact_[i] = 0;
+    }
+    work += 2 * static_cast<long long>(ory_rows_.size());
+    proven = ok && !again;
+    if (proven) {
+      *margin = round > 0;
+      ray_.assign(n_, 0.0);
+      for (const Index j : ory_dnz_) ray_[j] = ory_d_[j];
+      has_ray_ = true;
+    }
+    for (const Index j : ory_dnz_) ory_d_[j] = 0.0;
+    if (!ok || proven) break;
+  }
+  for (const Index i : ory_trows_) ory_t_[i] = 0.0;
+  ory_trows_.clear();
+  add_work(work);
+  return proven;
 }
 
 bool DualSimplex::unb_held_now(Index q, double dir) {
@@ -5965,13 +6209,13 @@ bool DualSimplex::logical_range_enabled() {
 void DualSimplex::set_logical_range(int mode) { g_logical_override.store(mode, std::memory_order_relaxed); }
 
 bool DualSimplex::ratio_range_enabled() {
-  static const bool env = lp_knob("MILP_LP_RATIO_RANGE", 1.0) != 0.0;  // on by default since T-0550 (T-0435)
+  static const bool env = lp_knob("MILP_LP_RATIO_RANGE", 2.0) != 0.0;  // on by default since T-0550 (T-0435)
   const int o = g_ratio_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o != 0;
 }
 
 bool DualSimplex::ratio_range_logicals() {
-  static const bool env = lp_knob("MILP_LP_RATIO_RANGE", 1.0) >= 2.0;  // T-0568: =2, off (the default is 1)
+  static const bool env = lp_knob("MILP_LP_RATIO_RANGE", 2.0) >= 2.0;  // T-0568: =2, the default since T-0586
   const int o = g_ratio_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o >= 2;
 }

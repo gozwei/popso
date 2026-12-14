@@ -4,6 +4,8 @@
 // and the re-solved point is taken instead. Otherwise (a larger loss, a re-solved point still below the bound, the
 // integers infeasible) the bound is as much in doubt as the point, which is taken as before, or its re-solved point.
 // No point is refused.
+// On by default since T-0574 (MILP_INC_BELOW_BOUND=0 switches it off): the tests read the default with the variable
+// unset (kDefault), the old behaviour with "0".
 
 #include <algorithm>
 #include <cmath>
@@ -16,12 +18,16 @@
 #include "milp/io/mps_reader.hpp"
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/mip_problem.hpp"
+#include "milp/search/propagation.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
 
 namespace {
+
+// The switch's value in a ScopedEnv: unset, so the default (on) acts as the program ships.
+constexpr const char* kDefault = nullptr;
 
 // tight_row 2240003 #2802 (T-0398; T-0358's tests/data/regression/t0358_tight_row2802.mps). The optimum: aj1 = ay1 =
 // 0, az1 = 108995712.40853065 (link1), av1 = 0 (r0), objective -0.108995712409. Row r0 has a right-hand side of 1.09e8
@@ -91,7 +97,7 @@ TEST(inc_below_bound_late_point_does_not_lower_the_bound) {
                               {"g0t4", 4, true, false},  {"g0det1", 1, true, true}, {"det1", 1, false, true},
                               {"det4", 4, false, true}};
   milp_test::ScopedEnv exact_cuts("MILP_CUT_ROWTOL", "0");
-  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", "1");
+  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", kDefault);
   for (const Setting& s : settings) {
     SolverParams p;
     p.verbosity = 0;
@@ -126,16 +132,28 @@ std::string regression_file(const char* name) { return std::string(MILP_SOURCE_D
 // the answer is the root's point, -2.200828921e-6 / -2.200828921e-6. (Under MILP_LMIP=0, read once per process and
 // so not checked here, deterministic mode met feasibility jump's walk along s2's band, some 600 points with the same
 // integers down to -0.000558: one re-solve, its verdict reused; checked from the CLI.)
+// Since MILP_PROP_ROBUST (T-0490, the default) propagation takes the search another way and node 2's point no longer
+// comes (-2.2e-6 without the switch too); the test runs each setting with propagation's old sums as well
+// (set_prop_robust(0)), where the band point comes and only the switch keeps it from the answer (T-0574: without it
+// -0.00558 in all four settings).
 TEST(inc_below_bound_node_lp_point_does_not_lower_the_bound) {
   const Model m = read_mps(regression_file("t0399_slack_case3871.mps"));
-  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", "1");
+  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", kDefault);
+  struct PropRobust {
+    explicit PropRobust(int mode) { set_prop_robust(mode); }
+    ~PropRobust() { set_prop_robust(-1); }
+  };
   struct Setting {
     const char* name;
     int threads;
     bool det;
+    int prop_robust;
   };
-  const Setting settings[] = {{"t1", 1, false}, {"t4", 4, false}, {"det1", 1, true}, {"det4", 4, true}};
+  const Setting settings[] = {{"t1", 1, false, -1}, {"t4", 4, false, -1}, {"det1", 1, true, -1},
+                              {"det4", 4, true, -1}, {"t1 prop0", 1, false, 0}, {"t4 prop0", 4, false, 0},
+                              {"det1 prop0", 1, true, 0}, {"det4 prop0", 4, true, 0}};
   for (const Setting& s : settings) {
+    PropRobust prop(s.prop_robust);
     SolverParams p;
     p.verbosity = 0;
     p.presolve = false;
@@ -166,7 +184,7 @@ TEST(inc_below_bound_start_point_checked_when_the_bound_comes) {
   REQUIRE(MipProblem::from_model(m, &q));
   // y2 y1 b1 w2 w1 i: row s2 (0.161 y2 - 244.7 b1 + w2 + 0.0155 i <= 0) off by 1e-6; objective -0.005582031141.
   const std::vector<double> band = {0.0, 486079.3123319613, 0.0, 1e-6, 0.0, 0.0};
-  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", "1");
+  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", kDefault);
   struct Setting {
     const char* name;
     int threads;
@@ -195,6 +213,46 @@ TEST(inc_below_bound_start_point_checked_when_the_bound_comes) {
   }
 }
 
+// The same start under a solution limit of 3 (T-0399's review): the start is one solution, and its re-solved point,
+// offered again after the drop, is not a new one; the root's LP point -2.2e-6 is the second, and the search ends
+// OPTIMAL. Counted again, the re-solved point made the root's the third: INTERRUPTED in every setting (T-0574).
+TEST(inc_below_bound_dropped_start_counts_once) {
+  const Model m = read_mps(regression_file("t0399_slack_case3871.mps"));
+  MipProblem q;
+  REQUIRE(MipProblem::from_model(m, &q));
+  const std::vector<double> band = {0.0, 486079.3123319613, 0.0, 1e-6, 0.0, 0.0};
+  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", kDefault);
+  struct Setting {
+    const char* name;
+    int threads;
+    bool det;
+  };
+  const Setting settings[] = {{"t1", 1, false}, {"t4", 4, false}, {"det1", 1, true}, {"det4", 4, true}};
+  for (const Setting& s : settings) {
+    for (int run = 0; run < 3; ++run) {
+      SolverParams p;
+      p.verbosity = 0;
+      p.threads = s.threads;
+      p.deterministic = s.det;
+      p.time_limit = 30.0;
+      p.mem_limit_mb = 2000;
+      SearchOptions opts;
+      opts.check_resident = false;
+      opts.start = band;
+      opts.solution_limit = 3;
+      Logger log(0);
+      Timer timer;
+      const MipResult r = branch_and_bound(q, p, log, timer, opts);
+      const bool ok = r.status == Status::Optimal && r.has_solution && r.objective >= -2.3e-6 &&
+                      r.objective <= 1e-9 && r.bound <= r.objective + 1e-12;
+      if (!CHECK(ok)) {
+        std::fprintf(stderr, "  %s run %d: %s, objective %.12g, bound %.12g\n", s.name, run, to_string(r.status),
+                     r.objective, r.bound);
+      }
+    }
+  }
+}
+
 // The band point given to solve() as the user's start (T-0419). solve() answers with a start better than the search's
 // answer, so without the switch the run ends at the start, -0.005582031141 / -0.005582031141. With it the start,
 // below the search's bound, is re-solved to 0: the search's answer and bound stand.
@@ -210,7 +268,7 @@ TEST(inc_below_bound_user_start) {
   for (const Setting& s : settings) {
     for (const bool presolve : {false, true}) {
       for (const bool on : {false, true}) {
-        milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", on ? "1" : "0");
+        milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", on ? kDefault : "0");
         SolverParams p;
         p.verbosity = 0;
         p.presolve = presolve;
@@ -255,8 +313,8 @@ TEST(inc_below_bound_point_holds) {
     double bound;
     bool holds, moved;
   };
-  const Case cases[] = {{"1", -2.2e-6, false, false}, {"1", 1.0, true, true}, {"1", -1.0, true, false},
-                        {"1", -kInf, true, false},    {"0", -2.2e-6, true, false}};
+  const Case cases[] = {{kDefault, -2.2e-6, false, false}, {kDefault, 1.0, true, true}, {kDefault, -1.0, true, false},
+                        {kDefault, -kInf, true, false},    {"1", -2.2e-6, false, false}, {"0", -2.2e-6, true, false}};
   for (const Case& c : cases) {
     milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", c.env);
     std::vector<double> x = band;
@@ -266,7 +324,8 @@ TEST(inc_below_bound_point_holds) {
     const bool ok = holds == c.holds && (c.moved ? x != band && std::abs(obj) <= 1e-5 && std::abs(q.objective(x) - obj) <= 1e-9
                                                  : x == band && obj == given);
     if (!CHECK(ok)) {
-      std::fprintf(stderr, "  switch %s, bound %g: holds %d, objective %.12g\n", c.env, c.bound, holds, obj);
+      std::fprintf(stderr, "  switch %s, bound %g: holds %d, objective %.12g\n", c.env ? c.env : "unset", c.bound,
+                   holds, obj);
     }
   }
 }
@@ -280,7 +339,7 @@ TEST(inc_below_bound_keeps_the_incumbent_that_raised_the_bound) {
   MipProblem q;
   REQUIRE(MipProblem::from_model(m, &q));
   const double opt = -2.003404452;
-  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", "1");
+  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", kDefault);
   struct Setting {
     const char* name;
     int threads;
@@ -321,7 +380,7 @@ TEST(inc_below_bound_keeps_the_incumbent_that_raised_the_bound) {
 // Deterministic mode only: in opportunistic mode the root closes on the wrong bound at once and LMIP's point arrives
 // only if its thread reports before the search stops it (1 of 11 runs of these tests did not; the switch off as well).
 TEST(inc_below_bound_keeps_a_point_below_a_wrong_bound) {
-  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", "1");
+  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", kDefault);
   struct Case {
     const char* file;
     double opt;
@@ -378,7 +437,7 @@ TEST(inc_below_bound_answers_as_well_as_without_it) {
         off = solve(m, p);
       }
       {
-        milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", "1");
+        milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", kDefault);
         on = solve(m, p);
       }
       CHECK(off.status == Status::Optimal);
@@ -391,6 +450,46 @@ TEST(inc_below_bound_answers_as_well_as_without_it) {
       if (!CHECK(on.objective <= off.objective + tol && on.bound <= on.objective + tol)) {
         std::fprintf(stderr, "  %s%s: objective %.12g, bound %.12g, without the switch %.12g\n", file,
                      gap0 ? " gap 0" : "", on.objective, on.bound, off.objective);
+      }
+    }
+  }
+}
+
+// Presolve fuzz covering 5220003 #3709, the presolved model alone (T-0541): sparsify's r1 - 16 r2, divided by 32
+// (MILP_SPARSIFY_TOL: the row has a continuous column, c5), leaves a row on which LMIP's walk lowers c5 1e-6 at a
+// time within its own row tolerance (1e-7, 3.125e-8 a step): 16 -> 15.999997, 3e-6 below the root's bound 16, and
+// the search took that point as the answer and the bound (default mode, 1 and 4 threads, gap 0: 20 of 20 runs on
+// the Mac; deterministic mode answers 16, polished at the end, with the bound 15.999997). With the switch the point
+// is re-solved over its integers to 16 and that is taken, the bound 16. Whether LMIP's point comes before the search
+// stops is a matter of time in default mode, so the test asks for the right answer in every setting and does not
+// check the switch off (T-0574: every run of it fails without the switch).
+TEST(inc_below_bound_lmip_walk_below_the_root_bound) {
+  const Model m = read_mps(regression_file("t0574_covering_case3709_reduced.mps"));
+  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", kDefault);
+  struct Setting {
+    const char* name;
+    int threads;
+    bool det;
+  };
+  const Setting settings[] = {{"t1", 1, false}, {"t4", 4, false}, {"det1", 1, true}, {"det4", 4, true}};
+  for (const Setting& s : settings) {
+    for (int run = 0; run < 3; ++run) {
+      SolverParams p;
+      p.verbosity = 0;
+      p.presolve = false;
+      p.threads = s.threads;
+      p.deterministic = s.det;
+      p.mip_rel_gap = 0.0, p.mip_abs_gap = 1e-9;
+      p.time_limit = 10.0;
+      p.mem_limit_mb = 500;
+      const SolveResult r = solve(m, p);
+      if (!CHECK(r.status == Status::Optimal && r.has_solution)) {
+        std::fprintf(stderr, "  %s run %d: %s\n", s.name, run, to_string(r.status));
+        continue;
+      }
+      if (!CHECK(std::abs(r.objective - 16.0) <= 1e-7 && r.bound >= 16.0 - 1e-7 && r.bound <= r.objective + 1e-12)) {
+        std::fprintf(stderr, "  %s run %d: objective %.12g, bound %.12g (optimum 16)\n", s.name, run, r.objective,
+                     r.bound);
       }
     }
   }

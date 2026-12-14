@@ -77,6 +77,9 @@ struct PresolveOptions {
   // An exact integer relation (every other column integer with finite bounds, a_ik / a_ij and b_i / a_ij integers in
   // the doubles, magnitudes below 2^53) is accepted at any factor: it carries no miss, x_j is then an implied integer
   // substituted by integer arithmetic. private/analysis/t0276-agg-bound.md has the derivation and the cases.
+  // Nested presolves (sub-MIPs) switch agg_pivot off (sub_mip_presolve_options), so this acts in the top presolve and
+  // a restart's only. T-0556's flip to on failed its timed bar (drayage-25-23, whose bound acts in a restart's
+  // presolve: 1.20 over 12 seeds, 120 s, 4 threads).
   bool agg_pivot_bound = false;
   // An aggregation that keeps a continuous column x_k widens the bounds it carries over from x_j, (b - a_j bound_j) /
   // a_k, by their rounding: 4 ulp of (|b| + |a_j| max |bound_j|) / |a_k| (finite bounds only; PresolveWork::aggregate;
@@ -88,6 +91,27 @@ struct PresolveOptions {
   // v0.7.1 or earlier; with a product and a difference fused, b - a_j ub_j is the exact residual; T-0536). Not x_j's
   // whole margin: a point at the widened bound would then put x_j beyond its own bound after postsolve.
   bool agg_round = true;
+  // With agg_round, MILP_AGG_ROUND=2 (off; T-0584, T-0581's mode 3): a side is widened by its true rounding only where
+  // that can be shown. The equation must be exact (only steps that record their rounding have touched it, and none
+  // rounded) and x_j's bound must come from a source that cannot lie inward of its exact value (the input, a relaxed
+  // propagation bound, a singleton row's quotient on the outward side, such an aggregation). The translation is then
+  // evaluated error-free: the plain value where that is exact or already outward, else rounded outward by its own
+  // error. Every other side keeps the full widening above. PresolveWork::aggregate has the argument.
+  bool agg_round_exact = false;
+  // Two parallel continuous columns merged into y = x_k + s x_j get y's bounds lb_k + s lb_j / ub_k + s ub_j (the
+  // pairs by the sign of s) widened by their rounding: 4 ulp of (|bound_k| + |s bound_j|) (finite bounds only;
+  // PresolveWork::parallel_cols; MILP_PARCOL_ROUND; T-0545, on by default since T-0602). Where the two terms nearly
+  // cancel, the sum keeps the absolute error of the terms: the product s bound_j rounded (two roundings without a fused
+  // multiply-add) and a bound that a singleton row's quotient left half an ulp inside the exact one. Off
+  // (MILP_PARCOL_ROUND=0, the old behaviour, since v0.5.0): the sum rounded to nearest,
+  // up to an ulp of |s bound_j| tighter than the exact one, which a row y - b <= t with t between the two bounds turns
+  // into b = 1 (the directed search of T-0545 lost the optimum 0 for 9.99 on such models, both with and without the
+  // fused multiply-add). The cost: a point at a widened bound lies up to the widening outside what the original
+  // columns can hold. Postsolve's split (Step::widened) keeps y when the miss is within kSplitTol of a bound and
+  // otherwise puts both columns at their bounds (the miss then in the rows): at 1e11 the widening is 1e-4, and a
+  // search that ends at that bound is re-solved without presolve where the exact bound does not hold the rows. On
+  // 900 models with y pushed to that bound (T-0545's review), re-solves 101 off, 54 on (178 with the plain split).
+  bool parcol_round = true;
   // A cost that an aggregation or substitution cancels to within 1e-14 of its terms becomes 0 (PresolveWork::
   // substitute; T-0134). MILP_PRESOLVE_OFF=cost_cancel keeps the round-off (as before; "all" leaves it on).
   bool cost_cancel = true;
@@ -247,6 +271,25 @@ struct PresolveOptions {
   // new sides and of a tightened coefficient's side counts the product's rounding twice. On, the record is exact, the
   // values stored stay (step_residual). No wrong answer is known from these.
   int side_record = 3;
+  // A substitution stores a row's new side as the double nearest the exact s - f rhs (one rounding, std::fma: the
+  // same on every platform), and moves the side's recorded rounding (elb_ / eub_) by the step from fl(s - fl(f rhs)),
+  // the value whose rounding side_move records (PresolveWork::substitute; MILP_SIDE_NEAREST; T-0603, on since T-0611,
+  // =0 switches it off). The nearest double can be tighter than the exact side by up to half an ulp; the record then
+  // holds that step, and whatever reads the side with its record (singleton_carry, side_exact, fix_side_exact, ...)
+  // reads the exact side. An inequality's side that its record leaves tighter than the exact side by more than 1e-12
+  // of it (f's own rounding times x_j, side_drop) moves out to the exact side, rounded outward, as after a fixing
+  // (widen_fixed_side, with fix_side_exact): substituting az1 out of an equation at 2e9 (f = 1 / -2.2767, not a
+  // double) cancelled 8.8e8 to a side of 259, exact to 5.7e-14 but 2.2e-8 tighter than the row, which av1 (2.0e-5 in
+  // the row, cost -0.061) made 6.6e-5 of the objective: -6.000826348 for -6.00089229212 (scaled_tight_row 2165003
+  // #5191 with MILP_REDUNDANT_ABS=1; T-0611). The count is of the sides stored otherwise than off.
+  // Off (side_record's bit 1, the default until T-0611), the side is fl(s - fl(f rhs)): probing's equivalence put p4 =
+  // -134217772 + 2160 b0 into a row at 6.9e10 with f = -512.86, its side became -871.8657531738281, 5.28e-6 tighter
+  // than the exact -871.8657584580233 (a double), the optimum's only integer point missed it by 1.59e-6, and strong
+  // branching closed the root's last child on a Farkas verdict within tolerance: INFEASIBLE for -117.931211754 at 1
+  // thread on arm64 (scaled_near_parallel 5560003 #11610, from v0.17.1 until T-0611; T-0600). Builds that do not
+  // fuse a product into a sum (gcc, x86_64) store that side off in every version. Off, with side_record's bit 1 off,
+  // arm64 builds store the fused (nearest) side and record the rounding of the other one.
+  bool side_nearest = true;
   // Integer columns whose values are all congruent modulo a divisor g are replaced by x = g x' + r
   // (PresolveWork::int_divisors; MILP_INT_DIV=0 switches it off).
   bool int_divisors = true;
@@ -302,6 +345,21 @@ struct PresolveOptions {
   // INFEASIBLE; T-0205). MILP_DUALBD_ROWEPS=0 restores the old rounding. (Not the opt-in continuous rounding's:
   // its k is a lower bound of the new row, where a smaller allowance tightens instead of loosening.)
   bool dual_bound_row_eps = true;
+  // A dual bound keeps a margin of the activity snapshot's rounding (PresolveWork::dual_bound; MILP_DUALBD_ERR; T-0607,
+  // on by default since T-0602 together with parcol_round; MILP_DUALBD_ERR=0 restores today's margins alone). A row's
+  // error bound is 4 ulp of (the sum of its snapshot's |terms| + |side|) times the row's length,
+  // divided by |a|. A continuous column's bound is moved out by the largest such error of its rows where that exceeds
+  // today's margin 1e-9 (1 + |v|) (an integral value within 1e-9 (1 + |v|) beyond it is taken instead, as today); an
+  // integer column's need is moved out by it before the rounding (ceil(v - 1e-9 + err), or ceil(vi + err) with
+  // dual_bound_row_eps). Where the terms cancel, the double sum keeps their absolute error: genlow c00821 (T-0604) has
+  // others' terms -1.37e11 and +1.37e11 summing to 3.2e-5; arm64 fuses one product into the sum and the snapshot holds
+  // 2.9e-5, 3.5e-6 short in the row and 1.28e-5 in z's units, where the margin is 1e-6. The bound z <= 999.99995537 cut
+  // every point of the optimum 0.99999862864 (z >= 999.9999936), and once parallel_cols had merged the cancelling
+  // columns, probing fixed b = 1: 10.99999886 at default settings in every release since v0.7.1 (arm64; 82 of 2700
+  // directed models without the fused multiply-add, 41 with it). With z integer and the need 1000 + 1.6e-5 the
+  // snapshot gave z <= 1000 for 1001 (T-0607's int1 c00144, arm64: 11.00000034 for 1.00100003473). Off (the old
+  // behaviour, every release since v0.7.1): today's margins alone.
+  bool dual_bound_err = true;
   // A row (or one of its sides) is redundant only when the column bounds keep its activity within
   // min(1e-9 max(1, |side|), 1e-2 feas_tol) of the side (1e-8 by default): the presolved model may relax it by
   // well under the absolute feasibility tolerance of the original problem's check (a cap at feas_tol itself let a
@@ -423,6 +481,12 @@ struct PresolveStats {
   long long parallel_cols = 0;
   long long dominated = 0;
   long long dual_bounds = 0;  // dual bound strengthening
+  // dual_bound_err: dual bounds of continuous columns that the snapshot's rounding changed (the bound made, or none
+  // made, is not today's to the bit); dual_bound_err_int: the same for integer columns. Counted only with the switch
+  // on. None counted: the presolve is the one without the switch (a margin widened or a need moved that leaves the
+  // bound made as it is counts nothing: the binaries' candidates of a set partitioning, T-0607's survey).
+  long long dual_bound_err = 0;
+  long long dual_bound_err_int = 0;
   long long aggregations = 0;
   long long dual_aggregations = 0;  // binaries substituted by their variable upper bound
   long long substitutions = 0;
@@ -458,6 +522,9 @@ struct PresolveStats {
   // side_record: sides stored elsewhere than fused, and records corrected: sparsify's, a substituted coefficient's, a
   // substituted equation's, a tightened coefficient's (all 0 in builds that do not fuse).
   long long record_sides = 0, record_sparsify = 0, record_subst = 0, record_equation = 0, record_coef = 0;
+  // side_nearest: substituted sides stored nearest the exact s - f rhs where that is not fl(s - fl(f rhs)), the side
+  // side_record's bit 1 stores (the same count on every platform).
+  long long record_nearest = 0;
   int group_runs = 0;
   long long int_divisors = 0;  // integer columns rescaled by a divisor
   // keep_magnitude: reductions that crossed the line; columns shifted to a bound; reductions skipped. The input's
@@ -471,8 +538,16 @@ struct PresolveStats {
   // among them), and those with a factor within it that the bound declined.
   long long pivot_bound_above = 0, pivot_bound_exact = 0, pivot_bound_below = 0;
   // agg_round: bounds of a kept continuous column that the widening loosened (the translated bound, unwidened, would
-  // have tightened the column's bound).
+  // have tightened the column's bound). With agg_round_exact: the sides it formed otherwise than the plain translation
+  // (the values differ and one of them moves the bound or crosses the other side; none: agg_round = 0's step).
   long long agg_round = 0;
+  // agg_round_exact: the sides formed otherwise than by agg_round's full widening (as above; none: =1's step), and
+  // how each finite side carried over was formed: the plain value (exact, or rounded outward already), one ulp out,
+  // by the error bound, by the full widening (the equation or the source not shown exact).
+  long long agg_round_vs1 = 0;
+  long long agg_exact_plain = 0, agg_exact_ulp = 0, agg_exact_bound = 0, agg_exact_full = 0;
+  // parcol_round: finite bounds of merged continuous parallel columns that the widening moved (merges made only).
+  long long parcol_round = 0;
   long long implied_primal = 0, implied_dual = 0, implied_int = 0;  // new by rule; flagged in total
   long long implied_far = 0;  // detected but not flagged: distance beyond 1e-9 (implied_int_frac)
   long long implied_row_far = 0;  // flags dropped: their rounding moves a row by more than 1e-9 (implied_int_row_dist)
@@ -495,12 +570,34 @@ class Presolver {
   // Bounds loosened by agg_round (PresolveStats::agg_round) in every presolve of the process so far: the top one, a
   // restart's and the sub-MIPs' (solve() prints its own share; T-0549). Counts only.
   static long long agg_round_total();
+  // The same for PresolveStats::agg_round_vs1 (MILP_AGG_ROUND=2; T-0584): 0 in a solve means it ran =1's program.
+  static long long agg_round_vs1_total();
+  // The presolves of the process so far that ran with MILP_AGG_ROUND=2 (solve() prints its counts whenever its share is
+  // nonzero, so that a zero count is told from a run that never reached the line; T-0584).
+  static long long agg_round_exact_runs();
   // Sparsify combinations not made under sparsify_parallel (PresolveStats::sparsify_parallel) by every presolve of the
   // process so far: the top one, a restart's and the sub-MIPs' (the search prints its own share; T-0552). Counts only.
   static long long sparsify_parallel_total();
+  // Aggregations and substitutions that agg_pivot_bound decided otherwise than the limit agg_pivot_max would have
+  // (PresolveStats::pivot_bound_above + pivot_bound_below) in every presolve of the process so far: the top one, a
+  // restart's and the sub-MIPs' (solve() prints its own share; T-0556). Zero over a solve: the run is the limit's.
+  // Counts only.
+  static long long agg_pivot_bound_total();
   // Probing's evaluations where probe_carry_round acted (PresolveStats::probing_round_acts) in every presolve of the
   // process so far, the sub-MIPs' included (T-0570). Counts only. Zero over a solve: the switch changed nothing in it.
   static long long probe_carry_round_total();
+  // Merges of continuous parallel columns made under parcol_round (Step::widened) in every presolve of the process so
+  // far, the sub-MIPs' included (T-0602): a merge whose bounds did not move counts too, its postsolve split being the
+  // widened one. Counts only. Zero over a solve: the switch changed nothing in it.
+  static long long parcol_round_total();
+  // Substituted sides side_nearest stored otherwise than fl(s - fl(f rhs)) (PresolveStats::record_nearest) in every
+  // presolve of the process so far, the sub-MIPs' included (T-0603). Counts only. Zero over a solve: the switch
+  // changed nothing in it.
+  static long long side_nearest_total();
+  // Dual bounds that dual_bound_err changed (PresolveStats::dual_bound_err + dual_bound_err_int) in every presolve of
+  // the process so far, the sub-MIPs' included (T-0607). Counts only. Zero over a solve: the switch changed nothing
+  // in it.
+  static long long dual_bound_err_total();
   // Original column index of each reduced column.
   const std::vector<Index>& col_map() const { return col_map_; }
 
@@ -519,6 +616,9 @@ class Presolver {
     Index other = -1;
     double olb = -kInf, oub = kInf;
     bool integer = false;
+    // A split whose y bounds parcol_round widened (T-0545): with |coef| < 1, x[col] is kept in [lb, ub] and a y
+    // beyond the exact range moves x[other] past its bound by the miss, not x[col] by the miss / |coef|.
+    bool widened = false;
   };
 
  private:
@@ -534,5 +634,10 @@ class Presolver {
 // s - a b - r, exact, for r the stored value of s - a b: fl(s - fl(a b)), or fused into one rounding, fl(s - a b), as
 // clang on arm64 does within one expression (PresolveOptions::side_record).
 double step_residual(double s, double a, double b, double r);
+
+// The double nearest s - a b, one rounding (std::fma, the same on every platform), for a side whose recorded rounding
+// rec (the exact side less the side) was taken against v = fl(s - fl(a b)): rec moves by v - w to be w's
+// (PresolveOptions::side_nearest; T-0603). w may lie on either side of s - a b, by up to half an ulp.
+double nearest_side(double s, double a, double b, double& rec);
 
 }  // namespace milp

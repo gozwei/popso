@@ -407,7 +407,7 @@ class DualSimplex {
   static bool logical_range_enabled();
   // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
   static void set_logical_range(int mode);
-  // MILP_LP_RATIO_RANGE (T-0435, on by default since T-0550; =0 turns it off): a nonbasic structural whose reduced cost has a certain wrong sign
+  // MILP_LP_RATIO_RANGE (T-0435, on by default since T-0550, =2 since T-0586; =0 turns it off): a nonbasic structural whose reduced cost has a certain wrong sign
   // inside the dual tolerance on an infinite side, with no implied bound there (MILP_LP_IMPLIED_RANGE), is measured
   // by the ratio test of its column at the optimal basis (measure_ratio_ranges: one ftran, the step to the first
   // basic variable's bound) instead of by 1. At most kRatioCols columns per check, the largest reduced costs first,
@@ -425,7 +425,8 @@ class DualSimplex {
   // no implied side that way (its own measure in move_range); a logical's column is its unit column, its row the one
   // that ratio_step_below reads. Used as a structural's step in move_range, and in the safe bound's charge of a row
   // whose side is infinite (y_i within tau: the logical's reduced cost is -y_i), unscaled by 1 / rscale_i there. The
-  // logicals compete with the structurals for the kRatioCols ftrans. 0 and 1: bit for bit as before.
+  // logicals compete with the structurals for the kRatioCols ftrans. The default since T-0586; =1 (the structurals
+  // only, T-0550's default) and =0: bit for bit as before T-0568.
   // T-0565's case (scaled_slack 5640001 #8275, -7.3479 for -7.3748 since v0.11.0 or before): presolved to r0: y1 -
   // 0.204 w1 >= 0, r1: y1 - y2 >= -0.059, y2 in [0.059, 3.7e5] at cost -7.2e-8, y1 >= 0 free of cost. The repair's
   // clean-up ended with r0's logical (lb -inf, ub 0) at its ub with d = +3.6e-8, below the pricing's tolerance:
@@ -745,8 +746,23 @@ class DualSimplex {
   // third failure in a solve returns NumericalError ("unverified unbounded ray"). MILP_UNBOUNDED_CHECK=0: not
   // verified.
   static bool unbounded_check_enabled();
+  // MILP_LP_OPEN_RAY (T-0588, on by default since T-0599; 0: off): an Optimal verdict (after range_repair) is
+  // tested for an improving ray along an open column (open_ray_check). A candidate is a nonbasic structural q whose improving direction has no finite
+  // bound and whose reduced cost, on the column scaled by the power of two sigma that brings its largest entry into
+  // [1, 2), is beyond the dual tolerance (sigma |d_q| > dual_feas dftol_q): the pricing reads the unscaled |d_q|,
+  // which a column of tiny entries keeps within the tolerance (T-0585: scaled_random 5680001 #3723, entries 0.0049,
+  // d_q = 8.5e-8 on an unbounded LP). At most kOpenRayCands candidates per solve, by sigma |d_q|; no candidate, no
+  // work. Each is solved with the current factor (no refactorization, no change to the solver's state) and accepted
+  // only on an error-free proof (open_ray_proven); then the solve returns Unbounded with the ray in primal_ray().
+  static bool open_ray_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_open_ray(int mode);
+  // Statistics only: the search found a node LP below the root Unbounded by the check (CheckCounts::open_ray_nodes).
+  static void count_open_ray_node();
+  // The last solve returned Unbounded by open_ray_check.
+  bool open_ray_hit() const { return open_ray_hit_; }
   // After a solve that returned Unbounded with the check on: the checked direction over the structurals (the
-  // entering variable's entry is +-1). False if the last solve did not end with such a ray.
+  // entering variable's entry is +-1; +-sigma for open_ray_check's). False if the last solve did not end with such a ray.
   bool primal_ray(std::vector<double>& d) const;
   // Tests only: the next k primal ratio tests of an entering variable without a finite range report that no
   // row blocks (a wrong Unbounded, as from a bad factorization). 0 (the default): off.
@@ -782,6 +798,11 @@ class DualSimplex {
     long long unbounded_checked = 0, unbounded_failed = 0;  // primal rays checked, rejected (unbounded_verified)
     // Of the rejected: those with entries counted as zero that hold a row (T-0147), and the pivots on such entries.
     long long unbounded_held = 0, unbounded_held_pivots = 0;
+    // MILP_LP_OPEN_RAY (T-0588): Optimal verdicts with at least one candidate, the candidates, those tested (at most
+    // kOpenRayCands per solve), the rays accepted (the solves turned Unbounded), of those the ones accepted after a
+    // margin round, the candidates refused; the search's node LPs below the root turned Unbounded.
+    long long open_ray_solves = 0, open_ray_candidates = 0, open_ray_tested = 0, open_ray_accepted = 0,
+              open_ray_margin = 0, open_ray_refused = 0, open_ray_nodes = 0;
     long long unscaled_solves = 0, unscaled_iterations = 0;
     long long cleanups = 0, cleanup_iterations = 0, cleanup_run20 = 0, cleanup_run50 = 0, cleanup_run200 = 0, cleanup_handed = 0;
     // All clean-ups (primal_loop or primal2_loop) and their pivots, those that began with at least
@@ -827,16 +848,19 @@ class DualSimplex {
     long long logical_bounds = 0, logical_terms = 0;
     // MILP_LP_RATIO_RANGE: checks (an optimal solve's, a repair's end) with at least one such column, the columns
     // skipped (a row proves the step too short), the columns measured (one ftran each), the checks that stopped at a
-    // cap; the range repairs fired only by the measured steps, and those of them accepted.
+    // cap; the range repairs fired only by the measured steps, and those of them accepted. At =2 (the default since
+    // T-0586) each of these counts the logicals with the structurals (a check with only logicals among its
+    // candidates, a logical skipped or measured, a repair fired by steps that include a logical's); ratio_logical_*
+    // below gives the logicals' share.
     long long ratio_solves = 0, ratio_skipped = 0, ratio_cols = 0, ratio_capped = 0, ratio_fired = 0,
               ratio_repaired = 0;
     // MILP_LP_RATIO_RANGE (T-0503): the optimal repairs' clean-up rounds after a measure on their own optimal basis.
     long long ratio_rounds = 0;
-    // MILP_LP_RATIO_RANGE=2 (T-0568): checks with at least one logical among their candidates, those logicals, the
-    // ones a row proved short (no ftran), the ones measured (one ftran each) and those of them with a step (a basic
-    // variable blocks); the optimal range repairs (past the copy) during which a logical had a step, those of them
-    // accepted, and the range repairs fired only by the logicals' steps; safe_objective calls that gave an LP as
-    // below its objective only by the logicals' steps.
+    // MILP_LP_RATIO_RANGE=2 (T-0568, the default since T-0586; never counted at 0 and 1): checks with at least one
+    // logical among their candidates, those logicals, the ones a row proved short (no ftran), the ones measured (one
+    // ftran each) and those of them with a step (a basic variable blocks); the optimal range repairs (past the copy)
+    // during which a logical had a step, those of them accepted, and the range repairs fired only by the logicals'
+    // steps; safe_objective calls that gave an LP as below its objective only by the logicals' steps.
     long long ratio_logical_checks = 0, ratio_logical_cands = 0, ratio_logical_skipped = 0, ratio_logical_cols = 0,
               ratio_logical_steps = 0, ratio_logical_repairs = 0, ratio_logical_repaired = 0, ratio_logical_fired = 0,
               ratio_logical_below = 0;
@@ -1083,6 +1107,21 @@ class DualSimplex {
   int test_unbounded_ = 0;
   std::vector<double> ray_;  // primal_ray()
   bool has_ray_ = false;
+  // MILP_LP_OPEN_RAY (T-0588): see open_ray_enabled. open_ray_check returns st unless a candidate's ray is proven.
+  static constexpr int kOpenRayCands = 3;
+  LpStatus open_ray_check(const LpOptions& opt, LpStatus st);
+  // Candidate q in direction dir (+-1), its column scaled by sigma (a power of two): true if the ray is proven
+  // (ray_ holds it); *margin: proven after a round with margins on the tight rows.
+  bool open_ray_proven(const LpOptions& opt, Index q, double dir, double sigma, bool* margin);
+  bool open_ray_hit_ = false;
+  HVector ory_col_;                                    // the candidate's column, then B^-1 of it
+  std::vector<double> ory_d_;                          // the ray over the structurals (n_)
+  std::vector<Index> ory_dnz_;                         // its nonzero positions
+  std::vector<double> ory_hi_, ory_lo_, ory_abs_;      // per row: Dot2 of (A d)_i (exact_dot.hpp)
+  std::vector<double> ory_t_;                          // per row: the margin's direction of the row's logical
+  std::vector<int> ory_cnt_;                           // per row: the products
+  std::vector<char> ory_inexact_;                      // per row: a product or an addition was rounded
+  std::vector<Index> ory_rows_, ory_trows_;            // the rows touched; the rows with a margin
   // safe_bound / farkas_bound: the Lagrangian with the LP's costs or with zero costs; strict: safe_strict_'s
   // tests (safe_excess measures without them).
   // MILP_CUT_ROWTOL=128: bound - D rounded down, D (*d_up) bounding from above the exact sum of terms products

@@ -2,6 +2,206 @@
 
 ## Unreleased
 
+## v0.17.5 — 2026-12-14
+
+A release of correctness fixes. It cures three wrong answers at default settings, all found by our own randomized
+tests on generated models (no user reported any of them): on macOS on Apple silicon, a model that has a solution was
+answered INFEASIBLE at 1 thread (new in v0.17.1); after a restart of the search, a worse solution was returned as
+optimal (7 for the optimum 4, with `--gap 0` in deterministic mode and at 4 threads; new in v0.17.1); and an
+unbounded model was answered OPTIMAL in deterministic mode (every release since v0.7.1). It cures an equally old
+fault of presolve: where the terms of a constraint, or the bounds of two merged columns, nearly cancel, rounding
+could cut off the optimum (10.99999886 for 0.99999862864 on macOS on Apple silicon, every release since v0.7.1; 9.99
+for -2.7e-8, since v0.5.0), found by generated models directed at it. It also cures v0.17.3's known issue about the
+simplex method's range repair (-7.3479 for -7.3748 at default settings), and a solution feasible only within the
+tolerance can no longer lower the proven bound below the optimum. The entries below give each with its numbers. One
+change is for speed: the root spends less time on cut rounds and heuristics that have stopped paying. On the MIPLIB
+2017 benchmark set no run of either version answers wrong. Upgrading is recommended.
+
+**Cost.** On the 240 models of the MIPLIB 2017 benchmark set (three seeds, 120 s, 4 threads, a gap of 1e-6, on Linux
+x86-64), the time against v0.17.4 is 0.993 [0.984, 1.003] (90% interval: no significant difference), and 281 of 720
+runs are solved against 284, with no wrong answer: lost are net12 on seed 1, supportcase40 and tbfp-network on seed
+2, and neos-3216931-puriri, neos-4722843-widden, ran14x18-disj-8 and supportcase33 on seed 3; gained glass4 and
+mas74 on seed 1, net12 on seed 2 and neos-1171737 on seed 3. No model is lost on more than one seed, each lost run
+was solved by v0.17.4 at 61 to 104 s of the 120, and on its other seeds each lost model is solved by this release as
+often as by v0.17.4 (net12 more often), so the difference is within chance. Slower by name in those runs: roll3000
+takes 1.47 times as long, nu25-pr12 1.43, graph20-20-1rand 1.30 and tbfp-network 1.26. One run of that set crashed
+(see the known issues). On a set of 63 models of ordinary size (three seeds, 120 s, 4 threads, macOS on Apple
+silicon) the time is 0.993 [0.962, 1.026], with 184 of 189 runs solved against 186 (lost neos-911970 and neos-960392
+on seed 1 and rocI-4-11 on seed 2, gained rocI-4-11 on seed 0), no wrong answer; rocI-4-11's answer is -6020303
+against the reference -6020203 in two runs of this release and one of v0.17.4, within the feasibility tolerance. In
+deterministic runs of the 240 models (2 threads, 600 s, work limit 2e11), 94 are solved against 92 (roll3000 and
+snp-02-004-104 gained, none lost), and none answers wrong. Costs of single changes, measured with each: rocI-4-11,
+which the old setting solved close to the work limit in deterministic mode, is no longer solved there
+(`MILP_SIDE_NEAREST`); mik-250-20-75-4 takes 1.03 times as long over 36 seeds (`MILP_DUALBD_ERR` with
+`MILP_PARCOL_ROUND`); one generated model of the randomized tests that v0.17.4 answers right now ends NUMERIC, and
+is answered right with `MILP_NUMERIC_RESOLVE=1` (`MILP_SIDE_NEAREST`); the root-time change alone, on two seeds of
+the 240 models, took 0.980 times as long and solved 191 runs instead of 193, and on three seeds of 102 models 0.969
+times as long (its entry has the details).
+
+**Known issues**, all on models with very large numbers unless said otherwise:
+- On a constructed model with a constraint side near 2e9, presolve drops a side it should keep (it takes the side
+  as redundant within 1e-9 of its size). The solver notices that the presolved answer misses the model and solves
+  again without presolve: the answer is right, at the cost of a second solve. New in this release on that model
+  (the presolve bounds fix leads presolve onto the old step); `MILP_REDUNDANT_ABS=1` avoids it.
+- One unexplained crash (segmentation fault) in 39 runs of one large model of the MIPLIB 2017 benchmark set
+  (neos-848589) on Linux x86-64 at 4 threads, about 9 s after its root linear program. It was not seen again in the
+  36 runs made to reproduce it (with the address sanitizer and under a debugger among them). It is under
+  investigation.
+- With the Local MIP heuristic off (`MILP_LMIP=0`) and `--no-presolve`, three generated models answer -4 for -9, -2
+  for -6 and -7.8038 for -11.0000005 (since v0.7.1 at least; right at default settings): a node's linear program is
+  closed on a proof of infeasibility that holds only within the tolerance. `MILP_FARKAS_TOL_VERIFY=1` cures the first
+  two, and with `MILP_FARKAS_FREE_TOL=1` the third (both off by default).
+- With `--no-presolve`, a generated model with nearly parallel constraints answers 244.699 for the optimum 249.700
+  (since v0.11.0 at least; right with presolve): the solution's rounded point misses a constraint with terms above
+  3e10 by 2.8e-5, which the rounding allowance for terms of that size accepts.
+- A single-threaded solve can still run to its limit on some models with nearly parallel constraints, through
+  v0.17.2's propagation fix (`MILP_PROP_ROBUST`), as v0.17.3 said.
+- v0.17.1's other known issues stay, as v0.17.3 listed them: a single-threaded solve that runs to its time limit
+  without finding any solution, a model whose optimum meets a constraint only within the tolerance, the cut
+  tolerance's costs (neos-3402294-bobin is still not solved in 120 s at a gap of 1e-6), an answer that misses the
+  optimum by an amount at the tolerance's scale (-0.1383747 for -0.1383594 on one generated model), a right answer
+  whose reported bound is lowered below it (-0.1091026 for -0.1090008, now in deterministic mode only: the default
+  mode reports -0.10902), NUMERIC endings, the LP's range of a variable bounded only by several constraints,
+  nonconvex quadratic models without bounds, and answers that differ between platforms.
+
+**Changes in this release:**
+
+- **Fixed: on macOS on Apple silicon, a generated model with nearly parallel constraints was answered INFEASIBLE at 1
+  thread, although it has a solution** (since v0.17.1; default settings; `MILP_SIDE_NEAREST=0` restores the old
+  behaviour). When presolve substitutes a variable out of a constraint, the constraint's new side is now the number
+  nearest its exact value (one rounding instead of two), and a side that would end up tighter than exact is moved out
+  to the exact value. The model (optimum -117.931211754) is answered right at 1 and 4 threads, deterministic or not,
+  on macOS on Apple silicon and on x86-64; it was right with `--no-presolve`, at 4 threads, and on x86-64 before.
+  This closes the known issue of v0.17.3 and v0.17.4 about it. On the 240 models of the MIPLIB 2017 benchmark set
+  (deterministic runs, 2 threads, a work limit), presolve gives a different model for 9, and a side is stored
+  differently somewhere in the solve (in presolve, or in the presolves of sub-problems and restarts) on 45; 94 models
+  are solved instead of 95, and none answers wrong. The one lost is rocI-4-11, which the old setting solved close to
+  the work limit (at 1.71e11 of 2e11); on six further seeds neither setting solves it and the new one ends with as
+  good a solution or a better one on each, so that loss is within chance. Two models solved by both take another path
+  (istanbul-no-cutoff, roll3000). In the randomized presolve tests (29 tests, 12000 cases on each of four seeds), no
+  case answers wrong that did not before; one generated model that was answered right now gets no answer (NUMERIC: the
+  linear program's numbers are too poor to trust), and is answered right with `MILP_NUMERIC_RESOLVE=1`. Times were
+  not compared.
+
+- **Fixed: after a restart of the search the solution found before it could be dropped for a worse one**
+  (default settings; `MILP_RESTART_KEEP_INC=0` restores the old behaviour). When the root (or the tree) is restarted
+  with a solution in hand, the restarted search is told that solution's value and looks only for better ones; its
+  smaller model need not hold that solution itself, and it could end with a worse one of its own and return it as
+  optimal. The better of the two is now returned. This closes v0.17.4's known issue: a generated model with very
+  large numbers answered 7 for the optimum 4 with `--gap 0` in deterministic mode (at 1 and 4 threads) and with 4
+  threads in the default mode, since v0.17.1; it now answers 4. The search itself is unchanged. On the 240 models of
+  the MIPLIB 2017 benchmark set (deterministic runs, 2 threads, a work limit) the earlier solution is kept on three
+  (neos-4532248-waihi, swath3, uccase12), where the two values differ only in the eleventh digit.
+
+- **Fixed: an unbounded model could be answered OPTIMAL when a variable without a bound on its improving side had
+  only tiny coefficients** (default settings; `MILP_LP_OPEN_RAY=0` restores the old behaviour). This closes the
+  known issue of v0.17.2, v0.17.3 and v0.17.4 about an unbounded generated model. The simplex method reads a reduced
+  cost against the dual tolerance unscaled, so a variable whose entries are about 0.005 kept an improving reduced
+  cost of 8.5e-8 inside the tolerance, and the linear program was called optimal. An optimal solve now looks again at
+  such variables (at most 3, measured on the column scaled to entries near 1), follows each one's direction with the
+  current factorization, and answers UNBOUNDED only when the direction is proven, in exact arithmetic, to keep every
+  constraint and bound and to improve the objective; otherwise the answer stands. The generated model was answered
+  OPTIMAL in deterministic mode and by its linear program alone in every mode (every release since v0.7.1); it is
+  answered UNBOUNDED now, in the default and the deterministic mode, at 1 and 4 threads, with presolve and without,
+  and as a linear program alone. Of 1428 unbounded generated models of the randomized tests, it is the only answer
+  that moves. On the 240 models of the MIPLIB 2017 benchmark set (deterministic runs, 2 threads, a work limit;
+  measured before this release's other changes to the default search, against `MILP_LP_OPEN_RAY=0`), every model
+  that finishes takes the same path (the same nodes and simplex iterations) and none answers wrong: ten variables,
+  all in one model, are looked at again over all 240, and refused.
+
+- **Fixed: presolve could cut off the optimum of a model with continuous variables whose bounds nearly cancel, when
+  it merged two parallel columns** (every release since v0.5.0; default settings; `MILP_PARCOL_ROUND=0` restores the
+  old behaviour). Two continuous columns that differ only by a factor are merged into one, whose bounds are sums such
+  as `lb1 + s lb2`. Where the two terms nearly cancel, the sum rounded to the nearest number could be tighter than the
+  exact one and leave out the optimum: on a model such as `tests/data/regression/t0545_parcol845.mps` the answer was
+  9.99 for the optimum -2.7e-8. The merged bounds are now widened by their rounding, and the solution is split back
+  within both columns' bounds.
+
+- **Fixed: presolve could cut off the optimum when it bounded a variable by a constraint whose terms nearly cancel**
+  (every release since v0.7.1; default settings; `MILP_DUALBD_ERR=0` restores the old behaviour). A bound that
+  presolve derives for a column from the activity of a constraint (dual bound strengthening) now keeps a margin of
+  that activity's rounding error. Where the constraint's terms cancel (terms of 1.4e11 summing to 3e-5), the error
+  exceeded the margin of 1e-6 and the bound cut every optimal point: a generated model was answered 10.99999886 for the
+  optimum 0.99999862864 on macOS on Apple silicon.
+
+  The two changes are measured together. On 6600 generated models of this kind (directed to make the bounds cancel),
+  the default settings lost the optimum on 175 on macOS on Apple silicon and on 372 in a build without fused
+  multiply-adds; they now lose it on none. The cost: on 12 and 21 of those models the answer is now the one
+  `--no-presolve` already gave, a solution that misses a constraint by slightly more than 1e-6 and is accepted under
+  the constraints' rounding allowance, below the optimum (a known issue of the solve without presolve). On the 240
+  models of the MIPLIB 2017 benchmark set (deterministic runs, 2 threads, a work limit), presolve gives a different
+  model for 8 (of the same size), the search takes another path (other node or LP iteration counts) on 11, one of
+  them stopped by the time limit either way, and only the work differs on 6 more; as many models are solved as before
+  (96), and none answers wrong. Six of those 17 are solved. Five of them take as long as before (timed on 12 seeds,
+  120 s, 4 threads: 0.96 to 1.00 times the old time each, and mik-250-20-75-4 1.03 on 36 seeds); the sixth,
+  snp-02-004-104, does not finish within 120 s either way.
+
+- **Fixed: a linear program could stop at a point that is not optimal when a constraint unbounded on one side had a
+  dual value of the wrong sign within the tolerance** (default settings; `MILP_LP_RATIO_RANGE=1` restores the
+  behaviour of v0.17.2 and v0.17.3, `0` the one before v0.17.2's ratio-test fix). This closes v0.17.3's known issue
+  about the simplex method's range repair. Since v0.17.2 the check of an optimal solve measures by the ratio test how
+  far a variable unbounded on one side can still move; a constraint's slack (by how much the constraint is not tight)
+  was still counted as able to move 1. The slacks are now measured too, within the same limit of 16 solves per check.
+  A generated model of the scaled fuzz tests (two constraints after presolve) was answered with -7.3479 for the
+  optimum -7.3748 (every release since v0.7.1 at least; right with `--no-presolve`): a slack whose move lets a
+  variable rise by 7.5e5 at a cost of -7.2e-8 was counted by 1. It is answered right now, at 1 and 4 threads,
+  deterministic or not, with presolve and without, on macOS on Apple silicon and on x86-64. On the 240 models of the
+  MIPLIB 2017 benchmark set (deterministic runs, 2 threads, a work limit), a slack is measured in 12 solves and
+  changes a range repair in one (supportcase42: 94 repairs instead of 33, in the same 466 nodes); the same 94 models
+  are solved, none answers wrong, and each solved model takes the same path as before (the same nodes and simplex
+  iterations) with at most 1.007 times the work (geometric mean 1.0001). A slack that is not measured still counts in
+  the work, so 15 of the runs that stop at the work limit stop a little sooner (at most 0.2% fewer simplex
+  iterations), with the same solution and, on two models, a bound weaker by at most 0.003%. Times were not compared.
+
+- **Fixed: a solution feasible only within the tolerance could lower the proven bound below the optimum and be
+  returned as optimal** (default settings; `MILP_INC_BELOW_BOUND=0` restores the old behaviour). A point from a
+  heuristic, a node's linear program or the user's start that comes in below the bound the search has proven is now
+  solved again over its integer values with a tolerance of 1e-9. If the loss is what its violations of the
+  constraints explain, the re-solved point is taken instead and the bound stands; otherwise the bound is in doubt
+  and the point is kept as before. No point is refused. This closes two of v0.17.3's known issues: the Local MIP
+  heuristic's point that missed a constraint by 1.5e-6 after the root had proved the optimum (22.999994 for 23, in
+  the solve of a generated model's presolved model inside the randomized tests) gives way to the optimum, and the
+  generated model whose reported bound was lowered below its right answer (-0.1091026 for -0.1090008) reports
+  -0.10902 in the default mode (in deterministic mode it stays at -0.10910, the local search's points coming in
+  above the bound proven at the root). A model solved with `--no-presolve` answered 15.999997 for 16 (a
+  local-search point 3e-6 below the bound); it now answers 16. With the propagation of v0.17.1
+  (`MILP_PROP_ROBUST=0`), the generated model that answered -0.0056 for 0 with `--no-presolve` answers -2.2e-6, as
+  it does at default settings since v0.17.2. On the 240 models of the MIPLIB 2017 benchmark set (deterministic runs,
+  2 threads, a work limit), every model that is solved or stops at the work limit takes the same path as before
+  (the same nodes, simplex iterations and work): the same 92 are solved, and none answers wrong.
+
+- **Faster: the root no longer spends time on cut rounds and heuristics that have stopped paying, and a run ends
+  when its search does** (default settings; `MILP_CHEAP_GAP=0 MILP_ROOT_DIVE_REL=0 MILP_ROOT_REPAIR_CAP=0
+  MILP_ROOT_HEUR_RULE=0 MILP_LNS_END_STOP=0` restores the old behaviour, and each part can be switched off alone).
+  Five changes, measured together:
+  - once a solution is known, the cut loop's extra cheap rounds stop when their last 20 rounds closed less than 2%
+    of the gap left (`MILP_CHEAP_GAP=0.02`; this acts mostly in sub-MIPs, which start with a cutoff: on app1-1
+    their rounds closed 0.1 to 3% of the gap per 20 rounds, at about 60 ms a round);
+  - each root dive's iteration budget is at most twice the initial root LP's iterations or 15000, whichever is
+    larger (30000 for the vector-length dive); it was twice the whole root's, cut loop included, which after a long
+    cut loop let the dives run for minutes in deterministic mode (`MILP_ROOT_DIVE_REL=2`,
+    `MILP_ROOT_DIVE_MIN=15000`, `MILP_ROOT_DIVE_VL_MIN=30000`);
+  - the re-solves that check a root heuristic's solution end within that heuristic's own time cap
+    (`MILP_ROOT_REPAIR_CAP=1`; on dano3_5 they took about 16 s against the dives' cap of about 5 s);
+  - with 4 threads or more, the root heuristics run beside the tree instead of before it, unless their solution is
+    likely to lead the search or the tree would gain nothing: no solution yet, a restart within reach, a small gap
+    or a stalled bound (`MILP_ROOT_HEUR_RULE=4`; on n5-3 they took 5.0 s of its 5.7 s root on every seed);
+  - the tree's sub-MIPs and dives stop when the search ends instead of running to their own limits
+    (`MILP_LNS_END_STOP=1`; snp-02-004-104 waited 6 to 15 s for them after its gap had closed, and now takes
+    0.74 of its time).
+
+  The last three act in the default (opportunistic) mode only. Over the 102 models of the screening set (120 s, 4
+  threads) the time is 0.971 times as long on 12 seeds (90% interval 0.954 to 0.988), with 1151 runs solved instead
+  of 1155 (the two models behind most of that, neos-3216931-puriri and supportcase33, solved 39 runs instead of 34
+  on 24 further seeds), and 0.969 (0.941 to 0.998) on three further seeds, with 292 runs solved instead of 287; on
+  the 240 models of the MIPLIB 2017 benchmark set, two seeds, 0.980 (0.967 to 0.992), with 191 runs solved instead
+  of 193: five models lost one run each that the old defaults had solved at 80 to 103 s of the 120 (glass4,
+  rocI-4-11, supportcase33, traininstance6, triptim1) and three gained one. On 12 further seeds of those five models
+  alone the new defaults solve 36 runs against 32 (glass4 2 against 3, the four others as many or more), so that
+  loss is within chance. Measured once more with this release's other changes in place (all but the bound guard,
+  `MILP_INC_BELOW_BOUND`, above), on three further seeds of the 102 models: 0.986 (0.959 to 1.013), with 285 runs
+  solved instead of 286. No answer is wrong in any of these runs.
+
 ## v0.17.4 — 2026-12-13
 
 v0.17.4 is v0.17.3 with a build fix for Windows (MSVC). v0.17.3 was tagged but never published: its source does

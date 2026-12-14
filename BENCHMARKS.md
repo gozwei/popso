@@ -4,10 +4,10 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-13 for popso v0.17.4 (not timed again on the 240 instances; see below): the 240-instance
+_Last updated 2026-12-14 for popso v0.17.5: the 240-instance
 MIPLIB table and plot are v0.15.0's (popso at a
 relative gap of 1e-6, HiGHS and SCIP at 1e-9), with each later release against the one before measured on the
-same set beside them (v0.17.2 against v0.17.1), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
+same set beside them (v0.17.5 against v0.17.4), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
 the quadratic sections name their versions._
 
 ## Setup
@@ -250,6 +250,12 @@ This run (popso v0.15.0) used a second machine:
   That change measured alone (switch off against on, on one build): deterministic at the default gap, 34 of the
   83 models it touches are solved against 32, and over six seeds the 38 of them that some run solves take 0.987
   times as long (90% interval 0.966-1.009), 165 of 186 runs solved against 166.
+  v0.17.5 (correctness fixes and a faster root), over seeds 1, 2 and 3 on a Linux x86-64 server, solved 94, 92 and
+  95 against v0.17.4's 93, 93 and 98 (281 of 720 runs against 284; no model lost on more than one seed, within
+  chance): the same time (0.993, 90% interval 0.984-1.003), no wrong answer. One run (neos-848589, seed 2) crashed;
+  it has not been reproduced (see the changelog's known issues). In deterministic runs of all 240 (2 threads,
+  600 s, work limit 2e11) it solves 94 against v0.17.4's 92 (roll3000 and snp-02-004-104 gained, none lost), with
+  no wrong answer.
 
 ![MIPLIB 2017 benchmark set: instances solved vs. time](docs/miplib_benchmark.svg)
 

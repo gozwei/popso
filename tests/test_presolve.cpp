@@ -1487,8 +1487,13 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // An aggregation's continuous bounds widened by their rounding (T-0537, default since T-0549): MILP_AGG_ROUND=0 / 1
   // sets it in every case; else on where an odd number of bits 4, 128 and 2048 are set (about half the cases, with either setting
   // of agg_pivot, lift_carry, parallel_carry and the steps mixed above).
-  static const int aground_env = [] { const char* v = std::getenv("MILP_AGG_ROUND"); return v ? std::atoi(v) != 0 : -1; }();
+  // Its error-free form (agg_round_exact, MILP_AGG_ROUND=2; T-0584, opt-in): set by MILP_AGG_ROUND too (2 on, 0 / 1
+  // off); else on in the cases with agg_round where an odd number of bits 8, 128 and 8192 are set (about half of them;
+  // not side_nearest's bits below, so that each is drawn without the other).
+  static const int aground_env = [] { const char* v = std::getenv("MILP_AGG_ROUND"); return v ? std::atoi(v) : -1; }();
   opt.agg_round = aground_env >= 0 ? aground_env != 0 : ((it / 4) ^ (it / 128) ^ (it / 2048)) % 2 == 1;
+  opt.agg_round_exact =
+      aground_env >= 0 ? aground_env == 2 : opt.agg_round && ((it / 8) ^ (it / 128) ^ (it / 8192)) % 2 == 1;
   // Probing's continuous bounds allow only the rounding of the row's carry, with probe_carry (T-0522; the default
   // since T-0570): MILP_PROBE_CARRY_ROUND=0 / 1 sets it in every case; else on where an odd number of bits 8, 32 and
   // 4096 are set (about half the cases, with either setting of probe_carry, sparsify_tol, carry_gain, fix_side_exact,
@@ -1496,6 +1501,24 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // RETIRED).
   static const int pround_env = [] { const char* v = std::getenv("MILP_PROBE_CARRY_ROUND"); return v ? std::atoi(v) != 0 : -1; }();
   opt.probe_carry_round = pround_env >= 0 ? pround_env != 0 : ((it / 8) ^ (it / 32) ^ (it / 4096)) % 2 == 1;
+  // Merged parallel continuous columns' bounds widened by their rounding (T-0545, default since T-0602):
+  // MILP_PARCOL_ROUND=0 / 1 sets it in every case; else on where an odd number of bits 2, 256 and 8192 are set (about
+  // half the cases, with either setting of agg_round, probe_carry_round and the steps mixed above; off is the retired
+  // default, tools/fuzz_compare.py's RETIRED).
+  static const int pcround_env = [] { const char* v = std::getenv("MILP_PARCOL_ROUND"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.parcol_round = pcround_env >= 0 ? pcround_env != 0 : ((it / 2) ^ (it / 256) ^ (it / 8192)) % 2 == 1;
+  // A substituted side stored nearest its exact side, the record moved by the step (T-0603; the default since
+  // T-0611): MILP_SIDE_NEAREST=0 / 1 sets it in every case; else on where an odd number of bits 2, 128 and 1024 are
+  // set (about half the cases, with either setting of side_record, side_exact, lift_carry, parcol_round and the steps
+  // mixed above; off is the retired default, tools/fuzz_compare.py's RETIRED).
+  static const int snear_env = [] { const char* v = std::getenv("MILP_SIDE_NEAREST"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.side_nearest = snear_env >= 0 ? snear_env != 0 : ((it / 2) ^ (it / 128) ^ (it / 1024)) % 2 == 1;
+  // A continuous dual bound's margin widened by the activity snapshot's rounding (T-0607, default since T-0602):
+  // MILP_DUALBD_ERR=0 / 1 sets it in every case; else on where an odd number of bits 16, 512 and 4096 are set (about
+  // half the cases, with either setting of dual_bound_row_eps, side_record, parcol_round, side_nearest and the steps
+  // mixed above; off is the retired default, tools/fuzz_compare.py's RETIRED).
+  static const int dberr_env = [] { const char* v = std::getenv("MILP_DUALBD_ERR"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.dual_bound_err = dberr_env >= 0 ? dberr_env != 0 : ((it / 16) ^ (it / 512) ^ (it / 4096)) % 2 == 1;
   return opt;
 }
 
@@ -1524,11 +1547,14 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_PROBE_CARRY", [](PresolveOptions& o) { o.probe_carry = false; }},
     {"MILP_PROBE_CARRY_ROUND", [](PresolveOptions& o) { o.probe_carry_round = false; }},
     {"MILP_DUALBD_ROWEPS", [](PresolveOptions& o) { o.dual_bound_row_eps = false; }},
+    {"MILP_DUALBD_ERR", [](PresolveOptions& o) { o.dual_bound_err = false; }},
     {"MILP_REDUNDANT_ABS", [](PresolveOptions& o) { o.redundant_abs = true; }},
     {"MILP_IMPLIED_ABS", [](PresolveOptions& o) { o.implied_abs = true; }},
     {"MILP_AGG_PIVOT", [](PresolveOptions& o) { o.agg_pivot = false; }},
     {"MILP_AGG_PIVOT", [](PresolveOptions& o) { o.agg_pivot_bound = true; }},
     {"MILP_AGG_ROUND", [](PresolveOptions& o) { o.agg_round = false; }},
+    {"MILP_AGG_ROUND", [](PresolveOptions& o) { o.agg_round = true, o.agg_round_exact = true; }},
+    {"MILP_PARCOL_ROUND", [](PresolveOptions& o) { o.parcol_round = false; }},
     {"MILP_SPARSIFY_TOL", [](PresolveOptions& o) { o.sparsify_tol = false; }},
     {"MILP_SPARSIFY_PARALLEL", [](PresolveOptions& o) { o.sparsify_parallel = false; }},
     {"MILP_SINGLETON_CARRY", [](PresolveOptions& o) { o.singleton_carry = false; }},
@@ -1541,6 +1567,7 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_FIX_SIDE_EXACT", [](PresolveOptions& o) { o.fix_side_exact = false; }},
     {"MILP_PROP_SIDE_CARRY", [](PresolveOptions& o) { o.prop_side_carry = true; }},
     {"MILP_SIDE_RECORD", [](PresolveOptions& o) { o.side_record = 0; }},
+    {"MILP_SIDE_NEAREST", [](PresolveOptions& o) { o.side_nearest = false; }},
     {"MILP_IMPLINT_ROWDIST", [](PresolveOptions& o) { o.implied_int_row_dist = false; }},
     {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 0; }},
     {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 1; }},
@@ -1610,12 +1637,15 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_PROBE_CARRY", probe_carry),
     POPSO_NAMED_FIELD("MILP_PROBE_CARRY_ROUND", probe_carry_round),
     POPSO_NAMED_FIELD("MILP_DUALBD_ROWEPS", dual_bound_row_eps),
+    POPSO_NAMED_FIELD("MILP_DUALBD_ERR", dual_bound_err),
     POPSO_NAMED_FIELD("MILP_REDUNDANT_ABS", redundant_abs),
     POPSO_NAMED_FIELD("MILP_IMPLIED_ABS", implied_abs),
     POPSO_NAMED_FIELD("agg_pivot", agg_pivot),
     POPSO_NAMED_FIELD("agg_pivot_bound", agg_pivot_bound),
     POPSO_NAMED_FIELD("MILP_AGG_PIVOT_MAX", agg_pivot_max),
     POPSO_NAMED_FIELD("MILP_AGG_ROUND", agg_round),
+    POPSO_NAMED_FIELD("agg_round_exact", agg_round_exact),
+    POPSO_NAMED_FIELD("MILP_PARCOL_ROUND", parcol_round),
     POPSO_NAMED_FIELD("MILP_SPARSIFY_TOL", sparsify_tol),
     POPSO_NAMED_FIELD("MILP_SPARSIFY_PARALLEL", sparsify_parallel),
     POPSO_NAMED_FIELD("MILP_SINGLETON_CARRY", singleton_carry),
@@ -1630,6 +1660,7 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_FORCING_LOCKS", forcing_locks),
     POPSO_NAMED_FIELD("MILP_SIDE_RECORD", side_record),
     POPSO_NAMED_FIELD("MILP_PROP_SIDE_CARRY", prop_side_carry),
+    POPSO_NAMED_FIELD("MILP_SIDE_NEAREST", side_nearest),
 };
 #undef POPSO_NAMED_FIELD
 
@@ -8610,15 +8641,24 @@ TEST(presolve_polish_refusal_resolves_without_presolve) {
   // 9.5e-7 beyond, 975 times its rounding; #2802: 1.8e-8, 18 times), and the final polish refuses its exact point
   // (MILP_FINAL_POLISH_EXACT: the optimum may lie between the bound and that point with other integers): OPTIMAL
   // -6.0038697 and -0.1090157, beyond the claimed gap of the exact optima -6.0009453 and -0.1090008. With the switch
-  // the refusal re-solves without presolve, from the polished point, and that gives the exact optima.
+  // the refusal re-solves without presolve, from the polished point, and that gives the exact optima. (#5191's
+  // optimum by SCIP exact is -6.00089229212, its band's -6.00527239365: -6.0009453 is in band.) The test holds
+  // MILP_SIDE_NEAREST off (the default until T-0611): with it on, r0's substituted side is its exact side and the
+  // answer is the optimum (presolve_side_nearest_widens_a_side_its_record_leaves_tight).
+  // #2802's exact optimum is -0.108995712409 (T-0398); -0.1090008147, what the re-solve gives, is in band (r0 missed
+  // by a few ulps of its side of 1.09e8). Since MILP_INC_BELOW_BOUND's flip (T-0574) the presolved search's root
+  // proves -0.108995712409 and LMIP's band points below it are re-solved to that, so the answer is the exact optimum
+  // and no polish is refused: either answer is right (lo .. opt), the -0.1090157 of the refusal is not.
   struct Case {
     const char* file;
-    double opt;
+    double opt, lo;
   };
   const ScaledHelperBudget budget;
   const milp_test::ScopedEnv abs("MILP_REDUNDANT_ABS", "1");
   const milp_test::ScopedEnv on("MILP_POLISH_RESOLVE", "1");
-  for (const Case& c : {Case{"t0358_tight_row5191.mps", -6.00094531253}, Case{"t0358_tight_row2802.mps", -0.109000814737}}) {
+  const milp_test::ScopedEnv nearest("MILP_SIDE_NEAREST", "0");
+  for (const Case& c : {Case{"t0358_tight_row5191.mps", -6.00094531253, -6.00094531253},
+                        Case{"t0358_tight_row2802.mps", -0.108995712409, -0.109000814737}}) {
     const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + c.file);
     SolverParams params = scaled_params();
     params.presolve = true;
@@ -8627,8 +8667,10 @@ TEST(presolve_polish_refusal_resolves_without_presolve) {
       std::fprintf(stderr, "  %s: %s\n", c.file, to_string(r.status));
       continue;
     }
-    if (!CHECK_NEAR(r.objective, c.opt, 1e-6 * std::max(1.0, std::abs(c.opt)))) {
-      std::fprintf(stderr, "  %s; the solve again with its log:\n", c.file);
+    const double tol = 1e-6 * std::max(1.0, std::abs(c.opt));
+    if (!CHECK(r.objective >= c.lo - tol && r.objective <= c.opt + tol)) {
+      std::fprintf(stderr, "  %s: objective %.12g, right in [%.12g, %.12g]; the solve again with its log:\n", c.file,
+                   r.objective, c.lo, c.opt);
       params.verbosity = 1;
       solve(m, params);
     }
@@ -9077,8 +9119,12 @@ TEST(group_prop_bound_within_the_row_tolerance) {
   // That row is the round-off of the substitutions as the arm64 builds compute it; the x86-64 builds of the Linux
   // CI (gcc, gcc -march=x86-64-v3, clang) round them otherwise, do not shave and get -20 without the switch. The
   // off arm is therefore pinned only where it shaves; the previous test pins the rule on every platform.
+  // Presolve alone postsolves the substituted integer columns without rounding them (the full pipeline below rounds,
+  // round_postsolved). With the nearest side (MILP_SIDE_NEAREST, the default since T-0611) the x86-64 builds get the
+  // optimum's point with w1 = 323175 + 2^-25 and x0 = 2^-25 (the round-off of the equations at 9.2e8), objective
+  // -20 - 2^-23; arm64 gets it exactly. Presolve alone is therefore read within tol (still far from -15).
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0373_divisor825.mps");
-  const double opt = -20.0, off_obj = -15.0;
+  const double opt = -20.0, off_obj = -15.0, tol = 1e-6;
   SolverParams params = scaled_params();
   for (const bool on : {false, true}) {
     PresolveOptions po;
@@ -9103,12 +9149,12 @@ TEST(group_prop_bound_within_the_row_tolerance) {
       // Without the switch shaving cuts the optimum off where the round-off gives the row above. This documents the
       // case, not a requirement: a later fix elsewhere in presolve (the round-off of the substitutions at 9.2e8) may
       // drop the check.
-      if (!CHECK_NEAR(b.objective, shaved ? off_obj : opt, 1e-9)) {
+      if (!CHECK_NEAR(b.objective, shaved ? off_obj : opt, tol)) {
         std::fprintf(stderr, "  off: %.12g (%s)\n", b.objective, shaved ? "shaved" : "not shaved");
       }
       continue;
     }
-    if (!CHECK_NEAR(b.objective, opt, 1e-9)) std::fprintf(stderr, "  on: presolve alone %.12g\n", b.objective);
+    if (!CHECK_NEAR(b.objective, opt, tol)) std::fprintf(stderr, "  on: presolve alone %.12g\n", b.objective);
   }
   // The full pipeline, by default (on since T-0456; MILP_GROUP_TOL=0 switches it off).
   const milp_test::ScopedEnv unset("MILP_GROUP_TOL", nullptr);  // the test run's environment may set it
@@ -9460,7 +9506,9 @@ TEST(presolve_propagation_widens_a_side_by_its_rounding) {
   // cut off every feasible point (T-0518). The off arm is the round-off of that substitution as the arm64 builds
   // compute it; other builds may keep the points, so it is pinned there only. Since T-0566 the off arm needs
   // MILP_FARKAS_TOL_MODEL=0 as well: at its default (2) the root LP's ray is within the model's tolerance only, the
-  // re-solve widened by it is optimal and the answer is 0 (arm64, both modes, 1 and 4 threads; T-0521's case).
+  // re-solve widened by it is optimal and the answer is 0 (arm64, both modes, 1 and 4 threads; T-0521's case). The
+  // three arms hold MILP_SIDE_NEAREST off (the default until T-0611); with it on (arm 3, the off arm's settings
+  // otherwise) the substituted side is the nearest to the exact one and the answer is 0 (arm64, T-0611).
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0520_substitution11686.mps");
   auto expected = [](const SolveResult& r, bool on) {
     const bool right = r.status == Status::Optimal && r.has_solution && std::abs(r.objective) <= 1e-6;
@@ -9471,11 +9519,13 @@ TEST(presolve_propagation_widens_a_side_by_its_rounding) {
 #endif
   };
   SolverParams params = scaled_params();
-  for (const int arm : {0, 1, 2}) {  // the switch off with MILP_FARKAS_TOL_MODEL 0, off with it at 2, on
+  for (const int arm : {0, 1, 2, 3}) {  // the switch off with MILP_FARKAS_TOL_MODEL 0, off with it at 2, on; 3: arm 0
     const bool on = arm == 2;
-    DualSimplex::set_farkas_tol_model(arm == 0 ? 0 : 2);
+    const bool nearest = arm == 3;
+    DualSimplex::set_farkas_tol_model(arm == 0 || nearest ? 0 : 2);
     PresolveOptions po;
     po.side_exact = true;  // whatever the default
+    po.side_nearest = nearest;
     po.prop_side_carry = on;
     MipProblem p;
     REQUIRE(MipProblem::from_model(m, &p));
@@ -9485,7 +9535,7 @@ TEST(presolve_propagation_widens_a_side_by_its_rounding) {
       std::fprintf(stderr, "  switch %d: %lld bounds widened\n", on, pre.stats().prop_side_carry);
     }
     const SolveResult b = presolved_solve(m, po, params);
-    if (!CHECK(expected(b, on))) {
+    if (!CHECK(expected(b, on || nearest))) {
       std::fprintf(stderr, "  arm %d: presolve alone %s, %.12g\n", arm, to_string(b.status), b.objective);
     }
     if (b.has_solution) CHECK(scaled_violation(m, b.x) <= 1e-6);
@@ -9493,16 +9543,18 @@ TEST(presolve_propagation_widens_a_side_by_its_rounding) {
   params.presolve = true;
   milp_test::ScopedEnv env;
   env.set("MILP_SIDE_EXACT", "1");
-  for (const int arm : {0, 1, 2}) {
+  for (const int arm : {0, 1, 2, 3}) {
     const bool on = arm == 2;
-    DualSimplex::set_farkas_tol_model(arm == 0 ? 0 : 2);
+    const bool nearest = arm == 3;
+    DualSimplex::set_farkas_tol_model(arm == 0 || nearest ? 0 : 2);
     env.set("MILP_PROP_SIDE_CARRY", on ? "1" : "0");
+    env.set("MILP_SIDE_NEAREST", nearest ? "1" : "0");
     for (const bool deterministic : {false, true}) {
       for (const int threads : {1, 4}) {
         params.deterministic = deterministic;
         params.threads = threads;
         const SolveResult r = solve(m, params);
-        if (!CHECK(expected(r, on))) {
+        if (!CHECK(expected(r, on || nearest))) {
           std::fprintf(stderr, "  arm %d, %d threads, deterministic %d: %s, %.12g\n", arm, threads, deterministic,
                        to_string(r.status), r.objective);
         }
@@ -9588,28 +9640,33 @@ TEST(presolve_aggregation_widens_carried_bounds_by_their_rounding) {
 #endif
   };
   SolverParams params = scaled_params();
-  for (const bool on : {false, true}) {
+  // 2: the widening by its true rounding only (agg_round_exact; T-0584) cures it as well: c0's upper bound is a
+  // singleton row's quotient that may lie inward (kSrcSingletonIn), and keeps the full widening.
+  for (const int mode : {0, 1, 2}) {
+    const bool on = mode != 0;
     PresolveOptions po;
     po.agg_round = on;
+    po.agg_round_exact = mode == 2;
     MipProblem p;
     REQUIRE(MipProblem::from_model(m, &p));
     Presolver pre;
     pre.run(p, po, kQuiet);
     if (!CHECK(on ? pre.stats().agg_round >= 1 : pre.stats().agg_round == 0)) {
-      std::fprintf(stderr, "  switch %d: %lld bounds loosened\n", on, pre.stats().agg_round);
+      std::fprintf(stderr, "  switch %d: %lld bounds loosened\n", mode, pre.stats().agg_round);
     }
+    if (mode == 2) CHECK(pre.stats().agg_exact_full >= 1);
     const SolveResult b = presolved_solve(m, po, params);
     if (!CHECK(expected(b, on))) {
-      std::fprintf(stderr, "  switch %d: presolve alone %s, %.12g\n", on, to_string(b.status), b.objective);
+      std::fprintf(stderr, "  switch %d: presolve alone %s, %.12g\n", mode, to_string(b.status), b.objective);
     }
     if (b.has_solution) CHECK(scaled_violation(m, b.x) <= 1e-6);
   }
   params.presolve = true;
   milp_test::ScopedEnv env;
-  // "0", "1", and nothing set (the default: on since T-0549).
-  for (const char* value : {"0", "1", static_cast<const char*>(nullptr)}) {
+  // "0", "1", "2", and nothing set (the default: on since T-0549).
+  for (const char* value : {"0", "1", "2", static_cast<const char*>(nullptr)}) {
     env.set("MILP_AGG_ROUND", value);
-    const bool on = value == nullptr || value[0] == '1';
+    const bool on = value == nullptr || value[0] != '0';
     for (const bool deterministic : {false, true}) {
       for (const int threads : {1, 4}) {
         params.deterministic = deterministic;
@@ -9627,6 +9684,482 @@ TEST(presolve_aggregation_widens_carried_bounds_by_their_rounding) {
   CHECK(PresolveOptions::from_env().agg_round);
 }
 
+TEST(presolve_aggregation_widens_by_the_true_rounding_only) {
+  // MILP_AGG_ROUND=2 (PresolveOptions::agg_round_exact; T-0584): an aggregation's translated bound is widened by its
+  // true rounding only where the equation is exact and x's bound cannot lie inward of its exact value, else by
+  // agg_round's full widening r. a x + y = b with x eliminated, x <= u from a singleton row s x <= 1 (or its own
+  // bound), y in a second row so that it stays: y's bounds after presolve, by the switch's value.
+  struct Result {
+    double lo = 0.0, hi = 0.0;
+    PresolveStats st;
+  };
+  auto run = [](double a, double b, double xub, double s, int mode) {
+    Builder m;
+    const Index x = m.col(1.0, 0.0, xub);
+    const Index y = m.col(1.0, 0.0, 100.0);
+    const Index z = m.col(-1.0, 0.0, 100.0);
+    if (s != 0.0) m.row(-kInf, 1.0, {{x, s}});
+    m.row(b, b, {{x, a}, {y, 1.0}});
+    m.row(-kInf, 50.0, {{y, 1.0}, {z, 1.0}});
+    PresolveOptions po = only(false, false, false, false, true);
+    po.agg_round = mode != 0;
+    po.agg_round_exact = mode == 2;
+    Presolver pre;
+    Result r;
+    if (!CHECK(pre.run(m.build(), po, kQuiet) == PresolveStatus::Reduced)) return r;
+    CHECK_EQ(reduced_index(pre, x), -1);
+    const Index ry = reduced_index(pre, y);
+    if (!CHECK(ry >= 0)) return r;
+    r.lo = pre.reduced().col_lb[ry];
+    r.hi = pre.reduced().col_ub[ry];
+    r.st = pre.stats();
+    return r;
+  };
+  // An exact translation: 2 x + y = 10, x in [0, 3] (its own bounds): y in [4, 10] exactly, where =1 widens both
+  // sides by r. Both sides formed otherwise than =1, neither otherwise than =0.
+  {
+    const Result r0 = run(2.0, 10.0, 3.0, 0.0, 0), r1 = run(2.0, 10.0, 3.0, 0.0, 1), r2 = run(2.0, 10.0, 3.0, 0.0, 2);
+    CHECK_EQ(r0.lo, 4.0);
+    CHECK_EQ(r0.hi, 10.0);
+    CHECK(r1.lo < 4.0 && r1.hi > 10.0);
+    CHECK_EQ(r2.lo, 4.0);
+    CHECK_EQ(r2.hi, 10.0);
+    CHECK_EQ(r2.st.agg_exact_plain, 2);
+    CHECK_EQ(r2.st.agg_exact_full, 0);
+    CHECK_EQ(r2.st.agg_round, 0);
+    CHECK_EQ(r2.st.agg_round_vs1, 2);
+    CHECK_EQ(r1.st.agg_round_vs1, 0);
+  }
+  // An inward singleton quotient: 3 x <= 1 gives x <= fl(1/3) < 1/3 (its remainder 1 - 3 fl(1/3) > 0), and y >= 1 -
+  // fl(1/3) would lie above the exact 2/3: widened by the full r as under =1. y's upper side (from x >= 0, its own
+  // bound) is exact: 1.
+  {
+    const Result r1 = run(1.0, 1.0, 3.0, 3.0, 1), r2 = run(1.0, 1.0, 3.0, 3.0, 2);
+    CHECK(std::fma(-(1.0 / 3.0), 3.0, 1.0) > 0.0);
+    CHECK_EQ(r2.lo, r1.lo);
+    CHECK(r2.lo < 1.0 - 1.0 / 3.0);
+    CHECK_EQ(r2.hi, 1.0);
+    CHECK(r1.hi > 1.0);
+    CHECK_EQ(r2.st.agg_exact_full, 1);
+    CHECK_EQ(r2.st.agg_exact_plain, 1);
+    CHECK_EQ(r2.st.agg_round_vs1, 1);
+  }
+  // An outward singleton quotient with an inexact numerator: 5 x <= 1 gives x <= fl(0.2) > 0.2, and 1 - fl(0.2) is
+  // not a double: y's lower side moved out by the error bound, below the exact 1 - fl(0.2) (TwoSum: y + fl(0.2) <= 1
+  // exactly), above =1's.
+  {
+    const Result r1 = run(1.0, 1.0, 3.0, 5.0, 1), r2 = run(1.0, 1.0, 3.0, 5.0, 2);
+    const double u = 1.0 / 5.0;
+    CHECK(std::fma(-u, 5.0, 1.0) < 0.0);
+    const double t = r2.lo + u, bp = t - r2.lo, e = (r2.lo - (t - bp)) + (u - bp);  // r2.lo + u = t + e exactly
+    CHECK(t < 1.0 || (t == 1.0 && e <= 0.0));
+    CHECK(r2.lo > r1.lo);
+    CHECK_EQ(r2.st.agg_exact_bound, 1);
+    CHECK_EQ(r2.st.agg_exact_full, 0);
+  }
+  // Steps before the aggregation that keep the equation exact or x's bound outward, each shown exact (without them
+  // CMS750_4 and snp-02-004-104 took the full widening where the program is =0's): every side plain under 2.
+  auto exact_stats = [](Builder& m, PresolveOptions po) {
+    po.agg_round = true;
+    po.agg_round_exact = true;
+    Presolver pre;
+    if (!CHECK(pre.run(m.build(), po, kQuiet) == PresolveStatus::Reduced)) return PresolveStats{};
+    return pre.stats();
+  };
+  // Parallel rows with lambda = -1: 2 x + y >= 10 and -2 x - y >= -10 merge into the exact equation 2 x + y = 10.
+  {
+    Builder m;
+    const Index x = m.col(1.0, 0.0, 3.0), y = m.col(1.0, 0.0, 100.0), z = m.col(-1.0, 0.0, 100.0);
+    m.row(10.0, kInf, {{x, 2.0}, {y, 1.0}});
+    m.row(-10.0, kInf, {{x, -2.0}, {y, -1.0}});
+    m.row(-kInf, 50.0, {{y, 1.0}, {z, 1.0}});
+    const PresolveStats st = exact_stats(m, only(false, false, true, false, true));
+    CHECK_EQ(st.parallel_rows, 1);
+    CHECK_EQ(st.agg_exact_plain, 2);
+    CHECK_EQ(st.agg_exact_full, 0);
+  }
+  // An implied bound computed exactly: x + v <= 3 (v >= 0) gives x <= 3, which relax_up keeps at 3 (an integer, w =
+  // v): not inward of the exact 3 (implied_exact), and the equation's bounds from it are exact too.
+  {
+    Builder m;
+    const Index x = m.col(1.0, 0.0, 10.0), y = m.col(1.0, 0.0, 100.0), z = m.col(-1.0, 0.0, 100.0);
+    const Index v = m.col(-1.0, 0.0, 5.0);
+    m.row(-kInf, 3.0, {{x, 1.0}, {v, 1.0}});
+    m.row(10.0, 10.0, {{x, 2.0}, {y, 1.0}});
+    m.row(-kInf, 50.0, {{y, 1.0}, {z, 1.0}, {v, 1.0}});
+    const PresolveStats st = exact_stats(m, only(true, false, false, false, true));
+    CHECK(st.agg_exact_plain >= 1);
+    CHECK_EQ(st.agg_exact_full, 0);
+  }
+  // A forcing row at the input bounds: w + t <= 0 (w, t >= 0) puts w at 0, its input bound (src_fix), and fixing it
+  // into 2 x + y + w = 10 leaves the equation exact.
+  {
+    Builder m;
+    const Index x = m.col(1.0, 0.0, 3.0), y = m.col(1.0, 0.0, 100.0), z = m.col(-1.0, 0.0, 100.0);
+    const Index w = m.col(-1.0, 0.0, 5.0), t = m.col(-1.0, 0.0, 5.0);
+    m.row(-kInf, 0.0, {{w, 1.0}, {t, 1.0}});
+    m.row(10.0, 10.0, {{x, 2.0}, {y, 1.0}, {w, 1.0}});
+    m.row(-kInf, 50.0, {{y, 1.0}, {z, 1.0}, {t, 1.0}});
+    const PresolveStats st = exact_stats(m, only(true, false, false, false, true));
+    CHECK(st.fixed_cols >= 2);  // w and t
+    CHECK(st.agg_exact_plain >= 1);
+    CHECK_EQ(st.agg_exact_full, 0);
+  }
+  milp_test::ScopedEnv env("MILP_AGG_ROUND", "2");
+  CHECK(PresolveOptions::from_env().agg_round && PresolveOptions::from_env().agg_round_exact);
+  env.set("MILP_AGG_ROUND", "1");
+  CHECK(PresolveOptions::from_env().agg_round && !PresolveOptions::from_env().agg_round_exact);
+  CHECK(!PresolveOptions{}.agg_round_exact);  // off by default
+}
+
+TEST(presolve_parallel_cols_widens_merged_bounds_by_their_rounding) {
+  // Two parallel continuous columns merged into y = x_k + s x_j get y's bounds widened by their rounding
+  // (PresolveOptions::parcol_round, MILP_PARCOL_ROUND; T-0545). A model of T-0545's directed search (exact optimum
+  // -2.70e-8 with b = 0): xk >= 12416132263.827244 and xj <= 211074248485.0631 / 1.7 (a singleton row; the quotient
+  // rounds 5.9e-6 inward) nearly cancel in y = xk - 0.1 xj. y's exact lower bound is 2.44e-7, 1.0e-6 below the side
+  // t = 1.25e-6 of thr (y - b <= t); merged, it is 1.9e-6, b = 1 is forced and the answer is 9.99. Seen with and
+  // without a fused multiply-add (arm64 builds, and arm64 with -ffp-contract=off); the off arm is pinned on arm64
+  // with clang only.
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0545_parcol845.mps");
+  constexpr double kOpt = -2.70211745738e-08, kWrong = 9.989999977;
+  auto expected = [&](const SolveResult& r, bool on) {
+    if (r.status != Status::Optimal || !r.has_solution) return false;
+    const bool right = std::abs(r.objective - kOpt) <= 1e-6;
+    const bool wrong = std::abs(r.objective - kWrong) <= 1e-6;
+#if defined(__aarch64__) && defined(__clang__)
+    return on ? right : wrong;
+#else
+    return right || (!on && wrong);
+#endif
+  };
+  SolverParams params = scaled_params();
+  for (const bool on : {false, true}) {
+    PresolveOptions po;
+    po.parcol_round = on;
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    Presolver pre;
+    pre.run(p, po, kQuiet);
+    if (!CHECK(on ? pre.stats().parcol_round >= 1 : pre.stats().parcol_round == 0)) {
+      std::fprintf(stderr, "  switch %d: %lld bounds widened\n", on, pre.stats().parcol_round);
+    }
+    const SolveResult b = presolved_solve(m, po, params);
+    if (!CHECK(expected(b, on))) {
+      std::fprintf(stderr, "  switch %d: presolve alone %s, %.12g\n", on, to_string(b.status), b.objective);
+    }
+  }
+  params.presolve = true;
+  milp_test::ScopedEnv env;
+  // Nothing set is the default (on since T-0602), then =1 and =0.
+  for (const char* value : {static_cast<const char*>(nullptr), "1", "0"}) {
+    const bool on = value == nullptr || value[0] == '1';
+    env.set("MILP_PARCOL_ROUND", value);
+    const long long merges0 = Presolver::parcol_round_total();
+    for (const bool deterministic : {false, true}) {
+      for (const int threads : {1, 4}) {
+        params.deterministic = deterministic;
+        params.threads = threads;
+        const SolveResult r = solve(m, params);
+        if (!CHECK(expected(r, on))) {
+          std::fprintf(stderr, "  switch %d, %d threads, deterministic %d: %s, %.12g\n", on, threads, deterministic,
+                       to_string(r.status), r.objective);
+        }
+      }
+    }
+    // The whole-solve count (T-0602): every solve's top presolve made the merge under the switch, none without it.
+    const long long merges = Presolver::parcol_round_total() - merges0;
+    if (!CHECK(on ? merges >= 4 : merges == 0)) std::fprintf(stderr, "  switch %d: %lld merges counted\n", on, merges);
+  }
+  CHECK(PresolveOptions{}.parcol_round);  // the default (on since T-0602; MILP_PARCOL_ROUND=0 switches it off)
+  env.set("MILP_PARCOL_ROUND", nullptr);
+  CHECK(PresolveOptions::from_env().parcol_round);
+}
+
+TEST(presolve_parallel_cols_widened_bound_postsolves_within_column_bounds) {
+  // A point at y's widened bound (parcol_round; T-0545's review): y = xk - 0.1 xj at 1.2e11, widened by 4 ulp of
+  // the terms to 1.06e-4 below the exact lower bound. The plain split left xk 2e-5 below its bound (xj at the
+  // split's other end; up to the miss / |s| on xj in other cases), and postsolve's check re-solved without presolve; the split of a widened merge puts each column at its bound
+  // (the miss is beyond kSplitTol) and leaves the 1e-4 in the rows. Model c00098 of the review's directed family.
+  const Model m = read_mps_string(
+      "NAME c00098\nROWS\n N obj\n G thr\n G lock\n L sj\n L low\nCOLUMNS\n"
+      "    xk obj 0.01\n    xk thr -601.1266977709005\n    xk lock -601.1266977709005\n    xk low -601.1266977709005\n"
+      "    xj obj -0.001\n    xj thr 60.11266977709005\n    xj lock 60.11266977709005\n    xj sj 6.134334899643235\n"
+      "    xj low 60.11266977709005\n"
+      "    M1 'MARKER' 'INTORG'\n    b obj 10.0\n    b thr 601.1266977709005\n    M2 'MARKER' 'INTEND'\n"
+      "    z obj 0.001\n    z low -601.1266977709005\n"
+      "RHS\n    rhs thr -0.010134907538900253\n    rhs lock -3005.643623762041\n    rhs sj 7462567901614.917\n"
+      "    rhs low -601126.7069735371\n"
+      "BOUNDS\n LO bnd xk 121652437040.06006\n UP bnd xk 121652447040.06006\n LO bnd xj 1216524369400.6003\n"
+      " LO bnd b 0.0\n UP bnd b 1.0\n LO bnd z 0.0\nENDATA\n");
+  MipProblem p;
+  REQUIRE(MipProblem::from_model(m, &p));
+  PresolveOptions po;
+  po.parcol_round = true;
+  Presolver pre;
+  REQUIRE(pre.run(p, po, kQuiet) == PresolveStatus::Reduced);
+  REQUIRE(pre.stats().parcol_round >= 1);
+  const MipProblem& r = pre.reduced();
+  Index y = -1;
+  for (size_t k = 0; k < pre.col_map().size(); ++k) {
+    if (pre.col_map()[k] == 0) y = static_cast<Index>(k);
+  }
+  REQUIRE(y >= 0);
+  std::vector<double> xr(static_cast<size_t>(r.num_cols()), 0.0);
+  for (Index k = 0; k < r.num_cols(); ++k) {
+    xr[static_cast<size_t>(k)] = std::isfinite(r.col_lb[k]) ? r.col_lb[k] : (std::isfinite(r.col_ub[k]) ? r.col_ub[k] : 0.0);
+  }
+  // y's exact lower bound is 1.53e-5 (xk's and xj's bounds cancel): the widened one lies below it.
+  CHECK(r.col_lb[y] < 0.0);
+  const std::vector<double> x = pre.postsolve(xr);
+  for (const Index j : {0, 1}) {
+    const double lo = p.col_lb[j], up = p.col_ub[j], v = x[static_cast<size_t>(j)];
+    if (!CHECK(v >= lo && v <= up)) std::fprintf(stderr, "  col %d = %.17g outside [%.17g, %.17g]\n", j, v, lo, up);
+  }
+}
+
+TEST(presolve_dual_bound_keeps_the_activity_snapshots_rounding) {
+  // A continuous column's dual bound keeps a margin of the activity snapshot's rounding (PresolveOptions::
+  // dual_bound_err, MILP_DUALBD_ERR; T-0607). genlow c00821 (T-0604): z (cost 0.001) is locked downwards by row low
+  // only, whose other terms -0.276 xk at lb_k = 4.96e11 and 11.50 xj at xj's bound from the singleton row sj cancel
+  // to 3.2187e-5; arm64 fuses one product into the snapshot's sum, which holds 2.8663e-5, and the bound z <=
+  // 999.99995537 (margin 1e-6) is below every point of the optimum 0.99999862864 (z >= 999.9999936). parallel_cols
+  // merges xk and xj, probing then fixes b = 1: 10.99999886. With the switch the margin is the snapshot's error
+  // bound, 1.32e-3. The off arm's loss needs the fused sum: pinned on arm64 with clang only.
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0607_dualbd821.mps");
+  constexpr double kOpt = 0.99999862864, kWrong = 10.99999886, kNeed = 999.9999936;
+  constexpr bool kFused =
+#if defined(__aarch64__) && defined(__clang__)
+      true;
+#else
+      false;
+#endif
+  auto expected = [&](const SolveResult& r, bool on) {
+    if (r.status != Status::Optimal || !r.has_solution) return false;
+    const bool right = std::abs(r.objective - kOpt) <= 1e-6;
+    const bool wrong = std::abs(r.objective - kWrong) <= 1e-6;
+    if (kFused) return on ? right : wrong;
+    return right || (!on && wrong);
+  };
+  SolverParams params = scaled_params();
+  for (const bool parcol : {false, true}) {
+    for (const bool on : {false, true}) {
+      PresolveOptions po;
+      po.dual_bound_err = on;
+      po.parcol_round = parcol;
+      MipProblem p;
+      REQUIRE(MipProblem::from_model(m, &p));
+      Presolver pre;
+      pre.run(p, po, kQuiet);
+      if (!CHECK(pre.stats().dual_bound_err == (on ? 1 : 0))) {
+        std::fprintf(stderr, "  switch %d: %lld continuous dual bounds changed\n", on, pre.stats().dual_bound_err);
+      }
+      // z (column 3) keeps its dual bound in the reduced model: at least the exact need with the switch.
+      double zub = -kInf;
+      for (size_t k = 0; k < pre.col_map().size(); ++k) {
+        if (pre.col_map()[k] == 3) zub = pre.reduced().col_ub[static_cast<Index>(k)];
+      }
+      if (!CHECK(on ? zub >= kNeed : (!kFused || zub < kNeed))) {
+        std::fprintf(stderr, "  switch %d, parcol_round %d: z <= %.17g\n", on, parcol, zub);
+      }
+      const SolveResult b = presolved_solve(m, po, params);
+      // parcol_round alone does not cure it (its merged bounds are not the binding ones; T-0604).
+      if (!CHECK(expected(b, on))) {
+        std::fprintf(stderr, "  switch %d, parcol_round %d: presolve alone %s, %.12g\n", on, parcol,
+                     to_string(b.status), b.objective);
+      }
+    }
+  }
+  params.presolve = true;
+  milp_test::ScopedEnv env;
+  for (const bool on : {false, true}) {
+    env.set("MILP_DUALBD_ERR", on ? "1" : "0");
+    for (const bool deterministic : {false, true}) {
+      for (const int threads : {1, 4}) {
+        params.deterministic = deterministic;
+        params.threads = threads;
+        const SolveResult r = solve(m, params);
+        if (!CHECK(expected(r, on))) {
+          std::fprintf(stderr, "  switch %d, %d threads, deterministic %d: %s, %.12g\n", on, threads, deterministic,
+                       to_string(r.status), r.objective);
+        }
+      }
+    }
+  }
+  // Nothing set is the default (on since T-0602, with parcol_round): right, and counted over the whole solve.
+  env.set("MILP_DUALBD_ERR", nullptr);
+  const long long changed0 = Presolver::dual_bound_err_total();
+  const SolveResult d = solve(m, params);
+  if (!CHECK(expected(d, true))) std::fprintf(stderr, "  nothing set: %s, %.12g\n", to_string(d.status), d.objective);
+  CHECK(Presolver::dual_bound_err_total() > changed0);
+  CHECK(PresolveOptions{}.dual_bound_err);  // the default (on since T-0602; MILP_DUALBD_ERR=0 switches it off)
+  CHECK(PresolveOptions::from_env().dual_bound_err);
+  env.set("MILP_DUALBD_ERR", "0");
+  CHECK(!PresolveOptions::from_env().dual_bound_err);
+}
+
+TEST(presolve_dual_bound_integer_keeps_the_activity_snapshots_rounding) {
+  // The integer branch of dual_bound_err (T-0607): T-0607's int1 c00144, genlow with z integer in [990, 1010] and
+  // the need N = 1000 + 1.6e-5 in row low, whose other terms 145.6 xk at -2.6e11 and 196.3 xj at 1.9e11 cancel. arm64's
+  // snapshot (a product fused into the sum) puts the need at 999.99999844, rounded to z <= 1000: the optimum
+  // 1.00100003473 (b = 0, z = 1001) is cut, and the run ends at 11.00000034 (b = 1). With the switch the need moves out
+  // by the error bound 6.96e-4 before the rounding: z <= 1001. The answer is then 1.000000035, as without presolve: the
+  // point b = 0, z = 1000 is short in row thr by less than the rows' rounding allowance (not this switch's matter).
+  // The off arm's loss needs the fused sum: pinned on arm64 with clang only.
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0607_dualbd_int144.mps");
+  constexpr double kNeed = 1001.0, kLost = 11.00000034;
+  constexpr bool kFused =
+#if defined(__aarch64__) && defined(__clang__)
+      true;
+#else
+      false;
+#endif
+  // b = 0 (objective about 1.001, or 1.000 at the tolerance-feasible z = 1000); lost: b = 1. The search on 4 threads
+  // meets node LPs that fail numerically and may end NUMERIC at the optimum 1.001000035, as it does without presolve
+  // (arm64): kept either way while the point is b = 0.
+  auto kept = [&](const SolveResult& r) {
+    return (r.status == Status::Optimal || r.status == Status::NumericalError) && r.has_solution && r.objective < 2.0;
+  };
+  auto lost = [&](const SolveResult& r) {
+    return r.status == Status::Optimal && r.has_solution && std::abs(r.objective - kLost) <= 1e-6;
+  };
+  SolverParams params = scaled_params();
+  for (const bool parcol : {false, true}) {
+    for (const bool on : {false, true}) {
+      PresolveOptions po;
+      po.dual_bound_err = on;
+      po.parcol_round = parcol;
+      MipProblem p;
+      REQUIRE(MipProblem::from_model(m, &p));
+      Presolver pre;
+      pre.run(p, po, kQuiet);
+      const long long moved = pre.stats().dual_bound_err_int;
+      // Counted where the switch changes the bound made (z <= 1001, not 1000): on arm64's fused sum; elsewhere the
+      // snapshot may round the other way and leave nothing to change.
+      if (!CHECK(pre.stats().dual_bound_err == 0 && (on ? moved == 1 || (!kFused && moved == 0) : moved == 0))) {
+        std::fprintf(stderr, "  switch %d: %lld continuous, %lld integer\n", on, pre.stats().dual_bound_err, moved);
+      }
+      double zub = -kInf;
+      for (size_t k = 0; k < pre.col_map().size(); ++k) {
+        if (pre.col_map()[k] == 3) zub = pre.reduced().col_ub[static_cast<Index>(k)];
+      }
+      if (!CHECK(on ? zub >= kNeed : (!kFused || zub < kNeed))) {
+        std::fprintf(stderr, "  switch %d, parcol_round %d: z <= %.17g\n", on, parcol, zub);
+      }
+      const SolveResult b = presolved_solve(m, po, params);
+      if (!CHECK(on ? kept(b) : kFused ? lost(b) : kept(b) || lost(b))) {
+        std::fprintf(stderr, "  switch %d, parcol_round %d: presolve alone %s, %.12g\n", on, parcol,
+                     to_string(b.status), b.objective);
+      }
+    }
+  }
+  params.presolve = true;
+  milp_test::ScopedEnv env;
+  for (const bool on : {false, true}) {
+    env.set("MILP_DUALBD_ERR", on ? "1" : "0");
+    for (const bool deterministic : {false, true}) {
+      for (const int threads : {1, 4}) {
+        params.deterministic = deterministic;
+        params.threads = threads;
+        const SolveResult r = solve(m, params);
+        if (!CHECK(on ? kept(r) : kFused ? lost(r) : kept(r) || lost(r))) {
+          std::fprintf(stderr, "  switch %d, %d threads, deterministic %d: %s, %.12g\n", on, threads, deterministic,
+                       to_string(r.status), r.objective);
+        }
+      }
+    }
+  }
+}
+
+TEST(presolve_dual_bound_err_counts_the_bounds_it_changes) {
+  // dual_bound_err's counters (T-0607) count a dual bound where the bound made, or none made, is not today's: a
+  // presolve that counts none is the one without the switch. A margin widened or a need moved that leaves the bound
+  // made as it is counts nothing (the first count of d3da01b6 counted these: 55 of the 240 benchmark models, nw04
+  // 324924 times, and not one presolved model changed).
+  // - binary x: the need 1 less the row allowance 1e-15 (a = 1e6) moved out by 1.78e-15 rounds to 2, not 1; ub 1 either
+  //   way, no bound made.
+  // - continuous z: the others' terms 1e12 y1 - 1e12 y2 cancel at their bounds, the need 1 gets the margin 2.66e-3
+  //   (not 2e-9). With ub 1.0005 neither 1 nor 1.00266 tightens it by 1e-3: none made. With ub 10 the bound is
+  //   1.00266, not 1: counted.
+  auto binary = [] {
+    return read_mps_string("NAME dbcount1\n"
+                           "ROWS\n"
+                           " N  OBJ\n"
+                           " G  r\n"
+                           "COLUMNS\n"
+                           "    MARKER  'MARKER'  'INTORG'\n"
+                           "    x  OBJ  1  r  1000000\n"
+                           "    MARKER  'MARKER'  'INTEND'\n"
+                           "    y1  OBJ  1  r  1\n"
+                           "    y2  OBJ  1  r  1\n"
+                           "    y3  OBJ  1  r  1\n"
+                           "RHS\n"
+                           "    RHS  r  1000000\n"
+                           "BOUNDS\n"
+                           " UP BND  x  1\n"
+                           " UP BND  y1  1000000\n"
+                           " UP BND  y2  1000000\n"
+                           " UP BND  y3  1000000\n"
+                           "ENDATA\n");
+  };
+  auto continuous = [](const char* zub) {
+    return read_mps_string(std::string("NAME dbcount2\n"
+                                       "ROWS\n"
+                                       " N  OBJ\n"
+                                       " G  r\n"
+                                       " G  s\n"
+                                       "COLUMNS\n"
+                                       "    z  OBJ  1  r  1\n"
+                                       "    y1  OBJ  1  r  1000000000000\n"
+                                       "    y1  s  1\n"
+                                       "    y2  OBJ  1  r  -1000000000000\n"
+                                       "    y2  s  -1\n"
+                                       "RHS\n"
+                                       "    RHS  r  1  s  0.5\n"
+                                       "BOUNDS\n"
+                                       " UP BND  z  ") +
+                           zub +
+                           "\n"
+                           " LO BND  y1  1\n"
+                           " UP BND  y1  2\n"
+                           " UP BND  y2  1\n"
+                           "ENDATA\n");
+  };
+  struct Case {
+    const char* name;
+    Model m;
+    long long cont, integer;  // counted with the switch
+  };
+  const Case cases[] = {{"binary", binary(), 0, 0},
+                        {"continuous, ub 1.0005", continuous("1.0005"), 0, 0},
+                        {"continuous, ub 10", continuous("10"), 1, 0}};
+  const SolverParams params = scaled_params();
+  for (const Case& c : cases) {
+    long long dual_bounds[2] = {0, 0}, bound_changes[2] = {0, 0};
+    for (const bool on : {false, true}) {
+      PresolveOptions po;
+      po.dual_bound_err = on;
+      MipProblem p;
+      REQUIRE(MipProblem::from_model(c.m, &p));
+      Presolver pre;
+      pre.run(p, po, kQuiet);
+      const PresolveStats& s = pre.stats();
+      if (!CHECK(s.dual_bound_err == (on ? c.cont : 0) && s.dual_bound_err_int == (on ? c.integer : 0))) {
+        std::fprintf(stderr, "  %s, switch %d: %lld continuous, %lld integer\n", c.name, on, s.dual_bound_err,
+                     s.dual_bound_err_int);
+      }
+      dual_bounds[on] = s.dual_bounds;
+      bound_changes[on] = s.bound_changes;
+      const SolveResult r = presolved_solve(c.m, po, params);
+      if (!CHECK(r.status == Status::Optimal && std::abs(r.objective - 1.0) <= 1e-6)) {
+        std::fprintf(stderr, "  %s, switch %d: %s, %.12g\n", c.name, on, to_string(r.status), r.objective);
+      }
+    }
+    // Counted none: the same steps as without the switch. (The counted case makes a dual bound either way, 1.00266
+    // or 1.)
+    CHECK(dual_bounds[0] == dual_bounds[1] && bound_changes[0] == bound_changes[1]);
+  }
+}
+
 TEST(presolve_side_record_is_of_the_side_stored) {
   // The recorded rounding of a side is that of the side stored (PresolveOptions::side_record, MILP_SIDE_RECORD;
   // T-0485). Scaled fuzz substitution 4780003 #9734, default settings, arm64 builds (clang): aggregating column 8 moves
@@ -9640,39 +10173,57 @@ TEST(presolve_side_record_is_of_the_side_stored) {
   const double opt = -11.7500000057, tol = 1e-6 * 11.75;
   SolverParams params = scaled_params();
   // agg_round (T-0537, the default since T-0549) cures it too, with the record's first fix off: the bound carried to
-  // column 6 is widened by its rounding (T-0537's replay).
-  for (const bool agg_round : {false, true}) {
-    for (const int mask : {0, 1, 2, 3}) {
-      PresolveOptions po;
-      po.side_exact = true;
-      po.side_record = mask;
-      po.agg_round = agg_round;
-      const SolveResult b = presolved_solve(m, po, params);
-      const bool on = (mask & 1) || agg_round;
-      const bool right = b.status == Status::Optimal && b.has_solution && std::abs(b.objective - opt) <= tol;
-      if (!CHECK(right || (!on && b.status == Status::Infeasible))) {
-        std::fprintf(stderr, "  mask %d, agg_round %d: presolve alone %s, %.12g\n", mask, agg_round,
-                     to_string(b.status), b.objective);
+  // column 6 is widened by its rounding (T-0537's replay); 2, its true rounding only (agg_round_exact; T-0584), too.
+  // side_nearest (T-0603) stores the side nearest the exact one, on every platform: the stored side and the one whose
+  // rounding is recorded agree whatever the compiler fuses, so it cures the case alone too (mask 0, agg_round off).
+  for (const bool nearest : {false, true}) {
+    for (const int agg_round : {0, 1, 2}) {
+      for (const int mask : {0, 1, 2, 3}) {
+        PresolveOptions po;
+        po.side_exact = true;
+        po.side_record = mask;
+        po.agg_round = agg_round != 0;
+        po.agg_round_exact = agg_round == 2;
+        po.side_nearest = nearest;
+        const SolveResult b = presolved_solve(m, po, params);
+        const bool on = (mask & 1) || agg_round != 0 || nearest;
+        const bool right = b.status == Status::Optimal && b.has_solution && std::abs(b.objective - opt) <= tol;
+        if (!CHECK(right || (!on && b.status == Status::Infeasible))) {
+          std::fprintf(stderr, "  mask %d, agg_round %d, nearest %d: presolve alone %s, %.12g\n", mask, agg_round,
+                       nearest, to_string(b.status), b.objective);
+        }
+        if (right) CHECK(scaled_violation(m, b.x) <= 1e-6);
       }
-      if (right) CHECK(scaled_violation(m, b.x) <= 1e-6);
     }
   }
   params.presolve = true;
-  // The record's mask and side_exact; nullptr: the default.
-  using Setting = std::pair<const char*, const char*>;
-  // {"0", "1"}: the record off, right by agg_round's default (T-0549).
-  for (const auto& [mask, side] : {Setting{nullptr, nullptr}, Setting{nullptr, "1"}, Setting{"1", "1"}, Setting{"3", "1"},
-                                   Setting{"0", "1"}}) {
+  // The record's mask, side_exact, MILP_AGG_ROUND and side_nearest; nullptr: the default.
+  struct Setting {
+    const char* mask;
+    const char* side;
+    const char* agg;
+    const char* nearest;
+  };
+  // {"0", "1"}: the record off, right by agg_round's default (T-0549), and by its true rounding only (2; T-0584).
+  for (const auto& [mask, side, agg, nearest] :
+       {Setting{nullptr, nullptr, nullptr, nullptr}, Setting{nullptr, "1", nullptr, nullptr},
+        Setting{"1", "1", nullptr, nullptr}, Setting{"3", "1", nullptr, nullptr}, Setting{"0", "1", nullptr, nullptr},
+        Setting{"0", "1", "2", nullptr}, Setting{nullptr, nullptr, nullptr, "1"}, Setting{nullptr, "1", nullptr, "1"},
+        Setting{"0", "1", nullptr, "1"}, Setting{"0", "1", "2", "1"}, Setting{nullptr, nullptr, nullptr, "0"}}) {
     milp_test::ScopedEnv env("MILP_SIDE_RECORD", mask);
     env.set("MILP_SIDE_EXACT", side);
+    env.set("MILP_AGG_ROUND", agg);
+    env.set("MILP_SIDE_NEAREST", nearest);
     for (const bool deterministic : {false, true}) {
       for (const int threads : {1, 4}) {
         params.deterministic = deterministic;
         params.threads = threads;
         const SolveResult r = solve(m, params);
         if (CHECK(r.status == Status::Optimal && r.has_solution) && !CHECK_NEAR(r.objective, opt, tol)) {
-          std::fprintf(stderr, "  mask %s, side_exact %s, %d threads, deterministic %d: %.12g\n", mask ? mask : "unset",
-                       side ? side : "unset", threads, deterministic, r.objective);
+          std::fprintf(stderr,
+                       "  mask %s, side_exact %s, agg_round %s, nearest %s, %d threads, deterministic %d: %.12g\n",
+                       mask ? mask : "unset", side ? side : "unset", agg ? agg : "unset",
+                       nearest ? nearest : "unset", threads, deterministic, r.objective);
         }
       }
     }
@@ -9710,6 +10261,135 @@ TEST(presolve_step_residual_exact_for_a_fused_value) {
     }
   }
   CHECK(twosum_wrong > 1000);
+}
+
+TEST(presolve_nearest_side_is_one_rounding_with_its_record) {
+  // nearest_side (side_nearest, T-0603) against integer arithmetic, as step_residual's test: a, b below 2^31, s an
+  // integer, so the exact side x = s - a b is an integer below 2^63 and every value here an integral double. The side
+  // returned is the double nearest x (ties to even), the same on every platform, and the record taken against
+  // fl(s - fl(a b)), x - v, becomes x - w exactly. w lies on either side of x by up to half an ulp: a lower side
+  // tighter than its exact side (w > x) is recorded as such (x - w < 0), so whatever reads the side with its record
+  // reads x; both directions occur here many times.
+  std::mt19937_64 rng(6030001);
+  int differs = 0, above = 0, below = 0;
+  for (int it = 0; it < 30000; ++it) {
+    const double a = static_cast<double>((1LL << 30) + static_cast<long long>(rng() >> 34));
+    const double b = static_cast<double>((1LL << 30) + static_cast<long long>(rng() >> 34)) * (it % 2 ? 1.0 : -1.0);
+    const long long ab = static_cast<long long>(a) * static_cast<long long>(b);
+    const double p = a * b;
+    double s = p;
+    if (it % 5 == 1) s = p + 512.0 * static_cast<double>(static_cast<int>(rng() % 9) - 4);
+    if (it % 5 == 2) s = 0.5 * p;
+    if (it % 5 >= 3) s = std::trunc(std::ldexp(static_cast<double>(static_cast<long long>(rng()) >> 11), static_cast<int>(rng() % 60) - 50));
+    const long long x = static_cast<long long>(s) - ab;
+    const double v = s - p;
+    const long long rec0 = x - static_cast<long long>(v);
+    double rec = static_cast<double>(rec0);
+    REQUIRE(static_cast<long long>(rec) == rec0);
+    const double w = nearest_side(s, a, b, rec);
+    const long long wi = static_cast<long long>(w);
+    // Nearest: no double closer to x on either side (the neighbours of w are integral too, |w| >= 2^53 whenever w
+    // is not x itself).
+    const long long dn = static_cast<long long>(std::nextafter(w, -kInf)), up = static_cast<long long>(std::nextafter(w, kInf));
+    const unsigned long long d = static_cast<unsigned long long>(std::llabs(x - wi));
+    const bool nearest = d <= static_cast<unsigned long long>(std::llabs(x - dn)) &&
+                         d <= static_cast<unsigned long long>(std::llabs(x - up));
+    if (!CHECK(nearest && w == std::fma(-a, b, s) && static_cast<long long>(rec) == x - wi)) {
+      std::fprintf(stderr, "  %.17g - %.17g * %.17g: stored %.17g, record %.17g, exact %lld\n", s, a, b, w, rec, x);
+    }
+    differs += w != v;
+    above += wi > x;
+    below += wi < x;
+  }
+  CHECK(differs > 1000 && above > 1000 && below > 1000);
+  // One by hand, a lower side that nearest rounds inward: a = 2^31 + 1, b = 2^31 + 5, a b = 2^62 + 3 2^32 + 5, whose
+  // double is 5 below; s = fl(a b) + 2^55. fl(s - fl(a b)) = 2^55, 5 above the exact 2^55 - 5; the nearest double is
+  // 2^55 - 4 (the doubles below 2^55 are 4 apart), 1 above it: tighter than exact, and the record says so (-1).
+  {
+    const double a = std::ldexp(1.0, 31) + 1.0, b = std::ldexp(1.0, 31) + 5.0;
+    const double p = a * b;
+    REQUIRE(std::fma(a, b, -p) == 5.0);
+    const double s = p + std::ldexp(1.0, 55);
+    double rec = -5.0;  // the exact side less fl(s - fl(a b))
+    const double w = nearest_side(s, a, b, rec);
+    CHECK_EQ(w, std::ldexp(1.0, 55) - 4.0);
+    CHECK_EQ(rec, -1.0);
+  }
+}
+
+TEST(presolve_side_nearest_stores_the_nearest_side) {
+  // A substitution stores the side nearest s - f rhs (PresolveOptions::side_nearest, MILP_SIDE_NEAREST; T-0603, on
+  // since T-0611), on every platform. #11610's pair (scaled_near_parallel 5560003, T-0600): x1 = -134217772 + 2160 x0
+  // into a row at 6.9e10 with f = -512.8622087465824. fl(s - fl(f rhs)) (side_record's bit 1, the default until
+  // T-0611, and with MILP_SIDE_NEAREST=0) is -871.8657531738281, 5.28e-6 above the exact -871.8657584580233, a double,
+  // which the switch stores.
+  const double f = -512.8622087465824, rhs = -134217772.0, s = 68835222129.09944;
+  const double exact = -871.8657584580233;
+  REQUIRE(std::fma(-f, rhs, s) == exact);
+  Builder b;
+  const Index x0 = b.col(0.0, 0.0, 1.0, true);
+  const Index x1 = b.col(0.0, -1e12, 1e12);
+  const Index y = b.col(1.0, 0.0, 1e6);
+  const Index z = b.col(1.0, 0.0, 1e6);
+  b.row(rhs, rhs, {{x1, 1.0}, {x0, -2160.0}});
+  b.row(s, kInf, {{x1, f}, {y, 1.0}, {z, 2.0}});
+  const MipProblem m = b.build();
+  const double frhs = f * rhs;
+  const double unfused = s - frhs;  // what side_record's bit 1 stores
+  REQUIRE(unfused == -871.8657531738281);
+  for (const bool on : {false, true}) {
+    PresolveOptions po = only(false, false, false, false, true);
+    po.side_nearest = on;
+    po.magnitude_guard = false;  // f rhs = 6.9e10 is beyond its line (#11610 substitutes by probing's equivalence)
+    Presolver pre;
+    REQUIRE(pre.run(m, po, kQuiet) == PresolveStatus::Reduced);
+    CHECK_EQ(pre.stats().aggregations, 1);
+    const MipProblem& red = pre.reduced();
+    REQUIRE(red.num_rows() == 1);
+    const double side = red.row_lb[0];
+    if (!CHECK_EQ(side, on ? exact : unfused)) std::fprintf(stderr, "  switch %d: side %.17g\n", on, side);
+    CHECK_EQ(pre.stats().record_nearest, on ? 1 : 0);
+  }
+  CHECK(PresolveOptions{}.side_nearest);  // the default (on since T-0611; MILP_SIDE_NEAREST=0 switches it off)
+  milp_test::ScopedEnv env("MILP_SIDE_NEAREST", nullptr);
+  CHECK(PresolveOptions::from_env().side_nearest);
+  env.set("MILP_SIDE_NEAREST", "0");
+  CHECK(!PresolveOptions::from_env().side_nearest);
+  env.set("MILP_SIDE_NEAREST", "1");
+  CHECK(PresolveOptions::from_env().side_nearest);
+}
+
+TEST(presolve_side_nearest_widens_a_side_its_record_leaves_tight) {
+  // MILP_SIDE_NEAREST (T-0611): scaled tight_row 2165003 #5191 with MILP_REDUNDANT_ABS=1 (T-0358's model; SCIP exact:
+  // optimum -6.00089229212, aj1 = ay1 = 0 and r0 binding; the band's -6.00527239365). Substituting az1 out of link3
+  // (f = 1 / -2.2767, not a double) into r0 cancels 8.8e8 to a side of 259: the nearest side is exact to 5.7e-14, but
+  // f's rounding times az1 (side_drop, in the record) leaves it 2.2e-8 tighter than r0, which av1 (2.0e-5 in r0, cost
+  // -0.061) made 6.6e-5 of the objective: -6.000826348, the optimum cut off, both modes, 1 and 4 threads. The side
+  // moves out to the exact side (widen_fixed_side), and the answer is the optimum. Off, fl(s - fl(f rhs)) is 3.9e-8
+  // looser than the nearest: -6.000945312, in band.
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0358_tight_row5191.mps");
+  const ScaledHelperBudget budget;
+  const milp_test::ScopedEnv abs("MILP_REDUNDANT_ABS", "1");
+  milp_test::ScopedEnv env;
+  SolverParams params = scaled_params();
+  params.presolve = true;
+  const double opt = -6.00089229212, band = -6.00527239365, tol = 1e-6 * std::abs(opt);
+  for (const bool on : {true, false}) {
+    env.set("MILP_SIDE_NEAREST", on ? "1" : "0");
+    for (const bool deterministic : {false, true}) {
+      for (const int threads : {1, 4}) {
+        params.deterministic = deterministic;
+        params.threads = threads;
+        const SolveResult r = solve(m, params);
+        const bool ok = r.status == Status::Optimal && r.has_solution &&
+                        (on ? std::abs(r.objective - opt) <= tol : r.objective >= band && r.objective <= opt + tol);
+        if (!CHECK(ok)) {
+          std::fprintf(stderr, "  switch %d, %d threads, deterministic %d: %s, %.12g\n", on, threads, deterministic,
+                       to_string(r.status), r.objective);
+        }
+      }
+    }
+  }
 }
 
 TEST(presolve_side_record_of_a_cancelled_coefficient) {
@@ -9983,12 +10663,27 @@ TEST(presolve_agg_pivot_bound_accepts_exact_integer_relations) {
       o.agg_pivot = true;
       o.agg_pivot_bound = bound;
       Presolver pre;
+      const long long total0 = Presolver::agg_pivot_bound_total();
       REQUIRE(pre.run(p, o, kQuiet) == PresolveStatus::Reduced);
       const bool accepted = bound && g == 1.0;
       CHECK_EQ(pre.stats().aggregations, accepted ? 1 : 0);
       CHECK_EQ(reduced_index(pre, x) < 0, accepted);
       CHECK_EQ(pre.stats().pivot_skips > 0, !accepted);
       CHECK_EQ(pre.stats().pivot_bound_exact, accepted ? 1 : 0);
+      // The count over the process (T-0556): the decisions the bound made otherwise than the limit (here the one
+      // accepted above it; the declined one the limit declines too).
+      CHECK_EQ(Presolver::agg_pivot_bound_total() - total0, accepted ? 1 : 0);
     }
   }
+  // The default is the limit (T-0556's flip to the bound failed its timed bar): MILP_AGG_PIVOT=2 selects the bound,
+  // 0 switches threshold pivoting off.
+  CHECK(PresolveOptions{}.agg_pivot && !PresolveOptions{}.agg_pivot_bound);
+  milp_test::ScopedEnv env("MILP_AGG_PIVOT", nullptr);
+  CHECK(PresolveOptions::from_env().agg_pivot && !PresolveOptions::from_env().agg_pivot_bound);
+  env.set("MILP_AGG_PIVOT", "1");
+  CHECK(PresolveOptions::from_env().agg_pivot && !PresolveOptions::from_env().agg_pivot_bound);
+  env.set("MILP_AGG_PIVOT", "0");
+  CHECK(!PresolveOptions::from_env().agg_pivot);
+  env.set("MILP_AGG_PIVOT", "2");
+  CHECK(PresolveOptions::from_env().agg_pivot && PresolveOptions::from_env().agg_pivot_bound);
 }

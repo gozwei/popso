@@ -173,4 +173,12 @@ SolveResult solve(const Model& model, const SolverParams& params);
 // (see start.hpp). An empty vector means no start.
 SolveResult solve(const Model& model, const SolverParams& params, const std::vector<double>& start);
 
+// MILP_RESTART_KEEP_INC (T-0614; on since T-0620, =0 restores): the restarts so far in this process (every solve) whose restarted search ended
+// with an incumbent worse than the one before the restart (counted in either setting), and of them those where the
+// switch kept the earlier incumbent. For the tests.
+struct RestartKeepIncCounts {
+  long long worse = 0, kept = 0;
+};
+RestartKeepIncCounts restart_keep_inc_counts();
+
 }  // namespace milp

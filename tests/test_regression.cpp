@@ -1193,6 +1193,9 @@ TEST(regression_t0468_numeric_resolve_shares_limits) {
     char wait[32];
     std::snprintf(wait, sizeof wait, "%g", limit + 0.05);
     const milp_test::ScopedEnv env("MILP_DEBUG_RESOLVE_WAIT", wait);
+    // The presolved search ends NUMERIC with the dual bounds of v0.17.4 only: with MILP_DUALBD_ERR (the default since
+    // T-0602) one dual bound keeps its margin and that search finds the optimum -663.9145072 itself.
+    const milp_test::ScopedEnv dualbd("MILP_DUALBD_ERR", "0");
     const Model m = read_regression("t0468_tight_row10719.mps");
     for (int det = 0; det < 2; ++det) {
       SolverParams params;

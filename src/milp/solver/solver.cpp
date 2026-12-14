@@ -68,6 +68,12 @@ const char* to_string(Status s) {
   return "UNKNOWN";
 }
 
+namespace {
+std::atomic<long long> g_restart_worse{0}, g_restart_kept{0};  // restart_keep_inc_counts
+}  // namespace
+
+RestartKeepIncCounts restart_keep_inc_counts() { return {g_restart_worse.load(), g_restart_kept.load()}; }
+
 const char* to_string(LpMethod m) {
   switch (m) {
     case LpMethod::Auto: return "auto";
@@ -687,6 +693,31 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     mr2.root_bound = mr.root_bound;
     mr2.restarts += mr.restarts + (mr.tree_restart ? 0 : 1);
     mr2.tree_restarts += mr.tree_restarts + (mr.tree_restart ? 1 : 0);
+    // MILP_RESTART_KEEP_INC (T-0614; on since T-0620, =0 restores): the restarted search was pruned against the incumbent's objective
+    // (o2.start_objective), but q2 need not hold the incumbent itself: its root cuts and the restart's bounds were
+    // made for points better than the cutoff (the bounds are widened back to the incumbent, the cuts are not). The
+    // restarted search may then hold only the crushed start's completion, worse than the incumbent, and report it
+    // as optimal (scaled_vub 6020001 #6936 at --gap 0 --deterministic: cuts violated by 0.25 and 0.15 at the
+    // incumbent 4, its crushed image completed to 7, the root pruned against 4). The better point is kept here; it
+    // is a point of q (q2 has q's columns). Counted in either setting (the log line). Read where it fires (rare), so
+    // that a test can set it. No tolerance (T-0620): the better of the two points is returned, also when the two
+    // objectives differ by round-off only (neos-4532248-waihi, swath3, uccase12 on the 240 set).
+    if (mr2.has_solution && mr.has_solution && mr.objective < mr2.objective) {
+      const char* keep_env = std::getenv("MILP_RESTART_KEEP_INC");
+      const bool keep_inc = !keep_env || !*keep_env || std::atoi(keep_env) > 0;
+      log.log(keep_inc ? 1 : 2,
+              "Restart: the restarted search's incumbent %.10g is worse than the one before the restart %.10g: %s "
+              "(MILP_RESTART_KEEP_INC)\n",
+              q.display_sense * mr2.objective, q.display_sense * mr.objective,
+              keep_inc ? "kept the earlier" : "the restarted one stands");
+      g_restart_worse.fetch_add(1);
+      if (keep_inc) {
+        g_restart_kept.fetch_add(1);
+        mr2.has_solution = false;  // the fallback below takes mr's point, objective and claim
+        mr2.polish_refused = 0.0;  // the final polish's refusal was of mr2's point
+        mr2.polish_x.clear();
+      }
+    }
     if (!mr2.has_solution && mr.has_solution) {
       // Nothing better than the incumbent exists (or was found in time).
       mr2.has_solution = true;
@@ -3238,9 +3269,15 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   std::optional<IncumbentTracer> tracer;
   if (params_in.trace_incumbents) tracer.emplace(model.sense);
   const long long agg_round0 = Presolver::agg_round_total();
+  const long long agg_round_vs10 = Presolver::agg_round_vs1_total();
+  const long long agg_round_runs0 = Presolver::agg_round_exact_runs();
   const long long work_start = work::now();
   const long long sparsify_parallel0 = Presolver::sparsify_parallel_total();
+  const long long agg_pivot_bound0 = Presolver::agg_pivot_bound_total();
   const long long probe_carry_round0 = Presolver::probe_carry_round_total();
+  const long long parcol_round0 = Presolver::parcol_round_total();
+  const long long side_nearest0 = Presolver::side_nearest_total();
+  const long long dual_bound_err0 = Presolver::dual_bound_err_total();
   const DualSimplex::CheckCounts checks0 = DualSimplex::check_counts();
   SolveResult r = solve_model(model, params, start, reporter ? &*reporter : nullptr, tracer ? &*tracer : nullptr);
   r.stats.work = work::now() - work_start;
@@ -3249,18 +3286,48 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
     Logger(params.verbosity).log(1, "Aggregation bounds loosened by their rounding (MILP_AGG_ROUND; every presolve of "
                                     "the solve, sub-MIPs included): %lld\n", n);
   }
+  // MILP_AGG_ROUND=2 (T-0584): the line above counts the sides it formed otherwise than the plain translation (=0),
+  // this one also those it formed otherwise than =1's widening (0: the same program as =1). Printed whenever a presolve
+  // of the solve ran with it, zeros included, so that a log without it is a solve that did not reach its end.
+  if (Presolver::agg_round_exact_runs() > agg_round_runs0) {
+    Logger(params.verbosity).log(1, "Aggregation bounds by their true rounding (MILP_AGG_ROUND=2; every presolve of the "
+                                    "solve, sub-MIPs included): %lld otherwise than =0, %lld otherwise than =1\n",
+                                 Presolver::agg_round_total() - agg_round0,
+                                 Presolver::agg_round_vs1_total() - agg_round_vs10);
+  }
   // Every presolve of this solve, the sub-MIPs' and a restart's included (process-wide: concurrent solves too; T-0552).
   if (const long long n = Presolver::sparsify_parallel_total() - sparsify_parallel0; n > 0) {
     Logger(params.verbosity).log(1, "Sparsify combinations not made, the new row only round-off (MILP_SPARSIFY_PARALLEL;"
                                     " every presolve of the solve, sub-MIPs included): %lld\n", n);
+  }
+  // Every presolve of this solve, the sub-MIPs' and a restart's included (process-wide: concurrent solves too; T-0556).
+  if (const long long n = Presolver::agg_pivot_bound_total() - agg_pivot_bound0; n > 0) {
+    Logger(params.verbosity).log(1, "Aggregations decided by the error bound otherwise than by the limit (MILP_AGG_PIVOT"
+                                    "=2; every presolve of the solve, sub-MIPs included): %lld\n", n);
   }
   // The same for probe_carry_round (T-0570): none, and the switch changed nothing in this solve.
   if (const long long n = Presolver::probe_carry_round_total() - probe_carry_round0; n > 0) {
     Logger(params.verbosity).log(1, "Probing bounds from a row's rounding only (MILP_PROBE_CARRY_ROUND; every presolve of"
                                     " the solve, sub-MIPs included): %lld\n", n);
   }
-  // MILP_LP_RATIO_RANGE=2 (T-0568): every LP of this solve, the sub-MIPs' and those after the search (postsolve's
-  // repair and polish) included (process-wide: concurrent solves too). Off and at 1: never counted, no line.
+  // The same for parcol_round (T-0602): every merge it reached; none, and the switch changed nothing in this solve.
+  if (const long long n = Presolver::parcol_round_total() - parcol_round0; n > 0) {
+    Logger(params.verbosity).log(1, "Parallel column merges with bounds widened by their rounding (MILP_PARCOL_ROUND;"
+                                    " every presolve of the solve, sub-MIPs included): %lld\n", n);
+  }
+  // The same for side_nearest (T-0603): none, and the switch changed nothing in this solve.
+  if (const long long n = Presolver::side_nearest_total() - side_nearest0; n > 0) {
+    Logger(params.verbosity).log(1, "Substituted sides stored nearest the exact side (MILP_SIDE_NEAREST; every presolve "
+                                    "of the solve, sub-MIPs included): %lld\n", n);
+  }
+  // The same for dual_bound_err (T-0607): none, and the switch changed nothing in this solve.
+  if (const long long n = Presolver::dual_bound_err_total() - dual_bound_err0; n > 0) {
+    Logger(params.verbosity).log(1, "Dual bounds changed by the activity's rounding (MILP_DUALBD_ERR; every presolve of "
+                                    "the solve, sub-MIPs included): %lld\n", n);
+  }
+  // MILP_LP_RATIO_RANGE=2 (T-0568, the default since T-0586): every LP of this solve, the sub-MIPs' and those after the
+  // search (postsolve's repair and polish) included (process-wide: concurrent solves too). At 0 and 1: never counted,
+  // no line.
   if (const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
       ck.ratio_logical_checks > checks0.ratio_logical_checks) {
     Logger(params.verbosity)
