@@ -2,7 +2,23 @@
 
 ## Unreleased
 
+## v0.17.4 — 2026-12-13
+
+v0.17.4 is v0.17.3 with a build fix for Windows (MSVC). v0.17.3 was tagged but never published: its source does
+not compile with MSVC. For users this release is the one that follows v0.17.2, and **everything listed under
+v0.17.3 below is new in it**. The solver is v0.17.3's: only a local name changed.
+
+- **Fixed: the source did not compile with MSVC** (Windows): a local constant had the name of a function, and MSVC
+  took the function inside a lambda. The constant is renamed; nothing else changes.
+
+**Known issues**, beyond v0.17.3's below: a generated model with very large numbers answers 7 for the optimum 4
+when solved with `--gap 0 --deterministic` (at 1 and 4 threads; since v0.17.1; right at the default gap and in the
+default mode): the root is restarted, and the restarted search returns its own solution and drops the better one
+found before the restart. `MILP_MAX_RESTARTS=0` avoids it.
+
 ## v0.17.3 — 2026-12-13
+
+Tagged, not published (it does not compile with MSVC); use v0.17.4.
 
 A patch release. It gives back what v0.17.2 cost on constructed models with very large numbers and nearly parallel
 constraints, and closes v0.17.2's known issue of a wrong answer with `MILP_FARKAS_TOL_MODEL` set to 0 or 1. In the

@@ -7181,7 +7181,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     // fractional and the coefficient dive end in 1.1-1.5 s with a 5.7 s cap, then their points, integral only within
     // the tolerance, take three re-solves at their 5 s limit each (1e-9, 1e-7 and the rows relaxed by 0.999e-6) and
     // are refused; the root waited 15 s for each, about 8 s of its 24 s.
-    static const double repair_cap = knob("MILP_ROOT_REPAIR_CAP", 0.0);
+    static const double root_repair_cap = knob("MILP_ROOT_REPAIR_CAP", 0.0);
     // The thread's work stop (the deterministic root's, work_stopped, or a sub-MIP's caller's; T-0315): past it,
     // no tasks. Before it (task_budget: what is left), the tasks run in lanes: thread t runs tasks t, t + nt, ...
     // in order instead of the next free one, and its lane stops once the lane's work reaches task_budget (one work
@@ -7208,7 +7208,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
       const bool found = !res[k].x.empty();
       bool win = false;
       if (early && found) {
-        const double deadline = repair_cap > 0.0 && res[k].cap >= 0.0 ? t_task + repair_cap * res[k].cap : kInf;
+        const double deadline = root_repair_cap > 0.0 && res[k].cap >= 0.0 ? t_task + root_repair_cap * res[k].cap : kInf;
         win = try_incumbent(res[k].x, res[k].source, deadline);
         early_wins += win;
         res[k].x.clear();
