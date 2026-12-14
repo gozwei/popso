@@ -103,7 +103,8 @@ struct CutLoopOptions {
   // cheap while the separation is not (app1-1: c-MIR ~60 ms per round, 200 rounds, bound -9.6 -> -8.5 over
   // the last 160).
   double cheap_sep_factor = 0.0;
-  // > 0 (MILP_CHEAP_GAP, opt-in; T-0278): with an incumbent (cheap_gap_cutoff_fn finite), the cheap rounds also stop
+  // > 0 (MILP_CHEAP_GAP: 0.02 by default since T-0583, set where the search builds these options, cut_loop.cpp;
+  // 0 here: off; T-0278): with an incumbent (cheap_gap_cutoff_fn finite), the cheap rounds also stop
   // once the last cheap_gap_rounds rounds raised the bound by less than this share of the gap left to the cutoff
   // (cutoff - bound). app1-1: the optimum is known at 0.4 s, and its 200 cheap rounds of ~20 ms each (c-MIR) close
   // 0.1 to 3% of the gap per 20 rounds after round 40 to 70. neos-3381206-awhea's long cheap tail closes 6% to 60%

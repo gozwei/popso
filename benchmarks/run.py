@@ -485,6 +485,16 @@ def log_stats(log_path):
         # all the same (one line per search: the restarts' summed)
         for k, key in enumerate(("free_tol_rays", "free_tol_within", "free_tol_solves", "free_tol_closed")):
             rec[key] = sum(int(m[k]) for m in ms)
+    ms = re.findall(r"^Open-column rays \(MILP_LP_OPEN_RAY\): (\d+) optimal LPs with a candidate, (\d+) candidates, "
+                    r"(\d+) tested, (\d+) rays accepted \((\d+) after a margin\), (\d+) refused; (\d+) node LPs below "
+                    r"the root unbounded", text, re.M)
+    if ms:  # MILP_LP_OPEN_RAY on (T-0588; verbosity 1, also when all are 0): optimal LPs with an open improving column
+        # in the dual tolerance, such columns, those tested as rays, rays accepted (Unbounded) and those of them after
+        # a margin round, refused; node LPs below the root answered Unbounded by it (one line per search: the
+        # restarts' summed; sub-MIPs print none, their LPs are in their search's line)
+        for k, key in enumerate(("open_ray_solves", "open_ray_candidates", "open_ray_tested", "open_ray_accepted",
+                                 "open_ray_margin", "open_ray_refused", "open_ray_nodes")):
+            rec[key] = sum(int(m[k]) for m in ms)
     ms = re.findall(r"^Conflict proofs keeping a tiny term on an unbounded column: (\d+), (\d+) of them accepted",
                     text, re.M)
     if ms:  # T-0185 (not with MILP_CONFLICT_FREEDROP=0): LP proofs that kept such a term, those accepted (per search)
@@ -536,10 +546,26 @@ def log_stats(log_path):
                     r"presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0552 (verbosity 1, when non-zero; a nested solve prints its own share first: the last line is the whole)
         rec["sparsify_parallel"] = int(ms[-1])
+    ms = re.findall(r"^Aggregations decided by the error bound otherwise than by the limit \(MILP_AGG_PIVOT=2; every "
+                    r"presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0556 (verbosity 1, when non-zero; a nested solve prints its own share first: the last line is the whole)
+        rec["agg_pivot_bound"] = int(ms[-1])
     ms = re.findall(r"^Probing bounds from a row's rounding only \(MILP_PROBE_CARRY_ROUND; every presolve of the "
                     r"solve, sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0570 (as T-0552's line)
         rec["probe_carry_round"] = int(ms[-1])
+    ms = re.findall(r"^Parallel column merges with bounds widened by their rounding \(MILP_PARCOL_ROUND; every "
+                    r"presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0602 (as T-0552's line)
+        rec["parcol_round"] = int(ms[-1])
+    ms = re.findall(r"^Substituted sides stored nearest the exact side \(MILP_SIDE_NEAREST; every presolve of the "
+                    r"solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0603 (as T-0552's line)
+        rec["side_nearest"] = int(ms[-1])
+    ms = re.findall(r"^Dual bounds changed by the activity's rounding \(MILP_DUALBD_ERR; every presolve of the solve, "
+                    r"sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0607 (as T-0552's line)
+        rec["dualbd_err"] = int(ms[-1])
     ms = re.findall(r"^Farkas within tolerance over the whole solve \(MILP_FARKAS_TOL_VERIFY, MILP_FARKAS_TOL_MODEL; "
                     r"every LP of the solve, sub-MIPs included\): (\d+) widened re-solves refused, (\d+) widened by "
                     r"the model's tolerance \((\d+) optimal\)(?:, (\d+) within it only)?", text, re.M)

@@ -209,7 +209,8 @@ struct SearchOptions {
   bool sst_done = false;
   // Called after each new incumbent (outside the search's locks, possibly from several threads at
   // once) with the point in this problem's columns and the current lower bound (internal, incl.
-  // the offset). Deterministic mode: at the deterministic merge points. Not passed to sub-MIPs.
+  // the offset). Deterministic mode: at the deterministic merge points. Not passed to sub-MIPs. An incumbent dropped
+  // for its re-solved point (MILP_INC_BELOW_BOUND) is followed by the point taken in its place, which can be worse.
   std::function<void(const std::vector<double>& x, double bound)> on_incumbent;
   // Called for each incumbent the search accepts (under its incumbent lock, possibly from several
   // racing searches at once) with its objective in the user's sense (display_sense, offset
@@ -349,7 +350,8 @@ MipResult branch_and_bound(const MipProblem& p, const SolverParams& params, cons
 // objective obj, bound the bound proved (both internal, incl. the offset). False: x was only tolerance-feasible (its
 // re-solve over its integers is not below the bound, at a loss x's violations explain) and the bound stands; x and
 // obj are as they were. True: x is as good as before, or not below the bound; where the re-solve is still below it,
-// x and obj are the re-solved point's, as the search takes it. Always true, at no cost, with the switch off.
+// x and obj are the re-solved point's, as the search takes it. Always true, at no cost, with the switch off
+// (MILP_INC_BELOW_BOUND=0; on by default since T-0574).
 bool below_bound_point_holds(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
                              double bound, std::vector<double>& x, double& obj);
 

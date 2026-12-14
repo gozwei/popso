@@ -793,6 +793,14 @@ class Search : public BasisOwner {
     std::vector<char> frozen;               // per orbitope: no more rows on this path
     std::vector<const PathSeg*> segs;       // scratch
   };
+  // MILP_INC_BELOW_BOUND (below_bound_resolve): a re-solve's verdict on the integer assignment it fixed.
+  struct BelowVerdict {
+    std::vector<double> ints;  // the integer columns' rounded values, in column order
+    bool feasible = false;     // re-solved feasible (y, oy); else infeasible over its integers
+    std::vector<double> y, yd;  // the re-solved point and its LP's row duals
+    double oy = 0.0;
+    double viol = 0.0;         // y's violation
+  };
   struct Worker {
     long long ph_ns[kPhases] = {};
     long long ph_t0 = 0;
@@ -897,6 +905,11 @@ class Search : public BasisOwner {
       const char* source;
     };
     std::vector<Found> found;
+    // Deterministic mode, MILP_INC_BELOW_BOUND: the verdicts of this round's re-solves, and how many re-solves the
+    // worker started (below_bound_resolve reads the shared ones as they stood at the round's start; merged into
+    // them at the round's end, in worker order). Mutable: below_bound_resolve gets its node as const.
+    mutable std::vector<BelowVerdict> below_new;
+    mutable long long below_polished = 0;
     std::vector<std::tuple<Index, int, double>> pc_log;
     std::vector<std::tuple<Index, int, double>> inf_log;
     std::vector<std::tuple<Index, int, bool>> cut_log;
@@ -1218,7 +1231,8 @@ class Search : public BasisOwner {
   std::vector<FjFound> fj_found_;
   std::mutex lns_mu_;   // opportunistic mode: guards lns_ and sub_active_
   int sub_active_ = 0;  // sub-MIPs running now (2 at a time when the search is primal-limited)
-  // MILP_LNS_END_STOP=1 (default 0: off; T-0301): opportunistic mode, the tree's sub-MIPs (and their retries) and
+  // MILP_LNS_END_STOP (default 1 since T-0583, the root-time bundle; 0: off, as before; T-0301): opportunistic mode,
+  // the tree's sub-MIPs (and their retries) and
   // dives stop with the search (stop_) instead of running to their own limits once it has ended. Before it, a
   // sub-MIP running when the gap closed kept the solve waiting for it: snp-02-004-104, gap closed at 27.5-31.3 s,
   // the run ended when the RINS sub-MIP returned at 34.9-37.1 s, or its cheap_fail retry at 42.5-48.6 s. While a
@@ -1226,7 +1240,7 @@ class Search : public BasisOwner {
   // search ends when the gap closes even if the sub-MIP's node is the last one open. Deterministic mode: never
   // (its sub-MIP jobs stop at deterministic points).
   bool lns_end_stop() const {
-    static const bool on = knob("MILP_LNS_END_STOP", 0) > 0;
+    static const bool on = knob("MILP_LNS_END_STOP", 1) > 0;
     return on && !params_.deterministic;
   }
   std::atomic<int> end_subs_{0};  // with lns_end_stop(): opportunistic tree sub-MIPs running now
@@ -1459,22 +1473,17 @@ class Search : public BasisOwner {
   // (integral_point_closes and the all-integers-fixed re-solves), so the subtree's bound lives on there (finish,
   // the bound reported to on_incumbent). A refused heuristic point closes nothing.
   const bool inc_finite_ = incumbent_finite_check();
-  // MILP_INC_BELOW_BOUND=1 (T-0399, off; read per search): see below_bound_resolve.
-  const bool below_bound_ = knob("MILP_INC_BELOW_BOUND", 0) > 0;
+  // MILP_INC_BELOW_BOUND=1 (T-0399; the default since T-0574, 0 as before; read per search): see
+  // below_bound_resolve.
+  const bool below_bound_ = knob("MILP_INC_BELOW_BOUND", 1) > 0;
   bool below_ints_ = false;  // the problem has an integer column (an LP has no search that could find such a point)
   // below_bound_: re-solves of points below the proven bound tried; points replaced by their re-solved point not
   // below the bound; points and re-solved points taken with the bound or the re-solve in doubt; points taken as they
-  // were, the re-solve undecided (statistics).
+  // were, the re-solve undecided (statistics; below_polished_ also counts against kBelowPolishes).
   std::atomic<long long> below_polished_{0}, below_taken_{0}, below_doubt_{0}, below_kept_{0};
-  // below_bound_: the re-solves' verdicts by the integers they fixed (at most kBelowPolishes; a point with the same
+  // below_bound_: the re-solves' verdicts by the integers they fixed (BelowVerdict; at most kBelowPolishes, in
+  // deterministic mode at most that many by the round's start and each worker's own since; a point with the same
   // integers takes its verdict without a re-solve), and how many points did.
-  struct BelowVerdict {
-    std::vector<double> ints;  // the integer columns' rounded values, in column order
-    bool feasible = false;     // re-solved feasible (y, oy); else infeasible over its integers
-    std::vector<double> y, yd;  // the re-solved point and its LP's row duals
-    double oy = 0.0;
-    double viol = 0.0;         // y's violation
-  };
   static constexpr long long kBelowPolishes = 20;
   std::mutex below_mu_;
   std::vector<BelowVerdict> below_seen_;
@@ -1489,6 +1498,8 @@ class Search : public BasisOwner {
   }
   // node: the worker whose node offers the point (nullptr off the tree).
   void below_bound_resolve(std::vector<double>& x, double& obj, const char* source, const Worker* node);
+  // Deterministic mode: a worker's verdicts of the round (Worker::below_new) into the shared ones, at the merge.
+  void below_merge(Worker& w);
   // below_bound_, the main search only (sub-MIPs and their callers keep their incumbents as they are).
   bool below_on() const { return below_bound_ && below_ints_ && opts_.sub_mip_heuristics; }
   // The bound the search has proved (below_bound_resolve): the trivial bound and below_note_bound's (the root LP's
@@ -1712,10 +1723,11 @@ class Search : public BasisOwner {
   std::vector<double> debug_sol_;  // MILP_DEBUG_SOL: known optimal point, one value per line
   void worker_loop(int tid);
   // repair_deadline: verified_point's (a root heuristic task's own deadline, MILP_ROOT_REPAIR_CAP). node: the worker
-  // whose node offers the point, for below_bound_resolve (try_incumbent(Worker&) outside deterministic mode).
+  // whose node offers the point, for below_bound_resolve (try_incumbent(Worker&) outside deterministic mode). again:
+  // a point offered again after its incumbent was dropped (below_bound_recheck), counted already (solution_limit).
   bool try_incumbent(const std::vector<double>& x, const char* source, double repair_deadline = kInf,
-                     const Worker* node = nullptr);
-  bool accept_incumbent(std::vector<double>& x, double obj, const char* source);  // under inc_mu_
+                     const Worker* node = nullptr, bool again = false);
+  bool accept_incumbent(std::vector<double>& x, double obj, const char* source, bool again = false);  // under inc_mu_
   bool try_incumbent(Worker& w, const std::vector<double>& x, const char* source);
   // Verifies x (rounding integers if that keeps it feasible); returns false if infeasible.
   // Rounds the integers of x_in; if that violates the model, re-solves the continuous part with the
@@ -3343,8 +3355,9 @@ void Search::polish_integral_lp(Worker& w, const LpOptions& opt) {
   lp.restore_state(st);
 }
 
-// MILP_INC_BELOW_BOUND=1 (T-0399, off). A point that would become the incumbent with an objective below the bound
-// the search has proved, by more than the claimed tolerance, is only tolerance-feasible if the bound is right. Taken,
+// MILP_INC_BELOW_BOUND=1 (T-0399; the default since T-0574). A point that would become the incumbent with an
+// objective below the bound the search has proved, by more than the claimed tolerance, is only tolerance-feasible if
+// the bound is right. Taken,
 // it ends the run with Objective = Bound beyond the optimum (the final bound takes min(bound, incumbent)).
 // tight_row 2240003 #2802 (T-0398): the postsolve check's re-solve closes its root at -0.1090030747, then LMIP's
 // late -0.10910258 (row r0 off by 9.6e-8 on a right-hand side of 1.09e8; feasibility jump's -0.1090929474 under
@@ -3403,6 +3416,11 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
   for (Index k = 0; k < p_.num_cols(); ++k) {
     if (p_.is_int[k]) ints.push_back(std::round(x[k]));
   }
+  // Deterministic mode (a worker's node): the shared verdicts and count as they stood at the round's start (they move
+  // only at the merge, below_merge) and the worker's own since, so what a point meets does not depend on the order in
+  // which the workers of a round reach it. Read across the workers, a verdict or the last re-solve under the cap went
+  // to whichever worker came first (T-0399's review).
+  const bool det = node != nullptr && node->det;
   BelowVerdict verdict;
   bool same = false;
   {
@@ -3415,13 +3433,29 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
       }
     }
   }
+  for (std::size_t k = 0; det && !same && k < node->below_new.size(); ++k) {
+    if (node->below_new[k].ints == ints) verdict = node->below_new[k], same = true;
+  }
   double v1 = 0.0;
   if (same) {
     ++below_same_;
   } else {
+    // The re-solve runs with the search's stop lifted, but not past the run's time limit (T-0399's review): a point
+    // that comes after it is taken as before, without a re-solve or a count against the cap.
+    const double left = is_finite(params_.time_limit) ? params_.time_limit - timer_.elapsed() : kInf;
+    if (!(left > 0.0)) {
+      ++below_kept_;
+      log_.log(3, "  incumbent %.10g (%s) below the proven bound %.10g: past the time limit, taken\n", shown, src,
+               shown_proven);
+      return;
+    }
     // At most kBelowPolishes re-solves per search (verdicts on as many integer assignments), the last half of them
     // for points beyond the claimed tolerance; later points taken.
-    if ((!beyond && below_polished_.load() >= kBelowPolishes / 2) || below_polished_.fetch_add(1) >= kBelowPolishes) {
+    const bool past = det ? (!beyond && below_polished_.load() + node->below_polished >= kBelowPolishes / 2) ||
+                                below_polished_.load() + node->below_polished++ >= kBelowPolishes
+                          : (!beyond && below_polished_.load() >= kBelowPolishes / 2) ||
+                                below_polished_.fetch_add(1) >= kBelowPolishes;
+    if (past) {
       ++below_kept_;
       log_.log(3, "  incumbent %.10g (%s) below the proven bound %.10g: past %lld re-solves, taken\n", shown, src,
                shown_proven, beyond ? kBelowPolishes : kBelowPolishes / 2);
@@ -3430,8 +3464,11 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
     LpStatus st;
     {
       SearchStopLift lift;
-      const double cap =
-          std::min(2.0, std::max(0.5, 0.01 * (is_finite(params_.time_limit) ? params_.time_limit : 200.0)));
+      // Default mode: 0.5 to 2 s, and no more than the time left. Deterministic mode (clock_free): the iteration limit
+      // and the run's deadline only (solve_fixed_ints without a cap, MILP_DET_DEADLINE; with one it ran at least the
+      // cap past the deadline), so the counts of a run that ends in time do not depend on the clock.
+      const double share = 0.01 * (is_finite(params_.time_limit) ? params_.time_limit : 200.0);
+      const double cap = clock_free() ? -1.0 : std::min(left, std::min(2.0, std::max(0.5, share)));
       st = solve_fixed_ints(x, p_.col_lb, p_.col_ub, 1e-9, kInf, verdict.y, cap, 0.0, &verdict.yd);
     }
     v1 = st == LpStatus::Optimal ? p_.max_violation(verdict.y) : kInf;
@@ -3449,9 +3486,14 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
       verdict.y.clear();
     }
     verdict.ints = std::move(ints);
-    std::lock_guard<std::mutex> g(below_mu_);
-    below_seen_.push_back(verdict);
+    if (det) {
+      node->below_new.push_back(verdict);
+    } else {
+      std::lock_guard<std::mutex> g(below_mu_);
+      below_seen_.push_back(verdict);
+    }
   }
+  // The re-solved point's violation: verdict.viol (v1 is 0 for a verdict taken from an earlier re-solve).
   const int level = same ? 3 : 2;
   const char* again = same ? " (the integers of an earlier re-solve)" : "";
   if (!verdict.feasible) {
@@ -3467,7 +3509,7 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
     ++below_doubt_;
     log_.log(level, "  incumbent %.10g (%s) below the proven bound %.10g, violation %.3g: re-solved to %.10g "
              "(violation %.3g)%s, a loss of %.6g, its violations worth %.6g by the duals: the bound in doubt, the "
-             "point taken\n", shown, src, shown_proven, v0, shown_y, v1, again, loss, worth);
+             "point taken\n", shown, src, shown_proven, v0, shown_y, verdict.viol, again, loss, worth);
     return;
   }
   // A node LP's point closes its node. With every integer column fixed there, the re-solve over the point's integers
@@ -3485,7 +3527,7 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
       ++below_kept_;
       log_.log(level, "  incumbent %.10g (%s) below the proven bound %.10g, violation %.3g: re-solved to %.10g "
                "(violation %.3g)%s, which leaves its node's subtree open: the point taken\n", shown, src, shown_proven,
-               v0, shown_y, v1, again);
+               v0, shown_y, verdict.viol, again);
       return;
     }
     for (double cur = below_lp_bound_.load();
@@ -3494,10 +3536,26 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
   }
   ++(doubt ? below_doubt_ : below_taken_);
   log_.log(level, "  incumbent %.10g (%s) below the proven bound %.10g, violation %.3g: re-solved to %.10g "
-           "(violation %.3g)%s%s, taken\n", shown, src, shown_proven, v0, shown_y, v1, again,
+           "(violation %.3g)%s%s, taken\n", shown, src, shown_proven, v0, shown_y, verdict.viol, again,
            doubt ? ", still below (the bound in doubt)" : "");
   x = std::move(verdict.y);
   obj = verdict.oy;
+}
+
+// MILP_INC_BELOW_BOUND, deterministic mode: at the round's merge (in worker order, before the worker's points enter),
+// its re-solves count against the cap and its verdicts join the shared ones, an assignment that another worker of the
+// round re-solved too kept once (the verdicts are the same: the re-solve reads the integers only).
+void Search::below_merge(Worker& w) {
+  if (w.below_polished == 0 && w.below_new.empty()) return;
+  below_polished_ += w.below_polished;
+  w.below_polished = 0;
+  std::lock_guard<std::mutex> g(below_mu_);
+  for (BelowVerdict& v : w.below_new) {
+    if (std::none_of(below_seen_.begin(), below_seen_.end(), [&](const BelowVerdict& b) { return b.ints == v.ints; })) {
+      below_seen_.push_back(std::move(v));
+    }
+  }
+  w.below_new.clear();
 }
 
 // MILP_INC_BELOW_BOUND: b (without the offset) proved. A bound found after reductions made against an incumbent's
@@ -3558,7 +3616,10 @@ void Search::below_bound_recheck() {
   }
   log_.log(2, "  incumbent %.10g replaced by its re-solved point; %zu points offered again\n",
            p_.display_sense * (before + p_.offset), offer.size());
-  for (const auto& [px, src] : offer) try_incumbent(px, src);
+  // Not counted again against the solution limit (again). on_incumbent reports the one taken, which can be worse than
+  // the dropped one reported before; the solve's reporter (IncumbentReporter) passes the user's callback strictly
+  // improving points only, and the solution returned last (T-0399's review).
+  for (const auto& [px, src] : offer) try_incumbent(px, src, kInf, nullptr, true);
   below_after_inc_ = incumbent_.load();
   below_after_cutoff_ = cutoff_.load();
   ++below_demoted_;  // after the values above (the deterministic cut loop reads them once this is set)
@@ -3966,7 +4027,7 @@ bool Search::try_incumbent(Worker& w, const std::vector<double>& x_in, const cha
 }
 
 bool Search::try_incumbent(const std::vector<double>& x_in, const char* source, double repair_deadline,
-                           const Worker* node) {
+                           const Worker* node, bool again) {
   std::vector<double> x;
   double obj;
   const double below = std::min(incumbent_.load(), external_cutoff_);
@@ -3979,7 +4040,7 @@ bool Search::try_incumbent(const std::vector<double>& x_in, const char* source, 
     if (below_bound_ && obj < incumbent_.load()) below_bound_resolve(x, obj, source, node);
     std::lock_guard<std::mutex> lk(inc_mu_);
     if (below_bound_ && below_proven() > proven) continue;
-    if (!accept_incumbent(x, obj, source)) return false;
+    if (!accept_incumbent(x, obj, source, again)) return false;
     if (opts_.on_incumbent) reported = inc_x_;
     break;
   }
@@ -4004,7 +4065,7 @@ bool Search::try_incumbent(const std::vector<double>& x_in, const char* source, 
   return true;
 }
 
-bool Search::accept_incumbent(std::vector<double>& x, double obj, const char* source) {
+bool Search::accept_incumbent(std::vector<double>& x, double obj, const char* source, bool again) {
   if (ray_found_) return false;  // the ray's start stays the answer (deterministic mode merges a round's points)
   if (obj >= incumbent_.load() || obj >= external_cutoff_) return false;
   if (refuse_beyond_limits(x, obj, source)) return false;
@@ -4047,7 +4108,8 @@ bool Search::accept_incumbent(std::vector<double>& x, double obj, const char* so
   static const bool root_gap_stop = knob("MILP_ROOT_GAP_STOP", 1) > 0;
   if (gap_closed_at(trivial_lb_, obj)) trivial_solved(obj);
   else if (root_gap_stop && !params_.deterministic && gap_closed_at(root_bound_.load(), obj)) trivial_solved(obj, true);
-  if (opts_.solution_limit > 0 && ++solutions_ >= opts_.solution_limit) {
+  // A point offered again after a drop (again): the dropped incumbent or an earlier one, counted when it came.
+  if (!again && opts_.solution_limit > 0 && ++solutions_ >= opts_.solution_limit) {
     sol_limit_hit_ = true;  // reported as Interrupted (search())
     stop_ = true;
   }
@@ -6900,7 +6962,8 @@ int Search::async_lns_threads() const {
 }
 
 int Search::rule_heur_threads(const Worker& w, double t_root) {
-  // MILP_ROOT_HEUR_RULE = k (opt-in; 0: off; T-0277): opportunistic mode with at least k threads runs the first
+  // MILP_ROOT_HEUR_RULE = k (default 4 since T-0583, the root-time bundle; 0: off, as before; T-0277):
+  // opportunistic mode with at least k threads runs the first
   // root's heuristics beside the tree (as MILP_ROOT_HEUR_ASYNC, on MILP_ROOT_HEUR_SHARE of the threads) unless
   // their incumbent is likely to lead the search, or there is nothing to gain, which the rule sees in four cases:
   // - no incumbent yet: the tree would start without a cutoff, and the first incumbent often fixes enough at
@@ -6914,7 +6977,7 @@ int Search::rule_heur_threads(const Worker& w, double t_root) {
   // 1.2-2.3 s, with incumbents from the cut loop and nothing near a restart), and the helper thread's early LNS
   // goes on while the heuristics run (early_lns_open_). The defaults of the terms are the measured rule (T-0277's
   // six-model table, its "rule3" arm); REACH 4 with REL, SMALL and STALL 0 is its first version.
-  static const int min_threads = static_cast<int>(knob("MILP_ROOT_HEUR_RULE", 0));
+  static const int min_threads = static_cast<int>(knob("MILP_ROOT_HEUR_RULE", 4));
   static const double share = knob("MILP_ROOT_HEUR_SHARE", 0.25);
   static const double reach = knob("MILP_ROOT_HEUR_RULE_REACH", 2.5);
   if (min_threads <= 0 || params_.deterministic || w.det || threads_ < std::max(2, min_threads)) return 0;
@@ -7175,13 +7238,14 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     // the slower dives and the pump: blp-ic98 4 s). Deterministic mode: in task order after the join.
     static const bool no_early = std::getenv("MILP_NO_EARLY_PUBLISH") != nullptr;
     const bool early = !w.det && !params_.deterministic && !no_early;
-    // MILP_ROOT_REPAIR_CAP = f (default 0: off): opportunistic mode, the fixed-integer re-solves that verify a
+    // MILP_ROOT_REPAIR_CAP = f (default 1 since T-0583, the root-time bundle; 0: off, as before; T-0265):
+    // opportunistic mode, the fixed-integer re-solves that verify a
     // capped task's point (verified_point's repair, 5 s each, up to five) end by the task's start + f x its cap, so
     // that with f = 1 the task's cap holds for the task and its point together. dano3_5 (4 threads, 120 s): the
     // fractional and the coefficient dive end in 1.1-1.5 s with a 5.7 s cap, then their points, integral only within
     // the tolerance, take three re-solves at their 5 s limit each (1e-9, 1e-7 and the rows relaxed by 0.999e-6) and
     // are refused; the root waited 15 s for each, about 8 s of its 24 s.
-    static const double root_repair_cap = knob("MILP_ROOT_REPAIR_CAP", 0.0);
+    static const double root_repair_cap = knob("MILP_ROOT_REPAIR_CAP", 1.0);
     // The thread's work stop (the deterministic root's, work_stopped, or a sub-MIP's caller's; T-0315): past it,
     // no tasks. Before it (task_budget: what is left), the tasks run in lanes: thread t runs tasks t, t + nt, ...
     // in order instead of the next free one, and its lane stops once the lane's work reaches task_budget (one work
@@ -7451,16 +7515,19 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     // (triptim1: 995, so 5000 per dive, which ended all three dives at their limit).
     const long long equiv = barrier_equiv() ? root_lp_equiv_iters_ : 0;
     long long budget = std::max<long long>(5000, 2 * (w.lp.iterations() + equiv));
-    // MILP_ROOT_DIVE_REL = r (default 0: off): at most max(MILP_ROOT_DIVE_MIN (50000), r x the initial root
+    // MILP_ROOT_DIVE_REL = r (default 2 since T-0583, the root-time bundle; 0: off, as before, whatever the
+    // floors): at most max(MILP_ROOT_DIVE_MIN (15000; 50000 before T-0583), r x the initial root
     // LP's iterations), the cut loop's not counted. --deterministic has no time cap on the dives, and after a
     // long cut loop the 2x above is large: puriri at 600 s 48 rounds, 182400 iterations, so 364800 per dive
     // and ~490 s of dives (2 threads); opportunistic mode caps each at 5% of the time left (puriri ~11 s,
-    // ~15k iterations). The floor keeps the dives of the core set as they are (largest 51376 on qap10, initial
-    // LP 25398; successful dives use up to 39x a small initial LP: pg, h80x6320d).
-    static const double dive_rel = knob("MILP_ROOT_DIVE_REL", 0.0);
-    static const double dive_min = knob("MILP_ROOT_DIVE_MIN", 50000);
-    // MILP_ROOT_DIVE_VL_MIN (default: MILP_ROOT_DIVE_MIN): the floor of the vector-length dive alone (T-0175).
-    static const double dive_vl_min = knob("MILP_ROOT_DIVE_VL_MIN", dive_min);
+    // ~15k iterations). The floor of 50000 kept the dives of the core set as they were (largest 51376 on qap10,
+    // initial LP 25398; successful dives use up to 39x a small initial LP: pg, h80x6320d); T-0175's root count
+    // found 15000 with the vector-length dive's own 30000 no root solution poorer and less work (T-0288).
+    static const double dive_rel = knob("MILP_ROOT_DIVE_REL", 2.0);
+    static const double dive_min = knob("MILP_ROOT_DIVE_MIN", 15000);
+    // MILP_ROOT_DIVE_VL_MIN (default: the larger of 30000 and MILP_ROOT_DIVE_MIN; before T-0583 MILP_ROOT_DIVE_MIN
+    // alone): the floor of the vector-length dive alone (T-0175).
+    static const double dive_vl_min = knob("MILP_ROOT_DIVE_VL_MIN", std::max(30000.0, dive_min));
     const long long lp0 = (root_lp0_iters_ >= 0 ? root_lp0_iters_ : w.lp.iterations()) + equiv;
     const long long budget_vl = root_dive_budget(budget, dive_rel, dive_vl_min, lp0);
     budget = root_dive_budget(budget, dive_rel, dive_min, lp0);
@@ -8239,6 +8306,8 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     return 0;
   }
   if (st != LpStatus::Optimal && st != LpStatus::Infeasible && st != LpStatus::CutoffReached) {
+    // MILP_LP_OPEN_RAY (T-0588): a node LP below the root that its open-column check proved unbounded (statistics).
+    if (st == LpStatus::Unbounded && lp.open_ray_hit()) DualSimplex::count_open_ray_node();
     // Unexpected result (a bounded LP cannot become unbounded below the root): recovery ladder.
     st = recover_lp(w, opt, node.id);
     recovery_tried = true;
@@ -8651,8 +8720,12 @@ carry_resolved:
     log_.log(0, "\n");
   }
   if (node.id == 0) {
-    root_bound_ = bnd;
+    // MILP_INC_BELOW_BOUND: the bound noted before root_bound_ is stored (T-0399's review). accept_incumbent's root gap
+    // stop reads root_bound_ under inc_mu_, which below_note_bound held to raise the proven bound: a helper's point
+    // that meets the new root bound meets the raised proven bound too, and try_incumbent checks it against that.
+    // Stored first, a point in between closed the root unchecked.
     if (below_bound_) below_note_bound(w.det ? std::min(bnd, w.incumbent) : bnd);
+    root_bound_ = bnd;
     if (!carry_redo)
       log_.log(1, "Root LP: objective %.10g, %lld iterations, %.2fs\n", p_.display_sense * (obj + p_.offset),
                lp.iterations(), timer_.elapsed());
@@ -11308,6 +11381,7 @@ void Search::run_deterministic() {
       if (!has[t]) continue;
       work::add(w.round_work);
       w.round_work = 0;
+      below_merge(w);  // MILP_INC_BELOW_BOUND: its points meet their own verdicts again in try_incumbent
       for (auto& f : w.found) try_incumbent(f.x, f.source);
       for (auto& [j, dir, g] : w.pc_log) pc_.update(j, dir, g);
       for (auto& [j, dir, g] : w.inf_log) pc_.update_inference(j, dir, g);
@@ -13761,6 +13835,14 @@ MipResult Search::run() {
                  ck.unbounded_checked - checks0_.unbounded_checked, failed);
       }
     }
+    if (DualSimplex::open_ray_enabled()) {  // MILP_LP_OPEN_RAY (T-0588; on since T-0599): while on, also when all are 0
+      log_.log(1, "Open-column rays (MILP_LP_OPEN_RAY): %lld optimal LPs with a candidate, %lld candidates, %lld "
+               "tested, %lld rays accepted (%lld after a margin), %lld refused; %lld node LPs below the root unbounded\n",
+               ck.open_ray_solves - checks0_.open_ray_solves, ck.open_ray_candidates - checks0_.open_ray_candidates,
+               ck.open_ray_tested - checks0_.open_ray_tested, ck.open_ray_accepted - checks0_.open_ray_accepted,
+               ck.open_ray_margin - checks0_.open_ray_margin, ck.open_ray_refused - checks0_.open_ray_refused,
+               ck.open_ray_nodes - checks0_.open_ray_nodes);
+    }
     if (DualSimplex::farkas_tol_mode() != 0) {  // MILP_FARKAS_TOL (T-0135; 2 by default, 0: no line); run.py sums them
       // MILP_FARKAS_TOL_VERIFY (T-0554, off): the re-solves refused, only with the switch (the line is as before
       // without it).
@@ -13891,7 +13973,8 @@ MipResult Search::run() {
       log_.log(2, "LP implied row sides (MILP_LP_LOGICAL_RANGE): %lld safe bounds and Farkas checks with %lld row"
                " terms at an implied side\n",
                lb, ck.logical_terms - checks0_.logical_terms);
-    // MILP_LP_RATIO_RANGE (T-0435, on by default since T-0550; =0: never counted, no line).
+    // MILP_LP_RATIO_RANGE (T-0435, on by default since T-0550; =0: never counted, no line). At =2 (the default since
+    // T-0586) the checks, columns and repairs count the logicals too (solve()'s line of the logicals gives their share).
     const long long rr = ck.ratio_solves - checks0_.ratio_solves;
     if (rr > 0)
       log_.log(2, "LP ratio steps (MILP_LP_RATIO_RANGE): %lld checks skipped %lld columns and measured %lld, %lld at a"
@@ -14407,7 +14490,7 @@ MipResult branch_and_bound(const MipProblem& p, const SolverParams& params, cons
 
 bool below_bound_point_holds(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
                              double bound, std::vector<double>& x, double& obj) {
-  if (!(knob("MILP_INC_BELOW_BOUND", 0) > 0) || !is_finite(bound) || !(obj < bound)) return true;
+  if (!(knob("MILP_INC_BELOW_BOUND", 1) > 0) || !is_finite(bound) || !(obj < bound)) return true;
   const SearchOptions opts;
   Search s(p, params, log, timer, opts);
   std::vector<double> y = x;

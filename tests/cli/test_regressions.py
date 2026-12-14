@@ -217,28 +217,47 @@ class Regressions(unittest.TestCase):
         it empty within the solve's scaled tolerance, and the LP was closed (INFEASIBLE, and NUMERIC 25.75 with
         MILP_FARKAS_TOL_VERIFY=1, on arm64 and x86-64 alike: pinned on arm64; the switch at 0). With the switch (nothing
         set, 2 or 1) the re-solve widened by the model's tolerance keeps the root open and the answer is -8.99, with
-        MILP_FARKAS_TOL_VERIFY 0 and 1, both modes, 1 and 4 threads."""
+        MILP_FARKAS_TOL_VERIFY 0 and 1, both modes, 1 and 4 threads. That is the program of MILP_SIDE_NEAREST=0 (the
+        default until T-0611). With MILP_SIDE_NEAREST on (the default since T-0611; 5 substituted sides stored nearest
+        the exact side) the answer is -8.99 with MILP_FARKAS_TOL_MODEL unset or 2 (43 nodes on arm64, not 1); at 1 and 0
+        node LPs fail numerically and the search ends NUMERIC 5.51 on arm64 (scaled sparsify 5560003 #3798's class),
+        and MILP_NUMERIC_RESOLVE=1 answers -8.99 there (T-0611)."""
         arm64 = platform.machine() in ("arm64", "aarch64")
-        for on in (None, "2", "1", "0"):
-            for verify in ("0", "1"):
-                for mode in ([], ["--deterministic"]):
-                    for threads in ("1", "4"):
-                        with self.subTest(switch=on, verify=verify, mode=mode, threads=threads):
-                            switches = {"MILP_FARKAS_TOL_VERIFY": verify}
-                            if on is not None:
-                                switches["MILP_FARKAS_TOL_MODEL"] = on
-                            out = run("t0561_sparsify3706.mps", ["--threads", threads, *mode], switches)
-                            if on != "0":
+        for nearest in (None, "0"):
+            for on in (None, "2", "1", "0"):
+                for verify in ("0", "1"):
+                    for mode in ([], ["--deterministic"]):
+                        for threads in ("1", "4"):
+                            with self.subTest(nearest=nearest, switch=on, verify=verify, mode=mode, threads=threads):
+                                switches = {"MILP_FARKAS_TOL_VERIFY": verify}
+                                if nearest is not None:
+                                    switches["MILP_SIDE_NEAREST"] = nearest
+                                if on is not None:
+                                    switches["MILP_FARKAS_TOL_MODEL"] = on
+                                out = run("t0561_sparsify3706.mps", ["--threads", threads, *mode], switches)
                                 status, objective = answer(out)
-                                self.assertEqual(status, "OPTIMAL")
-                                self.assertAlmostEqual(objective, -8.99, delta=2e-6)
-                                self.assertRegex(out, r"(?m)^Farkas within tolerance: .*, [1-9]\d* widened by the "
-                                                      r"model's tolerance \([1-9]\d* optimal\)")
-                            else:  # INFEASIBLE prints "Objective: -"; the whole solve's line counts 0 with VERIFY=1
-                                self.assertNotRegex(out, r"\b[1-9]\d* widened by the model's tolerance")
-                                if arm64:
-                                    self.assertRegex(out, r"(?m)^Status: " + ("NUMERIC" if verify == "1" else
-                                                                              "INFEASIBLE"))
+                                if nearest is None and on in ("1", "0"):
+                                    if arm64:
+                                        self.assertEqual(status, "NUMERIC")
+                                    if status != "NUMERIC":
+                                        self.assertEqual(status, "OPTIMAL")
+                                        self.assertAlmostEqual(objective, -8.99, delta=2e-6)
+                                    if mode and verify == "0":
+                                        resolved = dict(switches, MILP_NUMERIC_RESOLVE="1")
+                                        status, objective = solve("t0561_sparsify3706.mps", ["--threads", threads,
+                                                                                             *mode], resolved)
+                                        self.assertEqual(status, "OPTIMAL")
+                                        self.assertAlmostEqual(objective, -8.99, delta=2e-6)
+                                elif on != "0":
+                                    self.assertEqual(status, "OPTIMAL")
+                                    self.assertAlmostEqual(objective, -8.99, delta=2e-6)
+                                    self.assertRegex(out, r"(?m)^Farkas within tolerance: .*, [1-9]\d* widened by the "
+                                                          r"model's tolerance \([1-9]\d* optimal\)")
+                                else:  # INFEASIBLE prints "Objective: -"; the whole solve's line counts 0 with VERIFY=1
+                                    self.assertNotRegex(out, r"\b[1-9]\d* widened by the model's tolerance")
+                                    if arm64:
+                                        self.assertRegex(out, r"(?m)^Status: " + ("NUMERIC" if verify == "1" else
+                                                                                  "INFEASIBLE"))
 
     def test_farkas_tol_model_within_substitution4735(self):
         """T-0564 (MILP_FARKAS_TOL_MODEL=2, the default since T-0566; T-0563): scaled substitution 5610001 #4735 at
@@ -376,6 +395,34 @@ class Regressions(unittest.TestCase):
         self.assertEqual(answer(out)[0], "NODE_LIMIT")
         self.assertNotIn("MILP_CONF_GLOBAL_EMPTY", out)
 
+    def test_lp_open_ray_random3723(self):
+        """T-0588 (MILP_LP_OPEN_RAY, on by default since T-0599; T-0585): scaled_random 5680001 #3723 is unbounded
+        (maximize; x5 open below at cost 0 with entries of 1.5e-4 and less, its reduced cost 8.5e-8 inside the dual
+        tolerance only by them). Without the check its root LP and its LP relaxation are read as optimal, and
+        deterministic mode answers OPTIMAL (since v0.7.1). With it (the default, and =1) the Optimal verdict's open
+        column is tested as a ray, accepted on an error-free proof: the LP relaxation and the MILP UNBOUNDED in every
+        mode (default 1 and 4 threads and without presolve, deterministic 1 and 4 threads and without presolve), with
+        the count of rays accepted. =0: the old answers, no count line."""
+        for switches in ({}, {"MILP_LP_OPEN_RAY": "1"}):
+            with self.subTest(switches=switches, model="lprelax"):
+                lp = run("t0588_random3723_lprelax.mps", ["--threads", "1"], switches)
+                self.assertEqual(answer(lp)[0], "UNBOUNDED")
+                self.assertRegex(lp, r"(?m)^Open-column rays \(MILP_LP_OPEN_RAY\): [1-9]\d* optimal LPs with a "
+                                     r"candidate, \d+ candidates, \d+ tested, [1-9]\d* rays accepted")
+            for args in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--no-presolve"],
+                         ["--threads", "1", "--deterministic"], ["--threads", "4", "--deterministic"],
+                         ["--threads", "1", "--no-presolve", "--deterministic"]):
+                with self.subTest(switches=switches, args=args):
+                    out = run("t0588_random3723.mps", args, switches)
+                    self.assertEqual(answer(out)[0], "UNBOUNDED")
+                    self.assertRegex(out, r"(?m)^Open-column rays \(MILP_LP_OPEN_RAY\): .* [1-9]\d* rays accepted")
+        off = {"MILP_LP_OPEN_RAY": "0"}
+        lp = run("t0588_random3723_lprelax.mps", ["--threads", "1"], off)
+        self.assertEqual(answer(lp)[0], "OPTIMAL")
+        out = run("t0588_random3723.mps", ["--threads", "1", "--deterministic"], off)
+        self.assertEqual(answer(out)[0], "OPTIMAL")
+        self.assertNotIn("MILP_LP_OPEN_RAY", out)
+
     def test_probe_carry_round_structured5370(self):
         """T-0570 (MILP_PROBE_CARRY_ROUND=1 the default; found by T-0574's presolve fuzz: scaled_structured 5740003
         #5370, maximize, optimum 6 at b3 = p2 = 1, b4 = p1 = 0). With the whole carry (=0) probing's upper bound on c0
@@ -407,6 +454,58 @@ class Regressions(unittest.TestCase):
                                 self.assertNotIn("MILP_PROBE_CARRY_ROUND", out)
                                 if arm64:
                                     self.assertAlmostEqual(objective, 6.0 if model_tol is None else 3.0, delta=1e-6)
+
+    def test_side_nearest_near_parallel11610(self):
+        """T-0603 (MILP_SIDE_NEAREST, on since T-0611; T-0600): scaled near_parallel 5560003 #11610 at default
+        settings (optimum -117.931211754; wrong from v0.17.1 until T-0611 on arm64). Probing's equivalence substitutes
+        p4 = -134217772 + 2160 b0 into row r2, whose side was stored as fl(s - fl(f rhs)) (MILP_SIDE_RECORD's bit 1,
+        the default before T-0611, and with MILP_SIDE_NEAREST=0), 5.28e-6 tighter than the exact side: the optimum's
+        point misses it by 1.59e-6 and strong branching closed the root on a Farkas verdict within tolerance
+        (INFEASIBLE at 1 thread, both modes, arm64: pinned there for =0; x86-64 and 4 threads find the optimum on
+        other paths). With the switch (unset or 1) the side is the double nearest the exact one, on every platform,
+        and the answer is the optimum at 1 and 4 threads, both modes, with the line that counts the side moved."""
+        arm64 = platform.machine() in ("arm64", "aarch64")
+        for on in (None, "1", "0"):
+            for mode in ([], ["--deterministic"]):
+                for threads in ("1", "4"):
+                    switches = {} if on is None else {"MILP_SIDE_NEAREST": on}
+                    with self.subTest(switches=switches, mode=mode, threads=threads):
+                        out = run("t0603_near_parallel11610.mps", ["--threads", threads, *mode], switches)
+                        status, objective = answer(out)
+                        if on != "0":
+                            self.assertEqual(status, "OPTIMAL")
+                            self.assertAlmostEqual(objective, -117.931211754, delta=1e-6)
+                            self.assertRegex(out, r"(?m)^Substituted sides stored nearest the exact side "
+                                                  r"\(MILP_SIDE_NEAREST; .*\): [1-9]\d*$")
+                        else:
+                            self.assertNotIn("MILP_SIDE_NEAREST", out)
+                            if arm64 and threads == "1":
+                                self.assertEqual(status, "INFEASIBLE")
+
+    def test_side_nearest_tight_row9309(self):
+        """T-0611 (MILP_SIDE_NEAREST, on): scaled tight_row 6030003 #9309 (T-0603's fuzz pair; T-0610), a row r0 at
+        1.5e6 whose side a substitution moves (the count line: 1). SCIP exact on this model (presolve off): optimum
+        -0.0248466590917, band optimum (rows and bounds relaxed by 1e-6) -0.0252538845426, which av1 (cost -406.9)
+        reaches through r0's 1e-6. With the switch (unset or 1) the answer is -0.02484870077 in the default mode (in
+        band, 2.04e-6 below the optimum) and -0.02484670077 deterministic (right); with =0, -0.02485174628 in every mode
+        (in band, 5.1e-6 below), on arm64. Each point meets every row within 2.5e-8 (exact arithmetic), so every arm is
+        asserted in band: OPTIMAL, no better than the band's optimum and no worse than the optimum (2e-6 relative)."""
+        opt, band = -0.0248466590917, -0.0252538845426
+        for on in (None, "1", "0"):
+            for mode in ([], ["--deterministic"]):
+                for threads in ("1", "4"):
+                    switches = {} if on is None else {"MILP_SIDE_NEAREST": on}
+                    with self.subTest(switches=switches, mode=mode, threads=threads):
+                        out = run("t0611_tight_row9309.mps", ["--threads", threads, *mode], switches)
+                        status, objective = answer(out)
+                        self.assertEqual(status, "OPTIMAL")
+                        self.assertGreaterEqual(objective, band - 1e-12)
+                        self.assertLessEqual(objective, opt + 2e-6 * abs(opt))
+                        if on != "0":
+                            self.assertRegex(out, r"(?m)^Substituted sides stored nearest the exact side "
+                                                  r"\(MILP_SIDE_NEAREST; .*\): [1-9]\d*$")
+                        else:
+                            self.assertNotIn("MILP_SIDE_NEAREST", out)
 
 
 if __name__ == "__main__":

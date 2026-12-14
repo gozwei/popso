@@ -1,0 +1,36 @@
+NAME t0545
+ROWS
+ N obj
+ G thr
+ G lock
+ G sj
+ L low
+COLUMNS
+    xk obj 0.01
+    xk thr -0.276030973814633
+    xk lock -0.276030973814633
+    xk low -0.276030973814633
+    xj obj -0.4167232034723382
+    xj thr 11.502851166562296
+    xj lock 11.502851166562296
+    xj sj -3.0
+    xj low 11.502851166562296
+    M1 'MARKER' 'INTORG'
+    b obj 10.0
+    b thr 0.276030973814633
+    M2 'MARKER' 'INTEND'
+    z obj 0.001
+    z low -0.276030973814633
+RHS
+    rhs thr 2.9256134711908115e-05
+    rhs lock -1.3801256129384532
+    rhs sj -35728121618.82883
+    rhs low -276.03093255506496
+BOUNDS
+ LO bnd xk 496291243168.2549
+ UP bnd xk 496291253168.2549
+ LO bnd xj 11909372872.942942
+ LO bnd b 0.0
+ UP bnd b 1.0
+ LO bnd z 0.0
+ENDATA

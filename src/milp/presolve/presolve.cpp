@@ -60,11 +60,17 @@ inline double prod_res(double a, double b) { return std::fma(a, b, -(a * b)); }
 
 std::atomic<long long> g_sparsify_parallel{0};  // Presolver::sparsify_parallel_total
 std::atomic<long long> g_probe_carry_round{0};  // Presolver::probe_carry_round_total
+std::atomic<long long> g_parcol_round{0};  // Presolver::parcol_round_total
+std::atomic<long long> g_side_nearest_total{0};  // Presolver::side_nearest_total
+std::atomic<long long> g_dual_bound_err{0};  // Presolver::dual_bound_err_total
 
 }  // namespace
 
 long long Presolver::sparsify_parallel_total() { return g_sparsify_parallel.load(std::memory_order_relaxed); }
 long long Presolver::probe_carry_round_total() { return g_probe_carry_round.load(std::memory_order_relaxed); }
+long long Presolver::parcol_round_total() { return g_parcol_round.load(std::memory_order_relaxed); }
+long long Presolver::side_nearest_total() { return g_side_nearest_total.load(std::memory_order_relaxed); }
+long long Presolver::dual_bound_err_total() { return g_dual_bound_err.load(std::memory_order_relaxed); }
 
 // TwoSum of s, fl(a b) and a fused r is inexact where the sum cancels: r is then the product's rounding itself. So: the
 // rounding of x = fl(s - fl(a b)) (the named p and x are not fused), and the distance x - r, which is exact (the two
@@ -75,9 +81,28 @@ double step_residual(double s, double a, double b, double r) {
   return (x - r) + (sum_err(s, -p, x) - prod_res(a, b));
 }
 
+// v - w is exact where the two are within a factor 2 (Sterbenz), else rounded at the level of the record's own sums.
+double nearest_side(double s, double a, double b, double& rec) {
+  const double p = a * b;
+  const double v = s - p;
+  const double w = std::fma(-a, b, s);
+  if (w != v) rec += v - w;
+  return w;
+}
+
 // Presolver::agg_round_total: the bounds agg_round loosened, every presolve of the process (T-0549).
 static std::atomic<long long> g_agg_round_total{0};
 long long Presolver::agg_round_total() { return g_agg_round_total.load(std::memory_order_relaxed); }
+// Presolver::agg_round_vs1_total: the sides MILP_AGG_ROUND=2 formed otherwise than =1, every presolve (T-0584).
+static std::atomic<long long> g_agg_round_vs1_total{0};
+long long Presolver::agg_round_vs1_total() { return g_agg_round_vs1_total.load(std::memory_order_relaxed); }
+static std::atomic<long long> g_agg_round_exact_runs{0};
+long long Presolver::agg_round_exact_runs() { return g_agg_round_exact_runs.load(std::memory_order_relaxed); }
+
+// Presolver::agg_pivot_bound_total: the decisions agg_pivot_bound made otherwise than the limit, every presolve of the
+// process (T-0556).
+static std::atomic<long long> g_agg_pivot_bound_total{0};
+long long Presolver::agg_pivot_bound_total() { return g_agg_pivot_bound_total.load(std::memory_order_relaxed); }
 
 // Working copy of the problem with row- and column-wise storage. Removed
 // rows/columns are only flagged; their entries are purged lazily (compact()).
@@ -132,6 +157,19 @@ class PresolveWork {
     uwide_.assign(n_, std::numeric_limits<double>::quiet_NaN());
     lraw_.assign(n_, 0.0);
     uraw_.assign(n_, 0.0);
+    if (opt_.agg_round && opt_.agg_round_exact) {
+      track_ = true;
+      g_agg_round_exact_runs.fetch_add(1, std::memory_order_relaxed);
+      src_lo_.resize(n_);
+      src_up_.resize(n_);
+      for (Index j = 0; j < n_; ++j) {
+        src_lo_[j] = {lb_[j], kSrcInput};
+        src_up_[j] = {ub_[j], kSrcInput};
+      }
+      rsl_ = rlb_;
+      rsu_ = rub_;
+      rst_.assign(m_, 0);
+    }
     is_int_ = in.is_int;
     offset_ = in.offset;
     display_sense_ = in.display_sense;
@@ -553,19 +591,28 @@ class PresolveWork {
     col_alive_[j] = 0;
     ++stats_.fixed_cols;
     offset_ += cost_[j] * v;
+    // agg_round_exact: the rows stay trusted if the column's exact value is v: an integer column at its value, or a
+    // continuous one whose two sides are v and neither lies inward of its exact value (its exact domain is v).
+    const bool exact_v = track_ && (is_int_[j] || (v == lb_[j] && v == ub_[j] && outward_src(side_src(j, true)) &&
+                                                   outward_src(side_src(j, false))));
     for (const Entry& e : cols_[j]) {
       const Index i = e.idx;
       if (!row_alive_[i]) continue;
       const double d = e.val * v;
+      const bool trusted = exact_v && row_trusted(i);
+      const bool rounds =
+          track_ && (side_step_rounds(rlb_[i], e.val, v, d) || side_step_rounds(rub_[i], e.val, v, d));
       carry_round(i, d);
       side_sub(i, e.val, v);
       if (!is_int_[j]) carry_[i] += std::abs(e.val) * cmargin(j);
       if (std::isfinite(rlb_[i])) rlb_[i] -= d;
       if (std::isfinite(rub_[i])) rub_[i] -= d;
-      if (rlb_[i] > rub_[i] && rlb_[i] - rub_[i] < 1e-12 * std::max(1.0, std::abs(rub_[i]))) {
+      const bool crossed = rlb_[i] > rub_[i] && rlb_[i] - rub_[i] < 1e-12 * std::max(1.0, std::abs(rub_[i]));
+      if (crossed) {
         elb_[i] += rlb_[i] - rub_[i];  // the lower side's own error, read at rub_
         rlb_[i] = rub_[i];
       }
+      row_moved(i, trusted, rounds || crossed);  // before widen_fixed_side: a side it moves leaves the stamp behind
       widen_fixed_side(i);
       --row_size_[i];
     }
@@ -574,6 +621,7 @@ class PresolveWork {
 
   // Sets A(i, j) = v in both storages (inserting or erasing as needed). Row i and column j must be alive.
   void set_coef(Index i, Index j, double v) {
+    if (track_ && !coef_ok_) rst_[i] |= kRowUntrusted;  // a coefficient step's rounding is not in the record
     auto& r = rows_[i];
     auto& c = cols_[j];
     auto rit = std::find_if(r.begin(), r.end(), [&](const Entry& e) { return e.idx == j; });
@@ -596,6 +644,112 @@ class PresolveWork {
     }
   }
 
+  // ---- bound sources and trusted rows (agg_round_exact; T-0584) -------------
+
+  // The class of column j's lower (upper) bound: the one it was set with while it still has that value, else kSrcOther.
+  uint8_t side_src(Index j, bool lower) const {
+    const BoundSrc& s = lower ? src_lo_[j] : src_up_[j];
+    return s.v == (lower ? lb_[j] : ub_[j]) ? s.cls : kSrcOther;
+  }
+  // Sources that cannot lie inward of the exact bound (aggregate() has the argument for each).
+  static bool outward_src(uint8_t c) {
+    return c == kSrcInput || c == kSrcImplied || c == kSrcSingleton || c == kSrcAgg;
+  }
+  // A step writes column j's bounds other than through tighten().
+  void src_reset(Index j) {
+    if (!track_) return;
+    src_lo_[j].cls = kSrcOther;
+    src_up_[j].cls = kSrcOther;
+  }
+  // A step puts column j at its lower (upper) bound by choice (dual fixing, a forcing row) and is about to write v to
+  // both sides: where v is that side's input value the same step in exact arithmetic puts the column there too, so
+  // both sides are kSrcInput at v (its exact domain is that point); else both are kSrcOther. Before the write.
+  void src_fix(Index j, double v, bool at_lb) {
+    if (!track_) return;
+    if (v == (at_lb ? lb_[j] : ub_[j]) && side_src(j, at_lb) == kSrcInput) {
+      src_lo_[j] = src_up_[j] = BoundSrc{v, kSrcInput};
+    } else {
+      src_reset(j);
+    }
+  }
+  // tighten() with the classes of the sides it sets.
+  int tighten_src(Index j, double l, double u, double xtol, uint8_t cl, uint8_t cu) {
+    src_lctx_ = cl;
+    src_uctx_ = cu;
+    const int ch = tighten(j, l, u, xtol);
+    src_lctx_ = src_uctx_ = kSrcOther;
+    return ch;
+  }
+  // Row i has been changed only by steps that record their rounding (its sides where the last of them left them).
+  bool row_trusted(Index i) const {
+    return !(rst_[i] & kRowUntrusted) && rlb_[i] == rsl_[i] && rub_[i] == rsu_[i];
+  }
+  // ... and none of them rounded: the stored row is the exact one.
+  bool row_exact(Index i) const {
+    return row_trusted(i) && !(rst_[i] & kRowRounded) && elb_[i] == 0.0 && eub_[i] == 0.0;
+  }
+  void row_untrusted(Index i) {
+    if (track_) rst_[i] |= kRowUntrusted;
+  }
+  // A step that records its rounding has moved row i's sides: `trusted`, the row was trusted before and the step
+  // kept it so; `rounded`, it recorded a rounding.
+  void row_moved(Index i, bool trusted, bool rounded) {
+    if (!track_) return;
+    if (!trusted) {
+      rst_[i] |= kRowUntrusted;
+      return;
+    }
+    rsl_[i] = rlb_[i];
+    rsu_[i] = rub_[i];
+    if (rounded) rst_[i] |= kRowRounded;
+  }
+  // q = fl(s / a) is not inward of s / a as a lower (upper) bound: the remainder s - q a, exact by fma away from
+  // underflow, lies on a's side (the other). Infinite or tiny values: not shown.
+  static bool quotient_outward(double s, double a, double q, bool lower) {
+    if (!std::isfinite(s) || !std::isfinite(q)) return false;
+    if (s == 0.0) return true;  // q = 0 exactly
+    constexpr double kTiny = 0x1p-900;
+    if (std::abs(s) < kTiny || std::abs(q) < kTiny) return false;
+    const double rem = std::fma(-q, a, s);
+    if (rem == 0.0) return true;
+    return lower ? (rem > 0.0) == (a > 0.0) : (rem > 0.0) != (a > 0.0);
+  }
+  // p = fl(a b) is the exact product (away from underflow).
+  static bool exact_product(double a, double b, double p) {
+    if (!std::isfinite(p)) return false;
+    if (p == 0.0) return a == 0.0 || b == 0.0;
+    return std::abs(p) >= 0x1p-900 && prod_res(a, b) == 0.0;
+  }
+  // propagate()'s activity, summed term by term: the terms that are not exact products over sides that are not
+  // inward (`bad`, the last of them `bad_k`), and whether every partial sum was exact.
+  struct ExactAct {
+    int bad = 0;
+    size_t bad_k = 0;
+    bool sums = true;
+    void add(size_t k, double act, double term, bool ok) {
+      if (!ok) ++bad, bad_k = k;
+      if (sum_err(act, term, act + term) != 0.0) sums = false;
+    }
+  };
+  // v = fl((side - res) / a), propagate()'s implied bound for term k (res: the activity `act` less the term, or all
+  // of it when the term is infinite), is not inward of the exact implied bound as a lower (upper) bound: the row is
+  // exact, res is the exact sum of the other terms, each an exact product over a side that is not inward (term k's
+  // own may be anything: it leaves res), so res is at most (least) the exact activity of the others; the difference
+  // is exact and the quotient lies on the outward side (its exact remainder says which).
+  bool implied_exact(Index i, size_t k, double a, double side, double act, double term, bool sub, const ExactAct& x,
+                     double v, bool lower) const {
+    if (!x.sums || x.bad > 1 || (x.bad == 1 && (!sub || x.bad_k != k)) || !row_exact(i)) return false;
+    const double res = sub ? act - term : act;
+    if (sub && sum_err(act, -term, res) != 0.0) return false;
+    const double num = side - res;
+    if (!std::isfinite(num) || sum_err(side, -res, num) != 0.0 || num / a != v) return false;
+    return quotient_outward(num, a, v, lower);
+  }
+  // Row i's side s moves to s - d (d = fl(a v)): whether the step rounds (the product or the difference).
+  static bool side_step_rounds(double s, double a, double v, double d) {
+    return prod_res(a, v) != 0.0 || (std::isfinite(s) && sum_err(s, -d, s - d) != 0.0);
+  }
+
   // ---- bound changes --------------------------------------------------------
 
   // Tightens bounds of column j to [l, u] (exact implications). xtol: tolerance in x space
@@ -606,10 +760,12 @@ class PresolveWork {
     if (log_.verbosity() >= 4) log_.log(4, "  col %d [%.12g, %.12g] tighten to [%.12g, %.12g]\n", j, lb_[j], ub_[j], l, u);
     if (l > lb_[j]) {
       lb_[j] = l;
+      if (track_) src_lo_[j] = {l, src_lctx_};
       ++ch;
     }
     if (u < ub_[j]) {
       ub_[j] = u;
+      if (track_) src_up_[j] = {u, src_uctx_};
       ++ch;
     }
     if (lb_[j] > ub_[j]) {
@@ -621,6 +777,7 @@ class PresolveWork {
       // Within tolerance: keep whichever side is the original column bound. The point may lie on the other side.
       cmargin_lo_[j] += lb_[j] - ub_[j];
       cmargin_up_[j] += lb_[j] - ub_[j];
+      src_reset(j);  // a point within tolerance: neither side is the exact one
       if (l > u) {
         lb_[j] = ub_[j] = (l + u) * 0.5;
       } else if (l == lb_[j]) {
@@ -663,7 +820,10 @@ class PresolveWork {
     }
     // The widening, v's own rounding (within eps) and the row's carried allowance.
     cmargin_up_[j] = std::max(cmargin_up_[j], w - v + eps + carried);
-    const int ch = tighten(j, -kInf, w, xtol);
+    // agg_round_exact: outward of the exact bound where w is v relaxed by at least eps (not an integer just past v).
+    // Or where v itself is not inward of it (prop_exact_: computed exactly, or its quotient rounded outward; w >= v).
+    const bool outward = prop_exact_ || (prop_ok_ && w - v >= eps + 1e-13 * std::abs(v));
+    const int ch = tighten_src(j, -kInf, w, xtol, kSrcOther, outward ? kSrcImplied : kSrcOther);
     if (ub_[j] == w) uwide_[j] = w, uraw_[j] = v;
     return ch;
   }
@@ -683,7 +843,8 @@ class PresolveWork {
       return 0;
     }
     cmargin_lo_[j] = std::max(cmargin_lo_[j], v - w + eps + carried);
-    const int ch = tighten(j, w, kInf, xtol);
+    const bool outward = prop_exact_ || (prop_ok_ && v - w >= eps + 1e-13 * std::abs(v));
+    const int ch = tighten_src(j, w, kInf, xtol, outward ? kSrcImplied : kSrcOther, kSrcOther);
     if (lb_[j] == w) lwide_[j] = w, lraw_[j] = v;
     return ch;
   }
@@ -762,6 +923,18 @@ class PresolveWork {
         if (!is_int_[j] && std::abs(a) < 1e-7) continue;
         double l = a > 0 ? rlb_[i] / a : rub_[i] / a;
         double u = a > 0 ? rub_[i] / a : rlb_[i] / a;
+        // agg_round_exact: the classes of the bounds the row gives a continuous column. From an exact row, a quotient
+        // on the outward side of the exact one (the remainder, exact, says which) is kSrcSingleton, one that may lie
+        // inward by its half ulp kSrcSingletonIn; the quotients of any other row, kSrcSingletonIn.
+        uint8_t cl = kSrcOther, cu = kSrcOther;
+        if (track_ && !is_int_[j]) {
+          cl = cu = kSrcSingletonIn;
+          if (row_exact(i)) {
+            const double sl = a > 0 ? rlb_[i] : rub_[i], su = a > 0 ? rub_[i] : rlb_[i];
+            if (quotient_outward(sl, a, l, true)) cl = kSrcSingleton;
+            if (quotient_outward(su, a, u, false)) cu = kSrcSingleton;
+          }
+        }
         // The row tolerates violations up to feas_tol, i.e. feas_tol / |a| in x, plus what the steps carried into its
         // sides: without it two singleton rows crossing by the rounding of sides at 2e9, or an integer bound
         // 1.000000134 rounded up to 2, were infeasible (since v0.5.0, default settings; T-0116).
@@ -794,6 +967,7 @@ class PresolveWork {
               l -= (a > 0 ? wl : wu) / std::abs(a);
               u += (a > 0 ? wu : wl) / std::abs(a);
               ++stats_.singleton_carry;
+              if (track_) cl = cu = kSrcSingletonIn;  // a rounded row (not exact): computed, not shown outward
             }
           }
         }
@@ -801,7 +975,7 @@ class PresolveWork {
           log_.log(4, "  singleton row %d: %.17g * col %d in [%.17g, %.17g] (carried %g, rounding %g %g)\n", i, a, j,
                    rlb_[i], rub_[i], carry_[i], elb_[i], eub_[i]);
         }
-        tighten(j, l, u, xtol);
+        tighten_src(j, l, u, xtol, cl, cu);
         remove_row(i);
         ++ch;
       }
@@ -830,6 +1004,9 @@ class PresolveWork {
       hi_inf.assign(len, 0);
       double minact = 0.0, maxact = 0.0, mag = 0.0, amin = kInf;
       int nmin_inf = 0, nmax_inf = 0;
+      // agg_round_exact: whether each activity is the exact sum of exact products over sides that are not inward
+      // (ExactAct; an implied bound's exact case, implied_exact): the terms that are not, and whether the sums are.
+      ExactAct xmin, xmax;
       for (size_t k = 0; k < len; ++k) {
         const Index j = r[k].idx;
         if (!col_alive_[j]) continue;
@@ -839,6 +1016,7 @@ class PresolveWork {
         const double bh = a > 0 ? ub_[j] : lb_[j];
         if (small_bound(bl)) {
           lo[k] = a * bl;
+          if (track_) xmin.add(k, minact, lo[k], exact_product(a, bl, lo[k]) && outward_src(side_src(j, a > 0)));
           minact += lo[k];
           mag += std::abs(lo[k]);
         } else {
@@ -847,6 +1025,7 @@ class PresolveWork {
         }
         if (small_bound(bh)) {
           hi[k] = a * bh;
+          if (track_) xmax.add(k, maxact, hi[k], exact_product(a, bh, hi[k]) && outward_src(side_src(j, a < 0)));
           maxact += hi[k];
           mag += std::abs(hi[k]);
         } else {
@@ -1030,6 +1209,7 @@ class PresolveWork {
             cmargin_lo_[j] = std::max(cmargin_lo_[j], carried);
             cmargin_up_[j] = std::max(cmargin_up_[j], carried);
           }
+          src_fix(j, v, at_lb);
           lb_[j] = ub_[j] = v;
         }
         remove_row(i);
@@ -1049,6 +1229,9 @@ class PresolveWork {
       const bool use_lb = std::isfinite(rlb_[i]) && nmax_inf <= 1;
       if (!use_ub && !use_lb) continue;
       if (log_.verbosity() >= 4) log_.log(4, "  propagate row %d [%.17g, %.17g] act [%.17g, %.17g] len %d\n", i, rlb_[i], rub_[i], minact, maxact, (int)len);
+      // agg_round_exact: an implied bound is outward of the exact one when the row's stored form differs from the exact
+      // by its record only and v's rounding stays well inside eps (aggregate() has the argument; at most 4096 terms).
+      const bool prop_trusted = track_ && len <= 4096 && row_trusted(i);
       for (size_t k = 0; k < len && status_ == PresolveStatus::Reduced; ++k) {
         const Index j = r[k].idx;
         if (!col_alive_[j]) continue;
@@ -1069,7 +1252,11 @@ class PresolveWork {
           const double res = nmin_inf == 0 ? minact - lo[k] : minact;
           const double rec = side_rounding(j, eub_[i]);
           const double v = ((rec > 0.0 ? rub_[i] + rec : rub_[i]) - res) / a;
+          prop_ok_ = prop_trusted && eub_[i] - rec <= 0.25e-12 * (mag + scale);  // the side's inward rounding
+          prop_exact_ = track_ && !is_int_[j] &&
+                        implied_exact(i, k, a, rub_[i], minact, lo[k], nmin_inf == 0, xmin, v, a < 0);
           const int c = a > 0 ? implied_ub(j, v, eps, xtol, carried) : implied_lb(j, v, eps, xtol, carried);
+          prop_ok_ = prop_exact_ = false;
           if (c > 0 && rec > 0.0) ++stats_.prop_side_carry;
           ch += c;
         }
@@ -1079,7 +1266,11 @@ class PresolveWork {
           const double res = nmax_inf == 0 ? maxact - hi[k] : maxact;
           const double rec = side_rounding(j, -elb_[i]);
           const double v = ((rec > 0.0 ? rlb_[i] - rec : rlb_[i]) - res) / a;
+          prop_ok_ = prop_trusted && -elb_[i] - rec <= 0.25e-12 * (mag + scale);
+          prop_exact_ = track_ && !is_int_[j] &&
+                        implied_exact(i, k, a, rlb_[i], maxact, hi[k], nmax_inf == 0, xmax, v, a > 0);
           const int c = a > 0 ? implied_lb(j, v, eps, xtol, carried) : implied_ub(j, v, eps, xtol, carried);
+          prop_ok_ = prop_exact_ = false;
           if (c > 0 && rec > 0.0) ++stats_.prop_side_carry;
           ch += c;
         }
@@ -1230,6 +1421,7 @@ class PresolveWork {
             if (std::isfinite(rlb_[i2])) rlb_[i2] -= d;
             if (std::isfinite(rub_[i2])) rub_[i2] -= d;
             e.val *= gd;
+            row_untrusted(i2);  // the coefficient's rounding is not in the record
             for (Entry& f : rows_[i2]) {
               if (f.idx == j) {
                 f.val = e.val;
@@ -1242,6 +1434,7 @@ class PresolveWork {
           cost_[j] *= gd;
           lb_[j] = lo;
           ub_[j] = hi;
+          src_reset(j);
           out_.stack_.push_back({j, rd, 1.0, {{j, -gd}}});  // x_j = r + g x'
           ++stats_.int_divisors;
           ++ch;
@@ -1301,6 +1494,7 @@ class PresolveWork {
       }
       rlb_[i] = lo;
       rub_[i] = hi;
+      row_untrusted(i);
       carry_[i] /= c;
       ftol_[i] /= c;
       elb_[i] = eub_[i] = 0.0;  // integral sides of integer columns: the rounding left them
@@ -2159,6 +2353,7 @@ class PresolveWork {
       if (c >= 0.0 && down == 0) {
         if (std::isfinite(lb_[j])) {
           settle_margin(j, true);
+          src_fix(j, lb_[j], true);
           ub_[j] = lb_[j];
           ++stats_.bound_changes;
           ++ch;
@@ -2169,6 +2364,7 @@ class PresolveWork {
       } else if (c <= 0.0 && up == 0) {
         if (std::isfinite(ub_[j])) {
           settle_margin(j, false);
+          src_fix(j, ub_[j], false);
           lb_[j] = ub_[j];
           ++stats_.bound_changes;
           ++ch;
@@ -2204,6 +2400,20 @@ class PresolveWork {
         if (small_bound(bh)) maxact_[e.idx] += e.val * bh; else ++nmax_inf_[e.idx];
       }
     }
+    if (!opt_.dual_bound_err) return;
+    // dual_bound_err (T-0607): the sum of each snapshot's |terms|, for its rounding error. A loop of its own: the sums
+    // above keep their expressions (and a fused multiply-add where the compiler makes one).
+    absmin_.assign(m_, 0.0);
+    absmax_.assign(m_, 0.0);
+    for (Index j = 0; j < n_; ++j) {
+      if (!col_alive_[j]) continue;
+      for (const Entry& e : cols_[j]) {
+        if (!row_alive_[e.idx]) continue;
+        const double bl = e.val > 0 ? lb_[j] : ub_[j], bh = e.val > 0 ? ub_[j] : lb_[j];
+        if (small_bound(bl)) absmin_[e.idx] += std::abs(e.val * bl);
+        if (small_bound(bh)) absmax_[e.idx] += std::abs(e.val * bh);
+      }
+    }
   }
 
   // down: new upper bound of x_j from its down-locking rows (c_j >= 0); otherwise a lower bound from its
@@ -2216,6 +2426,9 @@ class PresolveWork {
     // dual_bound_row_eps): the rounded bound leaves no row short by more than 1e-9.
     const bool row_eps = is_int_[j] && opt_.dual_bound_row_eps;
     double vi = v;
+    // dual_bound_err (T-0607): the largest error bound of a row's w, in x_j's units.
+    const bool err_on = opt_.dual_bound_err;
+    double werr = 0.0;
     for (const Entry& e : cols_[j]) {
       const Index i = e.idx;
       if (!row_alive_[i]) continue;
@@ -2237,39 +2450,90 @@ class PresolveWork {
         const double eps = 1e-9 / std::max(1.0, std::abs(a));
         vi = down ? std::max(vi, w - eps) : std::min(vi, w + eps);
       }
+      if (err_on) {
+        // w's rounding against the exact (side - others' activity) / a: the snapshot's n products and n - 1 sums
+        // (fused or not), the own term's product and its difference, the side's difference and the quotient: at most
+        // (n + 4) ulp of (sum of |terms| + |side|) / |a| to first order; 4 n of them cover it for n >= 2 (a row of
+        // x_j alone leaves no others' terms: the quotient's rounding only). Where the terms cancel this is all of w.
+        const double mag = (use_lb ? absmin_[i] : absmax_[i]) + std::abs(side);
+        const double n = static_cast<double>(std::max<Index>(1, row_size_[i]));
+        werr = std::max(werr, 4.0 * 0x1p-53 * mag * n / std::abs(a));
+      }
     }
     const double tol = 1e-9 * (1.0 + std::abs(v));
-    // An integer column's bound is v rounded outward; only rounding error may be taken off first, absolutely. A
-    // relative 1e-9 rounded v = 1e8 + 0.05 down to ub = 1e8, which no longer reaches the rows' need, and a costlier
-    // column filled the gap (wrong since v0.5.0, default settings; T-0106's dualbound1, T-0101). Absolute in the
-    // column's units it is still |a| 1e-9 in a row's: w = 9.3e-10 through a = -1.77e6 rounded to 0, short by
-    // 1.6e-3 in the row (row_eps takes it in the row's units; T-0205).
+    // The rounded bound, today's (err false) or dual_bound_err's (err true). An integer column's bound is its need
+    // rounded outward; only rounding error may be taken off first, absolutely. A relative 1e-9 rounded v = 1e8 + 0.05
+    // down to ub = 1e8, which no longer reaches the rows' need, and a costlier column filled the gap (wrong since
+    // v0.5.0, default settings; T-0106's dualbound1, T-0101). Absolute in the column's units it is still |a| 1e-9 in
+    // a row's: w = 9.3e-10 through a = -1.77e6 rounded to 0, short by 1.6e-3 in the row (row_eps takes it in the
+    // row's units; T-0205). A continuous column's v is relaxed by tol, an integral value kept (csched008's makespan:
+    // 190, not 190 + 1.9e-7). dual_bound_err: an integer column's need is moved out by werr before the rounding; a
+    // continuous column's v by werr where that exceeds tol, an integral value within tol beyond it taken instead (as
+    // relax_up takes one within tol of v).
+    auto rounded = [&](bool err) {
+      if (is_int_[j]) {
+        if (down) {
+          const double base = row_eps ? vi : v - 1e-9;
+          return std::ceil(err ? base + werr : base);
+        }
+        const double base = row_eps ? vi : v + 1e-9;
+        return std::floor(err ? base - werr : base);
+      }
+      if (err && werr > tol) {
+        if (down) {
+          const double ve = v + werr, r = std::ceil(ve);
+          return r - ve <= tol ? r : ve;
+        }
+        const double ve = v - werr, r = std::floor(ve);
+        return ve - r <= tol ? r : ve;
+      }
+      return down ? relax_up(v, tol) : -relax_up(-v, tol);
+    };
+    // The bound a rounded value makes, NaN for none: a continuous one that tightens by less than 1e-3 (relative) or
+    // lies beyond kMaxContBound, or one that does not tighten.
+    auto made = [&](double c) {
+      constexpr double kNone = std::numeric_limits<double>::quiet_NaN();
+      if (down) {
+        if (!is_int_[j]) {
+          if (std::isfinite(ub_[j]) && c > ub_[j] - 1e-3 * std::max(1.0, std::abs(ub_[j]))) return kNone;
+          if (std::abs(c) > kMaxContBound && c > lb_[j]) return kNone;
+        }
+        c = std::max(c, lb_[j]);
+        return c < ub_[j] ? c : kNone;
+      }
+      if (!is_int_[j]) {
+        if (std::isfinite(lb_[j]) && c < lb_[j] + 1e-3 * std::max(1.0, std::abs(lb_[j]))) return kNone;
+        if (std::abs(c) > kMaxContBound && c < ub_[j]) return kNone;
+      }
+      c = std::min(c, ub_[j]);
+      return c > lb_[j] ? c : kNone;
+    };
+    const double b = made(rounded(err_on));
+    if (err_on) {
+      // dual_bound_err acts here where the bound made (or none) is not today's, to the bit: counted (a presolve that
+      // counts none is the one without the switch).
+      const double b0 = made(rounded(false));
+      const bool same = std::isnan(b) ? std::isnan(b0) : b == b0 && std::signbit(b) == std::signbit(b0);
+      if (!same) {
+        ++(is_int_[j] ? stats_.dual_bound_err_int : stats_.dual_bound_err);
+        g_dual_bound_err.fetch_add(1, std::memory_order_relaxed);
+        if (log_.verbosity() >= 4) {
+          log_.log(4, "  dual bound: %s col %d %s %.17g, not %.17g (MILP_DUALBD_ERR, margin %.3g; nan: none)\n",
+                   is_int_[j] ? "integer" : "continuous", j, down ? "ub" : "lb", b, b0, werr);
+        }
+      }
+    }
+    if (std::isnan(b)) return 0;
     if (down) {
-      if (is_int_[j]) {
-        v = row_eps ? std::ceil(vi) : std::ceil(v - 1e-9);
-      } else {
-        v = relax_up(v, tol);  // an integral value stays integral (csched008's makespan: 190, not 190 + 1.9e-7)
-        if (std::isfinite(ub_[j]) && v > ub_[j] - 1e-3 * std::max(1.0, std::abs(ub_[j]))) return 0;
-        if (std::abs(v) > kMaxContBound && v > lb_[j]) return 0;
-      }
-      v = std::max(v, lb_[j]);
-      if (!(v < ub_[j])) return 0;
-      if (log_.verbosity() >= 4) log_.log(4, "  dual bound: col %d ub %g -> %g\n", j, ub_[j], v);
-      if (v == lb_[j]) settle_margin(j, true);
-      ub_[j] = v;
+      if (log_.verbosity() >= 4) log_.log(4, "  dual bound: col %d ub %g -> %g\n", j, ub_[j], b);
+      if (b == lb_[j]) settle_margin(j, true);
+      ub_[j] = b;
+      src_reset(j);
     } else {
-      if (is_int_[j]) {
-        v = row_eps ? std::floor(vi) : std::floor(v + 1e-9);
-      } else {
-        v = -relax_up(-v, tol);
-        if (std::isfinite(lb_[j]) && v < lb_[j] + 1e-3 * std::max(1.0, std::abs(lb_[j]))) return 0;
-        if (std::abs(v) > kMaxContBound && v < ub_[j]) return 0;
-      }
-      v = std::min(v, ub_[j]);
-      if (!(v > lb_[j])) return 0;
-      if (log_.verbosity() >= 4) log_.log(4, "  dual bound: col %d lb %g -> %g\n", j, lb_[j], v);
-      if (v == ub_[j]) settle_margin(j, false);
-      lb_[j] = v;
+      if (log_.verbosity() >= 4) log_.log(4, "  dual bound: col %d lb %g -> %g\n", j, lb_[j], b);
+      if (b == ub_[j]) settle_margin(j, false);
+      lb_[j] = b;
+      src_reset(j);
     }
     ++stats_.bound_changes;
     ++stats_.dual_bounds;
@@ -2458,6 +2722,7 @@ class PresolveWork {
         if (log_.verbosity() >= 4) log_.log(4, "  col %d dominates col %d: ub %g -> %g\n", j, k, ub_[k], nub);
         if (nub == lb_[k]) settle_margin(k, true);
         ub_[k] = nub;
+        src_reset(k);
         touched[k] = 1;
         ++stats_.bound_changes;
         ++stats_.dominated;
@@ -2548,6 +2813,7 @@ class PresolveWork {
           if (dir == 0 ? !(vmin >= bound - tol) : !(vmax <= bound + tol)) continue;
           // The bound follows from the equation now: dropped, so that no later step reads the two together.
           if (dir == 0) lb_[j] = -kInf; else ub_[j] = kInf;
+          src_reset(j);
         }
         if (std::isfinite(rlb_[r])) eub_[r] = elb_[r]; else elb_[r] = eub_[r];
         if (std::isfinite(rlb_[r])) rub_[r] = rlb_[r]; else rlb_[r] = rub_[r];
@@ -2737,6 +3003,12 @@ class PresolveWork {
             el2 -= hi;
             eu2 -= lo;
           }
+          // agg_round_exact: drop = lambda keep exactly, coefficient by coefficient (away from underflow).
+          bool par_trusted = track_;
+          for (Index k = 0; k < len1 && par_trusted; ++k) {
+            const double ad = raw[static_cast<size_t>(off[drop] + k)], ak = raw[static_cast<size_t>(off[keep] + k)];
+            par_trusted = std::abs(ad) >= 0x1p-900 && std::abs(ak) >= 0x1p-900 && std::fma(-lambda, ak, ad) == 0.0;
+          }
           double l = std::max(rlb_[keep], l2), u = std::min(rub_[keep], u2);
           double el = l == rlb_[keep] ? elb_[keep] : el2, eu = u == rub_[keep] ? eub_[keep] : eu2;
           // A side taken from drop carries its rounding times 1 / |lambda| >= 1 into keep's units: drop's side
@@ -2796,6 +3068,19 @@ class PresolveWork {
             }
             l = u = 0.5 * (l + u);
             el = eu = 0.0;
+            par_trusted = false;  // a point within tolerance: neither row's exact side
+          }
+          // agg_round_exact: the merged row is keep's coefficients with the sides of both: trusted when both rows were
+          // and drop = lambda keep exactly (each a_drop,k - lambda a_keep,k is 0: drop's exact sides over lambda bound
+          // keep's terms exactly), the divisions' residuals and the records going into el / eu; rounded when either
+          // row was, or any of those is nonzero.
+          if (track_) {
+            const bool rounded =
+                ((rst_[keep] | rst_[drop]) & kRowRounded) || el != 0.0 || eu != 0.0 || el2 != 0.0 || eu2 != 0.0;
+            par_trusted = par_trusted && row_trusted(keep) && row_trusted(drop);
+            rlb_[keep] = l;
+            rub_[keep] = u;
+            row_moved(keep, par_trusted, rounded);
           }
           rlb_[keep] = l;
           rub_[keep] = u;
@@ -2908,9 +3193,25 @@ class PresolveWork {
     const double eqtol = skip >= 0 ? row_tol(skip) : 0.0;
     // rhs's rounding: the exact rhs lies in [rhs + eql, rhs + equ] (elb_ / eub_ of the equation).
     const double eql = skip >= 0 ? elb_[skip] : 0.0, equ = skip >= 0 ? eub_[skip] : 0.0;
+    // agg_round_exact: a row stays trusted from a trusted equation (each rounding below goes into its record, else it
+    // is not trusted); a rounded or recorded equation, or any rounding here, leaves it rounded.
+    const bool eq_trusted = track_ && skip >= 0 && row_trusted(skip);
+    const bool eq_exact = eq_trusted && row_exact(skip);
+    coef_ok_ = track_;
     for (const Entry& x : colj) {
       const Index r = x.idx;
       const double f = x.val / coef;
+      bool r_trusted = eq_trusted && row_trusted(r), r_rounded = !eq_exact;
+      if (track_) {
+        const double fres = std::fma(-f, coef, x.val), fr = f * rhs;
+        double tl = 0.0, th = 0.0;
+        if (fres != 0.0) r_rounded = true;
+        if (fres != 0.0 && !term_range(fres, j, tl, th)) r_trusted = false;  // side_drop cannot record it
+        if (prod_res(f, rhs) != 0.0) r_rounded = true;
+        for (const double s : {rlb_[r], rub_[r]}) {
+          if (std::isfinite(s) && sum_err(s, -fr, s - fr) != 0.0) r_rounded = true;
+        }
+      }
       // subst_drop_cap keeps a cancelled coefficient only in a row that keeps another, one not cancelled (below).
       const bool cap_row = opt_.subst_drop_cap && row_keeps_coef(r, j, f, terms);
       carry_round(r, f * rhs);
@@ -2921,7 +3222,28 @@ class PresolveWork {
       side_drop(r, std::fma(-f, coef, x.val), j);
       carry_[r] += std::abs(f) * eqtol;
       if (skip >= 0) ftol_[r] += std::abs(f) * (opt_.feas_tol + ftol_[skip]);
-      if (opt_.side_record & 1) {
+      if (opt_.side_nearest) {
+        // side_nearest (PresolveOptions; T-0603): the side nearest the exact s - f rhs, and the record moved by its
+        // step from fl(s - fl(f rhs)), whose rounding side_move recorded (nearest_side). An inequality's side that the
+        // record (f's own rounding times x_j's range among it: side_drop) leaves tighter than the exact side moves
+        // out to it, as after a fixing (widen_fixed_side; T-0611). Counted: the sides stored otherwise than off.
+        const double frhs = f * rhs;
+        double v[2] = {0.0, 0.0};
+        for (int k = 0; k < 2; ++k) {
+          double& side = k == 0 ? rlb_[r] : rub_[r];
+          if (!std::isfinite(side)) continue;
+          v[k] = side - frhs;
+          side = nearest_side(side, f, rhs, k == 0 ? elb_[r] : eub_[r]);
+        }
+        widen_fixed_side(r);
+        for (int k = 0; k < 2; ++k) {
+          const double side = k == 0 ? rlb_[r] : rub_[r];
+          if (std::isfinite(side) && side != v[k]) {
+            ++stats_.record_nearest;
+            g_side_nearest_total.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      } else if (opt_.side_record & 1) {
         // The sides whose rounding side_move has recorded: the named product is not fused into the difference.
         const double frhs = f * rhs;
         for (double* side : {&rlb_[r], &rub_[r]}) {
@@ -2973,11 +3295,19 @@ class PresolveWork {
           if (std::isfinite(rub_[r])) rub_[r] += w;
           nv = 0.0;
         }
+        if (track_) {
+          const double dk = (nv0 - nv) + nres;
+          double tl = 0.0, th = 0.0;
+          if (nres != 0.0 || nv != nv0 || prod_res(f, t.val) != 0.0) r_rounded = true;
+          if (dk != 0.0 && !term_range(dk, k, tl, th)) r_trusted = false;  // side_drop cannot record it
+        }
         side_drop(r, (nv0 - nv) + nres, k);  // the stored coefficient's rounding, or the term dropped (nv = nv0 or 0)
         set_coef(r, k, nv);
       }
       set_coef(r, j, 0.0);
+      row_moved(r, r_trusted, r_rounded);
     }
+    coef_ok_ = false;
     out_.stack_.push_back({j, rhs, coef, {}, lb_[j], ub_[j]});
     for (const Entry& t : terms) out_.stack_.back().terms.push_back({t.idx, t.val});
     col_alive_[j] = 0;
@@ -3064,6 +3394,7 @@ class PresolveWork {
     const double f = pivot_factor(j, coef, skip);
     if (ok && f > opt_.agg_pivot_max) ++stats_.pivot_bound_above, stats_.pivot_bound_exact += exact ? 1 : 0;
     if (!ok && f <= opt_.agg_pivot_max) ++stats_.pivot_bound_below;
+    if (ok != (f <= opt_.agg_pivot_max)) g_agg_pivot_bound_total.fetch_add(1, std::memory_order_relaxed);
     return ok;
   }
 
@@ -3205,6 +3536,9 @@ class PresolveWork {
       const Index r = e.idx;
       if (!row_alive_[r]) continue;
       const double d = e.val * s;
+      // agg_round_exact: the step is recorded (side_sub); it keeps a trusted row trusted.
+      const bool r_trusted = track_ && row_trusted(r);
+      const bool r_rounded = track_ && (side_step_rounds(rlb_[r], e.val, s, d) || side_step_rounds(rub_[r], e.val, s, d));
       carry_round(r, d);  // as every change of a side (T-0116)
       side_sub(r, e.val, s);
       // The term a s leaves the row's magnitude, and with it the slack of 1e-12 of that magnitude that propagation's
@@ -3217,6 +3551,7 @@ class PresolveWork {
       carry_[r] += 1e-12 * std::abs(d);
       if (std::isfinite(rlb_[r])) rlb_[r] -= d;
       if (std::isfinite(rub_[r])) rub_[r] -= d;
+      row_moved(r, r_trusted, r_rounded);
       if (static_cast<size_t>(r) < row_act_.size()) row_act_[r].stamp = -1;
     }
     offset_ += cost_[k] * s;
@@ -3225,8 +3560,18 @@ class PresolveWork {
     // after the shift exactly when it did before (a widened bound the bound has left is dropped, so that the
     // shift's rounding cannot make the two equal; T-0133).
     const bool lw = lwide_[k] == lb_[k], uw = uwide_[k] == ub_[k];
+    // agg_round_exact: a side keeps its class where the shift is exact (the exact bound shifts by s too).
+    uint8_t cl = kSrcOther, cu = kSrcOther;
+    if (track_) {
+      if (std::isfinite(lb_[k]) && sum_err(lb_[k], -s, lb_[k] - s) == 0.0) cl = side_src(k, true);
+      if (std::isfinite(ub_[k]) && sum_err(ub_[k], -s, ub_[k] - s) == 0.0) cu = side_src(k, false);
+    }
     lb_[k] -= s;
     ub_[k] -= s;
+    if (track_) {
+      src_lo_[k] = {lb_[k], cl};
+      src_up_[k] = {ub_[k], cu};
+    }
     lwide_[k] = lw ? lb_[k] : std::numeric_limits<double>::quiet_NaN();
     uwide_[k] = uw ? ub_[k] : std::numeric_limits<double>::quiet_NaN();
     lraw_[k] -= s;
@@ -3340,10 +3685,28 @@ class PresolveWork {
           if (!exact) continue;
           // Bounds of y = x_k + s x_j.
           const double jl = s > 0 ? lb_[j] : ub_[j], ju = s > 0 ? ub_[j] : lb_[j];
-          const double yl = std::isfinite(lb_[k]) && std::isfinite(jl) ? lb_[k] + s * jl : -kInf;
-          const double yu = std::isfinite(ub_[k]) && std::isfinite(ju) ? ub_[k] + s * ju : kInf;
+          double yl = std::isfinite(lb_[k]) && std::isfinite(jl) ? lb_[k] + s * jl : -kInf;
+          double yu = std::isfinite(ub_[k]) && std::isfinite(ju) ? ub_[k] + s * ju : kInf;
+          const bool widen = opt_.parcol_round && !is_int_[k];
+          int widened = 0;
+          if (widen) {
+            // parcol_round (T-0545): each finite bound widened by 4 ulp of its terms' magnitude, |bound_k| + |s
+            // bound_j|: the product's rounding, the sum's, and half an ulp that each bound may already lie inside
+            // the exact one (a singleton row's quotient). Where the terms cancel, that error is all of the bound.
+            if (std::isfinite(yl)) {
+              const double w = yl - 4.0 * 0x1p-53 * (std::abs(lb_[k]) + std::abs(s * jl));
+              widened += w != yl ? 1 : 0;
+              yl = w;
+            }
+            if (std::isfinite(yu)) {
+              const double w = yu + 4.0 * 0x1p-53 * (std::abs(ub_[k]) + std::abs(s * ju));
+              widened += w != yu ? 1 : 0;
+              yu = w;
+            }
+          }
           if (std::abs(yl) > kBig && std::isfinite(yl)) continue;
           if (std::abs(yu) > kBig && std::isfinite(yu)) continue;
+          stats_.parcol_round += widened;
           Presolver::Step st;
           st.col = j;
           st.other = k;
@@ -3353,15 +3716,21 @@ class PresolveWork {
           st.olb = lb_[k];
           st.oub = ub_[k];
           st.integer = is_int_[k];
+          st.widened = widen;
+          // Every merge the switch reaches (T-0602): its bounds and its postsolve split (Step::widened) are the only
+          // places parcol_round acts, so none in a solve means the switch changed nothing in it.
+          if (widen) g_parcol_round.fetch_add(1, std::memory_order_relaxed);
           out_.stack_.push_back(st);
           if (log_.verbosity() >= 4) log_.log(4, "  parallel cols: col %d += %g col %d\n", k, s, j);
           // Each row's left-out term, at most kDropTol, moves it from a point of the problem (T-0116's carry_).
           for (Index t = 0; t < lenk; ++t) {
             const double aj = raw[static_cast<size_t>(off[j] + t)], ak = raw[static_cast<size_t>(off[k] + t)];
             carry_[norm[off[j] + t].idx] += dropped_term(aj - s * ak, aj, j);
+            if (std::fma(-s, ak, aj) != 0.0) row_untrusted(norm[off[j] + t].idx);  // left out, not recorded
           }
           lb_[k] = yl;
           ub_[k] = yu;
+          src_reset(k);
           merged_[k] = 1;
           col_alive_[j] = 0;
           for (const Entry& e : cols_[j]) {
@@ -3398,6 +3767,135 @@ class PresolveWork {
       if (ok) return true;
     }
     return false;
+  }
+
+  // agg_round_exact (MILP_AGG_ROUND=2; T-0584): the widening of an aggregation's translated bound by its true rounding
+  // only. agg_round widens every translated side t(B) = (b - a_j B) / a_k (x_j and x_k continuous) by r, 4 ulp of
+  // (|b| + |a_j| |B|) / |a_k|: a side computed inward of the exact one (what the same steps give in exact arithmetic)
+  // cut off the optimum of scaled_structured 5220001 #2220 and #9734 (T-0536, T-0549). r covers the translation's
+  // rounding, and b's, a_j's, a_k's and B's inward rounding of an ulp or so. A side gets less than r only where each
+  // of those is shown away; the steps that decide within a tolerance (cmargin_, carry_: forcing at lraw, the collapse
+  // of a domain, kDropTol drops) are covered by neither form, as before.
+  // (E) The equation is exact (row_exact): every step that changed it put its rounding into the row's record (exact
+  //     residuals: fix_col, substitute from a trusted equation, shift_col, parallel columns with a_j = s a_k
+  //     exactly, parallel rows with drop = lambda keep exactly: keep's coefficients, and the sides of both over
+  //     lambda with the divisions' residuals) and none rounded (a nonzero residual sets kRowRounded); any other
+  //     coefficient or side write leaves
+  //     the row untrusted (set_coef from other steps, sparsify, probing lifts, the divisor, integer rows, a drop over
+  //     an unbounded column, the stamps rsl_ / rsu_ left behind). A continuous column is fixed into a trusted row
+  //     only at lb_ = ub_ with both sides outward (its exact domain is that point). An equation not shown exact
+  //     takes r.
+  // (S) x_j's side B is not inward of its exact one (side_src, outward_src; the class holds while the bound keeps
+  //     the value it was set to, and every other bound write resets it):
+  //     - kSrcInput: the column's own bound, a constraint (kept through shift_col where lb - s is exact). Also both
+  //       sides of a column that dual fixing or a forcing row puts at its lower (upper) bound by choice where that
+  //       side is kSrcInput (src_fix): the same step in exact arithmetic puts the column at that same value, so its
+  //       exact domain is that point. Whether the step is taken is decided as before (forcing within feas_tol).
+  //     - kSrcImplied (propagate, continuous columns): v = (rub - res) / a widened to w by eps = 1e-12 (mag + scale)
+  //       / |a| (+ 1e-11 |v|). v errs by at most (n + 3) u (mag + scale) / |a| + u |v| (the products, the sum of n - 1
+  //       terms, the two differences, the quotient), the other columns' bounds by 2 u mag / |a| (an ulp each, the
+  //       premise of r), the side by its recorded inward rounding R. With a trusted row, n <= 4096 ((n + 5) u <=
+  //       0.46e-12) and R <= 0.25e-12 (mag + scale) the sum is at most 0.71e-12 (mag + scale) / |a| + u |v|: w - v
+  //       >= eps + 1e-13 |v| (checked; relax_up may snap to an integer just past v) covers it. Or v itself where it
+  //       is shown not inward (implied_exact): the row is exact (E), every product a_l B_l of the activity is exact
+  //       over a side B_l that is outward (so the activity is not inward of the exact one: at most the exact minimum,
+  //       at least the exact maximum), every partial sum and the two differences are exact (TwoSum), and v = fl(num
+  //       / a) lies on the outward side of num / a (its exact remainder). The term k itself may be inexact: it is
+  //       subtracted from the sum and only that difference is checked.
+  //     - kSrcSingleton: fl(s / a) from an exact row, on the outward side of s / a (its exact remainder says which).
+  //       A quotient that may lie inward (half an ulp), or one from a row not shown exact or moved by
+  //       singleton_carry, is kSrcSingletonIn: not outward.
+  //     - kSrcAgg: a side of this step's exact path (below); one widened by r is kSrcAggWide, not outward.
+  //     - Everything else (probing, group propagation, cliques, dual bounds, dominated columns, forcing and dual
+  //       fixing elsewhere than at an input side, parallel columns' y, the divisor, a collapsed domain, integer
+  //       rounding): kSrcOther, not outward.
+  // With (E) and (S) the side is the exact translation of a bound not inward of x_j's exact one, rounded outward:
+  // p = a_j B and s = b - p with their exact errors (pe = fma(a_j, B, -p), se by TwoSum), q = s / a_k with its exact
+  // remainder rem; the exact value is q + (rem + se - pe) / a_k (translate_directed). Where se = pe the numerator is
+  // exact and q is the plain value: kept where rem = 0 or q lies outward already, else one ulp out. Otherwise q is
+  // moved out by E = 2 (|rem| + |se| + |pe|) / |a_k| and one more ulp ("two ulp" is not enough under cancellation:
+  // b = 1, a_j = 3, B = fl(1/3), a_k = 1 give s = 0 and the exact 2^-54). A side never comes out tighter than the
+  // plain value; where they are equal the step is agg_round = 0's. Values near underflow take r.
+  //
+  // (b - a_j B) / a_k rounded down (up): `how` 0 the plain quotient, 1 one ulp out, 2 by the error bound. False
+  // where it cannot be shown (infinite values, underflow).
+  static bool translate_directed(double b, double aj, double B, double ak, bool down, double& out, int& how) {
+    if (!std::isfinite(b) || !std::isfinite(aj) || !std::isfinite(B) || !std::isfinite(ak) || ak == 0.0) return false;
+    constexpr double kTiny = 0x1p-900;  // above it a product's and a quotient's residuals are exact
+    const double p = aj * B;           // named: not fused into the difference
+    if (!std::isfinite(p) || (p == 0.0 && aj != 0.0 && B != 0.0) || (p != 0.0 && std::abs(p) < kTiny)) return false;
+    const double pe = std::fma(aj, B, -p);  // a_j B = p + pe
+    const double s = b - p;
+    if (!std::isfinite(s) || (s != 0.0 && std::abs(s) < kTiny)) return false;
+    const double se = sum_err(b, -p, s);  // b - p = s + se
+    const double q = s / ak;
+    if (!std::isfinite(q) || (q == 0.0 && s != 0.0) || (q != 0.0 && std::abs(q) < kTiny)) return false;
+    const double rem = std::fma(-q, ak, s);  // s = q a_k + rem
+    const double dir = down ? -kInf : kInf;
+    if (se == pe) {
+      // The numerator is s: the exact value is q + rem / a_k.
+      const bool above = rem != 0.0 && (rem > 0.0) == (ak > 0.0);  // the exact value above q
+      const bool below = rem != 0.0 && !above;
+      if (down ? !below : !above) {
+        out = q;
+        how = 0;
+      } else {
+        out = std::nextafter(q, dir);
+        how = 1;
+      }
+      return true;
+    }
+    const double E = 2.0 * ((std::abs(rem) + std::abs(se)) + std::abs(pe)) / std::abs(ak);
+    out = std::nextafter(down ? q - E : q + E, dir);
+    how = 2;
+    return std::isfinite(out);
+  }
+
+  // aggregate() with agg_round_exact: x_k's translated sides [kl, ku] (plain, x_j and x_k continuous) take the exact
+  // path where (E) and (S) hold, else the widening r; the classes of the sides (cl, cu); the counts.
+  void agg_exact(Index i, Index j, Index k, double b, double aj, double ak, double r, double& kl, double& ku,
+                 uint8_t& cl, uint8_t& cu) {
+    const double kl0 = kl, ku0 = ku, kl1 = kl - r, ku1 = ku + r;
+    const bool eq = row_exact(i) && rlb_[i] == b && rub_[i] == b;
+    // a_j / a_k > 0: x_k falls with x_j, its lower side from ub_j, its upper from lb_j.
+    const bool falls = (aj > 0.0) == (ak > 0.0);
+    const double bl = falls ? ub_[j] : lb_[j], bu = falls ? lb_[j] : ub_[j];
+    const bool sl = outward_src(side_src(j, !falls)), su = outward_src(side_src(j, falls));
+    double kl2 = kl1, ku2 = ku1;
+    int hl = 3, hu = 3;  // 3: r
+    double v = 0.0;
+    if (eq && sl && std::isfinite(bl) && translate_directed(b, aj, bl, ak, true, v, hl)) kl2 = std::min(v, kl0);
+    else hl = 3;
+    if (eq && su && std::isfinite(bu) && translate_directed(b, aj, bu, ak, false, v, hu)) ku2 = std::max(v, ku0);
+    else hu = 3;
+    cl = hl < 3 ? kSrcAgg : kSrcAggWide;
+    cu = hu < 3 ? kSrcAgg : kSrcAggWide;
+    long long* how_count[4] = {&stats_.agg_exact_plain, &stats_.agg_exact_ulp, &stats_.agg_exact_bound,
+                               &stats_.agg_exact_full};
+    if (std::isfinite(kl0)) ++*how_count[hl];
+    if (std::isfinite(ku0)) ++*how_count[hu];
+    // The sides on which two forms give different steps: the values differ and one of them moves the bound or
+    // crosses the other side (tighten() reads l and u no further). None in a whole solve: the same program.
+    auto differs = [&](double la, double ua, double lb2, double ub2) {
+      const int lo = la != lb2 && (std::max(la, lb2) > lb_[k] || std::max(la, lb2) > std::min(ua, ub2));
+      const int hi = ua != ub2 && (std::min(ua, ub2) < ub_[k] || std::min(ua, ub2) < std::max(la, lb2));
+      return lo + hi;
+    };
+    const int vs0 = differs(kl2, ku2, kl0, ku0), vs1 = differs(kl2, ku2, kl1, ku1);
+    stats_.agg_round += vs0;
+    if (vs0 > 0) g_agg_round_total.fetch_add(vs0, std::memory_order_relaxed);
+    stats_.agg_round_vs1 += vs1;
+    if (vs1 > 0) g_agg_round_vs1_total.fetch_add(vs1, std::memory_order_relaxed);
+    if (log_.verbosity() >= 4 && (vs0 > 0 || vs1 > 0)) {
+      // Why a side took r: the equation (row i's state bits, its sides against the stamps, its record) and x_j's
+      // sides' classes (side_src; 9 other, also a class whose value the bound has left).
+      log_.log(4, "  agg round exact: col %d -> col %d [%.17g, %.17g] -> [%.17g, %.17g] (%d %d; r %g; row %d state %d "
+               "stamped %d%d record %g %g; x_j classes %d %d)\n", j, k, kl0, ku0, kl2, ku2, hl, hu, r, i, rst_[i],
+               rlb_[i] == rsl_[i] ? 1 : 0, rub_[i] == rsu_[i] ? 1 : 0, elb_[i], eub_[i], side_src(j, true),
+               side_src(j, false));
+    }
+    kl = kl2;
+    ku = ku2;
   }
 
   // Doubleton equations a_j x_j + a_k x_k = b: substitute x_j = (b - a_k x_k) / a_j everywhere, move the bounds
@@ -3469,6 +3967,7 @@ class PresolveWork {
       // and the ratios exact.
       double xtol = opt_.feas_tol / std::max(1.0, ratio);
       if (!is_int_[j]) xtol = std::max(xtol, row_tol(i) / std::abs(ak) + cmargin(j) / ratio);
+      uint8_t cl = kSrcOther, cu = kSrcOther;  // the classes of x_k's new sides (agg_round_exact)
       if (is_int_[k]) {
         kl = std::ceil(kl - xtol);
         ku = std::floor(ku + xtol);
@@ -3479,17 +3978,21 @@ class PresolveWork {
         const double bmax = std::max(std::isfinite(lb_[j]) ? std::abs(lb_[j]) : 0.0,
                                      std::isfinite(ub_[j]) ? std::abs(ub_[j]) : 0.0);
         const double r = 4.0 * 0x1p-53 * (std::abs(b) + std::abs(aj) * bmax) / std::abs(ak);
-        // Bounds the widening loosened: those the unwidened one would have tightened.
-        const int loosened = (kl > lb_[k] ? 1 : 0) + (ku < ub_[k] ? 1 : 0);
-        stats_.agg_round += loosened;
-        if (loosened > 0) g_agg_round_total.fetch_add(loosened, std::memory_order_relaxed);
-        if (log_.verbosity() >= 4 && (kl > lb_[k] || ku < ub_[k])) {
-          log_.log(4, "  agg round: col %d -> col %d [%.17g, %.17g] widened by %g\n", j, k, kl, ku, r);
+        if (track_) {
+          agg_exact(i, j, k, b, aj, ak, r, kl, ku, cl, cu);
+        } else {
+          // Bounds the widening loosened: those the unwidened one would have tightened.
+          const int loosened = (kl > lb_[k] ? 1 : 0) + (ku < ub_[k] ? 1 : 0);
+          stats_.agg_round += loosened;
+          if (loosened > 0) g_agg_round_total.fetch_add(loosened, std::memory_order_relaxed);
+          if (log_.verbosity() >= 4 && (kl > lb_[k] || ku < ub_[k])) {
+            log_.log(4, "  agg round: col %d -> col %d [%.17g, %.17g] widened by %g\n", j, k, kl, ku, r);
+          }
+          kl -= r;
+          ku += r;
         }
-        kl -= r;
-        ku += r;
       }
-      tighten(k, kl, ku, xtol);
+      tighten_src(k, kl, ku, xtol, cl, cu);
       if (status_ != PresolveStatus::Reduced) break;
       if (log_.verbosity() >= 4) log_.log(4, "  aggregate col %d = (%.12g - %.12g col %d) / %.12g\n", j, b, ak, k, aj);
       substitute(j, b, aj, {{k, ak}}, i);
@@ -4002,6 +4505,7 @@ class PresolveWork {
         ++added;
       }
       row_size_[r] = static_cast<Index>(row.size());
+      row_untrusted(r);  // agg_round_exact: the new coefficients' rounding is not shown exact
       carry_round(r, db);
       // Exactly lambda times e's exact side (in [b + elb_[e], b + eub_[e]]; the lower side its least, the upper its
       // most): db, its distance from fl(lambda b), the product's and e's rounding; and the coefficients' residuals.
@@ -4390,6 +4894,7 @@ class PresolveWork {
         ++col_size_[j];
       }
       carry_round(i, b);
+      row_untrusted(i);  // agg_round_exact: a lift (and an appended entry) is not shown exact
       if (l.upper) rub_[i] = b, eub_[i] = eb; else rlb_[i] = -b, elb_[i] = -eb;
       if (l.fill && c != 0.0) --fill_left, ++stats_.probing_lift_fill;
       ++stats_.probing_lifts;
@@ -4714,6 +5219,26 @@ class PresolveWork {
   std::vector<double> cmargin_lo_, cmargin_up_;
   // A continuous column's bound as propagation widened it, and the implied value it was widened from (fix_lb_value).
   std::vector<double> lwide_, lraw_, uwide_, uraw_;
+  // agg_round_exact (MILP_AGG_ROUND=2; T-0584; allocated only then; aggregate() has the argument). Each side of a
+  // column: the class of the step that set it and the value it set; the class holds only while the bound still has
+  // that value (side_src), and every step that writes a bound other than through tighten() resets it.
+  static constexpr uint8_t kSrcInput = 0, kSrcImplied = 1, kSrcSingleton = 2, kSrcSingletonIn = 3, kSrcAgg = 4,
+                           kSrcAggWide = 5, kSrcOther = 9;
+  struct BoundSrc {
+    double v;
+    uint8_t cls;
+  };
+  bool track_ = false;
+  std::vector<BoundSrc> src_lo_, src_up_;
+  uint8_t src_lctx_ = kSrcOther, src_uctx_ = kSrcOther;  // the classes tighten() gives the sides it sets
+  bool prop_ok_ = false;  // propagate(): the row and side qualify for kSrcImplied (implied_ub / implied_lb: the margin)
+  bool prop_exact_ = false;  // propagate(): v itself is not inward of the exact implied bound (implied_exact)
+  // Each row: its sides when last known trusted (rsl_ / rsu_: a side that any other step moves leaves them behind),
+  // kRowUntrusted (a step changed the row without recording its rounding) and kRowRounded (a step recorded one).
+  static constexpr uint8_t kRowUntrusted = 1, kRowRounded = 2;
+  std::vector<double> rsl_, rsu_;
+  std::vector<uint8_t> rst_;
+  bool coef_ok_ = false;  // set_coef(): the caller accounts for the write (substitute)
   std::vector<char> is_int_;
   std::vector<Index> mark_;  // scratch (new_entries)
   mutable std::vector<RowAct> row_act_;  // implied_by_rows
@@ -4778,6 +5303,7 @@ class PresolveWork {
   long long deferred_ = 0;  // substitutions skipped for these two
   std::vector<char> merged_;
   std::vector<double> minact_, maxact_;  // row activity snapshot (dual_fixing)
+  std::vector<double> absmin_, absmax_;  // the sums of its |terms| (dual_bound_err only)
   std::vector<int> nmin_inf_, nmax_inf_;
 };
 
@@ -4800,6 +5326,7 @@ PresolveOptions PresolveOptions::from_env() {
   }
   if (const char* e = std::getenv("MILP_UNIT_ROWS")) o.unit_rows = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_DUALBD_ROWEPS")) o.dual_bound_row_eps = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_DUALBD_ERR")) o.dual_bound_err = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_REDUNDANT_ABS")) o.redundant_abs = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_IMPLIED_ABS")) o.implied_abs = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PRESOLVE_CARRY_GAIN")) o.carry_gain = std::atoi(e) != 0;
@@ -4812,7 +5339,11 @@ PresolveOptions PresolveOptions::from_env() {
     o.agg_pivot_bound = std::atoi(e) == 2;  // the error bound instead of the limit (T-0276)
   }
   if (const char* e = std::getenv("MILP_AGG_PIVOT_MAX")) o.agg_pivot_max = std::atof(e);
-  if (const char* e = std::getenv("MILP_AGG_ROUND")) o.agg_round = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_AGG_ROUND")) {
+    o.agg_round = std::atoi(e) != 0;
+    o.agg_round_exact = std::atoi(e) == 2;  // the widening by its true rounding only (T-0584)
+  }
+  if (const char* e = std::getenv("MILP_PARCOL_ROUND")) o.parcol_round = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_SPARSIFY_TOL")) o.sparsify_tol = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_SPARSIFY_PARALLEL")) o.sparsify_parallel = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_SINGLETON_CARRY")) o.singleton_carry = std::atoi(e) != 0;
@@ -4821,6 +5352,7 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_FIX_SIDE_EXACT")) o.fix_side_exact = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PROP_SIDE_CARRY")) o.prop_side_carry = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_SIDE_RECORD")) o.side_record = std::atoi(e) & 3;
+  if (const char* e = std::getenv("MILP_SIDE_NEAREST")) o.side_nearest = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_FORCING_LOCKS")) o.forcing_locks = std::atoi(e);
   if (const char* e = std::getenv("MILP_IMPLINT_ROWDIST")) o.implied_int_row_dist = std::atoi(e) != 0;
   if (const char* on = std::getenv("MILP_PRESOLVE_ON")) {
@@ -5025,10 +5557,27 @@ PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, 
     log.log(3, "Presolve aggregation: %lld continuous bounds carried over loosened by their rounding (MILP_AGG_ROUND)\n",
             stats_.agg_round);
   }
+  if (opt.agg_round && opt.agg_round_exact) {
+    log.log(3, "Presolve aggregation: %lld bounds widened otherwise than =1; sides: %lld plain, %lld one ulp out, %lld "
+            "by their error bound, %lld by the full widening (MILP_AGG_ROUND=2)\n", stats_.agg_round_vs1,
+            stats_.agg_exact_plain, stats_.agg_exact_ulp, stats_.agg_exact_bound, stats_.agg_exact_full);
+  }
+  if (opt.parcol_round) {
+    log.log(3, "Presolve parallel columns: %lld merged continuous bounds widened by their rounding (MILP_PARCOL_ROUND)\n",
+            stats_.parcol_round);
+  }
+  if (opt.dual_bound_err) {
+    log.log(3, "Presolve dual bounds changed by the activity's rounding (MILP_DUALBD_ERR): %lld continuous, %lld "
+            "integer\n", stats_.dual_bound_err, stats_.dual_bound_err_int);
+  }
   if (stats_.record_sides + stats_.record_sparsify + stats_.record_subst + stats_.record_equation + stats_.record_coef > 0) {
     log.log(2, "Presolve side records: %lld sides stored as recorded; corrected %lld sparsify, %lld substituted, %lld "
             "equation, %lld coefficient (MILP_SIDE_RECORD)\n", stats_.record_sides, stats_.record_sparsify,
             stats_.record_subst, stats_.record_equation, stats_.record_coef);
+  }
+  if (opt.side_nearest) {
+    log.log(2, "Presolve side records: %lld substituted sides stored nearest the exact side (MILP_SIDE_NEAREST)\n",
+            stats_.record_nearest);
   }
   if (opt.int_divisors && stats_.int_divisors > 0) {
     log.log(2, "Presolve integer divisors: %lld columns rescaled\n", stats_.int_divisors);
@@ -5081,6 +5630,22 @@ std::vector<double> Presolver::postsolve(const std::vector<double>& x_reduced) c
       hi = std::min(hi, it->ub);
       double xj = std::isfinite(lo) ? lo : (std::isfinite(hi) ? std::min(hi, 0.0) : 0.0);
       if (lo > hi) xj = std::abs(lo - it->lb) < std::abs(hi - it->ub) ? hi : lo;  // y slightly out of range
+      if (it->widened) {
+        // parcol_round (T-0545): y may lie up to the widening d outside the exact range [olb, oub] + s [lb, ub].
+        // A small miss keeps y (the rows see only y) and goes to the column it moves least: x_j by miss / |s| or
+        // x_k by the miss. A larger one (d is 4 ulp of the bounds: 1e-4 at 1e11, beyond any tolerance) puts both
+        // columns at their bounds and leaves it in the rows, which hold there when the exact bound does.
+        const double xjc = std::min(std::max(xj, it->lb), it->ub);
+        const double xk = y - s * xjc;
+        const double miss = std::max({it->olb - xk, xk - it->oub, 0.0});
+        constexpr double kSplitTol = 5e-7;  // half of postsolve's check (1e-6)
+        if (miss / std::max(1.0, std::abs(s)) > kSplitTol) {
+          x[it->col] = xjc;
+          x[it->other] = std::min(std::max(xk, it->olb), it->oub);
+          continue;
+        }
+        if (std::abs(s) < 1.0) xj = xjc;  // else the split above: x_j off by miss / |s|
+      }
       x[it->col] = xj;
       x[it->other] = y - s * xj;
       continue;

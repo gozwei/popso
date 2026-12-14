@@ -248,10 +248,11 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
   if (const char* v = std::getenv("MILP_CHEAP_ROUNDS")) opt.max_rounds_cheap = std::atoi(v);
   // MILP_CHEAP_SEP = f (opt-in; 0: off): CutLoopOptions::cheap_sep_factor.
   if (const char* v = std::getenv("MILP_CHEAP_SEP")) opt.cheap_sep_factor = std::atof(v);
-  // MILP_CHEAP_GAP = f (opt-in; 0: off; T-0278): CutLoopOptions::cheap_gap against the search's cutoff (cutoff_fn:
+  // MILP_CHEAP_GAP = f (default 0.02 since T-0583, the root-time bundle; 0: off, as before; T-0278):
+  // CutLoopOptions::cheap_gap against the search's cutoff (cutoff_fn:
   // in deterministic mode the one at the start of the loop). MILP_CHEAP_GAP_ROUNDS: cheap_gap_rounds (default 20),
   // MILP_CHEAP_GAP_STEP=0: no integer step exception (cheap_gap_step).
-  static const double cheap_gap = [] { const char* v = std::getenv("MILP_CHEAP_GAP"); return v && *v ? std::atof(v) : 0.0; }();
+  static const double cheap_gap = [] { const char* v = std::getenv("MILP_CHEAP_GAP"); return v && *v ? std::atof(v) : 0.02; }();
   if (cheap_gap > 0.0 && cutoff_fn) {
     opt.cheap_gap = cheap_gap;
     opt.cheap_gap_cutoff_fn = cutoff_fn;

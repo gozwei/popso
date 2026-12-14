@@ -7,7 +7,7 @@
 using namespace milp;
 
 TEST(root_dive_budget_off_keeps_the_default) {
-  // MILP_ROOT_DIVE_REL=0 (the default): the budget is the default one whatever the floor.
+  // MILP_ROOT_DIVE_REL=0 (off; the default before T-0583): the budget is the default one whatever the floor.
   CHECK(root_dive_budget(364800, 0.0, 50000, 1000) == 364800);
   CHECK(root_dive_budget(364800, 0.0, 15000, 1000) == 364800);
   CHECK(root_dive_budget(5000, 0.0, 30000, 100000) == 5000);

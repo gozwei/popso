@@ -1,4 +1,5 @@
-// A column's range by its ratio test (T-0435, MILP_LP_RATIO_RANGE, on by default since T-0550; =0 turns it off). The
+// A column's range by its ratio test (T-0435, MILP_LP_RATIO_RANGE, on by default since T-0550, the logicals' too at =2,
+// the default since T-0586; =1 the structurals only, =0 turns it off). The
 // dual simplex stops when every |d_j| is inside the dual tolerance (1e-7). A nonbasic column at its only finite bound
 // with a reduced cost of the wrong sign inside that tolerance may still move far, and when no row bounds it on the
 // infinite side (MILP_LP_IMPLIED_RANGE has nothing), the range repair's measures (move_range, MILP_SAFE_HIDDEN's
@@ -99,16 +100,21 @@ Solved solve_lp(const Model& m) {
 
 }  // namespace
 
-// The default: on when the environment does not set MILP_LP_RATIO_RANGE (read once per process; T-0550).
+// The default: on, the logicals too (=2), when the environment does not set MILP_LP_RATIO_RANGE (read once per
+// process; T-0550, T-0586).
 TEST(lp_ratio_range_default_on) {
   if (std::getenv("MILP_LP_RATIO_RANGE") != nullptr) return;
   CHECK(DualSimplex::ratio_range_enabled());
+  CHECK(DualSimplex::ratio_range_logicals());
   DualSimplex::set_ratio_range(0);
   CHECK(!DualSimplex::ratio_range_enabled());
+  CHECK(!DualSimplex::ratio_range_logicals());
   DualSimplex::set_ratio_range(1);
   CHECK(DualSimplex::ratio_range_enabled());
+  CHECK(!DualSimplex::ratio_range_logicals());
   DualSimplex::set_ratio_range(-1);
   CHECK(DualSimplex::ratio_range_enabled());
+  CHECK(DualSimplex::ratio_range_logicals());
 }
 
 // The pure LPs in the dual simplex. Off (printed; another cure may reach the optimum): y2 stays at 0, -1.6685e-06 and
@@ -306,9 +312,10 @@ TEST(lp_ratio_range_default_case7394) {
 // (t0568_case8275.mps) and what presolve leaves of it (t0568_red8275.mps): r0: c1 - 0.204 c2 >= 0, r1: c1 - c0 >=
 // -0.059, c0 in [0.059, 373814.85] at cost -7.18e-8, c1 >= 0 free of cost, c2 <= 0.4085 at cost -17.99. The repair
 // fires on c0 (its box) and its clean-up stops with r0's logical (lb -inf, ub 0) at its ub with d = +3.6e-8, under the
-// pricing's tolerance: moving it down raises c1 and lets c0 rise to its ub, 0.027 of objective. At 1 (the default since
-// T-0550) the logical is measured by 1 and the repair is accepted at -7.3479 (every release since v0.11.0); at 2 its
-// step is measured, the clean-up goes on one round and ends at the optimum, c0 and c2 at their upper bounds.
+// pricing's tolerance: moving it down raises c1 and lets c0 rise to its ub, 0.027 of objective. At 1 (the default from
+// T-0550 to T-0586) the logical is measured by 1 and the repair is accepted at -7.3479 (every release since v0.10.2);
+// at 2 (the default since T-0586) its step is measured, the clean-up goes on one round and ends at the optimum, c0 and
+// c2 at their upper bounds.
 namespace {
 
 constexpr double kOpt8275 = -17.98650115679021 * 0.40852489167573014 - 7.181629752300721e-08 * 373814.8491934844;
@@ -338,7 +345,7 @@ Model mirrored_8275() {
 
 }  // namespace
 
-// The switch's values: 2 measures the logicals, 1 does not, and neither does the default (read once per process).
+// The switch's values: 2 measures the logicals, 1 does not, and the default does (read once per process; T-0586).
 TEST(lp_ratio_range_logicals_mode) {
   DualSimplex::set_ratio_range(2);
   CHECK(DualSimplex::ratio_range_enabled());
@@ -350,7 +357,7 @@ TEST(lp_ratio_range_logicals_mode) {
   CHECK(!DualSimplex::ratio_range_logicals());
   DualSimplex::set_ratio_range(-1);
   const char* e = std::getenv("MILP_LP_RATIO_RANGE");
-  if (e == nullptr || std::atof(e) < 2.0) CHECK(!DualSimplex::ratio_range_logicals());
+  CHECK(DualSimplex::ratio_range_logicals() == (e == nullptr || std::atof(e) >= 2.0));
 }
 
 // The presolved LP and its mirror in the dual simplex. At 1 (printed: another cure may reach the optimum) no logical
@@ -396,4 +403,31 @@ TEST(lp_ratio_range_logical_solver) {
       }
     }
   }
+}
+
+// T-0586: the default reaches #8275 (the model and its presolved LP), with presolve and without, det1, t4, t1. At the
+// default the environment does not set the switch; where it sets a value below 2, the test sets 2. At 1 (T-0550's
+// default, the program before the flip) the answers are printed only (-7.347933447 with presolve).
+TEST(lp_ratio_range_default_case8275) {
+  const char* env = std::getenv("MILP_LP_RATIO_RANGE");
+  const int mode = env != nullptr && std::atof(env) < 2.0 ? 2 : -1;
+  for (const int sw : {1, mode}) {
+    DualSimplex::set_ratio_range(sw);
+    for (const char* file : {"t0568_case8275.mps", "t0568_red8275.mps"}) {
+      const Model m = read_regression(file);
+      for (const bool presolve : {true, false}) {
+        for (int setting = 0; setting < 3; ++setting) {
+          const SolveResult r = solve(m, params(setting, presolve));
+          std::printf("  %s, switch %d, presolve %d, setting %d: %s, objective %.12g (optimum %.12g), bound %.12g\n",
+                      file, sw, static_cast<int>(presolve), setting, to_string(r.status), r.objective, kOpt8275,
+                      r.bound);
+          if (sw == 1) continue;
+          CHECK(r.status == Status::Optimal);
+          CHECK_NEAR(r.objective, kOpt8275, 1e-8);
+          CHECK(r.bound <= kOpt8275 + 1e-8);
+        }
+      }
+    }
+  }
+  DualSimplex::set_ratio_range(-1);
 }
