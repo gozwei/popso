@@ -212,7 +212,10 @@ class DualSimplex {
   std::vector<double> col_values() const;
   std::vector<double> row_activities() const;
   std::vector<double> row_duals() const;     // y, with d = c - A^T y
-  void row_duals(std::vector<double>& y) const;
+  // False, with zeros: the factor is not this basis's (factor_ready(): rows were removed or added, or a basis set, since
+  // the last solve), so there are no duals to read and the factor is not touched (T-0640). Any multipliers give a valid
+  // safe bound, these a useless one. A caller that needs the duals themselves checks the result.
+  bool row_duals(std::vector<double>& y) const;
   std::vector<double> reduced_costs() const;  // d for structurals
   // Safe lower bound on the LP's optimum for any row multipliers y (Neumaier and Shcherbina, "Safe
   // bounds in linear and mixed-integer linear programming", Math. Program. 99 (2004)): the Lagrangian
@@ -918,6 +921,8 @@ class DualSimplex {
     // MILP_RAY_INT_TOL (T-0524; 0 without it): rays whose error-free margin is above ray_tolerance without the
     // integer columns' share and not above it with that share, so refused for it (ray_margin, farkas_recheck).
     long long ray_int_refused = 0;
+    // row_duals calls that found no factor of the LP's basis and gave zeros (T-0640).
+    long long stale_duals = 0;
   };
   // Statistics only: the search learned no conflict as the ray was ray_rechecked().
   static void count_recheck_unlearned();

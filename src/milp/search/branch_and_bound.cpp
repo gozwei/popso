@@ -2699,7 +2699,8 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
     if (rs != LpStatus::Optimal && rs != LpStatus::Infeasible && rs != LpStatus::CutoffReached) ++slack_reduced_failed_;
     return rs;
   }
-  if (row_duals && st == LpStatus::Optimal && p_.quad_rows.empty() && p_.bilinear.empty()) lp.row_duals(*row_duals);
+  if (row_duals && st == LpStatus::Optimal && p_.quad_rows.empty() && p_.bilinear.empty() && !lp.row_duals(*row_duals))
+    row_duals->clear();
   // Quadratic rows: the outer approximation of the continuous part (gradient cuts at the point as rows, re-solved).
   static const int kOaFixRounds = static_cast<int>(knob("MILP_OA_FIX_ROUNDS", 50));
   const double oa_end = timer_.elapsed() + o.time_limit;  // the rounds share the first solve's time limit
@@ -3052,7 +3053,8 @@ LpStatus Search::solve_fixed_reduced(const std::vector<double>& lb, const std::v
   if (st != LpStatus::Optimal) return st;
   const std::vector<double> xr = lp.col_values();
   for (size_t k = 0; k < keep.size(); ++k) out[static_cast<size_t>(keep[k])] = xr[k];
-  if (row_duals) lp.row_duals(*row_duals);  // the same m rows (a row without a continuous column is free: 0)
+  // The same m rows (a row without a continuous column is free: 0).
+  if (row_duals && !lp.row_duals(*row_duals)) row_duals->clear();
   return st;
 }
 
