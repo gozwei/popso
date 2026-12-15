@@ -3377,6 +3377,12 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  " included): %lld Farkas retries, %lld primal loops after dual phase 1\n",
                                  retries, loops);
   }
+  // Every LP of this solve, the sub-MIPs' included (process-wide: concurrent solves too; T-0640): how often the safe
+  // bound was asked of an LP whose rows had changed since its factorization, mostly the cut loop's gap test.
+  if (const long long n = DualSimplex::check_counts().stale_duals - checks0.stale_duals; n > 0) {
+    Logger(params.verbosity).log(2, "LP duals asked without a factor of the basis, taken as 0 (every LP of the solve,"
+                                    " sub-MIPs included): %lld\n", n);
+  }
   // A callback that stopped the solve on a valid point leaves a solution (MILP_CB_CHECK): the search may have taken
   // one more point before it stopped, which postsolve refused, and the solve without presolve was then interrupted
   // with none (scaled_tight_row 1077001 #2385).

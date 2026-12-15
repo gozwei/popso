@@ -279,6 +279,7 @@ std::atomic<long long> g_exact_rays{0};
 std::atomic<int> g_safe_exact_override{-1};
 // MILP_RAY_INT_TOL (CheckCounts::ray_int_refused) and its test override (-1: the environment).
 std::atomic<long long> g_ray_int_refused{0};
+std::atomic<long long> g_stale_duals{0};  // CheckCounts::stale_duals
 std::atomic<int> g_ray_int_override{-1};
 // A ray that the integer columns' share of ray_tolerance refused (reached only with MILP_RAY_INT_TOL).
 void count_ray_int_refused() {
@@ -2287,6 +2288,7 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.exact_unfixed = g_exact_unfixed.load(std::memory_order_relaxed);
   c.exact_rays = g_exact_rays.load(std::memory_order_relaxed);
   c.ray_int_refused = g_ray_int_refused.load(std::memory_order_relaxed);
+  c.stale_duals = g_stale_duals.load(std::memory_order_relaxed);
   return c;
 }
 
@@ -5646,11 +5648,18 @@ std::vector<double> DualSimplex::row_duals() const {
   return y;
 }
 
-void DualSimplex::row_duals(std::vector<double>& y) const {
+bool DualSimplex::row_duals(std::vector<double>& y) const {
+  if (!factor_ready()) {
+    // After remove_rows lu_ is the larger basis's: its btran ran past the end of y (the cut loop's gap test, T-0640).
+    y.assign(m_, 0.0);
+    if (m_ > 0) g_stale_duals.fetch_add(1, std::memory_order_relaxed);
+    return m_ == 0;
+  }
   y.resize(m_);
   for (Index p = 0; p < m_; ++p) y[p] = cost_[basic_[p]];
   lu_.btran(y);
   for (Index i = 0; i < m_; ++i) y[i] *= rscale_[i];  // duals of the unscaled rows
+  return true;
 }
 
 void DualSimplex::set_row_carry(Index i, double d) {

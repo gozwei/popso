@@ -19,6 +19,24 @@ namespace milp {
 
 namespace {
 
+// Debug and sanitizer builds (T-0640): a vector solved with, or a column put into, a factor of another dimension (an LP
+// whose rows changed since its factorization). Elsewhere no test.
+#if !defined(NDEBUG) || defined(__SANITIZE_ADDRESS__)
+#define MILP_LU_CHECK_DIM 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+#define MILP_LU_CHECK_DIM 1
+#endif
+#endif
+inline void check_dim([[maybe_unused]] size_t size, [[maybe_unused]] Index m, [[maybe_unused]] const char* what) {
+#ifdef MILP_LU_CHECK_DIM
+  if (size == static_cast<size_t>(m)) return;
+  std::fprintf(stderr, "LuFactor::%s: a vector of %zu entries, a factor of %lld rows\n", what, size,
+               static_cast<long long>(m));
+  std::abort();
+#endif
+}
+
 // Doubly linked lists of items bucketed by their (nonzero) count.
 class CountBuckets {
  public:
@@ -2519,6 +2537,7 @@ void LuFactor::from_positions(HVector& v) const {
 }
 
 void LuFactor::ftran(std::vector<double>& v) const {
+  check_dim(v.size(), m_, "ftran");
   scratch().ensure(m_, dense_n_);
   if (lptrace::on(2)) [[unlikely]]
     lptrace::t_path = 0;
@@ -2538,6 +2557,7 @@ void LuFactor::ftran(std::vector<double>& v) const {
 }
 
 void LuFactor::btran(std::vector<double>& v) const {
+  check_dim(v.size(), m_, "btran");
   SolveScratch& S = scratch();
   S.ensure(m_, dense_n_);
   if (!identity_) {
@@ -2570,6 +2590,7 @@ static void rebuild_count(HVector& v, double drop = 1e-14) {
 }
 
 void LuFactor::ftran_multi(HVector* const* vs, const double* dens, int k, bool keep_spike, int count_only_mask) const {
+  for (int i = 0; i < k; ++i) check_dim(vs[i]->dense.size(), m_, "ftran");
   scratch().ensure(m_, dense_n_);
   double* dv[3];
   HVector* dh[3];
@@ -2642,6 +2663,7 @@ void LuFactor::ftran(HVector& a, HVector& b, HVector& c, double da, double db, d
 }
 
 void LuFactor::btran(HVector& v, double density, bool keep_row_eta) const {
+  check_dim(v.dense.size(), m_, "btran");
   scratch().ensure(m_, dense_n_);
   // eta_from_btran: the unit vector of position p on a factor without product-form etas (btran applies those
   // before the U stage: its result would not be U^-T e_r then).
@@ -2740,6 +2762,7 @@ inline void lanes_dot_gather(const double* val, const Index* idx, const double* 
 
 void LuFactor::btran_unit_weights(const Index* pos, Index k, double* w, HVector* last, uint64_t* hash,
                                   Index* cnt) const {
+  if (last) check_dim(last->dense.size(), m_, "btran_unit_weights");
   scratch().ensure(m_, dense_n_);
   for (Index b = 0; b < k; b += 8) {
     const int n = static_cast<int>(std::min<Index>(8, k - b));
@@ -3356,6 +3379,7 @@ void LuFactor::eta_btran_compare(double* u, const Index* list, Index count, Inde
 }
 
 void LuFactor::update(Index p, const std::vector<double>& alpha) {
+  check_dim(alpha.size(), m_, "update");
   const int why = lptrace::on() ? pf_why(p) : 0;
   const long long used = ueta_used_;
   const bool ft = ft_update(p, alpha[p]);
@@ -3383,6 +3407,7 @@ void LuFactor::update(Index p, const std::vector<double>& alpha) {
 }
 
 void LuFactor::update(Index p, const HVector& alpha) {
+  check_dim(alpha.dense.size(), m_, "update");
   const int why = lptrace::on() ? pf_why(p) : 0;
   const long long used = ueta_used_;
   const bool ft = ft_update(p, alpha.dense[p]);

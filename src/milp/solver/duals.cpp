@@ -62,7 +62,7 @@ LpDualResult recover_lp_duals(const MipProblem& p, const std::vector<double>& co
   }
   r.iterations = lp.iterations();
   if (st != LpStatus::Optimal) return r;
-  r.row_dual = lp.row_duals();
+  if (!lp.row_duals(r.row_dual)) return r;  // no duals rather than zeros (an optimal solve leaves its factor)
   r.reduced_cost = lp.reduced_costs();
   r.objective = lp.objective() + p.offset;
   r.col_status.resize(static_cast<size_t>(n));

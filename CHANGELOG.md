@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## v0.17.6 — 2026-12-15
+
+A patch release for one fault: v0.17.5 with a memory error fixed, and nothing else. **v0.17.2, v0.17.3, v0.17.4 and
+v0.17.5 have the fault at default settings; upgrading from them is recommended.** No wrong answer is known from it.
+It was found by our own test under a memory checker; no user reported it. v0.17.5's known issues, listed below, all
+stay.
+
+- **Fixed: a memory fault in the root's cut rounds at default settings** (v0.17.2 to v0.17.5). When a round of cuts
+  had removed constraints that no longer mattered and the bound then reached the best known solution, the solver read
+  and wrote past the end of a block of its memory. The process could crash, or continue with damaged memory. It
+  could happen only on models whose objective takes whole-number steps (such as integer costs on integer variables),
+  in the search itself or in the smaller searches of the heuristics. Older versions reach the fault only with a
+  setting that is off by default: v0.17.1 with `MILP_SAFE_OBJINT=1` or `MILP_CUTLOOP_RCFIX=1`, v0.7.0 to v0.17.0 with
+  `MILP_CUTLOOP_RCFIX=1`. The check now uses no data of the old constraints, and the cut rounds go on. There is no
+  switch.
+
+**Cost.** Where the old check happened to end the cut rounds, the root may do a few more: of six models that reach the
+fault, one did (sp150x300d, 0.038 s instead of 0.020 s on one seed, about 5 ms more on two others). This release was
+not timed on the benchmark sets.
+
 ## v0.17.5 — 2026-12-14
 
 A release of correctness fixes. It cures three wrong answers at default settings, all found by our own randomized
