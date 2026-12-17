@@ -9,6 +9,8 @@
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 (cd "$B" && ctest -j 2 2>&1 | grep -E "tests passed|Failed|\*\*\*")
+# A failed test: "ctest failed: <test>: <subtest>" lines and its whole output ("| " lines), from ctest's LastTest.log.
+python3 tools/ctest_failures.py "$B"
 for i in cflp_medium_1 gap_medium_1; do
   echo "$i: $("$B"/popso --threads 2 --deterministic benchmarks/instances/$i.mps | grep -E '^Nodes|^LP iter' | tr '\n' ' ')"
 done

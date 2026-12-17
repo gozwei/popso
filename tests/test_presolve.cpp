@@ -1393,7 +1393,9 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   opt.implied_abs = impabs_env >= 0 ? impabs_env != 0 : ((it / 2) ^ (it / 8) ^ (it / 64)) % 2 == 1;
   // Threshold pivoting in aggregations and substitutions (T-0238): MILP_AGG_PIVOT=0 / 1 sets it in every case (the
   // limit from MILP_AGG_PIVOT_MAX); else on in cases 4..7 of every 8 (with each setting of the steps mixed above).
-  // The error bound instead of the limit (T-0276): MILP_AGG_PIVOT=2 in every case; else in every other block of 8.
+  // The error bound instead of the limit (T-0276; the default since T-0621, the mix keeps both settings):
+  // MILP_AGG_PIVOT=2 in every case; else in every other block of 8 (with agg_pivot on: cases 12..15 of every 16; the
+  // limit alone, cases 4..7, is the retired default, tools/fuzz_compare.py's RETIRED).
   static const int pivot_env = [] { const char* v = std::getenv("MILP_AGG_PIVOT"); return v ? std::atoi(v) : -1; }();
   static const double pivot_max = [] { const char* v = std::getenv("MILP_AGG_PIVOT_MAX"); return v ? std::atof(v) : 0.0; }();
   opt.agg_pivot = pivot_env >= 0 ? pivot_env != 0 : it % 8 >= 4;
@@ -1551,7 +1553,7 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_REDUNDANT_ABS", [](PresolveOptions& o) { o.redundant_abs = true; }},
     {"MILP_IMPLIED_ABS", [](PresolveOptions& o) { o.implied_abs = true; }},
     {"MILP_AGG_PIVOT", [](PresolveOptions& o) { o.agg_pivot = false; }},
-    {"MILP_AGG_PIVOT", [](PresolveOptions& o) { o.agg_pivot_bound = true; }},
+    {"MILP_AGG_PIVOT", [](PresolveOptions& o) { o.agg_pivot_bound = false; }},
     {"MILP_AGG_ROUND", [](PresolveOptions& o) { o.agg_round = false; }},
     {"MILP_AGG_ROUND", [](PresolveOptions& o) { o.agg_round = true, o.agg_round_exact = true; }},
     {"MILP_PARCOL_ROUND", [](PresolveOptions& o) { o.parcol_round = false; }},
@@ -10675,11 +10677,11 @@ TEST(presolve_agg_pivot_bound_accepts_exact_integer_relations) {
       CHECK_EQ(Presolver::agg_pivot_bound_total() - total0, accepted ? 1 : 0);
     }
   }
-  // The default is the limit (T-0556's flip to the bound failed its timed bar): MILP_AGG_PIVOT=2 selects the bound,
-  // 0 switches threshold pivoting off.
-  CHECK(PresolveOptions{}.agg_pivot && !PresolveOptions{}.agg_pivot_bound);
+  // The default is the bound (on since T-0621): MILP_AGG_PIVOT=1 restores the limit, 0 switches threshold pivoting
+  // off.
+  CHECK(PresolveOptions{}.agg_pivot && PresolveOptions{}.agg_pivot_bound);
   milp_test::ScopedEnv env("MILP_AGG_PIVOT", nullptr);
-  CHECK(PresolveOptions::from_env().agg_pivot && !PresolveOptions::from_env().agg_pivot_bound);
+  CHECK(PresolveOptions::from_env().agg_pivot && PresolveOptions::from_env().agg_pivot_bound);
   env.set("MILP_AGG_PIVOT", "1");
   CHECK(PresolveOptions::from_env().agg_pivot && !PresolveOptions::from_env().agg_pivot_bound);
   env.set("MILP_AGG_PIVOT", "0");

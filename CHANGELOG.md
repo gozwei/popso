@@ -2,6 +2,106 @@
 
 ## Unreleased
 
+## v0.17.7 — 2026-12-17
+
+Four changes of behaviour and a diagnostic: the root's cut rounds stop as soon as the gap is closed, presolve decides
+by an error bound which variables it may substitute out, a deterministic run with `--work-limit` stops close to its
+limit (two changes), and popso can write a report when it crashes. This release cures no wrong answer, and none is
+known to be new in it. Who has v0.17.6 need not upgrade for correctness; for v0.17.2 to v0.17.5, what v0.17.6 says
+below still holds.
+
+**Speed.** On the 240 models of the MIPLIB 2017 benchmark set (three seeds, 120 s, 4 threads, a gap of 1e-6, on Linux
+x86-64), the time against v0.17.6 is 1.009 [0.992, 1.030] (90% interval: no significant difference), and 281 of 720
+runs are solved against 280, with no wrong answer. **That run was made before the cut rounds' change
+(`MILP_CUTLOOP_FRESH=1`) became the default**; that change was timed by itself on the seven models it acts on, and its
+entry below has the numbers. Lost are neos-911970 on seeds 2 and 3, supportcase33 on seeds 1 and 3 and
+neos-3216931-puriri on seed 3; gained net12 on seeds 2 and 3, glass4 and tbfp-network on seed 3,
+neos-4722843-widden on seed 1 and supportcase40 on seed 2. neos-911970 was run again on twelve more seeds: the
+same build solves it on 5, v0.17.6 on 6. Slower by name in the three seeds, and not run again: neos-1171737 takes
+1.46 times as long, neos-2978193-inde 1.42, netdiversion 1.34, ns1208400 1.33, nu25-pr12 1.31 and neos-3216931-puriri
+1.30. Faster: traininstance6 takes 0.46 of the time (presolve's change; 0.74 over the twelve seeds of its entry
+below), neos-3381206-awhea 0.54, glass4 0.59 and neos-4738912-atrato 0.67. Three seeds do not prove a
+difference on a single model.
+
+With all the changes in place: on a set of 63 models of ordinary size (three seeds, 120 s, 4 threads, macOS on Apple
+silicon) the time is 0.979 [0.933, 1.022], also no significant difference, with 186 of 189 runs solved by both and no
+wrong answer; rocI-4-11's answer in one run is -6020303 against the reference -6020203, within the feasibility
+tolerance. In deterministic runs of the 240 models (2 threads, 600 s, work limit 2e11) the same 94 are solved and none
+answers wrong. The runs that end more than 5% past the work limit go from 40 to 2: buildingenergy, at 1.386 times the
+limit, and neos-5093327-huahum, at 1.063.
+
+**Known issues**, all on constructed models with very large numbers unless said otherwise:
+- **A correction: three answers that the notes of v0.17.2, v0.17.3 and v0.17.5 list as wrong are right.** With the Local
+  MIP heuristic off (`MILP_LMIP=0`) and `--no-presolve`, three generated models answer -4, -2 and -7.8038, and the notes
+  gave -9, -6 and -11.0000005 as their optima. Those were the values of the solutions the models were generated around.
+  In exact arithmetic these solutions miss a constraint, by 3e-11 to 4e-10, and popso's three answers are the exact
+  optima. popso's feasibility tolerance of 1e-6 admits such points, so at default settings it finds them and
+  still answers -9, -6 and -11.0000005: on these models the answer depends on the settings, within the tolerance.
+- On a constructed model with a constraint side near 2e9, presolve drops a side it should keep. The solver notices that
+  the presolved answer misses the model and solves again without presolve: the answer is right, at the cost of a second
+  solve (since v0.17.5; `MILP_REDUNDANT_ABS=1` avoids it).
+- One unexplained crash (segmentation fault) of v0.17.5 on a large model of the MIPLIB 2017 benchmark set (neos-848589,
+  Linux x86-64, 4 threads), in 39 runs. It has not been reproduced and its cause is not known. No run crashed in the
+  timed comparison above. If popso crashes for you, `MILP_CRASH_TRACE=1` (below) makes it write where.
+- With `--no-presolve`, a generated model with nearly parallel constraints answers 244.699 for the optimum 249.700
+  (since v0.11.0 at least; right with presolve): the solution's rounded point misses a constraint with terms above
+  3e10 by 2.8e-5, which the rounding allowance for terms of that size accepts.
+- A single-threaded solve can still run to its limit on some models with nearly parallel constraints, through
+  v0.17.2's propagation fix (`MILP_PROP_ROBUST`), as v0.17.3 said.
+- An answer can miss the optimum by an amount at the tolerance's scale: one generated model answers -0.1383747 for
+  the exact optimum -0.138368 (earlier notes gave -0.1383594, which is not the exact optimum either).
+- In deterministic mode, the reported bound of one generated model is lowered below its answer (-0.1091026 for
+  -0.1090008; the default mode reports -0.10902). The answer is right within the tolerance (the exact optimum is
+  -0.1089957).
+- v0.17.1's other known issues stay, as v0.17.5 listed them: a single-threaded solve that runs to its time limit
+  without finding any solution, a model whose optimum meets a constraint only within the tolerance, the cut
+  tolerance's costs (neos-3402294-bobin is still not solved in 120 s at a gap of 1e-6), NUMERIC endings, the LP's range
+  of a variable bounded only by several constraints, nonconvex quadratic models without bounds, and answers that differ
+  between platforms.
+
+**Changes in this release:**
+
+- **The root's cut rounds stop again as soon as the gap is closed** (default `MILP_CUTLOOP_FRESH=1`; `=0` restores the
+  old rounds). Since v0.17.2 the rounds stop only when a bound that is safe against rounding closes the gap as well.
+  After a round had removed constraints that no longer mattered, the data for that bound was missing, and the
+  rounds went on although nothing was left to gain. The solver now recomputes the data first. On the 240 models of the
+  MIPLIB 2017 benchmark set this acts on seven (one seed, 120 s). Timed on those seven (12 seeds, 4 threads):
+  comp07-2idx takes 0.70 of the time (9.0 s to 6.0 s, faster on every seed), piperout-08 0.92 and sp150x300d 0.97;
+  the other four are between 0.98 and 1.00. Every run was solved, and none answered wrong.
+- **Every search caps one node LP's work, so a deterministic search with `--work-limit` no longer runs far past its
+  limit on one long node LP** (defaults `MILP_NODE_LP_CAP=1` and `MILP_FARKAS_RETRY_CAP=1`). The search tested the
+  work limit only between rounds, and a single node LP had no limit but the clock: some models ended far past the limit
+  (2 threads, `--work-limit 2e11`: satellites2-60-fs at 7.9 times the limit, satellites2-40 at 5.5,
+  neos-3555904-turama at 3.4 and momentum1 at 1.9; now at 1.00 to 1.03). In every search, default mode included, each
+  node LP now stops at the root LP's work (at least 5e9 units), and under `--work-limit` also at its share of the
+  work left, whichever comes first; a node whose LP stopped goes back to the queue once and is then branched without
+  its LP, so no part of the tree is lost. The retry of an unverified infeasibility proof and the primal loop after
+  dual phase 1 get an iteration cap as well. Searches whose LPs stay under the caps are unchanged. `=0` restores
+  either. A node LP whose infeasibility proof holds only within the tolerance, and whose widened re-solve stops at
+  the cap, now stops at the cap too: before, it was taken as infeasible and the node was closed (a wrong answer in a
+  search fuzz run with the cap forced to its minimum). Under `--work-limit` the re-solve of a point below the proven
+  bound (`MILP_INC_BELOW_BOUND`) stops at the work left as well, and a point whose re-solve stopped there is refused
+  and its node branched: taken, it lowered the bound to a wrong answer (a #3871 reproducer at some work limits).
+- **The root heuristics of a deterministic search with `--work-limit` share the work left** (default
+  `MILP_ROOT_LANE_SPLIT=1`). They run on several threads, and each thread could use all the work left, so a root that
+  reached the limit there ended up to as many times past it as there were threads. Each thread now gets an equal share.
+  `=0` restores the old budget. Runs without `--work-limit` are unchanged.
+- **Added: a crash report (diagnostic, off).** With `MILP_CRASH_TRACE=1`, popso on Linux and macOS writes the
+  signal, the fault address, the crashing thread's stack bounds (naming a stack overflow) and its backtrace to
+  stderr when it dies of SIGSEGV, SIGBUS, SIGFPE, SIGILL or SIGABRT, then ends as before.
+- **Changed: presolve aggregates by an error bound instead of a fixed limit** (default settings; `MILP_AGG_PIVOT=1`
+  restores the limit of 1000, `0` turns threshold pivoting off). Substituting a variable out of an equation is
+  declined when a point that holds the equation only to 1e-9 would miss another constraint by more than the
+  feasibility tolerance; an equation between integer variables with integer coefficients is accepted at any factor,
+  since it carries no such miss. The limit of 1000 was the same bound fitted to four known cases; the derived form
+  keeps their cure and lets through sound aggregations the limit declined. It acts in the presolve of the model and
+  in a restart's presolve, not in the sub-MIPs'. On the 240 models of the MIPLIB 2017 benchmark set (deterministic
+  runs, 2 threads, a work limit) 12 take another path: on 11 the presolved model changes, on drayage-25-23 a
+  restart's; three of the 12 are solved either way, the other nine stop at a limit either way, and none answers
+  wrong. Timed against the limit (120 s, 4 threads): traininstance6 takes 0.74 of the time (12 seeds),
+  drayage-25-23 0.96 (60 seeds), neos-3083819-nubu 0.99 (24 seeds); s250r10 at 900 s is solved on 1 of 3 seeds
+  instead of none; the other eight stop at 120 s in both settings on every seed timed.
+
 ## v0.17.6 — 2026-12-15
 
 A patch release for one fault: v0.17.5 with a memory error fixed, and nothing else. **v0.17.2, v0.17.3, v0.17.4 and

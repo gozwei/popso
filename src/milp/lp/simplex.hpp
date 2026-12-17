@@ -160,6 +160,13 @@ class DualSimplex {
     settle_factor();
     if (!has_factor_) refactor(false);
   }
+  // The same for a caller that wants only this basis's duals (row_duals and the safe bounds, which have none without a
+  // factor: after remove_rows, say). A singular basis is left as it is, with no column replaced and no value moved,
+  // and the result is false: there are no duals to read.
+  bool refresh_factor() {
+    settle_factor();
+    return has_factor_ || refactor(false, true);
+  }
   const std::vector<Index>& basic_vars() const { return basic_; }
   // Rows are scaled internally (row i by rscale_[i], a power of two). No unscaled copy of the matrix is kept
   // (12 bytes per nonzero each, in every LP copy): the CSR and CSC below hold each entry times its row's scale,
@@ -609,12 +616,13 @@ class DualSimplex {
   static void set_farkas_strict(int mode);
   // The last solve failed on a ray that MILP_FARKAS_STRICT refused and that is a proof with its charges.
   bool ray_charged() const { return ray_charged_; }
-  // MILP_FARKAS_RETRY_CAP (T-0559; off): verify_infeasible's retry from a fresh factorization has the charged
-  // retry's iteration cap (its iterations so far + 1000 + 2m) when the refused ray was not charged as well, and at
-  // the cap the solve ends as an unverified proof (NumericalError). Without it such a retry has no limit: a tree
-  // worker's LP has no work limit, and momentum1's retry ran 554 s of 600 (T-0558). Below the cap the retry takes
-  // the path it takes without the switch (the dual loop's cycle watch stays on): check_counts().farkas_retry_capped
-  // counts the retries the cap stopped, so a solve that counts none is the one without the switch.
+  // MILP_FARKAS_RETRY_CAP (T-0559; on by default since T-0591, 0: off): verify_infeasible's retry from a fresh
+  // factorization has the charged retry's iteration cap (its iterations so far + 1000 + 2m) when the refused ray was
+  // not charged as well, and at the cap the solve ends as an unverified proof (NumericalError). Without it such a
+  // retry has no limit: a tree worker's LP has no work limit, and momentum1's retry ran 554 s of 600 (T-0558). Below
+  // the cap the retry takes the path it takes without the switch (the dual loop's cycle watch stays on):
+  // check_counts().farkas_retry_capped counts the retries the cap stopped, so a solve that counts none is the one
+  // without the switch.
   // The same switch caps run()'s primal loop after dual phase 1 (the basis dual infeasible with the true costs) at
   // its iterations so far + 1000 + 2m, and the solve fails there (NumericalError): momentum1's node LP, re-solved by
   // the search's recover_lp after a capped retry, ran in that loop to the clock (T-0559). check_counts()
@@ -1023,11 +1031,11 @@ class DualSimplex {
   // time limit (a sub-MIP's budget, SearchOptions::work_limit). Copies of the LP keep the count and the limit.
   void set_work_limit(long long limit) { work_limit_ = limit; }
   long long work_limit() const { return work_limit_; }
-  // MILP_NODE_LP_CAP (T-0513, off): the search's cap on one tree node's LP. Solves return TimeLimit once work() has
-  // reached `at` (-1: none) and capped() is then true. Unlike set_work_limit it leaves the dual loop's cycle watch on,
-  // so a solve that ends below the cap takes the path it takes without one. With `poll`, the loops also read the clock
-  // at the first iteration after each refactorization (otherwise every 16th iteration only: a loop that refactors at
-  // every pivot ran 16 refactorizations between readings). Copies of the LP keep both.
+  // MILP_NODE_LP_CAP (T-0513, on by default since T-0591): the search's cap on one tree node's LP. Solves return
+  // TimeLimit once work() has reached `at` (-1: none) and capped() is then true. Unlike set_work_limit it leaves the
+  // dual loop's cycle watch on, so a solve that ends below the cap takes the path it takes without one. With `poll`,
+  // the loops also read the clock at the first iteration after each refactorization (otherwise every 16th iteration
+  // only: a loop that refactors at every pivot ran 16 refactorizations between readings). Copies of the LP keep both.
   void set_node_cap(long long at, bool poll) {
     cap_at_ = at;
     cap_poll_ = poll;
@@ -1312,7 +1320,9 @@ class DualSimplex {
 
   // renumber: let basis positions follow the factorization's pivot rows (saves a permutation in
   // every solve); callers that hold positions across the call pass false.
-  bool refactor(bool renumber = true);
+  // keep_singular: a singular basis stays as it is, without a factor (refresh_factor), instead of having columns
+  // replaced by logicals. The result is false for a singular basis, either way.
+  bool refactor(bool renumber = true, bool keep_singular = false);
   // MILP_LU_BORDER: the rows added since the factorization (the last m_ - lu_.dim(), their logicals basic at
   // their own positions) are bordered onto the factor (with the DSE weights asked for in dse_new_); if
   // that is refused, has_factor_ becomes false.

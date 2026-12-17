@@ -1,6 +1,7 @@
 #include "milp/cuts/cut_loop.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +18,10 @@
 namespace milp {
 
 namespace {
+
+// MILP_CUTLOOP_FRESH (CutLoopFreshCounts) and its test override (-1: the environment).
+std::atomic<long long> g_fresh_tests{0}, g_fresh_closed{0}, g_fresh_fixings{0}, g_fresh_singular{0};
+std::atomic<int> g_fresh_override{-1};
 
 bool cuts_disabled_by_env() {
 #ifdef _MSC_VER
@@ -180,6 +185,26 @@ void check_separation(const std::vector<std::unique_ptr<Separator>>& seps,
 }
 
 }  // namespace
+
+bool cutloop_fresh_enabled() {
+  static const bool env = [] {
+    const char* v = std::getenv("MILP_CUTLOOP_FRESH");
+    return !v || *v != '0';  // on by default (T-0647)
+  }();
+  const int o = g_fresh_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void set_cutloop_fresh(int mode) { g_fresh_override.store(mode, std::memory_order_relaxed); }
+
+CutLoopFreshCounts cutloop_fresh_counts() {
+  CutLoopFreshCounts c;
+  c.tests = g_fresh_tests.load(std::memory_order_relaxed);
+  c.closed = g_fresh_closed.load(std::memory_order_relaxed);
+  c.fixings = g_fresh_fixings.load(std::memory_order_relaxed);
+  c.singular = g_fresh_singular.load(std::memory_order_relaxed);
+  return c;
+}
 
 CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverParams& params, const Logger& log,
                            const Timer& timer, double cutoff, CutData* data, bool sub_mip,
@@ -391,7 +416,16 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   // for it).
   auto gap_closed_at = [&](double z) {
     if (!opt.gap_closed || !opt.gap_closed(z)) return false;
-    return !is_finite(lp.closing_tol(z)) || opt.gap_closed(lp.safe_objective(opt.tol.dual_feas));
+    if (!is_finite(lp.closing_tol(z))) return true;
+    if (!cutloop_fresh_enabled() || lp.factor_ready()) return opt.gap_closed(lp.safe_objective(opt.tol.dual_feas));
+    g_fresh_tests.fetch_add(1, std::memory_order_relaxed);
+    if (!lp.refresh_factor()) {  // no duals of this basis: not closed
+      g_fresh_singular.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    if (!opt.gap_closed(lp.safe_objective(opt.tol.dual_feas))) return false;
+    g_fresh_closed.fetch_add(1, std::memory_order_relaxed);
+    return true;
   };
   if (const int g = global_fix(); g == 2 || (g == 1 && gap_closed_at(obj))) {
     if (g == 1) log.log(2, "  gap closed by the incumbent, no round\n");
@@ -596,6 +630,13 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     const double z = lp.objective();
     double slack = co - z;
     if (!is_finite(co) || !(slack >= 0.0)) return;
+    if (cutloop_fresh_enabled() && !lp.factor_ready()) {
+      g_fresh_fixings.fetch_add(1, std::memory_order_relaxed);
+      if (!lp.refresh_factor()) {
+        g_fresh_singular.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+    }
     bool unsafe = false;  // z is not confirmed by the LP's safe dual bound: z + d bounds nothing
     lp.safe_objective(opt.tol.dual_feas, &unsafe);
     // The bound in plain arithmetic, as the reduced costs are (MILP_LP_SAFE_EXACT: the error-free one may confirm z

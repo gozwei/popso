@@ -482,6 +482,27 @@ class Regressions(unittest.TestCase):
                             if arm64 and threads == "1":
                                 self.assertEqual(status, "INFEASIBLE")
 
+    def test_node_lp_cap_farkas_tol_resolve_conflict239(self):
+        """T-0591 (search fuzz conflict 5910005 #239, the forced-cap arm: MILP_NODE_LP_CAP=1e-9,
+        MILP_NODE_LP_CAP_MIN=2000, MILP_LMIP=0). Node 2's LP ended on a ray that proves infeasibility only within the
+        tolerance; its widened re-solve (DualSimplex::farkas_tol_resolve) stopped at the node cap after 0 iterations,
+        was taken as Infeasible, and the node holding the optimum -8.00000068061 was closed: OPTIMAL -4.933542991 at
+        1 thread, seed 0, both modes (arm64). A re-solve stopped at the cap now stops the LP at the cap (requeued,
+        then branched without it). Seed 0 reaches the capped paths (the count line); seed 1 may close at the root."""
+        for mode in ([], ["--deterministic"]):
+            for threads in ("1", "2"):
+                for seed in ("0", "1"):
+                    with self.subTest(mode=mode, threads=threads, seed=seed):
+                        args = ["--no-presolve", "--node-limit", "20000", "--threads", threads, "--seed", seed, *mode]
+                        out = run("t0591_conflict239.mps", args,
+                                  {"MILP_LMIP": "0", "MILP_NODE_LP_CAP": "1e-9", "MILP_NODE_LP_CAP_MIN": "2000"})
+                        status, objective = answer(out)
+                        self.assertEqual(status, "OPTIMAL")
+                        self.assertAlmostEqual(objective, -8.00000068061, delta=1e-6)
+                        if seed == "0":
+                            self.assertRegex(out, r"(?m)^Node LP caps \(MILP_NODE_LP_CAP, sub-MIPs included\): capped "
+                                                  r"[1-9]")
+
     def test_side_nearest_tight_row9309(self):
         """T-0611 (MILP_SIDE_NEAREST, on): scaled tight_row 6030003 #9309 (T-0603's fuzz pair; T-0610), a row r0 at
         1.5e6 whose side a substitution moves (the count line: 1). SCIP exact on this model (presolve off): optimum

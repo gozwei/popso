@@ -31,6 +31,23 @@ struct CutLoopStats {
   SepaCounts sepa;             // the separators' counts (Separator::add_counts)
 };
 
+// MILP_CUTLOOP_FRESH (T-0642; on by default since T-0647, 0: off): the loop's gap test and its reduced-cost fixing (MILP_CUTLOOP_RCFIX)
+// read the LP's safe dual bound. Once slack cut rows have left the LP it has no factor of its basis, so no duals
+// (DualSimplex::row_duals gives zeros, T-0640), and the bound is useless: the rounds go on with the gap closed
+// (comp07-2idx: 9-12 rounds instead of 4-6). On, the basis is factorized first; a singular one leaves the gap open,
+// the fixing undone and the basis as it is. Off: bit for bit the program before T-0642.
+bool cutloop_fresh_enabled();
+// Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+void set_cutloop_fresh(int mode);
+// Statistics of the whole process, sub-MIPs and restarts included (nothing is counted with the switch off; where
+// tests and fixings are 0 with it on, the solve is the one without it).
+struct CutLoopFreshCounts {
+  long long tests = 0, closed = 0;  // gap tests without a current factor, and those that then closed the gap
+  long long fixings = 0;            // reduced-cost fixings that met one
+  long long singular = 0;           // of tests and fixings, those whose basis was singular
+};
+CutLoopFreshCounts cutloop_fresh_counts();
+
 // `lp` holds the problem `p` (possibly with rows appended beyond p's rows).
 // On return the LP contains the problem rows followed by the kept cuts.
 // `cutoff` is the current incumbent value (without offset) or +inf.

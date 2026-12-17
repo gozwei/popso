@@ -25,6 +25,7 @@
 #include <unordered_set>
 
 #include "milp/cuts/cut.hpp"
+#include "milp/core/debug_crash.hpp"
 #include "milp/core/heap_count.hpp"
 #include "milp/core/memory.hpp"
 #include "milp/core/interrupt.hpp"
@@ -78,6 +79,9 @@ std::atomic<long long> g_accept_exact[3][2];
 // at the relative cap, at a task's share of the work left to the deterministic limit; nodes requeued, branched without
 // their LP after a second stop.
 std::atomic<long long> g_cap_rel{0}, g_cap_det{0}, g_cap_requeued{0}, g_cap_unsolved{0};
+// set_node_lp_cap (branch_and_bound.hpp): MILP_NODE_LP_CAP and MILP_NODE_LP_CAP_MIN for the process (< 0: the
+// environment's).
+std::atomic<double> g_cap_rel_override{-1.0}, g_cap_min_override{-1.0};
 
 // MILP_NODE_LP_CAP in a deterministic tree task: the work count (work::now()) at which the repair LPs stop
 // (solve_fixed_ints, solve_fixed_reduced: the fixed-integer LPs that check or repair a point; -1: none), and the count
@@ -91,6 +95,17 @@ std::atomic<long long> g_cap_rel{0}, g_cap_det{0}, g_cap_requeued{0}, g_cap_unso
 // (unsolved_branch with every integer fixed).
 thread_local long long t_repair_stop = -1;
 std::atomic<long long> g_cap_repair{0};
+// The repair LPs this thread saw stopped at t_repair_stop (below_bound_resolve tells its re-solve's stop by it), and
+// the points below the proven bound it refused for such a stop (integral_point_closes tells a refused node point by
+// it); g_cap_below: those refusals in the process (NodeLpCapCounts::below).
+thread_local long long t_repair_capped = 0, t_below_capped = 0;
+std::atomic<long long> g_cap_below{0};
+
+// A repair LP stopped at t_repair_stop: counted.
+void note_repair_capped() {
+  ++g_cap_repair;
+  ++t_repair_capped;
+}
 
 // Sets t_repair_stop for the object's lifetime: to `at` (at < 0: the enclosing one; an enclosing one that comes earlier
 // is kept), or lifted (-1).
@@ -567,6 +582,10 @@ struct LnsState {
   long long ref_nodes = 0;
   double ref_bound = -kInf;
   int boost = 0;
+  // Back-off (MILP_LNS_BACKOFF, run_sub_mips): per neighbourhood, the calls in a row that ran a sub-MIP and did not
+  // improve the incumbent, and the turns still to skip.
+  int bo_fails[kLns] = {};
+  long long bo_skip[kLns] = {};
   bool pending = false;  // deterministic mode: a sub-MIP job of this worker has not entered yet
   bool may_start = true;  // deterministic mode: this worker may decide a sub-MIP job this round
 };
@@ -740,7 +759,7 @@ class Search : public BasisOwner {
   // below_bound_point_holds (branch_and_bound.hpp): x, obj and bound without the offset.
   bool point_holds_below(std::vector<double>& x, double& obj, double bound) {
     below_note_bound(bound);
-    below_bound_resolve(x, obj, "start", nullptr);
+    if (!below_bound_resolve(x, obj, "start", nullptr)) return false;  // refused (no repair stop here)
     return below_taken_.load() == 0;
   }
   void load_debug_solution() {
@@ -1305,17 +1324,20 @@ class Search : public BasisOwner {
   // process()'s result for a node whose LP stopped at its cap (MILP_NODE_LP_CAP): not closed, no children; the
   // caller puts it back in the queue (node_capped). Its other results: 0 closed, 2 two children.
   static constexpr int kRequeued = 3;
-  // MILP_NODE_LP_CAP = r (T-0513; 0, the default: off). Every LP solved for a tree node (its first solve, the cut
-  // rounds' re-solves, the recovery ladder, the carry re-solve, the fresh LP of a node branched without its own; inside
-  // each, the clean-up, the retries and the Farkas re-solves) stops at a work cap: node_cap_, r times the root LP's work
-  // (at least MILP_NODE_LP_CAP_MIN, 5e9 by default, as the root's cut re-solves' MILP_SLOW_ROOT_CUT), and in a
-  // deterministic tree task its share of the work left to the limit at the round's start (with --work-limit; a
-  // one-thread deterministic tree has the limit as its LPs' work stop already). Before, a node LP had no cap at all but
+  // MILP_NODE_LP_CAP = r (T-0513; 1, the default since T-0591; 0: off). Every LP solved for a tree node (its first
+  // solve, the cut rounds' re-solves, the recovery ladder, the carry re-solve, the fresh LP of a node branched without
+  // its own; inside each, the clean-up, the retries and the Farkas re-solves) stops at a work cap: node_cap_, r times
+  // the root LP's work (at least MILP_NODE_LP_CAP_MIN, 5e9 by default, as the root's cut re-solves'
+  // MILP_SLOW_ROOT_CUT), and in a deterministic tree task its share of the work left to the limit at the round's start
+  // (with --work-limit; a one-thread deterministic tree has the limit as its LPs' work stop already); there the repair
+  // LPs stop too (t_repair_stop). Before, a node LP had no cap at all but
   // the clock: irish-electricity's clean-ups (T-0494), turama's (T-0531) and momentum1's Farkas retry (T-0558) ran a
   // deterministic search 3 to 5 times past --work-limit, the limit being tested only at the round barriers. The node's
   // LPs also read the clock after each refactorization and stop on the search's external stop flag (a sub-MIP's: a
   // job's stop at the end of a deterministic search, which waits for its started jobs).
+  // set_node_lp_cap overrides both (tests).
   static double node_lp_cap_rel();
+  static double node_lp_cap_min();
   LpStatus node_solve(Worker& w, DualSimplex& lp, const LpOptions& opt);
   int node_capped(Worker& w, Node& node, Node* children);
   // Recovery ladder for a node LP that failed (numerical error, iteration limit, unbounded below the
@@ -1479,8 +1501,9 @@ class Search : public BasisOwner {
   bool below_ints_ = false;  // the problem has an integer column (an LP has no search that could find such a point)
   // below_bound_: re-solves of points below the proven bound tried; points replaced by their re-solved point not
   // below the bound; points and re-solved points taken with the bound or the re-solve in doubt; points taken as they
-  // were, the re-solve undecided (statistics; below_polished_ also counts against kBelowPolishes).
-  std::atomic<long long> below_polished_{0}, below_taken_{0}, below_doubt_{0}, below_kept_{0};
+  // were, the re-solve undecided (statistics; below_polished_ also counts against kBelowPolishes); points refused, the
+  // re-solve stopped at a deterministic tree task's share of the work left (MILP_NODE_LP_CAP's repair stop).
+  std::atomic<long long> below_polished_{0}, below_taken_{0}, below_doubt_{0}, below_kept_{0}, below_capped_{0};
   // below_bound_: the re-solves' verdicts by the integers they fixed (BelowVerdict; at most kBelowPolishes, in
   // deterministic mode at most that many by the round's start and each worker's own since; a point with the same
   // integers takes its verdict without a re-solve), and how many points did.
@@ -1497,7 +1520,8 @@ class Search : public BasisOwner {
     return is_finite(inc) && b >= prune_threshold(inc) ? kInf : b;
   }
   // node: the worker whose node offers the point (nullptr off the tree).
-  void below_bound_resolve(std::vector<double>& x, double& obj, const char* source, const Worker* node);
+  // false: the point refused (its re-solve stopped at MILP_NODE_LP_CAP's repair stop), x and obj as they were.
+  bool below_bound_resolve(std::vector<double>& x, double& obj, const char* source, const Worker* node);
   // Deterministic mode: a worker's verdicts of the round (Worker::below_new) into the shared ones, at the merge.
   void below_merge(Worker& w);
   // below_bound_, the main search only (sub-MIPs and their callers keep their incumbents as they are).
@@ -1626,8 +1650,10 @@ class Search : public BasisOwner {
   // optimum (that binary at 1) was lost.
   // *refused (MILP_INT_SLACK): the point was refused because its rounded integers break the model and the repair
   // failed; the node is then branched on rounding_column.
+  // *capped (MILP_NODE_LP_CAP, T-0591): the point lies below the proven bound and its re-solve stopped at the work
+  // left (below_bound_resolve refused it): no verdict, so the node does not close on it and is branched without it.
   bool integral_point_closes(Worker& w, const std::vector<double>& sol, double lp_obj, bool* feasible = nullptr,
-                             bool* moved = nullptr, bool* refused = nullptr);
+                             bool* moved = nullptr, bool* refused = nullptr, bool* capped = nullptr);
   // MILP_INT_CLOSE (T-0211; 1 on, the default since T-0286; 0 off, the old search): an integral node whose LP
   // optimum is the incumbent, and that only rounding noise kept open, closes as pruned instead of going to
   // unsolved_branch's domain split. T-0197: the split then bisects a general integer whose cost is tiny until its
@@ -1983,6 +2009,8 @@ class Search : public BasisOwner {
   const bool alns_ = knob("MILP_ALNS", 0) > 0;  // adaptive LNS selection (alns_select); off: as before
   const bool alns_repick_ = alns_ && knob("MILP_ALNS_REPICK", 0) > 0;  // see run_sub_mips
   std::atomic<long long> arm_calls_[kLns] = {}, arm_found_[kLns] = {}, arm_iters_[kLns] = {};  // MILP_ALNS statistics
+  const bool lns_backoff_ = knob("MILP_LNS_BACKOFF", 0) > 0;  // per-neighbourhood back-off (run_sub_mips); off
+  std::atomic<long long> bo_skipped_[kLns] = {};  // its statistics: turns skipped per neighbourhood
   DualSimplex root_lp_;
   // MILP_ROOT_ROWS_POOL (opt-in): the workers' LP without the root's cut rows, which went to the cut pool
   // (root_rows_to_pool); root_lp_ keeps them (restarts pass them on).
@@ -2590,6 +2618,9 @@ class Search : public BasisOwner {
   // MILP_NODE_LP_CAP (node_solve, node_capped): the cap of one node LP's work (-1: off; set at the tree's start) and
   // the nodes put back in the queue once after a stop at it (by id). Their counts: g_cap_* (the process's).
   long long node_cap_ = -1;
+  // node_lp_cap_counts() at the start of run(): the summary line shows this search's (sub-MIPs and concurrent
+  // searches included), not the process's since its start (T-0591).
+  NodeLpCapCounts cap0_;
   std::mutex cap_mu_;
   std::unordered_set<long long> cap_stopped_;
   std::atomic<long long> impl_branches_{0};  // branchings on violated implications
@@ -2683,7 +2714,7 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
   LpStatus st = lp.solve(o);
   polish_iters_ += lp.iterations();
   if (lp.capped()) {
-    ++g_cap_repair;
+    note_repair_capped();
     return st;  // stopped at the task's share: a failed repair (no reduced LP, no conic solve in its place)
   }
   // MILP_INT_SLACK: an LP that failed numerically, once more over the continuous columns alone, the integers' activity
@@ -2728,7 +2759,7 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
     st = lp.solve(o);
     polish_iters_ += lp.iterations() - it0;
     if (lp.capped()) {
-      ++g_cap_repair;
+      note_repair_capped();
       return st;  // as after the first solve
     }
   }
@@ -2921,7 +2952,7 @@ LpStatus Search::solve_fixed_reduced(const std::vector<double>& lb, const std::v
   const LpStatus st = lp.solve(o);
   polish_iters_ += lp.iterations();
   if (lp.capped()) {
-    ++g_cap_repair;
+    note_repair_capped();
     return st;  // a failed repair
   }
   // MILP_REDUCED_POINT (T-0366): where MILP_REDUCED_TOL gives no verdict on the LP's Infeasible (below), a point the
@@ -2986,7 +3017,7 @@ LpStatus Search::solve_fixed_reduced(const std::vector<double>& lb, const std::v
     repair_cap(lp2);  // MILP_NODE_LP_CAP: as solve_fixed_ints' LP
     const LpStatus st2 = lp2.solve(o2);
     polish_iters_ += lp2.iterations();
-    if (lp2.capped()) ++g_cap_repair;
+    if (lp2.capped()) note_repair_capped();
     if (st2 != LpStatus::Optimal) return false;
     const std::vector<double> xr = lp2.col_values();
     for (size_t k = 0; k < nk; ++k) out[static_cast<size_t>(keep[k])] = xr[k];
@@ -3385,6 +3416,8 @@ void Search::polish_integral_lp(Worker& w, const LpOptions& opt) {
 //   kBelowPolishes re-solves): the point taken as before. A point of infeasible integers was refused once (d4766c3e):
 //   wrong where the bound was (random 3990003 #8136, sparsify 3990001 #10532), and a problem feasible only within the
 //   tolerance ended INFEASIBLE (an LP of the scaled fuzz's judge, clique 3990002 #1109: violation 8.5e-7).
+// - the re-solve stopped at MILP_NODE_LP_CAP's repair stop (a deterministic tree task's share of the work left,
+//   T-0591): the point refused (false), as no verdict at all; taken, it lowered the bound as before the switch.
 // A point with the integers of an earlier re-solve takes that re-solve's verdict without one.
 // The proven bound: the trivial bound, the root LP's safe bound, the root bound, and the tree's bound once its
 // workers ended, as the final bound reads them (below_note_bound: capped by the incumbent of their time once that has
@@ -3400,13 +3433,13 @@ void Search::polish_integral_lp(Worker& w, const LpOptions& opt) {
 // (-0.1090030734 to -0.109013153). A node LP's is taken as it is: its node closes on the point, and a re-solved one
 // above the bound by more than the gap would leave the run short of OPTIMAL.
 // x and obj become the re-solved point when that is taken.
-void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char* source, const Worker* node) {
-  if (!below_on()) return;
+bool Search::below_bound_resolve(std::vector<double>& x, double& obj, const char* source, const Worker* node) {
+  if (!below_on()) return true;
   const double proven = below_proven();
   const bool lp = source && std::strcmp(source, "LP") == 0;
   // The margin at both ends: a tree that closed proves its incumbent's value only down to its pruning threshold.
   const bool beyond = below_by_margin(obj, proven);
-  if (!is_finite(proven) || !(beyond || (!lp && below_slightly(obj, proven)))) return;
+  if (!is_finite(proven) || !(beyond || (!lp && below_slightly(obj, proven)))) return true;
   auto below = [&](double v) { return beyond ? below_by_margin(v, proven) : below_slightly(v, proven); };
   const char* src = source ? source : "?";
   const double shown = p_.display_sense * (obj + p_.offset), shown_proven = p_.display_sense * (proven + p_.offset);
@@ -3449,7 +3482,7 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
       ++below_kept_;
       log_.log(3, "  incumbent %.10g (%s) below the proven bound %.10g: past the time limit, taken\n", shown, src,
                shown_proven);
-      return;
+      return true;
     }
     // At most kBelowPolishes re-solves per search (verdicts on as many integer assignments), the last half of them
     // for points beyond the claimed tolerance; later points taken.
@@ -3461,9 +3494,10 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
       ++below_kept_;
       log_.log(3, "  incumbent %.10g (%s) below the proven bound %.10g: past %lld re-solves, taken\n", shown, src,
                shown_proven, beyond ? kBelowPolishes : kBelowPolishes / 2);
-      return;
+      return true;
     }
     LpStatus st;
+    const long long capped0 = t_repair_capped;
     {
       SearchStopLift lift;
       // Default mode: 0.5 to 2 s, and no more than the time left. Deterministic mode (clock_free): the iteration limit
@@ -3472,6 +3506,23 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
       const double share = 0.01 * (is_finite(params_.time_limit) ? params_.time_limit : 200.0);
       const double cap = clock_free() ? -1.0 : std::min(left, std::min(2.0, std::max(0.5, share)));
       st = solve_fixed_ints(x, p_.col_lb, p_.col_ub, 1e-9, kInf, verdict.y, cap, 0.0, &verdict.yd);
+    }
+    if (t_repair_capped != capped0) {
+      // MILP_NODE_LP_CAP: the re-solve stopped at a deterministic tree task's share of the work left (t_repair_stop,
+      // which SearchStopLift does not lift). No verdict, and the point is refused rather than taken undecided, which
+      // gave the bound up to it as before T-0574. A node whose LP point it is is branched, not closed on it
+      // (integral_point_closes). Lifting the stop instead would run the re-solve past the task's share.
+      // Its count is given back (T-0598): kBelowPolishes of such stops would have the later points taken unchecked.
+      // No loop: a refused node LP point's node is branched, with every integer fixed decided without the stop, and
+      // a heuristic's point is offered once.
+      if (det) --node->below_polished;
+      else --below_polished_;
+      ++below_capped_;
+      ++g_cap_below;
+      ++t_below_capped;
+      log_.log(2, "  incumbent %.10g (%s) below the proven bound %.10g, violation %.3g: re-solve stopped at the work "
+               "left (MILP_NODE_LP_CAP), refused\n", shown, src, shown_proven, v0);
+      return false;
     }
     v1 = st == LpStatus::Optimal ? p_.max_violation(verdict.y) : kInf;
     if (v1 <= kFeasTol) {
@@ -3483,7 +3534,7 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
       ++below_kept_;
       log_.log(2, "  incumbent %.10g (%s) below the proven bound %.10g, violation %.3g: re-solve %s (violation "
                "%.3g), taken\n", shown, src, shown_proven, v0, to_string(st), v1);
-      return;
+      return true;
     } else {
       verdict.y.clear();
     }
@@ -3502,7 +3553,7 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
     ++below_kept_;
     log_.log(level, "  incumbent %.10g (%s) below the proven bound %.10g, violation %.3g: its integers infeasible%s, "
              "taken\n", shown, src, shown_proven, v0, again);
-    return;
+    return true;
   }
   const double shown_y = p_.display_sense * (verdict.oy + p_.offset), loss = verdict.oy - obj;
   const double worth = loss > 0.0 ? violation_worth(x, verdict.y, verdict.yd, 0.0, nullptr) : 0.0;
@@ -3512,7 +3563,7 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
     log_.log(level, "  incumbent %.10g (%s) below the proven bound %.10g, violation %.3g: re-solved to %.10g "
              "(violation %.3g)%s, a loss of %.6g, its violations worth %.6g by the duals: the bound in doubt, the "
              "point taken\n", shown, src, shown_proven, v0, shown_y, verdict.viol, again, loss, worth);
-    return;
+    return true;
   }
   // A node LP's point closes its node. With every integer column fixed there, the re-solve over the point's integers
   // is the subtree's optimum (#3871: root reduced-cost fixing fixed both integers): taken, it loses nothing. Else the
@@ -3530,7 +3581,7 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
       log_.log(level, "  incumbent %.10g (%s) below the proven bound %.10g, violation %.3g: re-solved to %.10g "
                "(violation %.3g)%s, which leaves its node's subtree open: the point taken\n", shown, src, shown_proven,
                v0, shown_y, verdict.viol, again);
-      return;
+      return true;
     }
     for (double cur = below_lp_bound_.load();
          !all_fixed && left < cur && !below_lp_bound_.compare_exchange_weak(cur, left);) {
@@ -3542,6 +3593,7 @@ void Search::below_bound_resolve(std::vector<double>& x, double& obj, const char
            doubt ? ", still below (the bound in doubt)" : "");
   x = std::move(verdict.y);
   obj = verdict.oy;
+  return true;
 }
 
 // MILP_INC_BELOW_BOUND, deterministic mode: at the round's merge (in worker order, before the worker's points enter),
@@ -3599,8 +3651,8 @@ void Search::below_bound_recheck() {
     x = inc_x_;
   }
   const double before = obj;
-  below_bound_resolve(x, obj, "incumbent", nullptr);
-  if (obj == before) return;  // within the tolerance of the bound, or kept below it
+  // Within the tolerance of the bound, or kept below it (refused at a repair stop: none off the tree's tasks).
+  if (!below_bound_resolve(x, obj, "incumbent", nullptr) || obj == before) return;
   std::vector<std::pair<std::vector<double>, const char*>> offer;
   {
     std::lock_guard<std::mutex> g(inc_mu_);
@@ -4016,7 +4068,7 @@ bool Search::try_incumbent(Worker& w, const std::vector<double>& x_in, const cha
   const double below = std::min(w.incumbent, external_cutoff_);
   if (!verified_point(x_in, x, &obj, below, below, nullptr, kInf, below)) return false;
   if (obj >= w.incumbent || obj >= external_cutoff_) return false;
-  below_bound_resolve(x, obj, source, &w);
+  if (!below_bound_resolve(x, obj, source, &w)) return false;  // refused at the repair stop
   if (obj >= w.incumbent || obj >= external_cutoff_) return false;
   if (refuse_beyond_limits(x, obj, source)) return false;
   w.incumbent = obj;
@@ -4039,7 +4091,7 @@ bool Search::try_incumbent(const std::vector<double>& x_in, const char* source, 
     // MILP_INC_BELOW_BOUND: checked against the proven bound, and again when that rose before the point was taken
     // (the root's LP on the main thread; both under inc_mu_): its cutoff reaches no reduction unchecked.
     const double proven = below_bound_ ? below_proven() : -kInf;
-    if (below_bound_ && obj < incumbent_.load()) below_bound_resolve(x, obj, source, node);
+    if (below_bound_ && obj < incumbent_.load() && !below_bound_resolve(x, obj, source, node)) return false;
     std::lock_guard<std::mutex> lk(inc_mu_);
     if (below_bound_ && below_proven() > proven) continue;
     if (!accept_incumbent(x, obj, source, again)) return false;
@@ -7042,11 +7094,17 @@ int Search::rule_heur_threads(const Worker& w, double t_root) {
   static const double stall = knob("MILP_ROOT_HEUR_RULE_STALL", 1e-3);
   const double moved = root_cs_rounds_ > 0 && is_finite(root_cs_before_) ? root_z_ - root_cs_before_ : kInf;
   const double span = std::max(0.0, cut - root_cs_before_);
-  const bool stalled = stall > 0.0 && is_finite(moved) && moved <= stall * span;
+  const bool no_move = stall > 0.0 && is_finite(moved) && moved <= stall * span;
+  // MILP_ROOT_HEUR_RULE_STALL_GAP = g (default 0: off, any slack; T-0636): a stalled bound counts only when the
+  // slack is at most g x the root bound, that is when the incumbent is close and the search is for the point
+  // (neos-960392 4%, neos-1171448 1%, neos-2978193-inde 9%). dano3_5 (59%) waited 10 s of its 35 s for them.
+  static const double stall_gap = knob("MILP_ROOT_HEUR_RULE_STALL_GAP", 0.0);
+  const bool stalled = no_move && (stall_gap <= 0.0 || slack <= stall_gap * scale);
   log_.log(2, "  root heuristics rule: %s (slack %.6g, a restart at %.6g: %d more of %d integer columns, %d fixed;"
            " root bound %.10g, the cut loop moved it %.6g of %.6g), root %.2fs\n",
            in_reach ? "before the tree (a restart within reach)" : small ? "before the tree (a small gap)"
-           : stalled ? "before the tree (the cut loop did not move the bound)" : "beside the tree",
+           : stalled ? "before the tree (the cut loop did not move the bound)"
+           : no_move ? "beside the tree (the cut loop did not move the bound, a large slack)" : "beside the tree",
            slack, g_need, static_cast<int>(std::max<Index>(more, 0)), static_cast<int>(ints), static_cast<int>(fixed),
            root_z_ + p_.offset, moved, span, t_root);
   return in_reach || small || stalled ? 0 : h;
@@ -7250,16 +7308,16 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     static const double root_repair_cap = knob("MILP_ROOT_REPAIR_CAP", 1.0);
     // The thread's work stop (the deterministic root's, work_stopped, or a sub-MIP's caller's; T-0315): past it,
     // no tasks. Before it (task_budget: what is left), the tasks run in lanes: thread t runs tasks t, t + nt, ...
-    // in order instead of the next free one, and its lane stops once the lane's work reaches task_budget (one work
-    // stop over the lane, relative to its start: a lane's work does not depend on the timing). A lane stopped
-    // there alone carries the count past the stop at the join, so a root that stays below it is not changed; one
-    // that does not ends within nt x task_budget of where the tasks began. Each task with its own budget (the
-    // first version) let 2 threads' four dives reach 1.98x --work-limit on neos-631710 and 2.29x on bab2.
-    // MILP_ROOT_LANE_SPLIT=1 (default 0: off; T-0533): each lane's stop is its share of what is left,
-    // task_budget / lanes, so the join ends within the stop (plus the last task's overrun) instead of up to nt
-    // times past it. neos-631710 (det, 2 threads, --work-limit 1e11): Work 1.7768e11 -> 1.0000e11, same
-    // objective and bound.
-    static const bool lane_split = knob("MILP_ROOT_LANE_SPLIT", 0) > 0;
+    // in order instead of the next free one, and its lane stops once the lane's work reaches its share of it (one
+    // work stop over the lane, relative to its start: a lane's work does not depend on the timing). Each task with
+    // its own budget (the first version) let 2 threads' four dives reach 1.98x --work-limit on neos-631710 and
+    // 2.29x on bab2.
+    // MILP_ROOT_LANE_SPLIT=1 (T-0533; default since T-0598): the share is task_budget / lanes, so the join ends
+    // within the stop (plus the last tasks' overrun). A lane can stop at its share while the others leave work over:
+    // a run that would have ended under the limit can change too. 0: each lane has all of task_budget, and the join
+    // ends up to nt x task_budget from where the tasks began. neos-631710 (det, 2 threads, --work-limit 1e11): Work
+    // 1.7768e11 with 0, 1.0000e11 with 1, same objective and bound. Without a work stop (no --work-limit) unread.
+    static const bool lane_split = knob("MILP_ROOT_LANE_SPLIT", 1) > 0;
     if (work::stop_reached()) return 0;
     const long long task_budget = work::stop_left();
     int lanes = 1;  // nt, set below
@@ -7317,6 +7375,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     for (int t = 1; t < nt; ++t) {
       pool.emplace_back(inherit_interrupt([&loop, &helper_work, t] {
         work::Collect wc(&helper_work[static_cast<size_t>(t)]);
+        if (t == 1) debug_crash("root_heur");  // MILP_DEBUG_CRASH (with MILP_CRASH_TRACE=1 only): the report's test
         loop(t);
       }));
     }
@@ -8848,8 +8907,8 @@ carry_resolved:
     w.sol.assign(x, x + p_.num_cols());
     static const bool polish_lp = knob("MILP_POLISH_LP", 1) > 0;
     if (polish_lp) polish_integral_lp(w, opt);
-    bool feasible = true, moved = false, refused = false;
-    if (!integral_point_closes(w, w.sol, obj, &feasible, &moved, &refused)) {
+    bool feasible = true, moved = false, refused = false, capped = false;
+    if (!integral_point_closes(w, w.sol, obj, &feasible, &moved, &refused, &capped)) {
       double iv = 0.0;
       const double viol = p_.max_violation(w.sol, &iv);
       // The LP point is integral within tolerance but violates the model, or is feasible only at a clearly
@@ -8868,7 +8927,8 @@ carry_resolved:
         log_.log(0, "\n");
       }
       log_.log(2, "  node %lld: integral LP point %s (viol %.3g, int %.3g), branching without it\n", node.id,
-               moved      ? "attained only with integers off by their tolerance"
+               capped     ? "below the proven bound, its re-solve stopped at the work left"
+               : moved    ? "attained only with integers off by their tolerance"
                : refused  ? "feasible only with integers off by their tolerance, no repair"
                : feasible ? "worse than the LP bound once exactly feasible"
                           : "violates model",
@@ -9448,8 +9508,15 @@ LpStatus Search::recover_lp(Worker& w, const LpOptions& opt, long long node_id) 
 }
 
 double Search::node_lp_cap_rel() {
-  static const double r = knob("MILP_NODE_LP_CAP", 0.0);
-  return r;
+  static const double r = knob("MILP_NODE_LP_CAP", 1.0);  // on by default since T-0591; 0: off
+  const double o = g_cap_rel_override.load(std::memory_order_relaxed);
+  return o < 0.0 ? r : o;
+}
+
+double Search::node_lp_cap_min() {
+  static const double m = knob("MILP_NODE_LP_CAP_MIN", 5e9);
+  const double o = g_cap_min_override.load(std::memory_order_relaxed);
+  return o < 0.0 ? m : o;
 }
 
 LpStatus Search::node_solve(Worker& w, DualSimplex& lp, const LpOptions& opt) {
@@ -9501,12 +9568,18 @@ int Search::node_capped(Worker& w, Node& node, Node* children) {
 }
 
 bool Search::integral_point_closes(Worker& w, const std::vector<double>& sol, double lp_obj, bool* feasible,
-                                   bool* moved, bool* refused) {
+                                   bool* moved, bool* refused, bool* capped) {
   if (feasible) *feasible = true;
   if (moved) *moved = false;
   if (refused) *refused = false;
+  if (capped) *capped = false;
+  const long long below0 = t_below_capped;
   try_incumbent(w, sol, "LP");
   if (lp_obj >= cutoff(w)) return true;  // bound prune (also after the point became the incumbent)
+  if (t_below_capped != below0) {
+    if (capped) *capped = true;
+    return false;
+  }
   std::vector<double> chk;
   double chk_obj;
   // The point that closes the node is the one that becomes the incumbent: where rounding the integers breaks the
@@ -9561,8 +9634,11 @@ bool Search::integral_point_closes(Worker& w, const std::vector<double>& sol, do
     bool all_fixed = true;
     for (Index k = 0; k < p_.num_cols() && all_fixed; ++k) all_fixed = !p_.is_int[k] || w.lb[k] == w.ub[k];
     if (all_fixed) {
+      const long long below1 = t_below_capped;
       try_incumbent(w, chk, "LP");
-      return true;
+      if (t_below_capped == below1 || chk_obj >= cutoff(w)) return true;
+      if (capped) *capped = true;  // refused at the repair stop: unsolved_branch decides the leaf without the stop
+      return false;
     }
     if (moved) *moved = true;
     return false;
@@ -10327,6 +10403,18 @@ void Search::run_sub_mips(Worker& w) {
     }
   }
   if (pick < 0) return;
+  // MILP_LNS_BACKOFF: a neighbourhood whose last f >= 3 calls ran a sub-MIP and did not improve the incumbent skips
+  // its next 2^(f-2) - 1 turns (run_lns counts; an improving call resets). T-0228 (240 set, seed 1, 120 s): calls
+  // after 3+ such failures of the same kind held 60% of the tree's sub-MIP time and 18% of its improvements. The
+  // turn passes without a sub-MIP (the spacing starts again) and counts as a rejected neighbourhood does, a quarter
+  // call, so the selection moves on to the other neighbourhoods.
+  if (lns_backoff_ && st.bo_skip[pick] > 0) {
+    --st.bo_skip[pick];
+    if (alns_) alns_reward(st, pick, 0.0, 0.0, 0.25);
+    else st.calls[pick] += 0.25;
+    ++bo_skipped_[pick];
+    return;
+  }
   auto job = std::make_shared<SubMipJob>();
   job->pick = pick;
   job->origin = w.tid;
@@ -10386,6 +10474,7 @@ int Search::run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<st
   // The sub-MIPs' stop: the job's (set by deterministic mode only), or the search's (MILP_LNS_END_STOP).
   std::atomic<bool>* const stop = !job.det && w && !w->det && lns_end_stop() ? &stop_ : &job.stop;
   int solved = 0;
+  bool improved = false;  // an attempt improved the incumbent (MILP_LNS_BACKOFF)
   for (int attempt = 0; attempt < 4; ++attempt) {
     // Neighbourhood parameters now; the sub-MIP itself runs without the lock.
     const double rins_fix_used = st.rins_fix, rins_max_used = st.rins_max, mut_fix = st.mut_fix;
@@ -10511,6 +10600,7 @@ int Search::run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<st
     }
     if (lk) lk->lock();
     solved += ss.solves;
+    improved = improved || win;
     double value = 0.0;
     if (alns_) {
       // `found`: the neighbourhood held a better point than the one it started from (in opportunistic mode
@@ -10619,6 +10709,16 @@ int Search::run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<st
         (pick == kLnsRins && st.rins_fix == rins_fix_used && st.rins_max == rins_max_used) ||
         stop->load()) {
       break;
+    }
+  }
+  if (lns_backoff_ && solved > 0) {
+    // The call's outcome for the back-off (run_sub_mips); a call without a sub-MIP (every neighbourhood rejected)
+    // neither fails nor resets. The exponent is capped against overflow only (2^40 turns are never reached).
+    if (improved) {
+      st.bo_fails[pick] = 0;
+      st.bo_skip[pick] = 0;
+    } else if (++st.bo_fails[pick] >= 3) {
+      st.bo_skip[pick] = (1LL << std::min(st.bo_fails[pick] - 2, 40)) - 1;
     }
   }
   return solved;
@@ -12712,6 +12812,7 @@ MipResult Search::run() {
   MipResult res;
   t_start_ = timer_.elapsed();
   checks0_ = DualSimplex::check_counts();
+  cap0_ = node_lp_cap_counts();
   gmi0_ = gmi_reagg_process_counts();
   // MILP_LATTICE_PAIR (T-0579): the near-parallel pairs of the problem, once per search (a restart's search has its
   // own problem and finds its own). The main search only: sub-MIPs never run the step. Reads p_ and nothing else.
@@ -13327,8 +13428,8 @@ MipResult Search::run() {
     }
     hunt_start();
     if (node_lp_cap_rel() > 0.0) {  // MILP_NODE_LP_CAP (node_solve): from the root LP's work (its cut rounds included)
-      static const double cap_min = knob("MILP_NODE_LP_CAP_MIN", 5e9);
-      node_cap_ = static_cast<long long>(std::min(4e18, std::max(cap_min, node_lp_cap_rel() * static_cast<double>(root_units_))));
+      node_cap_ = static_cast<long long>(
+          std::min(4e18, std::max(node_lp_cap_min(), node_lp_cap_rel() * static_cast<double>(root_units_))));
       std::lock_guard<std::mutex> lk(cap_mu_);
       cap_stopped_.clear();
       log_.log(2, "  node LP cap %.3g work units (MILP_NODE_LP_CAP)\n", static_cast<double>(node_cap_));
@@ -13527,6 +13628,24 @@ MipResult Search::run() {
                hsub_iters_.load(), 100.0 * static_cast<double>(hsub_iters_.load()) / all, hsub_dive_iters_.load(),
                hsub_dive_wins_.load(), hsub_fp_runs_.load(), hsub_fp_iters_.load(), hsub_fp_wins_.load());
     }
+    if (lns_backoff_) {
+      static const char* const kArm[kLns] = {"RINS", "mutation", "local branching", "RENS", "crossover", "proximity",
+                                             "graph mutation"};
+      long long skipped = 0;
+      std::string line;
+      for (int k = 0; k < kLns; ++k) {
+        const long long n = bo_skipped_[k].load();
+        if (n == 0) continue;
+        skipped += n;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%s%s %lld", line.empty() ? " (" : ", ", kArm[k], n);
+        line += buf;
+      }
+      if (skipped > 0) line += ")";
+      if (skipped > 0 || hsub_calls_.load() > 0) {
+        log_.log(1, "Sub-MIP back-off (MILP_LNS_BACKOFF): %lld turns skipped%s\n", skipped, line.c_str());
+      }
+    }
     if (end_stopped_.load() > 0) {
       log_.log(2, "Tree sub-MIP calls stopped by the search's end (MILP_LNS_END_STOP): %lld, the first at %.2fs\n",
                end_stopped_.load(), end_stopped_at_);
@@ -13706,10 +13825,15 @@ MipResult Search::run() {
                lp_failed_.load(), lp_recovered_.load(), lp_unsolved_.load(), fixed_recovered_.load(), band);
     }
     if (node_lp_cap_rel() > 0.0) {
-      log_.log(1, "Node LP caps (MILP_NODE_LP_CAP, sub-MIPs included): capped %lld (%lld at the relative cap, %lld at the "
+      // Verbosity 1 when a cap stopped an LP, 2 otherwise (on by default since T-0591: a search the caps did not touch
+      // is the one without them).
+      const NodeLpCapCounts c = node_lp_cap_counts();
+      const long long rel = c.rel - cap0_.rel, dl = c.det - cap0_.det, rq = c.requeued - cap0_.requeued;
+      const long long un = c.unsolved - cap0_.unsolved, rp = c.repair - cap0_.repair;
+      log_.log(rel + dl + rq + un + rp > 0 ? 1 : 2,
+               "Node LP caps (MILP_NODE_LP_CAP, sub-MIPs included): capped %lld (%lld at the relative cap, %lld at the "
                "work left), requeued %lld, branched without LP %lld; repair LPs stopped at the work left %lld\n",
-               g_cap_rel.load() + g_cap_det.load(), g_cap_rel.load(), g_cap_det.load(), g_cap_requeued.load(),
-               g_cap_unsolved.load(), g_cap_repair.load());
+               rel + dl, rel, dl, rq, un, rp);
     }
     if (int_closed_.load() > 0 || int_close_below_.load() > 0) {
       log_.log(1, "Integral nodes closed on their LP below the safe bound's rounding term (MILP_INT_CLOSE): %lld, the"
@@ -14120,11 +14244,15 @@ MipResult Search::run() {
                p_.display_sense * (refused_lp_bound_.load() + p_.offset));
     }
   }
-  if (below_polished_.load() > 0 || below_same_.load() > 0) {
-    log_.log(1, "Incumbents below the proven bound (MILP_INC_BELOW_BOUND): %lld re-solved and taken, %lld with the bound "
+  if (below_polished_.load() > 0 || below_same_.load() > 0 || below_capped_.load() > 0) {
+    log_.log(1,"Incumbents below the proven bound (MILP_INC_BELOW_BOUND): %lld re-solved and taken, %lld with the bound "
              "or the re-solve in doubt, %lld taken as they were; %lld re-solves, %lld points with the integers of an "
-             "earlier one; %lld incumbents dropped when a bound came\n", below_taken_.load(), below_doubt_.load(),
-             below_kept_.load(), below_polished_.load(), below_same_.load(), below_demoted_.load());
+             "earlier one; %lld incumbents dropped when a bound came%s\n", below_taken_.load(), below_doubt_.load(),
+             below_kept_.load(), below_polished_.load(), below_same_.load(), below_demoted_.load(),
+             below_capped_.load() > 0
+                 ? ("; " + std::to_string(below_capped_.load()) +
+                    " refused, the re-solve stopped at the work left (MILP_NODE_LP_CAP)").c_str()
+                 : "");
   }
   if (ray_tests_ > 0) {
     log_.log(2, "Improving rays tested (MILP_SPATIAL_RAY): %lld incumbents, %lld directions\n", ray_tests_, ray_dirs_);
@@ -14291,6 +14419,22 @@ AcceptExactCounts accept_exact_counts() {
   AcceptExactCounts c;
   for (int s = 0; s < 3; ++s) c.refused[s] = g_accept_exact[s][0].load(), c.taken[s] = g_accept_exact[s][1].load();
   return c;
+}
+
+NodeLpCapCounts node_lp_cap_counts() {
+  NodeLpCapCounts c;
+  c.rel = g_cap_rel.load();
+  c.det = g_cap_det.load();
+  c.requeued = g_cap_requeued.load();
+  c.unsolved = g_cap_unsolved.load();
+  c.repair = g_cap_repair.load();
+  c.below = g_cap_below.load();
+  return c;
+}
+
+void set_node_lp_cap(double rel, double min) {
+  g_cap_rel_override.store(rel, std::memory_order_relaxed);
+  g_cap_min_override.store(min, std::memory_order_relaxed);
 }
 
 namespace {

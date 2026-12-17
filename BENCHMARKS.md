@@ -4,10 +4,10 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-14 for popso v0.17.5: the 240-instance
+_Last updated 2026-12-17 for popso v0.17.7: the 240-instance
 MIPLIB table and plot are v0.15.0's (popso at a
 relative gap of 1e-6, HiGHS and SCIP at 1e-9), with each later release against the one before measured on the
-same set beside them (v0.17.5 against v0.17.4), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
+same set beside them (v0.17.7 against v0.17.6), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
 the quadratic sections name their versions._
 
 ## Setup
@@ -256,6 +256,14 @@ This run (popso v0.15.0) used a second machine:
   it has not been reproduced (see the changelog's known issues). In deterministic runs of all 240 (2 threads,
   600 s, work limit 2e11) it solves 94 against v0.17.4's 92 (roll3000 and snp-02-004-104 gained, none lost), with
   no wrong answer.
+  v0.17.6 (v0.17.5 with a memory fault fixed) was not timed against v0.17.5.
+  v0.17.7 (cut rounds that stop when the gap is closed, presolve's substitutions by an error bound, work limits held),
+  over seeds 1, 2 and 3 on the same Linux server, solved 94, 93 and 94 against v0.17.6's 94, 92 and 94 (281 of 720
+  runs against 280), shifted geometric mean 48.4 s against 48.0 s: no significant difference (1.009, 90% interval
+  0.992-1.030), no wrong answer. That run was made before the cut rounds' change became the default; timed by itself on
+  the seven models it acts on (12 seeds), it takes 0.929 of the time (90% interval 0.850-0.985), every run solved. In
+  deterministic runs of all 240 (2 threads, 600 s, work limit 2e11) the release solves the same 94 models as v0.17.6,
+  with no wrong answer, and 2 runs end more than 5% past the work limit instead of 40.
 
 ![MIPLIB 2017 benchmark set: instances solved vs. time](docs/miplib_benchmark.svg)
 

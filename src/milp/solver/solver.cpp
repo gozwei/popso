@@ -25,6 +25,7 @@
 #include "milp/core/timer.hpp"
 #include "milp/core/work.hpp"
 #include "milp/cuts/cut.hpp"
+#include "milp/cuts/cut_loop.hpp"
 #include "milp/heuristics/fpr.hpp"
 #include "milp/heuristics/lattice.hpp"
 #include "milp/heuristics/lmip.hpp"
@@ -3279,6 +3280,7 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const long long side_nearest0 = Presolver::side_nearest_total();
   const long long dual_bound_err0 = Presolver::dual_bound_err_total();
   const DualSimplex::CheckCounts checks0 = DualSimplex::check_counts();
+  const CutLoopFreshCounts fresh0 = cutloop_fresh_counts();
   SolveResult r = solve_model(model, params, start, reporter ? &*reporter : nullptr, tracer ? &*tracer : nullptr);
   r.stats.work = work::now() - work_start;
   // Every presolve of this solve, the sub-MIPs' and a restart's included (process-wide: concurrent solves too; T-0549).
@@ -3300,10 +3302,11 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
     Logger(params.verbosity).log(1, "Sparsify combinations not made, the new row only round-off (MILP_SPARSIFY_PARALLEL;"
                                     " every presolve of the solve, sub-MIPs included): %lld\n", n);
   }
-  // Every presolve of this solve, the sub-MIPs' and a restart's included (process-wide: concurrent solves too; T-0556).
+  // The top presolve of this solve and a restart's: sub-MIP presolves switch agg_pivot off (sub_mip_presolve_options)
+  // and never reach the bound (process-wide: concurrent solves too; T-0556).
   if (const long long n = Presolver::agg_pivot_bound_total() - agg_pivot_bound0; n > 0) {
     Logger(params.verbosity).log(1, "Aggregations decided by the error bound otherwise than by the limit (MILP_AGG_PIVOT"
-                                    "=2; every presolve of the solve, sub-MIPs included): %lld\n", n);
+                                    "=2; the top presolve and a restart's): %lld\n", n);
   }
   // The same for probe_carry_round (T-0570): none, and the switch changed nothing in this solve.
   if (const long long n = Presolver::probe_carry_round_total() - probe_carry_round0; n > 0) {
@@ -3382,6 +3385,18 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   if (const long long n = DualSimplex::check_counts().stale_duals - checks0.stale_duals; n > 0) {
     Logger(params.verbosity).log(2, "LP duals asked without a factor of the basis, taken as 0 (every LP of the solve,"
                                     " sub-MIPs included): %lld\n", n);
+  }
+  // MILP_CUTLOOP_FRESH: every cut loop of this solve, the root's, a restart's and the sub-MIPs' (process-wide:
+  // concurrent solves too; T-0642). Printed whenever the switch is on, at verbosity 2 when 0: the solve then took the
+  // path it takes without the switch.
+  if (cutloop_fresh_enabled()) {
+    const CutLoopFreshCounts c = cutloop_fresh_counts();
+    const long long tests = c.tests - fresh0.tests, fixings = c.fixings - fresh0.fixings;
+    Logger(params.verbosity).log(tests + fixings > 0 ? 1 : 2,
+                                 "Cut loop bounds on a stale factor (MILP_CUTLOOP_FRESH; every cut loop of the solve,"
+                                 " sub-MIPs included): %lld gap tests refreshed, %lld of them closed the gap; %lld"
+                                 " reduced-cost fixings refreshed; %lld singular bases\n",
+                                 tests, c.closed - fresh0.closed, fixings, c.singular - fresh0.singular);
   }
   // A callback that stopped the solve on a valid point leaves a solution (MILP_CB_CHECK): the search may have taken
   // one more point before it stopped, which postsolve refused, and the solve without presolve was then interrupted

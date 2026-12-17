@@ -364,10 +364,10 @@ TEST(farkas_recheck_lift_round_mip) {
   }
 }
 
-// MILP_FARKAS_RETRY_CAP (T-0559, off by default): verify_infeasible's retry of a ray that was not charged gets the
-// charged retry's cap, and run()'s primal loop after dual phase 1 gets one too. Below the caps the path is the one
-// without the switch. No small case reaches a cap: both are the iterations so far + 1000 + 2m, which takes an LP that
-// refactorizes its way through more than a thousand pivots of one loop (momentum1's node LPs, rocI-4-11 with
+// MILP_FARKAS_RETRY_CAP (T-0559, on by default since T-0591): verify_infeasible's retry of a ray that was not charged
+// gets the charged retry's cap, and run()'s primal loop after dual phase 1 gets one too. Below the caps the path is the
+// one without the switch. No small case reaches a cap: both are the iterations so far + 1000 + 2m, which takes an LP
+// that refactorizes its way through more than a thousand pivots of one loop (momentum1's node LPs, rocI-4-11 with
 // MILP_FARKAS_TOL_VERIFY=1: private/analysis/t0559). So these check that the switch changes nothing where no cap
 // is reached (the counts stay 0), and that solve() prints the count with the switch on, also for a solve that ends
 // at the root.
@@ -416,14 +416,15 @@ std::string stdout_of(const std::function<void()>& f) {
 
 }  // namespace
 
-TEST(farkas_retry_cap_default_off) {
+// On by default since T-0591; the override turns it off and back.
+TEST(farkas_retry_cap_default_on) {
   if (std::getenv("MILP_FARKAS_RETRY_CAP") != nullptr) return;
-  CHECK(!DualSimplex::farkas_retry_cap_enabled());
+  CHECK(DualSimplex::farkas_retry_cap_enabled());
   {
-    const RetryCap on(1);
-    CHECK(DualSimplex::farkas_retry_cap_enabled());
+    const RetryCap off(0);
+    CHECK(!DualSimplex::farkas_retry_cap_enabled());
   }
-  CHECK(!DualSimplex::farkas_retry_cap_enabled());
+  CHECK(DualSimplex::farkas_retry_cap_enabled());
 }
 
 // farkas_strict_two_rows' LPs: with e = 4e-10 the refused ray is not charged and its retry (now capped) finds the

@@ -19,9 +19,10 @@ using namespace milp;
 namespace {
 
 // MILP_SAFE_OBJINT=1 for the scope (the gap test asks the safe bound only with it), then back to the environment.
+// MILP_CUTLOOP_FRESH off: with it the test factorizes first and never asks without a factor.
 struct ObjintOn {
-  ObjintOn() { DualSimplex::set_safe_objint(1); }
-  ~ObjintOn() { DualSimplex::set_safe_objint(-1); }
+  ObjintOn() { DualSimplex::set_safe_objint(1), set_cutloop_fresh(0); }
+  ~ObjintOn() { DualSimplex::set_safe_objint(-1), set_cutloop_fresh(-1); }
 };
 
 // Knapsacks over binaries, integral costs: the root takes cuts for many rounds.
