@@ -494,3 +494,81 @@ TEST(inc_below_bound_lmip_walk_below_the_root_bound) {
     }
   }
 }
+
+// MILP_NODE_LP_CAP (T-0591, on by default): in a deterministic tree task under a work limit the repair LPs stop at
+// the task's share of the work left (t_repair_stop), and the re-solve of a point below the proven bound is such an LP.
+// Stopped there, it gives no verdict, and the point is refused: taken undecided, as an LP stopped by anything else is,
+// #3871's band point lowered the bound again (prop0, 4 threads, --work-limit 3003500 on the Mac: OPTIMAL at
+// -0.005582031141 / -0.005582031141, the exact optimum 0). The node whose LP point it is is branched, not closed on it:
+// with every integer fixed, unsolved_branch decides the leaf without the stop (the re-solve to 0).
+// Swept over work limits around the run's own work (the window that reaches the stop: some 1000 units past it at 4
+// threads), with the caps as they ship and forced tiny: no answer below the root's point and no bound above the
+// optimum, at any limit; and at least one refusal with the forced cap (the path is reached). Without a work limit
+// (below every cap) the caps change nothing: status, objective, bound, nodes and work as with both caps off.
+TEST(inc_below_bound_refused_at_the_repair_stop) {
+  const Model m = read_mps(regression_file("t0399_slack_case3871.mps"));
+  milp_test::ScopedEnv env("MILP_INC_BELOW_BOUND", kDefault);
+  struct PropRobust {
+    explicit PropRobust(int mode) { set_prop_robust(mode); }
+    ~PropRobust() { set_prop_robust(-1); }
+  };
+  struct Cap {
+    Cap(double rel, double min) { set_node_lp_cap(rel, min); }
+    ~Cap() { set_node_lp_cap(-1.0, -1.0); }
+  };
+  long long forced_refused = 0;
+  for (const int prop : {0, -1}) {
+    PropRobust robust(prop);
+    for (const int threads : {1, 4}) {
+      SolverParams p;
+      p.verbosity = 0;
+      p.presolve = false;
+      p.threads = threads;
+      p.deterministic = true;
+      p.time_limit = 30.0;
+      p.mem_limit_mb = 2000;
+      SolveResult off, shipped;
+      {
+        const Cap cap(0.0, -1.0);
+        off = solve(m, p);
+      }
+      shipped = solve(m, p);
+      const bool same = shipped.status == off.status && shipped.objective == off.objective &&
+                        shipped.bound == off.bound && shipped.stats.nodes == off.stats.nodes &&
+                        shipped.stats.work == off.stats.work;
+      if (!CHECK(same && off.status == Status::Optimal)) {
+        std::fprintf(stderr, "  prop %d, %d threads: caps off %s %.12g / %.12g, %lld nodes, work %lld; shipped %s "
+                     "%.12g / %.12g, %lld nodes, work %lld\n", prop, threads, to_string(off.status), off.objective,
+                     off.bound, static_cast<long long>(off.stats.nodes), off.stats.work, to_string(shipped.status),
+                     shipped.objective, shipped.bound, static_cast<long long>(shipped.stats.nodes), shipped.stats.work);
+      }
+      if (threads == 1) continue;  // the one-thread tree has no tasks, so no repair stop: the free runs only
+      for (const bool forced : {false, true}) {
+        const Cap cap(forced ? 1e-9 : -1.0, forced ? 2000.0 : -1.0);
+        const long long w0 = solve(m, p).stats.work;
+        long long refused = 0, runs = 0;
+        for (long long w = w0 - 1500; w <= w0 + 4000; w += 50) {
+          SolverParams q = p;
+          q.work_limit = static_cast<double>(w);
+          const NodeLpCapCounts c0 = node_lp_cap_counts();
+          const SolveResult r = solve(m, q);
+          refused += node_lp_cap_counts().below - c0.below;
+          ++runs;
+          // The band point -0.00558 neither the answer nor the bound; the exact optimum 0 not cut off.
+          const bool ok = (r.status == Status::Optimal || r.status == Status::IterationLimit) && r.bound <= 1e-9 &&
+                          (!r.has_solution || (r.objective >= -2.3e-6 && r.objective <= 1e-9 &&
+                                               r.bound <= r.objective + 1e-12)) &&
+                          (r.status != Status::Optimal || r.bound >= -2.3e-6);
+          if (!CHECK(ok)) {
+            std::fprintf(stderr, "  prop %d, forced %d, work limit %lld: %s, objective %.12g, bound %.12g\n", prop,
+                         static_cast<int>(forced), w, to_string(r.status), r.objective, r.bound);
+          }
+        }
+        std::printf("  prop %d, %d threads, forced %d: work %lld, %lld limits, %lld points refused at the stop\n",
+                    prop, threads, static_cast<int>(forced), w0, runs, refused);
+        if (forced && prop == 0) forced_refused += refused;
+      }
+    }
+  }
+  CHECK(forced_refused > 0);
+}

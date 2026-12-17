@@ -15,7 +15,9 @@ reader) and compares status/objective with the reference results.
 Wrong answers (infeasible solution, wrong status, objective mismatch vs the
 reference) are reported loudly and make the exit code 1; so is a run that dies (class CRASH: a signal, or an
 exit code the solver does not document, lib/proc.py crash_of), which is never counted as unsolved. The
-summary's "errors" includes the crashes, and "CRASH n" follows WRONG.
+summary's "errors" includes the crashes, and "CRASH n" follows WRONG. Every solver run has MILP_CRASH_TRACE=1 in
+its environment unless the caller sets it (T-0630): popso then writes the crashing thread's stack into its log, and
+the CRASH record gets the frames resolved ("crash_frames"; the message names the innermost function).
 
 Each result has a verdict: right, in band or WRONG, with a "why" (lib/verdict.py has the rule). In band: better than
 the reference with a point that is feasible within 1e-6, the integers exact; it is no WRONG (an OPTIMAL one is class
@@ -56,6 +58,7 @@ sys.path.insert(0, str(BENCH))
 
 from lib import mps  # noqa: E402
 from lib.proc import crash_of, kill_all, run_capped  # noqa: E402
+from lib import crash_trace  # noqa: E402
 from lib import primal  # noqa: E402
 from lib.solu import apply_corrections  # noqa: E402
 import slots  # noqa: E402
@@ -454,6 +457,18 @@ def log_stats(log_path):
     m = re.search(r"^Restarts: (\d+) root, (\d+) in-tree$", text, re.M)
     if m:
         rec["restarts"], rec["tree_restarts"] = int(m.group(1)), int(m.group(2))
+    ms = re.findall(r"^Node time: ([\d.]+) thread-seconds:.* sub-MIPs ([\d.]+)%", text, re.M)
+    if ms:  # the tree's thread-seconds and the seconds in tree sub-MIPs (per search: the restarts' summed; T-0404).
+        # Deterministic mode runs its sub-MIPs as jobs beside the tree, which this share does not see: sub_iters below
+        rec["node_time"] = sum(float(t) for t, _ in ms)
+        rec["sub_time"] = sum(float(t) * float(p) / 100.0 for t, p in ms)
+    ms = re.findall(r"^Heuristics: .*; (\d+) sub-MIPs \((\d+) improved\), (\d+) LP iterations", text, re.M)
+    if ms:  # tree sub-MIP attempts, those that improved the incumbent, their LP iterations (per search, summed)
+        for k, key in enumerate(("sub_mips", "sub_wins", "sub_iters")):
+            rec[key] = sum(int(m[k]) for m in ms)
+    ms = re.findall(r"^Sub-MIP back-off \(MILP_LNS_BACKOFF\): (\d+) turns skipped", text, re.M)
+    if ms:  # T-0404: tree sub-MIP turns the back-off skipped (per search, summed)
+        rec["lns_skipped"] = sum(int(m) for m in ms)
     m = re.search(r"^Safe dual bounds: (\d+) LPs checked, (\d+) below", text, re.M)
     if m:  # printed at verbosity 1 when a safe bound was below its LP objective
         rec["safe_checks"], rec["safe_below"] = int(m.group(1)), int(m.group(2))
@@ -546,9 +561,10 @@ def log_stats(log_path):
                     r"presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0552 (verbosity 1, when non-zero; a nested solve prints its own share first: the last line is the whole)
         rec["sparsify_parallel"] = int(ms[-1])
-    ms = re.findall(r"^Aggregations decided by the error bound otherwise than by the limit \(MILP_AGG_PIVOT=2; every "
-                    r"presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
-    if ms:  # T-0556 (verbosity 1, when non-zero; a nested solve prints its own share first: the last line is the whole)
+    ms = re.findall(r"^Aggregations decided by the error bound otherwise than by the limit \(MILP_AGG_PIVOT=2; (?:the "
+                    r"top presolve and a restart's|every presolve of the solve, sub-MIPs included)\): (\d+)", text, re.M)
+    if ms:  # T-0556 (verbosity 1, when non-zero; a nested solve prints its own share first: the last line is the whole;
+        # the second wording is the line's before T-0621, whose sub-MIPs never reached the bound either)
         rec["agg_pivot_bound"] = int(ms[-1])
     ms = re.findall(r"^Probing bounds from a row's rounding only \(MILP_PROBE_CARRY_ROUND; every presolve of the "
                     r"solve, sub-MIPs included\): (\d+)", text, re.M)
@@ -575,6 +591,20 @@ def log_stats(log_path):
         rec["farkas_tol_refused_total"], rec["farkas_tol_model_total"], rec["farkas_tol_model_optimal_total"] = (
             int(v) for v in last[:3])
         rec["farkas_tol_model_within_total"] = int(last[3] or 0)
+    ms = re.findall(r"^Node LP caps \(MILP_NODE_LP_CAP, sub-MIPs included\): capped (\d+) \((\d+) at the relative "
+                    r"cap, (\d+) at the work left\), requeued (\d+), branched without LP (\d+); repair LPs stopped at "
+                    r"the work left (\d+)", text, re.M)
+    if ms:  # T-0513 / T-0591 (each search's own counts, restarts summed; verbosity 1 when non-zero, else 2).
+        # node_lp_cap_lines: the lines printed (absent: no search with a tree printed one at this verbosity).
+        rec["node_lp_cap_lines"] = len(ms)
+        (rec["node_lp_capped"], rec["node_lp_capped_rel"], rec["node_lp_capped_det"], rec["node_lp_requeued"],
+         rec["node_lp_unsolved"], rec["node_lp_repair"]) = (sum(int(m[k]) for m in ms) for k in range(6))
+    ms = re.findall(r"^LP solves stopped at a cap of MILP_FARKAS_RETRY_CAP \(every LP of the solve, sub-MIPs "
+                    r"included\): (\d+) Farkas retries, (\d+) primal loops after dual phase 1", text, re.M)
+    if ms:  # T-0559 / T-0591 (verbosity 1 when non-zero, else 2; a nested solve prints its own share first: the last
+        # line is the whole)
+        rec["farkas_retry_cap_lines"] = len(ms)
+        rec["farkas_retry_capped"], rec["dinf_primal_capped"] = int(ms[-1][0]), int(ms[-1][1])
     m = re.search(r"^Unbounded rays: (\d+) checked, (\d+) rejected", text, re.M)
     if m:  # an LP's Unbounded claims and their ray checks (verbosity 2; 1 when one was rejected)
         rec["unbounded_checks"], rec["unbounded_failed"] = int(m.group(1)), int(m.group(2))
@@ -666,6 +696,31 @@ def log_tail(log_path, width=200):
     return lines[-1][:width] if lines else ""
 
 
+def crash_report(log_path, rec):
+    """popso's crash report in a crashed run's log (MILP_CRASH_TRACE=1, which main() sets; lib/crash_trace.py):
+    puts its signal and stack lines and the resolved frames in the record ("crash_signal", "crash_stack",
+    "crash_frames", or "crash_frames_error") and returns (the innermost resolved function or "", the log's last line
+    before the report), or None without a report."""
+    try:
+        text = log_path.read_text(errors="replace")
+    except OSError:
+        return None
+    rep = crash_trace.find_report(text)
+    if rep is None:
+        return None
+    rec["crash_signal"] = rep["signal"]
+    if rep["stack"]:
+        rec["crash_stack"] = rep["stack"]
+    try:
+        frames = crash_trace.resolve(rep)
+        rec["crash_frames"] = frames
+    except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        frames = []
+        rec["crash_frames_error"] = str(e)[:300]
+    before = [ln.strip() for ln in rep["before"].splitlines() if ln.strip()]
+    return (frames[0][:300] if frames else ""), (before[-1][:200] if before else "")
+
+
 def run_one(path, args, solver_cmd, tmpdir, refs):
     name = inst_name(path)
     tmpdir.mkdir(parents=True, exist_ok=True)  # survive external cleanup of results/tmp
@@ -749,8 +804,13 @@ def run_one(path, args, solver_cmd, tmpdir, refs):
     if crash:
         # A death is never "unsolved at the limit" (T-0117: SIGSEGVs went unseen for eight days that way).
         tail = log_tail(log_path)
+        where = crash_report(log_path, rec)
+        if where is not None:
+            tail = rec["log_tail"] = where[1]
         rec.update({"class": CRASH, "crash": crash, "log_tail": tail,
-                    "message": f"died: {crash}" + (f"; the log ends: {tail}" if tail else "; empty log")})
+                    "message": f"died: {crash}" + (f" in {where[0]}" if where and where[0] else "")
+                               + ("; a stack overflow" if "stack overflow" in rec.get("crash_stack", "") else "")
+                               + (f"; the log ends: {tail}" if tail else "; empty log")})
         return rec
     if not sol_path.exists():
         rec.update({"class": ERROR, "message": f"no .sol file written (exit code {rc})"})
@@ -1182,6 +1242,9 @@ def main(argv=None):
               + (f": {msg}" if msg else ""))
         return 1 if cls in (WRONG, ERROR) else 0
     solver_cmd = resolve_solver(args.solver) if args.solver else []
+    # popso's crash report (T-0630): a run that dies of a signal writes its stack into its log, and crash_report
+    # resolves it. It changes nothing the solver computes. MILP_CRASH_TRACE=0 in the caller's environment keeps it off.
+    os.environ.setdefault("MILP_CRASH_TRACE", "1")
     if not args.list and not args.queue and not os.path.exists(solver_cmd[0]) and len(solver_cmd) == 1:
         print(f"solver binary not found: {solver_cmd[0]}", file=sys.stderr)
         return 2

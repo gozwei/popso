@@ -191,8 +191,11 @@ TEST(deterministic_work_limit_root) {
   if (verbose) std::printf("  root: %lld work, bound %.6g, status %d\n", root.stats.work, root.bound, static_cast<int>(root.status));
   // The root with a node limit of 1 costs 4.9e8, its first pass (before a restart) about 1.5e8 to 2e8. At 0.02 the
   // stop ends the cut loop (in round 9's LP), at 0.05 to 0.2 the root heuristics (RENS's sub-MIP, its tree too,
-  // with the task's stop). Before T-0315 each of these ended at the root's end, 1.7e8 (3.5x at 0.1). Below about
-  // 0.01 the first step (presolve to the first LP) is more than the limit.
+  // with the task's stop). Since T-0598 (MILP_ROOT_LANE_SPLIT=1) each of the two lanes of root heuristics has half the
+  // work left: at 0.2 one lane ends with work to spare, the root ends under the stop and the tree starts on the rest
+  // (3 nodes on the Mac), so there only the stop and its repetition are checked. Before T-0315 each
+  // of these ended at the root's end, 1.7e8 (3.5x at 0.1). Below about 0.01 the first step (presolve to the first LP)
+  // is more than the limit.
   for (double share : {0.02, 0.05, 0.1, 0.2}) {
     const double limit = share * static_cast<double>(root.stats.work);
     const Run a = solve_det(m, 2, 1, limit);
@@ -211,8 +214,10 @@ TEST(deterministic_work_limit_root) {
     CHECK_EQ(a.bound, b.bound);
     CHECK(static_cast<double>(a.work) >= limit);
     CHECK(static_cast<double>(a.work) <= 2.0 * limit);
-    CHECK(a.nodes <= 1);
-    CHECK(a.bound <= root.bound + 1e-6);  // no better than the whole root's bound
+    if (share <= 0.1) {  // the stop is inside the root
+      CHECK(a.nodes <= 1);
+      CHECK(a.bound <= root.bound + 1e-6);  // no better than the whole root's bound
+    }
     if (is_finite(a.obj)) CHECK(a.bound <= a.obj + 1e-6);
   }
 }

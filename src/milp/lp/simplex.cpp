@@ -833,7 +833,7 @@ void DualSimplex::dse_new_compare(const Index* ps, Index k, double* w) {
   count.solves.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool DualSimplex::refactor(bool renumber) {
+bool DualSimplex::refactor(bool renumber, bool keep_singular) {
   g_refactors.fetch_add(1, std::memory_order_relaxed);
   ++refactors_;
   if (has_factor_ && lu_.edits() > 0) {
@@ -874,6 +874,12 @@ bool DualSimplex::refactor(bool renumber) {
   }
   std::vector<std::pair<Index, Index>>& replaced = fac_replaced_;
   lu_.factorize(m_, start, index, value, &replaced);
+  if (keep_singular && !replaced.empty()) {  // the factor is of another basis than this one
+    has_factor_ = false;
+    add_work(kWorkRefactorBasis * static_cast<long long>(fac_index_.size()) + kWorkRefactorFactor * lu_.factor_nnz() +
+             m_);
+    return false;
+  }
   if (!replaced.empty()) values_ok_ = false, moves_.clear();
   for (auto [p, row] : replaced) {
     const Index jold = basic_[p];
@@ -2486,7 +2492,7 @@ bool DualSimplex::farkas_recheck_enabled() {
 void DualSimplex::set_farkas_recheck(int mode) { g_recheck_override.store(mode, std::memory_order_relaxed); }
 
 bool DualSimplex::farkas_retry_cap_enabled() {
-  static const bool env = lp_knob("MILP_FARKAS_RETRY_CAP", 0.0) != 0.0;  // off by default (T-0559)
+  static const bool env = lp_knob("MILP_FARKAS_RETRY_CAP", 1.0) != 0.0;  // on by default since T-0591; 0: off
   const int o = g_retry_cap_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o != 0;
 }
@@ -2758,7 +2764,10 @@ LpStatus DualSimplex::farkas_tol_resolve(const LpOptions& opt, double need, bool
                  "worst %.3g t, %s\n",
                  wide ? need_m : need, s, wide ? " of the model's tolerance" : "", to_string(rs), its,
                  objective() + obj_offset_, worst,
-                 ok ? "optimal" : unverified ? "not closed: its ray does not verify" : "closed as infeasible");
+                 ok                ? "optimal"
+                 : capped_         ? "not closed: stopped at the node LP cap"
+                 : unverified      ? "not closed: its ray does not verify"
+                                   : "closed as infeasible");
   if (trace && !std::isnan(exact_margin)) {  // MILP_FARKAS_TOL_VERIFY_EXACT
     std::fprintf(stderr, "LPTRACE Farkas within tolerance: the refused widened ray error-free: margin %.6g (%.6g), %s\n",
                  exact_margin, farkas_margin_, exact_closed ? "closed" : "refused");
@@ -2772,6 +2781,12 @@ LpStatus DualSimplex::farkas_tol_resolve(const LpOptions& opt, double need, bool
   if (!ok) {
     const long long iters = total_iterations_, work = work_;
     const bool free_refused = free_refused_;  // MILP_FARKAS_FREE_TOL (statistics): set only, never cleared in a solve
+    // MILP_NODE_LP_CAP (T-0591): a re-solve stopped at the node LP's cap gave no verdict on the widened LP, so the
+    // solve stops at the cap as any other (TimeLimit, capped()): the search puts the node back or branches it without
+    // its LP (node_capped). Taken as Infeasible, the node was closed with the optimum inside: search fuzz conflict
+    // 5910005 #239 (MILP_LMIP=0, the cap forced to its minimum 2000): node 2's re-solve stopped after 0 iterations,
+    // and the answer was -4.934 against -8.
+    const bool cap_stop = rs == LpStatus::TimeLimit && capped_;
     const auto k0 = clock_now();
     *this = keep;
     total_iterations_ = iters;
@@ -2779,6 +2794,13 @@ LpStatus DualSimplex::farkas_tol_resolve(const LpOptions& opt, double need, bool
     free_refused_ = free_refused;
     g_farkas_tol_copy_ns.fetch_add(copy_ns + ns_since(k0), std::memory_order_relaxed);
     g_farkas_tol_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+    if (cap_stop) {
+      has_farkas_ = false;
+      farkas_tol_within_ = false;
+      capped_ = true;
+      lim_kind_ = 3;
+      return LpStatus::TimeLimit;
+    }
     if (unverified) {  // MILP_FARKAS_TOL_VERIFY: the widened LP's ray proves nothing, so neither does the solve
       g_farkas_tol_unverified.fetch_add(1, std::memory_order_relaxed);
       has_farkas_ = false;

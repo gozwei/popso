@@ -36,6 +36,12 @@ struct InterruptState {
   std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
 };
 inline thread_local InterruptState t_interrupt;
+
+// Called with true when a thread started through inherit_interrupt begins, and with false when it ends (null: not
+// called). The popso program sets it under MILP_CRASH_TRACE=1 (apps/crash_trace.cpp: each thread's alternate
+// signal stack, so that its crash report survives a stack overflow). It changes nothing the solver computes.
+using ThreadHook = void (*)(bool start);
+inline std::atomic<ThreadHook> thread_hook{nullptr};
 }  // namespace detail
 
 // True once the current solve has been interrupted (cheap: thread-local loads and relaxed atomic
@@ -154,10 +160,13 @@ class DeadlineScope {
 template <class F>
 auto inherit_interrupt(F f) {
   return [state = detail::t_interrupt, f = std::move(f)]() mutable {
+    const detail::ThreadHook hook = detail::thread_hook.load(std::memory_order_acquire);
+    if (hook) hook(true);
     const detail::InterruptState saved = detail::t_interrupt;
     detail::t_interrupt = state;
     f();
     detail::t_interrupt = saved;
+    if (hook) hook(false);
   };
 }
 

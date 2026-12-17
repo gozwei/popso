@@ -317,6 +317,21 @@ struct AcceptExactCounts {
 };
 AcceptExactCounts accept_exact_counts();
 
+// MILP_NODE_LP_CAP (T-0513; on by default since T-0591): the node LPs stopped so far in this process (every search
+// and thread, sub-MIPs included, counted as they happen) at the relative cap (rel) and at a deterministic tree task's
+// share of the work left (det), the nodes requeued after a stop and those branched without their LP after a second
+// one, and the repair LPs stopped at the work left. A search's summary line prints the difference over the search.
+// below: the points below the proven bound refused because their re-solve (MILP_INC_BELOW_BOUND) was such a repair LP
+// stopped at the work left (the search's MILP_INC_BELOW_BOUND line counts them).
+struct NodeLpCapCounts {
+  long long rel = 0, det = 0, requeued = 0, unsolved = 0, repair = 0, below = 0;
+};
+NodeLpCapCounts node_lp_cap_counts();
+// Tests: MILP_NODE_LP_CAP (rel: the cap's multiple of the root LP's work, 0 off) and MILP_NODE_LP_CAP_MIN (min: the
+// cap's floor in work units) for the whole process, read when a search's tree starts; a value < 0 returns to the
+// environment's (or the default's).
+void set_node_lp_cap(double rel, double min);
+
 // MILP_INT_ROW_SIDE (T-0386; default 0, off; read when a search starts): the search reads an integral row's side
 // with the row's tolerance. In a row whose columns are all integers and whose coefficients are all integral, every
 // integer point's activity is an integer, and the search accepts a point that meets the row within kIntRowSideTol

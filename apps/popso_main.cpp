@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "crash_trace.hpp"
 #include "milp/core/model.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/io/anonymize.hpp"
@@ -147,6 +148,7 @@ int main(int argc, char** argv) {
 #if defined(POPSO_X86_V3_LAUNCH)
   run_x86_64_v3_copy(argv);
 #endif
+  popso::install_crash_trace(POPSO_VERSION POPSO_BUILD_NOTE);  // MILP_CRASH_TRACE=1 only (crash_trace.cpp)
   std::string model_path, sol_path, start_path, duals_path, format, profile_path, anon_path, anon_map_path;
   milp::AnonOptions anon;
   bool anon_option = false, solve_too = false;

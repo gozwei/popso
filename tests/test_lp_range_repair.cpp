@@ -48,7 +48,12 @@ void check_lp(const char* name, double expected, const std::vector<std::pair<std
   std::printf("  %s: %s, objective %.12g (reference %.12g), objective above the safe bound by %.3g (tol %.3g)\n", name,
               to_string(st), obj, expected, excess, tol);
   CHECK(st == LpStatus::Optimal);
-  CHECK_NEAR(obj, expected, 1e-6 * std::max(1.0, std::abs(expected)));
+  // obj is the difference of two numbers of the offset's size, so it resolves no finer than their ulp: case 73's offset
+  // is 4.6e10 (ulp 7.6e-6, more than 1e-6 of its objective 7), and builds differ there by one ulp (T-0644: the Mac
+  // sanitizer build against Release). Four ulp of the offset on top; without the repair case 73 is 0.035 off.
+  const double offset = std::abs(m.obj_offset);
+  const double ulp = std::nextafter(offset, 2.0 * offset + 1.0) - offset;
+  CHECK_NEAR(obj, expected, 1e-6 * std::max(1.0, std::abs(expected)) + 4.0 * ulp);
   CHECK(excess <= tol);
 }
 

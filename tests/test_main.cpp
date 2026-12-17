@@ -1,5 +1,5 @@
 // Test runner: `popso_tests [substring]` runs all tests whose name contains
-// the substring (`--exact NAME...`: those tests; `--list`: the names), one line per test with its wall seconds and the process's resident size after it
+// the substring (`--exact NAME...`: those tests; `--shard i/n`: the i-th of n parts; `--list`: the names), one line per test with its wall seconds and the process's resident size after it
 // (milp::resident_bytes: the memory checks of the search read the same). Returns nonzero if any test fails. A test that leaves a MILP_* environment
 // variable different from before it ran fails (switches must not leak into the next tests:
 // use milp_test::ScopedEnv).
@@ -48,6 +48,48 @@ std::map<std::string, std::string> milp_env() {
   return env;
 }
 
+// "i/n" with 1 <= i <= n, digits only; false for anything else.
+bool parse_shard(const char* text, int& index, int& count) {
+  int value[2] = {0, 0};
+  for (int part = 0; part < 2; ++part) {
+    const char* start = text;
+    for (; *text >= '0' && *text <= '9'; ++text) {
+      value[part] = 10 * value[part] + (*text - '0');
+      if (value[part] > 1000000) return false;
+    }
+    if (text == start || *text != (part == 0 ? '/' : '\0')) return false;
+    if (part == 0) ++text;
+  }
+  index = value[0];
+  count = value[1];
+  return index >= 1 && index <= count;
+}
+
+// `--shard i/n`: every n-th test from the i-th on, so that n machines share one run (the public CI's sanitizer
+// job: T-0645); `--shard i/n --list`: their names. A shard without a test is an error, not an empty green run.
+// Returns the exit code when there is nothing to run, otherwise -1 with the names filled in.
+int select_shard(int argc, char** argv, std::set<std::string>& names) {
+  const bool list = argc == 4 && std::strcmp(argv[3], "--list") == 0;
+  int index = 0, count = 0;
+  if ((argc != 3 && !list) || !parse_shard(argv[2], index, count)) {
+    std::fprintf(stderr, "usage: popso_tests --shard i/n [--list], with 1 <= i <= n\n");
+    return 2;
+  }
+  int position = 0;
+  for (const auto& t : milp_test::registry()) {
+    if (position++ % count == index - 1) names.insert(t.name);
+  }
+  if (names.empty()) {
+    std::fprintf(stderr, "shard %d/%d has no test (%d tests in all)\n", index, count, position);
+    return 1;
+  }
+  if (!list) return -1;
+  for (const auto& t : milp_test::registry()) {
+    if (names.count(t.name)) std::printf("%s\n", t.name);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -59,10 +101,16 @@ int main(int argc, char** argv) {
   }
   // The process of a fuzz test's judge, started by the test itself (judge_process.hpp).
   if (argc == 2 && std::strcmp(argv[1], "--judge-process") == 0) return milp_test::judge_main();
-  const bool exact = argc > 1 && std::strcmp(argv[1], "--exact") == 0;
+  const bool shard = argc > 1 && std::strcmp(argv[1], "--shard") == 0;
+  const bool exact = shard || (argc > 1 && std::strcmp(argv[1], "--exact") == 0);
   const char* filter = exact ? "" : argc > 1 ? argv[1] : "";
   std::set<std::string> names;
-  if (exact) names.insert(argv + 2, argv + argc);
+  if (shard) {
+    const int rc = select_shard(argc, argv, names);
+    if (rc >= 0) return rc;
+  } else if (exact) {
+    names.insert(argv + 2, argv + argc);
+  }
   int run = 0, failed = 0;
   for (const auto& t : milp_test::registry()) {
     if (exact ? !names.count(t.name) : *filter && !std::strstr(t.name, filter)) continue;

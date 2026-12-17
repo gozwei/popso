@@ -70,7 +70,8 @@ struct PresolveOptions {
   // 1410003 #10252), so 1e4 and above cure only some of them; 1000 cures all four, with #3814 just above it.
   bool agg_pivot = true;
   double agg_pivot_max = 1000.0;
-  // The error bound instead of the limit (MILP_AGG_PIVOT=2; T-0276; off, with agg_pivot on): substituting x_j out
+  // The error bound instead of the limit (MILP_AGG_PIVOT=2; T-0276; on by default since T-0621, with agg_pivot on;
+  // MILP_AGG_PIVOT=1 restores the limit): substituting x_j out
   // of equation i is declined when a point the answer is judged exact at, which holds equation i only to
   // kAggJudgeTol = 1e-9 beyond the round-off of its terms, would miss one of x_j's other rows r by more than the
   // presolved search holds it to: |a_rj / a_ij| 1e-9 > feas_tol (the limit 1000 above, derived instead of fitted).
@@ -78,9 +79,10 @@ struct PresolveOptions {
   // the doubles, magnitudes below 2^53) is accepted at any factor: it carries no miss, x_j is then an implied integer
   // substituted by integer arithmetic. private/analysis/t0276-agg-bound.md has the derivation and the cases.
   // Nested presolves (sub-MIPs) switch agg_pivot off (sub_mip_presolve_options), so this acts in the top presolve and
-  // a restart's only. T-0556's flip to on failed its timed bar (drayage-25-23, whose bound acts in a restart's
-  // presolve: 1.20 over 12 seeds, 120 s, 4 threads).
-  bool agg_pivot_bound = false;
+  // a restart's only. T-0556's first flip failed its timed bar on drayage-25-23 (the bound acts there in a restart's
+  // presolve only: 1.20 over 12 seeds, 120 s, 4 threads); T-0617 read it at 0.90 over 48 new seeds (the 1.20 was
+  // two seeds of the tail, its A/A had single seeds at 5x).
+  bool agg_pivot_bound = true;
   // An aggregation that keeps a continuous column x_k widens the bounds it carries over from x_j, (b - a_j bound_j) /
   // a_k, by their rounding: 4 ulp of (|b| + |a_j| max |bound_j|) / |a_k| (finite bounds only; PresolveWork::aggregate;
   // MILP_AGG_ROUND; T-0537, on by default since T-0549). x_j's bound is known only to an ulp or so (a singleton row's
@@ -579,9 +581,9 @@ class Presolver {
   // process so far: the top one, a restart's and the sub-MIPs' (the search prints its own share; T-0552). Counts only.
   static long long sparsify_parallel_total();
   // Aggregations and substitutions that agg_pivot_bound decided otherwise than the limit agg_pivot_max would have
-  // (PresolveStats::pivot_bound_above + pivot_bound_below) in every presolve of the process so far: the top one, a
-  // restart's and the sub-MIPs' (solve() prints its own share; T-0556). Zero over a solve: the run is the limit's.
-  // Counts only.
+  // (PresolveStats::pivot_bound_above + pivot_bound_below) in every presolve of the process so far that runs it: the
+  // top one and a restart's (sub-MIP presolves switch agg_pivot off, sub_mip_presolve_options, so they never reach
+  // the bound; solve() prints its own share; T-0556). Zero over a solve: the run is the limit's. Counts only.
   static long long agg_pivot_bound_total();
   // Probing's evaluations where probe_carry_round acted (PresolveStats::probing_round_acts) in every presolve of the
   // process so far, the sub-MIPs' included (T-0570). Counts only. Zero over a solve: the switch changed nothing in it.

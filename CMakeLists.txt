@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(popso LANGUAGES CXX VERSION 0.17.6)
+project(popso LANGUAGES CXX VERSION 0.17.7)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -98,15 +98,15 @@ if(POPSO_X86_V3_BUILD)
                         VISIBILITY_INLINES_HIDDEN ON)
 endif()
 
-add_executable(popso apps/popso_main.cpp)
-target_link_libraries(popso PRIVATE milp_lib)
+add_executable(popso apps/popso_main.cpp apps/crash_trace.cpp)
+target_link_libraries(popso PRIVATE milp_lib ${CMAKE_DL_LIBS})
 target_compile_definitions(popso PRIVATE POPSO_VERSION="${PROJECT_VERSION}")
 target_compile_options(popso PRIVATE ${MILP_WARNINGS})
 set(POPSO_PROGRAMS popso)
 if(POPSO_X86_V3_BUILD)
   # popso-x86-64-v3 beside popso; building popso builds it too.
-  add_executable(popso_x86_64_v3 apps/popso_main.cpp)
-  target_link_libraries(popso_x86_64_v3 PRIVATE milp_lib_x86_64_v3)
+  add_executable(popso_x86_64_v3 apps/popso_main.cpp apps/crash_trace.cpp)
+  target_link_libraries(popso_x86_64_v3 PRIVATE milp_lib_x86_64_v3 ${CMAKE_DL_LIBS})
   target_compile_definitions(popso_x86_64_v3 PRIVATE POPSO_VERSION="${PROJECT_VERSION}" POPSO_X86_V3_COPY)
   target_compile_options(popso_x86_64_v3 PRIVATE ${MILP_WARNINGS})
   set_target_properties(popso_x86_64_v3 PROPERTIES OUTPUT_NAME popso-x86-64-v3)
@@ -140,6 +140,13 @@ if(POPSO_BUILD_TESTS)
     add_test(NAME cli_regressions
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/cli/test_regressions.py $<TARGET_FILE:popso>
                      ${CMAKE_SOURCE_DIR})
+    # popso's crash report (MILP_CRASH_TRACE=1 with a forced crash, MILP_DEBUG_CRASH; T-0630); POSIX only. Not in a
+    # sanitizer build: the test writes through null on purpose, and UBSan and ASan catch that before the signal.
+    if(NOT WIN32 AND NOT POPSO_SANITIZE)
+      add_test(NAME cli_crash_trace
+               COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/cli/test_crash_trace.py $<TARGET_FILE:popso>
+                       ${CMAKE_SOURCE_DIR})
+    endif()
     # benchmarks/reference.py's options (--rel-gap / --abs-gap, --merge); no solver is run.
     add_test(NAME reference_options
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/cli/test_reference_options.py
