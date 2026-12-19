@@ -417,6 +417,20 @@ class Negative(Judged):
         self.verdict(rec, "ok")
         self.assertEqual(rec["file"], os.path.abspath(self.d / "toy.mps"))
 
+    def test_quoted_solver_on_windows(self):
+        """Windows: the words of --solver lose the quotes around them and keep their backslashes (T-0793, the public
+        CI: no program is named "python.exe" with the quotes). Elsewhere a shell's rules, as ever."""
+        exe = self.d / "a b" / "popso.exe"  # it exists: no other name is tried
+        exe.parent.mkdir()
+        exe.touch()
+        for q in "\"'":
+            spec = f"{q}{exe}{q} {q}C:\\x y\\stub.py{q} --seed 1 C:\\it's"
+            with self.subTest(q), mock.patch("os.name", "nt"):
+                self.assertEqual(run.resolve_solver(spec), [str(exe), "C:\\x y\\stub.py", "--seed", "1", "C:\\it's"])
+        with mock.patch("os.name", "posix"):
+            self.assertEqual(run.resolve_solver(f'"{exe.as_posix()}" "x y" --seed 1'),
+                             [exe.as_posix(), "x y", "--seed", "1"])
+
 
 class Arms(unittest.TestCase):
     """T-0686: ab.py's report on finished runs (ab.run_plan replaced: no solver is run)."""

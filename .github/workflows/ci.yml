@@ -73,7 +73,10 @@ jobs:
       - name: Tests (unit, C API, Python bindings)
         run: ctest --test-dir build -C Release --output-on-failure
 
+      # The two end-to-end steps run after a failed ctest too, so that one run shows every fault (T-0793); the job
+      # stays red. Without a binary (a failed build) there is nothing to run.
       - name: End-to-end (tiny instances, answers verified)
+        if: (success() || failure()) && steps.bin.outcome == 'success'
         shell: bash
         # run.py needs only the Python standard library when it does not run reference solvers.
         run: >
@@ -81,6 +84,7 @@ jobs:
           -t 20 --threads 2 --mem-limit 1000 --no-save --strict
 
       - name: End-to-end, deterministic mode
+        if: (success() || failure()) && steps.bin.outcome == 'success'
         shell: bash
         run: >
           python benchmarks/run.py --solver "${{ steps.bin.outputs.solver }} --deterministic" --sizes tiny

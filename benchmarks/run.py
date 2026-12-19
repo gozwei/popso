@@ -959,7 +959,12 @@ def resolve_solver(spec):
     backslashes, which shlex would eat); otherwise the string is split like a shell command. If
     the binary does not exist, also try <path>.exe and the multi-config layout
     <dir>/Release/<name>.exe (Visual Studio generators), so `--solver build/popso` works on Windows."""
-    cmd = [spec] if os.path.exists(spec) else shlex.split(spec, posix=os.name != "nt")
+    if os.path.exists(spec):
+        cmd = [spec]
+    elif os.name != "nt":
+        cmd = shlex.split(spec)
+    else:  # posix=False keeps the backslashes, but also the quotes around a word (T-0793)
+        cmd = [w[1:-1] if len(w) > 1 and w[0] in "\"'" and w[-1] == w[0] else w for w in shlex.split(spec, posix=False)]
     exe = cmd[0]
     if not os.path.exists(exe):
         p = Path(exe)
