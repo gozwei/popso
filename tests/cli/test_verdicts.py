@@ -405,6 +405,18 @@ class Negative(Judged):
         for text in (sol("OPTIMUM", 108.0, x=4, y=0), "# Objective value = 108\nx 4\ny 0\n", ""):
             self.verdict(self.solve(text), "error")
 
+    def test_files_on_another_drive(self):
+        """Windows: no relative path leads from drive D: (the repository) to C: (the files), os.path.relpath raises
+        (T-0793, the public CI). The paths are then absolute, in the messages and in the record."""
+        self.model()
+        other = ValueError("path is on mount 'C:', start on mount 'D:'")
+        with mock.patch("os.path.relpath", side_effect=other):
+            rec = self.solve(sol("OPTIMAL", 108.0, x=4, y=0))
+            self.assertEqual(run.repo_rel(run.BENCH / "run.py"), "benchmarks/run.py")
+            self.assertTrue(os.path.isabs(run._shown(self.d / "toy.mps")))
+        self.verdict(rec, "ok")
+        self.assertEqual(rec["file"], os.path.abspath(self.d / "toy.mps"))
+
 
 class Arms(unittest.TestCase):
     """T-0686: ab.py's report on finished runs (ab.run_plan replaced: no solver is run)."""

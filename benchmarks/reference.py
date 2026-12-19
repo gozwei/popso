@@ -333,12 +333,15 @@ def expand(patterns):
 
 
 def repo_rel(path) -> str:
-    """Path relative to the repository root (never an absolute local path)."""
+    """Path relative to the repository root; absolute only where no relative one exists (Windows, another drive)."""
     p = Path(os.path.abspath(path))
     for cand in (p, p.resolve()):
         if cand.is_relative_to(BENCH.parent):
             return cand.relative_to(BENCH.parent).as_posix()
-    return os.path.relpath(p, BENCH.parent)
+    try:
+        return os.path.relpath(p, BENCH.parent)
+    except ValueError:
+        return str(p)
 
 
 def inst_name(path: Path):
