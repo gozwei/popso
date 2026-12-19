@@ -42,6 +42,8 @@ import gzip
 import math
 from dataclasses import dataclass, field
 
+from .verdict import _miss
+
 INF = math.inf
 
 
@@ -464,21 +466,26 @@ def _set_sense(m, tok):
 
 
 def objective(m: Model, x) -> float:
-    lin = math.fsum(c * x[j] for j, c in enumerate(m.obj) if c)
-    quad = math.fsum((0.5 if i == j else 1.0) * v * x[i] * x[j] for (i, j), v in m.quad.items())
+    """The objective with its constant; not finite where the doubles do not hold it."""
+    lin = _sum(c * x[j] for j, c in enumerate(m.obj) if c)
+    quad = _sum((0.5 if i == j else 1.0) * v * x[i] * x[j] for (i, j), v in m.quad.items())
     return m.obj_const + lin + quad
 
 
 @dataclass
 class Verification:
-    feasible: bool
+    feasible: bool  # by the absolute violations (see verify)
     objective: float
-    max_bound_viol: float
+    max_bound_viol: float  # this and the next two: relative to max(1, |side|)
     max_int_viol: float
     max_row_viol: float
     worst: str  # description of the worst violation
     missing: int  # number of variables missing from the solution
     max_logic_viol: float = 0.0  # SOS sets and active indicator rows
+    abs_viol: float = 0.0  # the largest absolute miss of a bound, a linear or indicator row or an SOS set
+    quad_viol: float = 0.0  # the same of a quadratic row (a cone: in its norm form); recorded, not judged
+    feasible_rel: bool = True  # the verdict by the relative violations (the rule before T-0686)
+    nonfinite: str = ""  # what is not a finite number: the point cannot be judged
 
     def to_dict(self):
         return dict(self.__dict__)
@@ -491,8 +498,8 @@ def _scaled_viol(viol, bound):
 def _cone_violation(m, i, x):
     """Row i as a second-order cone over its columns' bounds (as popso's solve_oa detect_cone): in its <= direction
     sum_k c_k (x_k + d_k)^2 + gamma <= c_t (t - s)^2 (t - s of one sign over t's bounds) or <= c u v (u, v >= 0),
-    c > 0, gamma >= 0, no other linear terms. Returns its norm-form violation (sqrt(gamma + sum ...) - head) relative
-    to the row's constants (max(1, |side|, shifts)) as a linear row's to its side, or None if the row is no such cone.
+    c > 0, gamma >= 0, no other linear terms. Returns its norm-form violation (sqrt(gamma + sum ...) - head) and the
+    row's constants (max(1, |side|, shifts)) to measure it by, or None if the row is no such cone.
     The squared form's tolerance would let a column reach sqrt(tol) at the apex (x^2 <= t^2 + 1e-9 at t = 0:
     |x| = 3e-5); relative to the head, a rotated cone written as (u - v)^2 + 4 x^2 <= (u + v)^2 lets x reach 1.5 at
     u = 0, v = 6575 (CBLIB clay0304h)."""
@@ -549,15 +556,26 @@ def _cone_violation(m, i, x):
         head = 0.5 * math.sqrt(cuv) * (x[u] + x[v])
     if any(c != 0.0 for c in lin.values()) or H > 1e-12 * max(1.0, abs(side)):
         return None
-    return (math.sqrt(max(0.0, r2 - H)) - head) / scale
+    return math.sqrt(max(0.0, r2 - H)) - head, scale
+
+
+def _sum(terms):
+    """fsum, nan where it would raise (beyond the doubles, inf - inf)."""
+    try:
+        return math.fsum(terms)
+    except (OverflowError, ValueError):
+        return math.nan
 
 
 def verify(m: Model, values: dict, feastol=1e-6, inttol=1e-6) -> Verification:
     """Check a solution given as {var_name: value}.
 
-    Violations are measured relative to max(1, |bound|) (i.e. absolute for
-    small bounds, relative for large ones).  Unknown names are ignored;
-    missing variables are taken as 0 and counted in `missing`.
+    `feasible` is by the solver's stated tolerance (T-0686): a bound, a linear or indicator row and an SOS set may be
+    missed by feastol, absolute, whatever the size of the side; a bound by 1 ulp more (side + feastol is rounded), a row
+    by 4 ulp of its largest term (lib/verdict.py _miss: exact where rounding could decide). A quadratic row is measured
+    as popso does: relative to its terms' magnitude, a cone in its norm form relative to the row's constants.
+    `feasible_rel` and the max_*_viol fields are the measure before: linear ones relative to max(1, |side|) too.
+    Unknown names are ignored; missing variables are taken as 0 and counted in `missing`.
     """
     x = [0.0] * m.num_vars
     missing = 0
@@ -568,25 +586,33 @@ def verify(m: Model, values: dict, feastol=1e-6, inttol=1e-6) -> Verification:
         else:
             x[j] = v
     worst = ""
-    worst_v = 0.0
-    mb = mi = mr = 0.0
+    worst_v = 0.0  # of the judged measures
+    mb = mi = mr = 0.0  # relative
+    ma = mj = 0.0  # absolute, and as judged: beyond rounding
+    mq = mqa = 0.0  # of the quadratic rows, as judged and absolute
+    nonfinite = ""
     for j in range(m.num_vars):
         xj = x[j]
         if not math.isfinite(xj):
             return Verification(False, math.nan, INF, INF, INF,
-                                f"non-finite value for {m.col_names[j]}", missing)
+                                f"non-finite value for {m.col_names[j]}", missing, abs_viol=INF, feasible_rel=False,
+                                nonfinite=f"the value of {m.col_names[j]}")
         if m.semi[j] and abs(xj) <= feastol:
             pass  # semi-continuous at 0
         elif xj < m.lb[j]:
-            v = _scaled_viol(m.lb[j] - xj, m.lb[j])
-            if v > mb:
-                mb = v
+            v = m.lb[j] - xj
+            mb = max(mb, _scaled_viol(v, m.lb[j]))
+            ma = max(ma, v)
+            v -= math.ulp(max(abs(xj), abs(m.lb[j])))
+            mj = max(mj, v)
             if v > worst_v:
                 worst_v, worst = v, f"var {m.col_names[j]}={xj} < lb {m.lb[j]}"
         if xj > m.ub[j]:
-            v = _scaled_viol(xj - m.ub[j], m.ub[j])
-            if v > mb:
-                mb = v
+            v = xj - m.ub[j]
+            mb = max(mb, _scaled_viol(v, m.ub[j]))
+            ma = max(ma, v)
+            v -= math.ulp(max(abs(xj), abs(m.ub[j])))
+            mj = max(mj, v)
             if v > worst_v:
                 worst_v, worst = v, f"var {m.col_names[j]}={xj} > ub {m.ub[j]}"
         if m.is_int[j]:
@@ -597,39 +623,52 @@ def verify(m: Model, values: dict, feastol=1e-6, inttol=1e-6) -> Verification:
                 worst_v, worst = v, f"var {m.col_names[j]}={xj} not integral"
     for i in range(m.num_cons):
         if i in m.qrows:
-            cv = _cone_violation(m, i, x)
-            if cv is not None:
-                if cv > mr:
-                    mr = cv
+            cone = _cone_violation(m, i, x)
+            if cone is not None:
+                cv = cone[0] / cone[1]
+                mr, mq, mqa = max(mr, cv), max(mq, cv), max(mqa, cone[0])
                 if cv > worst_v:
                     worst_v, worst = cv, f"cone row {m.row_names[i]} violated by {cv:.3g} (norm form, relative)"
+                if not math.isfinite(cv):
+                    nonfinite = nonfinite or f"the activity of row {m.row_names[i]}"
                 continue
-        act = math.fsum(v * x[j] for j, v in zip(m.row_cols[i], m.row_vals[i]))
+        prods = [v * x[j] for j, v in zip(m.row_cols[i], m.row_vals[i])]
+        act, size = _sum(prods), sum(map(abs, prods))
         lo, hi = m.row_lo[i], m.row_hi[i]
         # Floating point: terms of 5e9 summing to 0 carry ~1e-6 of rounding (QPLIB_9002: a solution's row at 1.0003e-6),
         # so a row's scale includes 1e-9 of its terms' magnitude (no effect below terms of ~1e9).
-        lmag = 1e-9 * math.fsum(abs(v * x[j]) for j, v in zip(m.row_cols[i], m.row_vals[i]))
+        lmag = 1e-9 * size
         scale_lo = max(abs(lo), lmag) if math.isfinite(lo) else lo
         scale_hi = max(abs(hi), lmag) if math.isfinite(hi) else hi
         if i in m.qrows:
             # A quadratic row: relative to its terms' magnitude too (they may cancel).
             q = [c * x[a] * x[b] for (a, b), c in m.qrows[i].items()]
-            act += math.fsum(q)
-            mag = math.fsum(abs(v * x[j]) for j, v in zip(m.row_cols[i], m.row_vals[i])) + math.fsum(abs(t) for t in q)
+            act += _sum(q)
+            mag = size + sum(map(abs, q))
             scale_lo = max(abs(lo) if math.isfinite(lo) else 0.0, mag)
             scale_hi = max(abs(hi) if math.isfinite(hi) else 0.0, mag)
-        if act < lo:
-            v = _scaled_viol(lo - act, scale_lo)
-            if v > mr:
-                mr = v
-            if v > worst_v:
-                worst_v, worst = v, f"row {m.row_names[i]} activity {act} < {lo}"
-        if act > hi:
-            v = _scaled_viol(act - hi, scale_hi)
-            if v > mr:
-                mr = v
-            if v > worst_v:
-                worst_v, worst = v, f"row {m.row_names[i]} activity {act} > {hi}"
+        if not math.isfinite(act):
+            nonfinite = nonfinite or f"the activity of row {m.row_names[i]}"
+            continue
+        miss = max(lo - act, act - hi)
+        rel = max(_scaled_viol(lo - act, scale_lo) if act < lo else 0.0,
+                  _scaled_viol(act - hi, scale_hi) if act > hi else 0.0)
+        mr = max(mr, rel)
+        if i in m.qrows:
+            v = rel
+            mq, mqa = max(mq, rel), max(mqa, miss)
+        else:
+            # as _miss: the sum in doubles unless the products' rounding could decide
+            v = miss
+            if miss + 2.0**-51 * size >= feastol:
+                v = _miss(m.row_cols[i], m.row_vals[i], {}, lo, hi, x, feastol)
+            ma, mj = max(ma, miss, v), max(mj, v)
+        if v > worst_v:
+            worst_v = v
+            worst = f"row {m.row_names[i]} activity {act} " + (f"< {lo}" if lo - act > act - hi else f"> {hi}")
+            if i not in m.qrows and v > miss:
+                worst = (f"row {m.row_names[i]} misses its side by {v:.3g} in exact arithmetic "
+                         f"(activity {act} in doubles)")
     ml = 0.0
     for sname, t, cols, weights in m.sos:
         vals = [abs(x[j]) for _, j in sorted(zip(weights, cols))]
@@ -639,18 +678,24 @@ def verify(m: Model, values: dict, feastol=1e-6, inttol=1e-6) -> Verification:
             v = sorted(vals)[-2]
         else:  # largest member outside the best pair of neighbours
             v = min(max(vals[:k] + vals[k + 2:], default=0.0) for k in range(len(vals) - 1))
-        if v > ml:
-            ml = v
+        ml, ma, mj = max(ml, v), max(ma, v), max(mj, v)
         if v > worst_v:
             worst_v, worst = v, f"SOS{t} {sname} violated by {v}"
     for iname, b, val, lo, hi, cols, vals in m.indicators:
         if abs(x[b] - val) >= 0.5:
             continue
-        act = math.fsum(a * x[j] for j, a in zip(cols, vals))
-        v = max(_scaled_viol(lo - act, lo) if act < lo else 0.0, _scaled_viol(act - hi, hi) if act > hi else 0.0)
-        if v > ml:
-            ml = v
+        act = _sum(a * x[j] for j, a in zip(cols, vals))
+        if not math.isfinite(act):
+            nonfinite = nonfinite or f"the activity of indicator {iname}"
+            continue
+        ml = max(ml, _scaled_viol(lo - act, lo) if act < lo else 0.0, _scaled_viol(act - hi, hi) if act > hi else 0.0)
+        v = _miss(cols, vals, {}, lo, hi, x, feastol)
+        ma, mj = max(ma, lo - act, act - hi, v), max(mj, v)
         if v > worst_v:
             worst_v, worst = v, f"indicator {iname} activity {act} outside [{lo}, {hi}]"
-    feasible = mb <= feastol and mr <= feastol and mi <= inttol and ml <= feastol
-    return Verification(feasible, objective(m, x), mb, mi, mr, worst, missing, ml)
+    z = objective(m, x)
+    if not math.isfinite(z):
+        nonfinite = nonfinite or "the recomputed objective"
+    feasible = not nonfinite and mj <= feastol and mq <= feastol and mi <= inttol
+    feasible_rel = not nonfinite and mb <= feastol and mr <= feastol and mi <= inttol and ml <= feastol
+    return Verification(feasible, z, mb, mi, mr, worst, missing, ml, ma, mqa, feasible_rel, nonfinite)

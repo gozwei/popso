@@ -24,6 +24,7 @@
 #include "milp/io/mps_reader.hpp"
 #include "milp/io/solution.hpp"
 #include "milp/search/node_store.hpp"
+#include "milp/solver/gap_check.hpp"
 #include "milp/solver/profile.hpp"
 #include "milp/solver/solver.hpp"
 
@@ -340,15 +341,14 @@ int main(int argc, char** argv) {
       }
     }
     std::printf("Bound: %.10g\n", result.bound);
-    double gap = milp::kInf;
-    if (result.has_solution && std::isfinite(result.bound)) {
-      const double diff = std::abs(result.objective - result.bound);
-      gap = diff == 0.0 ? 0.0 : diff / std::max(std::abs(result.objective), 1e-10);
-    }
+    const double gap = milp::relative_gap(result);
+    // OPTIMAL with the requested gap left open: the gap reached in full (the percentage shows 1e-6 at best).
+    char open[80] = "";
+    if (result.gap_open) std::snprintf(open, sizeof open, " (%.4g, above the requested %.4g)", gap, params.mip_rel_gap);
     // Several objectives: the first objective's distance to its bound is the room the later stages used.
     if (!model.objectives.empty()) std::printf("Gap: -\n");
-    else if (std::isfinite(gap)) std::printf("Gap: %.4f%%\n", 100.0 * gap);
-    else std::printf("Gap: inf\n");
+    else if (std::isfinite(gap)) std::printf("Gap: %.4f%%%s\n", 100.0 * gap, open);
+    else std::printf("Gap: inf%s\n", open);
     std::printf("Nodes: %lld\n", result.stats.nodes);
     std::printf("LP iterations: %lld\n", result.stats.lp_iterations);
     std::printf("Work: %lld\n", result.stats.work);

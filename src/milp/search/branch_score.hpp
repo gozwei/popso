@@ -103,9 +103,20 @@ ProbePair probe_pair(bool pair_stop, int n_dn, int n_up, Probe&& probe) {
 // valid with obj confirmed by the parent's safe bound. lazy (MILP_CUT_ROWTOL=128, T-0262): obj is the tight LP's
 // objective, D (the carried cut rows' charge) above the parent's bound, so a gain of 0 proves no more than that bound:
 // -inf, no lift. A positive gain is z's own (z > obj), valid as it stands.
+// The sum is not z: the gain is rounded at the size of obj, and so is the sum. Where |obj| is much larger than z, obj +
+// gain can lie above z by up to an ulp of obj and cut the child's optimum off (T-0684: obj = -2^48, z = -2^-8, the sum
+// 0). MILP_SB_ABS_BOUND (off) hands on z itself, next to the gain, which then only ranks the candidates.
 inline double sb_child_bound(double obj, double gain, bool lazy) {
   if (lazy && !(gain > 0.0)) return -kInf;
   return obj + gain;
+}
+
+// Whether a child's bound rebuilt as parent plus gain differs from the bound by the probe's own LP bound by more than
+// 1e-9, relative where that is above 1 (the counter of MILP_SB_ABS_BOUND, sb_abs_counts).
+inline bool sb_bounds_differ(double by_gain, double by_abs) {
+  if (by_gain == by_abs) return false;
+  return !is_finite(by_gain) || !is_finite(by_abs) ||
+         std::abs(by_gain - by_abs) > 1e-9 * std::max(1.0, std::abs(by_abs));
 }
 
 // Reliability threshold of the strong-branching candidates (select_branch, MILP_SB_DYN 2) from a worker's probe

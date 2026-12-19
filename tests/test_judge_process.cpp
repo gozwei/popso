@@ -43,8 +43,10 @@ TEST(judge_process_has_no_switches) {
   // Set before the process starts, as a fuzz arm sets its switch; a helper budget of the run's own too.
   milp_test::ScopedEnv env("MILP_T0464_SWITCH", "1");
   env.set("MILP_FJ_FIRST_RELEASE", "1e6");
+  env.set("MILP_ANSWER_EXACT", "2");  // the run's checks of the program's answer are not the judge's (T-0670)
   const std::vector<std::string> has = milp_test::judge_environment();
-  CHECK(has == (std::vector<std::string>{"MILP_CDS_FIRST=1e6", "MILP_FJ_FIRST_RELEASE=1e5"}));
+  CHECK(has == (std::vector<std::string>{"MILP_ANSWER_EXACT=0", "MILP_CDS_FIRST=1e6", "MILP_FJ_FIRST_RELEASE=1e5",
+                                         "MILP_HOLDS_EXACT=0"}));
   CHECK(std::string(std::getenv("MILP_T0464_SWITCH")) == "1");  // the test's own is as it was
   milp_test::judge_stop();
 }

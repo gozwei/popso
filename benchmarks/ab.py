@@ -4,11 +4,19 @@
 Runs benchmarks/run.py for build A and build B (interleaved per seed, so slow
 drifts in machine load affect both; A first on odd-numbered seeds of the list, B first
 on the others), then reports:
-  * wrong answers per side (any wrong answer fails the comparison), and beside them the runs in band (a verified
-    point better than the reference, lib/verdict.py: solved, no failure, but named at the end),
+  * wrong answers per side (a wrong answer in either arm fails the comparison: "NOT A PASS" on the verdict line and
+    exit code 1), and beside them the runs in band (a verified point better than the reference, lib/verdict.py: solved,
+    no failure, but named at the end),
   * runs that died per side ("CRASH n": a signal or an exit code the solver does not document; counted as unsolved
-    in the times, but listed by arm, instance and seed, and like a wrong answer no pass: "NOT A PASS" on the
-    verdict line and exit code 1, in either arm; T-0120),
+    in the times, but listed by arm, instance and seed, and like a wrong answer no pass, in either arm; T-0120),
+  * invalid runs per side ("INVALID n", T-0686: nothing was judged, as the verifier failed, the run left no readable
+    .sol or was killed past its limit, its queue unit came back without a result, or only the other arm has a record):
+    listed, and no pass either. A pair with a wrong or an invalid arm says nothing about speed: it counts at a ratio
+    of exactly 1 and the summary names it ("without a verdict on speed"),
+  * "gap open n" per side (T-0686): runs that claim OPTIMAL and are right by the reference, with the requested gap open
+    to the bound they report (run.py): solved and no failure, counted so that they cannot grow unseen,
+  * "numeric point off n" per side (T-0710): runs that end NUMERIC with a point that misses the model (run.py): unsolved
+    and no failure, counted for the same reason,
   * solved counts,
   * shifted geometric mean time (shift 1 s, unsolved = time limit) per side,
   * the speed ratio B/A with a 90% bootstrap confidence interval over instances,
@@ -84,7 +92,7 @@ RUN = BENCH / "run.py"
 sys.path.insert(0, str(BENCH))
 from lib.primal import pgap as primal_gap  # noqa: E402
 from lib.proc import crash_of  # noqa: E402
-from lib.verdict import IN_BAND  # noqa: E402
+from lib.verdict import IN_BAND, JUDGE  # noqa: E402
 
 
 def crash_msg(r):
@@ -99,6 +107,20 @@ def crash_msg(r):
         if c:
             return f"died: {c} (recorded as an error: {r.get('message', '')})"
     return None
+
+
+def invalid_msg(r):
+    """The message of a run that left nothing to judge (T-0686), else None: run.py's class error (the verifier failed,
+    no .sol or one that cannot be read, killed past its limit, a queue unit without a result), but for one that died
+    (crash_msg)."""
+    if r.get("class") == "error" and not crash_msg(r):
+        return r.get("message") or "error"
+    return None
+
+
+def void_pair(ra, rb):
+    """Does the pair say nothing about speed (T-0686): an arm's record missing (None), its answer wrong, or invalid."""
+    return any(r is None or r.get("class") == "WRONG" or invalid_msg(r) is not None for r in (ra, rb))
 
 
 def cache_file(solver, extra, seed, args, env_extra):
@@ -123,8 +145,12 @@ def run_side(solver, extra, seed, args, label, env_extra="", pair=None):
     cached = cache_file(solver, extra, seed, args, env_extra) if label == "A" else None
     if cached and cached.is_file():
         res = json.loads(cached.read_text())
-        # --bounds: a baseline saved before run.py recorded the final bound would count as "no bound": run it again.
-        if not args.bounds or all("bound" in r for r in res["results"]):
+        # Both arms are judged by one version of the rules (lib/verdict.py): a baseline judged by another runs again.
+        # --bounds: one saved before run.py recorded the final bound would count as "no bound": the same.
+        if res["meta"].get("judge") != JUDGE:
+            print(f"[ab] {label} seed {seed}: {cached} was judged by other rules (lib/verdict.py): run again",
+                  flush=True)
+        elif not args.bounds or all("bound" in r for r in res["results"]):
             print(f"[ab] {label} seed {seed}: reused from {cached}", flush=True)
             return res
     cmd = [sys.executable, str(RUN), "--solver", f"{solver} --seed {seed} {extra}".strip(),
@@ -414,7 +440,7 @@ def machine_report(runs, names, limit, ratios=True, out=print, serial=False):
     gaps = []
     for (side, n, s), ra in runs.items():
         rb = runs.get(("B", n, s))
-        if side != "A" or rb is None or n not in names or not ra.get("machine"):
+        if side != "A" or void_pair(ra, rb) or n not in names or not ra.get("machine"):
             continue
         by[ra["machine"]]["A"][n].append(t(ra))
         by[ra["machine"]]["B"][n].append(t(rb))
@@ -469,6 +495,24 @@ def job_in_band(d):
     return {s: c.get(s, []) for s in ("A", "B")}
 
 
+def job_invalid(d):
+    """A finished comparison's invalid runs (T-0686; none in files written before it)."""
+    c = d.get("invalid") or {}
+    return {s: c.get(s, []) for s in ("A", "B")}
+
+
+def job_gap_open(d):
+    """A finished comparison's runs with the gap open (T-0686; none in files written before it)."""
+    c = d.get("gap_open") or {}
+    return {s: c.get(s, []) for s in ("A", "B")}
+
+
+def job_point_off(d):
+    """A finished comparison's NUMERIC runs with a point off (T-0710; none in files written before it)."""
+    c = d.get("numeric_point_off") or {}
+    return {s: c.get(s, []) for s in ("A", "B")}
+
+
 def pool_jobs(files, move=0.10):
     """--pool: one comparison over the seeds of several finished ones (their --out files: the same instances, other
     seeds, e.g. a screen and its repeat on new seeds). An instance's time over all seeds is the shifted geomean of
@@ -479,11 +523,15 @@ def pool_jobs(files, move=0.10):
     if not names:
         raise SystemExit("[ab] no common instances")
     for f, d in jobs:
-        extra = len(d["per_instance"]) - len(names)
+        extra, inv, go = len(d["per_instance"]) - len(names), job_invalid(d), job_gap_open(d)
+        po = job_point_off(d)
         print(f"{Path(f).stem}: seeds {','.join(map(str, d['seeds']))}  {len(d['per_instance'])} instances  "
               f"solved A {d['solved']['A']}  B {d['solved']['B']}  wrong A {len(d['wrong']['A'])}  "
               f"B {len(d['wrong']['B'])}, in band A {len(job_in_band(d)['A'])}  B {len(job_in_band(d)['B'])}  "
               f"CRASH A {len(job_crash(d)['A'])}  B {len(job_crash(d)['B'])}  ratio {d['ratio']:.3f}  90% CI [{d['ci90'][0]:.3f}, {d['ci90'][1]:.3f}]"
+              + (f"  INVALID A {len(inv['A'])}  B {len(inv['B'])}" if inv["A"] or inv["B"] else "")
+              + (f"  gap open A {len(go['A'])}  B {len(go['B'])}" if go["A"] or go["B"] else "")
+              + (f"  numeric point off A {len(po['A'])}  B {len(po['B'])}" if po["A"] or po["B"] else "")
               + (f"  ({extra} instances not in every job: left out)" if extra else ""))
     seeds = [s for _, d in jobs for s in d["seeds"]]
     if len(set(seeds)) < len(seeds):
@@ -498,14 +546,18 @@ def pool_jobs(files, move=0.10):
     wrong = {s: [w for _, d in jobs for w in d["wrong"][s]] for s in ("A", "B")}
     crash = {s: [w for _, d in jobs for w in job_crash(d)[s]] for s in ("A", "B")}
     inband = {s: [w for _, d in jobs for w in job_in_band(d)[s]] for s in ("A", "B")}
+    invalid = {s: [w for _, d in jobs for w in job_invalid(d)[s]] for s in ("A", "B")}
+    gapopen = {s: sum(len(job_gap_open(d)[s]) for _, d in jobs) for s in ("A", "B")}
+    pointoff = {s: sum(len(job_point_off(d)[s]) for _, d in jobs) for s in ("A", "B")}
     print(f"\npooled: instances {len(names)} x seeds {nseeds}")
     for s in ("A", "B"):
         print(f"  {s}: solved {solved[s]}/{len(names) * nseeds}  wrong {len(wrong[s])}, in band {len(inband[s])}  "
-              f"CRASH {len(crash[s])}  "
+              f"CRASH {len(crash[s])}  INVALID {len(invalid[s])}  gap open {gapopen[s]}  "
+              f"numeric point off {pointoff[s]}  "
               f"shifted geomean {sgm([per[n][0 if s == 'A' else 1] for n in names]):.3f}s")
     verdict = "FASTER" if hi < 1.0 else "SLOWER" if lo > 1.0 else "no significant difference"
     print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}"
-          + not_a_pass(wrong, crash))
+          + not_a_pass(wrong, crash, invalid))
 
     def r(d, n):
         a, b = d["per_instance"][n]
@@ -518,23 +570,32 @@ def pool_jobs(files, move=0.10):
         for n in same:
             print(f"  {n:34s} " + "   ".join(f"A {d['per_instance'][n][0]:7.2f}s B {d['per_instance'][n][1]:7.2f}s"
                                              for _, d in jobs))
-    report_failures(wrong, crash, inband)
-    return 1 if wrong["B"] or crash["A"] or crash["B"] else 0
+    report_failures(wrong, crash, inband, invalid)
+    return 1 if not_a_pass(wrong, crash, invalid) else 0
 
 
-def not_a_pass(wrong, crash):
-    """The verdict line's tail: a wrong answer in B or a crash in either arm makes the comparison no pass (T-0120)."""
-    nc = len(crash["A"]) + len(crash["B"])
-    if not wrong["B"] and not nc:
-        return ""
-    return "   !!! NOT A PASS: " + ", ".join(x for x in (
-        f"{len(wrong['B'])} wrong in B" if wrong["B"] else "",
-        f"{nc} CRASH(ES) (A {len(crash['A'])}, B {len(crash['B'])})" if nc else "") if x)
+def not_a_pass(wrong, crash, invalid):
+    """The verdict line's tail ("" for a pass): a wrong answer, a crash (T-0120) or an invalid run (T-0686) in either
+    arm makes the comparison no pass, and the exit code 1."""
+    nc, ni = (len(x["A"]) + len(x["B"]) for x in (crash, invalid))
+    why = [f"{len(wrong[s])} wrong in {s}" for s in ("A", "B") if wrong[s]]
+    if nc:
+        why.append(f"{nc} CRASH(ES) (A {len(crash['A'])}, B {len(crash['B'])})")
+    if ni:
+        why.append(f"{ni} INVALID (A {len(invalid['A'])}, B {len(invalid['B'])})")
+    return "   !!! NOT A PASS: " + ", ".join(why) if why else ""
 
 
-def report_failures(wrong, crash, inband):
-    """The closing lines: each in-band run (no failure, lib/verdict.py), each wrong answer and each run that died, by
-    arm, instance and seed."""
+def void_line(void):
+    """The summary's line on the pairs (instance, seed) that void_pair leaves out of the ratio."""
+    return (f"  {len(void)} pair{'s' * (len(void) != 1)} without a verdict on speed (an arm wrong or invalid), counted "
+            "at a ratio of 1: " + ", ".join(f"{n} seed {s}" for n, s in sorted(void)[:20])
+            + (", ..." if len(void) > 20 else ""))
+
+
+def report_failures(wrong, crash, inband, invalid):
+    """The closing lines: each in-band run (no failure, lib/verdict.py), each wrong answer, each run that died and each
+    invalid one, by arm, instance and seed."""
     for side in ("A", "B"):
         for name, seed, msg in inband[side]:
             print(f"in band {side} {name} seed {seed}: {msg.removeprefix('in band: ')}")
@@ -544,6 +605,9 @@ def report_failures(wrong, crash, inband):
     for side in ("A", "B"):
         for name, seed, msg in crash[side]:
             print(f"!!! CRASH {side} {name} seed {seed}: {msg}")
+    for side in ("A", "B"):
+        for name, seed, msg in invalid[side]:
+            print(f"!!! INVALID {side} {name} seed {seed}: {msg}")
 
 
 def is_solved(r):
@@ -581,7 +645,8 @@ def memory_stop(r):
 
 
 def det_class(ra, rb, limit):
-    """--det: the class of one instance and seed. "untouched": both arms solved it, or both stopped at the work limit
+    """--det: the class of one instance and seed. "void": an arm wrong or invalid (void_pair; counted as the limit in
+    both arms, a ratio of 1, and not as changed). "untouched": both arms solved it, or both stopped at the work limit
     (--work-limit, at_work_limit), with the same status, nodes, LP iterations, work and objective (at the work limit
     also the same final bound), and the same presolved size and root bound where both printed them (in
     deterministic mode: the same search, the switch did not act; on MIPLIB a presolve switch once left all four
@@ -593,6 +658,8 @@ def det_class(ra, rb, limit):
     counts where an arm stopped at the root's end (nodes <= 1, the root having passed W) are unsolved: the root runs
     without a work test, and its clock caps (the cut loop's share of the time) can shape a long one (A/A on
     miplib_decidable, t0036-aa-scr: neos-3216931-puriri ended its root at 61-64 s with other LP iterations)."""
+    if void_pair(ra, rb):
+        return "void"
     if memory_stop(ra) or memory_stop(rb):
         return "memory"
     sa, sb = is_solved(ra), is_solved(rb)
@@ -630,7 +697,7 @@ def det_times(ra, rb, limit, count=None):
     as the times are (a count stops with the clock: an arm at the limit counts what it did by then)."""
     ta, tb = (min(r["time"], limit) if is_solved(r) else limit for r in (ra, rb))
     cls = det_class(ra, rb, limit)
-    if cls in ("unsolved", "memory"):
+    if cls in ("unsolved", "memory", "void"):
         return limit, limit
     if cls == "untouched":
         m = math.exp((math.log(ta + 1) + math.log(tb + 1)) / 2) - 1
@@ -651,6 +718,7 @@ def det_per(runs, names, limit, count=None):
     per = {}
     for n in names:
         ts = [det_times(runs[("A", n, s)], runs[("B", n, s)], limit, count) for s in sorted(seeds[n])]
+        ts = ts or [(limit, limit)]  # no seed with a record in both arms
         per[n] = (sgm([t[0] for t in ts]), sgm([t[1] for t in ts]))
     return per
 
@@ -695,6 +763,11 @@ def det_report(runs, names, first, more, sampled, args, out=print):
     if memory:
         out(f"  memory cases (an arm stopped at the memory limit, a stop that can differ between runs or machines; "
             f"counted as unsolved by both, not as changed): {len(memory)}: " + ", ".join(memory))
+    void = sorted(f"{n} (seed {s})" for (n, s), c in cls.items() if c == "void")
+    res["void_instances"] = void
+    if void:
+        out(f"  void pairs (an arm wrong or invalid, listed at the end; counted at 1, not as changed): {len(void)}: "
+            + ", ".join(void))
     acts = defaultdict(int)
     for p in pairs:
         if cls[p] != "untouched":
@@ -766,7 +839,8 @@ def det_report(runs, names, first, more, sampled, args, out=print):
                 f"{rat('LP iterations', n):6.3f} {rat('nodes', n):6.3f}  {nch}/{len(ps)}  {','.join(ws):13s}"
                 + (f"  solved A {sa} B {sb}" if sa != sb else "") + (f"  {at_w[n]} at W" if at_w[n] else "")
                 + ("  <>" if n in disagree else "") + ("  w" if n in wdis else ""))
-    one = [(p, is_solved(runs[("A",) + p])) for p in pairs if is_solved(runs[("A",) + p]) != is_solved(runs[("B",) + p])]
+    one = [(p, is_solved(runs[("A",) + p])) for p in pairs
+           if cls[p] != "void" and is_solved(runs[("A",) + p]) != is_solved(runs[("B",) + p])]
     res["one_arm"] = [[n, s, "A" if a else "B"] for (n, s), a in one]
     out(f"\nsolved by one arm only: {len(one)} (A only {sum(a for _, a in one)}, B only {sum(not a for _, a in one)})")
     for (n, s), a in one:
@@ -1003,6 +1077,9 @@ def main():
     wrong = {"A": [], "B": []}
     crash = {"A": [], "B": []}  # (instance, seed, message) of the runs that died (crash_msg)
     inband = {"A": [], "B": []}  # the same of the runs in band (lib/verdict.py): not wrong, but named
+    invalid = {"A": [], "B": []}  # the same of the runs that left nothing to judge (invalid_msg), or no record
+    gapopen = {"A": [], "B": []}  # (instance, seed, gap) of the right answers whose own bound leaves the gap open
+    pointoff = {"A": [], "B": []}  # (instance, seed, miss) of the NUMERIC runs whose point misses the model
     pint ={"A": defaultdict(list), "B": defaultdict(list)}  # primal integrals per instance (--primal)
     fgap = {"A": defaultdict(list), "B": defaultdict(list)}  # final primal gaps per instance (--primal)
     bruns = {"A": defaultdict(list), "B": defaultdict(list)}  # final objective and bound per run (--bounds)
@@ -1022,10 +1099,12 @@ def main():
                 cls[n].add(det_class(r, first[("B", n, s)], args.time_limit))
         changed = sorted(n for n in cls if "changed" in cls[n])
         untouched = sorted(n for n in cls if cls[n] == {"untouched"})
+        nvoid = sum("void" in c and "changed" not in c for c in cls.values())
         sampled = sorted(random.Random(1).sample(untouched, min(args.check_untouched, len(untouched))))
         more = [max(seeds) + i for i in range(1, args.more_seeds + 1)]
         print(f"[ab] {seed_list(seeds)}: {len(changed)} instances changed, {len(untouched)} untouched, "
-              f"{len(cls) - len(changed) - len(untouched)} unsolved by both ({(t_first - t_start) / 60:.1f} min); "
+              f"{len(cls) - len(changed) - len(untouched) - nvoid} unsolved by both"
+              + (f", {nvoid} with a wrong or invalid run" if nvoid else "") + f" ({(t_first - t_start) / 60:.1f} min); "
               f"{seed_list(more)} on {len(changed)} changed"
               + (f" and {len(sampled)} untouched (sample)" if sampled else ""), flush=True)
         if changed or sampled:
@@ -1038,11 +1117,20 @@ def main():
     left = defaultdict(int)  # instance -> pairs left out by tools/many_cut.py (T-0340), counted at 1 below
     for (seed, (side, *_)), res in zip(plan, results):
         for r in res["results"]:
+            if r["class"] == "skipped":
+                left[r["instance"]] += side == "A"
+            else:
+                runs[(side, r["instance"], seed)] = r
+    void = {(n, s) for _, n, s in runs if void_pair(runs.get(("A", n, s)), runs.get(("B", n, s)))}
+    for n, s in sorted(void):
+        for side in ("A", "B"):
+            if (side, n, s) not in runs:
+                invalid[side].append((n, s, "no record"))
+    for (seed, (side, *_)), res in zip(plan, results):
+        for r in res["results"]:
             name = r["instance"]
             if r["class"] == "skipped":
-                left[name] += side == "A"
                 continue
-            runs[(side, name, seed)] = r
             # Solved: agreeing with the reference, or optimal and verified where there is none (QPLIB / CBLIB
             # instances without references counted as unsolved before: every time the limit, every ratio 1).
             ok = is_solved(r)
@@ -1050,29 +1138,42 @@ def main():
                 wrong[side].append((name, seed, r.get("message", "")))
             elif r.get("verdict") == IN_BAND:
                 inband[side].append((name, seed, r.get("message", "")))
+            if r.get("gap_open"):
+                gapopen[side].append((name, seed, r["gap_open"]))
+            if r.get("numeric_point_off"):
+                pointoff[side].append((name, seed, r["numeric_point_off"]["miss"]))
             died = crash_msg(r)
             if died:  # counted as unsolved in the times, and reported like a wrong answer
                 crash[side].append((name, seed, died))
+            lost = invalid_msg(r)
+            if lost:
+                invalid[side].append((name, seed, lost))
             solved[side] += ok
+            if (name, seed) in void:
+                continue
             times[side][name].append(min(r["time"], args.time_limit) if ok else args.time_limit)
             if r.get("primal_integral") is not None:
                 pint[side][name].append(r["primal_integral"])
-            if r.get("ref_objective") is not None and r["class"] != "WRONG":
+            if r.get("ref_objective") is not None:
                 z = r.get("objective_recomputed", r.get("objective"))
                 # in band: better than the reference, so no gap (it would count as the other side's gain)
                 fgap[side][name].append(0.0 if r.get("verdict") == IN_BAND else primal_gap(z, r["ref_objective"]))
             if args.bounds:
-                z = r.get("objective_recomputed", r.get("objective")) if r["class"] != "WRONG" else None
+                z = r.get("objective_recomputed", r.get("objective"))
                 bruns[side][name].append({"seed": seed, "solved": bool(ok), "objective": z, "bound": r.get("bound"),
                                           "ref": r.get("ref_objective")})
 
-    for name, k in left.items():
-        # A pair left out: both arms at the instance's mean log time over its pairs that ran (at the limit if none
-        # did), so its log-ratio is exactly 0 and the shifted geomeans keep their scale. Only the skipped pairs, from
-        # every pair that ran: tools/many.py (many-report, the read the rules take) also counts a left-out pair that
-        # ran anyway at 1 and takes the time from the decision seeds, so this summary can differ from it slightly; and
-        # its plain interval leaves out the untouched pairs of rule (b2) instead of holding them at 1 (T-0345), so for
-        # a job cut with a pre-pass this summary is neither of its readings.
+    out_of = defaultdict(int, left)
+    for n, _ in void:
+        out_of[n] += 1
+    for name, k in out_of.items():
+        # A pair left out, or one without a verdict on speed (void_pair): both arms at the instance's mean log time
+        # over its pairs that ran (at the limit if none did), so its log-ratio is exactly 0 and the shifted geomeans
+        # keep their scale. Only the skipped pairs, from every pair that ran: tools/many.py (many-report, the read the
+        # rules take) also counts a left-out pair that ran anyway at 1 and takes the time from the decision seeds, so
+        # this summary can differ from it slightly; and its plain interval leaves out the untouched pairs of rule (b2)
+        # instead of holding them at 1 (T-0345), so for a job cut with a pre-pass this summary is neither of its
+        # readings.
         la, lb = ([math.log(t + 1) for t in times[s].get(name, [])] for s in ("A", "B"))
         m = (sum(la) + sum(lb)) / (len(la) + len(lb)) if la and lb else math.log(args.time_limit + 1)
         for s in ("A", "B"):
@@ -1105,11 +1206,14 @@ def main():
                  "ones, T-0345)" if left else ""))
     for side in ("A", "B"):
         print(f"  {side}: solved {solved[side]}/{npairs}  wrong {len(wrong[side])}, in band {len(inband[side])}  "
-              f"CRASH {len(crash[side])}  "
+              f"CRASH {len(crash[side])}  INVALID {len(invalid[side])}  gap open {len(gapopen[side])}  "
+              f"numeric point off {len(pointoff[side])}  "
               f"shifted geomean {sgm(a_all if side == 'A' else b_all):.3f}s")
+    if void:
+        print(void_line(void))
     verdict = "FASTER" if hi < 1.0 else "SLOWER" if lo > 1.0 else "no significant difference"
     print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}"
-          + not_a_pass(wrong, crash))
+          + not_a_pass(wrong, crash, invalid))
     machines = (machine_report(runs, names, args.time_limit, not args.det, serial=args.queue_serial)
                 if args.queue else None)
     det = None
@@ -1189,7 +1293,8 @@ def main():
     if args.bounds:
         # The instances the time ratio does not see (both sides at the limit), then those one side solves and the
         # other never: there the solved side's gap is 0, and the other side's says how far it got.
-        never = {side: {n for n in names if not any(r["solved"] for r in bruns[side][n])} for side in ("A", "B")}
+        kept = [n for n in names if bruns["A"][n] and bruns["B"][n]]  # not one whose every pair is void
+        never = {side: {n for n in kept if not any(r["solved"] for r in bruns[side][n])} for side in ("A", "B")}
         unsolved = sorted(never["A"] & never["B"])
         one = sorted(never["A"] ^ never["B"])
         print("\nbounds at the time limit: gap = |objective - bound| / |objective| (1 without a solution), bound gap "
@@ -1201,7 +1306,7 @@ def main():
                                            f"(A only {len(never['B'] - never['A'])}, B only "
                                            f"{len(never['A'] - never['B'])})", one, bruns)}
 
-    report_failures(wrong, crash, inband)
+    report_failures(wrong, crash, inband, invalid)
     if args.out:
         Path(args.out).write_text(json.dumps({
             "a": args.a, "b": args.b, "a_args": args.a_args, "b_args": args.b_args, "seeds": seeds,
@@ -1209,11 +1314,12 @@ def main():
             "setup": {"a_env": args.a_env, "b_env": args.b_env, "set": args.set,
                       **({"a_commit": args.a_commit, "b_commit": args.b_commit} if args.queue else {})},
             "ratio": ratio, "ci90": [lo, hi], "per_instance": per, "wrong": wrong, "in_band": inband,
-            "crash": crash, "solved": solved,
+            "crash": crash, "invalid": invalid, "gap_open": gapopen,
+            "numeric_point_off": pointoff, "void": sorted(void), "solved": solved,
             **({"primal": primal} if primal else {}), **({"final_gap": final} if final else {}),
             **({"bounds": bounds} if bounds else {}), **({"det": det} if det else {}),
             **({"queue": machines} if machines else {})}, indent=1))
-    sys.exit(1 if wrong["B"] or crash["A"] or crash["B"] else 0)
+    sys.exit(1 if not_a_pass(wrong, crash, invalid) else 0)
 
 
 if __name__ == "__main__":

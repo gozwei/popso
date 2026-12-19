@@ -27,6 +27,7 @@
 #include "milp/lp/simplex.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/solver.hpp"
+#include "fuzz_limit.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -222,6 +223,8 @@ TEST(cuts_tmir_exact_near_parallel11540) {
 // arm64 as the test above: on Linux x86-64 (gcc, gcc with FMA, clang) no solve finishes, on or off, with or without
 // presolve (60 s each; the incumbent is the optimum), so elsewhere only on is run, to a node limit, and passes where
 // it is not wrong: OPTIMAL at the optimum, or stopped with a bound at most the optimum. INFEASIBLE never passes.
+// The status is the search's: the returned point misses r5 by 4.3e-5 (a term of 4.7e13), and the answer check
+// (MILP_ANSWER_EXACT, on by default since T-0670) makes the OPTIMAL a NUMERIC.
 TEST(cuts_tmir_exact_near_parallel436) {
 #if defined(__APPLE__) && defined(__aarch64__)
   constexpr bool pinned = true;
@@ -241,9 +244,11 @@ TEST(cuts_tmir_exact_near_parallel436) {
       prm.time_limit = 60.0;
       prm.mem_limit_mb = milp_test::kTestMemLimitMb;
       if (!pinned) prm.node_limit = 20000;
-      const SolveResult r = solve(m, prm);
-      std::printf("  MILP_TMIR_EXACT %d, presolve %d: %s, objective %.10g, bound %.10g (optimum %.10g)\n", mode,
-                  presolve ? 1 : 0, to_string(r.status), r.objective, r.bound, optimum);
+      bool checked = false;
+      const SolveResult r = milp_test::solve_unchecked(m, prm, &checked);
+      std::printf("  MILP_TMIR_EXACT %d, presolve %d: %s%s, objective %.10g, bound %.10g (optimum %.10g)\n", mode,
+                  presolve ? 1 : 0, to_string(r.status), checked ? " (NUMERIC by the answer check)" : "", r.objective,
+                  r.bound, optimum);
       if (mode == 0) continue;
       const double tol = 1e-6 * std::max(1.0, std::abs(optimum));
       const bool stopped = r.status == Status::NumericalError || r.status == Status::NodeLimit ||
@@ -267,7 +272,9 @@ TEST(cuts_tmir_exact_near_parallel436) {
 // (p4 = -100657568). Off (0, the default of v0.17.0 and v0.17.1), deterministic with 2 and 4 threads, the answer is
 // OPTIMAL -9.20901074 (1 thread: no answer in 20 s). With the switch (1: every row recomputed from its multipliers,
 // 3: the rows whose error the cut's margin does not cover) the answer is the optimum, with and without presolve, at
-// 2 and 4 threads; -1 is the default (3 unless MILP_GMI_REAGG is set). Off is printed only (to a node limit).
+// 2 and 4 threads; -1 is the default (3 unless MILP_GMI_REAGG is set). Off is printed only (to a node limit). The
+// status is the search's: the returned point misses r1 and r2 by up to 0.0054 (a term of 3.5e13), and the answer check
+// (MILP_ANSWER_EXACT, on by default since T-0670) makes the OPTIMAL a NUMERIC.
 TEST(cuts_gmi_reagg_near_parallel1365) {
   const Model m = read_mps_string(
       "NAME near_parallel1365\nROWS\n N OBJ\n L r0\n E r1\n L r2\nCOLUMNS\n"
@@ -298,12 +305,13 @@ TEST(cuts_gmi_reagg_near_parallel1365) {
         prm.mem_limit_mb = milp_test::kTestMemLimitMb;
         if (mode == 0) prm.node_limit = 2000;
         const SepaCounts g0 = gmi_reagg_process_counts();
-        const SolveResult r = solve(m, prm);
+        bool checked = false;
+        const SolveResult r = milp_test::solve_unchecked(m, prm, &checked);
         const SepaCounts g1 = gmi_reagg_process_counts();
-        std::printf("  MILP_GMI_REAGG %d%s, %d threads, presolve %d: %s, objective %.10g, bound %.10g (optimum "
+        std::printf("  MILP_GMI_REAGG %d%s, %d threads, presolve %d: %s%s, objective %.10g, bound %.10g (optimum "
                     "%.10g); rows %lld, replaced %lld\n", mode, set < 0 ? " (default)" : "", threads,
-                    presolve ? 1 : 0, to_string(r.status), r.objective, r.bound, optimum, g1.gmi_rows - g0.gmi_rows,
-                    g1.gmi_replaced - g0.gmi_replaced);
+                    presolve ? 1 : 0, to_string(r.status), checked ? " (NUMERIC by the answer check)" : "",
+                    r.objective, r.bound, optimum, g1.gmi_rows - g0.gmi_rows, g1.gmi_replaced - g0.gmi_replaced);
         // The whole solve's count (gmi_reagg_process_counts): none off; with the switch, y6's row at least.
         CHECK(mode == 0 ? g1.gmi_rows == g0.gmi_rows : g1.gmi_replaced > g0.gmi_replaced);
         if (mode == 0) continue;

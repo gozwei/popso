@@ -74,6 +74,33 @@ OrbitalFixingTotals& orbital_fixing_totals() {
 
 // accept_exact_counts (branch_and_bound.hpp): [site][0] refused, [site][1] taken by MILP_ACCEPT_EXACT's measure.
 std::atomic<long long> g_accept_exact[3][2];
+// MILP_ACCEPT_EXACT (T-0663): the points of x_in or the rounded point this thread's exact measure refused where the
+// rounding allowance takes them (integral_point_closes tells such a refusal of a node's LP point by it), and the
+// nodes given up on one (exact_refused_close; AcceptExactCounts::nodes) or split within the budget
+// (exact_refused_gives_up; AcceptExactCounts::splits).
+thread_local long long t_exact_refused = 0;
+std::atomic<long long> g_accept_exact_nodes{0}, g_accept_exact_splits{0};
+
+// fixed_lp_safe_counts (branch_and_bound.hpp).
+std::atomic<long long> g_fixed_safe_leaves{0}, g_fixed_safe_second{0}, g_fixed_safe_refused{0};
+
+// contradict_counts (branch_and_bound.hpp).
+std::atomic<long long> g_contra_searches{0}, g_contra_root{0}, g_contra_tree{0}, g_contra_infeasible{0};
+std::atomic<long long> g_contra_within{0}, g_contra_optimal{0};
+// MILP_ROOT_CONTRADICT: the answers it changed (contradict_counts).
+std::atomic<long long> g_contra_unbounded{0}, g_contra_unb_inc{0}, g_contra_numeric{0}, g_contra_numeric_opt{0};
+
+// sb_abs_counts (branch_and_bound.hpp), MILP_SB_ABS_BOUND.
+std::atomic<long long> g_sb_abs_children{0}, g_sb_abs_moved{0}, g_sb_abs_differ{0}, g_sb_abs_above{0}, g_sb_abs_root{0};
+// A child's bound in its two forms.
+void count_sb_child(double by_gain, double by_abs) {
+  ++g_sb_abs_children;
+  if (by_gain == by_abs) return;
+  ++g_sb_abs_moved;
+  if (!sb_bounds_differ(by_gain, by_abs)) return;
+  ++g_sb_abs_differ;
+  if (by_gain > by_abs) ++g_sb_abs_above;
+}
 
 // MILP_NODE_LP_CAP (Search::node_solve, node_capped), all searches of the process (sub-MIPs included): node LPs stopped
 // at the relative cap, at a task's share of the work left to the deterministic limit; nodes requeued, branched without
@@ -92,7 +119,7 @@ std::atomic<double> g_cap_rel_override{-1.0}, g_cap_min_override{-1.0};
 // ended at 1.2 times the limit). A repair stopped so is a repair that failed, as at its iteration limit: the point is
 // not taken (or taken unrepaired where verified_point takes such points), and a node whose point it is is not closed on
 // it but branched (integral_point_closes is false). Lifted where such an LP's verdict closes or drops a node
-// (unsolved_branch with every integer fixed).
+// (unsolved_branch with every integer fixed). MILP_FINAL_POLISH_WORK sets it for the final polish's LP (final_polish).
 thread_local long long t_repair_stop = -1;
 std::atomic<long long> g_cap_repair{0};
 // The repair LPs this thread saw stopped at t_repair_stop (below_bound_resolve tells its re-solve's stop by it), and
@@ -100,6 +127,7 @@ std::atomic<long long> g_cap_repair{0};
 // it); g_cap_below: those refusals in the process (NodeLpCapCounts::below).
 thread_local long long t_repair_capped = 0, t_below_capped = 0;
 std::atomic<long long> g_cap_below{0};
+std::atomic<long long> g_cap_polish{0};  // final polishes stopped (MILP_FINAL_POLISH_WORK; NodeLpCapCounts::polish)
 
 // A repair LP stopped at t_repair_stop: counted.
 void note_repair_capped() {
@@ -1020,6 +1048,8 @@ class Search : public BasisOwner {
     std::vector<Index> impl_cands, impl_out, impl_rows, impl_gnew;
     double t_dive = 0.0, t_sub = 0.0;  // wall time in tree dives / sub-MIPs (statistics only)
     long long sub_runs = 0;            // sub-MIP heuristic calls that ran
+    long long exact_splits = 0;        // MILP_ACCEPT_EXACT: refused LP points split (exact_refused_gives_up)
+    long long exact_split_id = -1;     // the node of the last one (its unsolved_branch counts it no more)
     long long zi_calls = 0, zi_found = 0;  // ZI rounding calls / feasible points (its stop rule, per worker)
     // Strong branching budget (per worker, so deterministic mode stays reproducible): LP iterations
     // of the node solves (incl. cut rounds) and of the strong branching probes; probe_limit is the
@@ -1029,6 +1059,7 @@ class Search : public BasisOwner {
     // (-inf when the probe stopped early), valid as the children's bounds.
     Index sb_var = -1;
     double sb_dn = -kInf, sb_up = -kInf;
+    double sb_zdn = -kInf, sb_zup = -kInf;  // the bounds themselves, as the LPs gave them (MILP_SB_ABS_BOUND)
     // The node LP's objective is not confirmed by its safe bound (lp_bound): gains relative to it are no
     // bounds (root strong branching's bound, MILP_SB_BOUNDS).
     bool lp_unsafe = false;
@@ -1285,13 +1316,16 @@ class Search : public BasisOwner {
   // safe bound (lp_bound); otherwise only a cutoff verdict is checked that way. pt (MILP_SB_REUSE): the LP point's
   // values of the node's candidates (w.scored) and its objective gain, when the probe ends optimal below the cutoff.
   // extra (MILP_ORB_FIX, an orbital down probe): further columns whose upper bound is ub too.
+  // child_bound (with bound; MILP_SB_ABS_BOUND): the safe bound itself of a probe that ends optimal below the cutoff,
+  // in the LP's objective; -kInf of any other probe (stopped early: no bound; infeasible or cut off: the gain says it).
   struct ProbePoint {
     std::vector<double> x;
     double gain = 0.0;
     bool ok = false, limit = false;  // a point; ended at the iteration limit
   };
   double probe(Worker& w, Index j, double lb, double ub, double obj, const Basis& basis, bool* exact,
-               bool bound = false, ProbePoint* pt = nullptr, const std::vector<Index>* extra = nullptr);
+               bool bound = false, ProbePoint* pt = nullptr, const std::vector<Index>* extra = nullptr,
+               double* child_bound = nullptr);
   // Root strong branching rounds (see the definition): 0 = continue with branching, 1 = global
   // fixings applied (the root is processed again), 2 = the root is infeasible / cut off.
   int root_strong_branching(Worker& w, double obj, const Basis& basis);
@@ -1302,8 +1336,11 @@ class Search : public BasisOwner {
   long long root_sb_fixed_ = 0, root_sb_probes_ = 0, root_sb_iters_ = 0;
   int root_sb_aborted_ = 0;  // passes ended by MILP_ROOT_SB_ABORT
   double root_sb_bound_ = -kInf;  // max over probed candidates of the smaller child bound (valid globally)
+  // Its two forms, rebuilt from the gains and the probes' own bounds: MILP_SB_ABS_BOUND says which one it is.
+  double root_sb_gain_bound_ = -kInf, root_sb_abs_bound_ = -kInf;
   Index root_sb_var_ = -1;        // branching candidate of the last pass (and its exact child gains)
   double root_sb_dn_ = -kInf, root_sb_up_ = -kInf;
+  double root_sb_zdn_ = -kInf, root_sb_zup_ = -kInf;  // its children's own bounds
   bool root_redo_ = false, root_heur_done_ = false;
   std::vector<Index> root_seeds_;  // columns fixed by root strong branching (propagated on the next pass)
   // Root restart rule (root_restart_decision) for the current global fixings and the root's cost
@@ -1417,6 +1454,7 @@ class Search : public BasisOwner {
   // miss (site: 0 x_in, 1 the rounded point, 2 a repair LP's point; for the counts).
   double acceptance_violation(const std::vector<double>& y, int site) const;
   long long accept_exact0_[3][2] = {};  // the process's counts (g_accept_exact) when this search started
+  long long accept_exact_nodes0_ = 0, accept_exact_splits0_ = 0;  // g_accept_exact_nodes, _splits then (T-0663)
   // MILP_REPAIR_MARGIN (T-0329; 1, the default since T-0337; 0, the old margin; read per search): verified_point's
   // by_repair (x_in taken because a repair LP's point with its integers rounded reaches x_in's objective; x_in's
   // objective is then below the repair point's by what its integers' offsets bought) allows the repair point no
@@ -1541,6 +1579,47 @@ class Search : public BasisOwner {
   bool below_by_margin(double v, double b) const { return b - v > std::max(claimed_tol(v), claimed_tol(b)); }
   bool below_slightly(double v, double b) const { return b - v > 1e-9 * std::max(1.0, std::abs(b + p_.offset)); }
   void below_bound_recheck();
+  // Incumbents against a proven verdict (ContradictCounts, T-0589; counting only). root_infeasible_: the root LP over
+  // the problem's own column bounds was proven infeasible (2: on a ray within the primal tolerance only).
+  // tree_bound_on_: the root has ended, so the pool's bound holds for every point below the cutoff. contra_tree_: the
+  // points taken below it.
+  bool contra_on() const { return below_ints_ && opts_.sub_mip_heuristics; }
+  std::atomic<int> root_infeasible_{0};
+  std::atomic<bool> tree_bound_on_{false};
+  std::atomic<long long> contra_tree_{0};
+  // v below the bound b by more than the gap tolerances at either end (1e-9 relative at least). Not below_by_margin:
+  // with an integral objective its tolerance is nearly 1, and its thresholds count in a statistic (prune_threshold).
+  bool contradicts(double v, double b) const {
+    const double m = std::max({1.0, std::abs(v + p_.offset), is_finite(b) ? std::abs(b + p_.offset) : 0.0});
+    return b - v > std::max(params_.mip_abs_gap, std::max(params_.mip_rel_gap, 1e-9) * m);
+  }
+  void note_root_infeasible(const DualSimplex& lp);
+  double contra_tree_bound();  // -kInf: nothing proven (takes the pool's lock: not under inc_mu_)
+  void count_contradictions(const MipResult& res, double inc);
+  // MILP_ROOT_CONTRADICT (T-0589, on since T-0659; branch_and_bound.hpp: root_contradict_enabled): an OPTIMAL answer that one
+  // of the contradictions above holds (a bound one only by contradicts_far) is not given. contra_tree_far_: the
+  // points taken below the tree's bound by that margin. contra_decide: 0 no contradiction; 1 a proven ray
+  // (root_unbounded_ set: UNBOUNDED with the incumbent); 2 NUMERIC, nothing proven; 3 NUMERIC, the re-solve Optimal.
+  const bool contra_fix_ = root_contradict_enabled();
+  std::atomic<long long> contra_tree_far_{0};
+  // The margin is 1e-5 of the objective's magnitude at the point x (v's): the objective with the offset, and the
+  // values compared without it and the terms that sum to them (|offset| + sum |c_j x_j|), at which v and b are
+  // rounded. An offset of 4.9e12 that leaves an objective of 6.3 puts their ulp at 1e-3 (the search fuzz's margin
+  // family: an incumbent one ulp below the root LP's bound is no contradiction).
+  double contra_terms(const std::vector<double>& x) const {
+    double t = std::abs(p_.offset);
+    if (static_cast<Index>(x.size()) == p_.num_cols()) {
+      for (Index j = 0; j < p_.num_cols(); ++j) t += std::abs(p_.cost[j] * x[j]);
+    }
+    return t;
+  }
+  bool contradicts_far(double v, double b, double terms) const {
+    const double m = std::max({1.0, std::abs(v + p_.offset), is_finite(b) ? std::abs(b + p_.offset) : 0.0});
+    const double t = std::max({m, std::abs(v), is_finite(b) ? std::abs(b) : 0.0, terms});
+    return b - v > std::max(params_.mip_abs_gap, std::max(params_.mip_rel_gap, 1e-9) * m) + 1e-5 * t;
+  }
+  int contra_decide(double inc);
+  LpStatus contra_resolve(std::vector<double>& d);
   std::atomic<long long> inc_refused_{0};
   std::atomic<long long> inc_refused_lp_{0};
   std::atomic<double> refused_lp_bound_{kInf};
@@ -1566,7 +1645,10 @@ class Search : public BasisOwner {
   bool ray_found_ = false;  // under inc_mu_: no incumbent after it
   std::vector<char> ray_derived_;  // product (Bilinear::w) and epigraph columns: improving_ray computes them
   long long ray_tests_ = 0, ray_dirs_ = 0;  // incumbents tested, directions tried (under inc_mu_)
-  void spatial_ray_test(const std::vector<double>& x, double obj, double prev_obj);
+  // prev: the previous point (nullptr: inc_x_); force: test whatever the move (MILP_ROOT_CONTRADICT); why: the log's.
+  void spatial_ray_test(const std::vector<double>& x, double obj, double prev_obj,
+                        const std::vector<double>* prev = nullptr, bool force = false,
+                        const char* why = "MILP_SPATIAL_RAY");
   mutable std::atomic<long long> slack_resolved_{0};  // MILP_INT_SLACK=2: points taken within the rows' rounding error
   mutable std::atomic<long long> slack_refused_{0};  // MILP_INT_SLACK: points refused (verified_point)
   std::atomic<long long> slack_branches_{0};          // MILP_INT_SLACK: branchings on such a point's column
@@ -1652,8 +1734,40 @@ class Search : public BasisOwner {
   // failed; the node is then branched on rounding_column.
   // *capped (MILP_NODE_LP_CAP, T-0591): the point lies below the proven bound and its re-solve stopped at the work
   // left (below_bound_resolve refused it): no verdict, so the node does not close on it and is branched without it.
+  // *exact_refused (MILP_ACCEPT_EXACT, T-0663): the point was refused (not *refused) after the exact measure refused
+  // it, or its rounded point, where the rounding allowance takes them: the caller gives the node up
+  // (exact_refused_close).
   bool integral_point_closes(Worker& w, const std::vector<double>& sol, double lp_obj, bool* feasible = nullptr,
-                             bool* moved = nullptr, bool* refused = nullptr, bool* capped = nullptr);
+                             bool* moved = nullptr, bool* refused = nullptr, bool* capped = nullptr,
+                             bool* exact_refused = nullptr);
+  // MILP_ACCEPT_EXACT (T-0663; with the switch only): a node whose integral LP point the exact measure refuses and
+  // the rounding allowance takes (integral_point_closes' *exact_refused) is given up as unsolved_branch gives up a
+  // leaf it cannot decide: no children, its bound kept as lost (lost_bound_; no OPTIMAL above it, no INFEASIBLE).
+  // Without this, the node went to unsolved_branch, whose fresh LP gave the same point, refused again, and then to a
+  // domain split whose half holding the point had the same LP bound: scaled near_parallel 6550002 #5953 (T-0662)
+  // refused 54722 points in 20 s with 27357 open nodes at the root's bound, the LP admitting the point for 1.3e8
+  // values of p. Returns 0 (the number of children).
+  int exact_refused_close(const Node& node, double bound);
+  // Whether such a node is given up (exact_refused_close) or decided as without the switch (unsolved_branch's
+  // split): each worker splits its first MILP_ACCEPT_EXACT_SPLITS (100 when unset; 0 gives every such node up) and
+  // gives up the rest. The split finds the exact point within some hundred nodes on most fuzz models where the
+  // measure refuses one (presolve fuzz, seeds 6630001-3 and near_parallel 6550002/6550006: giving up every node lost
+  // 226 cases that the split decides, 146 of them NUMERIC with the right answer, a given-up bound 3e-8 below it), and
+  // never on the lattice pair, whose storm the budget ends. Per worker, so deterministic mode stays reproducible; a
+  // node counts once (its point refused at the node, then in unsolved_branch).
+  bool exact_refused_gives_up(Worker& w, const Node& node);
+  // MILP_FIXED_LP_SAFE (fixed_lp_safe_enabled, branch_and_bound.hpp; per search, so a test can set it): T-0694's M3.
+  // A pure LP whose optimum its duals do not prove went through unsolved_branch's fresh LP to its re-solve with every
+  // integer fixed, the same LP once more, and closed there on "Optimal": a one-row LP (T-0693's ratio family, #275)
+  // ended OPTIMAL at 3.7e-9 beside its own safe bound -687104, which is the optimum. It cures no such LP (the dual
+  // simplex stopped above the optimum: the mechanisms are its own), it takes the claim away.
+  const bool fixed_lp_safe_ = fixed_lp_safe_enabled();
+  // Whether a leaf with every integer fixed closes on a point of objective z when its LPs and its node prove the bound
+  // `proven` (kInf: the LP's optimum is confirmed): no point below the cutoff, or none better than z by more than
+  // OPTIMAL claims.
+  bool fixed_lp_proves(const Worker& w, double z, double proven) const {
+    return proven >= cutoff(w) || proven >= z - claimed_tol(z);
+  }
   // MILP_INT_CLOSE (T-0211; 1 on, the default since T-0286; 0 off, the old search): an integral node whose LP
   // optimum is the incumbent, and that only rounding noise kept open, closes as pruned instead of going to
   // unsolved_branch's domain split. T-0197: the split then bisects a general integer whose cost is tiny until its
@@ -1695,9 +1809,9 @@ class Search : public BasisOwner {
   //     exact optimum, -0.6262357, but on no evidence);
   //   - a linear model (no quadratic rows or products).
   // That is the trust the search places in the LP already where it ends this path: with every integer fixed,
-  // unsolved_branch closes a leaf on solve_fixed_ints' Optimal point without a safe bound; the split only repeats
-  // the same claim at every leaf below. Under either rule the node counts as pruned: neither its safe bound nor
-  // its LP objective floors the final bound (a floor 0.14 below the incumbent at gap 0 is NUMERIC, or OPTIMAL with
+  // unsolved_branch closes a leaf on solve_fixed_ints' Optimal point without a safe bound (unless MILP_FIXED_LP_SAFE
+  // is on); the split only repeats the same claim at every leaf below. Under either rule the node counts as pruned:
+  // neither its safe bound nor its LP objective floors the final bound (a floor 0.14 below the incumbent at gap 0 is NUMERIC, or OPTIMAL with
   // a gap above its tolerance; under rule (1) the floor would be the noise itself), so the answer's claim rests on
   // these LPs to within their rounding, as at the leaves. The search fuzz's planted optima check it: the closure is
   // reported as any node closure (DEBUG-SOL "containing the optimum closed").
@@ -1789,14 +1903,18 @@ class Search : public BasisOwner {
   // row_duals (linear models): on Optimal, the LP's duals of the model's rows (else cleared).
   // refine: the LP's basic values refined at its optimality verdict (LpOptions::refine; the final polish's re-solve
   // under MILP_FINAL_POLISH_REFINE).
+  // proven (MILP_FIXED_LP_SAFE; one btran and one pass over the matrix): on Optimal of a linear model, what the LP
+  // proved: kInf where safe_objective confirms its optimum, else the safe bound (a bound for the LP, the objective's
+  // offset left out); -kInf for a point that comes from no LP's optimum. kInf on any other model (nothing is judged).
   LpStatus solve_fixed_ints(const std::vector<double>& x_int, const std::vector<double>& lb,
                             const std::vector<double>& ub, double primal_tol, double cutoff,
                             std::vector<double>& out, double time_cap = -1.0, double row_slack = 0.0,
-                            std::vector<double>* row_duals = nullptr, bool refine = false) const;
+                            std::vector<double>* row_duals = nullptr, bool refine = false,
+                            double* proven = nullptr) const;
   // solve_fixed_ints' LP over the continuous columns alone (MILP_INT_SLACK; see there): lb, ub with the integers fixed.
   LpStatus solve_fixed_reduced(const std::vector<double>& lb, const std::vector<double>& ub, LpOptions o,
                                double row_slack, std::vector<double>& out,
-                               std::vector<double>* row_duals = nullptr) const;
+                               std::vector<double>* row_duals = nullptr, double* proven = nullptr) const;
   // What x's violations of the rows and of the continuous columns' bounds are worth to the objective by the duals y of
   // the fixed-integer LP whose optimum is z (solve_fixed_ints), with their rounding (see final_polish). -1 without
   // duals (y not one per row). *beyond (if given): x's largest violation of a row or a column's bound in units of
@@ -2337,6 +2455,7 @@ class Search : public BasisOwner {
   // skipped. Read per search, so tests can switch it.
   const bool sb_pairstop_ = knob("MILP_SB_PAIRSTOP", 0) > 0;
   std::atomic<long long> sb_pair_skips_{0};
+  const bool sb_abs_ = sb_abs_bound_enabled();  // MILP_SB_ABS_BOUND (branch_and_bound.hpp), read per search
   // MILP_SB_STOP (T-0306; 0 off, 1 popso's budget, 2 SCIP's and HiGHS's): no probes beyond the strong-branching
   // iteration budget (select_branch); the branching decisions made without probes for it. Read per search.
   const int sb_stop_ = static_cast<int>(knob("MILP_SB_STOP", 0));
@@ -2672,8 +2791,9 @@ class Search : public BasisOwner {
 LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::vector<double>& lb_in,
                                   const std::vector<double>& ub_in, double primal_tol, double cutoff,
                                   std::vector<double>& out, double time_cap, double row_slack,
-                                  std::vector<double>* row_duals, bool refine) const {
+                                  std::vector<double>* row_duals, bool refine, double* proven) const {
   if (row_duals) row_duals->clear();
+  if (proven) *proven = kInf;
   std::vector<double> lb = lb_in, ub = ub_in;
   for (Index j = 0; j < p_.num_cols(); ++j) {
     if (p_.is_int[j]) lb[j] = ub[j] = std::round(x_int[j]);
@@ -2726,9 +2846,14 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
     ++slack_reduced_;
     // Failing again: no verdict and no point, as before the fallback (verified_point refuses the point, the all-fixed
     // node is dropped).
-    const LpStatus rs = solve_fixed_reduced(lb, ub, o, row_slack, out, row_duals);
+    const LpStatus rs = solve_fixed_reduced(lb, ub, o, row_slack, out, row_duals, proven);
     if (rs != LpStatus::Optimal && rs != LpStatus::Infeasible && rs != LpStatus::CutoffReached) ++slack_reduced_failed_;
     return rs;
+  }
+  if (proven && st == LpStatus::Optimal && p_.quad_rows.empty() && p_.bilinear.empty()) {
+    bool below = false;
+    const double sb = lp.safe_objective(params_.tol.dual_feas, &below);
+    if (below) *proven = sb;
   }
   if (row_duals && st == LpStatus::Optimal && p_.quad_rows.empty() && p_.bilinear.empty() && !lp.row_duals(*row_duals))
     row_duals->clear();
@@ -2805,8 +2930,9 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
 
 LpStatus Search::solve_fixed_reduced(const std::vector<double>& lb, const std::vector<double>& ub, LpOptions o,
                                      double row_slack, std::vector<double>& out,
-                                     std::vector<double>* row_duals) const {
+                                     std::vector<double>* row_duals, double* proven) const {
   if (row_duals) row_duals->clear();
+  if (proven) *proven = kInf;
   const Index n = p_.num_cols(), m = p_.num_rows();
   std::vector<double> act(static_cast<size_t>(m), 0.0), cost, clb, cub;
   std::vector<double> sabs(static_cast<size_t>(m), 0.0);  // MILP_INT_SLACK=2: sum |a x| of the integers' terms
@@ -3077,11 +3203,20 @@ LpStatus Search::solve_fixed_reduced(const std::vector<double>& lb, const std::v
         std::fprintf(stderr, "REDUCED-TOL ray: Farkas bound %.6g within the model's tolerance (budget %.6g): no verdict\n",
                      margin, budget);
       }
-      if (singleton_point()) return LpStatus::Optimal;
+      if (singleton_point()) {
+        if (proven) *proven = -kInf;
+        return LpStatus::Optimal;
+      }
       return LpStatus::NumericalError;
     }
   }
   if (st != LpStatus::Optimal) return st;
+  if (proven) {
+    // The LP's rows are the model's or wider (the integers' activity moved to their sides): its bound holds here.
+    bool below = false;
+    const double sb = lp.safe_objective(params_.tol.dual_feas, &below);
+    if (below) *proven = sb + fixed_cost;
+  }
   const std::vector<double> xr = lp.col_values();
   for (size_t k = 0; k < keep.size(); ++k) out[static_cast<size_t>(keep[k])] = xr[k];
   // The same m rows (a row without a continuous column is free: 0).
@@ -3249,6 +3384,13 @@ double Search::final_polish(MipResult& res, double inc, double lb, double* worth
   // the sum at 3.9e8, half an ulp 2.98e-8; av1's cost -1352): -3.47461447 against -3.47464932, the exact optimum of
   // its integers in double (the dual-feasible basis's point). Output only: the search is as without it. Read at every
   // polish (once per search; tests set it).
+  // MILP_FINAL_POLISH_WORK=<share> (T-0637, off by default): under a work limit (deterministic mode only: work_stop is
+  // set nowhere else) the re-solve's LPs stop at the work limit or at this share of it past the polish's start,
+  // whichever comes later (0.01: the default mode's 1% of the time limit). The root's work stop has ended here and no
+  // task's share is set, so without it only the iteration limit and the clock bound them: buildingenergy (2 threads,
+  // --work-limit 2e11) ended its root on the limit and its polish 7.7e10 past it, at 1.386 times the limit, for a
+  // violation of 1.8e-8. A stopped re-solve is not Optimal: the incumbent stays, as after any failed one. Not
+  // bounded: the conic method where quadratic rows need it. Read at every polish (tests set it).
   // Returns the objective of res.x without the offset (inc unless polished).
   static const bool on = knob("MILP_FINAL_POLISH", 1) > 0;
   static const double claim = knob("MILP_FINAL_POLISH_CLAIM", 2);
@@ -3286,6 +3428,14 @@ double Search::final_polish(MipResult& res, double inc, double lb, double* worth
     return d;
   };
   const bool refine_this = refine && !res.restart;
+  const double work_share = knob("MILP_FINAL_POLISH_WORK", 0.0);
+  long long polish_stop = -1;  // none
+  if (work_share > 0.0 && params_.deterministic && opts_.work_stop >= 0) {
+    const double share = std::min(work_share, 1.0) * std::min(std::max(0.0, params_.work_limit), 4e18);
+    polish_stop = std::max(opts_.work_stop, work::now() + static_cast<long long>(share));
+  }
+  const RepairStop polish_work_stop(polish_stop, false);
+  const long long capped0 = t_repair_capped;
   std::vector<double> y, yd;
   const LpStatus st = solve_fixed_ints(res.x, p_.col_lb, p_.col_ub, 1e-9, kInf, y, cap, 0.0, &yd, refine_this);
   // MILP_DEBUG_POLISH_REFINE (development, T-0174): with the switch, the re-solve also without the refinement, and a
@@ -3305,7 +3455,14 @@ double Search::final_polish(MipResult& res, double inc, double lb, double* worth
                    s * (d1.take ? d1.obj_off : res.objective), s * res.objective, v0);
     }
   }
-  if (st != LpStatus::Optimal) return inc;
+  if (st != LpStatus::Optimal) {
+    if (polish_stop >= 0 && t_repair_capped != capped0) {
+      ++g_cap_polish;
+      log_.log(2, "  final polish: stopped at its work allowance (MILP_FINAL_POLISH_WORK), the solution is kept"
+               " (violation %.3g)\n", v0);
+    }
+    return inc;
+  }
   const Verdict d = decide(y, yd);
   if (d.claim_test && d.worth >= 0.0) {
     log_.log(2, "  final polish: a loss of %.6g against the incumbent, its violations worth %.6g by the duals, at most"
@@ -3779,6 +3936,7 @@ double Search::acceptance_violation(const std::vector<double>& y, int site) cons
   const bool takes = exact <= kFeasTol;
   if (takes != (resolved <= kFeasTol)) {
     ++g_accept_exact[site][takes ? 1 : 0];
+    if (!takes && site < 2) ++t_exact_refused;
     if (debug_int_slack_) {
       static const char* const kSite[3] = {"x_in", "rounded", "repair"};
       std::lock_guard<std::mutex> lk(refused_mu_);
@@ -4087,6 +4245,8 @@ bool Search::try_incumbent(const std::vector<double>& x_in, const char* source, 
   const double below = std::min(incumbent_.load(), external_cutoff_);
   if (!verified_point(x_in, x, &obj, below, below, nullptr, repair_deadline, below)) return false;
   std::vector<double> reported;
+  const double tree_lb = obj < incumbent_.load() ? contra_tree_bound() : -kInf;  // before the point is taken
+  const double terms = contra_fix_ && is_finite(tree_lb) ? contra_terms(x) : 0.0;  // x moves into inc_x_ below
   for (;;) {
     // MILP_INC_BELOW_BOUND: checked against the proven bound, and again when that rose before the point was taken
     // (the root's LP on the main thread; both under inc_mu_): its cutoff reaches no reduction unchecked.
@@ -4097,6 +4257,11 @@ bool Search::try_incumbent(const std::vector<double>& x_in, const char* source, 
     if (!accept_incumbent(x, obj, source, again)) return false;
     if (opts_.on_incumbent) reported = inc_x_;
     break;
+  }
+  if (contradicts(obj, tree_lb)) {
+    log_.log(++contra_tree_ <= 5 ? 1 : 2, "Incumbent %.12g (%s) beyond the tree's proven bound %.12g by %.3g\n",
+             p_.display_sense * (obj + p_.offset), source, p_.display_sense * (tree_lb + p_.offset), tree_lb - obj);
+    if (contra_fix_ && contradicts_far(obj, tree_lb, terms)) ++contra_tree_far_;  // MILP_ROOT_CONTRADICT: count only
   }
   if (opts_.on_incumbent) {
     // Lower bound: the open nodes' (the root bound before the tree exists or while it is empty).
@@ -4117,6 +4282,176 @@ bool Search::try_incumbent(const std::vector<double>& x_in, const char* source, 
   }
   if (lns_end_stop()) end_gap_check();  // outside inc_mu_ (the pool's lock, as in the branch above)
   return true;
+}
+
+// The root LP ended infeasible. Counts as a verdict on the problem only where the LP has the problem's own column
+// bounds: after reductions made against an incumbent's cutoff (note_root_lp_bound) it says that no better point exists.
+void Search::note_root_infeasible(const DualSimplex& lp) {
+  if (!contra_on() || root_infeasible_.load() != 0 || opts_.restarts_done + opts_.tree_restarts_done > 0) return;
+  for (Index j = 0; j < p_.num_cols(); ++j) {
+    if (lp.col_lower(j) > p_.col_lb[j] || lp.col_upper(j) < p_.col_ub[j]) return;
+  }
+  root_infeasible_ = lp.farkas_within_tol() ? 2 : 1;
+  log_.log(2, "  root LP infeasible over the problem's own bounds%s\n",
+           lp.farkas_within_tol() ? " (only within the primal tolerance)" : "");
+}
+
+// The value no point can be below by what the tree has proved: the least bound of the open nodes and of the subtrees
+// given up, and the cutoff (a pruned node may hold points above it). The bound is read first: the cutoff only falls,
+// so one read later is at or below every cutoff the closed nodes were pruned with. A root proven infeasible closes the
+// tree by itself; its incumbents count as that (count_contradictions), not here.
+double Search::contra_tree_bound() {
+  if (!contra_on() || !tree_bound_on_.load() || root_infeasible_.load() != 0 || !pool_) return -kInf;
+  double b = det_running_.load() ? det_lb_ : pool_->lower_bound();
+  {
+    std::lock_guard<std::mutex> lk(stop_mu_);
+    b = std::min(b, lost_bound_);
+  }
+  b = std::min({b, refused_lp_bound_.load(), below_lp_bound_.load(), cutoff_.load(), external_cutoff_});
+  return is_finite(b) ? b : -kInf;
+}
+
+// At the end of a main search: its incumbent (inc, without the offset) against what the search proved. The incumbent
+// is at its lowest and the proven bound at its highest here, so one test covers every closure before.
+void Search::count_contradictions(const MipResult& res, double inc) {
+  if (!contra_on()) return;
+  ++g_contra_searches;
+  if (!res.has_solution) return;
+  const bool infeasible = root_infeasible_.load() != 0, tree = contra_tree_.load() > 0;
+  const double lb = below_on() ? below_proven() : -kInf;
+  const bool root = contradicts(inc, lb);
+  if (!infeasible && !tree && !root) return;
+  g_contra_root += root;
+  g_contra_tree += tree;
+  g_contra_infeasible += infeasible;
+  g_contra_within += root_infeasible_.load() == 2;
+  const bool optimal = res.status == Status::Optimal && !res.restart;
+  g_contra_optimal += optimal;
+  if (root) {
+    log_.log(1, "Incumbent %.12g beyond the proven bound %.12g by %.3g (the search ends %s)\n",
+             p_.display_sense * (inc + p_.offset), p_.display_sense * (lb + p_.offset), lb - inc,
+             res.restart ? "in a restart" : to_string(res.status));
+  }
+  if (infeasible) {
+    log_.log(1, "Incumbent %.12g although the root LP was proven infeasible%s (the search ends %s)\n",
+             p_.display_sense * (inc + p_.offset),
+             root_infeasible_.load() == 2 ? " (only within the primal tolerance)" : "", to_string(res.status));
+  }
+}
+
+// MILP_ROOT_CONTRADICT (T-0589, on since T-0659): at the end of a main search that would answer OPTIMAL with the incumbent inc
+// (without the offset). A contradiction: the root LP over the problem's own bounds was proven infeasible, or the
+// incumbent is below the bound proven for the whole problem, or a point was taken below the tree's bound, by more
+// than contradicts_far's margin. Then no OPTIMAL: first the rays between the incumbents (from each of the pool's
+// three newest earlier points to the incumbent, whatever the move: spatial_ray_test), then the root LP re-solved by
+// the primal simplex from the incumbent (contra_resolve), its ray tried from the incumbent. Every ray is proven by
+// improving_ray against the problem's own rows and bounds; without one the answer is NUMERIC with the incumbent.
+int Search::contra_decide(double inc) {
+  const Index n = p_.num_cols();
+  const bool infeasible = root_infeasible_.load() != 0;
+  const double lb = below_on() ? below_proven() : -kInf;
+  const bool bound = contradicts_far(inc, lb, contra_terms(inc_x_)), tree = contra_tree_far_.load() > 0;
+  if ((!infeasible && !bound && !tree) || static_cast<Index>(inc_x_.size()) != n) return 0;
+  log_.log(1, "Incumbent %.12g although %s (MILP_ROOT_CONTRADICT): no OPTIMAL; testing for an improving ray\n",
+           p_.display_sense * (inc + p_.offset),
+           infeasible ? "the root LP was proven infeasible"
+           : bound    ? "the bound proven for the problem is beyond it"
+                      : "a point was taken beyond the tree's bound");
+  if (static_cast<Index>(ray_derived_.size()) != n) {
+    ray_derived_.assign(static_cast<size_t>(n), 0);
+    for (const Bilinear& b : p_.bilinear) ray_derived_[b.w] = 1;
+    for (const QuadRow& q : p_.quad_rows) {
+      if (q.epigraph >= 0) ray_derived_[q.epigraph] = 1;
+    }
+  }
+  int tested = 0;
+  for (const auto& e : sol_pool_) {
+    if (!(e.first > inc)) continue;  // the incumbent itself
+    if (++tested > 3) break;
+    spatial_ray_test(inc_x_, inc, e.first, &e.second, true, "MILP_ROOT_CONTRADICT");
+    if (root_unbounded_.load()) {
+      ++g_contra_unb_inc;
+      return 1;
+    }
+  }
+  std::vector<double> d;
+  const LpStatus st = contra_resolve(d);
+  if (st == LpStatus::Unbounded && !d.empty() && improving_ray(p_, inc_x_, d)) {
+    Index cols = 0;
+    for (const double v : d) cols += v != 0.0;
+    log_.log(1, "Improving ray from the incumbent %.10g along %d column%s of the re-solved root LP "
+             "(MILP_ROOT_CONTRADICT): unbounded (%.2fs)\n", p_.display_sense * (inc + p_.offset),
+             static_cast<int>(cols), cols == 1 ? "" : "s", timer_.elapsed());
+    ray_found_ = true;
+    root_unbounded_ = true;
+    return 1;
+  }
+  log_.log(1, "The root LP re-solved from the incumbent (MILP_ROOT_CONTRADICT): %s%s; status NUMERIC\n",
+           to_string(st), st != LpStatus::Unbounded ? "" : d.empty() ? " (no integral ray)" : " (its ray not proven)");
+  return st == LpStatus::Optimal ? 3 : 2;
+}
+
+// The root LP (the problem's rows and column bounds, the integers continuous) from a basis at the incumbent
+// (crossover, no duals), by the primal simplex first (LpOptions::primal_first). The sides are widened by twice the
+// incumbent's largest violation of a row or bound, so that the point is feasible there: a ray does not depend on the
+// sides, and improving_ray proves it against the problem's own. Unbounded: d is the LP's ray (primal_ray), scaled so
+// that its integer columns are integral (empty if no multiple k / min |d_int| with k <= 12 makes them so).
+LpStatus Search::contra_resolve(std::vector<double>& d) {
+  d.clear();
+  const Index n = p_.num_cols(), m = p_.num_rows();
+  const std::vector<double>& x = inc_x_;
+  std::vector<double> act(static_cast<size_t>(m), 0.0);
+  for (Index j = 0; j < n; ++j) {
+    for (Index k = p_.A.begin(j); k < p_.A.end(j); ++k) act[p_.A.index[k]] += p_.A.value[k] * x[j];
+  }
+  double viol = 0.0;
+  for (Index i = 0; i < m; ++i) viol = std::max({viol, p_.row_lb[i] - act[i], act[i] - p_.row_ub[i]});
+  for (Index j = 0; j < n; ++j) viol = std::max({viol, p_.col_lb[j] - x[j], x[j] - p_.col_ub[j]});
+  std::vector<double> clb = p_.col_lb, cub = p_.col_ub, rlb = p_.row_lb, rub = p_.row_ub;
+  if (viol > 0.0) {
+    for (double& v : clb) v -= 2.0 * viol;  // infinite sides stay infinite
+    for (double& v : cub) v += 2.0 * viol;
+    for (double& v : rlb) v -= 2.0 * viol;
+    for (double& v : rub) v += 2.0 * viol;
+  }
+  const double left = std::max(0.0, params_.time_limit - timer_.elapsed());
+  const double cap = clock_free() ? left : std::min(left, 10.0);
+  DeadlineScope deadline(cap);
+  const Basis b = crossover(p_.A, p_.cost, clb, cub, rlb, rub, x, {}, nullptr, nullptr);
+  if (b.empty() || interrupted_or_expired()) return LpStatus::TimeLimit;
+  DualSimplex lp;
+  lp.load(p_.A, p_.cost, clb, cub, rlb, rub);
+  lp.set_objective_offset(p_.offset);
+  lp.set_basis(b);
+  LpOptions o;
+  o.tol = params_.tol;
+  o.perturb = false;
+  o.primal_first = true;
+  o.iteration_limit = 20000 + 2 * static_cast<long long>(m + n);
+  o.time_limit = cap;
+  const LpStatus st = lp.solve(o);
+  if (st != LpStatus::Unbounded || !lp.primal_ray(d)) {
+    d.clear();
+    return st;
+  }
+  double dmin = kInf;
+  for (Index j = 0; j < n; ++j) {
+    if (p_.is_int[j] && d[j] != 0.0) dmin = std::min(dmin, std::abs(d[j]));
+  }
+  if (!is_finite(dmin)) return st;  // no integer column moves
+  for (int k = 1; k <= 12; ++k) {
+    const double s = k / dmin;
+    bool ok = true;
+    for (Index j = 0; j < n && ok; ++j) {
+      const double v = d[j] * s;
+      ok = !p_.is_int[j] || std::abs(v - std::round(v)) <= 1e-9 * std::max(1.0, std::abs(v));
+    }
+    if (!ok) continue;
+    for (Index j = 0; j < n; ++j) d[j] = p_.is_int[j] ? std::round(d[j] * s) : d[j] * s;
+    return st;
+  }
+  d.clear();
+  return st;
 }
 
 bool Search::accept_incumbent(std::vector<double>& x, double obj, const char* source, bool again) {
@@ -4182,10 +4517,12 @@ void Search::trivial_solved(double obj, bool root) {
   }
 }
 
-void Search::spatial_ray_test(const std::vector<double>& x, double obj, double prev_obj) {
+void Search::spatial_ray_test(const std::vector<double>& x, double obj, double prev_obj,
+                              const std::vector<double>* prev, bool force, const char* why) {
   const Index n = p_.num_cols();
-  if (root_unbounded_.load() || !is_finite(prev_obj) || static_cast<Index>(inc_x_.size()) != n ||
-      static_cast<Index>(x.size()) != n) {
+  const std::vector<double>& px = prev ? *prev : inc_x_;
+  if (root_unbounded_.load() || !is_finite(prev_obj) || static_cast<Index>(px.size()) != n ||
+      static_cast<Index>(x.size()) != n || static_cast<Index>(ray_derived_.size()) != n) {
     return;
   }
   // The columns that moved from the previous incumbent in a direction their bounds leave open (integers by their
@@ -4195,17 +4532,17 @@ void Search::spatial_ray_test(const std::vector<double>& x, double obj, double p
   double dmax = 0.0;
   for (Index j = 0; j < n; ++j) {
     if (ray_derived_[j]) continue;
-    const double dj = p_.is_int[j] ? std::round(x[j]) - std::round(inc_x_[j]) : x[j] - inc_x_[j];
+    const double dj = p_.is_int[j] ? std::round(x[j]) - std::round(px[j]) : x[j] - px[j];
     if (!std::isfinite(dj) || dj == 0.0 || (dj > 0.0 ? p_.col_ub[j] < kInf : p_.col_lb[j] > -kInf)) continue;
     delta[j] = dj;
     dmax = std::max(dmax, std::abs(dj));
-    moved.emplace_back(std::abs(dj) / std::max(1.0, std::abs(inc_x_[j])), j);
+    moved.emplace_back(std::abs(dj) / std::max(1.0, std::abs(px[j])), j);
   }
   if (moved.empty()) return;
   std::sort(moved.begin(), moved.end(),
             [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
   const bool big = obj < prev_obj - 0.5 * std::max(1.0, std::abs(prev_obj));
-  if (!big && !(moved[0].first >= 0.5)) return;
+  if (!force && !big && !(moved[0].first >= 0.5)) return;
   ++ray_tests_;
   // Directions: the move on those columns (values below 1e-9 of the largest dropped; scaled to 1 at most unless an
   // integer moved), then each of the (at most 3) columns that moved most on its own.
@@ -4238,8 +4575,9 @@ void Search::spatial_ray_test(const std::vector<double>& x, double obj, double p
     if (!improving_ray(p_, x, d)) continue;
     Index cols = 0;
     for (const double v : d) cols += v != 0.0;
-    log_.log(1, "Improving ray from the incumbent %.10g along %d column%s (MILP_SPATIAL_RAY): unbounded (%.2fs)\n",
-             p_.display_sense * (obj + p_.offset), static_cast<int>(cols), cols == 1 ? "" : "s", timer_.elapsed());
+    log_.log(1, "Improving ray from the incumbent %.10g along %d column%s (%s): unbounded (%.2fs)\n",
+             p_.display_sense * (obj + p_.offset), static_cast<int>(cols), cols == 1 ? "" : "s", why,
+             timer_.elapsed());
     ray_found_ = true;
     root_unbounded_ = true;
     stop_ = true;
@@ -6126,7 +6464,7 @@ bool Search::propagate_node_impl(Worker& w, BoundTrail* trail) {
 }
 
 double Search::probe(Worker& w, Index j, double lb, double ub, double obj, const Basis& basis, bool* exact,
-                     bool bound, ProbePoint* pt, const std::vector<Index>* extra) {
+                     bool bound, ProbePoint* pt, const std::vector<Index>* extra, double* child_bound) {
   DualSimplex& lp = w.lp;
   w.ensure_state();
   const double old_lb = lp.col_lower(j), old_ub = lp.col_upper(j);
@@ -6151,6 +6489,7 @@ double Search::probe(Worker& w, Index j, double lb, double ub, double obj, const
   sb_iters_ += lp.iterations() - it0;
   ++sb_probes_;
   double gain;
+  if (child_bound) *child_bound = -kInf;
   if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
     carry_decision(lp, st, kCarrySbBound, 0.0, opt.objective_cutoff, w.node_id, w.node_depth + 1);
     if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_child();
@@ -6162,6 +6501,7 @@ double Search::probe(Worker& w, Index j, double lb, double ub, double obj, const
     bool below = false;
     if (st == LpStatus::Optimal && (bound || z >= cutoff(w))) z = lp_bound(lp, &below, -1);
     gain = st == LpStatus::Optimal && z >= cutoff(w) ? kInf : std::max(z - obj, 0.0);
+    if (child_bound && bound && st == LpStatus::Optimal && is_finite(gain)) *child_bound = z;
     if (gain == kInf) carry_decision(lp, st, kCarrySbBound, z, cutoff(w), w.node_id, w.node_depth + 1);
     else if (carry_on_ && !debug_sol_.empty() && st == LpStatus::Optimal)
       carry_bound_check(lp, carry_charge(lp, st), z, "strong-branching child", w.node_id, w.node_depth + 1);
@@ -6391,6 +6731,7 @@ sbr_again:
   for (const auto& c : w.scored) {
     const size_t pos = static_cast<size_t>(&c - w.scored.data());
     cand_dn = cand_up = -kInf;
+    double z_dn = -kInf, z_up = -kInf;  // the children's own bounds (with sb_bounds; MILP_SB_ABS_BOUND)
     double score = reuse & 1 ? capped_score(pos) : c.score;
     bool answered = false;
     if (reuse && !c.reliable && probes < max_probes && no_improve < kLookahead && !pl_stop) {
@@ -6449,8 +6790,9 @@ sbr_again:
       const ProbePair pp = probe_pair(pair_stop, n_dn, n_up, [&](int dir) {
         if (dir < 0 && dn_extra) ofix_probe_ += static_cast<long long>(dn_extra->size());
         const double g = dir < 0 ? probe(w, c.j, w.lp.col_lower(c.j), std::floor(v), obj, *bp, &ex_dn, sb_bounds, pt,
-                                         dn_extra)
-                                 : probe(w, c.j, std::ceil(v), w.lp.col_upper(c.j), obj, *bp, &ex_up, sb_bounds, pt);
+                                         dn_extra, &z_dn)
+                                 : probe(w, c.j, std::ceil(v), w.lp.col_upper(c.j), obj, *bp, &ex_up, sb_bounds, pt,
+                                         nullptr, &z_up);
         if (pt) {
           // Rule (a): the point caps the candidates not reached yet; zero gains are observations.
           ++sbr_probes_;
@@ -6484,7 +6826,7 @@ sbr_again:
         if (orb_dn && sb_fix && !sb_bounds) ++ofix_probe_branch_;
         if (!sb_fix || sb_bounds || orb_dn) {
           best = c.j;  // one child is infeasible: the other is all that remains
-          if (sb_bounds) w.sb_var = c.j, w.sb_dn = cand_dn, w.sb_up = cand_up;
+          if (sb_bounds) w.sb_var = c.j, w.sb_dn = cand_dn, w.sb_up = cand_up, w.sb_zdn = z_dn, w.sb_zup = z_up;
           break;
         }
         // Strong branching domain reduction (as SCIP): the infeasible side is cut off at this node --
@@ -6530,7 +6872,7 @@ sbr_again:
     }
     if (score > best_score) {
       best_score = score, best = c.j;
-      if (sb_bounds) w.sb_var = c.j, w.sb_dn = cand_dn, w.sb_up = cand_up;
+      if (sb_bounds) w.sb_var = c.j, w.sb_dn = cand_dn, w.sb_up = cand_up, w.sb_zdn = z_dn, w.sb_zup = z_up;
     }
   }
   if (sb_fix_mode >= 2 && first_fixed >= 0 && sbr_pass < sb_fix_passes && !stop_.load()) {
@@ -6657,12 +6999,13 @@ int Search::root_strong_branching(Worker& w, double obj, const Basis& basis) {
   static const int kCands = static_cast<int>(knob("MILP_ROOT_SB_CANDS", 100));
   static const double kWork = knob("MILP_ROOT_SB_WORK", 0.5);
   static const double kOfs = knob("MILP_ROOT_SB_OFS", 5000);
-  static const long long kIters = static_cast<long long>(knob("MILP_ROOT_SB_ITERS", 0));
+  // Read per call too: tests stop probes early.
+  const long long kIters = static_cast<long long>(knob("MILP_ROOT_SB_ITERS", 0));
   static const int kPasses = static_cast<int>(knob("MILP_ROOT_SB_PASSES", 10));
   static const int kLook = static_cast<int>(knob("MILP_ROOT_SB_LOOKAHEAD", 8));
   // Not in sub-MIP heuristics (MILP_ROOT_SB_SUBMIP=1: there too): their short searches pay the probes
-  // at every sub-MIP root.
-  static const bool in_sub = knob("MILP_ROOT_SB_SUBMIP", 0) > 0;
+  // at every sub-MIP root. Read per call: tests probe a search without heuristics.
+  const bool in_sub = knob("MILP_ROOT_SB_SUBMIP", 0) > 0;
   // MILP_ROOT_SB_ABORT = k (default 4, 0: off): a pass ends after k probes in a row that learn nothing (a
   // child at the iteration limit, so no bound; no fixing). dano3_5: 23 of 30 children at the limit, 14k
   // iterations; dano3_3: 3 passes, 26k iterations, 44 of 62 children at the limit.
@@ -6723,6 +7066,7 @@ int Search::root_strong_branching(Worker& w, double obj, const Basis& basis) {
                    [](const Pseudocosts::Scored& a, const Pseudocosts::Scored& b) { return a.score > b.score; });
   int probes = 0, fixed = 0, no_improve = 0, inexact = 0, idle_run = 0;
   double best_score = -1.0, maxmin = -kInf;
+  double maxmin_abs = -kInf;  // the same over the children's own bounds (MILP_SB_ABS_BOUND)
   bool pruned = false, aborted = false;
   root_seeds_.clear();
   const double gap = cutoff(w) - obj;
@@ -6747,13 +7091,17 @@ int Search::root_strong_branching(Worker& w, double obj, const Basis& basis) {
         best_score = score, no_improve = 0;
         root_sb_var_ = c.j;
         root_sb_dn_ = root_sb_up_ = -kInf;
+        root_sb_zdn_ = root_sb_zup_ = -kInf;
       }
       continue;
     }
     const double v = w.xnode[c.j];
     bool ex_dn = false, ex_up = false;
-    const double dn = probe(w, c.j, w.lp.col_lower(c.j), std::floor(v), obj, basis, &ex_dn, true);
-    const double up = probe(w, c.j, std::ceil(v), w.lp.col_upper(c.j), obj, basis, &ex_up, true);
+    double z_dn = -kInf, z_up = -kInf;  // the children's own bounds
+    const double dn =
+        probe(w, c.j, w.lp.col_lower(c.j), std::floor(v), obj, basis, &ex_dn, true, nullptr, nullptr, &z_dn);
+    const double up =
+        probe(w, c.j, std::ceil(v), w.lp.col_upper(c.j), obj, basis, &ex_up, true, nullptr, nullptr, &z_up);
     ++probes;
     inexact += (is_finite(dn) && !ex_dn) + (is_finite(up) && !ex_up);
     log_.log(3, "    root probe %d col %d: down %.6g%s, up %.6g%s\n", probes, c.j, dn, is_finite(dn) && !ex_dn ? " (limit)" : "",
@@ -6776,7 +7124,10 @@ int Search::root_strong_branching(Worker& w, double obj, const Basis& basis) {
     }
     pc_update(w, c.j, -1, dn / c.f);
     pc_update(w, c.j, 1, up / (1.0 - c.f));
-    if (ex_dn && ex_up) maxmin = std::max(maxmin, std::min(dn, up));
+    if (ex_dn && ex_up) {
+      maxmin = std::max(maxmin, std::min(dn, up));
+      maxmin_abs = std::max(maxmin_abs, std::min(z_dn, z_up));
+    }
     const double score = branch_score(dn, up, rule);
     const double g = std::sqrt((dn + 1e-6) * (up + 1e-6)) - 1e-6;
     w.la.add(g);
@@ -6786,6 +7137,7 @@ int Search::root_strong_branching(Worker& w, double obj, const Basis& basis) {
       root_sb_var_ = c.j;
       root_sb_dn_ = ex_dn ? dn : -kInf;
       root_sb_up_ = ex_up ? up : -kInf;
+      root_sb_zdn_ = z_dn, root_sb_zup_ = z_up;
     } else {
       ++no_improve;
     }
@@ -6804,7 +7156,12 @@ int Search::root_strong_branching(Worker& w, double obj, const Basis& basis) {
   root_sb_iters_ += used;
   root_sb_fixed_ += fixed;
   // MILP_CUT_ROWTOL=128: obj is the tight LP's objective; a gain of 0 lifts nothing (sb_child_bound).
-  if (is_finite(maxmin) && !w.lp_unsafe) root_sb_bound_ = std::max(root_sb_bound_, sb_child_bound(obj, maxmin, carry_lazy_));
+  // MILP_SB_ABS_BOUND: the children's own bounds instead (under the same conditions).
+  if (is_finite(maxmin) && !w.lp_unsafe) {
+    root_sb_gain_bound_ = std::max(root_sb_gain_bound_, sb_child_bound(obj, maxmin, carry_lazy_));
+    root_sb_abs_bound_ = std::max(root_sb_abs_bound_, maxmin_abs);
+    root_sb_bound_ = sb_abs_ ? root_sb_abs_bound_ : root_sb_gain_bound_;
+  }
   log_.log(2, "  root strong branching pass %d: %d probes, %lld LP iterations (limit %lld per child, %d children at the "
            "limit%s), %d fixings, bound %.10g\n", root_sb_passes_, probes, used, limit, inexact,
            aborted ? ", pass aborted" : "", fixed, p_.display_sense * (std::max(obj, root_sb_bound_) + p_.offset));
@@ -8320,6 +8677,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
   }
   if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
     carry_decision(lp, st, kCarryNodeBound, 0.0, opt.objective_cutoff, node.id, node.depth);
+    if (st == LpStatus::Infeasible && node.id == 0) note_root_infeasible(lp);
     // MILP_CUTOFF_INC: the every-iteration test stops most solves that would have ended optimal at or above the
     // cutoff (late cutoffs, which update the pseudocost below); the stop updates it in their place, from the
     // objective at the stop (a dual objective: below the optimum). Without it the gains of those children are lost
@@ -8374,6 +8732,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     recovery_tried = true;
     if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
       carry_decision(lp, st, kCarryNodeBound, 0.0, opt.objective_cutoff, node.id, node.depth);
+      if (st == LpStatus::Infeasible && node.id == 0) note_root_infeasible(lp);
       if (node.id != 0) learn_conflict(w, st);
       if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
       count_outcome(st == LpStatus::Infeasible ? 3 : 4, node.depth);
@@ -8700,6 +9059,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     st = recover_lp(w, opt, node.id);
     if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
       carry_decision(lp, st, kCarryNodeBound, 0.0, opt.objective_cutoff, node.id, node.depth);
+      if (st == LpStatus::Infeasible && node.id == 0) note_root_infeasible(lp);
       if (node.id != 0) learn_conflict(w, st);
       if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
       count_outcome(5, node.depth);
@@ -8907,8 +9267,10 @@ carry_resolved:
     w.sol.assign(x, x + p_.num_cols());
     static const bool polish_lp = knob("MILP_POLISH_LP", 1) > 0;
     if (polish_lp) polish_integral_lp(w, opt);
-    bool feasible = true, moved = false, refused = false, capped = false;
-    if (!integral_point_closes(w, w.sol, obj, &feasible, &moved, &refused, &capped)) {
+    bool feasible = true, moved = false, refused = false, capped = false, exact_refused = false;
+    if (!integral_point_closes(w, w.sol, obj, &feasible, &moved, &refused, &capped, &exact_refused)) {
+      // MILP_ACCEPT_EXACT (T-0663): given up once the worker's splits are spent (see exact_refused_gives_up).
+      if (exact_refused && exact_refused_gives_up(w, node)) return exact_refused_close(node, std::max(bnd, node.bound));
       double iv = 0.0;
       const double viol = p_.max_violation(w.sol, &iv);
       // The LP point is integral within tolerance but violates the model, or is feasible only at a clearly
@@ -9104,12 +9466,16 @@ carry_resolved:
       --w.nodes;
       return 0;
     }
+    if (r != 2 && (root_sb_gain_bound_ >= cutoff(w)) != (root_sb_abs_bound_ >= cutoff(w))) ++g_sb_abs_root;
     if (r == 2 || root_sb_bound_ >= cutoff(w)) {
       count_outcome(10, node.depth);
       return 0;
     }
     j = root_sb_var_;
-    if (j >= 0) w.sb_var = j, w.sb_dn = root_sb_dn_, w.sb_up = root_sb_up_;
+    if (j >= 0) {
+      w.sb_var = j, w.sb_dn = root_sb_dn_, w.sb_up = root_sb_up_;
+      w.sb_zdn = root_sb_zdn_, w.sb_zup = root_sb_zup_;
+    }
     if (j < 0 && root_sb_skipped_) {
       // The root restarts (its strong branching was skipped for that): no probes for a branching whose
       // children are dropped; the most fractional candidate.
@@ -9252,14 +9618,28 @@ carry_resolved:
     up.estimate = base_est + c.up;
     break;
   }
-  if (w.sb_var == j && !unsafe) {
+  const bool sb_lift = w.sb_var == j && !unsafe;
+  if (sb_lift || (node.id == 0 && is_finite(root_sb_abs_bound_))) {
     // Opt-in (MILP_SB_BOUNDS=1): strong branching solved the children's LPs to optimality, so their
     // objectives are valid bounds (an infeasible / cutoff probe prunes the child without an LP; the gains
     // come from the probes' safe bounds, relative to obj: not with an unconfirmed obj).
     // MILP_CUT_ROWTOL=128: relative to the tight LP's objective, D above bnd: a gain of 0 lifts nothing.
-    if (is_finite(w.sb_dn)) down.bound = std::max(down.bound, sb_child_bound(obj, w.sb_dn, carry_lazy_));
-    if (is_finite(w.sb_up)) up.bound = std::max(up.bound, sb_child_bound(obj, w.sb_up, carry_lazy_));
+    // MILP_SB_ABS_BOUND: the probes' safe bounds themselves, not rebuilt from obj and the gains. Counted: the bound
+    // each child gets against the one of the other form (the root's lift, set above, included in its two forms).
+    const double parent = std::max(bnd, node.bound);
+    const double root_gain = node.id == 0 ? root_sb_gain_bound_ : -kInf;
+    const double root_abs = node.id == 0 ? root_sb_abs_bound_ : -kInf;
+    const auto lift = [&](Node& c, double gain, double z) {
+      const double by_gain = sb_lift && is_finite(gain) ? sb_child_bound(obj, gain, carry_lazy_) : -kInf;
+      const double by_abs = sb_lift ? z : -kInf;
+      if (is_finite(by_abs) || is_finite(root_abs))
+        count_sb_child(std::max({parent, root_gain, by_gain}), std::max({parent, root_abs, by_abs}));
+      c.bound = std::max(c.bound, sb_abs_ ? by_abs : by_gain);
+    };
+    lift(down, w.sb_dn, w.sb_zdn);
+    lift(up, w.sb_up, w.sb_zup);
   }
+  if (opts_.on_children) opts_.on_children(node.id, j, down.bound, up.bound);
   down.branch_dir = -1;
   down.branch_dist = f;
   set_child_change(up, base, {j, std::ceil(v), cur_ub}, nullptr);
@@ -9568,11 +9948,12 @@ int Search::node_capped(Worker& w, Node& node, Node* children) {
 }
 
 bool Search::integral_point_closes(Worker& w, const std::vector<double>& sol, double lp_obj, bool* feasible,
-                                   bool* moved, bool* refused, bool* capped) {
+                                   bool* moved, bool* refused, bool* capped, bool* exact_refused) {
   if (feasible) *feasible = true;
   if (moved) *moved = false;
   if (refused) *refused = false;
   if (capped) *capped = false;
+  if (exact_refused) *exact_refused = false;
   const long long below0 = t_below_capped;
   try_incumbent(w, sol, "LP");
   if (lp_obj >= cutoff(w)) return true;  // bound prune (also after the point became the incumbent)
@@ -9588,9 +9969,11 @@ bool Search::integral_point_closes(Worker& w, const std::vector<double>& sol, do
   // the repair bound does not matter: the same verdicts as before.
   static const bool exact = knob("MILP_INT_CLOSE_EXACT", 1) > 0;
   int in_only = 0;
+  const long long exact0 = t_exact_refused;  // MILP_ACCEPT_EXACT: counts only with the switch on
   if (!verified_point(sol, chk, &chk_obj, exact ? kInf : -kInf, kInf, &in_only)) {
     if (feasible) *feasible = false;
     if (refused) *refused = in_only == 3;
+    if (exact_refused) *exact_refused = in_only != 3 && t_exact_refused != exact0;
     return false;
   }
   // MILP_INT_CLOSE_STRICT=0: feasible closes (the old rule).
@@ -9791,6 +10174,32 @@ int Search::split_children(Worker& w, Node& node, Node* children, Index j, doubl
   return 2;
 }
 
+int Search::exact_refused_close(const Node& node, double bound) {
+  const long long k = ++g_accept_exact_nodes;
+  {
+    std::lock_guard<std::mutex> lk(stop_mu_);
+    lost_bound_ = std::min(lost_bound_, bound);
+  }
+  log_.log(k <= 10 ? 2 : 3,
+           "  node %lld: integral LP point refused by the rows' exact miss, taken by their rounding allowance: subtree "
+           "given up at bound %.10g (MILP_ACCEPT_EXACT)\n",
+           node.id, p_.display_sense * (bound + p_.offset));
+  return 0;
+}
+
+bool Search::exact_refused_gives_up(Worker& w, const Node& node) {
+  static const long long budget = [] {
+    const char* v = std::getenv("MILP_ACCEPT_EXACT_SPLITS");
+    return v ? std::atoll(v) : 100LL;
+  }();
+  if (w.exact_split_id == node.id) return false;
+  if (w.exact_splits >= budget) return true;
+  ++w.exact_splits;
+  w.exact_split_id = node.id;
+  ++g_accept_exact_splits;
+  return false;
+}
+
 int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
   ++lp_unsolved_;
   const Index n = p_.num_cols();
@@ -9831,8 +10240,10 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
       std::vector<double> sol(x.begin(), x.end());
       // Integral: the subtree's optimum is this point if it is feasible at the LP's objective (and the LP's
       // optimality is confirmed by its safe bound; else the domain split below).
-      bool moved = false, refused = false;
-      if (integral_point_closes(w, sol, bound, nullptr, &moved, &refused) && (!unsafe || bound >= cutoff(w))) return 0;
+      bool moved = false, refused = false, exact_refused = false;
+      if (integral_point_closes(w, sol, bound, nullptr, &moved, &refused, nullptr, &exact_refused) &&
+          (!unsafe || bound >= cutoff(w)))
+        return 0;
       if (!p_.implications.empty()) {
         const Index z = violated_implication(w, x.data());
         if (z >= 0) return implication_branch(w, node, children, z, bound);
@@ -9843,6 +10254,8 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
       }
       // MILP_INT_CLOSE: closed as pruned when the safe bound falls short only by its rounding term (T-0197).
       if (unsafe && integral_lp_closes(w, fresh, fresh.range_rejected(), sol, node.id)) return 0;
+      // MILP_ACCEPT_EXACT (T-0663): given up once the worker's splits are spent (see exact_refused_gives_up).
+      if (exact_refused && exact_refused_gives_up(w, node)) return exact_refused_close(node, bound);
       // The LP's value needs integers off by their tolerance: branch on the one whose rounding moves the most
       // (both children exclude its value here; without such a column, the domain split below). MILP_INT_SLACK: the
       // same for a point refused because its rounded integers break the model.
@@ -9873,17 +10286,45 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
       const RepairStop no_repair_stop(-1, true);
       std::vector<double> pt;
       double relaxed = -kInf;  // the objective of an optimal LP over the tangent cuts: a bound for the subtree
+      // MILP_FIXED_LP_SAFE: an LP's optimum closes the leaf only where the LP proved it. `unproven`: a point was
+      // refused so (it stays the incumbent if it was taken); `safe`: the best bound these LPs proved.
+      const bool linear = p_.quad_rows.empty() && p_.bilinear.empty();
+      double safe = -kInf, proven = kInf;
+      double* const ask = fixed_lp_safe_ && linear ? &proven : nullptr;
+      bool unproven = false;
+      auto proves = [&](double z) {
+        if (!ask) return true;
+        if (!unproven) ++g_fixed_safe_leaves;
+        const double held = std::max(bound, proven);
+        if (fixed_lp_proves(w, z, held)) {
+          if (unproven) ++g_fixed_safe_second;
+          // Closed within the gap tolerance but below what pruning allows: OPTIMAL stands, and the final bound is
+          // what was proven, not the point (T-0693's ratio #4999: -57 printed, -57.00097656 proven and the optimum).
+          if (held < std::min(cutoff(w), prune_threshold(z))) {
+            std::lock_guard<std::mutex> lk(stop_mu_);
+            lost_bound_ = std::min(lost_bound_, held);
+          }
+          return true;
+        }
+        safe = std::max(safe, proven);
+        unproven = true;
+        return false;
+      };
       for (const double tol : {1e-9, params_.tol.primal_feas}) {
-        const LpStatus s2 = solve_fixed_ints(w.lb, w.lb, w.ub, tol, cutoff(w), pt);
+        const LpStatus s2 = solve_fixed_ints(w.lb, w.lb, w.ub, tol, cutoff(w), pt, -1.0, 0.0, nullptr, false, ask);
         if (s2 == LpStatus::Optimal && !p_.quad_rows.empty()) relaxed = std::max(relaxed, p_.objective(pt) - p_.offset);
         std::vector<double> chk;
         double chk_obj;
         if (s2 == LpStatus::Optimal && p_.max_violation(pt) <= kFeasTol &&
-            (try_incumbent(w, pt, "LP") || verified_point(pt, chk, &chk_obj))) {
+            (try_incumbent(w, pt, "LP") || verified_point(pt, chk, &chk_obj)) && proves(p_.objective(pt) - p_.offset)) {
           ++fixed_recovered_;
           return 0;
         }
-        if (tol == params_.tol.primal_feas && (s2 == LpStatus::Infeasible || s2 == LpStatus::CutoffReached)) {
+        // After a refused point the LP stands on that point's cutoff: CutoffReached is confirmed by its Lagrangian
+        // bound, an infeasibility proof contradicts the point.
+        if (tol == params_.tol.primal_feas &&
+            ((s2 == LpStatus::Infeasible && !unproven) || s2 == LpStatus::CutoffReached)) {
+          if (unproven) ++g_fixed_safe_second;
           ++fixed_recovered_;
           return 0;
         }
@@ -9902,14 +10343,16 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
       // was the subtree's optimum and the incumbent, so the LP above stood on its cutoff and failed numerically at
       // both tolerances; the node was dropped and the result NUMERIC. Linear models only.
       static const bool exact = knob("MILP_INT_CLOSE_EXACT", 1) > 0;
-      if (exact && p_.quad_rows.empty() && p_.bilinear.empty()) {
+      if (exact && linear && !unproven) {
         for (const double tol : {1e-9, 1e-7}) {
-          if (solve_fixed_ints(w.lb, p_.col_lb, p_.col_ub, tol, kInf, pt) != LpStatus::Optimal ||
+          if (solve_fixed_ints(w.lb, p_.col_lb, p_.col_ub, tol, kInf, pt, -1.0, 0.0, nullptr, false, ask) !=
+                  LpStatus::Optimal ||
               p_.max_violation(pt) > kFeasTol) {
             continue;
           }
           try_incumbent(w, pt, "LP");
-          if (p_.objective(pt) - p_.offset >= cutoff(w)) {
+          const double z = p_.objective(pt) - p_.offset;
+          if (z >= cutoff(w) && proves(z)) {
             ++fixed_recovered_;
             log_.log(2, "  node %lld: LP failed with all integers fixed; the LP over the model's bounds prunes it\n",
                      node.id);
@@ -9925,8 +10368,8 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
       // above, closed if it reaches the cutoff; otherwise its objective bounds every point of the subtree within the
       // band, and the subtree is given up with that bound. T-0571: near_parallel 1430005 #8875 (x86-64), 256 leaves
       // whose widened rays are refused exactly too, all with an infeasible band LP.
-      if (DualSimplex::farkas_tol_verify_exact_mode() >= 2 && DualSimplex::farkas_tol_verify_enabled() &&
-          p_.quad_rows.empty() && p_.bilinear.empty()) {
+      if (DualSimplex::farkas_tol_verify_exact_mode() >= 2 && DualSimplex::farkas_tol_verify_enabled() && linear &&
+          !unproven) {
         constexpr double kBand = 1e-6;
         std::vector<double> blb = p_.col_lb, bub = p_.col_ub;
         for (Index k = 0; k < n; ++k) {
@@ -9935,7 +10378,8 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
           if (is_finite(bub[k])) bub[k] += kBand;
         }
         ++band_leaves_;
-        const LpStatus sb = solve_fixed_ints(w.lb, blb, bub, 1e-9, cutoff(w), pt, -1.0, kBand);
+        const LpStatus sb =
+            solve_fixed_ints(w.lb, blb, bub, 1e-9, cutoff(w), pt, -1.0, kBand, nullptr, false, ask);
         if (sb == LpStatus::Infeasible || sb == LpStatus::CutoffReached) {
           ++band_closed_;
           ++fixed_recovered_;
@@ -9946,17 +10390,31 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
         if (sb == LpStatus::Optimal) {
           if (p_.max_violation(pt) <= kFeasTol) try_incumbent(w, pt, "LP");
           const double z = p_.objective(pt) - p_.offset;
-          if (z >= cutoff(w)) {
+          if (z >= cutoff(w) && proves(z)) {
             ++band_closed_;
             ++fixed_recovered_;
             log_.log(2, "  node %lld: LP failed with all integers fixed; the band LP's optimum prunes it\n", node.id);
             return 0;
           }
-          relaxed = std::max(relaxed, z);
+          relaxed = std::max(relaxed, std::min(z, proven));  // proven: kInf without MILP_FIXED_LP_SAFE
         }
       }
-      // The LP over the continuous columns is unsolvable: give the subtree up.
       numerical_ = true;
+      if (unproven) {
+        // MILP_FIXED_LP_SAFE: a point, and no LP that proves it the subtree's optimum: the subtree is given up at what
+        // was proven.
+        const double left = std::max({bound, relaxed, safe});
+        const long long k = ++g_fixed_safe_refused;
+        {
+          std::lock_guard<std::mutex> lk(stop_mu_);
+          lost_bound_ = std::min(lost_bound_, left);
+        }
+        log_.log(k <= 10 ? 1 : 3,
+                 "  node %lld: the LP with all integers fixed proves %.10g only: given up at that bound "
+                 "(MILP_FIXED_LP_SAFE)\n", node.id, p_.display_sense * (left + p_.offset));
+        return 0;
+      }
+      // The LP over the continuous columns is unsolvable: give the subtree up.
       std::lock_guard<std::mutex> lk(stop_mu_);
       lost_bound_ = std::min(lost_bound_, std::max(bound, relaxed));
       log_.log(1, "  node %lld: LP failed with all integers fixed, dropped\n", node.id);
@@ -12822,6 +13280,8 @@ MipResult Search::run() {
   }
   for (int s = 0; s < 3; ++s)
     for (int k = 0; k < 2; ++k) accept_exact0_[s][k] = g_accept_exact[s][k].load();
+  accept_exact_nodes0_ = g_accept_exact_nodes.load();
+  accept_exact_splits0_ = g_accept_exact_splits.load();
   // Everything this search runs stops once it is solved (trivial_solved; opportunistic mode).
   SearchStopScope stop_scope(params_.deterministic ? nullptr : &solved_stop_);
   debug_root_ = opts_.sub_mip_heuristics;
@@ -13198,6 +13658,7 @@ MipResult Search::run() {
                                             lp_checkpoint, det_root_sync, root_sep_threads(), fix_fn,
                                             !no_time_shares(), obj_integral_, &debug_sol_);
       clh_end();
+      if (cs.initial_infeasible) note_root_infeasible(w.lp);
       rt_pre_lp_ = rt_lp_;
       rt_loop_ += timer_.elapsed() - t_loop0, rt_lp_ += cs.initial_lp_time, rt_sep_ += cs.sep_time, rt_resolve_ += cs.resolve_time;
       if (barrier_equiv() && root_barrier_time_ > 0.0 && root_lp_equiv_iters_ == 0 && !params_.deterministic &&
@@ -13360,6 +13821,7 @@ MipResult Search::run() {
     res.root_lns_ran = root_lns_ran_;
     res.root_lns_improved = root_lns_improved_;
     for (int k = 0; k < nc; ++k) pool_->push(std::move(children[k]));
+    if (!stop_.load()) tree_bound_on_ = true;  // a root cut short may leave nothing in the pool without a proof
   }
 
   // A root that ended past the time limit (its heuristics run up to it) starts no restart and no tree: the
@@ -13936,8 +14398,10 @@ MipResult Search::run() {
     log_.log(1,
              "Incumbent acceptance by the rows' exact miss (MILP_ACCEPT_EXACT=%d; the searches of the process since "
              "this one started, sub-MIPs too): %lld points refused that the rounding allowance takes (x_in %lld, "
-             "rounded %lld, repair LP %lld), %lld taken that it refuses\n",
-             accept_exact_, d[0][0] + d[1][0] + d[2][0], d[0][0], d[1][0], d[2][0], d[0][1] + d[1][1] + d[2][1]);
+             "rounded %lld, repair LP %lld), %lld taken that it refuses; %lld nodes split on such a point within "
+             "their worker's budget (MILP_ACCEPT_EXACT_SPLITS); %lld nodes given up on such a point\n",
+             accept_exact_, d[0][0] + d[1][0] + d[2][0], d[0][0], d[1][0], d[2][0], d[0][1] + d[1][1] + d[2][1],
+             g_accept_exact_splits.load() - accept_exact_splits0_, g_accept_exact_nodes.load() - accept_exact_nodes0_);
   }
   if (prop_robust_enabled() && prop_robust_dd_enabled()) {  // also when the root closed the gap (the cut loop's
     // probing and implication probes recheck too), so a solve with no tree still reports its count
@@ -14108,6 +14572,17 @@ MipResult Search::run() {
                rr, ck.ratio_skipped - checks0_.ratio_skipped, ck.ratio_cols - checks0_.ratio_cols,
                ck.ratio_capped - checks0_.ratio_capped, ck.ratio_fired - checks0_.ratio_fired,
                ck.ratio_repaired - checks0_.ratio_repaired, ck.ratio_rounds - checks0_.ratio_rounds);
+    // MILP_LP_DUAL_FLOOR_REL (T-0697, off by default; off: never counted, no line). Without the line the search is the
+    // one without the switch: no column let in, charged or priced, and no repair or round started by it.
+    const long long fc = ck.floor_cols - checks0_.floor_cols, fs = ck.floor_steps - checks0_.floor_steps;
+    const long long fh = ck.floor_charges - checks0_.floor_charges, fr = ck.floor_repairs - checks0_.floor_repairs;
+    if (fc > 0 || fs > 0 || fh > 0 || fr > 0)
+      log_.log(1, "LP noise floor of the reduced costs (MILP_LP_DUAL_FLOOR_REL): only under it %lld columns entered in a"
+               " range repair, %lld let into the ratio steps, %lld charged in a safe bound; %lld range repairs or rounds"
+               " started by it, %lld repairs accepted, %lld not tried again with it (the same excess was rejected); noise"
+               " measured %lld times\n",
+               fc, fs, fh, fr, ck.floor_repaired - checks0_.floor_repaired,
+               ck.floor_skipped - checks0_.floor_skipped, ck.floor_measures - checks0_.floor_measures);
     // MILP_LP_IMPLIED_PROP (off by default; off: never counted, no line).
     const long long pb = ck.prop_builds - checks0_.prop_builds;
     if (pb > 0)
@@ -14245,7 +14720,7 @@ MipResult Search::run() {
     }
   }
   if (below_polished_.load() > 0 || below_same_.load() > 0 || below_capped_.load() > 0) {
-    log_.log(1,"Incumbents below the proven bound (MILP_INC_BELOW_BOUND): %lld re-solved and taken, %lld with the bound "
+    log_.log(1, "Incumbents below the proven bound (MILP_INC_BELOW_BOUND): %lld re-solved and taken, %lld with the bound "
              "or the re-solve in doubt, %lld taken as they were; %lld re-solves, %lld points with the integers of an "
              "earlier one; %lld incumbents dropped when a bound came%s\n", below_taken_.load(), below_doubt_.load(),
              below_kept_.load(), below_polished_.load(), below_same_.load(), below_demoted_.load(),
@@ -14266,6 +14741,7 @@ MipResult Search::run() {
     res.status = res.has_solution ? Status::Unbounded : Status::InfeasibleOrUnbounded;
     if (res.has_solution) final_polish(res, inc, -kInf);
     res.bound = -kInf;
+    count_contradictions(res, inc);
     return res;
   }
   if (sol_limit_hit_.load() && stop_reason_ == Status::Unknown) stop_reason_ = Status::Interrupted;
@@ -14304,6 +14780,24 @@ MipResult Search::run() {
     if (res.status == Status::Optimal && !gap_closed(lb)) res.status = Status::NumericalError;
     if (res.status == Status::Infeasible) res.status = Status::NumericalError;
   }
+  // MILP_ROOT_CONTRADICT (T-0589, on since T-0659): an OPTIMAL that contradicts a verdict of the search (contra_decide) becomes
+  // UNBOUNDED on a proven ray (as an unbounded root LP: the incumbent, no bound), else NUMERIC with no bound.
+  if (contra_fix_ && contra_on() && res.status == Status::Optimal && !res.restart && res.has_solution) {
+    const int c = contra_decide(inc);
+    if (c == 1) {
+      ++g_contra_unbounded;
+      res.status = Status::Unbounded;
+      final_polish(res, inc, -kInf);
+      res.bound = -kInf;
+      count_contradictions(res, inc);
+      return res;
+    }
+    if (c >= 2) {
+      ++(c == 3 ? g_contra_numeric_opt : g_contra_numeric);
+      res.status = Status::NumericalError;
+      lb = -kInf;
+    }
+  }
   lb = objint_ceil(lb, inc);  // inc: the scale gap_closed_at used
   if (res.has_solution) lb = std::min(lb, inc);
   res.bound = lb + p_.offset;
@@ -14335,6 +14829,7 @@ MipResult Search::run() {
       res.bound = res.objective;
     }
   }
+  count_contradictions(res, inc);
   return res;
 }
 
@@ -14418,6 +14913,18 @@ OrbitalFixingCounts orbital_fixing_counts() {
 AcceptExactCounts accept_exact_counts() {
   AcceptExactCounts c;
   for (int s = 0; s < 3; ++s) c.refused[s] = g_accept_exact[s][0].load(), c.taken[s] = g_accept_exact[s][1].load();
+  c.nodes = g_accept_exact_nodes.load();
+  c.splits = g_accept_exact_splits.load();
+  return c;
+}
+
+bool fixed_lp_safe_enabled() { return knob("MILP_FIXED_LP_SAFE", 0) > 0; }
+
+FixedLpSafeCounts fixed_lp_safe_counts() {
+  FixedLpSafeCounts c;
+  c.leaves = g_fixed_safe_leaves.load();
+  c.second = g_fixed_safe_second.load();
+  c.refused = g_fixed_safe_refused.load();
   return c;
 }
 
@@ -14429,6 +14936,39 @@ NodeLpCapCounts node_lp_cap_counts() {
   c.unsolved = g_cap_unsolved.load();
   c.repair = g_cap_repair.load();
   c.below = g_cap_below.load();
+  c.polish = g_cap_polish.load();
+  return c;
+}
+
+ContradictCounts contradict_counts() {
+  ContradictCounts c;
+  c.searches = g_contra_searches.load();
+  c.root = g_contra_root.load();
+  c.tree = g_contra_tree.load();
+  c.infeasible = g_contra_infeasible.load();
+  c.within = g_contra_within.load();
+  c.optimal = g_contra_optimal.load();
+  c.unbounded = g_contra_unbounded.load();
+  c.unbounded_inc = g_contra_unb_inc.load();
+  c.numeric = g_contra_numeric.load();
+  c.numeric_lp_optimal = g_contra_numeric_opt.load();
+  return c;
+}
+
+bool root_contradict_enabled() {
+  static const bool on = knob("MILP_ROOT_CONTRADICT", 1) > 0;
+  return on;
+}
+
+bool sb_abs_bound_enabled() { return knob("MILP_SB_ABS_BOUND", 0) > 0; }
+
+SbAbsCounts sb_abs_counts() {
+  SbAbsCounts c;
+  c.children = g_sb_abs_children.load();
+  c.moved = g_sb_abs_moved.load();
+  c.differ = g_sb_abs_differ.load();
+  c.above = g_sb_abs_above.load();
+  c.root = g_sb_abs_root.load();
   return c;
 }
 

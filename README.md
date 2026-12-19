@@ -109,6 +109,26 @@ Nodes: 1
 Time: 0.003s
 ```
 
+`Status: NUMERIC` **with an objective** means that popso found a solution, but does not call it optimal because the
+numbers are too large for its arithmetic. At its end popso computes every constraint of the model at the solution
+without rounding error. If one with a term (coefficient times value) of about 1.7e10 or more is missed by more than
+the tolerance of 1e-6, the status is NUMERIC in place of OPTIMAL or of a limit, and a line
+`WARNING: the returned point misses ...` names the constraint, the miss and the term. The same is computed with the
+solution's integer variables rounded to the nearest integer (popso accepts them within a small tolerance of one); a miss
+that only this shows has the line `WARNING: with its integer columns rounded the returned point misses ...`. The
+objective may still be right, but this solution does not meet the model to 1e-6. Smaller numbers usually help: another
+unit for the variable or the constraint. `MILP_ANSWER_EXACT=1` in the environment keeps the status and only warns,
+`MILP_ANSWER_EXACT=0` turns the check off, and `MILP_ANSWER_EXACT_ROUND=0` only its second part. (NUMERIC without
+either warning means that the solve itself ran into numerical trouble.) The C and Python interfaces call this status
+`NUMERICAL_ERROR`.
+
+`Status: OPTIMAL` means that the search closed the requested gap (`--gap`, default 1e-4). After it, popso cleans the
+solution up in the model as read, and that can move the objective a little, while the bound stays. If the two then end
+farther apart than requested, the status stays OPTIMAL, a line `WARNING: the gap reached is ...` says so, and the
+`Gap:` line gives the gap reached, as in `Gap: 0.0010% (9.645e-06, above the requested 1e-06)`. It is rare: mostly
+with a requested gap of 1e-6 or less, and at the default gap on small models with very large numbers. The C and Python
+interfaces tell it by `popso_get_gap_open` and `result.gap_open`.
+
 With `--sol` it also writes the solution as a plain `name value` file:
 
 ```
@@ -128,7 +148,7 @@ x1 1
 | `--format <mps\|lp>` | input format (default: from the file extension) |
 | `--time-limit <sec>` | wall-clock time limit (default: none) |
 | `--threads <n>` | number of threads (0 = all cores, the default) |
-| `--gap <rel>` | relative optimality gap at which to stop (default 1e-4) |
+| `--gap <rel>` | relative optimality gap at which the search stops (default 1e-4); the answer's own gap can end slightly above it (see above) |
 | `--deterministic` | reproducible parallel search (slower; the default is opportunistic) |
 | `--seed <n>` | random seed |
 | `--racing <k>` | run k differently seeded searches at the same time |

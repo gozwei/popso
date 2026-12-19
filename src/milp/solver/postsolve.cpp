@@ -1,6 +1,7 @@
 #include "milp/solver/postsolve.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -14,8 +15,50 @@
 
 namespace milp {
 
+int holds_exact_level() {
+  const char* v = std::getenv("MILP_HOLDS_EXACT");
+  return v ? std::clamp(std::atoi(v), 0, 2) : 0;
+}
+
+bool holds_exact() { return holds_exact_level() > 0; }
+
+namespace {
+
+// holds_exact_counts: the points each site's plain check took and the exact miss refused (process-wide).
+enum HoldsSite { kHoldsPolish, kHoldsPostsolved, kHoldsRounded, kHoldsStart, kHoldsSites };
+std::atomic<long long> g_holds_exact[kHoldsSites];
+
+// The violation of x in p that the checks below compare with 1e-6: p.max_violation, the plain double sum of each row.
+// MILP_HOLDS_EXACT (see postsolve.hpp): where that is within 1e-6, the rows' miss computed error-free
+// (max_violation_exact, no ulp allowance) instead when it is beyond 1e-6, so that the check refuses the point; site
+// counts such refusals.
+double checked_violation(const MipProblem& p, const std::vector<double>& x, HoldsSite site) {
+  const double v = p.max_violation(x);
+  if (!(v <= 1e-6) || !holds_exact()) return v;
+  const double e = p.max_violation_exact(x, 0.0);
+  if (e <= 1e-6) return v;
+  ++g_holds_exact[site];
+  return std::isnan(e) ? kInf : e;
+}
+
+// MILP_HOLDS_EXACT=2: whether x, of checked violation v, is refused by the exact miss alone (the plain sum takes it).
+bool refused_by_exact_alone(const MipProblem& p, const std::vector<double>& x, double v) {
+  return !(v <= 1e-6) && holds_exact_level() >= 2 && p.max_violation(x) <= 1e-6;
+}
+
+}  // namespace
+
+HoldsExactCounts holds_exact_counts() {
+  HoldsExactCounts c;
+  c.polish = g_holds_exact[kHoldsPolish].load();
+  c.postsolved = g_holds_exact[kHoldsPostsolved].load();
+  c.rounded = g_holds_exact[kHoldsRounded].load();
+  c.start = g_holds_exact[kHoldsStart].load();
+  return c;
+}
+
 bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, std::vector<double>& x,
-                  double primal_tol) {
+                  double primal_tol, std::vector<double>* refused) {
   std::vector<double> lb = p.col_lb, ub = p.col_ub;
   bool any_cont = false;
   for (Index j = 0; j < p.num_cols(); ++j) {
@@ -42,7 +85,10 @@ bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, st
   } else {
     for (Index j = 0; j < p.num_cols(); ++j) y[j] = lb[j];
   }
-  if (!(p.max_violation(y) <= 1e-6)) return false;
+  if (const double v = checked_violation(p, y, kHoldsPolish); !(v <= 1e-6)) {
+    if (refused && refused_by_exact_alone(p, y, v)) *refused = std::move(y);
+    return false;
+  }
   x = std::move(y);
   return true;
 }
@@ -105,29 +151,64 @@ bool obj_margin_holds(const MipProblem& p, const SolverParams& params, double cl
   return !on;
 }
 
+// MILP_ACCEPT_EXACT (T-0547's switch; 0, the default: off; read per call, so tests can set it, and as the search's
+// knob reads it): the search's measure for an incumbent, used by postsolve_result too (T-0663).
+int accept_exact_level() {
+  const char* v = std::getenv("MILP_ACCEPT_EXACT");
+  return v ? static_cast<int>(std::atof(v)) : 0;
+}
+
+// The time limit of an LP without which the run returns no solution at all: from now at least a twentieth of the
+// solve's limit (2-10 s; MILP_REPAIR_GRACE seconds), also past that limit.
+double repair_limit(const SolverParams& params, const Timer& timer) {
+  double grace = std::clamp(0.05 * params.time_limit, 2.0, 10.0);
+  if (const char* v = std::getenv("MILP_REPAIR_GRACE")) grace = std::atof(v);
+  return std::max(params.time_limit, timer.elapsed() + grace);
+}
+
+// Whether kept (may be null) has a point, better than x (empty: none).
+bool better_kept(const MipProblem& p, const KeptPoint* kept, const std::vector<double>& x) {
+  return kept && !kept->x.empty() && (x.empty() || kept->objective < p.objective(x));
+}
+
 }  // namespace
 
 bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
-                      const Logger& log, MipResult* mr) {
+                      const Logger& log, MipResult* mr, const KeptPoint* kept) {
   if (!mr->has_solution) return true;
   const std::vector<double> reduced = mr->x;
   mr->x = pre.postsolve(mr->x);
-  double viol = p.max_violation(mr->x);
+  double viol = checked_violation(p, mr->x, kHoldsPostsolved);
+  std::vector<double> refused;  // MILP_HOLDS_EXACT=2: the first point below that only the exact miss refuses
+  if (refused_by_exact_alone(p, mr->x, viol)) refused = mr->x;
   const double scale = std::max(1.0, std::abs(mr->objective));
+  if (const int ae = accept_exact_level(); ae != 0 && !(p.max_violation(mr->x) <= 1e-6)) {
+    // MILP_ACCEPT_EXACT (T-0663): the search took its incumbent by the rows' exact miss, and so does postsolve: a
+    // point that misses p's rows by more than 1e-6 only in their double sums, and by at most 1e-6 (=1: and 4 ulp of
+    // the row's largest term) exactly, is kept as is. The repair and the polish below re-check the double sum, which
+    // an all-integer model leaves as it was: scaled near_parallel 6550002 #5953 (T-0662), the exact optimum off by
+    // 1.15e-4 in r1's double sum (terms of 8.6e13) and by 0 exactly, was dropped, and the re-solve without presolve
+    // ran out of time with no answer. Only where the double sums miss (p.max_violation, not viol): a check that puts
+    // the exact miss of a point whose sums are within 1e-6 in viol (MILP_HOLDS_EXACT, T-0660) refuses that point,
+    // and the refusal stands, also under =1's allowance.
+    if (const double ex = p.max_violation_exact(mr->x, ae == 1 ? 4.0 : 0.0); ex <= 1e-6) {
+      log.log(1, "Postsolved solution misses the original problem by %.3g in the rows' double sums and by %.3g "
+              "exactly: kept (MILP_ACCEPT_EXACT=%d)\n", p.max_violation(mr->x), ex, ae);
+      viol = ex;
+    }
+  }
   if (!(viol <= 1e-6)) {
     // First in the reduced problem: the integers fixed, the continuous columns re-solved at a tight tolerance.
     // The postsolved point then misses the original rows by correspondingly less, and the LP is the small
     // one (supportcase12 at its time limit: a point 7e-6 off, the repair LP over the original 166781 x 799616
     // model had 1 s left and failed, and the run ended without any solution although the search held one).
-    // The repair LP may run past the time limit by a twentieth of it (2-10 s; MILP_REPAIR_GRACE seconds):
-    // without the repair the run returns no solution at all.
+    // The repair LP may run past the time limit (repair_limit).
     std::vector<double> xr = reduced;
     const double t0 = timer.elapsed();
-    double grace = std::clamp(0.05 * params.time_limit, 2.0, 10.0);
-    if (const char* v = std::getenv("MILP_REPAIR_GRACE")) grace = std::atof(v);
-    if (polish_point(pre.reduced(), timer, std::max(params.time_limit, t0 + grace), xr, 1e-9)) {
+    if (polish_point(pre.reduced(), timer, repair_limit(params, timer), xr, 1e-9)) {
       std::vector<double> x2 = pre.postsolve(xr);
-      const double v2 = p.max_violation(x2);
+      const double v2 = checked_violation(p, x2, kHoldsPostsolved);
+      if (refused.empty() && refused_by_exact_alone(p, x2, v2)) refused = x2;
       if (v2 <= 1e-6 && (mr->status != Status::Optimal ||
                          (p.objective(x2) <= mr->objective + 1e-6 * scale &&
                           obj_margin_holds(p, params, mr->claimed, mr->objective - mr->bound, "postsolve-repair",
@@ -148,8 +229,9 @@ bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverPar
     // The polished point rounds the integers exactly, so its objective may differ from the
     // presolved one by round-off (n5-3: 8429 vs 8428.999991). Accept it within a relative 1e-6,
     // and at any objective when the search stopped at a limit (a feasible point beats none).
-    std::vector<double> fixed = mr->x;
-    const bool polished = polish_point(p, timer, params.time_limit, fixed);
+    std::vector<double> fixed = mr->x, fixed_refused;
+    const bool polished = polish_point(p, timer, params.time_limit, fixed, 1e-6, &fixed_refused);
+    if (refused.empty()) refused = std::move(fixed_refused);
     if (!polished || (mr->status == Status::Optimal &&
                       !(p.objective(fixed) <= mr->objective + 1e-6 * scale &&
                         obj_margin_holds(p, params, mr->claimed, mr->objective - mr->bound, "postsolve-polish",
@@ -161,6 +243,8 @@ bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverPar
       mr->x.clear();
       // A polished point holds p, only worse than the search's objective: the re-solve starts from it (T-0162).
       if (polished) mr->resolve_start = std::move(fixed);
+      if (!refused.empty() && better_kept(p, kept, refused)) refused = kept->x;
+      mr->fallback = std::move(refused);
       return false;
     }
     log.log(1, "Postsolved solution violated the original problem by %.3g; repaired by an LP over the continuous "
@@ -202,7 +286,8 @@ bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverPar
 }
 
 bool refused_point_holds(const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
-                         const Logger& log, const MipResult& mr) {
+                         const Logger& log, const MipResult& mr, std::vector<double>* fallback,
+                         const KeptPoint* kept) {
   if (mr.refused_x.empty()) return false;
   if (!mr.has_solution) {
     // No solution at all, though the reduced problem had points within its tolerance: the configuration p's
@@ -211,7 +296,18 @@ bool refused_point_holds(const MipProblem& p, const Presolver& pre, const Solver
     // another configuration). Not after a time or memory limit (the re-solve would have nothing left). After the
     // node limit the re-solve has nothing left either and is not run (solver.cpp, solve_without_presolve), but the
     // reduced problem's bound is not reported for p.
-    if (mr.status != Status::Infeasible && mr.status != Status::NumericalError && mr.status != Status::NodeLimit)
+    if (fallback && holds_exact_level() >= 2) {
+      const std::vector<double> x0 = pre.postsolve(mr.refused_x);
+      const double limit = repair_limit(params, timer);
+      for (const double tol : {1e-9, 1e-6}) {  // as refused_check
+        std::vector<double> x = x0;
+        if (polish_point(p, timer, limit, x, tol, fallback) || !fallback->empty()) break;
+      }
+      if (better_kept(p, kept, *fallback)) *fallback = kept->x;
+    }
+    // With a fallback also after those limits: the re-solve is not run, and the fallback is the answer.
+    if (mr.status != Status::Infeasible && mr.status != Status::NumericalError && mr.status != Status::NodeLimit &&
+        !(fallback && !fallback->empty()))
       return false;
     log.log(1, "WARNING: the presolved search found no solution and refused points integral only within the "
             "tolerance (best objective %.10g); re-solving without presolve\n", p.display_sense * mr.refused_objective);
@@ -255,7 +351,8 @@ bool int_slack_orig() {
 
 std::function<double(const std::vector<double>&)> refused_check(const MipProblem& p, const Presolver& pre,
                                                                 const Timer& timer, double time_limit,
-                                                                std::function<double(const std::vector<double>&)> outer) {
+                                                                std::function<double(const std::vector<double>&)> outer,
+                                                                KeptPoint* kept) {
   if (outer) {
     return [&pre, outer = std::move(outer)](const std::vector<double>& x) { return outer(pre.postsolve(x)); };
   }
@@ -264,7 +361,7 @@ std::function<double(const std::vector<double>&)> refused_check(const MipProblem
     std::map<std::vector<double>, double> answers;
   };
   auto cache = std::make_shared<Cache>();
-  return [&p, &pre, &timer, time_limit, cache](const std::vector<double>& x_reduced) {
+  return [&p, &pre, &timer, time_limit, cache, kept](const std::vector<double>& x_reduced) {
     std::vector<double> x0 = pre.postsolve(x_reduced);
     std::vector<double> key;
     for (Index j = 0; j < p.num_cols(); ++j) {
@@ -275,11 +372,20 @@ std::function<double(const std::vector<double>&)> refused_check(const MipProblem
       if (const auto it = cache->answers.find(key); it != cache->answers.end()) return it->second;
     }
     double ans = kInf;
+    std::vector<double> refused;  // MILP_HOLDS_EXACT=2: the point that only the exact miss refuses
     for (const double tol : {1e-9, 1e-6}) {
       std::vector<double> x = x0;
-      if (!polish_point(p, timer, time_limit, x, tol)) continue;
+      if (!polish_point(p, timer, time_limit, x, tol, kept && refused.empty() ? &refused : nullptr)) continue;
       ans = p.objective(x);
       break;
+    }
+    if (ans == kInf && !refused.empty()) {
+      const double obj = p.objective(refused);
+      std::lock_guard<std::mutex> lk(kept->mu);
+      if (obj < kept->objective || (obj == kept->objective && refused < kept->x)) {
+        kept->objective = obj;
+        kept->x = std::move(refused);
+      }
     }
     std::lock_guard<std::mutex> lk(cache->mu);
     if ((cache->answers.size() + 1) * (key.size() + 1) > (1u << 22)) cache->answers.clear();  // ~32 MB of keys
@@ -315,7 +421,7 @@ void round_postsolved(const MipProblem& p, const SolverParams& params, const Tim
     mr->bound = std::min(mr->bound, obj);
     return true;
   };
-  if (p.max_violation(y) <= 1e-6 && take(y)) return;
+  if (checked_violation(p, y, kHoldsRounded) <= 1e-6 && take(y)) return;
   for (const double tol : {1e-9, 1e-6}) {
     std::vector<double> z = y;
     if (polish_point(p, timer, time_limit, z, tol)) {
@@ -335,7 +441,7 @@ std::vector<double> start_of(const MipProblem& p, const Timer& timer, double tim
   for (Index j = 0; j < p.num_cols(); ++j) {
     if (p.is_int[j]) x[j] = std::round(x[j]);
   }
-  if (p.max_violation(x) <= 1e-6 || polish_point(p, timer, time_limit, x)) return x;
+  if (checked_violation(p, x, kHoldsStart) <= 1e-6 || polish_point(p, timer, time_limit, x)) return x;
   return {};
 }
 

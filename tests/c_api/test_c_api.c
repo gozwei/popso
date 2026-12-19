@@ -63,6 +63,7 @@ static void test_basics(void) {
 static void test_build_and_solve(void) {
   popso_model* m = build_small();
   double obj, bound, gap, t, x[3], lb, ub, c;
+  int open = -1;
   long long nodes;
   int vt;
   CHECK(popso_num_vars(m) == 3);
@@ -81,6 +82,7 @@ static void test_build_and_solve(void) {
 
   CHECK(popso_get_status(m) == POPSO_STATUS_NOT_SOLVED);
   CHECK(popso_get_objective(m, &obj) == POPSO_ERROR_NOT_SOLVED);
+  CHECK(popso_get_gap_open(m, &open) == POPSO_ERROR_NOT_SOLVED);
   CHECK(strlen(popso_last_error(m)) > 0);
 
   CHECK_OK(popso_solve(m));
@@ -93,6 +95,9 @@ static void test_build_and_solve(void) {
   CHECK_NEAR(bound, 13.0);
   CHECK_OK(popso_get_gap(m, &gap));
   CHECK(gap <= 1e-4);
+  CHECK_OK(popso_get_gap_open(m, &open));
+  CHECK(open == 0);
+  CHECK(popso_get_gap_open(m, NULL) == POPSO_ERROR_INVALID_ARGUMENT);
   CHECK_OK(popso_get_node_count(m, &nodes));
   CHECK(nodes >= 0);
   CHECK_OK(popso_get_solve_time(m, &t));

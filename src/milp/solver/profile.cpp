@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "milp/io/charconv_compat.hpp"
+#include "milp/solver/gap_check.hpp"
 
 namespace milp {
 
@@ -466,12 +467,8 @@ std::string profile_json(const Model& model, const SolverParams& params, const S
   js.boolean("has_solution", result.has_solution);
   js.num("objective", result.has_solution ? result.objective : kInf);
   js.num("bound", result.bound);
-  double gap = kInf;
-  if (result.has_solution && std::isfinite(result.bound)) {
-    const double diff = std::abs(result.objective - result.bound);
-    gap = diff == 0.0 ? 0.0 : diff / std::max(std::abs(result.objective), 1e-10);
-  }
-  js.num("gap", gap);
+  js.num("gap", relative_gap(result));
+  js.boolean("gap_open", result.gap_open);
   js.num("time", result.stats.time);
   js.integer("nodes", result.stats.nodes);
   js.integer("lp_iterations", result.stats.lp_iterations);

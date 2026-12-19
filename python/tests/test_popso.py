@@ -80,6 +80,7 @@ class TestModel(unittest.TestCase):
         self.assertAlmostEqual(r.objective, 13.0)
         self.assertAlmostEqual(r.bound, 13.0)
         self.assertLessEqual(r.gap, 1e-4)
+        self.assertIs(r.gap_open, False)
         self.assertAlmostEqual(r[x], 2.0)
         self.assertAlmostEqual(r["y"], 0.0)
         self.assertAlmostEqual(r[2], 1.0)
@@ -596,6 +597,18 @@ class TestDualsAndControl(unittest.TestCase):
             a, b = popso.read_mps(path), popso.read_mps(gz)
             self.assertEqual((a.num_vars, a.num_constrs), (b.num_vars, b.num_constrs))
             self.assertAlmostEqual(a.solve(threads=1).objective, b.solve(threads=1).objective)
+
+    def test_gap_open(self):
+        # T-0707: the final polish moves this model's objective by 0.0167 after the search has closed its gap. The
+        # flag is what the numbers returned say, whichever way the solve goes on this machine.
+        m = popso.read_mps(os.path.join(ROOT, "tests", "data", "regression", "t0162_tight_row683.mps"))
+        seen = {}
+        for gap in (1e-6, 1e-2):
+            r = m.solve(threads=1, deterministic=1, mip_gap=gap, time_limit=60)
+            self.assertEqual(r.status, "OPTIMAL")
+            self.assertEqual(r.gap_open, r.gap > gap)
+            seen[gap] = r.gap_open
+        self.assertFalse(seen[1e-2])
 
     def test_several_objectives(self):
         # max x + 2y + 3 (priority 2, may lose 0.5), then 2 (z - x) - (y - z) (priority 1, blended).

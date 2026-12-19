@@ -59,6 +59,7 @@ struct Registrar {
 struct Context {
   int checks = 0;
   int failures = 0;
+  const char* test = "-";  // the running test's name (tests/test_main.cpp)
 };
 
 inline Context& context() {

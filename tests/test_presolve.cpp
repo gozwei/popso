@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "exact_optimum.hpp"
+#include "fuzz_limit.hpp"
 #include "judge_process.hpp"
 #include "milp/core/heap_count.hpp"
 #include "milp/cuts/cut.hpp"
@@ -1238,26 +1240,37 @@ long long g_ftol_cases = 0, g_ftol_lps = 0, g_ftol_nodes = 0;  // MILP_FARKAS_TO
 // Two optimal objectives beyond the comparison tolerance still agree when the better point is not exactly
 // feasible (it uses the 1e-6 feasibility or integrality tolerance, e.g. a binary at 1e-7 opening a big-M row)
 // and gains at most 1e-4 relative: such a point does not prove that the other solve missed a solution.
-// An exactly feasible better point does, and stays a failure.
+// An exactly feasible better point does, and stays a failure. A larger gain is the tolerance's only where that is proven
+// (tolerance_worth: substitution 6720003 #1831, 1.044e-4 for a bound missed by 8.2e-7; T-0677).
+bool tolerance_worth(const Model& m, const SolveResult& better, const SolveResult& worse);  // defined below
+
+// Whether two objectives differ by no more than tolerance_level takes without that proof.
+bool within_1e4(const SolveResult& a, const SolveResult& b) {
+  return std::abs(a.objective - b.objective) <= 1e-4 * std::max(1.0, std::abs(a.objective));
+}
+
 bool tolerance_level(const Model& m, const SolveResult& a, const SolveResult& b) {
   if (!a.has_solution || !b.has_solution) return false;
-  if (std::abs(a.objective - b.objective) > 1e-4 * std::max(1.0, std::abs(a.objective))) return false;
   const bool a_better = (m.sense == ObjSense::Minimize) == (a.objective < b.objective);
-  return m.violation(a_better ? a.x : b.x).max() > 1e-9;
+  const SolveResult &better = a_better ? a : b, &worse = a_better ? b : a;
+  return within_1e4(a, b) ? m.violation(better.x).max() > 1e-9 : tolerance_worth(m, better, worse);
 }
 
 // The randomized cases whose presolve-alone arm ran, and those of them that ran the options as shipped
 // (fuzz_case_options; T-0441).
 long long g_alone_cases = 0, g_alone_shipped = 0;
 
-void print_shares(const char* name) {
-  std::printf("  %s options: %lld cases with presolve alone, %lld of them as shipped\n", name, g_alone_cases,
-              g_alone_shipped);
+// limits: with the counts of the cases at the time limit and of those that the answer check ended (fuzz_limit.hpp); a
+// scaled test has them in its own summary.
+void print_shares(const char* name, bool limits = true) {
+  const std::string limit = limits ? milp_test::fuzz_endings() : "";
+  std::printf("  %s options: %lld cases with presolve alone, %lld of them as shipped%s\n", name, g_alone_cases,
+              g_alone_shipped, limit.c_str());
   g_alone_cases = g_alone_shipped = 0;
 }
 
-void print_coverage(const char* name) {
-  print_shares(name);
+void print_coverage(const char* name, bool limits = true) {
+  print_shares(name, limits);
   std::printf("  %s reductions: %lld aggregations, %lld substitutions (%lld implied free by other rows), %lld parallel "
               "cols, %lld dominated, probing %lld fixed / %lld bounds / %lld equivs / %lld lifts, cliques %lld extended / "
               "%lld dominated / %lld fixed, %lld rows sparsified, %lld dual aggregations, %lld columns rescaled\n",
@@ -1340,6 +1353,7 @@ SolverParams fuzz_params() {
   params.mip_rel_gap = 0.0;
   params.mip_abs_gap = 1e-9;
   params.node_limit = 20000;  // random models may have unbounded integer domains
+  params.time_limit = milp_test::fuzz_time_limit();  // MILP_FUZZ_TIME_LIMIT: a root LP that does not end has no node
   params.presolve = false;
   return params;
 }
@@ -1521,6 +1535,34 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // mixed above; off is the retired default, tools/fuzz_compare.py's RETIRED).
   static const int dberr_env = [] { const char* v = std::getenv("MILP_DUALBD_ERR"); return v ? std::atoi(v) != 0 : -1; }();
   opt.dual_bound_err = dberr_env >= 0 ? dberr_env != 0 : ((it / 16) ^ (it / 512) ^ (it / 4096)) % 2 == 1;
+  // A dropped parallel equation merged at its exact side (T-0708, opt-in): MILP_PARALLEL_EQ=0 / 1 sets it in every
+  // case; else on where an odd number of bits 8, 64 and 512 are set (about half the cases, with either setting of
+  // parallel_cross, parallel_carry, side_exact, fix_side_exact and the steps mixed above).
+  static const int peq_env = [] { const char* v = std::getenv("MILP_PARALLEL_EQ"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.parallel_equation = peq_env >= 0 ? peq_env != 0 : ((it / 8) ^ (it / 64) ^ (it / 512)) % 2 == 1;
+  // A singleton row's continuous bound rounded outward (T-0705, opt-in): MILP_SINGLETON_OUT=0 / 1 sets it in every
+  // case; else on where an odd number of bits 16, 64 and 2048 are set (about half the cases, with either setting of
+  // singleton_carry, agg_round and the steps mixed above).
+  static const int sout_env = [] {
+    const char* v = std::getenv("MILP_SINGLETON_OUT");
+    return v ? std::atoi(v) != 0 : -1;
+  }();
+  opt.singleton_out = sout_env >= 0 ? sout_env != 0 : ((it / 16) ^ (it / 64) ^ (it / 2048)) % 2 == 1;
+  // The dominated-column step's quotients moved out by their rows' rounding (T-0703, opt-in): MILP_DOM_CARRY=0 / 1
+  // sets it in every case; else on where an odd number of bits 4, 256 and 1024 are set (about half the cases, with
+  // either setting of agg_pivot, parallel_cross, side_exact, dual_bound_err and the steps mixed above).
+  static const int domcarry_env = [] { const char* v = std::getenv("MILP_DOM_CARRY"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.dominated_carry = domcarry_env >= 0 ? domcarry_env != 0 : ((it / 4) ^ (it / 256) ^ (it / 1024)) % 2 == 1;
+  // A forcing row's slack without the rounding of its activity and side (T-0706, opt-in): MILP_FORCING_EXACT=0 / 1
+  // sets it in every case; else on where an odd number of bits 4, 64 and 1024 are set (about half the cases, with
+  // either setting of forcing_locks, side_record, dual_bound_err and the steps mixed above).
+  static const int fexact_env = [] { const char* v = std::getenv("MILP_FORCING_EXACT"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.forcing_exact = fexact_env >= 0 ? fexact_env != 0 : ((it / 4) ^ (it / 64) ^ (it / 1024)) % 2 == 1;
+  // A row missed beyond the absolute tolerance is infeasible (T-0726, opt-in): MILP_ROW_INFEAS_ABS=0 / 1 sets it in
+  // every case; else on where an odd number of bits 8, 128 and 2048 are set (about half the cases, with either setting
+  // of forcing_exact, forcing_locks, redundant_abs and the steps mixed above).
+  static const int rinf_env = [] { const char* v = std::getenv("MILP_ROW_INFEAS_ABS"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.row_infeas_abs = rinf_env >= 0 ? rinf_env != 0 : ((it / 8) ^ (it / 128) ^ (it / 2048)) % 2 == 1;
   return opt;
 }
 
@@ -1550,6 +1592,7 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_PROBE_CARRY_ROUND", [](PresolveOptions& o) { o.probe_carry_round = false; }},
     {"MILP_DUALBD_ROWEPS", [](PresolveOptions& o) { o.dual_bound_row_eps = false; }},
     {"MILP_DUALBD_ERR", [](PresolveOptions& o) { o.dual_bound_err = false; }},
+    {"MILP_DOM_CARRY", [](PresolveOptions& o) { o.dominated_carry = true; }},
     {"MILP_REDUNDANT_ABS", [](PresolveOptions& o) { o.redundant_abs = true; }},
     {"MILP_IMPLIED_ABS", [](PresolveOptions& o) { o.implied_abs = true; }},
     {"MILP_AGG_PIVOT", [](PresolveOptions& o) { o.agg_pivot = false; }},
@@ -1560,12 +1603,14 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_SPARSIFY_TOL", [](PresolveOptions& o) { o.sparsify_tol = false; }},
     {"MILP_SPARSIFY_PARALLEL", [](PresolveOptions& o) { o.sparsify_parallel = false; }},
     {"MILP_SINGLETON_CARRY", [](PresolveOptions& o) { o.singleton_carry = false; }},
+    {"MILP_SINGLETON_OUT", [](PresolveOptions& o) { o.singleton_out = true; }},
     {"MILP_SUBST_DROP_CAP", [](PresolveOptions& o) { o.subst_drop_cap = false; }},
     {"MILP_PRESOLVE_CARRY_GAIN", [](PresolveOptions& o) { o.carry_gain = false; }},
     {"MILP_PARALLEL_CROSS", [](PresolveOptions& o) { o.parallel_cross = true; }},
     {"MILP_GROUP_TOL", [](PresolveOptions& o) { o.group_tol = false; }},
     {"MILP_SIDE_EXACT", [](PresolveOptions& o) { o.side_exact = true; }},
     {"MILP_PARALLEL_CARRY", [](PresolveOptions& o) { o.parallel_carry = false; }},
+    {"MILP_PARALLEL_EQ", [](PresolveOptions& o) { o.parallel_equation = true; }},
     {"MILP_FIX_SIDE_EXACT", [](PresolveOptions& o) { o.fix_side_exact = false; }},
     {"MILP_PROP_SIDE_CARRY", [](PresolveOptions& o) { o.prop_side_carry = true; }},
     {"MILP_SIDE_RECORD", [](PresolveOptions& o) { o.side_record = 0; }},
@@ -1574,6 +1619,8 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 0; }},
     {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 1; }},
     {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 2; }},
+    {"MILP_FORCING_EXACT", [](PresolveOptions& o) { o.forcing_exact = true; }},
+    {"MILP_ROW_INFEAS_ABS", [](PresolveOptions& o) { o.row_infeas_abs = true; }},
 };
 constexpr int kNumSingleSwitches = static_cast<int>(std::size(kSingleSwitches));
 
@@ -1640,6 +1687,7 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_PROBE_CARRY_ROUND", probe_carry_round),
     POPSO_NAMED_FIELD("MILP_DUALBD_ROWEPS", dual_bound_row_eps),
     POPSO_NAMED_FIELD("MILP_DUALBD_ERR", dual_bound_err),
+    POPSO_NAMED_FIELD("MILP_DOM_CARRY", dominated_carry),
     POPSO_NAMED_FIELD("MILP_REDUNDANT_ABS", redundant_abs),
     POPSO_NAMED_FIELD("MILP_IMPLIED_ABS", implied_abs),
     POPSO_NAMED_FIELD("agg_pivot", agg_pivot),
@@ -1651,15 +1699,19 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_SPARSIFY_TOL", sparsify_tol),
     POPSO_NAMED_FIELD("MILP_SPARSIFY_PARALLEL", sparsify_parallel),
     POPSO_NAMED_FIELD("MILP_SINGLETON_CARRY", singleton_carry),
+    POPSO_NAMED_FIELD("MILP_SINGLETON_OUT", singleton_out),
     POPSO_NAMED_FIELD("MILP_SUBST_DROP_CAP", subst_drop_cap),
     POPSO_NAMED_FIELD("MILP_PRESOLVE_CARRY_GAIN", carry_gain),
     POPSO_NAMED_FIELD("MILP_PARALLEL_CROSS", parallel_cross),
     POPSO_NAMED_FIELD("MILP_GROUP_TOL", group_tol),
     POPSO_NAMED_FIELD("MILP_SIDE_EXACT", side_exact),
     POPSO_NAMED_FIELD("MILP_PARALLEL_CARRY", parallel_carry),
+    POPSO_NAMED_FIELD("MILP_PARALLEL_EQ", parallel_equation),
     POPSO_NAMED_FIELD("MILP_FIX_SIDE_EXACT", fix_side_exact),
     POPSO_NAMED_FIELD("MILP_IMPLINT_ROWDIST", implied_int_row_dist),
     POPSO_NAMED_FIELD("MILP_FORCING_LOCKS", forcing_locks),
+    POPSO_NAMED_FIELD("MILP_FORCING_EXACT", forcing_exact),
+    POPSO_NAMED_FIELD("MILP_ROW_INFEAS_ABS", row_infeas_abs),
     POPSO_NAMED_FIELD("MILP_SIDE_RECORD", side_record),
     POPSO_NAMED_FIELD("MILP_PROP_SIDE_CARRY", prop_side_carry),
     POPSO_NAMED_FIELD("MILP_SIDE_NEAREST", side_nearest),
@@ -1691,6 +1743,40 @@ void print_case_options(const char* name, int it, const PresolveOptions& opt, co
   }
   std::fprintf(stderr, "  %s%scase %d options: %s: %s\n", name ? name : "", name ? " " : "", it,
                fuzz_case_source(it, base).c_str(), s.empty() ? "(a field not named)" : s.c_str());
+}
+
+// The full pipeline of a fuzz case. MILP_FUZZ_TRACE=<s> (T-0673; not set: the solve alone): a line on stdout when it took
+// s seconds or more, ended NUMERIC, or re-solved beside a refused point (MILP_HOLDS_EXACT=2; RefusedResolveCounts):
+//   "  [scaled <name> ]case <it> pipeline trace: <status> <objective|-> <seconds> s[; beside refused: ...]"
+// The seconds are the clock's: the line says where time and points go, and is no verdict (fuzz_compare.py skips it).
+// The status in the line is the one the program gives (NUMERIC also by the answer check); the result's is the search's,
+// as fuzz_solve has it. judged: the case goes on to its verdict, so the answer check's ending is noted for it.
+SolveResult traced_pipeline(const std::string& who, int it, const Model& m, const SolverParams& params,
+                            bool judged = true) {
+  const char* v = std::getenv("MILP_FUZZ_TRACE");
+  if (!v || !*v) return milp_test::fuzz_solve(m, params, "full pipeline");
+  const RefusedResolveCounts c0 = refused_resolve_counts();
+  const Timer timer;
+  bool checked = false;
+  SolveResult r = milp_test::solve_unchecked(m, params, &checked);
+  const double s = timer.elapsed();
+  if (checked && judged) milp_test::FuzzCase::note_check(r, "full pipeline");
+  const Status shown = checked ? Status::NumericalError : r.status;
+  const RefusedResolveCounts c = refused_resolve_counts();
+  const bool beside = c.resolves > c0.resolves;
+  if (s < std::atof(v) && shown != Status::NumericalError && !beside) return r;
+  char objective[32] = "-";
+  if (r.has_solution) std::snprintf(objective, sizeof objective, "%.12g", r.objective);
+  std::printf("  %s%scase %d pipeline trace: %s %s %.3f s", who.c_str(), who.empty() ? "" : " ", it, to_string(shown),
+              objective, s);
+  if (beside) {
+    std::printf("; beside refused: %lld (optimum %lld, misses %lld, verdict %lld, bound %lld, limit %lld, numeric %lld), "
+                "returned %lld", c.resolves - c0.resolves, c.optimal - c0.optimal, c.optimal_misses - c0.optimal_misses,
+                c.verdict - c0.verdict, c.bound - c0.bound, c.limit - c0.limit, c.numeric - c0.numeric,
+                c.returned - c0.returned);
+  }
+  std::printf("\n");
+  return r;
 }
 
 // Presolve with opt, the reduced model solved with params, and the point postsolved (without the solver's safety
@@ -1760,7 +1846,7 @@ SolveResult presolved_solve(const Model& m, const PresolveOptions& opt, const So
       if (b.has_solution) b.x = pre.postsolve(mr.x);
     }
   } else {
-    b = solve(to_model(pre.reduced()), params);
+    b = milp_test::fuzz_solve(to_model(pre.reduced()), params, "presolve");
     if (b.has_solution) b.x = pre.postsolve(b.x);
   }
   if (b.has_solution) b.objective = m.objective_value(b.x);
@@ -1805,25 +1891,37 @@ struct FarkasTolCase {
 const char* answer(const SolveResult& r, char* buf, size_t n);
 
 // A standard case's full pipeline (c) that does not agree with the solve without presolve (a), on stderr: a wrong
-// answer of the program as users run it, which tools/fuzz_compare.py lists (T-0464), or no verdict (NUMERIC or the
-// node limit: a failure of the test all the same).
+// answer of the program as users run it, which tools/fuzz_compare.py lists (T-0464), or no verdict (NUMERIC or at
+// a limit; printed only for a case that has failed, or at the node limit: a failure of the test all the same).
 void print_full_pipeline(int it, const SolveResult& a, const SolveResult& c) {
-  const bool none = c.status == Status::NodeLimit || c.status == Status::NumericalError;
+  const bool none =
+      c.status == Status::NodeLimit || c.status == Status::TimeLimit || c.status == Status::NumericalError;
   char aa[64], ca[64];
   std::fprintf(stderr, "  case %d: %s (full pipeline): full pipeline %s, no presolve %s\n", it,
                none ? "no verdict" : c.status == a.status ? "objective mismatch" : "status mismatch",
                answer(c, ca, sizeof ca), answer(a, aa, sizeof aa));
 }
 
+// A standard case whose answers differ by more than 1e-4, the better one excused by tolerance_worth: named, no failure.
+void print_tolerance_worth(int it, const char* arm, const SolveResult& a, const SolveResult& y) {
+  char aa[64], ya[64];
+  std::printf("  tolerance-level beyond 1e-4: case %d: %s %s, no presolve %s\n", it, arm, answer(y, ya, sizeof ya),
+              answer(a, aa, sizeof aa));
+}
+
+std::string fuzz_seed_text();
+
 Status compare_with_options(const Model& m, int it, const PresolveOptions& opt, bool random) {
+  const milp_test::FuzzCase limits("", fuzz_seed_text(), it);
   const NestedDeferMix nested_mix(it);
   FarkasTolCase ftol("presolve", it);
   SolverParams params = fuzz_params();
-  const SolveResult a = solve(m, params);
+  const SolveResult a = milp_test::fuzz_solve(m, params, "no presolve");
   ftol.arm("no presolve", a);
-  // A case skipped (LP trouble, not presolve, or the node limit) is named, for tools/fuzz_compare.py (T-0464).
+  // A case skipped (LP trouble, not presolve, or a limit) is named, for tools/fuzz_compare.py (T-0464).
   char aa[64];
-  if (a.status == Status::NodeLimit || a.status == Status::NumericalError) {
+  if (milp_test::FuzzCase::note(a, "no presolve") || a.status == Status::NodeLimit ||
+      a.status == Status::NumericalError) {
     std::printf("  case %d skipped: no presolve %s\n", it, to_string(a.status));
     g_numeric += a.status == Status::NumericalError;
     return Status::NodeLimit;
@@ -1831,7 +1929,8 @@ Status compare_with_options(const Model& m, int it, const PresolveOptions& opt, 
   if (random) count_shipped(opt);
   SolveResult b = presolved_solve(m, opt, params);
   ftol.arm("presolve", b);
-  if (b.status == Status::NodeLimit || b.status == Status::NumericalError) {
+  if (milp_test::FuzzCase::note(b, "presolve") || b.status == Status::NodeLimit ||
+      b.status == Status::NumericalError) {
     std::printf("  case %d skipped: presolve %s; no presolve %s\n", it, to_string(b.status), answer(a, aa, sizeof aa));
     g_numeric += b.status == Status::NumericalError;
     return Status::NodeLimit;
@@ -1854,8 +1953,9 @@ Status compare_with_options(const Model& m, int it, const PresolveOptions& opt, 
                  to_string(b.status));
     // Whether the program is wrong as well (the case has failed already).
     params.presolve = true;
-    const SolveResult c = solve(m, params);
+    const SolveResult c = milp_test::fuzz_solve(m, params, "full pipeline");
     ftol.arm("full pipeline", c);
+    milp_test::FuzzCase::note(c, "full pipeline");
     const bool same = compatible(a.status, c.status) &&
                       (a.status != Status::Optimal ||
                        std::abs(a.objective - c.objective) <= 2e-6 * std::max(1.0, std::abs(a.objective)) ||
@@ -1866,7 +1966,11 @@ Status compare_with_options(const Model& m, int it, const PresolveOptions& opt, 
   if (a.status == Status::Optimal) {
     REQUIRE(b.has_solution);
     const double tol = (near_obj ? 1e-4 : 2e-6) * std::max(1.0, std::abs(a.objective));  // see same_obj
-    if (!CHECK_NEAR(a.objective, b.objective, tol)) std::fprintf(stderr, "  case %d: objective mismatch\n", it);
+    const bool worth = near_obj && !within_1e4(a, b);  // tolerance-level beyond 1e-4: tolerance_worth
+    if (worth) print_tolerance_worth(it, "presolve", a, b);
+    if (!worth && !CHECK_NEAR(a.objective, b.objective, tol)) {
+      std::fprintf(stderr, "  case %d: objective mismatch\n", it);
+    }
     double v = scaled_violation(m, b.x);
     if (v > g_viol_tol && cut_row_lazy()) {
       // MILP_CUT_ROWTOL=128 (the default since T-0442): the search may return a point that uses the tolerance of the
@@ -1875,19 +1979,31 @@ Status compare_with_options(const Model& m, int it, const PresolveOptions& opt, 
       // presolve's own error, so it takes the point that the search finds without the tolerance.
       const milp_test::ScopedEnv exact_cuts("MILP_CUT_ROWTOL", "0");
       const SolveResult b0 = presolved_solve(m, opt, params);
+      if (milp_test::FuzzCase::note(b0, "presolve (MILP_CUT_ROWTOL=0)")) {
+        std::printf("  case %d skipped: presolve (MILP_CUT_ROWTOL=0) %s; no presolve %s\n", it, to_string(b0.status),
+                    answer(a, aa, sizeof aa));
+        return Status::NodeLimit;
+      }
       if (b0.status == Status::Optimal && b0.has_solution) v = scaled_violation(m, b0.x);
     }
     if (!CHECK(v <= g_viol_tol)) std::fprintf(stderr, "  case %d: violation %g (scaled)\n", it, v);
-    // The full pipeline (with its fallback) must agree as well.
+    // The full pipeline (with its fallback) must agree as well; an answer that the answer check keeps with NUMERIC
+    // counts as the answer it is (fuzz_solve, T-0670).
     params.presolve = true;
-    const SolveResult c = solve(m, params);
+    const SolveResult c = traced_pipeline("", it, m, params);
     ftol.arm("full pipeline", c);
+    if (milp_test::FuzzCase::note(c, "full pipeline")) {  // no verdict on it, and no failure (T-0667)
+      std::printf("  case %d skipped: full pipeline %s; no presolve %s\n", it, to_string(c.status),
+                  answer(a, aa, sizeof aa));
+      return Status::NodeLimit;
+    }
     const bool c_optimal = CHECK(c.status == Status::Optimal);
     // The answer itself: within the tolerance on the original model.
     const double vc = c_optimal && c.has_solution ? scaled_violation(m, c.x) : 0.0;
     if (!CHECK(vc <= g_viol_tol)) std::fprintf(stderr, "  case %d: full pipeline violation %g (scaled)\n", it, vc);
-    if (c_optimal && !near_obj && std::abs(a.objective - c.objective) > tol && tolerance_level(m, a, c)) {
-      ++g_tolerance;
+    if (c_optimal && std::abs(a.objective - c.objective) > tol && tolerance_level(m, a, c)) {
+      g_tolerance += !near_obj;
+      if (!within_1e4(a, c)) print_tolerance_worth(it, "full pipeline", a, c);
     } else if (!CHECK_NEAR(a.objective, c.objective, tol) || !c_optimal) {
       print_full_pipeline(it, a, c);
       if (dump) write_mps(m, std::string(dump) + "/case" + std::to_string(it) + ".mps");
@@ -1916,10 +2032,17 @@ int fuzz_iters(int def) {
   return env ? std::atoi(env) : def;
 }
 
+// The seed the running test took (fuzz_seed), for the line of a case at the time limit; "-" for a directed test.
+const char* g_seed_test = nullptr;
+unsigned g_seed = 0;
+
 unsigned fuzz_seed(unsigned def) {
   const char* env = std::getenv("MILP_FUZZ_SEED");
-  return env ? static_cast<unsigned>(std::atoi(env)) : def;
+  g_seed_test = milp_test::context().test;
+  return g_seed = env ? static_cast<unsigned>(std::atoi(env)) : def;
 }
+
+std::string fuzz_seed_text() { return g_seed_test == milp_test::context().test ? std::to_string(g_seed) : "-"; }
 
 // Random binary-heavy models with the structures probing and substitution target: set partitioning rows with
 // slack singletons, linking rows sum x_e = k y (continuous x_e), integer doubletons, knapsacks and big-M rows.
@@ -2357,6 +2480,347 @@ TEST(presolve_forcing_row_kept_for_a_move_above_the_least) {
   }
 }
 
+TEST(presolve_forcing_row_slack_under_its_rounding) {
+  // T-0706 (PresolveOptions::forcing_exact, MILP_FORCING_EXACT; T-0693's family chain, seed 7): at a side of 7e8 to
+  // 9e9 half an ulp is 6e-8 to 1e-6, all of a column's term. The row's extreme activity came out at the side, the row
+  // forced that column to its bound with slack 0, and: 0 (981) min u with v <= u: 1 for 0; 1 (911) infeasible for 0;
+  // 2 (1742) v <= b forced b, worth 7: -5901367.417 for -5901374.4169. Each has its exact slack above the forcing
+  // step's limit: the switch keeps the row. 3 is 1742 as generated: x's bound 4626677542.875 / 1.53125 is stored
+  // 2.2e-7 low and the slack at it is negative, so only the half ulp of the derived bound shows the 2.6e-7 there are
+  // (-2950647.208 for -2950687.208).
+  const double tiny = std::ldexp(1.0, -24);
+  const double exact[] = {0.0, 0.0, -5901374.4169323975, -2950687.2084661988};
+  for (int variant = 0; variant < 4; ++variant) {
+    ModelBuilder b;
+    if (variant == 0) {
+      const Index u = b.add_col("X0", 1.0, 0.0, 1.0);
+      const Index v = b.add_col("X1", 0.0, 0.0, kInf);
+      const Index x = b.add_col("X2", 0.0, 0.0, kInf);
+      const Index r0 = b.add_row("R0", -763592954.625, kInf);
+      b.add_coef(r0, x, -6.65625);
+      const Index r1 = b.add_row("R1", 0.0, kInf);
+      b.add_coef(r1, u, 1.0);
+      b.add_coef(r1, v, -1.0);
+      const Index r2 = b.add_row("R2", 763592954.625, 763592954.625);
+      b.add_coef(r2, v, tiny);
+      b.add_coef(r2, x, 6.65625);
+    } else if (variant == 1) {
+      const Index u = b.add_col("X0", 0.0, 0.0, 1.0);
+      const Index w = b.add_col("X1", 0.0, 0.0, 1.0);
+      const Index x = b.add_col("X2", 0.0, 0.0, kInf);
+      const Index v = b.add_col("X3", 0.0, 0.0, kInf);
+      const Index r0 = b.add_row("R0", 247.0, 247.0);
+      b.add_coef(r0, w, 1.0);
+      b.add_coef(r0, v, 13.0);
+      const Index r1 = b.add_row("R1", -kInf, 22047616.91796875);
+      b.add_coef(r1, x, 0.05859375);
+      const Index r2 = b.add_row("R2", -kInf, 0.0);
+      b.add_coef(r2, u, -0.5);
+      b.add_coef(r2, w, 1.0);
+      const Index r3 = b.add_row("R3", 705523741.3749909, 705523741.3749909);
+      b.add_coef(r3, x, 1.875);
+      b.add_coef(r3, v, -8.0 * tiny);
+    } else if (variant == 3) {
+      const Index x = b.add_col("X0", -0.0009765625, 3021503669.0, 3021503733.0);
+      const Index y = b.add_col("X1", 7.0, 0.0, 1.0, VarType::Binary);
+      const Index w = b.add_col("X2", 0.0, -64.0, 64.0);
+      const Index v = b.add_col("X3", 0.0, -16.0, 16.0);
+      const Index z4 = b.add_col("X4", 2.0, 0.0, 1.0, VarType::Binary);
+      const Index z5 = b.add_col("X5", 31.0, 0.0, 1.0, VarType::Binary);
+      const Index z6 = b.add_col("X6", 4.0, 0.0, 1.0, VarType::Binary);
+      const Index r0 = b.add_row("R0", -kInf, 0.0);
+      b.add_coef(r0, v, 2.5);
+      b.add_coef(r0, z5, -2.5);
+      b.add_coef(r0, z6, 3.0);
+      const Index r1 = b.add_row("R1", -kInf, 0.0);
+      b.add_coef(r1, y, -20.0);
+      b.add_coef(r1, v, 0.15625);
+      const Index r2 = b.add_row("R2", -kInf, 4626677542.875);
+      b.add_coef(r2, x, 1.53125);
+      const Index r3 = b.add_row("R3", -kInf, 0.0);
+      b.add_coef(r3, w, -832.0 * tiny);
+      b.add_coef(r3, z4, -0.00634765625);
+      const Index r4 = b.add_row("R4", 0.0, 0.0);
+      b.add_coef(r4, w, -0.001953125);
+      b.add_coef(r4, v, -0.625);
+      const Index r5 = b.add_row("R5", -9253355085.75, -9253355085.75);
+      b.add_coef(r5, x, -3.0625);
+      b.add_coef(r5, v, -22.0 * tiny);
+    } else {
+      const Index x = b.add_col("X0", -0.001953125, 0.0, kInf);
+      const Index y = b.add_col("X1", 7.0, 0.0, 1.0, VarType::Binary);
+      const Index v = b.add_col("X2", 0.0, 0.0, kInf);
+      const Index r0 = b.add_row("R0", -kInf, 0.0);
+      b.add_coef(r0, y, -1.0);
+      b.add_coef(r0, v, 1.0);
+      const Index r1 = b.add_row("R1", -kInf, 4626677542.875);
+      b.add_coef(r1, x, 1.53125);
+      const Index r2 = b.add_row("R2", -9253355085.75, -9253355085.75);
+      b.add_coef(r2, x, -3.0625);
+      b.add_coef(r2, v, -16.0 * tiny);
+    }
+    const Model m = b.build();
+    const double tol = 1e-6 * std::max(1.0, std::abs(exact[variant]));
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    for (const bool on : {false, true}) {
+      PresolveOptions po;
+      po.forcing_exact = on;
+      Presolver pre;
+      pre.run(p, po, kQuiet);
+      if (!CHECK((pre.stats().forcing_exact_kept > 0) == on)) std::fprintf(stderr, "  variant %d, switch %d\n", variant, on);
+      CHECK(pre.stats().forcing_exact_moved == 0);
+      if (!on) continue;  // the faults above
+      const SolveResult s = presolved_solve(m, po, fuzz_params());
+      if (CHECK(s.status == Status::Optimal && s.has_solution)) {
+        if (!CHECK(std::abs(s.objective - exact[variant]) <= tol)) {
+          std::fprintf(stderr, "  variant %d: %.12g\n", variant, s.objective);
+        }
+      }
+    }
+    // The full pipeline, the switch from the environment: one thread and four, default and deterministic.
+    const milp_test::ScopedEnv env("MILP_FORCING_EXACT", "1");
+    for (const int threads : {1, 4}) {
+      for (const bool deterministic : {false, true}) {
+        SolverParams params = fuzz_params();
+        params.presolve = true;
+        params.threads = threads;
+        params.deterministic = deterministic;
+        const long long decided = Presolver::forcing_exact_total();
+        const SolveResult r = solve(m, params);
+        CHECK(Presolver::forcing_exact_total() > decided);
+        if (CHECK(r.status == Status::Optimal && r.has_solution) &&
+            !CHECK(std::abs(r.objective - exact[variant]) <= tol)) {
+          std::fprintf(stderr, "  variant %d, %d threads, deterministic %d: full pipeline %.12g\n", variant, threads,
+                       deterministic, r.objective);
+        }
+      }
+    }
+  }
+  CHECK(!PresolveOptions{}.forcing_exact);  // off until measured
+  const milp_test::ScopedEnv unset("MILP_FORCING_EXACT", nullptr);
+  CHECK(!PresolveOptions::from_env().forcing_exact);
+}
+
+TEST(presolve_forcing_row_of_ordinary_size_stays_forced) {
+  // T-0706 (forcing_exact): a slack that is only the sums' rounding is far below the step's limit. Rows whose decimal
+  // coefficients add up to the side within an ulp are forced with the switch as without it, to the same values to the
+  // bit, and nothing is counted. The exact slack is the larger one in all three: 0.3 + 0.2 + 0.1 and 0.6 is 0 in
+  // doubles, 2.8e-17 exactly, which x2 (the row its only one, the largest price) does not take.
+  struct Row {
+    double c[3], side;
+  };
+  for (int variant = 0; variant < 6; ++variant) {
+    const bool least = variant % 2 == 1;
+    const Row rows[] = {{{0.3, 0.2, 0.1}, 0.6}, {{0.3, 0.6, 0.1}, 1.0}, {{0.4, 1000000.7, 0.2}, 1000001.3}};
+    const double* c = rows[variant / 2].c;
+    const double side = rows[variant / 2].side;
+    ModelBuilder b;
+    Index x[3];
+    const Index r = least ? b.add_row("r", -kInf, -side) : b.add_row("r", side, kInf);
+    const Index s = b.add_row("s", -kInf, 2.5);  // x0 + x1 + z
+    const Index z = b.add_col("z", -1.0, 0.0, 10.0);
+    b.add_coef(s, z, 1.0);
+    for (int k = 0; k < 3; ++k) {
+      x[k] = b.add_col("x" + std::to_string(k), 100.0, 0.0, 1.0);
+      b.add_coef(r, x[k], least ? -c[k] : c[k]);
+      if (k != 2) b.add_coef(s, x[k], 1.0);
+    }
+    const Model m = b.build();
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    std::vector<double> at[2];
+    for (const bool on : {false, true}) {
+      PresolveOptions po = only(true, false, false, false, false);
+      po.forcing_exact = on;
+      Presolver pre;
+      pre.run(p, po, kQuiet);
+      CHECK(pre.stats().forcing_exact_kept == 0 && pre.stats().forcing_exact_moved == 0);
+      for (const Index j : x) CHECK(reduced_index(pre, j) < 0);
+      const SolveResult a = presolved_solve(m, po, fuzz_params());
+      if (!CHECK(a.status == Status::Optimal && a.has_solution)) continue;
+      at[on] = a.x;
+      CHECK_NEAR(a.objective, 299.5, 1e-6);
+    }
+    if (!CHECK(at[0] == at[1])) std::fprintf(stderr, "  variant %d\n", variant);
+  }
+}
+
+TEST(presolve_forcing_row_prices_the_slack_under_its_rounding) {
+  // T-0706 with T-0139's rule: x + y >= 763592954.625 with x <= 763592954.625 and y <= 2^-24. The greatest activity is
+  // the side plus 2^-24, half an ulp of it: slack 0 in doubles, and y (cost 1e4) was fixed at 2^-24, 5.96e-4 of the
+  // objective. The slack is below the step's limit, so the row is forced with the switch too, but y takes it: y = 0.
+  ModelBuilder b;
+  const double side = 763592954.625, tiny = std::ldexp(1.0, -24);
+  const Index x = b.add_col("x", std::ldexp(1.0, -30), 0.0, side);
+  const Index y = b.add_col("y", 1e4, 0.0, tiny);
+  const Index r = b.add_row("r", side, kInf);
+  b.add_coef(r, x, 1.0);
+  b.add_coef(r, y, 1.0);
+  const Model m = b.build();
+  MipProblem p;
+  REQUIRE(MipProblem::from_model(m, &p));
+  for (const bool on : {false, true}) {
+    PresolveOptions po = only(true, false, false, false, false);
+    po.forcing_exact = on;
+    Presolver pre;
+    pre.run(p, po, kQuiet);
+    CHECK(pre.stats().forcing_exact_moved == (on ? 1 : 0));
+    CHECK(pre.stats().forcing_exact_kept == 0);
+    const SolveResult s = presolved_solve(m, po, fuzz_params());
+    if (!CHECK(s.status == Status::Optimal && s.has_solution)) continue;
+    if (on) {
+      CHECK(s.x[x] == side && s.x[y] == 0.0);
+      CHECK_NEAR(s.objective, std::ldexp(side, -30), 1e-9);
+    }
+  }
+}
+
+TEST(presolve_row_missed_beyond_the_tolerance_is_infeasible) {
+  // T-0726 (PresolveOptions::row_infeas_abs, MILP_ROW_INFEAS_ABS): propagation's infeasibility test allows 1e-6 of the
+  // side, 6.3 at a side of 6.3e6. A row missed by 5 went through, read as forcing and was removed; presolve alone then
+  // left a problem with a ray, or said "unbounded or infeasible", for an infeasible model. 0 is T-0683's reduced model
+  // (forced.mps), 1 to 4 continuous rows, either side, with misses from 6e-6 up: a point may miss 3 x + w >= side by
+  // 1e-6, and x and w their bounds, 5e-6 in all. With the switch presolve proves it from the model and says infeasible.
+  const double miss[] = {5.0, 5.0, 0.01, 6e-6, 6e-6};
+  for (int variant = 0; variant < 5; ++variant) {
+    const double f = variant % 2 == 0 ? 1.0 : -1.0;
+    ModelBuilder b;
+    const Index y = b.add_col("y", -1.0, 0.0, kInf);
+    const Index z = b.add_col("z", variant == 0 ? -1.0 : 0.5, 0.0, kInf);
+    const Index r1 = b.add_row("r1", -kInf, 5.0);
+    b.add_coef(r1, y, 1.0);
+    b.add_coef(r1, z, -1.0);
+    if (variant == 0) {
+      const Index x = b.add_col("x4", -5.0, 2088804.0, 2088807.0, VarType::Integer);
+      const Index w = b.add_col("x8", 1.0, 0.0, 1.0, VarType::Binary);
+      const Index r3 = b.add_row("r3", -6266416.0, -6266414.0);
+      b.add_coef(r3, x, -3.0);
+      b.add_coef(r3, w, -1.0);
+      const Index r10 = b.add_row("r10", -6266421.0, -6266421.0);
+      b.add_coef(r10, x, -3.0);
+    } else {  // 3 x + w is at most 6266422
+      const Index x = b.add_col("x", 0.0, 2088804.0, 2088807.0);
+      const Index w = b.add_col("w", 0.0, 0.0, 1.0);
+      const double side = 6266422.0 + miss[variant];
+      const Index r = f > 0 ? b.add_row("r", side, kInf) : b.add_row("r", -kInf, -side);
+      b.add_coef(r, x, 3.0 * f);
+      b.add_coef(r, w, f);
+    }
+    const Model m = b.build();
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    for (const bool on : {false, true}) {
+      PresolveOptions po;
+      po.row_infeas_abs = on;
+      Presolver pre;
+      const PresolveStatus ps = pre.run(p, po, kQuiet);
+      if (!CHECK((ps == PresolveStatus::Infeasible) == on)) std::fprintf(stderr, "  variant %d, switch %d\n", variant, on);
+      CHECK(pre.stats().row_infeas_abs == (on ? 1 : 0));
+      CHECK(pre.stats().row_infeas_open == 0);
+    }
+    // The full pipeline, off and on: infeasible in both (the check of the postsolved point sees the miss when off).
+    for (const char* on : {"0", "1"}) {
+      const milp_test::ScopedEnv env("MILP_ROW_INFEAS_ABS", on);
+      for (const int threads : {1, 4}) {
+        for (const bool deterministic : {false, true}) {
+          SolverParams params = fuzz_params();
+          params.presolve = true;
+          params.threads = threads;
+          params.deterministic = deterministic;
+          const long long counted = Presolver::row_infeas_abs_total();
+          const SolveResult r = solve(m, params);
+          if (!CHECK(r.status == Status::Infeasible && !r.has_solution)) {
+            std::fprintf(stderr, "  variant %d, switch %s, %d threads, deterministic %d: %s\n", variant, on, threads,
+                         deterministic, to_string(r.status));
+          }
+          CHECK((Presolver::row_infeas_abs_total() > counted) == (on[0] == '1'));
+        }
+      }
+    }
+  }
+  CHECK(!PresolveOptions{}.row_infeas_abs);  // off until measured
+  const milp_test::ScopedEnv unset("MILP_ROW_INFEAS_ABS", nullptr);
+  CHECK(!PresolveOptions::from_env().row_infeas_abs);
+}
+
+TEST(presolve_row_missed_within_what_doubles_resolve_is_not_infeasible) {
+  // T-0726 (row_infeas_abs): what the row may be missed by: 1e-6, as much at each bound (3e-6 for x), 4 ulp of its
+  // largest term. 3 x + w >= side, each missed by less than that, the last one by 3 ulp of 6e10 (2.3e-5); all stay as
+  // they are without the switch.
+  const double ulp = std::ldexp(1.0, -17);
+  const double top[] = {7.0, 6266422.0, 6266422.0, 6266422.0, 60000000001.0}, miss[] = {9e-7, 9e-7, 4e-6, 0.0, 3.0 * ulp};
+  for (int variant = 0; variant < 5; ++variant) {
+    ModelBuilder b;
+    const double ux = (top[variant] - 1.0) / 3.0;
+    const Index x = b.add_col("x", 1.0, 0.0, ux);
+    const Index w = b.add_col("w", 1.0, 0.0, 1.0);
+    const Index r = b.add_row("r", top[variant] + miss[variant], kInf);
+    b.add_coef(r, x, 3.0);
+    b.add_coef(r, w, 1.0);
+    const Model m = b.build();
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    for (const bool on : {false, true}) {
+      PresolveOptions po;
+      po.row_infeas_abs = on;
+      Presolver pre;
+      const PresolveStatus ps = pre.run(p, po, kQuiet);
+      if (!CHECK(ps != PresolveStatus::Infeasible)) std::fprintf(stderr, "  variant %d, switch %d\n", variant, on);
+      CHECK(pre.stats().row_infeas_abs == 0);
+      const milp_test::ScopedEnv env("MILP_ROW_INFEAS_ABS", on ? "1" : "0");
+      SolverParams params = fuzz_params();
+      params.presolve = true;
+      const SolveResult r = solve(m, params);
+      // At 6e10 the LP itself ends NUMERIC, without presolve too.
+      const bool ok = variant < 4 ? r.status == Status::Optimal && r.has_solution : r.status != Status::Infeasible;
+      if (!CHECK(ok)) {
+        std::fprintf(stderr, "  variant %d, switch %d: full pipeline %s\n", variant, on, to_string(r.status));
+      }
+    }
+  }
+}
+
+TEST(presolve_row_missed_behind_a_derived_bound_is_not_infeasible) {
+  // T-0726 (row_infeas_abs): x <= 1e6 comes from a row with the coefficient 0.001 (0: 0.001 x <= 1000; 1: 0.001 x = y
+  // with the integer y <= 1000), so x = 1e6 + 1e-3 misses that row by 1e-6, and 3 x + w >= 3000001.002 with w <= 1,
+  // 0.002 beyond the bounds, not at all. Presolve knows that reach in 0 (a singleton row's margin) and not in 1, where
+  // a first version of the switch said infeasible for the OPTIMAL model. The proof from the given problem holds in
+  // neither: the row is counted as open, and the answer is the same as without the switch.
+  for (const int variant : {0, 1}) {
+    ModelBuilder b;
+    const Index x = b.add_col("x", variant == 0 ? 1.0 : 0.0, variant == 0 ? 0.0 : -kInf, kInf);
+    const Index w = b.add_col("w", 1.0, 0.0, 1.0);
+    const Index s = variant == 0 ? b.add_row("s", -kInf, 1000.0) : b.add_row("s", 0.0, 0.0);
+    b.add_coef(s, x, 0.001);
+    if (variant == 1) b.add_coef(s, b.add_col("y", 1.0, 0.0, 1000.0, VarType::Integer), -1.0);
+    const Index r = b.add_row("r", 3000001.002, kInf);
+    b.add_coef(r, x, 3.0);
+    b.add_coef(r, w, 1.0);
+    const Model m = b.build();
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    for (const bool on : {false, true}) {
+      PresolveOptions po;
+      po.row_infeas_abs = on;
+      Presolver pre;
+      const PresolveStatus ps = pre.run(p, po, kQuiet);
+      if (!CHECK(ps != PresolveStatus::Infeasible)) std::fprintf(stderr, "  variant %d, switch %d\n", variant, on);
+      CHECK(pre.stats().row_infeas_abs == 0);
+      CHECK(pre.stats().row_infeas_open == (on ? 1 : 0));
+      const milp_test::ScopedEnv env("MILP_ROW_INFEAS_ABS", on ? "1" : "0");
+      SolverParams params = fuzz_params();
+      params.presolve = true;
+      const SolveResult res = solve(m, params);
+      if (!CHECK(res.status == Status::Optimal && res.has_solution)) {
+        std::fprintf(stderr, "  variant %d, switch %d: full pipeline %s\n", variant, on, to_string(res.status));
+      } else {
+        CHECK_NEAR(res.objective, variant == 0 ? 1000001.0 : 1001.0, 2e-3);
+      }
+    }
+  }
+}
+
 TEST(presolve_forcing_row_slack_of_propagations_margin_is_not_kept) {
   // T-0431 (PresolveOptions::forcing_locks = 2, MILP_FORCING_LOCKS=2): r0, v + w <= 0.1, gives v the upper bound 0.1
   // and propagation's margin on it, and r1, v - u >= 0.1, forces v to it. The slack of r1 is that margin, 1e-12 and
@@ -2622,6 +3086,104 @@ TEST(postsolve_result_repairs_or_rejects_infeasible_points) {
   CHECK(!mr2.has_solution);
 }
 
+TEST(postsolve_result_keeps_point_refused_by_exact_miss) {
+  // T-0673 (MILP_HOLDS_EXACT=2). 94906267 x = y, all integers: at x = 94906267 the product is 2^53 + 261134297, odd, so
+  // its double is one off, and with y at that double the plain sum is 0 and the exact miss 1. The switch off takes the
+  // point; =1 refuses and drops it; =2 refuses it and hands it to the caller. A point that the plain sum refuses too
+  // (y 4 further) is no fallback.
+  const double a = 94906267.0;
+  const double y = a * a;
+  Builder b;
+  const Index cx = b.col(0.0, 0.0, 1e8, true);
+  const Index cy = b.col(-1.0, 0.0, 1e16, true);
+  b.row(0.0, 0.0, {{cx, a}, {cy, -1.0}});
+  const MipProblem p = b.build();
+  auto run = [&](const char* level, double at, const KeptPoint* kept = nullptr) {
+    milp_test::ScopedEnv env("MILP_HOLDS_EXACT", level);
+    Presolver pre;
+    REQUIRE(pre.run(p, only(false, false, false, false, false), kQuiet) == PresolveStatus::Reduced);
+    REQUIRE(pre.reduced().num_cols() == 2);
+    MipResult mr;
+    mr.status = Status::Optimal;
+    mr.has_solution = true;
+    mr.x = {a, at};
+    mr.objective = mr.bound = pre.reduced().objective(mr.x);
+    SolverParams params;
+    const Timer timer;
+    const bool ok = postsolve_result(p, pre, params, timer, kQuiet, &mr, kept);
+    CHECK(ok == mr.has_solution);
+    return mr;
+  };
+  REQUIRE(p.max_violation({a, y}) == 0.0);
+  REQUIRE(p.max_violation_exact({a, y}, 0.0) == 1.0);
+  CHECK(run("0", y).has_solution);
+  const MipResult one = run("1", y), two = run("2", y), far = run("2", y + 4.0);
+  CHECK(!one.has_solution);
+  CHECK(one.fallback.empty());
+  CHECK(!two.has_solution);
+  REQUIRE(two.fallback.size() == 2);
+  CHECK(two.fallback[0] == a);
+  CHECK(two.fallback[1] == y);
+  CHECK(!far.has_solution);
+  CHECK(far.fallback.empty());
+  // A better point kept from the search's checks takes its place, a worse one does not; alone it is no fallback here.
+  KeptPoint other;
+  other.x = {1.0, a};
+  other.objective = -2.0 * y;
+  CHECK(run("2", y, &other).fallback == other.x);
+  CHECK(run("2", y + 4.0, &other).fallback.empty());
+  other.objective = -a;
+  CHECK(run("2", y, &other).fallback == two.fallback);
+
+  // The same point refused inside the presolved search, which ends with no solution (refused_point_holds): after a limit
+  // the result is true, with the point, only with =2; after a verdict in every setting, with the point only with =2.
+  for (const char* level : {"0", "1", "2"}) {
+    milp_test::ScopedEnv env("MILP_HOLDS_EXACT", level);
+    const bool keeps = level[0] == '2';
+    Presolver pre;
+    REQUIRE(pre.run(p, only(false, false, false, false, false), kQuiet) == PresolveStatus::Reduced);
+    const SolverParams params;
+    const Timer timer;
+    for (const Status status : {Status::TimeLimit, Status::IterationLimit, Status::NodeLimit, Status::Infeasible}) {
+      MipResult mr;
+      mr.status = status;
+      mr.refused_x = {a, y};
+      mr.refused_objective = pre.reduced().objective(mr.refused_x);
+      std::vector<double> fallback;
+      const bool verdict = status == Status::NodeLimit || status == Status::Infeasible;
+      CHECK(refused_point_holds(p, pre, params, timer, kQuiet, mr, &fallback) == (verdict || keeps));
+      CHECK(fallback == (keeps ? mr.refused_x : std::vector<double>{}));
+      mr.refused_x[1] = y + 4.0;  // refused by the plain sum too
+      fallback.clear();
+      CHECK(refused_point_holds(p, pre, params, timer, kQuiet, mr, &fallback) == verdict);
+      CHECK(fallback.empty());
+    }
+    // The better of two such points that refused_check met is the fallback, whichever the search hands on (the one of
+    // least objective before its integers are rounded): x = a - 2 gives the next smaller y with the same miss.
+    const std::vector<double> best = {a, y}, worse = {a - 2.0, a * (a - 2.0)};
+    REQUIRE(p.max_violation(worse) == 0.0);
+    REQUIRE(p.max_violation_exact(worse, 0.0) == 1.0);
+    KeptPoint kept;
+    const auto check = refused_check(p, pre, timer, params.time_limit, {}, &kept);
+    for (const std::vector<double>& x : {worse, best, worse}) {
+      CHECK((check(x) == kInf) == (level[0] != '0'));
+    }
+    CHECK(check({a, y + 4.0}) == kInf);  // refused by the plain sum too: not kept
+    CHECK(kept.x == (keeps ? best : std::vector<double>{}));
+    MipResult mr;
+    mr.status = Status::NodeLimit;
+    mr.refused_x = worse;
+    mr.refused_objective = pre.reduced().objective(worse);
+    std::vector<double> fallback;
+    CHECK(refused_point_holds(p, pre, params, timer, kQuiet, mr, &fallback, &kept));
+    CHECK(fallback == (keeps ? best : std::vector<double>{}));
+    mr.refused_x[1] += 4.0;  // no point of its own
+    fallback.clear();
+    CHECK(refused_point_holds(p, pre, params, timer, kQuiet, mr, &fallback, &kept));
+    CHECK(fallback == (keeps ? best : std::vector<double>{}));
+  }
+}
+
 TEST(refused_point_holds_obj_margin_reads_postsolved_points) {
   // T-0333 (MILP_OBJ_MARGIN=1): refused_point_holds runs before postsolve_result, so the search's answer mr.x and its
   // refused point are points of the reduced problem (4 of p's 6 columns: substitution removes s1, s2). The margin's
@@ -2706,18 +3268,26 @@ TEST(presolve_random_implied_integer_models) {
   params.mip_rel_gap = 0.0;
   params.mip_abs_gap = 1e-9;
   params.node_limit = 20000;
+  params.time_limit = milp_test::fuzz_time_limit();
   for (int it = 0; it < iters; ++it) {
     const Model m = random_implint_model(rng);
+    const milp_test::FuzzCase limits("", fuzz_seed_text(), it);
     const Status st = compare_random(m, it);
     MipProblem p;
     REQUIRE(MipProblem::from_model(m, &p));
     for (char c : detect_implied_integers(p)) implied += c;
     if (st != Status::Optimal) continue;
     ++optimal;
-    const SolveResult a = solve(m, params);
+    const SolveResult a = milp_test::fuzz_solve(m, params, "implied integers");
     Model m3 = m;
     for (double& c : m3.obj) c /= 3.0;
-    const SolveResult ref = solve(m3, params);
+    const SolveResult ref = milp_test::fuzz_solve(m3, params, "reference");
+    const bool a_limit = milp_test::FuzzCase::note(a, "implied integers");
+    const bool ref_limit = milp_test::FuzzCase::note(ref, "reference");
+    if (a_limit || ref_limit) {
+      std::printf("  case %d skipped: %s TIME_LIMIT\n", it, a_limit ? "implied integers" : "reference");
+      continue;
+    }
     REQUIRE(a.status == Status::Optimal);
     if (ref.status != Status::Optimal) continue;  // node limit
     if (!CHECK_NEAR(a.objective, 3.0 * ref.objective, 1e-6 * std::max(1.0, std::abs(a.objective)))) {
@@ -2750,12 +3320,13 @@ void add_market_split(ModelBuilder& mb, Index t) {
 
 // Default settings give the optimum `opt`; with presolved_point, the presolved problem alone (no fallback) gives the
 // answer without presolve under the option mixes of compare_with_presolve, at a point within the scaled violation
-// tolerance.
+// tolerance. The status is the search's: a point that misses a row of huge terms in exact arithmetic ends NUMERIC by
+// the answer check (MILP_ANSWER_EXACT, on by default since T-0670).
 void check_same_answer(const Model& m, double opt, const char* name, bool presolved_point = true) {
   SolverParams params;
   params.verbosity = 0;
   params.threads = 1;
-  const SolveResult res = solve(m, params);
+  const SolveResult res = milp_test::solve_unchecked(m, params);
   CHECK(res.status == Status::Optimal);
   if (!CHECK_NEAR(res.objective, opt, 1e-6)) std::fprintf(stderr, "  %s\n", name);
   if (!presolved_point) return;
@@ -6724,7 +7295,13 @@ TEST(objective_cliques_solve_matches_enumeration) {
     params.mip_rel_gap = 0.0;
     params.mip_abs_gap = 1e-9;
     params.presolve = it % 4 < 2;
-    const SolveResult r = solve(to_model(p), params);
+    params.time_limit = milp_test::fuzz_time_limit();
+    const milp_test::FuzzCase limits("", fuzz_seed_text(), it);
+    const SolveResult r = milp_test::fuzz_solve(to_model(p), params, "objective cliques");
+    if (milp_test::FuzzCase::note(r, "objective cliques")) {
+      std::printf("  case %d skipped: objective cliques %s\n", it, to_string(r.status));
+      continue;
+    }
     if (pts.empty()) {
       ++infeasible;
       CHECK(r.status == Status::Infeasible || r.status == Status::InfeasibleOrUnbounded);
@@ -6743,7 +7320,8 @@ TEST(objective_cliques_solve_matches_enumeration) {
     ++optimal;
     if (!CHECK_NEAR(r.objective, zmin, 1e-6)) std::fprintf(stderr, "  case %d: objective %g, optimum %g\n", it, r.objective, zmin);
   }
-  std::printf("  objective cliques solves: %d optimal, %d infeasible\n", optimal, infeasible);
+  std::printf("  objective cliques solves: %d optimal, %d infeasible%s\n", optimal, infeasible,
+              milp_test::fuzz_endings().c_str());
   CHECK(optimal > iters / 2);
 }
 
@@ -6785,16 +7363,23 @@ TEST(objective_cliques_solve_matches_enumeration) {
 //     representation floor, sum_i |y_i| 2 eps sum_k |a_ik x_k|): a right answer computed in double may be worse than
 //     the exact point by that much.
 //   - The band check (t152_band): the LP at an answer's integer values with every row and every continuous column's
-//     bounds relaxed by 1e-6 (the bounds since T-0498). An answer better than its optimum by more than the slack and
-//     the floor, or whose LP is infeasible or whose rounded integers leave their bounds, or misses by more than 1e-6
-//     a row whose columns those integers fix (on its compensated sum: the solver's own LP may take that miss within
-//     its tolerances), needs more than the solver's
-//     tolerances: beyond the band. The LP's optimum counts only at its point moved inside its bounds and found exact
+//     bounds relaxed by 1e-6 (the bounds since T-0498). An answer whose own point, the integers rounded, is in that
+//     model on error-free sums and worth the claim is inside, with no LP (own_point_in_band, T-0676). Else an answer
+//     better than its optimum by more than the slack and the floor, and than a bound of the LP from its duals as well
+//     (band_bound: the optimum's point may be a repaired one, worse than the optimum; T-0674), or whose LP is
+//     infeasible or whose rounded integers leave their bounds, or misses by more than 1e-6 a row whose columns those
+//     integers fix (on its compensated sum: the solver's own LP may take that miss within its tolerances), needs more
+//     than the solver's tolerances: beyond the band. The LP's optimum counts only at its point moved inside its bounds and found exact
 //     in the relaxed LP (judge_point); else the answer is not shown inside, which fails a better B or C as beyond
 //     does but proves no solve without presolve wrong (main, lift_round 1430003 #10793: the LP's -63.18 only beyond
 //     its bounds and rows, -55.68 the exact optimum of the doubles at TOL 0, 1e-6 and 1e-5). R's answer beyond the
 //     scaled model's band is asked again in the reference, where it was solved: inside that band, it is
 //     tolerance-level (T-0502; T-0500's seven cases).
+//     Not decided (T-0678): an answer beyond the band only because its integers have no point in it, whose own point
+//     (integers rounded) misses rows by no more than the solver's test of it cannot see, 1e-6 and 4 ulps of the row's
+//     largest term (point_at_rounding). Its line ends "(not decided)"; it is counted apart, neither a failure nor
+//     tolerance-level nor a wrong solve without presolve (near_parallel 6720002 #11117: the claim is the band's
+//     optimum, at integers that miss an equation of terms of 2.6e12 by 4.5e-5).
 //   - y (B or C) agrees with x (A or R) when the statuses are compatible and, for optima, the objectives are within
 //     2e-6 relative (the standard fuzz's comparison) plus 1e-13 of the objective's magnitude |offset| + sum |c_j y_j|
 //     (a shift of 1e9 under a cost of 1e3 makes terms of 1e12 whose rounding moves the sum by 1e-4, whatever presolve
@@ -6852,9 +7437,12 @@ TEST(objective_cliques_solve_matches_enumeration) {
 // ..._ref.mps. MILP_FUZZ_ONLY=<it>: only that case is solved (with MILP_PRESOLVE_OFF=<step>, B and C leave the step
 // out). Every solve is deterministic (scaled_params, T-0128): one binary gives a case the same verdict in every run
 // and alone, so a change is compared with main by one run per arm, case by case (tools/fuzz_compare.py);
-// MILP_FUZZ_DEFAULT_MODE=1 solves in the default mode instead. A case skipped (a solve NUMERIC or at the node limit)
-// is named on stdout, else its full pipeline's answer, so that the comparison sees a case that a change makes the
-// solver give up (T-0464). The judge's solves run in a process of their own without the run's MILP_* switches
+// MILP_FUZZ_DEFAULT_MODE=1 solves in the default mode instead. MILP_FUZZ_TIME_LIMIT=<s>: the time limit of every
+// solve (300; 0: none), whose cases are named and counted apart (fuzz_limit.hpp, T-0667); the presolve run of B by
+// itself has none. A case skipped (a solve NUMERIC or at a limit) is named on stdout, else its full pipeline's
+// answer, so that the comparison sees a case that a change makes the solver give up (T-0464). An answer that the answer
+// check keeps with NUMERIC (MILP_ANSWER_EXACT) is judged as if it were OPTIMAL, and its case is named and counted apart
+// (fuzz_limit.hpp, T-0670). The judge's solves run in a process of their own without the run's MILP_* switches
 // (judge_process.hpp), so a switch under test does not change the judge; MILP_FUZZ_JUDGE_INPROC=1 has them here.
 
 namespace {
@@ -7509,8 +8097,9 @@ bool fuzz_default_mode() {
 // whose points reach the search whenever the helper finds them, and the search stops it when it ends: the answers
 // depended on the machine's load (tight_row, seed 1160001, twice on one machine: 54 and 47 failing cases, 11 in
 // both; T-0116). Deterministic mode takes the helper's points at fixed amounts of its work. No work limit: the
-// node limit (20000) bounds every search in both modes, and no solve had a time limit. The helper's budgets before
-// the root are cut (ScaledHelperBudget, below). fuzz_params() for the standard fuzz, which runs in the default
+// node limit (20000) bounds every search in both modes, and the time limit (MILP_FUZZ_TIME_LIMIT, 300 s; T-0667) is
+// there for a root that does not end: a case that reaches it is skipped, the one verdict that the clock decides.
+// The helper's budgets before the root are cut (ScaledHelperBudget, below). fuzz_params() for the standard fuzz, which runs in the default
 // ctest, keeps the default mode. MILP_FUZZ_DEFAULT_MODE=1 keeps the default mode: a wrong answer that only its
 // timing shows is still a wrong answer.
 SolverParams scaled_params() {
@@ -7518,6 +8107,15 @@ SolverParams scaled_params() {
   params.deterministic = !fuzz_default_mode();
   return params;
 }
+
+// An LP of the judge, in its own process. One at the time limit leaves the case without a verdict (judge_limit).
+SolveResult judge_lp(const Model& m, const SolverParams& params) {
+  const SolveResult r = milp_test::judge_solve(m, params);
+  milp_test::FuzzCase::note(r, "judge");
+  return r;
+}
+
+bool judge_limit() { return milp_test::FuzzCase::noted("judge"); }
 
 // Deterministic mode only, for the run of a scaled test: the helper's work before the search's first sync at the
 // root, which every solve waits for, cut to about what it does in the default mode before such a small model's
@@ -7626,7 +8224,7 @@ bool exact_objective(const Model& m, const SolveResult& r, double* obj, std::vec
     if (!is_integral_type(m.col_type[j])) continue;
     fixed.col_lb[j] = fixed.col_ub[j] = std::min(std::max(std::round(r.x[j]), m.col_lb[j]), m.col_ub[j]);
   }
-  const SolveResult l = milp_test::judge_solve(fixed, scaled_params());
+  const SolveResult l = judge_lp(fixed, scaled_params());
   if (exact_point(fixed, l)) return found(l);
   const double t = 2e-6;
   Model tight = fixed;
@@ -7640,7 +8238,7 @@ bool exact_objective(const Model& m, const SolveResult& r, double* obj, std::vec
     if (is_finite(tight.col_lb[j])) tight.col_lb[j] += t;
     if (is_finite(tight.col_ub[j])) tight.col_ub[j] -= t;
   }
-  const SolveResult lt = milp_test::judge_solve(tight, scaled_params());
+  const SolveResult lt = judge_lp(tight, scaled_params());
   if (!exact_point(fixed, lt)) return false;
   return found(lt);
 }
@@ -7948,10 +8546,10 @@ bool fixed_lp(const Model& m, const std::vector<double>& x, Model* fixed) {
 SolveResult solve_judge_lp(const Model& m, bool duals = false) {
   SolverParams params = scaled_params();
   params.duals = duals ? 1 : 0;
-  SolveResult r = milp_test::judge_solve(m, params);
+  SolveResult r = judge_lp(m, params);
   if (r.status != Status::NumericalError) return r;
   params.presolve = true;
-  return milp_test::judge_solve(m, params);
+  return judge_lp(m, params);
 }
 
 SolveResult solve_with_duals(const Model& m) { return solve_judge_lp(m, true); }
@@ -8068,6 +8666,144 @@ bool t152_certify(const Model& m, const std::vector<double>& x, Certificate* c) 
 
 bool infeasible_status(Status s) { return s == Status::Infeasible || s == Status::InfeasibleOrUnbounded; }
 
+// lp with the bounds that its rows, and an objective no worse than cutoff, imply for the columns without one, outward
+// by 1e-9 of the magnitudes that give them (the rounding here and in lp's moved sides is some 1e-16 of them). For
+// band_bound: the duals of an LP are exact to the solver's tolerance only, and a reduced cost of 1e-17 on an infinite
+// side would leave no bound (scaled slack 6760099 #733: a column of cost 97.8 that no row bounds above).
+Model with_implied_bounds(Model lp, double cutoff) {
+  if (is_finite(cutoff)) {  // the objective as a last row
+    const bool minimize = lp.sense == ObjSense::Minimize;
+    const double margin = 1e-9 * (std::abs(cutoff) + std::abs(lp.obj_offset));
+    const Index row = lp.num_rows();
+    lp.row_lb.push_back(minimize ? -kInf : cutoff - lp.obj_offset - margin);
+    lp.row_ub.push_back(minimize ? cutoff - lp.obj_offset + margin : kInf);
+    SparseMatrix a;
+    a.num_minor = row + 1;
+    for (Index j = 0; j < lp.num_cols(); ++j) {
+      std::vector<Index> index(lp.A.index.begin() + lp.A.begin(j), lp.A.index.begin() + lp.A.end(j));
+      std::vector<double> value(lp.A.value.begin() + lp.A.begin(j), lp.A.value.begin() + lp.A.end(j));
+      index.push_back(row);
+      value.push_back(lp.obj[j]);
+      a.append(index.data(), value.data(), static_cast<Index>(index.size()));
+    }
+    lp.A = std::move(a);
+  }
+  const size_t nr = static_cast<size_t>(lp.num_rows());
+  for (int pass = 0; pass < 5; ++pass) {
+    // Each row's smallest and largest activity: the finite terms' sum, the number of infinite ones, the magnitude.
+    const std::vector<double> zero(nr, 0.0);
+    std::vector<double> sum[2] = {zero, zero}, mag[2] = {zero, zero};
+    std::vector<int> inf[2] = {std::vector<int>(nr, 0), std::vector<int>(nr, 0)};
+    auto term = [&](Index j, double a, int up) { return a * ((a > 0.0) == (up == 1) ? lp.col_ub[j] : lp.col_lb[j]); };
+    for (Index j = 0; j < lp.num_cols(); ++j) {
+      for (Index p = lp.A.begin(j); p < lp.A.end(j); ++p) {
+        if (lp.A.value[p] == 0.0) continue;
+        const size_t i = static_cast<size_t>(lp.A.index[p]);
+        for (int up = 0; up < 2; ++up) {
+          const double t = term(j, lp.A.value[p], up);
+          if (is_finite(t)) sum[up][i] += t, mag[up][i] += std::abs(t);
+          else ++inf[up][i];
+        }
+      }
+    }
+    bool changed = false;
+    for (Index j = 0; j < lp.num_cols(); ++j) {
+      double lo = lp.col_lb[j], hi = lp.col_ub[j];
+      if (is_finite(lo) && is_finite(hi)) continue;
+      for (Index p = lp.A.begin(j); p < lp.A.end(j); ++p) {
+        const double a = lp.A.value[p];
+        if (a == 0.0) continue;
+        const Index i = lp.A.index[p];
+        const size_t k = static_cast<size_t>(i);
+        for (int up = 0; up < 2; ++up) {  // up: the row's upper side against the others' smallest activity
+          const double side = up ? lp.row_ub[i] : lp.row_lb[i], own = term(j, a, 1 - up);
+          const int others = 1 - up;  // sum[0]: the smallest activity
+          if (!is_finite(side) || inf[others][k] != (is_finite(own) ? 0 : 1)) continue;
+          const double rest = sum[others][k] - (is_finite(own) ? own : 0.0);
+          const double margin = 1e-9 * (std::abs(side) + mag[others][k]);
+          const double v = (side - rest + (up ? margin : -margin)) / a;
+          if ((a > 0.0) == (up == 1)) hi = std::min(hi, v);
+          else lo = std::max(lo, v);
+        }
+      }
+      if (!is_finite(lp.col_lb[j]) && is_finite(lo)) lp.col_lb[j] = lo, changed = true;
+      if (!is_finite(lp.col_ub[j]) && is_finite(hi)) lp.col_ub[j] = hi, changed = true;
+    }
+    if (!changed) break;
+  }
+  return lp;
+}
+
+// A bound that no point of the band's LP with an objective no worse than cutoff beats (T-0676), so that an answer
+// better than both the cutoff and the bound is better than every point of that LP: relaxed is m with its integer
+// columns fixed (and its sides moved), l its LP's answer with duals y. With d = c - A^T y, whatever y is, the objective at a point is
+// offset + sum_i y_i (Ax)_i + sum_j d_j x_j, so it is no better than with every activity and column at the side its
+// multiplier prefers. The sides are m's with tol added exactly (relaxed's are rounded), and d and the sum are
+// error-free. A multiplier that prefers an infinite row side counts as 0; a column's that does takes the bound the rows
+// and the cutoff imply (with_implied_bounds), and without one leaves no bound.
+// -kInf (maximization: kInf): none, or no duals.
+// tol: how far the sides are moved (0: no band, the bound of m itself at those integers; tolerance_worth).
+double band_bound(const Model& m, const Model& relaxed, const SolveResult& l, bool move_bounds, double cutoff,
+                  double tol = 1e-6) {
+  using milp_test::ExactSum;
+  const bool minimize = m.sense == ObjSense::Minimize;
+  const double none = minimize ? -kInf : kInf;
+  if (!l.has_duals) return none;
+  ExactSum total;
+  total.add(m.obj_offset);
+  std::vector<double> y = l.row_dual;
+  for (Index i = 0; i < m.num_rows(); ++i) {
+    double& yi = y[static_cast<size_t>(i)];
+    const bool lower = (yi > 0.0) == minimize;
+    const double side = lower ? m.row_lb[i] : m.row_ub[i];
+    if (!is_finite(side)) yi = 0.0;
+    if (yi == 0.0) continue;
+    total.add(yi, side);
+    total.add(yi, lower ? -tol : tol);
+  }
+  Model implied;  // made for the first column that needs it
+  for (Index j = 0; j < m.num_cols(); ++j) {
+    ExactSum d;
+    d.add(m.obj[j]);
+    for (Index p = m.A.begin(j); p < m.A.end(j); ++p) d.add(-m.A.value[p], y[static_cast<size_t>(m.A.index[p])]);
+    if (d.sign() == 0) continue;
+    const bool lower = (d.sign() > 0) == minimize, fixed = is_integral_type(m.col_type[j]);
+    double side = fixed ? relaxed.col_lb[j] : lower ? m.col_lb[j] : m.col_ub[j];
+    const bool given = is_finite(side);
+    if (!given) {
+      if (implied.num_cols() == 0) implied = with_implied_bounds(relaxed, cutoff);
+      side = lower ? implied.col_lb[j] : implied.col_ub[j];
+      if (!is_finite(side)) return none;
+    }
+    total.add(d, side);
+    if (!fixed && given && move_bounds) total.add(d, lower ? -tol : tol);
+  }
+  return total.value();
+}
+
+// The LP lp in the columns x - at. Its duals are lp's, and next to lp's optimum its terms are small: the solver drops an
+// LP's duals when their basis's objective misses the solution's, as terms of 1e7 make it (#1721's band LP, T-0674).
+// The sides are rounded, which band_bound does not mind: it holds for any duals.
+Model shifted_lp(const Model& lp, const std::vector<double>& at) {
+  Model s = lp;
+  s.obj_offset = 0.0;
+  std::vector<milp_test::ExactSum> act(static_cast<size_t>(lp.num_rows()));
+  for (Index j = 0; j < lp.num_cols(); ++j) {
+    s.col_lb[j] -= at[j];
+    s.col_ub[j] -= at[j];
+    for (Index p = lp.A.begin(j); p < lp.A.end(j); ++p) act[static_cast<size_t>(lp.A.index[p])].add(-lp.A.value[p], at[j]);
+  }
+  for (Index i = 0; i < lp.num_rows(); ++i) {
+    for (double* side : {&s.row_lb[i], &s.row_ub[i]}) {
+      if (!is_finite(*side)) continue;
+      milp_test::ExactSum v = act[static_cast<size_t>(i)];
+      v.add(*side);
+      *side = v.value();
+    }
+  }
+  return s;
+}
+
 // T-0152's band check of an answer of m with point x and objective obj: the LP at x's integer values (fixed_lp) with
 // every row's sides and every continuous column's bounds moved outward by 1e-6, the integers exact: the solver's
 // tolerance covers rows and bounds (T-0498; before it, the rows alone). The answer is beyond the band when a rounded
@@ -8084,13 +8820,19 @@ bool infeasible_status(Status s) { return s == Status::Infeasible || s == Status
 // else the answer is not shown inside (main, lift_round 1430003 #10793: the LP reaches -63.18 only beyond its bounds
 // and rows; the exact optima of the doubles at TOL 0, 1e-6 and 1e-5 are all -55.68). That fails a better presolve
 // answer as beyond does (with T-0140's judge), but proves no answer without presolve wrong.
-// 1: beyond, 2: not shown inside (no exact point at the LP's optimum), 0: inside, -1: not known (the LP has no
-// answer). band: the LP's optimum (inside: the exact point's).
+// 1: beyond by its objective, 3: beyond because its integers have no point in the band at all (T-0678: the first three
+// causes; point_at_rounding tells the two kinds of it apart), 2: not shown inside (no exact point at the LP's optimum),
+// 0: inside, -1: not known (the LP has no answer). band: the LP's optimum (inside: the exact point's).
+// The exact point is no better than that LP's optimum, and a repair moves it by what its columns cost: 73.3059140
+// where the optimum is 73.3051747 (tight_row 6710002 #1721, T-0674). So an answer better than it is beyond the band
+// only when it also beats, by as much, a bound no point of that LP beats (band_bound, from the LP's duals or from those
+// of the LP shifted to its optimum); else it is not shown inside (T-0676), with that bound less the floor as band (what
+// agreement152's inside_ref compares the answer with), or the LP's optimum when there is no bound.
 template <class Slack>
 int t152_band_lp(const Model& m, const std::vector<double>& x, double obj, const Slack& slack, bool move_bounds,
                  double* band) {
   Model relaxed;
-  if (!fixed_lp(m, x, &relaxed)) return 1;
+  if (!fixed_lp(m, x, &relaxed)) return 3;
   std::vector<double> at = x;
   std::vector<char> free_row(static_cast<size_t>(m.num_rows()), 0);
   for (Index j = 0; j < m.num_cols(); ++j) {
@@ -8110,7 +8852,7 @@ int t152_band_lp(const Model& m, const std::vector<double>& x, double obj, const
   for (Index i = 0; i < m.num_rows(); ++i) {
     const double allow = 1e-6 + judge_row_allow(fixed_rows, i);
     if (!free_row[i] && (side_miss(m, fixed_rows, i, true) > allow || side_miss(m, fixed_rows, i, false) > allow)) {
-      return 1;
+      return 3;
     }
   }
   for (Index i = 0; i < m.num_rows(); ++i) {
@@ -8118,7 +8860,7 @@ int t152_band_lp(const Model& m, const std::vector<double>& x, double obj, const
     if (is_finite(relaxed.row_ub[i])) relaxed.row_ub[i] += 1e-6;
   }
   const SolveResult l = solve_with_duals(relaxed);
-  if (infeasible_status(l.status)) return 1;
+  if (infeasible_status(l.status)) return 3;
   if (!lp_optimum(l)) return -1;
   *band = l.objective;
   std::vector<double> lx = l.x;  // inside the bounds (the LP's own tolerance takes them too); the rows say the rest
@@ -8130,20 +8872,137 @@ int t152_band_lp(const Model& m, const std::vector<double>& x, double obj, const
   }
   if (!at_band.exact) return 2;
   *band = at_band.obj;
-  const double gain = m.sense == ObjSense::Minimize ? at_band.obj - obj : obj - at_band.obj;
-  return gain > slack(obj, at_band.obj) + rep_floor(m, l, judge_point(m, l.x), &relaxed) ? 1 : 0;
+  const double sign = m.sense == ObjSense::Minimize ? 1.0 : -1.0;
+  const double gain = sign * (at_band.obj - obj);
+  const double floor = rep_floor(m, l, judge_point(m, l.x), &relaxed);
+  if (gain <= slack(obj, at_band.obj) + floor) return 0;
+  // The answer is better than the exact point, so a point of the LP as good as the answer is within this cutoff.
+  const double cutoff = at_band.obj;
+  double bound = band_bound(m, relaxed, l, move_bounds, cutoff);
+  auto beats = [&] { return is_finite(bound) && sign * (bound - obj) > slack(obj, bound) + floor; };
+  const double first = bound;
+  if (!beats()) {
+    const SolveResult shifted = solve_with_duals(shifted_lp(relaxed, lx));
+    const double at_optimum = band_bound(m, relaxed, shifted, move_bounds, cutoff);
+    if (sign * at_optimum > sign * bound) bound = at_optimum;
+  }
+  if (judge_trace()) std::fprintf(stderr, "JUDGE-BAND bound %.12g (the LP's own duals: %.12g)\n", bound, first);
+  if (beats()) return 1;
+  *band = is_finite(bound) ? bound - sign * floor : l.objective;
+  return 2;
 }
 
-// The band check with rows and bounds moved. An answer it does not find inside is tried with the rows alone moved: a
+// Whether an answer's own point, its integer columns rounded, is a point of the 1e-6 band's model, and its objective
+// there is the claimed one (no worse by more than slack): the answer is then no better than the band's optimum
+// (T-0676). The integers are inside their bounds, every row and every continuous column's bound holds within 1e-6.
+// The sums are error-free (milp_test::ExactSum) and nothing is allowed for rounding, unless rounding is set: then a row
+// may miss by 4 ulps of its largest term more than 1e-6 if the solver's own test of it passes, its terms summed in
+// doubles in the order of the columns (fused, as the solver's are on arm64), as the residue's classes read a feasible
+// point (T-0448), and the integers are within 1e-6 of the rounded ones.
+template <class Slack>
+bool own_point_in_band(const Model& m, std::vector<double> x, double obj, const Slack& slack, bool rounding = false) {
+  using milp_test::ExactSum;
+  // Whether sign (v - side) >= -tol.
+  auto holds = [](const ExactSum& v, double side, double sign, double tol) {
+    if (!is_finite(side)) return true;
+    ExactSum room;
+    room.add(v, sign);
+    room.add(-sign * side);
+    room.add(tol);
+    return room.sign() >= 0;
+  };
+  std::vector<ExactSum> act(static_cast<size_t>(m.num_rows()));
+  std::vector<double> sum(act.size(), 0.0), largest = sum;  // in doubles, and the largest term (rounding)
+  ExactSum own;
+  own.add(m.obj_offset);
+  for (Index j = 0; j < m.num_cols(); ++j) {
+    const bool integral = is_integral_type(m.col_type[j]);
+    if (!is_finite(x[j])) return false;
+    if (integral) {
+      const double v = std::round(x[j]);
+      if (rounding && std::abs(x[j] - v) > 1e-6) return false;
+      x[j] = v;
+    }
+    const double tol = integral ? 0.0 : 1e-6;
+    ExactSum v;
+    v.add(x[j]);
+    if (!holds(v, m.col_lb[j], 1.0, tol) || !holds(v, m.col_ub[j], -1.0, tol)) return false;
+    for (Index p = m.A.begin(j); p < m.A.end(j); ++p) {
+      const size_t i = static_cast<size_t>(m.A.index[p]);
+      act[i].add(m.A.value[p], x[j]);
+      sum[i] = std::fma(m.A.value[p], x[j], sum[i]);
+      largest[i] = std::max(largest[i], std::abs(m.A.value[p] * x[j]));
+    }
+    own.add(m.obj[j], x[j]);
+  }
+  for (Index i = 0; i < m.num_rows(); ++i) {
+    const size_t k = static_cast<size_t>(i);
+    const ExactSum& a = act[k];
+    if (holds(a, m.row_lb[i], 1.0, 1e-6) && holds(a, m.row_ub[i], -1.0, 1e-6)) continue;
+    if (!rounding || !(std::max(m.row_lb[i] - sum[k], sum[k] - m.row_ub[i]) <= 1e-6)) return false;
+    const double tol = 1e-6 + 4.0 * (std::nextafter(largest[k], kInf) - largest[k]);
+    if (!holds(a, m.row_lb[i], 1.0, tol) || !holds(a, m.row_ub[i], -1.0, tol)) return false;
+  }
+  const double v = own.value();
+  const bool claimed = (m.sense == ObjSense::Minimize ? v - obj : obj - v) <= slack(obj, v);
+  if (judge_trace()) {
+    std::fprintf(stderr, "JUDGE-BAND own point inside%s: obj %.17g, claimed %.17g\n",
+                 rounding ? " but for the rounding of its rows" : "", v, obj);
+  }
+  return claimed;
+}
+
+// Whether an answer whose integers have no point in the band (t152_band: 3) is still one the solver's own test takes,
+// by the rounding of its rows alone (T-0678). Nothing tells then whether the answer is right: near_parallel 6720002
+// #11117 claims the band's optimum, but its integers, which are 1e6 to 1e9 large, miss an equation of terms of 2.6e12 by
+// 4.5e-5, less than an ulp of them. Not so #3132 of seed 6720001, whose rounded integers miss a row by 0.161 where 4
+// ulps are 0.0625: beyond the band.
+template <class Slack>
+bool point_at_rounding(const Model& m, const std::vector<double>& x, double obj, const Slack& slack) {
+  return own_point_in_band(m, x, obj, slack, true);
+}
+
+// The band check with rows and bounds moved. An answer whose own point is in the band is inside, whatever the LPs say
+// (own_point_in_band, T-0676). An answer the first LP does not find inside is tried with the rows alone moved: a
 // point of that LP is a point of the wider one too, whose own vertex may miss being exact.
 template <class Slack>
 int t152_band(const Model& m, const std::vector<double>& x, double obj, const Slack& slack, double* band) {
+  if (own_point_in_band(m, x, obj, slack)) {
+    *band = obj;
+    return 0;
+  }
   const int wide = t152_band_lp(m, x, obj, slack, true, band);
   if (wide <= 0) return wide;
   double rows_band = 0.0;
   if (t152_band_lp(m, x, obj, slack, false, &rows_band) != 0) return wide;
   *band = rows_band;
   return 0;
+}
+
+// Whether a better answer of a standard test owes its gain over the worse one to the feasibility tolerance, however
+// large the gain (tolerance_level, T-0678). Both must hold:
+// - its own point is in the 1e-6 band (own_point_in_band), so the band's optimum at its integers is no worse than it;
+// - without the band, no point at its integers is better than the worse answer by more than the comparison's slack (a
+//   bound from the duals of the LP there, as band_bound's with nothing moved). So what 1e-6 is worth at these integers
+//   covers the gain. Without this, an optimum that presolve lost would pass too: its point is in the band as well.
+// No proof, no excuse: integers that have no point without the band, an LP without an answer or without duals.
+bool tolerance_worth(const Model& m, const SolveResult& better, const SolveResult& worse) {
+  auto slack = [](double u, double v) { return 2e-6 * std::max({1.0, std::abs(u), std::abs(v)}); };
+  if (!own_point_in_band(m, better.x, better.objective, slack)) return false;
+  Model fixed;
+  if (!fixed_lp(m, better.x, &fixed)) return false;
+  const SolveResult l = solve_with_duals(fixed);
+  if (!lp_optimum(l)) return false;
+  const double sign = m.sense == ObjSense::Minimize ? 1.0 : -1.0;
+  auto covers = [&](const SolveResult& duals) {
+    const double bound = band_bound(m, fixed, duals, false, worse.objective, 0.0);
+    if (judge_trace()) {
+      std::fprintf(stderr, "JUDGE-WORTH better %.12g worse %.12g: no better than %.12g without the tolerance\n",
+                   better.objective, worse.objective, bound);
+    }
+    return is_finite(bound) && sign * (worse.objective - bound) <= slack(worse.objective, bound);
+  };
+  return covers(l) || covers(solve_with_duals(shifted_lp(fixed, l.x)));
 }
 
 // exact_objective for an answer y of the scaled model s.m: as in s.m, and only if the exact point found there (y's
@@ -8160,8 +9019,10 @@ bool scaled_exact_objective(const ScaledModel& s, const SolveResult& y, double* 
 
 // No: the answers differ (a presolve failure unless the other comparison agrees). Beyond (T-0152's judge): y is better
 // than x beyond the band, and T-0140's judge fails it; as No. Wrong (T-0152's judge): x's certificate proves y wrong,
-// a failure unless the other comparison is Yes. Better: x is proven wrong (not a presolve failure).
-enum class Agreement { No, Yes, Tolerance, Wrong, Better, Beyond };
+// a failure unless the other comparison is Yes. Better: x is proven wrong (not a presolve failure). Undecided (T-0678):
+// the better answer would be Better or Beyond, but only because its integers have no point in the band, and its own
+// point misses by no more than the rounding of its rows (point_at_rounding): neither a failure nor a pass.
+enum class Agreement { No, Yes, Tolerance, Wrong, Better, Beyond, Undecided };
 
 // The magnitude of m's objective at x: |offset| + sum |c_j x_j|. The scaled model's objective is a sum of terms that
 // large (a column shifted by 1e9 with a cost 1e3), so the rounding of its data and of the sum moves it by some ulps
@@ -8239,6 +9100,17 @@ Agreement agreement152(const ScaledModel& s, bool x_ref, const SolveResult& x, c
     return in_ref == 0 || (in_ref == 2 && (minimize ? band_ref - x.objective : x.objective - band_ref) <=
                                               slack_ref(x.objective, band_ref));
   };
+  // The better answer's band verdict in the model it was solved in, and whether the rounding of that model's rows
+  // explains the miss: R's in s.ref (asked after inside_ref), A's and y's in s.m.
+  auto undecided = [&](const SolveResult& p, bool ref) {
+    if ((ref ? in_ref : beyond) != 3) return false;
+    const Model& own = ref ? s.ref : m;
+    const double mag_own = 1e-13 * objective_magnitude(own, p.x);
+    return point_at_rounding(own, p.x, p.objective, [mag_own](double u, double v) {
+      return 2e-6 * std::max({1.0, std::abs(u), std::abs(v)}) + mag_own;
+    });
+  };
+  auto is_beyond = [](int band_verdict) { return band_verdict == 1 || band_verdict == 3; };
   Agreement verdict = Agreement::No;
   if (compatible(x.status, y.status)) {  // both optimal
     if (!xo || !yo) return Agreement::No;
@@ -8246,14 +9118,14 @@ Agreement agreement152(const ScaledModel& s, bool x_ref, const SolveResult& x, c
     if (minimize == (x.objective < y.objective)) {
       who = "x";
       if (proves(xs, &y.x, y.objective)) verdict = Agreement::Wrong;
-      else if (!backs(x.objective) && (beyond = t152_band(m, xs, x.objective, slack, &band)) == 1 && !inside_ref())
-        verdict = Agreement::Better;
+      else if (!backs(x.objective) && is_beyond(beyond = t152_band(m, xs, x.objective, slack, &band)) && !inside_ref())
+        verdict = undecided(x, x_ref) ? Agreement::Undecided : Agreement::Better;
       else verdict = Agreement::Tolerance;
     } else {
       who = "y";
       if (proves(y.x, &xs, x.objective)) verdict = Agreement::Better;
       else if (!backs(y.objective) && (beyond = t152_band(m, y.x, y.objective, slack, &band)) >= 1 &&
-               t140_fails(x.objective)) verdict = Agreement::Beyond;
+               t140_fails(x.objective)) verdict = undecided(y, false) ? Agreement::Undecided : Agreement::Beyond;
       else verdict = Agreement::Tolerance;
     }
   } else if (y.status == Status::Optimal && infeasible_status(x.status)) {
@@ -8264,7 +9136,8 @@ Agreement agreement152(const ScaledModel& s, bool x_ref, const SolveResult& x, c
     verdict = xo && t152_certify(m, xs, &cert) ? Agreement::Wrong : Agreement::Tolerance;
   }
   if (judge_trace()) {
-    static const char* const names[] = {"No", "Yes", "Tolerance", "Wrong", "Better", "Beyond"};
+    static const char* const names[] = {"No", "Yes", "Tolerance", "Wrong", "Better", "Beyond",
+                                        "Undecided"};
     char xa[64], ya[64];
     std::fprintf(stderr,
                  "JUDGE %s %s vs arm %s: better %s, certificate %s (own %.3g) v %.12g floor %.3g slack %.3g band %d "
@@ -8310,6 +9183,12 @@ struct ScaledTally {
   // Cases skipped, by the status that ended them (NUMERIC, the node limit), and cases judged but for their full
   // pipeline, which ended so (T-0464).
   int skipped_numeric = 0, skipped_limit = 0, pipeline_numeric = 0, pipeline_limit = 0;
+  // Cases whose unscaled solve without presolve (R) is proven wrong, so that the unscaled model was solved once more
+  // with the full pipeline, and those of them in which that answer is wrong too (T-0661).
+  int unscaled_judged = 0, unscaled_wrong = 0;
+  // Cases with a comparison that is not decided (Agreement::Undecided, T-0678), and those whose unscaled full pipeline's
+  // answer is.
+  int undecided = 0, unscaled_undecided = 0;
   int cases[kScaleKinds] = {}, failed_by[kScaleKinds] = {};
 };
 
@@ -8330,8 +9209,55 @@ const char* answer(const SolveResult& r, char* buf, size_t n) {
 // The node limit of a scaled test's solves when the test sets one (run_scaled's node_limit), else 0: fuzz_params'.
 long long g_scaled_node_limit = 0;
 
+// The unscaled model at shipped settings (T-0661). R, the reference, is s.ref solved without presolve, and is never a
+// failure: a wrong R is printed "a solve without presolve is wrong (not a presolve failure)", a class read as not
+// shipped. But the unscaled model with presolve on may give the same wrong answer (near_parallel 6550002 #4381,
+// T-0658: 138.2561049 for 144.2587983 with presolve on and off). So where the judge proves R wrong (agreement152's
+// Better, against the arm y), s.ref is solved once more with the full pipeline (the fuzz's settings, presolve on) and
+// judged as R is (agreement152 with x_ref: y's certificate against it, the band in s.m and then in s.ref). One line
+// for tools/fuzz_compare.py ("unscaled full pipeline wrong"): right (agrees with y), in band (tolerance-level), beyond
+// the band (better than y beyond the band in s.m and in s.ref), proven wrong (y's certificate proves it worse, or it
+// is not optimal where y is), not decided (Undecided: its integers have no point in the band, by the rounding of its
+// rows), other (another verdict), no verdict (NUMERIC or at a limit). A report only: it fails no case, and no other case
+// solves anything more. An R that is not decided is asked about in the same way (proven: false), when no arm proves it
+// wrong: the pipeline may give another answer, which is wrong.
+void judge_unscaled_pipeline(const ScaledModel& s, int it, const char* name, const SolveResult& r, const SolveResult& y,
+                             const char* arm, bool proven, ScaledTally& t) {
+  SolverParams params = scaled_params();
+  if (g_scaled_node_limit > 0) params.node_limit = g_scaled_node_limit;
+  params.presolve = true;
+  const SolveResult u = milp_test::fuzz_solve(s.ref, params, "unscaled full pipeline");
+  ++t.unscaled_judged;
+  const char* verdict = "other";
+  char status[64] = "";
+  if (milp_test::FuzzCase::note(u, "unscaled full pipeline") || u.status == Status::NodeLimit ||
+      u.status == Status::NumericalError) {
+    std::snprintf(status, sizeof status, "no verdict (%s)", to_string(u.status));
+    verdict = status;
+  } else {
+    const Agreement v = agreement152(s, true, u, y);
+    if (judge_limit()) verdict = "no verdict (the judge at the time limit)";
+    else if (v == Agreement::Yes) verdict = "right";
+    else if (v == Agreement::Tolerance) verdict = "in band";
+    else if (v == Agreement::Undecided) {
+      verdict = "not decided";
+      ++t.unscaled_undecided;
+    } else if (v == Agreement::Better) {
+      const bool better = u.status == Status::Optimal &&
+                          (s.m.sense == ObjSense::Minimize) == (u.objective < y.objective);
+      verdict = better ? "beyond the band" : "proven wrong";
+      ++t.unscaled_wrong;
+    }
+  }
+  char ua[64], ra[64], ya[64];
+  std::printf("  scaled %s case %d unscaled full pipeline: %s; %s, without presolve %s, %s %s %s\n", name,
+              it, verdict, answer(u, ua, sizeof ua), answer(r, ra, sizeof ra), arm, answer(y, ya, sizeof ya),
+              proven ? "proves that wrong" : "does not decide that");
+}
+
 // One case of a scaled test (see above); returns R's status (NodeLimit when the case is skipped).
 Status compare_scaled(const ScaledModel& s, int it, const char* name, ScaledTally& t) {
+  const milp_test::FuzzCase limits(std::string("scaled ") + name, fuzz_seed_text(), it);
   const NestedDeferMix nested_mix(it);
   FarkasTolCase ftol(name, it);
   SolverParams params = scaled_params();
@@ -8341,13 +9267,14 @@ Status compare_scaled(const ScaledModel& s, int it, const char* name, ScaledTall
   auto arm = [&](const char* a) {
     if (arms) std::fprintf(stderr, "INTSLACK-ARM %s case %d\n", a, it);
   };
-  // A solve that ended NUMERIC or at the node limit gives no verdict: the case is skipped, or (the full pipeline) not
-  // judged on it. Such a case is named on a line of its own, with the solve, its status and the answers before it, so
-  // that tools/fuzz_compare.py sees a case that an arm got right and the other skipped (T-0464).
+  // A solve that ended NUMERIC or at a limit gives no verdict: the case is skipped, or (the full pipeline) not
+  // judged on it. One that only the answer check made NUMERIC has its answer judged (fuzz_solve, T-0670). A case
+  // without a verdict is named on a line of its own, with the solve, its status and the answers before it, so that
+  // tools/fuzz_compare.py sees a case that an arm got right and the other skipped (T-0464).
   std::string before;
   auto no_verdict = [&](const char* what, const SolveResult& y, int& numeric, int& limit) {
     char ya[64];
-    if (y.status != Status::NodeLimit && y.status != Status::NumericalError) {
+    if (!milp_test::FuzzCase::note(y, what) && y.status != Status::NodeLimit && y.status != Status::NumericalError) {
       before += std::string(before.empty() ? "; " : ", ") + what + " " + answer(y, ya, sizeof ya);
       return false;
     }
@@ -8361,11 +9288,11 @@ Status compare_scaled(const ScaledModel& s, int it, const char* name, ScaledTall
     return true;
   };
   arm("unscaled");
-  const SolveResult r = solve(s.ref, params);
+  const SolveResult r = milp_test::fuzz_solve(s.ref, params, "unscaled");
   ftol.arm("unscaled", r);
   if (skipped("unscaled", r)) return Status::NodeLimit;
   arm("nopre");
-  const SolveResult a = solve(s.m, params);
+  const SolveResult a = milp_test::fuzz_solve(s.m, params, "no presolve");
   ftol.arm("no presolve", a);
   if (skipped("no presolve", a)) return Status::NodeLimit;
   const PresolveOptions opt = fuzz_case_options(it);  // on from_env(): MILP_PRESOLVE_OFF=<step>: B without the step
@@ -8373,14 +9300,19 @@ Status compare_scaled(const ScaledModel& s, int it, const char* name, ScaledTall
   arm("presolve");
   const SolveResult b = presolved_solve(s.m, opt, params);
   ftol.arm("presolve", b);
-  if (skipped("presolve", b)) return Status::NodeLimit;
+  const bool b_none = skipped("presolve", b);
   params.presolve = true;
+  if (b_none) {
+    if (std::getenv("MILP_FUZZ_TRACE")) traced_pipeline(std::string("scaled ") + name, it, s.m, params, false);
+    return Status::NodeLimit;
+  }
   arm("full");
-  const SolveResult c = solve(s.m, params);
+  const SolveResult c = traced_pipeline(std::string("scaled ") + name, it, s.m, params);
   arm("end");
   ftol.arm("full pipeline", c);
   // Else the case's answer (the program's as users run it), short: it stands under the case's "start" line.
-  if (!no_verdict("full pipeline", c, t.pipeline_numeric, t.pipeline_limit)) {
+  const bool c_none = no_verdict("full pipeline", c, t.pipeline_numeric, t.pipeline_limit);
+  if (!c_none) {
     char ca[64];
     std::printf("    = %s\n", answer(c, ca, sizeof ca));
   }
@@ -8393,15 +9325,31 @@ Status compare_scaled(const ScaledModel& s, int it, const char* name, ScaledTall
                      (r.status == Status::Optimal ? !exact_objective(s.ref, r, &ignored)
                                                   : a.status == Status::Optimal && !scaled_exact_objective(s, a, &ignored));
   const Agreement ra = agreement(s, true, r, a, x_tol);
-  if (ra != Agreement::Yes) {  // the verdict on these two answers is printed either way (tools/fuzz_compare.py)
-    t.ref_differs += ra != Agreement::Tolerance;
+  // The first arm that proves R wrong (Better: T-0152's judge only), for the unscaled full pipeline (T-0661).
+  const SolveResult* r_wrong_by = ra == Agreement::Better && !judge_limit() ? &a : nullptr;
+  const char* r_wrong_arm = "no presolve";
+  // The first arm against which R is not decided, asked when none proves R wrong.
+  const SolveResult* r_doubt_by = nullptr;
+  const char* r_doubt_arm = "";
+  auto doubt = [&](Agreement v, const SolveResult& y, const char* arm) {
+    if (v != Agreement::Undecided || r_doubt_by || judge_limit()) return;
+    if ((s.m.sense == ObjSense::Minimize) != (r.objective < y.objective)) return;  // y is the one not decided
+    r_doubt_by = &y;
+    r_doubt_arm = arm;
+  };
+  doubt(ra, a, "no presolve");
+  bool undecided = false;  // whether a line of the case says "(not decided)"
+  // The verdict on these two answers is printed either way (tools/fuzz_compare.py).
+  if (ra != Agreement::Yes && !judge_limit()) {
+    undecided = ra == Agreement::Undecided;
+    t.ref_differs += ra != Agreement::Tolerance && !undecided;
     std::printf("  %s case %d [%s]: no presolve %s, unscaled %s (%s)\n", name, it, kinds.c_str(),
                 answer(a, ar, sizeof ar), answer(r, rr, sizeof rr),
-                ra != Agreement::Tolerance ? "not a presolve failure" : "tolerance-level");
+                undecided ? "not decided" : ra != Agreement::Tolerance ? "not a presolve failure" : "tolerance-level");
   }
   bool tolerance = false;
   auto judge = [&](const SolveResult& y, const char* arm) {
-    if (y.status == Status::NodeLimit || y.status == Status::NumericalError) return;
+    if (y.status == Status::NodeLimit || y.status == Status::TimeLimit || y.status == Status::NumericalError) return;
     if (y.status == Status::Optimal && y.has_solution) {
       const double e = excess_violation(s.m, y.x);
       if (judge_trace()) {
@@ -8423,16 +9371,24 @@ Status compare_scaled(const ScaledModel& s, int it, const char* name, ScaledTall
       }
     }
     const Agreement ya = agreement(s, false, a, y, x_tol), yr_ = agreement(s, true, r, y, x_tol);
+    if (judge_limit()) return;  // no verdict: the case is skipped below
+    if (yr_ == Agreement::Better && !r_wrong_by) {
+      r_wrong_by = &y;
+      r_wrong_arm = arm;
+    }
+    doubt(yr_, y, arm);
     // T-0152's judge: proven wrong by A unless y agrees with R, by R unless y agrees with A.
     const bool wrong = (ya == Agreement::Wrong && yr_ != Agreement::Yes) || (yr_ == Agreement::Wrong && ya != Agreement::Yes);
     auto differs = [](Agreement v) { return v == Agreement::No || v == Agreement::Wrong || v == Agreement::Beyond; };
     if (!wrong && (ya == Agreement::Yes || yr_ == Agreement::Yes)) return;
     if (!wrong && !(differs(ya) && differs(yr_))) {
-      tolerance = true;
       const bool better = ya == Agreement::Better || yr_ == Agreement::Better;
+      const bool open = !better && (ya == Agreement::Undecided || yr_ == Agreement::Undecided);
+      (open ? undecided : tolerance) = true;
       std::printf("  %s case %d [%s]: %s %s, no presolve %s, unscaled %s%s\n", name, it, kinds.c_str(), arm,
                   answer(y, yr, sizeof yr), answer(a, ar, sizeof ar), answer(r, rr, sizeof rr),
-                  better ? ": a solve without presolve is wrong (not a presolve failure)" : " (tolerance-level)");
+                  better ? ": a solve without presolve is wrong (not a presolve failure)"
+                  : open ? " (not decided)" : " (tolerance-level)");
       return;
     }
     CHECK(false);  // agrees with neither the scaled nor the unscaled solve without presolve, or proven wrong
@@ -8443,10 +9399,20 @@ Status compare_scaled(const ScaledModel& s, int it, const char* name, ScaledTall
   };
   judge(b, "presolve");
   judge(c, "full pipeline");
+  if (r_wrong_by) judge_unscaled_pipeline(s, it, name, r, *r_wrong_by, r_wrong_arm, true, t);
+  else if (r_doubt_by) judge_unscaled_pipeline(s, it, name, r, *r_doubt_by, r_doubt_arm, false, t);
   t.tolerance += tolerance;
+  t.undecided += undecided;
   const bool failed = milp_test::context().failures > failures;
   if (failed) print_case_options(name, it, opt, nullptr);
   t.failed += failed;
+  if (judge_limit() && !failed) {  // (a full pipeline without a verdict has named and counted the case already)
+    if (!c_none) {
+      ++t.skipped_limit;
+      std::printf("  scaled %s case %d skipped: judge TIME_LIMIT%s\n", name, it, before.c_str());
+    }
+    return Status::NodeLimit;
+  }
   for (int k = 0; k < kScaleKinds; ++k) {
     if (!(s.kinds & (1u << k))) continue;
     ++t.cases[k];
@@ -8477,7 +9443,8 @@ void run_scaled(const char* name, unsigned seed, Gen gen, bool dual_eq_half = fa
   const int only = only_env ? std::atoi(only_env) : -1;
   const ScaledHelperBudget budget;
   g_scaled_node_limit = node_limit;
-  const std::string limit = node_limit > 0 ? ", node limit " + std::to_string(node_limit) : "";
+  const std::string limit = (node_limit > 0 ? ", node limit " + std::to_string(node_limit) : "") +
+                            milp_test::fuzz_time_limit_setting();
   // The run's identity, for tools/fuzz_compare.py: the failing cases' lines name the test and the case, this the seed.
   std::printf("  scaled %s: seed %u, %d cases, %s mode%s%s\n", name, fuzz_seed(seed), iters,
               fuzz_default_mode() ? "default" : "deterministic", budget.describe().c_str(), limit.c_str());
@@ -8510,16 +9477,168 @@ void run_scaled(const char* name, unsigned seed, Gen gen, bool dual_eq_half = fa
               t.other, t.failed, t.tolerance, t.resolves, t.ref_differs);
   // Read by tools/fuzz_compare.py; each of these cases has a "skipped" line.
   std::printf("  scaled %s skipped: %d cases (%d NUMERIC, %d at a limit); the full pipeline alone in %d more "
-              "(%d NUMERIC, %d at a limit)\n", name, t.skipped_numeric + t.skipped_limit, t.skipped_numeric,
-              t.skipped_limit, t.pipeline_numeric + t.pipeline_limit, t.pipeline_numeric, t.pipeline_limit);
+              "(%d NUMERIC, %d at a limit)%s\n", name, t.skipped_numeric + t.skipped_limit,
+              t.skipped_numeric, t.skipped_limit, t.pipeline_numeric + t.pipeline_limit, t.pipeline_numeric,
+              t.pipeline_limit, milp_test::fuzz_endings().c_str());
+  // Read by tools/fuzz_compare.py ("unscaled full pipeline wrong", T-0661); each of these cases has a line.
+  std::printf("  scaled %s unscaled full pipeline: %d cases (the solve without presolve proven wrong or not decided), "
+              "%d wrong\n", name, t.unscaled_judged, t.unscaled_wrong);
+  // Read by tools/fuzz_compare.py ("not decided", T-0678); each of these cases has a line of its own.
+  std::printf("  scaled %s not decided: %d cases, the unscaled full pipeline in %d\n", name, t.undecided,
+              t.unscaled_undecided);
   std::printf("  scaled %s cases (failed):", name);
   for (int k = 0; k < kScaleKinds; ++k) std::printf("%s %s %d (%d)", k ? "," : "", kScaleKindNames[k], t.cases[k], t.failed_by[k]);
   std::printf("\n");
-  print_coverage((std::string("scaled ") + name).c_str());
+  print_coverage((std::string("scaled ") + name).c_str(), false);
   if (only < 0) CHECK(t.optimal > iters / 5);
 }
 
 }  // namespace
+
+TEST(scaled_judge_own_point_in_band) {
+  // The models of scaled tight_row, seed 6710002, case 1721 (T-0674), and the answers without presolve. Both points miss
+  // rows and bounds by at most 9.0e-7; neither model has an exact solution. The unscaled answer 73.3057095 is worse
+  // than the band's optimum 73.3051747 (rational enumeration; SCIP exact), but better than the repaired point of the
+  // band's LP, 73.3059140, which the judge took for that optimum: "unscaled full pipeline wrong" (T-0676).
+  auto slack = [](double u, double v) { return 2e-6 * std::max({1.0, std::abs(u), std::abs(v)}); };
+  const std::string dir = std::string(MILP_SOURCE_DIR) + "/tests/data/regression/";
+  const Model ref = read_mps(dir + "t0674_tight_row1721_ref.mps"), scaled = read_mps(dir + "t0674_tight_row1721_scaled.mps");
+  const std::vector<double> x = {627421806, 0.059538232565654194, -2.433364060932836e-07, 0, 1, 7921140.202812465,
+                                 0.005867465272822109};
+  const std::vector<double> xs = {794144290, 0.0595382355881007, -90630530.20989625, 0, 1, 7921140.202812437,
+                                  0.005867277314278447};
+  const double obj = 73.305709479069677, objs = 73.308295094025482;
+  REQUIRE(ref.num_cols() == 7 && scaled.num_cols() == 7);
+  double band = 0.0;
+  CHECK(own_point_in_band(ref, x, obj, slack));
+  CHECK_EQ(t152_band(ref, x, obj, slack, &band), 0);
+  CHECK(own_point_in_band(scaled, xs, objs, slack));
+  CHECK_EQ(t152_band(scaled, xs, objs, slack, &band), 0);
+  // The LP alone does not prove the answer wrong, with the bounds moved; a bound it names is no better than the optimum.
+  const int lp = t152_band_lp(ref, x, obj, slack, true, &band);
+  CHECK(lp != 1);
+  if (lp == 2 && !CHECK(band < 73.30517474)) std::fprintf(stderr, "  bound %.12g\n", band);
+  // A claim no point of the band has is beyond it, and the own point does not excuse it.
+  CHECK(!own_point_in_band(ref, x, 73.30, slack));
+  CHECK_EQ(t152_band(ref, x, 73.30, slack, &band), 1);
+  // Nor does a point that misses by more than 1e-6: av1 in its bound (missed by 9e-7 before), an integer out of its.
+  std::vector<double> off = x;
+  off[6] += 2e-7;
+  CHECK(!own_point_in_band(ref, off, obj, slack));
+  off = x;
+  off[4] = 2.0;
+  CHECK(!own_point_in_band(ref, off, obj, slack));
+
+  // The bound from duals a little off: min x - y with the rows x >= 1, y <= 2 and x <= 10 (or none), x free, y >= -1.
+  // At the duals (1.001, -1, 0) x has the reduced cost -0.001 on its infinite side. The row x <= 10 bounds it there, or
+  // else the cutoff 5 (x <= 5 + y <= 7); with neither there is no bound.
+  for (const double top : {10.0, 7.0, kInf}) {
+    const bool row = top == 10.0;
+    Builder b;
+    const Index c = b.col(1.0, -kInf, kInf), y = b.col(-1.0, -1.0, kInf);
+    b.row(1.0, kInf, {{c, 1.0}});
+    b.row(-kInf, 2.0, {{y, 1.0}});
+    b.row(-kInf, row ? 10.0 : kInf, {{c, 1.0}});
+    const Model m = b.b.build();
+    Model relaxed = m;
+    relaxed.row_lb[0] -= 1e-6, relaxed.row_ub[1] += 1e-6, relaxed.row_ub[2] += 1e-6, relaxed.col_lb[y] -= 1e-6;
+    SolveResult l;
+    l.has_duals = true;
+    l.row_dual = {1.001, -1.0, 0.0};
+    const double bound = band_bound(m, relaxed, l, true, top == 7.0 ? 5.0 : kInf);
+    if (is_finite(top)) CHECK_NEAR(bound, 1.001 * (1.0 - 1e-6) - (2.0 + 1e-6) - 0.001 * (top + 1e-6), 1e-9);
+    else CHECK(bound == -kInf);
+  }
+
+  // Nothing is allowed for rounding: a bound and a row missed by 1e-6, and by the next double.
+  for (const bool row : {false, true}) {
+    Builder b;
+    const Index c = b.col(-1.0, 0.0, row ? kInf : 0.0);
+    b.row(-kInf, row ? 0.0 : kInf, {{c, 1.0}});
+    const Model m = b.b.build();
+    CHECK(own_point_in_band(m, {1e-6}, 0.0, slack));
+    CHECK(!own_point_in_band(m, {std::nextafter(1e-6, 1.0)}, 0.0, slack));
+  }
+}
+
+TEST(scaled_judge_not_decided) {
+  // T-0678, two unscaled models of scaled near_parallel and their answers without presolve (T-0677), whose integers have
+  // no point in the 1e-6 band. Seed 6720002, case 11117: the answer is the band's optimum, at integers that miss the
+  // equation r1 (terms of 2.6e12, 4 ulps 1.95e-3) by 4.5e-5: not decided. Seed 6720001, case 3132: 7.9 better than the
+  // band's optimum, and rounded it misses r12 by 0.161 where 4 ulps are 0.0625: beyond the band.
+  auto slack = [](double u, double v) { return 2e-6 * std::max({1.0, std::abs(u), std::abs(v)}); };
+  const std::string dir = std::string(MILP_SOURCE_DIR) + "/tests/data/regression/";
+  const Model m = read_mps(dir + "t0677_near_parallel11117_ref.mps");
+  const Model w = read_mps(dir + "t0677_near_parallel3132_ref.mps");
+  const std::vector<double> x = {0, 3, 3, 2, 6291551, 6291551, 3, 0, 1, 0, 1, 0.9999999994536011, 6194.999996615059,
+                                 1, 1, 1, 1, 1, 1, 1, 1};
+  const std::vector<double> xw = {1, 1, 0, 9.648932651606123e-11, 1.9999999995012363, 32785.999991823766,
+                                  6.017637500438876e-10, 1.540001459370648e-10, 1.7099993643393843e-10,
+                                  1.7950034515105697e-10, 1.845998687338374e-10, 1.8800004609583323e-10,
+                                  1.904286331888007e-10, 1.9224983064700796e-10, 0, 3, 0, 458947365.9999991,
+                                  458947366, 6};
+  const double obj = -7.1552861553066229, objw = -27.737225990681985;
+  REQUIRE(m.num_cols() == 21 && w.num_cols() == 20);
+  double band = 0.0;
+  CHECK(!own_point_in_band(m, x, obj, slack));
+  CHECK_EQ(t152_band(m, x, obj, slack, &band), 3);
+  CHECK(point_at_rounding(m, x, obj, slack));
+  CHECK_EQ(t152_band(w, xw, objw, slack, &band), 3);
+  CHECK(!point_at_rounding(w, xw, objw, slack));
+  // Nor a claim the point does not have, an integer further than 1e-6 from its rounded value or out of its bounds, and a
+  // bound missed by more than 1e-6.
+  CHECK(!point_at_rounding(m, x, obj - 1.0, slack));
+  std::vector<double> off = x;
+  off[13] = 1.0 - 2e-6;
+  CHECK(!point_at_rounding(m, off, obj, slack));
+  off = x;
+  off[0] = -1.0;
+  CHECK(!point_at_rounding(m, off, obj, slack));
+  // A row of small terms missed by more than 1e-6 is no rounding.
+  Builder b;
+  const Index c = b.col(-1.0, 0.0, kInf);
+  b.row(-kInf, 1.0, {{c, 1.0}});
+  const Model small = b.b.build();
+  CHECK(point_at_rounding(small, {1.0 + 9e-7}, -1.0, slack));
+  CHECK(!point_at_rounding(small, {1.0 + 1.1e-6}, -1.0, slack));
+}
+
+TEST(tolerance_level_beyond_1e_4) {
+  // Substitution, seed 6720003, case 1831 (T-0677): without presolve 1.044e-4 better than the exact optimum 0.75, its
+  // point in the band (x8's bound missed by 8.2e-7, worth 128 times that).
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0677_substitution1831.mps");
+  auto answer_at = [](double obj, std::vector<double> x) {
+    SolveResult r;
+    r.status = Status::Optimal;
+    r.has_solution = true;
+    r.objective = obj;
+    r.x = std::move(x);
+    return r;
+  };
+  const std::vector<double> x = {0.49998694973953806, 0, 1.7499983687174423, -1, -0.5, -1, 2.5, 5.220104184771026e-05,
+                                 8.156412788704732e-07, 0};
+  const std::vector<double> at = {0.5, 0, 1.75, -1, -0.5, -1, 2.5, 0, 0, 0};
+  REQUIRE(m.num_cols() == 10);
+  const SolveResult a = answer_at(0.74989559791630456, x), exact = answer_at(0.75, at);
+  CHECK(!within_1e4(a, exact));
+  CHECK(tolerance_level(m, a, exact));
+  CHECK(tolerance_level(m, exact, a));
+  // An optimum that presolve lost: the same point in the band, and an answer worse than its integers give exactly.
+  CHECK(!tolerance_level(m, a, answer_at(0.7502, at)));
+  CHECK(!tolerance_level(m, exact, answer_at(0.7502, at)));
+  // A point beyond the band, and a claim its point does not have.
+  std::vector<double> off = x;
+  off[8] = 1.1e-6;
+  CHECK(!tolerance_level(m, answer_at(0.74989559791630456, off), exact));
+  CHECK(!tolerance_level(m, answer_at(0.7497, x), exact));
+  // A model to maximize.
+  Model n = m;
+  n.sense = ObjSense::Maximize;
+  for (double& c : n.obj) c = -c;
+  n.obj_offset = -n.obj_offset;
+  CHECK(tolerance_level(n, answer_at(-0.74989559791630456, x), answer_at(-0.75, at)));
+  CHECK(!tolerance_level(n, answer_at(-0.74989559791630456, x), answer_at(-0.7502, at)));
+}
 
 TEST(presolve_random_scaled_milps_match_no_presolve) {
   run_scaled("random", 1070101u, [](std::mt19937& g) { return random_model(g); });
@@ -8747,6 +9866,141 @@ TEST(presolve_singleton_row_bound_widened_by_the_carry) {
   CHECK(PresolveOptions::from_env().singleton_carry);
 }
 
+TEST(presolve_singleton_row_bound_rounded_outward) {
+  // PresolveOptions::singleton_out (MILP_SINGLETON_OUT, T-0705; off): a continuous column's bound from a singleton row
+  // a x in [lo, hi] is the double nearest side / a where that is not inside the exact quotient, else the next one
+  // outward; without the switch always the nearest. Whether x lies inside: the sign of a x - side, which one FMA gives
+  // exactly.
+  struct Result {
+    double lb = 0.0, ub = 0.0;
+    long long moved = 0, open = 0;
+    bool kept = false;
+  };
+  auto run = [](double a, double lo, double hi, double xlb, double xub, bool on) {
+    Builder b;
+    const Index x = b.col(1.0, xlb, xub);
+    const Index y = b.col(1.0, 0.0, 1e12), z = b.col(-1.0, 0.0, 1e12);
+    b.row(lo, hi, {{x, a}});
+    b.row(-kInf, 10.0, {{x, 1.0}, {y, 1.0}, {z, 1.0}});  // keeps x in the model
+    PresolveOptions po = only(false, false, false, false, false);
+    po.singleton_out = on;
+    Presolver pre;
+    Result r;
+    const long long total = Presolver::singleton_out_total();
+    if (!CHECK(pre.run(b.build(), po, kQuiet) == PresolveStatus::Reduced)) return r;
+    r.moved = pre.stats().singleton_out;
+    r.open = pre.stats().singleton_out_open;
+    CHECK_EQ(Presolver::singleton_out_total() - total, r.moved);
+    const Index rx = reduced_index(pre, x);
+    if (rx >= 0) {
+      r.kept = true;
+      r.lb = pre.reduced().col_lb[rx];
+      r.ub = pre.reduced().col_ub[rx];
+    }
+    return r;
+  };
+  // x inside the bound side / a, as the column's upper (lower) bound: by how much the sign of a x - side tells.
+  auto inside = [](double a, double side, double x, bool upper) {
+    const double d = std::fma(a, x, -side);
+    return upper == (a > 0.0) ? d < 0.0 : d > 0.0;
+  };
+  int n_moved = 0, n_kept = 0;
+  for (const double a : {3.0, 5.0, 7.0, 25.0, 49.0, 0.3, 4.0, 1e-3, -3.0, -5.0, -7.0, -25.0, -0.3, -4.0}) {
+    for (const double s : {1.0, 2.0, 7.0, 0.9, 3599984.0, 1337591316.0, -1.0, -11.0, -3599984.0}) {
+      const double s2 = s + std::abs(s);  // the row's other side: 2 s, or 0 (whose quotient, 0, is exact)
+      const Result off = run(a, s, s2, -kInf, kInf, false), on = run(a, s, s2, -kInf, kInf, true);
+      if (!CHECK(off.kept && on.kept)) continue;
+      const double sl = a > 0.0 ? s : s2, su = a > 0.0 ? s2 : s;
+      CHECK_EQ(off.moved, 0);
+      CHECK_EQ(off.lb, sl / a);
+      CHECK_EQ(off.ub, su / a);
+      const bool il = inside(a, sl, off.lb, false), iu = inside(a, su, off.ub, true);
+      const double want_lb = il ? std::nextafter(off.lb, -kInf) : off.lb;
+      const double want_ub = iu ? std::nextafter(off.ub, kInf) : off.ub;
+      if (!CHECK(on.lb == want_lb && on.ub == want_ub) || !CHECK_EQ(on.moved, (il ? 1 : 0) + (iu ? 1 : 0))) {
+        std::fprintf(stderr, "  %g x in [%.17g, %.17g]: [%.17g, %.17g], moved %lld\n", a, s, s2, on.lb, on.ub,
+                     on.moved);
+      }
+      CHECK(!inside(a, sl, on.lb, false) && !inside(a, su, on.ub, true));
+      n_moved += static_cast<int>(on.moved);
+      n_kept += 2 - static_cast<int>(on.moved);
+    }
+  }
+  CHECK(n_moved >= 50 && n_kept >= 50);  // both kinds were seen
+  const double third = 1.0 / 3.0;        // below the exact quotient
+  // The column's own bound is tighter than either: nothing to move, nothing counted.
+  {
+    const Result on = run(3.0, -kInf, 1.0, 0.0, 0.25, true);
+    CHECK_EQ(on.ub, 0.25);
+    CHECK_EQ(on.moved, 0);
+  }
+  // The unmoved bound closes the domain at the column's own lower bound; the moved one leaves one ulp open (counted).
+  {
+    const Result off = run(3.0, -kInf, 1.0, third, 1.0, false), on = run(3.0, -kInf, 1.0, third, 1.0, true);
+    CHECK(!off.kept);
+    CHECK_EQ(off.open, 0);
+    CHECK(on.kept);
+    CHECK_EQ(on.lb, third);
+    CHECK_EQ(on.ub, std::nextafter(third, kInf));
+    CHECK_EQ(on.moved, 1);
+    CHECK_EQ(on.open, 1);
+  }
+  // An equation fixes the column at the nearest double, with the switch too.
+  for (const bool on : {false, true}) {
+    const Result r = run(3.0, 1.0, 1.0, 0.0, 1.0, on);
+    CHECK(!r.kept);
+    CHECK_EQ(r.moved, 0);
+  }
+  CHECK(!PresolveOptions{}.singleton_out);  // off by default
+  milp_test::ScopedEnv env("MILP_SINGLETON_OUT", nullptr);
+  CHECK(!PresolveOptions::from_env().singleton_out);
+  env.set("MILP_SINGLETON_OUT", "1");
+  CHECK(PresolveOptions::from_env().singleton_out);
+  env.set("MILP_SINGLETON_OUT", "0");
+  CHECK(!PresolveOptions::from_env().singleton_out);
+}
+
+TEST(presolve_singleton_row_bound_rounded_outward_keeps_the_optimum) {
+  // T-0705, reduced from T-0693's chain family; the optimum of both is 0 (exact arithmetic). chain144, 3 x 3:
+  // 25 x2 <= 3599984 gives x2 <= 143999.36 - 1.4e-11, dual fixing puts x2 there, and 100 x2 + 2.98e-7 x1 =
+  // 14399936.000007749 then needs x1 = 26.0046875 where the optimum has 26, the largest x1 with the binary x0 = 0.
+  // chain982: x0 <= 1337591316 / 7, and the substitution of x0 carries the quotient's rounding into x3's row. With
+  // the switch presolve keeps the optimum, with singleton_carry, agg_round (on by default) or without them; the
+  // off arm (objective 1) documents the cases, not a requirement: a later cure may drop it.
+  for (const char* name : {"t0705_chain144.mps", "t0705_chain982.mps"}) {
+    const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + name);
+    for (const int arm : {0, 1, 2, 3}) {  // the switch off; on; on without agg_round; on without singleton_carry
+      PresolveOptions po;
+      po.singleton_out = arm > 0;
+      if (arm == 2) po.agg_round = false;
+      if (arm == 3) po.singleton_carry = false;
+      MipProblem p;
+      REQUIRE(MipProblem::from_model(m, &p));
+      Presolver pre;
+      const PresolveStatus ps = pre.run(p, po, kQuiet);
+      CHECK(ps == PresolveStatus::Reduced);
+      if (!CHECK(arm > 0 ? pre.stats().singleton_out >= 1 : pre.stats().singleton_out == 0)) {
+        std::fprintf(stderr, "  %s arm %d: %lld bounds moved\n", name, arm, pre.stats().singleton_out);
+      }
+      const SolveResult r = presolved_solve(m, po, fuzz_params());
+      if (!CHECK(r.status == Status::Optimal && r.has_solution)) {
+        std::fprintf(stderr, "  %s arm %d: %s\n", name, arm, to_string(r.status));
+        continue;
+      }
+      if (!CHECK_NEAR(r.objective, arm > 0 ? 0.0 : 1.0, 1e-6)) {
+        std::fprintf(stderr, "  %s arm %d: %.12g\n", name, arm, r.objective);
+      }
+    }
+  }
+  // Together with singleton_carry: T-0365's case, whose bound both move, keeps its optimum.
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0365_sparsify9077.mps");
+  PresolveOptions po = cures_off();
+  po.singleton_out = true;
+  const SolveResult r = presolved_solve(m, po, scaled_params());
+  REQUIRE(r.status == Status::Optimal && r.has_solution);
+  CHECK_NEAR(r.objective, -47.25, 1e-6 * 47.25);
+}
+
 TEST(presolve_shifted_row_keeps_the_slack_of_its_magnitude) {
   // A row from which the magnitude guard's shift takes a term a s keeps propagation's slack of 1e-12 of it as an
   // allowance (scaled fuzz near_parallel 1230101 #10788, default settings). Equation r1 (side 2e9) misses the optimum
@@ -8958,6 +10212,9 @@ TEST(presolve_parallel_rows_with_crossed_sides_kept_when_exact_sides_do_not_cros
       std::fprintf(stderr, "  switch %d: %lld pairs kept apart\n", on, pre.stats().parallel_kept);
     }
     const SolveResult b = presolved_solve(m, po, params);
+    // MILP_ROOT_CONTRADICT (the default since T-0659; read once per process, so not set here): without the switch
+    // the search's 26.602 contradicts its own verdict and is not given as OPTIMAL: NUMERIC instead.
+    if (!on && b.status == Status::NumericalError && root_contradict_enabled()) continue;
     if (!CHECK(b.status == Status::Optimal && b.has_solution)) {
       std::fprintf(stderr, "  switch %d: %s\n", on, to_string(b.status));
       continue;
@@ -8988,6 +10245,7 @@ TEST(presolve_parallel_rows_with_crossed_sides_kept_when_exact_sides_do_not_cros
     }
     const milp_test::ScopedEnv env("MILP_PARALLEL_CROSS", "0");
     const SolveResult r = solve(m, params);
+    if (r.status == Status::NumericalError && root_contradict_enabled()) continue;  // as above (MILP_ROOT_CONTRADICT)
     if (CHECK(r.status == Status::Optimal && r.has_solution) && !CHECK_NEAR(r.objective, off_obj, 1e-6 * off_obj)) {
       std::fprintf(stderr, "  off, %d threads: full pipeline %.12g\n", threads, r.objective);
     }
@@ -9078,6 +10336,164 @@ TEST(presolve_parallel_rows_side_from_the_dropped_row_carries_its_rounding) {
   CHECK(PresolveOptions{}.parallel_carry);  // the default (on since T-0413; MILP_PARALLEL_CARRY=0 switches it off)
   const milp_test::ScopedEnv unset("MILP_PARALLEL_CARRY", nullptr);  // the test run's environment may set it
   CHECK(PresolveOptions::from_env().parallel_carry);
+}
+
+TEST(presolve_parallel_rows_take_a_dropped_equation_at_its_exact_side) {
+  // The merge of two parallel rows takes a dropped equation at its exact side when its rounding is more than a tenth of
+  // the tolerance in keep's units (PresolveOptions::parallel_equation, MILP_PARALLEL_EQ; T-0708). Three of T-0704's
+  // aimed models (2 rows, 4 columns; two of them fixed by their bounds), INFEASIBLE at default settings in every
+  // release since v0.7.1. Fixing a column at 5.6e8 to 8.9e8 leaves the equation's side 3e-8 to 5.3e-8 off, and the merge
+  // divides it by lambda = 0.0029 to 0.0049. 105: the sides do not cross, and 3 x0 + x1 = 8.99998962 is enforced for an
+  // exact 9. 2066 and 2530: keep's side and the equation's are the same number, they cross by the rounding (1e-5), and
+  // the midpoint is taken.
+  //
+  // x meets every row and bound exactly (checked here without rounding), and no point costs less: the costs at the
+  // columns' bounds add up to the optimum.
+  struct Case {
+    const char* file;
+    std::vector<double> x;
+    double opt;
+  };
+  const Case cases[] = {{"t0708_parallel105.mps", {3.0, 0.0, 2.3848813414376195, 1.0}, 0.0},
+                        {"t0708_parallel2066.mps", {2.25, 2.0, 2.0, 1.0}, -2.0},
+                        {"t0708_parallel2530.mps", {864.1961388587952, 1.0, 0.0, 1.0}, 0.0}};
+  SolverParams params = scaled_params();
+  milp_test::ScopedEnv env;
+  for (const Case& c : cases) {
+    const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + c.file);
+    REQUIRE(static_cast<size_t>(m.num_cols()) == c.x.size());
+    std::vector<milp_test::ExactSum> over(static_cast<size_t>(m.num_rows())), under = over;
+    double cost = 0.0, lowest = 0.0;
+    for (Index j = 0; j < m.num_cols(); ++j) {
+      const double v = c.x[static_cast<size_t>(j)];
+      CHECK(v >= m.col_lb[j] && v <= m.col_ub[j] && (!is_integral_type(m.col_type[j]) || v == std::round(v)));
+      cost += m.obj[j] * v;
+      lowest += std::min(m.obj[j] * m.col_lb[j], m.obj[j] * m.col_ub[j]);
+      for (Index p = m.A.begin(j); p < m.A.end(j); ++p) {
+        over[static_cast<size_t>(m.A.index[p])].add(m.A.value[p], v);
+        under[static_cast<size_t>(m.A.index[p])].add(m.A.value[p], v);
+      }
+    }
+    CHECK(cost == c.opt && lowest == c.opt);
+    for (Index i = 0; i < m.num_rows(); ++i) {
+      const size_t r = static_cast<size_t>(i);
+      if (is_finite(m.row_ub[i])) over[r].add(-m.row_ub[i]), CHECK(over[r].sign() <= 0);
+      if (is_finite(m.row_lb[i])) under[r].add(-m.row_lb[i]), CHECK(under[r].sign() >= 0);
+    }
+    auto right = [&](const SolveResult& r, bool on) {
+      if (!on) return r.status == Status::Infeasible;
+      return r.status == Status::Optimal && r.has_solution && std::abs(r.objective - c.opt) <= 1e-9;
+    };
+    for (const bool on : {false, true}) {
+      PresolveOptions po;
+      po.parallel_equation = on;
+      MipProblem p;
+      REQUIRE(MipProblem::from_model(m, &p));
+      Presolver pre;
+      pre.run(p, po, kQuiet);
+      const PresolveStats& s = pre.stats();
+      if (!CHECK(s.parallel_equation == (on ? 1 : 0) && s.parallel_equation_kept == 0)) {
+        std::fprintf(stderr, "  %s, switch %d: %lld at the exact side, %lld kept apart\n", c.file, on, s.parallel_equation,
+                     s.parallel_equation_kept);
+      }
+      params.presolve = false;
+      params.threads = 1;
+      const SolveResult b = presolved_solve(m, po, params);
+      if (!CHECK(right(b, on))) {
+        std::fprintf(stderr, "  %s, switch %d: presolve alone %s, %.12g\n", c.file, on, to_string(b.status), b.objective);
+      }
+      params.presolve = true;
+      env.set("MILP_PARALLEL_EQ", on ? "1" : "0");
+      for (const bool deterministic : {false, true}) {
+        for (const int threads : {1, 4}) {
+          params.deterministic = deterministic;
+          params.threads = threads;
+          const long long total0 = Presolver::parallel_equation_total();
+          const SolveResult r = milp_test::solve_unchecked(m, params);
+          const long long total = Presolver::parallel_equation_total() - total0;
+          if (!CHECK(right(r, on)) || !CHECK(on ? total > 0 : total == 0)) {
+            std::fprintf(stderr, "  %s, switch %d, %d threads, deterministic %d: %s, %.12g, counted %lld\n", c.file, on,
+                         threads, deterministic, to_string(r.status), r.objective, total);
+          }
+        }
+      }
+    }
+    env.set("MILP_PARALLEL_EQ", nullptr);
+  }
+  CHECK(!PresolveOptions{}.parallel_equation);  // the default (off)
+  CHECK(!PresolveOptions::from_env().parallel_equation);
+  env.set("MILP_PARALLEL_EQ", "1");
+  CHECK(PresolveOptions::from_env().parallel_equation);
+  env.set("MILP_PARALLEL_EQ", "0");
+  CHECK(!PresolveOptions::from_env().parallel_equation);
+}
+
+TEST(presolve_parallel_rows_equation_decides_each_branch) {
+  // Each branch of parallel_equation (T-0708), alone, on both signs of lambda. keep is 3 x0 + x1 (+ 0.1 w) with the
+  // sides of the case; drop the equation lambda (3 x0 + x1 + 0.1 w) - 2^-25 z1 + (2^29 + 17) y + 2^-25 z2 = 2^29 + 17 +
+  // 9 lambda, z1 = y = z2 = 1 fixed. Its exact side is 9 in keep's units. In floating point the first 2^-25 moved into
+  // the side is lost at 2^29 (a quarter of an ulp) and the last one is not: the side is 2^-25 / |lambda| off, in either
+  // order of the fixings and with or without fused products (every product here is exact).
+  constexpr double kErr = 0x1p-25, kBig = 0x1p29 + 17.0;
+  struct Case {
+    const char* name;
+    double lambda, lo, up;  // keep's sides
+    double w;               // w's upper bound (0: no w); its entry in drop is an ulp off lambda's multiple
+    int rows_on;            // rows left with the switch
+    int moved, kept;        // counted with the switch
+    bool infeasible;        // with and without it
+  };
+  const Case cases[] = {
+      {"a range beside it", 0x1p-10, 1.0, kInf, 0.0, 1, 1, 0, false},
+      {"the same equation twice", 0x1p-10, 9.0, 9.0, 0.0, 1, 1, 0, false},
+      {"a side equal to it", 0x1p-10, 9.0, kInf, 0.0, 1, 1, 0, false},
+      {"contradicting it", 0x1p-10, -kInf, 8.5, 0.0, 0, 1, 0, true},
+      {"its side not known", 0x1p-10, 1.0, kInf, 4e10, 2, 0, 1, false},
+      {"its rounding small", 0x1p-1, 1.0, kInf, 0.0, 1, 0, 0, false}};
+  for (const Case& c : cases) {
+    for (const double sign : {1.0, -1.0}) {
+      const double lambda = sign * c.lambda;
+      Builder b;
+      const Index z1 = b.col(0.0, 1.0, 1.0), x0 = b.col(1.0, 0.0, 4.0), x1 = b.col(1.0, 0.0, 4.0);
+      const Index y = b.col(0.0, 1.0, 1.0), z2 = b.col(0.0, 1.0, 1.0);
+      std::vector<std::pair<Index, double>> keep = {{x0, 3.0}, {x1, 1.0}};
+      std::vector<std::pair<Index, double>> drop = {{x0, 3.0 * lambda}, {x1, lambda}, {z1, -kErr}, {y, kBig}, {z2, kErr}};
+      if (c.w > 0.0) {
+        const Index w = b.col(1.0, 0.0, c.w);
+        keep.push_back({w, 0.1});
+        drop.push_back({w, lambda * std::nextafter(0.1, 1.0)});
+      }
+      b.row(c.lo, c.up, keep);
+      b.row(kBig + 9.0 * lambda, kBig + 9.0 * lambda, drop);
+      const MipProblem p = b.build();
+      for (const bool on : {false, true}) {
+        PresolveOptions o = only(false, false, true, false, false);
+        o.parallel_equation = on;
+        Presolver pre;
+        const PresolveStatus st = pre.run(p, o, kQuiet);
+        const PresolveStats& s = pre.stats();
+        bool ok = (st == PresolveStatus::Infeasible) == c.infeasible;
+        // "its side not known": counted again in each round.
+        ok = ok && s.parallel_equation == (on ? c.moved : 0) && (on ? s.parallel_equation_kept >= c.kept : s.parallel_equation_kept == 0);
+        ok = ok && (c.kept > 0 || s.parallel_equation_kept == 0);
+        double side = 0.0;
+        if (ok && !c.infeasible) {
+          const MipProblem& q = pre.reduced();
+          ok = q.num_rows() == (on ? c.rows_on : 1);
+          if (ok && q.num_rows() == 1) {
+            // Off, the merged row has the error, or half of it where the sides cross (the midpoint).
+            side = q.row_lb[0];
+            const double err = std::abs(side - 9.0), full = kErr / c.lambda;
+            ok = q.row_ub[0] == side && (on && c.moved > 0 ? err <= 4e-15 : err == full || err == 0.5 * full);
+          }
+        }
+        if (!CHECK(ok)) {
+          std::fprintf(stderr, "  %s, lambda %g, switch %d: status %d, %lld at the exact side, %lld kept apart, side %.17g\n",
+                       c.name, lambda, on, static_cast<int>(st), s.parallel_equation, s.parallel_equation_kept, side);
+        }
+      }
+    }
+  }
 }
 
 TEST(group_prop_bound_within_the_row_tolerance_direct) {
@@ -9979,7 +11395,9 @@ TEST(presolve_dual_bound_keeps_the_activity_snapshots_rounding) {
       for (const int threads : {1, 4}) {
         params.deterministic = deterministic;
         params.threads = threads;
-        const SolveResult r = solve(m, params);
+        // The status the search ended with: off, the wrong point misses row low by 3.2e-6 (a term of 1.4e11), and the
+        // answer check (MILP_ANSWER_EXACT, on by default since T-0670) makes its OPTIMAL a NUMERIC.
+        const SolveResult r = milp_test::solve_unchecked(m, params);
         if (!CHECK(expected(r, on))) {
           std::fprintf(stderr, "  switch %d, %d threads, deterministic %d: %s, %.12g\n", on, threads, deterministic,
                        to_string(r.status), r.objective);
@@ -10159,6 +11577,166 @@ TEST(presolve_dual_bound_err_counts_the_bounds_it_changes) {
     // Counted none: the same steps as without the switch. (The counted case makes a dual bound either way, 1.00266
     // or 1.)
     CHECK(dual_bounds[0] == dual_bounds[1] && bound_changes[0] == bound_changes[1]);
+  }
+}
+
+TEST(presolve_dominated_columns_keep_the_rows_rounding) {
+  // The dominated-column step moves its quotients out by their rows' rounding (PresolveOptions::dominated_carry,
+  // MILP_DOM_CARRY; T-0703). Three of T-0693's constructed models (its presolve family, seed 1), wrong at default
+  // settings in every release since v0.7.1. Each has two binaries at cost -1 and free or one-sided continuous columns at
+  // cost 0. Coefficient tightening shrinks the binaries' coefficients in their common row to the size of the row's
+  // continuous part (3126: 2 and 1048576 to 1.73e-6) and leaves the side's rounding where it was (3.84e-11, 2.2e-5 in
+  // the column): the step read 1 - 2e-5 as 0 and fixed a binary, OPTIMAL -1.
+  //
+  // The optimum is -2, by exact enumeration: the four assignments of the binaries cost 0, -1, -1 and -2, and the
+  // cheapest has a point that meets every row (T-0693's exactlp.py, in rational arithmetic). x is that point in doubles,
+  // checked here without rounding: every bound exactly, every row within 2e-10 (the rounding of x itself).
+  struct Case {
+    const char* file;
+    std::vector<double> x;
+  };
+  const Case cases[] = {
+      {"t0703_presolve2904.mps",
+       {1.2293457496426204e-07, 2049.0, 1.0, 0.3247069242642937, 1.0, 7.0, 36.211466439688714}},
+      {"t0703_presolve3126.mps", {3.029902772319934e-07, -1.6537759039469016e-06, 1.0, 1.0}},
+      {"t0703_presolve4946.mps", {1.0, -0.23912352425483602, 7.649257882907942e-07, 1.0}}};
+  // Off, the loss turns on the rounding of the sides: pinned on arm64 with clang, where it was found; elsewhere an off
+  // solve may be right.
+  constexpr bool kPinned =
+#if defined(__aarch64__) && defined(__clang__)
+      true;
+#else
+      false;
+#endif
+  auto expected = [&](const SolveResult& r, bool on) {
+    if (r.status != Status::Optimal || !r.has_solution) return false;
+    const bool right = std::abs(r.objective + 2.0) <= 1e-6, wrong = std::abs(r.objective + 1.0) <= 1e-6;
+    return on ? right : wrong || (!kPinned && right);
+  };
+  SolverParams params = scaled_params();
+  milp_test::ScopedEnv env;
+  for (const Case& c : cases) {
+    const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + c.file);
+    REQUIRE(static_cast<size_t>(m.num_cols()) == c.x.size());
+    std::vector<milp_test::ExactSum> over(static_cast<size_t>(m.num_rows())), under = over;
+    double cost = 0.0, lowest = 0.0;
+    for (Index j = 0; j < m.num_cols(); ++j) {
+      const double v = c.x[static_cast<size_t>(j)];
+      CHECK(v >= m.col_lb[j] && v <= m.col_ub[j]);
+      const bool binary = is_integral_type(m.col_type[j]);
+      CHECK(binary ? m.col_lb[j] == 0.0 && m.col_ub[j] == 1.0 && m.obj[j] == -1.0 && v == 1.0 : m.obj[j] == 0.0);
+      cost += m.obj[j] * v;
+      if (binary) lowest += std::min(0.0, m.obj[j]);
+      for (Index p = m.A.begin(j); p < m.A.end(j); ++p) {
+        over[static_cast<size_t>(m.A.index[p])].add(m.A.value[p], v);
+        under[static_cast<size_t>(m.A.index[p])].add(m.A.value[p], v);
+      }
+    }
+    CHECK(cost == -2.0 && lowest == -2.0);
+    for (Index i = 0; i < m.num_rows(); ++i) {
+      const size_t r = static_cast<size_t>(i);
+      if (is_finite(m.row_ub[i])) {
+        over[r].add(-m.row_ub[i]), over[r].add(-2e-10);
+        if (!CHECK(over[r].sign() <= 0)) std::fprintf(stderr, "  %s: row %d over by %g\n", c.file, i, over[r].value());
+      }
+      if (is_finite(m.row_lb[i])) {
+        under[r].add(-m.row_lb[i]), under[r].add(2e-10);
+        if (!CHECK(under[r].sign() >= 0)) std::fprintf(stderr, "  %s: row %d under by %g\n", c.file, i, under[r].value());
+      }
+    }
+    for (const bool on : {false, true}) {
+      PresolveOptions po;
+      po.dominated_carry = on;
+      MipProblem p;
+      REQUIRE(MipProblem::from_model(m, &p));
+      Presolver pre;
+      pre.run(p, po, kQuiet);
+      const PresolveStats& s = pre.stats();
+      const bool counted = s.dominated_carry == 0 && (on ? s.dominated_carry_int >= 1 || !kPinned : s.dominated_carry_int == 0);
+      if (!CHECK(counted)) {
+        std::fprintf(stderr, "  %s, switch %d: %lld continuous, %lld integer\n", c.file, on, s.dominated_carry,
+                     s.dominated_carry_int);
+      }
+      params.presolve = false;
+      params.threads = 1;
+      const SolveResult b = presolved_solve(m, po, params);
+      if (!CHECK(expected(b, on))) {
+        std::fprintf(stderr, "  %s, switch %d: presolve alone %s, %.12g\n", c.file, on, to_string(b.status), b.objective);
+      }
+      params.presolve = true;
+      env.set("MILP_DOM_CARRY", on ? "1" : "0");
+      for (const bool deterministic : {false, true}) {
+        for (const int threads : {1, 4}) {
+          params.deterministic = deterministic;
+          params.threads = threads;
+          const long long total0 = Presolver::dominated_carry_total();
+          const SolveResult r = milp_test::solve_unchecked(m, params);
+          const long long total = Presolver::dominated_carry_total() - total0;
+          if (!CHECK(expected(r, on)) || !CHECK(on ? total > 0 || !kPinned : total == 0)) {
+            std::fprintf(stderr, "  %s, switch %d, %d threads, deterministic %d: %s, %.12g, counted %lld\n", c.file, on,
+                         threads, deterministic, to_string(r.status), r.objective, total);
+          }
+        }
+      }
+    }
+    env.set("MILP_DOM_CARRY", nullptr);
+  }
+  CHECK(!PresolveOptions{}.dominated_carry);  // the default (off)
+  CHECK(!PresolveOptions::from_env().dominated_carry);
+  env.set("MILP_DOM_CARRY", "1");
+  CHECK(PresolveOptions::from_env().dominated_carry);
+  env.set("MILP_DOM_CARRY", "0");
+  CHECK(!PresolveOptions::from_env().dominated_carry);
+}
+
+TEST(presolve_dominated_columns_rounding_decides_each_branch) {
+  // Each decision of the dominated-column step with dominated_carry (T-0703), alone, on both signs of the row. x_j (the
+  // dominating one) and x_k lie in one row with 1e11 u - 1e11 v, u in [1, 2], v in [0, 1]: the others' least activity is
+  // 0 from terms of 1e11 each, with an error bound of 4 * 2^-53 * 4 entries * 2e11 = 3.6e-4 in the row. A quotient
+  // further than that from the next integer (or from the lower bound) is decided as without the switch, and nothing is
+  // counted; one nearer is left alone and counted.
+  //   integer:    2 xk + xj + ... <= side, costs -1: with xj = 1, xk <= (side - 1) / 2, 0.9999 or 0.5 (error 1.8e-4).
+  //   continuous: the same row; xk is fixed where that is <= 0: 0 (the error leaves 1.8e-4) or -0.25.
+  //   let go:     0.5 xk + xj + ... >= side, costs 2 and 1: xk = 0 outright where xj = 1 alone meets the row, side 1 (not
+  //               with the error) or 0.9.
+  enum class Kind { Integer, Continuous, LetGo };
+  struct Case {
+    const char* name;
+    Kind kind;
+    double side;
+    bool near;  // nearer than the error: left alone with the switch
+  };
+  const Case cases[] = {{"integer, 0.9999", Kind::Integer, 2.9998, true},     {"integer, 0.5", Kind::Integer, 2.0, false},
+                        {"continuous, 0", Kind::Continuous, 1.0, true},       {"continuous, -0.25", Kind::Continuous, 0.5, false},
+                        {"let go, side 1", Kind::LetGo, 1.0, true},           {"let go, side 0.9", Kind::LetGo, 0.9, false}};
+  for (const Case& c : cases) {
+    for (const double sign : {1.0, -1.0}) {
+      const bool cover = c.kind == Kind::LetGo, integer = c.kind != Kind::Continuous;
+      Builder b;
+      const Index xk = b.col(cover ? 2.0 : -1.0, 0.0, 1.0, integer);
+      const Index xj = b.col(cover ? 1.0 : -1.0, 0.0, 1.0, integer);
+      const Index u = b.col(cover ? 1.0 : -5.0, 1.0, 2.0), v = b.col(cover ? 0.0 : 1.0, 0.0, 1.0);
+      const double big = sign * 1e11, side = sign * c.side;
+      const bool upper = cover == (sign < 0.0);
+      b.row(upper ? -kInf : side, upper ? side : kInf, {{xk, sign * (cover ? 0.5 : 2.0)}, {xj, sign}, {u, big}, {v, -big}});
+      const MipProblem p = b.build();
+      for (const bool on : {false, true}) {
+        PresolveOptions o = only(false, false, false, false, false);
+        o.dominated_cols = true;
+        o.dominated_carry = on;
+        Presolver pre;
+        REQUIRE(pre.run(p, o, kQuiet) == PresolveStatus::Reduced);
+        const PresolveStats& s = pre.stats();
+        const bool kept = reduced_index(pre, xk) >= 0;
+        const bool want_kept = on && c.near;
+        const long long counted = integer ? s.dominated_carry_int : s.dominated_carry;
+        const long long other = integer ? s.dominated_carry : s.dominated_carry_int;
+        if (!CHECK(kept == want_kept) || !CHECK(want_kept ? counted >= 1 : counted == 0) || !CHECK(other == 0)) {
+          std::fprintf(stderr, "  %s, sign %g, switch %d: xk %s, %lld continuous, %lld integer, %lld dominated\n", c.name,
+                       sign, on, kept ? "kept" : "fixed", s.dominated_carry, s.dominated_carry_int, s.dominated);
+        }
+      }
+    }
   }
 }
 

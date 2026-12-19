@@ -331,18 +331,23 @@ header for infeasible/unbounded).
 ```
 
 For each instance the runner parses the `.sol` file (stdout is ignored),
-then **verifies** it independently: bounds, integrality (1e-6), every row
-(1e-6, relative to max(1,|rhs|)) and recomputes the objective.  It then
+then **verifies** it independently: bounds, integrality and every row within
+1e-6 **absolute**, the tolerance popso states, whatever the size of the side
+(quadratic rows relative to their terms, cones in norm form, as popso measures
+them), and recomputes the objective.  Each result records the violation three
+ways: absolute (`abs_viol`, the verdict's), relative to max(1,|side|)
+(`max_viol`, `feasible_rel`: the verdict's before T-0686, and still that of the
+reference solvers' points) and with the integers rounded (`band`).  It then
 compares with the reference:
 
 | class   | meaning |
 |---------|---------|
 | `ok`    | proven status matches the reference; for optimal, objective within rel. 1e-6 (`--opt-tol`) |
 | `noref` | solved and verified, no proven reference to compare to |
-| `unsolved` | time limit / unknown, nothing wrong detected |
+| `unsolved` | time, node or iteration limit, interrupted, `NUMERIC`, `NONCONVEX`, `UNKNOWN`: no claim, and nothing wrong detected. What such a run does report is judged: a point that misses the model by more than 1e-6, or a bound on the wrong side, is `WRONG` at these statuses too. One exception: `NUMERIC` vouches for no answer, so a point it returns that misses the model is a hint, and the run stays `unsolved`, named "numeric point off" (record field `numeric_point_off`: the miss, where, the point's objective; the record has no `objective`). A `NUMERIC` point that holds is judged like any other |
 | `memlimit` | `# Status = MEMORY_LIMIT`, or killed by the RSS watchdog |
-| `error` | crash, non-zero exit, missing or malformed `.sol`, killed after limit + grace |
-| `WRONG` | infeasible solution, objective mismatch, claimed optimal but worse than reference, verified solution better than the reference optimum, wrong infeasible/unbounded claim |
+| `error` | nothing to judge: non-zero exit, missing or malformed `.sol` (no status, or one not in the contract; a value, objective or bound that is not finite), killed after limit + grace, the verifier failed |
+| `WRONG` | infeasible solution, objective mismatch, claimed optimal but worse than reference, verified solution better than the reference optimum, wrong infeasible/unbounded claim; at any status, a reported bound beyond the verified solution's or the reference's objective; `OPTIMAL` with the `--gap` open and no reference that proves the answer (where one does, the run is `ok`, its line says "gap open" and the record has `gap_open`) |
 
 `--gap` (default 1e-6) is passed to the solver as `--gap <rel>` and recorded
 in the result JSON; the correctness check always uses `--opt-tol` (1e-6), so
@@ -357,8 +362,9 @@ and log of failing runs are kept in `results/tmp/`.  Note the 1e-6 optimality
 tolerance: the solver must close the gap to ~1e-6 relative (or the absolute
 equivalent) before claiming `OPTIMAL`.
 
-Summary: #solved, #wrong, #unsolved, #errors and the shifted geometric mean
-of the time (shift 1 s, unsolved/wrong counted at the time limit), next to
+Summary: #solved, #wrong, #unsolved, #errors, "gap open n" (the `ok` runs whose own
+bound leaves the gap open, above), "numeric point off n" (the `NUMERIC` runs whose point misses
+the model, above; `ab.py` counts both per arm) and the shifted geometric mean of the time (shift 1 s, unsolved/wrong counted at the time limit), next to
 the same metric for the HiGHS and SCIP reference times on the same instances
 (capped at the run's time limit).  Results are written to
 `results/<timestamp>_<git-sha>.json` and `.csv` (the sha gets `-dirty` when
@@ -377,9 +383,10 @@ Compare two solver builds over several seeds (runs are interleaved A/B per seed)
 .venv/bin/python benchmarks/ab.py --a /path/to/baseline/milp --b build/popso --seeds 1,2,3 -t 60 $(cat benchmarks/sets/dev.txt)
 ```
 
-Reports wrong answers (exit code 1 if B has any), solved counts, shifted geometric means, the B/A ratio with a
-90% bootstrap CI over instances, per-family ratios and the largest per-instance changes. `benchmarks/sets/dev.txt`
-is the standard development set (instances taking ~0.5–60 s). The solver's `--deterministic` flag gives
+Reports wrong answers, crashes and invalid runs (class `error`, or a record in one arm only): any of them in either
+arm is "NOT A PASS" and exit code 1, and a pair with a wrong or invalid arm counts at a ratio of 1. Then solved
+counts, shifted geometric means, the B/A ratio with a 90% bootstrap CI over instances, per-family ratios and the
+largest per-instance changes. `benchmarks/sets/dev.txt` is the standard development set (instances taking ~0.5–60 s). The solver's `--deterministic` flag gives
 reproducible parallel runs (identical trees for identical seed/threads) for debugging; speed comparisons use the
 default opportunistic mode over several seeds.
 

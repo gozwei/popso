@@ -21,9 +21,15 @@ the CRASH record gets the frames resolved ("crash_frames"; the message names the
 
 Each result has a verdict: right, in band or WRONG, with a "why" (lib/verdict.py has the rule). In band: better than
 the reference with a point that is feasible within 1e-6, the integers exact; it is no WRONG (an OPTIMAL one is class
-ok, so solved), the summary counts it ("WRONG n, in band m") and names it.
+ok, so solved), the summary counts it ("WRONG n, in band m") and names it. The bound that the run reports is judged
+with it, whatever its status; an OPTIMAL whose own bound leaves the requested gap open is WRONG, or right and named
+"gap open" (record field gap_open) where the reference proves its answer. A run that left nothing to judge (no .sol,
+values that are not finite, a verifier that failed) is class error: in the summary's "errors", and the exit code 1
+with --strict; in ab.py it makes the pair invalid. A NUMERIC run whose point misses the model is unsolved and named
+"numeric point off" (record field numeric_point_off): the status vouches for no answer. At any other status it is WRONG.
 
     .venv/bin/python benchmarks/run.py --judge x.sol benchmarks/miplib/x.mps.gz      # the verdict on a kept .sol
+    .venv/bin/python benchmarks/run.py --judge x.sol --bound 4.2 benchmarks/miplib/x.mps.gz      # and on its bound
 
 Writes benchmarks/results/<timestamp>_<git-sha>.json and .csv.  While running,
 every finished instance is appended to <timestamp>_<git-sha>.jsonl (removed once
@@ -62,9 +68,10 @@ from lib import crash_trace  # noqa: E402
 from lib import primal  # noqa: E402
 from lib.solu import apply_corrections  # noqa: E402
 import slots  # noqa: E402
-from lib.solfile import (INF_OR_UNBD, INFEASIBLE, ITERLIMIT, OPTIMAL, TIMELIMIT,  # noqa: E402
+from lib.solfile import (INF_OR_UNBD, INFEASIBLE, NO_CLAIM, NUMERIC, OPTIMAL, TIMELIMIT,  # noqa: E402
                          UNBOUNDED, read_sol)
-from lib.verdict import IN_BAND, RIGHT, TOLERANCE_POINT, band_check, better, in_band  # noqa: E402
+from lib.verdict import (IN_BAND, JUDGE, RIGHT, TOLERANCE_POINT, band_check, better, bound_beyond,  # noqa: E402
+                         gap_open, in_band)
 
 SIZE_ORDER = ["tiny", "small", "medium", "large", "hard", "xhard"]
 
@@ -227,13 +234,26 @@ def load_references(ref_path, solu_path):
 REF_SOLVERS = ("highs", "scip")
 
 
-def classify(sense, v, sol, ref, args, band=None):
+def classify(sense, v, sol, ref, args, band=None, dual=None):
     """Return (class, message, details).  `v` is the mps.Verification of sol.values
-    (None when the .sol has no values), `sense` the model's objective sense, `band()` its point's
-    lib/verdict.py band_check (called only for an answer better than the reference). details has the
-    "verdict" (right, in band, WRONG; none for a run without an answer) and the "why" of one not right."""
+    (None when the .sol has no values), `sense` the model's objective sense, `band` the point's
+    lib/verdict.py band_check, `dual` the reported bound (log_dual; None: not reported). details has the
+    "verdict" (right, in band, WRONG; none for a run without an answer) and the "why" of one not right;
+    "numeric_point_off" (the miss, where, the point's objective) on a NUMERIC run whose point misses the model."""
     details = {}
     cls, msg, _ = _classify(sense, v, sol, ref, args, band, details)
+    off = details.get("numeric_point_off")
+    if dual is not None and cls in (OK, NOREF, UNSOLVED):
+        bad = judge_dual(sense, v.objective if v and not off else None, sol, ref, args, dual)
+        if bad and bad[1] == "gap" and cls == OK and math.isfinite(dual[0]):
+            # The answer is the proven optimum: right, only the run's own bound does not show it. The solver documents
+            # two ways there, a re-solve at a tight tolerance after the search has closed its gap: postsolve's
+            # (postsolve.cpp, binkar10_1) and the final polish's (T-0153). Named, not WRONG.
+            details["gap_open"] = abs(v.objective - dual[0]) / max(1.0, abs(v.objective))
+            msg = "; ".join(filter(None, ("gap open: " + bad[2], msg)))
+        elif bad:
+            cls, details["why"], msg = bad
+            details.pop("verdict", None)
     if cls == WRONG:
         if details.pop("verdict", None) == IN_BAND:  # its point is in band, but the status it claims is not
             details["why"] = "lost"
@@ -247,13 +267,38 @@ def classify(sense, v, sol, ref, args, band=None):
     if details.get("verdict") == IN_BAND and not msg.startswith("in band"):
         msg = details["band"] + ("; " + msg if msg else "")
     details.pop("band", None)
+    if off:
+        msg += f"; numeric point off: {off['where']}"
+        if cls != UNSOLVED:  # the bound is WRONG or no number: counted there
+            del details["numeric_point_off"]
     return cls, msg, details
+
+
+def judge_dual(sense, obj, sol, ref, args, dual):
+    """The reported bound of an answer with nothing else wrong, at every status (a run that stopped at its limit claims
+    its bound too): (class, why, message) when it is no bound, else None. It is held against the verified point's
+    objective, against the reference's (someone's solution), and on OPTIMAL the gap to the point against the one asked
+    (classify excuses that one where the reference proves the answer)."""
+    bound, several = dual
+    if math.isnan(bound):
+        return ERROR, None, "the reported bound is not a number"
+    tol = max(args.opt_tol, (ref or {}).get("opt_tol") or 0.0)
+    rz = ref["objective"] if ref else None
+    for z, whose in ((obj, "the verified solution's objective"), (rz, "the reference solution's objective")):
+        if z is not None and bound_beyond(sense, bound, z, tol if z is rz else args.opt_tol):
+            return WRONG, "bound", f"reported bound {bound} is beyond {whose} {z}"
+    # Several objectives: the first one's distance to its bound is the room the later stages used, no open gap.
+    if sol.status == OPTIMAL and obj is not None and args.gap is not None and not several:
+        gap = max(args.gap, tol if tol > args.opt_tol else 0.0)  # a reference's wider tolerance (its notes say why)
+        if gap_open(bound, obj, gap):
+            return WRONG, "gap", f"claimed optimal {obj} with the reported bound at {bound}: the gap {gap:g} is open"
+    return None
 
 
 def _classify(sense, v, sol, ref, args, band, details):
     def beyond(obj, rz, tol, what):
         """An answer better than what is proven possible: None when it is in band, else the WRONG message."""
-        b = band() if band else None
+        b = band
         if in_band(sense, obj, rz, tol, b):
             details.update(verdict=IN_BAND, why=TOLERANCE_POINT,
                            band=f"in band: verified solution {obj} better than {what} {rz}, feasible within 1e-6")
@@ -268,7 +313,17 @@ def _classify(sense, v, sol, ref, args, band, details):
     has_values = bool(sol.values)
     if has_values:
         details["verify"] = v.to_dict()
-        details["objective_recomputed"] = v.objective
+        if v.nonfinite:
+            return ERROR, f"{v.nonfinite} is not finite", details
+        if st == NUMERIC and not v.feasible:
+            # NUMERIC vouches for no answer: the point is a hint (MILP_HOLDS_EXACT=2 returns one that postsolve refused
+            # on purpose). Judged as a NUMERIC run without a point, and named (T-0710); one that holds is judged below.
+            details["numeric_point_off"] = {"miss": max(v.abs_viol, v.max_int_viol, v.quad_viol), "where": v.worst,
+                                            "objective": v.objective}
+            has_values = False
+        else:
+            details["objective_recomputed"] = v.objective
+    if has_values:
         if not v.feasible:
             details["why"] = "infeasible-point"
             return WRONG, f"solution infeasible: {v.worst}", details
@@ -287,7 +342,7 @@ def _classify(sense, v, sol, ref, args, band, details):
     if ref is None:
         if st in (OPTIMAL,):
             return NOREF, "no reference (solution verified)", details
-        return UNSOLVED if st in (TIMELIMIT, ITERLIMIT) else NOREF, f"no reference, status {st}", details
+        return UNSOLVED if st in NO_CLAIM else NOREF, f"no reference, status {sol.raw_status or st}", details
 
     rst, rz = ref["status"], ref["objective"]
     # A reference may widen the tolerance where the optimum depends on the feasibility tolerance itself (its notes
@@ -343,30 +398,31 @@ def _classify(sense, v, sol, ref, args, band, details):
 
 def verify_worker(argv):
     """`run.py --verify-worker MPS SOL FEASTOL INTTOL CHECK`: read the model (and verify
-    the .sol when CHECK is 1; with "band", its band_check instead) in a separate, memory-capped process; prints one
-    JSON line."""
+    the .sol when CHECK is 1: mps.verify and lib/verdict.py's band_check) in a separate, memory-capped process; prints
+    one JSON line."""
     path, sol_path, feastol, inttol, check = argv
     try:
         model = mps.read_mps(path)
     except mps.MPSError as e:
         print(json.dumps({"error": f"cannot read MPS: {e}"}))
         return 0
-    v = None
-    if check == "band":
-        v = band_check(model, read_sol(sol_path).values)
-    elif check == "1":
-        v = mps.verify(model, read_sol(sol_path).values, float(feastol), float(inttol)).to_dict()
-    print(json.dumps({"sense": model.sense, "verify": v}))
+    v = band = None
+    if check == "1":
+        values = read_sol(sol_path).values
+        v = mps.verify(model, values, float(feastol), float(inttol))
+        band = band_check(model, values) if not v.nonfinite else None
+        v = v.to_dict()
+    print(json.dumps({"sense": model.sense, "verify": v, "band": band}))
     return 0
 
 
 def verify_capped(path, sol_path, check, args, tmpdir):
     """Run verify_worker under the RSS watchdog (--verify-mem-limit): the pure-Python
     model of a large MIPLIB instance takes several GB.  Returns (sense, Verification
-    or None, error message or None); with check "band", the band_check in the Verification's place."""
+    or None, its band_check or None, error message or None)."""
     out_path = tmpdir / f"{inst_name(path)}.verify"
     cmd = [sys.executable, str(Path(__file__).resolve()), "--verify-worker", str(path), str(sol_path),
-           repr(args.feas_tol), repr(args.int_tol), "band" if check == "band" else "1" if check else "0"]
+           repr(args.feas_tol), repr(args.int_tol), "1" if check else "0"]
     with open(out_path, "w+") as out:
         rc, reason, wall, peak = run_capped(cmd, args.verify_timeout, args.verify_mem_limit or None,
                                             stdout=out, stderr=subprocess.STDOUT)
@@ -374,44 +430,45 @@ def verify_capped(path, sol_path, check, args, tmpdir):
         text = out.read()
     out_path.unlink()
     if reason == "memlimit":
-        return None, None, f"killed above {args.verify_mem_limit} MB (raise --verify-mem-limit)"
+        return None, None, None, f"killed above {args.verify_mem_limit} MB (raise --verify-mem-limit)"
     if reason == "timeout":
-        return None, None, f"killed after {wall:.0f} s (raise --verify-timeout)"
+        return None, None, None, f"killed after {wall:.0f} s (raise --verify-timeout)"
     lines = [ln for ln in text.splitlines() if ln.startswith("{")]
     if rc != 0 or not lines:
-        return None, None, f"crashed (exit {rc}): {text[-300:]}"
+        return None, None, None, f"crashed (exit {rc}): {text[-300:]}"
     d = json.loads(lines[-1])
     if "error" in d:
-        return None, None, d["error"]
-    if check == "band":
-        return d["sense"], d["verify"], None
-    return d["sense"], (mps.Verification(**d["verify"]) if d["verify"] else None), None
+        return None, None, None, d["error"]
+    return d["sense"], (mps.Verification(**d["verify"]) if d["verify"] else None), d["band"], None
 
 
-def judge_sol(path, sol_path, sol, ref, args, tmpdir):
-    """The verdict on a .sol (read: sol) of the model: classify's (class, message, details)."""
-    sense, v, verr = verify_capped(path, sol_path, bool(sol.values) and not sol.errors, args, tmpdir)
+def judge_sol(path, sol_path, sol, ref, args, tmpdir, dual=None):
+    """The verdict on a .sol (read: sol) of the model, and on the bound reported with it: classify's (class, message,
+    details)."""
+    sense, v, band, verr = verify_capped(path, sol_path, bool(sol.values) and not sol.errors, args, tmpdir)
     if verr:
         return ERROR, f"verifier: {verr}", {}
-
-    def band():
-        # a second reading of the model, for the rare answer better than its reference
-        _, b, err = verify_capped(path, sol_path, "band", args, tmpdir)
-        return {"ok": False, "objective": None, "why": f"its check failed: {err}"} if err else b
-    return classify(sense, v, sol, ref, args, band)
+    cls, msg, details = classify(sense, v, sol, ref, args, band, dual)
+    if band is not None:
+        details["band"] = {"ok": band["ok"], "why": band["why"]}
+    return cls, msg, details
 
 
-def log_bound(log_path):
-    """The dual bound of popso's "Bound: <value>" summary line (the last one), None without a finite one."""
+def log_dual(log_path):
+    """The dual bound of popso's "Bound: <value>" summary line (the last one; nan for one that is no number) and whether
+    the model has several objectives (an "Objective 1 (...)" line), None without such a line."""
     try:
-        found = re.findall(r"^Bound: (\S+)$", log_path.read_text(errors="replace"), re.M)
+        text = log_path.read_text(errors="replace")
     except OSError:
         return None
-    try:
-        b = float(found[-1]) if found else None
-    except ValueError:
+    found = re.findall(r"^Bound: (\S+)$", text, re.M)
+    if not found:
         return None
-    return b if b is not None and math.isfinite(b) else None
+    try:
+        b = float(found[-1])
+    except ValueError:
+        b = math.nan
+    return b, bool(re.search(r"^Objective 1 \(", text, re.M))
 
 
 def log_stats(log_path):
@@ -582,6 +639,34 @@ def log_stats(log_path):
                     r"sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0607 (as T-0552's line)
         rec["dualbd_err"] = int(ms[-1])
+    ms = re.findall(r"^Parallel rows merged otherwise for a dropped equation's rounding \(MILP_PARALLEL_EQ; every "
+                    r"presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0708 (as T-0552's line)
+        rec["parallel_eq"] = int(ms[-1])
+    ms = re.findall(r"^Singleton rows' bounds rounded outward \(MILP_SINGLETON_OUT; every presolve of the solve, "
+                    r"sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0705 (as T-0552's line)
+        rec["singleton_out"] = int(ms[-1])
+    ms = re.findall(r"^Dominated columns decided otherwise by their rows' rounding \(MILP_DOM_CARRY; every presolve of "
+                    r"the solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0703 (as T-0552's line)
+        rec["dom_carry"] = int(ms[-1])
+    ms = re.findall(r"^Forcing rows decided by the slack under their rounding \(MILP_FORCING_EXACT; every presolve of "
+                    r"the solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0706 (as T-0552's line)
+        rec["forcing_exact"] = int(ms[-1])
+    ms = re.findall(r"^Rows infeasible by the absolute tolerance only \(MILP_ROW_INFEAS_ABS; every presolve of the "
+                    r"solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0726 (as T-0552's line)
+        rec["row_infeas_abs"] = int(ms[-1])
+    ms = re.findall(r"^Incumbents against a proven verdict \(main searches of the solve\): (\d+) searches, (\d+) with "
+                    r"an incumbent beyond the proven bound, (\d+) beyond the tree's, (\d+) after an infeasible root LP "
+                    r"\((\d+) within the tolerance only\); (\d+) of them OPTIMAL", text, re.M)
+    if ms:  # T-0589 (verbosity 1, always printed by a solve that reached its end; a nested solve prints its own share
+        # first: the last line is the whole)
+        for k, key in enumerate(("contra_searches", "contra_root", "contra_tree", "contra_infeasible", "contra_within",
+                                 "contra_optimal")):
+            rec[key] = int(ms[-1][k])
     ms = re.findall(r"^Farkas within tolerance over the whole solve \(MILP_FARKAS_TOL_VERIFY, MILP_FARKAS_TOL_MODEL; "
                     r"every LP of the solve, sub-MIPs included\): (\d+) widened re-solves refused, (\d+) widened by "
                     r"the model's tolerance \((\d+) optimal\)(?:, (\d+) within it only)?", text, re.M)
@@ -605,6 +690,16 @@ def log_stats(log_path):
         # line is the whole)
         rec["farkas_retry_cap_lines"] = len(ms)
         rec["farkas_retry_capped"], rec["dinf_primal_capped"] = int(ms[-1][0]), int(ms[-1][1])
+    ms = re.findall(r"^Unbounded claims judged on the model's data \(MILP_LP_RAY_VERIFY; every LP of the solve, sub-MIPs "
+                    r"included\): (\d+) claims, (\d+) proven, (\d+) refined, (\d+) refused \((\d+) at the point\); (\d+) "
+                    r"solved again unscaled \((\d+) optimal, (\d+) infeasible, (\d+) unbounded, (\d+) numeric\), (\d+) "
+                    r"given up", text, re.M)
+    if ms:  # T-0681, the switch on (verbosity 1 with a refused claim, else 2; a nested solve prints its own share first:
+        # the last line is the whole)
+        rec["ray_verify_lines"] = len(ms)
+        for k, key in enumerate(("claims", "proven", "refined", "refused", "point", "retries", "optimal", "infeasible",
+                                 "unbounded", "numeric", "final")):
+            rec["ray_verify_" + key] = int(ms[-1][k])
     m = re.search(r"^Unbounded rays: (\d+) checked, (\d+) rejected", text, re.M)
     if m:  # an LP's Unbounded claims and their ray checks (verbosity 2; 1 when one was rejected)
         rec["unbounded_checks"], rec["unbounded_failed"] = int(m.group(1)), int(m.group(2))
@@ -770,7 +865,8 @@ def run_one(path, args, solver_cmd, tmpdir, refs):
            "message": "", "started": round(started, 3)}
     # The final dual bound from popso's summary line (None without one: killed, another solver, no bound),
     # kept for every status: at the time limit it is what the run proved (ab.py --bounds).
-    rec["bound"] = log_bound(log_path)
+    dual = log_dual(log_path)
+    rec["bound"] = dual[0] if dual and math.isfinite(dual[0]) else None
     rec.update(log_stats(log_path))  # search statistics from the solver log (popso's summary lines)
     if args.starts:
         rec["start"] = start_path is not None
@@ -817,7 +913,7 @@ def run_one(path, args, solver_cmd, tmpdir, refs):
         return rec
     sol = read_sol(sol_path)
     rec["status"], rec["objective"] = sol.status, sol.objective
-    cls, msg, details = judge_sol(path, sol_path, sol, ref, args, tmpdir)
+    cls, msg, details = judge_sol(path, sol_path, sol, ref, args, tmpdir, dual)
     if cls == ERROR and msg.startswith("verifier: "):
         rec.update({"class": cls, "message": msg})
         return rec
@@ -827,13 +923,22 @@ def run_one(path, args, solver_cmd, tmpdir, refs):
         cls, msg = ERROR, f"exit code {rc}; " + msg
         details.pop("verdict", None)
         details.pop("why", None)
+        details.pop("numeric_point_off", None)
+    if "numeric_point_off" in details:  # a hint, no answer: not to be read as the run's solution (gaps, reports)
+        rec["objective"] = None
     rec.update({"class": cls, "message": msg, **{k: v for k, v in details.items() if k != "verify"}})
     if "verify" in details:
         v = details["verify"]
-        rec["max_viol"] = max(v["max_bound_viol"], v["max_row_viol"], v["max_int_viol"], v.get("max_logic_viol", 0.0))
+        # The point's violations three ways (lib/verdict.py): relative to the sides, absolute (the verdict's), and the
+        # band's check ("band", from details); a quadratic row's absolute miss apart (it is judged by its terms' size).
+        rec["max_viol"] = max(v["max_bound_viol"], v["max_row_viol"], v["max_int_viol"], v["max_logic_viol"])
+        rec["abs_viol"], rec["feasible_rel"] = max(v["abs_viol"], v["max_int_viol"]), v["feasible_rel"]
+        if v["quad_viol"] > 0:
+            rec["quad_viol"] = v["quad_viol"]
     if args.keep_sols:
         rec["sol_file"] = str(sol_path)
-    if args.save_sols and sol.values and "verify" in details and cls not in (WRONG, ERROR):
+    if (args.save_sols and sol.values and "verify" in details and cls not in (WRONG, ERROR)
+            and "numeric_point_off" not in details):
         # A verified feasible point (optimal or not): a start file for later runs (--starts).
         Path(args.save_sols).mkdir(parents=True, exist_ok=True)
         shutil.copyfile(sol_path, Path(args.save_sols) / f"{name}.sol")
@@ -1226,6 +1331,8 @@ def main(argv=None):
                         "command, and stop: nothing is submitted or written")
     ap.add_argument("--judge", metavar="SOL", help="no solving: the verdict on this .sol of the one instance named "
                     "(exit code 1: WRONG or unreadable)")
+    ap.add_argument("--bound", type=float, metavar="V", help="--judge: the bound reported with it (the log's "
+                    "\"Bound:\" line), judged as a run's is")
     args = ap.parse_args(argv)
 
     if not args.solver and not args.list and not args.judge:
@@ -1237,7 +1344,7 @@ def main(argv=None):
         with tempfile.TemporaryDirectory() as td:
             cls, msg, details = judge_sol(path, Path(args.judge), sol,
                                           load_references(args.reference, args.miplib_solu).get(inst_name(path)),
-                                          args, Path(td))
+                                          args, Path(td), None if args.bound is None else (args.bound, False))
         print(f"{inst_name(path)}: class {cls}, verdict {details.get('verdict', '-')}, why {details.get('why', '-')}"
               + (f": {msg}" if msg else ""))
         return 1 if cls in (WRONG, ERROR) else 0
@@ -1287,7 +1394,7 @@ def main(argv=None):
     meta = {
         "timestamp": stamp, "git_sha": sha, "solver": _strip_repo(args.solver), "time_limit": args.time_limit,
         "threads": args.threads, "jobs": args.jobs, "mem_limit_mb": args.mem_limit,
-        "gap": args.gap, "work_limit": args.work_limit,
+        "gap": args.gap, "work_limit": args.work_limit, "judge": JUDGE,
         "opt_tol": args.opt_tol,
         "feas_tol": args.feas_tol, "int_tol": args.int_tol, "argv": [_strip_repo(a) for a in argv],
         "platform": platform.platform(), "machine": platform.machine(),
@@ -1310,6 +1417,8 @@ def main(argv=None):
         if diff:
             print(f"cannot resume {rpath}: settings differ (old, new): {diff}", file=sys.stderr)
             return 2
+        if old_meta.get("judge") != JUDGE:
+            print("WARNING: the results to resume were judged by other rules (lib/verdict.py)", file=sys.stderr)
         if old_meta.get("git_sha") != sha:
             print(f"WARNING: resuming a run of {old_meta.get('git_sha')} with {sha}", file=sys.stderr)
         redo = {c.strip() for c in args.redo.split(",") if c.strip()}
@@ -1389,7 +1498,7 @@ def main(argv=None):
                 f"{r['time']:>8.2f} {(f'{ht:.2f}' if ht is not None else '-'):>8}")
         if r["class"] in (WRONG, CRASH):
             line += f"   <<<<<< {r['class']}: {r['message']}"
-        elif r["class"] == ERROR or r.get("verdict") == IN_BAND:
+        elif r["class"] == ERROR or r.get("verdict") == IN_BAND or r.get("gap_open") or r.get("numeric_point_off"):
             line += f"   << {r['message']}"
         print(line, flush=True)
 
@@ -1447,6 +1556,8 @@ def main(argv=None):
     wrong = [r for r in recs if r["class"] == WRONG]
     crashed = [r for r in recs if r["class"] == CRASH]
     inband = [r for r in recs if r.get("verdict") == IN_BAND]
+    gapopen = [r for r in recs if r.get("gap_open")]  # right by the reference, the run's own bound leaves the gap open
+    pointoff = [r for r in recs if r.get("numeric_point_off")]  # ended NUMERIC with a point that misses the model
 
     def eff_time(r):
         return min(r["time"], tl) if r["class"] in (OK, NOREF) else tl
@@ -1464,6 +1575,8 @@ def main(argv=None):
         "solved": solved,
         "wrong": len(wrong),
         "in_band": len(inband),
+        "gap_open": len(gapopen),
+        "numeric_point_off": len(pointoff),
         "unsolved": by.get(UNSOLVED, 0),
         "memlimit": by.get(MEMLIMIT, 0),
         "errors": by.get(ERROR, 0) + len(crashed),  # crashes included (the gate's "errors 0")
@@ -1487,7 +1600,8 @@ def main(argv=None):
     summary["presolve_fallbacks"] = len(fallbacks)
     print(f"instances {n}  solved {solved}  unsolved {by.get(UNSOLVED, 0)}  memlimit {by.get(MEMLIMIT, 0)}  "
           f"errors {by.get(ERROR, 0) + len(crashed)}  "
-          f"WRONG {len(wrong)}, in band {len(inband)}  CRASH {len(crashed)}"
+          f"WRONG {len(wrong)}, in band {len(inband)}  CRASH {len(crashed)}  gap open {len(gapopen)}  "
+          f"numeric point off {len(pointoff)}"
           + (f"  PRESOLVE FALLBACKS {len(fallbacks)}" if fallbacks else ""))
     for r in inband:  # the message begins with "in band: "
         print(f"{r['instance']} {r['message']}")

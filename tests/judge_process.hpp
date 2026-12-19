@@ -9,9 +9,10 @@
 //
 // So the test program starts itself once more (`popso_tests --judge-process`, at the judge's first solve) with every
 // MILP_* variable taken out of the environment but the two helper budgets the scaled tests set (at their values: see
-// ScaledHelperBudget), and sends it the models over a pipe. A default changed in the program itself reaches the judge
-// all the same. On Windows, and with MILP_FUZZ_JUDGE_INPROC=1 (the judge as it was before), the solves run in the
-// test's process.
+// ScaledHelperBudget) and the checks of the program's answer, held off (MILP_ANSWER_EXACT=0, MILP_HOLDS_EXACT=0:
+// T-0670), and sends it the models over a pipe. Any other default changed in the program itself reaches the judge all
+// the same. On Windows, and with MILP_FUZZ_JUDGE_INPROC=1 (the judge as it was before), the solves run in the test's
+// process, with the status the search ended with whatever the answer check says.
 
 #include <string>
 #include <vector>
@@ -25,7 +26,7 @@ namespace milp_test {
 bool judge_apart();
 
 // solve(m, p) without the environment's MILP_* switches. m: linear, one objective, no logical constraints (its names
-// are not sent). Of p: threads, presolve, deterministic, duals, the gaps and the node limit (no time limit, no
+// are not sent). Of p: threads, presolve, deterministic, duals, the gaps, the node limit and the time limit (no
 // output). Of the result: status, objective, bound, point and duals. Throws std::runtime_error if the process ends.
 milp::SolveResult judge_solve(const milp::Model& m, const milp::SolverParams& p);
 

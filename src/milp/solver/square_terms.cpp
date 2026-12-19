@@ -51,6 +51,9 @@ bool SquareTerms::init(const Model& m, int window) {
   terms_.clear();
   implied_.clear();
   if (m.has_logical() || !m.has_quadratic()) return false;
+  // No integer column: a continuous QP, the barrier's (with duals), also when every squared column is implied integer
+  // by a row of its own (x = 3).
+  if (m.num_integers() == 0) return false;
   const SparseMatrix Q = m.q_lower();
   const double sense = m.sense == ObjSense::Maximize ? -1.0 : 1.0;
   SparseMatrix R;  // by rows, built for the first continuous column

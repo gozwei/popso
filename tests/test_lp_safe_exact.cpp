@@ -36,6 +36,7 @@
 #include "milp/lp/exact_dot.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
+#include "fuzz_limit.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -652,6 +653,8 @@ TEST(lp_safe_exact_t0162_margin_mip) {
 // no solution in 60 s, 100k nodes, on x86-64 and arm64 alike. At 2, the default (the bound error-free, the Farkas check
 // plain), and at 0: OPTIMAL in 67 nodes, as v0.17.0. Not deterministic: that mode's root takes 0.9 s here (twice:
 // the postsolved point misses a row, and the model is solved again without presolve) where the default takes 0.07 s.
+// The statuses here and in the next two tests are the search's: the returned point misses r1 by 0.0030, and the answer
+// check (MILP_ANSWER_EXACT, on by default since T-0670) makes the OPTIMAL a NUMERIC.
 TEST(lp_safe_exact_near_parallel2768) {
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0526_near_parallel2768.mps");
   for (const int mode : {2, 0}) {
@@ -664,9 +667,11 @@ TEST(lp_safe_exact_near_parallel2768) {
       p.time_limit = 60.0;
       p.node_limit = 5000;
       p.mem_limit_mb = milp_test::kTestMemLimitMb;
-      const SolveResult r = solve(m, p);
-      std::printf("  switch %d, seed %u: %s, objective %.10g, %lld nodes\n", mode, seed, to_string(r.status),
-                  r.objective, static_cast<long long>(r.stats.nodes));
+      bool checked = false;
+      const SolveResult r = milp_test::solve_unchecked(m, p, &checked);
+      std::printf("  switch %d, seed %u: %s%s, objective %.10g, %lld nodes\n", mode, seed, to_string(r.status),
+                  checked ? " (NUMERIC by the answer check)" : "", r.objective,
+                  static_cast<long long>(r.stats.nodes));
       CHECK(r.status == Status::Optimal);
       CHECK_NEAR(r.objective, -2.683730859, 1e-6);
       CHECK(r.stats.nodes < 2000);
@@ -696,7 +701,7 @@ TEST(lp_safe_exact_ray_int_tol_near_parallel2768) {
   {
     RayIntTol off(0);
     set_lattice_pair_mode(0);
-    const SolveResult r = solve(m, params(1, 0, 300));
+    const SolveResult r = milp_test::solve_unchecked(m, params(1, 0, 300));
     set_lattice_pair_mode(-1);
     std::printf("  MILP_RAY_INT_TOL 0: %s, %s, %lld nodes\n", to_string(r.status),
                 r.has_solution ? "a solution" : "no solution", static_cast<long long>(r.stats.nodes));
@@ -706,7 +711,7 @@ TEST(lp_safe_exact_ray_int_tol_near_parallel2768) {
   for (const int threads : {1, 4}) {
     for (unsigned seed = 0; seed < (threads == 1 ? 3u : 1u); ++seed) {
       const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
-      const SolveResult r = solve(m, params(threads, seed, 5000));
+      const SolveResult r = milp_test::solve_unchecked(m, params(threads, seed, 5000));
       const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
       std::printf("  MILP_RAY_INT_TOL 1, %d threads, seed %u: %s, objective %.10g, %lld nodes; %lld rays refused for"
                   " the integers\n", threads, seed, to_string(r.status), r.objective,
@@ -730,7 +735,7 @@ TEST(lp_safe_exact_default_near_parallel2768) {
   p.node_limit = 5000;
   p.mem_limit_mb = milp_test::kTestMemLimitMb;
   const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
-  const SolveResult r = solve(m, p);
+  const SolveResult r = milp_test::solve_unchecked(m, p);
   const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
   std::printf("  nothing set: %s, objective %.10g, %lld nodes; %lld rays refused for the integers\n",
               to_string(r.status), r.objective, static_cast<long long>(r.stats.nodes),

@@ -31,6 +31,22 @@ bool cuts_disabled_by_env() {
   return v && *v && std::strcmp(v, "0") != 0;
 }
 
+// MILP_RLT: 0 off; 1 the RLT separator in every round of every cut loop; 2 the same, and its rows with a basic logical
+// leave at the end of the loop; 3 a second stage after the main search's root loops (CutLoopOptions::rlt_stage); any
+// other value as 1.
+int rlt_mode() {
+  static const int mode = [] {
+#ifdef _MSC_VER
+#pragma warning(suppress : 4996)
+#endif
+    const char* v = std::getenv("MILP_RLT");
+    if (!v || !*v || *v == '0') return 0;
+    const int k = std::atoi(v);
+    return k == 2 || k == 3 ? k : 1;
+  }();
+  return mode;
+}
+
 // MILP_DEBUG_SOL: file with a known optimal point, one value per column.
 std::vector<double> load_debug_solution(Index n) {
 #ifdef _MSC_VER
@@ -186,6 +202,25 @@ void check_separation(const std::vector<std::unique_ptr<Separator>>& seps,
 
 }  // namespace
 
+// The RLT stage's call of cut_loop (CutLoopOptions::rlt_stage): the state of the loop it goes on from, and its result.
+struct RltStage {
+  std::vector<Cut> rows;            // the cuts in the LP's last rows
+  std::vector<Cut> dropped;         // the loop's dropped cuts
+  std::unique_ptr<Separator> sepa;  // the RLT separator, its relations built
+  double need = 0.0;                // the gain of the bound that keeps the stage
+  double loop_gain = 0.0;           // what the loop gained, with loop_rows cut rows (CutLoopOptions::rlt_row_share)
+  size_t loop_rows = 0;
+  bool degenerate = false;          // the loop's initial LP was dual degenerate (no expensive separation)
+  long long work = 0, work_cap = 0;  // LP and separators, the work before this call included
+  long long work_cap_kept = 0;       // the cap once the gain reached need
+  // Results: the stage is to be kept; a round's LP was infeasible or cut off; its gain was enough, but not for the
+  // rows it adds; RLT cuts among the LP's cut rows at the end of the rounds, and those of them with a nonbasic
+  // logical; the cut rows it leaves.
+  bool keep = false, cut_off = false, rows_too_many = false;
+  int rlt_rows = 0, rlt_binding = 0;
+  size_t rows_left = 0;
+};
+
 bool cutloop_fresh_enabled() {
   static const bool env = [] {
     const char* v = std::getenv("MILP_CUTLOOP_FRESH");
@@ -311,6 +346,19 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
     if (const char* v = std::getenv("MILP_FLAT_MORE")) opt.flat_more = std::atof(v);
     if (const char* v = std::getenv("MILP_FLAT_ROWS")) opt.flat_rows = std::atof(v);
     if (const char* v = std::getenv("MILP_FLAT_FRAC")) opt.flat_frac = std::atof(v);
+    if (rlt_mode() == 3) {
+      opt.rlt_stage = true;
+      opt.rlt_cutoff_fn = cutoff_fn;
+      if (const char* v = std::getenv("MILP_RLT_GAIN")) opt.rlt_gain = std::atof(v);
+      if (const char* v = std::getenv("MILP_RLT_ROUNDS")) opt.rlt_rounds = std::atoi(v);
+      if (const char* v = std::getenv("MILP_RLT_WORK")) opt.rlt_work = std::atof(v);
+      if (const char* v = std::getenv("MILP_RLT_WORK_MIN")) opt.rlt_work_min = std::atof(v);
+      if (const char* v = std::getenv("MILP_RLT_ROUNDS_KEPT")) opt.rlt_rounds_kept = std::atoi(v);
+      if (const char* v = std::getenv("MILP_RLT_WORK_KEPT")) opt.rlt_work_kept = std::atof(v);
+      if (const char* v = std::getenv("MILP_RLT_WORK_KEPT_MIN")) opt.rlt_work_kept_min = std::atof(v);
+      if (const char* v = std::getenv("MILP_RLT_ROWSHARE")) opt.rlt_row_share = std::atof(v);
+      if (const char* v = std::getenv("MILP_RLT_ONLY")) opt.rlt_only = *v && *v != '0';
+    }
   }
   if (max_rounds >= 0) {
     opt.max_rounds = std::min(opt.max_rounds, max_rounds);
@@ -340,10 +388,13 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   if (opt.time_share > 0.0 && is_finite(opt.total_time_limit)) {
     // The initial solve gets the whole remaining time; the share counts from its end.
     lpo.time_limit = std::max(0.0, opt.total_time_limit - timer.elapsed());
-    if (lp.solve(lpo) != LpStatus::Optimal) return stats;
+    const LpStatus st = lp.solve(lpo);
+    stats.initial_infeasible = st == LpStatus::Infeasible;
+    if (st != LpStatus::Optimal) return stats;
     const double now = timer.elapsed();
     opt.time_limit = std::max(opt.time_limit, now + opt.time_share * (opt.total_time_limit - now));
-  } else if (solve() != LpStatus::Optimal) {
+  } else if (const LpStatus st = solve(); st != LpStatus::Optimal) {
+    stats.initial_infeasible = st == LpStatus::Infeasible;
     return stats;
   }
   lpo.checkpoint = nullptr;
@@ -432,13 +483,13 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     return stats;
   }
 
-  // MILP_RLT: 0 off; 2 with the limit at the end of the loop (below); any other value on.
-  static const int rlt_mode = [] {
-    const char* v = std::getenv("MILP_RLT");
-    return !v || !*v || *v == '0' ? 0 : std::atoi(v) == 2 ? 2 : 1;
-  }();
+  RltStage* const stage = opt.in_stage;  // this call is the RLT stage of another (below)
   auto make_separators = [&] {
     std::vector<std::unique_ptr<Separator>> seps;
+    if (stage && opt.rlt_only) {
+      seps.push_back(std::move(stage->sepa));
+      return seps;
+    }
     if (opt.gomory) seps.push_back(make_gomory_separator());
     if (opt.cover) seps.push_back(make_cover_separator());
     if (opt.mir) seps.push_back(make_mir_separator());
@@ -447,7 +498,8 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     if (opt.clique) seps.push_back(make_clique_separator());
     if (opt.implied_bound && !std::getenv("MILP_NO_IMPLBD")) seps.push_back(make_implied_bound_separator());
     if (opt.zerohalf && !std::getenv("MILP_NO_ZEROHALF")) seps.push_back(make_zerohalf_separator());
-    if (rlt_mode) seps.push_back(make_rlt_separator());
+    if (stage) seps.push_back(std::move(stage->sepa));
+    else if (rlt_mode() == 1 || rlt_mode() == 2) seps.push_back(make_rlt_separator());
     if (!p.quad_rows.empty()) seps.push_back(make_quad_oa_separator());  // outer approximation of quadratic rows
     if (const char* only = std::getenv("MILP_ONLY_SEPA")) {
       // Diagnostics: keep only the named separators (comma list, e.g. "mir,implbd").
@@ -466,7 +518,8 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   // second set of the same separators, one after the other on this thread with one thread, after the round's
   // own separation; the run aborts on the first cut (or work count) that differs (check_separation). Read per
   // loop (the unit test sets it).
-  const char* sepa_env = opt.threads > 1 ? std::getenv("MILP_DEBUG_SEPA_PAR") : nullptr;
+  // (Not in the RLT stage: its RLT separator has been called before.)
+  const char* sepa_env = opt.threads > 1 && !stage ? std::getenv("MILP_DEBUG_SEPA_PAR") : nullptr;
   const bool sepa_check = sepa_env && *sepa_env && *sepa_env != '0';
   std::vector<std::unique_ptr<Separator>> ref_seps;
   if (sepa_check && opt.threads > 1) ref_seps = make_separators();
@@ -518,7 +571,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   const Index max_cut_rows = std::max<Index>(1000, 2 * m0);
   const long long max_cut_nnz = 2 * static_cast<long long>(p.A.index.size());
   std::vector<double> history{obj};
-  const Index r0 = lp.num_rows();
+  const Index r0 = lp.num_rows() - (stage ? static_cast<Index>(stage->rows.size()) : 0);
   // Rows the loop may remove (slack or useless cuts): from the first cut row, or only its own.
   const Index first_removable = opt.keep_rows ? r0 : m0;
   const Basis basis0 = lp.get_basis();  // optimal for the rows before the loop (restored below)
@@ -551,6 +604,31 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   // degenerate rows behind (mzzv11 with k = 10: 1926 cut rows instead of 579), and the tree's LPs keep
   // the root's cut rows. With only set, just this loop's rows of that separator (Cut::origin) are considered.
   std::vector<int> row_age;  // per row_cuts: consecutive slack re-solves
+  if (stage) {
+    row_cuts = std::move(stage->rows), dropped = std::move(stage->dropped);
+    row_age.assign(row_cuts.size(), 0);
+    if (trace) row_round.assign(row_cuts.size(), 1);
+  }
+  // Work of the loop in the units of work(): the LP's and the separators' (the RLT stage's cap).
+  long long sep_units = 0;
+  auto stage_work = [&] { return stage->work + (lp.work() - lp_work_start) + sep_units; };
+  // The RLT stage: its RLT rows, and whether its gain pays for the cut rows it would leave (rlt_row_share). Each is
+  // compared with the loop's: the gain with what the loop gained, the added rows with the loop's rows (at least 1% of
+  // the model's: a few rows more on a loop that left a few cost nothing).
+  auto stage_rows = [&](double gain) {
+    stage->rlt_rows = stage->rlt_binding = 0;
+    for (size_t k = 0; k < row_cuts.size(); ++k) {
+      if (std::strcmp(row_cuts[k].origin, "rlt") != 0) continue;
+      ++stage->rlt_rows;
+      stage->rlt_binding += !lp.row_is_basic(r0 + static_cast<Index>(k));
+    }
+    stage->rows_left = row_cuts.size() - static_cast<size_t>(stage->rlt_rows - stage->rlt_binding);
+    if (!(stage->loop_gain > 0.0) || stage->rows_left <= stage->loop_rows) return true;
+    const double added = static_cast<double>(stage->rows_left - stage->loop_rows);
+    const double rows = std::max({1.0, 0.01 * m0, static_cast<double>(stage->loop_rows)});
+    return gain / stage->loop_gain >= opt.rlt_row_share * added / rows;
+  };
+  bool cut_off = false;  // a round's LP was infeasible or cut off
   auto remove_slack = [&](int keep_age, int round, int* age_hist, const char* only = nullptr) {
     std::vector<Index> slack_rows;
     std::vector<char> slack(lp.num_rows(), 0);
@@ -693,7 +771,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     return nonbasic > 0 && degenerate >= 0.8 * nonbasic;
   };
   bool last_degenerate = is_dual_degenerate();
-  const bool initial_degenerate = last_degenerate;
+  const bool initial_degenerate = stage ? stage->degenerate : last_degenerate;
   log.log(2, "  initial LP %s dual degenerate\n", initial_degenerate ? "is" : "is not");
   // Degenerate moves (CutLoopOptions::degen_moves), repeated up to three times while the count of fractional
   // integer columns falls by a tenth. CMS750_4: the bound is 250 through every round and the first vertex has
@@ -813,6 +891,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       log.log(2, "  work stop reached, no further round\n");
       break;
     }
+    if (stage && stage_work() >= stage->work_cap) break;
     if (gap_closed_at(lp.objective())) {
       log.log(2, "  gap closed by the incumbent, no further round\n");
       break;
@@ -957,6 +1036,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
         stats.sep_time += round_sep_time[s];
         raw[s] = static_cast<int>(cand.size());
         work::add(seps[s]->work());
+        sep_units += seps[s]->work();
         if (opt.sepa_work) loop_work += static_cast<double>(seps[s]->work());
         for (Cut& c : cand) {
           c.sepa = static_cast<int>(s);
@@ -999,6 +1079,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
         sep_time[s] += round_sep_time[s];
         raw[s] = static_cast<int>(sep_out[s].size());
         work::add(seps[s]->work());
+        sep_units += seps[s]->work();
         if (opt.sepa_work) loop_work += static_cast<double>(seps[s]->work());
         for (Cut& c : sep_out[s]) {
           c.sepa = static_cast<int>(s);
@@ -1099,8 +1180,13 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     if (trace) row_round.resize(row_cuts.size(), round);
     const double t_solve = timer.elapsed();
     const long long work_before = lp.work(), outer_limit = lp.work_limit();
-    if (resolve_cap > 0) {
-      const long long lim = work_before + resolve_cap;
+    long long round_cap = resolve_cap;
+    if (stage) {  // what is left to the stage
+      const long long left = std::max<long long>(1, stage->work_cap - stage_work());
+      round_cap = resolve_cap > 0 ? std::min(resolve_cap, left) : left;
+    }
+    if (round_cap > 0) {
+      const long long lim = work_before + round_cap;
       lp.set_work_limit(outer_limit >= 0 ? std::min(outer_limit, lim) : lim);
     }
     // MILP_FARKAS_TOL=2 does not rescue this re-solve (LpOptions::farkas_tol_resolve): the LP was feasible before
@@ -1112,11 +1198,11 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     lpo.farkas_tol_resolve = false;
     const LpStatus st = solve();
     lpo.farkas_tol_resolve = true;
-    const bool capped = resolve_cap > 0 && lp.work() - work_before >= resolve_cap;
-    if (resolve_cap > 0) {
+    const bool capped = round_cap > 0 && lp.work() - work_before >= round_cap;
+    if (round_cap > 0) {
       lp.set_work_limit(outer_limit);
       log.log(2, "  cut round %d: re-solve work %.3g (cap %.3g)%s\n", round, static_cast<double>(lp.work() - work_before),
-              static_cast<double>(resolve_cap), lp.work() - work_before >= resolve_cap ? ", cap reached" : "");
+              static_cast<double>(round_cap), lp.work() - work_before >= round_cap ? ", cap reached" : "");
     }
     const double round_lp_time = timer.elapsed() - t_solve;
     lp_time += round_lp_time;
@@ -1134,6 +1220,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     }
     if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
       lp_optimal = false;
+      cut_off = true;
       // Valid cuts: the node is infeasible / cut off; keep the rows, B&B re-detects it.
       stats.cuts_added += static_cast<int>(cuts.size());
       stats.cuts_carried += round_carried;
@@ -1256,6 +1343,18 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     history.push_back(obj);
     if (round == opt.max_rounds) work_std = loop_work;
     const size_t h = history.size();
+    if (stage) {
+      // Over the last three rounds less than a quarter of what keeps the stage: it ends.
+      if (h > 3 && obj - history[h - 4] < 0.25 * stage->need) break;
+      // The gain that keeps it is there, on an RLT row, and pays for its rows: it goes on with the larger budget
+      // (CutLoopOptions::rlt_work).
+      const double gain = obj - stats.bound_before;
+      if (stage->work_cap < stage->work_cap_kept && gain >= stage->need && stage_rows(gain) && stage->rlt_binding > 0) {
+        stage->work_cap = stage->work_cap_kept;
+        opt.max_rounds = std::max(opt.max_rounds, opt.rlt_rounds_kept);
+      }
+      continue;
+    }
     if (h > static_cast<size_t>(opt.stall_rounds)) {
       const double old = history[h - 1 - opt.stall_rounds];
       if (obj - old < opt.stall_rel * std::max(1.0, std::abs(obj))) {
@@ -1333,6 +1432,19 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
               tr_resep, tr_removed, seen_rows.size(), dropped.size());
     }
   }
+  if (stage) {
+    // A bound that did not move keeps nothing, also when a round's LP ended infeasible: such a loop drops its rows
+    // (below). Nor does a vertex that rests on no RLT row: the gain is that of further rounds of the other
+    // separators (supportcase33: -463.87 -> -460 by c-MIR, one RLT cut in round 1, none at the end).
+    const double gain = stats.bound_after - stats.bound_before;
+    const bool rows_pay = stage_rows(gain);
+    stage->cut_off = cut_off;
+    stage->keep = stats.rounds > 0 && stage->rlt_binding > 0 && gain > 1e-6 * std::max(1.0, std::abs(stats.bound_before)) &&
+                  (cut_off || (lp_optimal && gain >= stage->need));
+    if (stage->keep && !cut_off && !rows_pay) stage->keep = false, stage->rows_too_many = true;
+    stage->work = stage_work();
+    if (!stage->keep) return stats;  // the caller goes on with its own LP
+  }
   // MILP_RLT=2: when the loop moved the bound (its rows stay), the RLT rows with a basic logical leave now, also at
   // zero slack, into the dropped list (the root loop's go to the node cut pool). The LP optimum stays, bound and
   // point, so the root's heuristics see what MILP_RLT=1 gives them (supportcase7's gain is that path: 6 RLT rows,
@@ -1340,7 +1452,8 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   // round's cuts and leaves 1445 of the 1590 cut rows, 735 of them basic at zero slack; with them the node LPs
   // take 2.7x the iterations (566 -> 1500 a node) and 120 s do not solve it; without them 118.9 s (off 110.0),
   // while rahue keeps its root gain (bound 0 -> 2.05) and solves (78.7 s; MILP_RLT=1 60.1, off unsolved).
-  if (rlt_mode == 2 && lp_optimal && stats.rounds > 0 &&
+  // The RLT stage ends the same way.
+  if ((rlt_mode() == 2 || stage) && lp_optimal && stats.rounds > 0 &&
       stats.bound_after - stats.bound_before - fix_gain > 1e-6 * std::max(1.0, std::abs(stats.bound_before))) {
     int hist[4] = {0, 0, 0, 0};
     const size_t removed = remove_slack(-1, stats.rounds, hist, "rlt");
@@ -1393,7 +1506,92 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   }
   // Removing basic rows keeps the basis optimal; re-solve cheaply so that the
   // LP state is consistent for the caller.
-  if (stats.rounds > 0 || !rc_saved.empty()) solve();
+  LpStatus end_status = LpStatus::Optimal;
+  if (stats.rounds > 0 || !rc_saved.empty()) end_status = solve();
+  // The RLT stage (CutLoopOptions::rlt_stage). The LP and everything the loop returns are as without it up to here and
+  // stay so unless the stage is kept: it works on copies, calls none of the search's callbacks (on_lp records
+  // global bounds, fix_fn fixes columns for good) and takes its work off this thread's count.
+  auto rlt_second_stage = [&] {
+    if (timer.elapsed() >= opt.time_limit || (opt.stop && opt.stop->load()) || interrupted() || work::stop_reached()) return;
+    if (count_frac() == 0) return;
+    const double z0 = lp.objective(), tiny = 1e-6 * std::max(1.0, std::abs(z0));
+    const double co = opt.rlt_cutoff_fn ? std::min(cutoff, opt.rlt_cutoff_fn()) : cutoff;
+    const double loop_gain = std::max(0.0, stats.bound_after - stats.bound_before - fix_gain);
+    const double base = is_finite(co) ? co - z0 : loop_gain;
+    if (is_finite(co) && !(base > tiny)) return;  // the gap is closed
+    const double so_far = std::max(static_cast<double>(lp.work()), initial_work) + static_cast<double>(sep_units);
+    long long cap = static_cast<long long>(std::max(opt.rlt_work_min, opt.rlt_work * so_far));
+    long long cap_kept = std::max(cap, static_cast<long long>(std::max(opt.rlt_work_kept_min, opt.rlt_work_kept * so_far)));
+    if (const long long left = work::stop_left(); left >= 0) cap = std::min(cap, left), cap_kept = std::min(cap_kept, left);
+    const double t0 = timer.elapsed();
+    long long spent = 0;
+    RltStage st;
+    st.need = std::max(opt.rlt_gain * base, tiny);
+    if (loop_gain > tiny) st.loop_gain = loop_gain;  // else no row count tells anything
+    st.degenerate = initial_degenerate;
+    st.work_cap = cap, st.work_cap_kept = cap_kept;
+    st.sepa = make_rlt_separator();
+    CutLoopStats ss;
+    std::unique_ptr<DualSimplex> trial;
+    std::vector<Cut> trial_dropped;
+    int violated = 0;
+    {
+      work::Collect collect(&spent);
+      // First the separator alone at the loop's last point: without a violated cut there is nothing to copy for.
+      const double* x = lp.x();
+      SepaContext ctx{p, lp, x, m0, data, 1, popt.max_nnz};
+      ctx.threads = opt.threads;
+      std::vector<Cut> cand;
+      st.sepa->separate(ctx, cand);
+      work::add(st.sepa->work());
+      st.work = st.sepa->work();
+      CutPool pool(p, popt);
+      for (Cut& c : cand) violated += pool.add(std::move(c), x);
+      if (violated > 0 && st.work < cap) {
+        if (lp.num_rows() == r0 + static_cast<Index>(row_cuts.size())) st.rows = row_cuts;  // else they have left
+        st.loop_rows = st.rows.size();
+        st.dropped = dropped;
+        CutLoopOptions so = opt;
+        so.rlt_stage = false;
+        so.in_stage = &st;
+        so.max_rounds = opt.rlt_rounds, so.max_rounds_cheap = 0;
+        so.max_cuts_per_round = popt.max_cuts;
+        so.time_share = 0.0;
+        so.prior_iterations = init_iters;
+        so.degen_moves = 0, so.flat_cuts = 0;
+        so.cheap_gap = 0.0;
+        so.on_lp = {}, so.initial_checkpoint = {}, so.cutoff_fn = {}, so.gap_closed = {}, so.fix_fn = {};
+        so.debug_point = &debug_sol;
+        trial = std::make_unique<DualSimplex>(lp);
+        ss = cut_loop(p, *trial, so, log, timer, cutoff, all_cuts, &data, &trial_dropped);
+      }
+    }
+    const double shown = p.display_sense * (z0 + p.offset);
+    if (!trial) {
+      log.log(1, "RLT stage: no violated cut at bound %.10g, work %.3g of %.3g, %.2fs: undone\n", shown,
+              static_cast<double>(spent), static_cast<double>(cap), timer.elapsed() - t0);
+      return;
+    }
+    const double gain = ss.rounds > 0 ? ss.bound_after - z0 : 0.0;
+    log.log(1, "RLT stage: %d rounds, %d RLT rows (%d binding), cut rows %zu -> %zu, bound %.10g -> %.10g%s, %.3g of %s "
+            "(needs %.3g), work %.3g of %.3g, %.2fs: %s\n", ss.rounds, st.rlt_rows, st.rlt_binding, st.loop_rows, st.rows_left,
+            shown, p.display_sense * (z0 + gain + p.offset), st.cut_off ? " and cut off" : "", base > 0.0 ? gain / base : 0.0,
+            is_finite(co) ? "the gap" : "the loop's gain", opt.rlt_gain, static_cast<double>(spent),
+            static_cast<double>(st.work_cap), timer.elapsed() - t0,
+            st.keep ? "kept" : st.rows_too_many ? "too many rows for the gain, undone" : "undone");
+    if (!st.keep) return;
+    work::add(spent);
+    lp = std::move(*trial);
+    dropped = std::move(trial_dropped);
+    stats.rounds += ss.rounds, stats.cuts_added += ss.cuts_added;
+    stats.cuts_carried += ss.cuts_carried, stats.max_carry = std::max(stats.max_carry, ss.max_carry);
+    stats.bound_after = ss.bound_after;
+    stats.resolve_iterations += ss.resolve_iterations, stats.resolve_time += ss.resolve_time;
+    stats.sep_time += ss.sep_time;
+    stats.sepa = ss.sepa;  // the loop's own are added below
+    if (!st.cut_off && opt.on_lp) opt.on_lp(lp);
+  };
+  if (opt.rlt_stage && lp_optimal && end_status == LpStatus::Optimal) rlt_second_stage();
   if (dropped_out) {
     for (Cut& c : dropped) c.pool_id = -1;
     *dropped_out = std::move(dropped);
