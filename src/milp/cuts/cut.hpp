@@ -221,7 +221,7 @@ std::unique_ptr<Separator> make_mcf_separator();
 std::unique_ptr<Separator> make_clique_separator();
 std::unique_ptr<Separator> make_implied_bound_separator();
 std::unique_ptr<Separator> make_zerohalf_separator();
-// RLT cuts for products of a binary with another variable linearized by the model's rows (rlt.cpp; MILP_RLT=1 or 2).
+// RLT cuts for products of a binary with another variable linearized by the model's rows (rlt.cpp; MILP_RLT=1 to 3).
 std::unique_ptr<Separator> make_rlt_separator();
 // Gradient cuts of MipProblem::quad_rows at the LP point (outer approximation; quad_oa.cpp).
 std::unique_ptr<Separator> make_quad_oa_separator();

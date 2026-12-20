@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SOURCE = None
 ref = None  # benchmarks/reference.py, imported in main() with POPSO_REF_GAP unset
@@ -150,6 +151,15 @@ class Merge(unittest.TestCase):
         dup = part(self.d / "dup.json", {"toy": {"highs": opt(5.0)}})
         self.assertEqual(ref.merge(out, [a, dup]), 1)
         self.assertFalse(out.exists())
+
+
+class Paths(unittest.TestCase):
+    def test_file_on_another_drive(self):
+        # Windows: os.path.relpath raises between drives (T-0793); the path is then absolute
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch("os.path.relpath", side_effect=ValueError("path is on mount 'C:', start on mount 'D:'")):
+            self.assertEqual(ref.repo_rel(Path(td) / "toy.mps"), os.path.abspath(Path(td) / "toy.mps"))
+            self.assertEqual(ref.repo_rel(ref.BENCH / "run.py"), "benchmarks/run.py")
 
 
 def main():

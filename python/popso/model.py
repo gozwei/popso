@@ -496,7 +496,15 @@ class Result:
     """Outcome of Model.solve().
 
     status: "OPTIMAL", "INFEASIBLE", "TIME_LIMIT", ...; objective / x are None without a solution.
+    "NUMERICAL_ERROR" (the command line prints NUMERIC) with a solution: numerical trouble, or that
+    solution misses a constraint with very large terms (about 1.7e10 or more) by more than 1e-6 in
+    exact arithmetic, as returned or with its integer variables rounded, so it is not called optimal.
     Index it with a Var, a variable name or an index: result[x], result["x"], result[0].
+
+    gap: |objective - bound| / max(|objective|, 1e-10), inf without a solution or a bound.
+    gap_open: True if the status is "OPTIMAL" but that gap is above the requested one (mip_gap,
+    mip_abs_gap): the search closed it, and the final cleanup of the solution then moved the
+    objective. Always False with several objectives.
 
     duals (one per constraint) and reduced_costs (one per variable), else None: LPs and continuous
     QPs solved to optimality; for a MILP with a solution and the parameter duals=2, the duals of an
@@ -518,8 +526,10 @@ class Result:
     """
 
     def __init__(self, model, status, objective, bound, gap, nodes, lp_iterations, time, x, duals=None,
-                 reduced_costs=None, fixed_mip_duals=False, var_basis=None, constr_basis=None, objectives=None):
+                 reduced_costs=None, fixed_mip_duals=False, var_basis=None, constr_basis=None, objectives=None,
+                 gap_open=False):
         self._model = model
+        self.gap_open = gap_open
         self.objectives = objectives
         self.status = status
         self.objective = objective
@@ -1064,10 +1074,13 @@ class Model:
                 vb, rb = (ctypes.c_int * max(n, 1))(), (ctypes.c_int * max(rows, 1))()
                 self._check(lib.popso_get_basis(h, vb, rb))
                 var_basis, constr_basis = list(vb)[:n], list(rb)[:rows]
+        gap_open = ctypes.c_int()
+        self._check(lib.popso_get_gap_open(h, ctypes.byref(gap_open)))
         return Result(self, _dec(lib.popso_status_string(status)), objective, get_d(lib.popso_get_bound),
                       get_d(lib.popso_get_gap), get_ll(lib.popso_get_node_count),
                       get_ll(lib.popso_get_lp_iterations), get_d(lib.popso_get_solve_time), x, duals,
-                      reduced_costs, has_duals == 2, var_basis, constr_basis, objectives)
+                      reduced_costs, has_duals == 2, var_basis, constr_basis, objectives,
+                      gap_open.value != 0)
 
     def write_solution(self, filename):
         self._check(lib.popso_write_solution(self._h, _enc(os.fspath(filename))))

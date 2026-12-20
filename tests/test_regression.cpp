@@ -435,6 +435,78 @@ TEST(regression_final_polish_takes_worth) {
   }
 }
 
+// MILP_FINAL_POLISH_WORK (T-0637, off by default): under a work limit the final polish's LP stops at the limit or at
+// the switch's share of it past the polish's start. On the model above without presolve the polish takes its point
+// (0.0087 worse than the incumbent). Forced to stop (a tiny share, the limits swept over the work the polish takes,
+// the end of the run's own work), the answer is the incumbent the search reported before the polish, with the status,
+// the bound and the nodes of the run whose polish ended. Never stopped: at the share of 0.01 (3e4 units, the polish
+// takes some 100), and without a work limit, where the switch changes nothing.
+TEST(regression_final_polish_work_stop_keeps_incumbent) {
+  const Model m = read_regression("final_polish_worth1.mps");
+  struct Run {
+    SolveResult r;
+    std::vector<std::vector<double>> points;  // the incumbents reported, the answer last
+    long long stopped = 0;
+  };
+  auto run = [&](const char* share, int threads, double work_limit) {
+    milp_test::ScopedEnv env("MILP_FINAL_POLISH_WORK", share);
+    SolverParams p;
+    p.verbosity = 0;
+    p.threads = threads;
+    p.deterministic = true;
+    p.presolve = false;
+    p.time_limit = 60.0;
+    p.mem_limit_mb = milp_test::kTestMemLimitMb;
+    p.work_limit = work_limit;
+    Run out;
+    p.on_incumbent = [&](const std::vector<double>& x, double, double) {
+      out.points.push_back(x);
+      return false;
+    };
+    const long long c0 = node_lp_cap_counts().polish;
+    out.r = solve(m, p);
+    out.stopped = node_lp_cap_counts().polish - c0;
+    return out;
+  };
+  auto same = [](const SolveResult& a, const SolveResult& b) {
+    return a.status == b.status && a.objective == b.objective && a.bound == b.bound && a.x == b.x &&
+           a.stats.nodes == b.stats.nodes && a.stats.work == b.stats.work;
+  };
+  for (const int threads : {1, 2}) {
+    const Run free_off = run(nullptr, threads, -1.0), free_on = run("1e-12", threads, -1.0);
+    CHECK(free_off.r.status == Status::Optimal);
+    CHECK(same(free_off.r, free_on.r) && free_on.stopped == 0);
+    const long long w0 = free_off.r.stats.work;
+    int stopped = 0, stopped_optimal = 0;
+    for (long long w = w0 - 200; w <= w0 + 20; w += 10) {
+      const Run off = run(nullptr, threads, static_cast<double>(w));
+      const Run on = run("1e-12", threads, static_cast<double>(w));
+      const Run wide = run("0.01", threads, static_cast<double>(w));
+      bool ok = off.stopped == 0 && wide.stopped == 0 && same(off.r, wide.r);
+      if (on.stopped == 0) {
+        ok = ok && same(off.r, on.r);
+      } else {
+        ++stopped;
+        stopped_optimal += on.r.status == Status::Optimal;
+        // The incumbent: what the run without the stop reported before its polished answer.
+        ok = ok && on.stopped == 1 && on.r.has_solution && off.points.size() >= 2 &&
+             on.r.x == off.points[off.points.size() - 2] && on.r.x != off.r.x &&
+             std::abs(on.r.objective - m.objective_value(on.r.x)) <= 1e-9 && on.r.status == off.r.status &&
+             on.r.bound == off.r.bound && on.r.stats.nodes == off.r.stats.nodes && on.r.stats.work <= off.r.stats.work;
+      }
+      if (!CHECK(ok)) {
+        std::printf("  %d threads, work limit %lld: off %s %.12g / %.12g, stopped %lld %s %.12g / %.12g, 0.01 stopped "
+                    "%lld %.12g\n", threads, w, to_string(off.r.status), off.r.objective, off.r.bound, on.stopped,
+                    to_string(on.r.status), on.r.objective, on.r.bound, wide.stopped, wide.r.objective);
+      }
+    }
+    std::printf("  %d threads: work %lld, %d polishes stopped, %d of them OPTIMAL\n", threads, w0, stopped,
+                stopped_optimal);
+    CHECK(stopped > 0);
+    CHECK(stopped_optimal > 0);
+  }
+}
+
 // Search fuzz, margin family, seed 1430001 #372 (T-0153): the search ends at 3.864483 with a point 9.7e-8 beyond a
 // row of magnitude 16 (97 times 1e-9 + 1e-13 of it: the tolerance, not rounding). The polished point with the same
 // integers, 3.865326, loses exactly what the violation is worth by the duals, but the optimum, 3.8647539467 (the

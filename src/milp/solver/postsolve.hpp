@@ -2,6 +2,7 @@
 // The search's answer on the presolved problem, mapped back to the original columns.
 
 #include <functional>
+#include <mutex>
 #include <vector>
 
 #include "milp/core/log.hpp"
@@ -13,11 +14,49 @@
 
 namespace milp {
 
+// MILP_HOLDS_EXACT (T-0660; 0, the default: off; =1, =2 on; read per call, so tests can set it). The checks below of a
+// point against a problem (polish_point, postsolve_result, round_postsolved, start_of; through polish_point also
+// refused_check, MILP_INT_SLACK_ORIG's verdict on a point the presolved search is about to refuse, and
+// refused_point_holds) compare p.max_violation, each row's activity summed in plain doubles, with 1e-6. On a row whose
+// activity reaches 1e10 that sum can round a miss beyond 1e-6 to within it: the unscaled near_parallel 6550002 #4381,
+// all integers, misses r5 (rhs -5.3e10) by 1.10e-6 exactly and by 0 in the plain sum (one ulp there is 7.6e-6);
+// refused_check took it, postsolve_result and round_postsolved passed it on, and the answer 138.2561049 was 6.0
+// below the optimum 144.2587983 of the rows and bounds relaxed by 1e-6 (WRONG by the band, project rule T-0544;
+// default settings, since v0.16.0 at least). With the switch, a point the plain sum takes is also measured
+// error-free (MipProblem::max_violation_exact with no ulp allowance, the band's 1e-6 alone) and refused there as the
+// plain check refuses it: refused_check answers that it does not hold (the search refuses it), postsolve_result
+// repairs it or has p re-solved without presolve, round_postsolved keeps the unrounded point, start_of gives no
+// start. MILP_ACCEPT_EXACT (T-0547) refuses no point here: it measures the search's rounding-allowance judgements,
+// behind its plain gate, and in postsolve_result (T-0663) only keeps a point whose plain sums miss by more than 1e-6
+// and whose exact miss does not; a refusal of this switch stands with both set. holds_exact_counts: the refusals, per
+// check (process-wide; solve() prints the solve's with the switch on).
+// =2 (T-0673): the same refusals, and the point they refuse is not lost: the first of postsolve's points that only the
+// exact miss refuses (the answer with the switch off) goes to the caller in MipResult::fallback, and the re-solve
+// without presolve runs beside it (solver.cpp, resolve_beside_refused: bounded by the presolved solve's effort; with no
+// answer of its own the refused point is returned, NUMERIC). With =1 that re-solve has all that is left of the limits
+// and may end with no point where the switch off has the right one (near_parallel 5560003 #4189 perturbed, T-0670).
+int holds_exact_level();  // 0, 1 or 2
+bool holds_exact();       // level > 0
+struct HoldsExactCounts {
+  long long polish = 0, postsolved = 0, rounded = 0, start = 0;
+};
+HoldsExactCounts holds_exact_counts();
+
 // Re-optimizes the continuous columns of x by an LP with the integer columns fixed at their rounded
 // values (unperturbed, primal feasibility tolerance primal_tol). Returns false, leaving x as it is, if
-// that LP fails or its point violates p by more than 1e-6.
+// that LP fails or its point violates p by more than 1e-6. MILP_HOLDS_EXACT=2: a point refused by the exact miss
+// alone is given in *refused (if not null).
 bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, std::vector<double>& x,
-                  double primal_tol = 1e-6);
+                  double primal_tol = 1e-6, std::vector<double>* refused = nullptr);
+
+// MILP_HOLDS_EXACT=2: the best point of p that refused_check refused in a search by its exact miss alone. With the
+// switch off the search takes it; refused, it can leave the search with a worse incumbent, which postsolve refuses in
+// turn (scaled near_parallel 6600001 #2568: -7.267, the kept point -8.820).
+struct KeptPoint {
+  std::mutex mu;
+  std::vector<double> x;  // in p's columns; empty: none
+  double objective = kInf;
+};
 
 // Postsolves mr (the search's answer on pre.reduced(): x in its columns, objective and bound with its
 // offset) into p's columns and sets mr->objective to the objective of the point in p.
@@ -29,9 +68,10 @@ bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, st
 //
 // Returns false (and clears the solution) if the point cannot be repaired: p should then be solved
 // without presolve. When polish_point gave a point of p that is only worse than the search's objective (an
-// optimal answer), that point is left in mr->resolve_start for the re-solve to start from.
+// optimal answer), that point is left in mr->resolve_start for the re-solve to start from; with MILP_HOLDS_EXACT=2 a
+// point that only its exact miss refuses in mr->fallback, or the one in *kept where that is better.
 bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
-                      const Logger& log, MipResult* mr);
+                      const Logger& log, MipResult* mr, const KeptPoint* kept = nullptr);
 
 // MILP_INT_SLACK=1 (T-0141): true if the search on pre.reduced() refused points (mr.refused_x, the best: it held
 // the reduced rows only through its integers' offsets) and either found no solution (infeasible, numerical trouble
@@ -39,8 +79,13 @@ bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverPar
 // (polish_point), holds p within 1e-6 and is better than the search's answer (optimal or numerical trouble).
 // A presolved row can be stricter than the rows it came from (the allowance presolve carried into it is not
 // handed on, T-0135), so the reduced problem may have lost points of p: p should then be solved without presolve.
+// MILP_HOLDS_EXACT=2, no solution: the refused point, polished, goes to *fallback (if not null) when only its exact
+// miss is beyond 1e-6 (with the switch off refused_check takes it, and it is the answer), and the result is then true
+// after any limit too (the caller's re-solve has nothing left and returns the fallback). The point in *kept is the
+// fallback where it is better or there is no other.
 bool refused_point_holds(const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
-                         const Logger& log, const MipResult& mr);
+                         const Logger& log, const MipResult& mr, std::vector<double>* fallback = nullptr,
+                         const KeptPoint* kept = nullptr);
 
 // MILP_INT_SLACK_ORIG (T-0161; the default since T-0253, =0 off): whether the switch is on (read per call, so
 // tests can set it).
@@ -52,10 +97,13 @@ bool int_slack_orig();
 // if it holds p within 1e-6, else kInf. outer set (p is itself a presolved problem: a restart, the symmetry-breaking
 // rows): the point postsolved into p's columns and handed to outer, which checks the problem before the first
 // presolve. Answers are kept per rounded integer assignment of p (the re-solve depends on nothing else), shared by
-// the threads of the search. p, pre and timer must outlive the search.
+// the threads of the search. p, pre, timer and kept must outlive the search.
+// MILP_HOLDS_EXACT=2, outer empty, kept not null: of the re-solved points that only the exact miss refuses, the one of
+// least objective (ties: the lexicographically smaller) is left in *kept.
 std::function<double(const std::vector<double>&)> refused_check(const MipProblem& p, const Presolver& pre,
                                                                 const Timer& timer, double time_limit,
-                                                                std::function<double(const std::vector<double>&)> outer);
+                                                                std::function<double(const std::vector<double>&)> outer,
+                                                                KeptPoint* kept = nullptr);
 
 // MILP_INT_SLACK_ORIG=1 (T-0161), after postsolve_result on the problem before the first presolve: a point taken by
 // refused_check holds p only through its integers' offsets, unrounded, though its rounded integers hold p (the

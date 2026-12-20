@@ -121,7 +121,9 @@ extern "C" {
 #define POPSO_STATUS_MEMORY_LIMIT 7
 #define POPSO_STATUS_ITERATION_LIMIT 8
 #define POPSO_STATUS_INTERRUPTED 9 /* popso_interrupt or the incumbent callback stopped the solve */
-#define POPSO_STATUS_NUMERICAL_ERROR 10
+#define POPSO_STATUS_NUMERICAL_ERROR 10 /* numerical trouble, or the solution misses a row of very large terms by more
+                                           than 1e-6 exactly, as returned or with its integers rounded:
+                                           popso_has_solution is then 1 (README, "Usage") */
 #define POPSO_STATUS_UNKNOWN 11
 #define POPSO_STATUS_NONCONVEX 12 /* the quadratic objective or a quadratic row is not convex */
 
@@ -359,6 +361,10 @@ POPSO_API int popso_get_bound(const popso_model* m, double* value);
 /* Relative gap |objective - bound| / max(|objective|, 1e-10); +inf without a
  * solution or a finite bound. */
 POPSO_API int popso_get_gap(const popso_model* m, double* value);
+/* 1 if the status is OPTIMAL but that gap is above the requested one (mip_gap,
+ * mip_abs_gap): the search closed it, and the final cleanup of the solution
+ * then moved the objective. Otherwise 0, also with several objectives. */
+POPSO_API int popso_get_gap_open(const popso_model* m, int* value);
 POPSO_API int popso_get_node_count(const popso_model* m, long long* value);
 POPSO_API int popso_get_lp_iterations(const popso_model* m, long long* value);
 POPSO_API int popso_get_solve_time(const popso_model* m, double* seconds);

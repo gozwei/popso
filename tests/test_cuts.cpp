@@ -12,9 +12,11 @@
 #include <string>
 
 #include "milp/core/model.hpp"
+#include "milp/core/work.hpp"
 #include "milp/cuts/cut_loop.hpp"
 #include "milp/cuts/mcf.hpp"
 #include "milp/io/mps_reader.hpp"
+#include "milp/lp/exact_dot.hpp"
 #include "milp/presolve/implied_int.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
@@ -2282,6 +2284,201 @@ TEST(cuts_rlt_valid) {
   std::printf("  RLT: %d models, %d cuts checked, %d invalid\n", models, ncuts, ninvalid);
   CHECK(ncuts > milp_test::sanitized_count(500, 4));
   CHECK_EQ(ninvalid, 0);
+}
+
+// RLT cuts on rows with shifted integers (bounds of 1e8 to 1e9, unit width): the constants of the relations cancel and
+// are divided by a small determinant, so plain doubles move a cut by far more than the pool's margin (T-0635: search
+// fuzz, planted optima cut off by up to 1.7e-4; the first model is its case implied 6350003 #6095). Each row holds
+// exactly at a planted point, so each cleaned cut must too: no tolerance, the activity summed with error-free
+// transformations.
+TEST(cuts_rlt_shifted_rows_exact) {
+  // As in cuts_rlt_valid; read once per process, so a run that starts with another RLT test may have them off.
+  milp_test::ScopedEnv env("MILP_RLT_CLIQUES", "1");
+  env.set("MILP_RLT_IMPLIED", "1");
+  // rhs - a x, right to about 1e-30 of the terms.
+  auto slack = [](const std::vector<std::pair<Index, double>>& t, const std::vector<double>& x, double rhs) {
+    double hi = 0.0, lo = 0.0, sum = 0.0, r_hi, r_lo;
+    for (auto& [j, v] : t) exact::dot2_add(hi, lo, v, x[j]), sum += std::abs(v * x[j]);
+    exact::dot2_finish(rhs, hi, lo, sum, static_cast<double>(t.size()), r_hi, r_lo);
+    return r_hi;
+  };
+  std::mt19937 rng(20261218);
+  std::uniform_real_distribution<double> U(0.0, 1.0);
+  int models = 0, ncuts = 0, ninvalid = 0, over = 0;
+  double worst = 0.0;
+  for (int t = 0; t < iters(milp_test::sanitized_count(3000, 100)); ++t) {
+    ModelBuilder b;
+    std::vector<double> x0;
+    if (t == 0) {
+      const Index y0 = b.add_col("y0", 0.23109032455188327, 0.0, 1.0, VarType::Binary);
+      const Index y1 = b.add_col("y1", 0.10281132339277228, 0.0, 1.0, VarType::Binary);
+      const Index v0 = b.add_col("v0", 3.0, -141462914.0, -141462912.0, VarType::Integer);
+      const Index v1 = b.add_col("v1", 3.0, 0.0, 3.0, VarType::Integer);
+      const Index c0 = b.add_col("x0", -6.002718676511472, 0.0, 6.628796829803462);
+      const Index c1 = b.add_col("x1", -9.661770163282029, 0.0, 53.23521129626299);
+      const Index cov = b.add_row("cov", -141462912.0, kInf);
+      const Index im0 = b.add_row("im0", -kInf, 0.037157356131625116), im1 = b.add_row("im1", -kInf, 1131703304.0275323);
+      b.add_coef(cov, v0, 1.0), b.add_coef(cov, v1, 1.0);
+      b.add_coef(im0, y1, -0.036151430036370086), b.add_coef(im0, v1, 4.0), b.add_coef(im0, c0, 0.007645668543636197);
+      b.add_coef(im1, y0, -0.06690549218824961), b.add_coef(im1, v0, -8.0), b.add_coef(im1, c1, 0.0020227986225666416);
+      x0 = {0.0, 1.0, -141462912.0, 0.0, 6.628796829803462, 53.23521129626299};
+    } else {
+      const int nb = 1 + static_cast<int>(rng() % 2), nv = 1 + static_cast<int>(rng() % 2), nc = 1 + static_cast<int>(rng() % 2);
+      std::vector<Index> bin, shifted, cont;
+      auto cost = [&] { return std::round((U(rng) * 2.0 - 1.0) * 100.0) / 10.0; };
+      for (int k = 0; k < nb; ++k) bin.push_back(b.add_col("y", cost(), 0.0, 1.0, VarType::Binary)), x0.push_back(static_cast<double>(rng() % 2));
+      for (int k = 0; k < nv; ++k) {
+        const double l = std::round((U(rng) * 2.0 - 1.0) * (rng() % 2 ? 1e9 : 1e8)), w = 1.0 + static_cast<double>(rng() % 2);
+        shifted.push_back(b.add_col("v", cost(), l, l + w, VarType::Integer));
+        x0.push_back(l + static_cast<double>(rng() % static_cast<unsigned>(w + 1.0)));
+      }
+      for (int k = 0; k < nc; ++k) {
+        const double u = U(rng) * 60.0;
+        cont.push_back(b.add_col("x", cost(), 0.0, u)), x0.push_back(rng() % 2 ? u : u * U(rng));
+      }
+      const int rows = 2 + static_cast<int>(rng() % 3);
+      for (int r = 0; r < rows; ++r) {
+        auto sign = [&] { return rng() % 2 ? 1.0 : -1.0; };
+        std::vector<std::pair<Index, double>> row;
+        if (rng() % 4) row.emplace_back(bin[rng() % bin.size()], sign() * U(rng) * (rng() % 2 ? 0.1 : 5.0));
+        row.emplace_back(shifted[rng() % shifted.size()], sign() * static_cast<double>(1 + rng() % 8) * (rng() % 4 ? 1.0 : U(rng)));
+        row.emplace_back(cont[rng() % cont.size()], sign() * U(rng) * (rng() % 2 ? 0.01 : 3.0));
+        double rhs = 0.0;
+        for (auto& [j, v] : row) rhs += v * x0[j];
+        while (slack(row, x0, rhs) < 0.0) rhs = std::nextafter(rhs, kInf);
+        const bool flip = rng() % 2;  // the same row as >=
+        const Index i = flip ? b.add_row("r", -rhs, kInf) : b.add_row("r", -kInf, rhs);
+        for (auto& [j, v] : row) b.add_coef(i, j, flip ? -v : v);
+      }
+    }
+    const MipProblem p = make_problem(b.build());
+    DualSimplex lp;
+    lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+    LpOptions o;
+    if (lp.solve(o) != LpStatus::Optimal) continue;
+    ++models;
+    CutData data;
+    data.build(p);
+    auto sep = make_rlt_separator();
+    for (int pt = 0; pt < 3; ++pt) {
+      const double* x = lp.x();
+      std::vector<double> xs(x, x + p.num_cols() + lp.num_rows());
+      if (pt > 0) {
+        for (Index j = 0; j < p.num_cols(); ++j) xs[j] = p.col_lb[j] + (p.col_ub[j] - p.col_lb[j]) * U(rng);
+      }
+      SepaContext ctx{p, lp, xs.data(), p.num_rows(), data, pt};
+      std::vector<Cut> cuts;
+      sep->separate(ctx, cuts);
+      for (Cut& c : cuts) {
+        if (!clean_cut(c, p.col_lb, p.col_ub, 1 << 30)) continue;
+        ++ncuts;
+        std::vector<std::pair<Index, double>> row;
+        for (size_t k = 0; k < c.idx.size(); ++k) row.emplace_back(c.idx[k], c.val[k]);
+        const double s = slack(row, x0, c.rhs);
+        if (s < 0.0) ++ninvalid, worst = std::max(worst, -s);
+        over += s < -1e-6;
+      }
+    }
+  }
+  std::printf("  RLT on shifted rows: %d models, %d cuts checked, %d cut off the planted point (%d by more than 1e-6, worst %g)\n",
+              models, ncuts, ninvalid, over, worst);
+  CHECK(ncuts > 0);
+  CHECK_EQ(ninvalid, 0);
+}
+
+// The RLT stage (CutLoopOptions::rlt_stage, MILP_RLT=3, T-0635). Undone (a share of the gap that no stage closes):
+// the LP, the dropped cuts, the statistics and the thread's work count are those of the loop without it, bit for bit,
+// and the next solves take the same path. Kept (any gain): the rows it adds hold for every feasible point.
+TEST(cuts_rlt_stage_undone_exactly_and_valid) {
+  std::mt19937 rng(20261217);
+  Logger log(0);
+  struct Run {
+    DualSimplex lp;
+    std::vector<Cut> cuts, dropped;
+    CutLoopStats st;
+    long long work = 0;
+  };
+  auto run = [&](const MipProblem& p, bool full, bool stage, double gain, Run& r) {
+    r.lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+    // Few rounds, or one of implied bound and zero-half cuts only: that leaves something to the stage.
+    CutLoopOptions o = full ? only(true, true, true, true) : only(false, false, false);
+    o.max_rounds = full ? 3 : 1, o.max_rounds_cheap = 0;
+    o.rlt_stage = stage, o.rlt_gain = gain;
+    if (gain == 0.0) o.rlt_row_share = 0.0;  // kept whatever the rows
+    // A far cutoff that only the stage reads: without one its share is that of the loop's gain, and of a loop that
+    // gained nothing any gain keeps the stage.
+    if (gain > 1.0) o.rlt_cutoff_fn = [] { return 1e7; };
+    Timer timer;
+    const long long w0 = work::now();
+    r.st = cut_loop(p, r.lp, o, log, timer, kInf, &r.cuts, nullptr, &r.dropped);
+    r.work = work::now() - w0;
+  };
+  auto same_cut = [](const Cut& a, const Cut& b) { return a.idx == b.idx && a.val == b.val && a.rhs == b.rhs; };
+  int models = 0, tried = 0, kept = 0, ncuts = 0, ninvalid = 0, differ = 0;
+  for (int t = 0; t < iters(milp_test::sanitized_count(300, 4)); ++t) {
+    const MipProblem p = make_problem(random_product_model(rng));
+    const bool full = t % 2 == 0;
+    Run off, undone, on;
+    run(p, full, false, 0.0, off);
+    if (off.lp.num_rows() == 0 || !std::isfinite(off.st.bound_after)) continue;
+    ++models;
+    run(p, full, true, 1e30, undone);
+    tried += undone.cuts.size() > off.cuts.size();  // the stage added cuts to its copy
+    auto same = [&] {
+      const DualSimplex &a = off.lp, &b = undone.lp;
+      if (a.num_rows() != b.num_rows() || a.work() != b.work() || off.work != undone.work) return false;
+      if (off.st.rounds != undone.st.rounds || off.st.cuts_added != undone.st.cuts_added) return false;
+      if (off.st.bound_after != undone.st.bound_after || off.st.resolve_iterations != undone.st.resolve_iterations) return false;
+      if (a.get_basis().status != b.get_basis().status || a.col_values() != b.col_values()) return false;
+      if (off.dropped.size() != undone.dropped.size()) return false;
+      for (size_t k = 0; k < off.dropped.size(); ++k) {
+        if (!same_cut(off.dropped[k], undone.dropped[k])) return false;
+      }
+      return true;
+    };
+    bool ok = same();
+    // Both go on alike: each integer column's bounds halved in turn, then solved.
+    for (Index j = 0; ok && j < p.num_cols(); ++j) {
+      if (p.col_ub[j] - p.col_lb[j] < 1.0) continue;
+      const double mid = std::floor(0.5 * (p.col_lb[j] + p.col_ub[j]));
+      LpOptions lo;
+      LpStatus sa, sb;
+      off.lp.set_col_bounds(j, p.col_lb[j], mid), undone.lp.set_col_bounds(j, p.col_lb[j], mid);
+      sa = off.lp.solve(lo), sb = undone.lp.solve(lo);
+      ok = sa == sb && off.lp.work() == undone.lp.work() && off.lp.col_values() == undone.lp.col_values();
+      off.lp.set_col_bounds(j, p.col_lb[j], p.col_ub[j]), undone.lp.set_col_bounds(j, p.col_lb[j], p.col_ub[j]);
+    }
+    if (!ok) {
+      ++differ;
+      if (differ <= 5) {
+        std::fprintf(stderr,
+                     "  undone stage left a trace (model %d): rows %d/%d, LP work %lld/%lld, work %lld/%lld, rounds %d/%d, "
+                     "bound %.17g/%.17g, dropped %zu/%zu, same basis %d, same point %d\n",
+                     t, off.lp.num_rows(), undone.lp.num_rows(), off.lp.work(), undone.lp.work(), off.work, undone.work,
+                     off.st.rounds, undone.st.rounds, off.st.bound_after, undone.st.bound_after, off.dropped.size(),
+                     undone.dropped.size(), off.lp.get_basis().status == undone.lp.get_basis().status,
+                     off.lp.col_values() == undone.lp.col_values());
+      }
+    }
+    run(p, full, true, 0.0, on);
+    kept += on.st.rounds > off.st.rounds;
+    for (size_t k = off.cuts.size(); k < on.cuts.size(); ++k) {
+      const Cut& c = on.cuts[k];
+      ++ncuts;
+      const double viol = cut_max_violation(p, c);
+      if (viol > 1e-6 * std::max(1.0, std::abs(c.rhs))) {
+        ++ninvalid;
+        if (ninvalid <= 5) std::fprintf(stderr, "  invalid %s cut (violation %g, model %d)\n", c.origin, viol, t);
+      }
+    }
+    if (on.st.rounds > off.st.rounds) CHECK(on.st.bound_after > off.st.bound_after);
+  }
+  std::printf("  RLT stage: %d models, cuts added on %d, kept on %d, %d cuts checked, %d invalid, %d undone with a trace\n",
+              models, tried, kept, ncuts, ninvalid, differ);
+  CHECK(tried > 0);
+  CHECK(kept > 0);
+  CHECK_EQ(ninvalid, 0);
+  CHECK_EQ(differ, 0);
 }
 
 namespace {

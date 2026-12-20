@@ -1,0 +1,39 @@
+#include "milp/solver/gap_check.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+#include "milp/core/log.hpp"
+#include "milp/solver/solver.hpp"
+
+namespace milp {
+
+double relative_gap(const SolveResult& r) {
+  if (!r.has_solution || !std::isfinite(r.bound)) return kInf;
+  const double diff = std::abs(r.objective - r.bound);
+  return diff == 0.0 ? 0.0 : diff / std::max(std::abs(r.objective), 1e-10);
+}
+
+bool gap_left_open(const Model& model, const SolverParams& params, const SolveResult& r) {
+  // Several objectives: the first objective's distance to its bound is the room the later stages used.
+  if (r.status != Status::Optimal || !r.has_solution || !model.objectives.empty()) return false;
+  if (!std::isfinite(r.objective)) return false;
+  const double ahead = model.sense == ObjSense::Maximize ? r.bound - r.objective : r.objective - r.bound;
+  if (std::isnan(ahead)) return true;
+  const double v = std::abs(r.objective);
+  const double allowed =
+      std::max({params.mip_abs_gap, params.mip_rel_gap * std::max(v, 1e-10), 1e-9 * std::max(1.0, v)});
+  return ahead > allowed;
+}
+
+void gap_report(const Model& model, const SolverParams& params, SolveResult& r) {
+  r.gap_open = gap_left_open(model, params, r);
+  if (!r.gap_open) return;
+  const Logger log(params.verbosity);
+  log.log(1, "WARNING: the gap reached is %.4g, above the requested %.4g: objective %.10g, bound %.10g. The final "
+             "cleanup of the solution, or rounding in large sums, can move the objective after the search has closed its gap; "
+             "status unchanged\n",
+          relative_gap(r), params.mip_rel_gap, r.objective, r.bound);
+}
+
+}  // namespace milp

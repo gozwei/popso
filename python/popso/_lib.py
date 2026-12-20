@@ -152,6 +152,7 @@ _PROTOTYPES = {
     "popso_get_objective": (_c_int, [_vp, _pd]),
     "popso_get_bound": (_c_int, [_vp, _pd]),
     "popso_get_gap": (_c_int, [_vp, _pd]),
+    "popso_get_gap_open": (_c_int, [_vp, _pi]),
     "popso_get_node_count": (_c_int, [_vp, _pll]),
     "popso_get_lp_iterations": (_c_int, [_vp, _pll]),
     "popso_get_solve_time": (_c_int, [_vp, _pd]),

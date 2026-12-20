@@ -9,12 +9,29 @@ in reference.py and the tables made from them):
   WRONG     everything else. why: lost (a claim worse than the reference, or no solution where one is known),
             infeasible-point (the point fails the verifier), misprint (the printed objective is not the point's own),
             beyond-band (better than the reference, and the point passes the verifier but not the band's check: the
-            verifier measures relative to a row's side, and takes integers within 1e-6), not-infeasible (a verified
-            point where the reference says infeasible), no-point (OPTIMAL without a solution).
+            verifier takes integers within 1e-6), not-infeasible (a verified point where the reference says
+            infeasible), no-point (OPTIMAL without a solution), bound (the reported bound is beyond a known solution:
+            bound_beyond), gap (OPTIMAL with the requested gap open, gap_open, and no reference that
+            proves the answer: where one does, the answer is right and the record's gap_open names the open gap).
 
-The band's check is absolute and stricter than mps.verify: the integers are rounded first, so the rows must hold with
-them exact (an integer 1e-6 off times a big coefficient is no tolerance point). A row may miss the 1e-6 by 4 ulp of its
-largest term more (rounding at the row's size).
+A NUMERIC run whose point fails the verifier has no verdict, as one without a point: the status vouches for no answer, so
+the point is a hint (run.py's record names its miss, numeric_point_off, and the summaries count it; T-0710). At every
+other status, the limits' too, the run does vouch for its point: WRONG. So is a NUMERIC run whose point holds but is
+beyond the band, or whose reported bound is beyond a known solution.
+
+A run that left nothing to judge is an error, not a verdict: no .sol, one without a status of the contract, a value, an
+objective or a bound that is not finite, a verifier that failed (run.py; a pair with one is invalid, ab.py).
+
+A point's violations are kept three ways (run.py's records). The verdict is the absolute one's (abs_viol, since T-0686):
+each bound and each linear row to the 1e-6 that popso states, whatever the size of its side. The relative one (max_viol,
+feasible_rel: the miss over max(1, |side|), what decided before) still decides for HiGHS's and SCIP's points in
+reference.py. The band's (band) is as strict as the absolute one with the integers rounded first, so the rows must
+hold with them exact (an integer 1e-6 off times a big coefficient is no tolerance point). A row may miss the 1e-6 by
+4 ulp of its largest term more (rounding at the row's size). A row's miss is taken in exact arithmetic wherever the
+rounding of its products in doubles could decide (since T-0685).
+
+Both arms of a comparison are judged by one version of these rules (JUDGE, in the results' meta): a stored arm judged
+by an older one is judged again, or run again.
 """
 import math
 from fractions import Fraction
@@ -23,18 +40,27 @@ RIGHT = "right"
 IN_BAND = "in band"
 TOLERANCE_POINT = "tolerance-point"
 
+JUDGE = "T-0710"  # the last change of the rules
+
 BAND = 1e-6
 ULPS = 4
+PRINTED = 5e-10  # popso prints its bound with ten digits (%.10g): at most this off, relative
 
 
-def _miss(cols, vals, quad, lo, hi, x):
-    """How far a row's activity is outside [lo, hi] beyond its rounding allowance (<= 0: inside), computed exactly
-    when the sum in doubles is anywhere near the band's edge."""
+def _miss(cols, vals, quad, lo, hi, x, tol=BAND):
+    """How far a row's activity is outside [lo, hi] beyond its rounding allowance (<= 0: inside), to be compared with
+    tol. In doubles only where they prove the row within tol, else exactly: fsum adds without error, but the products it
+    adds are rounded (T-0685: 24 products of 1e10, each off by less than an ulp, hid a miss of 1.07e-5)."""
     terms = [(v, x[j]) for j, v in zip(cols, vals)] + [(c * x[a], x[b]) for (a, b), c in quad.items()]
     prods = [a * b for a, b in terms]
-    act = math.fsum(prods)
+    try:
+        act = math.fsum(prods)
+    except (OverflowError, ValueError):  # beyond the doubles, or inf - inf
+        return math.inf
     miss = max(lo - act, act - hi)
-    if miss <= 0.5 * BAND:
+    # A product is off by at most 2^-53 of its size (a quadratic one by twice that), the sum by 2^-53 of its own;
+    # 2^-51 of the sizes' sum covers them and the rounding of this bound.
+    if miss + 2.0**-51 * sum(map(abs, prods)) < tol:
         return miss
     if not math.isfinite(miss):
         return miss
@@ -87,6 +113,21 @@ def band_check(m, values):
 def better(sense, a, b, tol):
     """True if objective a is strictly better than b beyond relative tol (sense 1: minimize, -1: maximize)."""
     return sense * (b - a) > tol * max(1.0, abs(b))
+
+
+def bound_beyond(sense, bound, z, tol):
+    """Is a reported bound refuted by a solution of objective z: no solution is better than the bound, so in the
+    minimization's sense it is at most z. The allowance is tol relative (as for objectives), and what printing the bound
+    takes away. An infinite bound on the far side says that there is no solution; one on the near side says nothing."""
+    if math.isinf(bound):
+        return sense * bound > 0
+    return sense * (bound - z) > tol * max(1.0, abs(z)) + PRINTED * abs(bound)
+
+
+def gap_open(bound, z, gap):
+    """Is the gap that an OPTIMAL claims closed still open: |z - bound| beyond the relative gap asked (absolute below an
+    objective of 1, as every tolerance here) and what printing the bound takes away."""
+    return math.isinf(bound) or abs(z - bound) > gap * max(1.0, abs(z)) + PRINTED * abs(bound)
 
 
 def in_band(sense, obj, ref, tol, band):

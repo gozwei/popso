@@ -103,8 +103,8 @@ def convert(solver, name, out, work):
         vals = {rename[k]: v for k, v in read_qplib_sol(sol).items() if k in rename}
         model = read_mps(mps)
         v = verify(model, vals)
-        res.update(sol_feasible=v.feasible, sol_objective=v.objective, sol_max_viol=max(v.max_row_viol, v.max_bound_viol, v.max_int_viol),
-                   sol_worst=v.worst)
+        res.update(sol_feasible=v.feasible_rel, sol_objective=v.objective,
+                   sol_max_viol=max(v.max_row_viol, v.max_bound_viol, v.max_int_viol), sol_worst=v.worst)
     except Exception as e:  # no published point, or one the reader cannot take
         res.update(sol_error=str(e)[:200])
     with open(mps, "rb") as fi, gzip.open(out / f"{name}.mps.gz", "wb") as fo:

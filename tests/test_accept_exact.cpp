@@ -6,7 +6,8 @@
 // main takes a point whose integers, rounded, miss r2 by 2.82e-5 (its allowance 1.16e-4): OPTIMAL 244.6993965, 5.0
 // below the optimum 249.700225087 (in rational arithmetic on the doubles read), WRONG by the band (planner,
 // 2026-12-12). =1 takes it too (4 ulp of r2's largest term is 3.15e-5); =3 refuses it and ends NUMERIC with the
-// optimum as its incumbent.
+// optimum as its incumbent. Since T-0675 the answer check ends main's answer NUMERIC too (MILP_ANSWER_EXACT_ROUND: the
+// returned point with its integers rounded); MILP_ANSWER_EXACT_ROUND=0 shows the search's own OPTIMAL.
 
 #include <cstdio>
 #include <cstdlib>
@@ -105,7 +106,8 @@ TEST(accept_exact_row_miss) {
   CHECK(q.max_violation_exact(y, 4.0) <= 1e-6);  // 4 ulp of 1e16 is 8
 }
 
-// #2101 without presolve, deterministic at 1 and 2 threads: =0 and =1 take the point (main's answer); =3 refuses it
+// #2101 without presolve, deterministic at 1 and 2 threads, the search's own ending (MILP_ANSWER_EXACT_ROUND=0; at 1
+// thread also with it, =0 and =1 then NUMERIC): =0 and =1 take the point (main's answer); =3 refuses it
 // and gives no answer below the optimum (NUMERIC, its incumbent the optimum; or OPTIMAL at the optimum). The counts
 // move only with the switch on.
 TEST(accept_exact_near_parallel2101) {
@@ -121,7 +123,11 @@ TEST(accept_exact_near_parallel2101) {
       p.time_limit = 60.0;
       p.mem_limit_mb = milp_test::kTestMemLimitMb;
       const AcceptExactCounts c0 = accept_exact_counts();
-      const SolveResult r = solve(m, p);
+      SolveResult r;
+      {
+        const milp_test::ScopedEnv once("MILP_ANSWER_EXACT_ROUND", "0");
+        r = solve(m, p);
+      }
       const AcceptExactCounts c1 = accept_exact_counts();
       std::printf("  MILP_ACCEPT_EXACT=%s, %d threads (det): %s, objective %.10g, %lld nodes; refused %lld (x_in %lld, "
                   "rounded %lld, repair %lld), taken %lld\n",
@@ -138,6 +144,12 @@ TEST(accept_exact_near_parallel2101) {
         if (v[0] == '0') CHECK(refused(c1) == refused(c0) && taken(c1) == taken(c0));
         CHECK(r.status == Status::Optimal);
         CHECK_NEAR(r.objective, kMain2101, 1e-6);
+        if (threads == 1) {
+          const milp_test::ScopedEnv twice("MILP_ANSWER_EXACT_ROUND", nullptr);
+          const SolveResult s = solve(m, p);
+          CHECK(s.status == Status::NumericalError);
+          CHECK(s.objective == r.objective && s.x == r.x);
+        }
       }
     }
   }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(popso LANGUAGES CXX VERSION 0.17.7)
+project(popso LANGUAGES CXX VERSION 0.17.8)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

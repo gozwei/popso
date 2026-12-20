@@ -13,6 +13,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "fuzz_limit.hpp"
+
 #ifndef _WIN32
 #include <cerrno>
 #include <fcntl.h>
@@ -34,7 +36,7 @@ namespace milp_test {
 #ifdef _WIN32
 
 bool judge_apart() { return false; }
-SolveResult judge_solve(const Model& m, const SolverParams& p) { return solve(m, p); }
+SolveResult judge_solve(const Model& m, const SolverParams& p) { return solve_unchecked(m, p); }
 std::vector<std::string> judge_environment() { return {}; }
 void judge_stop() {}
 int judge_main() { return 1; }
@@ -43,8 +45,11 @@ int judge_main() { return 1; }
 
 namespace {
 
-// The helper's budgets of the scaled tests (tests/test_presolve.cpp, ScaledHelperBudget), whatever the run's own are.
-const char* const kJudgeEnv[] = {"MILP_CDS_FIRST=1e6", "MILP_FJ_FIRST_RELEASE=1e5"};
+// The helper's budgets of the scaled tests (tests/test_presolve.cpp, ScaledHelperBudget), whatever the run's own are;
+// and the checks of the program's answer off (T-0670): a NUMERIC by the answer check on the LP of an answer with terms
+// of 2^34 would take the judge's verdict away, and both arms of a pair across those defaults' flip have one judge.
+const char* const kJudgeEnv[] = {"MILP_ANSWER_EXACT=0", "MILP_CDS_FIRST=1e6", "MILP_FJ_FIRST_RELEASE=1e5",
+                                 "MILP_HOLDS_EXACT=0"};
 
 enum class Request : uint8_t { Solve, Environment };
 
@@ -157,13 +162,13 @@ void get_model(Reader& r, Model& m) {
 
 void put_params(Writer& w, const SolverParams& p) {
   w.put(p.threads), w.put(p.presolve), w.put(p.deterministic), w.put(p.duals);
-  w.put(p.mip_rel_gap), w.put(p.mip_abs_gap), w.put(p.node_limit);
+  w.put(p.mip_rel_gap), w.put(p.mip_abs_gap), w.put(p.node_limit), w.put(p.time_limit);
 }
 
 void get_params(Reader& r, SolverParams& p) {
   p.verbosity = 0;
   r.get(p.threads), r.get(p.presolve), r.get(p.deterministic), r.get(p.duals);
-  r.get(p.mip_rel_gap), r.get(p.mip_abs_gap), r.get(p.node_limit);
+  r.get(p.mip_rel_gap), r.get(p.mip_abs_gap), r.get(p.node_limit), r.get(p.time_limit);
 }
 
 void put_result(Writer& w, const SolveResult& s) {
@@ -279,7 +284,7 @@ bool judge_apart() {
 }
 
 SolveResult judge_solve(const Model& m, const SolverParams& p) {
-  if (!judge_apart()) return solve(m, p);
+  if (!judge_apart()) return solve_unchecked(m, p);
   Writer w;
   w.put(Request::Solve);
   put_params(w, p);

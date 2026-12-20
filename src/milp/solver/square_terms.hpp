@@ -23,7 +23,7 @@ class SquareTerms {
   // False unless Q is diagonal, every column with a nonzero entry is integer (or binary, or continuous but
   // implied integer: +-1 in an equality row with an integer right-hand side over integer columns with integer
   // coefficients; integer in the MILP) and the objective is convex in the model's sense; the model must have
-  // no logical constraints. window: the tangent offsets
+  // an integer column and no logical constraints. window: the tangent offsets
   // -window..window around a center (and a coarse grid of +-2^i beyond them).
   bool init(const Model& m, int window);
   // Centers at the rounded values of x (a relaxation's point; clipped to the bounds), with their windows.

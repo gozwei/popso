@@ -129,6 +129,9 @@ struct SolveResult {
   bool has_solution = false;
   double objective = kInf;   // in the model's original sense
   double bound = -kInf;      // best dual bound, original sense
+  // Optimal, but objective and bound are farther apart than the requested gap (mip_rel_gap, mip_abs_gap): the search
+  // closed it, and postsolve or the final polish then moved the objective (solver/gap_check.hpp).
+  bool gap_open = false;
   std::vector<double> x;     // primal solution (if has_solution)
   // Duals (continuous QPs and, with SolverParams::duals, LPs solved to optimality and fixed-MIP
   // duals of MILPs with a solution; empty otherwise): row duals y and reduced costs
@@ -180,5 +183,14 @@ struct RestartKeepIncCounts {
   long long worse = 0, kept = 0;
 };
 RestartKeepIncCounts restart_keep_inc_counts();
+
+// MILP_HOLDS_EXACT=2 (T-0673): the re-solves without presolve beside a refused point so far in this process (every
+// solve and level), by how they ended: optimal with a point that holds the rows exactly, optimal with one that does
+// not, infeasible or unbounded, at the re-solve's own bound, at a limit of the caller's, numerical trouble; and of all
+// of them those that returned the refused point. For the log and the tests.
+struct RefusedResolveCounts {
+  long long resolves = 0, optimal = 0, optimal_misses = 0, verdict = 0, bound = 0, limit = 0, numeric = 0, returned = 0;
+};
+RefusedResolveCounts refused_resolve_counts();
 
 }  // namespace milp

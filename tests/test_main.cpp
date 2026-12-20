@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
   for (const auto& t : milp_test::registry()) {
     if (exact ? !names.count(t.name) : *filter && !std::strstr(t.name, filter)) continue;
     ++run;
+    milp_test::context().test = t.name;
     const auto start = std::chrono::steady_clock::now();
     const int before = milp_test::context().failures;
     const std::map<std::string, std::string> env_before = milp_env();

@@ -28,7 +28,11 @@
 // logicals' too at =2, the default since T-0586; their ftrans are muted); "mark rd" (level 1), the optimal range repair's clean-up goes on after its steps were measured
 // again on its optimal basis (MILP_LP_RATIO_RANGE, T-0503; the pivots that follow are events as any other); "mark or"
 // (level 1), an optimal solve's open columns are tested as rays (MILP_LP_OPEN_RAY, T-0588, on since T-0599; their
-// ftrans are muted and leave the solver's state as it was).
+// ftrans are muted and leave the solver's state as it was); "mark nf" (level 1), the noise of the basis's reduced costs
+// is measured for the range repair (MILP_LP_DUAL_FLOOR_REL, T-0697, off; read only, its btrans are muted); "mark rv"
+// (level 1), an Unbounded claim is judged on the model's data (MILP_LP_RAY_VERIFY, T-0681, off; its ftrans are muted);
+// "mark ru" (level 1), the claim was refused and the LP is solved again without its row scaling (the solve that
+// follows is events as any other).
 // Lines of a thread other than the first one that writes are tagged "T<k> " (runs meant for comparison use one
 // thread). The trace is buffered per thread and written at the end of every LP solve, when a buffer passes 1 MB
 // and when a thread ends.

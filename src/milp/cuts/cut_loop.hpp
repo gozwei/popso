@@ -15,6 +15,8 @@
 
 namespace milp {
 
+struct RltStage;  // CutLoopOptions::in_stage
+
 struct CutLoopStats {
   int rounds = 0;
   int cuts_added = 0;
@@ -26,6 +28,7 @@ struct CutLoopStats {
   long long resolve_iterations = 0;
   double resolve_time = 0.0;
   double initial_lp_time = 0.0;  // the loop's first LP solve
+  bool initial_infeasible = false;  // the first LP solve ended Infeasible (the loop then returns at once)
   double sep_time = 0.0;         // all separators, wall-clock seconds
   long long global_fixed = 0;  // columns fixed by CutLoopOptions::fix_fn
   SepaCounts sepa;             // the separators' counts (Separator::add_counts)
@@ -199,6 +202,32 @@ struct CutLoopOptions {
   // degen_moves bit 4 and flat_cuts need at least this share of the free integer columns fractional at the
   // initial LP (MILP_FLAT_FRAC; 0: no such test).
   double flat_frac = 0.15;
+  // The RLT stage (MILP_RLT=3, T-0635, off; root_cut_loop sets it for the main search's root loops, not for
+  // sub-MIPs): once the loop has ended as without it, up to rlt_rounds further rounds with the RLT separator added
+  // (rlt.cpp) run on a copy of the LP. The copy replaces the LP when the bound rose by at least rlt_gain of the gap
+  // left to the cutoff (rlt_cutoff_fn; without an incumbent: of what the loop gained), and its RLT rows with a basic
+  // logical leave as with MILP_RLT=2. Otherwise the LP, the dropped cuts, the statistics and the thread's work
+  // count are those of the loop without the stage, bit for bit.
+  // The gain must also pay for the rows: its share of the loop's gain is at least rlt_row_share times the share of the
+  // loop's cut rows that the stage adds. net12, seeds 1-6: 0.35-0.54 of the gain with 4.1-5.1 times the rows
+  // (quotient 0.07-0.12), twice the LP iterations a node and 1.2-2.9 times the work; unitcal_7 0.66 and more.
+  // The stage's work (LP and separators) is at most rlt_work times the root's so far (at least rlt_work_min): work
+  // units, so that deterministic runs repeat. Once its gain is enough to be kept it goes on to rlt_rounds_kept rounds
+  // and rlt_work_kept times the root's work (at least rlt_work_kept_min). rahue needs about 15 rounds and 5e9 units,
+  // on seeds 2-5 five times the root's work: bound 0 -> 2.02, and it solves.
+  bool rlt_stage = false;
+  double rlt_gain = 0.02;          // MILP_RLT_GAIN
+  double rlt_row_share = 0.25;     // MILP_RLT_ROWSHARE (0: no such test)
+  int rlt_rounds = 10;             // MILP_RLT_ROUNDS
+  double rlt_work = 1.0;           // MILP_RLT_WORK
+  double rlt_work_min = 1e8;       // MILP_RLT_WORK_MIN
+  int rlt_rounds_kept = 30;        // MILP_RLT_ROUNDS_KEPT
+  double rlt_work_kept = 2.0;      // MILP_RLT_WORK_KEPT
+  double rlt_work_kept_min = 1e10;  // MILP_RLT_WORK_KEPT_MIN
+  bool rlt_only = false;           // MILP_RLT_ONLY: the stage's rounds without the other separators
+  std::function<double()> rlt_cutoff_fn;
+  // Set by cut_loop for the stage's own call (the state it goes on from; cut_loop.cpp).
+  RltStage* in_stage = nullptr;
   // Diagnostics (MILP_DEBUG_SOL): the known optimal point the cuts are checked against, as the search holds it
   // (canonicalized for its orbitopes; empty when the search dropped it). nullptr: read from the file. The search
   // passes its own: cuts derived from bounds that the orbitopes fixed (root strong branching's global fixings)

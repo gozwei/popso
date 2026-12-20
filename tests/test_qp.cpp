@@ -1023,3 +1023,37 @@ TEST(square_milp_implied_integer_errors) {
     CHECK_NEAR(obj[2], obj[0], 1e-6 * (1.0 + std::abs(obj[0])));
   }
 }
+
+// T-0742: a squared column alone in an equality row with an integer side (x = 3) is implied integer also when it is
+// continuous, so solve_square_milp's continuous relaxation qualified for the same route, and the two functions called
+// each other until the stack ran out (v0.7.0 to v0.17.7). min x^2 + y, x = side, x + y >= 5: side^2 + 5 - side, with x
+// integer (the route), x continuous beside an integer y (the route too) and no integer column (the QP, with duals).
+TEST(square_milp_fixed_by_a_row) {
+  for (const double side : {3.0, 1.0, -2.0}) {
+    for (const bool maximize : {false, true}) {
+      for (int variant = 0; variant < 3; ++variant) {
+        for (const bool presolve : {true, false}) {
+          ModelBuilder b;
+          const double s = maximize ? -1.0 : 1.0;
+          const Index x = b.add_col("x", 0.0, -4.0, 10.0, variant == 0 ? VarType::Integer : VarType::Continuous);
+          const Index y = b.add_col("y", s, 0.0, 10.0, variant == 1 ? VarType::Integer : VarType::Continuous);
+          b.add_coef(b.add_row("fix", side, side), x, 1.0);
+          const Index r = b.add_row("sum", 5.0, kInf);
+          b.add_coef(r, x, 1.0);
+          b.add_coef(r, y, 1.0);
+          Model md = b.build();
+          md.sense = maximize ? ObjSense::Maximize : ObjSense::Minimize;
+          md.add_q(x, x, 2.0 * s);
+          SolverParams p = quiet();
+          p.presolve = presolve;
+          const SolveResult q = solve(md, p);
+          REQUIRE(q.status == Status::Optimal);
+          const double want = s * (side * side + 5.0 - side);
+          CHECK_NEAR(q.objective, want, 1e-5 * (1.0 + std::abs(want)));
+          CHECK(md.violation(q.x).max() <= 1e-6);
+          CHECK(variant != 2 || q.has_duals);
+        }
+      }
+    }
+  }
+}

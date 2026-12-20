@@ -132,6 +132,19 @@ struct PresolveOptions {
   // of MILP_FORCING_LOCKS: 2, as 3 but by more than 1e-12; 1, as 2 but with that margin; 0, every such row is
   // forced, as before.
   int forcing_locks = 3;
+  // ... and the slack that decides all of it (whether the row is forcing, and the three tests of what its columns
+  // give up) is the one without the rounding of its activity and side, where that is the larger: at a side of 7.6e8
+  // half an ulp is 6e-8, all of a column's term, and the row read as forcing at slack 0 (PresolveWork::forcing_slack;
+  // T-0706). The half ulp of a continuous bound that presolve derived counts too. It only keeps rows or prices their
+  // slack, and forces none that the slack in doubles does not. Off until measured; MILP_FORCING_EXACT=1 switches it on.
+  bool forcing_exact = false;
+  // A row that its columns' bounds miss by more than its own tolerance (1e-6 absolute, what it carries and 4 ulp), not
+  // only by more than 1e-6 of its side, ends the presolve as infeasible when propagation proves the same from the
+  // given problem with every tolerance allowed (PresolveWork::infeasible_beyond_tolerance, once a presolve). 1e-6 of
+  // the side is 6.3 at 6.3e6, and a row missed by 5 went through, then read as forcing and was removed: the presolved
+  // problem was UNBOUNDED for an INFEASIBLE one (the postsolve check sees the point and solves again without
+  // presolve). It only adds verdicts (T-0726). Off until measured; MILP_ROW_INFEAS_ABS=1 switches it on.
+  bool row_infeas_abs = false;
   // Also substitute non-singleton continuous columns with a nonzero objective coefficient whose bounds the
   // equation does not imply (the bounds stay as the row's sides; MILP_PRESOLVE_ON=subst_bounded). Off: such a
   // column keeps its bounds and variable bounds for the cut separators (tr12-30: the stock columns of the
@@ -209,6 +222,17 @@ struct PresolveOptions {
   // another row as redundant and the point missed it by 1 (a re-solve); a fix charges its margin into the column's
   // rows (fix_col). Off: the bound is the row's sides divided by a. On by default since T-0381.
   bool singleton_carry = true;
+  // A singleton row's bound on a continuous column, the row's side divided by a, is rounded outward: the nearest double
+  // where that is not inside the exact quotient (the division's remainder, exact, says which), else the next one out
+  // (PresolveWork::row_pass; MILP_SINGLETON_OUT=1 switches it on; T-0705). The nearest double lies inside the exact
+  // quotient half the time, and every step that takes the bound as it stands takes that error, magnified by the
+  // column's coefficients: 25 x <= 3599984 gave x <= 143999.36 - 1.4e-11, dual fixing put x there, and the equation
+  // 100 x + 2.98e-7 y = 14399936.000007749 read y = 26.0047 where the optimum has y = 26, the largest y that leaves a
+  // binary at 0 (OPTIMAL 1 for 0, 3 rows x 3 columns, default settings since v0.7.1; T-0693's chain family). agg_round
+  // widens such a bound only where an aggregation carries it over. Here and not in the steps that read the bound: this
+  // is the one place that knows the quotient's error. With singleton_carry the two errors add, both outward. Not
+  // equations (a x = b, one row): the column goes to the nearest double as before. Off: the nearest double.
+  bool singleton_out = false;
   bool clique_merging = true;
   bool clique_extension = true;  // extend set-packing rows by the conflict graph of all rows
   // Propagation over one-of groups and shaving of integer cost columns (presolve/group_prop.hpp;
@@ -362,6 +386,16 @@ struct PresolveOptions {
   // snapshot gave z <= 1000 for 1001 (T-0607's int1 c00144, arm64: 11.00000034 for 1.00100003473). Off (the old
   // behaviour, every release since v0.7.1): today's margins alone.
   bool dual_bound_err = true;
+  // The dominated-column step decides only what its rows' rounding leaves decided (PresolveWork::dominated_cols;
+  // MILP_DOM_CARRY=1 switches it on; T-0703). With x_j at its upper bound, x_k is bounded by (side - others' activity)
+  // / a, rounded down for an integer after a fixed 1e-6, and a continuous x_k is fixed where that is its lower bound
+  // within 1e-9. Each row's quotient is moved out by the row's error over |a|: the side's recorded rounding (elb_ /
+  // eub_), the rounding and margins in its carry (carry_ less ftol_) and the activity's own; the rows that let x_k go
+  // to its lower bound outright must hold with that error. Coefficient tightening leaves the side's rounding where
+  // it was while the coefficients shrink to the size of the row's continuous part: 2 and 1048576 became 1.73e-6, the
+  // side was 3.84e-11 off, 2.2e-5 in x_k's units, and 0.99998 was rounded down to 0 (T-0693's presolve-1-3126, 3 rows
+  // and 4 columns: OPTIMAL -1 for -2 at default settings in every release since v0.7.1; 7 of its 20000 models).
+  bool dominated_carry = false;
   // A row (or one of its sides) is redundant only when the column bounds keep its activity within
   // min(1e-9 max(1, |side|), 1e-2 feas_tol) of the side (1e-8 by default): the presolved model may relax it by
   // well under the absolute feasibility tolerance of the original problem's check (a cap at feas_tol itself let a
@@ -415,6 +449,16 @@ struct PresolveOptions {
   // relative and the optimum went (scaled_structured 3860001 #2759: 9 for 10; T-0394). Off: the stored side as it is.
   // On by default since T-0413.
   bool parallel_carry = true;
+  // The merge of two parallel rows takes a dropped equation at its exact side (the stored side plus its recorded
+  // rounding elb_ / eub_, the division's residual and the terms the merged row leaves out) when that rounding is more
+  // than a tenth of feas_tol in keep's units, and leaves both rows when the exact side is not known that well
+  // (PresolveWork::parallel_rows; MILP_PARALLEL_EQ=1 switches it on; T-0708). parallel_carry widens a range only, and
+  // parallel_cross compares the exact sides to the last bit; the equation's side was enforced with its error divided
+  // by lambda, or the midpoint of two sides taken that cross by that error. 3 x0 + x1 >= 1 and 0.0146484375 x0 +
+  // 0.0048828125 x1 - 239238659.09768474 y + 5.07e-8 z = -570555814.1886784, y and z fixed by their bounds: the side is
+  // 5.07e-8 off, 1.04e-5 over lambda = 0.0049, and 3 x0 + x1 = 8.99998962 for 9 was INFEASIBLE (T-0704's parallel-1-105;
+  // 156 of its 2250 aimed models with ordinary values, default settings, every release since v0.7.1).
+  bool parallel_equation = false;
   // A coefficient that an aggregation or substitution cancels to within 1e-9 of its terms is dropped, and the
   // row's sides relaxed by its largest effect (|a| times the column's range), only when that relaxation is at most
   // kDropTol (1e-9), as for the round-off within 1e-14 (subst_keep, T-0138); else it stays. Off: dropped at any
@@ -471,6 +515,9 @@ struct PresolveStats {
   Index rows_after = 0, cols_after = 0, nnz_after = 0;
   long long bound_changes = 0;
   long long singleton_carry = 0;  // singleton rows whose continuous bound their rounding widened (singleton_carry)
+  // singleton_out: bounds moved outward that would have tightened their column (none: the presolve without the switch);
+  // of their columns, those that the unmoved bound would have fixed and that keep a domain of an ulp or two
+  long long singleton_out = 0, singleton_out_open = 0;
   long long coef_changes = 0;
   long long clique_coef = 0, nested_coef = 0, nested_rows = 0, cont_round = 0, cover_round = 0;  // the opt-in coefficient steps
   long long nested_late = 0;  // of nested_rows: removed after the loop (MILP_PRESOLVE_NESTED_COEF bit 4)
@@ -480,6 +527,9 @@ struct PresolveStats {
   long long parallel_rows = 0;
   long long parallel_kept = 0;  // parallel row pairs with crossed sides kept apart: their exact sides do not cross (parallel_cross)
   long long parallel_carry = 0;  // sides taken from a dropped parallel row given back their rounding (parallel_carry)
+  // parallel_equation: dropped equations merged at their exact side, not the stored one; pairs kept apart because that
+  // side is not known well enough (counted again in each round). None of either: the presolve without the switch.
+  long long parallel_equation = 0, parallel_equation_kept = 0;
   long long parallel_cols = 0;
   long long dominated = 0;
   long long dual_bounds = 0;  // dual bound strengthening
@@ -489,6 +539,11 @@ struct PresolveStats {
   // bound made as it is counts nothing: the binaries' candidates of a set partitioning, T-0607's survey).
   long long dual_bound_err = 0;
   long long dual_bound_err_int = 0;
+  // dominated_carry: pairs of a dominating and a dominated continuous column where the rows' rounding changed the
+  // bound made, or none made (to the bit); dominated_carry_int: the same for integer columns. Counted only with the
+  // switch on. None counted: the presolve is the one without the switch.
+  long long dominated_carry = 0;
+  long long dominated_carry_int = 0;
   long long aggregations = 0;
   long long dual_aggregations = 0;  // binaries substituted by their variable upper bound
   long long substitutions = 0;
@@ -498,6 +553,12 @@ struct PresolveStats {
   long long subst_capped = 0;  // ... to within 1e-9 and kept: dropping them relaxed the row too much (subst_drop_cap)
   long long forcing_locked = 0;  // forcing_locks: rows not forced
   long long forcing_moved = 0, forcing_kept = 0;  // forcing_price: columns fixed off their bound; rows not forced
+  // forcing_exact: rows that only the exact slack keeps from being forced; rows forced with another column, or another
+  // move of it, taking the slack. Counted only with the switch on.
+  long long forcing_exact_kept = 0, forcing_exact_moved = 0;
+  // row_infeas_abs: whether a row that the test relative to the side lets through ended the presolve as infeasible, and
+  // whether there was one without the proof (then no other is tried). Counted only with the switch on.
+  long long row_infeas_abs = 0, row_infeas_open = 0;
   long long carry_skipped = 0;  // continuous implied bounds not applied: the row's carry reaches the old bound (carry_gain)
   long long probes = 0, probing_fixed = 0, probing_bounds = 0, probing_equivs = 0;
   // probe_carry_round: continuous bounds probing derived (or dropped, or found crossing) from a row whose rounding
@@ -600,6 +661,24 @@ class Presolver {
   // the process so far, the sub-MIPs' included (T-0607). Counts only. Zero over a solve: the switch changed nothing
   // in it.
   static long long dual_bound_err_total();
+  // Parallel row pairs where parallel_equation acted (PresolveStats::parallel_equation + parallel_equation_kept) in
+  // every presolve of the process so far, the sub-MIPs' included (T-0708). Counts only. Zero over a solve: the switch
+  // changed nothing in it.
+  static long long parallel_equation_total();
+  // Singleton rows' bounds that singleton_out moved (PresolveStats::singleton_out) in every presolve of the process so
+  // far, the sub-MIPs' included (T-0705). Counts only. Zero over a solve: the switch changed nothing in it.
+  static long long singleton_out_total();
+  // Dominated columns that dominated_carry decided otherwise (PresolveStats::dominated_carry + dominated_carry_int) in
+  // every presolve of the process so far, the sub-MIPs' included (T-0703). Counts only. Zero over a solve: the switch
+  // changed nothing in it.
+  static long long dominated_carry_total();
+  // Forcing rows that forcing_exact decided otherwise (PresolveStats::forcing_exact_kept + forcing_exact_moved) in
+  // every presolve of the process so far, the sub-MIPs' included (T-0706). Counts only. Zero over a solve: the switch
+  // changed nothing in it.
+  static long long forcing_exact_total();
+  // Rows that row_infeas_abs alone found infeasible (PresolveStats::row_infeas_abs) in every presolve of the process so
+  // far, the sub-MIPs' included (T-0726). Counts only. Zero over a solve: the switch changed nothing in it.
+  static long long row_infeas_abs_total();
   // Original column index of each reduced column.
   const std::vector<Index>& col_map() const { return col_map_; }
 

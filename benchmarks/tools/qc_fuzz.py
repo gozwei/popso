@@ -166,7 +166,7 @@ def scip_point_fails_norm_form(popso, path, m):
     ren = dict(reversed(l.split()) for l in open(amap) if len(l.split()) == 2)
     s = m.getBestSol()
     vals = {ren[v.name]: m.getSolVal(s, v) for v in m.getVars() if v.name in ren}
-    return not verify(read_mps(mps), vals).feasible
+    return not verify(read_mps(mps), vals).feasible_rel  # SCIP's tolerance is relative to a row's side
 
 
 def main(argv=None):

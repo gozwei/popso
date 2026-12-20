@@ -111,6 +111,7 @@ class DualSimplex {
     bool has_factor = false;
     std::vector<double> x, d;
     bool has_values = false;
+    bool unscaled = false;  // saved after unscale_rows: restored across that, only the basis is taken
   };
   void save_state(State& s) const;
   void restore_state(const State& s);
@@ -188,6 +189,7 @@ class DualSimplex {
   // infinite on that side makes the safe bound -inf (unless it is at rounding level), instead of being charged at
   // the variable's current size. That charge is no proof: a product column near 2e8 with a reduced cost of -2e-8
   // gained 5e-3 by moving 0.1%, and the node's bound was above a feasible point (spatial branch-and-bound).
+  // Rounding level: the old floors, about 1e-13; what only MILP_LP_DUAL_FLOOR_REL's calls certain is a hidden charge.
   void set_safe_strict(bool on);
   double var_lower(Index j) const { return j < n_ ? lb_[j] : lb_[j] / rscale_[j - n_]; }
   double var_upper(Index j) const { return j < n_ ? ub_[j] : ub_[j] / rscale_[j - n_]; }
@@ -449,6 +451,36 @@ class DualSimplex {
   // T-0503: the optimal repair's clean-up measures the steps again on its own optimal basis and goes on while a column
   // passes the pricing, at most kRatioRounds times (range_repair).
   static constexpr int kRatioRounds = 4;
+  // MILP_LP_DUAL_FLOOR_REL (T-0697, off by default): when a nonbasic variable's reduced cost of the wrong sign is noise.
+  // The repair's pricing calls it noise up to a millionth of the dual tolerance (1e-13), the ratio steps' measure and the
+  // safe bound's hidden charge up to 1e-13 (1 + |c_j|): absolute floors, which a column of small cost with a long step
+  // falls under. T-0694's case (default settings, a four-variable LP with entries from 2^-18 to 2^6): a reduced cost of
+  // 8.5e-14 over a box of 2^32.6 is 5.5e-4 of objective, the clean-up found no variable to enter, and -14.2476 was
+  // printed for -14.25. With the switch the floor is the smaller of the old one and the error that the reduced cost at
+  // hand can have at this basis (measure_noise, dual_floor). With y the computed row duals, r = c_B - B^T y summed
+  // error-free (exact_dot.hpp) and dy the solution of B^T dy = r, the basis's own duals are y + dy up to the error of dy,
+  // so a reduced cost is off by a_j^T dy and by its own rounding; the floor is 2 sum_i |a_ij dy_i| plus the rounding
+  // (measured: the difference to the error-free value) and stands only where dy brings the residual down to a tenth. An
+  // estimate after the fact with a factor of two and that test, not a bound on |B^-1|: a floor too low costs a repair in
+  // vain or a lower safe bound, never a wrong one. Where the basis is too badly conditioned for it, the old floor stands.
+  // Used wherever the old floors are: the pricing (range_price, for range_candidate and range_repair's two passes), the
+  // ratio steps' candidates (measure_ratio_ranges), the hidden charges on columns and rows (lagrangian_safe, with the
+  // costs and the LP's own duals only: a Farkas ray's rules are as before). Strict safe bounds (set_safe_strict) take a
+  // sign that only the new floor calls certain as a hidden charge too; -inf stays for what the old floor calls certain.
+  // The work of a measure (two btrans, two passes over the rows) is not counted unless it lets a column into the ratio
+  // steps, so that the deterministic clock of a solve where the new floor does nothing is the one without the switch; a
+  // timed comparison carries it.
+  // A rejected repair that only the new floor started (floor_only), or whose clean-up entered a column by it, is not
+  // tried again while the excess is the same (kFloorSame, the last kFloorKept such excesses): a search's node LPs differ
+  // in a bound somewhere else, so range_signature's test does not know them. The first kind then ends as a rejected one,
+  // with the safe bound; the second runs with the old floors, as without the switch.
+  // check_counts().floor_*: where floor_cols, floor_steps, floor_charges and floor_repairs are 0 the solve is the one
+  // without the switch.
+  static bool dual_floor_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_dual_floor(int mode);
+  static constexpr double kFloorSame = 1e-6;
+  static constexpr size_t kFloorKept = 4;
   // MILP_REPAIR_TINY_BLOCK (T-0380; on by default since T-0381, =0 switches it off): in the optimal range repair's
   // primal clean-up only (primal_loop while tiny_block_ is set: not in proof repairs, not in any other
   // primal_loop), an entry of the entering column at or below the ratio test's floor (0 < |alpha| <= 1e-9) blocks
@@ -772,6 +804,23 @@ class DualSimplex {
   static void count_open_ray_node();
   // The last solve returned Unbounded by open_ray_check.
   bool open_ray_hit() const { return open_ray_hit_; }
+  // MILP_LP_RAY_VERIFY (T-0681, off; 1: on): no solve returns Unbounded without a ray proven on the model's data.
+  // unbounded_verified drops a direction's small entries by their size on the scaled rows, and the ftran those up to
+  // 1e-14: y - M x <= 0, y + M x <= M with M = 2^48 is scaled by 1 / M, y's column (2^-48, 2^-48) comes back empty and
+  // its ray "nothing holds y" passed (since v0.6.1). With the switch every Unbounded claim (unbounded_verified's, also
+  // one it gave up on as "unverified unbounded ray", open_ray_check's, and an unchecked one with
+  // MILP_UNBOUNDED_CHECK=0) is judged again (ray_confirmed): the point is feasible, the entering column is solved
+  // scaled to size 1, and the direction is proven by error-free sums against every column bound, every finite row side
+  // and the objective (open_ray_proven, the signs being those of the unscaled rows: the scales are powers of two; or
+  // ray_refined, where an equation's sum over a rounded ray cannot be exactly 0). A claim that is not confirmed proves
+  // nothing: the row scaling is taken off for good (unscale_rows; the dual tolerances stay as strict as the scaled rows
+  // had them) and the LP is solved once more within what is left of the solve's limits; a second claim that is not
+  // confirmed ends NumericalError ("unverified unbounded ray").
+  static bool ray_verify_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_ray_verify(int mode);
+  // The row scaling was taken off by a refused ray since load().
+  bool rows_unscaled() const { return unscaled_; }
   // After a solve that returned Unbounded with the check on: the checked direction over the structurals (the
   // entering variable's entry is +-1; +-sigma for open_ray_check's). False if the last solve did not end with such a ray.
   bool primal_ray(std::vector<double>& d) const;
@@ -814,6 +863,13 @@ class DualSimplex {
     // margin round, the candidates refused; the search's node LPs below the root turned Unbounded.
     long long open_ray_solves = 0, open_ray_candidates = 0, open_ray_tested = 0, open_ray_accepted = 0,
               open_ray_margin = 0, open_ray_refused = 0, open_ray_nodes = 0;
+    // MILP_LP_RAY_VERIFY (T-0681): claims judged = proven (open_ray_proven) + refined (ray_refined) + refused; of the
+    // refused those whose point was not feasible (_point); refused = solved again unscaled (_retries) + given up
+    // (_final: the second refusal, or no row scale to take off). How the retries ended: Optimal, Infeasible, Unbounded
+    // with a confirmed ray, NumericalError; the rest at a limit.
+    long long ray_verify_claims = 0, ray_verify_proven = 0, ray_verify_refined = 0, ray_verify_refused = 0,
+              ray_verify_point = 0, ray_verify_retries = 0, ray_verify_optimal = 0, ray_verify_infeasible = 0,
+              ray_verify_unbounded = 0, ray_verify_numeric = 0, ray_verify_final = 0;
     long long unscaled_solves = 0, unscaled_iterations = 0;
     long long cleanups = 0, cleanup_iterations = 0, cleanup_run20 = 0, cleanup_run50 = 0, cleanup_run200 = 0, cleanup_handed = 0;
     // All clean-ups (primal_loop or primal2_loop) and their pivots, those that began with at least
@@ -878,6 +934,13 @@ class DualSimplex {
     // MILP_REPAIR_TINY_BLOCK: the clean-up's pivots on an entry at or below the floor that the rule let block, the
     // optimal repairs with at least one such pivot, and those of them accepted.
     long long tiny_blocks = 0, tiny_repairs = 0, tiny_repaired = 0;
+    // MILP_LP_DUAL_FLOOR_REL (never counted without it): measures of a basis's noise (two btrans and two passes over
+    // the rows each); the columns that entered in a repair's clean-up and that only the new floor prices, those that only
+    // it lets into the ratio steps' measure, and those that only it charges in a safe bound; the repairs, and the further
+    // rounds of a clean-up, that only the new floor started, the repairs of them accepted, and the ones not tried, or
+    // tried with the old floors, because their excess was rejected before.
+    long long floor_measures = 0, floor_cols = 0, floor_steps = 0, floor_charges = 0, floor_repairs = 0,
+              floor_repaired = 0, floor_skipped = 0;
     // MILP_LP_IMPLIED_PROP: bound propagations run (one per state of the bounds and rows that needed one), their
     // rounds, and the finite bounds they gave where no single row bounds the column (implied_side's calls).
     long long prop_builds = 0, prop_rounds = 0, prop_bounds = 0;
@@ -899,6 +962,8 @@ class DualSimplex {
     long long lagr_cut_terms = 0, lagr_cut_builds = 0, lagr_cut_rounds = 0;
     // MILP_LP_CYCLE_EXIT: dual loops stopped because they came back to a state they had been in (cycle_exit_enabled).
     long long cycle_exits = 0;
+    // MILP_PRIMAL_CYCLE_EXIT: primal loops stopped for the same reason (primal_cycle_exit_enabled).
+    long long primal_cycle_exits = 0;
     // MILP_LP_REFINE: optimal verdicts whose basic values were checked, those refined, and of those the ones whose
     // refined values left a bound (the dual simplex went on from them).
     long long refine_checked = 0, refine_applied = 0, refine_infeasible = 0;
@@ -961,6 +1026,21 @@ class DualSimplex {
   static bool cycle_exit_enabled();
   // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
   static void set_cycle_exit(int mode);
+  // MILP_PRIMAL_CYCLE_EXIT (T-0666; 1, the default since T-0672; =0 restores the solver as before): the same test in
+  // primal_loop, where no iteration limit ends the call. The loop takes pivots down to 1e-9, so it can reach a basis
+  // that the LU factorization finds singular. The refactorization then throws the entered column out, a logical takes
+  // its place, and the loop is back at the basis it came from. With zero steps in between the same pivots follow for ever, and Bland's rule does not help: the
+  // factorization undoes the basis, not a pivot. With the switch the loop samples its state after each refactorization
+  // once Bland's rule is on (5000 + 5 (n + m) pivots into the call; the rule is then the same at every pivot) and
+  // returns NumericalError ("primal simplex cycles") where the dual loop would. A work limit does not turn it off: the
+  // stop depends on the state alone, so it is deterministic too.
+  // T-0666: scaled near_parallel 6650001 #6939 (6 rows, 11 columns), the first LP of the root cut loop. After two
+  // clean-ups at their cap, run()'s last primal loop let b0 in for r0's logical (pivot 1.9e-7) and s3 for b0 (1.3e-5),
+  // and the factorization threw s3 out again: 8.6 million zero steps in 5 s, and no end but the time limit.
+  // MILP_LP_CYCLE_EXIT watches the dual loop only, MILP_FARKAS_RETRY_CAP the loop after dual phase 1 and
+  // MILP_NODE_LP_CAP the tree's LPs. A solve whose check_counts().primal_cycle_exits stays 0 is the one without the
+  // switch.
+  static bool primal_cycle_exit_enabled();
   // MILP_LP_REFINE (T-0206; 1, the default since T-0214; =0 restores the solver as before): at the final optimality
   // verdict of a solve, after the existing residual test (primal_residuals_small, relative to each row's terms), one
   // step of iterative
@@ -1135,6 +1215,22 @@ class DualSimplex {
   std::vector<int> ory_cnt_;                           // per row: the products
   std::vector<char> ory_inexact_;                      // per row: a product or an addition was rounded
   std::vector<Index> ory_rows_, ory_trows_;            // the rows touched; the rows with a margin
+  void ory_resize();
+  // MILP_LP_RAY_VERIFY (T-0681): see ray_verify_enabled. run_checked: run and the checks of its verdict.
+  LpStatus run_checked(const LpOptions& opt);
+  bool unbounded_claim(LpStatus st) const;  // Unbounded, or NumericalError after refused rays
+  LpStatus ray_verify(const LpOptions& opt, LpStatus st);
+  bool ray_confirmed(const LpOptions& opt);  // the claim of ray_q_ in direction ray_dir_; true: ray_ holds its ray
+  bool ray_point_feasible(const LpOptions& opt);
+  bool ray_refined(const LpOptions& opt, Index q, double dir, double sigma);
+  // The LP on the model's own rows (every rscale_ 1) from the same basis, the factor and the weights dropped. False:
+  // nothing is scaled, or a scaled number has lost bits (below the normal range); then nothing changed.
+  bool unscale_rows();
+  Index ray_q_ = -1;  // the last claim's entering variable and direction
+  double ray_dir_ = 0.0;
+  bool unscaled_ = false;        // unscale_rows since load()
+  std::vector<double> ory_dl_;   // ray_refined: the low parts of ory_d_
+  std::vector<char> ory_in_;     // ray_refined: in ory_dnz_
   // safe_bound / farkas_bound: the Lagrangian with the LP's costs or with zero costs; strict: safe_strict_'s
   // tests (safe_excess measures without them).
   // MILP_CUT_ROWTOL=128: bound - D rounded down, D (*d_up) bounding from above the exact sum of terms products
@@ -1164,7 +1260,27 @@ class DualSimplex {
   std::vector<double> ref_s_, ref_c_;  // refine_primal's row sums and their error terms (then r and dx_B)
   // MILP_LP_RANGE_REPAIR=2: whether the clean-up's first pricing pass (primal_loop's, with the thresholds
   // range_repair sets: reduced cost times range above g) finds a variable to enter.
-  bool range_candidate(double dtol, double g) const;
+  bool range_candidate(double dtol, double g, bool rel) const;
+  // The reduced cost from which the repair prices j: g over its range, not below the noise floor (a millionth of the
+  // dual tolerance; with rel dual_floor's).
+  double range_price(Index j, double g, double dtol, bool rel) const;
+  // MILP_LP_DUAL_FLOOR_REL: the noise of the reduced costs at the current basis and factor, in noise_ (per variable, the
+  // logicals' scaled as d_), with the error-free reduced costs in noise_d_. False where it cannot be had (no factor, or
+  // dy does not bring the residual down). Kept for the same basis and duals (noise_basic_, noise_y_).
+  bool measure_noise() const;
+  // The floor of j's reduced cost dj: the smaller of old_floor and its noise. Only after measure_noise() gave true.
+  double dual_floor(Index j, double dj, double old_floor) const {
+    return std::min(old_floor, noise_[j] + std::abs(dj - noise_d_[j]));
+  }
+  mutable std::vector<double> noise_, noise_d_, noise_y_;
+  mutable std::vector<Index> noise_basic_;
+  mutable bool noise_ok_ = false;
+  mutable double sb_floor_ = 0.0;  // lagrangian_safe: the part of sb_hidden_ that only the new floor calls certain
+  std::vector<double> floor_rejected_;  // the excesses of the last rejected repairs that the new floor had a part in
+  // During a repair's clean-up with the new floor: per variable that it prices lower, dftol_ as the old floor sets it
+  // (else 0; empty: none), and the columns that entered only for that.
+  std::vector<double> floor_old_;
+  long long floor_entered_ = 0;
   // MILP_LP_RANGE_REPAIR=2: a hash of what decides a repair's outcome (sizes, objective, statuses, bounds and
   // costs); range_reject_sig_ holds the one of the last attempt rejected (0: none). A collision only skips a
   // repair (the solve then reports its safe bound, as after a rejection).
@@ -1298,8 +1414,9 @@ class DualSimplex {
   std::vector<Index> p2_moved_;
   bool limits_hit(const LpOptions& opt, LpStatus* st) const;
   double lagrangian_bound(double cutoff);
-  // dual_loop's cycle test (cycle_exit_enabled): the loop's state at a sample (after a refactorization of its own,
-  // the infeasibility list rebuilt), and Brent's cycle finding over the samples of one call.
+  // dual_loop's cycle test (cycle_exit_enabled), and primal_loop's (primal_cycle_exit_enabled): the loop's state at a
+  // sample (after a refactorization of its own; in dual_loop the infeasibility list rebuilt), and Brent's cycle finding
+  // over the samples of one call.
   struct CycleState {
     std::vector<Index> basic;
     std::vector<VarStatus> status;
@@ -1307,7 +1424,7 @@ class DualSimplex {
     std::vector<int8_t> move;
     double dens[4] = {0.0, 0.0, 0.0, 0.0};
     double cut_obj = 0.0;  // compared only while current (flags)
-    long long flags = 0;   // the loop's flags and counters (dual_loop)
+    long long flags = 0;   // the loop's flags and counters (dual_loop; 0 in primal_loop)
   };
   struct CycleWatch {
     CycleState saved;  // Brent's tortoise

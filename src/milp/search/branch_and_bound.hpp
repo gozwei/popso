@@ -119,6 +119,13 @@ struct MipResult {
   // within 1e-6 (empty: none), for the re-solve to start from (T-0162).
   bool discarded = false;
   std::vector<double> resolve_start;
+  // MILP_HOLDS_EXACT=2 (T-0673), with discarded: a point of that search, in the columns of the problem solve_presolved
+  // was given, that only the rows' exact miss refuses (postsolve.hpp; the answer with the switch off; empty: none), and
+  // the effort of that solve_presolved from its presolve on: the thread's work count and seconds. The re-solve is
+  // bounded by them, and the point returned (NUMERIC) if the re-solve has no answer.
+  std::vector<double> fallback;
+  long long presolved_work = 0;
+  double presolved_time = 0.0;
   // The search's final polish refused the exact point of its OPTIMAL answer because the answer's violations are beyond
   // their rounding (branch_and_bound.cpp, final_polish; MILP_FINAL_POLISH_EXACT): polish_refused is how far beyond (the
   // worst violation as a multiple of its rounding, > 1; 0: no such refusal), polish_x the refused point (x's integers,
@@ -227,6 +234,10 @@ struct SearchOptions {
   // takes the point as with the switch off. Called from several threads at once; the same answer for the same
   // point. Copied into restarts and racing searches; sub-MIPs start from fresh options.
   std::function<double(const std::vector<double>& x)> refused_check;
+  // Tests (T-0684): called for each node branched on after its LP, as its two children are made, with the node's id,
+  // the column and the bounds assigned to the down and the up child (internal, without the offset). Called from
+  // several threads at once in a search with several. Not copied into sub-MIPs.
+  std::function<void(long long node, Index col, double down, double up)> on_children;
 };
 
 // Root restart rule (thresholds and budget in SearchOptions, set by solver.cpp's RestartRule): the
@@ -312,10 +323,31 @@ OrbitalFixingCounts orbital_fixing_counts();
 // (MILP_INT_SLACK's) judge differently so far in this process (every search and thread, counted as they happen;
 // nothing is counted with the switch off), by the point judged: x_in (the point as found), its rounded point, a
 // repair LP's point. refused: within the allowance and not by the exact miss; taken: the other way round.
+// nodes (T-0663): the nodes given up on an integral LP point refused that way (no children, their bound lost);
+// splits: those decided as without the switch, within a worker's budget (MILP_ACCEPT_EXACT_SPLITS).
 struct AcceptExactCounts {
   long long refused[3] = {0, 0, 0}, taken[3] = {0, 0, 0};
+  long long nodes = 0, splits = 0;
 };
 AcceptExactCounts accept_exact_counts();
+
+// MILP_FIXED_LP_SAFE (T-0698, after T-0694's M3; 0, off by default; read when a search starts): a node with every
+// integer fixed whose LP was solved once more from scratch (linear models; every pure LP whose first optimum its safe
+// bound did not confirm ends there) closes only at such an LP's safe bound: it reaches the cutoff, or the point's
+// objective within what OPTIMAL claims (the final bound is then the safe bound where that lies below the pruning
+// margin). Else the point is kept, the node's bound stays open at the best safe bound, and the search cannot end
+// OPTIMAL above it (NUMERIC). The safe bound is DualSimplex::safe_objective's, strict but
+// for dual infeasibilities within the tolerance on infinite sides, which it charges by an estimate: T-0694's case 2
+// stays open at -0.00048827, its optimum -0.00051117.
+bool fixed_lp_safe_enabled();
+// The nodes it judged so far in this process (every search and thread, sub-MIPs included, counted as they happen;
+// nothing with the switch off): leaves: with a point the model takes (or one that reaches the cutoff over the model's
+// bounds); second: those closed after the first such LP proved nothing; refused: those given up. With refused at 0
+// and second at 0 every node closed where it closes without the switch (the final bound may be lower, as above).
+struct FixedLpSafeCounts {
+  long long leaves = 0, second = 0, refused = 0;
+};
+FixedLpSafeCounts fixed_lp_safe_counts();
 
 // MILP_NODE_LP_CAP (T-0513; on by default since T-0591): the node LPs stopped so far in this process (every search
 // and thread, sub-MIPs included, counted as they happen) at the relative cap (rel) and at a deterministic tree task's
@@ -323,14 +355,65 @@ AcceptExactCounts accept_exact_counts();
 // one, and the repair LPs stopped at the work left. A search's summary line prints the difference over the search.
 // below: the points below the proven bound refused because their re-solve (MILP_INC_BELOW_BOUND) was such a repair LP
 // stopped at the work left (the search's MILP_INC_BELOW_BOUND line counts them).
+// polish: the final polishes stopped at their work allowance (MILP_FINAL_POLISH_WORK; their LPs count in repair too).
 struct NodeLpCapCounts {
-  long long rel = 0, det = 0, requeued = 0, unsolved = 0, repair = 0, below = 0;
+  long long rel = 0, det = 0, requeued = 0, unsolved = 0, repair = 0, below = 0, polish = 0;
 };
 NodeLpCapCounts node_lp_cap_counts();
 // Tests: MILP_NODE_LP_CAP (rel: the cap's multiple of the root LP's work, 0 off) and MILP_NODE_LP_CAP_MIN (min: the
 // cap's floor in work units) for the whole process, read when a search's tree starts; a value < 0 returns to the
 // environment's (or the default's).
 void set_node_lp_cap(double rel, double min);
+
+// Incumbents that contradict a verdict the search proved (T-0589; counts only, the search's path does not depend on
+// them): the main searches that ended so far in this process (a restart's search is one more; sub-MIPs are not
+// counted, nor searches without an integer column), and of those the ones
+//   root        whose incumbent is below the bound proven for the whole problem (MILP_INC_BELOW_BOUND's: the root LP's
+//               safe bound, the root's bound, the tree's at its end) by more than the claimed tolerance;
+//   tree        that took a point below the open nodes' least bound, or after the last node closed, by more than it
+//               (below the cutoff of that moment too: pruned nodes promise nothing above it);
+//   infeasible  that have an incumbent although the root LP over the problem's own column bounds was proven infeasible
+//               (within: on a Farkas ray that proves nothing within the primal tolerance, MILP_FARKAS_TOL);
+//   optimal     with any of the three that answered OPTIMAL.
+// solve() prints the difference over the solve.
+// With MILP_ROOT_CONTRADICT: of the searches with a contradiction that would have answered OPTIMAL, unbounded those
+// that answered UNBOUNDED on a proven ray (unbounded_inc: a ray between incumbents, the rest the re-solved root LP's),
+// numeric those that answered NUMERIC with nothing proven, numeric_lp_optimal those NUMERIC whose re-solved root LP
+// read Optimal (the root is not reopened). The bound contradictions count there only beyond the gap tolerance by
+// 1e-5 relative more; root, tree and optimal above keep their own test.
+struct ContradictCounts {
+  long long searches = 0, root = 0, tree = 0, infeasible = 0, within = 0, optimal = 0;
+  long long unbounded = 0, unbounded_inc = 0, numeric = 0, numeric_lp_optimal = 0;
+};
+ContradictCounts contradict_counts();
+// MILP_ROOT_CONTRADICT (T-0589; default 1 since T-0659, 0 as before; read once): a main search that would answer
+// OPTIMAL although its root LP over the problem's own bounds was proven infeasible, or with an incumbent below the
+// bound proven for the whole problem (tested only with MILP_INC_BELOW_BOUND on, its default) or a point taken below
+// the tree's bound by more than the gap tolerance and 1e-5 relative, does not: it tests
+// the rays between its incumbents and then re-solves the root LP by the primal simplex from the incumbent; a ray that
+// improving_ray proves from the incumbent answers UNBOUNDED with it (unbounded within the primal tolerance, as the
+// incumbent is feasible within it: the answer of the model relaxed by the tolerance), anything else NUMERIC with it.
+bool root_contradict_enabled();
+
+// MILP_SB_ABS_BOUND (T-0684; default 0, off; read when a search starts): a strong-branching probe solved to optimality
+// hands on its child's safe bound z as the LP gave it. The children of the branching and the root's bound, max(parent,
+// min(z_down, z_up)) over the candidates, take z; the gain max(z - obj, 0) over the parent's LP objective obj only
+// ranks the candidates. Off, the bound is rebuilt as obj + gain, which a large obj rounds: min -2^-8 x - 2^48 y with
+// both integer choices forcing y = 0 has the children's bounds 0 and -2^-8, both rebuilt as 0, and answered OPTIMAL 0
+// (with presolve, cuts and heuristics off; since v0.17.1, whose error-free safe bound confirms such an obj). A probe
+// stopped at its iteration limit gives a score and no bound, in both forms.
+// With z the bound no longer needs obj: a child whose z lies between the parent's bound and obj is lifted to z
+// (MILP_CUT_ROWTOL=128, where obj + 0 lifts nothing).
+bool sb_abs_bound_enabled();
+// What the switch decides, so far in this process (every search and thread, a restart's and the sub-MIPs' included;
+// counted with the switch on or off, the other form computed beside the one used): children made by a branching whose
+// bound can rest on a probe (the root's, MILP_SB_BOUNDS's), of those the ones whose two forms are different numbers
+// (moved), differ by more than 1e-9 (sb_bounds_differ: differ) and differ so with parent plus gain the higher (above:
+// off, a bound nothing proves); root: roots that one form of the root's bound closes and the other does not.
+struct SbAbsCounts {
+  long long children = 0, moved = 0, differ = 0, above = 0, root = 0;
+};
+SbAbsCounts sb_abs_counts();
 
 // MILP_INT_ROW_SIDE (T-0386; default 0, off; read when a search starts): the search reads an integral row's side
 // with the row's tolerance. In a row whose columns are all integers and whose coefficients are all integral, every

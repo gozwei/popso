@@ -26,6 +26,13 @@
 // The long fuzz: MILP_FUZZ_ITERS=<n> cases (64 by default), MILP_FUZZ_SEED=<seed>; filter unbounded_random. The
 // lines have the search fuzz's form (family "unbdroot"), so tools/fuzz_compare.py reads them; the default mode's
 // cases vary from run to run. Draws are integers of std::mt19937 (the same models on every platform).
+//
+// The near-rays (T-0681, for MILP_LP_RAY_VERIFY; family "nearray", with the same seed and case variables): a ray that a
+// finite row side blocks with a coefficient of 2^-20 to 2^-52 of the row's largest, beside the same model without that
+// row side, where it is a true ray; described at make_near_ray. The oracle is the construction: an optimal point and,
+// for an LP, its row duals are planted and checked in exact arithmetic (each number is an integer of a few bits times a
+// power of two). The test turns the switch on unless the environment sets it (0: the shipped behaviour, whose UNBOUNDED
+// answers for bounded models are then failures).
 
 #include <algorithm>
 #include <cmath>
@@ -36,7 +43,9 @@
 #include <vector>
 
 #include "milp/core/model.hpp"
+#include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
+#include "fuzz_limit.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -272,7 +281,9 @@ TEST(unbounded_random_root_ray_models) {
     params.seed = static_cast<unsigned>(it);
     params.time_limit = 30.0;
     params.mem_limit_mb = milp_test::kTestMemLimitMb;
-    const SolveResult res = solve(c.m, params);
+    const milp_test::FuzzCase limits("search unbdroot", std::to_string(seed), it, params.time_limit);
+    const SolveResult res = milp_test::fuzz_solve(c.m, params, "the search");
+    milp_test::FuzzCase::note(res, "the search");
     if (res.status == Status::TimeLimit || res.status == Status::NumericalError ||
         res.status == Status::MemoryLimit || res.status == Status::IterationLimit) {
       ++skipped;
@@ -318,7 +329,293 @@ TEST(unbounded_random_root_ray_models) {
   std::printf("  search unbdroot: %d cases (0 optimal), %d failed (%d wrong answers); %d skipped (limits); %d feasible, "
               "%d unsettled (INF_OR_UNBD on a feasible model)\n",
               cases, failed, wrong, skipped, feas, unsettled);
-  std::printf("  search unbdroot skipped: %d cases (%d NUMERIC, %d at a limit)\n", skipped, numeric, skipped - numeric);
+  std::printf("  search unbdroot skipped: %d cases (%d NUMERIC, %d at a limit)%s\n", skipped, numeric,
+              skipped - numeric, milp_test::fuzz_endings().c_str());
   std::printf("  unbdroot statuses: %d UNBOUNDED, %d INFEASIBLE, %d INF_OR_UNBD\n", unbounded, infeasible, inf_or_unbd);
+  if (only < 0) CHECK(cases > iters / 2);
+}
+
+namespace {
+
+struct NearRay {
+  Model m;
+  bool bounded = false;
+  bool integer = false;        // x is integer
+  const char* form = "";
+  double opt = 0.0, tol = 0.0;  // bounded: the optimum; an answer further away is wrong
+  std::vector<double> point;    // bounded: attains opt; else feasible
+  std::vector<double> dir;      // else: an improving ray
+  std::vector<double> dual;     // bounded LP: row duals that prove opt
+};
+
+// Columns w (1 to 4, >= 0 or free) with a direction d (d_0 = 1, else 1..3), x in [0, U] or [0, inf), and 0 to 3 columns
+// v in [0, 3] of cost >= 0. a^T w with integers a and a^T d = 1; the objective on w is -u a^T w, so d improves it by u.
+// The blocker holds a^T w; M is 1, 3 or 5 times 2^20..2^50:
+//   cap       a^T w + M x <= R, x in [0, U]: optimum -u R, at x = 0; or a^T w - M x <= R: -u (R + M U), at x = U;
+//   equation  the same with =;
+//   tent      a^T w - M x <= 0 and a^T w + N x <= (M + N) q / 4, x >= 0, N = M, 3 M or M / 3: optimum -u M q / 4 at
+//             x = q / 4, with x integer the better of the two integers beside it (case A of T-0681: a = 1, N = M, q = 2).
+// R is M q / 4 or a small integer (not with x at U and M > 2^43). The unbounded half has the cap or the equation left
+// out (ray d), or the tent's second row (ray x = 1, w = M d). Up to 3 neutral rows over w and v around 0 keep every step
+// t d: B_i d = 0 (equations, ranged rows) or <= 0 ("<="). The optimal point is w = t d, v = 0, with t = a^T w. Then rows
+// are multiplied by 2^-8..2^8, columns w scaled by 2^-6..2^6, some negated, "<=" rows written as ">=", and rows and
+// columns shuffled.
+NearRay make_near_ray(Rand& r) {
+  NearRay c;
+  c.bounded = r.coin();
+  c.integer = r.in(0, 2) == 0;
+  struct Col {
+    double obj, lb, ub, at, dir;
+    bool integer;
+  };
+  std::vector<Col> cols;
+  std::vector<Row> rows;
+  std::vector<double> dual;
+  const int nw = r.in(1, 4);
+  std::vector<int> d(nw), a(nw);
+  a[0] = 1;
+  for (int l = 0; l < nw; ++l) {
+    d[l] = l == 0 ? 1 : r.in(1, 3);
+    if (l > 0) a[l] = r.in(-3, 3), a[0] -= a[l] * d[l];
+  }
+  const int u = r.in(1, 5);
+  for (int l = 0; l < nw; ++l) {
+    cols.push_back({static_cast<double>(-u * a[l]), r.in(0, 3) == 0 ? -kInf : 0.0, kInf, 0.0, static_cast<double>(d[l]), false});
+  }
+  const Index x = static_cast<Index>(cols.size());
+  const int form = r.in(0, 2);
+  c.form = form == 0 ? "cap" : form == 1 ? "equation" : "tent";
+  const double M = std::ldexp(2.0 * r.in(0, 2) + 1.0, r.in(20, 50));
+  const int q = r.in(1, 12);
+  const auto blocker = [&](double ax, double lb, double ub, double y) {
+    Row row;
+    for (int l = 0; l < nw; ++l) {
+      if (a[l] != 0) row.cols.push_back(l), row.vals.push_back(a[l]);
+    }
+    row.cols.push_back(x), row.vals.push_back(ax);
+    row.lb = lb, row.ub = ub;
+    rows.push_back(row), dual.push_back(y);
+  };
+  double t = 0.0, slope = M;  // the optimal a^T w; how much of it a unit of x moves
+  if (form < 2) {
+    const int U = r.in(1, 4);
+    const bool rising = r.coin();
+    // (R + M U with R = q needs the bits of both: beyond 2^43 the products with it would be rounded.)
+    const double R = r.coin() || (rising && M > 0x1p43) ? M * q / 4 : q;
+    cols.push_back({0.0, 0.0, static_cast<double>(U), rising && c.bounded ? U : 0.0, 0.0, c.integer});
+    t = rising ? R + M * U : R;
+    if (c.bounded) blocker(rising ? -M : M, form == 1 ? R : -kInf, R, -u);
+  } else {
+    const int k = r.in(0, 2);
+    const double N = k == 0 ? M : 3.0 * M, P = k == 2 ? N : M, Q = k == 2 ? M : N;  // a^T w <= P x, <= R - Q x
+    const double R = (P + Q) * q / 4;
+    double at = q / 4.0;
+    t = P * at;
+    if (c.integer) {
+      const double lo = std::floor(at), up = R - Q * (lo + 1.0);
+      at = up > P * lo ? lo + 1.0 : lo;
+      t = std::max(up, P * lo);
+    }
+    slope = P + Q;
+    cols.push_back({0.0, 0.0, kInf, c.bounded ? at : 0.0, c.bounded ? 0.0 : 1.0, c.integer});
+    blocker(-P, -kInf, 0.0, -u * Q / (P + Q));
+    if (c.bounded) blocker(Q, -kInf, R, -u * P / (P + Q));
+    if (!c.bounded) {
+      for (int l = 0; l < nw; ++l) cols[l].dir = P * d[l];
+    }
+  }
+  const int nv = r.in(0, 3);
+  for (int l = 0; l < nv; ++l) cols.push_back({static_cast<double>(r.in(0, 5)), 0.0, 3.0, 0.0, 0.0, r.coin() && c.integer});
+  if (c.bounded) {
+    for (int l = 0; l < nw; ++l) cols[l].at = t * d[l];
+    c.opt = -u * t;
+    c.tol = 1e-6 + 2e-6 * u * (t + slope);  // x off by 1e-6 moves a^T w by 1e-6 slope
+  }
+
+  // The neutral rows.
+  const int mn = r.in(0, 3);
+  for (int i = 0; i < mn; ++i) {
+    const int kind = r.in(0, 2);  // an equation, "<=", ranged
+    Row row;
+    double bd = 0.0;
+    for (int l = 1; l < nw; ++l) {
+      if (r.coin()) continue;
+      const int b = r.coin() ? r.in(1, 9) : -r.in(1, 9);
+      row.cols.push_back(l), row.vals.push_back(b);
+      bd += b * d[l];
+    }
+    const double b0 = (kind == 1 ? -r.in(0, 2) : 0) - bd;
+    if (b0 != 0.0) row.cols.push_back(0), row.vals.push_back(b0);
+    for (int l = 0; l < nv; ++l) {
+      if (r.coin()) row.cols.push_back(x + 1 + l), row.vals.push_back(r.coin() ? r.in(1, 9) : -r.in(1, 9));
+    }
+    if (row.cols.empty()) continue;
+    row.ub = kind == 0 ? 0.0 : r.in(0, 3);
+    if (kind != 1) row.lb = kind == 0 ? 0.0 : -r.in(0, 3);
+    rows.push_back(row), dual.push_back(0.0);
+  }
+
+  // The disguise.
+  for (int l = 0; l < nw; ++l) {
+    const double s = std::ldexp(r.coin() ? 1.0 : -1.0, r.in(-6, 6));  // w = s w'
+    Col& w = cols[l];
+    w.obj *= s, w.at /= s, w.dir /= s;
+    const double lb = w.lb > -kInf ? w.lb / s : -kInf;
+    if (s < 0.0) w.ub = w.lb > -kInf ? lb : kInf, w.lb = -kInf;
+    for (Row& row : rows) {
+      for (size_t k = 0; k < row.cols.size(); ++k) row.vals[k] *= row.cols[k] == l ? s : 1.0;
+    }
+  }
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const double s = std::ldexp(r.coin() ? 1.0 : -1.0, r.in(-8, 8));
+    Row& row = rows[i];
+    for (double& v : row.vals) v *= s;
+    row.lb *= s, row.ub *= s, dual[i] /= s;  // (an infinite side changes its sign with s)
+    if (s < 0.0) std::swap(row.lb, row.ub);
+  }
+  const auto shuffled = [&](size_t n) {
+    std::vector<Index> p(n);
+    for (size_t k = 0; k < n; ++k) {
+      const int at = r.in(0, static_cast<int>(k));
+      p[k] = p[at], p[at] = static_cast<Index>(k);
+    }
+    return p;
+  };
+  const std::vector<Index> pc = shuffled(cols.size()), pr = shuffled(rows.size());
+  std::vector<Index> where(cols.size());
+  ModelBuilder b;
+  for (size_t k = 0; k < cols.size(); ++k) {
+    const Col& w = cols[pc[k]];
+    where[pc[k]] = b.add_col("c" + std::to_string(k), w.obj, w.lb, w.ub, w.integer ? VarType::Integer : VarType::Continuous);
+    c.point.push_back(w.at), c.dir.push_back(w.dir);
+  }
+  for (size_t k = 0; k < rows.size(); ++k) {
+    const Row& row = rows[pr[k]];
+    const Index ri = b.add_row("r" + std::to_string(k), row.lb, row.ub);
+    for (size_t e = 0; e < row.cols.size(); ++e) b.add_coef(ri, where[row.cols[e]], row.vals[e]);
+    c.dual.push_back(dual[pr[k]]);
+  }
+  c.m = b.build();
+  return c;
+}
+
+// The oracle, checked on the model itself; nullptr if it holds. The point keeps every row and bound and (bounded) attains
+// opt; for an LP the duals give the same value; the ray of an unbounded model keeps every finite side and improves.
+// No rounding: the sums are exact.
+const char* near_ray_fault(const NearRay& c) {
+  const Model& m = c.m;
+  const Model::Violation v = m.violation(c.point);
+  if (v.bound != 0.0 || v.row != 0.0 || v.integrality != 0.0) return "the planted point does not hold";
+  double obj = 0.0, slope = 0.0, dual_obj = 0.0;
+  std::vector<double> ad(m.num_rows(), 0.0);
+  bool dual_ok = true, ray_ok = true;
+  for (Index j = 0; j < m.num_cols(); ++j) {
+    obj += m.obj[j] * c.point[j], slope += m.obj[j] * c.dir[j];
+    if ((c.dir[j] > 0.0 && is_finite(m.col_ub[j])) || (c.dir[j] < 0.0 && is_finite(m.col_lb[j]))) ray_ok = false;
+    double z = m.obj[j];
+    for (Index k = m.A.begin(j); k < m.A.end(j); ++k) {
+      ad[m.A.index[k]] += m.A.value[k] * c.dir[j], z -= m.A.value[k] * c.dual[m.A.index[k]];
+    }
+    if (z == 0.0) continue;
+    const double at = z > 0.0 ? m.col_lb[j] : m.col_ub[j];
+    if (is_finite(at)) dual_obj += z * at;
+    else dual_ok = false;
+  }
+  for (Index i = 0; i < m.num_rows(); ++i) {
+    if ((ad[i] > 0.0 && is_finite(m.row_ub[i])) || (ad[i] < 0.0 && is_finite(m.row_lb[i]))) ray_ok = false;
+    const double y = c.dual[i];
+    if (y == 0.0) continue;
+    const double at = y > 0.0 ? m.row_lb[i] : m.row_ub[i];
+    if (is_finite(at)) dual_obj += y * at;
+    else dual_ok = false;
+  }
+  if (!c.bounded) return ray_ok && slope < 0.0 ? nullptr : "the planted ray is none";
+  if (obj != c.opt) return "the planted point does not attain the optimum";
+  if (!c.integer && !(dual_ok && dual_obj == c.opt)) return "the planted duals do not prove the optimum";
+  return nullptr;
+}
+
+}  // namespace
+
+TEST(unbounded_random_near_rays) {
+  const int iters = env_int("MILP_FUZZ_ITERS", milp_test::sanitized_count(64, 4));
+  const unsigned seed = static_cast<unsigned>(env_int("MILP_FUZZ_SEED", 6810001));
+  const int only = env_int("MILP_FUZZ_ONLY", -1);
+  const char* e = std::getenv("MILP_LP_RAY_VERIFY");
+  struct Switch {
+    explicit Switch(int mode) { DualSimplex::set_ray_verify(mode); }
+    ~Switch() { DualSimplex::set_ray_verify(-1); }
+  } const set(e == nullptr || *e == '\0' ? 1 : -1);
+  std::printf("  search nearray: seed %u, %d cases, mixed mode\n", seed, iters);
+  std::printf("  nearray: MILP_LP_RAY_VERIFY %s\n", DualSimplex::ray_verify_enabled() ? "on" : "off");
+  Rand r(seed);
+  int cases = 0, failed = 0, wrong = 0, skipped = 0, numeric = 0, optimal = 0, near_unbounded = 0, near_numeric = 0,
+      rays = 0, ray_unbounded = 0, ray_numeric = 0, unsettled = 0;
+  const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+  for (int it = 0; it < iters; ++it) {
+    const NearRay c = make_near_ray(r);
+    if (only >= 0 && it != only) continue;
+    SolverParams params;
+    params.verbosity = only >= 0 ? 2 : 0;
+    params.deterministic = it % 2 == 1;
+    params.threads = it / 2 % 2 == 1 ? 4 : 1;
+    params.presolve = it / 4 % 2 == 1;
+    params.seed = static_cast<unsigned>(it);
+    params.time_limit = 30.0;
+    params.mem_limit_mb = milp_test::kTestMemLimitMb;
+    const milp_test::FuzzCase limits("search nearray", std::to_string(seed), it, params.time_limit);
+    const char* why = near_ray_fault(c);
+    const char* planted = c.bounded ? "OPTIMAL" : "UNBOUNDED";
+    rays += !c.bounded;
+    bool is_wrong = false;
+    Status st = Status::NumericalError;
+    double obj = 0.0;
+    if (why == nullptr) {
+      const SolveResult res = milp_test::fuzz_solve(c.m, params, "the search");
+      milp_test::FuzzCase::note(res, "the search");
+      st = res.status, obj = res.objective;
+      if (st == Status::TimeLimit || st == Status::NumericalError || st == Status::MemoryLimit ||
+          st == Status::IterationLimit) {
+        ++skipped;
+        numeric += st == Status::NumericalError;
+        (c.bounded ? near_numeric : ray_numeric) += st == Status::NumericalError;
+        std::printf("  search nearray case %d skipped: the search %s; planted %s\n", it, to_string(st), planted);
+        continue;
+      }
+      if (c.bounded) {
+        optimal += st == Status::Optimal, near_unbounded += st == Status::Unbounded;
+        is_wrong = st != Status::Optimal || !(std::abs(obj - c.opt) <= c.tol);
+      } else if (st == Status::InfeasibleOrUnbounded) {
+        ++unsettled;
+      } else {
+        ray_unbounded += st == Status::Unbounded;
+        is_wrong = st != Status::Unbounded;
+      }
+    }
+    ++cases;
+    if (why == nullptr && !is_wrong) continue;
+    ++failed;
+    wrong += is_wrong;
+    CHECK(why == nullptr && !is_wrong);
+    std::fflush(stdout);
+    std::fprintf(stderr, "  search nearray case %d [%s %s%s, %s, %d threads, presolve %s]: ", it,
+                 c.bounded ? "bounded" : "unbounded", c.form, c.integer ? " integer" : "",
+                 params.deterministic ? "deterministic" : "default", params.threads, params.presolve ? "on" : "off");
+    if (why) std::fprintf(stderr, "%s (generator)\n", why);
+    else if (!c.bounded) std::fprintf(stderr, "%s %.17g against the planted UNBOUNDED (wrong)\n", to_string(st), obj);
+    else std::fprintf(stderr, "%s %.17g against the planted %.17g (wrong)\n", to_string(st), obj, c.opt);
+  }
+  const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+  std::printf("  search nearray: %d cases (%d optimal), %d failed (%d wrong answers); %d skipped (limits); %d rays, "
+              "%d unsettled (INF_OR_UNBD on a feasible model)\n",
+              cases, optimal, failed, wrong, skipped, rays, unsettled);
+  std::printf("  search nearray skipped: %d cases (%d NUMERIC, %d at a limit)%s\n", skipped, numeric, skipped - numeric,
+              milp_test::fuzz_endings().c_str());
+  std::printf("  nearray: bounded: %d UNBOUNDED, %d NUMERIC; unbounded: %d UNBOUNDED, %d NUMERIC\n", near_unbounded,
+              near_numeric, ray_unbounded, ray_numeric);
+  std::printf("  nearray claims: %lld, %lld proven, %lld refined, %lld refused, %lld solved again, %lld given up\n",
+              c1.ray_verify_claims - c0.ray_verify_claims, c1.ray_verify_proven - c0.ray_verify_proven,
+              c1.ray_verify_refined - c0.ray_verify_refined, c1.ray_verify_refused - c0.ray_verify_refused,
+              c1.ray_verify_retries - c0.ray_verify_retries, c1.ray_verify_final - c0.ray_verify_final);
   if (only < 0) CHECK(cases > iters / 2);
 }

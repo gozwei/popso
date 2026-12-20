@@ -85,12 +85,14 @@ def worker(solver, path, time_limit, threads, mem_mb, rel_gap, abs_gap):
     if sol is not None:
         v = mps.verify(model, sol)
         res["verify"] = {
-            "feasible": v.feasible,
+            # by the relative measure, the reference solvers' own (lib/verdict.py); the absolute miss beside it
+            "feasible": v.feasible_rel,
+            "abs_viol": max(v.abs_viol, v.max_int_viol),
             "objective": v.objective,
             "max_viol": max(v.max_bound_viol, v.max_int_viol, v.max_row_viol, v.max_logic_viol),
             "worst": v.worst,
         }
-        if v.feasible:  # should it be better than the reference: in band or WRONG (run.py's load_references)
+        if v.feasible_rel:  # should it be better than the reference: in band or WRONG (run.py's load_references)
             res["verify"]["band"] = band_check(model, sol)
     print(json.dumps(res))
 
@@ -331,12 +333,15 @@ def expand(patterns):
 
 
 def repo_rel(path) -> str:
-    """Path relative to the repository root (never an absolute local path)."""
+    """Path relative to the repository root; absolute only where no relative one exists (Windows, another drive)."""
     p = Path(os.path.abspath(path))
     for cand in (p, p.resolve()):
         if cand.is_relative_to(BENCH.parent):
             return cand.relative_to(BENCH.parent).as_posix()
-    return os.path.relpath(p, BENCH.parent)
+    try:
+        return os.path.relpath(p, BENCH.parent)
+    except ValueError:
+        return str(p)
 
 
 def inst_name(path: Path):

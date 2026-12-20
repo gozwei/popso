@@ -74,9 +74,9 @@
 // MILP_DEBUG_SOL naming a file with the planted point; the solver's DEBUG-SOL lines (level 0 on stdout, the sub-MIPs'
 // summaries on stderr) are captured in their order and read. A case fails when
 //   - the answer is worse than the planted optimum by more than the gap (rel 1e-4 of |objective|, abs 1e-10) plus
-//     1e-13 of the objective's magnitude (|offset| + sum |c_j x_j| at the planted point) plus 1e-9, or infeasible or
-//     unbounded, although the planted point holds in the scaled model (an answer: to rounding, see below; the other
-//     two: to 1e-6);
+//     1e-13 of the objective's magnitude (|offset| + sum |c_j x_j| at the planted point) plus 1e-9, although the planted
+//     point holds in the scaled model to rounding (see below), and worse by as much than that model's exact optimum
+//     too; or infeasible or unbounded, although the planted point holds in the scaled model to 1e-6;
 //   - a better answer than the planted one is exact (its integers rounded, rows to 1e-9 + 1e-13 of their magnitude),
 //     and the unscaled model's answer is so too: the generator's enumeration is wrong (not counted as the solver's
 //     failure, but a test failure all the same);
@@ -103,9 +103,25 @@
 // the worse answer is the exact optimum. (T-0489's bound was 1e-6 alone.) It is no failure: a line on stdout names the
 // case, the miss, where, and the fault lines not judged (the search lost a point the model does not have), and the test
 // counts them.
+// A worse answer where the planted point holds only to that rounding is judged by the scaled model's exact optimum
+// (T-0650; tests/exact_optimum.hpp: the core and the guard enumerated, the other columns in closed form, in exact
+// arithmetic). No worse than it, beyond the same gap, is "tolerance-only": the planted point is better by what a row's
+// tolerance admits (conflict 4900006 #5626: the row of f missed by 1e-9, and the answer is the exact optimum), which the
+// solver does not owe. It is no failure: a line on stdout names the case, the row and the miss of the planted point, the
+// exact optimum and the fault lines, which follow it; the summary counts it. Worse is "(wrong)", with the exact optimum.
+// The rounding of the model's own data is not excused: a guard row scaled by a factor that is no power of two is missed
+// by an ulp at every point with g = 1, and a search that lost g = 1 is wrong. So there are two optima: one where a row
+// or bound that has no exact value may be missed by the rounding of its data (2^-53 (terms + 4) times the row's
+// magnitude, up to twice that for a column in closed form: a few 1e-15 of it, where a tolerance is 1e-9 + 1e-13 of it),
+// one with every row exact. An answer is tolerance-only when it is no worse than the first. Between the two, without a
+// point at all, or when the enumeration does not apply (two continuous columns in a row, too many assignments), it stays
+// "(wrong)" and says "not decided".
+// This changes the judge, not the solver: the two arms of a comparison have T-0650's commit both or neither.
 // A better answer whose point is not exact is tolerance-level (counted); so is an infeasible answer where the
-// planted point violates the scaled model by more than 1e-6. A case at the node limit or with a numerical error is
-// skipped (counted). The planted point is not loaded by the search when it violates the scaled model by more than
+// planted point violates the scaled model by more than 1e-6. A case at the node limit, at the time
+// limit (MILP_FUZZ_TIME_LIMIT, 300 s; named and counted apart: fuzz_limit.hpp, T-0667) or with a numerical error is
+// skipped (counted). An answer that the answer check keeps with NUMERIC is judged as if it were OPTIMAL (T-0670; named
+// and counted apart too). The planted point is not loaded by the search when it violates the scaled model by more than
 // 1e-6 (absolute; rounding at 1e9): then only the final answer is judged (counted as "not loaded").
 //
 // Registration and the long fuzz: tests search_random_scaled_<family>_models; MILP_FUZZ_ITERS=<n> cases per test
@@ -123,9 +139,10 @@
 // nodes pruned.
 // Every random draw is its own statement, and only integer arithmetic, +, -, *, /, round, floor, ceil and nextafter
 // turn the draws into data: a seed draws the same models on every compiler and platform. MILP_FUZZ_DUMP=<dir> (an
-// existing directory): failing cases as search_<family>_case<it>.mps with the planted point (one value per line, the
-// MILP_DEBUG_SOL format) in .sol, and the unscaled model and point as _ref.mps and _ref.sol; MILP_FUZZ_DUMP_CASE=<it>
-// also dumps that case. MILP_FUZZ_ONLY=<it>: only that case is solved, and its DEBUG-SOL lines are printed.
+// existing directory): failing and tolerance-only cases as search_<family>_case<it>.mps with the planted point (one
+// value per line, the MILP_DEBUG_SOL format) in .sol, and the unscaled model and point as _ref.mps and _ref.sol;
+// MILP_FUZZ_DUMP_CASE=<it> also dumps that case. MILP_FUZZ_ONLY=<it>: only that case is solved, and its DEBUG-SOL lines
+// are printed.
 
 #include <algorithm>
 #include <cmath>
@@ -153,9 +170,13 @@
 #include "milp/search/symmetry.hpp"
 #include "milp/solver/obj_shift.hpp"
 #include "milp/solver/solver.hpp"
+#include "exact_optimum.hpp"
+#include "fuzz_limit.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
+using milp_test::exact_optimum;
+using milp_test::ExactOptimum;
 
 namespace {
 
@@ -1589,6 +1610,7 @@ SolverParams search_params() {
   p.threads = 1;
   p.presolve = false;
   p.node_limit = 20000;
+  p.time_limit = milp_test::fuzz_time_limit();
   p.deterministic = !search_default_mode();
   return p;
 }
@@ -1606,8 +1628,8 @@ double internal_objective(const Model& m, const std::vector<double>& x) {
 
 int shifted_cases = 0;  // solves whose columns MILP_OBJ_SHIFT moved (solve_with_point)
 
-// Solves m with x as the debug point (see the file's comment).
-Outcome solve_with_point(const Model& m, std::vector<double> x, double zint, double mag) {
+// Solves m with x as the debug point (see the file's comment). what: the solve's name in the case's lines.
+Outcome solve_with_point(const Model& m, std::vector<double> x, double zint, double mag, const char* what) {
   Outcome o;
   // The point and the printed values are the searched problem's, whose columns MILP_OBJ_SHIFT moves.
   double offset = m.obj_offset;
@@ -1626,7 +1648,7 @@ Outcome solve_with_point(const Model& m, std::vector<double> x, double zint, dou
   {
     milp_test::ScopedEnv env("MILP_DEBUG_SOL", written ? file.c_str() : nullptr);
     CaptureOutput cap;
-    o.res = solve(m, prm);
+    o.res = milp_test::fuzz_solve(m, prm, what);
     out = cap.text();
   }
   std::remove(file.c_str());
@@ -1639,6 +1661,7 @@ struct Tally {
   int numeric = 0;  // of the skipped
   int tolerance = 0, generator = 0, guarded = 0;
   int infeasible_plant = 0;  // an answer worse than a planted point that the scaled model does not have (T-0489)
+  int tolerance_only = 0;  // an answer worse than the planted point, no worse than the exact optimum (T-0650)
   long sub_gated = 0, within_gap = 0, imprecise = 0, lp_above = 0, integral_lp = 0, root_redo = 0, symmetric = 0, cut_within_gap = 0;
   int kind_cases[kKinds] = {}, kind_failed[kKinds] = {};
   int lines[kLineKinds] = {}, line_faults[kLineKinds] = {};
@@ -1714,9 +1737,33 @@ Miss point_miss(const Model& m, const std::vector<double>& x) {
   return r;
 }
 
+// The exact optimum an answer worse than the planted point was judged against (see the file's comment).
+struct Reference {
+  bool asked = false;  // the verdict took it
+  ExactOptimum exact;
+  double allowed = 0.0;  // what the answer may be worse by
+  // The answer's verdict: 5 tolerance-only (no worse than the exact optimum), 1 wrong.
+  int verdict(double objective) const {
+    return exact.why.empty() && is_finite(exact.low) && objective - exact.low <= allowed ? 5 : 1;
+  }
+  std::string text(double objective) const {
+    if (!exact.why.empty()) return "not decided: " + exact.why;
+    if (!is_finite(exact.low)) return "not decided: no point of the scaled model without a tolerance";
+    char low[64], high[64] = "none";
+    std::snprintf(low, sizeof low, "%.12g", exact.low);
+    if (is_finite(exact.high)) std::snprintf(high, sizeof high, "%.12g", exact.high);
+    const std::string by = exact.rounded.empty() ? "" : ", its " + exact.rounded + " missed by the rounding of the data";
+    if (verdict(objective) == 5) return std::string("the exact optimum is ") + low + by;
+    if (objective - exact.high > allowed) return std::string("the exact optimum is ") + high;
+    return std::string("not decided: the exact optimum is ") + low + by + ", and " + high + " without";
+  }
+};
+
 // The verdict on one answer (see the file's comment): 0 right, 1 wrong, 2 tolerance-level, 3 the generator's error (an
-// exact better point), 4 the generator's point is not feasible in m (the answer is not judged), -1 skipped.
-int judge_answer(const Model& m, const std::vector<double>& xp, double z, double mag, const SolveResult& r) {
+// exact better point), 4 the generator's point is not feasible in m (the answer is not judged), 5 tolerance-only (no
+// worse than the exact optimum of m: only a tolerance admits the better planted point), -1 skipped.
+int judge_answer(const Model& m, const std::vector<double>& xp, double z, double mag, const SolveResult& r,
+                 Reference* reference = nullptr) {
   if (limit_status(r.status)) return -1;
   const SolverParams prm = search_params();
   if (r.status != Status::Optimal) {
@@ -1725,7 +1772,12 @@ int judge_answer(const Model& m, const std::vector<double>& xp, double z, double
   const double worse = r.objective - z;
   const double allowed = std::max(prm.mip_rel_gap * std::max(std::abs(r.objective), 1e-10), prm.mip_abs_gap) +
                          1e-13 * mag + 1e-9 + 1e-9 * std::abs(z);
-  if (worse > allowed) return point_miss(m, xp).beyond() ? 4 : 1;
+  if (worse > allowed) {
+    if (point_miss(m, xp).beyond()) return 4;
+    const Reference ref{true, exact_optimum(m), allowed};
+    if (reference) *reference = ref;
+    return ref.verdict(r.objective);
+  }
   if (-worse > 2e-6 * std::max(1.0, std::abs(z)) + 1e-13 * mag) {
     return r.has_solution && exact_point(m, r.x) ? 3 : 2;
   }
@@ -1743,15 +1795,18 @@ void dump_case(const Scaled& s, const char* name, int it) {
 }
 
 // One case: solve, judge, tally.
-void run_case(const Scaled& s, const char* name, int it, bool only, Tally& t) {
+void run_case(const Scaled& s, const char* name, unsigned seed, int it, bool only, Tally& t) {
+  const milp_test::FuzzCase limits(std::string("search ") + name, std::to_string(seed), it);
   // Flushed, so a unit stopped by its limit ends on the running case (T-0193).
   std::printf("  search %s case %d start\n", name, it);
   std::fflush(stdout);
   const double zint = internal_objective(s.m, s.x);
   const double mag = objective_magnitude(s.m, s.x);
-  const Outcome o = solve_with_point(s.m, s.x, zint, mag);
+  const Outcome o = solve_with_point(s.m, s.x, zint, mag, "the search");
+  milp_test::FuzzCase::note(o.res, "the search");
   if (only) std::fprintf(stderr, "%s", o.lines.all.c_str());
-  int verdict = judge_answer(s.m, s.x, s.obj, mag, o.res);
+  Reference reference;
+  int verdict = judge_answer(s.m, s.x, s.obj, mag, o.res, &reference);
   // The unscaled model and its point, solved when needed. An exact better point of the scaled model is the
   // generator's error only if the unscaled model has one too: at a shift's magnitude, 1e-13 of a row's terms can be
   // more than the 1e-9 the planting allowed (a row off by 2e-9 is exact at 1e8).
@@ -1759,8 +1814,10 @@ void run_case(const Scaled& s, const char* name, int it, bool only, Tally& t) {
   bool u_solved = false;
   auto unscaled = [&]() -> const Outcome& {
     if (!u_solved) {
-      u = solve_with_point(s.ref, s.xref, internal_objective(s.ref, s.xref), objective_magnitude(s.ref, s.xref));
+      u = solve_with_point(s.ref, s.xref, internal_objective(s.ref, s.xref), objective_magnitude(s.ref, s.xref),
+                           "unscaled");
       u_solved = true;
+      milp_test::FuzzCase::note(u.res, "unscaled");
     }
     return u;
   };
@@ -1790,15 +1847,27 @@ void run_case(const Scaled& s, const char* name, int it, bool only, Tally& t) {
     t.root_redo += o.lines.root_redo, t.symmetric += o.lines.symmetric, t.cut_within_gap += o.lines.cut_within_gap;
   }
   t.tolerance += verdict == 2;
-  // (Verdict 4: a point that misses the model by less than 1e-6 was loaded, but the model does not have it.)
-  const bool failed = verdict == 1 || verdict == 3 || (verdict != 4 && line_faults > 0);
+  // (Verdicts 4 and 5: a point that misses the model by less than 1e-6 was loaded, but the model does not have it.)
+  const bool failed = verdict == 1 || verdict == 3 || (verdict != 4 && verdict != 5 && line_faults > 0);
   for (int k = 0; k < kKinds; ++k) {
     if (!(s.kinds & (1u << k))) continue;
     ++t.kind_cases[k];
     t.kind_failed[k] += failed;
   }
   const char* dump_only = std::getenv("MILP_FUZZ_DUMP_CASE");
-  if (failed || (dump_only && std::atoi(dump_only) == it)) dump_case(s, name, it);
+  if (failed || verdict == 5 || (dump_only && std::atoi(dump_only) == it)) dump_case(s, name, it);
+  if (verdict == 5) {  // named, for tools/fuzz_compare.py (T-0650); its fault lines follow, also on stdout
+    ++t.tolerance_only;
+    const Miss miss = point_miss(s.m, s.x);
+    char a[64], ua[64];
+    std::printf("  search %s case %d tolerance-only: %s against the planted %.12g, whose point misses %s of the scaled "
+                "model by %.3g; %s; unscaled: %s; %d fault lines, not a failure\n",
+                name, it, answer(o.res, a, sizeof a), s.obj, miss.where.c_str(), miss.by,
+                reference.text(o.res.objective).c_str(), answer(unscaled().res, ua, sizeof ua), line_faults);
+    if (loaded) {
+      for (const std::string& l : o.lines.fault_lines) std::printf("    %s\n", l.c_str());
+    }
+  }
   if (verdict == 4) {  // named, for tools/fuzz_compare.py (T-0489); on stdout, as the skipped cases are
     ++t.infeasible_plant;
     const Miss miss = point_miss(s.m, s.x);
@@ -1811,6 +1880,7 @@ void run_case(const Scaled& s, const char* name, int it, bool only, Tally& t) {
   if (!failed) return;
   ++t.failed;
   t.wrong += verdict == 1;
+  const std::string exact = reference.asked ? "; " + reference.text(o.res.objective) : "";
   t.generator += verdict == 3;
   t.line_failed += line_faults > 0;
   CHECK(!failed);
@@ -1819,10 +1889,10 @@ void run_case(const Scaled& s, const char* name, int it, bool only, Tally& t) {
   char ua[64];
   int u_faults = 0;
   for (int k = 0; k < kLineKinds; ++k) u_faults += u.lines.faults[k];
-  std::fprintf(stderr, "  search %s case %d [%s]: %s against the planted %.12g%s; %d fault lines%s; unscaled: %s, %d fault lines\n",
+  std::fprintf(stderr, "  search %s case %d [%s]: %s against the planted %.12g%s%s; %d fault lines%s; unscaled: %s, %d fault lines\n",
                name, it, kind_list(s.kinds).c_str(), answer(o.res, a, sizeof a), s.obj,
                verdict == 1 ? " (wrong)" : verdict == 3 ? " (an exact better point: the generator is wrong)" : "",
-               line_faults, loaded ? "" : " (point not loaded)", answer(u.res, ua, sizeof ua), u_faults);
+               exact.c_str(), line_faults, loaded ? "" : " (point not loaded)", answer(u.res, ua, sizeof ua), u_faults);
   for (const std::string& l : o.lines.fault_lines) std::fprintf(stderr, "    %s\n", l.c_str());
 }
 
@@ -1897,9 +1967,11 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
   }
   // The arm (the identity line tells a log's two arms apart; tools/fuzz_compare.py).
   if (const char* l = std::getenv("MILP_LMIP")) settings += std::string(", MILP_LMIP=") + l;
+  settings += milp_test::fuzz_time_limit_setting();
   const unsigned s0 = fuzz_seed_or(seed);
   std::printf("  search %s: seed %u, %d cases, %s mode%s\n", name, s0, iters,
               search_default_mode() ? "default" : "deterministic", settings.c_str());
+  const FixedLpSafeCounts fls0 = fixed_lp_safe_counts();
   Draw d(s0);
   const char* only_env = std::getenv("MILP_FUZZ_ONLY");
   const int only = only_env ? std::atoi(only_env) : -1;
@@ -1911,6 +1983,7 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
     int any = 0, root = 0, closure = 0, node = 0, probe = 0, pruned = 0;
   } ofix;
   const int shifted_before = shifted_cases;
+  const SbAbsCounts sb0 = sb_abs_counts();
   for (int it = 0; it < iters; ++it) {
     Spec spec = gen(d);
     const Planted pl = plant(spec);
@@ -1931,7 +2004,7 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
     t.guarded += spec.cols.size() > before;
     count_symmetry(s.m, sym);
     const OrbitalFixingCounts o0 = orbital_fixing_counts();
-    run_case(s, name, it, only >= 0, t);
+    run_case(s, name, s0, it, only >= 0, t);
     const OrbitalFixingCounts o1 = orbital_fixing_counts();
     ofix.root += o1.root > o0.root;
     ofix.closure += o1.closure > o0.closure;
@@ -1941,12 +2014,17 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
     ofix.any += o1.root + o1.node + o1.probe > o0.root + o0.node + o0.probe;
   }
   std::printf("  search %s: %d cases (%d optimal), %d failed (%d wrong answers, %d with fault lines, %d generator "
-              "errors); %d tolerance-level; %d skipped (limits), %d not planted, %d guarded, %d with the point not "
-              "loaded\n",
-              name, t.cases, t.optimal, t.failed, t.wrong, t.line_failed, t.generator, t.tolerance, t.skipped,
-              t.not_planted, t.guarded, t.not_loaded);
-  std::printf("  search %s skipped: %d cases (%d NUMERIC, %d at a limit)\n", name, t.skipped, t.numeric,
-              t.skipped - t.numeric);
+              "errors); %d tolerance-level; %d tolerance-only; %d skipped (limits), %d not planted, %d guarded, %d with "
+              "the point not loaded\n",
+              name, t.cases, t.optimal, t.failed, t.wrong, t.line_failed, t.generator, t.tolerance, t.tolerance_only,
+              t.skipped, t.not_planted, t.guarded, t.not_loaded);
+  std::printf("  search %s skipped: %d cases (%d NUMERIC, %d at a limit)%s\n", name, t.skipped, t.numeric,
+              t.skipped - t.numeric, milp_test::fuzz_endings().c_str());
+  const FixedLpSafeCounts fls1 = fixed_lp_safe_counts();
+  std::printf("  search %s fixed leaves by their safe bound (MILP_FIXED_LP_SAFE=%d): %lld judged, %lld closed by a later "
+              "LP than the first, %lld given up\n",
+              name, fixed_lp_safe_enabled() ? 1 : 0, fls1.leaves - fls0.leaves, fls1.second - fls0.second,
+              fls1.refused - fls0.refused);
   std::printf("  search %s generator: %d cases not judged (an answer worse than a planted point that misses the scaled "
               "model by more than rounding)\n",
               name, t.infeasible_plant);
@@ -1961,6 +2039,12 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
   std::printf("  search %s orbital fixing (MILP_ORB_FIX): %d cases with fixings: %d at the root (%d closing the global "
               "bounds), %d at nodes, %d in probes; %d with nodes pruned by an orbit with a 0 and a 1\n",
               name, ofix.any, ofix.root, ofix.closure, ofix.node, ofix.probe, ofix.pruned);
+  const SbAbsCounts sb1 = sb_abs_counts();
+  std::printf("  search %s strong-branching child bounds (MILP_SB_ABS_BOUND=%d): %lld children, %lld with a bound that "
+              "is not parent plus gain, %lld by more than 1e-9 relative (%lld with parent plus gain above it); %lld "
+              "roots closed by one of the two only\n",
+              name, sb_abs_bound_enabled() ? 1 : 0, sb1.children - sb0.children, sb1.moved - sb0.moved,
+              sb1.differ - sb0.differ, sb1.above - sb0.above, sb1.root - sb0.root);
   std::printf("  search %s lines not judged: %ld below a sub-MIP's cutoff, %ld with the incumbent within the gap, %ld "
               "outside the node by more than 1e-6 (no child), %ld closures by the node's integral LP point, %ld "
               "root closures that were a second root pass, %ld branchings with orbital fixing; %ld cuts violated "
@@ -2058,6 +2142,156 @@ TEST(search_fuzz_judge_planted_point_not_in_the_model) {
   CHECK(judge_answer(m, {0.0, 0.0, 0.0, 0.0}, 1.0, 1.0, r) == 2);
   r.status = Status::NodeLimit;
   CHECK(judge_answer(m, {0.0, 0.0, 0.0, 0.0}, 1.0, 1.0, r) == -1);
+}
+
+// The exact reference of a worse answer (T-0650): no worse than the exact optimum is tolerance-only (5), worse is wrong
+// (1), whatever row the planted point misses; where the data's rounding decides, the answer stays wrong.
+TEST(search_fuzz_judge_exact_optimum_is_the_reference) {
+  SolveResult r;
+  r.status = Status::Optimal;
+  Reference ref;
+  const auto verdict = [&](const Model& m, const std::vector<double>& x, double z, double answer) {
+    r.objective = answer;
+    ref = Reference();
+    return judge_answer(m, x, z, std::abs(z), r, &ref);
+  };
+  // min -5 y0 - 2 y1 over 3 y0 + 2 y1 <= side.
+  const auto knapsack = [](double side) {
+    ModelBuilder b;
+    const Index y0 = b.add_col("y0", -5.0, 0.0, 1.0, VarType::Binary);
+    const Index y1 = b.add_col("y1", -2.0, 0.0, 1.0, VarType::Binary);
+    const Index kn = b.add_row("kn", -kInf, side);
+    b.add_coef(kn, y0, 3.0);
+    b.add_coef(kn, y1, 2.0);
+    return b.build();
+  };
+  // The planted (1, 1) misses the row by 9e-10, which rounding excuses (1e-9 and more): the exact optimum is -5.
+  const Model tol = knapsack(5.0 - 9e-10);
+  CHECK(!point_miss(tol, {1.0, 1.0}).beyond());
+  CHECK(verdict(tol, {1.0, 1.0}, -7.0, -5.0) == 5);
+  CHECK(ref.asked && ref.exact.low == -5.0 && ref.exact.high == -5.0);
+  CHECK_EQ(ref.text(-5.0), std::string("the exact optimum is -5"));
+  CHECK(verdict(tol, {1.0, 1.0}, -7.0, -5.0 + 4e-4) == 5);  // within the gap
+  CHECK(verdict(tol, {1.0, 1.0}, -7.0, -7.0) == 0);         // the planted value is as right as before
+  CHECK(!ref.asked);
+  // Planted faults. 1: the same planted point, and an answer that lost the exact optimum too.
+  CHECK(verdict(tol, {1.0, 1.0}, -7.0, -5.0 + 6e-4) == 1);
+  CHECK(verdict(tol, {1.0, 1.0}, -7.0, -2.0) == 1);
+  CHECK_EQ(ref.text(-2.0), std::string("the exact optimum is -5"));
+  // 2: the planted point holds exactly.
+  CHECK(verdict(knapsack(5.0), {1.0, 1.0}, -7.0, -5.0) == 1);
+  CHECK(ref.exact.low == -7.0 && ref.exact.high == -7.0);
+  // 3: a continuous column, min 4 y - x over 0.25 x - 2 y <= 0.5, x in [0, 10]: -6 at y = 1, -2 at y = 0.
+  ModelBuilder c;
+  const Index y = c.add_col("y", 4.0, 0.0, 1.0, VarType::Binary);
+  const Index x = c.add_col("x", -1.0, 0.0, 10.0);
+  const Index im = c.add_row("im", -kInf, 0.5);
+  c.add_coef(im, x, 0.25);
+  c.add_coef(im, y, -2.0);
+  CHECK(verdict(c.build(), {1.0, 10.0}, -6.0, -2.0) == 1);
+  CHECK(ref.exact.low == -6.0 && ref.exact.high == -6.0);
+  // 4: a planted point that only the data's rounding keeps out (0.1 + 0.2 > 0.3 in doubles; the guard's rows after a
+  // scaling). No exact point has g = 1, but the loss is not excused.
+  ModelBuilder g;
+  const Index gg = g.add_col("g", -5.0, 0.0, 1.0, VarType::Binary);
+  const Index u0 = g.add_col("u0", 0.0, 0.0, 1.0, VarType::Binary);
+  const Index u1 = g.add_col("u1", 0.0, 0.0, 1.0, VarType::Binary);
+  const Index eq = g.add_row("guard", 0.0, 0.0);
+  g.add_coef(eq, u0, 0.1);
+  g.add_coef(eq, u1, 0.2);
+  g.add_coef(eq, gg, -0.3);
+  const Model guard = g.build();
+  CHECK(verdict(guard, {1.0, 1.0, 1.0}, -5.0, 0.0) == 1);
+  CHECK(ref.exact.low == -5.0 && ref.exact.high == 0.0);
+  CHECK_EQ(ref.text(0.0), std::string("not decided: the exact optimum is -5, its row 0 missed by the rounding of the "
+                                      "data, and 0 without"));
+  CHECK(verdict(guard, {1.0, 1.0, 1.0}, -5.0, 1.0) == 1);
+  CHECK_EQ(ref.text(1.0), std::string("the exact optimum is 0"));
+}
+
+// exact_optimum (tests/exact_optimum.hpp): its closed forms, its limits, and the planted optima.
+TEST(search_fuzz_exact_optimum) {
+  // conflict's rows: f = 0.5 + 1e8 y0 exactly, in a knapsack 2 y0 + 1 y1 + 1e-10 f <= side. At y = (1, 1), 1e-10 f is
+  // 0.01 + 5e-11 and the doubles' error, so a side of 3.01 is missed by 5e-11 (as conflict 4900006 #6411's).
+  const auto conflict = [](double side) {
+    ModelBuilder b;
+    const Index y0 = b.add_col("y0", -4.0, 0.0, 1.0, VarType::Binary);
+    const Index y1 = b.add_col("y1", -2.0, 0.0, 1.0, VarType::Binary);
+    const Index f = b.add_col("f", 0.0, -kInf, kInf);
+    const Index def = b.add_row("def", 0.5, 0.5);
+    b.add_coef(def, f, 1.0);
+    b.add_coef(def, y0, -1e8);
+    const Index kn = b.add_row("kn", -kInf, side);
+    b.add_coef(kn, y0, 2.0);
+    b.add_coef(kn, y1, 1.0);
+    b.add_coef(kn, f, 1e-10);
+    return b.build();
+  };
+  const ExactOptimum missed = exact_optimum(conflict(3.01)), held = exact_optimum(conflict(3.0100000001));
+  CHECK(missed.why.empty() && missed.low == -4.0 && missed.high == -4.0 && missed.rounded.empty());
+  CHECK(held.why.empty() && held.low == -6.0 && held.high == -6.0);
+  // aggcover's rows with an integer z of 1e9 values: 3 y0 + 2 y1 - e z <= 4, z <= 1e9 w. The double 1e-9 is above
+  // 1e-9, so z = 1e9 gives the unit; the double below it misses that by 1e-16 of the row.
+  const auto aggcover = [](double e) {
+    ModelBuilder b;
+    const Index y0 = b.add_col("y0", -5.0, 0.0, 1.0, VarType::Binary);
+    const Index y1 = b.add_col("y1", -2.0, 0.0, 1.0, VarType::Binary);
+    const Index w = b.add_col("w", 0.5, 0.0, 1.0, VarType::Binary);
+    const Index z = b.add_col("z", 0.0, 0.0, 1e9, VarType::Integer);
+    const Index r = b.add_row("r", -kInf, 4.0);
+    b.add_coef(r, y0, 3.0);
+    b.add_coef(r, y1, 2.0);
+    b.add_coef(r, z, -e);
+    const Index v = b.add_row("v", -kInf, 0.0);
+    b.add_coef(v, z, 1.0);
+    b.add_coef(v, w, -1e9);
+    return b.build();
+  };
+  const ExactOptimum whole = exact_optimum(aggcover(1e-9)), below = exact_optimum(aggcover(std::nextafter(1e-9, 0.0)));
+  CHECK(whole.why.empty() && whole.low == -6.5 && whole.high == -6.5);
+  CHECK(below.why.empty() && below.low == -6.5 && below.high == -5.0 && !below.rounded.empty());
+  CHECK(exact_optimum(aggcover(0.5e-9)).low == -5.0);
+  // No result: two continuous columns in a row, an unbounded one, too many assignments.
+  const auto pair = [](double cost, bool both) {
+    ModelBuilder b;
+    const Index x0 = b.add_col("x0", cost, 0.0, kInf);
+    const Index x1 = b.add_col("x1", 0.0, 0.0, 1.0);
+    const Index r = b.add_row("r", 1.0, kInf);
+    b.add_coef(r, x0, 1.0);
+    if (both) b.add_coef(r, x1, 1.0);
+    return b.build();
+  };
+  CHECK(exact_optimum(pair(1.0, false)).low == 1.0);
+  CHECK_EQ(exact_optimum(pair(1.0, true)).why, std::string("row 0 with two columns that are not enumerated"));
+  CHECK_EQ(exact_optimum(pair(-1.0, false)).why, std::string("column 0 is unbounded"));
+  CHECK_EQ(milp_test::ExactEnumeration(conflict(3.01), 3).run().why, std::string("too many assignments"));
+  // Generated cases: the planted optimum is the exact one (to the judge's slack) in all but a few, where a row's
+  // tolerance buys the planted point, or the data's rounding a better one.
+  int cases = 0, same = 0;
+  const auto family = [&](auto gen) {
+    Draw d(650001u);
+    for (int it = 0; it < 40; ++it) {
+      Spec spec = gen(d);
+      const Planted pl = plant(spec);
+      if (pl.skip) continue;
+      Scaled s;
+      s.xref = pl.x;
+      add_guard(spec, d, s.xref);
+      s.ref = spec.model();
+      s.col_lead = spec.col_lead, s.row_lead = spec.row_lead;
+      scale(s, d);
+      const ExactOptimum e = exact_optimum(s.m);
+      const double slack = 2e-6 * std::max(1.0, std::abs(pl.obj)) + 1e-13 * objective_magnitude(s.m, s.x);
+      CHECK(e.why.empty());
+      CHECK(e.low <= e.high);
+      ++cases, same += std::abs(e.low - pl.obj) <= slack;
+    }
+  };
+  family(objint_model), family(aggcover_model), family(zerohalf_model), family(implied_model), family(conflict_model);
+  family(intclose_model), family(margin_model), family(symmetric_model), family(involution_model);
+  family(fullorb_model), family(orbfix_model);
+  CHECK(cases > 380);
+  CHECK(same >= cases - cases / 50);
 }
 
 // zerohalf 2062001 #3173: the root returned for another pass (an incumbent of the root heuristics) is reported

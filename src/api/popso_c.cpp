@@ -24,6 +24,7 @@
 #include "milp/io/lp_reader.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/io/solution.hpp"
+#include "milp/solver/gap_check.hpp"
 #include "milp/solver/solver.hpp"
 
 #ifndef POPSO_VERSION
@@ -242,12 +243,6 @@ void add_row_impl(popso_model* m, int nnz, const int* cols, const double* vals, 
 }
 
 bool is_integral_value(double v) { return std::isfinite(v) && v == std::floor(v); }
-
-double gap_of(const milp::SolveResult& r) {
-  if (!r.has_solution || !std::isfinite(r.bound)) return milp::kInf;
-  const double diff = std::abs(r.objective - r.bound);
-  return diff == 0.0 ? 0.0 : diff / std::max(std::abs(r.objective), 1e-10);
-}
 
 }  // namespace
 
@@ -1007,7 +1002,15 @@ int popso_get_gap(const popso_model* m, double* value) {
   return guarded(m, [&] {
     if (!value) fail(POPSO_ERROR_INVALID_ARGUMENT, "null output pointer");
     check_solved(m);
-    *value = gap_of(m->result);
+    *value = milp::relative_gap(m->result);
+  });
+}
+
+int popso_get_gap_open(const popso_model* m, int* value) {
+  return guarded(m, [&] {
+    if (!value) fail(POPSO_ERROR_INVALID_ARGUMENT, "null output pointer");
+    check_solved(m);
+    *value = m->result.gap_open ? 1 : 0;
   });
 }
 

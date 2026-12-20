@@ -34,8 +34,22 @@
 // (the side McCormick does not give is stored). Off unless MILP_RLT_CLIQUES=1: on 16 instances they added up to
 // 2400 cut rows at the root and moved one bound (net12 89.95 -> 93.03).
 //
+// Rounding. The relation's constants l2 c2 and l1 c1 cancel and are divided by D, which can be small: a row
+// -8 v + 0.002 x - 0.07 y <= 1131703304.03 with v in [-141462914, -141462912] (a shifted integer) has the ulp 2.4e-7
+// in its side, 1e-4 in x. In plain doubles such cuts cut off planted optima by 1e-6 to 2e-4 and moved a root bound
+// past the optimum (T-0635: search_random_scaled_implied 6350003 #832, #5012, #6095, _fullorb 6350002 #10777). So each
+// relation carries err, what rounding can have moved its estimator by at a point of the box, and each cut adds up its
+// own: the relations' err times the row's coefficients, the side's rounding, and each coefficient's times the column's
+// largest absolute value. All of it is computed, not bounded a priori: a product's error is an fma's, a sum's TwoSum's,
+// a quotient's comes from its exact remainder. As with MILP_GMI_ROUND (gomory.cpp) the side is relaxed by that only
+// when it exceeds half of what the pool's clean_cut adds to every cut (1e-10 max |a|), so the cuts of models without
+// huge data stay as they were. Not covered: a coefficient's error on a column without a bound beyond kFreeSize, and
+// clean_cut's moves of fixed columns to the side. MILP_DEBUG_RLT=1 prints each violated cut on stderr: "RLTRAW", the
+// side before it is relaxed, the error, then column:coefficient (hexadecimal floats, for an exact check).
+//
 // Opt-in: MILP_RLT=1; MILP_RLT=2 also takes the RLT rows with a basic logical out of the LP at the end of a cut loop
-// (cut_loop.cpp: the tree's LPs keep only those the root vertex rests on).
+// (cut_loop.cpp: the tree's LPs keep only those the root vertex rests on); MILP_RLT=3 tries them in a second stage
+// after the main search's root loop, kept only when it closes a share of the gap (CutLoopOptions::rlt_stage).
 
 #include <algorithm>
 #include <chrono>
@@ -46,6 +60,7 @@
 
 #include "milp/core/timer.hpp"
 #include "milp/cuts/cut.hpp"
+#include "milp/lp/exact_dot.hpp"
 
 namespace milp {
 
@@ -55,11 +70,29 @@ struct ProdRel {
   Index x, y, w;
   double cw, cx, cy, c0;  // x y <= (upper) / >= (lower)  cw w + cx x + cy y + c0
   bool upper;
+  double err = 0.0;  // valid with the right side moved outward by err (rounding; see the top)
 };
 
-struct Implied {  // aw w + ay y <= c
-  double aw, ay, c;
+struct Implied {  // aw w + ay y <= c + ec (ec >= 0: the rounding of c)
+  double aw, ay, c, ec = 0.0;
 };
+
+// aw w + ay y <= rhs - ax xi: a row with the binary fixed at xi.
+Implied fixed_binary(double aw, double ay, double rhs, double ax, int xi) {
+  const double t = xi ? ax : 0.0;
+  const double c = rhs - t;
+  return {aw, ay, c, std::abs(exact::two_sum_err(rhs, -t, c))};
+}
+
+// |a b - p| exactly, for p = fl(a b).
+double product_error(double a, double b, double p) { return std::abs(std::fma(a, b, -p)); }
+
+// The largest absolute value of column j: a missing bound counts as kFreeSize.
+constexpr double kFreeSize = 1e6;
+double column_size(const MipProblem& p, Index j) {
+  const double l = std::abs(p.col_lb[j]), u = std::abs(p.col_ub[j]);
+  return std::max(is_finite(l) ? l : kFreeSize, is_finite(u) ? u : kFreeSize);
+}
 
 class RltSeparator : public Separator {
  public:
@@ -85,7 +118,7 @@ class RltSeparator : public Separator {
   std::vector<Index> xbeg_;        // per entry of xs_: first relation (size xs_.size() + 1)
   std::vector<Index> xpos_;        // per column: position in xs_ or -1
   std::vector<unsigned char> mark_;  // per row: sides and multipliers to try (bits)
-  std::vector<double> acc_;
+  std::vector<double> acc_, acc_err_;  // per column: the cut's coefficient, its rounding errors' absolute sum
   std::vector<Index> touched_;
   std::vector<char> in_acc_;
 };
@@ -101,19 +134,32 @@ uint64_t pair_key(Index a, Index b) {
 void RltSeparator::add(const MipProblem& p, Index x, Index w, Index y, const Implied& one, const Implied& zero) {
   if (!(one.aw * zero.aw > 0.0) || x == y || x == w || w == y) return;
   const double l1 = std::abs(zero.aw), l2 = std::abs(one.aw);
-  const double d = l1 * one.ay - l2 * zero.ay;
-  const double scale = std::max({1.0, std::abs(l1 * one.ay), std::abs(l2 * zero.ay)});
+  // Every product is its own statement: the errors below are those of exactly these roundings.
+  const double y1 = l1 * one.ay, y2 = l2 * zero.ay;
+  const double d = y1 - y2;  // its sign is the exact one's: the test below is far above its rounding
+  const double scale = std::max({1.0, std::abs(y1), std::abs(y2)});
   if (std::abs(d) <= 1e-9 * scale) return;
+  const double w2 = l2 * zero.aw, k1 = l1 * one.c, k2 = l2 * zero.c;
+  const double kx = k2 - k1;
   ProdRel r;
   r.x = x, r.y = y, r.w = w;
-  r.cw = -l2 * zero.aw / d;
-  r.cy = -l2 * zero.ay / d;
-  r.cx = -(l2 * zero.c - l1 * one.c) / d;
-  r.c0 = l2 * zero.c / d;
+  r.cw = -w2 / d;
+  r.cy = -y2 / d;
+  r.cx = -kx / d;
+  r.c0 = k2 / d;
   r.upper = d > 0.0;
   if (!is_finite(r.cw) || !is_finite(r.cy) || !is_finite(r.cx) || !is_finite(r.c0)) return;
   if (std::max({std::abs(r.cw), std::abs(r.cy), std::abs(r.cx), std::abs(r.c0)}) > 1e6) return;
-  (void)p;
+  // What the exact relation D x y <= -l2 a2 w - l2 b2 y - (l2 c2 - l1 c1) x + l2 c2 differs by from d times the
+  // estimator, at a point of the box (x in [0, 1]): the error of each coefficient's numerator and the remainder of its
+  // division (exact: fma), times the column's size; that of d, times |x y|.
+  const double ed = product_error(l1, one.ay, y1) + product_error(l2, zero.ay, y2) + std::abs(exact::two_sum_err(y1, -y2, d));
+  const double ew = product_error(l2, zero.aw, w2) + std::abs(std::fma(r.cw, d, w2));
+  const double ey = product_error(l2, zero.ay, y2) + std::abs(std::fma(r.cy, d, y2)) + ed;
+  const double e2 = product_error(l2, zero.c, k2);
+  const double ex = product_error(l1, one.c, k1) + e2 + std::abs(exact::two_sum_err(k2, -k1, kx)) + std::abs(std::fma(r.cx, d, kx));
+  const double e0 = e2 + std::abs(std::fma(r.c0, d, -k2)) + l2 * zero.ec + l1 * one.ec;
+  r.err = (ew * column_size(p, w) + ey * column_size(p, y) + ex + e0) / std::abs(d);
   rels_.push_back(r);
 }
 
@@ -136,14 +182,15 @@ void RltSeparator::add_implied(const MipProblem& p, Index x, Index w, bool upper
     if (!is_finite(gb)) return true;
     return upper ? v < gb - 1e-9 * std::max(1.0, std::abs(gb)) : v > gb + 1e-9 * std::max(1.0, std::abs(gb));
   };
+  constexpr double kRound = 4.5e-16;  // the callers' two operations (a sum or difference, a quotient)
   ProdRel r;
   r.x = x, r.y = w, r.w = -1, r.cw = 0.0;
   if (tighter(v1)) {  // x (w - v1) <= 0 (upper) / >= 0: x w <= / >= v1 x
-    r.upper = upper, r.cx = v1, r.cy = 0.0, r.c0 = 0.0;
+    r.upper = upper, r.cx = v1, r.cy = 0.0, r.c0 = 0.0, r.err = kRound * std::abs(v1);
     rels_.push_back(r);
   }
   if (tighter(v0)) {  // (1 - x)(w - v0) <= 0 (upper) / >= 0: x w >= / <= w - v0 + v0 x
-    r.upper = !upper, r.cx = v0, r.cy = 1.0, r.c0 = -v0;
+    r.upper = !upper, r.cx = v0, r.cy = 1.0, r.c0 = -v0, r.err = kRound * std::abs(v0);
     rels_.push_back(r);
   }
 }
@@ -216,7 +263,7 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
         if (i == own_row) continue;
         const int ns = sides(i, sg, rh);
         for (int s = 0; s < ns; ++s) {
-          emit({sg[s] * coef(i, w), sg[s] * coef(i, y), rh[s] - sg[s] * coef(i, x) * (1 - xi)});
+          emit(fixed_binary(sg[s] * coef(i, w), sg[s] * coef(i, y), rh[s], sg[s] * coef(i, x), 1 - xi));
         }
       }
     }
@@ -229,7 +276,7 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
     if (auto it = two.find(pair_key(x, w)); it != two.end()) {
       for (Index i : it->second) {
         const int ns = sides(i, sg, rh);
-        for (int s = 0; s < ns; ++s) emit({sg[s] * coef(i, w), 0.0, rh[s] - sg[s] * coef(i, x) * (1 - xi)});
+        for (int s = 0; s < ns; ++s) emit(fixed_binary(sg[s] * coef(i, w), 0.0, rh[s], sg[s] * coef(i, x), 1 - xi));
       }
     }
     if (rel.aw > 0.0 && is_finite(p.col_ub[w])) emit({1.0, 0.0, p.col_ub[w]});
@@ -257,7 +304,7 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
           for (int role = 0; role < 2; ++role) {
             const Index w = o[role], y = o[1 - role];
             for (int xi = 0; xi < 2; ++xi) {
-              partners(x, w, y, xi, {sg[s] * a[role], sg[s] * a[1 - role], rh[s] - sg[s] * ax * xi}, i);
+              partners(x, w, y, xi, fixed_binary(sg[s] * a[role], sg[s] * a[1 - role], rh[s], sg[s] * ax, xi), i);
               work += 8;
             }
           }
@@ -269,7 +316,7 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
         if (two_of[w].size() > 200) continue;
         for (int s = 0; s < ns; ++s) {
           for (int xi = 0; xi < 2; ++xi) {
-            const Implied rel{sg[s] * aw, 0.0, rh[s] - sg[s] * ax * xi};
+            const Implied rel = fixed_binary(sg[s] * aw, 0.0, rh[s], sg[s] * ax, xi);
             for (Index i2 : two_of[w]) {
               if (i2 == i) continue;
               const Index b2 = R_.begin(i2);
@@ -380,7 +427,8 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
     if (a.cw != b.cw) return a.cw < b.cw;
     if (a.cx != b.cx) return a.cx < b.cx;
     if (a.cy != b.cy) return a.cy < b.cy;
-    return a.c0 < b.c0;
+    if (a.c0 != b.c0) return a.c0 < b.c0;
+    return a.err < b.err;  // of equal relations the first stays
   });
   rels_.erase(std::unique(rels_.begin(), rels_.end(),
                           [](const ProdRel& a, const ProdRel& b) {
@@ -399,6 +447,7 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
   xbeg_.push_back(static_cast<Index>(rels_.size()));
   mark_.assign(m, 0);
   acc_.assign(n, 0.0);
+  acc_err_.assign(n, 0.0);
   in_acc_.assign(n, 0);
   build_work_ = work + static_cast<long long>(R_.nnz());
   if (const char* d = std::getenv("MILP_RLT_DUMP")) {  // "x,y": the relations of one pair
@@ -450,12 +499,16 @@ bool RltSeparator::estimator(const MipProblem& p, const double* xv, Index x, Ind
   const double lx = p.col_lb[x], ux = p.col_ub[x], l = p.col_lb[y], u = p.col_ub[y];
   ProdRel r;
   r.x = x, r.y = y, r.w = -1, r.cw = 0.0, r.upper = upper;
+  auto take_bounds = [&](double bx, double by) {  // x y against by x + bx y - bx by
+    r.cx = by, r.cy = bx, r.c0 = -bx * by, r.err = product_error(-bx, by, r.c0);
+    take(r);
+  };
   if (upper) {
-    if (is_finite(ux) && is_finite(l)) r.cx = l, r.cy = ux, r.c0 = -ux * l, take(r);  // (ux - x)(y - l) >= 0
-    if (is_finite(lx) && is_finite(u)) r.cx = u, r.cy = lx, r.c0 = -lx * u, take(r);  // (x - lx)(u - y) >= 0
+    if (is_finite(ux) && is_finite(l)) take_bounds(ux, l);  // (ux - x)(y - l) >= 0
+    if (is_finite(lx) && is_finite(u)) take_bounds(lx, u);  // (x - lx)(u - y) >= 0
   } else {
-    if (is_finite(lx) && is_finite(l)) r.cx = l, r.cy = lx, r.c0 = -lx * l, take(r);  // (x - lx)(y - l) >= 0
-    if (is_finite(ux) && is_finite(u)) r.cx = u, r.cy = ux, r.c0 = -ux * u, take(r);  // (ux - x)(u - y) >= 0
+    if (is_finite(lx) && is_finite(l)) take_bounds(lx, l);  // (x - lx)(y - l) >= 0
+    if (is_finite(ux) && is_finite(u)) take_bounds(ux, u);  // (ux - x)(u - y) >= 0
   }
   const Index xp = xpos_[x];
   if (xp >= 0) {
@@ -479,6 +532,7 @@ void RltSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   static const double kMaxCuts = [] { const char* v = std::getenv("MILP_RLT_MAX"); return v ? std::atof(v) : 2000.0; }();
   constexpr Index kMaxRowLen = 100;
   constexpr double kEps = 1e-6;
+  static const bool debug = [] { const char* v = std::getenv("MILP_DEBUG_RLT"); return v && *v && *v != '0'; }();
   std::vector<Index> rows;
   size_t made = 0;
   const long long budget = static_cast<long long>(2e7 * ctx.work_scale);
@@ -532,11 +586,21 @@ void RltSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
           // Coefficients of the cut  sum acc_j col_j <= rhs:
           //   (x - l)(sum a_j y_j - b) <= 0:   sum a_j (x y_j) - l sum a_j y_j - b x + b l <= 0
           //   (u - x)(sum a_j y_j - b) <= 0:   u sum a_j y_j - sum a_j (x y_j) - u b + b x <= 0
-          double rhs = 0.0;
+          double rhs = 0.0, err = 0.0;  // err: the rounding of the side, the estimators and the coefficients (see the top)
           bool ok = true;
-          auto put = [&](Index j, double v) {
+          // Adds the product f g to the coefficient of column j / to the side.
+          auto put = [&](Index j, double f, double g) {
             if (!in_acc_[j]) in_acc_[j] = 1, touched_.push_back(j);
-            acc_[j] += v;
+            const double v = f * g, c0 = acc_[j];
+            const double c1 = c0 + v;
+            acc_err_[j] += product_error(f, g, v) + std::abs(exact::two_sum_err(c0, v, c1));
+            acc_[j] = c1;
+          };
+          auto side_add = [&](double f, double g) {
+            const double v = f * g;
+            const double r1 = rhs + v;
+            err += product_error(f, g, v) + std::abs(exact::two_sum_err(rhs, v, r1));
+            rhs = r1;
           };
           for (Index k = rb; k < re && ok; ++k) {
             const Index y = R_.index[k];
@@ -544,7 +608,7 @@ void RltSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
             if (y == x) {
               // x x = x for a binary: times x the term is a x, times 1 - x it vanishes. Other squares: no cut.
               if (!xbin) ok = false;
-              else if (mult == 0) put(x, a);
+              else if (mult == 0) put(x, a, 1.0);
               continue;
             }
             // Coefficient of the product x y in the cut: a or -a; a positive one needs a lower estimator.
@@ -552,18 +616,26 @@ void RltSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
             ProdRel e;
             ok = estimator(p, xv, x, y, pc < 0.0, &e);
             if (!ok) break;
-            if (e.w >= 0) put(e.w, pc * e.cw);
-            put(x, pc * e.cx);
-            put(y, pc * e.cy);
-            rhs -= pc * e.c0;
-            const double lin = mult == 0 ? -lx * a : ux * a;
-            if (lin != 0.0) put(y, lin);
+            if (e.w >= 0) put(e.w, pc, e.cw);
+            put(x, pc, e.cx);
+            put(y, pc, e.cy);
+            side_add(-pc, e.c0);
+            err += std::abs(pc) * e.err;
+            const double lin = mult == 0 ? -lx : ux;
+            if (lin != 0.0) put(y, lin, a);
           }
           if (ok) {
-            if (mult == 0) put(x, -b), rhs -= b * lx;
-            else put(x, b), rhs += b * ux;
-            double act = 0.0, norm = 0.0;
-            for (Index j : touched_) act += acc_[j] * xv[j], norm += acc_[j] * acc_[j];
+            if (mult == 0) put(x, -b, 1.0), side_add(-b, lx);
+            else put(x, b, 1.0), side_add(b, ux);
+            double act = 0.0, norm = 0.0, big = 0.0;
+            for (Index j : touched_) {
+              act += acc_[j] * xv[j], norm += acc_[j] * acc_[j];
+              if (acc_err_[j] > 0.0) err += acc_err_[j] * column_size(p, j);
+              if (p.col_lb[j] < p.col_ub[j]) big = std::max(big, std::abs(acc_[j]));
+            }
+            err *= 1.0 + 1e-9;  // its own rounding
+            const double rhs0 = rhs;
+            if (err > 0.5e-10 * big) rhs = std::nextafter(rhs + err, kInf);
             if (norm > 0.0 && act - rhs > 1e-5 * std::max(1.0, std::sqrt(norm))) {
               Cut c;
               c.origin = "rlt";
@@ -571,10 +643,15 @@ void RltSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
               for (Index j : touched_) {
                 if (acc_[j] != 0.0) c.idx.push_back(j), c.val.push_back(acc_[j]);
               }
+              if (debug && !c.idx.empty()) {
+                std::fprintf(stderr, "RLTRAW %a %a", rhs0, err);
+                for (size_t k = 0; k < c.idx.size(); ++k) std::fprintf(stderr, " %d:%a", static_cast<int>(c.idx[k]), c.val[k]);
+                std::fprintf(stderr, "\n");
+              }
               if (!c.idx.empty()) out.push_back(std::move(c)), ++made;
             }
           }
-          for (Index j : touched_) acc_[j] = 0.0, in_acc_[j] = 0;
+          for (Index j : touched_) acc_[j] = 0.0, acc_err_[j] = 0.0, in_acc_[j] = 0;
           touched_.clear();
           work_ += 4 * (re - rb);
         }
