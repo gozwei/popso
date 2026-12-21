@@ -272,7 +272,15 @@ TEST(cut_frac_separators_keep_integer_points) {
     std::mt19937 rng(7580);
     Tally tally[3];
     int models = 0;
-    for (int t = 0; t < milp_test::sanitized_count(20000, 10); ++t) {
+    // The sanitizer build draws a tenth of the problems, and at 0 more only until each separator has cut off a point by
+    // what the checks below ask (its first tenth has none for the tableau c-MIR: the first comes at about 5400 models on the Mac; T-0889). The ordinary build draws 20000 in both.
+    const int full = 20000;
+    const auto faults_seen = [&] {
+      for (int s = 0; s < 3; ++s)
+        if (tally[s].cut_off == 0 || (s < 2 && tally[s].depth <= 1e-3)) return false;
+      return true;
+    };
+    for (int t = 0; t < full && (t < milp_test::sanitized_count(full, 10) || (mode == 0 && !faults_seen())); ++t) {
       TinyModel tm;
       if (!random_tiny(rng, tm)) continue;
       const std::vector<std::vector<double>> pts = points(tm);

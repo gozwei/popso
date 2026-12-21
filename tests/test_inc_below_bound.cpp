@@ -240,6 +240,11 @@ TEST(inc_below_bound_dropped_start_counts_once) {
       opts.check_resident = false;
       opts.start = band;
       opts.solution_limit = 3;
+      // Opportunistic mode without the FJ / local-MIP helper (T-0889): its point 0 races the drop. Taken while the start
+      // is the incumbent it is no new solution; taken between the drop and the re-solved point's return it is the
+      // second, the root's LP point the third, and the search ends INTERRUPTED at the root's bound (server, gcc-fma,
+      // t1 run 0: objective -2.2027e-06, bound -2.3830e-06). Deterministic mode takes its points at fixed syncs.
+      opts.feasibility_jump = s.det;
       Logger log(0);
       Timer timer;
       const MipResult r = branch_and_bound(q, p, log, timer, opts);

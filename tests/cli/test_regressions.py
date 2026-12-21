@@ -109,10 +109,15 @@ class Regressions(unittest.TestCase):
     def test_detector_line_of_pack_repair(self):
         """T-0731 (MILP_PACK_REPAIR, off; tests/test_pack_repair.cpp has the heuristic): the line of
         tools/regress_report.md is there whenever the switch is set, also where nothing was done, with counts that hold
-        together, and benchmarks/run.py keeps what that report reads. Off: no line."""
+        together, and benchmarks/run.py keeps what that report reads. Off: no line. The report is a development tool
+        that the public tree leaves out: there the test is skipped (T-0870)."""
         sys.path[:0] = [os.path.join(SOURCE, "benchmarks"), os.path.join(SOURCE, "tools")]
         try:
-            import regress_report
+            try:
+                import regress_report
+            except ImportError:
+                self.skipTest("tools/regress_report.py is not in this tree (a development tool, left out of the "
+                              "public one)")
             import run as bench
         finally:
             del sys.path[:2]
@@ -152,25 +157,28 @@ class Regressions(unittest.TestCase):
                     self.assertAlmostEqual(objective, -19.0, places=6)
 
     def test_tmir_dropval_count_line(self):
-        """T-0763 (MILP_TMIR_DROPVAL=2, opt-in; tests/test_cut_frac.cpp has the mechanism and the cuts that removed
-        integer points): the line that counts the tableau rows the value changes is there where it acts, and not at the
-        default; the answers are right with both."""
-        arm64 = platform.machine() in ("arm64", "aarch64")
-        for model, optimum in (("t0554_conflict6411.mps", -6.0), ("t0149_conflict1110003_9530.mps", -20.0),
-                               ("t0763_case149.mps", 0.0)):
+        """T-0763 (MILP_TMIR_DROPVAL=2, opt-in; tests/test_cut_frac.cpp has the mechanism, the counter where the cut is
+        made and the cuts that removed integer points): the line that counts the tableau rows the value changes is there
+        where it acts, and not at the default; the answers are right with both. The line is asserted in deterministic
+        mode only (T-0842): in the default mode the helper thread's incumbent may come during or after the root's cut
+        loop, and then root RENS can solve conflict6411 before any tableau row with a tiny entry is read."""
+        line = (r"(?m)^Tableau rows that keep a tiny entry without a bound on its side .*: [1-9]\d*, \d+ of them with a "
+                r"cut; on a column, not a logical: [1-9]\d*, \d+ with a cut$")
+        for model, optimum, mode in (("t0734_presolved_bound.mps", 0.15, ["--deterministic"]),
+                                     ("t0554_conflict6411.mps", -6.0, []),
+                                     ("t0149_conflict1110003_9530.mps", -20.0, []),
+                                     ("t0763_case149.mps", 0.0, [])):
             for value in ("2", None):
                 with self.subTest(model=model, value=value):
-                    out = run(model, ["--verbosity", "2", "--threads", "1"],
+                    out = run(model, ["--verbosity", "2", "--threads", "1", *mode],
                               {"MILP_TMIR_DROPVAL": value} if value else {})
                     status, objective = answer(out)
                     self.assertEqual(status, "OPTIMAL")
                     self.assertAlmostEqual(objective, optimum, delta=1e-5)
                     if value is None:
                         self.assertNotIn("MILP_TMIR_DROPVAL", out)
-                    elif arm64 and optimum < 0.0:
-                        self.assertRegex(out, r"(?m)^Tableau rows that keep a tiny entry without a bound on its side .*: "
-                                              r"[1-9]\d*, \d+ of them with a cut; on a column, not a logical: [1-9]\d*, "
-                                              r"\d+ with a cut$")
+                    elif mode:
+                        self.assertRegex(out, line)
 
     def test_farkas_recheck_learns_nothing(self):
         """T-0495 (#4189 of tests/test_farkas_strict.cpp, perturbed): a strong-branching child's ray that only the
@@ -481,7 +489,9 @@ class Regressions(unittest.TestCase):
         an upper bound. At default settings INFEASIBLE for the optimum 2 and OPTIMAL -5 for an unbounded model. With the
         value 2 the column is scaled as a continuous one is: right with and without presolve, at 1 and 4 threads and in
         deterministic mode, and the count line says how many of the columns are integer (benchmarks/run.py reads it as
-        col_scale_int_cols). At 1 no column is scaled: no line."""
+        col_scale_int_cols). At 1 no column is scaled: no line, asserted in deterministic mode only (T-0842): the
+        feasibility pump's LP is not told the integer columns and scales this one, and whether a helper thread gets to
+        the pump before the root ends depends on time."""
         counted = (r"(?m)^LP columns tiny in every row, scaled \(MILP_LP_COL_SCALE; .*\): [1-9]\d* columns in \d+ LPs, "
                    r"\d+ solves, [1-9]\d* of the columns integer$")
         for model, status, optimum in (("t0766_case215.mps", "OPTIMAL", 2.0), ("t0766_case284.mps", "UNBOUNDED", None)):
@@ -494,7 +504,9 @@ class Regressions(unittest.TestCase):
                         if optimum is not None:
                             self.assertAlmostEqual(objective, optimum, delta=1e-6)
                         self.assertRegex(out, counted)
-                        self.assertNotIn("MILP_LP_COL_SCALE", run(model, presolve + mode, {"MILP_LP_COL_SCALE": "1"}))
+                        if "--deterministic" in mode:
+                            ones = run(model, presolve + mode, {"MILP_LP_COL_SCALE": "1"})
+                            self.assertNotIn("MILP_LP_COL_SCALE", ones)
 
     def test_col_unit_tiny_column(self):
         """T-0762 (MILP_COL_UNIT, off; T-0696's m131 and T-0759's tiny1_70, tests/test_col_unit.cpp): a continuous column
@@ -629,8 +641,9 @@ class Regressions(unittest.TestCase):
                                 elif on != "0":
                                     self.assertEqual(status, "OPTIMAL")
                                     self.assertAlmostEqual(objective, -8.99, delta=2e-6)
-                                    self.assertRegex(out, r"(?m)^Farkas within tolerance: .*, [1-9]\d* widened by the "
-                                                          r"model's tolerance \([1-9]\d* optimal\)")
+                                    if mode:  # the count depends on time without --deterministic (T-0842)
+                                        self.assertRegex(out, r"(?m)^Farkas within tolerance: .*, [1-9]\d* widened by the "
+                                                              r"model's tolerance \([1-9]\d* optimal\)")
                                 else:  # INFEASIBLE prints "Objective: -"; the whole solve's line counts 0 with VERIFY=1
                                     self.assertNotRegex(out, r"\b[1-9]\d* widened by the model's tolerance")
                                     if arm64:
@@ -700,9 +713,10 @@ class Regressions(unittest.TestCase):
                             self.assertAlmostEqual(objective, 1.026309285, delta=1e-6)
                             if exact != "0":
                                 self.assertEqual(status, "OPTIMAL")
-                                self.assertRegex(out, r"(?m)^Farkas within tolerance: .* refused \(the widened LP's "
-                                                      r"ray does not verify\), [1-9]\d* closed on the ray's error-free "
-                                                      r"margin")
+                                if mode:  # the count depends on time without --deterministic (T-0842)
+                                    self.assertRegex(out, r"(?m)^Farkas within tolerance: .* refused \(the widened LP's "
+                                                          r"ray does not verify\), [1-9]\d* closed on the ray's error-free "
+                                                          r"margin")
                             else:
                                 self.assertNotIn("closed on the ray's error-free margin", out)
                                 if arm64:
@@ -776,9 +790,10 @@ class Regressions(unittest.TestCase):
                 bound = re.search(r"^Bound: (\S+)", out, re.M)
                 self.assertIsNotNone(bound)
                 self.assertAlmostEqual(float(bound.group(1)), objective, delta=1e-9)
-                self.assertRegex(out, r"(?m)^Learned conflict empties the global domain \(MILP_CONF_GLOBAL_EMPTY\)"
-                                 r": 1 nonzeros, .*no better point is left, the search ends")
-                self.assertRegex(out, r"(?m)^  nodes closed by the empty global domain \(MILP_CONF_GLOBAL_EMPTY\): \d+")
+                if mode:  # the count depends on time without --deterministic (T-0842)
+                    self.assertRegex(out, r"(?m)^Learned conflict empties the global domain \(MILP_CONF_GLOBAL_EMPTY\)"
+                                     r": 1 nonzeros, .*no better point is left, the search ends")
+                    self.assertRegex(out, r"(?m)^  nodes closed by the empty global domain \(MILP_CONF_GLOBAL_EMPTY\): \d+")
         out = run("t0529_near_parallel10011.mps", ["--threads", "1", "--node-limit", "20000"],
                   {"MILP_CONF_GLOBAL_EMPTY": "0"})
         self.assertEqual(search_answer(out)[0], "NODE_LIMIT")
@@ -1242,7 +1257,7 @@ class Regressions(unittest.TestCase):
                             self.assertEqual(search_answer(out)[0], "OPTIMAL")
                             if on:
                                 self.assertAlmostEqual(objective, optimum, delta=1e-6)
-                                if arm64:
+                                if arm64 and mode:  # the count depends on time without --deterministic (T-0842)
                                     self.assertRegex(out, r"(?m)^Points refused by the rows' exact miss \("
                                                           r"MILP_HOLDS_EXACT; .*\): [1-9]\d* that the plain sum takes")
                             else:
@@ -1303,10 +1318,11 @@ class Regressions(unittest.TestCase):
                     status, objective = answer(out)
                     self.assertIn(status, ("NODE_LIMIT", "OPTIMAL", "NUMERIC"))
                     self.assertAlmostEqual(objective, -12.8276973118, delta=1e-6)
-                    self.assertRegex(out, r"(?m)^Postsolved solution misses the original problem by .* exactly: kept "
-                                          r"\(MILP_ACCEPT_EXACT=3\)$")
-                    self.assertRegex(out, r"(?m); [1-9]\d* nodes split on such a point within their worker's budget "
-                                          r"\(MILP_ACCEPT_EXACT_SPLITS\); [1-9]\d* nodes given up on such a point$")
+                    if mode:  # the count depends on time without --deterministic (T-0842)
+                        self.assertRegex(out, r"(?m)^Postsolved solution misses the original problem by .* exactly: kept "
+                                              r"\(MILP_ACCEPT_EXACT=3\)$")
+                        self.assertRegex(out, r"(?m); [1-9]\d* nodes split on such a point within their worker's budget "
+                                              r"\(MILP_ACCEPT_EXACT_SPLITS\); [1-9]\d* nodes given up on such a point$")
         out = run("t0663_near_parallel5953.mps", ["--node-limit", "2000", "--threads", "1", "--deterministic"], {})
         self.assertNotIn("MILP_ACCEPT_EXACT", out)
 
@@ -1533,7 +1549,7 @@ class Regressions(unittest.TestCase):
                     status, objective = answer(out)
                     self.assertEqual(status, "OPTIMAL")
                     self.assertAlmostEqual(objective, 125.364134888, delta=1e-6)
-                    if arm64:
+                    if arm64 and mode:  # the count depends on time without --deterministic (T-0842)
                         self.assertRegex(out, r"(?m)^Primal simplex cycles stopped \(MILP_PRIMAL_CYCLE_EXIT; .*\): "
                                               r"[1-9]\d*$")
         out = run(model, ["--threads", "1", "--deterministic", "--work-limit", "2e8"], {"MILP_PRIMAL_CYCLE_EXIT": "0"})

@@ -123,6 +123,11 @@ Linear and mixed-integer models with a wide range of magnitudes:
 - A bounded model can be answered UNBOUNDED after presolve when two of its constraints are near copies of each other:
   39 of 4,000 random models built for it, all right with `--no-presolve`. One more model of that kind is answered
   OPTIMAL -125784786.1 for -125786163.52 with presolve.
+- A bounded model can be answered UNBOUNDED when presolve's rounding gives it a direction of unbounded improvement: the
+  "unbounded" of a linear program is judged on the model after presolve, where a substitution rounded by one unit in the
+  last place can turn a direction along which the objective does not change into one along which it improves. One of
+  11,568 random models built near unbounded ones, right in v0.17.8 and with `--no-presolve`. Judging the claim on the
+  model as given cures it; that is to become the default in the next release.
 - A model that is unbounded up to the rounding of its data, or whose direction of unbounded improvement needs a tiny
   step of another variable, can end NUMERIC (the price above; details below).
 - A linear program that is unbounded can be answered OPTIMAL when its direction of unbounded improvement runs along the

@@ -304,8 +304,10 @@ TEST(pack_repair_matching_is_exact) {
     CHECK_EQ(!r.x.empty(), opt == n);
     ++(r.x.empty() ? none : found);
   }
-  CHECK(found > 100);
-  CHECK(none > 100);
+  std::printf("  %d models with a point, %d without\n", found, none);
+  // Both outcomes in every sample (T-0889: the sanitizer build has 150 models).
+  CHECK(found > milp_test::sanitized_count(100, 10));
+  CHECK(none > milp_test::sanitized_count(100, 10));
 }
 
 TEST(pack_repair_two_packs_one_bin) {

@@ -807,10 +807,12 @@ TEST(soft_grid_broken_proofs_give_wrong_answers) {
   };
   Rng rng(11);
   const Shape shapes[] = {{7, 3, 3, 12, 2}, {8, 3, 3, 25, 3}, {7, 4, 2, 12, 1}};
-  const int want = milp_test::sanitized_count(20, 8);
+  // The sanitizer build tries fewer starts, and more only until one answer is wrong: up to the ordinary build's 20, which
+  // has 4 wrong at step 3 (its first 2 have none; T-0889). The ordinary build tries 20 at every step.
+  const int full = 20, want = milp_test::sanitized_count(full, 8);
   for (const int step : {1, 3, 4}) {
     int tried = 0, wrong = 0, on_it = 0;
-    for (int i = 0; i < 4000 && tried < want; ++i) {
+    for (int i = 0; i < 4000 && (tried < want || (wrong == 0 && tried < full)); ++i) {
       const Soft s = placement(rng, shapes[i % 3], step == 3 ? 2e-5 : 0.0);
       const double z = number(s.best);
       double lo = 0.01 - 1e-6, hi = 0.01 + 1e-6;  // of the start above z
@@ -833,7 +835,8 @@ TEST(soft_grid_broken_proofs_give_wrong_answers) {
     }
     std::printf("  proof broken at step %d: %d of %d answers wrong (whole: none, %d of them on the certificate)\n", step,
                 wrong, tried, on_it);
-    CHECK_EQ(tried, want);
+    CHECK(tried >= want && tried <= full);
+    if (!milp_test::kSanitized) CHECK_EQ(tried, full);
     CHECK(wrong > 0);
   }
 }

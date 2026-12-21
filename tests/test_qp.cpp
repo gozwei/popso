@@ -997,8 +997,9 @@ TEST(qp_dual_gap_bounds) {
       CHECK(qp_dual_gap(q, z, y).gap == any.gap);
     }
   }
+  std::printf("  random QPs: %d bounds proved, %d answers tight\n", proved, tight);
   CHECK(proved >= milp_test::sanitized_count(100, 5));
-  CHECK(tight >= milp_test::sanitized_count(20, 1));
+  CHECK(tight >= milp_test::sanitized_count(20, 4));  // half the trials: the sanitizer build has 10 (T-0889)
 
   // min (x - 3)^2 / 2, 0 <= x <= 10: at x = 1 and no duals d = -2. The square alone proves the optimum 0 (gap 2), with or
   // without the upper bound; beside another column's term the tangent is used: 2 * 9, and without the bound the tangent at
@@ -1075,7 +1076,8 @@ TEST(qp_dual_gap_bounds) {
     CHECK(lp.objective(x) - g.gap <= r.objective + 1e-7);
     CHECK(lp.objective(x) - g.gap >= r.objective - 1e-6);
   }
-  CHECK(squares >= milp_test::sanitized_count(10, 2));
+  std::printf("  least squares: %d bounds at the optimum\n", squares);
+  CHECK(squares >= milp_test::sanitized_count(10, 6));  // a third of the trials, as in the ordinary build (T-0889)
 
   // Noise in the duals of columns without a bound: min x + y, x + y + z - w = 2, w - v >= -5 with x, y >= 0 and z, w, v free
   // (no cost). The rows' duals can only be (0, 0), and the optimum is 0 (z = 2). With noise z, w and v are open by 100% of
