@@ -33,10 +33,17 @@ Model read_regression(const char* name) {
 
 // MILP_LP_LOGICAL_RANGE set for the scope (-1: the default, no override), then back to the environment. The
 // switch is on by default since T-0384: the arm "on" runs at the default, and is skipped when the environment
-// sets the switch (the default is then not what this build ships).
+// sets the switch (the default is then not what this build ships). The arm "off" pins the wrong answer, so it keeps
+// MILP_LP_RATIO_DEGEN off as well: at 2 that switch finds the optimum by itself (T-0699).
 struct Logical {
-  explicit Logical(int mode) { DualSimplex::set_logical_range(mode); }
-  ~Logical() { DualSimplex::set_logical_range(-1); }
+  explicit Logical(int mode) {
+    DualSimplex::set_logical_range(mode);
+    if (mode == 0) DualSimplex::set_ratio_degen(0);
+  }
+  ~Logical() {
+    DualSimplex::set_logical_range(-1);
+    DualSimplex::set_ratio_degen(-1);
+  }
 };
 
 // The arms: the default (on since T-0384), then the switch off.

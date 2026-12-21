@@ -2389,6 +2389,8 @@ TEST(cuts_rlt_shifted_rows_exact) {
 // The RLT stage (CutLoopOptions::rlt_stage, MILP_RLT=3, T-0635). Undone (a share of the gap that no stage closes):
 // the LP, the dropped cuts, the statistics and the thread's work count are those of the loop without it, bit for bit,
 // and the next solves take the same path. Kept (any gain): the rows it adds hold for every feasible point.
+// With a budget (rlt_budget, MILP_RLT=4, T-0680): a probe without the sign, stopped at its budget or not, leaves no
+// trace either, and a stage it lets through is the one without a budget, bit for bit.
 TEST(cuts_rlt_stage_undone_exactly_and_valid) {
   std::mt19937 rng(20261217);
   Logger log(0);
@@ -2398,12 +2400,12 @@ TEST(cuts_rlt_stage_undone_exactly_and_valid) {
     CutLoopStats st;
     long long work = 0;
   };
-  auto run = [&](const MipProblem& p, bool full, bool stage, double gain, Run& r) {
+  auto run = [&](const MipProblem& p, bool full, bool stage, double gain, double budget, Run& r) {
     r.lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
     // Few rounds, or one of implied bound and zero-half cuts only: that leaves something to the stage.
     CutLoopOptions o = full ? only(true, true, true, true) : only(false, false, false);
     o.max_rounds = full ? 3 : 1, o.max_rounds_cheap = 0;
-    o.rlt_stage = stage, o.rlt_gain = gain;
+    o.rlt_stage = stage, o.rlt_gain = gain, o.rlt_budget = budget;
     if (gain == 0.0) o.rlt_row_share = 0.0;  // kept whatever the rows
     // A far cutoff that only the stage reads: without one its share is that of the loop's gain, and of a loop that
     // gained nothing any gain keeps the stage.
@@ -2414,15 +2416,17 @@ TEST(cuts_rlt_stage_undone_exactly_and_valid) {
     r.work = work::now() - w0;
   };
   auto same_cut = [](const Cut& a, const Cut& b) { return a.idx == b.idx && a.val == b.val && a.rhs == b.rhs; };
-  int models = 0, tried = 0, kept = 0, ncuts = 0, ninvalid = 0, differ = 0;
+  const RltStageCounts c0 = rlt_stage_counts();
+  int models = 0, tried = 0, kept = 0, ncuts = 0, ninvalid = 0, differ = 0, let_through = 0, other = 0;
   for (int t = 0; t < iters(milp_test::sanitized_count(300, 4)); ++t) {
     const MipProblem p = make_problem(random_product_model(rng));
     const bool full = t % 2 == 0;
-    Run off, undone, on;
-    run(p, full, false, 0.0, off);
+    Run off, undone, on, on_budget;
+    run(p, full, false, 0.0, 0.0, off);
     if (off.lp.num_rows() == 0 || !std::isfinite(off.st.bound_after)) continue;
     ++models;
-    run(p, full, true, 1e30, undone);
+    // No budget, one that ends within the probe's first round, and one that does not end it (these models' loops are small).
+    run(p, full, true, 1e30, t % 3 == 0 ? 0.0 : t % 3 == 1 ? 0.5 : 1e6, undone);
     tried += undone.cuts.size() > off.cuts.size();  // the stage added cuts to its copy
     auto same = [&] {
       const DualSimplex &a = off.lp, &b = undone.lp;
@@ -2460,8 +2464,18 @@ TEST(cuts_rlt_stage_undone_exactly_and_valid) {
                      off.lp.col_values() == undone.lp.col_values());
       }
     }
-    run(p, full, true, 0.0, on);
+    run(p, full, true, 0.0, 0.0, on);
     kept += on.st.rounds > off.st.rounds;
+    run(p, full, true, 0.0, 1e6, on_budget);
+    if (on_budget.st.rounds > off.st.rounds) {
+      ++let_through;
+      const DualSimplex &a = on.lp, &b = on_budget.lp;
+      if (on.st.rounds != on_budget.st.rounds || on.st.bound_after != on_budget.st.bound_after || a.num_rows() != b.num_rows() ||
+          a.work() != b.work() || a.get_basis().status != b.get_basis().status || a.col_values() != b.col_values() ||
+          on.work >= on_budget.work) {
+        ++other;
+      }
+    }
     for (size_t k = off.cuts.size(); k < on.cuts.size(); ++k) {
       const Cut& c = on.cuts[k];
       ++ncuts;
@@ -2475,10 +2489,16 @@ TEST(cuts_rlt_stage_undone_exactly_and_valid) {
   }
   std::printf("  RLT stage: %d models, cuts added on %d, kept on %d, %d cuts checked, %d invalid, %d undone with a trace\n",
               models, tried, kept, ncuts, ninvalid, differ);
+  const RltStageCounts c1 = rlt_stage_counts();
+  std::printf("  with a budget: %d kept, %d of them not as without; %lld probes let through, %lld of these stages undone\n",
+              let_through, other, c1.extended - c0.extended, c1.in_vain - c0.in_vain);
   CHECK(tried > 0);
   CHECK(kept > 0);
   CHECK_EQ(ninvalid, 0);
   CHECK_EQ(differ, 0);
+  CHECK(let_through > 0);
+  CHECK_EQ(other, 0);
+  CHECK(c1.extended - c0.extended >= let_through);
 }
 
 namespace {

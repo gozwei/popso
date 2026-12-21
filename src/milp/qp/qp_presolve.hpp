@@ -20,6 +20,21 @@
 // problem's row duals are kept, removed rows get 0 except singleton rows whose bound is active
 // in the final bounds of their column (the column's reduced cost moves to the row), and all
 // reduced costs are recomputed from the original data, d = c + Q x - A^T y.
+//
+// MILP_QP_PRESOLVE_ROWS=1 (T-0786, off): a row that this presolve drops holds within 1e-6 plus 4 ulp of its largest term at
+// every point that meets what is left of it (bounds, fixed values). The solver may still miss such a bound within its own
+// tolerance, times the row's coefficient: 3.4e-9 and 9000 in one of 7200 random models. Without the switch the tolerances
+// are a column's or relative, which is a lot for a row of large numbers, and nothing checks the point afterwards (wrong
+// since v0.5.0):
+//   - x <= 9.33e8 z with x fixed at 20.75 gives the integer z the bound 2.2e-8, rounded down within 1e-6: z = 0, and the
+//     row is missed by 20.75 (T-0779's six models). Now the rounding is checked in the row: z = 1. The other way round,
+//     0.001 z = 1.0000005 is not infeasible: z = 1000 meets the row within 1e-6;
+//   - two bounds that cross by up to 1e-6 (1 + |bound|), 1000 at 1e9, met in the middle. Now only at a value that all
+//     the rows behind them accept;
+//   - a side was redundant up to 1e-10 (1 + |side|), 0.1 at 1e9. Now up to a quarter of the row's tolerance, on exact sums.
+// Infeasible: a row is missed by more than its tolerance and the rounding of the fixed values behind it. Where no value
+// holds in every row and that is no proof, the rule without the switch decides if it says infeasible and no point meets
+// the rows exactly; else the presolve gives up: the reduced problem is the original one.
 
 #include <vector>
 
@@ -37,6 +52,15 @@ struct QpPresolveStats {
   long long empty_rows = 0, singleton_rows = 0, redundant_rows = 0, bound_changes = 0;
   int rounds = 0;
 };
+
+bool qp_presolve_rows_enabled();  // MILP_QP_PRESOLVE_ROWS: not 0
+
+// MILP_QP_PRESOLVE_ROWS, over all presolves of the process: problems with a decision that differs from the switch off,
+// those decisions, and the problems given up. All 0: every reduced problem was the one of the switch off.
+struct QpPresolveRowCounts {
+  long long problems = 0, decisions = 0, given_up = 0;
+};
+QpPresolveRowCounts qp_presolve_row_counts();
 
 class QpPresolver {
  public:

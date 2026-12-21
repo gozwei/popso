@@ -132,6 +132,9 @@ struct SolveResult {
   // Optimal, but objective and bound are farther apart than the requested gap (mip_rel_gap, mip_abs_gap): the search
   // closed it, and postsolve or the final polish then moved the objective (solver/gap_check.hpp).
   bool gap_open = false;
+  // The outer approximation's answer under MILP_OA_EXACT (T-0788): OPTIMAL with its gap open is not kept as such, the
+  // status becomes NumericalError (refuse_open_gap).
+  bool oa_exact = false;
   std::vector<double> x;     // primal solution (if has_solution)
   // Duals (continuous QPs and, with SolverParams::duals, LPs solved to optimality and fixed-MIP
   // duals of MILPs with a solution; empty otherwise): row duals y and reduced costs

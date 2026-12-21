@@ -100,6 +100,8 @@ class Miqp {
                  const std::vector<double>& sub, const std::vector<double>& lb, const std::vector<double>& ub,
                  std::vector<BoundChange>& out) const;
   bool propagate(std::vector<double>& lb, std::vector<double>& ub, const std::vector<Index>& seeds);
+  // MILP_MIQP_CHECK: the box proven empty by bound propagation, of the continuous columns too.
+  bool box_infeasible(const std::vector<double>& lb, const std::vector<double>& ub);
   // Integer columns of x rounded; accepted (true) if feasible, else the continuous columns are
   // re-optimized with the integers fixed. Updates the incumbent if better.
   bool try_point(const std::vector<double>& x, const char* source, const WarmPtr& warm = nullptr);
@@ -125,6 +127,7 @@ class Miqp {
   const Timer& timer_;
   const MiqpOptions& opt_;
   DomainPropagator prop_;
+  std::unique_ptr<DomainPropagator> box_prop_;  // box_infeasible's, made at its first call
   bool has_cont_ = false;
   std::unique_ptr<ActiveSetQp> as_;
   long long as_budget_ = 0;
@@ -140,9 +143,19 @@ class Miqp {
   long long nodes_ = 0, next_id_ = 0, barrier_it_ = 0;
   double pruned_bound_ = kInf;  // smallest bound of a node pruned by the gap (below the incumbent)
   double lost_bound_ = kInf;    // smallest bound of a node whose relaxation could not be solved
+  double settled_bound_ = kInf;  // MILP_MIQP_CHECK: smallest bound of a node settled by its accepted point: in the
+                                 // reported bound, not in the status
   Status limit_status_ = Status::Unknown;
   double last_log_ = -1.0;
   long long open_bytes_ = 0;
+  // MILP_MIQP_CHECK (qp_active.hpp). completion_infeasible_: the last try_point's completion is proven infeasible.
+  const bool check_ = miqp_check_enabled();
+  bool completion_infeasible_ = false;
+  bool as_bounds_only_ = false;  // as_ failed at the root: the barrier solves the nodes, as_ only bounds them
+  long long check_refined_ = 0, check_sharpened_ = 0, check_refused_ = 0, check_redone_ = 0, check_split_ = 0;
+  long long check_lost_ = 0, check_boxes_ = 0;
+  const bool rule_ = miqp_row_rule_enabled();  // MILP_MIQP_ROW_RULE (qp_active.hpp)
+  long long rule_refused_ = 0, rule_again_ = 0, rule_settled_ = 0;
 };
 
 QpSolution Miqp::relax(const std::vector<double>& lb, const std::vector<double>& ub, bool root) {
@@ -158,14 +171,18 @@ QpSolution Miqp::relax(const std::vector<double>& lb, const std::vector<double>&
 NodeQp Miqp::from_barrier(const QpSolution& s, const std::vector<double>& lb, const std::vector<double>& ub) {
   NodeQp r;
   r.status = s.status;
+  // MILP_MIQP_CHECK: an infeasible box without an interior (x <= M z with z fixed at 0, and a row that asks for x > 0)
+  // can defeat both methods, and an unsettled box keeps the global bound open.
+  if (check_ && s.status == QpStatus::NumericalError && box_infeasible(lb, ub)) r.status = QpStatus::Infeasible;
   if (s.status != QpStatus::Optimal) return r;
   r.x = s.x;
   r.objective = s.objective;
   r.bound = s.dual_bound;
+  if (check_ && as_) r.bound = -kInf;  // the barrier's own is an estimate: 2.68 for an optimum of 0 (T-0779)
   if (as_) {
     std::vector<double> qx;
     as_->q_times(s.x, qx);
-    SafeBound sb = qp_safe_bound(p_, qx, s.x, s.y, lb, ub);
+    SafeBound sb = qp_safe_bound(p_, qx, s.x, s.y, lb, ub, check_, opt_.diag_shift);
     if (is_finite(sb.bound)) {
       r.bound = sb.bound;
       r.d = std::move(sb.d);
@@ -180,11 +197,15 @@ NodeQp Miqp::from_barrier(const QpSolution& s, const std::vector<double>& lb, co
 
 NodeQp Miqp::solve_node(const std::vector<double>& lb, const std::vector<double>& ub, const WarmPtr& warm,
                         bool fallback) {
-  if (as_ && warm) {
+  if (as_ && warm && !as_bounds_only_) {
     ++as_solves_;
     ActiveSetResult a = as_->solve(lb, ub, warm->ws, warm->x, as_budget_, warm->state);
     as_iter_ += a.iterations;
     as_flops_ += a.flops;
+    check_refined_ += a.refined;
+    check_sharpened_ += a.sharpened;
+    check_refused_ += a.refactored;
+    rule_refused_ += a.ruled;
     if (a.status == ActiveSetResult::Status::Infeasible) {
       NodeQp r;
       r.status = QpStatus::Infeasible;
@@ -250,6 +271,19 @@ bool Miqp::propagate(std::vector<double>& lb, std::vector<double>& ub, const std
   return prop_.propagate(lb, ub, seeds, tightened);
 }
 
+bool Miqp::box_infeasible(const std::vector<double>& lb, const std::vector<double>& ub) {
+  if (!box_prop_) {
+    box_prop_ = std::make_unique<DomainPropagator>(p_);
+    box_prop_->continuous = box_prop_->robust = true;
+  }
+  std::vector<double> l = lb, u = ub;
+  std::vector<Index> all(static_cast<size_t>(p_.num_cols())), tightened;
+  for (Index j = 0; j < p_.num_cols(); ++j) all[j] = j;
+  const bool empty = !box_prop_->propagate(l, u, all, tightened);
+  if (empty) ++check_boxes_;
+  return empty;
+}
+
 double Miqp::cutoff() const {
   if (!is_finite(inc_obj_)) return kInf;
   const double tol = std::max(params_.mip_abs_gap, params_.mip_rel_gap * std::abs(inc_obj_));
@@ -258,6 +292,7 @@ double Miqp::cutoff() const {
 
 bool Miqp::try_point(const std::vector<double>& x_in, const char* source, const WarmPtr& warm) {
   const Index n = p_.num_cols();
+  completion_infeasible_ = false;
   std::vector<double> x = x_in;
   for (Index j = 0; j < n; ++j) {
     if (p_.is_int[j]) x[j] = std::round(x[j]);
@@ -270,15 +305,27 @@ bool Miqp::try_point(const std::vector<double>& x_in, const char* source, const 
     std::vector<double> lb = p_.col_lb, ub = p_.col_ub;
     for (Index j = 0; j < n; ++j)
       if (p_.is_int[j]) lb[j] = ub[j] = x[j];
-    const NodeQp s = solve_node(lb, ub, warm);
+    NodeQp s = solve_node(lb, ub, warm);
     log_.log(3, "MIQP:   completion QP: %s\n", to_string(s.status));
-    if (s.status != QpStatus::Optimal) return false;
-    x = s.x;
-    for (Index j = 0; j < n; ++j)
-      if (p_.is_int[j]) x[j] = lb[j];
-    if (!(p_.max_violation(x) <= kFeasTol)) return false;
+    completion_infeasible_ = s.status == QpStatus::Infeasible;
+    auto take = [&]() {
+      if (s.status != QpStatus::Optimal) return false;
+      x = s.x;
+      for (Index j = 0; j < n; ++j)
+        if (p_.is_int[j]) x[j] = lb[j];
+      return p_.max_violation(x) <= kFeasTol;
+    };
+    if (!take()) {
+      if (!check_ || completion_infeasible_ || !as_ || !warm) return false;
+      // MILP_MIQP_CHECK: the active-set method's point misses a row; the barrier decides.
+      ++check_redone_;
+      s = from_barrier(relax(lb, ub), lb, ub);
+      completion_infeasible_ = s.status == QpStatus::Infeasible;
+      log_.log(3, "MIQP:   completion QP by the barrier: %s\n", to_string(s.status));
+      if (!take()) return false;
+    }
   }
-  const double obj = p_.objective(x);
+  const double obj = check_ ? qp_objective_dd(p_, x) : p_.objective(x);
   log_.log(3, "MIQP:   candidate (%s) objective %.10g\n", source, display(obj));
   if (!improves(obj)) return true;
   inc_obj_ = obj;
@@ -499,8 +546,13 @@ MiqpResult Miqp::run() {
     as_budget_ = budget;
     if (as_fail_ > 0 || rootq.status != QpStatus::Optimal) {
       log_.log(1, "MIQP: the active-set method failed at the root; barrier relaxations\n");
-      as_.reset();
-      rootq = NodeQp();
+      if (check_) {
+        as_bounds_only_ = true;  // it still values the barrier's solutions (their safe bounds)
+        if (rootq.status != QpStatus::Optimal) rootq = from_barrier(root, rlb, rub), rootq.lb = rlb, rootq.ub = rub;
+      } else {
+        as_.reset();
+        rootq = NodeQp();
+      }
     } else {
       log_.log(1, "MIQP: root active set: %zu entries, %lld iterations, bound %.10g\n", rootq.warm->ws.size(), as_iter_,
                display(rootq.bound));
@@ -650,6 +702,18 @@ MiqpResult Miqp::run() {
       for (Index j = 0; j < n; ++j) {
         lb[j] = std::max(lb[j], cur_sol.lb[j]);
         ub[j] = std::min(ub[j], cur_sol.ub[j]);
+      }
+    }
+    // MILP_MIQP_CHECK: root_fixing can have tightened the box since the relaxation was solved (the root's always is the
+    // older one). A point outside the box is not this node's relaxation, and neither is its bound.
+    if (check_) {
+      bool inside = true;
+      for (Index j = 0; j < n && inside; ++j)
+        inside = cur_sol.x[j] >= lb[j] - kIntTol && cur_sol.x[j] <= ub[j] + kIntTol;
+      if (!inside) {
+        const WarmPtr w = cur_sol.warm ? cur_sol.warm : cur.warm;
+        cur.bound = std::max(cur.bound, cur_sol.bound);  // still valid for the tighter box
+        cur_sol = solve_node(lb, ub, w);
       }
     }
     // Reduced-cost tightening: re-solve the node with the tighter bounds (a few rounds).
@@ -853,11 +917,22 @@ MiqpResult Miqp::run() {
     const WarmPtr warm = cur_sol.warm ? cur_sol.warm : cur.warm;
     if (best < 0) {
       // Integral relaxation: a candidate solution, and the node is done if it is feasible.
-      if (try_point(x, "relaxation", warm)) {
-        have_cur = false;
-        continue;
+      // MILP_MIQP_CHECK: and if the incumbent is then no worse than the node's bound, but for the gap and for what the
+      // regularization loses. A relaxation integral within kIntTol can be far better than its rounded point: x <= 2e6 z
+      // holds with z = 5e-7, which rounds to x = 0, while the optimum has z = 1 (T-0779).
+      const bool accepted = try_point(x, "relaxation", warm);
+      if (accepted) {
+        const bool pruned = node_bound >= cutoff();
+        if (!check_ || pruned || inc_obj_ - node_bound <= 1e-7 * (1.0 + std::abs(inc_obj_))) {
+          if (check_ && node_bound < inc_obj_) {
+            double& b = pruned ? pruned_bound_ : settled_bound_;
+            b = std::min(b, node_bound);
+          }
+          have_cur = false;
+          continue;
+        }
       }
-      // The rounded point cannot be completed: split three ways on the column farthest from
+      // The rounded point cannot be completed (or settles nothing): split three ways on the column farthest from
       // integrality (or any unfixed integer column).
       Index j = -1;
       double fj = -1.0;
@@ -865,9 +940,41 @@ MiqpResult Miqp::run() {
         if (p_.is_int[k] && lb[k] < ub[k] && frac(x[k]) > fj) fj = frac(x[k]), j = k;
       }
       if (j < 0) {
-        have_cur = false;  // all integers fixed: the node's QP is exactly the completion
+        // All integers fixed: the node's QP is exactly the completion. MILP_MIQP_CHECK: unless that is proven
+        // infeasible the node is not settled (its completion was refused, or is far above the node's bound), and its
+        // bound stays in the global one (without it the optimum went with the node: T-0779). A pure-integer point has
+        // no completion: its rows were checked exactly.
+        if (check_ && has_cont_ && !completion_infeasible_) {
+          double left = node_bound;
+          if (rule_) {
+            // MILP_MIQP_ROW_RULE: the relaxation may be older than the box that fixed the integers, or integral only
+            // within kIntTol: z = 1 - 5e-11 leaves x = 0.05 in x + 1e9 z <= 1e9, z = 1 does not (T-0831). The box
+            // itself is solved once before its bound is given up.
+            ++rule_again_;
+            const NodeQp s = solve_node(lb, ub, warm);
+            if (s.status == QpStatus::Infeasible) left = kInf;
+            if (s.status == QpStatus::Optimal) {
+              left = std::max(left, s.bound);
+              try_point(s.x, "fixed integers", s.warm ? s.warm : warm);
+            }
+            const bool pruned = left >= cutoff();
+            if (pruned || (is_finite(inc_obj_) && inc_obj_ - left <= 1e-7 * (1.0 + std::abs(inc_obj_)))) {
+              ++rule_settled_;
+              if (left < inc_obj_) {
+                double& b = pruned ? pruned_bound_ : settled_bound_;
+                b = std::min(b, left);
+              }
+              have_cur = false;
+              continue;
+            }
+          }
+          ++check_lost_;
+          lost_bound_ = std::min(lost_bound_, left);
+        }
+        have_cur = false;
         continue;
       }
+      if (accepted) ++check_split_;
       const double v = std::round(x[j]);
       const BoundChange parts[3] = {{j, -kInf, v - 1.0}, {j, v, v}, {j, v + 1.0, kInf}};
       for (const BoundChange& bc : parts) {
@@ -936,8 +1043,18 @@ MiqpResult Miqp::run() {
              "tightenings, %lld strong-branching solves (%lld fixings)\n", as_solves_, as_iter_,
              static_cast<double>(as_flops_), as_fail_, rc_fixed_, sb_solves_, sb_fixed_);
   }
+  if (check_) {
+    log_.log(1, "MIQP: MILP_MIQP_CHECK: %lld refinement steps, %lld steps for a bound in double-double, %lld points "
+             "refused, %lld completions solved again by the barrier, %lld boxes proven empty by propagation, %lld nodes "
+             "split below an accepted point, %lld nodes not settled\n", check_refined_, check_sharpened_, check_refused_,
+             check_redone_, check_boxes_, check_split_, check_lost_);
+  }
+  if (rule_) {
+    log_.log(1, "MIQP: MILP_MIQP_ROW_RULE: %lld misses refused by the rows' rule, %lld nodes with fixed integers solved "
+             "again, %lld of them settled\n", rule_refused_, rule_again_, rule_settled_);
+  }
   if (limit_status_ != Status::Unknown) {
-    res.bound = bound;
+    res.bound = std::min(bound, settled_bound_);
     return finish(limit_status_);
   }
   // Search complete (or gap reached).
@@ -952,6 +1069,7 @@ MiqpResult Miqp::run() {
   res.bound = std::min(bound, inc_obj_);
   const double gap_abs = inc_obj_ - res.bound;
   const bool closed = gap_abs <= params_.mip_abs_gap || gap_abs <= params_.mip_rel_gap * std::abs(inc_obj_) + 1e-9;
+  res.bound = std::min(res.bound, settled_bound_);
   return finish(closed ? Status::Optimal : Status::NumericalError);
 }
 

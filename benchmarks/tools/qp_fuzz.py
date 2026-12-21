@@ -5,6 +5,14 @@ popso disagree); an "unbounded" answer of popso that the references do not share
 an LP certificate (feasible point + recession direction with Q d = 0, c'd < 0). Statuses and objectives must agree (relative 1e-6) and popso's solutions must pass
 lib/mps.py verification (which recomputes the quadratic objective).
 
+The reference is not always right, and the summary line counts and names apart the models where it is of no use:
+  reference undecided  it ended without an answer (its time limit, mostly); popso's point is still verified
+  reference failed     it raised an error (SCIP: "error in LP solver"); the same, and the run goes on. Counted also
+                       where a certificate then confirms popso's "unbounded"
+  reference wrong      its answer differs from popso's, and an enumeration of the integer points (enumerate_optimum,
+                       where the model is small enough) confirms popso's
+None of them is a mismatch. Test: benchmarks/tools/qp_fuzz_selftest.py.
+
     .venv/bin/python benchmarks/tools/qp_fuzz.py [--n 200] [--seed 1] [--build build]
                                                 [--format mps|lp] [--mip-frac 0.5] [--popso-args "..."]
 
@@ -18,6 +26,8 @@ offending model is kept in --out, default: a temporary directory).
 from __future__ import annotations
 
 import argparse
+import itertools
+import math
 import re
 import shlex
 import subprocess
@@ -102,13 +112,8 @@ def random_model(rng, k, mip_frac):
     return m, mip
 
 
-def unbounded_certificate(path):
-    """Independent proof that a continuous relaxation is unbounded (or None if there is none): a
-    feasible point of the rows and bounds and a recession direction d with Q d = 0 and c'd < 0, both
-    from HiGHS's LP solver (|d| <= 1), checked again in floating point here."""
-    import highspy
-
-    m = mps.read_mps(path)
+def dense(m):
+    """The model as a minimization in dense arrays: c, Q (the objective is c'x + x'Qx / 2), A."""
     n = m.num_vars
     c = np.array(m.obj, dtype=float) * m.sense
     Q = np.zeros((n, n))
@@ -120,41 +125,185 @@ def unbounded_certificate(path):
     for i in range(m.num_cons):
         for j, v in zip(m.row_cols[i], m.row_vals[i]):
             A[i, j] += v
+    return c, Q, A
 
-    def solve_lp(cost, lb, ub, M, rlo, rhi):
-        h = highspy.Highs()
-        h.setOptionValue("output_flag", False)
-        lp = highspy.HighsLp()
-        lp.num_col_, lp.num_row_ = len(cost), M.shape[0]
-        big = highspy.kHighsInf
-        lp.col_cost_ = [float(v) for v in cost]
-        lp.col_lower_ = [max(-big, v) for v in lb]
-        lp.col_upper_ = [min(big, v) for v in ub]
-        lp.row_lower_ = [max(-big, v) for v in rlo]
-        lp.row_upper_ = [min(big, v) for v in rhi]
-        lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
-        starts, idx, val = [0], [], []
-        for j in range(len(cost)):
-            for i in np.nonzero(M[:, j])[0]:
-                idx.append(int(i))
-                val.append(float(M[i, j]))
-            starts.append(len(idx))
-        lp.a_matrix_.start_, lp.a_matrix_.index_, lp.a_matrix_.value_ = starts, idx, val
-        h.passModel(lp)
-        h.run()
-        return h.modelStatusToString(h.getModelStatus()), np.array(h.getSolution().col_value)
 
-    st, _ = solve_lp(np.zeros(n), m.lb, m.ub, A, m.row_lo, m.row_hi)
-    if st != "Optimal":
-        return None
+def solve_lp(cost, lb, ub, M, rlo, rhi):
+    """(HiGHS's status, x) of min cost'x, lb <= x <= ub, rlo <= M x <= rhi."""
+    import highspy
+
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    lp = highspy.HighsLp()
+    lp.num_col_, lp.num_row_ = len(cost), M.shape[0]
+    big = highspy.kHighsInf
+    lp.col_cost_ = [float(v) for v in cost]
+    lp.col_lower_ = [max(-big, v) for v in lb]
+    lp.col_upper_ = [min(big, v) for v in ub]
+    lp.row_lower_ = [max(-big, v) for v in rlo]
+    lp.row_upper_ = [min(big, v) for v in rhi]
+    lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
+    starts, idx, val = [0], [], []
+    for j in range(len(cost)):
+        for i in np.nonzero(M[:, j])[0]:
+            idx.append(int(i))
+            val.append(float(M[i, j]))
+        starts.append(len(idx))
+    lp.a_matrix_.start_, lp.a_matrix_.index_, lp.a_matrix_.value_ = starts, idx, val
+    h.passModel(lp)
+    h.run()
+    return h.modelStatusToString(h.getModelStatus()), np.array(h.getSolution().col_value)
+
+
+def recession(m):
+    """(HiGHS's status, d) of min c'd over the recession directions of the continuous relaxation with Q d = 0 and
+    |d| <= 1: a convex objective is bounded below on a feasible relaxation exactly when the minimum is 0."""
+    c, Q, A = dense(m)
+    n = m.num_vars
     dl = [0.0 if np.isfinite(v) else -1.0 for v in m.lb]
     du = [0.0 if np.isfinite(v) else 1.0 for v in m.ub]
     rlo = [0.0 if np.isfinite(v) else -np.inf for v in m.row_lo] + [0.0] * n
     rhi = [0.0 if np.isfinite(v) else np.inf for v in m.row_hi] + [0.0] * n
-    st, d = solve_lp(c, dl, du, np.vstack([A, Q]) if n else A, rlo, rhi)
+    return solve_lp(c, dl, du, np.vstack([A, Q]) if n else A, rlo, rhi)
+
+
+def unbounded_certificate(path):
+    """Independent proof that a continuous relaxation is unbounded (or None if there is none): a
+    feasible point of the rows and bounds and a recession direction d with Q d = 0 and c'd < 0, both
+    from HiGHS's LP solver (|d| <= 1), checked again in floating point here."""
+    m = mps.read_mps(path)
+    c, Q, A = dense(m)
+    st, _ = solve_lp(np.zeros(m.num_vars), m.lb, m.ub, A, m.row_lo, m.row_hi)
+    if st != "Optimal":
+        return None
+    st, d = recession(m)
     if st != "Optimal" or not (c @ d < -1e-6) or np.abs(Q @ d).max(initial=0.0) > 1e-9:
         return None
     return float(c @ d)
+
+
+def components(Q, A):
+    """The columns in groups that share no row and no quadratic term: [(columns, rows)]."""
+    n = Q.shape[0]
+    link = (Q != 0) | ((A != 0).T.astype(int) @ (A != 0).astype(int) > 0)
+    left, out = set(range(n)), []
+    while left:
+        group, stack = set(), [min(left)]
+        while stack:
+            j = stack.pop()
+            if j not in group:
+                group.add(j)
+                stack += [int(i) for i in np.nonzero(link[j])[0] if int(i) not in group]
+        left -= group
+        cols = sorted(group)
+        out.append((cols, [i for i in range(A.shape[0]) if np.any(A[i, cols] != 0)]))
+    return out
+
+
+def component_minimum(c, Q, A, lo, hi, lb, ub, is_int, max_work, max_sets=20_000, tol=1e-7):
+    """The minimum of one component (inf: no feasible point), or None when it takes more than max_sets active sets or
+    max_work (integer points times active sets): a few seconds at most. At an integer point the rest is a convex QP. If it has an optimum, it has one with a largest
+    set of active bounds and rows, and that one is found by solving the equations of a linearly independent part of
+    that set: the smallest value of all active sets' feasible points is the minimum. This needs the objective bounded
+    below (recession)."""
+    discrete = [j for j in range(len(c)) if is_int[j] or lb[j] == ub[j]]
+    cont = [j for j in range(len(c)) if j not in discrete]
+    grids, points = [], 1
+    for j in discrete:
+        if not (math.isfinite(lb[j]) and math.isfinite(ub[j])):
+            return None
+        grids.append(np.arange(math.ceil(lb[j] - 1e-9), math.floor(ub[j] + 1e-9) + 1.0) if is_int[j]
+                     else np.array([lb[j]]))
+        points *= len(grids[-1])
+        if points > max_work:
+            return None
+    if points == 0:
+        return INF
+    nc = len(cont)
+    # The bounds and rows on the continuous columns: g'z in [l, h - (their integer part)].
+    cons = [(np.eye(nc)[k], None, lb[j], ub[j]) for k, j in enumerate(cont)]
+    cons += [(A[i, cont], i, lo[i], hi[i]) for i in range(A.shape[0])]
+    sides = []  # (constraint, side) that can be active
+    for k, (g, _, l, h) in enumerate(cons):
+        if np.any(g != 0):
+            sides += [(k, v) for v in sorted({l, h}) if math.isfinite(v)]
+    sets = sum(math.comb(len(sides), r) for r in range(nc + 1))
+    if sets > max_sets or sets * points > max_work:
+        return None
+    Y = np.array(list(itertools.product(*grids))).reshape(points, len(discrete)).T
+    AY = A[:, discrete] @ Y
+    keep = np.ones(points, dtype=bool)
+    for i in range(A.shape[0]):  # rows of integer columns only
+        if not np.any(A[i, cont] != 0):
+            keep &= (AY[i] >= lo[i] - tol) & (AY[i] <= hi[i] + tol)
+    Y, AY = Y[:, keep], AY[:, keep]
+    if Y.shape[1] == 0:
+        return INF
+    base = c[discrete] @ Y + 0.5 * np.einsum("ij,ij->j", Y, Q[np.ix_(discrete, discrete)] @ Y)
+    if nc == 0:
+        return float(base.min())
+    grad = c[cont][:, None] + Q[np.ix_(cont, discrete)] @ Y
+    Qc = Q[np.ix_(cont, cont)]
+    best = INF
+    for r in range(nc + 1):
+        for active in itertools.combinations(sides, r):
+            if len({k for k, _ in active}) < r:
+                continue  # both sides of one constraint
+            G = np.array([cons[k][0] for k, _ in active]).reshape(r, nc)
+            K = np.block([[Qc, G.T], [G, np.zeros((r, r))]])
+            at = [v - (AY[cons[k][1]] if cons[k][1] is not None else 0.0 * base) for k, v in active]
+            Z = (np.linalg.pinv(K, rcond=1e-11) @ np.vstack([-grad] + at))[:nc]
+            ok = np.ones(Z.shape[1], dtype=bool)
+            for g, i, l, h in cons:
+                act = g @ Z + (AY[i] if i is not None else 0.0)
+                ok &= (act >= l - tol) & (act <= h + tol)
+            if ok.any():
+                val = base + np.einsum("ij,ij->j", Z, grad + 0.5 * (Qc @ Z))
+                best = min(best, float(val[ok].min()))
+    return best
+
+
+def enumerate_optimum(path, max_work=2_000_000):
+    """("optimal", objective) or ("infeasible", None) of a convex (MI)QP by enumeration, without a solver but for the
+    LP that shows it is bounded; None where it is too large, unbounded or that LP fails. Columns that share no row and
+    no quadratic term are enumerated apart."""
+    m = mps.read_mps(path)
+    c, Q, A = dense(m)
+    lo, hi, lb, ub = (np.array(v, dtype=float) for v in (m.row_lo, m.row_hi, m.lb, m.ub))
+    if any(not np.any(A[i] != 0) and not lo[i] <= 0.0 <= hi[i] for i in range(m.num_cons)):
+        return "infeasible", None
+    total, unknown = 0.0, False
+    for cols, rows in components(Q, A):
+        v = component_minimum(c[cols], Q[np.ix_(cols, cols)], A[np.ix_(rows, cols)], lo[rows], hi[rows], lb[cols],
+                              ub[cols], [m.is_int[j] for j in cols], max_work)
+        if v == INF:
+            return "infeasible", None
+        unknown |= v is None
+        total += v or 0.0
+    if unknown:
+        return None
+    st, d = recession(m)
+    if st != "Optimal" or c @ d < -1e-9:
+        return None
+    return "optimal", m.sense * total + m.obj_const
+
+
+def reference(solve, name, path, label):
+    """(status, objective) of a reference solver; ("failed", None) when it raises an error."""
+    try:
+        r = solve(str(path), 30, 1)
+    except Exception as e:  # noqa: BLE001  (pyscipopt raises plain Exceptions)
+        print(f"  {label}: {name} failed: {type(e).__name__}: {e}")
+        return "failed", None
+    return r["status"], r["objective"]
+
+
+def same_answer(st, obj, rst, robj):
+    """Does popso's (st, obj) agree with the decided answer (rst, robj)?"""
+    if rst == "optimal" and st == "optimal":
+        return obj is not None and robj is not None and abs(obj - robj) <= 1e-6 * max(1.0, abs(robj))
+    return st == rst or (rst == "inf_or_unbd" and st in ("infeasible", "unbounded")) or \
+        (st == "inf_or_unbd" and rst in ("infeasible", "unbounded"))
 
 
 def run_popso(popso, path, sol, extra):
@@ -185,58 +334,73 @@ def main():
     extra = shlex.split(args.popso_args)
     bad = 0
     counts = {}
+    apart = {"undecided": [], "failed": [], "wrong": []}  # models where the reference is of no use
     for k in range(args.n):
         m, mip = random_model(rng, k, args.mip_frac)
-        path = out / f"qpfuzz{k}.{args.format}"
+        name = f"qpfuzz{k}"
+        path = out / f"{name}.{args.format}"
         m.write(path)
-        mps_path = out / f"qpfuzz{k}.mps"
+        mps_path = out / f"{name}.mps"
         if args.format != "mps":
             m.write(mps_path)
         ref_name = "scip" if mip else "highs"
-        ref = (refsolvers.solve_scip if mip else refsolvers.solve_highs)(str(mps_path), 30, 1)
-        if not mip and ref["status"] not in ("optimal", "infeasible", "unbounded"):
-            ref_name, ref = "scip", refsolvers.solve_scip(str(mps_path), 30, 1)
-        rst, robj = ref["status"], ref["objective"]
+        rst, robj = reference(refsolvers.solve_scip if mip else refsolvers.solve_highs, ref_name, mps_path, name)
+        if not mip and rst not in ("optimal", "infeasible", "unbounded"):
+            ref_name = "scip"
+            rst, robj = reference(refsolvers.solve_scip, ref_name, mps_path, name)
         st, obj = run_popso(popso, path, out / "fuzz.sol", extra)
-        if ref_name == "highs" and (st != rst or (rst == "optimal" and (obj is None or robj is None or
-                                                                       abs(obj - robj) > 1e-6 * max(1.0, abs(robj))))):
+        if ref_name == "highs" and not (st == rst and same_answer(st, obj, rst, robj)):
             # HiGHS's QP solver has been seen to misreport maximization and unbounded QPs: SCIP decides.
-            sref = refsolvers.solve_scip(str(mps_path), 30, 1)
-            print(f"  qpfuzz{k}: HiGHS {rst} {robj} vs popso {st} {obj}; SCIP {sref['status']} {sref['objective']}")
-            ref_name, rst, robj = "scip", sref["status"], sref["objective"]
+            hst, hobj = rst, robj
+            ref_name = "scip"
+            rst, robj = reference(refsolvers.solve_scip, ref_name, mps_path, name)
+            print(f"  {name}: HiGHS {hst} {hobj} vs popso {st} {obj}; SCIP {rst} {robj}")
+        if rst == "failed":
+            apart["failed"].append(name)
         if st == "unbounded" and rst != "unbounded" and unbounded_certificate(mps_path) is not None:
             # The references are unreliable on unbounded QPs (HiGHS reports finite "optima", SCIP
             # runs into its time limit); an LP certificate decides.
-            print(f"  qpfuzz{k}: {ref_name} {rst} {robj}, popso unbounded: certified by a recession direction")
+            print(f"  {name}: {ref_name} {rst} {robj}, popso unbounded: certified by a recession direction")
             ref_name, rst, robj = "certificate", "unbounded", None
         if rst not in ("optimal", "infeasible", "unbounded", "inf_or_unbd"):
-            rst = "undecided"
-            if st.startswith("ERROR") or (st in ("optimal", "unbounded") and obj is None):
-                bad += 1
-                print(f"BAD qpfuzz{k}: popso {st} {obj}, {ref_name} undecided  ({path})")
-                continue
-        ok = rst == "undecided" or st == rst or \
-            (rst == "inf_or_unbd" and st in ("infeasible", "unbounded", "inf_or_unbd")) or \
-            (st == "inf_or_unbd" and rst in ("infeasible", "unbounded"))
-        if ok and rst == "optimal":
-            ok = obj is not None and robj is not None and abs(obj - robj) <= 1e-6 * max(1.0, abs(robj))
+            # No reference: popso's own point is still verified below.
+            if rst != "failed":
+                rst = "undecided"
+                apart["undecided"].append(name)
+            ok = not (st.startswith("ERROR") or (st in ("optimal", "unbounded") and obj is None))
+        else:
+            ok = same_answer(st, obj, rst, robj)
+            if not ok and st in ("optimal", "infeasible"):
+                found = enumerate_optimum(mps_path)
+                if found is None:
+                    print(f"  {name}: too large to enumerate, or not shown to be bounded")
+                elif st == found[0] and same_answer(st, obj, *found):
+                    print(f"  {name}: {ref_name} {rst} {robj} is wrong: enumeration confirms popso's {st} {obj}")
+                    apart["wrong"].append(name)
+                    ok = True
+                    ref_name, (rst, robj) = "enumeration", found
+                else:
+                    print(f"  {name}: enumeration gives {found[0]} {found[1]}")
         if ok and obj is not None and st == "optimal":
             sol = solfile.read_sol(out / "fuzz.sol")
             v = mps.verify(mps.read_mps(mps_path), sol.values)
             ok = v.feasible and abs(v.objective - obj) <= 1e-7 * max(1.0, abs(obj))
             if not ok:
-                print(f"  qpfuzz{k}: popso solution fails verification: {v.worst} (objective {v.objective})")
-        key = f"{'miqp' if mip else 'qp'} {rst}"
-        counts[key] = counts.get(key, 0) + 1
+                print(f"  {name}: popso solution fails verification: {v.worst} (objective {v.objective})")
+        if rst not in ("undecided", "failed"):
+            key = f"{'miqp' if mip else 'qp'} {rst}"
+            counts[key] = counts.get(key, 0) + 1
         if not ok:
             bad += 1
-            print(f"BAD qpfuzz{k}: popso {st} {obj}, {ref_name} {rst} {robj}  ({path})")
+            print(f"BAD {name}: popso {st} {obj}, {ref_name} {rst} {robj}  ({path})")
         else:
             path.unlink()
             if mps_path.exists():
                 mps_path.unlink()
+    tail = "".join(f"; reference {kind} {len(names)}" + (f" ({', '.join(names)})" if names else "")
+                   for kind, names in apart.items())
     print(f"{args.n} models ({', '.join(f'{k} {v}' for k, v in sorted(counts.items()))}): "
-          f"{bad} mismatch(es)" + (f"; kept in {out}" if bad else ""))
+          f"{bad} mismatch(es){tail}" + (f"; kept in {out}" if bad else ""))
     return 1 if bad else 0
 
 

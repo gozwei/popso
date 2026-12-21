@@ -33,13 +33,37 @@ bool env_switch(const char* name, bool def) {
 
 }  // namespace
 
-bool tmir_dropval_enabled() {
-  static const bool env = env_switch("MILP_TMIR_DROPVAL", true);
+int tmir_dropval_mode() {
+  static const int env = [] {
+    const char* v = std::getenv("MILP_TMIR_DROPVAL");
+    const int k = v && *v ? std::atoi(v) : 1;
+    return k == 0 || k == 2 ? k : 1;
+  }();
   const int o = g_tmir_dropval_override.load(std::memory_order_relaxed);
-  return o < 0 ? env : o != 0;
+  return o < 0 ? env : o;
 }
 
 void set_tmir_dropval(int mode) { g_tmir_dropval_override.store(mode, std::memory_order_relaxed); }
+
+namespace {
+std::atomic<long long> g_dropval_rows{0}, g_dropval_cuts{0}, g_dropval_col_rows{0}, g_dropval_col_cuts{0};
+}  // namespace
+
+TmirDropvalCounts tmir_dropval_counts() {
+  TmirDropvalCounts c;
+  c.rows = g_dropval_rows.load(std::memory_order_relaxed);
+  c.cuts = g_dropval_cuts.load(std::memory_order_relaxed);
+  c.col_rows = g_dropval_col_rows.load(std::memory_order_relaxed);
+  c.col_cuts = g_dropval_col_cuts.load(std::memory_order_relaxed);
+  return c;
+}
+
+void count_tmir_dropval(bool column, bool cut) {
+  g_dropval_rows.fetch_add(1, std::memory_order_relaxed);
+  if (cut) g_dropval_cuts.fetch_add(1, std::memory_order_relaxed);
+  if (column) g_dropval_col_rows.fetch_add(1, std::memory_order_relaxed);
+  if (column && cut) g_dropval_col_cuts.fetch_add(1, std::memory_order_relaxed);
+}
 
 bool tmir_keepfree_enabled() {
   static const bool env = env_switch("MILP_TMIR_KEEPFREE", true);

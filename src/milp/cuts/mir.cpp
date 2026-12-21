@@ -45,6 +45,7 @@
 #include "milp/core/interrupt.hpp"
 #include "milp/core/worker_pool.hpp"
 #include "milp/cuts/cut.hpp"
+#include "milp/cuts/cut_frac.hpp"
 #include "milp/cuts/mcf.hpp"
 
 namespace milp {
@@ -458,8 +459,10 @@ class MirSeparator : public Separator {
   // The complementation trials at best_delta and the cut (both versions of best_cut end here).
   double finish_cut(double b, double beta, double best_eff, double best_delta, Cut* cut, CutChoice* ch);
   // Efficacy of the cut for divisor delta; builds it into `cut` unless null (then only the efficacy,
-  // in O(#terms) using the data from prepare_norm).
-  double evaluate(double delta, double beta, Cut* cut);
+  // in O(#terms) using the data from prepare_norm). below: MILP_CUT_FRAC_SAFE's second build (cut_frac.hpp).
+  double evaluate(double delta, double beta, Cut* cut, bool below = false);
+  const bool frac_safe_ = cut_frac_safe_enabled();
+  double cleaned_efficacy(Cut c) const;
   // evaluate(delta, beta, nullptr) with the integer terms' quotients a / delta (floor and fraction, for both
   // complementations) cached by cache_quotients(delta): the complementation trials of best_cut keep delta
   // and change only beta, and the quotients were most of their cost (h80x6320d: ~700 terms per trial).
@@ -620,6 +623,13 @@ class MirSeparator : public Separator {
   // max |t_j| over the row). Returns whether they were taken.
   bool exact_structurals(double amax);
   std::vector<double> thi_, tlo_;  // exact_structurals: the sums, high and low parts (zero between calls)
+  // MILP_TMIR_DROPVAL=2 (T-0763), in separate_tableau only. open_exact_: exact_structurals replaces the LP's entry of a
+  // column with an infinite bound where it is off by more than kOpenEntryErr of the exact one (open_entry), and
+  // open_changed_ says that it did in this row. keep_int_: the base row holds an integer column's tiny entry that the
+  // other rule leaves out, so evaluate takes the fractions from their safe side whatever MILP_CUT_FRAC_SAFE is.
+  static constexpr double kOpenEntryErr = 0x1p-20;
+  bool open_exact_ = false, open_changed_ = false, keep_int_ = false;
+  double open_entry(Index j) const;
   // MILP_TMIR_EXACT: the cut's own rounding (evaluate with a cut, in separate_tableau only). round_side_: the side's
   // terms; base_sum_: the terms separate_tableau moved to the base's side; chi_ / clo_ / cabs_ / csum_ / ccnt_ over
   // cnz_: per column of the cut, its terms' sum in the order of the cut's entries (high part), the sum's error (the
@@ -1015,7 +1025,11 @@ double MirSeparator::evaluate_cached(double delta, double beta) {
   return (act - rhs) / std::sqrt(norm);
 }
 
-double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
+// MILP_CUT_FRAC_SAFE (cut_frac.hpp): while the cut is built, floss adds up what the integer terms' coefficients as
+// computed can lie above the exact function's, times each term's range (z in [0, u - l]), and what the side lacks
+// (for a tableau row's cut round_cut has that in rho). Over its share of clean_cut's margin the cut is built again
+// (below) from mir_coef_below's coefficients and with the side's loss added.
+double MirSeparator::evaluate(double delta, double beta, Cut* cut, bool below) {
   const double bd = beta / delta;
   if (std::abs(bd) > 1e8) return -1.0;
   const double f0 = bd - std::floor(bd);
@@ -1052,11 +1066,30 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
     round_side_ = ExactSum{};
     round_side_.prod(delta, std::floor(bd));
   }
+  const bool safe = frac_safe_ || keep_int_;
+  const bool check = safe && !below;
+  const double sloss = safe && !tr ? mir_side_loss(beta, delta, std::floor(bd), f0) : 0.0;
+  double floss = sloss;
+  bool lost = false;  // a coefficient is off by more than its last bits
   for (const IntTerm& t : ints_) {
     const double a = t.comp ? -t.a : t.a;
     const double q = a / delta;
     const double fq = q - std::floor(q);
-    const double g = delta * (std::floor(q) + std::max(0.0, fq - f0) / (1.0 - f0));
+    double g = delta * (std::floor(q) + std::max(0.0, fq - f0) / (1.0 - f0));
+    if (below) {
+      g = mir_coef_below(a, delta, f0);
+    } else if (check) {
+      const double e = g - mir_coef_below(a, delta, f0);
+      if (e > 0.0) {
+        const bool more = e > kCutFracUlps * std::abs(g);
+        lost |= more;
+        if (is_finite(t.l) && is_finite(t.u)) {
+          floss += e * (t.u - t.l);
+        } else if (more) {
+          floss = kInf;
+        }
+      }
+    }
     if (g == 0.0) continue;
     act += g * (t.comp ? t.u - t.x : t.x - t.l);
     if (t.comp) {  // z = u - x
@@ -1109,16 +1142,32 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
   work_count_ += static_cast<long long>(cut->idx.size()) + static_cast<long long>(ints_.size() + cont_.size());
   // Norm of the merged x-space coefficients.
   for (size_t k = 0; k < cut->idx.size(); ++k) dense_[cut->idx[k]] += cut->val[k];
+  double largest = 0.0;  // MILP_CUT_FRAC_SAFE: of the columns clean_cut keeps
+  if (check && floss > 0.0) {
+    for (Index j : cut->idx) {
+      if (lower(j) != upper(j)) largest = std::max(largest, std::abs(dense_[j]));
+    }
+  }
   double norm = 0.0;
   for (Index j : cut->idx) norm += dense_[j] * dense_[j], dense_[j] = 0.0;
+  const bool again = check && norm > 1e-12 && floss > kCutFracShare * largest;
   double relax = 0.0;  // MILP_TMIR_EXACT: the side's move covering the cut's rounding
   if (tr) {
-    relax = norm <= 1e-12 ? 0.0 : round_cut(delta, f0, std::floor(bd), cut->rhs, cut);
+    relax = norm <= 1e-12 || again ? 0.0 : round_cut(delta, f0, std::floor(bd), cut->rhs, cut);
     for (Index k : cnz_) chi_[k] = 0.0, clo_[k] = 0.0, cabs_[k] = 0.0, csum_[k] = 0.0, ccnt_[k] = 0;
     cnz_.clear();
     if (std::isnan(relax)) return -1.0;
   }
   if (norm <= 1e-12) return -1.0;
+  if (again) {
+    if (frac_safe_) count_cut_frac(CutFracKind::Mir, lost);
+    const double eff = evaluate(delta, beta, cut, true);
+    return eff < 1e-4 ? eff : std::min(eff, cleaned_efficacy(*cut));  // best_cut's limit
+  }
+  if (below && sloss > 0.0) {
+    cut->rhs = std::nextafter(cut->rhs + sloss, kInf);
+    relax += sloss;
+  }
   if (row_tol_ > 0.0) {
     const double move = row_tol_ / (1.0 - f0);
     cut->rhs += move;
@@ -1126,6 +1175,19 @@ double MirSeparator::evaluate(double delta, double beta, Cut* cut) {
   }
   cut->tol = carry_ ? carry_tol_ / (1.0 - f0) : 0.0;
   return (act - rhs - relax) / std::sqrt(norm);
+}
+
+// The efficacy that a cut built again keeps once clean_cut has moved its tiny coefficients to their bounds (-1: refused,
+// the column has none), so that the aggregation goes on where such a cut is worth nothing.
+double MirSeparator::cleaned_efficacy(Cut c) const {
+  const MipProblem& p = ctx_->p;
+  if (!clean_cut(c, p.col_lb, p.col_ub, std::numeric_limits<Index>::max())) {
+    if (frac_safe_) count_cut_frac_refused(CutFracKind::Mir);
+    return -1.0;
+  }
+  double norm = 0.0;
+  for (double v : c.val) norm += v * v;
+  return norm > 0.0 ? (c.activity(ctx_->x) - c.rhs) / std::sqrt(norm) : -1.0;
 }
 
 void MirSeparator::round_coef(Index k, double v, double ev) {
@@ -2802,6 +2864,19 @@ void MirSeparator::aggregate_pairs(Index i0, double sign, std::vector<Cut>& out)
   }
 }
 
+// sum_i rho_i a_ij over column j alone (rho_i: the logicals' entries in tab_), error-free up to about 2^-100 of its
+// terms; 0 where that error hides the sign (on a column at 1e15 such an entry is worth 1e-15 of those terms).
+double MirSeparator::open_entry(Index j) const {
+  const SparseMatrix& A = ctx_->lp.scaled_col_matrix();
+  ExactSum s;
+  for (Index k = A.begin(j); k < A.end(j); ++k) {
+    const Index i = A.index[k];
+    if (const double r = tab_[n_ + i]; r != 0.0) s.prod(r, A.value[k] * ctx_->lp.row_unscale(i));
+  }
+  const double v = s.h + s.l;
+  return std::abs(v) <= s.err(v) ? 0.0 : v;
+}
+
 bool MirSeparator::exact_structurals(double amax) {
   const DualSimplex& lp = ctx_->lp;
   const SparseMatrix& R = lp.scaled_row_matrix();
@@ -2838,10 +2913,19 @@ bool MirSeparator::exact_structurals(double amax) {
     if (is_finite(upper(j))) w = std::max(w, std::abs(upper(j)));
     dev += std::abs(e) * w;
   }
-  const bool take = dev > 0.5e-10 * amax;
+  const bool take = tround_ && dev > 0.5e-10 * amax;
   for (Index j : tnz_) {
     if (j >= n_) break;
-    if (take) tab_[j] = thi_[j] + tlo_[j];
+    const double t = thi_[j] + tlo_[j], v0 = take ? t : tab_[j];
+    if (take) tab_[j] = t;
+    // MILP_TMIR_DROPVAL=2: dev has no bound for a column without one, so there an entry that is mostly error or tiny
+    // (its sign decides which bound relaxes it) is the exact one in any case.
+    if (open_exact_ && (t != 0.0 || v0 != 0.0) && (!is_finite(lower(j)) || !is_finite(upper(j))) &&
+        (std::abs(t) <= 1e-15 * amax || std::abs(t - v0) > kOpenEntryErr * std::abs(t))) {
+      const double v = open_entry(j);
+      open_changed_ |= v != v0;
+      tab_[j] = v;
+    }
     thi_[j] = 0.0, tlo_[j] = 0.0;
   }
   if (tmir_exact_debug())
@@ -2877,9 +2961,11 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
   // 0.06) and p5's coefficient, a residue of 2^-29 of the two logicals' 3.8e6 terms, times p5's 2.68e8 (round_cut).
   // Both taken only where they matter; elsewhere the cuts are those without the switch.
   const bool exact = tmir_exact_enabled();
+  const int dropval = tmir_dropval_mode();
   tround_ = exact;
+  open_exact_ = dropval == 2;
+  if (exact || open_exact_) thi_.assign(n_, 0.0), tlo_.assign(n_, 0.0);
   if (exact) {
-    thi_.assign(n_, 0.0), tlo_.assign(n_, 0.0);
     chi_.assign(n_, 0.0), clo_.assign(n_, 0.0), cabs_.assign(n_, 0.0), csum_.assign(n_, 0.0), ccnt_.assign(n_, 0);
     cnz_.clear();
   }
@@ -2893,13 +2979,18 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
     work_count_ += 4 * static_cast<long long>(tnz_.size());
     double amax = 0.0;
     for (Index j : tnz_) amax = std::max(amax, std::abs(tab_[j]));
-    if (exact && exact_structurals(amax)) {
+    open_changed_ = false;
+    if ((exact || open_exact_) && exact_structurals(amax)) {
       amax = 0.0;
       for (Index j : tnz_) amax = std::max(amax, std::abs(tab_[j]));
     }
     bool kf_row = false, kf_cut = false;  // MILP_TMIR_KEEPFREE decides in this row; a cut was made in it then
+    // MILP_TMIR_DROPVAL=2 changes this row (on a column, not only on logicals); a cut was made in it then
+    bool dv_row = open_changed_, dv_col = open_changed_, dv_cut = false;
     for (double sign : {1.0, -1.0}) {
       clear_agg();
+      keep_int_ = false;
+      bool kept = false;  // MILP_TMIR_DROPVAL=2: an entry stays that 1 leaves out
       if (exact) base_sum_ = ExactSum{};
       // The base is the identity sum_j t_j x_j = 0 (structurals and logicals) as sum agg_j x_j
       // <= b. A tiny entry is left out only with its bound: sum_rest <= -a x_j <= -a l_j (a > 0)
@@ -2920,9 +3011,17 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
       // of -6.6e-5 that the base inequality lost (OPTIMAL -3.82 against -6). MILP_TMIR_KEEPFREE (T-0517, the default
       // since T-0551; =0 restores the old drop): an entry of a column with both bounds infinite stays in the row,
       // whatever its size.
+      // The same holds for a column or a logical with a bound on the other side only: at its bound it passes that test
+      // too. T-0758's generator, case149 (tests/data/regression/t0763_case149.mps): a column in units of 2^-57 without
+      // an upper bound, an entry of -1.4e-17 left out, and the cut removes integer points by 6.4. MILP_TMIR_DROPVAL=2
+      // (T-0763): an entry without a finite relaxing bound stays in the row, whatever its size, so the cut's
+      // coefficients hold it and clean_cut decides. Two things belong to that. The LP's entry at this level is mostly
+      // its own rounding, often with the wrong sign: exact_structurals takes the exact one, and one that is exactly 0
+      // is left out with nothing lost. And an integer column's tiny negative entry has the fraction 1.0 in doubles,
+      // which loses the term again in the c-MIR function: such a row's cuts take the fractions from their safe side
+      // (keep_int_; cut_frac.hpp).
       double b = 0.0;
       static const bool old_drop = std::getenv("MILP_TMIR_DROP") != nullptr;
-      const bool dropval = tmir_dropval_enabled();
       const bool keepfree = tmir_keepfree_enabled();
       const double tiny = 1e-11 * std::max(1.0, amax);
       for (Index j : tnz_) {
@@ -2940,7 +3039,13 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
           if (std::abs(v) <= 1e-4 * tiny && (!dropval || std::abs(v) * std::max(1.0, std::abs(x[j])) <= 1e-9)) {
             const bool free_col = !is_finite(lower(j)) && !is_finite(upper(j));
             kf_row = kf_row || free_col;
-            if (!(keepfree && free_col)) continue;
+            if (dropval == 2) {
+              kept = dv_row = true;
+              dv_col = dv_col || j < n_;
+              keep_int_ = keep_int_ || is_int(j);
+            } else if (!(keepfree && free_col)) {
+              continue;
+            }
           }
         }
         mark_[j] = 1;
@@ -2949,21 +3054,26 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
       }
       const size_t made = out.size();
       Cut cut;
-      if (try_cut(b, &cut)) {
-        cut.origin = "tmir";
+      // With a kept entry the cut may have a coefficient that clean_cut can only refuse: not handed on then.
+      auto add_cut = [&](const char* origin) {
+        if (kept) {
+          Cut c = cut;
+          if (!clean_cut(c, p.col_lb, p.col_ub, std::numeric_limits<Index>::max())) return;
+        }
+        cut.origin = origin;
         out.push_back(std::move(cut));
-      }
-      if (knapsack_ && try_knapsack(&cut, b)) {
-        cut.origin = "tcover";
-        out.push_back(std::move(cut));
-      }
+      };
+      if (try_cut(b, &cut)) add_cut("tmir");
+      if (knapsack_ && try_knapsack(&cut, b)) add_cut("tcover");
       kf_cut = kf_cut || (kf_row && out.size() > made);
+      dv_cut = dv_cut || (dv_row && out.size() > made);
     }
     if (kf_row) count_tmir_keepfree(kf_cut);
+    if (dv_row) count_tmir_dropval(dv_col, dv_cut);
   }
   for (Index j : tnz_) tab_[j] = 0.0;
   tnz_.clear();
-  tround_ = false;
+  tround_ = open_exact_ = keep_int_ = false;
 }
 
 void MirSeparator::separate_mcf(std::vector<Cut>& out) {

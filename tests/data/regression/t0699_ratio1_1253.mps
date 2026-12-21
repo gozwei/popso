@@ -1,0 +1,50 @@
+* T-0699 (MILP_LP_RATIO_DEGEN): the private family "ratio" seed 1 #1253, without presolve. Optimum
+* 35.7499994635582 (exact); 35.99999946 was printed: X1 (cost -2^-32.4) has a step of 0 at the last basis.
+NAME t0699_ratio1_1253
+ROWS
+ N OBJ
+ E R0
+ L R1
+ L R2
+ G R3
+ L R4
+COLUMNS
+ X0 OBJ 0.0
+ X0 R1 20.0
+ X0 R2 -384.0
+ X0 R4 -0.5
+ X1 OBJ -1.7462298274040222e-10
+ X1 R3 -0.0009765625
+ X1 R4 0.01171875
+ X2 OBJ 0.0
+ X2 R1 -0.005859375
+ X2 R3 -16.0
+ X2 R4 131072.0
+ X3 OBJ -2.9103830456733704e-10
+ X3 R0 -24.0
+ X3 R1 0.0009765625
+ X4 OBJ 24.0
+ X4 R0 4.0
+ X4 R2 -0.0234375
+ X5 OBJ 0.0
+ X5 R2 -1280.0
+RHS
+ b R0 6.0
+ b R1 512.0
+ b R2 64.0
+ b R3 -3.0
+ b R4 128.0
+BOUNDS
+ LO b X0 0.0
+ PL b X0
+ LO b X1 -4096.0
+ PL b X1
+ MI b X2
+ PL b X2
+ LO b X3 0.0
+ PL b X3
+ LO b X4 -8.0
+ UP b X4 512.0
+ LO b X5 0.0
+ UP b X5 1024.0
+ENDATA

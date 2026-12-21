@@ -30,6 +30,12 @@
 //             1e-12..1e-10, half of them with a side a whole number less a fraction (2e-6..8e-2) that e f makes up
 //             for some y and not for others: conflict.cpp's drop of a tiny coefficient on a free column (doubtful
 //             D2) without moving the side.
+//   neartie   conflict's structure with f's equation over two or three y (alphas of 1e8 to 4e9, f's cost as large as
+//             the y's), and one y's cost moved so that a point comes to within 2e-6 to about 1e-6 relative of the best
+//             one. Solved at gap 0, not moved by scale(), and judged by the answer alone, to 1e-6: a node bound above
+//             its box's optimum by less than safe_objective's trust loses the better point (T-0773). It fails until the
+//             closing margin follows the gap for a continuous objective (T-0776). The fault lines are printed with a
+//             wrong answer and counted with a right one.
 //   intclose  A y - v >= -(V - Delta), Delta / A 1e-8..1e-4: a binary within the integrality tolerance buys the slack
 //             (T-0107's W1, integral_point_closes; T-0112).
 //   margin    choose one option of value base + delta_k (delta 1e-2..1e1) through v_k >= L_k y_k with costs 1e2..1e4:
@@ -94,7 +100,11 @@
 //     sub-MIP that loaded the point (or at the main search's next incumbent line). A "no child" line whose
 //     branching column has the optimum outside the node by more than 1e-6 is counted (its own test is relative: 100
 //     at 1e8).
-//     The slack: lines print 10 digits, so 1e-9 of the values plus 1e-6 plus 1e-13 of the objective's magnitude.
+//     The slack: lines print 10 digits, so 1e-9 of the values plus 1e-6 plus 1e-13 of the objective's magnitude. A
+//     child bound has 1e-6 max(1, |bound|) in place of the 1e-6 where the gap at it is wider than that (T-0777): the
+//     LP's safe_objective returns c^T x when the proven bound is within so much of it, by design, and such a bound
+//     cannot cost an answer more than the gap. At a narrower gap it can (T-0773): there the slack stays 1e-6, and the
+//     neartie family judges the answers. The two arms of a comparison have T-0777's commit both or neither.
 // A worse answer where the planted point misses the scaled model (a bound, a row, integrality; its rows summed with
 // compensation) by more than rounding is "generator" (T-0489, T-0517): the scaled model need not have the planted value,
 // so the answer is not judged. Rounding is 1e-9 + 1e-13 of the row's magnitude (|side| + sum |a_j x_j|; a bound's is the
@@ -168,6 +178,7 @@
 #include "milp/search/mip_problem.hpp"
 #include "milp/search/orbitope.hpp"
 #include "milp/search/symmetry.hpp"
+#include "milp/solver/col_unit.hpp"
 #include "milp/solver/obj_shift.hpp"
 #include "milp/solver/solver.hpp"
 #include "exact_optimum.hpp"
@@ -682,6 +693,125 @@ Spec conflict_model(Draw& d) {
     s.rows[static_cast<size_t>(r)].ub = std::round(wsum * u) - (tight ? part * e * F : 0.0);
   }
   s.guard_pref = ys;
+  return s;
+}
+
+// Moves the cost of one y so that a point comes a little above the best one: by more than a search at gap 0 may lose
+// (the arm's allowance) and, where the objective is large enough, by less than safe_objective's 1e-6 of it. The points
+// are the y's assignments with f from row 0; only models whose best point and tie hold every side exactly are tied.
+void make_near_tie(Spec& s, const std::vector<int>& ys, int f, Draw& d) {
+  struct Point {
+    std::vector<char> y;
+    double f = 0.0, z = 0.0;
+  };
+  const size_t ny = ys.size(), uf = static_cast<size_t>(f);
+  const auto at = [&](const Spec::Row& r, const std::vector<char>& y, double fv, double* fa) {
+    double a = 0.0;
+    for (const auto& [j, v] : r.terms) {
+      if (j == f) *fa = v, a += v * fv;
+      for (size_t k = 0; k < ny; ++k) a += ys[k] == j && y[k] ? v : 0.0;
+    }
+    return a;
+  };
+  const auto value = [&](Point& p) {
+    p.z = s.cols[uf].obj * p.f;
+    for (size_t k = 0; k < ny; ++k) p.z += p.y[k] ? s.cols[static_cast<size_t>(ys[k])].obj : 0.0;
+  };
+  std::vector<Point> pts;
+  for (unsigned mask = 0; mask < 1u << ny; ++mask) {
+    Point p;
+    for (size_t k = 0; k < ny; ++k) p.y.push_back(static_cast<char>(mask >> k & 1u));
+    double fa = 1.0;
+    const double rest = at(s.rows[0], p.y, 0.0, &fa);
+    p.f = (s.rows[0].ub - rest) / fa;
+    bool ok = true;
+    for (size_t i = 1; i < s.rows.size() && ok; ++i) ok = at(s.rows[i], p.y, p.f, &fa) <= s.rows[i].ub;
+    if (!ok) continue;
+    value(p);
+    pts.push_back(p);
+  }
+  const int pick = d.uni(1, 4);
+  const double u = d.unit();
+  const auto order = [&] {
+    std::sort(pts.begin(), pts.end(),
+              [](const Point& p, const Point& q) { return p.z < q.z || (p.z == q.z && p.y < q.y); });
+  };
+  order();
+  if (pts.size() <= static_cast<size_t>(pick)) return;
+  const Point a = pts[0], b = pts[static_cast<size_t>(pick)];
+  const double lo = 2e-6 + 4e-9 * std::abs(a.z), hi = std::max(2.0 * lo, 0.9e-6 * std::abs(a.z));
+  const double eps = lo + (hi - lo) * u * u;
+  for (size_t k = 0; k < ny; ++k) {
+    if (!b.y[k] || a.y[k]) continue;
+    double& cost = s.cols[static_cast<size_t>(ys[k])].obj;
+    const double old = cost;
+    cost -= b.z - a.z - eps;
+    for (Point& p : pts) value(p);
+    order();
+    // a is still the best, by lo at least (other points have this column too).
+    if (pts[0].y == a.y && pts[1].z - pts[0].z >= 0.99 * lo) {
+      // The guard goes to a y that the best point has and the tie has not: the tie is found first.
+      std::vector<int> first, rest;
+      for (size_t q = 0; q < ny; ++q) (a.y[q] && !b.y[q] ? first : rest).push_back(ys[q]);
+      first.insert(first.end(), rest.begin(), rest.end());
+      s.guard_pref = first;
+      return;
+    }
+    cost = old;
+    for (Point& p : pts) value(p);
+    order();
+  }
+}
+
+// The conflict family's structure with two best points closer than safe_objective's trust (T-0773, T-0777). The sizes
+// are those of T-0773's wrong models. Whole numbers in the equation and powers of two as scales: the planted point
+// holds the model exactly, so the exact optimum decides every wrong answer.
+Spec neartie_model(Draw& d) {
+  Spec s;
+  const int ny = d.uni(3, 6);
+  const double size = Draw::pow10(d.uni(0, 2));  // the trust is relative to the objective
+  std::vector<int> ys;
+  for (int k = 0; k < ny; ++k) {
+    const int c = d.uni(1, 9);
+    ys.push_back(s.col("y" + std::to_string(k), -size * c, 0.0, 1.0, VarType::Binary, kCore));
+  }
+  // f = (g + sum alpha_k y_k) / unit over two or three y's: one alpha of 1.2e9 to 4e9, the others of 1e8 to 4e8. f's
+  // cost makes the large one's y dearer by 0.5 to 4 times the largest cost of a y (or cheaper, in one case of four).
+  const double unit = std::ldexp(1.0, -d.uni(0, 4));
+  const double large = std::round(1.2e9 + 2.8e9 * d.unit());
+  const double by = (0.5 + 3.5 * d.unit()) * 9.0 * size;
+  const double fs = d.sign(4);
+  const double as = d.sign(2);
+  const int f = s.col("f", by * fs * as * unit / large, -kInf, kInf, VarType::Continuous, kFree);
+  const double gm = std::round(d.mag(0, 5));
+  const double gs = d.sign(2);
+  const int def = s.row("def", gm * gs, gm * gs);
+  s.coef(def, f, unit);
+  const int in = d.uni(2, 3), first = d.uni(0, ny - 1);
+  for (int k = 0; k < in; ++k) {
+    const double small = std::round(1e8 + 3e8 * d.unit());
+    s.coef(def, ys[static_cast<size_t>((first + k) % ny)], -as * (k == 0 ? large : small));
+  }
+  const int nk = d.uni(1, 3);
+  for (int i = 0; i < nk; ++i) {
+    const double rs = std::ldexp(1.0, d.uni(0, 20));
+    const int r = s.row("kn" + std::to_string(i), -kInf, 0.0);
+    double wsum = 0.0;
+    for (int k = 0; k < ny; ++k) {
+      const int w = d.uni(1, 20);
+      s.coef(r, ys[static_cast<size_t>(k)], w * rs);
+      wsum += w;
+    }
+    const double e = d.mag(-12, -11);
+    const double es = d.sign(2);
+    const int with_f = d.uni(0, 1);
+    if (with_f) s.coef(r, f, e * es * unit * rs);
+    const double u = 0.3 + 0.4 * d.unit();
+    const double part = 0.2 + 0.6 * d.unit();
+    s.rows[static_cast<size_t>(r)].ub = (std::round(wsum * u) + part) * rs;
+  }
+  s.guard_pref = ys;
+  make_near_tie(s, ys, f, d);
   return s;
 }
 
@@ -1372,6 +1502,7 @@ struct Lines {
   int root_redo = 0;    // root "closures" followed by more of the tree: the root was solved again, not closed
   int symmetric = 0;    // branchings whose children drop the point by orbital fixing (out of this fuzz's scope)
   int cut_within_gap = 0;  // cuts violated by the point with the incumbent within the gap (also in within_gap)
+  int trusted_bounds = 0;  // child bounds above the optimum by more than the strict slack, inside the LP's trust
   std::vector<std::string> fault_lines;
   std::string all;  // every DEBUG-SOL line
 };
@@ -1410,6 +1541,9 @@ bool no_child_inside(const char* p) {
 // and cuts: they are made on bounds that the root's reduced-cost fixing may have tightened, without a line) is a
 // fault in the main search when there is no incumbent yet or the incumbent is worse than the optimum by more
 // than the gap: a pruning the gap allows cannot change the answer (such cuts are counted apart, as a lead: a cut
+// made after the optimum's value was found is judged by nothing else). A child bound is c^T x where safe_objective
+// trusts it, up to 1e-6 max(1, |c^T x|) above what the LP proves: where the gap is wider than that, a line inside
+// it is counted and is no fault (T-0777; conflict 5170002 #8957, right at every gap).
 // made after the optimum's value was found is judged by nothing else). In a sub-MIP (its objective may be a
 // proximity one) such lines are counted only. A sub-MIP's lines run from its "loaded" line to its summary ("...
 // integers fixed, the optimum (...) is inside (...)"), which the thread that ran it prints on stderr when it ends
@@ -1536,7 +1670,14 @@ Lines read_lines(const std::string& out, double zint, double offset, double mag,
     } else if (std::strstr(p, "child bound ")) {
       k = kChildBound;
       const double b = after(p, "child bound "), o = after(p, "> optimum ");
-      fault = !(b - o <= slack0 + 1e-9 * std::max(std::abs(b), std::abs(o)));
+      // What safe_objective trusts the LP objective by (T-0773), where the gap at the bound is wider: there it cannot
+      // cost the answer more than the gap. A narrower gap (--gap 0, or an offset that cancels most of the bound) has
+      // the strict slack.
+      const double trust = 1e-6 * std::max(1.0, std::abs(b));
+      const double wide = gap(b) > trust ? trust - 1e-6 : 0.0;
+      const double over = b - o, strict = slack0 + 1e-9 * std::max(std::abs(b), std::abs(o));
+      fault = !(over <= strict + wide);
+      if (!fault && !(over <= strict)) ++L.trusted_bounds;
     } else if (std::strstr(p, " branches on ")) {
       k = kBranches;
       if (std::strstr(p, ", orbit 1")) {
@@ -1604,8 +1745,18 @@ bool search_default_mode() {
 // and passed on the Mac. One binary's verdicts must not vary like that, or a change cannot be compared with main
 // case by case (tools/fuzz_compare.py). The helper's budgets before the root's first sync are cut in
 // run_search_fuzz.
-SolverParams search_params() {
+//
+// A family's arm: its gap, and what its answers are judged by.
+struct Arm {
+  double gap = 1e-4;        // the solves' relative gap
+  double allowance = 0.0;   // what an answer may be worse by beside the gap
+  bool by_answer = false;   // the fault lines are counted and no failure
+  bool moved = true;        // the models go through scale()
+};
+
+SolverParams search_params(const Arm& arm = {}) {
   SolverParams p;
+  p.mip_rel_gap = arm.gap;
   p.verbosity = 0;
   p.threads = 1;
   p.presolve = false;
@@ -1627,23 +1778,33 @@ double internal_objective(const Model& m, const std::vector<double>& x) {
 }
 
 int shifted_cases = 0;  // solves whose columns MILP_OBJ_SHIFT moved (solve_with_point)
+int scaled_unit_cases = 0;  // and whose columns MILP_COL_UNIT scaled
 
 // Solves m with x as the debug point (see the file's comment). what: the solve's name in the case's lines.
-Outcome solve_with_point(const Model& m, std::vector<double> x, double zint, double mag, const char* what) {
+Outcome solve_with_point(const Model& m, std::vector<double> x, double zint, double mag, const char* what,
+                         const Arm& arm = {}) {
   Outcome o;
-  // The point and the printed values are the searched problem's, whose columns MILP_OBJ_SHIFT moves.
+  // The point and the printed values are the searched problem's, whose columns MILP_OBJ_SHIFT moves and MILP_COL_UNIT
+  // then scales (the objective of a point is the same before and after the scaling).
   double offset = m.obj_offset;
-  if (MipProblem p; objective_shift_enabled() && MipProblem::from_model(m, &p)) {
-    if (const ObjectiveShift shift = shift_objective(p, Logger(0)); shift.active()) {
+  const bool may_shift = objective_shift_enabled(), may_scale = column_units_enabled();
+  if (MipProblem p; (may_shift || may_scale) && MipProblem::from_model(m, &p)) {
+    if (const ObjectiveShift shift = may_shift ? shift_objective(p, Logger(0)) : ObjectiveShift{}; shift.active()) {
       shift.to_shifted(x);
       offset = p.offset;
       zint = internal_objective(m, x);
       ++shifted_cases;
     }
+    const int mode = column_units_mode();
+    if (const ColumnUnits units = may_scale ? scale_tiny_columns(p, {}, Logger(0), mode) : ColumnUnits{};
+        units.active()) {
+      units.to_scaled(x, p);
+      ++scaled_unit_cases;
+    }
   }
   const std::string file = temp_point_file();
   const bool written = write_point(file, x);
-  const SolverParams prm = search_params();
+  const SolverParams prm = search_params(arm);
   std::string out;
   {
     milp_test::ScopedEnv env("MILP_DEBUG_SOL", written ? file.c_str() : nullptr);
@@ -1663,6 +1824,8 @@ struct Tally {
   int infeasible_plant = 0;  // an answer worse than a planted point that the scaled model does not have (T-0489)
   int tolerance_only = 0;  // an answer worse than the planted point, no worse than the exact optimum (T-0650)
   long sub_gated = 0, within_gap = 0, imprecise = 0, lp_above = 0, integral_lp = 0, root_redo = 0, symmetric = 0, cut_within_gap = 0;
+  long trusted_bounds = 0;
+  int lines_only = 0;  // right answers with fault lines in an arm judged by the answer
   int kind_cases[kKinds] = {}, kind_failed[kKinds] = {};
   int lines[kLineKinds] = {}, line_faults[kLineKinds] = {};
 };
@@ -1763,15 +1926,15 @@ struct Reference {
 // exact better point), 4 the generator's point is not feasible in m (the answer is not judged), 5 tolerance-only (no
 // worse than the exact optimum of m: only a tolerance admits the better planted point), -1 skipped.
 int judge_answer(const Model& m, const std::vector<double>& xp, double z, double mag, const SolveResult& r,
-                 Reference* reference = nullptr) {
+                 Reference* reference = nullptr, const Arm& arm = {}) {
   if (limit_status(r.status)) return -1;
-  const SolverParams prm = search_params();
+  const SolverParams prm = search_params(arm);
   if (r.status != Status::Optimal) {
     return m.violation(xp).max() <= 1e-6 ? 1 : 2;
   }
   const double worse = r.objective - z;
   const double allowed = std::max(prm.mip_rel_gap * std::max(std::abs(r.objective), 1e-10), prm.mip_abs_gap) +
-                         1e-13 * mag + 1e-9 + 1e-9 * std::abs(z);
+                         1e-13 * mag + 1e-9 + 1e-9 * std::abs(z) + arm.allowance;
   if (worse > allowed) {
     if (point_miss(m, xp).beyond()) return 4;
     const Reference ref{true, exact_optimum(m), allowed};
@@ -1795,18 +1958,18 @@ void dump_case(const Scaled& s, const char* name, int it) {
 }
 
 // One case: solve, judge, tally.
-void run_case(const Scaled& s, const char* name, unsigned seed, int it, bool only, Tally& t) {
+void run_case(const Scaled& s, const char* name, unsigned seed, int it, bool only, Tally& t, const Arm& arm) {
   const milp_test::FuzzCase limits(std::string("search ") + name, std::to_string(seed), it);
   // Flushed, so a unit stopped by its limit ends on the running case (T-0193).
   std::printf("  search %s case %d start\n", name, it);
   std::fflush(stdout);
   const double zint = internal_objective(s.m, s.x);
   const double mag = objective_magnitude(s.m, s.x);
-  const Outcome o = solve_with_point(s.m, s.x, zint, mag, "the search");
+  const Outcome o = solve_with_point(s.m, s.x, zint, mag, "the search", arm);
   milp_test::FuzzCase::note(o.res, "the search");
   if (only) std::fprintf(stderr, "%s", o.lines.all.c_str());
   Reference reference;
-  int verdict = judge_answer(s.m, s.x, s.obj, mag, o.res, &reference);
+  int verdict = judge_answer(s.m, s.x, s.obj, mag, o.res, &reference, arm);
   // The unscaled model and its point, solved when needed. An exact better point of the scaled model is the
   // generator's error only if the unscaled model has one too: at a shift's magnitude, 1e-13 of a row's terms can be
   // more than the 1e-9 the planting allowed (a row off by 2e-9 is exact at 1e8).
@@ -1815,13 +1978,14 @@ void run_case(const Scaled& s, const char* name, unsigned seed, int it, bool onl
   auto unscaled = [&]() -> const Outcome& {
     if (!u_solved) {
       u = solve_with_point(s.ref, s.xref, internal_objective(s.ref, s.xref), objective_magnitude(s.ref, s.xref),
-                           "unscaled");
+                           "unscaled", arm);
       u_solved = true;
       milp_test::FuzzCase::note(u.res, "unscaled");
     }
     return u;
   };
-  if (verdict == 3 && judge_answer(s.ref, s.xref, s.obj, objective_magnitude(s.ref, s.xref), unscaled().res) != 3) {
+  if (verdict == 3 && judge_answer(s.ref, s.xref, s.obj, objective_magnitude(s.ref, s.xref), unscaled().res, nullptr,
+                                   arm) != 3) {
     verdict = 2;
   }
   if (verdict < 0) {  // named, for tools/fuzz_compare.py: a case that an arm got right and the other skipped (T-0464)
@@ -1845,10 +2009,13 @@ void run_case(const Scaled& s, const char* name, unsigned seed, int it, bool onl
     t.sub_gated += o.lines.sub_gated, t.within_gap += o.lines.within_gap;
     t.imprecise += o.lines.imprecise, t.lp_above += o.lines.lp_above, t.integral_lp += o.lines.integral_lp;
     t.root_redo += o.lines.root_redo, t.symmetric += o.lines.symmetric, t.cut_within_gap += o.lines.cut_within_gap;
+    t.trusted_bounds += o.lines.trusted_bounds;
   }
   t.tolerance += verdict == 2;
   // (Verdicts 4 and 5: a point that misses the model by less than 1e-6 was loaded, but the model does not have it.)
-  const bool failed = verdict == 1 || verdict == 3 || (verdict != 4 && verdict != 5 && line_faults > 0);
+  const bool by_lines = verdict != 4 && verdict != 5 && line_faults > 0;
+  const bool failed = verdict == 1 || verdict == 3 || (by_lines && !arm.by_answer);
+  t.lines_only += by_lines && !failed;
   for (int k = 0; k < kKinds; ++k) {
     if (!(s.kinds & (1u << k))) continue;
     ++t.kind_cases[k];
@@ -1948,7 +2115,7 @@ void count_symmetry(const Model& m, SymmetryTally& st) {
 }
 
 template <class Gen>
-void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
+void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen, const Arm& arm = {}) {
   const int iters = fuzz_iterations(def_iters);
   if (iters <= 0) {
     std::printf("  search %s: in the long fuzz only (MILP_FUZZ_ITERS=<n>)\n", name);
@@ -1982,7 +2149,7 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
   struct {
     int any = 0, root = 0, closure = 0, node = 0, probe = 0, pruned = 0;
   } ofix;
-  const int shifted_before = shifted_cases;
+  const int shifted_before = shifted_cases, scaled_unit_before = scaled_unit_cases;
   const SbAbsCounts sb0 = sb_abs_counts();
   for (int it = 0; it < iters; ++it) {
     Spec spec = gen(d);
@@ -1999,12 +2166,13 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
     s.ref = spec.model();
     s.col_lead = spec.col_lead;
     s.row_lead = spec.row_lead;
-    scale(s, d);
+    if (arm.moved) scale(s, d);
+    else s.m = s.ref, s.x = s.xref;
     if (only >= 0 && it != only) continue;
     t.guarded += spec.cols.size() > before;
     count_symmetry(s.m, sym);
     const OrbitalFixingCounts o0 = orbital_fixing_counts();
-    run_case(s, name, s0, it, only >= 0, t);
+    run_case(s, name, s0, it, only >= 0, t, arm);
     const OrbitalFixingCounts o1 = orbital_fixing_counts();
     ofix.root += o1.root > o0.root;
     ofix.closure += o1.closure > o0.closure;
@@ -2036,6 +2204,10 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
     std::printf("  search %s objective shift (MILP_OBJ_SHIFT): %d solves with columns shifted\n", name,
                 shifted_cases - shifted_before);
   }
+  if (column_units_enabled()) {
+    std::printf("  search %s tiny columns (MILP_COL_UNIT): %d solves with columns scaled\n", name,
+                scaled_unit_cases - scaled_unit_before);
+  }
   std::printf("  search %s orbital fixing (MILP_ORB_FIX): %d cases with fixings: %d at the root (%d closing the global "
               "bounds), %d at nodes, %d in probes; %d with nodes pruned by an orbit with a 0 and a 1\n",
               name, ofix.any, ofix.root, ofix.closure, ofix.node, ofix.probe, ofix.pruned);
@@ -2049,9 +2221,14 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
               "outside the node by more than 1e-6 (no child), %ld closures by the node's integral LP point, %ld "
               "root closures that were a second root pass, %ld branchings with orbital fixing; %ld cuts violated "
               "with the incumbent within the gap (counted in that above); %ld "
-              "closures had an LP value above the optimum's\n",
+              "closures had an LP value above the optimum's; %ld child bounds above the optimum inside the LP's own "
+              "1e-6 relative\n",
               name, t.sub_gated, t.within_gap, t.imprecise, t.integral_lp, t.root_redo, t.symmetric, t.cut_within_gap,
-              t.lp_above);
+              t.lp_above, t.trusted_bounds);
+  if (arm.by_answer) {
+    std::printf("  search %s judged by the answer (gap %g, allowance %g): %d right answers with fault lines\n", name,
+                arm.gap, arm.allowance, t.lines_only);
+  }
   std::printf("  search %s cases (failed):", name);
   for (int k = 0; k < kKinds; ++k) std::printf("%s %s %d (%d)", k ? "," : "", kKindNames[k], t.kind_cases[k], t.kind_failed[k]);
   std::printf("\n  search %s lines (faults):", name);
@@ -2066,7 +2243,9 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen) {
 }
 
 // The oracle on captured output (T-0213; the lines as the solver prints them, offset 0).
-Lines oracle(const std::string& out, double zint) { return read_lines(out, zint, 0.0, std::abs(zint), search_params()); }
+Lines oracle(const std::string& out, double zint, double offset = 0.0, const Arm& arm = {}) {
+  return read_lines(out, zint, offset, std::abs(zint), search_params(arm));
+}
 
 }  // namespace
 
@@ -2322,6 +2501,57 @@ TEST(search_fuzz_oracle_root_solved_again_is_not_a_closure) {
   CHECK_EQ(later.root_redo, 1);
 }
 
+// A child bound is judged by safe_objective's own trust, 1e-6 max(1, |bound|), where the gap is wider than it (T-0777).
+TEST(search_fuzz_oracle_child_bound_within_the_lp_trust) {
+  const std::string load = "DEBUG-SOL: loaded 20 values\n";
+  const auto line = [&](double bound, double zint) {
+    char b[160];
+    std::snprintf(b, sizeof b, "DEBUG-SOL: node 2 down child bound %.12g > optimum %.12g (sb 0)\n", bound, zint);
+    return load + b;
+  };
+  const auto faults = [&](double bound, double zint, double offset = 0.0, const Arm& arm = {}) {
+    const Lines l = oracle(line(bound, zint), zint, offset, arm);
+    CHECK_EQ(l.count[kChildBound], 1);
+    return l.faults[kChildBound];
+  };
+  // conflict 5170002 #8957, and 7680002 #7400 with MILP_COL_UNIT=1: 1.09e-6 and 5.44e-6 above, right at every gap.
+  CHECK_EQ(faults(-16.421060577, -16.4210616685, 0.00043134246), 0);
+  CHECK_EQ(faults(-26.4193827532, -26.4193881956), 0);
+  CHECK_EQ(oracle(line(-26.4193827532, -26.4193881956), -26.4193881956).trusted_bounds, 1);
+  // A bound 2e-6 relative too high is a fault, at every size; below 1 the trust is absolute.
+  for (const double z : {-1e6, -26.4193881956, -1.0, 1.0, 26.4193881956, 3e4}) {
+    CHECK_EQ(faults(z + 2e-6 * std::abs(z), z), 1);
+    CHECK_EQ(faults(z + 0.9e-6 * std::abs(z), z), 0);
+  }
+  CHECK_EQ(faults(0.01 + 0.9e-6, 0.01), 0);
+  CHECK_EQ(faults(0.01 + 2e-6, 0.01), 1);
+  // A gap narrower than the trust: the strict slack. At gap 0, and where the offset cancels the objective.
+  const Arm tight{0.0, 0.0, false, true}, narrow{1e-7, 0.0, false, true};
+  CHECK_EQ(faults(-26.4193827532, -26.4193881956, 0.0, tight), 1);
+  CHECK_EQ(faults(-26.4193827532, -26.4193881956, 0.0, narrow), 1);
+  CHECK_EQ(faults(-26.4193881956 + 0.9e-6, -26.4193881956, 0.0, tight), 0);
+  CHECK_EQ(faults(-26.4193827532, -26.4193881956, 26.5), 1);
+}
+
+// The neartie arm's allowance: what a search at gap 0 may lose and what it may not.
+TEST(search_fuzz_judge_near_tie_at_gap_0) {
+  ModelBuilder b;
+  const Index y = b.add_col("y", -20.000003, 0.0, 1.0, VarType::Binary);
+  const Index z = b.add_col("z", -20.0, 0.0, 1.0, VarType::Binary);
+  const Index r0 = b.add_row("r0", -kInf, 1.0);
+  b.add_coef(r0, y, 1.0);
+  b.add_coef(r0, z, 1.0);
+  const Model m = b.build();
+  const Arm arm{0.0, 1e-6, true, false};
+  SolveResult r;
+  r.status = Status::Optimal;
+  r.objective = -20.0;
+  CHECK(judge_answer(m, {1.0, 0.0}, -20.000003, 20.0, r, nullptr, arm) == 1);
+  CHECK(judge_answer(m, {1.0, 0.0}, -20.000003, 20.0, r) == 0);  // the other families' gap allows it
+  r.objective = -20.0000025;
+  CHECK(judge_answer(m, {1.0, 0.0}, -20.000003, 20.0, r, nullptr, arm) == 0);
+}
+
 // The capture takes stderr too, in the order the lines were written (T-0158: the sub-MIPs' summaries are on stderr).
 TEST(search_fuzz_capture_takes_stderr_in_order) {
   std::string s;
@@ -2390,6 +2620,11 @@ TEST(search_random_scaled_aggcover_models) { run_search_fuzz("aggcover", 1100002
 TEST(search_random_scaled_zerohalf_models) { run_search_fuzz("zerohalf", 1100003u, 0, zerohalf_model); }
 TEST(search_random_scaled_implied_models) { run_search_fuzz("implied", 1100004u, 0, implied_model); }
 TEST(search_random_scaled_conflict_models) { run_search_fuzz("conflict", 1100005u, 0, conflict_model); }
+// Near ties at gap 0, judged by the answer: wrong answers on main until the closing margin follows the gap for a
+// continuous objective too (T-0773, T-0776).
+TEST(search_random_scaled_neartie_models) {
+  run_search_fuzz("neartie", 1100012u, 0, neartie_model, Arm{0.0, 1e-6, true, false});
+}
 TEST(search_random_scaled_intclose_models) { run_search_fuzz("intclose", 1100006u, 0, intclose_model); }
 TEST(search_random_scaled_margin_models) { run_search_fuzz("margin", 1100007u, 0, margin_model); }
 TEST(search_random_scaled_symmetric_models) { run_search_fuzz("symmetric", 1100008u, 0, symmetric_model); }

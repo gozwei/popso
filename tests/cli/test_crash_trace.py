@@ -110,4 +110,5 @@ if __name__ == "__main__":
     MODEL = os.path.join(SOURCE, "benchmarks", "instances", "cflp_small_1.mps")
     sys.path.insert(0, os.path.join(SOURCE, "benchmarks"))
     from lib import crash_trace  # noqa: E402
-    unittest.main(argv=sys.argv[:1])
+    import gate_order
+    unittest.main(argv=sys.argv[:1], **gate_order.options())

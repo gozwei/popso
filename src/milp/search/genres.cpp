@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "milp/cuts/cut.hpp"
+#include "milp/cuts/cut_frac.hpp"
 
 namespace milp {
 
@@ -365,19 +366,49 @@ bool Resolver::reduce(const Lin& r, Index j, bool up, Lin& out) {
   const double f0 = q - std::floor(q);
   const bool round = f0 > 1e-6 && f0 < 1.0 - 1e-6 && std::abs(q) < 1e9;
   if (round) ++info_.mir;
-  double orhs = round ? delta * std::floor(q) : beta;
-  for (const Term& t : terms) {
-    double c = t.a;
-    if (round) {
-      const double u = t.a / delta;
-      const double fu = u - std::floor(u);
-      c = delta * (std::floor(u) + std::max(0.0, fu - f0) / (1.0 - f0));
+  // MILP_CUT_FRAC_SAFE (cut_frac.hpp), as a c-MIR cut's: loss, what the coefficients as computed can lie above the
+  // exact function's times the columns' global ranges, and what the side lacks. Over its share the constraint is built
+  // again from the coefficients on the safe side.
+  const bool safe = round && cut_frac_safe_enabled();
+  const double sloss = safe ? mir_side_loss(beta, delta, std::floor(q), f0) : 0.0;
+  double orhs = 0.0;
+  for (bool below = false;; below = true) {
+    orhs = round ? delta * std::floor(q) : beta;
+    double loss = sloss, largest = 0.0;
+    bool lost = false;
+    for (const Term& t : terms) {
+      double c = t.a;
+      if (round) {
+        const double u = t.a / delta;
+        const double fu = u - std::floor(u);
+        c = delta * (std::floor(u) + std::max(0.0, fu - f0) / (1.0 - f0));
+      }
+      if (below) {
+        c = mir_coef_below(t.a, delta, f0);
+      } else if (safe) {
+        const double e = c - mir_coef_below(t.a, delta, f0);
+        if (e > 0.0) {
+          const double range = global(t.k, true) - global(t.k, false);
+          const bool more = e > kCutFracUlps * std::abs(c);
+          lost |= more;
+          if (is_finite(range)) {
+            loss += e * range;
+          } else if (more) {
+            loss = kInf;
+          }
+        }
+        largest = std::max(largest, std::abs(c));
+      }
+      if (c == 0.0) continue;
+      // Back to x: z = x - b gives c x <= .. + c b; z = b - x gives -c x <= .. - c b.
+      out.idx.push_back(t.k);
+      out.val.push_back(t.upper ? -c : c);
+      orhs += t.upper ? -c * t.b : c * t.b;
     }
-    if (c == 0.0) continue;
-    // Back to x: z = x - b gives c x <= .. + c b; z = b - x gives -c x <= .. - c b.
-    out.idx.push_back(t.k);
-    out.val.push_back(t.upper ? -c : c);
-    orhs += t.upper ? -c * t.b : c * t.b;
+    if (below) orhs = std::nextafter(orhs + sloss, kInf);
+    if (below || !safe || loss <= kCutFracShare * largest) break;
+    count_cut_frac(CutFracKind::Conflict, lost);
+    out.clear();
   }
   out.rhs = orhs;
   return std::isfinite(orhs);

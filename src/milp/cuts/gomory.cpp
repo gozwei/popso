@@ -49,8 +49,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 #include "milp/cuts/cut.hpp"
+#include "milp/cuts/cut_frac.hpp"
 
 namespace milp {
 
@@ -319,6 +321,7 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   const Index m0 = ctx.num_problem_rows;
   // MILP_GMI_ROUND (derivation at the second pass).
   const bool gmi_round = gmi_round_on(), round_debug = gmi_round && gmi_round_debug();
+  const bool frac_safe = cut_frac_safe_enabled();
   // MILP_GMI_REAGG (derivation at the top).
   const int reagg = gmi_reagg_mode();
   const bool reagg_debug = reagg != 0 && gmi_reagg_debug();
@@ -427,8 +430,9 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
       tally(1, changed, given_up, lp.tableau_row_work(), extra);
       recomputed = true;
     }
+    bool frac_again = false;  // MILP_CUT_FRAC_SAFE: the cut is built again, its coefficients on the safe side
     // The cut of the row as read (MILP_GMI_REAGG=1: recomputed); MILP_GMI_REAGG=3 comes back here with the recomputed
-    // row when the row as read was not accurate enough for its cut (below).
+    // row when the row as read was not accurate enough for its cut (below), MILP_CUT_FRAC_SAFE for the second build.
   build:
     const bool round = gmi_round || recomputed;  // MILP_GMI_ROUND's E (always for a recomputed row: E_row joins it)
     // First pass: beta and validity of the row (positions outside anz_ are zero).
@@ -484,7 +488,8 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
       if (track) beta_mag += std::abs(a * b);
       if (ok) beta_lo(j, b);
     }
-    if (reagg != 3 || !recomputed) {  // the row as read (MILP_GMI_REAGG=3's second build leaves the count as it was)
+    // The row as read, once (the second builds of MILP_GMI_REAGG=3 and MILP_CUT_FRAC_SAFE leave the count as it was).
+    if ((reagg != 3 || !recomputed) && !frac_again) {
       dense_run = !ok && nstruct > max_struct ? dense_run + 1 : 0;
       dense_rows += !ok && nstruct > max_struct;
     }
@@ -551,6 +556,21 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
         coef_lo_[j] += ev + es, coef_abs_[j] += std::abs(ev) + std::abs(es), ++cm;
       }
     };
+    // MILP_CUT_FRAC_SAFE (cut_frac.hpp): what the cut can lose because g_j lie below the exact function's, by the LP's
+    // ranges and with an integer logical's range also bounded by its row's activity over the LP's bounds. The smaller
+    // total counts: a term that the second charges by its range and the first by its share is in a sum there, not in a
+    // maximum, so many of them can make the second the larger one.
+    GmiLoss frac_lp, frac_act;
+    bool frac_lost = false;
+    // The range of y_j for the logical of row i. Read only where the LP's range leaves a charge that is not negligible
+    // (below), and no more entries than the substitution of the same logical.
+    auto logical_range = [&](Index i, double l, double u, bool at_upper) {
+      LogicalReach reach(at_upper ? u : l, at_upper);
+      const double us = lp.row_unscale(i);
+      for (Index k = R.begin(i); k < R.end(i); ++k)
+        reach.add(-R.value[k] * us, lp.var_lower(R.index[k]), lp.var_upper(R.index[k]));
+      return std::min(u - l, reach.value());
+    };
     for (Index j : anz_) {
       const VarStatus st = status_of(j);
       if (st == VarStatus::Basic) continue;
@@ -573,6 +593,22 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
       if (integer) {
         const double fj = a - std::floor(a);
         g = fj <= f0 ? fj / f0 : (1.0 - fj) / (1.0 - f0);
+        if (frac_safe) {
+          const double exact = gmi_coef(a, f0);
+          if (frac_again) g = exact;
+          if (exact > g * (1.0 + 0x1p-50)) {
+            const double e = exact - g, share = e / exact, range = u - l;
+            frac_lost |= share > kCutFracUlps;
+            frac_lp.add(e, range, share);
+            frac_act.add(e, j >= n && e * range > kCutFracUlps ? logical_range(j - n, l, u, at_upper) : range, share);
+          }
+          // The side of an integer logical, taken as the integer within 1e-9 of it.
+          const double d = std::abs(bound - std::round(bound));
+          if (d > 0.0) {
+            const double moved = d * (std::abs(a) / std::min(f0, 1.0 - f0) + g);
+            frac_lp.add(moved), frac_act.add(moved);
+          }
+        }
       } else {
         g = a > 0 ? a / f0 : -a / (1.0 - f0);
       }
@@ -601,6 +637,27 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
           const double aik = R.value[k] * us, v = -gx * aik;
           add(R.index[k], v, round ? std::fma(-gx, aik, -v) : 0.0);
         }
+      }
+    }
+    double frac_relax = 0.0;  // MILP_CUT_FRAC_SAFE: the side's move, taken last
+    if (frac_safe) {
+      double largest = 0.0;
+      for (Index k : nz)
+        if (p.col_lb[k] != p.col_ub[k]) largest = std::max(largest, std::abs(coef_[k]));
+      const double loss = std::min(frac_lp.total(), frac_act.total());
+      if (!(loss <= kCutFracShare * largest)) {
+        if (!frac_again) {
+          count_cut_frac(CutFracKind::Gomory, frac_lost);
+          for (Index k : nz) {
+            coef_[k] = 0.0, mark_[k] = 0;
+            if (round) coef_lo_[k] = 0.0, coef_abs_[k] = 0.0;
+            if (reagg) gy_[k] = 0.0;
+          }
+          nz.clear();
+          frac_again = true;
+          goto build;
+        }
+        frac_relax = loss;
       }
     }
     const double rhs_sum = rhs;  // MILP_GMI_ROUND: before MILP_CUT_ROWTOL's relaxation
@@ -688,6 +745,7 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
         if (coef_[k] != 0.0 && p.col_lb[k] != p.col_ub[k]) maxabs = std::max(maxabs, std::abs(coef_[k]));
       T0 = 0.5e-10 * maxabs;
     }
+    if (frac_relax > 0.0) rhs = std::nextafter(rhs - frac_relax, -kInf);
     // MILP_GMI_REAGG=3: does the cut of the row as read stay (derivation at the top)?
     bool keep = true;
     if (reagg == 3 && !recomputed && !drop) {
@@ -726,7 +784,15 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
       work_ += extra;
       tally(0, 1, install(lp), 0, 0);
       recomputed = true;
+      frac_again = false;
       goto build;
+    }
+    if (frac_again) {
+      Cut cleaned = c;
+      if (!clean_cut(cleaned, p.col_lb, p.col_ub, std::numeric_limits<Index>::max())) {
+        count_cut_frac_refused(CutFracKind::Gomory);
+        continue;
+      }
     }
     out.push_back(std::move(c));
   }

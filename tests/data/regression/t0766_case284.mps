@@ -1,0 +1,39 @@
+* T-0766 (MILP_LP_COL_SCALE=2): T-0764's case 284, every column an integer, X4 with entries of 2^-56 and no upper
+* bound. Unbounded along X4 (exact).
+NAME t0766_case284
+ROWS
+ N OBJ
+ G R0
+ L R1
+COLUMNS
+ MARKER 'MARKER' 'INTORG'
+ X0 OBJ -2
+ X0 R0 4
+ X0 R1 6
+ X1 OBJ 3
+ X1 R0 -4
+ X1 R1 2
+ X2 OBJ 3
+ X2 R0 2
+ X2 R1 7
+ X3 OBJ 2
+ X3 R0 6
+ X3 R1 1
+ X4 OBJ -1.3877787807814457e-17
+ X4 R0 1.3877787807814457e-17
+ MARKER 'MARKER' 'INTEND'
+RHS
+ RHS R0 -2
+ RHS R1 0
+BOUNDS
+ LO BND X0 0
+ UP BND X0 2
+ LO BND X1 -1
+ UP BND X1 4
+ LO BND X2 0
+ UP BND X2 5
+ LO BND X3 -3
+ UP BND X3 0
+ LO BND X4 0
+ PL BND X4
+ENDATA

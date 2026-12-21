@@ -169,7 +169,8 @@ def main():
     sys.path.insert(0, os.path.join(SOURCE, "benchmarks"))
     import reference
     ref = reference
-    unittest.main()
+    import gate_order
+    unittest.main(**gate_order.options())
 
 
 if __name__ == "__main__":

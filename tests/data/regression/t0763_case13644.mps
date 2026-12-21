@@ -1,0 +1,36 @@
+NAME case13644
+ROWS
+ N obj
+ L r0
+ L r1
+COLUMNS
+ MARKER 'MARKER' 'INTORG'
+ x0 obj 3
+ x0 r0 3
+ x1 obj 5
+ x1 r0 -6
+ x1 r1 -3
+ x2 obj -1
+ x2 r0 6
+ x2 r1 1
+ x3 obj -1
+ x3 r1 7
+ x4 obj -1.3877787807814457e-17
+ x4 r0 -8.3266726846886741e-17
+ x4 r1 1.3877787807814457e-17
+ MARKER 'MARKER' 'INTEND'
+RHS
+ RHS r0 2
+ RHS r1 0
+BOUNDS
+ LO BND x0 -1
+ UP BND x0 3
+ LO BND x1 -3
+ UP BND x1 0
+ LO BND x2 -1
+ UP BND x2 1
+ LO BND x3 -2
+ UP BND x3 1
+ LO BND x4 -0
+ PL BND x4
+ENDATA

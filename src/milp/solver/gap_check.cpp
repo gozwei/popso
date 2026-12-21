@@ -26,10 +26,20 @@ bool gap_left_open(const Model& model, const SolverParams& params, const SolveRe
   return ahead > allowed;
 }
 
+bool refuse_open_gap(const Model& model, const SolverParams& params, SolveResult& r, const Logger& log) {
+  if (!r.oa_exact || !gap_left_open(model, params, r)) return false;
+  log.log(1, "WARNING: the outer approximation left a gap of %.4g, above the requested %.4g: objective %.10g, bound %.10g. "
+             "Not proven optimal: the status is numerical trouble\n",
+          relative_gap(r), params.mip_rel_gap, r.objective, r.bound);
+  r.status = Status::NumericalError;
+  return true;
+}
+
 void gap_report(const Model& model, const SolverParams& params, SolveResult& r) {
+  const Logger log(params.verbosity);
+  refuse_open_gap(model, params, r, log);
   r.gap_open = gap_left_open(model, params, r);
   if (!r.gap_open) return;
-  const Logger log(params.verbosity);
   log.log(1, "WARNING: the gap reached is %.4g, above the requested %.4g: objective %.10g, bound %.10g. The final "
              "cleanup of the solution, or rounding in large sums, can move the objective after the search has closed its gap; "
              "status unchanged\n",

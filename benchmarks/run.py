@@ -91,6 +91,21 @@ def sgm(times, shift=1.0):
     return math.exp(sum(math.log(t + shift) for t in times) / len(times)) - shift
 
 
+def cpu_model():
+    """The processor's model (no host name), None when the system does not tell. Times compare on one kind of machine
+    only (ab.py --pool), and two Macs can differ in nothing else that is recorded."""
+    try:
+        if sys.platform == "darwin":
+            return subprocess.run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True,
+                                  text=True).stdout.strip() or None
+        if sys.platform.startswith("linux"):
+            m = re.search(r"^model name\s*:\s*(.+)$", Path("/proc/cpuinfo").read_text(errors="replace"), re.M)
+            return m.group(1).strip() if m else None
+        return platform.processor() or None
+    except OSError:
+        return None
+
+
 def git_sha():
     try:
         sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO,
@@ -555,11 +570,17 @@ def log_stats(log_path):
     ms = re.findall(r"^Farkas rays at free columns \(MILP_FARKAS_FREE_TOL\): (\d+) rays refused that the old rules "
                     r"prove, (\d+) within the primal tolerance that the old rules prove beyond it; in (\d+) LPs, "
                     r"(\d+) of them infeasible all the same", text, re.M)
-    if ms:  # MILP_FARKAS_FREE_TOL on (T-0555): rays refused that the old rules prove, rays put within MILP_FARKAS_TOL's
-        # budget that the old rules prove beyond it, the LPs with either, and of those the ones that ended infeasible
-        # all the same (one line per search: the restarts' summed)
+    if ms:  # MILP_FARKAS_FREE_TOL on (T-0555; verbosity 1 when a ray is counted, else 2, T-0701): rays refused that the
+        # old rules prove, rays put within MILP_FARKAS_TOL's budget that the old rules prove beyond it, the LPs with
+        # either, and of those the ones that ended infeasible all the same (one line per search: the restarts' summed)
         for k, key in enumerate(("free_tol_rays", "free_tol_within", "free_tol_solves", "free_tol_closed")):
             rec[key] = sum(int(m[k]) for m in ms)
+    ms = re.findall(r"^Farkas free-column rules over the whole solve \(MILP_FARKAS_FREE_TOL; every LP of the solve, "
+                    r"sub-MIPs included\): (\d+) LP spans took an implied side widened by the rows' tolerance, (\d+) ray "
+                    r"columns certain by the rule alone", text, re.M)
+    if ms:  # T-0592 / T-0701 (verbosity 1 when either is non-zero, else 2; a nested solve prints its own share first: the
+        # last line is the whole). Both 0: the solve took the path it takes with the switch at 0.
+        rec["free_tol_sides_total"], rec["free_tol_certain_total"] = (int(v) for v in ms[-1])
     ms = re.findall(r"^Open-column rays \(MILP_LP_OPEN_RAY\): (\d+) optimal LPs with a candidate, (\d+) candidates, "
                     r"(\d+) tested, (\d+) rays accepted \((\d+) after a margin\), (\d+) refused; (\d+) node LPs below "
                     r"the root unbounded", text, re.M)
@@ -638,6 +659,15 @@ def log_stats(log_path):
                     r"solve, sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0603 (as T-0552's line)
         rec["side_nearest"] = int(ms[-1])
+    ms = re.findall(r"^Rows changed by their fixed columns' exact sum \(MILP_FIXED_SIDE_EXACT; every presolve of the "
+                    r"solve, sub-MIPs included\): (\d+) folded, (\d+) moved, (\d+) by more than 1e-9 of the side, "
+                    r"(\d+) carries, (\d+) fixed early", text, re.M)
+    if ms:  # T-0683; printed with the switch on, zeros included: all 0 is the program without it
+        rec["fixed_side"] = [int(v) for v in ms[-1]]
+    ms = re.findall(r"^Rows changed for the least coefficient of their unfixed columns \(MILP_FIXED_SIDE_EXACT=2; every "
+                    r"presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0724; printed at value 2, zero included: 0 is value 1's program
+        rec["fixed_side_scaled"] = int(ms[-1])
     ms = re.findall(r"^Dual bounds changed by the activity's rounding \(MILP_DUALBD_ERR; every presolve of the solve, "
                     r"sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0607 (as T-0552's line)
@@ -662,6 +692,22 @@ def log_stats(log_path):
                     r"solve, sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0726 (as T-0552's line)
         rec["row_infeas_abs"] = int(ms[-1])
+    ms = re.findall(r"^Cancelled coefficients and costs kept as data \(MILP_SUBST_EXACT; every presolve of the solve, "
+                    r"sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0750 (as T-0552's line)
+        rec["subst_exact"] = int(ms[-1])
+    ms = re.findall(r"^Fixed columns' own rounding errors taken into their rows \(MILP_FIXED_VALUE_ERR; every presolve "
+                    r"of the solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0756 (as T-0552's line)
+        rec["fixed_value_err"] = int(ms[-1])
+    ms = re.findall(r"^Rows' rounding errors less by their columns' present bounds \(MILP_COEF_ERR_RANGE; every "
+                    r"presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0772 (as T-0552's line)
+        rec["coef_err_range"] = int(ms[-1])
+    ms = re.findall(r"^Implied bounds not taken at the integer next to them \(MILP_IMPLIED_MARGIN; every presolve of "
+                    r"the solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0729 (as T-0552's line)
+        rec["implied_margin"] = int(ms[-1])
     ms = re.findall(r"^Incumbents against a proven verdict \(main searches of the solve\): (\d+) searches, (\d+) with "
                     r"an incumbent beyond the proven bound, (\d+) beyond the tree's, (\d+) after an infeasible root LP "
                     r"\((\d+) within the tolerance only\); (\d+) of them OPTIMAL", text, re.M)
@@ -693,6 +739,43 @@ def log_stats(log_path):
         # line is the whole)
         rec["farkas_retry_cap_lines"] = len(ms)
         rec["farkas_retry_capped"], rec["dinf_primal_capped"] = int(ms[-1][0]), int(ms[-1][1])
+    ms = re.findall(r"^LP columns tiny in every row, scaled \(MILP_LP_COL_SCALE; every LP of the solve, sub-MIPs "
+                    r"included\): (\d+) columns in (\d+) LPs, (\d+) solves(?:, (\d+) of the columns integer)?", text, re.M)
+    if ms:  # T-0696, the switch on (verbosity 1 when non-zero, else 2; a nested solve prints its own share first: the
+        # last line is the whole); the integer columns at MILP_LP_COL_SCALE=2 only (T-0766)
+        rec["col_scale_lines"] = len(ms)
+        rec["col_scale_cols"], rec["col_scale_lps"], rec["col_scale_solves"] = (int(v) for v in ms[-1][:3])
+        if ms[-1][3]:
+            rec["col_scale_int_cols"] = int(ms[-1][3])
+    ms = re.findall(r"^Continuous columns brought to ordinary units \(MILP_COL_UNIT; every problem of the solve\): (\d+) "
+                    r"columns in (\d+) problems, (\d+) solved again without", text, re.M)
+    if ms:  # T-0762, the switch on (verbosity 1 when non-zero, else 2; a nested solve prints its own share first: the
+        # last line is the whole)
+        rec["col_unit_lines"] = len(ms)
+        rec["col_unit_cols"], rec["col_unit_problems"], rec["col_unit_again"] = (int(v) for v in ms[-1])
+    ms = re.findall(r"^Continuous columns of quadratic models brought to ordinary units \(MILP_COL_UNIT_QUAD; every problem "
+                    r"of the solve\): (\d+) columns in (\d+) problems, (\d+) solved again without", text, re.M)
+    if ms:  # T-0770, the same for quadratic models
+        rec["quad_unit_lines"] = len(ms)
+        rec["quad_unit_cols"], rec["quad_unit_problems"], rec["quad_unit_again"] = (int(v) for v in ms[-1])
+    ms = re.findall(r"^Quadratic presolve by the rows' own tolerance \(MILP_QP_PRESOLVE_ROWS; every problem of the solve\): "
+                    r"(\d+) decisions changed in (\d+) problems, (\d+) left unreduced", text, re.M)
+    if ms:  # T-0786, the switch on (verbosity 1 when non-zero, else 2; the last line is the whole)
+        rec["qp_rows_lines"] = len(ms)
+        rec["qp_rows_changed"], rec["qp_rows_problems"], rec["qp_rows_unreduced"] = (int(v) for v in ms[-1])
+    m = re.search(r"^Exact check of the returned point \(MILP_ANSWER_EXACT_QUAD\): (\d+) linear rows, (\d+) quadratic rows, "
+                  r"(\d+) column bounds, (\d+) integer columns missed, worst miss (\S+?)(?:; integer columns rounded .*?: "
+                  r"(\d+) linear rows, (\d+) quadratic rows, (\d+) column bounds, (\d+) integer columns missed, worst miss "
+                  r"(\S+?))?; status (\S+)(?: -> (\S+))?; ", text, re.M)
+    if m:  # T-0787, the switch on (verbosity 1, zeros included; one line, of the top solve): the point and the rounded one
+        rec["quad_exact_missed"] = sum(int(v) for v in m.group(1, 2, 3, 4))
+        rec["quad_exact_worst"] = float(m[5])
+        if m[6] is not None:
+            rec["quad_exact_round_missed"] = sum(int(v) for v in m.group(6, 7, 8, 9))
+            rec["quad_exact_round_worst"] = float(m[10])
+        rec["quad_exact_refused"] = int(m[12] is not None)
+        rec["quad_exact_again"] = int(re.search(r"^The returned point does not hold \(MILP_ANSWER_EXACT_QUAD\): .*; solved "
+                                                r"again without presolve$", text, re.M) is not None)
     ms = re.findall(r"^Unbounded claims judged on the model's data \(MILP_LP_RAY_VERIFY; every LP of the solve, sub-MIPs "
                     r"included\): (\d+) claims, (\d+) proven, (\d+) refined, (\d+) refused \((\d+) at the point\); (\d+) "
                     r"solved again unscaled \((\d+) optimal, (\d+) infeasible, (\d+) unbounded, (\d+) numeric\), (\d+) "
@@ -703,6 +786,25 @@ def log_stats(log_path):
         for k, key in enumerate(("claims", "proven", "refined", "refused", "point", "retries", "optimal", "infeasible",
                                  "unbounded", "numeric", "final")):
             rec["ray_verify_" + key] = int(ms[-1][k])
+    ms = re.findall(r"^Local MIP points refused by the rows' exact miss \(MILP_LMIP_EXACT; every local MIP of the "
+                    r"solve\): (\d+) that the plain sum takes, in (\d+) runs$", text, re.M)
+    if ms:  # T-0760, the switch on, zeros included (verbosity 1; a nested solve prints its own share first: the last
+        # line is the whole)
+        rec["lmip_exact_lines"] = len(ms)
+        rec["lmip_exact_refused"], rec["lmip_exact_runs"] = int(ms[-1][0]), int(ms[-1][1])
+    ms = re.findall(r"^Cuts built again on the safe side of a rounded fraction \(MILP_CUT_FRAC_SAFE; every search of the "
+                    r"solve, sub-MIPs included\), of them with a term lost, refused: Gomory (\d+) (\d+) (\d+), MIR (\d+) "
+                    r"(\d+) (\d+), conflict (\d+) (\d+) (\d+)", text, re.M)
+    if ms:  # T-0758 (verbosity 2, when not 0; the last line is the whole)
+        for k, kind in enumerate(("gomory", "mir", "conflict")):
+            for i, key in enumerate(("again", "lost", "refused")):
+                rec[f"cut_frac_{kind}_{key}"] = int(ms[-1][3 * k + i])
+    ms = re.findall(r"^Tableau rows that keep a tiny entry without a bound on its side \(MILP_TMIR_DROPVAL=2; every search "
+                    r"of the solve, sub-MIPs included\): (\d+), (\d+) of them with a cut; on a column, not a logical: "
+                    r"(\d+), (\d+) with a cut", text, re.M)
+    if ms:  # T-0763 (verbosity 2, when not 0; the last line is the whole)
+        rec["tmir_dropval_rows"], rec["tmir_dropval_cuts"] = int(ms[-1][0]), int(ms[-1][1])
+        rec["tmir_dropval_col_rows"], rec["tmir_dropval_col_cuts"] = int(ms[-1][2]), int(ms[-1][3])
     m = re.search(r"^Unbounded rays: (\d+) checked, (\d+) rejected", text, re.M)
     if m:  # an LP's Unbounded claims and their ray checks (verbosity 2; 1 when one was rejected)
         rec["unbounded_checks"], rec["unbounded_failed"] = int(m.group(1)), int(m.group(2))
@@ -779,6 +881,17 @@ def log_stats(log_path):
         waive["max_D"] = max(waive.get("max_D", 0.0), float(m.group(5)))
     if waive:
         rec["carry_waive"] = waive
+    # The whole-solve counts of a recogniser's switch (tools/regress_report.md, whose detector_lines reads the same
+    # line), zeros included; first MILP_PACK_REPAIR (T-0731). The last line of a switch is the total.
+    for m in re.finditer(r"^Detector (MILP_\w+)=(\S*) \(whole solve\): (.+)$", text, re.M):
+        counts = {"value": m.group(2)}
+        for word in m.group(3).split(","):
+            key, _, val = word.strip().partition(" ")
+            try:
+                counts[key] = float(val) if key in ("scan_s", "action_s") else int(val)
+            except ValueError:
+                counts[key] = None
+        rec.setdefault("detectors", {})[m.group(1)] = counts
     return rec
 
 
@@ -976,6 +1089,7 @@ def resolve_solver(spec):
     return cmd
 
 
+MACHINE_KEYS = ("platform", "machine", "cpu_count", "cpu")  # what the meta says of the machine it ran on
 RESUME_KEYS = ("time_limit", "threads", "mem_limit_mb", "gap", "work_limit", "opt_tol", "feas_tol", "int_tol")
 
 
@@ -1170,7 +1284,7 @@ def run_queued(args, files, queue, meta, stamp, record):
                 if not machines:  # the platform of the first unit's machine: the run's own, or (a resume) its
                     # "resumed" entry's; the first run's fields stay
                     (meta["resumed"][-1] if args.resume else meta).update(
-                        {k: d["meta"][k] for k in ("platform", "machine", "cpu_count") if k in d["meta"]})
+                        {k: d["meta"].get(k) for k in MACHINE_KEYS})
         if rec is None:
             last = ""
             if u["log"].exists():
@@ -1232,6 +1346,21 @@ def select_files(args):
         print("no instances selected", file=sys.stderr)
         return None
     return files
+
+
+def read_expected(path, solver_cmd):
+    """The instances that --expect-solved's file has as solved in the solver's mode."""
+    mode = "deterministic" if "--deterministic" in solver_cmd else "default"
+    rows = [ln.split("#")[0].split() for ln in Path(path).read_text().splitlines()]
+    return {r[0] for r in rows if mode in r[1:]}
+
+
+def named_first(files, path):
+    """files with those that --order's file names first, in its order; the others keep theirs."""
+    place = {}
+    for name in Path(path).read_text().split():
+        place.setdefault(name, len(place))
+    return sorted(files, key=lambda f: place.get(inst_name(f), len(place)))
 
 
 def _on_sigterm(signum, frame):
@@ -1296,7 +1425,7 @@ def main(argv=None):
                     help="continue an interrupted run: FILE is its results/<stamp>_<sha>.jsonl (or a "
                          "finished .json); instances recorded there are skipped, new results are "
                          "appended to it and the final .json/.csv get its name. Use the same command "
-                         "line (time limit, threads, gap, memory limit must match)")
+                         "line (the solver with its options, time limit, threads, gap, memory limit must match)")
     ap.add_argument("--redo", default="",
                     help="with --resume: comma list of classes to run again (e.g. error,memlimit)")
     ap.add_argument("--verify-mem-limit", type=int, default=4096,
@@ -1304,6 +1433,20 @@ def main(argv=None):
                          "MIPLIB instances need GBs; 0 = none)")
     ap.add_argument("--verify-timeout", type=float, default=900.0,
                     help="wall-clock limit (s) of the Python verifier process")
+    g = ap.add_argument_group("the development gate", "what tools/gate.sh adds to stop early (T-0803); which "
+                              "instances run, and how each one runs, stays the same")
+    g.add_argument("--stop-on-failure", action="store_true",
+                   help="end the run at the first instance that is an error, WRONG, a CRASH or memlimit, or that "
+                        "--expect-solved names and is unsolved: the summary line then begins \"instances <n> of <m> "
+                        "(stopped at the first failure)\", a last line names the instance, and the exit code is 1")
+    g.add_argument("--expect-solved", metavar="FILE",
+                   help="with --stop-on-failure: the instances that must be solved, a line \"<instance> <modes>\" for "
+                        "each (modes: default, deterministic or both, after the solver's --deterministic)")
+    g.add_argument("--order", metavar="FILE", help="run the instances that FILE names (one per line) first, in its "
+                                                   "order; the summary keeps the usual one")
+    g.add_argument("--first", type=int, metavar="N",
+                   help="run only the first N instances: the summary line begins \"instances N of <m>\", and the rest "
+                        "runs with --resume and the results file")
     ap.add_argument("--list", action="store_true", help="print the selected instance files and exit")
     q = ap.add_argument_group("job queue", "--queue runs every instance as one unit of the job queue "
                               "(tools/jobq.py, a development tool that not every checkout has): on the queue's "
@@ -1393,6 +1536,20 @@ def main(argv=None):
             ap.error("--queue-attach does not go with --resume (the resumed file has grown since: other units)")
     elif args.queue_dry_run or args.queue_full_mem or args.queue_attach:
         ap.error("--queue-dry-run, --queue-full-mem and --queue-attach go with --queue")
+    if (args.stop_on_failure or args.order or args.first is not None) and (args.queue or args.pair):
+        ap.error("--stop-on-failure, --order and --first do not go with --queue or --pair")
+    if args.first is not None and args.first < 1:
+        ap.error("--first needs a number above 0")
+    if args.expect_solved and not args.stop_on_failure:
+        ap.error("--expect-solved goes with --stop-on-failure")
+    selected = files
+    try:
+        expected = read_expected(args.expect_solved, solver_cmd) if args.expect_solved else set()
+        if args.order:
+            files = named_first(files, args.order)
+    except OSError as e:
+        print(f"--expect-solved / --order: {e}", file=sys.stderr)
+        return 2
 
     refs = load_references(args.reference, args.miplib_solu)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1406,7 +1563,7 @@ def main(argv=None):
         "opt_tol": args.opt_tol,
         "feas_tol": args.feas_tol, "int_tol": args.int_tol, "argv": [_strip_repo(a) for a in argv],
         "platform": platform.platform(), "machine": platform.machine(),
-        "cpu_count": os.cpu_count(),
+        "cpu_count": os.cpu_count(), "cpu": cpu_model(),
     }
     if queue:
         queue["meta"] = meta["queue"] = {"commit": queue["sha12"]}  # run_queued adds the job and the machines
@@ -1422,6 +1579,9 @@ def main(argv=None):
             print(f"cannot resume from {rpath}: {e}", file=sys.stderr)
             return 2
         diff = {k: (old_meta.get(k), meta[k]) for k in RESUME_KEYS if old_meta.get(k) != meta[k]}
+        # The solver's command with its options, the mode (--deterministic) among them; spaces do not count (T-0826).
+        if (old_meta.get("solver") or "").split() != meta["solver"].split():
+            diff["solver"] = (old_meta.get("solver"), meta["solver"])
         if diff:
             print(f"cannot resume {rpath}: settings differ (old, new): {diff}", file=sys.stderr)
             return 2
@@ -1435,7 +1595,7 @@ def main(argv=None):
         # machine's, set as it comes back).
         resumed = list(old_meta.get("resumed", [])) + [
             {"timestamp": stamp, "git_sha": sha, "argv": meta["argv"], "kept": len(done),
-             **({} if queue else {k: meta[k] for k in ("platform", "machine", "cpu_count")})}]
+             **({} if queue else {k: meta[k] for k in MACHINE_KEYS})}]
         meta = {**old_meta, "resumed": resumed}
         out_dir = rpath.parent
         base = rpath.name.removesuffix(".jsonl").removesuffix(".json")
@@ -1473,6 +1633,9 @@ def main(argv=None):
         if queue["attached"]:
             queue["meta"] = meta.setdefault("queue", queue["meta"])
             queue["meta"]["attached"] = queue["meta"].get("attached", []) + [stamp]
+    n_all = len(skipped) + len(files)
+    if args.first is not None:
+        files = files[:args.first]
     jsonl = out_dir / f"{base}.jsonl"
     if not args.no_save:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1520,6 +1683,11 @@ def main(argv=None):
                 fh.flush()
                 os.fsync(fh.fileno())
 
+    def ends_run(r):  # --stop-on-failure
+        return args.stop_on_failure and (r["class"] in (ERROR, WRONG, CRASH, MEMLIMIT)
+                                         or (r["class"] == UNSOLVED and r["instance"] in expected))
+
+    stopped = None  # the record that ended the run
     old_term = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         if queue:
@@ -1530,6 +1698,12 @@ def main(argv=None):
                 try:
                     for fut in as_completed(futs):
                         record(fut.result())
+                        if ends_run(recs[-1]):
+                            stopped = recs[-1]
+                            for fu in futs:
+                                fu.cancel()
+                            kill_all()
+                            break
                 except BaseException:
                     for fu in futs:
                         fu.cancel()
@@ -1538,6 +1712,9 @@ def main(argv=None):
         else:
             for p in files:
                 record(run_one(p, args, solver_cmd, tmpdir, refs))
+                if ends_run(recs[-1]):
+                    stopped = recs[-1]
+                    break
     except (KeyboardInterrupt, _Terminated):
         kill_all()
         print(f"\ninterrupted; {len(recs)} instance(s) recorded", file=sys.stderr)
@@ -1551,7 +1728,7 @@ def main(argv=None):
             Path(args.pair).mkdir(parents=True, exist_ok=True)
             (Path(args.pair) / f"done.{args.pair_side}").touch()
         signal.signal(signal.SIGTERM, old_term)
-    order = {inst_name(f): i for i, f in enumerate(skipped + files)}
+    order = {inst_name(f): i for i, f in enumerate(selected if args.order else skipped + files)}
     recs.sort(key=lambda r: order.get(r["instance"], -1))
 
     # ----------------------------------------------------------- summary
@@ -1606,7 +1783,9 @@ def main(argv=None):
     print("-" * len(hdr))
     fallbacks = [r["instance"] for r in recs if r.get("presolve_fallback")]
     summary["presolve_fallbacks"] = len(fallbacks)
-    print(f"instances {n}  solved {solved}  unsolved {by.get(UNSOLVED, 0)}  memlimit {by.get(MEMLIMIT, 0)}  "
+    part = (f" of {n_all} (stopped at the first failure)" if stopped
+            else f" of {n_all}" if args.first is not None and n < n_all else "")
+    print(f"instances {n}{part}  solved {solved}  unsolved {by.get(UNSOLVED, 0)}  memlimit {by.get(MEMLIMIT, 0)}  "
           f"errors {by.get(ERROR, 0) + len(crashed)}  "
           f"WRONG {len(wrong)}, in band {len(inband)}  CRASH {len(crashed)}  gap open {len(gapopen)}  "
           f"numeric point off {len(pointoff)}"
@@ -1675,6 +1854,11 @@ def main(argv=None):
             for r in crashed:
                 print(f"!!!   {r['instance']}: {r['message']}")
         print("!" * 78)
+    if stopped:
+        why = stopped["message"] or f"status {stopped['status']}"
+        print(f"stopped at the first failure: {stopped['instance']}: {stopped['class']}"
+              + (" but expected solved" if stopped["class"] == UNSOLVED else "") + f": {why}")
+    if wrong or crashed or stopped:
         return 1
     if args.strict and solved < n:
         print(f"--strict: {n - solved} of {n} instances not solved")

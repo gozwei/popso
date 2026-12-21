@@ -55,6 +55,9 @@ struct ConicOptions {
   double time_limit = kInf;  // seconds
   int threads = 1;
   int equilibration = 15;  // Ruiz passes (0: none)
+  // A second attempt: the column sizes of conic_col_size, no stall test, and the step without the second-order correction
+  // where that one is longer (a third solve per iteration).
+  bool careful = false;
   const Logger* log = nullptr;  // level 1: summary, 2: one line per iteration
 };
 
@@ -72,5 +75,10 @@ struct ConicResult {
 };
 
 ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt);
+
+// MILP_CONIC_COL_SIZE=1 (T-0780; 0 by default; read per call): the equilibration takes a column's size from its entries in
+// rows with more than one entry, in cones and in P, not from its bound rows. solve_quadratic then also judges the point
+// within the bounds, not the one that the method stopped at.
+bool conic_col_size();
 
 }  // namespace milp

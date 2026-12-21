@@ -347,6 +347,37 @@ TEST(trivial_bound_ends_the_search) {
   CHECK(solved > 0);
 }
 
+TEST(trivial_bound_stop_reports_that_bound) {
+  // T-0775 (the adversary family ratio, seed 1 #12196): the incumbent -8.5 meets the trivial objective bound, which
+  // is the optimum, -8.5 - 1.5 * 2^-28 * 8192 = -8.500045776. The root LP ends at -8.5 within its tolerances (x1's
+  // cost is below the dual tolerance), and that was reported as the bound. Deterministic mode solves the root LP
+  // before the incumbent comes, in every run; in default mode it was a race.
+  ModelBuilder b;
+  const double c1 = -5.587935447692871e-09;
+  const Index x0 = b.add_col("x0", 0.0, 0.0, kInf);
+  const Index x1 = b.add_col("x1", c1, 0.0, 8192.0);
+  const Index x2 = b.add_col("x2", -17.0, 0.0, 0.5);
+  const Index x3 = b.add_col("x3", 0.0, 0.0, kInf);
+  const Index x4 = b.add_col("x4", 7.0, 0.0, 1.0, VarType::Integer);
+  const Index r0 = b.add_row("r0", -4.0, kInf), r1 = b.add_row("r1", -kInf, 0.0);
+  const Index r2 = b.add_row("r2", -kInf, 32.0), r3 = b.add_row("r3", -kInf, 0.5);
+  b.add_coef(r0, x0, 0.125), b.add_coef(r0, x2, -0.015625);
+  b.add_coef(r1, x0, -0.0001220703125), b.add_coef(r1, x1, 0.00048828125), b.add_coef(r1, x4, 0.03125);
+  b.add_coef(r2, x0, 0.0625), b.add_coef(r2, x3, -0.00048828125);
+  b.add_coef(r3, x3, 1.1641532182693481e-10);
+  const Model m = b.build();
+  const double best = -8.5 + c1 * 8192.0;
+  for (int det = 0; det < 2; ++det) {
+    SolverParams sp = params2(det != 0);
+    sp.presolve = false;
+    const SolveResult r = solve(m, sp);
+    CHECK(r.status == Status::Optimal);
+    CHECK_NEAR(r.objective, -8.5, 1e-4);
+    CHECK(r.bound <= best + 1e-9);
+    CHECK(r.bound >= best - 1e-6);
+  }
+}
+
 TEST(incumbent_callback_stop_leaves_caller_flag_clear) {
   // A stop asked by the incumbent callback must not set the caller's interrupt flag: the same
   // params (flag, callback) are reused for a second solve that must run normally.

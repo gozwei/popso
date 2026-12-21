@@ -30,7 +30,9 @@ Usage:
   .venv/bin/python benchmarks/ab.py --a build/popso --b build/popso --b-args "--deterministic" ...
   .venv/bin/python benchmarks/ab.py --a build/popso --b build/popso --b-env MILP_X=1 --det --more-seeds 2 ...
   .venv/bin/python benchmarks/ab.py --pool first.json repeat.json   (finished comparisons' --out files on other
-      seeds, pooled into one over all their seeds; see pool_jobs)
+      seeds, pooled into one over all their seeds; see pool_jobs. Refused, exit code 2, when they are not one
+      comparison: other revisions, options, limits, judge or models, times from another kind of machine, a seed in two
+      of them, or one of these not on record; see pool_refusal)
 
 Extra arguments for each side go in --a-args / --b-args. Instance selection
 options (--sizes, --families, --max-size, positional globs, --miplib, --set) are
@@ -93,6 +95,7 @@ sys.path.insert(0, str(BENCH))
 from lib.primal import pgap as primal_gap  # noqa: E402
 from lib.proc import crash_of  # noqa: E402
 from lib.verdict import IN_BAND, JUDGE  # noqa: E402
+from run import resolve_solver  # noqa: E402
 
 
 def crash_msg(r):
@@ -227,6 +230,7 @@ def run_plan_queue(plan, args):
                 "B": (jobq.commit12(args.b_commit, cwd=repo), queue_build(args.b))}
     except jobq.QueueError as e:
         raise SystemExit(f"[ab] --queue: {e}")
+    args.a_commit, args.b_commit = arms["A"][0], arms["B"][0]  # for --out (and --more-seeds): not a name that moves
     if subprocess.run(["git", "diff", "--quiet", harness, "--", "benchmarks/run.py", "benchmarks/lib"],
                       cwd=repo).returncode:
         print(f"[ab] WARNING: the units run {harness[:7]}'s committed run.py; the local changes are not in it",
@@ -317,7 +321,7 @@ def run_plan_queue(plan, args):
           f"{len(units)} pairs ({len(files)} instances x seeds {','.join(map(str, seeds))}; "
           f"A {arms['A'][0][:7]} {arms['A'][1]}, B {arms['B'][0][:7]} {arms['B'][1]}; tools/jobq.py status)",
           flush=True)
-    got = {}
+    got, metas = {}, defaultdict(list)
 
     def on_unit(u):
         seed, f = keys[u["idx"]]
@@ -327,6 +331,8 @@ def run_plan_queue(plan, args):
             if js:
                 d = json.loads(js[-1].read_text())
                 rec = d["results"][0] if d.get("results") else None
+                if rec is not None:
+                    metas[(seed, label)].append(d["meta"])
             if rec is None and u["exit"] is None and jobq.is_skipped(u.get("note")):
                 # left out by tools/many_cut.py (T-0340): the pair counts at a ratio of exactly 1 (main)
                 rec = {"instance": run_inst_name(f), "file": f, "time": 0.0, "class": "skipped", "status": None,
@@ -355,7 +361,8 @@ def run_plan_queue(plan, args):
     if bad:
         print(f"[ab] WARNING: {len(bad)} run(s) came back without a result, counted as errors: "
               + ", ".join(sorted({r['instance'] for r in bad})[:10]), flush=True)
-    return [{"results": [got[(seed, side[0], f)] for f in files]} for seed, side in plan]
+    return [{"results": [got[(seed, side[0], f)] for f in files], "metas": metas[(seed, side[0])]}
+            for seed, side in plan]
 
 
 def queue_build(solver):
@@ -513,17 +520,138 @@ def job_point_off(d):
     return {s: c.get(s, []) for s in ("A", "B")}
 
 
+# What run.py records of a run's settings (its meta): of one value in all runs of one comparison.
+SETTINGS = ("time_limit", "work_limit", "threads", "mem_limit_mb", "gap", "judge")
+
+
+def machine_kind(meta):
+    """The kind of machine a run's meta names, without its versions: "Linux x86_64, 24 CPUs"; None when it is not on
+    record. For a Mac that takes the processor's model too (its meta's "cpu", since T-0827): two Macs of other speeds
+    can have the same number of CPUs."""
+    system, arch, cpus = (meta.get("platform") or "").split("-")[0], meta.get("machine"), meta.get("cpu_count")
+    if not (system and arch and cpus) or (system == "macOS" and not meta.get("cpu")):
+        return None
+    return f"{system} {arch}, {cpus} CPUs"
+
+
+def settings_of(metas):
+    """{setting: its distinct values} over the runs' metas, None among them for a run that does not record it; with the
+    machines they ran on."""
+    if not metas:
+        return {}
+    return {**{k: sorted({m.get(k) for m in metas}, key=str) for k in SETTINGS},
+            "machine": sorted({machine_kind(m) for m in metas}, key=str),
+            "processor": sorted({m.get("cpu") for m in metas}, key=str)}
+
+
+def binary_id(solver):
+    """Which program --a / --b is in a local comparison: its contents' hash (and the words after it), None when it
+    cannot be read. The path says nothing: a build directory is built again. Found as run.py finds it: a Windows path's
+    backslashes kept, <path>.exe and <dir>/Release/<name>.exe tried."""
+    try:
+        words = resolve_solver(solver)
+        return " ".join([hashlib.sha256(Path(words[0]).read_bytes()).hexdigest()[:16]] + words[1:])
+    except (OSError, IndexError):
+        return None
+
+
+def unit_metas(f):
+    """The run.py metas in a queue job's saved units, for its --out file <queue home>/clients/<job>/<job>.json (where
+    tools/abq.sh has it written); [] for a file elsewhere."""
+    p = Path(f).resolve()
+    if p.parent.name != p.stem or p.parent.parent.name != "clients":
+        return []
+    outs = sorted((p.parents[2] / "jobs" / p.stem).glob("u*/out/[AB]/*.json"))
+    with ThreadPoolExecutor(max_workers=16) as ex:  # over a thousand small files, on a slow disk
+        return [d["meta"] for d in ex.map(lambda o: json.loads(o.read_text()), outs) if d.get("results")]
+
+
+def identity(f, d):
+    """What the jobs of one comparison have in common, from a finished one's --out file f (its JSON d): {what: value},
+    None for what is not on record. The runs' settings are in the file since T-0815; before, in the queue job's saved
+    units."""
+    setup, got = d.get("setup") or {}, {}
+    for s in ("a", "b"):
+        arm, commit, env = f"arm {s.upper()}'s", setup.get(f"{s}_commit"), setup.get(f"{s}_env")
+        if commit is not None:  # --queue; a name such as HEAD (files before T-0815) may have moved between two jobs
+            got[f"{arm} revision"] = f"{commit[:12]} {d[s]}" if re.fullmatch(r"[0-9a-f]{7,40}", commit) else None
+        else:
+            got[f"{arm} revision"] = setup.get(f"{s}_binary")
+        args = d.get(f"{s}_args")
+        got[f"{arm} arguments"] = None if args is None else " ".join(args.split()) or "none"
+        # in any order, the last of one name counting, as run_side sets them
+        got[f"{arm} environment"] = None if env is None else " ".join(
+            f"{k}={v}" for k, v in sorted({k: v for k, _, v in (kv.partition("=") for kv in env.split())}.items())
+        ) or "none"
+    got["mode"] = "--det" if d.get("det") else "timed"
+    got["warm starts"] = " ".join(map(str, setup.get("starts") or ())) or "none"
+    settings = setup.get("settings") or settings_of(unit_metas(f))
+    keys = SETTINGS
+    if not d.get("det"):  # times compare on one kind of machine only; counts do not depend on it
+        keys += ("machine",)
+        if "machine" not in settings:  # a file from before it was in there (T-0827)
+            settings = {**settings, **{k: v for k, v in settings_of(unit_metas(f)).items() if k not in settings}}
+        if None not in (settings.get("processor") or [None]):  # where it is missed, machine is not on record
+            keys += ("processor",)
+    for k in keys:
+        vals = settings.get(k) or [None]
+        if k == "work_limit":
+            vals = ["none" if v is None else v for v in vals]
+        got[k] = None if None in vals else " and ".join(f"{v:.15g}" if isinstance(v, float) else str(v) for v in vals)
+        if len(vals) > 1 and got[k] is not None:
+            got[k] += " (mixed)"
+    return got
+
+
+def pool_refusal(jobs):
+    """Why finished comparisons, [(name, --out file, its JSON)], are not one comparison on other seeds: a line for each
+    mismatch, none when they are. What is not on record is a mismatch too: nothing shows that it is the same."""
+    out, ids = [], [(name, identity(f, d)) for name, f, d in jobs]
+    for name, got in ids:
+        gone = [k for k, v in got.items() if v is None]
+        if gone:
+            out.append(f"{name}: not on record: {', '.join(gone)}")
+        mixed = [f"{k} {v}" for k, v in got.items() if v is not None and v.endswith(" (mixed)")]
+        if mixed:
+            out.append(f"{name}: its own runs differ: {', '.join(mixed)}")
+    first, one = ids[0]
+    for name, got in ids[1:]:
+        out += [f"{k}: {one[k]} in {first}, {got[k]} in {name}" for k in one
+                if None not in (one[k], got.get(k)) and one[k] != got[k]]
+    have = set(jobs[0][2]["per_instance"])
+    for name, _, d in jobs[1:]:
+        other = set(d["per_instance"])
+        if other != have:
+            only = [f"{len(x)} only in {w} ({', '.join(sorted(x)[:3])}{', ...' if len(x) > 3 else ''})"
+                    for x, w in ((have - other, first), (other - have, name)) if x]
+            out.append(f"models: {len(have)} in {first}, {len(other)} in {name}: {'; '.join(only)}")
+    ran = {}
+    for name, _, d in jobs:
+        more = (d.get("det") or {}).get("more_seeds") or []
+        if more:
+            out.append(f"{name}: seeds {','.join(map(str, more))} ran on some of its models only (--more-seeds)")
+        for s in d["seeds"] + more:
+            ran.setdefault(s, []).append(name)
+    for names in sorted({tuple(v) for v in ran.values() if len(v) > 1}):
+        out.append(f"seeds: {','.join(str(s) for s in sorted(ran) if tuple(ran[s]) == names)} in "
+                   f"{' and in '.join(names)}: a seed run again is no new evidence")
+    return out
+
+
 def pool_jobs(files, move=0.10):
-    """--pool: one comparison over the seeds of several finished ones (their --out files: the same instances, other
-    seeds, e.g. a screen and its repeat on new seeds). An instance's time over all seeds is the shifted geomean of
-    its per-job values weighted by their seed counts (exactly what one job over all the seeds would give); then the
-    ratio and interval as above. Also lists the instances faster or slower by more than `move` in every job."""
+    """--pool: one comparison over the seeds of several finished ones (their --out files: the same comparison on other
+    seeds, e.g. a screen and its repeat on new seeds; anything else is refused with the mismatches, pool_refusal). An
+    instance's time over all seeds is the shifted geomean of its per-job values weighted by their seed counts (exactly
+    what one job over all the seeds would give); then the ratio and interval as above. Also lists the instances faster
+    or slower by more than `move` in every job."""
     jobs = [(f, json.loads(Path(f).read_text())) for f in files]
-    names = sorted(set.intersection(*(set(d["per_instance"]) for _, d in jobs)))
-    if not names:
-        raise SystemExit("[ab] no common instances")
+    why = pool_refusal([(Path(f).stem, f, d) for f, d in jobs]) if len(jobs) > 1 else []
+    if why:
+        print("[ab] --pool: refused, not one comparison on other seeds:\n  " + "\n  ".join(why), file=sys.stderr)
+        return 2
+    names = sorted(jobs[0][1]["per_instance"])
     for f, d in jobs:
-        extra, inv, go = len(d["per_instance"]) - len(names), job_invalid(d), job_gap_open(d)
+        inv, go = job_invalid(d), job_gap_open(d)
         po = job_point_off(d)
         print(f"{Path(f).stem}: seeds {','.join(map(str, d['seeds']))}  {len(d['per_instance'])} instances  "
               f"solved A {d['solved']['A']}  B {d['solved']['B']}  wrong A {len(d['wrong']['A'])}  "
@@ -531,12 +659,8 @@ def pool_jobs(files, move=0.10):
               f"CRASH A {len(job_crash(d)['A'])}  B {len(job_crash(d)['B'])}  ratio {d['ratio']:.3f}  90% CI [{d['ci90'][0]:.3f}, {d['ci90'][1]:.3f}]"
               + (f"  INVALID A {len(inv['A'])}  B {len(inv['B'])}" if inv["A"] or inv["B"] else "")
               + (f"  gap open A {len(go['A'])}  B {len(go['B'])}" if go["A"] or go["B"] else "")
-              + (f"  numeric point off A {len(po['A'])}  B {len(po['B'])}" if po["A"] or po["B"] else "")
-              + (f"  ({extra} instances not in every job: left out)" if extra else ""))
-    seeds = [s for _, d in jobs for s in d["seeds"]]
-    if len(set(seeds)) < len(seeds):
-        print(f"  note: a seed occurs in more than one job ({','.join(map(str, seeds))})")
-    nseeds = len(seeds)
+              + (f"  numeric point off A {len(po['A'])}  B {len(po['B'])}" if po["A"] or po["B"] else ""))
+    nseeds = sum(len(d["seeds"]) for _, d in jobs)
     per = {}
     for n in names:
         per[n] = tuple(math.exp(sum(len(d["seeds"]) * math.log(d["per_instance"][n][k] + 1) for _, d in jobs)
@@ -1085,6 +1209,7 @@ def main():
     bruns = {"A": defaultdict(list), "B": defaultdict(list)}  # final objective and bound per run (--bounds)
     runs = {}  # (side, instance, seed) -> run.py record (--det)
     plan = make_plan(seeds, args)
+    ids = {} if args.queue else {"a_binary": binary_id(args.a), "b_binary": binary_id(args.b)}  # before they run
     results = run_plan(plan, args)
     more, sampled, t_first = [], [], time.time()
     if args.more_seeds:
@@ -1310,9 +1435,13 @@ def main():
     if args.out:
         Path(args.out).write_text(json.dumps({
             "a": args.a, "b": args.b, "a_args": args.a_args, "b_args": args.b_args, "seeds": seeds,
-            # what tools/many.py checks before it takes this file as another job's pre-pass (T-0224)
-            "setup": {"a_env": args.a_env, "b_env": args.b_env, "set": args.set,
-                      **({"a_commit": args.a_commit, "b_commit": args.b_commit} if args.queue else {})},
+            # what tools/many.py checks before it takes this file as another job's pre-pass (T-0224), and what
+            # --pool compares (identity; T-0815)
+            "setup": {"a_env": args.a_env, "b_env": args.b_env, "set": args.set, **ids,
+                      **({"a_commit": args.a_commit, "b_commit": args.b_commit} if args.queue else {}),
+                      **({"starts": [args.starts, args.b_starts]} if args.starts or args.b_starts else {}),
+                      "settings": settings_of([m for r in results for m in r.get("metas") or
+                                               ([r["meta"]] if "meta" in r else [])])},
             "ratio": ratio, "ci90": [lo, hi], "per_instance": per, "wrong": wrong, "in_band": inband,
             "crash": crash, "invalid": invalid, "gap_open": gapopen,
             "numeric_point_off": pointoff, "void": sorted(void), "solved": solved,

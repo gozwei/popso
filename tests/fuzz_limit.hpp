@@ -112,6 +112,12 @@ class FuzzCase {
     c->checked_.push_back({solve, solve + " " + answer});
   }
 
+  // Whether the answer check ended this solve of the running case.
+  static bool checked(const std::string& solve) {
+    const FuzzCase* c = current();
+    return c && has(c->checked_, solve);
+  }
+
   // The running test's cases at the time limit (with a solve that the answer check ended) since the last call.
   static int take_count() { return limits().take(); }
   static int take_checks() { return checks().take(); }

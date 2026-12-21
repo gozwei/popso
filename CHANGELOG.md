@@ -2,6 +2,637 @@
 
 ## Unreleased
 
+## v0.17.9 — 2026-12-20
+
+Five changed defaults and one fix. On models with a quadratic objective and integer variables popso now checks its own
+steps (`MILP_MIQP_CHECK=1`) and sums the quadratic objective of its outer approximation without rounding error
+(`MILP_OA_EXACT=1`). A linear program's "unbounded" is judged on the model's own numbers before it is believed
+(`MILP_LP_RAY_VERIFY=1`), and where that leaves the root of a presolved model without an answer the model is solved again
+without presolve (`MILP_NUMERIC_RESOLVE=2`). Strong branching passes on its bounds as computed (`MILP_SB_ABS_BOUND=1`).
+The fix: a crash on models with a million or more nonzeros. **Upgrading is recommended for two things:**
+- Models with a quadratic objective and integer variables. Every release since v0.7.1 could answer them wrongly at
+  default settings, small ones with ordinary numbers among them: OPTIMAL with a solution that is not the best one, or
+  INFEASIBLE although they have a solution (the entry "Fixed: wrong answers on models with a quadratic objective and
+  integer variables" below). On 600 random models with constraints `x <= M z` for each M, with one thread, v0.17.8
+  answers 75, 115, 149, 135 and 183 wrongly at M = 1e6, 1e7, 1e8, 1e9 and 1e10; this release 0, 0, 0, 31 and 113. All
+  but one of the wrong answers left come from presolve (known issues below).
+- The linear programs whose answers the entries of the three new linear defaults name: a bounded model answered
+  UNBOUNDED where a tiny coefficient beside a very large one bounds it, and a wrong OPTIMAL where the objective of the
+  root's linear program is so large that its rounding hides the optimum.
+
+This release cures none of the wrong answers listed under the known issues.
+
+**The price of the checks.** NUMERIC (`NUMERICAL_ERROR` in the C and Python interfaces) means: the solution and its
+objective are returned, but popso does not claim that they are optimal. Some right answers now end this way:
+- Models with a quadratic objective, integer variables and constraints `x <= M z` with a large M, on one thread: of
+  v0.17.8's right answers on the 600 random models above, 29 of 525 end NUMERIC at M = 1e6, 110 of 485 at 1e7, 106 of
+  451 at 1e8, 73 of 440 at 1e9 and 25 of 402 at 1e10. In all of them but one the solution returned is the optimum. With
+  the two opt-in switches `MILP_MIQP_ROW_RULE=1` and `MILP_QP_PRESOLVE_ROWS=1` together (described below) it is 0, 0,
+  0, 1 and 4, and none of these models is answered wrongly. The two switches are to become defaults in the next
+  release.
+- On two sets of random models with a quadratic objective and integer variables, 23,200 solves with one thread: 2 right
+  answers end NUMERIC and 43 now stop at the time limit; none becomes wrong, and the wrong answers go from 2161 to 88,
+  all of them wrong in v0.17.8 too.
+- Models that are unbounded can end NUMERIC, or run to their limit, where popso answered UNBOUNDED
+  (`MILP_LP_RAY_VERIFY=1`): 36 of 108,000 random models, most of them with constraints that are multiples of each other
+  up to the rounding of their data (33 of the 36 are bounded or infeasible on their numbers as stored, 3 are unbounded
+  along another direction), and 86 of 12,000 solves of random models whose direction of unbounded improvement needs a
+  tiny step of another variable. Both are described under the known issues below.
+
+**Speed.** On the 240 models of the MIPLIB 2017 benchmark set (seeds 1 to 3, 120 s, 4 threads, a gap of 1e-6, Linux
+x86-64 on an AMD EPYC 4465P) the time against v0.17.8 is 1.001 [0.991, 1.013] (90% interval: no significant
+difference; shifted geometric means 47.3 s for both). 283 of 720 runs are solved against 285 (96, 96 and 91 on the three
+seeds against 96, 95 and 94), and none is answered wrong. One run crashed: the crash fixed in this release. On the set of
+63 models of ordinary size (seeds 0 to 2, 120 s, 4 threads) the time is 1.026 [0.996, 1.061], and 1.010 [0.989, 1.032]
+without neos-911970; both solve 182 of 189 runs, with no wrong answer. This pair ran on the same Linux server, not on
+the Mac as for earlier releases, so its figures cannot be compared with theirs. neos-911970 is the known cost of
+`MILP_SB_ABS_BOUND=1` (its entry below). In deterministic runs of the 240 models (2 threads, work limit 2e11) 233 runs are
+identical to v0.17.8's, 93 models are solved against 94 (snp-02-004-104 now stops at the work limit), and none is answered
+wrong. Models with a quadratic objective (4 threads, 60 s, three seeds): 1.004 [0.996, 1.013] on 33 generated models (96
+of 99 runs solved by each), 1.002 [0.994, 1.011] on 17 QPLIB models (12 of 51 solved by each). QPLIB_4270 takes 115.7 s
+against 113.9 s (12 seeds, 300 s: 1.016, 90% interval 0.960 to 1.076); the slowdown the quadratic checks had brought it
+before their release, 1.41, is gone (its entry below).
+
+On single models of the 240, 15 take more than 1.10 times as long and 19 are faster by more than that factor. The slowest
+are neos-911970 (2.91 times: 10.9 s to 31.6 s, the shifted geometric mean of its three seeds), netdiversion (1.75),
+app1-1 (1.46) and neos-1171737 (1.38); the fastest are neos-960392 (0.69), CMS750_4 (0.71) and neos-3381206-awhea (0.72,
+5.5 s to 3.9 s). Only netdiversion and mas76 (1.24) are slower by more than 10% on every seed.
+Lost are neos-1171737, netdiversion and pg5_34 on seed 3, neos-911970 on seed 1 and supportcase33 on seeds 1 and 3;
+gained are mas74 and tbfp-network on seed 1, rococoC10-001000 on seed 2 and neos-3216931-puriri on seed 3. Of the 63
+models 14 are slower than 1.10 (neos-911970 2.92, app1-1 1.54, CMS750_4 1.46) and 7 faster (swath3 0.78); most of these
+go both ways from seed to seed.
+
+**Corrections to the notes of v0.17.8:**
+- neos-3381206-awhea was not slower in v0.17.8: its time in the default mode spreads widely from run to run. Its
+  deterministic search is identical on six seeds, the check of the answer takes under 1 ms, and twelve new pairs on the
+  Linux server give 0.663 [0.474, 0.928] against v0.17.7, where v0.17.7 against itself gives 0.789 [0.428, 1.453]. In
+  this release's measurement it is among the faster ones (above).
+- The price of v0.17.8's checks did not say that `MILP_ROOT_CONTRADICT=1`, a default since v0.17.8, can turn a right
+  answer NUMERIC. A generated model answered OPTIMAL -20 by v0.17.7 ends NUMERIC -20 in v0.17.8 and in this release
+  (one thread, default mode); with `--no-presolve` or `--deterministic` it is OPTIMAL -20. The solution is the optimum.
+- The near ties under v0.17.8's "Gaps and bounds" were all counted with `--no-presolve`, and 43 of the 50 were seen only
+  with `MILP_COL_UNIT=1`, a switch that v0.17.8 did not have (this release has it, off by default). The "7 of them with
+  no other setting changed" are 7 with `--no-presolve`. With presolve, at default settings, it is 9 of 5000.
+- v0.17.8's "unexplained crash" on neos-848589 is most likely the one fixed in this release: the same model and seed
+  crashed at about the same time (30 s) in the tests of v0.17.5 and in those of this release before the fix, and that
+  second crash was traced and fixed.
+
+**Known issues.** Most were found on small random models built to break the solver. Where a switch of this release
+helps, the entry names it, with what it is known to cost; these switches are off by default and are described under the
+changes below or in earlier sections. Where an entry names none, this release has none for it. The cases of the
+randomized tests known to be answered wrongly are listed in `tests/data/fuzz_known_wrong.txt`.
+
+Quadratic models:
+- **A mixed-integer model with a convex quadratic objective and constraints `x <= M z` can still be answered wrongly at
+  default settings when M is large.** Presolve breaks such a constraint (since v0.5.0): of 600 random models with one
+  thread, 31 are wrong at M = 1e9 and 113 at M = 1e10, and none with `MILP_QP_PRESOLVE_ROWS=1` and
+  `MILP_MIQP_ROW_RULE=1` together; minimize 0.5625 x^2 - 20.53125 x + 6.625 z + 187.34765625 with x <= 9.33e8 z,
+  x = 20.75 and z integer in 0..3 is answered 3.515625 for the optimum 10.140625.
+- At M = 1e9 a second fault is left, with and without presolve: 10 of 1,471 random models are answered wrongly at
+  default settings (since v0.16.0). The cure is in work.
+- A binary variable within the integer tolerance of 0 or 1 can open a quadratic constraint with a large M, and popso
+  answers OPTIMAL at a wrong value: 5 of 1,060 random convex models at default settings, with and without presolve. One
+  of them is infeasible and answered OPTIMAL -13.54. Two of them are answered so by every release since v0.10.0 (the
+  first to read them), a third since v0.16.0.
+- A model with a convex quadratic objective and variables that are free or have wide bounds can be answered UNBOUNDED
+  although it has an optimum: 513 of 4,000 random continuous models, from v0.15.1 at least. With integer variables 22 of
+  1,200 random models are (the entry of the quadratic fix below); of 13 such models that v0.17.5 answers so, v0.15.0
+  answers three so and v0.7.1 none.
+- A model that is unbounded can be answered OPTIMAL: one of 400 convex models built to be unbounded is, with a solution
+  of 1.3e13 (18 in v0.17.8).
+- A continuous model with a convex quadratic constraint can be answered INFEASIBLE although it has a solution, when its
+  numbers are large: 46 of 200 models built for it, 246 of 1,800 fresh ones, and 73 of 800 whose constraint is shifted
+  away from the origin.
+- A continuous model with a quadratic constraint can be answered OPTIMAL with a solution that violates the constraint by
+  up to 1.5e-3 (absolute), with ordinary numbers: 17 of 482 random models (v0.17.8's count).
+- Two bounds lie beyond the optimum, by 3e-5 and 7e-6, on models with a constant above 1e8 in the objective; with more
+  than 3000 variables the bounds come from the interior-point method itself and are not checked.
+- Variables in tiny units (a unit of 2^-20, about 1e-6, or less): wrong answers and NUMERIC, since v0.10.0; with
+  `MILP_COL_UNIT_QUAD=1` they are right (details below).
+- A nonconvex model can be answered OPTIMAL with a solution that is worse than the optimum by more than the requested
+  gap; popso prints a warning that the gap reached is above the requested one. Of 511 random nonconvex models (one
+  thread, 20 s) 23 are answered so at `--gap 1e-4` and 39 at `--gap 1e-6`, worse by up to 9% of the objective.
+- A false solution through the integer tolerance where a binary variable multiplies a variable with a huge or no
+  bound: a nonconvex model with the optimum 3 stops at its time limit with the solution -2.25e15, and a model with
+  the product of a binary and a variable with bounds of 1e12 to 1e16 is answered OPTIMAL -6695.2 for -6251.626, in every
+  release since v0.10.0.
+
+Linear and mixed-integer models with a wide range of magnitudes:
+- A bounded linear program whose values differ by a factor of 2^74 (2e22) or more can still be answered UNBOUNDED
+  (details below).
+- A bounded model can be answered UNBOUNDED after presolve when two of its constraints are near copies of each other:
+  39 of 4,000 random models built for it, all right with `--no-presolve`. One more model of that kind is answered
+  OPTIMAL -125784786.1 for -125786163.52 with presolve.
+- A model that is unbounded up to the rounding of its data, or whose direction of unbounded improvement needs a tiny
+  step of another variable, can end NUMERIC (the price above; details below).
+- A linear program that is unbounded can be answered OPTIMAL when its direction of unbounded improvement runs along the
+  slack of a constraint, a direction that the check of this release does not try: four generated models whose objective
+  improves by 6e-7 to 5e-6 per unit without end are answered OPTIMAL at default settings (one of them OPTIMAL 0). Of
+  2,924 fresh random unbounded models 9 end OPTIMAL, 3 of them beyond the tolerance band of the next entry.
+- The tolerance band: a linear program whose objective improves by less than about 1e-7 per unit of its variables
+  (the dual tolerance) can be answered OPTIMAL instead of UNBOUNDED (README).
+- **A small model whose numbers differ widely in size can be answered wrongly, with values of ordinary size too**
+  (default settings): OPTIMAL with an objective that is too poor, INFEASIBLE or UNBOUNDED, from one value or bound of
+  2^26 (6.7e7) or more beside ordinary entries. v0.17.8 counted 68 wrong of 20000 random models on one seed and 52 on
+  another; the false UNBOUNDED among them are what `MILP_LP_RAY_VERIFY=1`, now the default, answers. Of the opt-in
+  switches for a part of the rest, `MILP_LP_DUAL_FLOOR_REL=1` gives the optimum on 29 of 55 wrong ones of the first seed
+  but alone turns two NUMERIC answers of 40000 models into a wrong OPTIMAL; `MILP_FIXED_LP_SAFE=1` answers NUMERIC for
+  11 of 19 wrong ones and turns 2 of 7500 right answers NUMERIC; `MILP_LP_RATIO_DEGEN=2` and `MILP_LP_COL_SCALE=1` give
+  more right answers (their entries below). The cure is in work as a group of these switches.
+- Presolve can take the bound that a constraint implies for a variable as tighter than it is, when the constraint's
+  terms are very large: -168 for the optimum -24576 (details below; `MILP_IMPLIED_MARGIN=1` gives the right answer).
+- A chain of products of large factors loses the last term: minimize -q with p = P q, w = P p, v = w - q, w - v <= 1
+  and all variables >= 0 is answered 0 for -1 from P = 2^25 (3.4e7) at default settings, from P = 2^12 with
+  `--no-presolve` (`MILP_SUBST_EXACT=1` gives the right answer for P = 2^25 and 2^26). One generated model of that kind
+  is answered -30.0015 for -35 with `--deterministic` and one thread.
+- A bounded integer model is answered OPTIMAL 0 for the optimum -2^46: presolve keeps the rounding error of a second
+  substitution as data and reads a coefficient as 0. 94 of 394 models built for it are answered wrongly.
+- Presolve can fix an integer variable at the wrong value through the dominated-variable step (every release since
+  v0.7.1): 7 of 20000 random models. `MILP_DOM_CARRY=1` cures all 7, and costs: 4 of 750 random models with a very wide
+  range of magnitudes are answered worse with it (2 INFEASIBLE, 2 NUMERIC).
+- Presolve can fix the variables of a constraint with a very large right-hand side and a very small coefficient
+  although the constraint leaves one of them room (every release since v0.7.1): 76 of 50000 random models. With
+  `MILP_FORCING_EXACT=1` none of the 76 is wrong; a few of them end NUMERIC with the right objective.
+- Presolve can take the bound that a constraint with a single variable gives as a rounding step tighter than it is
+  (every release since v0.7.1): 203 of 40000 random models built for this and the entry above. With
+  `MILP_SINGLETON_OUT=1` 33 are wrong; it turns 310 right answers NUMERIC, and 104 go the other way.
+- Presolve can make a small model infeasible, or lose its optimum, when an equation and another constraint have
+  proportional coefficients (every release since v0.7.1): 156 of 2250 random models built for it. `MILP_PARALLEL_EQ=1`
+  cures most of them, and with `MILP_DOM_CARRY=1` as well none is wrong. The same kind: two presolve test models,
+  32.75 for 28.75 (cured by `MILP_PARALLEL_EQ=1`) and -72.99999 for -69.99999, wrong in v0.17.8 too.
+- Presolve can store a side of a constraint that it gives back rounded inward by 2.4e-8, and a model can then lose its
+  optimum: one presolve test model is answered 8.49e-6 for 4.12e-6 (64-bit ARM builds; since v0.15.0). None of 100,000
+  random models is answered wrongly this way.
+- On a presolve test model with nearly parallel constraints the dual simplex method stops at a wrong vertex of the
+  presolved model: 107.8998208 for 107.454892454, right with `--no-presolve` (v0.16.0 to v0.17.5 answer the same,
+  v0.15.0 INFEASIBLE).
+- Products of fixed integer variables whose rounding errors add up: a constraint with 12 products of 1.07e10 is answered
+  0 for 1, with and without presolve (160 of 320 models of this form). Where 24 fixed integer variables contribute 1.07e-5
+  through terms around 1e10 that cancel, popso computes 0 (since v0.7.1 at least; `MILP_FIXED_SIDE_EXACT=1` gives the
+  right answer).
+- On models whose constraint terms reach 1e10 an integer variable off its integer within the integrality tolerance can
+  hide a missed constraint: four generated models known, with `--no-presolve`, now NUMERIC with the wrong objective
+  (v0.17.8's entry).
+- Some linear programs with very large numbers are answered INFEASIBLE although they have a solution
+  (`MILP_FARKAS_FREE_TOL=1` answers NUMERIC; its entry below has its costs).
+- Presolve can drop as redundant a constraint that lies within 1e-9 of its side and is needed (with
+  `MILP_REDUNDANT_ABS=1` it goes as a constraint of a single binary variable): 16 of 72,000 presolve test models built
+  for it, since v0.7.1 or earlier. The solver notices that the presolved answer misses the model and solves again
+  without presolve: the answer is right, at the cost of a second solve.
+
+Variables in tiny units (coefficients far below the others of their constraints, with values so large that their terms
+still count; every release back to v0.5.0): such a variable can be lost, and popso answers OPTIMAL with a wrong
+objective, INFEASIBLE, or NUMERIC. The same models in ordinary units are answered right: rescale the variable. Details
+below.
+- Continuous variables: 259 of 10000 random models built for this are wrong; `MILP_COL_UNIT=1` gives the right answer.
+- Integer variables with no coefficient above about 2^-36: 53 of 1018 are wrong, most of them INFEASIBLE;
+  `MILP_LP_COL_SCALE=2` with `MILP_CUT_FRAC_SAFE=1` gives the right answers, except where such a variable is alone in a
+  constraint.
+- Cuts that lose a tiny term: 8 of 10000 models wrong (`MILP_CUT_FRAC_SAFE=1`), and cuts from the simplex tableau that
+  remove integer points (`MILP_TMIR_DROPVAL=2`).
+- Models with indicator constraints, SOS sets or job-shop constraints whose start times are in a tiny unit (2^-38,
+  about 4e-12, or less), and linear models with every variable in a unit of 2^-45: wrong answers, NUMERIC or time
+  limits (592 of 1000 job-shop models INFEASIBLE); `MILP_COL_UNIT=2` gives the right answers.
+- Quadratic models: see above.
+
+Gaps and bounds:
+- An integer variable can be returned within the integer tolerance of its value but not on it (1.00000095 or
+  87.00000095, say), with a cost so large that the reported objective is better than the optimum by 2.3e-6 to 3.2e-6.
+  Four randomized test models: -0.4752458961 for -0.4752431813 (v0.17.7 too), -0.1631240739 for -0.1631217305 (since
+  v0.17.0) and 0.0192261978 for 0.0192285381 (since v0.17.0), with and without presolve, and 0.1220112746 for
+  0.1220144757 at `--gap 0` (since v0.17.1). The integers are the right ones; with them rounded the solution has the
+  optimum.
+- With `--gap 0` or `--gap 1e-9` popso can answer OPTIMAL with a solution that is worse than the optimum by less than
+  1e-6 of it where several solutions have nearly the same objective: 9 of 5000 random models with such near ties at
+  default settings (corrected above). None was found at the default gap.
+- With `--gap 0` in deterministic mode the answer can be worse than the optimum by more than the tolerance (since v0.7.1
+  at least): 3.930009004 for 3.928860933, and 21 of 1500 random models built for it. popso prints a warning that the gap
+  reached is above the requested one.
+- With `--no-presolve` one generated model, rescaled, answers -42.9218398 for the optimum -42.9262985 (v0.17.7 too).
+
+Kept from v0.17.7's list:
+- On a constructed model with a constraint side near 2e9, presolve drops a side it should keep. The solver notices that
+  the presolved answer misses the model and solves again without presolve: the answer is right, at the cost of a second
+  solve (since v0.17.5; `MILP_REDUNDANT_ABS=1` avoids it).
+- A single-threaded solve can still run to its limit on some models with nearly parallel constraints, through
+  v0.17.2's propagation fix (`MILP_PROP_ROBUST`), as v0.17.3 said.
+- An answer can miss the optimum by an amount at the tolerance's scale: one generated model answers -0.1383747 for
+  the exact optimum -0.138368.
+- In deterministic mode, the reported bound of one generated model is lowered below its answer (-0.1091026 for
+  -0.1090008; the default mode reports -0.10902). The answer is right within the tolerance (the exact optimum is
+  -0.1089957).
+- v0.17.1's other known issues stay, as v0.17.5 listed them: a single-threaded solve that runs to its time limit
+  without finding any solution, a model whose optimum meets a constraint only within the tolerance, the cut
+  tolerance's costs (neos-3402294-bobin is still not solved in 120 s at a gap of 1e-6), NUMERIC endings, the LP's range
+  of a variable bounded only by several constraints, nonconvex quadratic models without bounds, and answers that differ
+  between platforms.
+
+**Changes in this release:**
+
+- **Fixed: a crash (segmentation fault) on models with a million or more nonzeros when a heuristic's solution is
+  refused by the final check**; v0.17.0 to v0.17.8. The check read the model's matrix while it was set aside to save
+  memory during the search; it now takes the matrix back first (a line at verbosity 1 says so). That costs the memory
+  setting it aside saves, 12 bytes a nonzero and 4 a column (13 MB to 328 MB on the 30 of the 240 MIPLIB models with a
+  million nonzeros or more), and only in a run that calls the check: none of 120 runs of those 30 models did.
+  `MILP_DEBUG_LOAN_NNZ=k` in the environment, for tests only, sets the matrix aside from k nonzeros on instead of a
+  million.
+- Docs: the README names the dual tolerance 1e-7 and says that an LP improving by less than about 1e-7 per unit can be answered OPTIMAL instead of UNBOUNDED.
+- **Fixed: a reported bound slightly beyond the true optimum.** popso stops as soon as a solution is within the gap
+  tolerance of the best value the objective could have from the variables' bounds alone. It then reported the bound of
+  the first LP relaxation where that was tighter, and on models with very small costs (below the LP's tolerance of
+  1e-7) on variables with a wide range that bound can be wrong: `Bound: -8.5` and a gap of 0 where the optimum is
+  -8.500045776. In the default mode this came and went from run to run; with `--deterministic` it was there in every
+  run. The bound reported is now the one from the variables' bounds, so the `Gap:` line of such a solve can show a small
+  gap, within the requested relative or absolute one, instead of 0. Where the optimum itself is almost 0 (1e-11, say)
+  that can be a large percentage of it. Status, solution and search are unchanged.
+
+- **Fixed: wrong answers on models with a quadratic objective and integer variables** (every release since v0.7.1,
+  default settings). Such a model, even a small one, could be answered OPTIMAL with a solution that is not the best
+  one, or INFEASIBLE although it has a solution. A common trigger is a constraint `x <= M z` that lets `x` be positive
+  only where the 0/1 variable `z` is 1, with a large `M`. Models with SOS sets or indicator constraints, and models
+  whose variables have bounds of 1e6 and more, are affected too. The search now checks its own steps. This and the next
+  entry were switched on together and measured together, before and after, on small random models with one thread:
+
+  | models | number | wrong answers | bound beyond the optimum | OPTIMAL with the gap open |
+  |---|---|---|---|---|
+  | constraints `x <= M z`, `M` up to 1e9 | 1800 | 513 → 22 | 497 → 0 | 0 → 0 |
+  | variables with bounds up to 1e9 | 7300 | 36 → 0 | 30 → 0 | 107 → 2 |
+  | variables without a lower or an upper bound | 1200 | 48 → 22 | 19 → 2 | 86 → 2 |
+  | SOS sets and indicator constraints | 1500 | 13 → 0 | 14 → 0 | 1 → 0 |
+  | small numbers only | 4000 | 34 → 0 | 34 → 0 | 0 → 0 |
+
+  - No right answer became wrong. With four threads, on 2000 of the models with bounds up to 1e9, wrong answers go from
+    4 to 0 and open gaps from 29 to 0.
+  - Where the search has a part that it cannot settle, the answer is NUMERIC instead of OPTIMAL. Where rounding
+    matters, the lower bound is computed in double-double arithmetic. The log counts what the checks did.
+  - The price: some models no longer finish. Of the 15,800 models, 25 that had been answered right now stop at the time
+    limit (10 s) or the memory limit (500 or 800 MB), nearly all of them with bounds up to 1e9, and two more end
+    NUMERIC. 16 of these 27 had been called OPTIMAL with the gap still open. With 60 s and 2000 MB, 5 of the 25 finish;
+    the other 20 return the optimum, not proven. With four threads 17 of 2000 models no longer finish;
+    11 of these 17 had been called OPTIMAL with the gap still open.
+  - The price in memory: two small models need 940 MB instead of 480, and 800 MB instead of 100. With less they end
+    MEMORY_LIMIT, with the optimum as the solution.
+  - The price in time, with four threads: 0.7% on 33 generated quadratic models, and 0.6% on 17 QPLIB models, which is
+    within the noise. The largest was on QPLIB_4270, 162 s instead of 114. It came from the next entry
+    (`MILP_OA_EXACT`), not from this one, and it is gone: the outer approximation now computes its tangents without a
+    sort, with the same results. On 12 seeds QPLIB_4270 takes 1.02 times what it took before both changes (90% interval
+    0.98 to 1.07). With one thread, instructions rise by 4% on average over 36 models, and by 35% at most.
+  - At `--gap 1e-9` an OPTIMAL answer can report a gap slightly larger than requested, up to 4e-8: 66 of 2600 models,
+    32 before.
+  - Not fixed here:
+    - 22 models with constraints `x <= M z` are still answered wrong, by a separate fault in presolve. They are right
+      with `--no-presolve` (T-0786), and with `MILP_QP_PRESOLVE_ROWS=1` (below).
+    - Known issue: a model with constraints `x + M z <= M` or `x <= M z`, `M` of 1e6 or more and a small bound on x, can
+      end NUMERIC although the solution returned is the optimum. Of 600 such models with `M` = 1e7, 184 end NUMERIC; 128
+      of them are answered right with `MILP_MIQP_CHECK=0`. `MILP_MIQP_ROW_RULE=1` (off by default) settles most of these
+      up to `M` = 1e9. Use it only together with `MILP_QP_PRESOLVE_ROWS=1` (T-0831).
+    - 22 models with variables without a bound are answered UNBOUNDED although they have an optimum (T-0800).
+    - Known issue: a model that is unbounded can be answered OPTIMAL. Of 400 models built to be unbounded 18 were. One
+      still is, with a solution of 1.3e13; the other 17 now stop at a limit or end NUMERIC (T-0818).
+    - Two bounds are still beyond the optimum, by 3e-5 and 7e-6, on models with a constant above 1e8 in the objective.
+    - With more than 3000 variables the bounds come from the interior-point method itself and are not checked.
+  - `MILP_MIQP_CHECK=0` gives the old behaviour.
+
+- **Fixed: the outer approximation no longer answers OPTIMAL while its own bound leaves the gap open.** This method
+  solves a convex quadratic objective with integer variables by linear approximations in the MILP search. Default
+  settings use it in three cases: with two threads or more, as one arm of a race; with one thread, after the usual
+  search fails numerically; and for a quadratic objective beside quadratic constraints. `MILP_MIQP_OA=1` uses it always.
+  On a model of five integer variables with bounds up to 1e9 it answered OPTIMAL 39.0625 with the bound
+  -12.38; the optimum is 0.0625. There were two faults:
+  - The squares of values near 1e9 are 1e18, and their sum, which is small, was wrong by tens. The quadratic objective
+    is now summed without rounding error on this route. The same rounding could put the bound on the wrong side of the
+    objective: five more models ended OPTIMAL that way, one with 4.04 and the bound 11.29 where the optimum is 0.
+  - A solution could be recorded with a better objective than its own values give, and the search stopped on it
+    (0.5000134583 for 0.5 at `--gap 1e-6`). The objective is now always that of the solution, and the approximation is
+    refined until it fits the requested gap, with up to 200 steps instead of 50 once all integer variables are fixed.
+  - If the gap is still open at the end, the status is **NUMERIC** instead of OPTIMAL, with a warning. The solution
+    and the bound are returned as before.
+  - Evidence, all with `MILP_MIQP_OA=1`: of 600 small models with big-M constraints at `--gap 1e-6`, 48 ended OPTIMAL
+    with the gap open (26 of them by more than twice the request) and 4 NUMERIC; now all 600 are right with the gap
+    closed. Of 1000 models with bounds up to 1e9 at the default gap, 22 ended OPTIMAL with the gap open and 3 more
+    were wrong; now there are none of either. 962 are solved and 38 stop at the time limit of 10 s, where 33 did
+    before. The model above is one of those: it ends with the optimum 0.0625 as its solution, not proven. Of 800 small
+    random models at `--gap 1e-9`, 31 ended OPTIMAL with the gap open and 24 NUMERIC; now none do.
+  - `MILP_OA_EXACT=0` gives the old behaviour.
+
+- Known issue: some linear programs with very large numbers are answered INFEASIBLE although they have a solution, at
+  default settings. The opt-in switch `MILP_FARKAS_FREE_TOL=1` (since v0.17.2, still off by default) stops that answer,
+  and its costs are now measured. A proof of infeasibility may not leave out a variable without bounds. popso does so
+  when the variable's reduced cost is below 1e-13, which it takes for rounding noise even where its error bound is far
+  smaller. Five generated models of at most six variables, whose solutions need values above 1e13 or whose constraints
+  span 14 orders of magnitude, are answered INFEASIBLE, with and without presolve. Two have an optimum and three are
+  unbounded. With the switch they end NUMERIC: popso claims nothing, and does not find their answer.
+  - What else it cures: on 40000 further models of that kind, the 5 that only this fault answers INFEASIBLE end NUMERIC
+    too. Of 1018 models with an integer variable without an upper bound and with very small coefficients, 47 are
+    wrongly answered INFEASIBLE, and none with the switch: within 5000 nodes 8 get the right answer, 26 get none, and 13
+    are answered OPTIMAL, which is wrong too (10 are unbounded, 3 have a better solution).
+  - Why it stays off: it can cost a right answer. 33 of the 1018 models, rightly answered UNBOUNDED by default, get no
+    answer within 5000 nodes, and one of them is wrongly answered OPTIMAL after 5701. One of the 40000 models, and one
+    in the random tests, rightly answered INFEASIBLE by default, end without an answer.
+  - The log counts every place where the switch acts, over all linear programs of a solve. On 233 of the 240 models of
+    the MIPLIB 2017 benchmark set it acts nowhere.
+
+- **Fixed: a bounded model answered UNBOUNDED** when only a tiny coefficient, beside a very large one in the same
+  constraint, bounds it (every release since v0.6.1, default settings; v0.5.0 and v0.6.0 answer the first two models
+  below right). Maximize y with y - M x <= 0, y + M x <= M and x, y >= 0: the optimum is M / 2, but for M = 2^48
+  (2.8e14) and above popso answered UNBOUNDED, and from about M = 2^38 (2.7e11) up to there NUMERIC or UNBOUNDED; with
+  an integer x it could answer UNBOUNDED as well. The numbers need not be that large: maximize x with
+  0.09375 x + 100663296 y = 1, x >= 0 and 0 <= y <= 1 has the optimum 10.67 and was answered UNBOUNDED. The constraint
+  is scaled by its largest coefficient, and the small one, then about 1e-9 or less, was lost as rounding noise when the
+  solver asked what stops the variable. Up to v0.16.1 the answer was INF_OR_UNBD (infeasible or unbounded), which is
+  wrong too. Both models now give their optimum, for every M up to 2^52 that was tried. With an integer x the answer is
+  still NUMERIC at M = 2^35 and 2^36, and with `--deterministic` from 2^35 on: the local search finds a solution there
+  that holds only by rounding.
+  - What is new (`MILP_LP_RAY_VERIFY=1`, now the default): an "unbounded" of a linear program is judged on the model's
+    own numbers before it is believed. The direction of unbounded improvement is computed again to twice the working
+    precision and must keep every constraint and bound and improve the objective, from a point that is feasible. Where
+    it does not, the linear program is solved once more without its internal row scaling; if that claims a direction
+    that fails too, the answer is NUMERIC. On 34 small random models that were answered UNBOUNDED wrongly (45 runs, with
+    and without presolve) the answer is now the optimum in 22 runs and NUMERIC in 23. The log counts the directions
+    judged, refused and solved again, over every linear program of the solve.
+  - Models that are unbounded on their own numbers stay UNBOUNDED, with few exceptions (known issues below). Presolve
+    rounds coefficients when it combines constraints, and the direction that fits the model exactly can miss the
+    presolved constraints by that rounding. Where the root linear program of the presolved model ends without a
+    confirmed direction, popso therefore solves the model again without presolve (`MILP_NUMERIC_RESOLVE=2`, now the
+    default; `1` solves again after every presolved search that ends NUMERIC, `0` never). The log says so. And where a
+    tiny coefficient does stop the direction that a linear program names, popso looks for a single variable that
+    improves the objective and that no constraint or bound stops: the model is then unbounded all the same.
+  - `MILP_LP_RAY_VERIFY=0` gives the old behaviour. What is left is in the known issues below.
+- Opt-in switch, off by default: `MILP_LMIP_EXACT=1` makes the local search heuristic (Local-MIP) measure a solution
+  without rounding error before it hands it over, as the final check of the answer does. Without it the heuristic can
+  hand over a solution that only rounding makes feasible, and the solve then ends NUMERIC although the optimum was in
+  reach. This is what is left of the fix "a bounded model answered UNBOUNDED" above when x is an integer: "maximize y,
+  y <= M x, y <= M (1 - x)" (optimum 0) ends NUMERIC in every deterministic solve with M from 2^35 up, and in some
+  solves in default mode. With the switch all of them give the optimum, up to the M = 2^52 that was tried: the heuristic
+  goes on searching from the refused solution. A search in which it refuses nothing is unchanged. The log counts the
+  solutions refused.
+- Opt-in switch, off by default: `MILP_LP_COL_SCALE=1` also scales a variable inside the linear programs, not only the
+  constraints. It applies to a continuous variable whose coefficient is less than a millionth (2^-20) of the largest one
+  in every constraint it is in. Without it such a coefficient can be taken for zero and the optimum is missed: one
+  small model is answered -0.00000002, OPTIMAL, for -960. A linear program without such a variable is solved exactly as
+  before. On 10000 small random linear programs with a wide range of coefficients it gave 36 more right answers (about 60
+  more without presolve) and lost none. Some such models are still answered wrong. The log counts the variables scaled,
+  over every linear program of the solve.
+- Opt-in switch, off by default: `MILP_LP_COL_SCALE=2` scales integer variables by the same rule as well. Without it a
+  small integer model with such a variable can be called infeasible although it has a solution, or be given a finite
+  optimum although it is unbounded: at default settings popso answers 53 of 1018 small generated models with one such
+  variable wrong when that variable has no upper bound, and 26 of 4726 when it has one. With the value 2 and
+  `MILP_CUT_FRAC_SAFE=1` (below) none of them is answered wrong at default settings, and no right answer is lost. Use
+  the two together: without the second a cut can still lose the variable. Not covered: such a variable that is alone in
+  one of its constraints. The log also counts the integer variables among those scaled.
+- Opt-in switch, off by default: `MILP_LP_RATIO_DEGEN=1` or `=2` finds more linear programs whose answer stops short of
+  the optimum because the first step of the way to it has length zero (`=1`) or is short (`=2`, which includes `=1`).
+  One model with three constraints and a coefficient of 2^24 is answered 0, OPTIMAL, for -1 without it. On 40000 small
+  random linear programs with a wide range of coefficients, `=2` gave 94 more right answers in place of wrong ones
+  without presolve and 2 more with it; one right answer without presolve became NUMERIC. Some such models are still
+  answered wrong. The log counts the variables concerned.
+- `MILP_LP_RATIO_DEGEN` now also works together with `MILP_LP_DUAL_FLOOR_REL` (both off by default): a variable under the
+  old noise floor whose first step has length zero gets the same nominal step, so the repair starts for it too. Two
+  models with a product of 2^22 and 2^23 (`min -q; p = P q; w = P p; v = w - q; w - v <= 1`, no presolve) were answered
+  0, OPTIMAL, for -1 with every LP switch on; they now end NUMERIC or right. With either switch alone, or none, nothing
+  changes.
+- `MILP_LP_RATIO_DEGEN` (off by default) no longer accepts a value where a variable that could improve the objective seems
+  to be stopped by nothing: it goes on only if the linear program is proven unbounded there, else the value is not called
+  optimal. Such a variable can be one whose only blocking coefficient was rounded away (below 1e-14). `min -q; p = 2^47 q;
+  v = p - q; p - v <= 1` without presolve was answered 0, OPTIMAL, for -1 with every LP switch on; it now ends NUMERIC, as
+  do such chains up to the 2^56 that was tried, and an unbounded model of that form, which was answered 0 as well. On
+  40000 small random linear programs no right answer was lost. The log counts these cases. Not cured: with an integer
+  variable in the model such a chain is still answered wrong without presolve (from 2^40, with and without the switch).
+- Opt-in switch, off by default: `MILP_SUBST_EXACT=1` makes presolve keep a coefficient or a cost that is tiny beside
+  the two numbers it is the difference of, when it can tell that the difference is exact. By default presolve takes such
+  a remainder for rounding error and drops it when it replaces a variable by means of an equation. Where the remainder
+  is the only thing that bounds a variable, the answer is wrong: minimize -q with p = P q, w = P p, v = w - q,
+  w - v <= 1 and all variables >= 0 has the optimum -1 and is answered 0, OPTIMAL, for P = 2^25 and 2^26 (v0.7.1 and
+  v0.17.5 answer so too). So is minimize 64 x - (192 + 3/2^k) v with x = 3 v, 0 <= x <= 3 * 2^(k-1) and v >= 0: the
+  optimum is -1.5, the answer 0 for k = 41 to 45. With the switch both are right. It holds for equations whose numbers
+  stay exact (integers and short binary fractions, divided by powers of two); with P = 33554433 in the first model the
+  answer is still 0. The log counts the coefficients and costs kept.
+- Opt-in switch, off by default: `MILP_IMPLIED_MARGIN=1` makes presolve check an integer before it takes it as the bound
+  that a constraint implies for a continuous variable. Where the integer cuts off values that the constraint allows, the
+  exact bound is used. It is the cure for the known issue on such bounds below. The log counts the bounds it changed;
+  where none is changed, the solve is the same as without the switch. What it costs in time is not measured yet.
+- **Fixed: a wrong OPTIMAL where the objective of the root's linear program is so much larger than the optimum that its
+  rounding hides the optimum** (since v0.17.1, and seen only with presolve, cuts and heuristics all switched off;
+  `MILP_SB_ABS_BOUND=0` restores the old behaviour). Found by an outside review: minimize -2^-8 x - 2^48 y with x and y
+  binary, y <= 2 x and y <= 2 - 2 x has the optimum -0.00390625 at x = 1, and was answered 0. Strong branching computes
+  a bound for each of the two subproblems of a branching; the search rebuilt that bound as the parent's objective plus
+  the gain, and the rounding of that sum (here at the size of 2^48) lifted it above the subproblem's optimum, which was
+  then cut off. Now the subproblems get the bounds as computed. Of 36 models of this form, 12 were answered wrongly that
+  way (their two costs are a factor of 2^54, 1.8e16, or more apart), now none. With the default settings no wrong answer
+  of this kind is known. The log counts the subproblems whose two bounds differ.
+  - Of 20000 random models built for this fault, with all three switched off, 161 were answered wrongly and 1593 were
+    NUMERIC; now none is wrong and 435 are NUMERIC. 37 of the 435 had an accepted answer before: there the search meets
+    a point that beats the true optimum through the feasibility tolerance, and the exact bound now shows it.
+  - The cost: on the 240 models of the MIPLIB 2017 benchmark set the search takes another path on 7 (deterministic
+    runs, 2 threads, a work limit); as many models are solved as before (96), and none answers wrong. With 4 threads the
+    two bounds differ on 10 models. Timed at a gap tolerance of 1e-6 and 120 s, nine of them end at the time or memory
+    limit either way. The tenth, neos-911970, takes 1.65 times as long on 12 seeds (90% interval 0.65 to 4.20), 1.00
+    times on 48 further seeds (0.70 to 1.44) and 1.11 times on all 60 (0.79 to 1.57). Its time varies that much by
+    itself: two runs of the same program on the 48 seeds differ by a factor of 1.23 (0.88 to 1.73). In deterministic
+    runs (one seed, 2 and 4 threads) nodes, simplex iterations and work are the same with either bound. So no slowdown
+    is shown, but one of some percent on that model is not excluded.
+- Opt-in switch, off by default: `MILP_FIXED_SIDE_EXACT=1` computes without rounding error what fixed variables (lower
+  bound = upper bound) contribute to a constraint, both for those fixed in the model and for those that presolve fixes.
+  It cures the known issue below about fixed variables whose terms cancel each other. The log counts the constraints it
+  changed; where none is changed, the solve is the same as without the switch. Known case where the switch makes the
+  answer wrong: a model with 5 constraints and 6 variables and the optimum -3330 is answered OPTIMAL -3313 with it, and
+  NUMERIC with the right -3330 without it. Presolve takes a bound from a constraint with one variable left and does not
+  allow for the rounding of a continuous variable fixed before; the switch brings the constraint to that step earlier.
+  This is 1 of 140,000 random models built to have very large numbers; 1538 of them are answered wrongly only without
+  the switch. With `MILP_FIXED_VALUE_ERR=1` beside it (next entry) the model is answered as without it.
+  `MILP_FIXED_SIDE_EXACT=2` does the same and also corrects an error below 1e-9 where the constraint's
+  other coefficients are so small that it matters: with fixed terms near 5e6 and coefficients near 1e-5, a model of 2
+  constraints and 6 variables with the optimum -17 was answered OPTIMAL -16.9972, and others INFEASIBLE.
+- Opt-in switch, off by default: `MILP_FIXED_VALUE_ERR=1` makes presolve keep track of the rounding error in the value
+  at which it fixes a continuous variable. When such a variable leaves a constraint, the error, times its coefficient,
+  counts as part of the rounding error of the constraint's right-hand side, and a bound taken from the constraint later
+  allows for it. Without the switch the error is lost there: with coefficients of 1e6 and more it can be worth a unit in
+  another variable, whose best value is then cut off. Two models with integer data were answered wrongly at default
+  settings for this reason (-15703 for the optimum -15727, and -7131 for -7152). The error is computed from the
+  operations that gave the value, not assumed; it is 0 for values that come from the model as they are. The log counts
+  how often an error was added to a constraint; where the count is 0, the solve is the same as without the switch. Of
+  240,000 random models built to have very large or very small numbers, 98 are answered wrongly only without the switch.
+  Known case where the switch makes the answer wrong, 1 of the 240,000: a model with 4 constraints and 3 variables and
+  the optimum 4.915970553e15 is answered INFEASIBLE with it. Presolve's looser bound gives a solution that misses a
+  constraint by 0.26, popso then solves again without presolve, and that solve answers INFEASIBLE with and without the
+  switch. With `MILP_COEF_ERR_RANGE=1` beside it (next entry) the answer is the optimum, and with
+  `MILP_FARKAS_FREE_TOL=1` beside it NUMERIC.
+- Opt-in switch, off by default: `MILP_COEF_ERR_RANGE=1` makes presolve's record of a constraint's rounding error as
+  small as the variables' present bounds allow. When a variable is substituted out of a constraint, the new coefficients
+  are rounded, and the error was counted once, times the largest value each variable could have at that moment. A
+  variable with a range of 2.7e8 that was fixed at -698.6 later still counted with its whole range, and a bound taken
+  from the constraint was too loose by as much. With the switch presolve computes the error again from the bounds of the
+  moment before it uses the record, and a right-hand side that was loosened by the error is tightened again by what the
+  error has shrunk. The log counts how often a record became smaller; where the count is 0, the solve is
+  the same as without the switch. It is meant to be used together with `MILP_FIXED_VALUE_ERR=1`.
+- Opt-in switch, off by default: `MILP_CUT_FRAC_SAFE=1` makes the Gomory and mixed-integer rounding cuts, and the same
+  rounding step in conflict analysis, allow for the rounding error of a coefficient's fractional part, weighted with the
+  variable's range (in a Gomory cut also for a constraint's slack, with the range that the bounds of the constraint's
+  variables leave it). Where that error is more than a quarter of the cut's safety margin, the cut is built again from
+  coefficients rounded to the safe side, or left out. It cures the wrong answers of the known issue below about a cut
+  that loses a tiny coefficient. The log counts such cuts; without any, the search is the one without the switch. Of
+  637 small random models with an integer variable of that kind, picked because a wrong cut was found in each, 122 are
+  answered wrongly by default and 43 with the switch. Known cases where the switch makes the answer wrong, 3 of the 637:
+  the objective has no limit and the default answer UNBOUNDED is right, but with the switch the answer is OPTIMAL. One
+  unit of the variable is worth less than 1e-15 in their objective, which the linear programs take for nothing. With
+  `MILP_LP_COL_SCALE=2` (above) beside this switch all 3 are UNBOUNDED again.
+- Opt-in value, not the default: `MILP_TMIR_DROPVAL=2` makes the cuts built from the rows of the simplex tableau keep a
+  tiny entry of a variable that has no bound on the side that would make up for leaving it out (the known issue below
+  about such cuts). The entry is computed again without rounding error. The log counts the tableau rows this changes;
+  without any, the search is the one without it. On the 240 models of the MIPLIB 2017 benchmark set it changes rows on
+  167; what it costs in time is not measured yet. The default stays 1, which leaves the entry out where the variable's
+  value in the relaxation makes it negligible.
+- Opt-in switch, off by default: `MILP_RLT=4` is `MILP_RLT=3` (after the root's cut rounds, further rounds with RLT
+  cuts for products of variables, kept only when they close a share of the gap) behind a cheap probe. The probe runs
+  rounds with the RLT cuts alone within 3% of the root's work so far (`MILP_RLT_BUDGET=0.029`, a little less for the
+  last step), and the full rounds run only when the probe's bound has risen by what keeps them (`MILP_RLT_SIGN=1`, a
+  factor on that gain). A try that the probe ends costs at most those 3%; full rounds that it lets through have no
+  such limit and can still be undone (2 of 262 tries on 240 MIPLIB models; on drayage-25-23 that cost 48% of the
+  root's work, 0.07 s of a 2.5 s solve). The budget counts work units, not time, so deterministic runs repeat. With
+  either value the log says how many tries the solve made, how many were kept, and what the others cost.
+- Opt-in switch, off by default: `MILP_COL_UNIT=1` measures a continuous variable whose coefficients are all tiny in a
+  larger unit, before presolve. Its coefficients and cost are multiplied by a power of two and its bounds divided by it,
+  which is exact, and the solution is returned in the model's own unit and checked there. It applies to a variable whose
+  coefficient is less than a millionth (2^-20) of the largest one in every constraint it is in. It cures the wrong
+  answers of the known issue below about such variables, with and without presolve. Variables with a quadratic term, and
+  those in an indicator constraint or an SOS set or with a semi-continuous range, are left as they are. The log counts
+  the variables.
+- Opt-in switch, off by default: `MILP_COL_UNIT=2` does the same for two more kinds of variables (1 is unchanged). The
+  first: variables in an indicator constraint or an SOS set, or with a semi-continuous range. The second: variables that
+  meet each other in constraints where every coefficient is tiny, such as the order of two start times; a constraint of
+  that kind no longer counts as evidence that its variables are in an ordinary unit. That takes in a linear model where
+  every variable is in a tiny unit, if a constraint's right-hand side is 1 or more. It cures the wrong answers of the
+  known issues below about start times in indicator and job-shop constraints and about such linear models. Variables
+  with a quadratic term are still left as they are. A solution that does not hold in the model's own unit, and cannot be
+  repaired there without a worse objective, makes popso solve the model again without the larger unit. The answer then
+  reports the weaker of the two bounds, with a warning if that leaves the gap open.
+- Opt-in switch, off by default: `MILP_COL_UNIT=3` is 2 for models whose variables are in several tiny units (1 and 2
+  are unchanged). With 2, a variable just above the limit of a millionth (2^-20) counts as one in an ordinary unit, and
+  it keeps the variables that it meets in constraints with only tiny coefficients from being scaled: a linear model with
+  2 variables and 2 constraints answers OPTIMAL -11.846 for the optimum -12.027, with the switch off, at 1 and at 2.
+  With 3 the limit for such variables and constraints is a thousandth (2^-10), and a model is still only scaled if one
+  of its coefficients, or a constraint with a right-hand side of 1 or more, is below a millionth.
+- Opt-in switch, off by default: `MILP_COL_UNIT_QUAD=1` does what `MILP_COL_UNIT=2` does for models with a quadratic
+  objective or quadratic constraints, convex or not. `MILP_COL_UNIT` leaves such models alone and this switch leaves
+  linear models alone, so the two can be set independently. Here a variable counts as tiny below 2^-12 (about 1/4000) of
+  the largest coefficient, since these models go wrong earlier. It cures the wrong answers of the known issue below about
+  quadratic objectives; a model that also has integer variables, indicator constraints or SOS can still be answered
+  wrongly with it, by a separate fault of the search that such models have in ordinary units too. A solution that does not
+  hold in the model's own unit makes popso solve the model again without the larger unit. If that is not possible or gives
+  no answer, popso repairs the solution and reports it with the bound already proven; without a repaired solution that is
+  as good the status is NUMERIC.
+- Opt-in switch, off by default: with `MILP_QP_PRESOLVE_ROWS=1` the presolve for models with a quadratic objective drops
+  a constraint only where the bounds and fixed values that replace it keep it within its own tolerance (1e-6, plus
+  rounding). It cures the known issue below about such models with large coefficients. Where presolve can neither keep a
+  constraint within its tolerance nor prove the model infeasible, it leaves the model as it is. On models where it
+  changes no decision the solve is the same as without the switch, and the log counts the decisions. The solution can
+  still miss a constraint with large coefficients by a little, because the solver meets bounds and constraints within
+  its own tolerance and the solution of a quadratic model is checked again only with the next switch.
+- Opt-in switch, off by default: with `MILP_ANSWER_EXACT_QUAD=1` popso checks the solution it returns for a model with a
+  quadratic objective or quadratic constraints, as it does for linear models since v0.17.8. Constraints, bounds and
+  integrality are measured on the model as read, without rounding error, and a second time with the integer variables
+  rounded. A miss of more than 1e-6, plus rounding at the size of the constraint's largest term, makes popso solve the
+  model once more without presolve, where presolve took part; without a solution that holds the status is NUMERIC, not
+  OPTIMAL. Where the solution holds the solve is the same as without the switch. SOS and indicator constraints are not
+  checked, nor whether the objective is the best possible.
+- `benchmarks/ab.py --pool` refuses result files that are not the same comparison on other seeds (revision, options,
+  limits, judge, models, a repeated seed, or one of these not recorded) and names each mismatch; exit code 2. Times
+  measured on different kinds of machine (system, number of CPUs, processor) are refused too; comparisons of counts
+  (`--det`) may come from any machine. Result files written by earlier versions lack some of this and have to be run
+  again to be pooled.
+
+**Known issues found since v0.17.8, in detail** (the list at the top of this section sums them up):
+- **A bounded linear program whose values differ by a factor of 2^74 (2e22) or more can still be answered UNBOUNDED.**
+  The new check above takes a term of a constraint that is 1e22 times smaller than the constraint's largest term for
+  zero. Maximize w with p = P q, w = P p, v = w - q, w - v <= 1 and all variables at least 0: q is at most 1, so the
+  optimum is P^2, but from P = 2^37 (1.4e11) on the answer is UNBOUNDED, with and without presolve. From P = 2^30
+  (1.1e9) to 2^36 the answer is now NUMERIC; it was UNBOUNDED.
+- **A model that is unbounded only up to the rounding of its data can now end NUMERIC, or run to its limit, where popso
+  answered UNBOUNDED.** Where one constraint is another one times a decimal number, say 7 x - 8 y and
+  0.7000000000000001 x - 0.8 y, the rounded coefficients are no exact multiples. On the numbers as they are stored, the
+  direction of unbounded improvement along the one then runs into the other, at values around 1e16, and the new check
+  refuses it. Of 108,000 random models, most of them with such constraints, 36 lost the answer UNBOUNDED in a solve with
+  or without presolve: 33 are bounded or infeasible on their stored numbers, 3 are unbounded along another direction than
+  the one the linear program named. A bound on the variables concerned gives an answer, and `MILP_LP_RAY_VERIFY=0` gives
+  UNBOUNDED as before.
+- **A model that is truly unbounded can end NUMERIC, or run to its limit, when its direction of unbounded improvement
+  needs a tiny step of another variable.** The linear program takes a step below its tolerance for none and names the
+  direction without it. That direction breaks a constraint by as little, so the new check refuses it, and no other
+  direction is tried. Example: minimize 5 x0 + 5 x2 + 5 x3 with 2 x0 <= 0, -6 x0 + x2 + 1e-9 x3 >= -1e6,
+  -4 x1 + 4 x2 + 4.5 x3 <= 10, 0.2 x0 <= 1, x0, x1, x2 >= 0 and x3 free. It improves without end as x3 falls and x2
+  rises by 1e-9 for each unit of it; the linear program names x3 alone. Earlier versions answer UNBOUNDED, and so does
+  `MILP_LP_RAY_VERIFY=0`. Seen in 86 of 12,000 solves of random models made for this, most of them with coefficients in
+  one constraint that differ by a factor of 1e13 or more.
+- A wrong objective is possible when the fixed variables of a constraint have terms (coefficient times value) around
+  1e10 that cancel each other. Their sum is rounded, and what is left of it can be wrong by more than the tolerance of
+  1e-6. In a built example 24 fixed integer variables contribute 1.07e-5 to a constraint and popso computes 0, so it
+  answers 0 for the optimum 1. This is not new: all eleven releases checked, v0.7.1 to v0.17.5, answer so, with and
+  without presolve. `MILP_FIXED_SIDE_EXACT=1` (above) gives the right answer.
+- A cut can lose the term of a variable with a tiny coefficient and a very large range, and popso then answers OPTIMAL
+  with an objective that is too poor. Default settings, every release since v0.5.0: a model with 1 constraint and 4
+  variables answers -35 for the optimum -35.5. One variable has the coefficient 2.8e-17 and may go up to 7.2e17, so its
+  term is worth up to 20. A cut takes the fractional part of each coefficient divided by a common number; that of a
+  negative number closer to 0 than 5.5e-17 is computed as 1 instead of just below it, the coefficient in the cut comes
+  out as 0, and the cut removes the optimum. The variable is an integer one, or a continuous one that presolve finds to
+  take integer values only. Found by random models built to have such a variable: 8 of 10000 are answered wrongly
+  through this step. With `MILP_CUT_FRAC_SAFE=1` (above) all 8 are right.
+- A cut built from a row of the simplex tableau can remove feasible integer points when a variable with a tiny
+  coefficient has no upper bound. The row leaves the variable's tiny entry out because the variable is 0 in the
+  relaxation, although it may be large elsewhere. Found by random models built to have such a variable: on the first
+  relaxation of 1018 of them, 61 of 551 such cuts remove an integer point. With `MILP_TMIR_DROPVAL=2` (above) none does.
+  Later in the search, where the variable can be large in the relaxation, such a cut can still lose the term in the way
+  of the issue above; `MILP_CUT_FRAC_SAFE=1` prevents that, so the two switches belong together. Such a cut rarely
+  changes the answer by itself. 637 models that have one were solved with and without the value 2 (one thread, 20
+  seconds, deterministic and default mode; 61 undecided at default settings in deterministic mode): at default settings
+  none is answered wrongly through this step alone. With `MILP_CUT_FRAC_SAFE=1` one is, a model with 2 constraints and 5
+  variables that answers -19 for the optimum -21; with both switches it answers -21.
+- A continuous variable whose coefficients are all tiny, with a range so large that its terms still count, can be
+  treated as if it did nothing. popso then answers OPTIMAL with an objective that is too poor, or NUMERIC. Default
+  settings, with and without presolve, every release since v0.5.0: a model with 5 constraints and 5 variables answers
+  -6.25 for the optimum -10.75. One variable has the coefficients 8.9e-16 and the cost -1.1e-15 and may go up to 2.3e16,
+  so it is worth up to 25 in the objective. Its cost and its coefficients are below several fixed tolerances of the
+  solver. Found by random models built to have such a variable: 259 of 10000 are answered wrongly and 203 more NUMERIC;
+  with the variable in a larger unit all 10000 are right. `MILP_COL_UNIT=1` (above) does that. In a model of your own,
+  choose the unit of a variable so that its coefficients are not far below the others of their constraints.
+- The same with indicator constraints: three scheduling models whose start times are measured in units of 2^-45 (about
+  3e-14) answer OPTIMAL 390 for the optimum 383, OPTIMAL 1316 for 1239, and INFEASIBLE for 1570, at default settings. In
+  units of 2^-30 (about 1e-9) all three are right. The same kind of unit in models with SOS sets gives NUMERIC or runs
+  to the time limit. `MILP_COL_UNIT=2` (above) gives the right answer in all of these.
+- The same with job-shop constraints (the order of two start times, with a binary variable): when all start times are
+  measured in a unit of 2^-38 (about 4e-12) or less, popso answers INFEASIBLE for models that have a solution. Found by
+  random models with 4 to 6 jobs, at default settings: of 1000 with units from 2^-30 to 2^-50, 592 are answered
+  INFEASIBLE and one with a wrong objective, none of these in a unit of 2^-37 or larger. Where only some of the start
+  times are in a tiny unit, three larger models give NUMERIC or run to the time limit, also in units of 2^-30. With
+  `MILP_COL_UNIT=2` (above) all 1000 and the three are right.
+- The same in linear models where every variable is in a tiny unit: with units of 2^-45 (about 3e-14) three benchmark
+  models answer OPTIMAL 720536 for the optimum 219809, OPTIMAL -1143.5 for -1621.4, and OPTIMAL -10417 for -33311, at
+  default settings. `MILP_COL_UNIT=2` (above) gives the right answer in all three.
+- The same with a quadratic objective or convex quadratic constraints, where it starts at less tiny units (default
+  settings, every release since v0.10.0): two least-squares models with 12 and 73 of their continuous variables measured
+  in units of 2^-30 (about 1e-9) answer OPTIMAL 48.31 for the optimum 27.32, and OPTIMAL 328.8 for 20.61, with and
+  without presolve. With 7 variables in units of 2^-25 (about 3e-8) the first one answers 28.03. Of 2169 random convex
+  models with some variables in units of 2^-20 (about 1e-6) to 2^-45, 803 are answered wrongly and 954 NUMERIC; in
+  units of 2^-15 (about 3e-5) to 2^-19 it is 12 and 225 of 1150. With quadratic constraints the wrong answer can also
+  be INFEASIBLE. With `MILP_COL_UNIT_QUAD=1` (above) all of these are right except one in units of 2^-15 to 2^-19,
+  which stays NUMERIC. In a model of your own, choose the unit of such a variable so that its coefficients are not far below
+  the others.
+- **A model with a quadratic objective and large coefficients can be answered OPTIMAL with a solution that misses one of
+  its constraints** (default settings, every release since v0.5.0; with `--no-presolve` the answers are right). Minimize
+  a convex quadratic function with `x <= 933000000 z`, `x = 20.75` and an integer z: z has to be 1, and popso answers
+  with z = 0. Presolve turns the constraint into `z >= 2.2e-8`, rounds that to 0 as if it were noise, and drops the
+  constraint. Two constraints on one variable that contradict each other by a little at large numbers (`x >= 1000000400`
+  and `x <= 1000000000`) are also answered OPTIMAL instead of INFEASIBLE, and an equation with a small coefficient
+  (`0.001 z = 1.0000005`) INFEASIBLE although z = 1000 meets it within the tolerance. Found by random models with
+  constraints `x <= M z` and M up to 1e9: 6 of 600 are answered wrongly through this step. Linear models are not
+  affected. `MILP_QP_PRESOLVE_ROWS=1` (above) gives the right answer in all of these.
+- Presolve can cut off the optimum of a small model when the large terms of a constraint cancel each other, and popso
+  then answers OPTIMAL with an objective that is too poor. Default settings, not new: a linear program with 4
+  constraints and 4 variables answers -168 for the optimum -24576 (v0.7.1 does too), and a model with 4 constraints and
+  5 variables answers -12962 for -12991 (v0.7.1: INFEASIBLE, also wrong). Presolve derives a bound for a
+  continuous variable from such a constraint and allows for the rounding error of its terms, except where the bound
+  computes to an integer or to just before one: then it took the integer. In the second model that is 432 where the
+  constraint allows 433.07. `MILP_IMPLIED_MARGIN=1` (above) gives the right answer on both.
+
 ## v0.17.8 — 2026-12-19
 
 Four changed defaults and one fix. popso now checks the solution it returns against the model without rounding error,
@@ -241,7 +872,6 @@ Kept from v0.17.7's list:
 
 - **Progress tool: the pooled left B/A is also printed without the largest 5% of models**, and its docstring holds the
   measured noise floor (T-0711: identical programs across two jobs move 9.5% of the pairs at the limit).
-
 
 - **OPTIMAL with the requested gap left open now says so.** After the search has closed its gap, popso cleans the
   solution up in the model as read, which can move the objective while the bound stays: binkar10_1 at `--gap 1e-6`

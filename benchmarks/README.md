@@ -23,6 +23,7 @@ benchmarks/
                           applies them for every reader of the known optima)
   sets/                   instance lists for run.py / reference.py / ab.py --set
   run.py                  benchmark runner for our solver (verifies every answer)
+  expected_solved.txt     what the development gate (tools/gate.sh) solves in each mode: run.py --expect-solved
   results/                run.py output: <timestamp>_<git-sha>.json/.csv (.jsonl while running)
   lib/                    shared helpers: MPS reader + verifier, modeler + MPS/LP writers, .sol I/O, solver wrappers
   tools/highs_cli.py      HiGHS-based stand-in implementing our CLI contract (harness tests)
@@ -275,8 +276,8 @@ neos-3402454-bohle 40 MB; uncompressed it would be several GB).
   most the instance in progress; the `.jsonl` is replaced by the usual
   `.json`/`.csv` at the end.  `--resume FILE` (a `.jsonl`, or a finished
   `.json`) skips the instances recorded there, appends to it and writes the
-  final files under its name; time limit, threads, gap, memory limit and
-  tolerances must match the original run (else it refuses), a different
+  final files under its name; the solver command with its options (the mode),
+  time limit, threads, gap, memory limit and tolerances must match the original run (else it refuses), a different
   commit only warns, and `meta.resumed` records each continuation.  `--redo
   error,memlimit` with `--resume` re-runs instances of those classes.  Ctrl-C
   or SIGTERM kills the running solver and prints the resume command; after a

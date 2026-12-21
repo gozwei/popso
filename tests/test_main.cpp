@@ -3,17 +3,25 @@
 // (milp::resident_bytes: the memory checks of the search read the same). Returns nonzero if any test fails. A test that leaves a MILP_* environment
 // variable different from before it ran fails (switches must not leak into the next tests:
 // use milp_test::ScopedEnv).
+// Two variables of the development gate (tools/gate.sh, T-0803), unset otherwise: POPSO_TESTS_STOP=1 ends the run at
+// the first test that fails; POPSO_TESTS_FIRST=<file> runs the tests named in the file, one per line, before the
+// others (not on Windows), each in a process of its own: the solver reads many switches once per process, and a test
+// moved to the front of the shared process could fix one of them for every test after it.
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <map>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "judge_process.hpp"
 #include "milp/core/memory.hpp"
+#include "milp/lp/recession.hpp"
 #include "test_framework.hpp"
 
 #if MILP_TEST_SANITIZED
@@ -29,6 +37,10 @@ extern "C" const char* __asan_default_options() { return "quarantine_size_mb=16"
 #include <stdlib.h>
 #define MILP_TEST_ENVIRON _environ
 #else
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
 extern char** environ;
 #define MILP_TEST_ENVIRON environ
 #endif
@@ -90,6 +102,108 @@ int select_shard(int argc, char** argv, std::set<std::string>& names) {
   return 0;
 }
 
+// Runs one test and prints its line; false if it failed.
+bool run_test(const milp_test::TestCase& t) {
+  milp_test::context().test = t.name;
+  const auto start = std::chrono::steady_clock::now();
+  const int before = milp_test::context().failures;
+  const std::map<std::string, std::string> env_before = milp_env();
+  try {
+    t.fn();
+  } catch (const milp_test::RequireFailed&) {
+    // already reported
+  } catch (const std::exception& e) {
+    milp_test::report_failure(t.file, 0, std::string("unexpected exception: ") + e.what());
+  } catch (...) {
+    milp_test::report_failure(t.file, 0, "unexpected unknown exception");
+  }
+  const std::map<std::string, std::string> env_after = milp_env();
+  if (env_after != env_before) {
+    std::string what = "the test changed the environment:";
+    for (const auto& [k, v] : env_after) {
+      auto it = env_before.find(k);
+      if (it == env_before.end() || it->second != v) what += " " + k + "=" + v;
+    }
+    for (const auto& [k, v] : env_before) {
+      if (!env_after.count(k)) what += " " + k + " (unset, was " + v + ")";
+    }
+    milp_test::report_failure(t.file, 0, what);
+    // Restore, so the leak does not change the tests after this one.
+    for (const auto& [k, v] : env_after) {
+      if (!env_before.count(k)) milp_test::set_env_var(k.c_str(), nullptr);
+    }
+    for (const auto& [k, v] : env_before) milp_test::set_env_var(k.c_str(), v.c_str());
+  }
+  const bool ok = milp_test::context().failures == before;
+  const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  std::printf("[%s] %s (%.2f s, %lld MB resident)\n", ok ? " OK " : "FAIL", t.name, secs,
+              milp::resident_bytes() >> 20);
+  std::fflush(stdout);
+  return ok;
+}
+
+// The tests that POPSO_TESTS_FIRST's file names, in its order; a name without a test, or twice, is passed over.
+std::vector<const milp_test::TestCase*> tests_to_run_first() {
+  std::vector<const milp_test::TestCase*> first;
+#ifndef _WIN32
+  const char* path = std::getenv("POPSO_TESTS_FIRST");
+  if (!path || !*path) return first;
+  std::map<std::string, const milp_test::TestCase*> by_name;
+  for (const auto& t : milp_test::registry()) by_name[t.name] = &t;
+  std::ifstream in(path);
+  for (std::string name; std::getline(in, name);) {
+    const auto it = by_name.find(name);
+    if (it == by_name.end()) continue;
+    first.push_back(it->second);
+    by_name.erase(it);
+  }
+#endif
+  return first;
+}
+
+#ifndef _WIN32
+// run_test in a process of its own (this one has no other thread yet), its checks added to this process's counts.
+bool run_test_alone(const milp_test::TestCase& t) {
+  int fd[2];
+  if (::pipe(fd) != 0) return run_test(t);
+  std::fflush(stdout);
+  std::fflush(stderr);
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(fd[0]);
+    ::close(fd[1]);
+    return run_test(t);
+  }
+  int counts[2] = {0, 0};  // checks, failures
+  if (pid == 0) {
+    ::close(fd[0]);
+    milp_test::context().checks = milp_test::context().failures = 0;
+    run_test(t);
+    counts[0] = milp_test::context().checks;
+    counts[1] = milp_test::context().failures;
+    const bool told = ::write(fd[1], counts, sizeof counts) == static_cast<ssize_t>(sizeof counts);
+    ::_exit(told ? 0 : 1);
+  }
+  ::close(fd[1]);
+  const bool told = ::read(fd[0], counts, sizeof counts) == static_cast<ssize_t>(sizeof counts);
+  ::close(fd[0]);
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  milp_test::context().checks += counts[0];
+  milp_test::context().failures += counts[1];
+  if (told) return counts[1] == 0;
+  milp_test::context().test = t.name;
+  milp_test::report_failure(t.file, 0, WIFSIGNALED(status) ? "its process ended by signal " +
+                                                                 std::to_string(WTERMSIG(status))
+                                                           : std::string("its process ended before the test did"));
+  std::printf("[FAIL] %s\n", t.name);
+  std::fflush(stdout);
+  return false;
+}
+#else
+bool run_test_alone(const milp_test::TestCase& t) { return run_test(t); }
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -111,47 +225,34 @@ int main(int argc, char** argv) {
   } else if (exact) {
     names.insert(argv + 2, argv + argc);
   }
-  int run = 0, failed = 0;
-  for (const auto& t : milp_test::registry()) {
-    if (exact ? !names.count(t.name) : *filter && !std::strstr(t.name, filter)) continue;
+  const auto selected = [&](const milp_test::TestCase& t) {
+    return exact ? names.count(t.name) > 0 : !*filter || std::strstr(t.name, filter) != nullptr;
+  };
+  const char* stop_env = std::getenv("POPSO_TESTS_STOP");
+  const bool stop = stop_env && std::strcmp(stop_env, "1") == 0;
+  int run = 0, failed = 0, left = 0;
+  std::set<const milp_test::TestCase*> done;
+  for (const milp_test::TestCase* t : tests_to_run_first()) {
+    if (!selected(*t) || (stop && failed > 0)) continue;
+    done.insert(t);
     ++run;
-    milp_test::context().test = t.name;
-    const auto start = std::chrono::steady_clock::now();
-    const int before = milp_test::context().failures;
-    const std::map<std::string, std::string> env_before = milp_env();
-    try {
-      t.fn();
-    } catch (const milp_test::RequireFailed&) {
-      // already reported
-    } catch (const std::exception& e) {
-      milp_test::report_failure(t.file, 0, std::string("unexpected exception: ") + e.what());
-    } catch (...) {
-      milp_test::report_failure(t.file, 0, "unexpected unknown exception");
-    }
-    const std::map<std::string, std::string> env_after = milp_env();
-    if (env_after != env_before) {
-      std::string what = "the test changed the environment:";
-      for (const auto& [k, v] : env_after) {
-        auto it = env_before.find(k);
-        if (it == env_before.end() || it->second != v) what += " " + k + "=" + v;
-      }
-      for (const auto& [k, v] : env_before) {
-        if (!env_after.count(k)) what += " " + k + " (unset, was " + v + ")";
-      }
-      milp_test::report_failure(t.file, 0, what);
-      // Restore, so the leak does not change the tests after this one.
-      for (const auto& [k, v] : env_after) {
-        if (!env_before.count(k)) milp_test::set_env_var(k.c_str(), nullptr);
-      }
-      for (const auto& [k, v] : env_before) milp_test::set_env_var(k.c_str(), v.c_str());
-    }
-    const bool ok = milp_test::context().failures == before;
-    if (!ok) ++failed;
-    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::printf("[%s] %s (%.2f s, %lld MB resident)\n", ok ? " OK " : "FAIL", t.name, secs,
-                milp::resident_bytes() >> 20);
-    std::fflush(stdout);
+    if (!run_test_alone(*t)) ++failed;
   }
+  for (const auto& t : milp_test::registry()) {
+    if (!selected(t) || done.count(&t)) continue;
+    if (stop && failed > 0) {
+      ++left;
+      continue;
+    }
+    ++run;
+    if (!run_test(t)) ++failed;
+  }
+  // A fuzz run's log says how often its solves came to the LP over the recession cone (MILP_LP_RAY_CONE, T-0795).
+  if (const milp::RecessionCounts c = milp::recession_counts(); c.calls > 0) {
+    std::printf("recession cones: %lld (%lld with a ray, %lld without, %lld undecided), %lld LPs, %lld iterations, work %lld\n",
+                c.calls, c.rays, c.none, c.undecided, c.lps, c.iterations, c.work);
+  }
+  if (left > 0) std::printf("\nstopped at the first failure: %d tests not run (POPSO_TESTS_STOP)\n", left);
   std::printf("\n%d tests, %d passed, %d failed (%d checks, %d failed)\n", run, run - failed, failed,
               milp_test::context().checks, milp_test::context().failures);
   if (run == 0 && exact) std::printf("no tests matched the names given\n");

@@ -598,6 +598,188 @@ class References(unittest.TestCase):
         self.assertEqual(self.status(101.0, {**ok, "objective": 101.0}, "max"), ("optimal", ["scip"], 100.0))
 
 
+def finished(seeds, models=("a",), settings=None, setup=None, **kw):
+    """A finished comparison's --out file with everything on record that --pool compares."""
+    return {"a": "build/popso", "b": "build/popso", "a_args": "", "b_args": "", "seeds": list(seeds),
+            "setup": {"a_env": "", "b_env": "X=1 Y=2", "set": ["s"], "a_commit": "a" * 12, "b_commit": "b" * 12,
+                      "settings": {"time_limit": [120.0], "work_limit": [None], "threads": [4], "mem_limit_mb": [8192],
+                                   "gap": [1e-6], "judge": ["T-1"], "machine": ["Linux x86_64, 24 CPUs"],
+                                   "processor": ["cpu S"], **(settings or {})}, **(setup or {})},
+            "per_instance": {n: [2.0, 1.0] for n in models}, "solved": {"A": len(models) * len(seeds), "B": 0},
+            "wrong": {"A": [], "B": []}, "ratio": 1.0, "ci90": [1.0, 1.0], **kw}
+
+
+class Pool(unittest.TestCase):
+    """--pool takes only one comparison on other seeds (T-0815)."""
+
+    def pool(self, *jobs):
+        """(exit code, output, the refusal) of --pool on files with these contents, named scr, scr2, scr3."""
+        with tempfile.TemporaryDirectory() as td:
+            files = [Path(td) / f"{n}.json" for n in ("scr", "scr2", "scr3")[:len(jobs)]]
+            for f, d in zip(files, jobs):
+                f.write_text(json.dumps(d))
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = ab.pool_jobs(list(map(str, files)))
+            return rc, out.getvalue(), err.getvalue()
+
+    def refused(self, first, second, *lines):
+        rc, out, err = self.pool(first, second)
+        self.assertEqual((rc, out), (2, ""))
+        self.assertEqual(err.splitlines(), ["[ab] --pool: refused, not one comparison on other seeds:"]
+                         + ["  " + ln for ln in lines])
+
+    def test_valid_repeat(self):
+        same = {"b_env": "Y=2  X=1"}  # the words in another order
+        rc, out, err = self.pool(finished([1, 2, 3], "ab"), finished([4, 5, 6], "ba", setup=same), finished([7], "ab"))
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("pooled: instances 2 x seeds 7", out)
+        self.assertIn("  A: solved 14/14  ", out)
+
+    def test_reused_seeds(self):
+        self.refused(finished([1, 2, 3]), finished([3, 4, 2]),
+                     "seeds: 2,3 in scr and in scr2: a seed run again is no new evidence")
+
+    def test_missing_metadata(self):
+        gone = finished([4])
+        del gone["setup"]
+        self.refused(finished([1]), gone, "scr2: not on record: arm A's revision, arm A's environment, arm B's revision, "
+                     "arm B's environment, time_limit, threads, mem_limit_mb, gap, judge, machine")
+        self.refused(finished([1]), finished([4], settings={"judge": [None]}), "scr2: not on record: judge")
+        # a run among them without it
+        self.refused(finished([1], settings={"judge": [None, "T-1"]}), finished([4]), "scr: not on record: judge")
+        # a name may have moved from one job to the next
+        self.refused(finished([1], setup={"b_commit": "HEAD"}), finished([4], setup={"b_commit": "HEAD"}),
+                     "scr: not on record: arm B's revision", "scr2: not on record: arm B's revision")
+
+    def test_mismatched(self):
+        """The audit's pair: a release comparison on 240 models with a switch's screen on 102 of them."""
+        rel = finished([1, 2, 3], [f"m{i:03d}" for i in range(240)], setup={"b_env": ""})
+        scr = finished([4, 5, 6], [f"m{i:03d}" for i in range(102)], setup={"a_commit": "c" * 12, "b_commit": "c" * 12},
+                       settings={"judge": [None]})
+        self.refused(rel, scr, "scr2: not on record: judge",
+                     "arm A's revision: aaaaaaaaaaaa build/popso in scr, cccccccccccc build/popso in scr2",
+                     "arm B's revision: bbbbbbbbbbbb build/popso in scr, cccccccccccc build/popso in scr2",
+                     "arm B's environment: none in scr, X=1 Y=2 in scr2",
+                     "models: 240 in scr, 102 in scr2: 138 only in scr (m102, m103, m104, ...)")
+
+    def test_each_setting(self):
+        one = finished([1])
+        for what, d in (("arm A's arguments: none in scr, --x in scr2", finished([4], a_args="--x")),
+                        ("arm B's revision: bbbbbbbbbbbb build/popso in scr, bbbbbbbbbbbb build-t/popso in scr2",
+                         finished([4], b="build-t/popso")),
+                        ("mode: timed in scr, --det in scr2", finished([4], det={"classes": {}})),
+                        ("warm starts: none in scr, dir None in scr2", finished([4], setup={"starts": ["dir", None]})),
+                        ("time_limit: 120 in scr, 60 in scr2", finished([4], settings={"time_limit": [60.0]})),
+                        ("work_limit: none in scr, 1234567 in scr2", finished([4], settings={"work_limit": [1234567.0]})),
+                        ("threads: 4 in scr, 1 in scr2", finished([4], settings={"threads": [1]})),
+                        ("mem_limit_mb: 8192 in scr, 3000 in scr2", finished([4], settings={"mem_limit_mb": [3000]})),
+                        ("gap: 1e-06 in scr, 0.0001 in scr2", finished([4], settings={"gap": [1e-4]})),
+                        ("judge: T-1 in scr, T-2 in scr2", finished([4], settings={"judge": ["T-2"]})),
+                        ("models: 1 in scr, 1 in scr2: 1 only in scr (a); 1 only in scr2 (b)", finished([4], "b"))):
+            with self.subTest(what):
+                self.refused(one, d, what)
+        self.refused(one, finished([4], settings={"judge": ["T-1", "T-2"]}),
+                     "scr2: its own runs differ: judge T-1 and T-2 (mixed)", "judge: T-1 in scr, T-1 and T-2 (mixed) in scr2")
+        self.refused(finished([1], settings={"work_limit": [1234567.0]}), finished([4], settings={"work_limit": [1234568.0]}),
+                     "work_limit: 1234567 in scr, 1234568 in scr2")  # every digit counts
+        self.refused(finished([1], det={"more_seeds": [2, 3]}), finished([4], det={"more_seeds": []}),
+                     "scr: seeds 2,3 ran on some of its models only (--more-seeds)")
+
+    def test_machines(self):
+        """Times pool on one kind of machine only, counts from any (T-0827)."""
+        def on(machine, cpu, seed, **kw):
+            return finished([seed], settings={"machine": [machine], "processor": [cpu]}, **kw)
+        server, mac = "Linux x86_64, 24 CPUs", "macOS arm64, 12 CPUs"
+        self.refused(on(server, "cpu S", 1), on(mac, "cpu M", 4), f"machine: {server} in scr, {mac} in scr2",
+                     "processor: cpu S in scr, cpu M in scr2")
+        self.refused(on(mac, "cpu N", 1), on(mac, "cpu M", 4), "processor: cpu N in scr, cpu M in scr2")  # node, Mac
+        self.refused(on(server, "cpu S", 1), on(None, None, 4), "scr2: not on record: machine")
+        self.refused(on(server, "cpu S", 1), finished([4], settings={"machine": [mac, server]}),
+                     f"scr2: its own runs differ: machine {mac} and {server} (mixed)",
+                     f"machine: {server} in scr, {mac} and {server} (mixed) in scr2")
+        self.assertEqual(self.pool(on(mac, "cpu N", 1), on(mac, "cpu N", 4))[0], 0)  # two nodes
+        self.assertEqual(self.pool(on(server, None, 1), on(server, "cpu S", 4))[0], 0)  # runs from before "cpu"
+        det = {"det": {"classes": {}}}
+        self.assertEqual(self.pool(on(server, "cpu S", 1, **det), on(mac, "cpu M", 4, **det), on(None, None, 5, **det))[0], 0)
+
+    def test_machine_kind(self):
+        linux = {"platform": "Linux-7.0.0-42-generic-x86_64-with-glibc2.43", "machine": "x86_64", "cpu_count": 24}
+        mac = {"platform": "macOS-27.2.1-arm64-arm-64bit", "machine": "arm64", "cpu_count": 12}
+        self.assertEqual([ab.machine_kind(m) for m in (linux, {**linux, "platform": "Linux-8.1-x86_64"}, mac,
+                                                       {**mac, "cpu": "cpu M"}, {"cpu": "cpu M"}, {})],
+                         ["Linux x86_64, 24 CPUs"] * 2 + [None, "macOS arm64, 12 CPUs", None, None])
+        self.assertIsInstance(run.cpu_model(), (str, type(None)))
+
+    def test_settings_from_the_units(self):
+        """A queue job's file from before the settings were in it: they are read from its saved units."""
+        meta = {"time_limit": 120.0, "work_limit": None, "threads": 4, "mem_limit_mb": 8192, "gap": 1e-6, "judge": "T-1",
+                "platform": "Linux-7.0", "machine": "x86_64", "cpu_count": 24}
+        for judges, want in ((("T-1", "T-1"), ""), (("T-1", None), "j2: not on record: judge")):
+            with self.subTest(judges), tempfile.TemporaryDirectory() as td:
+                files = []
+                for job, seed in (("j1", 1), ("j2", 4)):
+                    d = finished([seed])
+                    if job == "j2" and not want:  # written between T-0815 and T-0827: all but the machine
+                        del d["setup"]["settings"]["machine"], d["setup"]["settings"]["processor"]
+                    else:
+                        del d["setup"]["settings"]
+                    files.append(Path(td) / "clients" / job / f"{job}.json")
+                    files[-1].parent.mkdir(parents=True)
+                    files[-1].write_text(json.dumps(d))
+                    for arm, judge in zip("AB", judges if job == "j2" else ("T-1", "T-1")):
+                        u = Path(td) / "jobs" / job / "u0" / "out" / arm
+                        u.mkdir(parents=True)
+                        (u / "x.json").write_text(json.dumps({"meta": {**meta, "judge": judge}, "results": [{}]}))
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = ab.pool_jobs(list(map(str, files)))
+                self.assertEqual(rc, 2 if want else 0, err.getvalue())
+                self.assertIn(want, err.getvalue())
+
+    def test_binary_id(self):
+        """The program run.py would run: a path with backslashes, and Windows' .exe and Release directory."""
+        with tempfile.TemporaryDirectory() as td:
+            one = Path(td) / "Users\\runner" / "popso"  # on Windows two directories
+            one.parent.mkdir(parents=True)
+            one.write_text("x")
+            for exe in ("build/popso.exe", "build-t/Release/popso.exe"):
+                (Path(td) / exe).parent.mkdir(parents=True)
+                (Path(td) / exe).write_text("x")
+            want = ab.binary_id(str(one))
+            self.assertRegex(want, "^[0-9a-f]{16}$")
+            here = os.getcwd()
+            os.chdir(td)
+            try:
+                self.assertEqual([ab.binary_id(f) for f in ("build/popso", "build-t/popso --x 1", "popso", "")],
+                                 [want, want + " --x 1", None, None])
+            finally:
+                os.chdir(here)  # Windows does not delete the current directory
+
+    def test_out_file_is_complete(self):
+        """What a comparison writes pools with its repeat, and not with one of another program."""
+        meta = {"time_limit": 100.0, "work_limit": None, "threads": 4, "mem_limit_mb": 1500, "gap": 1e-6, "judge": "T-1",
+                "platform": "macOS-27.2", "machine": "arm64", "cpu_count": 12, "cpu": "cpu M"}
+        rec = {"instance": "p", "file": "p", "class": "ok", "status": "optimal", "time": 1.0, "objective": 1.0,
+               "returncode": 0, "message": ""}
+        with tempfile.TemporaryDirectory() as td:
+            files = []
+            for seed, b in ((1, "new"), (2, "new"), (3, "newer")):
+                for arm, text in (("a", "old"), ("b", b)):
+                    (Path(td) / arm).write_text(text)
+                files.append(str(Path(td) / f"s{seed}.json"))
+                with mock.patch.object(ab, "run_plan", lambda plan, args: [{"meta": meta, "results": [rec]} for _ in plan]), \
+                        mock.patch.object(sys, "argv", ["ab.py", "--a", f"{td}/a", "--b", f"{td}/b", "--seeds", str(seed),
+                                                        "--out", files[-1]]), \
+                        contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                    ab.main()
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(ab.pool_jobs(files[:2]), 0, err.getvalue())
+                self.assertEqual(ab.pool_jobs(files), 2)
+            self.assertRegex(err.getvalue(), r"\n  arm B's revision: [0-9a-f]{16} in s1, [0-9a-f]{16} in s3\n$")
+
+
 class Summaries(unittest.TestCase):
     def test_pool(self):
         with tempfile.TemporaryDirectory() as td:
@@ -618,8 +800,7 @@ class Summaries(unittest.TestCase):
     def test_pool_gap_open(self):
         """Counted over the jobs; a file from before T-0686 has none."""
         with tempfile.TemporaryDirectory() as td:
-            old = {"seeds": [0], "per_instance": {"a": [1.0, 1.0]}, "solved": {"A": 1, "B": 1},
-                   "wrong": {"A": [], "B": []}, "ratio": 1.0, "ci90": [1.0, 1.0]}
+            old = finished([0])
             files = []
             for i, gaps in enumerate((None, {"A": [], "B": [["a", 1, 2e-6]]}, {"A": [], "B": [["a", 2, 6e-5]]})):
                 f = Path(td) / f"j{i}.json"
@@ -637,8 +818,7 @@ class Summaries(unittest.TestCase):
     def test_pool_numeric_point_off(self):
         """Counted over the jobs, no failure; a file from before T-0710 has none."""
         with tempfile.TemporaryDirectory() as td:
-            old = {"seeds": [0], "per_instance": {"a": [1.0, 1.0]}, "solved": {"A": 1, "B": 0},
-                   "wrong": {"A": [], "B": []}, "ratio": 1.0, "ci90": [1.0, 1.0]}
+            old = finished([0])
             files = []
             for i, offs in enumerate((None, {"A": [], "B": [["a", 1, 2e-6]]}, {"A": [], "B": [["a", 2, 3.0]]})):
                 f = Path(td) / f"j{i}.json"
@@ -662,7 +842,8 @@ def main():
     import run as run_
     from lib import mps as mps_, verdict as verdict_
     run, mps, verdict, ab = run_, mps_, verdict_, ab_
-    unittest.main()
+    import gate_order
+    unittest.main(**gate_order.options())
 
 
 if __name__ == "__main__":

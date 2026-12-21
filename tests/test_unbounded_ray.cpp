@@ -10,6 +10,7 @@
 #include <string>
 
 #include "milp/core/model.hpp"
+#include "milp/io/mps_reader.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
 #include "fuzz_limit.hpp"
@@ -398,11 +399,12 @@ Lp lp_of(const Model& m) {
 DualSimplex::CheckCounts verify_counts(const DualSimplex::CheckCounts& c0) {
   DualSimplex::CheckCounts d = DualSimplex::check_counts();
   d.ray_verify_claims -= c0.ray_verify_claims, d.ray_verify_proven -= c0.ray_verify_proven;
-  d.ray_verify_refined -= c0.ray_verify_refined, d.ray_verify_refused -= c0.ray_verify_refused;
+  d.ray_verify_refined -= c0.ray_verify_refined, d.ray_verify_column -= c0.ray_verify_column;
+  d.ray_verify_refused -= c0.ray_verify_refused;
   d.ray_verify_retries -= c0.ray_verify_retries, d.ray_verify_final -= c0.ray_verify_final;
   d.ray_verify_optimal -= c0.ray_verify_optimal, d.ray_verify_infeasible -= c0.ray_verify_infeasible;
   d.ray_verify_unbounded -= c0.ray_verify_unbounded, d.ray_verify_numeric -= c0.ray_verify_numeric;
-  CHECK(d.ray_verify_claims == d.ray_verify_proven + d.ray_verify_refined + d.ray_verify_refused);
+  CHECK(d.ray_verify_claims == d.ray_verify_proven + d.ray_verify_refined + d.ray_verify_column + d.ray_verify_refused);
   CHECK(d.ray_verify_refused == d.ray_verify_retries + d.ray_verify_final);
   return d;
 }
@@ -471,10 +473,10 @@ SolverParams quiet(bool presolve) {
 
 }  // namespace
 
-// Off unless the environment sets it; the override wins over both.
-TEST(unbounded_ray_verify_off_by_default) {
+// On unless the environment turns it off (T-0736); the override wins over both.
+TEST(unbounded_ray_verify_on_by_default) {
   const char* e = std::getenv("MILP_LP_RAY_VERIFY");
-  CHECK(DualSimplex::ray_verify_enabled() == (e != nullptr && std::atof(e) != 0.0));
+  CHECK(DualSimplex::ray_verify_enabled() == (e == nullptr || std::atof(e) != 0.0));
   {
     const RayVerify on(1);
     CHECK(DualSimplex::ray_verify_enabled());
@@ -535,6 +537,68 @@ TEST(unbounded_ray_verify_case_a_in_the_solver) {
   }
 }
 
+// The bounded integer forms end OPTIMAL 0 with MILP_LMIP_EXACT (T-0760), in both modes, under MILP_LP_RAY_VERIFY=1 (the
+// default since T-0736) and under MILP_LP_COL_SCALE=1 with MILP_LP_RAY_VERIFY=0. (With both off the LP claims a ray from
+// 2^47 on.) Control: without MILP_LMIP_EXACT local MIP hands over points that only the rounding of y + M makes feasible,
+// and deterministic solves end NUMERIC. (In default mode that depends on the threads' timing.)
+TEST(lmip_exact_case_a_in_the_solver) {
+  struct ColScale {
+    explicit ColScale(int mode) { DualSimplex::set_col_scale(mode); }
+    ColScale(const ColScale&) = delete;
+    ColScale& operator=(const ColScale&) = delete;
+    ~ColScale() { DualSimplex::set_col_scale(-1); }
+  };
+  for (const bool scale : {false, true}) {
+    const RayVerify ray(scale ? 0 : 1);
+    const ColScale col(scale ? 1 : 0);
+    const char* arm = scale ? "MILP_LP_COL_SCALE" : "MILP_LP_RAY_VERIFY";
+    int numeric = 0;
+    for (int e = 36; e <= 52; ++e) {
+      for (int k = 0; k < 12; ++k) {
+        const bool presolve = k % 2 == 1;
+        const Model m = case_a(e, k / 2 % 2 == 1, k / 4, true, true);
+        SolverParams q = quiet(presolve);
+        for (const bool det : {false, true}) {
+          q.deterministic = det;
+          const milp_test::ScopedEnv env("MILP_LMIP_EXACT", "1");
+          const SolveResult r = solve(m, q);
+          if (!CHECK(r.status == Status::Optimal && std::abs(r.objective) <= 1.001e-6))
+            std::printf("  %s, e %d, form %d, %s: %s %.17g\n", arm, e, k, det ? "deterministic" : "default",
+                        to_string(r.status), r.objective);
+        }
+        const milp_test::ScopedEnv env("MILP_LMIP_EXACT", "0");
+        numeric += solve(m, q).status == Status::NumericalError;
+      }
+    }
+    CHECK(numeric > 0);
+    std::printf("  %s: %d of %d deterministic solves NUMERIC without the switch\n", arm, numeric, 17 * 12);
+  }
+}
+
+// The defaults (T-0736), nothing set: bounded models that v0.6.1 to v0.17.7 answer UNBOUNDED. Case A at M = 2^48 and
+// 2^52 and two siblings: case A with x integer, and the small coefficient of the changelog's known issue, max x with
+// 0.09375 x + 100663296 y = 1, 0 <= y <= 1 (optimum 32 / 3 at y = 0). And case A without the row that bounds it.
+TEST(unbounded_ray_defaults_answer_case_a) {
+  if (std::getenv("MILP_LP_RAY_VERIFY") || std::getenv("MILP_NUMERIC_RESOLVE")) return;
+  ModelBuilder b;
+  b.add_col("x", -1.0, 0.0, kInf);
+  b.add_col("y", 0.0, 0.0, 1.0);
+  const Index r = b.add_row("r", 1.0, 1.0);
+  b.add_coef(r, 0, 0.09375), b.add_coef(r, 1, 100663296.0);
+  const Model small = b.build();
+  for (const bool presolve : {false, true}) {
+    for (const int e : {48, 52}) {
+      const SolveResult lp = solve(case_a(e, false, 0, false, true), quiet(presolve));
+      CHECK(lp.status == Status::Optimal && std::abs(lp.objective + std::ldexp(1.0, e - 1)) <= std::ldexp(1.0, e - 20));
+      const SolveResult mip = solve(case_a(e, false, 0, true, true), quiet(presolve));
+      CHECK(mip.status == Status::Optimal && std::abs(mip.objective) <= 1e-6);
+      CHECK(solve(case_a(e, false, 0, false, false), quiet(presolve)).status == Status::Unbounded);
+    }
+    const SolveResult s = solve(small, quiet(presolve));
+    CHECK(s.status == Status::Optimal && std::abs(s.objective + 32.0 / 3.0) <= 1e-6);
+  }
+}
+
 // T-0693's models: entries of 2^-30 to 2^38, 1 to 3 rows. Never UNBOUNDED; the optimum, but for the three whose blocker is
 // also lost without the row scaling (14759, 19261) or whose point misses a row of 3e10 by 2e-6 (16347,
 // MILP_ANSWER_EXACT): those may end NUMERIC.
@@ -590,6 +654,201 @@ TEST(unbounded_ray_verify_keeps_true_rays) {
   CHECK(c.ray_verify_refined > 0);
   std::printf("  %d unbounded of 600, %d changed; %lld proven, %lld refined\n", unbounded, changed, c.ray_verify_proven,
               c.ray_verify_refined);
+}
+
+// The root LP's first claim is refused, also on unscaled rows, and the recovery ladder proves a ray: that is the root's
+// verdict (T-0736; before, the ladder went on past it, the root was dropped and the answer NUMERIC). T-0693's ratio model
+// 2947, seed 78: -1.25 x0 + 1.25 * 2^-9 x2 - 1.4e12 x3 = 18432 with x2 free, unbounded along x0 = 2^-9 x2.
+TEST(unbounded_ray_verify_takes_the_recovery_ray) {
+  if (!DualSimplex::unbounded_check_enabled() || primal_cold_on()) return;
+  const RayVerify on(1);
+  const double I = kInf;
+  for (int integers = 0; integers < 2; ++integers) {
+    ModelBuilder b;
+    b.add_col("x0", 0.0, 0.0, I);
+    b.add_col("x1", 0.0, -0.015625, 0.0);
+    b.add_col("x2", -0.046875, -I, I);
+    b.add_col("x3", 0.0, -I, 0.0);
+    if (integers) b.add_col("y", 1.0, 0.0, 5.0, VarType::Integer);
+    const Index r = b.add_row("r0", 18432.0, 18432.0);
+    b.add_coef(r, 0, -1.25), b.add_coef(r, 2, 0.00244140625), b.add_coef(r, 3, -1374389534720.0);
+    const Model m = b.build();
+    for (const bool presolve : {false, true}) {
+      const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+      const SolveResult s = solve(m, quiet(presolve));
+      const DualSimplex::CheckCounts c = verify_counts(c0);
+      if (!CHECK(s.status == Status::Unbounded))
+        std::printf("  integers %d presolve %d: %s\n", integers, presolve, to_string(s.status));
+      CHECK(c.ray_verify_refused > 0);  // else the model does not test the ladder any more
+      CHECK(c.ray_verify_proven + c.ray_verify_refined > 0);
+    }
+  }
+}
+
+// The LP claims the direction of x0 and a tiny entry stops it (or does: which one is priced first is the rounding's), but
+// a single other column is a ray by its signs alone (T-0736; before, the refused claims ended NUMERIC): x2 falls in the
+// ratio models 7361 #2595 and 78 #2035, x1 rises in the third. Each with the column's open bound closed: never UNBOUNDED.
+TEST(unbounded_ray_verify_takes_a_single_column) {
+  if (!DualSimplex::unbounded_check_enabled() || primal_cold_on()) return;
+  const RayVerify on(1);
+  const double I = kInf;
+  for (int which = 0; which < 3; ++which) {
+    for (const bool closed : {false, true}) {
+      ModelBuilder b;
+      if (which == 0) {
+        b.add_col("x0", -48.0, 0.0, 64.0);
+        b.add_col("x1", 0.0, 0.0, I);
+        b.add_col("x2", 32.0, closed ? -0x1p30 : -I, I);
+        b.add_col("x3", 0.0, -524288.0, 0.0);
+        b.add_col("x4", 0.0, 0.0, I);
+        const Index r0 = b.add_row("r0", -I, 2560.0), r1 = b.add_row("r1", -I, 24576.0), r2 = b.add_row("r2", 448.0, 448.0);
+        b.add_coef(r1, 0, 0x1.4p-10), b.add_coef(r2, 0, 16.0);
+        b.add_coef(r0, 1, 0x1p-21), b.add_coef(r1, 1, 0x1.4p-8), b.add_coef(r2, 1, 0x1p-10);
+        b.add_coef(r0, 2, 0x1.8p-22), b.add_coef(r0, 3, -41943040.0), b.add_coef(r1, 4, -0x1p-40);
+      } else if (which == 1) {
+        b.add_col("x0", 0x1.8p-38, -2048.0, 512.0);
+        b.add_col("x1", 0.0, 0.0, 1024.0);
+        b.add_col("x2", 1152.0, closed ? -0x1p30 : -I, I);
+        b.add_col("x3", 0.0, -I, 0.0);
+        const Index r0 = b.add_row("r0", -I, 0.875), r1 = b.add_row("r1", -48.0, I);
+        const Index r2 = b.add_row("r2", -96.0, I), r3 = b.add_row("r3", -I, 3072.0);
+        b.add_coef(r3, 0, -85899345920.0);
+        b.add_coef(r0, 1, 0x1p-14), b.add_coef(r1, 1, -0x1.4p-20), b.add_coef(r2, 1, 24576.0);
+        b.add_coef(r3, 1, -0x1.8p-10), b.add_coef(r0, 2, 0x1p-14), b.add_coef(r1, 2, -2048.0);
+        b.add_coef(r0, 3, -0.125), b.add_coef(r1, 3, 81920.0), b.add_coef(r2, 3, 0x1p-23);
+      } else {
+        b.add_col("x0", -100.0, 0.0, I);
+        b.add_col("x1", -1.0, 0.0, closed ? 0x1p30 : I);
+        const Index r0 = b.add_row("r0", -I, 10.0), r1 = b.add_row("r1", -I, 5.0);
+        b.add_coef(r0, 0, 1.0), b.add_coef(r1, 0, 1.0), b.add_coef(r1, 1, -1.0);
+      }
+      const Model m = b.build();
+      for (const bool presolve : {false, true}) {
+        const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+        const SolveResult s = solve(m, quiet(presolve));
+        verify_counts(c0);
+        if (!CHECK(closed ? s.status != Status::Unbounded && s.status != Status::InfeasibleOrUnbounded
+                          : s.status == Status::Unbounded))
+          std::printf("  model %d closed %d presolve %d: %s\n", which, closed, presolve, to_string(s.status));
+      }
+    }
+  }
+}
+
+// The same at the LP, on any machine: every ratio test of a bounded covering LP claims that nothing stops a column. One
+// more column y is a ray by its signs, with a gain the pricing does not see (5e-8 on entries of 2^-10), so the claim is
+// never y's and is confirmed with y all the same. The twins of y are no rays: a tiny entry that a row stops (either
+// side), a finite bound, a gain below the dual tolerance also when scaled.
+TEST(unbounded_ray_verify_single_column_rules) {
+  if (!DualSimplex::unbounded_check_enabled() || primal_cold_on()) return;
+  const RayVerify on(1);
+  for (int twin = 0; twin < 5; ++twin) {
+    std::mt19937 rng(12);
+    int fired = 0, by_column = 0;
+    for (int t = 0; t < 1000 && fired < 10; ++t) {
+      Lp lp = covering_lp(rng, 4 + rng() % 12, 6 + rng() % 20);
+      std::vector<Index> J, I;
+      std::vector<double> V;
+      for (Index j = 0; j < lp.n; ++j) {
+        for (Index p = lp.A.begin(j); p < lp.A.end(j); ++p) J.push_back(j), I.push_back(lp.A.index[p]), V.push_back(lp.A.value[p]);
+      }
+      const Index y = lp.n++;
+      lp.c.push_back(twin == 4 ? -5e-12 : -5e-8), lp.cl.push_back(0.0), lp.cu.push_back(twin == 3 ? 0x1p30 : kInf);
+      J.push_back(y), I.push_back(0), V.push_back(0x1p-10);
+      const Index r = lp.m++;  // x_0 +- 2^-40 y: y may go where the row is open
+      J.push_back(0), I.push_back(r), V.push_back(1.0), J.push_back(y), I.push_back(r), V.push_back(twin == 2 ? -0x1p-40 : 0x1p-40);
+      lp.rl.push_back(twin == 1 ? -kInf : -1000.0), lp.ru.push_back(twin == 1 ? 1000.0 : kInf);
+      lp.A = SparseMatrix::from_triplets(lp.n, lp.m, J, I, V);
+      DualSimplex s;
+      s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+      s.set_test_unbounded(1000);
+      const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+      const LpStatus st = s.solve(LpOptions{});
+      const DualSimplex::CheckCounts c = verify_counts(c0);
+      if (s.test_unbounded_left() == 1000) continue;
+      ++fired;
+      by_column += c.ray_verify_column > 0;
+      std::vector<double> d;
+      const bool ray = s.primal_ray(d);
+      double obj = 0.0;
+      if (!CHECK((st == LpStatus::Unbounded) == (twin == 0) && ray == (twin == 0)))
+        std::printf("  twin %d, LP %d: %s\n", twin, t, to_string(st));
+      if (c.ray_verify_column > 0) CHECK(ray && is_ray(lp, d, &obj) && d[y] == 1.0 && obj == lp.c[y]);
+    }
+    CHECK(fired >= 5);
+    CHECK(twin == 0 ? by_column >= 5 : by_column == 0);
+    std::printf("  twin %d: %d solves with a false claim, %d held by y\n", twin, fired, by_column);
+  }
+}
+
+Model read_regression(const char* name) {
+  return read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + name);
+}
+
+// The presolved root's claims are all refused, the root is branched without its LP, and a node below proves a ray
+// (T-0736): with a feasible point that is the problem's verdict. unbdroot 6812002 #5996, NUMERIC before. Without the
+// second solve of MILP_NUMERIC_RESOLVE, which would answer first.
+TEST(unbounded_ray_verify_takes_a_ray_below_an_unsolved_root) {
+  if (!DualSimplex::unbounded_check_enabled() || primal_cold_on()) return;
+  const RayVerify on(1);
+  const milp_test::ScopedEnv resolve("MILP_NUMERIC_RESOLVE", "0");
+  const Model m = read_regression("t0736_unbdroot5996.mps");
+  for (int mode = 0; mode < 3; ++mode) {  // 1 thread, 4 threads, 4 threads deterministic
+    SolverParams params = quiet(true);
+    params.threads = mode == 0 ? 1 : 4;
+    params.deterministic = mode == 2;
+    const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+    const SolveResult s = solve(m, params);
+    const DualSimplex::CheckCounts c = verify_counts(c0);
+    if (!CHECK(s.status == Status::Unbounded)) std::printf("  mode %d: %s\n", mode, to_string(s.status));
+    CHECK(s.has_solution && m.violation(s.x).max() <= 1e-6);
+#if defined(__aarch64__)
+    CHECK(c.ray_verify_refused > 0);  // else the root is solved and the model tests nothing: so on x86 (other rounding)
+#endif
+  }
+}
+
+// MILP_NUMERIC_RESOLVE=2 (T-0736): no ray of the presolved root holds on the presolved data; the search ends there and
+// the model is solved without presolve, where the first claim is proven. unbdroot 6812003 #9556: branched without its
+// root LP the presolved search runs to any time limit. On x86 no claim on #5996 is refused (other rounding).
+TEST(unbounded_ray_verify_refused_root_ray_solves_without_presolve) {
+  if (!DualSimplex::unbounded_check_enabled() || primal_cold_on()) return;
+  const RayVerify on(1);
+  const milp_test::ScopedEnv resolve("MILP_NUMERIC_RESOLVE", "2");
+#if defined(__aarch64__)
+  const bool arm = true;
+#else
+  const bool arm = false;
+#endif
+  for (const bool first : {true, false}) {
+    const char* file = first ? "t0736_unbdroot9556.mps" : "t0736_unbdroot5996.mps";
+    const Model m = read_regression(file);
+    for (int mode = 0; mode < 3; ++mode) {
+      SolverParams params = quiet(true);
+      params.threads = mode == 0 ? 1 : 4;
+      params.deterministic = mode == 2;
+      const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+      const SolveResult s = solve(m, params);
+      const DualSimplex::CheckCounts c = verify_counts(c0);
+      if (!CHECK(s.status == Status::Unbounded)) std::printf("  %s, mode %d: %s\n", file, mode, to_string(s.status));
+      CHECK(s.has_solution && m.violation(s.x).max() <= 1e-6);
+      if ((first || arm) && !CHECK(c.ray_verify_refused > 0)) std::printf("  %s, mode %d: no claim refused\n", file, mode);
+      CHECK(s.stats.nodes <= 10);  // the presolved search ended at its root
+    }
+  }
+}
+
+// The same with nothing set: this pins the default, MILP_NUMERIC_RESOLVE=2. With 0 or 1 in the environment #9556 ends at
+// the time limit and the test fails, on purpose (so it does not look at the environment).
+TEST(unbounded_ray_default_solves_again_without_presolve) {
+  if (!DualSimplex::unbounded_check_enabled() || primal_cold_on()) return;
+  const Model m = read_regression("t0736_unbdroot9556.mps");
+  SolverParams params = quiet(true);
+  params.deterministic = true;
+  params.time_limit = 20.0;
+  const SolveResult s = solve(m, params);
+  if (!CHECK(s.status == Status::Unbounded)) std::printf("  %s\n", to_string(s.status));
+  CHECK(s.has_solution && m.violation(s.x).max() <= 1e-6);
 }
 
 // Every ratio test claims Unbounded, on a bounded LP: the claims are refused before and after the retry, and the solve

@@ -188,6 +188,32 @@ TEST(sb_abs_bound_review_case) {
   }
 }
 
+// Nothing set (the default since T-0722): the review's model and three of its siblings that 0 answers wrongly. Each
+// child gets its own bound, as with 1; with 0 both get 0. The answers of the program: tests/cli/test_regressions.py.
+TEST(sb_abs_bound_default) {
+  const struct {
+    int y_exp, x_exp;
+    bool maximize;
+  } models[] = {{48, -8, false}, {50, -4, true}, {52, -2, false}, {44, -14, false}};
+  milp_test::ScopedEnv env("MILP_SB_ABS_BOUND", nullptr);
+  CHECK(sb_abs_bound_enabled());
+  for (const auto& m : models) {
+    Case c;
+    c.y_exp = m.y_exp, c.x_exp = m.x_exp, c.maximize = m.maximize;
+    double child[2];
+    enumerate(c, child);
+    const Run s = solve_exposed(c, 1, true);
+    CHECK(right(c, s, child));
+    for (int k = 0; k < 2; ++k) CHECK_NEAR(s.bound[k], child[k], 1e-12);
+    CHECK_EQ(s.n.children, 2);
+    CHECK_EQ(s.n.above, 1);
+    env.set("MILP_SB_ABS_BOUND", "0");
+    const Run off = solve_exposed(c, 1, true);
+    for (const double b : off.bound) CHECK_EQ(b, 0.0);
+    env.set("MILP_SB_ABS_BOUND", nullptr);
+  }
+}
+
 // On: every case has its optimum, and both children get their own LP's bound (here the child's optimum).
 TEST(sb_abs_bound_costs_senses_offsets) {
   milp_test::ScopedEnv env("MILP_SB_ABS_BOUND", "1");

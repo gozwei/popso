@@ -4,10 +4,10 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-19 for popso v0.17.8: the 240-instance
+_Last updated 2026-12-20 for popso v0.17.9: the 240-instance
 MIPLIB table and plot are v0.15.0's (popso at a
 relative gap of 1e-6, HiGHS and SCIP at 1e-9), with each later release against the one before measured on the
-same set beside them (v0.17.8 against v0.17.7), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
+same set beside them (v0.17.9 against v0.17.8), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
 the quadratic sections name their versions._
 
 ## Setup
@@ -269,6 +269,16 @@ This run (popso v0.15.0) used a second machine:
   against 286), shifted geometric mean 46.9 s against 46.6 s: no significant difference (1.006, 90% interval
   0.993-1.019), no wrong answer. In deterministic runs of all 240 (2 threads, 600 s, work limit 2e11) the release
   solves the same 94 models as v0.17.7, with no wrong answer, and 238 of the 240 runs are identical.
+  v0.17.9 (checks of the search on models with a quadratic objective and integer variables, three checks of the
+  answers of linear programs, a crash fixed), over seeds 1, 2 and 3 on the same Linux server, solved 96, 96 and 91
+  against v0.17.8's 96, 95 and 94 (283 of 720 runs against 285), shifted geometric mean 47.3 s against 47.3 s: no
+  significant difference (1.001, 90% interval 0.991-1.013), no wrong answer. One run (neos-848589, seed 2) crashed;
+  that is the crash fixed in this release, and the run was made before the fix. In deterministic runs of all 240
+  (2 threads, work limit 2e11) the release solves 93 models against v0.17.8's 94 (snp-02-004-104 reaches the work
+  limit), with no wrong answer, and 233 of the 240 runs are identical. The 63 instances of the first section, against
+  v0.17.8 over seeds 0, 1 and 2, ran on the same Linux server through the job queue, not on the Mac as for earlier
+  releases: 1.026 (90% interval 0.996-1.061), and 1.010 (0.989-1.032) without neos-911970; 182 of the 189 runs are
+  solved by each, with no wrong answer.
 
 ![MIPLIB 2017 benchmark set: instances solved vs. time](docs/miplib_benchmark.svg)
 

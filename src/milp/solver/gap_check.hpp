@@ -10,6 +10,7 @@
 
 namespace milp {
 
+class Logger;
 struct SolveResult;
 struct SolverParams;
 
@@ -18,7 +19,13 @@ struct SolverParams;
 // closing margin (1e-9, relative above 1).
 bool gap_left_open(const Model& model, const SolverParams& params, const SolveResult& r);
 
-// Sets r.gap_open and prints a warning (verbosity 1) when it is set. Changes nothing else in r.
+// An answer of the outer approximation under MILP_OA_EXACT (SolveResult::oa_exact; T-0788) that is OPTIMAL with its gap
+// open: the status becomes NumericalError, with a warning; the point and the bound stay. Returns whether it did. The
+// search there has no postsolve behind it that moves the objective: an open gap is one it never closed.
+bool refuse_open_gap(const Model& model, const SolverParams& params, SolveResult& r, const Logger& log);
+
+// Sets r.gap_open and prints a warning (verbosity 1) when it is set. Changes nothing else in r, except that an answer
+// with SolveResult::oa_exact goes through refuse_open_gap first.
 void gap_report(const Model& model, const SolverParams& params, SolveResult& r);
 
 // |objective - bound| / max(|objective|, 1e-10); infinite without a solution or a finite bound.

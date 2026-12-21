@@ -6,19 +6,25 @@
 // A second-order cone row (x' x <= t^2, t >= 0: the quadratic is indefinite) has its tangents from the norm form
 // ||x|| - t <= 0 instead (QuadRow::cone); a violated point is on the cone's outside there too.
 
+#include <algorithm>
 #include <cmath>
 
 #include "milp/cuts/cut.hpp"
 
 namespace milp {
 
-int quad_oa_cuts(const MipProblem& p, const double* x, double tol, std::vector<Cut>& out) {
+int quad_oa_cuts(const MipProblem& p, const double* x, double tol, std::vector<Cut>& out, double settle) {
   if (p.quad_rows.empty()) return 0;
   std::vector<double> grad(static_cast<size_t>(p.num_cols()), 0.0);
   std::vector<std::pair<Index, double>> g;
   int added = 0;
   for (const QuadRow& q : p.quad_rows) {
-    if (!(q.violation(x) > tol)) continue;  // relative, as max_violation (a cone row by its norm form)
+    if (settle >= 0.0 && q.exact) {
+      // Never below what an LP row of this size resolves: 1e-13 of |eta|.
+      if (!(q.activity(x) - q.hi > std::max(settle, 1e-13 * q.magnitude(x)))) continue;
+    } else if (!(q.violation(x) > tol)) {
+      continue;  // relative, as max_violation (a cone row by its norm form)
+    }
     // The tangent of the row's convex function (QuadRow::linearize: of g for a cone row).
     double rhs = 0.0;
     if (!q.linearize(x, grad, g, rhs)) continue;

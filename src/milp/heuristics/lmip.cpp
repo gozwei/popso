@@ -1,22 +1,28 @@
 #include "milp/heuristics/lmip.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <string>
 #include <utility>
 
 #include "milp/core/interrupt.hpp"
 #include "milp/heuristics/fj.hpp"
+#include "milp/lp/exact_dot.hpp"
 
 namespace milp {
 
 namespace {
+
+// lmip_exact_counts (process-wide).
+std::atomic<long long> g_exact_refused{0}, g_exact_runs{0};
 
 constexpr double kTol = 1e-7;  // row violation tolerance (gap = a^T x - b); try_incumbent checks 1e-6
 constexpr double kHuge = 1e12;  // moves to |values| beyond this are not considered
@@ -104,6 +110,7 @@ class LocalMip {
       if (p.cost[j] != 0.0) obj_integral_ = p.is_int[j] && p.cost[j] == std::round(p.cost[j]);
     }
     stamp_.assign(n_, 0);
+    exact_test_ = lmip_exact() && rounding_can_hide_a_miss();
   }
 
   bool run(const std::function<void(const std::vector<double>&, double)>& on_solution, LocalMipStats* stats) {
@@ -188,11 +195,30 @@ class LocalMip {
       stats->solutions = solutions_;
       stats->min_violated = solutions_ > 0 ? 0 : min_unsat_;
       stats->first_effort = first_effort_;
+      stats->refused = refused_;
     }
+    if (refused_ > 0) g_exact_refused += refused_, ++g_exact_runs;
     return solutions_ > 0;
   }
 
  private:
+  // MILP_LMIP_EXACT: whether some row's plain sum can be off by enough to hide a miss of 1e-6. A point comes to
+  // new_best's test with every plain gap within kTol = 1e-7; the sum of a row with k terms of magnitude at most L in
+  // total is off by less than k eps L, so where (k + 2) eps L <= 5e-7 in every row the exact miss is below 1e-6 and
+  // the test is left out. (Rows with bilinear terms, which this class does not see, are always tested.)
+  bool rounding_can_hide_a_miss() const {
+    if (!p_.lifted_rows.empty()) return true;
+    for (Index i = 0; i < m_; ++i) {
+      double sum = std::abs(b_[i]);
+      for (Index k = rbeg_[i]; k < rbeg_[i + 1]; ++k) {
+        const Index j = rcol_[k];
+        sum += std::abs(rval_[k]) * std::max({1.0, std::abs(p_.col_lb[j]), std::abs(p_.col_ub[j])});
+      }
+      const double terms = static_cast<double>(rbeg_[i + 1] - rbeg_[i]) + 2.0;
+      if (!(terms * std::numeric_limits<double>::epsilon() * sum <= 5e-7)) return true;
+    }
+    return false;
+  }
   double clamp_var(Index j, double v) const {
     v = std::clamp(v, p_.col_lb[j], p_.col_ub[j]);
     if (!std::isfinite(v)) v = 0.0;
@@ -223,14 +249,34 @@ class LocalMip {
     list.pop_back();
     pos[i] = -1;
   }
-  void recompute() {
-    act_.assign(m_, 0.0);
-    obj_ = 0.0;
+  // exact_gaps_: act_ + err_ is each row's gap a^T x - b, formed error-free, and b_ is 0 (rhs_ keeps b).
+  void exact_activities() {
+    err_.assign(m_, 0.0);
     for (Index j = 0; j < n_; ++j) {
       const double xj = x_[j];
       if (xj == 0.0) continue;
-      for (Index k = cbeg_[j]; k < cbeg_[j + 1]; ++k) act_[crow_[k]] += cval_[k] * xj;
+      for (Index k = cbeg_[j]; k < cbeg_[j + 1]; ++k) exact::dot2_add(act_[crow_[k]], err_[crow_[k]], cval_[k], xj);
       obj_ += p_.cost[j] * xj;
+    }
+    for (Index i = 0; i < m_; ++i) {
+      double rh = 0.0, rl = 0.0;
+      exact::dot2_finish(rhs_[i], act_[i], err_[i], 0.0, 0.0, rh, rl);
+      act_[i] = std::isnan(rh) ? kInf : -rh;
+      err_[i] = std::isfinite(rh) ? -rl : 0.0;
+    }
+  }
+  void recompute() {
+    act_.assign(m_, 0.0);
+    obj_ = 0.0;
+    if (exact_gaps_) {
+      exact_activities();
+    } else {
+      for (Index j = 0; j < n_; ++j) {
+        const double xj = x_[j];
+        if (xj == 0.0) continue;
+        for (Index k = cbeg_[j]; k < cbeg_[j + 1]; ++k) act_[crow_[k]] += cval_[k] * xj;
+        obj_ += p_.cost[j] * xj;
+      }
     }
     effort_ += static_cast<long long>(crow_.size()) + n_;
     unsat_.clear();
@@ -251,10 +297,23 @@ class LocalMip {
   }
   void apply(Index j, double d) {
     if (d == 0.0) return;
+    const double x0 = x_[j];
     x_[j] += d;
-    for (Index k = cbeg_[j]; k < cbeg_[j + 1]; ++k) {
-      act_[crow_[k]] += cval_[k] * d;
-      set_status(crow_[k]);
+    if (exact_gaps_) {
+      // The gap stays a double-double through a step of size M and back; act_ is its leading part.
+      for (Index k = cbeg_[j]; k < cbeg_[j + 1]; ++k) {
+        const Index i = crow_[k];
+        exact::dot2_add(act_[i], err_[i], cval_[k], x_[j] - x0);
+        const double g = act_[i] + err_[i];
+        err_[i] = exact::two_sum_err(act_[i], err_[i], g);
+        act_[i] = g;
+        set_status(i);
+      }
+    } else {
+      for (Index k = cbeg_[j]; k < cbeg_[j + 1]; ++k) {
+        act_[crow_[k]] += cval_[k] * d;
+        set_status(crow_[k]);
+      }
     }
     obj_ += p_.cost[j] * d;
     effort_ += 1 + cbeg_[j + 1] - cbeg_[j];
@@ -540,10 +599,31 @@ class LocalMip {
   // feasible but not reported (not below the cutoff), -1 if the activities had drifted.
   int new_best(const std::function<void(const std::vector<double>&, double)>& on_solution) {
     recompute();
-    if (!unsat_.empty()) return -1;
+    if (!unsat_.empty()) {
+      if (exact_gaps_) {  // drift, or a point only the exact gaps refuse
+        effort_ += static_cast<long long>(crow_.size());
+        refused_ += p_.max_violation(x_) <= 1e-6;
+      }
+      return -1;
+    }
     if (found_ && obj_ > obj_bound_) return 0;
     effort_ += static_cast<long long>(crow_.size());
-    if (p_.max_violation(x_) > 1e-6) {
+    bool violated = p_.max_violation(x_) > 1e-6;
+    // MILP_LMIP_EXACT. (The test's pass over the matrix is not added to the effort where the point holds: the run is
+    // then the same as with the switch off.)
+    if (!violated && exact_test_ && !(p_.max_violation_exact(x_, 0.0) <= 1e-6)) {
+      ++refused_;
+      effort_ += static_cast<long long>(crow_.size());
+      if (!exact_gaps_) {
+        exact_gaps_ = true;
+        rhs_ = b_;
+        std::fill(b_.begin(), b_.end(), 0.0);
+        recompute();
+        if (!unsat_.empty()) return -1;
+      }
+      violated = true;
+    }
+    if (violated) {
       // Tolerances disagree (should not happen): treat as violated, keep going.
       for (Index i = 0; i < m_; ++i) w_[i] += 1;
       return 0;
@@ -629,9 +709,26 @@ class LocalMip {
   long long last_report_ = -1;  // effort at the last report (LocalMipLimits::report_effort)
   bool pending_ = false;        // a better point than the last reported one
   int solutions_ = 0;
+  // MILP_LMIP_EXACT: whether new_best tests the rows' exact miss; from the first refusal on, the rows' gaps kept
+  // themselves (exact_activities, apply) as act_ + err_, with the sides in rhs_; the points refused.
+  bool exact_test_ = false, exact_gaps_ = false;
+  std::vector<double> rhs_, err_;
+  long long refused_ = 0;
 };
 
 }  // namespace
+
+bool lmip_exact() {
+  const char* v = std::getenv("MILP_LMIP_EXACT");
+  return v != nullptr && std::atoi(v) > 0;
+}
+
+LocalMipExactCounts lmip_exact_counts() {
+  LocalMipExactCounts c;
+  c.refused = g_exact_refused.load();
+  c.runs = g_exact_runs.load();
+  return c;
+}
 
 bool local_mip(const MipProblem& p, const LocalMipLimits& limits,
                const std::function<void(const std::vector<double>&, double)>& on_solution, LocalMipStats* stats) {

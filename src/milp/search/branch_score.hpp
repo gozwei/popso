@@ -105,7 +105,8 @@ ProbePair probe_pair(bool pair_stop, int n_dn, int n_up, Probe&& probe) {
 // -inf, no lift. A positive gain is z's own (z > obj), valid as it stands.
 // The sum is not z: the gain is rounded at the size of obj, and so is the sum. Where |obj| is much larger than z, obj +
 // gain can lie above z by up to an ulp of obj and cut the child's optimum off (T-0684: obj = -2^48, z = -2^-8, the sum
-// 0). MILP_SB_ABS_BOUND (off) hands on z itself, next to the gain, which then only ranks the candidates.
+// 0). MILP_SB_ABS_BOUND (the default) hands on z itself, next to the gain, which then only ranks the candidates; this
+// form is its value 0, and the one the counter holds against z.
 inline double sb_child_bound(double obj, double gain, bool lazy) {
   if (lazy && !(gain > 0.0)) return -kInf;
   return obj + gain;
