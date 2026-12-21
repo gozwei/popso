@@ -49,7 +49,8 @@
 //
 // Opt-in: MILP_RLT=1; MILP_RLT=2 also takes the RLT rows with a basic logical out of the LP at the end of a cut loop
 // (cut_loop.cpp: the tree's LPs keep only those the root vertex rests on); MILP_RLT=3 tries them in a second stage
-// after the main search's root loop, kept only when it closes a share of the gap (CutLoopOptions::rlt_stage).
+// after the main search's root loop, kept only when it closes a share of the gap (CutLoopOptions::rlt_stage);
+// MILP_RLT=4 runs that stage only when a probe within a small share of the root's work shows the gain (rlt_budget).
 
 #include <algorithm>
 #include <chrono>
@@ -102,12 +103,67 @@ class RltSeparator : public Separator {
 
  private:
   void build(const MipProblem& p, const CutData& data);
+  // Under a limit (SepaContext::max_work) there is no build(): start() once, then the relations of one multiplier at a
+  // time, as separate() comes to it. rels_ then holds those of column x alone, the same as build() has for it but for
+  // its cap on their number and MILP_RLT_IMPLIED's and MILP_RLT_CLIQUES's. Both return their work; no further row of
+  // column x once it passes max_work.
+  long long start(const MipProblem& p);
+  long long relations_of(const MipProblem& p, Index x, long long max_work);
+  // The rows with two columns and those with three, one of them binary (short_); their number.
+  Index find_short_rows(const MipProblem& p);
+  // Relations with the partners of one (aw w + ay y <= c when x = xi): those on (w, y) that hold when x = 1 - xi.
+  void partners(const MipProblem& p, Index x, Index w, Index y, int xi, const Implied& rel, Index own_row);
+  // Row i's bound on w for each value of x with row i2 on (w, y).
+  void bound_pairs(const MipProblem& p, Index i, Index x, Index w, Index i2, Index y);
+  void sort_relations();
+  // Coefficient of column j in row i (rows of two or three entries).
+  double coef(Index i, Index j) const {
+    for (Index k = R_.begin(i); k < R_.end(i); ++k) {
+      if (R_.index[k] == j) return R_.value[k];
+    }
+    return 0.0;
+  }
+  // The column beside w in row i of two columns.
+  Index other_column(Index i, Index w) const { return R_.index[R_.begin(i) + (R_.index[R_.begin(i)] == w ? 1 : 0)]; }
+  // The sides of row i as  sign * row <= b.
+  static int sides(const MipProblem& p, Index i, double sign[2], double rhs[2]) {
+    int ns = 0;
+    if (is_finite(p.row_ub[i])) sign[ns] = 1.0, rhs[ns++] = p.row_ub[i];
+    if (is_finite(p.row_lb[i])) sign[ns] = -1.0, rhs[ns++] = -p.row_lb[i];
+    return ns;
+  }
   void add(const MipProblem& p, Index x, Index w, Index y, const Implied& one, const Implied& zero);
   // The literals (x = vx) and (y = vy) exclude each other.
   void add_conflict(Index x, bool vx, Index y, bool vy);
   // x = 0 implies w <= v0 (upper) / w >= v0, x = 1 implies w <= v1 / w >= v1 (infinite: no implication).
   void add_implied(const MipProblem& p, Index x, Index w, bool upper, double v0, double v1);
   bool estimator(const MipProblem& p, const double* xv, Index x, Index y, bool upper, ProdRel* best) const;
+
+  struct Tri {
+    Index a, b, c;
+    bool operator==(const Tri& o) const { return a == o.a && b == o.b && c == o.c; }
+  };
+  struct TriHash {
+    size_t operator()(const Tri& t) const {
+      uint64_t h = static_cast<uint64_t>(t.a) * 0x9e3779b97f4a7c15ULL;
+      h ^= static_cast<uint64_t>(t.b) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      h ^= static_cast<uint64_t>(t.c) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      return static_cast<size_t>(h);
+    }
+  };
+  static Tri tri(Index a, Index b, Index c) {
+    if (a > b) std::swap(a, b);
+    if (b > c) std::swap(b, c);
+    if (a > b) std::swap(a, b);
+    return Tri{a, b, c};
+  }
+  // Rows with two columns by their pair, and by each column; rows with three by the triple.
+  struct ShortRows {
+    std::unordered_map<uint64_t, std::vector<Index>> two;
+    std::vector<std::vector<Index>> two_of;
+    std::unordered_map<Tri, std::vector<Index>, TriHash> three;
+  };
+  ShortRows short_;
 
   bool built_ = false;
   long long work_ = 0, build_work_ = 0;
@@ -195,6 +251,164 @@ void RltSeparator::add_implied(const MipProblem& p, Index x, Index w, bool upper
   }
 }
 
+// The relation with x and y exchanged.
+ProdRel mirrored(ProdRel r) {
+  std::swap(r.x, r.y);
+  std::swap(r.cx, r.cy);
+  return r;
+}
+
+void RltSeparator::sort_relations() {
+  std::sort(rels_.begin(), rels_.end(), [](const ProdRel& a, const ProdRel& b) {
+    if (a.x != b.x) return a.x < b.x;
+    if (a.y != b.y) return a.y < b.y;
+    if (a.upper != b.upper) return a.upper < b.upper;
+    if (a.w != b.w) return a.w < b.w;
+    if (a.cw != b.cw) return a.cw < b.cw;
+    if (a.cx != b.cx) return a.cx < b.cx;
+    if (a.cy != b.cy) return a.cy < b.cy;
+    if (a.c0 != b.c0) return a.c0 < b.c0;
+    return a.err < b.err;  // of equal relations the first stays
+  });
+  rels_.erase(std::unique(rels_.begin(), rels_.end(),
+                          [](const ProdRel& a, const ProdRel& b) {
+                            return a.x == b.x && a.y == b.y && a.upper == b.upper && a.w == b.w && a.cw == b.cw &&
+                                   a.cx == b.cx && a.cy == b.cy && a.c0 == b.c0;
+                          }),
+              rels_.end());
+}
+
+long long RltSeparator::start(const MipProblem& p) {
+  constexpr long long kShortRow = 60;  // put into the maps
+  built_ = true;
+  const Index n = p.num_cols();
+  R_ = p.A.transpose();
+  const long long found = find_short_rows(p);
+  xpos_.assign(n, -1);
+  mark_.assign(p.num_rows(), 0);
+  acc_.assign(n, 0.0);
+  acc_err_.assign(n, 0.0);
+  in_acc_.assign(n, 0);
+  return static_cast<long long>(p.A.nnz()) + p.num_rows() + kShortRow * found;
+}
+
+long long RltSeparator::relations_of(const MipProblem& p, Index x, long long max_work) {
+  constexpr long long kPartners = 40, kMade = 30, kSorted = 70;  // a call of partners(), a relation made, one kept
+  rels_.clear();
+  long long work = 0;
+  const bool xbin = is_binary(p, x);
+  const std::vector<std::vector<Index>>& two_of = short_.two_of;
+  for (Index q = p.A.begin(x); q < p.A.end(x); ++q) {
+    if (work + kMade * static_cast<long long>(rels_.size()) > max_work) break;
+    const Index i = p.A.index[q], b = R_.begin(i), len = R_.end(i) - b;
+    ++work;
+    if (len == 3) {
+      double sg[2], rh[2];
+      const int ns = sides(p, i, sg, rh);
+      for (Index kx = b; kx < b + 3; ++kx) {
+        const Index bin = R_.index[kx];
+        if (!is_binary(p, bin)) continue;
+        const Index k0 = kx == b ? b + 1 : b, k1 = kx == b + 2 ? b + 1 : b + 2;
+        const Index o[2] = {R_.index[k0], R_.index[k1]};
+        const double a[2] = {R_.value[k0], R_.value[k1]};
+        for (int role = 0; role < 2; ++role) {
+          const Index w = o[role], y = o[1 - role];
+          if (bin != x && y != x) continue;
+          for (int s = 0; s < ns; ++s) {
+            for (int xi = 0; xi < 2; ++xi) {
+              partners(p, bin, w, y, xi, fixed_binary(sg[s] * a[role], sg[s] * a[1 - role], rh[s], sg[s] * R_.value[kx], xi), i);
+              work += kPartners;
+            }
+          }
+        }
+      }
+    } else if (len == 2) {
+      const Index w = other_column(i, x);
+      if (two_of[w].size() > 200) continue;
+      for (Index i2 : two_of[w]) {
+        if (i2 == i) continue;
+        const Index y = other_column(i2, w);
+        if (y == x) continue;
+        if (xbin) bound_pairs(p, i, x, w, i2, y);
+        if (is_binary(p, y)) bound_pairs(p, i2, y, w, i, x);
+        work += 8;
+      }
+    }
+  }
+  work += kMade * static_cast<long long>(rels_.size());
+  // Column x first: the relations that have it as their y are mirrored.
+  for (ProdRel& r : rels_) {
+    if (r.x != x) r = mirrored(r);
+  }
+  sort_relations();
+  return work + kSorted * static_cast<long long>(rels_.size());
+}
+
+Index RltSeparator::find_short_rows(const MipProblem& p) {
+  const Index n = p.num_cols(), m = p.num_rows();
+  Index found = 0;
+  short_.two_of.resize(n);
+  for (Index i = 0; i < m; ++i) {
+    const Index b = R_.begin(i), len = R_.end(i) - b;
+    if (len == 2) {
+      short_.two[pair_key(R_.index[b], R_.index[b + 1])].push_back(i);
+      short_.two_of[R_.index[b]].push_back(i);
+      short_.two_of[R_.index[b + 1]].push_back(i);
+      ++found;
+    } else if (len == 3) {
+      const Index c0 = R_.index[b], c1 = R_.index[b + 1], c2 = R_.index[b + 2];
+      if (is_binary(p, c0) || is_binary(p, c1) || is_binary(p, c2)) short_.three[tri(c0, c1, c2)].push_back(i), ++found;
+    }
+  }
+  return found;
+}
+
+void RltSeparator::partners(const MipProblem& p, Index x, Index w, Index y, int xi, const Implied& rel, Index own_row) {
+  auto emit = [&](const Implied& other) {
+    if (xi == 1) add(p, x, w, y, rel, other);
+    else add(p, x, w, y, other, rel);
+  };
+  double sg[2], rh[2];
+  if (auto it = short_.three.find(tri(x, w, y)); it != short_.three.end()) {
+    for (Index i : it->second) {
+      if (i == own_row) continue;
+      const int ns = sides(p, i, sg, rh);
+      for (int s = 0; s < ns; ++s) {
+        emit(fixed_binary(sg[s] * coef(i, w), sg[s] * coef(i, y), rh[s], sg[s] * coef(i, x), 1 - xi));
+      }
+    }
+  }
+  if (auto it = short_.two.find(pair_key(w, y)); it != short_.two.end()) {
+    for (Index i : it->second) {
+      const int ns = sides(p, i, sg, rh);
+      for (int s = 0; s < ns; ++s) emit({sg[s] * coef(i, w), sg[s] * coef(i, y), rh[s]});
+    }
+  }
+  if (auto it = short_.two.find(pair_key(x, w)); it != short_.two.end()) {
+    for (Index i : it->second) {
+      const int ns = sides(p, i, sg, rh);
+      for (int s = 0; s < ns; ++s) emit(fixed_binary(sg[s] * coef(i, w), 0.0, rh[s], sg[s] * coef(i, x), 1 - xi));
+    }
+  }
+  if (rel.aw > 0.0 && is_finite(p.col_ub[w])) emit({1.0, 0.0, p.col_ub[w]});
+  if (rel.aw < 0.0 && is_finite(p.col_lb[w])) emit({-1.0, 0.0, -p.col_lb[w]});
+}
+
+void RltSeparator::bound_pairs(const MipProblem& p, Index i, Index x, Index w, Index i2, Index y) {
+  double sg[2], rh[2], sg2[2], rh2[2];
+  const int ns = sides(p, i, sg, rh), ns2 = sides(p, i2, sg2, rh2);
+  for (int s = 0; s < ns; ++s) {
+    for (int xi = 0; xi < 2; ++xi) {
+      const Implied rel = fixed_binary(sg[s] * coef(i, w), 0.0, rh[s], sg[s] * coef(i, x), xi);
+      for (int s2 = 0; s2 < ns2; ++s2) {
+        const Implied other{sg2[s2] * coef(i2, w), sg2[s2] * coef(i2, y), rh2[s2]};
+        if (xi == 1) add(p, x, w, y, rel, other);
+        else add(p, x, w, y, other, rel);
+      }
+    }
+  }
+}
+
 void RltSeparator::build(const MipProblem& p, const CutData& data) {
   built_ = true;
   const auto t0 = clock_now();
@@ -204,91 +418,15 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
   // linearizations written into the model), then the pairs of rows with two (they can be many: every bound
   // w <= u x with every row of w and a third column).
   const size_t kMaxRels = std::min<size_t>(2000000, 100000 + 2 * static_cast<size_t>(p.A.nnz()));
-  // Rows with two columns by their pair, and by each column.
-  std::unordered_map<uint64_t, std::vector<Index>> two;
-  std::vector<std::vector<Index>> two_of(n);
-  struct Tri {
-    Index a, b, c;
-    bool operator==(const Tri& o) const { return a == o.a && b == o.b && c == o.c; }
-  };
-  struct TriHash {
-    size_t operator()(const Tri& t) const {
-      uint64_t h = static_cast<uint64_t>(t.a) * 0x9e3779b97f4a7c15ULL;
-      h ^= static_cast<uint64_t>(t.b) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-      h ^= static_cast<uint64_t>(t.c) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-      return static_cast<size_t>(h);
-    }
-  };
-  std::unordered_map<Tri, std::vector<Index>, TriHash> three;
-  auto tri = [](Index a, Index b, Index c) {
-    if (a > b) std::swap(a, b);
-    if (b > c) std::swap(b, c);
-    if (a > b) std::swap(a, b);
-    return Tri{a, b, c};
-  };
-  for (Index i = 0; i < m; ++i) {
-    const Index b = R_.begin(i), len = R_.end(i) - b;
-    if (len == 2) {
-      two[pair_key(R_.index[b], R_.index[b + 1])].push_back(i);
-      two_of[R_.index[b]].push_back(i);
-      two_of[R_.index[b + 1]].push_back(i);
-    } else if (len == 3) {
-      const Index c0 = R_.index[b], c1 = R_.index[b + 1], c2 = R_.index[b + 2];
-      if (is_binary(p, c0) || is_binary(p, c1) || is_binary(p, c2)) three[tri(c0, c1, c2)].push_back(i);
-    }
-  }
-  // Coefficient of column j in row i (rows of two or three entries).
-  auto coef = [&](Index i, Index j) {
-    for (Index k = R_.begin(i); k < R_.end(i); ++k) {
-      if (R_.index[k] == j) return R_.value[k];
-    }
-    return 0.0;
-  };
-  // The sides of row i as  sign * row <= b.
-  auto sides = [&](Index i, double sign[2], double rhs[2]) {
-    int ns = 0;
-    if (is_finite(p.row_ub[i])) sign[ns] = 1.0, rhs[ns++] = p.row_ub[i];
-    if (is_finite(p.row_lb[i])) sign[ns] = -1.0, rhs[ns++] = -p.row_lb[i];
-    return ns;
-  };
-  // Partners of a relation (aw w + ay y <= c when x = xi): relations on (w, y) that hold when x = 1 - xi.
-  auto partners = [&](Index x, Index w, Index y, int xi, const Implied& rel, Index own_row) {
-    auto emit = [&](const Implied& other) {
-      if (xi == 1) add(p, x, w, y, rel, other);
-      else add(p, x, w, y, other, rel);
-    };
-    double sg[2], rh[2];
-    if (auto it = three.find(tri(x, w, y)); it != three.end()) {
-      for (Index i : it->second) {
-        if (i == own_row) continue;
-        const int ns = sides(i, sg, rh);
-        for (int s = 0; s < ns; ++s) {
-          emit(fixed_binary(sg[s] * coef(i, w), sg[s] * coef(i, y), rh[s], sg[s] * coef(i, x), 1 - xi));
-        }
-      }
-    }
-    if (auto it = two.find(pair_key(w, y)); it != two.end()) {
-      for (Index i : it->second) {
-        const int ns = sides(i, sg, rh);
-        for (int s = 0; s < ns; ++s) emit({sg[s] * coef(i, w), sg[s] * coef(i, y), rh[s]});
-      }
-    }
-    if (auto it = two.find(pair_key(x, w)); it != two.end()) {
-      for (Index i : it->second) {
-        const int ns = sides(i, sg, rh);
-        for (int s = 0; s < ns; ++s) emit(fixed_binary(sg[s] * coef(i, w), 0.0, rh[s], sg[s] * coef(i, x), 1 - xi));
-      }
-    }
-    if (rel.aw > 0.0 && is_finite(p.col_ub[w])) emit({1.0, 0.0, p.col_ub[w]});
-    if (rel.aw < 0.0 && is_finite(p.col_lb[w])) emit({-1.0, 0.0, -p.col_lb[w]});
-  };
+  find_short_rows(p);
+  const std::vector<std::vector<Index>>& two_of = short_.two_of;
   long long work = 0;
   for (int pass = 0; pass < 2; ++pass)
   for (Index i = 0; i < m && rels_.size() < kMaxRels; ++i) {
     const Index b = R_.begin(i), len = R_.end(i) - b;
     if (len != (pass == 0 ? 3 : 2)) continue;
     double sg[2], rh[2];
-    const int ns = sides(i, sg, rh);
+    const int ns = sides(p, i, sg, rh);
     for (Index kx = b; kx < b + len; ++kx) {
       const Index x = R_.index[kx];
       if (!is_binary(p, x)) continue;
@@ -304,7 +442,7 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
           for (int role = 0; role < 2; ++role) {
             const Index w = o[role], y = o[1 - role];
             for (int xi = 0; xi < 2; ++xi) {
-              partners(x, w, y, xi, fixed_binary(sg[s] * a[role], sg[s] * a[1 - role], rh[s], sg[s] * ax, xi), i);
+              partners(p, x, w, y, xi, fixed_binary(sg[s] * a[role], sg[s] * a[1 - role], rh[s], sg[s] * ax, xi), i);
               work += 8;
             }
           }
@@ -312,26 +450,13 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
       } else {
         // A bound on w for each value of x, with the two-column rows of w and a third column.
         const Index w = R_.index[kx == b ? b + 1 : b];
-        const double aw = R_.value[kx == b ? b + 1 : b];
         if (two_of[w].size() > 200) continue;
-        for (int s = 0; s < ns; ++s) {
-          for (int xi = 0; xi < 2; ++xi) {
-            const Implied rel = fixed_binary(sg[s] * aw, 0.0, rh[s], sg[s] * ax, xi);
-            for (Index i2 : two_of[w]) {
-              if (i2 == i) continue;
-              const Index b2 = R_.begin(i2);
-              const Index y = R_.index[b2] == w ? R_.index[b2 + 1] : R_.index[b2];
-              if (y == x) continue;
-              double sg2[2], rh2[2];
-              const int ns2 = sides(i2, sg2, rh2);
-              for (int s2 = 0; s2 < ns2; ++s2) {
-                const Implied other{sg2[s2] * coef(i2, w), sg2[s2] * coef(i2, y), rh2[s2]};
-                if (xi == 1) add(p, x, w, y, rel, other);
-                else add(p, x, w, y, other, rel);
-              }
-              work += 4;
-            }
-          }
+        for (Index i2 : two_of[w]) {
+          if (i2 == i) continue;
+          const Index y = other_column(i2, w);
+          if (y == x) continue;
+          bound_pairs(p, i, x, w, i2, y);
+          work += 8 * ns;
         }
       }
     }
@@ -345,7 +470,7 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
       const Index b = R_.begin(i);
       if (R_.end(i) - b != 2) continue;
       double sg[2], rh[2];
-      const int ns = sides(i, sg, rh);
+      const int ns = sides(p, i, sg, rh);
       for (int kx = 0; kx < 2; ++kx) {
         const Index x = R_.index[b + kx], w = R_.index[b + 1 - kx];
         if (!is_binary(p, x)) continue;
@@ -379,7 +504,7 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
       for (Index k = b; k < e && all_bin; ++k) all_bin = is_binary(p, R_.index[k]);
       if (!all_bin) continue;
       double sg[2], rh[2];
-      const int ns = sides(i, sg, rh);
+      const int ns = sides(p, i, sg, rh);
       for (int sd = 0; sd < ns; ++sd) {
         // sum |a_j| l_j <= rhs' over the literals l_j = x_j (a_j > 0) or 1 - x_j (a_j < 0).
         double rhs = rh[sd];
@@ -410,32 +535,12 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
       }
     }
   }
+  short_ = ShortRows();
   // Either factor of a product can be the multiplier of a row: every relation in both orientations.
   const size_t n0 = rels_.size();
   rels_.reserve(2 * n0);
-  for (size_t k = 0; k < n0; ++k) {
-    ProdRel s = rels_[k];
-    std::swap(s.x, s.y);
-    std::swap(s.cx, s.cy);
-    rels_.push_back(s);
-  }
-  std::sort(rels_.begin(), rels_.end(), [](const ProdRel& a, const ProdRel& b) {
-    if (a.x != b.x) return a.x < b.x;
-    if (a.y != b.y) return a.y < b.y;
-    if (a.upper != b.upper) return a.upper < b.upper;
-    if (a.w != b.w) return a.w < b.w;
-    if (a.cw != b.cw) return a.cw < b.cw;
-    if (a.cx != b.cx) return a.cx < b.cx;
-    if (a.cy != b.cy) return a.cy < b.cy;
-    if (a.c0 != b.c0) return a.c0 < b.c0;
-    return a.err < b.err;  // of equal relations the first stays
-  });
-  rels_.erase(std::unique(rels_.begin(), rels_.end(),
-                          [](const ProdRel& a, const ProdRel& b) {
-                            return a.x == b.x && a.y == b.y && a.upper == b.upper && a.w == b.w && a.cw == b.cw &&
-                                   a.cx == b.cx && a.cy == b.cy && a.c0 == b.c0;
-                          }),
-              rels_.end());
+  for (size_t k = 0; k < n0; ++k) rels_.push_back(mirrored(rels_[k]));
+  sort_relations();
   xpos_.assign(n, -1);
   for (size_t k = 0; k < rels_.size(); ++k) {
     if (k == 0 || rels_[k].x != rels_[k - 1].x) {
@@ -524,10 +629,16 @@ bool RltSeparator::estimator(const MipProblem& p, const double* xv, Index x, Ind
 
 void RltSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   const MipProblem& p = ctx.p;
+  const auto t0 = clock_now();
   work_ = 0;
   long long built = 0;
-  if (!built_) build(p, ctx.data), built = build_work_;
-  if (rels_.empty()) return;
+  // Under a limit the multipliers are the columns that can be one here, with the relations made one by one.
+  const bool limited = ctx.max_work >= 0;
+  if (!built_) {
+    if (limited) built = start(p);
+    else build(p, ctx.data), built = build_work_;
+  }
+  if (!limited && rels_.empty()) return;
   const double* xv = ctx.x;
   static const double kMaxCuts = [] { const char* v = std::getenv("MILP_RLT_MAX"); return v ? std::atof(v) : 2000.0; }();
   constexpr Index kMaxRowLen = 100;
@@ -535,7 +646,18 @@ void RltSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   static const bool debug = [] { const char* v = std::getenv("MILP_DEBUG_RLT"); return v && *v && *v != '0'; }();
   std::vector<Index> rows;
   size_t made = 0;
-  const long long budget = static_cast<long long>(2e7 * ctx.work_scale);
+  long long budget = static_cast<long long>(2e7 * ctx.work_scale);
+  if (limited) {
+    xs_.clear();
+    for (Index j = 0; j < p.num_cols(); ++j) {
+      if (p.A.begin(j) == p.A.end(j) || (is_binary(p, j) && (xv[j] <= kEps || xv[j] >= 1.0 - kEps))) continue;
+      xs_.push_back(j);
+    }
+    built += p.num_cols();
+    // A small part: the first cuts show a gain as well as all of them, and the re-solve with fewer is much cheaper
+    // (rahue, whose loop leaves the bound at 0: with 800 cuts it moves after 1.7% of the root's work, with 1300 after 6%).
+    budget = std::min(budget, (ctx.max_work - built) / 20 * 3);
+  }
   // Bits of mark_: side (0: <= ub, 1: >= lb) x multiplier (0: x - l, 1: u - x). The multipliers are taken from a
   // start that moves with every call, so that the cap on the cuts of one call does not always serve the same.
   const size_t nx = xs_.size(), first = nx > 0 ? (calls_++ * 7919u) % nx : 0;
@@ -547,7 +669,13 @@ void RltSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     if (xbin && (xs <= kEps || xs >= 1.0 - kEps)) continue;
     const double lx = p.col_lb[x], ux = p.col_ub[x];
     rows.clear();
-    for (Index k = xbeg_[ix]; k < xbeg_[ix + 1]; ++k) {
+    if (limited) {
+      work_ += relations_of(p, x, budget - work_);
+      if (rels_.empty()) continue;
+      xpos_[x] = 0, xbeg_ = {0, static_cast<Index>(rels_.size())};
+    }
+    const size_t group = limited ? 0 : ix;
+    for (Index k = xbeg_[group]; k < xbeg_[group + 1]; ++k) {
       const ProdRel& r = rels_[k];
       const double est = (r.w >= 0 ? r.cw * xv[r.w] : 0.0) + r.cx * xs + r.cy * xv[r.y] + r.c0;
       const double prod = xs * xv[r.y];
@@ -657,6 +785,12 @@ void RltSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
         }
       }
     }
+    if (limited) xpos_[x] = -1;
+  }
+  static const bool show = std::getenv("MILP_RLT_STATS") != nullptr;
+  if (show) {
+    std::fprintf(stderr, "RLT: separate%s: start %lld, work %lld of %lld, %zu cuts, %.4fs\n", limited ? " within a limit" : "", built,
+                 work_, budget, made, std::chrono::duration<double>(clock_now() - t0).count());
   }
   work_ += built;
 }

@@ -11,6 +11,7 @@
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/lp/exact_dot.hpp"
+#include "milp/solver/quad_answer.hpp"
 #include "milp/solver/solver.hpp"
 
 namespace milp {
@@ -64,6 +65,57 @@ std::string moved_most(const Model& m, Index i, const std::vector<double>& x, co
 
 std::atomic<long long> g_reports{0};
 thread_local std::optional<Status> t_replaced;  // answer_exact_take_replaced (the tests)
+
+// A status that claims the point: OPTIMAL or a limit becomes NUMERIC, any other stays.
+void refuse_point(SolveResult& r) {
+  switch (r.status) {
+    case Status::Optimal:
+    case Status::TimeLimit:
+    case Status::NodeLimit:
+    case Status::MemoryLimit:
+    case Status::IterationLimit:
+      t_replaced = r.status;
+      r.status = Status::NumericalError;
+      break;
+    default:
+      break;
+  }
+}
+
+// MILP_ANSWER_EXACT_QUAD: the report for a quadratic model (quad_answer.hpp); every miss it counts refuses the point.
+void quad_report(const Model& model, const Logger& log, SolveResult& r) {
+  if (!r.has_solution) {
+    log.log(1, "Exact check of the returned point (MILP_ANSWER_EXACT_QUAD): no point; status %s\n",
+            to_string(r.status));
+    return;
+  }
+  const Timer timer;
+  const QuadAnswer a = check_quad_answer_twice(model, r.x);
+  const double secs = timer.elapsed();
+  if (!a.holds()) {
+    log.log(1, "WARNING: the returned point misses the model in exact arithmetic (MILP_ANSWER_EXACT_QUAD): %s\n",
+            a.text(model).c_str());
+  }
+  const Status before = r.status;
+  if (!a.holds()) refuse_point(r);
+  std::string status = to_string(before);
+  if (r.status != before) status += std::string(" -> ") + to_string(r.status);
+  const auto counts = [](const QuadAnswerCheck& c) {
+    char buf[200];
+    std::snprintf(buf, sizeof buf,
+                  "%d linear rows, %d quadratic rows, %d column bounds, %d integer columns missed, worst miss %.4g",
+                  c.linear.missed, c.quadratic.missed, c.bounds.missed, c.integers.missed, c.worst());
+    return std::string(buf);
+  };
+  std::string rounded;
+  if (answer_exact_round()) {
+    char buf[120];
+    std::snprintf(buf, sizeof buf, "; integer columns rounded (the largest distance %.3g): ", a.largest_off);
+    rounded = buf + counts(a.moved ? a.rounded : a.point);
+  }
+  log.log(1, "Exact check of the returned point (MILP_ANSWER_EXACT_QUAD): %s%s; status %s; %.3gs\n",
+          counts(a.point).c_str(), rounded.c_str(), status.c_str(), secs);
+}
 
 }  // namespace
 
@@ -187,7 +239,11 @@ void answer_exact_report(const Model& model, const SolverParams& params, SolveRe
   g_reports.fetch_add(1);
   const Logger log(params.verbosity);
   if (model.has_quadratic() || model.has_quadratic_rows()) {
-    log.log(1, "Exact check of the returned point (MILP_ANSWER_EXACT=%d): not made (quadratic model)\n", mode);
+    if (answer_exact_quad()) {
+      quad_report(model, log, r);
+    } else {
+      log.log(1, "Exact check of the returned point (MILP_ANSWER_EXACT=%d): not made (quadratic model)\n", mode);
+    }
     return;
   }
   if (!r.has_solution) {
@@ -261,18 +317,7 @@ void answer_exact_report(const Model& model, const SolverParams& params, SolveRe
   }
   const Status before = r.status;
   if (mode == 2 ? missed : mode >= 3 && (missed_large || (mode >= 4 && missed_beyond))) {
-    switch (r.status) {
-      case Status::Optimal:
-      case Status::TimeLimit:
-      case Status::NodeLimit:
-      case Status::MemoryLimit:
-      case Status::IterationLimit:
-        r.status = Status::NumericalError;
-        t_replaced = before;
-        break;
-      default:
-        break;
-    }
+    refuse_point(r);
   }
   std::string status = to_string(before);
   if (r.status != before) status += std::string(" -> ") + to_string(r.status);

@@ -38,10 +38,35 @@ struct SafeBound {
   std::vector<double> d;  // reduced costs c + Q x - A^T y (y cleaned: no multiplier on an infinite side)
 };
 
+// MILP_MIQP_CHECK (T-0779; the default since T-0792, 0: off): the active-set method refines a KKT solution that misses a
+// row of its working set, calls a point optimal only when those rows hold and no multiplier has the wrong sign, and the
+// safe bound and the infeasibility proof allow for the rounding of the reduced costs (nearly dependent rows give
+// multipliers of 1e8 and more). Over a wide box that allowance costs the bound its use (1e-10 times a box of 1e9 is
+// 0.1): the bound is then evaluated at a point in double-double arithmetic, after Newton steps that take the reduced
+// costs to 1e-18 and less. The barrier's own bound, an estimate, is not used where the safe bound can be had (up to 3000
+// columns). The MIQP search solves a completion the method gets wrong again by the barrier, splits a node whose integral
+// relaxation is better than its rounded point (a big-M row), and keeps the bound of a node that it could not settle.
+// Read at each call.
+bool miqp_check_enabled();
+
+// MILP_MIQP_ROW_RULE=1 (T-0831; off by default, and off with MILP_MIQP_CHECK=0): the active-set method also takes a row or
+// a bound for violated when it is missed by more than 1e-7 plus 4 ulp of its largest term. MILP_MIQP_CHECK's own tolerance
+// grows with the side times the row's norm, so that the plain big-M row x + 1e9 z <= 1e9 was held up to 1e5 and the node's
+// bound was that of a point outside it. And the MIQP search solves a node whose integers are all fixed once more in its box
+// before it keeps the node's bound as not settled. Read at each call.
+bool miqp_row_rule_enabled();
+
 // Q: lower triangle of the Hessian (with any convexity shift already added), qx = Q x (full
-// symmetric product).
+// symmetric product). check (MILP_MIQP_CHECK): the bound is lowered by the rounding error of d over the box, and
+// evaluated in double-double arithmetic where that error is not small; diag_shift: the shift that qx carries (may be
+// empty).
 SafeBound qp_safe_bound(const MipProblem& p, const std::vector<double>& qx, const std::vector<double>& x,
-                        const std::vector<double>& y, const std::vector<double>& lb, const std::vector<double>& ub);
+                        const std::vector<double>& y, const std::vector<double>& lb, const std::vector<double>& ub,
+                        bool check = false, const std::vector<double>& diag_shift = {});
+
+// The objective at x (offset included) evaluated in double-double arithmetic: with x_j = 1e8 the terms are 1e16 and
+// cancel, and MipProblem::objective is off by 1 or more. diag_shift: added to Q's diagonal (may be empty).
+double qp_objective_dd(const MipProblem& p, const std::vector<double>& x, const std::vector<double>& diag_shift = {});
 
 struct ActiveSetResult {
   enum class Status { Optimal, Infeasible, Failed };
@@ -55,6 +80,10 @@ struct ActiveSetResult {
   int iterations = 0;
   long long flops = 0;
   const char* reason = "";  // why it failed
+  int refined = 0;          // MILP_MIQP_CHECK: refinement steps taken
+  int sharpened = 0;        // MILP_MIQP_CHECK: steps in double-double arithmetic for the safe bound
+  int refactored = 0;       // MILP_MIQP_CHECK: 1 if a point was refused and its working set factored again
+  int ruled = 0;            // MILP_MIQP_ROW_RULE: misses that only this rule refused
 };
 
 class ActiveSetQp {
@@ -81,6 +110,9 @@ class ActiveSetQp {
  private:
   const MipProblem& p_;
   Index n_ = 0, m_ = 0;
+  bool check_ = false;        // MILP_MIQP_CHECK
+  bool rule_ = false;         // MILP_MIQP_ROW_RULE
+  std::vector<double> shift_;  // diag_shift
   std::vector<double> Qd_;    // dense symmetric Q (+ shift), row-major n x n
   std::vector<double> eps_;   // proximal regularization per column
   SparseMatrix rows_;         // CSR copy of A

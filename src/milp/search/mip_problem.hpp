@@ -33,6 +33,11 @@ struct QuadRow {
   std::vector<double> qc;
   double lo = -kInf, hi = kInf;
   Index epigraph = -1;  // >= 0: the objective's epigraph row 1/2 x' Q x - eta <= 0, eta this column
+  // MILP_OA_EXACT (T-0788; an epigraph row only, set by solve_oa_core): activity, gradient and tangent are summed
+  // without rounding error, and the search holds eta at 1/2 x' Q x at every point it takes (MipProblem::set_epigraph).
+  // The terms of a flat direction cancel: (x0 - 3 x3 + x4)^2 at (9099, 333336361, 1e9) has terms of 1e18 (one ulp 128)
+  // for a sum of 256, and the search took that point at the objective -12.38, below the optimum 0.0625, for its 39.0625.
+  bool exact = false;
   double activity(const double* x) const;
   // Sum of the absolute values of the terms at x: the scale of the row's violation (separation and acceptance
   // tolerances are relative to max(1, it)). The epigraph row: |eta| instead, the objective's scale (its violation is
@@ -127,7 +132,12 @@ struct MipProblem {
   // Build from a user model; returns false if integer bounds are inconsistent.
   static bool from_model(const Model& m, MipProblem* out);
 
-  double objective(const std::vector<double>& x) const;  // offset + c^T x (+ 1/2 x^T Q x)
+  // offset + c^T x (+ 1/2 x^T Q x); with an exact epigraph row (QuadRow::exact) without rounding error.
+  double objective(const std::vector<double>& x) const;
+  // The objective's epigraph row where its values are exact (QuadRow::exact), else null.
+  const QuadRow* exact_epigraph() const;
+  // With such a row: eta set to the quadratic objective's value at x (both ways). Returns whether there is one.
+  bool set_epigraph(std::vector<double>& x) const;
   // Max violation of bounds, rows, quadratic rows, integrality and implications (|x[col]| where x[z] rounds to zval).
   // lin_viol: the same without the quadratic rows.
   double max_violation(const std::vector<double>& x, double* int_viol = nullptr, double* lin_viol = nullptr) const;

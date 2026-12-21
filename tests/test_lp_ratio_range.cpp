@@ -184,7 +184,12 @@ TEST(lp_ratio_range_no_block) {
 
 // A short step: z (cost -1e-9) can rise by 5 until w, basic in z + 100 w - v = 5, is at 0: 5e-9, too little for the
 // repair's pricing (1e-7), and the row alone says so: no ftran. (v >= 0 leaves the row no implied bound on z.)
+// MILP_LP_RATIO_DEGEN gives such a column a nominal step (T-0699), so it is off here.
 TEST(lp_ratio_range_short_step) {
+  struct NoNominal {
+    NoNominal() { DualSimplex::set_ratio_degen(0); }
+    ~NoNominal() { DualSimplex::set_ratio_degen(-1); }
+  } const no_nominal;
   ModelBuilder b;
   const Index r = b.add_row("r", 5.0, 5.0);
   b.add_col("z", -1e-9, 0.0, kInf);

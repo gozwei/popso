@@ -22,6 +22,11 @@ namespace {
 // MILP_CUTLOOP_FRESH (CutLoopFreshCounts) and its test override (-1: the environment).
 std::atomic<long long> g_fresh_tests{0}, g_fresh_closed{0}, g_fresh_fixings{0}, g_fresh_singular{0};
 std::atomic<int> g_fresh_override{-1};
+// The RLT stage (RltStageCounts): stages that asked the separator, those kept, those extended past a budget and those
+// of them undone; the microseconds and the work of those undone, their largest share of the root's work.
+std::atomic<long long> g_rlt_tried{0}, g_rlt_kept{0}, g_rlt_extended{0}, g_rlt_in_vain{0};
+std::atomic<long long> g_rlt_undone_us{0}, g_rlt_undone_work{0};
+std::atomic<double> g_rlt_undone_share{0.0};
 
 bool cuts_disabled_by_env() {
 #ifdef _MSC_VER
@@ -32,8 +37,9 @@ bool cuts_disabled_by_env() {
 }
 
 // MILP_RLT: 0 off; 1 the RLT separator in every round of every cut loop; 2 the same, and its rows with a basic logical
-// leave at the end of the loop; 3 a second stage after the main search's root loops (CutLoopOptions::rlt_stage); any
-// other value as 1.
+// leave at the end of the loop; 3 a second stage after the main search's root loops (CutLoopOptions::rlt_stage); 4 the
+// same, entered only when a probe within a small share of the root's work shows its gain (rlt_budget); any other value
+// as 1.
 int rlt_mode() {
   static const int mode = [] {
 #ifdef _MSC_VER
@@ -42,7 +48,7 @@ int rlt_mode() {
     const char* v = std::getenv("MILP_RLT");
     if (!v || !*v || *v == '0') return 0;
     const int k = std::atoi(v);
-    return k == 2 || k == 3 ? k : 1;
+    return k >= 2 && k <= 4 ? k : 1;
   }();
   return mode;
 }
@@ -219,6 +225,22 @@ struct RltStage {
   bool keep = false, cut_off = false, rows_too_many = false;
   int rlt_rows = 0, rlt_binding = 0;
   size_t rows_left = 0;
+  // The probe before the stage (CutLoopOptions::rlt_budget): rounds of the RLT separator alone, `found` its cuts for
+  // the first one. They end at the work cap or once the bound, read during the re-solves too, has risen by sign_at
+  // (< 0: never): sign. best: the largest rise seen; marks: the work at which it first reached kMarks times need.
+  static constexpr double kMarks[6] = {0.1, 0.25, 0.5, 1.0, 2.0, 4.0};
+  bool probe = false, sign = false;
+  double sign_at = -1.0, best = 0.0;
+  std::vector<Cut> found;
+  long long marks[6] = {-1, -1, -1, -1, -1, -1};
+  void see(double rise, long long at) {
+    if (!std::isfinite(rise)) return;
+    best = std::max(best, rise);
+    for (int k = 0; k < 6; ++k) {
+      if (marks[k] < 0 && rise >= kMarks[k] * need) marks[k] = at;
+    }
+    if (sign_at >= 0.0 && rise >= sign_at) sign = true;
+  }
 };
 
 bool cutloop_fresh_enabled() {
@@ -240,6 +262,20 @@ CutLoopFreshCounts cutloop_fresh_counts() {
   c.singular = g_fresh_singular.load(std::memory_order_relaxed);
   return c;
 }
+
+RltStageCounts rlt_stage_counts() {
+  RltStageCounts c;
+  c.tried = g_rlt_tried.load(std::memory_order_relaxed);
+  c.kept = g_rlt_kept.load(std::memory_order_relaxed);
+  c.extended = g_rlt_extended.load(std::memory_order_relaxed);
+  c.in_vain = g_rlt_in_vain.load(std::memory_order_relaxed);
+  c.undone_seconds = 1e-6 * static_cast<double>(g_rlt_undone_us.load(std::memory_order_relaxed));
+  c.undone_work = g_rlt_undone_work.load(std::memory_order_relaxed);
+  c.undone_share = g_rlt_undone_share.load(std::memory_order_relaxed);
+  return c;
+}
+
+bool rlt_stage_enabled() { return rlt_mode() == 3 || rlt_mode() == 4; }
 
 CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverParams& params, const Logger& log,
                            const Timer& timer, double cutoff, CutData* data, bool sub_mip,
@@ -346,8 +382,13 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
     if (const char* v = std::getenv("MILP_FLAT_MORE")) opt.flat_more = std::atof(v);
     if (const char* v = std::getenv("MILP_FLAT_ROWS")) opt.flat_rows = std::atof(v);
     if (const char* v = std::getenv("MILP_FLAT_FRAC")) opt.flat_frac = std::atof(v);
-    if (rlt_mode() == 3) {
+    if (rlt_stage_enabled()) {
       opt.rlt_stage = true;
+      if (rlt_mode() == 4) {
+        opt.rlt_budget = 0.029;
+        if (const char* v = std::getenv("MILP_RLT_BUDGET")) opt.rlt_budget = std::atof(v);
+        if (const char* v = std::getenv("MILP_RLT_SIGN")) opt.rlt_sign = std::atof(v);
+      }
       opt.rlt_cutoff_fn = cutoff_fn;
       if (const char* v = std::getenv("MILP_RLT_GAIN")) opt.rlt_gain = std::atof(v);
       if (const char* v = std::getenv("MILP_RLT_ROUNDS")) opt.rlt_rounds = std::atoi(v);
@@ -486,7 +527,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   RltStage* const stage = opt.in_stage;  // this call is the RLT stage of another (below)
   auto make_separators = [&] {
     std::vector<std::unique_ptr<Separator>> seps;
-    if (stage && opt.rlt_only) {
+    if (stage && (opt.rlt_only || stage->probe)) {
       seps.push_back(std::move(stage->sepa));
       return seps;
     }
@@ -1030,13 +1071,21 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
         called[s] = true;
         cand.clear();
         const double ts = timer.elapsed();
-        seps[s]->separate(ctx, cand);
+        const bool given = stage && stage->probe && round == 1;  // the stage's caller has separated this point
+        if (given) {
+          cand = std::move(stage->found);
+        } else {
+          if (stage && stage->probe) ctx.max_work = std::max<long long>(0, stage->work_cap - stage_work());
+          seps[s]->separate(ctx, cand);
+        }
         round_sep_time[s] = timer.elapsed() - ts;
         sep_time[s] += round_sep_time[s];
         stats.sep_time += round_sep_time[s];
         raw[s] = static_cast<int>(cand.size());
-        work::add(seps[s]->work());
-        sep_units += seps[s]->work();
+        if (!given) {
+          work::add(seps[s]->work());
+          sep_units += seps[s]->work();
+        }
         if (opt.sepa_work) loop_work += static_cast<double>(seps[s]->work());
         for (Cut& c : cand) {
           c.sepa = static_cast<int>(s);
@@ -1196,6 +1245,13 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     // (Infeasible below; a loop that never moved the bound drops its cuts at the end). Rescued, its cuts stayed
     // and cut off the optimum: search fuzz conflict 1350002 #3626 (MILP_LMIP=0), -9 for -10.
     lpo.farkas_tol_resolve = false;
+    if (stage && stage->probe) {  // c^T x of a dual simplex basis is the dual's objective: a bound already
+      lpo.checkpoint = [&](long long) {
+        stage->see(lp.objective() - stats.bound_before, stage_work());
+        return !stage->sign;
+      };
+      lpo.checkpoint_every = 10;
+    }
     const LpStatus st = solve();
     lpo.farkas_tol_resolve = true;
     const bool capped = round_cap > 0 && lp.work() - work_before >= round_cap;
@@ -1206,6 +1262,15 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     }
     const double round_lp_time = timer.elapsed() - t_solve;
     lp_time += round_lp_time;
+    if (stage && stage->probe) {
+      lpo.checkpoint = nullptr;
+      if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) stage->sign = cut_off = true;
+      else if (st == LpStatus::Optimal || st == LpStatus::TimeLimit) stage->see(lp.objective() - stats.bound_before, stage_work());
+      if (stage->sign || st != LpStatus::Optimal) {  // the caller drops this LP as it is
+        stats.rounds = round;
+        break;
+      }
+    }
     // Expensive re-solves (mzzv11: 300-500 cuts per round took 11-24k iterations each, so only 6 rounds
     // fit in the time share; 250 cuts per round re-solve in ~1k): when a re-solve needs more than a
     // tenth of the initial solve's iterations (and > 5000), halve the cuts per round. Counted in
@@ -1432,6 +1497,10 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
               tr_resep, tr_removed, seen_rows.size(), dropped.size());
     }
   }
+  if (stage && stage->probe) {
+    stage->work = stage_work();
+    return stats;
+  }
   if (stage) {
     // A bound that did not move keeps nothing, also when a round's LP ended infeasible: such a loop drops its rows
     // (below). Nor does a vertex that rests on no RLT row: the gain is that of further rounds of the other
@@ -1525,49 +1594,104 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     if (const long long left = work::stop_left(); left >= 0) cap = std::min(cap, left), cap_kept = std::min(cap_kept, left);
     const double t0 = timer.elapsed();
     long long spent = 0;
-    RltStage st;
-    st.need = std::max(opt.rlt_gain * base, tiny);
-    if (loop_gain > tiny) st.loop_gain = loop_gain;  // else no row count tells anything
-    st.degenerate = initial_degenerate;
-    st.work_cap = cap, st.work_cap_kept = cap_kept;
-    st.sepa = make_rlt_separator();
-    CutLoopStats ss;
-    std::unique_ptr<DualSimplex> trial;
-    std::vector<Cut> trial_dropped;
-    int violated = 0;
-    {
+    const double shown = p.display_sense * (z0 + p.offset);
+    // One try on a copy of the LP: the probe of a budget (rlt_budget), or the stage itself.
+    struct Try {
+      RltStage st;
+      CutLoopStats ss;
+      std::unique_ptr<DualSimplex> trial;  // null: no violated cut, or no work left for a round
+      std::vector<Cut> dropped;
+    };
+    auto run = [&](Try& t, bool probe, long long work_cap, long long work_cap_kept) {
+      RltStage& st = t.st;
+      st.need = std::max(opt.rlt_gain * base, tiny);
+      if (loop_gain > tiny) st.loop_gain = loop_gain;  // else no row count tells anything
+      st.degenerate = initial_degenerate;
+      st.work_cap = work_cap, st.work_cap_kept = work_cap_kept;
+      st.sepa = make_rlt_separator();
+      st.probe = probe;
+      if (probe && opt.rlt_sign >= 0.0) st.sign_at = opt.rlt_sign * st.need;
       work::Collect collect(&spent);
       // First the separator alone at the loop's last point: without a violated cut there is nothing to copy for.
       const double* x = lp.x();
       SepaContext ctx{p, lp, x, m0, data, 1, popt.max_nnz};
       ctx.threads = opt.threads;
+      if (probe) ctx.max_work = work_cap;
       std::vector<Cut> cand;
       st.sepa->separate(ctx, cand);
       work::add(st.sepa->work());
       st.work = st.sepa->work();
       CutPool pool(p, popt);
+      int violated = 0;
+      if (probe) st.found = cand;
       for (Cut& c : cand) violated += pool.add(std::move(c), x);
-      if (violated > 0 && st.work < cap) {
-        if (lp.num_rows() == r0 + static_cast<Index>(row_cuts.size())) st.rows = row_cuts;  // else they have left
-        st.loop_rows = st.rows.size();
-        st.dropped = dropped;
-        CutLoopOptions so = opt;
-        so.rlt_stage = false;
-        so.in_stage = &st;
-        so.max_rounds = opt.rlt_rounds, so.max_rounds_cheap = 0;
-        so.max_cuts_per_round = popt.max_cuts;
-        so.time_share = 0.0;
-        so.prior_iterations = init_iters;
-        so.degen_moves = 0, so.flat_cuts = 0;
-        so.cheap_gap = 0.0;
-        so.on_lp = {}, so.initial_checkpoint = {}, so.cutoff_fn = {}, so.gap_closed = {}, so.fix_fn = {};
-        so.debug_point = &debug_sol;
-        trial = std::make_unique<DualSimplex>(lp);
-        ss = cut_loop(p, *trial, so, log, timer, cutoff, all_cuts, &data, &trial_dropped);
+      if (violated == 0 || st.work >= work_cap) return;
+      if (lp.num_rows() == r0 + static_cast<Index>(row_cuts.size())) st.rows = row_cuts;  // else they have left
+      st.loop_rows = st.rows.size();
+      st.dropped = dropped;
+      CutLoopOptions so = opt;
+      so.rlt_stage = false;
+      so.in_stage = &st;
+      so.max_rounds = opt.rlt_rounds, so.max_rounds_cheap = 0;
+      so.max_cuts_per_round = popt.max_cuts;
+      so.time_share = 0.0;
+      so.prior_iterations = init_iters;
+      so.degen_moves = 0, so.flat_cuts = 0;
+      so.cheap_gap = 0.0;
+      so.on_lp = {}, so.initial_checkpoint = {}, so.cutoff_fn = {}, so.gap_closed = {}, so.fix_fn = {};
+      so.debug_point = &debug_sol;
+      if (probe) so.threads = 1;  // one separator
+      t.trial = std::make_unique<DualSimplex>(lp);
+      t.ss = cut_loop(p, *t.trial, so, log, timer, cutoff, all_cuts, &data, &t.dropped);
+    };
+    // Counted for the whole process (rlt_stage_counts): every stage that reached the separator, kept or not.
+    auto count_undone = [&] {
+      g_rlt_undone_us.fetch_add(static_cast<long long>(1e6 * (timer.elapsed() - t0)), std::memory_order_relaxed);
+      g_rlt_undone_work.fetch_add(spent, std::memory_order_relaxed);
+      const double share = static_cast<double>(spent) / std::max(1.0, so_far);
+      double old = g_rlt_undone_share.load(std::memory_order_relaxed);
+      while (share > old && !g_rlt_undone_share.compare_exchange_weak(old, share, std::memory_order_relaxed)) {
       }
+    };
+    g_rlt_tried.fetch_add(1, std::memory_order_relaxed);
+    if (opt.rlt_budget > 0.0) {
+      const long long left = work::stop_left();
+      long long budget = std::max<long long>(1, static_cast<long long>(opt.rlt_budget * so_far));
+      if (left >= 0) budget = std::min(budget, left);
+      Try t;
+      run(t, true, budget, budget);
+      const bool go = t.trial && (t.st.sign || opt.rlt_sign < 0.0);
+      char marks[200];
+      int len = 0;
+      marks[0] = '\0';
+      for (int k = 0; k < 6; ++k) {
+        if (t.st.marks[k] < 0) continue;
+        len += std::snprintf(marks + len, sizeof(marks) - static_cast<size_t>(len), " %g@%.3f%%", RltStage::kMarks[k],
+                             100.0 * static_cast<double>(t.st.marks[k]) / std::max(1.0, so_far));
+      }
+      log.log(1, "RLT probe: %d rounds at bound %.10g, %.3g of the gain that keeps the stage%s (reached:%s), work %.3g of %.3g, "
+              "%.3f%% of the root's %.3g, %.3fs: %s\n", t.ss.rounds, shown, t.st.best / t.st.need,
+              t.st.sign && !(t.st.best >= t.st.sign_at) ? " and cut off" : "", marks, static_cast<double>(spent),
+              static_cast<double>(budget), 100.0 * static_cast<double>(spent) / std::max(1.0, so_far), so_far,
+              timer.elapsed() - t0, go ? "extended" : "undone");
+      if (!go) {
+        count_undone();
+        return;
+      }
+      g_rlt_extended.fetch_add(1, std::memory_order_relaxed);
+      if (left >= 0) cap = std::min(cap, std::max<long long>(0, left - spent)), cap_kept = std::min(cap_kept, std::max<long long>(0, left - spent));
     }
-    const double shown = p.display_sense * (z0 + p.offset);
-    if (!trial) {
+    Try t;
+    run(t, false, cap, cap_kept);
+    RltStage& st = t.st;
+    const CutLoopStats& ss = t.ss;
+    if (t.trial && st.keep) {
+      g_rlt_kept.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      count_undone();
+      if (opt.rlt_budget > 0.0) g_rlt_in_vain.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (!t.trial) {
       log.log(1, "RLT stage: no violated cut at bound %.10g, work %.3g of %.3g, %.2fs: undone\n", shown,
               static_cast<double>(spent), static_cast<double>(cap), timer.elapsed() - t0);
       return;
@@ -1581,8 +1705,8 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
             st.keep ? "kept" : st.rows_too_many ? "too many rows for the gain, undone" : "undone");
     if (!st.keep) return;
     work::add(spent);
-    lp = std::move(*trial);
-    dropped = std::move(trial_dropped);
+    lp = std::move(*t.trial);
+    dropped = std::move(t.dropped);
     stats.rounds += ss.rounds, stats.cuts_added += ss.cuts_added;
     stats.cuts_carried += ss.cuts_carried, stats.max_carry = std::max(stats.max_carry, ss.max_carry);
     stats.bound_after = ss.bound_after;

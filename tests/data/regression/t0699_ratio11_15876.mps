@@ -1,0 +1,36 @@
+* T-0699 (MILP_LP_RATIO_DEGEN and MILP_LP_DUAL_FLOOR_REL): the private family "ratio" seed 11 #15876, default
+* settings. Optimum -15.753662109375 (exact); -15.75 was printed, also with either switch alone.
+NAME t0699_ratio11_15876
+ROWS
+ N OBJ
+ G R0
+ G R1
+ G R2
+ L R3
+COLUMNS
+ X0 OBJ 0.0
+ X0 R0 0.00390625
+ X0 R1 0.03125
+ X0 R2 -0.125
+ X1 OBJ -1.1175870895385742e-08
+ X1 R1 -256.0
+ X2 OBJ 84.0
+ X2 R0 2.980232238769531e-07
+ X3 OBJ 0.0
+ X3 R2 0.0009765625
+ X3 R3 7.450580596923828e-09
+RHS
+ b R0 0.0
+ b R1 0.0
+ b R2 -4.0
+ b R3 10485760.0
+BOUNDS
+ LO b X0 0.0
+ PL b X0
+ LO b X1 0.001953125
+ UP b X1 327680.0
+ LO b X2 -0.1875
+ UP b X2 0.0
+ LO b X3 0.0
+ PL b X3
+ENDATA

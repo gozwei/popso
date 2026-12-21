@@ -566,6 +566,12 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   than in mature solvers. It has no homogeneous self-dual model: when it only suspects an
   infeasible or unbounded LP, the simplex confirms it. MIP root LPs use the dual simplex unless
   `--lp-method barrier` is given.
+- **Nearly unbounded LPs:** popso calls a linear program optimal when no reduced cost has the wrong
+  sign by more than 1e-7. A model whose objective improves without limit, but by less than about
+  1e-7 for each unit of the variable that moves most, can therefore be answered OPTIMAL instead of
+  UNBOUNDED. If such small costs matter, multiply the objective by a constant, or use a larger unit
+  for that variable. Neither always works: on the models we tried, each cured three of four, and
+  the objective times a constant can end NUMERIC.
 - **Maturity:** this is young software. It is tuned on a limited benchmark set, and
   performance varies from instance to instance and with the random seed. Expect rough edges.
 

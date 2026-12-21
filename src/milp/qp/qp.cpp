@@ -337,6 +337,177 @@ std::vector<double> qp_reduced_costs(const MipProblem& p, const std::vector<doub
   return d;
 }
 
+namespace {
+
+// What qp_dual_gap keeps of a model and a point while the row duals change.
+struct DualGapTerms {
+  const MipProblem& p;
+  const std::vector<double>& x;
+  std::vector<double> act;         // the rows' activities
+  std::vector<double> grad, size;  // c + Q w, and the sum of the sizes of its terms; w is x until shift() moves it
+  std::vector<double> quad;        // Q's diagonal entry of a column with no other entry there, else 0
+  double shifted = 0.0;            // 1/2 (x - w)'Q(x - w)
+
+  DualGapTerms(const MipProblem& prob, const std::vector<double>& point)
+      : p(prob), x(point), act(activities(prob, point)), quad(prob.cost.size(), 0.0) {
+    gradient(x);
+    std::vector<char> crossed(quad.size(), 0);
+    for (Index j = 0; j < p.Q.num_major; ++j) {
+      for (Index k = p.Q.begin(j); k < p.Q.end(j); ++k) {
+        if (p.Q.index[k] == j) quad[j] += p.Q.value[k];
+        else if (p.Q.value[k] != 0.0) crossed[p.Q.index[k]] = crossed[j] = 1;
+      }
+    }
+    for (size_t j = 0; j < quad.size(); ++j) {
+      if (crossed[j]) quad[j] = 0.0;
+    }
+  }
+
+  void gradient(const std::vector<double>& w) {
+    grad = size = p.cost;
+    for (double& v : size) v = std::abs(v);
+    for (Index j = 0; j < p.Q.num_major; ++j) {
+      for (Index k = p.Q.begin(j); k < p.Q.end(j); ++k) {
+        const Index i = p.Q.index[k];
+        const double v = p.Q.value[k];
+        grad[i] += v * w[j], size[i] += std::abs(v * w[j]);
+        if (i != j) grad[j] += v * w[i], size[j] += std::abs(v * w[i]);
+      }
+    }
+  }
+
+  // The bound that the reduced cost d presses column j towards.
+  double target(Index j, double d) const { return d > 0.0 ? p.col_lb[j] : p.col_ub[j]; }
+  // y, or 0 if the side of row i that it stands for is infinite.
+  double valid(Index i, double y) const { return y != 0.0 && is_finite(y > 0.0 ? p.row_lb[i] : p.row_ub[i]) ? y : 0.0; }
+
+  QpDualGap gap(const std::vector<double>& y) const {
+    QpDualGap g;
+    for (Index i = 0; i < p.num_rows(); ++i) {
+      if (y[i] != 0.0) g.rows += y[i] * (act[i] - (y[i] > 0.0 ? p.row_lb[i] : p.row_ub[i]));
+    }
+    g.cols = shifted;
+    double worst = 0.0;
+    bool open = false;
+    for (Index j = 0; j < p.num_cols(); ++j) {
+      double d = grad[j], terms = size[j];
+      for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+        const double v = p.A.value[k] * y[p.A.index[k]];
+        d -= v, terms += std::abs(v);
+      }
+      if (d == 0.0) continue;
+      const double a = std::abs(d), q = quad[j], t = target(j, d);
+      if (!is_finite(t) && !(q > 0.0)) {
+        g.free_dual = std::max(g.free_dual, a / terms);
+        if (a > kQpDualTol * terms) open = true, g.worst_col = j, worst = kInf;
+        continue;
+      }
+      const double step = !is_finite(t) ? kInf : d > 0.0 ? x[j] - t : t - x[j];
+      // With a square the minimum of d_j s + q s^2 / 2 can be inside the bounds.
+      const double term = q > 0.0 && a < q * step ? 0.5 * a * (a / q) : step * (a - 0.5 * q * step);
+      g.cols += term;
+      if (term > worst) worst = term, g.worst_col = j;
+    }
+    g.gap = open ? kInf : g.rows + g.cols;
+    return g;
+  }
+
+  // Moves y so that the columns that are open get a reduced cost of 0: one column at a time, each of its rows by its
+  // share of the squares of the terms a_ij y_i (a dual that is 0 stays 0). In a column without a cost whose duals are all
+  // noise this only shrinks them, so every tenth pass sets them to 0.
+  void close(std::vector<double>& y) const {
+    std::vector<Index> cols;
+    for (Index j = 0; j < p.num_cols(); ++j) {
+      if (!(quad[j] > 0.0) && (!is_finite(p.col_lb[j]) || !is_finite(p.col_ub[j]))) cols.push_back(j);
+    }
+    bool moved = true;
+    for (int pass = 0; pass < 50 && moved; ++pass) {
+      moved = false;
+      for (size_t c = 0; c < cols.size(); ++c) {
+        const Index j = cols[pass % 2 ? cols.size() - 1 - c : c];
+        double d = grad[j], terms = size[j], squares = 0.0;
+        for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+          const double v = p.A.value[k] * y[p.A.index[k]];
+          d -= v, terms += std::abs(v), squares += v * v;
+        }
+        if (squares == 0.0 || std::abs(d) <= 0.5 * kQpDualTol * terms || is_finite(target(j, d))) continue;
+        moved = true;
+        const bool zero = pass % 10 == 9 && size[j] == 0.0;
+        for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+          const double a = p.A.value[k];
+          double& v = y[p.A.index[k]];
+          if (a != 0.0) v = zero ? 0.0 : valid(p.A.index[k], v + a * v * v / squares * d);
+        }
+      }
+    }
+  }
+
+  // Moves w, the point whose tangent gives the bound, so that the columns that are still open and have a square get a
+  // reduced cost of 0: one column at a time, the minimum along it. Two columns that are 0 in the answer, one of them free,
+  // are open by 100% of their terms when the point has 1e-13 there.
+  void shift(const std::vector<double>& y) {
+    const Index n = p.num_cols();
+    std::vector<Index> I, J;
+    std::vector<double> V, diag(static_cast<size_t>(n), 0.0);
+    for (Index j = 0; j < p.Q.num_major; ++j) {
+      for (Index k = p.Q.begin(j); k < p.Q.end(j); ++k) {
+        const Index i = p.Q.index[k];
+        I.push_back(i), J.push_back(j), V.push_back(p.Q.value[k]);
+        if (i != j) I.push_back(j), J.push_back(i), V.push_back(p.Q.value[k]);
+        else diag[j] += p.Q.value[k];
+      }
+    }
+    const SparseMatrix full = SparseMatrix::from_triplets(n, n, J, I, V);
+    std::vector<Index> cols;
+    std::vector<double> base(static_cast<size_t>(n), 0.0), sizes = base;  // c - A'y, and the sum of the sizes of its terms
+    for (Index j = 0; j < n; ++j) {
+      if (quad[j] > 0.0 || !(diag[j] > 0.0) || (is_finite(p.col_lb[j]) && is_finite(p.col_ub[j]))) continue;
+      cols.push_back(j);
+      base[j] = p.cost[j], sizes[j] = std::abs(p.cost[j]);
+      for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+        const double v = p.A.value[k] * y[p.A.index[k]];
+        base[j] -= v, sizes[j] += std::abs(v);
+      }
+    }
+    std::vector<double> w = x;
+    bool moved = true;
+    for (int pass = 0; pass < 50 && moved; ++pass) {
+      moved = false;
+      for (size_t c = 0; c < cols.size(); ++c) {
+        const Index j = cols[pass % 2 ? cols.size() - 1 - c : c];
+        double d = base[j], terms = sizes[j];
+        for (Index k = full.begin(j); k < full.end(j); ++k) {
+          const double v = full.value[k] * w[full.index[k]];
+          d += v, terms += std::abs(v);
+        }
+        // Far below the tolerance: what is left of d_j is not in the gap, and the bound is that much too high.
+        if (std::abs(d) <= 1e-6 * kQpDualTol * terms || is_finite(target(j, d))) continue;
+        w[j] -= d / diag[j];
+        moved = true;
+      }
+    }
+    const std::vector<double> before = grad;
+    gradient(w);
+    shifted = 0.0;
+    for (Index j = 0; j < n; ++j) shifted += 0.5 * (x[j] - w[j]) * (before[j] - grad[j]);
+  }
+};
+
+}  // namespace
+
+QpDualGap qp_dual_gap(const MipProblem& p, const std::vector<double>& x, std::vector<double> y) {
+  DualGapTerms t(p, x);
+  y.resize(static_cast<size_t>(p.num_rows()), 0.0);
+  for (Index i = 0; i < p.num_rows(); ++i) y[i] = t.valid(i, y[i]);
+  QpDualGap g = t.gap(y);
+  if (g.gap < kInf) return g;
+  t.close(y);
+  g = t.gap(y);
+  if (g.gap < kInf) return g;
+  t.shift(y);
+  return t.gap(y);
+}
+
 QpSolution solve_qp(const MipProblem& p, const std::vector<double>& lb, const std::vector<double>& ub,
                     const QpOptions& opt, const std::vector<double>& diag_shift) {
   Timer timer;

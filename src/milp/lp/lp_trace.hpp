@@ -30,9 +30,16 @@
 // (level 1), an optimal solve's open columns are tested as rays (MILP_LP_OPEN_RAY, T-0588, on since T-0599; their
 // ftrans are muted and leave the solver's state as it was); "mark nf" (level 1), the noise of the basis's reduced costs
 // is measured for the range repair (MILP_LP_DUAL_FLOOR_REL, T-0697, off; read only, its btrans are muted); "mark rv"
-// (level 1), an Unbounded claim is judged on the model's data (MILP_LP_RAY_VERIFY, T-0681, off; its ftrans are muted);
+// (level 1), an Unbounded claim is judged on the model's data (MILP_LP_RAY_VERIFY, T-0681; its ftrans are muted);
 // "mark ru" (level 1), the claim was refused and the LP is solved again without its row scaling (the solve that
-// follows is events as any other).
+// follows is events as any other); "mark cs" (level 1), the solve that begins is of an LP with scaled columns
+// (MILP_LP_COL_SCALE, T-0696, off; the solve's line hashes the scales too); "mark nd" (level 1), an optimal range repair
+// begins with a column at its nominal ratio step (MILP_LP_RATIO_DEGEN, T-0699, off; the pivots that follow are events
+// as any other); "mark nu" (level 1), with that switch an optimal range repair ended at a basis with an open column that
+// nothing blocks: accepted only with its ray proven (T-0781; its ftrans are muted as "mark or"'s); "mark ss" (level 1),
+// a ratio step measured on a scaled column differs from the one on the column as it is (MILP_LP_STEP_FTRAN_SCALE,
+// T-0752, off; its ftrans are muted as "mark rg"'s); "mark ry" (level 1), the basis direction of a row is tested as a ray
+// (MILP_LP_RAY_CONE, T-0795, off: the LP over the recession cone; its ftrans are muted as "mark rv"'s).
 // Lines of a thread other than the first one that writes are tagged "T<k> " (runs meant for comparison use one
 // thread). The trace is buffered per thread and written at the end of every LP solve, when a buffer passes 1 MB
 // and when a thread ends.

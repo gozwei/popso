@@ -72,6 +72,7 @@ TEST(fuzz_case_ended_by_the_answer_check) {
   p.presolve = false;
   const Model large = missed_row(true), small = missed_row(false);
   milp_test::ScopedEnv env("MILP_ANSWER_EXACT", "3");
+  env.set("MILP_FIXED_SIDE_EXACT", "0");  // it sees the miss itself: INFEASIBLE, and nothing for the answer check
   {
     const SolveResult plain = solve(large, p);
     REQUIRE(plain.status == Status::NumericalError && plain.has_solution);

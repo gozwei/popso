@@ -50,6 +50,19 @@ struct CutLoopFreshCounts {
   long long singular = 0;           // of tests and fixings, those whose basis was singular
 };
 CutLoopFreshCounts cutloop_fresh_counts();
+// The RLT stage (MILP_RLT=3 and 4, CutLoopOptions::rlt_stage) over the whole process, every cut loop that runs it (the
+// main search's roots and restarted roots; sub-MIPs never do): stages that asked the RLT separator, those kept, and the
+// seconds and work units of those undone. An undone stage leaves the loop as without it (T-0635), so where kept is 0
+// the solve is the one without the stage.
+struct RltStageCounts {
+  long long tried = 0, kept = 0;
+  long long extended = 0, in_vain = 0;  // rlt_budget: stages whose probe showed the sign, and those of them undone
+  double undone_seconds = 0.0;
+  long long undone_work = 0;
+  double undone_share = 0.0;  // the largest work of one undone stage as a share of its root's (of the process so far)
+};
+RltStageCounts rlt_stage_counts();
+bool rlt_stage_enabled();  // MILP_RLT=3 or 4
 
 // `lp` holds the problem `p` (possibly with rows appended beyond p's rows).
 // On return the LP contains the problem rows followed by the kept cuts.
@@ -225,6 +238,21 @@ struct CutLoopOptions {
   double rlt_work_kept = 2.0;      // MILP_RLT_WORK_KEPT
   double rlt_work_kept_min = 1e10;  // MILP_RLT_WORK_KEPT_MIN
   bool rlt_only = false;           // MILP_RLT_ONLY: the stage's rounds without the other separators
+  // > 0 (MILP_RLT=4, T-0680, off): the stage runs only after a probe within rlt_budget times the root's work so far has
+  // shown its gain, rounds with the RLT separator alone on a copy of the LP. The bound counts in the middle of a
+  // re-solve too (the dual simplex raises it all the way): at rlt_sign times the gain that keeps a stage the probe
+  // stops and the stage runs as without a budget, from the loop's own LP. A probe without the sign ends at its
+  // budget and everything is undone. rlt_sign < 0 (diagnostics): the probe uses its whole budget and the stage runs
+  // whatever it showed, unless the probe found no violated cut or had no work left for a round.
+  // MILP_RLT=4 sets 0.029: a tried and undone stage is to cost at most 3% of the root's work, and the last LP
+  // iteration runs over (0.01 to 0.04% of the root's work). Roots, seeds 1 to 3: the sign came at 0.5 to 1.4%
+  // (uct-subprob), 0.9 to 1.5% (seymour1), 1.2% (nidda) and 2.0 to 2.4% (unitcal_7), on 10 of 11 seeds of rahue at 0.3
+  // to 2.6%; with 30% it did not come on neos-933966, satellites2-40 and -60-fs (nothing gained) and
+  // irish-electricity (an eighth of it). The 3% hold for what the probe ends, not for a stage it lets through that is
+  // then undone: 2 of 262 stages over the 240 set (det seed 1), istanbul-no-cutoff at 1.97% of the root's work and
+  // drayage-25-23 at 48% (0.07 s; one full round is 7% of that root, and no RLT row is left after six).
+  double rlt_budget = 0.0;         // MILP_RLT_BUDGET
+  double rlt_sign = 1.0;           // MILP_RLT_SIGN
   std::function<double()> rlt_cutoff_fn;
   // Set by cut_loop for the stage's own call (the state it goes on from; cut_loop.cpp).
   RltStage* in_stage = nullptr;

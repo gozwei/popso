@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The failed tests of ctest's last run, by name and subtest, with their output (tools/gate.sh, T-0615).
 
-usage: python3 tools/ctest_failures.py <build dir> [--max-lines N]
+usage: python3 tools/ctest_failures.py <build dir> [--max-lines N] [--stopped "<tests>"]
 
 Reads <build dir>/Testing/Temporary/LastTest.log (ctest writes every test's whole output there) and prints, for each
 test that failed, one line naming it and its failing subtests:
@@ -10,6 +10,8 @@ test that failed, one line naming it and its failing subtests:
 neither, as after a crash or a time-out), then the test's output, each line prefixed with "| " so that nothing in it
 reads as one of the gate's own lines. Outputs longer than --max-lines (default 400) keep their first 50 and last
 lines. Prints nothing when every test passed; exits 0 in every case (the gate's verdict is ctest's summary line).
+--stopped: the run ended at its first failure (tools/gate_ctest.py, T-0803): the tests named, which the gate itself
+ended, are left out, and the failing tests of popso_tests ("[FAIL] <test>" lines) are named too.
 """
 import os
 import re
@@ -44,11 +46,13 @@ def blocks(log):
             name = None
 
 
-def subtests(out):
-    """The failing subtests named in a test's output, in order, without repeats."""
+def subtests(out, unit=False):
+    """The failing subtests named in a test's output, in order, without repeats (unit: popso_tests' too)."""
     seen = []
     for line in out:
         m = re.match(r"^(FAIL|ERROR): (.+)$", line)  # unittest
+        if not m and unit:
+            m = re.match(r"^\[(FAIL)\] (\w+)", line)
         if not m:
             m = re.match(r"^\[  FAILED  \] ((?!\d+ tests?,)\S+)", line)  # GoogleTest (not its count line)
             item = m and "FAILED " + m.group(1)
@@ -66,6 +70,11 @@ def main():
         i = args.index("--max-lines")
         max_lines = int(args[i + 1])
         del args[i:i + 2]
+    stopped, ended = "--stopped" in args, []
+    if stopped:
+        i = args.index("--stopped")
+        ended = args[i + 1].split()
+        del args[i:i + 2]
     if len(args) != 1:
         sys.exit(__doc__)
     path = os.path.join(args[0], "Testing", "Temporary", "LastTest.log")
@@ -76,9 +85,9 @@ def main():
         print(f"ctest failed: (no log of the last run: {e})")
         return
     for name, passed, out in blocks(log):
-        if passed:
+        if passed or name in ended:
             continue
-        named = subtests(out)
+        named = subtests(out, unit=stopped)
         if not named:
             print(f"ctest failed: {name}: no subtest named (see its output)")
         for s in named:

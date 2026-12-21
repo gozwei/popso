@@ -10,6 +10,7 @@
 #include "milp/core/timer.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/search/mip_problem.hpp"
+#include "milp/solver/soft_grid.hpp"
 #include "milp/solver/solver.hpp"
 
 namespace milp {
@@ -133,6 +134,13 @@ struct MipResult {
   // only; solver.cpp re-solves without presolve from it with MILP_POLISH_RESOLVE=1 (T-0358).
   double polish_refused = 0.0;
   std::vector<double> polish_x;
+  // MILP_SOFT_GRID=2 (T-0734): the status OPTIMAL and the bound rest on the certificate (SearchOptions::soft_grid):
+  // bound is soft_grid_value, and soft_grid_lower what the search proved without it (both incl. offset). solver.cpp
+  // raises bound and soft_grid_lower where another solve of the problem proved more, and checks the returned point
+  // against the three.
+  bool soft_grid = false;
+  double soft_grid_value = -kInf, soft_grid_lower = -kInf;
+  bool refused_root_ray = false;  // the search ended at its root by SearchOptions::stop_refused_ray
 };
 
 // Incumbent shared between concurrent (racing) searches.
@@ -185,6 +193,13 @@ struct SearchOptions {
   // cutoff below the optimum 6307996, and 6315970 came back as optimal).
   std::vector<double> start;
   double start_objective = kInf;
+  // A point a constructor of the solver made for the problem (MILP_PACK_REPAIR, T-0731), in this problem's columns,
+  // with the objective (incl. the offset) it had where it was made. Unlike `start` it is a guess: it is offered to the
+  // search once, after the start and before the root LP, if it still holds this problem exactly (candidate_fault) and
+  // keeps its objective. Otherwise it is dropped: no repair, no cutoff from its objective, nothing fixed or bounded by
+  // it. For the first search of a solve only: restarts, re-solves and sub-MIPs do not get it.
+  std::vector<double> candidate;
+  double candidate_objective = kInf;
   bool no_zerohalf = false;  // root cut loop without zero-half cuts
   bool root_lns = true;  // root LNS rounds allowed (restart: only if they improved before it)
   std::atomic<long long>* progress = nullptr;  // LP iterations of this search are added here as it goes
@@ -210,10 +225,18 @@ struct SearchOptions {
   // resident size only as a safety net at 1.2 times the limit). kNoHeapBase: off. Copied into restarts.
   static constexpr long long kNoHeapBase = -(1LL << 62);
   long long heap_base = kNoHeapBase;
+  // MILP_FIXED_SIDE_EXACT: whether a search without presolve may fold fixed columns into the rows' sides first
+  // (solver.cpp, solve_without_presolve). false: solve_plain solves again without the fold.
+  bool fold_fixed = true;
   // Known optimal point in this problem's columns (debugging; MILP_DEBUG_SOL_ORIG crushed through presolve).
   std::vector<double> debug_point;
   // Symmetry-breaking rows were already considered for this problem (solver.cpp symmetry_rows).
   bool sst_done = false;
+  // MILP_NUMERIC_RESOLVE=2 with MILP_LP_RAY_VERIFY (T-0736, the defaults; solver.cpp sets it to search a presolved problem):
+  // a root whose Unbounded claim was refused and that the recovery could not solve ends the search (NUMERIC,
+  // MipResult::refused_root_ray) instead of being branched without its LP: the problem is solved again without presolve,
+  // whose rounding may be what breaks the ray. Copied into restarts and racing searches, not into sub-MIPs.
+  bool stop_refused_ray = false;
   // Called after each new incumbent (outside the search's locks, possibly from several threads at
   // once) with the point in this problem's columns and the current lower bound (internal, incl.
   // the offset). Deterministic mode: at the deterministic merge points. Not passed to sub-MIPs. An incumbent dropped
@@ -238,6 +261,11 @@ struct SearchOptions {
   // the column and the bounds assigned to the down and the up child (internal, without the offset). Called from
   // several threads at once in a search with several. Not copied into sub-MIPs.
   std::function<void(long long node, Index col, double down, double up)> on_children;
+  // MILP_SOFT_GRID (T-0734; solver/soft_grid.hpp): the solve's certificate and the check of an incumbent in the model's
+  // columns, asked at the checks that end the whole search (Search::soft_grid_closes). Empty with the switch off or a
+  // model that has none. Copied into restarts and racing searches; sub-MIPs start from fresh options. check is called
+  // from several threads at once.
+  SoftGridHook soft_grid;
 };
 
 // Root restart rule (thresholds and budget in SearchOptions, set by solver.cpp's RestartRule): the
@@ -395,13 +423,13 @@ ContradictCounts contradict_counts();
 // incumbent is feasible within it: the answer of the model relaxed by the tolerance), anything else NUMERIC with it.
 bool root_contradict_enabled();
 
-// MILP_SB_ABS_BOUND (T-0684; default 0, off; read when a search starts): a strong-branching probe solved to optimality
-// hands on its child's safe bound z as the LP gave it. The children of the branching and the root's bound, max(parent,
-// min(z_down, z_up)) over the candidates, take z; the gain max(z - obj, 0) over the parent's LP objective obj only
-// ranks the candidates. Off, the bound is rebuilt as obj + gain, which a large obj rounds: min -2^-8 x - 2^48 y with
-// both integer choices forcing y = 0 has the children's bounds 0 and -2^-8, both rebuilt as 0, and answered OPTIMAL 0
-// (with presolve, cuts and heuristics off; since v0.17.1, whose error-free safe bound confirms such an obj). A probe
-// stopped at its iteration limit gives a score and no bound, in both forms.
+// MILP_SB_ABS_BOUND (T-0684; default 1 since T-0722, 0 as before; read when a search starts): a strong-branching probe
+// solved to optimality hands on its child's safe bound z as the LP gave it. The children of the branching and the
+// root's bound, max(parent, min(z_down, z_up)) over the candidates, take z; the gain max(z - obj, 0) over the parent's
+// LP objective obj only ranks the candidates. At 0 the bound is rebuilt as obj + gain, which a large obj rounds:
+// min -2^-8 x - 2^48 y with both integer choices forcing y = 0 has the children's bounds 0 and -2^-8, both rebuilt as
+// 0, and answered OPTIMAL 0 (with presolve, cuts and heuristics off; since v0.17.1, whose error-free safe bound
+// confirms such an obj). A probe stopped at its iteration limit gives a score and no bound, in both forms.
 // With z the bound no longer needs obj: a child whose z lies between the parent's bound and obj is lifted to z
 // (MILP_CUT_ROWTOL=128, where obj + 0 lifts nothing).
 bool sb_abs_bound_enabled();

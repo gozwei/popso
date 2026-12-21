@@ -87,7 +87,9 @@ struct RoundedPoint {
 RoundedPoint round_integers(const Model& model, const std::vector<double>& x);
 
 // The check at the end of the top solve (solver.cpp): with the switch at 0 nothing at all. Otherwise the lines
-// above, and with 2, 3 and 4 the status. Quadratic models (objective or rows) are not measured: a line says so.
+// above, and with 2, 3 and 4 the status. Quadratic models (objective or rows) are measured with MILP_ANSWER_EXACT_QUAD
+// only (off by default; quad_answer.hpp: a rule of its own, whatever the value of MILP_ANSWER_EXACT above 0); without
+// it a line says that they are not.
 void answer_exact_report(const Model& model, const SolverParams& params, SolveResult& r);
 
 // The reports made so far in this process (switch set; quadratic models and solves without a point included), for

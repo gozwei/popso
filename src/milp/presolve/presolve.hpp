@@ -121,6 +121,20 @@ struct PresolveOptions {
   // term it leaves out is round-off or at most 1e-9 (its column's range times it); else it stays (PresolveWork::
   // substitute; T-0138). MILP_PRESOLVE_OFF=subst_keep zeroes it at any range, as before ("all" leaves it on).
   bool subst_keep = true;
+  // A coefficient or a cost that an aggregation or substitution cancels stays where it is data, not round-off
+  // (PresolveWork::substitute, cancelled_data; MILP_SUBST_EXACT=1 switches it on; T-0750). Data: both rows are the
+  // input's to the bit so far (the record of agg_round_exact, which the switch keeps by itself; a cost has its own), the
+  // value, computed from the error-free numerator a_rk coef - a_rj a_k and not from the rounded factor a_rj / coef, is
+  // not zero, and it is more than four times what the input's numbers, read as decimals rounded to doubles, could leave
+  // of an exact cancellation (0 for integers to 2^53 and short binary numbers: input_doubt; four, as an input may
+  // itself be computed and an ulp off, 0.30000000000000004). So 3 x 0.1 - 0.3 = 2.8e-17 stays round-off (such a pivot:
+  // T-0138), and 1 / (1 - 2^-50) - 1 does not. Rows that a division has rounded (by 3, or by a P that is no power of
+  // two) are not exact, and the old rule holds for them. Only values whose term exceeds 1e-9 over the
+  // column's range are kept. Off: anything within 4 ulps of its terms is round-off whatever its origin, and nothing is
+  // recorded for a column without a bound: p = P q, w = P p, v = w - q, w - v <= 1 with P = 2^25 left q without a row,
+  // "unbounded", and the search without presolve answered 0 for -1 (default settings, since v0.7.1 or earlier); a cost
+  // of 64 - (192 + 3 x 2^-41) / 3 likewise became 0 (0 for -0.375).
+  bool subst_exact = false;
   // A forcing row's slack has a price: the continuous column that it pays most is fixed off its bound where the row
   // is exact (the row its only one), and the row is not forced when the rest could cost the objective more than
   // 1e-6 (T-0139). MILP_PRESOLVE_OFF=forcing_price: every column at its bound, as before ("all" leaves it on).
@@ -145,6 +159,13 @@ struct PresolveOptions {
   // problem was UNBOUNDED for an INFEASIBLE one (the postsolve check sees the point and solves again without
   // presolve). It only adds verdicts (T-0726). Off until measured; MILP_ROW_INFEAS_ABS=1 switches it on.
   bool row_infeas_abs = false;
+  // Propagation's implied bound of a continuous column is moved out by a margin for the rounding of the row's activity,
+  // but where an integer lies within that margin it was taken there, and the margin given up: where the activity
+  // cancels, up to the whole margin inside the exact bound (a 4 x 4 LP with a term of 1.5e20: OPTIMAL -168 for -24576; a
+  // small MIP: -12962 for -12991). On: the integer is tested against the row without rounding error; where it lies
+  // inside the exact bound by 1e-9 or more (in the units of a row of the column, or of the objective), that bound is
+  // stored instead, rounded outward (T-0729). Off until measured; MILP_IMPLIED_MARGIN=1 switches it on.
+  bool implied_margin = false;
   // Also substitute non-singleton continuous columns with a nonzero objective coefficient whose bounds the
   // equation does not imply (the bounds stay as the row's sides; MILP_PRESOLVE_ON=subst_bounded). Off: such a
   // column keeps its bounds and variable bounds for the cut separators (tr12-30: the stock columns of the
@@ -277,6 +298,40 @@ struct PresolveOptions {
   // of 1.1e-7) and the search lost the optimum (scaled_covering 3960003 #1888: 28 for 24, since v0.16.1 or earlier).
   // On by default since T-0413.
   bool fix_side_exact = true;
+  // The columns that presolve fixes move their rows' sides by the exact sum of a v: after a pass of fixings a side more
+  // than 1e-9 from its exact value goes there, inward too and in integral rows too (fix_side_exact does neither), and
+  // the rounding that the row carries for them (2 eps of the largest number, each) is replaced by what is left
+  // (PresolveWork::settle_fixed_sides; MILP_FIXED_SIDE_EXACT=1 switches it on; T-0683; fixed_sides.hpp has the rule
+  // and the solve's other half, for the columns the model fixes). Off: 24 fixed integer columns whose terms near 2^34
+  // sum to 1.07e-5, and to 0 in doubles, left -Z <= 0 for -Z <= -1.07e-5, with 1.1e-4 carried, and the binary Z = 0
+  // was the answer, for 1 (since v0.7.1 or earlier). 2: the 1e-9 times the least |a| of the row's unfixed columns where
+  // that is less (T-0724): a side 9.4e-10 off moved a column of coefficient 5.7e-6 by 1.6e-4.
+  int fixed_side_exact = 0;
+  // A continuous column that presolve fixes brings the rounding of its own value into its rows' recorded rounding (elb_
+  // / eub_, see singleton_carry; PresolveWork::ValErr; MILP_FIXED_VALUE_ERR=1 switches it on; T-0756). Each continuous
+  // bound carries what the same step in exact arithmetic would have made of it: the model's own bound is exact, the
+  // quotient of a singleton row, an implied bound of propagation, a bound carried over by an aggregation, a shifted and
+  // a merged one have the error of their own operations (computed, not bounded by a tolerance) and those of the sides
+  // and bounds they read. Fixed at v, the column adds -a times the exact value less v to each side's record. Off: the
+  // record counts the sums' and products' rounding at v only, as if v were exact: x0 <= 2560 / 380.5625 is stored 1.5e-16
+  // low, 192 x0 went into a row without it, that row gave x2 >= 1.94866943359375 (1.5e-14 high), and 1038213016 x2 left
+  // a singleton row x1 <= 628.97 where the exact side says 629.00006 and the optimum has x1 = 629 (T-0683's iint
+  // 6839 #2447: -15703 for -15727, #6724; since v0.7.1 or earlier).
+  bool fixed_value_err = false;
+  // A term that a row's stored coefficients leave out (the rounding of a substituted coefficient, one of sparsify or of
+  // a parallel row, a coefficient dropped) counts in the row's recorded rounding (elb_ / eub_, see singleton_carry) at
+  // the size its column can still have when the record is read, not at the size of the bounds the column had when the
+  // term was left out (PresolveWork::Charge; MILP_COEF_ERR_RANGE=1 switches it on; T-0772). The step that makes a bound
+  // of x_j out of the row takes x_j's own term at that bound, and the term of a column substituted out of the row goes
+  // over to the columns of its equation. The record only gets tighter and still holds the exact sides, up to the
+  // rounding of its own sums, which is charged. A side that was moved out to its exact side with such terms in the
+  // record comes back in as they get smaller; until then the steps that a looser side would mislead (dual arguments, a
+  // redundant row) read the side the present bounds give (inner_side). A column without two finite bounds is not in the
+  // record, on or off.
+  // Off: 7.1e-16 x0 with x0 >= -2^28 entered a record as 1.9e-7, the row then fixed x0 at -698.6 (where it is
+  // 5e-13), with fixed_value_err 2^24 x0 took 0.255 of it into another row's side (the exact one is 7.8e-7 away), and
+  // the point returned missed that row by 0.255 (T-0756's ratio 7562 #6025).
+  bool coef_err_range = false;
   // Where propagation makes a row's side a continuous column's bound, the side is first widened by its recorded
   // rounding if its exact side is the looser one (elb_ / eub_, see singleton_carry; PresolveWork::propagate;
   // MILP_PROP_SIDE_CARRY, off; T-0520). The row keeps its side. Off: propagation's own margin, 1e-12 of the row's
@@ -551,6 +606,9 @@ struct PresolveStats {
   long long cost_cancels = 0;  // costs that aggregations and substitutions cancelled, set to 0 (cost_cancel)
   long long subst_kept = 0;    // coefficients they cancelled to within 1e-14 and kept (subst_keep)
   long long subst_capped = 0;  // ... to within 1e-9 and kept: dropping them relaxed the row too much (subst_drop_cap)
+  // subst_exact: coefficients and costs stored otherwise than without the switch (kept where it drops them or relaxes
+  // the row for them, or kept at another value). Counted only with the switch on.
+  long long subst_exact = 0, subst_exact_cost = 0;
   long long forcing_locked = 0;  // forcing_locks: rows not forced
   long long forcing_moved = 0, forcing_kept = 0;  // forcing_price: columns fixed off their bound; rows not forced
   // forcing_exact: rows that only the exact slack keeps from being forced; rows forced with another column, or another
@@ -559,6 +617,8 @@ struct PresolveStats {
   // row_infeas_abs: whether a row that the test relative to the side lets through ended the presolve as infeasible, and
   // whether there was one without the proof (then no other is tried). Counted only with the switch on.
   long long row_infeas_abs = 0, row_infeas_open = 0;
+  // implied_margin: implied bounds that the switch changed (an integer refused, the bound a gain with or without it).
+  long long implied_margin = 0;
   long long carry_skipped = 0;  // continuous implied bounds not applied: the row's carry reaches the old bound (carry_gain)
   long long probes = 0, probing_fixed = 0, probing_bounds = 0, probing_equivs = 0;
   // probe_carry_round: continuous bounds probing derived (or dropped, or found crossing) from a row whose rounding
@@ -581,6 +641,18 @@ struct PresolveStats {
   long long group_tol_kept = 0;  // integer bounds group_tol left looser than 1e-6 of the bound (probes included)
   long long side_exact = 0;      // equations moved to the side nearest their exact side (side_exact)
   long long fix_side_exact = 0;  // rows whose sides a fixing left tighter than exact, moved out (fix_side_exact)
+  // fixed_side_exact: rows moved to their exact sides after fixings, those moved by more than 1e-9 of the side, and
+  // rows whose carried rounding was replaced, and rows whose columns were fixed before a step read them, which changes
+  // the order of the fixings (fixed_side_counts() has them over the process; T-0683). At its value 2, the rows among
+  // them that value 1 leaves or gives other sides (T-0724).
+  long long fixed_side_moved = 0, fixed_side_moved_rel = 0, fixed_side_carry = 0, fixed_side_early = 0;
+  long long fixed_side_scaled = 0;
+  // fixed_value_err: times a continuous column's value or bound went into a row's sides with an error of its own, one
+  // per column and row. Counted only with the switch on. None counted: the presolve is the one without the switch.
+  long long fixed_value_err = 0;
+  // coef_err_range: how often a side's record, or the reading of one for a bound, was made smaller by the columns'
+  // present bounds. Counted only with the switch on. None counted: the presolve is the one without the switch.
+  long long coef_err_range = 0;
   long long prop_side_carry = 0;  // continuous bounds from propagation widened by the side's rounding (prop_side_carry)
   // side_record: sides stored elsewhere than fused, and records corrected: sparsify's, a substituted coefficient's, a
   // substituted equation's, a tightened coefficient's (all 0 in builds that do not fuse).
@@ -679,6 +751,20 @@ class Presolver {
   // Rows that row_infeas_abs alone found infeasible (PresolveStats::row_infeas_abs) in every presolve of the process so
   // far, the sub-MIPs' included (T-0726). Counts only. Zero over a solve: the switch changed nothing in it.
   static long long row_infeas_abs_total();
+  // Coefficients and costs that subst_exact stored otherwise (PresolveStats::subst_exact + subst_exact_cost) in every
+  // presolve of the process so far, the sub-MIPs' included (T-0750). Counts only. Zero over a solve: the switch changed
+  // nothing in it.
+  static long long subst_exact_total();
+  // Rows' records that took the error of a continuous column's value (PresolveStats::fixed_value_err) in every presolve
+  // of the process so far, the sub-MIPs' included (T-0756). Counts only. Zero over a solve: the switch changed nothing
+  // in it.
+  static long long fixed_value_err_total();
+  // Records that coef_err_range made smaller (PresolveStats::coef_err_range) in every presolve of the process so far,
+  // the sub-MIPs' included (T-0772). Counts only. Zero over a solve: the switch changed nothing in it.
+  static long long coef_err_range_total();
+  // Bounds that implied_margin changed (PresolveStats::implied_margin) in every presolve of the process so far, the
+  // sub-MIPs' included (T-0729). Counts only. Zero over a solve: the switch changed nothing in it.
+  static long long implied_margin_total();
   // Original column index of each reduced column.
   const std::vector<Index>& col_map() const { return col_map_; }
 

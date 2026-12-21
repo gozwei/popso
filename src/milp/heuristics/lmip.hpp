@@ -55,10 +55,28 @@ struct LocalMipStats {
   long long min_violated = -1;  // fewest violated (normalised) rows seen
   long long first_effort = -1;  // effort at the first reported solution
   std::vector<double> closest;  // without a solution: a point with the fewest violated rows
+  long long refused = 0;        // MILP_LMIP_EXACT: points the plain row sums take and the exact ones refuse
 };
 
+// MILP_LMIP_EXACT (T-0760, default 0 = off): a better point is taken only if it also meets the rows within 1e-6 when
+// their sums are formed error-free (MipProblem::max_violation_exact, no ulp allowance), which is how the returned point
+// is judged at the end (MILP_ANSWER_EXACT: NUMERIC where a row with a term of 2^34 or more fails). On max y, y <= M x,
+// y <= M (1 - x), x integer, the plain sum y + M rounds to M for y up to half an ulp of M, so at x = 1 the search
+// walked up from the optimum 0 to y = 1.2e-4 (M = 2^40) and the solve ended NUMERIC. After its first refusal a run
+// keeps each row's gap a^T x - b itself, formed error-free, instead of the activity (whose last bits cannot hold
+// such a gap): the row counts as violated and the search goes on from there. A run without a refusal is the same as
+// with the switch off, step for step.
+bool lmip_exact();
+// The points refused and the runs that refused one (process-wide; solve() prints the solve's with the switch on). After
+// a run's first refusal its rows are held to the search's own 1e-7 on the exact gaps: a point that misses a row by 1e-7
+// to 1e-6 is then counted here too, though max_violation_exact alone would take it.
+struct LocalMipExactCounts {
+  long long refused = 0, runs = 0;
+};
+LocalMipExactCounts lmip_exact_counts();
+
 // Calls `on_solution(x, obj)` (obj = cost^T x, without offset) for each improving feasible point
-// (max_violation <= 1e-6). Returns true if at least one was reported.
+// (max_violation <= 1e-6; with MILP_LMIP_EXACT max_violation_exact too). Returns true if at least one was reported.
 bool local_mip(const MipProblem& p, const LocalMipLimits& limits,
                const std::function<void(const std::vector<double>&, double)>& on_solution,
                LocalMipStats* stats = nullptr);

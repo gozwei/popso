@@ -96,6 +96,10 @@ struct SepaContext {
   Index max_nnz = 0;  // > 0: cuts with more nonzeros are rejected by the pool (separators may skip them)
   bool expensive = true;  // false: skip expensive separation variants (flat bound on a degenerate LP)
   double work_scale = 1.0;  // factor on the separators' per-call work budgets (node separation: MILP_NODE_SEP_WORK)
+  // >= 0: the caller has this much work left for this call and the re-solve after it. The RLT separator takes a
+  // part of it and makes its relations column by column (the probe of the RLT stage's budget, MILP_RLT=4; no other
+  // separator reads it).
+  long long max_work = -1;
   // Threads a separator may use (the caller's included; the main search's root cut loops only). The cuts must
   // not depend on it (c-MIR's start rows, MirSeparator::separate_ordered).
   int threads = 1;
@@ -142,10 +146,23 @@ class Separator {
 
 // MILP_TMIR_DROPVAL (T-0188, on by default; 0 restores the old drop): the tableau c-MIR's base row leaves out an
 // entry below its drop level whose relaxing-side bound is infinite only when |t_j| max(1, |x_j|) <= 1e-9 (mir.cpp,
-// separate_tableau). set_tmir_dropval(mode): a test's override, 0 off, 1 on, -1 the environment (read once per
-// process).
-bool tmir_dropval_enabled();
+// separate_tableau). 2 (T-0763, opt-in): it never does, as x_j's LP value says nothing about its values elsewhere; the
+// entry stays, with the value that the row's multipliers give error-free, and clean_cut takes the cut's tiny
+// coefficient to a bound or refuses the cut. Only the entries that 1 leaves out: one that 1 keeps too (x_j large at the
+// LP point) can still lose its term in the fraction of its coefficient, which is MILP_CUT_FRAC_SAFE's to prevent.
+// set_tmir_dropval(mode): a test's override, 0, 1 or 2, -1 the environment (read once per process; unset or any other
+// value: 1).
+int tmir_dropval_mode();
 void set_tmir_dropval(int mode);
+// What 2 did (statistics of the whole process, sub-MIPs included): the tableau rows whose base row it changed (an entry
+// kept, or a value replaced), those of them with such an entry on a column (the others: logicals only), and of each the
+// rows that still gave a cut which clean_cut takes (tmir or tcover, either sign). Without any, the search is the one
+// with 1. solve() prints what one solve added (verbosity 2, when not 0).
+struct TmirDropvalCounts {
+  long long rows = 0, cuts = 0, col_rows = 0, col_cuts = 0;
+};
+TmirDropvalCounts tmir_dropval_counts();
+void count_tmir_dropval(bool column, bool cut);
 // MILP_TMIR_KEEPFREE (T-0517, on by default since T-0551; =0 restores the old drop; read once per process): that base
 // row never leaves out an entry of a column with both bounds infinite, whose LP value says nothing about its values
 // elsewhere; the row then gives no cut.
@@ -221,14 +238,16 @@ std::unique_ptr<Separator> make_mcf_separator();
 std::unique_ptr<Separator> make_clique_separator();
 std::unique_ptr<Separator> make_implied_bound_separator();
 std::unique_ptr<Separator> make_zerohalf_separator();
-// RLT cuts for products of a binary with another variable linearized by the model's rows (rlt.cpp; MILP_RLT=1 to 3).
+// RLT cuts for products of a binary with another variable linearized by the model's rows (rlt.cpp; MILP_RLT=1 to 4).
 std::unique_ptr<Separator> make_rlt_separator();
 // Gradient cuts of MipProblem::quad_rows at the LP point (outer approximation; quad_oa.cpp).
 std::unique_ptr<Separator> make_quad_oa_separator();
 // Gradient cuts of the quadratic rows violated at x by more than tol (absolute, as max_violation): for a row with g
 // convex in the direction of its finite side, g(x^) + grad g(x^) (x - x^) <= hi (>= lo), valid for every x. Returns
-// the number appended to `out`.
-int quad_oa_cuts(const MipProblem& p, const double* x, double tol, std::vector<Cut>& out);
+// the number appended to `out`. settle >= 0: x is a point the caller would take (its integers integral), and an exact
+// epigraph row (QuadRow::exact) is held to this absolute distance in the objective, not to tol relative to |eta|, whose
+// size may cancel in the objective: with eta = 210 and the objective 0.5, 1e-7 of |eta| is 2.1e-5 (T-0788).
+int quad_oa_cuts(const MipProblem& p, const double* x, double tol, std::vector<Cut>& out, double settle = -1.0);
 
 // Lifted cover inequality for the binary knapsack sum_k w_k z_k <= b (w_k > 0, LP values zs_k):
 // a minimal cover C chosen greedily by (1 - zs) / w, lifted with the superadditive function of

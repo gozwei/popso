@@ -2,11 +2,160 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace milp {
 
+namespace {
+constexpr double kUlp = 2.3e-16;  // a little over 2^-52: a sum of k terms is off by at most k * kUlp * the sum of their sizes
+
+// The unevaluated sum hi + lo of two doubles (106 bits). A sum or product of k terms is off by at most k * kDdUlp * the sum
+// of their sizes.
+constexpr double kDdUlp = 1e-30;
+struct Dd {
+  double hi = 0.0, lo = 0.0;
+  void add(double b, double bl = 0.0) {
+    const double t = hi + b, z = t - hi;
+    const double e = (hi - (t - z)) + (b - z);
+    const double l = lo + bl + e;
+    hi = t + l;
+    lo = l - (hi - t);
+  }
+  void add_product(double a, const Dd& b) {  // += a * b
+    const double q = a * b.hi;
+    const double e = std::fma(a, b.hi, -q), f = std::fma(a, b.lo, e);
+    add(q, f);
+  }
+  void add_product(const Dd& a, const Dd& b) {
+    const double q = a.hi * b.hi;
+    const double e = std::fma(a.hi, b.hi, -q), f = std::fma(a.hi, b.lo, e), g = std::fma(a.lo, b.hi, f);
+    add(q, g);
+  }
+};
+
+// MILP_MIQP_CHECK: the safe bound at (x, y) given as double-doubles, evaluated in that arithmetic. The bound holds for any
+// x and y, so a point that no double can hold may be used: with x_j = 1e5 the nearest doubles leave reduced costs of
+// 1e-10 in place of 0, which is 0.1 over a box of 1e9. shift: added to Q's diagonal (may be empty).
+SafeBound safe_bound_dd(const MipProblem& p, const std::vector<double>& shift, const std::vector<Dd>& x, std::vector<Dd> y,
+                        const std::vector<double>& lb, const std::vector<double>& ub) {
+  SafeBound r;
+  const Index n = p.num_cols(), m = p.num_rows();
+  for (Index i = 0; i < m; ++i)
+    if ((y[i].hi > 0.0 && !is_finite(p.row_lb[i])) || (y[i].hi < 0.0 && !is_finite(p.row_ub[i]))) y[i] = Dd();
+  std::vector<Dd> qx(static_cast<size_t>(n));
+  std::vector<double> size(static_cast<size_t>(n), 0.0);  // of the terms of d_j
+  std::vector<Index> cnt(static_cast<size_t>(n), 4);
+  for (Index j = 0; j < p.Q.num_major; ++j) {
+    for (Index k = p.Q.begin(j); k < p.Q.end(j); ++k) {
+      const Index i = p.Q.index[k];
+      const double q = p.Q.value[k];
+      qx[i].add_product(q, x[j]), size[i] += std::abs(q * x[j].hi), ++cnt[i];
+      if (i != j) qx[j].add_product(q, x[i]), size[j] += std::abs(q * x[i].hi), ++cnt[j];
+    }
+  }
+  for (size_t j = 0; j < shift.size(); ++j)
+    qx[j].add_product(shift[j], x[j]), size[j] += std::abs(shift[j] * x[j].hi), ++cnt[j];
+  Dd b;
+  double err = 0.0, gmax = 1.0;
+  b.add(p.offset);
+  for (Index i = 0; i < m; ++i)
+    if (y[i].hi != 0.0) b.add_product(y[i].hi > 0.0 ? p.row_lb[i] : p.row_ub[i], y[i]);
+  std::vector<Dd> d(static_cast<size_t>(n));
+  r.d.assign(static_cast<size_t>(n), 0.0);
+  for (Index j = 0; j < n; ++j) {
+    b.add_product(Dd{-0.5 * x[j].hi, -0.5 * x[j].lo}, qx[j]);
+    d[j] = qx[j];
+    d[j].add(p.cost[j]);
+    size[j] += std::abs(p.cost[j]);
+    gmax = std::max(gmax, std::abs(d[j].hi));
+    for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+      const double a = p.A.value[k];
+      const Dd& yi = y[p.A.index[k]];
+      d[j].add_product(-a, yi), size[j] += std::abs(a * yi.hi), ++cnt[j];
+    }
+    r.d[j] = d[j].hi;
+  }
+  const double dtol = 1e-9 * gmax;  // as in qp_safe_bound, for a column without the bound that d_j points to
+  for (Index j = 0; j < n; ++j) {
+    const double dj = r.d[j], end = dj > 0.0 ? lb[j] : ub[j];
+    double far = std::abs(x[j].hi);
+    if (is_finite(end)) {
+      if (dj != 0.0) b.add_product(end, d[j]);
+    } else {
+      if (!(std::abs(dj) <= dtol)) return r;  // bound -inf
+      b.add_product(d[j], x[j]);
+    }
+    if (is_finite(lb[j])) far = std::max(far, std::abs(lb[j]));
+    if (is_finite(ub[j])) far = std::max(far, std::abs(ub[j]));
+    err += 2.0 * kDdUlp * (cnt[j] + n + m) * size[j] * far;
+  }
+  for (Index i = 0; i < m; ++i)
+    if (y[i].hi != 0.0) err += kDdUlp * (n + m) * std::abs(y[i].hi * (y[i].hi > 0.0 ? p.row_lb[i] : p.row_ub[i]));
+  const double v = b.hi - (err + kUlp * std::abs(b.hi));
+  if (is_finite(v)) r.bound = v;
+  return r;
+}
+
+// c + Q x - A^T y, rounded (Q with the shift of its diagonal).
+void reduced_costs_dd(const MipProblem& p, const std::vector<double>& shift, const std::vector<Dd>& x,
+                      const std::vector<Dd>& y, std::vector<double>& out) {
+  std::vector<Dd> d(x.size());
+  for (Index j = 0; j < p.Q.num_major; ++j) {
+    for (Index k = p.Q.begin(j); k < p.Q.end(j); ++k) {
+      const Index i = p.Q.index[k];
+      d[i].add_product(p.Q.value[k], x[j]);
+      if (i != j) d[j].add_product(p.Q.value[k], x[i]);
+    }
+  }
+  for (size_t j = 0; j < shift.size(); ++j) d[j].add_product(shift[j], x[j]);
+  out.resize(x.size());
+  for (Index j = 0; j < p.num_cols(); ++j) {
+    d[j].add(p.cost[j]);
+    for (Index k = p.A.begin(j); k < p.A.end(j); ++k) d[j].add_product(-p.A.value[k], y[p.A.index[k]]);
+    out[j] = d[j].hi;
+  }
+}
+
+std::vector<Dd> widen(const std::vector<double>& v, Index n) {
+  std::vector<Dd> r(static_cast<size_t>(n));
+  for (size_t j = 0; j < std::min(v.size(), r.size()); ++j) r[j].hi = v[j];
+  return r;
+}
+}  // namespace
+
+double qp_objective_dd(const MipProblem& p, const std::vector<double>& x, const std::vector<double>& diag_shift) {
+  Dd b;
+  b.add(p.offset);
+  for (Index j = 0; j < p.num_cols(); ++j) b.add_product(p.cost[j], Dd{x[j], 0.0});
+  for (Index j = 0; j < p.Q.num_major; ++j) {
+    for (Index k = p.Q.begin(j); k < p.Q.end(j); ++k) {
+      const Index i = p.Q.index[k];
+      Dd t;
+      t.add_product(p.Q.value[k], Dd{i == j ? 0.5 * x[j] : x[j], 0.0});
+      b.add_product(x[i], t);
+    }
+  }
+  for (size_t j = 0; j < diag_shift.size(); ++j) {
+    Dd t;
+    t.add_product(diag_shift[j], Dd{0.5 * x[j], 0.0});
+    b.add_product(x[j], t);
+  }
+  return b.hi;
+}
+
+bool miqp_check_enabled() {
+  const char* v = std::getenv("MILP_MIQP_CHECK");
+  return !(v && *v == '0');
+}
+
+bool miqp_row_rule_enabled() {
+  const char* v = std::getenv("MILP_MIQP_ROW_RULE");
+  return v && *v && *v != '0' && miqp_check_enabled();
+}
+
 SafeBound qp_safe_bound(const MipProblem& p, const std::vector<double>& qx, const std::vector<double>& x,
-                        const std::vector<double>& y_in, const std::vector<double>& lb, const std::vector<double>& ub) {
+                        const std::vector<double>& y_in, const std::vector<double>& lb, const std::vector<double>& ub,
+                        bool check, const std::vector<double>& diag_shift) {
   SafeBound r;
   const Index n = p.num_cols(), m = p.num_rows();
   std::vector<double> y = y_in;
@@ -35,6 +184,32 @@ SafeBound qp_safe_bound(const MipProblem& p, const std::vector<double>& qx, cons
   // A reduced cost of round-off size on a column without the bound it points to is taken as 0
   // (the column is then valued at x_j): free columns have d_j = 0 only up to rounding.
   const double dtol = 1e-9 * gmax;
+  double err = 0.0;
+  auto wide = [&]() { return safe_bound_dd(p, diag_shift, widen(x, n), widen(y, m), lb, ub); };
+  if (check) {
+    // d_j is the difference of terms of the size of A_ij y_i, which can be 1e8 times d_j and more: its rounding error
+    // e_j moves the bound by e_j |v_j - x_j| for some v_j in the box. Where that could cost the bound its use (or, on a
+    // column without one of its bounds, is not small), the bound is evaluated again in double-double arithmetic.
+    std::vector<double> s(static_cast<size_t>(n), 0.0);
+    std::vector<Index> cnt(static_cast<size_t>(n), 3);
+    for (Index j = 0; j < p.Q.num_major; ++j) {
+      for (Index k = p.Q.begin(j); k < p.Q.end(j); ++k) {
+        const Index i = p.Q.index[k];
+        const double q = std::abs(p.Q.value[k]);
+        s[i] += q * std::abs(x[j]), ++cnt[i];
+        if (i != j) s[j] += q * std::abs(x[i]), ++cnt[j];
+      }
+    }
+    for (size_t j = 0; j < diag_shift.size(); ++j) s[j] += std::abs(diag_shift[j] * x[j]), ++cnt[j];
+    for (Index j = 0; j < n; ++j) {
+      s[j] += std::abs(p.cost[j]) + std::abs(qx[j]);
+      for (Index k = p.A.begin(j); k < p.A.end(j); ++k) s[j] += std::abs(p.A.value[k] * y[p.A.index[k]]), ++cnt[j];
+      const double e = kUlp * cnt[j] * s[j];
+      if (is_finite(lb[j]) && is_finite(ub[j])) err += e * (std::max(std::abs(lb[j]), std::abs(ub[j])) + std::abs(x[j]));
+      else if (!(e <= dtol)) return wide();
+      else err += e * (std::abs(x[j]) + (is_finite(lb[j]) ? std::abs(lb[j]) : is_finite(ub[j]) ? std::abs(ub[j]) : 0.0));
+    }
+  }
   for (Index j = 0; j < n; ++j) {
     const double dj = r.d[j];
     double t;
@@ -45,7 +220,8 @@ SafeBound qp_safe_bound(const MipProblem& p, const std::vector<double>& qx, cons
     b += t;
     mag += std::abs(t);
   }
-  r.bound = b - 1e-11 * mag;
+  if (check && !(err + 1e-11 * mag <= 1e-9 * (1.0 + std::abs(b)))) return wide();
+  r.bound = b - 1e-11 * mag - err;
   return r;
 }
 
@@ -117,9 +293,11 @@ struct ActiveSetQp::State {
 
 ActiveSetQp::~ActiveSetQp() = default;
 
-ActiveSetQp::ActiveSetQp(const MipProblem& p, const std::vector<double>& diag_shift) : p_(p) {
+ActiveSetQp::ActiveSetQp(const MipProblem& p, const std::vector<double>& diag_shift) : p_(p), shift_(diag_shift) {
   n_ = p.num_cols();
   m_ = p.num_rows();
+  check_ = miqp_check_enabled();
+  rule_ = miqp_row_rule_enabled();
   Qd_.assign(static_cast<size_t>(n_) * n_, 0.0);
   for (Index j = 0; j < p.Q.num_major; ++j) {
     for (Index k = p.Q.begin(j); k < p.Q.end(j); ++k) {
@@ -483,6 +661,77 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
     }
     flops += static_cast<long long>(k) * (2 * len + k);
   };
+  // MILP_MIQP_CHECK: iterative refinement of a bordered solution. The regularized Hessian has a condition of 1e8 and
+  // more when Q is singular, and the plain solve then misses the working set's rows by 1e-6 to 1 (T-0779). Stops when
+  // the residual is at rounding level or no longer falls; the better of the last two iterates is kept.
+  std::vector<double> rr_, rs_, rc_, rv_, pout, pvv;
+  auto refine = [&](const std::vector<double>& r, const std::vector<double>& s, std::vector<double>& o,
+                    std::vector<double>& v) {
+    double last = kInf;
+    for (int round = 0; round < 5; ++round) {
+      rr_ = r, rs_ = s;
+      double worst = 0.0;  // largest residual relative to the size of its equation's terms
+      std::vector<double> size(rr_.size(), 0.0), ssize(rs_.size(), 0.0);
+      for (size_t t = 0; t < rr_.size(); ++t) size[t] = std::abs(rr_[t]);
+      for (size_t a = 0; a < rs_.size(); ++a) ssize[a] = std::abs(rs_[a]);
+      auto sub = [](double& left, double& sz, double term) { left -= term, sz += std::abs(term); };
+      for (Index i = 0; i < n; ++i) {
+        const double* qi = Qd_.data() + static_cast<size_t>(i) * n;
+        double h = eps_[i] * o[i], hs = std::abs(h);
+        for (Index j = 0; j < n; ++j) h += qi[j] * o[j], hs += std::abs(qi[j] * o[j]);
+        rr_[i] -= h, size[i] += hs;
+      }
+      for (Index t = 0; t < nn; ++t) {
+        const Index j = N0[t];
+        sub(rr_[j], size[j], -o[n + t]);
+        sub(rr_[n + t], size[n + t], -o[j]);
+      }
+      for (Index q = 0; q < w; ++q) {
+        const Index e = n + nn + q;
+        for (Index k = rows_.begin(R[q]); k < rows_.end(R[q]); ++k) {
+          const Index j = rows_.index[k];
+          sub(rr_[j], size[j], -rows_.value[k] * o[e]);
+          sub(rr_[e], size[e], -rows_.value[k] * o[j]);
+        }
+      }
+      for (size_t a = 0; a < borders.size(); ++a) {
+        const Border& b = borders[a];
+        if (b.add && b.col) {
+          sub(rr_[b.idx], size[b.idx], -v[a]);
+          sub(rs_[a], ssize[a], -o[b.idx]);
+        } else if (b.add) {
+          for (Index k = rows_.begin(b.idx); k < rows_.end(b.idx); ++k) {
+            const Index j = rows_.index[k];
+            sub(rr_[j], size[j], -rows_.value[k] * v[a]);
+            sub(rs_[a], ssize[a], -rows_.value[k] * o[j]);
+          }
+        } else {
+          const Index e = b.col ? n + posN[b.idx] : n + nn + posR[b.idx];
+          sub(rr_[e], size[e], v[a]);
+          sub(rs_[a], ssize[a], o[e]);
+        }
+      }
+      auto grow = [&](double left, double sz) {  // not a number: infinite (std::max would pass over it)
+        if (left == 0.0) return;
+        const double q = std::abs(left) / sz;
+        worst = q < kInf ? std::max(worst, q) : kInf;
+      };
+      for (size_t t = 0; t < rr_.size(); ++t) grow(rr_[t], size[t]);
+      for (size_t a = 0; a < rs_.size(); ++a) grow(rs_[a], ssize[a]);
+      flops += 2LL * n * n + 4LL * A.nnz() + len;
+      if (!(worst < last)) {  // no better (or not a number): the iterate before
+        if (round > 0) o = pout, v = pvv;
+        return;
+      }
+      if (worst <= 1e-15 || round == 4) return;
+      last = worst;
+      pout = o, pvv = v;
+      bsolve(rr_, rs_, rc_, rv_);
+      for (size_t t = 0; t < o.size(); ++t) o[t] += rc_[t];
+      for (size_t a = 0; a < v.size(); ++a) v[a] += rv_[a];
+      ++res.refined;
+    }
+  };
   // Multipliers of the current working set from a bordered solution.
   auto unpack = [&](const std::vector<double>& out, const std::vector<double>& v, std::vector<double>& xo,
                     std::vector<double>& mcol, std::vector<double>& mrow) {
@@ -514,6 +763,49 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
   Index pend_idx = -1;
   double pend_s = 1.0, pend_u = 0.0;
   std::vector<double> rhs, sv, out, vv;
+  const double ptol = 1e-9;
+  // MILP_MIQP_CHECK: the violation of a row (not scaled by its norm) or a bound that still counts as none: ptol, but
+  // no more than 1e-7 (an incumbent may miss 1e-6) unless the side itself is so large that this is its rounding.
+  auto vtol = [&](double side, double norm) {
+    const double t = ptol * (1.0 + std::abs(side)) * norm;
+    return check_ ? std::min(t, std::max(1e-7, 1e-4 * t)) : t;
+  };
+  // MILP_MIQP_ROW_RULE: a miss that vtol lets pass but the solver's rule for a row (1e-6 plus 4 ulp of its largest term)
+  // does not, with a tenth of that 1e-6. vtol grows with side times norm: 1e5 for x + 1e9 z <= 1e9, where x = 0.05 at
+  // z = 1 counted as held and its objective as the node's bound (T-0831).
+  auto row_missed = [&](Index i, double off) {
+    if (!(off > 1e-7)) return false;
+    double big = 0.0;
+    for (Index k = rows_.begin(i); k < rows_.end(i); ++k)
+      big = std::max(big, std::abs(rows_.value[k] * x[rows_.index[k]]));
+    return off > 1e-7 + 4.0 * kUlp * big;
+  };
+  auto col_missed = [&](Index j, double off) { return off > 1e-7 + 4.0 * kUlp * std::abs(x[j]); };
+  // Whether the point holds the working set's rows within `part` of that tolerance, or as well as doubles of its size can
+  // (false: also not a number).
+  auto rows_held = [&](double part) {
+    for (Index i = 0; i < m; ++i) {
+      if (rst[i] == 0) continue;
+      const double side = row_value(i, rst[i]);
+      const double off = std::abs(act[i] - side);
+      if (off <= part * vtol(side, row_norm_[i]) && !(rule_ && off > part * 1e-7)) continue;
+      double sz = 0.0;
+      for (Index k = rows_.begin(i); k < rows_.end(i); ++k) sz += std::abs(rows_.value[k] * x[rows_.index[k]]);
+      if (!(off <= 4.0 * kUlp * sz)) return false;
+    }
+    return true;
+  };
+  // x, d, y and the rows' activities from the bordered solution (out, vv).
+  auto take = [&]() {
+    unpack(out, vv, x, d, y);
+    for (Index j = 0; j < n; ++j)
+      if (cst[j] != 0) x[j] = col_value(j, cst[j]);
+    std::fill(act.begin(), act.end(), 0.0);
+    for (Index j = 0; j < n; ++j)
+      if (x[j] != 0.0)
+        for (Index k = A.begin(j); k < A.end(j); ++k) act[A.index[k]] += A.value[k] * x[j];
+    flops += 2LL * A.nnz() + n;
+  };
   // The minimizer on the working set (with the pending constraint's multiplier).
   auto eqp = [&]() {
     rhs.assign(static_cast<size_t>(len), 0.0);
@@ -532,14 +824,13 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
       if (b.add) sv[a] = b.col ? -col_value(b.idx, b.st) : -row_value(b.idx, b.st);
     }
     bsolve(rhs, sv, out, vv);
-    unpack(out, vv, x, d, y);
-    for (Index j = 0; j < n; ++j)
-      if (cst[j] != 0) x[j] = col_value(j, cst[j]);
-    std::fill(act.begin(), act.end(), 0.0);
-    for (Index j = 0; j < n; ++j)
-      if (x[j] != 0.0)
-        for (Index k = A.begin(j); k < A.end(j); ++k) act[A.index[k]] += A.value[k] * x[j];
-    flops += 2LL * A.nnz() + n;
+    take();
+    // Refined only where the rows need it: the residual alone costs as much as the solve (dense Q), and refining
+    // every solve made the MIQPs of the gate up to 4 times slower.
+    if (check_ && !rows_held(0.1)) {
+      refine(rhs, sv, out, vv);
+      take();
+    }
   };
   // Working set changes.
   auto find_border = [&](bool add, bool col, Index idx) -> Index {
@@ -582,7 +873,7 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
     }
   };
   const double dtol = 1e-9 * gscale;
-  const double ptol = 1e-9;
+  bool refactored = false;  // MILP_MIQP_CHECK: the working set of the point below was factored again
 
   // Start. A cached factorization of the start working set is reused: the differences that
   // the new bounds make (columns fixed now, ...) become borders.
@@ -629,15 +920,10 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
     return res;
   }
   eqp();
-  // A dual feasible working set: constraints whose multiplier has the wrong sign are dropped
-  // (a few as borders, else all at once with a new factorization) until there are none.
-  for (int guard = 0;; ++guard) {
-    if (guard > n + m || flops > flop_budget) {
-      res.reason = "start repair";
-      res.flops = flops;
-      return res;
-    }
-    std::vector<std::pair<bool, Index>> wrong;
+  // The constraints of the working set whose multiplier has the wrong sign.
+  std::vector<std::pair<bool, Index>> wrong;
+  auto find_wrong = [&]() {
+    wrong.clear();
     for (Index j = 0; j < n; ++j) {
       const double v = cst[j] == 1 ? -d[j] : cst[j] == 2 ? d[j] : 0.0;
       if (v > dtol) wrong.push_back({true, j});
@@ -646,22 +932,71 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
       const double v = rst[i] == 1 ? -y[i] : rst[i] == 2 ? y[i] : 0.0;
       if (v > dtol) wrong.push_back({false, i});
     }
-    if (wrong.empty()) break;
-    if (wrong.size() <= 4 && static_cast<Index>(borders.size() + wrong.size()) <= kMaxBorders) {
-      for (const auto& [col, k] : wrong) remove_constraint(col, k);
-      if (c_ok) {
-        eqp();
-        continue;
+    return !wrong.empty();
+  };
+  // A dual feasible working set: constraints whose multiplier has the wrong sign are dropped
+  // (a few as borders, else all at once with a new factorization) until there are none.
+  auto repair_signs = [&]() {
+    for (int guard = 0;; ++guard) {
+      if (guard > n + m || flops > flop_budget) {
+        res.reason = "start repair";
+        res.flops = flops;
+        return false;
       }
-    } else {
-      for (const auto& [col, k] : wrong) (col ? cst[k] : rst[k]) = 0;
+      if (!find_wrong()) return true;
+      if (wrong.size() <= 4 && static_cast<Index>(borders.size() + wrong.size()) <= kMaxBorders) {
+        for (const auto& [col, k] : wrong) remove_constraint(col, k);
+        if (c_ok) {
+          eqp();
+          continue;
+        }
+      } else {
+        for (const auto& [col, k] : wrong) (col ? cst[k] : rst[k]) = 0;
+      }
+      if (!factor(true)) {
+        res.reason = "start factorization";
+        return false;
+      }
+      eqp();
     }
-    if (!factor(true)) {
-      res.reason = "start factorization";
-      return res;
+  };
+  if (!repair_signs()) return res;
+
+  // MILP_MIQP_CHECK: the safe bound at a point better than doubles can hold: Newton steps on the working set (with the
+  // factorization at hand) from residuals in double-double arithmetic. One step takes the reduced costs of the free
+  // columns from 1e-10 to 1e-18, two to the end of that arithmetic. x and y themselves stay.
+  auto sharpen = [&]() {
+    const double want = res.objective - 1e-9 * (1.0 + std::abs(res.objective));
+    std::vector<Dd> xw = widen(x, n), yw = widen(y, m);
+    std::vector<double> dx, dy, dmu, left;
+    for (int round = 0; round < 3 && !(res.safe.bound >= want) && flops <= flop_budget; ++round) {
+      reduced_costs_dd(p_, shift_, xw, yw, left);
+      rhs.assign(static_cast<size_t>(len), 0.0);
+      for (Index j = 0; j < n; ++j)
+        if (cst[j] == 0) rhs[j] = -left[j];
+      sv.assign(borders.size(), 0.0);
+      auto missed = [&](Index i) {  // a_i x - side
+        Dd t;
+        t.add(-row_value(i, rst[i]));
+        for (Index k = rows_.begin(i); k < rows_.end(i); ++k) t.add_product(rows_.value[k], xw[rows_.index[k]]);
+        return t.hi;
+      };
+      for (Index rr = 0; rr < w; ++rr)
+        if (same(rst[R[rr]], rst0[R[rr]])) rhs[n + nn + rr] = missed(R[rr]);
+      for (size_t a = 0; a < borders.size(); ++a)
+        if (borders[a].add && !borders[a].col) sv[a] = missed(borders[a].idx);
+      bsolve(rhs, sv, out, vv);
+      unpack(out, vv, dx, dmu, dy);
+      for (Index j = 0; j < n; ++j)
+        if (cst[j] == 0) xw[j].add(dx[j]);
+      for (Index i = 0; i < m; ++i) yw[i].add(dy[i]);
+      SafeBound sb = safe_bound_dd(p_, shift_, xw, yw, lb, ub);
+      flops += 4LL * n * n;
+      ++res.sharpened;
+      if (!(sb.bound > res.safe.bound)) return;
+      res.safe = std::move(sb);
     }
-    eqp();
-  }
+  };
 
   const int max_iter = 5 * (n + m) + 50;
   std::vector<double> z, dcol, drow, dout, dv;
@@ -678,14 +1013,47 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
       for (Index j = 0; j < n; ++j) {
         if (cst[j] != 0) continue;
         const double vl = lb[j] - x[j], vu = x[j] - ub[j];
-        if (vl > ptol * (1.0 + std::abs(lb[j])) && vl > best) best = vl, pend_idx = j, pend_col = true, pend_s = 1.0;
-        if (vu > ptol * (1.0 + std::abs(ub[j])) && vu > best) best = vu, pend_idx = j, pend_col = true, pend_s = -1.0;
+        const double tl = check_ ? vtol(lb[j], 1.0) : ptol * (1.0 + std::abs(lb[j]));
+        const double tu = check_ ? vtol(ub[j], 1.0) : ptol * (1.0 + std::abs(ub[j]));
+        const bool rl = rule_ && !(vl > tl) && col_missed(j, vl), ru = rule_ && !(vu > tu) && col_missed(j, vu);
+        res.ruled += rl + ru;
+        if ((vl > tl || rl) && vl > best) best = vl, pend_idx = j, pend_col = true, pend_s = 1.0;
+        if ((vu > tu || ru) && vu > best) best = vu, pend_idx = j, pend_col = true, pend_s = -1.0;
       }
       for (Index i = 0; i < m; ++i) {
         if (rst[i] != 0) continue;
         const double vl = (rlb[i] - act[i]) / row_norm_[i], vu = (act[i] - rub[i]) / row_norm_[i];
-        if (vl > ptol * (1.0 + std::abs(rlb[i])) && vl > best) best = vl, pend_idx = i, pend_col = false, pend_s = 1.0;
-        if (vu > ptol * (1.0 + std::abs(rub[i])) && vu > best) best = vu, pend_idx = i, pend_col = false, pend_s = -1.0;
+        const double tl = check_ ? vtol(rlb[i], row_norm_[i]) / row_norm_[i] : ptol * (1.0 + std::abs(rlb[i]));
+        const double tu = check_ ? vtol(rub[i], row_norm_[i]) / row_norm_[i] : ptol * (1.0 + std::abs(rub[i]));
+        const bool rl = rule_ && !(vl > tl) && row_missed(i, rlb[i] - act[i]);
+        const bool ru = rule_ && !(vu > tu) && row_missed(i, act[i] - rub[i]);
+        res.ruled += rl + ru;
+        if ((vl > tl || rl) && vl > best) best = vl, pend_idx = i, pend_col = false, pend_s = 1.0;
+        if ((vu > tu || ru) && vu > best) best = vu, pend_idx = i, pend_col = false, pend_s = -1.0;
+      }
+      if (best <= 0.0 && check_) {
+        // The rows of the working set are held by the linear algebra alone: a point that misses one is not optimal
+        // (5-829 of T-0779: off by 2.9, its objective below the parent's), and neither is one with a multiplier of the
+        // wrong sign (a better solution of the KKT system, refined or from a new factorization, can have other signs
+        // than the one the steps were taken with). One new factorization, with the signs repaired as at the start,
+        // else the barrier. A row dependent on the others leaves the working set: if it contradicts them it is then
+        // the violated one, and the box is proven infeasible below (the barrier cannot tell: no interior).
+        const bool held = rows_held(1.0);
+        if (!held || find_wrong()) {
+          if (refactored || !factor(true)) {
+            res.reason = held ? "multipliers of the wrong sign" : "working set rows not held";
+            res.flops = flops;
+            return res;
+          }
+          refactored = true;
+          ++res.refactored;
+          eqp();
+          if (!repair_signs()) {
+            res.flops = flops;
+            return res;
+          }
+          continue;
+        }
       }
       if (best <= 0.0) {
         // Optimal for the regularized QP. Safe bound of the true one; one more round around the
@@ -694,18 +1062,24 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
         res.y = y;
         std::vector<double> qx;
         q_times(x, qx);
-        res.safe = qp_safe_bound(p_, qx, x, y, lb, ub);
+        res.safe = qp_safe_bound(p_, qx, x, y, lb, ub, check_, shift_);
         double obj = p_.offset;
         for (Index j = 0; j < n; ++j) obj += x[j] * (p_.cost[j] + 0.5 * qx[j]);
         res.objective = obj;
         flops += 2LL * n * n;
-        const double loss = obj - res.safe.bound;
+        double loss = obj - res.safe.bound;
+        // After a recentring round most of the loss is gone; what is left can be the error of obj (1e-6 where x_j = 1e5).
+        if (check_ && prox_rounds > 0 && !(loss <= 1e-9 * (1.0 + std::abs(obj)))) {
+          res.objective = obj = qp_objective_dd(p_, x, shift_);
+          loss = obj - res.safe.bound;
+        }
         if (prox_rounds < 2 && !(loss <= 1e-9 * (1.0 + std::abs(obj)))) {
           ++prox_rounds;
           center = x;
           eqp();
           continue;
         }
+        if (check_) sharpen();
         break;
       }
       pend = true;
@@ -759,20 +1133,31 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
       // direction, the pending row with 1) against the bounds.
       std::vector<double> yr = drow;
       if (!pend_col) yr[pend_idx] += pend_s;
-      double Y = 0.0, U = 0.0, mag = 0.0;
+      double Y = 0.0, U = 0.0, mag = 0.0, err = 0.0;
       bool ok = true;
       for (Index i = 0; i < m && ok; ++i) {
         if (yr[i] > 0.0) ok = is_finite(rlb[i]), Y += yr[i] * rlb[i], mag += std::abs(yr[i] * rlb[i]);
         else if (yr[i] < 0.0) ok = is_finite(rub[i]), Y += yr[i] * rub[i], mag += std::abs(yr[i] * rub[i]);
       }
       for (Index j = 0; j < n && ok; ++j) {
-        double v = 0.0;
+        double v = 0.0, vs = 0.0;
         for (Index k = A.begin(j); k < A.end(j); ++k) v += A.value[k] * yr[A.index[k]];
+        if (check_) {
+          // The rounding of v, over the column's box; a column without one of its bounds needs a certain sign (or v
+          // exactly 0). (Its own loop: the sum above stays the fused multiply-add that it is without the switch.)
+          for (Index k = A.begin(j); k < A.end(j); ++k) vs += std::abs(A.value[k] * yr[A.index[k]]);
+          const double e = kUlp * (A.end(j) - A.begin(j) + 2) * vs;
+          if (is_finite(lb[j]) && is_finite(ub[j])) err += e * std::max(std::abs(lb[j]), std::abs(ub[j]));
+          else if (v == 0.0) continue;
+          else if (std::abs(v) <= e) ok = false;
+          else err += e * std::abs(v > 0.0 ? ub[j] : lb[j]);  // infinite: refused below
+          if (!ok) break;
+        }
         if (v > 0.0) ok = is_finite(ub[j]), U += v * ub[j], mag += std::abs(v * ub[j]);
         else if (v < 0.0) ok = is_finite(lb[j]), U += v * lb[j], mag += std::abs(v * lb[j]);
       }
       res.flops = flops;
-      if (ok && Y - U > 1e-9 * std::max(1.0, mag)) {
+      if (ok && Y - U > 1e-9 * std::max(1.0, mag) + err) {
         res.status = St::Infeasible;
         return res;
       }

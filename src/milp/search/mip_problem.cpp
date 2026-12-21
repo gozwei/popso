@@ -4,11 +4,37 @@
 #include <cmath>
 #include <limits>
 
+#include "milp/core/exact_sum.hpp"
 #include "milp/lp/exact_dot.hpp"
 
 namespace milp {
 
+namespace {
+
+// The quadratic part of an exact epigraph row at x (QuadRow::exact), times `sign`, added to s. Products with a zero are
+// left out, here and in linearize_exact: they change no bit of an ExactSum, whose two parts start at +0 and never
+// become -0, and most of them are such (QPLIB_4270: 35 nonzeros in a solution of 1600 columns).
+void add_quad(const QuadRow& q, const double* x, double sign, ExactSum& s) {
+  for (size_t k = 0; k < q.qc.size(); ++k) {
+    const double xi = x[q.qi[k]], xj = x[q.qj[k]];
+    if (xi != 0.0 && xj != 0.0) s.add_product(sign * q.qc[k], xi, xj);
+  }
+}
+
+ExactSum quad_sum(const QuadRow& q, const double* x) {
+  ExactSum s(0.0);
+  add_quad(q, x, 1.0, s);
+  return s;
+}
+
+}  // namespace
+
 double QuadRow::activity(const double* x) const {
+  if (exact) {
+    ExactSum e = quad_sum(*this, x);
+    for (size_t k = 0; k < idx.size(); ++k) e.add_product(val[k], x[idx[k]]);
+    return e.value();
+  }
   double s = 0.0;
   for (size_t k = 0; k < idx.size(); ++k) s += val[k] * x[idx[k]];
   for (size_t k = 0; k < qc.size(); ++k) s += qc[k] * x[qi[k]] * x[qj[k]];
@@ -69,8 +95,43 @@ void QuadRow::gradient(const double* x, std::vector<double>& grad, std::vector<s
   grad_collect(grad, out);
 }
 
+namespace {
+
+// The tangent of an exact epigraph row, g z - eta <= g x - f(x) with f(x) = 1/2 x' Q x and g its gradient: every sum
+// without rounding error, and the side rounded up, so that the cut never passes above f at x. (Plain sums: g x and f(x)
+// are 1e18 at |x| = 1e9, and their difference can be off by hundreds either way. The gradient's sums cancel too, and
+// its error counts times the distance from x.)
+bool linearize_exact(const QuadRow& q, const double* x, std::vector<std::pair<Index, double>>& coef, double& rhs) {
+  coef.clear();
+  // One sum per column, its terms in the monomials' order. (T-0819: they were sorted by column, stably, so each sum ran
+  // in this order too and has the same bits; on QPLIB_4270's 80600 monomials the sort took 60% of the run.)
+  Index n = 0;
+  for (size_t k = 0; k < q.qc.size(); ++k) n = std::max({n, q.qi[k] + 1, q.qj[k] + 1});
+  std::vector<ExactSum> d(static_cast<size_t>(n), ExactSum(0.0));
+  for (size_t k = 0; k < q.qc.size(); ++k) {
+    const double xi = x[q.qi[k]], xj = x[q.qj[k]];
+    if (xj != 0.0) d[q.qi[k]].add_product(q.qc[k], xj);
+    if (xi != 0.0) d[q.qj[k]].add_product(q.qc[k], xi);
+  }
+  ExactSum side(0.0);
+  for (Index j = 0; j < n; ++j) {
+    const double v = d[j].value();
+    if (v == 0.0) continue;
+    coef.emplace_back(j, v);
+    side.add_product(v, x[j]);
+  }
+  add_quad(q, x, -1.0, side);
+  coef.emplace_back(q.epigraph, -1.0);
+  rhs = side.value();
+  if (side.value_error() > 0.0) rhs = std::nextafter(rhs, kInf);
+  return std::isfinite(rhs) && std::all_of(coef.begin(), coef.end(), [](const auto& e) { return std::isfinite(e.second); });
+}
+
+}  // namespace
+
 bool QuadRow::linearize(const double* x, std::vector<double>& grad, std::vector<std::pair<Index, double>>& coef,
                         double& rhs) const {
+  if (exact) return linearize_exact(*this, x, coef, rhs);
   double gval = 0.0;  // the convex function's value at x, with the cut grad (z - x) <= -gval
   if (cone) {
     coef.clear();
@@ -139,7 +200,25 @@ bool MipProblem::from_model(const Model& m, MipProblem* out) {
   return ok;
 }
 
+const QuadRow* MipProblem::exact_epigraph() const {
+  for (const QuadRow& q : quad_rows)
+    if (q.exact) return &q;
+  return nullptr;
+}
+
+bool MipProblem::set_epigraph(std::vector<double>& x) const {
+  const QuadRow* q = exact_epigraph();
+  if (!q) return false;
+  x[static_cast<size_t>(q->epigraph)] = quad_sum(*q, x.data()).value();
+  return true;
+}
+
 double MipProblem::objective(const std::vector<double>& x) const {
+  if (!quad_rows.empty() && exact_epigraph()) {
+    ExactSum s(offset);
+    for (Index j = 0; j < num_cols(); ++j) s.add_product(cost[j], x[j]);
+    return s.value();
+  }
   double v = offset;
   for (Index j = 0; j < num_cols(); ++j) v += cost[j] * x[j];
   for (Index j = 0; j < Q.num_major; ++j)

@@ -613,9 +613,11 @@ TEST(unbounded_random_near_rays) {
               milp_test::fuzz_endings().c_str());
   std::printf("  nearray: bounded: %d UNBOUNDED, %d NUMERIC; unbounded: %d UNBOUNDED, %d NUMERIC\n", near_unbounded,
               near_numeric, ray_unbounded, ray_numeric);
-  std::printf("  nearray claims: %lld, %lld proven, %lld refined, %lld refused, %lld solved again, %lld given up\n",
+  std::printf("  nearray claims: %lld, %lld proven, %lld refined, %lld single column, %lld refused, %lld solved again, "
+              "%lld given up\n",
               c1.ray_verify_claims - c0.ray_verify_claims, c1.ray_verify_proven - c0.ray_verify_proven,
-              c1.ray_verify_refined - c0.ray_verify_refined, c1.ray_verify_refused - c0.ray_verify_refused,
+              c1.ray_verify_refined - c0.ray_verify_refined, c1.ray_verify_column - c0.ray_verify_column,
+              c1.ray_verify_refused - c0.ray_verify_refused,
               c1.ray_verify_retries - c0.ray_verify_retries, c1.ray_verify_final - c0.ray_verify_final);
   if (only < 0) CHECK(cases > iters / 2);
 }

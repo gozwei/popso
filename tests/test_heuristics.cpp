@@ -562,6 +562,93 @@ TEST(lmip_deterministic) {
   }
 }
 
+namespace {
+
+// max y (+ 3 w with extra), y <= M x, y <= M (1 - x), x binary, M = 2^e: y = 0 in every solution, but at x = 1 the
+// plain sum y + M rounds to M for y up to half an ulp of M. extra: w integer in [0, 4], w + v <= 4, v >= 0.
+MipProblem rounding_gadget(int e, bool extra) {
+  const double M = std::ldexp(1.0, e);
+  ModelBuilder b;
+  const Index y = b.add_col("y", -1.0, 0.0, kInf), x = b.add_col("x", 0.0, 0.0, 1.0, VarType::Binary);
+  const Index r0 = b.add_row("a", -kInf, 0.0), r1 = b.add_row("b", -kInf, M);
+  b.add_coef(r0, y, 1.0), b.add_coef(r0, x, -M), b.add_coef(r1, y, 1.0), b.add_coef(r1, x, M);
+  if (extra) {
+    const Index w = b.add_col("w", -3.0, 0.0, 4.0, VarType::Integer), v = b.add_col("v", 1.0, 0.0, kInf);
+    const Index r2 = b.add_row("c", -kInf, 4.0);
+    b.add_coef(r2, w, 1.0), b.add_coef(r2, v, 1.0);
+  }
+  return make_problem(b.build());
+}
+
+}  // namespace
+
+// MILP_LMIP_EXACT (T-0760): no point is reported that only the rounding of a row's plain sum makes feasible, and the
+// search goes on after the refusal. Control: with the switch off such points are reported.
+TEST(lmip_exact_refuses_points_feasible_by_rounding) {
+  for (const bool extra : {false, true}) {
+    // (At the objective -12 a better point is 1.2e-4 below: more than half an ulp of M up to 2^39.)
+    for (int e = extra ? 44 : 36; e <= 52; e += 4) {
+      const MipProblem p = rounding_gadget(e, extra);
+      const double opt = extra ? -12.0 : 0.0;
+      int missed[2] = {0, 0};
+      for (int on = 0; on < 2; ++on) {
+        const ScopedEnv env("MILP_LMIP_EXACT", on ? "1" : "0");
+        for (unsigned seed = 0; seed < 5; ++seed) {
+          LocalMipLimits lim;
+          lim.effort = 2000000;
+          lim.seed = seed;
+          LocalMipStats st;
+          double best = kInf;
+          const LocalMipExactCounts c0 = lmip_exact_counts();
+          CHECK(local_mip(p, lim, [&](const std::vector<double>& x, double obj) {
+            CHECK(p.max_violation(x) <= 1e-6);
+            missed[on] += p.max_violation_exact(x, 0.0) > 1e-6;
+            best = obj;
+          }, &st));
+          const LocalMipExactCounts c = lmip_exact_counts();
+          CHECK(c.refused - c0.refused == st.refused);
+          CHECK(c.runs - c0.runs == (st.refused > 0 ? 1 : 0));
+          if (on) {
+            CHECK(st.refused > 0);
+            // The optimum, up to the 1e-6 of each of the two rows with M.
+            if (!CHECK(std::abs(best - opt) <= 2.1e-6)) std::printf("  e %d seed %u: %.17g\n", e, seed, best);
+          } else {
+            CHECK(st.refused == 0);
+          }
+        }
+      }
+      CHECK(missed[0] > 0);
+      CHECK(missed[1] == 0);
+    }
+  }
+}
+
+// A run that refuses nothing is the same run with the switch on: the same points, steps and effort.
+TEST(lmip_exact_same_run_without_a_refusal) {
+  int points = 0;
+  for (unsigned seed = 1; seed <= 40; ++seed) {
+    const MipProblem p = seed % 2 ? set_cover(seed, 60, 40) : mixed(seed);
+    std::vector<double> out[2];
+    for (int on = 0; on < 2; ++on) {
+      const ScopedEnv env("MILP_LMIP_EXACT", on ? "1" : "0");
+      LocalMipLimits lim;
+      lim.effort = 1000000;
+      lim.seed = seed;
+      LocalMipStats st;
+      local_mip(p, lim, [&](const std::vector<double>& x, double obj) {
+        out[on].push_back(obj);
+        out[on].insert(out[on].end(), x.begin(), x.end());
+        points += on;
+      }, &st);
+      out[on].push_back(static_cast<double>(st.steps));
+      out[on].push_back(static_cast<double>(st.effort));
+      CHECK(st.refused == 0);
+    }
+    CHECK(out[0] == out[1]);
+  }
+  CHECK(points > 40);
+}
+
 TEST(lmip_infeasible_terminates) {
   // x fixed at 0 makes x + y >= 2 unsatisfiable: the search must stop on its effort budget.
   ModelBuilder b;
@@ -925,6 +1012,10 @@ const PresolveSwitch kPresolveSwitches[] = {
     {"MILP_GROUP_TOL", "0", [](const PresolveOptions& o) { return !o.group_tol; }, "carried"},
     {"MILP_SIDE_EXACT", "1", [](const PresolveOptions& o) { return o.side_exact; }, "carried"},
     {"MILP_FIX_SIDE_EXACT", "0", [](const PresolveOptions& o) { return !o.fix_side_exact; }, "carried"},
+    {"MILP_FIXED_SIDE_EXACT", "1", [](const PresolveOptions& o) { return o.fixed_side_exact == 1; }, "carried"},
+    {"MILP_FIXED_SIDE_EXACT", "2", [](const PresolveOptions& o) { return o.fixed_side_exact == 2; }, "carried"},
+    {"MILP_FIXED_VALUE_ERR", "1", [](const PresolveOptions& o) { return o.fixed_value_err; }, "carried"},
+    {"MILP_COEF_ERR_RANGE", "1", [](const PresolveOptions& o) { return o.coef_err_range; }, "carried"},
     {"MILP_PROP_SIDE_CARRY", "1", [](const PresolveOptions& o) { return o.prop_side_carry; }, "carried"},
     {"MILP_SIDE_RECORD", "0", [](const PresolveOptions& o) { return o.side_record == 0; }, "carried"},
     {"MILP_SIDE_NEAREST", "0", [](const PresolveOptions& o) { return !o.side_nearest; }, "carried"},
@@ -936,6 +1027,8 @@ const PresolveSwitch kPresolveSwitches[] = {
     {"MILP_FORCING_LOCKS", "2", [](const PresolveOptions& o) { return o.forcing_locks == 2; }, "carried"},
     {"MILP_FORCING_EXACT", "1", [](const PresolveOptions& o) { return o.forcing_exact; }, "carried"},
     {"MILP_ROW_INFEAS_ABS", "1", [](const PresolveOptions& o) { return o.row_infeas_abs; }, "carried"},
+    {"MILP_SUBST_EXACT", "1", [](const PresolveOptions& o) { return o.subst_exact; }, "carried"},
+    {"MILP_IMPLIED_MARGIN", "1", [](const PresolveOptions& o) { return o.implied_margin; }, "carried"},
     {"MILP_PRESOLVE_ON", "subst_bounded,probing_cliques",
      [](const PresolveOptions& o) { return o.substitution_bounded && o.probing_cliques; }, "carried"},
     {"MILP_PRESOLVE_OFF", "cost_cancel,forcing_price,subst_keep,implint_frac",

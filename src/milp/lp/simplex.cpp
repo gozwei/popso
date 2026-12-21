@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -192,6 +193,8 @@ std::atomic<long long> g_farkas_tol_model_within{0};
 std::atomic<int> g_farkas_tol_model_override{-1};  // DualSimplex::set_farkas_tol_model
 // MILP_FARKAS_FREE_TOL (T-0555): rays refused that the old rules prove, the solves with one, those closed all the same
 std::atomic<long long> g_free_tol_rays{0}, g_free_tol_within{0}, g_free_tol_solves{0}, g_free_tol_closed{0};
+// ... and every use of its rules: LP spans that took a widened implied side, ray columns certain by the rule alone
+std::atomic<long long> g_free_tol_sides{0}, g_free_tol_certain{0};
 std::atomic<int> g_free_tol_override{-1};  // DualSimplex::set_farkas_free_tol
 std::atomic<long long> g_unbounded_checked{0}, g_unbounded_failed{0}, g_unbounded_held{0}, g_unbounded_held_pivots{0};
 // MILP_LP_OPEN_RAY (T-0588): CheckCounts::open_ray_*.
@@ -199,10 +202,13 @@ std::atomic<long long> g_open_ray_solves{0}, g_open_ray_candidates{0}, g_open_ra
     g_open_ray_margin{0}, g_open_ray_refused{0}, g_open_ray_nodes{0};
 std::atomic<int> g_open_ray_override{-1};  // DualSimplex::set_open_ray
 // MILP_LP_RAY_VERIFY (T-0681): CheckCounts::ray_verify_*.
-std::atomic<long long> g_ray_verify_claims{0}, g_ray_verify_proven{0}, g_ray_verify_refined{0}, g_ray_verify_refused{0},
-    g_ray_verify_point{0}, g_ray_verify_retries{0}, g_ray_verify_optimal{0}, g_ray_verify_infeasible{0},
+std::atomic<long long> g_ray_verify_claims{0}, g_ray_verify_proven{0}, g_ray_verify_refined{0}, g_ray_verify_column{0},
+    g_ray_verify_refused{0}, g_ray_verify_point{0}, g_ray_verify_retries{0}, g_ray_verify_optimal{0}, g_ray_verify_infeasible{0},
     g_ray_verify_unbounded{0}, g_ray_verify_numeric{0}, g_ray_verify_final{0};
 std::atomic<int> g_ray_verify_override{-1};  // DualSimplex::set_ray_verify
+// MILP_LP_COL_SCALE (T-0696): CheckCounts::col_scale_*.
+std::atomic<long long> g_col_scale_lps{0}, g_col_scale_cols{0}, g_col_scale_int_cols{0}, g_col_scale_solves{0};
+std::atomic<int> g_col_scale_override{-1};  // DualSimplex::set_col_scale
 constexpr char kUnverifiedRay[] = "unverified unbounded ray";
 std::atomic<long long> g_unscaled_solves{0}, g_unscaled_iterations{0};
 // The primal clean-ups after the perturbation's removal: their number, their pivots, those whose longest run of
@@ -256,6 +262,13 @@ std::atomic<int> g_tiny_override{-1};
 std::atomic<long long> g_floor_measures{0}, g_floor_cols{0}, g_floor_steps{0}, g_floor_charges{0}, g_floor_repairs{0};
 std::atomic<long long> g_floor_repaired{0}, g_floor_skipped{0};
 std::atomic<int> g_floor_override{-1};
+// MILP_LP_RATIO_DEGEN (CheckCounts::degen_*) and its test override (-1: the environment).
+std::atomic<long long> g_degen_cols{0}, g_degen_fired{0}, g_degen_repaired{0}, g_degen_iterations{0};
+std::atomic<long long> g_degen_refused{0}, g_degen_rays{0};
+std::atomic<int> g_degen_override{-1};
+// MILP_LP_STEP_FTRAN_SCALE (CheckCounts::step_*) and its test override (-1: the environment).
+std::atomic<long long> g_step_cols{0}, g_step_found{0}, g_step_changed{0};
+std::atomic<int> g_step_override{-1};
 // MILP_FARKAS_STRICT (CheckCounts::strict_*) and its test override (-1: the environment).
 std::atomic<long long> g_strict_rays{0}, g_strict_pivots{0}, g_strict_solves{0}, g_strict_proofs{0}, g_strict_points{0};
 std::atomic<long long> g_strict_unproven{0}, g_strict_nodes{0}, g_strict_roots{0};
@@ -480,6 +493,12 @@ void DualSimplex::load(const SparseMatrix& A, const std::vector<double>& cost, c
   wide_.clear();
   carry_lazy_ = carry_wide_ = carry_stop_ = false;
   unscaled_ = false;
+  cscale_.clear();
+  at_view_ = a_view_ = SparseMatrix();
+  const int col_scale_by = col_scale_mode();
+  cscale_due_ = col_scale_by != 0;  // at the first solve: the integer columns are told after load()
+  cscale_ints_ = col_scale_by == 2;
+  cscale_dropped_ = false;
   // Geometric row scaling by powers of two (exact; makes badly scaled rows tractable). The rows are kept scaled
   // only: an unscaled entry is the scaled one times 1 / rscale_ (row_unscale), exactly.
   At_ = A.transpose();
@@ -552,8 +571,114 @@ void DualSimplex::compute_row_scale(Index i, const Index* idx, const double* val
   rscale_[i] = mx > 0.0 ? std::ldexp(1.0, -static_cast<int>(std::lround(std::log2(std::sqrt(mx * mn))))) : 1.0;
 }
 
+void DualSimplex::scale_columns() {
+  cscale_due_ = false;
+  if (unscaled_) return;
+  constexpr int kMaxExp = 200;  // what a scaled cost (c_j s_j) may gain without coming near the overflow
+  constexpr double kNormal = std::numeric_limits<double>::min();
+  // The size of an entry is judged against its row's largest one, not by itself: the row's scale is a geometric mean and
+  // splits a wide row's range between its large and its small entries (T-0694's #16984: [2^8, 2^-15.7] is [2^12, 2^-12]
+  // scaled). The scale brings the column's largest row-scaled entry to about 1 and not further, to its row's largest one:
+  // the dual tolerance holds for d_j s_j, so each factor of two in s_j lets smaller reduced costs of the model in, down to
+  // rounding (#154 with the relative floor: d = -2.1e-14 entered with s_j = 2^23, not with 2^12, and the optimum was lost).
+  //
+  // Judged on the model's own columns, not on x'_j: after add_rows and remove_rows some columns may be scaled already, and
+  // a scaled column does not look tiny. Only what differs from the scales in force is moved, so that remove_rows keeps the
+  // factor and the weights where the choice is the old one.
+  const SparseMatrix &R = scaled_row_matrix(), &C = scaled_col_matrix();
+  std::vector<double> row_max(m_, 0.0);
+  for (Index i = 0; i < m_; ++i) {
+    for (Index p = R.begin(i); p < R.end(i); ++p) row_max[i] = std::max(row_max[i], std::abs(R.value[p]));
+  }
+  std::vector<double> s;
+  for (Index j = 0; j < n_; ++j) {
+    if (!cscale_ints_ && int_col(j)) continue;
+    double mx = 0.0;
+    bool tiny = true;
+    for (Index p = C.begin(j); p < C.end(j) && tiny; ++p) {
+      const double a = std::abs(C.value[p]);
+      if (a == 0.0) continue;
+      tiny = a < kColTiny * row_max[C.index[p]] && a >= kNormal;
+      mx = std::max(mx, a);
+    }
+    if (!tiny || mx == 0.0) continue;
+    const double sj = std::ldexp(1.0, std::min(kMaxExp, -static_cast<int>(std::lround(std::log2(mx)))));
+    if (sj <= 1.0) continue;
+    // Exact, or the column stays: a bound over s_j below the normal range loses bits.
+    const auto lost = [&](double v) { return v != 0.0 && std::abs(v / sj) < kNormal; };
+    if (lost(col_lower(j)) || lost(col_upper(j)) || !is_finite(std::abs(cost_[j] / col_scale(j)) * sj)) continue;
+    if (s.empty()) s.assign(n_, 1.0);
+    s[j] = sj;
+  }
+  if (s.empty()) {
+    unscale_columns();
+    return;
+  }
+  std::vector<double> f(n_);  // from the scales in force (none after load()) to s
+  long long count = 0, ints = 0;
+  bool moved = false;
+  for (Index j = 0; j < n_; ++j) {
+    f[j] = s[j] / col_scale(j);
+    moved = moved || f[j] != 1.0;
+    if (s[j] != 1.0 && col_scale(j) == 1.0) ++count, ints += int_col(j);
+  }
+  if (!moved) return;
+  move_columns(f);
+  cscale_ = std::move(s);
+  make_col_views();
+  if (count == 0) return;
+  g_col_scale_lps.fetch_add(1, std::memory_order_relaxed);
+  g_col_scale_cols.fetch_add(count, std::memory_order_relaxed);
+  g_col_scale_int_cols.fetch_add(ints, std::memory_order_relaxed);
+}
+
+void DualSimplex::unscale_columns() {
+  if (cscale_.empty()) return;
+  std::vector<double> f(n_);
+  for (Index j = 0; j < n_; ++j) f[j] = 1.0 / cscale_[j];
+  move_columns(f);
+  cscale_.clear();
+  at_view_ = a_view_ = SparseMatrix();
+}
+
+void DualSimplex::move_columns(const std::vector<double>& f) {
+  for (Index j = 0; j < n_; ++j) {
+    const double s = f[j];
+    if (s == 1.0) continue;
+    for (Index p = A_.begin(j); p < A_.end(j); ++p) A_.value[p] *= s;
+    cost_[j] *= s, wcost_[j] *= s, d_[j] *= s;
+    lb_[j] /= s, ub_[j] /= s, wlb_[j] /= s, wub_[j] /= s, x_[j] /= s;
+    ftol_[j] /= s;  // the model's tolerance on x_j
+    // The cost scale of the perturbation (pert_scale_) stays the model's: with a scaled cost of 2^60 in it every other
+    // column's perturbation would be large.
+    if (!pert_col_.empty()) pert_col_[j] = pert_col(j);
+  }
+  for (Index p = 0; p < At_.nnz(); ++p) At_.value[p] *= f[At_.index[p]];
+  prop_ok_ = cp_ok_ = false;
+  rr_col_.clear();
+  noise_.clear();
+  floor_rejected_.clear();
+  range_reject_sig_ = 0;
+  implied_q_ = -1;
+  unb_held_.clear();
+  set_basis(get_basis());  // the factor, the values and the steepest-edge weights go with the scales
+  add_work(2 * static_cast<long long>(A_.nnz()) + n_ + m_);
+}
+
+void DualSimplex::make_col_views() {
+  at_view_ = At_;
+  a_view_ = A_;
+  for (Index p = 0; p < at_view_.nnz(); ++p) at_view_.value[p] /= cscale_[at_view_.index[p]];
+  for (Index j = 0; j < n_; ++j) {
+    for (Index p = a_view_.begin(j); p < a_view_.end(j); ++p) a_view_.value[p] /= cscale_[j];
+  }
+}
+
 const double* DualSimplex::x() const {
   xout_.assign(x_.begin(), x_.end());
+  if (!cscale_.empty()) [[unlikely]] {
+    for (Index j = 0; j < n_; ++j) xout_[j] *= cscale_[j];
+  }
   for (Index i = 0; i < m_; ++i) xout_[n_ + i] /= rscale_[i];
   return xout_.data();
 }
@@ -636,6 +761,7 @@ void DualSimplex::save_state(State& s) const {
   s.dse = dse_;
   s.dse_ok = dse_ok_ && dse_exact_ == 0 && dse_new_.empty();
   s.unscaled = unscaled_;
+  s.col_scale = cscale_;
   s.has_factor = has_factor_ && lu_.dim() == m_;  // rows added since (MILP_LU_BORDER) are not in the factor yet
   if (s.has_factor) s.lu = lu_;
   s.has_values = values_ok_ && moves_.empty();
@@ -646,9 +772,9 @@ void DualSimplex::save_state(State& s) const {
 }
 
 void DualSimplex::restore_state(const State& s) {
-  if (s.unscaled != unscaled_) [[unlikely]] {
-    // Saved under other row scales (MILP_LP_RAY_VERIFY's retry came in between): the factor, the values and the weights
-    // are not this matrix's. The basis is.
+  if (s.unscaled != unscaled_ || s.col_scale != cscale_) [[unlikely]] {
+    // Saved under other row scales (MILP_LP_RAY_VERIFY's retry came in between) or other column scales
+    // (MILP_LP_COL_SCALE): the factor, the values and the weights are not this matrix's. The basis is.
     set_basis(Basis{s.status});
     return;
   }
@@ -711,6 +837,8 @@ Basis DualSimplex::get_basis() const { return Basis{status_}; }
 void DualSimplex::set_col_bounds(Index j, double lb, double ub) {
   prop_ok_ = cp_ok_ = false;
   rr_col_.clear();
+  if (!cscale_.empty()) [[unlikely]]
+    lb /= cscale_[j], ub /= cscale_[j];
   lb_[j] = wlb_[j] = lb;
   ub_[j] = wub_[j] = ub;
   const double old = x_[j];
@@ -1262,8 +1390,14 @@ void DualSimplex::primal_infeasibility(double ptol, Index& count, double& worst,
   }
 }
 
-bool DualSimplex::primal_residuals_small() {
+bool DualSimplex::primal_residuals_small(double ptol) {
   // [A I] x = 0 row by row, relative to the magnitude of the terms.
+  //
+  // MILP_LP_COL_SCALE, on an LP with a scaled column: also at most a tenth of the row's tolerance (or the rounding of its
+  // terms). The value of such a column is small (x_j / s_j: 1e-11 for a bound of -896) and so is its term in every row:
+  // an entering column is cut off at 1e-14, and a term lost that way passes the relative test though it is 3e-5 in the
+  // model's row (the ratio family's #2358 and #3542, without presolve).
+  const bool scaled = !cscale_.empty();
   std::vector<double>& r = tau_.dense;
   std::vector<double>& scale = flipcol_.dense;
   tau_.clear();
@@ -1281,6 +1415,8 @@ bool DualSimplex::primal_residuals_small() {
   for (Index i = 0; i < m_ && ok; ++i) {
     const double sv = x_[n_ + i];
     ok = std::abs(r[i] + sv) <= 1e-9 * (1.0 + scale[i] + std::abs(sv));
+    if (scaled) [[unlikely]]
+      ok = ok && std::abs(r[i] + sv) <= std::max(0.1 * ptol * ftol_[n_ + i], 0x1p-50 * (scale[i] + std::abs(sv)));
   }
   std::fill(r.begin(), r.end(), 0.0);
   std::fill(scale.begin(), scale.end(), 0.0);
@@ -1493,6 +1629,17 @@ void DualSimplex::perturb_rows(double b, bool add) {
   }
 }
 
+double DualSimplex::pert_col(Index j) const {
+  double mx = 0.0, mn = kInf;
+  for (Index p = A_.begin(j); p < A_.end(j); ++p) {
+    const double a = std::abs(A_.value[p]);
+    if (a == 0.0) continue;
+    mx = std::max(mx, a);
+    mn = std::min(mn, a);
+  }
+  return mx > 0.0 ? std::clamp(kPerturbColscale == 3.0 ? std::sqrt(mn * mx) : mx, 1.0 / 16.0, 64.0) : 1.0;
+}
+
 void DualSimplex::compute_pert_scale() {
   // MILP_LP_PERTURB_COLSCALE: the "1 +" of the magnitude becomes the column's largest entry (row-scaled
   // matrix, clamped to [1/16, 64]), i.e. HiGHS's perturbation of its column-scaled LP mapped back
@@ -1501,17 +1648,8 @@ void DualSimplex::compute_pert_scale() {
   // entries instead of the largest.
   pert_col_.clear();
   if (kPerturbColscale > 0.0) {
-    pert_col_.assign(n_, 1.0);
-    for (Index j = 0; j < n_; ++j) {
-      double mx = 0.0, mn = kInf;
-      for (Index p = A_.begin(j); p < A_.end(j); ++p) {
-        const double a = std::abs(A_.value[p]);
-        if (a == 0.0) continue;
-        mx = std::max(mx, a);
-        mn = std::min(mn, a);
-      }
-      if (mx > 0.0) pert_col_[j] = std::clamp(kPerturbColscale == 3.0 ? std::sqrt(mn * mx) : mx, 1.0 / 16.0, 64.0);
-    }
+    pert_col_.resize(n_);
+    for (Index j = 0; j < n_; ++j) pert_col_[j] = pert_col(j);
   }
   double bigc = 0.0;
   for (Index j = 0; j < n_; ++j)
@@ -1958,9 +2096,16 @@ LpStatus DualSimplex::solve(const LpOptions& opt) {
   tiny_left_ = farkas_check_enabled() && farkas_strict_enabled() ? kTinyTries : 0;
   free_ptol_ = opt.tol.primal_feas;  // MILP_FARKAS_FREE_TOL: the rows' sides widened by it (side_widen)
   free_refused_ = false;
+  free_side_taken_ = false;  // MILP_FARKAS_FREE_TOL (statistics): the solve's span counts anew
   capped_ = false;
+  if (cscale_due_) [[unlikely]]
+    scale_columns();
   if (lptrace::on()) [[unlikely]]
     trace_solve_begin(opt);
+  if (!cscale_.empty()) [[unlikely]] {
+    g_col_scale_solves.fetch_add(1, std::memory_order_relaxed);
+    if (lptrace::on()) lptrace::line("mark cs");
+  }
   LpStatus st = run_checked(opt);
   if (ray_verify_enabled() && unbounded_claim(st)) [[unlikely]]
     st = ray_verify(opt, st);
@@ -2005,7 +2150,7 @@ LpStatus DualSimplex::run_checked(const LpOptions& opt) {
   if (st != LpStatus::Infeasible) has_farkas_ = false;
   if ((st == LpStatus::Optimal || (st == LpStatus::NumericalError && std::string_view(fail_reason_) == kUnverifiedProof)) &&
       range_repair_enabled())
-    st = range_repair(opt, st);
+    st = range_repair(opt, st, ratio_degen_mode());
   if (st == LpStatus::Optimal && open_ray_enabled()) [[unlikely]]
     st = open_ray_check(opt, st);
   return st;
@@ -2049,12 +2194,24 @@ void DualSimplex::set_open_ray(int mode) { g_open_ray_override.store(mode, std::
 void DualSimplex::count_open_ray_node() { g_open_ray_nodes.fetch_add(1, std::memory_order_relaxed); }
 
 bool DualSimplex::ray_verify_enabled() {
-  static const bool env = lp_knob("MILP_LP_RAY_VERIFY", 0.0) != 0.0;  // off by default (T-0681); 1: on
+  static const bool env = lp_knob("MILP_LP_RAY_VERIFY", 1.0) != 0.0;  // on by default since T-0736 (T-0681); 0: off
   const int o = g_ray_verify_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o != 0;
 }
 
 void DualSimplex::set_ray_verify(int mode) { g_ray_verify_override.store(mode, std::memory_order_relaxed); }
+
+int DualSimplex::col_scale_mode() {
+  // 0 by default (off, T-0696); 2: integer columns too (T-0766); any other value but 0 is 1, as before.
+  static const int env = [] {
+    const double v = lp_knob("MILP_LP_COL_SCALE", 0.0);
+    return v == 0.0 ? 0 : v == 2.0 ? 2 : 1;
+  }();
+  const int o = g_col_scale_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o == 0 ? 0 : o == 2 ? 2 : 1;
+}
+
+void DualSimplex::set_col_scale(int mode) { g_col_scale_override.store(mode, std::memory_order_relaxed); }
 
 int DualSimplex::farkas_tol_verify_exact_mode() {
   // 0 by default (off, T-0575); 2: also the leaves' band LP; any other value but 0 is 1.
@@ -2086,7 +2243,7 @@ bool DualSimplex::farkas_tol_model_enabled() { return farkas_tol_model_mode() !=
 void DualSimplex::set_farkas_tol_model(int mode) { g_farkas_tol_model_override.store(mode, std::memory_order_relaxed); }
 
 bool DualSimplex::farkas_free_tol_enabled() {
-  static const bool env = lp_knob("MILP_FARKAS_FREE_TOL", 0.0) != 0.0;  // off by default (T-0555); 1: on
+  static const bool env = lp_knob("MILP_FARKAS_FREE_TOL", 0.0) != 0.0;  // off by default (T-0555, T-0701); 1: on
   const int o = g_free_tol_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o != 0;
 }
@@ -2201,6 +2358,8 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.free_tol_within = g_free_tol_within.load(std::memory_order_relaxed);
   c.free_tol_solves = g_free_tol_solves.load(std::memory_order_relaxed);
   c.free_tol_closed = g_free_tol_closed.load(std::memory_order_relaxed);
+  c.free_tol_sides = g_free_tol_sides.load(std::memory_order_relaxed);
+  c.free_tol_certain = g_free_tol_certain.load(std::memory_order_relaxed);
   c.unbounded_checked = g_unbounded_checked.load(std::memory_order_relaxed);
   c.unbounded_failed = g_unbounded_failed.load(std::memory_order_relaxed);
   c.unbounded_held = g_unbounded_held.load(std::memory_order_relaxed);
@@ -2215,6 +2374,7 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.ray_verify_claims = g_ray_verify_claims.load(std::memory_order_relaxed);
   c.ray_verify_proven = g_ray_verify_proven.load(std::memory_order_relaxed);
   c.ray_verify_refined = g_ray_verify_refined.load(std::memory_order_relaxed);
+  c.ray_verify_column = g_ray_verify_column.load(std::memory_order_relaxed);
   c.ray_verify_refused = g_ray_verify_refused.load(std::memory_order_relaxed);
   c.ray_verify_point = g_ray_verify_point.load(std::memory_order_relaxed);
   c.ray_verify_retries = g_ray_verify_retries.load(std::memory_order_relaxed);
@@ -2223,6 +2383,10 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.ray_verify_unbounded = g_ray_verify_unbounded.load(std::memory_order_relaxed);
   c.ray_verify_numeric = g_ray_verify_numeric.load(std::memory_order_relaxed);
   c.ray_verify_final = g_ray_verify_final.load(std::memory_order_relaxed);
+  c.col_scale_lps = g_col_scale_lps.load(std::memory_order_relaxed);
+  c.col_scale_cols = g_col_scale_cols.load(std::memory_order_relaxed);
+  c.col_scale_int_cols = g_col_scale_int_cols.load(std::memory_order_relaxed);
+  c.col_scale_solves = g_col_scale_solves.load(std::memory_order_relaxed);
   c.unscaled_solves = g_unscaled_solves.load(std::memory_order_relaxed);
   c.unscaled_iterations = g_unscaled_iterations.load(std::memory_order_relaxed);
   c.cleanups = g_cleanups.load(std::memory_order_relaxed);
@@ -2307,6 +2471,15 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.floor_repairs = g_floor_repairs.load(std::memory_order_relaxed);
   c.floor_repaired = g_floor_repaired.load(std::memory_order_relaxed);
   c.floor_skipped = g_floor_skipped.load(std::memory_order_relaxed);
+  c.degen_cols = g_degen_cols.load(std::memory_order_relaxed);
+  c.degen_fired = g_degen_fired.load(std::memory_order_relaxed);
+  c.degen_repaired = g_degen_repaired.load(std::memory_order_relaxed);
+  c.degen_iterations = g_degen_iterations.load(std::memory_order_relaxed);
+  c.degen_refused = g_degen_refused.load(std::memory_order_relaxed);
+  c.degen_rays = g_degen_rays.load(std::memory_order_relaxed);
+  c.step_cols = g_step_cols.load(std::memory_order_relaxed);
+  c.step_found = g_step_found.load(std::memory_order_relaxed);
+  c.step_changed = g_step_changed.load(std::memory_order_relaxed);
   c.prop_builds = g_prop_builds.load(std::memory_order_relaxed);
   c.prop_rounds = g_prop_rounds.load(std::memory_order_relaxed);
   c.prop_bounds = g_prop_bounds.load(std::memory_order_relaxed);
@@ -2472,9 +2645,9 @@ double DualSimplex::ray_tolerance(double ptol, bool rounding, double* ints) cons
   for (Index i = 0; i < m_; ++i) budget += std::abs(sb_y_[i]) * tol;
   for (Index j = 0; j < n_; ++j) {
     if (!int_col(j)) {
-      budget += std::abs(sb_r_[j]) * tol;
+      budget += std::abs(sb_r_[j]) * (tol / col_scale(j));  // the model's tolerance, on a scaled column too
     } else if (with_ints) {  // without MILP_RAY_INT_TOL integers stay (set_integer_columns)
-      const double t = std::abs(sb_r_[j]) * itol;
+      const double t = std::abs(sb_r_[j]) * (itol / col_scale(j));
       budget += t;
       ib += t;
     }
@@ -2622,7 +2795,7 @@ LpStatus DualSimplex::farkas_tol_verdict(const LpOptions& opt) {
     double bm = 0.0;
     for (Index i = 0; i < m_; ++i) bm += std::abs(sb_y_[i]) * ptol;
     for (Index j = 0; j < n_; ++j) {
-      if (!int_col(j)) bm += std::abs(sb_r_[j]) * ptol;
+      if (!int_col(j)) bm += std::abs(sb_r_[j]) * (ptol / col_scale(j));
     }
     return bm;
   };
@@ -2730,7 +2903,9 @@ LpStatus DualSimplex::farkas_tol_resolve(const LpOptions& opt, double need, bool
       bs += std::abs(sb_y_[i]) * (ptol * ftol_[n_ + i] / rscale_[i]);
     }
     for (Index j = 0; j < n_; ++j) {
-      if (!int_col(j)) bm += std::abs(sb_r_[j]) * ptol, bs += std::abs(sb_r_[j]) * (ptol * ftol_[j]);
+      if (int_col(j)) continue;
+      bm += std::abs(sb_r_[j]) * (ptol / col_scale(j));
+      bs += std::abs(sb_r_[j]) * (ptol * ftol_[j]);
     }
     if (bm > 0.0) need_m = farkas_margin_ / bm;
   }
@@ -2999,6 +3174,10 @@ bool DualSimplex::unb_ray_old() {
 bool DualSimplex::primal_ray(std::vector<double>& d) const {
   if (!has_ray_) return false;
   d = ray_;
+  if (!cscale_.empty()) [[unlikely]] {  // the model's units, the entering variable's entry as it was
+    const double sq = ray_q_ >= 0 && ray_q_ < n_ ? cscale_[ray_q_] : 1.0;
+    for (Index j = 0; j < n_; ++j) d[j] *= cscale_[j] / sq;
+  }
   return true;
 }
 
@@ -3364,9 +3543,10 @@ constexpr double kRayPointTol = 1e-12;  // ray_point_feasible: allowed beside th
 constexpr double kRayTight = 1e-28;     // ray_refined: a row whose sum is at most this has converged to 0
 constexpr double kRayZero = 1e-22;      // ray_refined: what counts as a zero of the exact direction
 
+bool DualSimplex::ray_refused() const { return std::string_view(fail_reason_) == kUnverifiedRay; }
+
 bool DualSimplex::unbounded_claim(LpStatus st) const {
-  return st == LpStatus::Unbounded ||
-         (st == LpStatus::NumericalError && std::string_view(fail_reason_) == kUnverifiedRay);
+  return st == LpStatus::Unbounded || (st == LpStatus::NumericalError && ray_refused());
 }
 
 LpStatus DualSimplex::ray_verify(const LpOptions& opt, LpStatus st) {
@@ -3432,6 +3612,60 @@ bool DualSimplex::ray_confirmed(const LpOptions& opt) {
   }
   if (ray_refined(opt, q, dir, sigma)) {
     g_ray_verify_refined.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+  if (ray_single_column(opt)) {
+    g_ray_verify_column.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+  return false;
+}
+
+bool DualSimplex::row_ray_proven(Index row, double dir, const std::vector<double>& cost, const LpOptions& opt) {
+  const Index q = n_ + row;
+  has_ray_ = false;
+  if (!has_factor_ || lu_.dim() != m_ || status_[q] == VarStatus::Basic) return false;
+  if (lptrace::on()) [[unlikely]]
+    lptrace::line("mark ry");
+  const lptrace::Mute mute;  // the ftrans are not the solve's
+  std::vector<double> c(cost);
+  c.resize(static_cast<size_t>(n_) + m_, 0.0);
+  if (!cscale_.empty()) [[unlikely]]
+    for (Index j = 0; j < n_; ++j) c[j] *= cscale_[j];
+  std::swap(cost_, c);
+  const double lb = std::exchange(lb_[q], -kInf), ub = std::exchange(ub_[q], kInf);
+  bool margin = false;
+  const bool proven = open_ray_proven(opt, q, dir, 1.0, &margin) || ray_refined(opt, q, dir, 1.0);
+  ray_q_ = q, ray_dir_ = dir;  // primal_ray's units
+  lb_[q] = lb, ub_[q] = ub;
+  std::swap(cost_, c);
+  return proven;
+}
+
+bool DualSimplex::ray_single_column(const LpOptions& opt) {
+  add_work(n_);
+  for (Index j = 0; j < n_; ++j) {
+    const double dir = cost_[j] > 0.0 ? -1.0 : 1.0;
+    if (cost_[j] == 0.0 || (dir > 0.0 ? is_finite(ub_[j]) : is_finite(lb_[j]))) continue;
+    double colmax = 0.0;
+    bool open = true;
+    Index e = A_.begin(j);
+    for (; e < A_.end(j) && open; ++e) {
+      const double a = A_.value[e];
+      if (a == 0.0) continue;
+      const Index i = n_ + A_.index[e];
+      open = !is_finite((a > 0.0) == (dir > 0.0) ? lb_[i] : ub_[i]);  // the logical is -(A x)_i
+      colmax = std::max(colmax, std::abs(a));
+    }
+    add_work(e - A_.begin(j));
+    // A scaled entry below the normal range may have become 0: not the model's column (as in unscale_rows).
+    if (!open || (colmax > 0.0 && !(colmax >= std::numeric_limits<double>::min()))) continue;
+    int ex = 1;
+    if (colmax > 0.0 && colmax < 1.0) std::frexp(colmax, &ex);
+    if (!(std::ldexp(std::abs(cost_[j]), std::min(1 - ex, 1000)) > opt.tol.dual_feas * dftol_[j])) continue;
+    ray_.assign(n_, 0.0);
+    ray_[j] = dir;
+    has_ray_ = true;
     return true;
   }
   return false;
@@ -3582,16 +3816,20 @@ bool DualSimplex::ray_refined(const LpOptions& opt, Index q, double dir, double 
 }
 
 bool DualSimplex::unscale_rows() {
-  bool scaled = false;
+  bool scaled = !cscale_.empty();
   for (Index i = 0; i < m_ && !scaled; ++i) scaled = rscale_[i] != 1.0;
   if (!scaled) return false;
   // Exactly the model's data again, unless a scaled number fell below the normal range and lost bits.
   const auto lost = [](double v) { return v != 0.0 && std::abs(v) < std::numeric_limits<double>::min(); };
-  for (const double v : A_.value) {
+  for (const double v : scaled_col_matrix().value) {
     if (lost(v)) return false;
   }
   for (Index i = 0; i < m_; ++i) {
     if (lost(lb_[n_ + i]) || lost(ub_[n_ + i])) return false;
+  }
+  if (!cscale_.empty()) [[unlikely]] {  // MILP_LP_COL_SCALE: the columns first; their dual tolerance stays as strict too
+    for (Index j = 0; j < n_; ++j) dftol_[j] = 1.0 / cscale_[j];
+    unscale_columns();
   }
   for (Index j = 0; j < n_; ++j) {
     for (Index p = A_.begin(j); p < A_.end(j); ++p) A_.value[p] /= rscale_[A_.index[p]];
@@ -4146,10 +4384,10 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
       static const bool debug_drift = std::getenv("MILP_LP_DRIFT") != nullptr;
       if (debug_drift) x_old = x_;
       const bool fresh = !factor_updated();
-      bool ok = !debug_drift && primal_residuals_small();
+      bool ok = !debug_drift && primal_residuals_small(opt.tol.primal_feas);
       if (!ok) {
         compute_primal();
-        ok = fresh || primal_residuals_small();
+        ok = fresh || primal_residuals_small(opt.tol.primal_feas);
       }
       // Reused: nothing they depend on (costs, basis, factorization) changed since, and the count above found
       // no dual infeasibility in them, so the count below would find none either.
@@ -5698,6 +5936,21 @@ void DualSimplex::add_rows(Index count, const std::vector<Index>& start, const s
   const Index m_base = m_;
   if (!carry_.empty()) carry_.resize(m_base + count, 0.0);  // MILP_CUT_ROWTOL=64: set_row_carry sets them
   if (!wide_.empty()) wide_.resize(m_base + count, {0.0, 0.0});
+  if (!cscale_.empty()) [[unlikely]] {
+    // MILP_LP_COL_SCALE: a scaled column that is not tiny in a new row is not tiny in every row any more. All scales
+    // go, and the next solve chooses them again.
+    bool tiny = true;
+    for (Index r = 0; r < count && tiny; ++r) {
+      double mx = 0.0;
+      for (Index k = start[r]; k < start[r + 1]; ++k) mx = std::max(mx, std::abs(value[k]));
+      for (Index k = start[r]; k < start[r + 1] && tiny; ++k)
+        tiny = cscale_[index[k]] == 1.0 || value[k] == 0.0 || std::abs(value[k]) < kColTiny * mx;
+    }
+    if (!tiny) {
+      unscale_columns();
+      cscale_due_ = cscale_dropped_ = true;
+    }
+  }
   std::vector<double> scaled, unscaled_tol;
   for (Index r = 0; r < count; ++r) {
     const Index len = start[r + 1] - start[r];
@@ -5709,6 +5962,9 @@ void DualSimplex::add_rows(Index count, const std::vector<Index>& start, const s
     }
     scaled.assign(value.data() + start[r], value.data() + start[r] + len);
     for (double& v : scaled) v *= rscale_[m_base + r];
+    if (!cscale_.empty()) [[unlikely]] {
+      for (Index k = 0; k < len; ++k) scaled[k] *= cscale_[index[start[r] + k]];
+    }
     At_.append(index.data() + start[r], scaled.data(), len);
   }
   At_.num_minor = n_;
@@ -5760,7 +6016,7 @@ void DualSimplex::add_rows(Index count, const std::vector<Index>& start, const s
     basic_.push_back(j);
     // Logical value: s = -a x.
     double act = 0.0;
-    for (Index k = start[r]; k < start[r + 1]; ++k) act += value[k] * x_[index[k]];
+    for (Index k = start[r]; k < start[r + 1]; ++k) act += value[k] * (x_[index[k]] * col_scale(index[k]));
     x_.push_back(-act * rs);
     d_.push_back(0.0);
     arow_.push_back(0.0);
@@ -5774,6 +6030,7 @@ void DualSimplex::add_rows(Index count, const std::vector<Index>& start, const s
   flipcol_.resize(m_);
   // MILP_LU_BORDER: the factor stays; the new rows are bordered on at its next use (settle_factor; a
   // basis set before that makes the work unnecessary).
+  if (!cscale_.empty()) make_col_views();
   if (!lu_border()) has_factor_ = false;
   values_ok_ = false;
   moves_.clear();
@@ -5888,6 +6145,8 @@ void DualSimplex::remove_rows(const std::vector<Index>& rows) {
     A_.value.resize(w);
     A_.num_minor = m_new;
   }
+  if (!cscale_.empty()) make_col_views();
+  cscale_due_ |= cscale_dropped_;  // MILP_LP_COL_SCALE: the row that took the scales off may be among them
   rscale_ = std::move(rs);
   if (!carry_.empty()) {
     Index w = 0;
@@ -5967,6 +6226,11 @@ bool DualSimplex::tableau_row(Index basic_var, std::vector<double>& out) {
     const double inv = 1.0 / rscale_[basic_var - n_];
     for (double& v : out) v *= inv;
   }
+  if (!cscale_.empty()) [[unlikely]] {  // x_j = s_j x'_j: the row of x_B is s_B times that of x'_B, in x'_j = x_j / s_j
+    const double sb = basic_var < n_ ? cscale_[basic_var] : 1.0;
+    for (Index j = 0; j < n_; ++j) out[j] *= sb / cscale_[j];
+    for (Index i = 0; i < m_; ++i) out[n_ + i] *= sb;
+  }
   return true;
 }
 
@@ -6002,6 +6266,10 @@ bool DualSimplex::tableau_row(Index basic_var, std::vector<double>& out, std::ve
     if (basic_var >= n_) v *= inv;
     out[j] = v;
   }
+  if (!cscale_.empty()) [[unlikely]] {  // as above
+    const double sb = basic_var < n_ ? cscale_[basic_var] : 1.0;
+    for (Index j : nz) out[j] *= j < n_ ? sb / cscale_[j] : sb;
+  }
   return true;
 }
 
@@ -6011,7 +6279,13 @@ double DualSimplex::objective() const {
   return v;
 }
 
-std::vector<double> DualSimplex::col_values() const { return std::vector<double>(x_.begin(), x_.begin() + n_); }
+std::vector<double> DualSimplex::col_values() const {
+  std::vector<double> x(x_.begin(), x_.begin() + n_);
+  if (!cscale_.empty()) [[unlikely]] {
+    for (Index j = 0; j < n_; ++j) x[j] *= cscale_[j];
+  }
+  return x;
+}
 
 std::vector<double> DualSimplex::row_activities() const {
   std::vector<double> a(m_);
@@ -6130,13 +6404,14 @@ void DualSimplex::wrong_side(const std::vector<double>& x, const std::vector<dou
                              double out[9]) const {
   for (int k = 0; k < 9; ++k) out[k] = 0.0;
   if (static_cast<Index>(x.size()) < n_) return;
+  const SparseMatrix& R = scaled_row_matrix();
   for (Index i = 0; i < m_ && i < static_cast<Index>(y.size()); ++i) {
     const double yi = y[i];
     if (yi == 0.0) continue;
     const double side = yi > 0.0 ? -var_upper(n_ + i) : -var_lower(n_ + i);  // row lower / upper side
     const double us = 1.0 / rscale_[i];
     double a = 0.0;
-    for (Index p = At_.begin(i); p < At_.end(i); ++p) a += At_.value[p] * us * x[At_.index[p]];
+    for (Index p = R.begin(i); p < R.end(i); ++p) a += R.value[p] * us * x[R.index[p]];
     if (!std::isfinite(side)) {
       out[5] += yi * a;
       continue;
@@ -6158,26 +6433,28 @@ void DualSimplex::wrong_side(const std::vector<double>& x, const std::vector<dou
   }
   const std::vector<double> d = reduced_costs();
   for (Index j = 0; j < n_; ++j) {
-    out[8] += cost_[j] * x[j];
+    out[8] += cost_[j] / col_scale(j) * x[j];
     if (d[j] == 0.0) continue;
-    const double b = d[j] > 0.0 ? lb_[j] : ub_[j];
+    const double lo = col_lower(j), hi = col_upper(j);
+    const double b = d[j] > 0.0 ? lo : hi;
     if (!std::isfinite(b)) {
       out[6] += d[j] * x[j];
       continue;
     }
     out[7] += d[j] * b;
-    if (d[j] > 0.0 && x[j] < lb_[j]) out[4] += d[j] * (lb_[j] - x[j]);
-    if (d[j] < 0.0 && x[j] > ub_[j]) out[4] += -d[j] * (x[j] - ub_[j]);
+    if (d[j] > 0.0 && x[j] < lo) out[4] += d[j] * (lo - x[j]);
+    if (d[j] < 0.0 && x[j] > hi) out[4] += -d[j] * (x[j] - hi);
   }
 }
 
 std::vector<double> DualSimplex::reduced_costs() const {
   std::vector<double> y = row_duals();
   std::vector<double> d(n_);
+  const SparseMatrix& C = scaled_col_matrix();
   for (Index j = 0; j < n_; ++j) {
-    double dj = cost_[j];
+    double dj = cost_[j] / col_scale(j);
     // The model's coefficient: the scaled entry over its row's scale (a power of two: exact).
-    for (Index p = A_.begin(j); p < A_.end(j); ++p) dj -= A_.value[p] / rscale_[A_.index[p]] * y[A_.index[p]];
+    for (Index p = C.begin(j); p < C.end(j); ++p) dj -= C.value[p] / rscale_[C.index[p]] * y[C.index[p]];
     d[j] = dj;
   }
   return d;
@@ -6223,10 +6500,11 @@ double DualSimplex::lagrangian_safe(const std::vector<double>& y, double tau, bo
   double H = 0.0;           // the part of C on nonbasic variables whose sign is certain (sb_hidden_)
   double R = 0.0;           // MILP_LP_RATIO_RANGE: what their ratio steps add to H (sb_ratio_); never part of E
   double Rl = 0.0;          // =2: the part of R from the logicals' steps (sb_ratio_rows_)
+  double Rn = 0.0;          // MILP_LP_RATIO_DEGEN: what the nominal steps add to R over the measured ones (sb_nominal_)
   const bool rr_rows = rr_logicals();
   sb_value_ = -kInf;
   sb_charge_ = 0.0;
-  sb_hidden_ = sb_ratio_ = sb_ratio_rows_ = 0.0;
+  sb_hidden_ = sb_ratio_ = sb_ratio_rows_ = sb_nominal_ = 0.0;
   sb_round_ = kInf;
   sb_unc_ = -kInf;
   sb_carry_ = 0.0;
@@ -6303,6 +6581,8 @@ double DualSimplex::lagrangian_safe(const std::vector<double>& y, double tau, bo
             const double v = std::abs(yi) * (s - mag);
             R += v;
             Rl += v;
+            if (rr_nominal_ > 0) [[unlikely]]
+              Rn += std::abs(yi) * (s - std::max(mag, measured_step(n_ + i) / rscale_[i]));
           }
         }
       }
@@ -6374,11 +6654,12 @@ double DualSimplex::lagrangian_safe(const std::vector<double>& y, double tau, bo
       // no absolute part.
       const double old_floor = 1e-13 * (certain_floor + std::abs(cj) + sb_a_[j]) + 10.0 * ek;
       bool certain = std::abs(rj) > old_floor;
-      if (strict && certain) {
-        // MILP_FARKAS_FREE_TOL: certain by its rule only (the floor would have charged the column).
-        if (free_ray && !(std::abs(rj) > 1e-13 * (1.0 + std::abs(cj) + sb_a_[j]) + 10.0 * ek)) free_acted_ = true;
-        return -kInf;
+      // MILP_FARKAS_FREE_TOL: certain by its rule only (the floor would have charged the column).
+      if (free_ray && certain && !(std::abs(rj) > 1e-13 * (1.0 + std::abs(cj) + sb_a_[j]) + 10.0 * ek)) [[unlikely]] {
+        if (strict) free_acted_ = true;
+        if (!free_quiet_) g_free_tol_certain.fetch_add(1, std::memory_order_relaxed);
       }
+      if (strict && certain) return -kInf;
       double mag = std::max(1.0, std::abs(x_[j]));
       if (lf) mag = std::max(mag, std::abs(l));
       if (uf) mag = std::max(mag, std::abs(u));
@@ -6395,8 +6676,11 @@ double DualSimplex::lagrangian_safe(const std::vector<double>& y, double tau, bo
         H += std::abs(rj) * mag;
         // MILP_LP_RATIO_RANGE: the column moved by its ratio step, where that is measured and longer. An estimate of
         // one basis, so only in the hidden part, which lowers what the charge claims; the bound's E keeps mag.
-        if (const double s = rr_col_.empty() || !with_cost ? 0.0 : ratio_step(j, rj < 0.0); s > mag)
+        if (const double s = rr_col_.empty() || !with_cost ? 0.0 : ratio_step(j, rj < 0.0); s > mag) {
           R += std::abs(rj) * (s - mag);
+          if (rr_nominal_ > 0) [[unlikely]]
+            Rn += std::abs(rj) * (s - std::max(mag, measured_step(j)));
+        }
       }
       continue;
     } else {
@@ -6449,7 +6733,7 @@ double DualSimplex::lagrangian_safe(const std::vector<double>& y, double tau, bo
     g_logical_terms.fetch_add(logical_terms, std::memory_order_relaxed);
   }
   if (std::isfinite(bound)) sb_value_ = s, sb_charge_ = C, sb_hidden_ = H + R, sb_ratio_ = R, sb_round_ = E - C;
-  if (std::isfinite(bound)) sb_ratio_rows_ = Rl;
+  if (std::isfinite(bound)) sb_ratio_rows_ = Rl, sb_nominal_ = Rn;
   if (std::isfinite(bound)) sb_floor_ = F;
   if (floor_terms > 0) [[unlikely]]
     g_floor_charges.fetch_add(floor_terms, std::memory_order_relaxed);
@@ -6649,6 +6933,22 @@ bool DualSimplex::dual_floor_enabled() {
 
 void DualSimplex::set_dual_floor(int mode) { g_floor_override.store(mode, std::memory_order_relaxed); }
 
+int DualSimplex::ratio_degen_mode() {
+  static const int env = static_cast<int>(lp_knob("MILP_LP_RATIO_DEGEN", 0.0));  // off by default (T-0699)
+  const int o = g_degen_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o;
+}
+
+void DualSimplex::set_ratio_degen(int mode) { g_degen_override.store(mode, std::memory_order_relaxed); }
+
+bool DualSimplex::step_ftran_scale_enabled() {
+  static const bool env = lp_knob("MILP_LP_STEP_FTRAN_SCALE", 0.0) != 0.0;  // off by default (T-0752)
+  const int o = g_step_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void DualSimplex::set_step_ftran_scale(int mode) { g_step_override.store(mode, std::memory_order_relaxed); }
+
 bool DualSimplex::measure_noise() const {
   if (!factor_ready()) return noise_ok_ = false;
   // All in the scaled rows, as d_: y = B^-T c_B, the duals that compute_duals and row_duals compute.
@@ -6717,9 +7017,12 @@ bool DualSimplex::measure_noise() const {
   return noise_ok_ = r2 <= 0.1 * r1;
 }
 
-void DualSimplex::measure_ratio_ranges(const LpOptions& opt) {
+void DualSimplex::measure_ratio_ranges(const LpOptions& opt, int degen) {
   rr_col_.clear();
   rr_step_.clear();
+  rr_real_.clear();
+  rr_nominal_ = 0;
+  rr_unblocked_ = 0;
   if (!ratio_range_enabled() || !has_factor_ || lu_.dim() != m_) return;
   const double dtol = opt.tol.dual_feas, ptol = opt.tol.primal_feas;
   // The structurals: nonbasic, a reduced cost whose wrong sign is certain (beyond the strict test's 1e-13 relative,
@@ -6730,7 +7033,7 @@ void DualSimplex::measure_ratio_ranges(const LpOptions& opt) {
   long long lcands = 0;  // =2: the logicals among the candidates
   const double g = 0.1 * kRangeTol * std::max(1.0, std::abs(objective() + obj_offset_));
   // MILP_LP_DUAL_FLOOR_REL: the columns under the old floor whose step no row proves too short for the pricing (the rows
-  // read: one pass over the matrix); the noise is measured only if there is one.
+  // read: one pass over the matrix), or all of them with degen; the noise is measured only if there is one.
   const bool floor_rel = dual_floor_enabled();
   long long low_scanned = 0;
   std::vector<Candidate> low;  // its abs_alpha: the old floor
@@ -6746,7 +7049,11 @@ void DualSimplex::measure_ratio_ranges(const LpOptions& opt) {
       cands_.push_back({j, 0.0, w});
       if (j >= n_) ++lcands;
     } else if (floor_rel) [[unlikely]] {
-      if (low_scanned <= static_cast<long long>(A_.nnz()) && ratio_step_below(j, up, g / w, ptol, &low_scanned)) continue;
+      // With MILP_LP_RATIO_DEGEN a step too short gets the nominal one below, so none is left out here and no row is read
+      // (T-0751); the loop over cands_ reads them, with its own cap of one pass.
+      if (degen == 0 && low_scanned <= static_cast<long long>(A_.nnz()) &&
+          ratio_step_below(j, up, g / w, ptol, &low_scanned))
+        continue;
       if (j < n_ ? implied_range_enabled() && is_finite(implied_side(j, up))
                  : logical_range_enabled() && is_finite(logical_side(j - n_, up)))
         continue;
@@ -6771,14 +7078,30 @@ void DualSimplex::measure_ratio_ranges(const LpOptions& opt) {
   });
   if (lptrace::on()) [[unlikely]]
     lptrace::line("mark rg");
-  const lptrace::Mute mute;  // the ftrans are not the solve's
+  std::optional<lptrace::Mute> mute(std::in_place);  // the ftrans are not the solve's
   const long long F = static_cast<long long>(lu_.factor_nnz()) + lu_.eta_nnz();
   const long long per = F / std::max<Index>(1, m_) + 1;
-  std::vector<std::pair<Index, double>> found;
+  struct Found {
+    Index j;
+    double step, real;  // signed; the measured length
+  };
+  std::vector<Found> found;
   Index solves = 0;
   long long skipped = 0, scanned = 0;
   long long lskipped = 0, lsolves = 0, lsteps = 0;  // =2: the logicals skipped, measured, and those with a step
   bool capped = false;
+  const bool step_scale = step_ftran_scale_enabled();
+  long long step_cols = 0, step_found = 0, step_changed = 0;
+  // MILP_LP_RATIO_DEGEN (degen, its level): column j, w = |d_j|, has the step `step` here (0 also where a row proves it
+  // short): its step, or the nominal one.
+  const auto add_step = [&](Index j, bool up, double step, double w, bool may_nominal) {
+    double s = step;
+    if (may_nominal && kDegenStep * g / w > step) [[unlikely]]
+      s = kDegenStep * g / w, ++rr_nominal_;
+    if (!(s > 0.0)) return;
+    found.push_back({j, up ? s : -s, step});
+    if (j >= n_) ++lsteps;
+  };
   for (const Candidate& c : cands_) {
     const Index j = c.j;
     const bool up = d_[j] < 0.0;
@@ -6787,15 +7110,20 @@ void DualSimplex::measure_ratio_ranges(const LpOptions& opt) {
       break;
     }
     // Skipped without an ftran: a step that a row proves too short for the clean-up's pricing (g, range_repair).
-    if (ratio_step_below(j, up, g / c.abs_alpha, ptol, &scanned)) {
+    const bool below = ratio_step_below(j, up, g / c.abs_alpha, ptol, &scanned);
+    if (below) {
       ++skipped;
       if (j >= n_) ++lskipped;
-      continue;
+      if (degen == 0) continue;  // MILP_LP_RATIO_DEGEN: the nominal step, below
     }
     // move_range's own measure: a structural's implied side, a logical's row's (MILP_LP_LOGICAL_RANGE).
     if (j < n_ ? implied_range_enabled() && is_finite(implied_side(j, up))
                : logical_range_enabled() && is_finite(logical_side(j - n_, up)))
       continue;
+    if (below) [[unlikely]] {
+      add_step(j, up, 0.0, c.abs_alpha, true);
+      continue;
+    }
     if (solves == kRatioCols) {
       capped = true;
       break;
@@ -6807,21 +7135,47 @@ void DualSimplex::measure_ratio_ranges(const LpOptions& opt) {
     add_work(std::min(F, kWorkSolve * per * alpha_.count) + alpha_.count);
     // The textbook ratio test on the true bounds: the first basic variable to reach one. An entry at or below the
     // primal loop's floor blocks with the primal tolerance as slack (as MILP_REPAIR_TINY_BLOCK's test), so that the
-    // noise of a computed zero on a variable at its bound does not hide the step.
-    double step = kInf;
-    for (Index k = 0; k < alpha_.count; ++k) {
-      const Index p = alpha_.nz[k], b = basic_[p];
-      const double a = up ? alpha_.dense[p] : -alpha_.dense[p];
-      double room;
-      if (a > 0.0 && is_finite(lb_[b])) room = x_[b] - lb_[b];
-      else if (a < 0.0 && is_finite(ub_[b])) room = ub_[b] - x_[b];
-      else continue;
-      if (std::abs(a) <= 1e-9) room += ptol * ftol_[b];
-      step = std::min(step, std::max(room, 0.0) / std::abs(a));
+    // noise of a computed zero on a variable at its bound does not hide the step. grow: alpha_ is the column's times
+    // that; the floor is for the entry without it. (A floor relative to the column would give a tiny entry of a variable
+    // at its bound a step of 0, which is not recorded, and the loss would go unseen; this one errs to a longer step, so
+    // to a lower safe bound.)
+    const auto first_block = [&](double grow) {
+      double step = kInf;
+      for (Index k = 0; k < alpha_.count; ++k) {
+        const Index p = alpha_.nz[k], b = basic_[p];
+        const double a = (up ? alpha_.dense[p] : -alpha_.dense[p]) / grow;
+        double room;
+        if (a > 0.0 && is_finite(lb_[b])) room = x_[b] - lb_[b];
+        else if (a < 0.0 && is_finite(ub_[b])) room = ub_[b] - x_[b];
+        else continue;
+        if (std::abs(a) <= 1e-9) room += ptol * ftol_[b];
+        step = std::min(step, std::max(room, 0.0) / std::abs(a));
+      }
+      return step;
+    };
+    double step = first_block(1.0);
+    if (step_scale) [[unlikely]] {
+      // MILP_LP_STEP_FTRAN_SCALE: once more with the column at a largest entry of 1 to 2 (a power of two, so without
+      // rounding), where the ftran's absolute 1e-14 drops nothing that counts. The same step, and nothing is changed.
+      column(j, alpha_);
+      double largest = 0.0;
+      for (Index k = 0; k < alpha_.count; ++k) largest = std::max(largest, std::abs(alpha_.dense[alpha_.nz[k]]));
+      if (largest > 0.0 && largest < 1.0) {
+        const double grow = std::ldexp(1.0, std::min(1000, -std::ilogb(largest)));
+        for (Index k = 0; k < alpha_.count; ++k) alpha_.dense[alpha_.nz[k]] *= grow;
+        lu_.ftran(alpha_, dens_col_, false);
+        ++step_cols;
+        if (const double s = first_block(grow); s != step) {
+          add_work(std::min(F, kWorkSolve * per * alpha_.count) + alpha_.count);
+          ++(std::isfinite(step) ? step_changed : step_found);
+          step = s;
+        }
+      }
     }
-    if (std::isfinite(step) && step > 0.0) {
-      found.emplace_back(j, up ? step : -step);
-      if (j >= n_) ++lsteps;
+    if (std::isfinite(step)) {
+      add_step(j, up, step, c.abs_alpha, degen >= 2 || (degen == 1 && step == 0.0));
+    } else if (degen > 0) [[unlikely]] {
+      ++rr_unblocked_;  // no step and no measure: range_repair's test
     }
   }
   add_work(scanned);
@@ -6829,6 +7183,13 @@ void DualSimplex::measure_ratio_ranges(const LpOptions& opt) {
   g_ratio_skipped.fetch_add(skipped, std::memory_order_relaxed);
   g_ratio_cols.fetch_add(solves, std::memory_order_relaxed);
   g_ratio_capped.fetch_add(capped, std::memory_order_relaxed);
+  if (step_cols > 0) [[unlikely]] {
+    g_step_cols.fetch_add(step_cols, std::memory_order_relaxed);
+    g_step_found.fetch_add(step_found, std::memory_order_relaxed);
+    g_step_changed.fetch_add(step_changed, std::memory_order_relaxed);
+    mute.reset();
+    if (step_found + step_changed > 0 && lptrace::on()) lptrace::line("mark ss");
+  }
   if (lcands > 0) {
     g_ratio_logical_checks.fetch_add(1, std::memory_order_relaxed);
     g_ratio_logical_cands.fetch_add(lcands, std::memory_order_relaxed);
@@ -6837,8 +7198,12 @@ void DualSimplex::measure_ratio_ranges(const LpOptions& opt) {
     g_ratio_logical_steps.fetch_add(lsteps, std::memory_order_relaxed);
     rr_logical_steps_ += lsteps;
   }
-  std::sort(found.begin(), found.end());
-  for (const auto& [j, s] : found) rr_col_.push_back(j), rr_step_.push_back(s);
+  std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.j < b.j; });  // each j once
+  for (const Found& f : found) rr_col_.push_back(f.j), rr_step_.push_back(f.step);
+  if (rr_nominal_ > 0) [[unlikely]] {
+    for (const Found& f : found) rr_real_.push_back(f.real);
+    g_degen_cols.fetch_add(rr_nominal_, std::memory_order_relaxed);
+  }
 }
 
 bool DualSimplex::ratio_step_below(Index j, bool up, double need, double ptol, long long* scanned) const {
@@ -6876,6 +7241,13 @@ double DualSimplex::ratio_step(Index j, bool up) const {
   if (it == rr_col_.end() || *it != j) return 0.0;
   const double s = rr_step_[static_cast<size_t>(it - rr_col_.begin())];
   return (s > 0.0) == up ? std::abs(s) : 0.0;
+}
+
+double DualSimplex::measured_step(Index j) const {
+  const auto it = std::lower_bound(rr_col_.begin(), rr_col_.end(), j);
+  if (it == rr_col_.end() || *it != j) return 0.0;
+  const size_t k = static_cast<size_t>(it - rr_col_.begin());
+  return rr_real_.empty() ? std::abs(rr_step_[k]) : rr_real_[k];
 }
 
 bool DualSimplex::repair_tiny_block_enabled() {
@@ -6923,10 +7295,20 @@ void DualSimplex::set_implied_prop(int mode) { g_prop_override.store(mode, std::
 
 double DualSimplex::implied_side(Index j, bool up) const {
   const double b = row_side(j, up);
-  if (is_finite(b) || !implied_prop_enabled()) return b;
+  if (is_finite(b) || !implied_prop_enabled()) {
+    if (is_finite(b)) count_free_side();
+    return b;
+  }
   const double p = prop_side(j, up);
   if (is_finite(p) && !free_quiet_) g_prop_bounds.fetch_add(1, std::memory_order_relaxed);
+  if (is_finite(p)) count_free_side();
   return p;
+}
+
+void DualSimplex::count_free_side() const {
+  if (free_side_taken_ || free_quiet_ || !(side_widen() > 0.0)) return;
+  free_side_taken_ = true;
+  g_free_tol_sides.fetch_add(1, std::memory_order_relaxed);
 }
 
 double DualSimplex::prop_side(Index j, bool up) const {
@@ -7344,8 +7726,20 @@ bool DualSimplex::has_long_box(double dtol, double tol) const {
   return false;
 }
 
+bool DualSimplex::open_side(Index j) const {
+  if (is_finite(lb_[j]) && is_finite(ub_[j])) return false;
+  if (status_[j] == VarStatus::Basic) return true;
+  const bool up = status_[j] == VarStatus::AtLower || (status_[j] != VarStatus::AtUpper && d_[j] < 0.0);
+  if (up ? is_finite(ub_[j]) : is_finite(lb_[j])) return false;
+  return !(j < n_ ? implied_range_enabled() && is_finite(implied_side(j, up))
+                  : logical_range_enabled() && is_finite(logical_side(j - n_, up)));
+}
+
 double DualSimplex::range_price(Index j, double g, double dtol, bool rel) const {
-  const double t = g / move_range(j), floor = 1e-6 * dtol * dftol_[j];
+  const double floor = 1e-6 * dtol * dftol_[j];
+  const bool open = degen_fine_ && open_side(j);
+  if (open && !rel) return std::max(floor, 1e-13 * (1.0 + std::abs(cost_[j])));
+  const double t = open ? 0.0 : g / move_range(j);
   if (!rel || t >= floor) return std::max(t, floor);
   // Not 0, which would price a reduced cost of 0 divided by it; a normal number, far below any reduced cost that counts.
   return std::max({t, dual_floor(j, d_[j], floor), 1e-300});
@@ -7400,7 +7794,7 @@ uint64_t DualSimplex::range_signature(bool proof) const {
 // test, no work counted). A repair
 // that does not pass the tests restores the solver as it was (a copy taken when it starts; only the iteration
 // and work counts keep what it did).
-LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
+LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st, int degen, bool* repaired) {
   const double dtol = opt.tol.dual_feas, ptol = opt.tol.primal_feas;
   const bool proof = st != LpStatus::Optimal;
   const bool wide = range_repair_mode() == 2;
@@ -7413,13 +7807,21 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
   double ex0 = 0.0;
   uint64_t sig = 0;
   bool ratio_fired = false;
+  // MILP_LP_RATIO_DEGEN: degen_only: the repair is there only for nominal steps. degen_fine_ holds during a repair only,
+  // whichever way it is left (also after *this = keep, whose copy is taken with it set).
+  // ray: it ends at a basis with a proven ray.
+  bool degen_only = false, ray = false;
+  struct FineEnd {
+    bool& fine;
+    ~FineEnd() { fine = false; }
+  } const fine_end{degen_fine_};
   const long long lsteps0 = rr_logical_steps_;  // MILP_LP_RATIO_RANGE=2: the repairs with a logical's step
   // MILP_LP_DUAL_FLOOR_REL, optimal repairs (a proof's clean-up has phase 1's costs). floor_rel: the pricing by the noise
   // measured at the basis at hand; floor_only: the repair is there only for what the new floor lets in.
   bool floor_use = !proof && dual_floor_enabled(), floor_rel = false, floor_only = false;
   if (!proof) {
     if (!values_ok_ || !moves_.empty()) return st;
-    if (ratio_range_enabled()) measure_ratio_ranges(opt);
+    if (ratio_range_enabled()) measure_ratio_ranges(opt, degen);
     // range_gain is what the safe bound's Lagrangian loses by the long nonbasic variables (up to rounding and
     // the rows' charges): the excess's cheap stand-in where the tolerances are coarse against the magnitudes.
     // Not counted as work: ordinary solves stay bit for bit.
@@ -7453,6 +7855,14 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
     if (sb_ratio_rows_ > 0.0 && !(ex0 - sb_ratio_rows_ > tol0 + sb_round_) && safe_hidden_enabled())
       g_ratio_logical_fired.fetch_add(1, std::memory_order_relaxed);  // =2: by the logicals' steps
     if (!(ex0 > tolr + sb_round_)) g_objint_fired.fetch_add(1, std::memory_order_relaxed);  // MILP_SAFE_OBJINT
+    if (rr_nominal_ > 0) [[unlikely]] {  // MILP_LP_RATIO_DEGEN
+      degen_only = sb_nominal_ > 0.0 && !(ex0 - sb_nominal_ > tol0 + sb_round_) && safe_hidden_enabled();
+      degen_fine_ = degen >= 2;
+      if (degen_only && repaired == nullptr)  // not counted again in =2's second try
+        g_degen_fired.fetch_add(1, std::memory_order_relaxed);
+      if (lptrace::on()) [[unlikely]]
+        lptrace::line("mark nd");
+    }
     if (floor_use && measure_noise()) {
       floor_rel = true;
       floor_only = (safe_hidden_enabled() && sb_floor_ > 0.0 && !(ex0 - sb_floor_ > tol0 + sb_round_)) ||
@@ -7535,7 +7945,7 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
   set_prices();
   if (floor_only) g_floor_repairs.fetch_add(1, std::memory_order_relaxed);
   LpOptions copt = opt;
-  const long long cap = (total_iterations_ - iter_start_) + 1000 + 2LL * m_;
+  const long long cap = (total_iterations_ - iter_start_) + (degen_only ? kDegenPivots : 1000 + 2LL * m_);
   copt.iteration_limit = opt.iteration_limit >= 0 ? std::min(opt.iteration_limit, cap) : cap;
   cold_weights_ = !wide;
   // MILP_LP_IMPLIED_RANGE=2, proof repairs: a column that enters toward a finite implied side has every entry block,
@@ -7573,7 +7983,7 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
   // leaves, then y1 (d = -6.3e-9, a step of 921.8 to y2's bound) was left out, and the final measure rejected.
   int ratio_rounds = 0;
   while (!proof && rs == LpStatus::Optimal && ratio_range_enabled() && ratio_rounds < kRatioRounds) {
-    measure_ratio_ranges(opt);
+    measure_ratio_ranges(opt, degen);
     if (rr_col_.empty()) break;
     dftol_ = keep.dftol_;
     floor_rel = floor_use && measure_noise();  // MILP_LP_DUAL_FLOOR_REL: this basis's noise
@@ -7617,17 +8027,32 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
     ok = ok && count_dual_infeasibilities(false, true) == 0;
     if (!ok && !*why) why = " (dual infeasible)";
     if (ok) {
-      if (ratio_range_enabled()) measure_ratio_ranges(opt);  // the final basis's, for the test and safe_objective
+      if (ratio_range_enabled()) measure_ratio_ranges(opt, degen);  // the final basis's, for the test and safe_objective
       ex1 = safe_excess(dtol);
       const double obj1 = objective();
       tol1 = kRangeTol * std::max(1.0, std::abs(obj1 + obj_offset_));
       if (!proof) tol1 = std::min(tol1, closing_tol(obj1));  // MILP_SAFE_OBJINT, as tol0
       tol1 += sb_round_;
       ok = ex1 <= tol1;
+      // MILP_LP_RATIO_DEGEN (T-0781): a column of certain wrong sign that nothing blocks is in no part of that excess. It is
+      // a ray, or the ftran dropped the entry that blocks it (1e-14, absolute): proven as a ray, or the value is not.
+      // Not for a proof's re-solve, as tol1: a rejection there leaves no LP.
+      if (ok && !proof && rr_unblocked_ > 0) [[unlikely]] {
+        ray = open_ray_enabled() && open_ray_check(opt, rs) == LpStatus::Unbounded;
+        (ray ? g_degen_rays : g_degen_refused).fetch_add(1, std::memory_order_relaxed);
+        if (lptrace::on()) [[unlikely]]
+          lptrace::line("mark nu");
+        ok = ray;
+        if (!ray) why = " (a column that nothing blocks, no proven ray)";
+      }
     }
   }
   const long long its = total_iterations_ - it0;
   (proof ? g_proof_iterations : g_range_iterations).fetch_add(its, std::memory_order_relaxed);
+  if (degen_only) [[unlikely]] {
+    g_degen_iterations.fetch_add(its, std::memory_order_relaxed);
+    if (ok) g_degen_repaired.fetch_add(1, std::memory_order_relaxed);
+  }
   if (tiny > 0) {
     g_tiny_repairs.fetch_add(1, std::memory_order_relaxed);
     if (ok) g_tiny_repaired.fetch_add(1, std::memory_order_relaxed);
@@ -7639,19 +8064,36 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
   if (trace) {
     char tiny_note[64] = "";
     if (tiny_on) std::snprintf(tiny_note, sizeof tiny_note, " (%lld tiny entries blocked)", tiny);
-    std::fprintf(stderr, "LPTRACE range repair (%s): %s after %lld it (%d implied retries)%s, objective %.12g -> %.12g, excess %.3g -> %.3g (tol %.3g), %s%s\n",
-                 proof ? "unverified proof" : "optimal", to_string(rs), its, implied_retries, tiny_note,
+    std::fprintf(stderr, "LPTRACE range repair (%s%s): %s after %lld it (%d implied retries)%s, objective %.12g -> %.12g, excess %.3g -> %.3g (tol %.3g), %s%s\n",
+                 proof ? "unverified proof" : "optimal", degen_only ? ", nominal steps only" : "", to_string(rs), its,
+                 implied_retries, tiny_note,
                  obj0 + obj_offset_, objective() + obj_offset_, ex0, ex1, tol1, ok ? "accepted" : "rejected", why);
   }
   if (lptrace::on()) [[unlikely]]
     lptrace::line("rr %s st=%s it=%lld ok=%d", proof ? "proof" : "opt", to_string(rs), its, static_cast<int>(ok));
   if (!ok) {
-    const long long iters = total_iterations_, work = work_;
-    const bool free_refused = free_refused_;  // MILP_FARKAS_FREE_TOL (statistics): set only, never cleared in a solve
-    *this = keep;
-    total_iterations_ = iters;
-    work_ = work;
-    free_refused_ = free_refused;
+    const auto restore = [&] {
+      const long long iters = total_iterations_, work = work_;
+      const bool free_refused = free_refused_;  // MILP_FARKAS_FREE_TOL (statistics): set only, never cleared in a solve
+      *this = keep;
+      total_iterations_ = iters;
+      work_ = work;
+      free_refused_ = free_refused;
+    };
+    restore();
+    // MILP_LP_RATIO_DEGEN=2: what its pricing lost may be the old pricing's to repair: once more as at =1, so that =2
+    // keeps every repair of =1. Ratio 11 #18450, an unbounded LP: the finer clean-up takes the ray itself and ends
+    // Unbounded, which is no repair; the coarser one ends at the basis where MILP_LP_OPEN_RAY proves that ray. Rejected
+    // again, the solve is left as this repair found it, with the steps and the hidden charge measured at =2.
+    if (degen_fine_) [[unlikely]] {
+      degen_fine_ = false;
+      bool again = false;
+      const LpStatus s1 = range_repair(opt, st, 1, &again);
+      if (again) return s1;
+      std::vector<double> rejected = std::move(floor_rejected_);  // MILP_LP_DUAL_FLOOR_REL: its excess too
+      restore();
+      floor_rejected_ = std::move(rejected);
+    }
     range_rejected_ = !proof;  // safe_objective gives the safe bound
     (proof ? g_proof_rejected : g_range_rejected).fetch_add(1, std::memory_order_relaxed);
     if (wide) range_reject_sig_ = sig;
@@ -7664,11 +8106,12 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st) {
   if (floor_only) g_floor_repaired.fetch_add(1, std::memory_order_relaxed);
   values_ok_ = true;
   has_farkas_ = false;
-  has_ray_ = false;
+  if (!ray) has_ray_ = false;
   fail_reason_ = "";
   if (ratio_fired) g_ratio_repaired.fetch_add(1, std::memory_order_relaxed);
   (proof ? g_proof_optimal : g_range_repaired).fetch_add(1, std::memory_order_relaxed);
-  return LpStatus::Optimal;
+  if (repaired != nullptr) *repaired = true;
+  return ray ? LpStatus::Unbounded : LpStatus::Optimal;
 }
 
 // ---- MILP_DEBUG_LP_TRACE (lp_trace.hpp) ----
@@ -7686,6 +8129,7 @@ void DualSimplex::trace_solve_begin(const LpOptions& opt) const {
   in.add_doubles(lb_.data(), lb_.size());
   in.add_doubles(ub_.data(), ub_.size());
   in.add_doubles(rscale_.data(), rscale_.size());
+  if (!cscale_.empty()) in.add_doubles(cscale_.data(), cscale_.size());
   in.add_ints(status_.data(), status_.size());
   in.add_ints(basic_.data(), basic_.size());
   in.add_index(opt.iteration_limit);

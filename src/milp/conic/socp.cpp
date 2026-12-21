@@ -449,6 +449,11 @@ struct Kkt {
 
 }  // namespace
 
+bool conic_col_size() {
+  const char* e = std::getenv("MILP_CONIC_COL_SIZE");
+  return e && *e && *e != '0';
+}
+
 ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
   Timer timer;
   ConicResult res;
@@ -467,16 +472,48 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
   const bool hasP = P.num_major == n && P.nnz() > 0;
   if (!hasP) P = SparseMatrix{};
   std::vector<double> D(static_cast<size_t>(n), 1.0), E(static_cast<size_t>(p), 1.0), F(static_cast<size_t>(m), 1.0);
+  // MILP_CONIC_COL_SIZE=1 (conic_col_size, T-0780; 0 by default): a row with one entry (a bound, a fixed column) does not
+  // count towards its column's size. The entry 1 of a bound row says nothing about the column's unit: with it a column
+  // whose other entries are 2^-k was taken for an ordinary one and kept a reduced cost of about 2^-k, below the dual
+  // tolerance from 2^-15 on, and a bound of about 2^k in h, whose norm the primal residuals are relative to. The method
+  // stopped with the column far from its place. A column in no other row and not in P keeps the old measure.
+  std::vector<char> one_a, one_g;  // per row: its only entry is in a column with others
+  if (conic_col_size() || opt.careful) {
+    std::vector<Index> na(static_cast<size_t>(p), 0), ng(static_cast<size_t>(m), 0);
+    for (Index k = 0; k < A.nnz(); ++k) na[A.index[k]] += A.value[k] != 0.0;
+    for (Index k = 0; k < G.nnz(); ++k) ng[G.index[k]] += G.value[k] != 0.0;
+    std::vector<char> other(static_cast<size_t>(n), 0);
+    for (Index j = 0; j < n; ++j) {
+      for (Index k = A.begin(j); k < A.end(j); ++k) other[j] |= A.value[k] != 0.0 && na[A.index[k]] > 1;
+      for (Index k = G.begin(j); k < G.end(j); ++k) {
+        other[j] |= G.value[k] != 0.0 && (G.index[k] >= K.l || ng[G.index[k]] > 1);
+      }
+      if (!hasP) continue;
+      for (Index k = P.begin(j); k < P.end(j); ++k) {
+        if (P.value[k] != 0.0) other[j] = 1, other[P.index[k]] = 1;
+      }
+    }
+    one_a.assign(static_cast<size_t>(p), 0), one_g.assign(static_cast<size_t>(m), 0);
+    for (Index j = 0; j < n; ++j) {
+      if (!other[j]) continue;
+      for (Index k = A.begin(j); k < A.end(j); ++k) one_a[A.index[k]] |= A.value[k] != 0.0 && na[A.index[k]] == 1;
+      for (Index k = G.begin(j); k < G.end(j); ++k) {
+        one_g[G.index[k]] |= G.value[k] != 0.0 && G.index[k] < K.l && ng[G.index[k]] == 1;
+      }
+    }
+  }
   for (int pass = 0; pass < opt.equilibration; ++pass) {
     std::vector<double> cmax(static_cast<size_t>(n), 0.0), amax(static_cast<size_t>(p), 0.0), gmax(static_cast<size_t>(m), 0.0);
     for (Index j = 0; j < n; ++j) {
       for (Index k = A.begin(j); k < A.end(j); ++k) {
         const double a = std::abs(A.value[k]);
-        cmax[j] = std::max(cmax[j], a), amax[A.index[k]] = std::max(amax[A.index[k]], a);
+        if (one_a.empty() || !one_a[A.index[k]]) cmax[j] = std::max(cmax[j], a);
+        amax[A.index[k]] = std::max(amax[A.index[k]], a);
       }
       for (Index k = G.begin(j); k < G.end(j); ++k) {
         const double a = std::abs(G.value[k]);
-        cmax[j] = std::max(cmax[j], a), gmax[G.index[k]] = std::max(gmax[G.index[k]], a);
+        if (one_g.empty() || !one_g[G.index[k]]) cmax[j] = std::max(cmax[j], a);
+        gmax[G.index[k]] = std::max(gmax[G.index[k]], a);
       }
       if (hasP) {
         for (Index k = P.begin(j); k < P.end(j); ++k) {
@@ -640,6 +677,7 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
     const char* e = std::getenv("MILP_CONIC_STALL");
     return e ? std::atoi(e) : 10;
   }();
+  const int stall_window = opt.careful ? opt.max_iterations : kStallWindow;
   for (;; ++iter) {
     // Residuals: rx = P x + A'y + G'z + c tau, ry = A x - b tau, rz = s + G x - h tau,
     // rtau = kappa + c'x + b'y + h'z + x'Px / tau.
@@ -721,7 +759,7 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
       if (worst < 0.5 * stall_best) {
         stall_best = worst;
         stall_iter = iter;
-      } else if (iter - stall_iter >= kStallWindow) {
+      } else if (iter - stall_iter >= stall_window) {
         log.log(3, "conic   stop: stalled at %.2e since iteration %d\n", stall_best, stall_iter);
         status = ConicStatus::NumericalError;
         break;
@@ -814,8 +852,19 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
       K.unit(e, sigma * mu);
       K.jordan(lam, lam, tmp);
       for (Index i = 0; i < m; ++i) tmp[i] = -tmp[i] - corr[i] + e[i];
-      const double dk = -kappa * tau - dkappa * dtau + sigma * mu;
+      const double dk = -kappa * tau - dkappa * dtau + sigma * mu, dk_corr = dkappa * dtau;
       direction(1.0 - sigma, tmp, dk);
+      if (opt.careful) {
+        // The second-order term can shorten every step until the gap goes round in a cycle while the residuals vanish
+        // (T-0780's models 780007 #798 and 780009 #55, five and nine columns: period four; tests/test_col_unit.cpp,
+        // conic_col_size_small_models): without the term if that goes further.
+        const double a_corr = std::min(1.0, step_to_boundary());
+        const std::vector<double> dx1 = dx, dy1 = dy, dz1 = dz, ds1 = ds;
+        const double dtau1 = dtau, dkappa1 = dkappa;
+        for (Index i = 0; i < m; ++i) tmp[i] += corr[i];
+        direction(1.0 - sigma, tmp, dk + dk_corr);
+        if (!(step_to_boundary() > a_corr)) dx = dx1, dy = dy1, dz = dz1, ds = ds1, dtau = dtau1, dkappa = dkappa1;
+      }
     }
     if (!(worst_reg <= kRegTol) || (exact_guard && !(worst_solve <= 1e-3))) {
       // The Newton systems were not solved: again with more regularization, up to 1e-4. Then, if the factor solves its

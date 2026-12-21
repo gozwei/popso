@@ -3,11 +3,15 @@
 
 usage: python3 test_regressions.py <popso executable> <source dir>
 """
+import hashlib
 import os
+import pathlib
 import platform
+import random
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 
 POPSO = None
@@ -75,6 +79,106 @@ class Regressions(unittest.TestCase):
                                                   {"MILP_FJ_FIRST_RELEASE": "1e5", "MILP_CDS_FIRST": "1e6", **lmip})
                         self.assertEqual(status, "OPTIMAL")
                         self.assertAlmostEqual(objective, -5.99995872421, places=6)
+
+    def test_cut_frac_safe_pinned(self):
+        """T-0758 (MILP_CUT_FRAC_SAFE, off; tests/test_cut_frac.cpp has the mechanism): a c-MIR cut that lost the term
+        of a tiny column worth 1 or more. m81 needs MILP_LMIP=0 (read once per process): -19 on arm64 without the
+        switch. The other two are wrong at default settings. With the switch all are right, and the line that counts
+        the cuts built again is there; off: no such line."""
+        arm64 = platform.machine() in ("arm64", "aarch64")
+        cases = (("t0758_m81.mps", {"MILP_LMIP": "0"}, -20.0, -19.0), ("t0758_tiny70.mps", {}, -35.5, -35.0),
+                 ("t0758_tiny674.mps", {}, -7.5, -6.0))
+        for model, env, optimum, lost in cases:
+            for mode in (["--verbosity", "2", "--threads", "1"],
+                         ["--verbosity", "2", "--threads", "2", "--deterministic"]):
+                with self.subTest(model=model, mode=mode):
+                    out = run(model, mode, {"MILP_CUT_FRAC_SAFE": "1", **env})
+                    status, objective = answer(out)
+                    self.assertEqual(status, "OPTIMAL")
+                    self.assertAlmostEqual(objective, optimum, delta=1e-5)
+                    if arm64:
+                        self.assertRegex(out, r"(?m)^Cuts built again on the safe side of a rounded fraction .*, MIR "
+                                              r"[1-9]\d* [1-9]\d* \d+, conflict \d+ \d+ \d+$")
+                    out = run(model, mode, {"MILP_CUT_FRAC_SAFE": "0", **env})
+                    self.assertNotIn("MILP_CUT_FRAC_SAFE", out)
+                    if arm64:  # the control
+                        status, objective = answer(out)
+                        self.assertEqual(status, "OPTIMAL")
+                        self.assertAlmostEqual(objective, lost, places=6)
+
+    def test_detector_line_of_pack_repair(self):
+        """T-0731 (MILP_PACK_REPAIR, off; tests/test_pack_repair.cpp has the heuristic): the line of
+        tools/regress_report.md is there whenever the switch is set, also where nothing was done, with counts that hold
+        together, and benchmarks/run.py keeps what that report reads. Off: no line. The report is a development tool
+        that the public tree leaves out: there the test is skipped (T-0870)."""
+        sys.path[:0] = [os.path.join(SOURCE, "benchmarks"), os.path.join(SOURCE, "tools")]
+        try:
+            try:
+                import regress_report
+            except ImportError:
+                self.skipTest("tools/regress_report.py is not in this tree (a development tool, left out of the "
+                              "public one)")
+            import run as bench
+        finally:
+            del sys.path[:2]
+        for name, verdict in (("binpack_tiny_1", "accepted"), ("knapsack_tiny_1", "early reject")):
+            with self.subTest(model=name):
+                model = os.path.abspath(os.path.join(SOURCE, "benchmarks", "instances", name + ".mps"))
+                off = run(model, ["--threads", "1"], {"MILP_PACK_REPAIR": "0"})
+                self.assertNotIn("Detector", off)
+                out = run(model, ["--threads", "1"], {"MILP_PACK_REPAIR": "2"})
+                self.assertEqual(answer(out)[0], "OPTIMAL")
+                self.assertEqual(answer(out), answer(off))
+                counts = regress_report.detector_lines(out)["MILP_PACK_REPAIR"]
+                self.assertEqual(counts["value"], "2")
+                self.assertEqual(counts["attempts"], 1)
+                self.assertEqual(regress_report.contract(counts), [])
+                self.assertEqual(regress_report.classify(counts), verdict)
+                for k in ("scan_s", "action_s", "work", "peak_scratch_bytes"):
+                    self.assertIsNotNone(counts[k])
+                with tempfile.TemporaryDirectory() as tmp:
+                    log = pathlib.Path(tmp) / "log"
+                    log.write_text(out)
+                    self.assertEqual(bench.log_stats(log)["detectors"], {"MILP_PACK_REPAIR": counts})
+
+    def test_tmir_dropval_case13644(self):
+        """T-0763 (T-0758's generator, seed 7633): a column in units of 2^-56 without an upper bound, whose tiny entry the
+        tableau c-MIR's base row left out, and the cut removed the optimum -21. With MILP_CUT_FRAC_SAFE=1, so that the
+        fraction's fault has no part in it: right with MILP_TMIR_DROPVAL=2, OPTIMAL -19 with 1 (the control, arm64)."""
+        for mode in (["--threads", "1"], ["--threads", "1", "--deterministic"]):
+            with self.subTest(mode=mode):
+                status, objective = solve("t0763_case13644.mps", mode, {"MILP_CUT_FRAC_SAFE": "1", "MILP_TMIR_DROPVAL": "2"})
+                self.assertEqual(status, "OPTIMAL")
+                self.assertAlmostEqual(objective, -21.0, delta=1e-5)
+                if platform.machine() in ("arm64", "aarch64"):
+                    status, objective = solve("t0763_case13644.mps", mode,
+                                              {"MILP_CUT_FRAC_SAFE": "1", "MILP_TMIR_DROPVAL": "1"})
+                    self.assertEqual(status, "OPTIMAL")
+                    self.assertAlmostEqual(objective, -19.0, places=6)
+
+    def test_tmir_dropval_count_line(self):
+        """T-0763 (MILP_TMIR_DROPVAL=2, opt-in; tests/test_cut_frac.cpp has the mechanism, the counter where the cut is
+        made and the cuts that removed integer points): the line that counts the tableau rows the value changes is there
+        where it acts, and not at the default; the answers are right with both. The line is asserted in deterministic
+        mode only (T-0842): in the default mode the helper thread's incumbent may come during or after the root's cut
+        loop, and then root RENS can solve conflict6411 before any tableau row with a tiny entry is read."""
+        line = (r"(?m)^Tableau rows that keep a tiny entry without a bound on its side .*: [1-9]\d*, \d+ of them with a "
+                r"cut; on a column, not a logical: [1-9]\d*, \d+ with a cut$")
+        for model, optimum, mode in (("t0734_presolved_bound.mps", 0.15, ["--deterministic"]),
+                                     ("t0554_conflict6411.mps", -6.0, []),
+                                     ("t0149_conflict1110003_9530.mps", -20.0, []),
+                                     ("t0763_case149.mps", 0.0, [])):
+            for value in ("2", None):
+                with self.subTest(model=model, value=value):
+                    out = run(model, ["--verbosity", "2", "--threads", "1", *mode],
+                              {"MILP_TMIR_DROPVAL": value} if value else {})
+                    status, objective = answer(out)
+                    self.assertEqual(status, "OPTIMAL")
+                    self.assertAlmostEqual(objective, optimum, delta=1e-5)
+                    if value is None:
+                        self.assertNotIn("MILP_TMIR_DROPVAL", out)
+                    elif mode:
+                        self.assertRegex(out, line)
 
     def test_farkas_recheck_learns_nothing(self):
         """T-0495 (#4189 of tests/test_farkas_strict.cpp, perturbed): a strong-branching child's ray that only the
@@ -218,10 +322,34 @@ class Regressions(unittest.TestCase):
                             if mode:
                                 self.assertRegex(out, r"(?m)^Farkas rays at free columns \(MILP_FARKAS_FREE_TOL\): "
                                                       r"\d+ rays refused that the old rules prove, [1-9]\d* within")
+                                self.assertRegex(out, r"(?m)^Farkas free-column rules over the whole solve "
+                                                      r"\(MILP_FARKAS_FREE_TOL; .*\): [1-9]\d* LP spans took")
                         else:
                             self.assertNotIn("MILP_FARKAS_FREE_TOL", out)
                             if arm64 and mode:
                                 self.assertAlmostEqual(objective, -7.803835716, delta=1e-6)
+
+    def test_farkas_free_tol_tiny_lps(self):
+        """T-0701 (MILP_FARKAS_FREE_TOL, off; T-0694's mechanism M6): five LPs of at most six columns, each with a
+        feasible point by exact arithmetic (2715 and 7707 have an optimum, 6479, 15274 and 15671 are unbounded), that
+        are answered INFEASIBLE at default settings: the ray's reduced cost at a free column is certain but below an
+        absolute 1e-13, and the proof drops the column. Their solutions need values of 2^46 or more, or the rows' ranges
+        are 2^47 and more. With the switch no ray is accepted and the answer is NUMERIC: no claim, and not yet the right
+        answer. A change that answers them right (2715's optimum 6.917522430571276e19, or UNBOUNDED) is welcome to
+        change the expected status; INFEASIBLE is wrong in any case. The wrong answer with nothing set is pinned on
+        arm64 in deterministic mode, until the default changes (T-0778)."""
+        arm64 = platform.machine() in ("arm64", "aarch64")
+        for case in ("2715", "6479", "7707", "15274", "15671"):
+            model = f"t0701_ratio{case}.mps"
+            for args in ([], ["--no-presolve"]):
+                for mode in ([], ["--deterministic"]):
+                    for threads in ("1", "4"):
+                        with self.subTest(case=case, args=args, mode=mode, threads=threads, switch="1"):
+                            self.assertEqual(solve(model, ["--threads", threads, *args, *mode],
+                                                   {"MILP_FARKAS_FREE_TOL": "1"})[0], "NUMERIC")
+                if arm64:  # the default's wrong answer
+                    with self.subTest(case=case, args=args):
+                        self.assertEqual(solve(model, ["--threads", "1", "--deterministic", *args], {})[0], "INFEASIBLE")
 
     def test_lp_dual_floor_ratio_cases(self):
         """T-0697 (MILP_LP_DUAL_FLOOR_REL, off; T-0694's mechanism M1): three LPs of T-0693's family "ratio" whose
@@ -240,6 +368,237 @@ class Regressions(unittest.TestCase):
                     self.assertRegex(out, r"(?m)^LP noise floor of the reduced costs \(MILP_LP_DUAL_FLOOR_REL\): only "
                                           r"under it [1-9]\d* columns entered in a range repair, ")
                     self.assertNotIn("MILP_LP_DUAL_FLOOR_REL", run(model, mode, {"MILP_LP_DUAL_FLOOR_REL": "0"}))
+
+    def test_lp_ratio_degen_cases(self):
+        """T-0699 (MILP_LP_RATIO_DEGEN, off; T-0694's mechanism M4): LPs of the private family "ratio" whose loss lay
+        behind a degenerate pivot (right from =1) or two pivots away (right at =2), two of them only together with
+        MILP_LP_DUAL_FLOOR_REL. Right at 1 and 4 threads and in deterministic mode, with the line that counts the nominal
+        steps. Off: no such line. le3_m24 and chain2_k12 are T-0749's: three and four rows, ordinary values, optimum -1,
+        the first answered 0 at default settings. An unbounded LP stays UNBOUNDED at every value."""
+        cases = (("t0699_le3_m24.mps", -1.0, "1", "0", []),
+                 ("t0699_chain2_k12.mps", -1.0, "1", "0", ["--no-presolve"]),
+                 ("t0699_ratio1_1253.mps", 35.7499994635582, "1", "0", ["--no-presolve"]),
+                 ("t0699_ratio1_1435.mps", -154.0, "2", "0", ["--no-presolve"]),
+                 ("t0699_ratio1_6811.mps", -46.500057220458984, "2", "0", ["--no-presolve"]),
+                 ("t0699_ratio11_2757.mps", -9.000011444091797, "1", "0", []),
+                 ("t0699_ratio11_10072.mps", -28.500000004773028, "1", "0", []),
+                 ("t0699_ratio11_11639.mps", -152.75, "1", "1", []),
+                 ("t0699_ratio11_15876.mps", -15.753662109375, "1", "1", []))
+        for model, optimum, least, floor, args in cases:
+            for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--deterministic"]):
+                for value in {least, "2"}:
+                    with self.subTest(model=model, mode=mode, value=value):
+                        out = run(model, [*mode, *args],
+                                  {"MILP_LP_RATIO_DEGEN": value, "MILP_LP_DUAL_FLOOR_REL": floor})
+                        status, objective = answer(out)
+                        self.assertEqual(status, "OPTIMAL")
+                        self.assertAlmostEqual(objective, optimum, delta=1e-6 * max(1.0, abs(optimum)))
+                        self.assertRegex(out, r"(?m)^LP nominal ratio steps \(MILP_LP_RATIO_DEGEN; every LP of the "
+                                              r"solve\): [1-9]\d* columns given one; ")
+            off = run(model, ["--threads", "1", *args], {"MILP_LP_RATIO_DEGEN": "0", "MILP_LP_DUAL_FLOOR_REL": floor})
+            self.assertNotIn("MILP_LP_RATIO_DEGEN", off)
+        for args in ([], ["--no-presolve"]):
+            for value in ("0", "1", "2"):
+                with self.subTest(model="t0699_ratio11_18450.mps", args=args, value=value):
+                    out = run("t0699_ratio11_18450.mps", ["--threads", "1", *args], {"MILP_LP_RATIO_DEGEN": value})
+                    self.assertEqual(answer(out)[0], "UNBOUNDED")
+
+    def test_lp_ratio_degen_under_the_floor(self):
+        """T-0751 (MILP_LP_RATIO_DEGEN with MILP_LP_DUAL_FLOOR_REL, both off; found by T-0749): two chains of products
+        of 2^44 and 2^46, optimum -1, without presolve. The reduced cost that hides the loss is under the old noise floor
+        and its step is 0. With both switches and MILP_FIXED_LP_SAFE the old answer 0 is no longer called OPTIMAL."""
+        for model in ("t0751_chain2_k22.mps", "t0751_chain2_k23.mps"):
+            for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--deterministic"]):
+                for value in ("1", "2"):
+                    with self.subTest(model=model, mode=mode, value=value):
+                        out = run(model, ["--no-presolve", *mode],
+                                  {"MILP_LP_RATIO_DEGEN": value, "MILP_LP_DUAL_FLOOR_REL": "1", "MILP_FIXED_LP_SAFE": "1"})
+                        self.assertRegex(out, r"(?m)^LP nominal ratio steps \(MILP_LP_RATIO_DEGEN; every LP of the "
+                                              r"solve\): [1-9]\d* columns given one; ")
+                        status, objective = answer(out)
+                        self.assertIn(status, ("OPTIMAL", "NUMERIC"))
+                        if status == "OPTIMAL":
+                            self.assertAlmostEqual(objective, -1.0, delta=1e-6)
+
+    def test_lp_ratio_degen_dropped_block(self):
+        """T-0781 (MILP_LP_RATIO_DEGEN with MILP_LP_DUAL_FLOOR_REL, both off; found by T-0749): a chain of one product of
+        2^47, optimum -1, without presolve. The entry that blocks the last column is under the ftran's 1e-14: nothing
+        blocked the column, and the repair's value 0 was called OPTIMAL at both levels with MILP_FIXED_LP_SAFE on. Such a
+        repair is refused now, and the line says so. With presolve the answer is right."""
+        model, env = "t0781_chain_k47.mps", {"MILP_LP_DUAL_FLOOR_REL": "1", "MILP_FIXED_LP_SAFE": "1"}
+        for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--deterministic"]):
+            for value in ("1", "2"):
+                with self.subTest(mode=mode, value=value):
+                    out = run(model, ["--no-presolve", *mode], {**env, "MILP_LP_RATIO_DEGEN": value})
+                    self.assertEqual(re.search(r"(?m)^Status: (\S+)", out).group(1), "NUMERIC")
+                    self.assertRegex(out, r"(?m)^LP nominal ratio steps \(MILP_LP_RATIO_DEGEN; every LP of the solve\): .*; "
+                                          r"[1-9]\d* repairs refused for a column that nothing blocks, 0 accepted with "
+                                          r"its ray proven$")
+                    status, objective = answer(run(model, mode, {**env, "MILP_LP_RATIO_DEGEN": value}))
+                    self.assertEqual(status, "OPTIMAL")
+                    self.assertAlmostEqual(objective, -1.0, delta=1e-6)
+
+    def test_lp_step_ftran_scale(self):
+        """T-0752 (MILP_LP_STEP_FTRAN_SCALE with MILP_LP_DUAL_FLOOR_REL, both off; found by T-0743): a five-row LP of the
+        private family "ratio", optimum -0.00146484375 (exact). The relative noise floor alone ends it OPTIMAL at -3e-08:
+        the ratio step of a column of 2^-49 was lost in the ftran, and the safe bound with it. With the step measured on
+        the scaled column the bound holds and the claim is gone, or the answer is right; the line counts the step
+        (without presolve; with it x86 ends the solve on presolve's point, before any LP). Off: no such line."""
+        model, optimum = "t0752_ratio1_19112.mps", -0.00146484375
+        for presolve in ([], ["--no-presolve"]):
+            for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--deterministic"]):
+                for fixed in ("0", "1"):
+                    with self.subTest(presolve=presolve, mode=mode, fixed=fixed):
+                        env = {"MILP_LP_DUAL_FLOOR_REL": "1", "MILP_FIXED_LP_SAFE": fixed}
+                        out = run(model, presolve + mode, {**env, "MILP_LP_STEP_FTRAN_SCALE": "1"})
+                        status = re.search(r"(?m)^Status: (\S+)", out).group(1)
+                        self.assertIn(status, ("OPTIMAL", "NUMERIC"))
+                        if status == "OPTIMAL":
+                            self.assertAlmostEqual(answer(out)[1], optimum, delta=1e-6)
+                        bound = float(re.search(r"(?m)^Bound: (\S+)", out).group(1))
+                        self.assertLessEqual(bound, optimum + 1e-6)
+                        if presolve:
+                            self.assertRegex(out, r"(?m)^LP ratio steps on a scaled column \(MILP_LP_STEP_FTRAN_SCALE; "
+                                                  r"every LP of the solve\): [1-9]\d* columns measured so, ")
+                        self.assertNotIn("MILP_LP_STEP_FTRAN_SCALE",
+                                         run(model, presolve + mode, {**env, "MILP_LP_STEP_FTRAN_SCALE": "0"}))
+
+    def test_lp_col_scale_ratio_cases(self):
+        """T-0696 (MILP_LP_COL_SCALE, off; T-0694's mechanism M2): three LPs of T-0693's family "ratio" whose optimum is
+        lost because a column's entries are tiny in every row: below the absolute floors of the ratio test and the
+        factorization. With the switch the column is scaled: right with and without presolve, at 1 and 4 threads and in
+        deterministic mode, and the line that counts the columns. Off: no such line."""
+        counted = r"(?m)^LP columns tiny in every row, scaled \(MILP_LP_COL_SCALE; .*\): [1-9]\d* columns in "
+        cases = (("t0696_case116.mps", -960.0000000223517), ("t0696_case275.mps", -687104.0),
+                 ("t0696_case16984.mps", -76444.61420514352))
+        for model, optimum in cases:
+            for presolve in ([], ["--no-presolve"]):
+                for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--deterministic"]):
+                    with self.subTest(model=model, presolve=presolve, mode=mode):
+                        out = run(model, presolve + mode, {"MILP_LP_COL_SCALE": "1"})
+                        status, objective = answer(out)
+                        self.assertEqual(status, "OPTIMAL")
+                        self.assertAlmostEqual(objective, optimum, delta=1e-6 * abs(optimum))
+                        # Presolve leaves #275 without such a column.
+                        if presolve or model != "t0696_case275.mps":
+                            self.assertRegex(out, counted)
+                        self.assertNotIn("MILP_LP_COL_SCALE", run(model, presolve + mode, {"MILP_LP_COL_SCALE": "0"}))
+
+    def test_lp_col_scale_integer_column(self):
+        """T-0766 (MILP_LP_COL_SCALE=2; T-0764): two small models of integers only, one column tiny in every row and without
+        an upper bound. At default settings INFEASIBLE for the optimum 2 and OPTIMAL -5 for an unbounded model. With the
+        value 2 the column is scaled as a continuous one is: right with and without presolve, at 1 and 4 threads and in
+        deterministic mode, and the count line says how many of the columns are integer (benchmarks/run.py reads it as
+        col_scale_int_cols). At 1 no column is scaled: no line, asserted in deterministic mode only (T-0842): the
+        feasibility pump's LP is not told the integer columns and scales this one, and whether a helper thread gets to
+        the pump before the root ends depends on time."""
+        counted = (r"(?m)^LP columns tiny in every row, scaled \(MILP_LP_COL_SCALE; .*\): [1-9]\d* columns in \d+ LPs, "
+                   r"\d+ solves, [1-9]\d* of the columns integer$")
+        for model, status, optimum in (("t0766_case215.mps", "OPTIMAL", 2.0), ("t0766_case284.mps", "UNBOUNDED", None)):
+            for presolve in ([], ["--no-presolve"]):
+                for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--deterministic"]):
+                    with self.subTest(model=model, presolve=presolve, mode=mode):
+                        out = run(model, presolve + mode, {"MILP_LP_COL_SCALE": "2", "MILP_CUT_FRAC_SAFE": "1"})
+                        got, objective = answer(out)
+                        self.assertEqual(got, status)
+                        if optimum is not None:
+                            self.assertAlmostEqual(objective, optimum, delta=1e-6)
+                        self.assertRegex(out, counted)
+                        if "--deterministic" in mode:
+                            ones = run(model, presolve + mode, {"MILP_LP_COL_SCALE": "1"})
+                            self.assertNotIn("MILP_LP_COL_SCALE", ones)
+
+    def test_col_unit_tiny_column(self):
+        """T-0762 (MILP_COL_UNIT, off; T-0696's m131 and T-0759's tiny1_70, tests/test_col_unit.cpp): a continuous column
+        with entries of about 2^-50 and a range of 1e16 and more. At default settings the answers are wrong with the status
+        OPTIMAL. With the switch the column is brought to ordinary units before presolve: right with and without
+        presolve, at 1 and 4 threads and in deterministic mode, and the line that counts the columns (benchmarks/run.py
+        reads it as col_unit_cols). Off: no such line."""
+        counted = (r"(?m)^Continuous columns brought to ordinary units \(MILP_COL_UNIT; every problem of the solve\): 1 "
+                   r"columns in 1 problems, 0 solved again without$")
+        for model, optimum in (("t0762_m131.mps", -10.75), ("t0762_tiny70.mps", -35.5)):
+            for presolve in ([], ["--no-presolve"]):
+                for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--deterministic"]):
+                    with self.subTest(model=model, presolve=presolve, mode=mode):
+                        out = run(model, presolve + mode, {"MILP_COL_UNIT": "1"})
+                        status, objective = answer(out)
+                        self.assertEqual(status, "OPTIMAL")
+                        self.assertAlmostEqual(objective, optimum, delta=1e-6 * abs(optimum))
+                        self.assertRegex(out, counted)
+                        self.assertNotIn("MILP_COL_UNIT", run(model, presolve + mode, {"MILP_COL_UNIT": "0"}))
+
+    def test_col_unit_quadratic(self):
+        """T-0770 (MILP_COL_UNIT_QUAD, off): two convex QPs with 4 variables, 3 of them in units of 2^-33 in the first and
+        all in units of 2^-26 to 2^-33 in the second. With the switch the answer is the one in ordinary units, with and
+        without presolve, at 1 and 4 threads and in deterministic mode, and the line that counts the columns
+        (benchmarks/run.py reads it as quad_unit_cols). MILP_COL_UNIT=2 leaves a quadratic model alone: neither line (the
+        wrong OPTIMAL there, -0.33 for -1.50 and 24.77 for 24.12, is the known issue and not asserted)."""
+        for model, optimum, columns in (("t0770_qp179.mps", -1.495553571, 3), ("t0770_qp212.mps", 24.12109375, 4)):
+            counted = (r"(?m)^Continuous columns of quadratic models brought to ordinary units \(MILP_COL_UNIT_QUAD; every "
+                       rf"problem of the solve\): {columns} columns in 1 problems, 0 solved again without$")
+            for presolve in ([], ["--no-presolve"]):
+                for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--deterministic"]):
+                    with self.subTest(model=model, presolve=presolve, mode=mode):
+                        out = run(model, presolve + mode, {"MILP_COL_UNIT_QUAD": "1"})
+                        status, objective = answer(out)
+                        self.assertEqual(status, "OPTIMAL")
+                        self.assertAlmostEqual(objective, optimum, delta=1e-6 * abs(optimum))
+                        self.assertRegex(out, counted)
+                        off = {"MILP_COL_UNIT": "2", "MILP_COL_UNIT_QUAD": "0"}
+                        self.assertNotIn("MILP_COL_UNIT", run(model, presolve + mode, off))
+        # Nonconvex, two quadratic constraints, all three variables tiny. With one of them left in its unit the spatial
+        # search answered INFEASIBLE. (At 0 it runs to the time limit.)
+        for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--no-presolve"]):
+            with self.subTest(model="t0770_nc256.mps", mode=mode):
+                status, objective = answer(run("t0770_nc256.mps", mode, {"MILP_COL_UNIT_QUAD": "1"}))
+                self.assertEqual(status, "OPTIMAL")
+                self.assertAlmostEqual(objective, 0.821756, delta=1e-4)
+
+    def test_qp_presolve_rows(self):
+        """T-0786 (MILP_QP_PRESOLVE_ROWS, off): T-0779's 77941-71, a convex MIQP with rows x <= M z, M to 1e9. The presolve
+        of quadratic models rounded z >= 2.2e-8 to z >= 0 and dropped the row (OPTIMAL 3.515625 with x0 = 20.75 and
+        z0 = 0; since v0.5.0). With the switch the answer is the one of --no-presolve at 1 and 4 threads and in
+        deterministic mode, with the line that counts the decisions (benchmarks/run.py reads it as qp_rows_changed); no
+        such line without presolve or with the switch at 0 (the wrong answer there is the known issue and not asserted)."""
+        counted = (r"(?m)^Quadratic presolve by the rows' own tolerance \(MILP_QP_PRESOLVE_ROWS; every problem of the "
+                   r"solve\): [1-9]\d* decisions changed in 1 problems, 0 left unreduced$")
+        for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--deterministic"]):
+            for presolve in ([], ["--no-presolve"]):
+                with self.subTest(mode=mode, presolve=presolve):
+                    out = run("t0786_bigm71.mps", presolve + mode, {"MILP_QP_PRESOLVE_ROWS": "1"})
+                    status, objective = answer(out)
+                    self.assertEqual(status, "OPTIMAL")
+                    self.assertAlmostEqual(objective, 10.140625, delta=1e-5)
+                    if presolve:
+                        self.assertNotIn("MILP_QP_PRESOLVE_ROWS", out)
+                    else:
+                        self.assertRegex(out, counted)
+            self.assertNotIn("MILP_QP_PRESOLVE_ROWS", run("t0786_bigm71.mps", mode, {"MILP_QP_PRESOLVE_ROWS": "0"}))
+
+    def test_answer_exact_quad(self):
+        """T-0787 (MILP_ANSWER_EXACT_QUAD, off): the same model with that presolve as it is. The returned point misses a
+        row by 20.75; with the switch the model is solved again without presolve (10.140625), at 1 and 4 threads and in
+        deterministic mode, with the line that benchmarks/run.py reads. Where the point holds there is no second solve
+        (so too at 4 threads when the outer approximation ends the race first: its point is right), and with the switch
+        at 0 the log says that the check is not made."""
+        again = r"(?m)^The returned point does not hold \(MILP_ANSWER_EXACT_QUAD\): .*; solved again without presolve$"
+        line = (r"(?m)^Exact check of the returned point \(MILP_ANSWER_EXACT_QUAD\): 0 linear rows, 0 quadratic rows, "
+                r"0 column bounds, 0 integer columns missed, .*; status OPTIMAL; ")
+        for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--deterministic"]):
+            for rows in ("0", "1"):
+                with self.subTest(mode=mode, rows=rows):
+                    out = run("t0786_bigm71.mps", mode, {"MILP_ANSWER_EXACT_QUAD": "1", "MILP_QP_PRESOLVE_ROWS": rows})
+                    status, objective = answer(out)
+                    self.assertEqual(status, "OPTIMAL")
+                    self.assertAlmostEqual(objective, 10.140625, delta=1e-5)
+                    self.assertRegex(out, line)
+                    if rows == "1":
+                        self.assertNotRegex(out, again)
+                    elif "4" not in mode:
+                        self.assertRegex(out, again)
+            out = run("t0786_bigm71.mps", mode, {"MILP_ANSWER_EXACT_QUAD": "0"})
+            self.assertNotIn("MILP_ANSWER_EXACT_QUAD", out)
+            self.assertIn("not made (quadratic model)", out)
 
     def test_farkas_tol_model_sparsify3706(self):
         """T-0561 (MILP_FARKAS_TOL_MODEL; 2 by default since T-0566; T-0560): scaled sparsify 1430006 #3706 at default
@@ -282,8 +641,9 @@ class Regressions(unittest.TestCase):
                                 elif on != "0":
                                     self.assertEqual(status, "OPTIMAL")
                                     self.assertAlmostEqual(objective, -8.99, delta=2e-6)
-                                    self.assertRegex(out, r"(?m)^Farkas within tolerance: .*, [1-9]\d* widened by the "
-                                                          r"model's tolerance \([1-9]\d* optimal\)")
+                                    if mode:  # the count depends on time without --deterministic (T-0842)
+                                        self.assertRegex(out, r"(?m)^Farkas within tolerance: .*, [1-9]\d* widened by the "
+                                                              r"model's tolerance \([1-9]\d* optimal\)")
                                 else:  # INFEASIBLE prints "Objective: -"; the whole solve's line counts 0 with VERIFY=1
                                     self.assertNotRegex(out, r"\b[1-9]\d* widened by the model's tolerance")
                                     if arm64:
@@ -353,9 +713,10 @@ class Regressions(unittest.TestCase):
                             self.assertAlmostEqual(objective, 1.026309285, delta=1e-6)
                             if exact != "0":
                                 self.assertEqual(status, "OPTIMAL")
-                                self.assertRegex(out, r"(?m)^Farkas within tolerance: .* refused \(the widened LP's "
-                                                      r"ray does not verify\), [1-9]\d* closed on the ray's error-free "
-                                                      r"margin")
+                                if mode:  # the count depends on time without --deterministic (T-0842)
+                                    self.assertRegex(out, r"(?m)^Farkas within tolerance: .* refused \(the widened LP's "
+                                                          r"ray does not verify\), [1-9]\d* closed on the ray's error-free "
+                                                          r"margin")
                             else:
                                 self.assertNotIn("closed on the ray's error-free margin", out)
                                 if arm64:
@@ -429,9 +790,10 @@ class Regressions(unittest.TestCase):
                 bound = re.search(r"^Bound: (\S+)", out, re.M)
                 self.assertIsNotNone(bound)
                 self.assertAlmostEqual(float(bound.group(1)), objective, delta=1e-9)
-                self.assertRegex(out, r"(?m)^Learned conflict empties the global domain \(MILP_CONF_GLOBAL_EMPTY\)"
-                                 r": 1 nonzeros, .*no better point is left, the search ends")
-                self.assertRegex(out, r"(?m)^  nodes closed by the empty global domain \(MILP_CONF_GLOBAL_EMPTY\): \d+")
+                if mode:  # the count depends on time without --deterministic (T-0842)
+                    self.assertRegex(out, r"(?m)^Learned conflict empties the global domain \(MILP_CONF_GLOBAL_EMPTY\)"
+                                     r": 1 nonzeros, .*no better point is left, the search ends")
+                    self.assertRegex(out, r"(?m)^  nodes closed by the empty global domain \(MILP_CONF_GLOBAL_EMPTY\): \d+")
         out = run("t0529_near_parallel10011.mps", ["--threads", "1", "--node-limit", "20000"],
                   {"MILP_CONF_GLOBAL_EMPTY": "0"})
         self.assertEqual(search_answer(out)[0], "NODE_LIMIT")
@@ -710,6 +1072,115 @@ class Regressions(unittest.TestCase):
                 alone = answer(run(model, ["--threads", "1"], {**switches, "MILP_PRESOLVE_ONLY": "1"}))[0]
                 self.assertEqual(alone == "INFEASIBLE", on == "1", (model, on, alone))
 
+    def test_subst_exact_cancelled_data(self):
+        """T-0750 (MILP_SUBST_EXACT, off): T-0749's chain of equations with P = 2^25 leaves a coefficient of 2^-50, and
+        x = 3 v a cost of 2^-44, each the only thing that bounds or prices its column. Presolve takes both as round-off
+        and the answer is OPTIMAL 0. With the switch they stay, and a line counts them (benchmarks/run.py reads it as
+        subst_exact)."""
+        for model, opt in (("t0750_chain2_k25.mps", -1.0), ("t0750_cost44.mps", -1.5)):
+            for on in (None, "0", "1"):
+                switches = {} if on is None else {"MILP_SUBST_EXACT": on}
+                for mode in ([], ["--deterministic"]):
+                    for threads in ("1", "4"):
+                        with self.subTest(model=model, switches=switches, mode=mode, threads=threads):
+                            out = run(model, ["--threads", threads, *mode], switches)
+                            status, objective = answer(out)
+                            self.assertEqual(status, "OPTIMAL")
+                            if on == "1":
+                                self.assertAlmostEqual(objective, opt, delta=1e-6)
+                                self.assertRegex(out, r"(?m)^Cancelled coefficients and costs kept as data "
+                                                      r"\(MILP_SUBST_EXACT; .*\): 1$")
+                            else:
+                                self.assertNotIn("MILP_SUBST_EXACT", out)
+                                self.assertEqual(objective, 0.0)  # documents the case: a later cure may drop it
+
+    def test_fixed_value_err_iint(self):
+        """T-0756 (MILP_FIXED_VALUE_ERR, off; the adversary's family iint, seed 6839, T-0683's round 12): a continuous
+        column is fixed at a rounded value, the row it leaves becomes a singleton, and its column's bound cuts the
+        optimum off, which the rounding is worth there: OPTIMAL -15703 for -15727 (2447) and -7131 for -7152 (6724) at
+        default settings, -3313 for -3330 (7199) with MILP_FIXED_SIDE_EXACT=1 (arm64). With the switch the answer is the
+        optimum, 7199's NUMERIC as without either switch (its point misses a row in doubles), with the line that counts
+        the fixed columns (benchmarks/run.py reads it as fixed_value_err)."""
+        arm64 = platform.machine() in ("arm64", "aarch64")
+        for case, opt, wrong in ((2447, -15727.0, {"0": -15703.0, "1": -15703.0}), (6724, -7152.0, {"0": -7131.0, "1": -7131.0}),
+                                 (7199, -3330.0, {"0": -3330.0, "1": -3313.0})):
+            for on in (None, "0", "1"):
+                for early in ("0", "1"):
+                    for mode in ([], ["--deterministic"]):
+                        for threads in ("1", "4"):
+                            switches = {"MILP_FIXED_SIDE_EXACT": early}
+                            if on is not None:
+                                switches["MILP_FIXED_VALUE_ERR"] = on
+                            with self.subTest(case=case, switches=switches, mode=mode, threads=threads):
+                                out = run(f"t0756_iint{case}.mps", ["--threads", threads, *mode], switches)
+                                status, objective = answer(out)
+                                if on == "1":
+                                    self.assertIn(status, ("OPTIMAL", "NUMERIC") if case == 7199 else ("OPTIMAL",))
+                                    self.assertAlmostEqual(objective, opt, delta=1e-6 * abs(opt))
+                                    self.assertRegex(out, r"(?m)^Fixed columns' own rounding errors taken into their rows "
+                                                          r"\(MILP_FIXED_VALUE_ERR; .*\): [1-9]\d*$")
+                                else:
+                                    self.assertNotIn("MILP_FIXED_VALUE_ERR", out)
+                                    if arm64:  # documents the case: a later cure elsewhere may drop it
+                                        self.assertAlmostEqual(objective, wrong[early], delta=1e-6 * abs(opt))
+
+    def test_coef_err_range_ratio(self):
+        """T-0772 (MILP_COEF_ERR_RANGE, off; T-0756's adversary run, family ratio, seed 7562, #6025): a substitution
+        rounds a coefficient while its column has its whole range, 2^28, and the row keeps 1.9e-7 for it after it has
+        fixed the column at -698.6, where it is 5e-13. MILP_FIXED_VALUE_ERR=1 takes that into row 0, 2^24 times: a side
+        0.255 too far out, a point that misses the row, and the solve without presolve that follows says INFEASIBLE
+        (arm64). With both switches the answer is the optimum, as without either, with the line that counts the records
+        (benchmarks/run.py reads it as coef_err_range), and nothing is solved again."""
+        arm64 = platform.machine() in ("arm64", "aarch64")
+        opt = 4915970552628356.0
+        for value in ("0", "1"):
+            for on in (None, "0", "1"):
+                for mode in ([], ["--deterministic"]):
+                    for threads in ("1", "4"):
+                        switches = {"MILP_FIXED_VALUE_ERR": value}
+                        if on is not None:
+                            switches["MILP_COEF_ERR_RANGE"] = on
+                        with self.subTest(switches=switches, mode=mode, threads=threads):
+                            out = run("t0772_ratio6025.mps", ["--threads", threads, *mode], switches)
+                            status, objective = answer(out)
+                            if on == "1":
+                                self.assertRegex(out, r"(?m)^Rows' rounding errors less by their columns' present bounds "
+                                                      r"\(MILP_COEF_ERR_RANGE; .*\): [1-9]\d*$")
+                            else:
+                                self.assertNotIn("MILP_COEF_ERR_RANGE", out)
+                            if on == "1" or value == "0":
+                                self.assertEqual(status, "OPTIMAL")
+                                self.assertAlmostEqual(objective, opt, delta=1e-9 * opt)
+                                self.assertNotIn("without presolve", out)
+                            elif arm64:  # documents the case: a later cure elsewhere (T-0701) may drop it
+                                self.assertEqual(status, "INFEASIBLE")
+
+    def test_implied_margin_integer(self):
+        """T-0729 (MILP_IMPLIED_MARGIN, off; T-0728's ratio family, seed 11, #19235, and T-0683's iint family, seed
+        6839, #5471): propagation's bound of a continuous column is taken at an integer next to it and loses its
+        rounding margin, 5e-5 and 5.7e4 here. The exact bound lies beyond the integer and the optimum is cut off:
+        OPTIMAL -168 for -24576 and -12962 for -12991 at default settings (arm64). With the switch the answer is the
+        optimum at 1 and 4 threads, both modes, with the line that counts the bounds (benchmarks/run.py reads it as
+        implied_margin)."""
+        arm64 = platform.machine() in ("arm64", "aarch64")
+        for model, opt, wrong in (("t0729_ratio19235.mps", -24576.0, -168.0), ("t0729_iint5471.mps", -12991.0, -12962.0)):
+            for on in (None, "0", "1"):
+                for mode in ([], ["--deterministic"]):
+                    for threads in ("1", "4"):
+                        switches = {} if on is None else {"MILP_IMPLIED_MARGIN": on}
+                        with self.subTest(model=model, switches=switches, mode=mode, threads=threads):
+                            out = run(model, ["--threads", threads, *mode], switches)
+                            status, objective = answer(out)
+                            self.assertEqual(status, "OPTIMAL")
+                            if on == "1":
+                                self.assertAlmostEqual(objective, opt, delta=1e-6 * abs(opt))
+                                self.assertRegex(out, r"(?m)^Implied bounds not taken at the integer next to them "
+                                                      r"\(MILP_IMPLIED_MARGIN; .*\): [1-9]\d*$")
+                            else:
+                                self.assertNotIn("MILP_IMPLIED_MARGIN", out)
+                                if arm64:  # documents the case: a later cure elsewhere may drop it
+                                    self.assertAlmostEqual(objective, wrong, delta=1e-6 * abs(wrong))
+
     def test_node_lp_cap_farkas_tol_resolve_conflict239(self):
         """T-0591 (search fuzz conflict 5910005 #239, the forced-cap arm: MILP_NODE_LP_CAP=1e-9,
         MILP_NODE_LP_CAP_MIN=2000, MILP_LMIP=0). Node 2's LP ended on a ray that proves infeasibility only within the
@@ -786,7 +1257,7 @@ class Regressions(unittest.TestCase):
                             self.assertEqual(search_answer(out)[0], "OPTIMAL")
                             if on:
                                 self.assertAlmostEqual(objective, optimum, delta=1e-6)
-                                if arm64:
+                                if arm64 and mode:  # the count depends on time without --deterministic (T-0842)
                                     self.assertRegex(out, r"(?m)^Points refused by the rows' exact miss \("
                                                           r"MILP_HOLDS_EXACT; .*\): [1-9]\d* that the plain sum takes")
                             else:
@@ -847,10 +1318,11 @@ class Regressions(unittest.TestCase):
                     status, objective = answer(out)
                     self.assertIn(status, ("NODE_LIMIT", "OPTIMAL", "NUMERIC"))
                     self.assertAlmostEqual(objective, -12.8276973118, delta=1e-6)
-                    self.assertRegex(out, r"(?m)^Postsolved solution misses the original problem by .* exactly: kept "
-                                          r"\(MILP_ACCEPT_EXACT=3\)$")
-                    self.assertRegex(out, r"(?m); [1-9]\d* nodes split on such a point within their worker's budget "
-                                          r"\(MILP_ACCEPT_EXACT_SPLITS\); [1-9]\d* nodes given up on such a point$")
+                    if mode:  # the count depends on time without --deterministic (T-0842)
+                        self.assertRegex(out, r"(?m)^Postsolved solution misses the original problem by .* exactly: kept "
+                                              r"\(MILP_ACCEPT_EXACT=3\)$")
+                        self.assertRegex(out, r"(?m); [1-9]\d* nodes split on such a point within their worker's budget "
+                                              r"\(MILP_ACCEPT_EXACT_SPLITS\); [1-9]\d* nodes given up on such a point$")
         out = run("t0663_near_parallel5953.mps", ["--node-limit", "2000", "--threads", "1", "--deterministic"], {})
         self.assertNotIn("MILP_ACCEPT_EXACT", out)
 
@@ -1040,6 +1512,27 @@ class Regressions(unittest.TestCase):
                         self.assertEqual(re.search(r"(?m)^%s: .*$" % line, out).group(0),
                                          re.search(r"(?m)^%s: .*$" % line, off).group(0))
 
+    def test_sb_abs_bound_case_b(self):
+        """T-0722 (MILP_SB_ABS_BOUND=1, the default since then, so it runs with nothing set): an outside review's model,
+        min -2^-8 x - 2^48 y with y <= 2 x and y <= 2 - 2 x (binaries), and three siblings with other costs, one of
+        them maximized. The optimum is x = 1, y = 0. With the switch at 0 both children of the root got the bound 0,
+        parent plus gain rounded at the size of y's cost, and the first point, 0, was called OPTIMAL (arm64; since
+        v0.17.1). It takes --no-presolve, no cuts and no heuristics, each switched off once per process."""
+        bare = {"MILP_NO_" + k: "1" for k in ("CUTS", "DIVE", "FP", "SUBMIP", "FJ", "ROOT_LNS", "LOCALSEARCH")}
+        with tempfile.TemporaryDirectory() as tmp:
+            for y_exp, x_exp, sense in ((48, -8, 1), (50, -4, -1), (52, -2, 1), (44, -14, 1)):
+                path = os.path.join(tmp, "case_%d_%d.lp" % (y_exp, -x_exp))
+                with open(path, "w") as f:
+                    f.write("%s\n obj: %+.17g x %+.17g y\nSubject To\n a: y - 2 x <= 0\n b: y + 2 x <= 2\nBounds\n"
+                            " 0 <= x <= 1\n 0 <= y <= 1\nGeneral\n x y\nEnd\n"
+                            % ("Minimize" if sense > 0 else "Maximize", -sense * 2.0 ** x_exp, -sense * 2.0 ** y_exp))
+                for mode in ([], ["--deterministic"]):
+                    with self.subTest(y_exp=y_exp, x_exp=x_exp, mode=mode):
+                        args = ["--no-presolve", "--threads", "1", *mode]
+                        self.assertEqual(solve(path, args, bare), ("OPTIMAL", -sense * 2.0 ** x_exp))
+                        if platform.machine() in ("arm64", "aarch64"):  # the old behaviour
+                            self.assertEqual(solve(path, args, {**bare, "MILP_SB_ABS_BOUND": "0"}), ("OPTIMAL", 0.0))
+
     def test_primal_cycle_exit_near_parallel6939(self):
         """T-0666 (MILP_PRIMAL_CYCLE_EXIT, the default since T-0672, so it runs with nothing set): scaled near_parallel
         6650001 #6939, exact optimum 125.364134888 (tests/exact_optimum.hpp). After presolve's coefficient
@@ -1056,7 +1549,7 @@ class Regressions(unittest.TestCase):
                     status, objective = answer(out)
                     self.assertEqual(status, "OPTIMAL")
                     self.assertAlmostEqual(objective, 125.364134888, delta=1e-6)
-                    if arm64:
+                    if arm64 and mode:  # the count depends on time without --deterministic (T-0842)
                         self.assertRegex(out, r"(?m)^Primal simplex cycles stopped \(MILP_PRIMAL_CYCLE_EXIT; .*\): "
                                               r"[1-9]\d*$")
         out = run(model, ["--threads", "1", "--deterministic", "--work-limit", "2e8"], {"MILP_PRIMAL_CYCLE_EXIT": "0"})
@@ -1088,6 +1581,72 @@ class Regressions(unittest.TestCase):
                 if arm64:
                     self.assertEqual(warn is not None, gap == 1e-6)
 
+    def test_soft_grid_presolved_bound(self):
+        """T-0734: the presolved search proves the optimum 0.15, its point misses the model by 8.2e-6, and the solve
+        again without presolve ends on the certificate of MILP_SOFT_GRID=2 with the bound 0.149994. The answer, with the
+        higher of the two bounds, was refused as NUMERIC."""
+        arm64 = platform.machine() in ("arm64", "aarch64")
+        plain = {f"MILP_NO_{k}": "1" for k in ("CUTS", "NODECUTS", "DIVE", "FP", "SUBMIP", "FJ", "ROOT_LNS", "LOCALSEARCH")}
+        for mode in ("0", "2"):
+            with self.subTest(soft_grid=mode):
+                out = run("t0734_presolved_bound.mps", ["--threads", "1", "--deterministic", "--gap", "1e-4"],
+                          {**plain, "MILP_SOFT_GRID": mode})
+                status, objective = answer(out)
+                self.assertEqual(status, "OPTIMAL")
+                self.assertAlmostEqual(objective, 0.15, delta=1e-6)
+                bound = float(re.search(r"^Bound: (\S+)", out, re.M).group(1))
+                self.assertTrue(0.15 * (1 - 1e-4) - 1e-9 <= bound <= 0.15 + 1e-9, bound)
+                if arm64:  # elsewhere the search may take another way
+                    self.assertIn("re-solving without presolve", out)
+                    raised = re.search(r"^Soft grid: the answer .*\(the certificate's 0\.149994, without it 0\.15, .*: checked$",
+                                       out, re.M)
+                    self.assertEqual(raised is not None, mode == "2")
+
+    def test_exact_cover_generated(self):
+        """T-0732: set partitions with a column of its own for each row and the others in n/5 to n/2 of the n rows. The
+        optima are from a recursion over the rows in a fixed order, without a bound. MILP_EXACT_COVER=1 enumerates the
+        covers: no node, no LP. Without the switch there is no word of it."""
+        def model(n, cols, seed):
+            rng = random.Random(seed)
+            columns = [([i], rng.randint(50, 130)) for i in range(n)]
+            for _ in range(cols - n):
+                k = rng.randint(max(2, n // 5), n // 2)
+                columns.append((rng.sample(range(n), k), rng.randint(70, 160) + 10 * k))
+            text = ["NAME cover", "ROWS", " N OBJ", *(f" E R{i}" for i in range(n)), "COLUMNS", " M 'MARKER' 'INTORG'"]
+            for j, (rows, cost) in enumerate(columns):
+                text += [f" X{j} OBJ {cost}", *(f" X{j} R{i} 1" for i in rows)]
+            text += [" N 'MARKER' 'INTEND'", "RHS", *(f" b R{i} 1" for i in range(n)), "BOUNDS"]
+            return "\n".join([*text, *(f" UP b X{j} 1" for j in range(cols)), "ENDATA", ""])
+
+        for n, cols, seed, optimum, data in ((20, 400, 32, 513, "ca00dba9fd11"), (24, 800, 73, 546, "611ccd0fc0d6"),
+                                             (28, 1200, 99, 619, "1803b36fffd3"), (32, 2200, 158, 704, "01c1fe5cf10b")):
+            text = model(n, cols, seed)
+            self.assertEqual(hashlib.sha256(text.encode()).hexdigest()[:12], data, "this Python's random draws another model")
+            with tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "cover.mps")
+                with open(path, "w") as f:
+                    f.write(text)
+                for mode in (["--threads", "1", "--deterministic"], ["--threads", "2"]):
+                    with self.subTest(rows=n, mode=mode):
+                        out = run(path, mode, {"MILP_EXACT_COVER": "1"})
+                        self.assertEqual(answer(out), ("OPTIMAL", optimum))
+                        self.assertEqual(float(re.search(r"^Bound: (\S+)", out, re.M).group(1)), optimum)
+                        self.assertIn("Detector MILP_EXACT_COVER=1 (whole solve): attempts 1, early_rejects 0, recognized 1, "
+                                      "constructed 1, budget_exhausted 0, accepted 1, fallbacks 0, ", out)
+                        self.assertRegex(out, r"(?m)^Nodes: 0\nLP iterations: 0$")
+                if n == 20:  # at a cap nothing is proven: the ordinary search goes on and proves the optimum
+                    out = run(path, ["--threads", "1", "--deterministic"],
+                              {"MILP_EXACT_COVER": "1", "MILP_DEBUG_EXACT_COVER_STATES": "200"})
+                    self.assertEqual(answer(out), ("OPTIMAL", optimum))
+                    self.assertIn("recognized 1, constructed 1, budget_exhausted 1, accepted 0, fallbacks 1, ", out)
+                    self.assertNotIn("\nLP iterations: 0\n", out)
+                off = run(path, ["--time-limit", "0.2"], {})
+                self.assertNotIn("xact cover", off)
+                self.assertNotIn("EXACT_COVER", off)
+        out = run("t0734_presolved_bound.mps", [], {"MILP_EXACT_COVER": "1"})  # not such a model: said so, and no more
+        self.assertIn("Detector MILP_EXACT_COVER=1 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, "
+                      "budget_exhausted 0, accepted 0, fallbacks 0, ", out)
+
     def test_square_milp_relaxation_not_again(self):
         """T-0742: two nonconvex models of nc_fuzz.py (7172001 #208, 7172003 #262; infeasible by SCIP) whose squared
         integer column ends alone in an equality row: the tangent MILP's continuous relaxation took the same route again
@@ -1100,7 +1659,32 @@ class Regressions(unittest.TestCase):
                             self.assertEqual(solve(model, ["--threads", threads, *presolve, *mode], {}),
                                              ("INFEASIBLE", None))
 
+    def test_loan_refused_check(self):
+        """T-0874: a model of a million nonzeros or more is searched with its matrix lent (solver.cpp, MatrixLoan: dropped
+        after presolve), but MILP_INT_SLACK_ORIG's check of a refused point re-solves the point on that matrix. Empty,
+        polish_point's LP had no columns and its point was copied from address 0 (SIGSEGV: neos-848589, 4 threads, on
+        the server; v0.17.5's and v0.17.9's candidates), or, with no continuous column, max_violation read past the
+        matrix's arrays: v0.17.0 to v0.17.8. MILP_DEBUG_LOAN_NNZ=0 (a test knob) lends the matrix of two small models
+        whose searches call the check (t0162_implint5104 has continuous columns, t0660_near_parallel4381 none); both
+        crashed in every setting below. The check now takes the matrix back first: the run ends, says so, and gives
+        the answer it gives without the loan."""
+        for model in ("t0162_implint5104.mps", "t0660_near_parallel4381.mps"):
+            for mode in ([], ["--deterministic"]):
+                for threads in ("1", "4"):
+                    with self.subTest(model=model, mode=mode, threads=threads):
+                        args = ["--threads", threads, *mode]
+                        env = {k: v for k, v in os.environ.items() if not k.startswith("MILP_")}
+                        env["MILP_DEBUG_LOAN_NNZ"] = "0"
+                        r = subprocess.run([POPSO, os.path.join(SOURCE, "tests", "data", "regression", model),
+                                            "--time-limit", "60", "--mem-limit", "3000", *args],
+                                           capture_output=True, text=True, timeout=120, env=env)
+                        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+                        self.assertRegex(r.stdout, r"(?m)^Model matrix taken back from its loan for the check of a "
+                                                   r"refused point \(MILP_INT_SLACK_ORIG\): \d+ nonzeros")
+                        self.assertEqual(answer(r.stdout), solve(model, args, {}))
+
 
 if __name__ == "__main__":
     POPSO, SOURCE = sys.argv[1], sys.argv[2]
-    unittest.main(argv=sys.argv[:1])
+    import gate_order
+    unittest.main(argv=sys.argv[:1], **gate_order.options())
