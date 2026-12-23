@@ -42,6 +42,7 @@
 namespace milp {
 
 enum class Status;
+struct MipProblem;
 struct SolveResult;
 struct SolverParams;
 
@@ -76,6 +77,20 @@ struct AnswerCheck {
   Index beyond_col = -1;
 };
 AnswerCheck check_answer_exact(const Model& model, const std::vector<double>& x);
+// The same measure against the linear rows and column bounds of the search's form of a problem (MILP_ANSWER_RETRY).
+// worst_row_plain is not set.
+AnswerCheck check_answer_exact(const MipProblem& p, const std::vector<double>& x);
+
+// Whether the check would not let a solve's OPTIMAL stand with the point x, under the two switches as they are set: the
+// rule of answer_exact_report, both measurements. Always false with MILP_ANSWER_EXACT at 0 or 1.
+bool answer_refused(const Model& model, const std::vector<double>& x);
+bool answer_refused(const MipProblem& p, const std::vector<double>& x);
+
+// Stricter, and whatever the switches say: x and x with its integer columns rounded both hold every row and bound within
+// 1e-6, the size of the terms no matter (MILP_ANSWER_RETRY: what an answer needs to replace a refused one). Chain #268 of
+// T-0754's record: an integer column 5e-7 off its integer, and rounded a miss of 1.7e-4 in a row of small terms, which
+// MILP_ANSWER_EXACT=3 lets stand.
+bool answer_holds(const Model& model, const std::vector<double>& x);
 
 // x with its integer columns (semi-integer ones too) at the nearest integer.
 struct RoundedPoint {
@@ -88,8 +103,8 @@ RoundedPoint round_integers(const Model& model, const std::vector<double>& x);
 
 // The check at the end of the top solve (solver.cpp): with the switch at 0 nothing at all. Otherwise the lines
 // above, and with 2, 3 and 4 the status. Quadratic models (objective or rows) are measured with MILP_ANSWER_EXACT_QUAD
-// only (off by default; quad_answer.hpp: a rule of its own, whatever the value of MILP_ANSWER_EXACT above 0); without
-// it a line says that they are not.
+// only (the default since T-0836; quad_answer.hpp: a rule of its own, whatever the value of MILP_ANSWER_EXACT above 0);
+// with it at 0 a line says that they are not.
 void answer_exact_report(const Model& model, const SolverParams& params, SolveResult& r);
 
 // The reports made so far in this process (switch set; quadratic models and solves without a point included), for

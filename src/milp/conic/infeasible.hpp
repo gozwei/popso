@@ -1,0 +1,49 @@
+#pragma once
+// The conic method's infeasibility claim proven on the model (MILP_CONIC_INFEAS, T-0856).
+//
+// solve_conic ends with PrimalInfeasible on a certificate (y, z) whose residual |A'y + G'z| is small relative to
+// -(b'y + h'z) in its own scaled data. That is no proof where the data are large: T-0856's smallest model,
+//   x^2 + 575000 x - t <= -82656250000, 0 <= x <= 100, t free,
+// was INFEASIBLE with a residual of 1.2e-11 on the free t, which says only t >= 8.3e10: t = 82656250000 is feasible.
+//
+// Here the certificate only says where to look. The quadratic rows are replaced by linear inequalities that hold at
+// each of their points whatever the certificate is worth (tangents with their sides rounded up), and the LP of those,
+// the linear rows and the column bounds is solved without costs. It is infeasible only on a ray checked on that data
+// (DualSimplex), and then so is the model.
+//
+// A row convex only within the tolerance (x^2 - 1e-13 y^2, or squares written out with a few digits) holds at points that its
+// tangents cut off: what it lacks is paid for over its columns' bounds, and a row that this does not settle is left out.
+// On a column's infinite side, what a tangent's coefficient or the ray's entry loses in rounding is charged at a finite
+// distance (4 times the tangent's point; with MILP_FARKAS_FREE_TOL the ray's entry refuses the ray).
+
+#include <vector>
+
+#include "milp/conic/relaxation.hpp"
+
+namespace milp {
+
+// MILP_CONIC_INFEAS=1 (off by default; read on every call).
+bool conic_infeas_enabled();
+
+struct InfeasProof {
+  enum Verdict {
+    Proven,   // the rows and bounds of p (integrality dropped) have no point
+    Refuted,  // x is a point of them
+    Open      // neither, within the limits
+  };
+  Verdict verdict = Open;
+  std::vector<double> x;
+  int rounds = 0;  // LPs solved
+};
+const char* to_string(InfeasProof::Verdict v);
+
+// cp and map: p's conic form (conic_relaxation); z: the certificate's multipliers of cp's G rows. Products
+// (p.bilinear) are left out: the rest of p is a relaxation of p. feas_tol: the LP's primal tolerance. Proven at any of them
+// says that p has no point; a looser one leaves open what is that close to a point. The model's INFEASIBLE asks the LP's
+// own (1e-6). A node of the search only needs to have no point to be pruned and asks 1e-9: nc fuzz 85612-204's nodes of x1
+// within 1e-7 of sqrt(5.5) miss a lifted row by 1.1e-6, which the LP at 1e-6 took for a point (the claims open, every
+// node dropped, the result NUMERIC). The default trusts the claims.
+InfeasProof prove_infeasible(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const std::vector<double>& z,
+                             double time_limit, double feas_tol = Tolerances{}.primal_feas);
+
+}  // namespace milp

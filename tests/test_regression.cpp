@@ -435,6 +435,88 @@ TEST(regression_final_polish_takes_worth) {
   }
 }
 
+// MILP_POLISH_POOL (T-0804, on by default since T-0938): presolve fuzz scaled_tight_row 7360001 #4657, unscaled
+// (T-0789), and the same fault on one row and two columns. At gap 0 the search held the exact optimum; an LP point 1e-7
+// better and 9e-7 beyond a row replaced it, and the final polish repaired that point at its own integers: OPTIMAL
+// 3.930009004 for 3.928860933 (small: 3.020995944 for 3.0200965). With the switch (nothing set, or 1) the earlier
+// incumbent is the answer, exact on the rows, with the bound and the nodes of the run without it (output only).
+// Deterministic, 1 and 2 threads, with and without presolve.
+TEST(regression_final_polish_keeps_exact_incumbent) {
+  struct Case {
+    const char* file;
+    double opt;  // by fractions on the model's doubles (T-0789)
+  };
+  for (const Case c : {Case{"t0789_tight_row4657.mps", 3.928860932741}, Case{"t0789_small.mps", 3.0200965}}) {
+    const Model m = read_regression(c.file);
+    for (const bool presolve : {false, true}) {
+      for (const int threads : {1, 2}) {
+        SolverParams p;
+        p.verbosity = 0;
+        p.threads = threads;
+        p.deterministic = true;
+        p.presolve = presolve;
+        p.mip_rel_gap = 0.0;
+        p.time_limit = 60.0;
+        p.mem_limit_mb = milp_test::kTestMemLimitMb;
+        auto run = [&](const char* value, long long& taken) {
+          const milp_test::ScopedEnv env("MILP_POLISH_POOL", value);
+          const PolishPoolCounts c0 = polish_pool_counts();
+          const SolveResult r = solve(m, p);
+          const PolishPoolCounts c1 = polish_pool_counts();
+          taken = c1.answers - c0.answers;
+          CHECK_EQ(c1.restarts, c0.restarts);
+          CHECK_EQ(c1.kept, c0.kept);
+          return r;
+        };
+        long long none = 0, off = 0, on = 0;
+        const SolveResult r_none = run(nullptr, none), r_off = run("0", off), r_on = run("1", on);
+        std::printf("  %s, presolve %d, %d threads: off %s %.12g, on %s %.12g (taken %lld)\n", c.file, presolve, threads,
+                    to_string(r_off.status), r_off.objective, to_string(r_on.status), r_on.objective, on);
+        CHECK_EQ(off, 0);
+        CHECK_EQ(none, on);
+        CHECK(r_none.status == r_on.status && r_none.objective == r_on.objective && r_none.x == r_on.x);
+        CHECK(r_on.status == Status::Optimal);
+        CHECK_NEAR(r_on.objective, c.opt, 1e-9);
+        CHECK(m.violation(r_on.x).max() <= 1e-9);
+        CHECK(r_on.bound <= r_on.objective);
+        CHECK(on > 0);  // the case still takes the path
+        CHECK_EQ(r_on.stats.nodes, r_off.stats.nodes);
+      }
+    }
+  }
+}
+
+// MILP_POLISH_POOL does not undo the polish: at the polished point's own integers that point is the LP's optimum, and an
+// earlier incumbent below it only violates more. Presolve fuzz scaled_tight_row 8040001 #1469, unscaled, without
+// presolve: one 1.4e-10 beyond a row is 4.8e-6 better by that (-25.7811207 for -25.7811159), within the 1e-9 that a
+// point of other integers may have. The answer is the one without the switch, to the bit.
+TEST(regression_final_polish_pool_keeps_polished_point) {
+  const Model m = read_regression("t0804_same_integers.mps");
+  for (const double gap : {0.0, 1e-4}) {
+    SolverParams p;
+    p.verbosity = 0;
+    p.threads = 1;
+    p.deterministic = true;
+    p.presolve = false;
+    p.mip_rel_gap = gap;
+    p.time_limit = 60.0;
+    p.mem_limit_mb = milp_test::kTestMemLimitMb;
+    auto run = [&](const char* value) {
+      const milp_test::ScopedEnv env("MILP_POLISH_POOL", value);
+      return solve(m, p);
+    };
+    const SolveResult off = run("0");
+    const PolishPoolCounts c0 = polish_pool_counts();
+    const SolveResult on = run(nullptr);  // as shipped
+    const PolishPoolCounts c1 = polish_pool_counts();
+    std::printf("  gap %g: off %.12g, on %.12g (taken %lld)\n", gap, off.objective, on.objective, c1.answers - c0.answers);
+    CHECK(off.status == Status::Optimal && on.status == Status::Optimal);
+    CHECK_NEAR(off.objective, -25.7811159, 1e-6);  // the polished point
+    CHECK_EQ(c1.answers + c1.restarts, c0.answers + c0.restarts);
+    CHECK(on.objective == off.objective && on.x == off.x);
+  }
+}
+
 // MILP_FINAL_POLISH_WORK (T-0637, off by default): under a work limit the final polish's LP stops at the limit or at
 // the switch's share of it past the polish's start. On the model above without presolve the polish takes its point
 // (0.0087 worse than the incumbent). Forced to stop (a tiny share, the limits swept over the work the polish takes,
@@ -801,6 +883,50 @@ TEST(regression_t0564_farkas_tol_model_within_substitution4735) {
   DualSimplex::set_farkas_tol_verify(-1);
   DualSimplex::set_farkas_tol_model(-1);
   DualSimplex::set_farkas_tol(-1);
+}
+
+// T-0894 (MILP_FARKAS_INF_FLOOR, off; T-0880): adversary copyb 8510011 #1924, #8388 and #9796 without presolve,
+// feasible LPs of two near-copy equations whose root ray has A^T y on a column with an infinite side above its rounding
+// bound and under the noise floor 1e-13 (1 + sum |a y|); the check charged the column and the LP was called infeasible
+// (#1924 and #9796 after a widened re-solve that ended Unbounded). With MILP_FARKAS_INF_FLOOR the ray is refused (the
+// count of columns certain by their rounding bound moves) and the answer is right or NumericalError, never Infeasible.
+// 1 and 2 threads, both modes. The answer with the switch off is not asserted (platform's arithmetic;
+// tests/cli/test_regressions.py pins it on arm64).
+TEST(regression_t0894_farkas_inf_floor_copyb) {
+  struct Case {
+    const char* file;
+    double opt, band;  // exact optimum, and with rows and bounds relaxed by 1e-6
+  };
+  const Case cases[] = {{"t0894_copyb1924.mps", -4.7605728821218744e16, -4.760619481153766e16},
+                        {"t0894_copyb8388.mps", 3052896.2255464518, 2147175.5615791674},
+                        {"t0894_copyb9796.mps", -652962184253.3639, -17756380335783.027}};
+  DualSimplex::set_farkas_inf_floor(1);
+  for (const Case& c : cases) {
+    const Model m = read_regression(c.file);
+    for (int threads = 1; threads <= 2; ++threads) {
+      for (int det = 0; det < 2; ++det) {
+        SolverParams params;
+        params.verbosity = 0;
+        params.threads = threads;
+        params.deterministic = det != 0;
+        params.presolve = false;
+        params.time_limit = 60.0;
+        params.mem_limit_mb = milp_test::kTestMemLimitMb;
+        const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+        const SolveResult r = solve(m, params);
+        const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+        const bool right = r.status == Status::NumericalError ||
+                           (r.status == Status::Optimal && r.objective >= c.band - 1e-9 * std::abs(c.band) &&
+                            r.objective <= c.opt + 1e-6 * std::abs(c.opt));
+        const bool counted = c1.inf_floor_certain > c0.inf_floor_certain;
+        if (!CHECK(right) || !CHECK(counted)) {
+          std::printf("  %s, %d threads, deterministic %d: %s %.17g\n", c.file, threads, det, to_string(r.status),
+                      r.objective);
+        }
+      }
+    }
+  }
+  DualSimplex::set_farkas_inf_floor(-1);
 }
 
 // T-0191:scaled fuzz near_parallel 1410003 #10186, the unscaled model without presolve (the fuzz's unit ran into its
@@ -1688,6 +1814,51 @@ TEST(regression_t0329_repair_margin_objective_constant) {
                 std::printf("  %s: gap 0 %d, presolve %d, %d threads, deterministic %d: %s %.10g (exact %.10g to %.10g)\n",
                             c.file, gap0, presolve, threads, det, to_string(r.status), r.objective, c.lo, c.hi);
               }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// T-0821 (MILP_INT_SLACK_MARGIN, on by default since T-0938): verified_point stored an LP point with its integers off
+// their values wherever the rounded point holds within the rows' rounding error, whatever the offsets bought. Scaled
+// near_parallel 7500002 #7534 (T-0796): y6 = 87 + 9.5e-7 at the cost -2.847, OPTIMAL -0.4752458961 with and without
+// presolve; the exact optimum (rationals; also with the rows relaxed by 1e-6) is -0.475243181253. With the switch the
+// rounded point is stored and the node split. Gap 0 and the default gap, presolve on and off, 1 and 2 threads,
+// opportunistic and deterministic: OPTIMAL, no better than the optimum by more than the switch's margin (1e-6; the
+// fault is 2.7e-6), no worse than it by more than the gap, with nothing set. The switch off (0) is printed, not checked.
+TEST(regression_t0821_integer_offsets_objective) {
+  const Model m = read_regression("t0821_near_parallel7534.mps");
+  const double optimum = -0.475243181253;
+  for (int on = 0; on < 2; ++on) {
+    milp_test::ScopedEnv env("MILP_INT_SLACK_MARGIN", on ? nullptr : "0");
+    for (int gap0 = 0; gap0 < 2; ++gap0) {
+      for (int presolve = 0; presolve < 2; ++presolve) {
+        for (int threads = 1; threads <= 2; ++threads) {
+          for (int det = 0; det < 2; ++det) {
+            if (!on && (threads > 1 || !det)) continue;
+            SolverParams params;
+            params.verbosity = 0;
+            params.threads = threads;
+            params.deterministic = det != 0;
+            params.presolve = presolve != 0;
+            if (gap0) params.mip_rel_gap = 0.0, params.mip_abs_gap = 1e-9;
+            params.node_limit = 20000;
+            params.time_limit = 60.0;
+            params.mem_limit_mb = milp_test::kTestMemLimitMb;
+            const SolveResult r = solve(m, params);
+            if (!on) {
+              std::printf("  switch off, gap 0 %d, presolve %d: %s %.10g (optimum %.10g)\n", gap0, presolve,
+                          to_string(r.status), r.objective, optimum);
+              continue;
+            }
+            const double above = gap0 ? 1e-6 : std::max(params.mip_abs_gap, params.mip_rel_gap) + 1e-6;
+            const bool ok = r.status == Status::Optimal && r.objective >= optimum - 1e-6 && r.objective <= optimum + above;
+            if (!CHECK(ok)) {
+              std::printf("  gap 0 %d, presolve %d, %d threads, deterministic %d: %s %.12g (optimum %.12g)\n", gap0,
+                          presolve, threads, det, to_string(r.status), r.objective, optimum);
             }
           }
         }

@@ -24,6 +24,7 @@
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
+#include "col_scale.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -76,13 +77,22 @@ int on_or_default(const char* name) { return std::getenv(name) != nullptr ? 1 : 
 
 // The pure LP in the dual simplex, with each switch alone, neither and both. Without both it stops at 1031.0435
 // (printed, not checked: another cure may reach the optimum); with both the repair fires on the hidden charge, the
-// tiny entry blocks its clean-up, and the repair is accepted at the optimum.
+// tiny entry blocks its clean-up, and the repair is accepted at the optimum. With the tiny columns scaled
+// (MILP_LP_COL_SCALE, the default since T-0771) it stops at the optimum whatever the two switches are.
 TEST(safe_hidden_tiny_block_pre_lp) {
   const Model m = read_regression("t0379_pre_lp.mps");
   const LpOptions opt;
   for (int k = 0; k < 4; ++k) {
     const int hidden = k & 1, tiny = k >> 1;
     Switches set(hidden, tiny);
+    {
+      const milp_test::ColScale scaled(2);
+      DualSimplex lp;
+      lp.load(m.A, m.obj, m.col_lb, m.col_ub, m.row_lb, m.row_ub);
+      CHECK(lp.solve(opt) == LpStatus::Optimal);
+      CHECK_NEAR(lp.objective() + m.obj_offset, kLpOpt, 1e-6 * kLpOpt);
+    }
+    const milp_test::ColScale unscaled(0);
     DualSimplex lp;
     lp.load(m.A, m.obj, m.col_lb, m.col_ub, m.row_lb, m.row_ub);
     lp.set_objective_offset(m.obj_offset);

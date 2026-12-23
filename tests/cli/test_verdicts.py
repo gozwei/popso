@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -197,8 +198,7 @@ class Negative(Judged):
             run.main(["--solver", f'"{Path(sys.executable).as_posix()}" "{(self.d / "stub.py").as_posix()}"',
                       str(self.d / "toy.mps"), "--out-dir", str(res), "--reference", str(self.d / "ref.json"),
                       "--miplib-solu", str(self.d / "none.json"), "-t", "20",
-                      # run.py names its scratch directory by the second, the commit and the tag: apart from a run
-                      # beside this one
+                      # the tag finds this process's folders for the clean-up below
                       "--tag", f"verdicts-{os.getpid()}", *opts])
         for kept in (run.BENCH / "results" / "tmp").glob(f"*_verdicts-{os.getpid()}"):  # a failing run's logs
             shutil.rmtree(kept)
@@ -430,6 +430,39 @@ class Negative(Judged):
         with mock.patch("os.name", "posix"):
             self.assertEqual(run.resolve_solver(f'"{exe.as_posix()}" "x y" --seed 1'),
                              [exe.as_posix(), "x y", "--seed", "1"])
+
+
+class SameSecond(Judged):
+    """T-0990: two runs of one model and commit started in the same second shared their results files and their
+    scratch folder, and one of two run side by side exited 1."""
+
+    def test_two_runs_in_one_second(self):
+        (self.d / "answer.sol").write_text(sol("OPTIMAL", 0.0, y=0, x=0, b=0, w=0))
+        (self.d / "stub.py").write_text(
+            "import os, shutil, sys\n"
+            "out = sys.argv[sys.argv.index('--sol') + 1]\n"
+            f"open({str(self.d / 'folders')!r}, 'a').write(os.path.dirname(out) + '\\n')\n"
+            f"shutil.copyfile({str(self.d / 'answer.sol')!r}, out)\n")
+        (self.d / "ref.json").write_text(json.dumps({"instances": {"toy": {
+            "status": "optimal", "objective": 0.0, "bound": 0.0, "sense": "max", "solvers": {}}}}))
+        # run.py in a process of its own, as two callers have it, with the clock stopped
+        stopped = ("import datetime, sys, types\n"
+                   f"sys.path.insert(0, {os.path.join(SOURCE, 'benchmarks')!r})\n"
+                   "import run\n"
+                   "class Stopped(datetime.datetime):\n"
+                   "    now = classmethod(lambda cls: cls(2026, 1, 1))\n"
+                   "run.dt = types.SimpleNamespace(datetime=Stopped)\n"
+                   "sys.exit(run.main(sys.argv[1:]))\n")
+        cmd = [sys.executable, "-c", stopped,
+               "--solver", f'"{Path(sys.executable).as_posix()}" "{(self.d / "stub.py").as_posix()}"',
+               str(self.d / "toy.mps"), "--out-dir", str(self.d / "res"), "--reference", str(self.d / "ref.json"),
+               "--miplib-solu", str(self.d / "none.json"), "-t", "20"]
+        for _ in range(2):
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        first, second = (self.d / "folders").read_text().splitlines()
+        self.assertNotEqual(first, second)
+        self.assertEqual(len(list((self.d / "res").glob("*.json"))), 2)
 
 
 class Arms(unittest.TestCase):
@@ -842,6 +875,7 @@ def main():
     import run as run_
     from lib import mps as mps_, verdict as verdict_
     run, mps, verdict, ab = run_, mps_, verdict_, ab_
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # gate_order.py; PYTHONSAFEPATH=1 leaves it out (T-0913)
     import gate_order
     unittest.main(**gate_order.options())
 

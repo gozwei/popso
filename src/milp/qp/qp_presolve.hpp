@@ -21,11 +21,11 @@
 // in the final bounds of their column (the column's reduced cost moves to the row), and all
 // reduced costs are recomputed from the original data, d = c + Q x - A^T y.
 //
-// MILP_QP_PRESOLVE_ROWS=1 (T-0786, off): a row that this presolve drops holds within 1e-6 plus 4 ulp of its largest term at
-// every point that meets what is left of it (bounds, fixed values). The solver may still miss such a bound within its own
-// tolerance, times the row's coefficient: 3.4e-9 and 9000 in one of 7200 random models. Without the switch the tolerances
-// are a column's or relative, which is a lot for a row of large numbers, and nothing checks the point afterwards (wrong
-// since v0.5.0):
+// MILP_QP_PRESOLVE_ROWS (T-0786; the default since T-0836, 0 = off): a row that this presolve drops holds within 1e-6 plus
+// 4 ulp of its largest term at every point that meets what is left of it (bounds, fixed values). The solver may still miss
+// such a bound within its own tolerance, times the row's coefficient: 3.4e-9 and 9000 in one of 7200 random models. Without
+// the switch the tolerances are a column's or relative, which is a lot for a row of large numbers, and nothing checks the
+// point afterwards (wrong since v0.5.0):
 //   - x <= 9.33e8 z with x fixed at 20.75 gives the integer z the bound 2.2e-8, rounded down within 1e-6: z = 0, and the
 //     row is missed by 20.75 (T-0779's six models). Now the rounding is checked in the row: z = 1. The other way round,
 //     0.001 z = 1.0000005 is not infeasible: z = 1000 meets the row within 1e-6;
@@ -50,6 +50,7 @@ struct QpPresolveStats {
   Index rows_before = 0, cols_before = 0, rows_after = 0, cols_after = 0;
   long long fixed_cols = 0, empty_cols = 0, dual_fixed = 0;
   long long empty_rows = 0, singleton_rows = 0, redundant_rows = 0, bound_changes = 0;
+  long long sides_dropped = 0;  // redundant sides set to infinity (a row with both gone is in redundant_rows too)
   int rounds = 0;
 };
 
@@ -69,6 +70,10 @@ class QpPresolver {
 
   const MipProblem& reduced() const { return reduced_; }
   const QpPresolveStats& stats() const { return stats_; }
+  // The reduced problem is the original one, bit for bit (MILP_ANSWER_RETRY_SAME, T-0936): no column or row removed, no
+  // side dropped, no bound, cost or offset moved, A and Q as they came, nothing of p that the reduced problem leaves out.
+  // Also after a presolve that gave up. False after a proof of infeasibility.
+  bool identity() const { return identity_; }
   // Original column of each reduced column / original row of each reduced row.
   const std::vector<Index>& col_map() const { return col_map_; }
   const std::vector<Index>& row_map() const { return row_map_; }
@@ -86,6 +91,7 @@ class QpPresolver {
   MipProblem orig_;  // copy of the original problem (dual postsolve)
   MipProblem reduced_;
   QpPresolveStats stats_;
+  bool identity_ = false;
   std::vector<Index> col_map_, row_map_;
   std::vector<double> fixed_val_;  // per original column: value if removed
   std::vector<char> col_removed_;

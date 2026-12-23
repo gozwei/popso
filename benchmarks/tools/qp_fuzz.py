@@ -41,7 +41,7 @@ BENCH = Path(__file__).resolve().parents[1]
 ROOT = BENCH.parent
 sys.path.insert(0, str(BENCH))
 
-from lib import mps, refsolvers, solfile  # noqa: E402
+from lib import localcap, mps, refsolvers, solfile  # noqa: E402
 from lib.modeler import Model, lin  # noqa: E402
 
 INF = float("inf")
@@ -327,6 +327,7 @@ def main():
     ap.add_argument("--popso-args", default="", help="extra popso arguments")
     ap.add_argument("--out", help="directory for the models (default: temporary)")
     args = ap.parse_args()
+    localcap.keep(1)
     popso = Path(args.build) / "popso"
     out = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="qp_fuzz_"))
     out.mkdir(parents=True, exist_ok=True)

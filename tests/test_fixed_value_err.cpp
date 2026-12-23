@@ -47,9 +47,12 @@ Bounds bounds_of(const Model& m, Index z, const PresolveOptions& o) {
   return r;
 }
 
-// Presolve's singleton rows and fixed columns only; each test adds the steps it is about.
+// Presolve's singleton rows and fixed columns only; each test adds the steps it is about. A singleton row's quotient is
+// kept as rounded: moved outward (singleton_out, on by default since T-0938) it hides the loss that the record is about,
+// and an equation of two such quotients fixes nothing. Tally::add runs that setting beside the two.
 PresolveOptions bare() {
   PresolveOptions o;
+  o.singleton_out = false;
   o.bound_tightening = o.coef_tightening = o.parallel_rows = o.dual_fixing = o.aggregation = o.substitution = false;
   o.probing = o.parallel_cols = o.dominated_cols = o.dual_aggregation = o.sparsify = o.group_prop = false;
   o.int_divisors = o.keep_members = o.lift_live = false;
@@ -91,6 +94,13 @@ struct Tally {
     if (!CHECK(std::isfinite(b_off) && std::isfinite(b_on) && b_on >= e - tol && b_on <= std::max(b_off, e) + tol)) {
       std::printf("  %s: bound %.17g, with the switch %.17g, exactly %.17g (count %lld)\n", what, s * b_off, s * b_on, exact,
                   on.count);
+    }
+    // As shipped, the quotients moved outward too: maybe further out, maybe no bound at all, never inside the exact one.
+    o.singleton_out = true;
+    const Bounds out = bounds_of(m, z, o);
+    const double b_out = s * (upper ? out.ub : out.lb);
+    if (!CHECK(b_out >= e - tol)) {
+      std::printf("  %s: bound %.17g with singleton_out too, exactly %.17g\n", what, s * b_out, exact);
     }
     ++cases;
     cut += b_off < e - 1e6 * tol;  // the bound without the switch is inside the exact one, by far more than an ulp
@@ -313,27 +323,39 @@ TEST(fixed_value_err_parallel_columns) {
 
 TEST(fixed_value_err_forcing_row) {
   // x >= s / a and y >= (7 a - s) / a with x + y <= 7: a forcing row puts both at their bounds, here against z as well
-  // as for it (c of either sign): z <= (t - c s / a) / d.
-  Tally t;
-  for (const Pair& q : kPairs) {
-    for (const double c : {std::ldexp(1.0, 29), -std::ldexp(3.0, 27)}) {  // (more of it, and an ulp of slack forbids it)
-      const double d = std::ldexp(1.0, -10), side = std::round(c * (q.s / q.a)) + 2.1, rest = 7.0 * q.a - q.s;
-      Mini m;
-      const Index x = m.col(0.0, -kInf, kInf), y = m.col(0.0, -kInf, kInf), z = m.z();
-      m.row(q.a > 0.0 ? q.s : -kInf, q.a > 0.0 ? kInf : q.s, {{x, q.a}});
-      m.row(q.a > 0.0 ? rest : -kInf, q.a > 0.0 ? kInf : rest, {{y, q.a}});
-      m.row(-kInf, 7.0, {{x, 1.0}, {y, 1.0}});
-      m.row(-kInf, side, {{x, c}, {z, d}});
-      PresolveOptions o = bare();
-      o.bound_tightening = true;
-      o.forcing_locks = 0;  // forced also where the bounds' rounding leaves the row a slack of an ulp
-      ExactSum e;  // a d z <= a t - c s
-      e.add(q.a, side), e.add(-c, q.s);
-      t.add("forcing row", m.b.build(), z, o, e.value() / (q.a * d), true);
+  // as for it (c of either sign): z <= (t - c s / a) / d. MILP_FORCING_EXACT (on by default since T-0830) leaves a row
+  // whose exact slack is not zero unforced, and nothing is fixed in it: off, its default before, every case is forced
+  // and counted; on, every case is either counted or a row it kept.
+  for (const bool fexact : {false, true}) {
+    Tally t;
+    int kept = 0;
+    for (const Pair& q : kPairs) {
+      for (const double c : {std::ldexp(1.0, 29), -std::ldexp(3.0, 27)}) {  // (more of it, and an ulp of slack forbids it)
+        const double d = std::ldexp(1.0, -10), side = std::round(c * (q.s / q.a)) + 2.1, rest = 7.0 * q.a - q.s;
+        Mini m;
+        const Index x = m.col(0.0, -kInf, kInf), y = m.col(0.0, -kInf, kInf), z = m.z();
+        m.row(q.a > 0.0 ? q.s : -kInf, q.a > 0.0 ? kInf : q.s, {{x, q.a}});
+        m.row(q.a > 0.0 ? rest : -kInf, q.a > 0.0 ? kInf : rest, {{y, q.a}});
+        m.row(-kInf, 7.0, {{x, 1.0}, {y, 1.0}});
+        m.row(-kInf, side, {{x, c}, {z, d}});
+        PresolveOptions o = bare();
+        o.bound_tightening = true;
+        o.forcing_locks = 0;  // forced also where the bounds' rounding leaves the row a slack of an ulp
+        o.forcing_exact = fexact;
+        ExactSum e;  // a d z <= a t - c s
+        e.add(q.a, side), e.add(-c, q.s);
+        const Model model = m.b.build();
+        t.add("forcing row", model, z, o, e.value() / (q.a * d), true);
+        o.fixed_value_err = true;
+        const Bounds on = bounds_of(model, z, o);
+        kept += on.stats.forcing_exact_kept > 0;
+        CHECK(on.count == 0 || on.stats.forcing_exact_kept == 0);
+      }
     }
+    CHECK(t.cut >= t.cases / 8);
+    CHECK_EQ(t.counted + kept, t.cases);
+    CHECK(fexact ? kept > 0 : kept == 0);
   }
-  CHECK(t.cut >= t.cases / 8);
-  CHECK_EQ(t.counted, t.cases);
 }
 
 TEST(fixed_value_err_dual_bound) {
@@ -557,9 +579,9 @@ TEST(fixed_value_err_models) {
 }
 
 TEST(fixed_value_err_option) {
-  CHECK(!PresolveOptions{}.fixed_value_err);  // off by default
+  CHECK(PresolveOptions{}.fixed_value_err);  // on by default since T-0830
   milp_test::ScopedEnv env("MILP_FIXED_VALUE_ERR", nullptr);
-  CHECK(!PresolveOptions::from_env().fixed_value_err);
+  CHECK(PresolveOptions::from_env().fixed_value_err);
   env.set("MILP_FIXED_VALUE_ERR", "1");
   CHECK(PresolveOptions::from_env().fixed_value_err);
   env.set("MILP_FIXED_VALUE_ERR", "0");

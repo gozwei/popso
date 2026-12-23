@@ -1,4 +1,5 @@
-// The ratio step behind the safe bound, measured on a scaled column (T-0752, MILP_LP_STEP_FTRAN_SCALE, off by default).
+// The ratio step behind the safe bound, measured on a scaled column (T-0752, MILP_LP_STEP_FTRAN_SCALE, on by default
+// since T-0723).
 // The ftran drops entries below an absolute 1e-14. A column that is tiny in every row loses the entry of the basic
 // variable that ends its step: no step was recorded, the column was charged by 1, and the safe bound lay past the
 // optimum (T-0743). With the switch the safe bound holds; the LP's answer may still miss the optimum (a net, no cure).
@@ -21,7 +22,8 @@ namespace {
 
 // MILP_LP_STEP_FTRAN_SCALE (and the relative noise floor) set for the scope, then back to the environment. The ratio
 // steps and the hidden charges are set to their defaults with it and the nominal steps and the column scales, which act
-// on the same columns, are off, so the tests hold in any run.
+// on the same columns, are off, so the tests hold in any run. So is MILP_LP_REFUSED_BOUND (=3 by default): it takes the
+// bound away from the LPs whose step is not measured, the ones shown here.
 struct StepScale {
   explicit StepScale(int mode, int floor) {
     DualSimplex::set_step_ftran_scale(mode);
@@ -29,6 +31,7 @@ struct StepScale {
     DualSimplex::set_ratio_range(2);
     DualSimplex::set_safe_hidden(1);
     DualSimplex::set_ratio_degen(0);
+    DualSimplex::set_refused_bound(0);
     DualSimplex::set_col_scale(0);
   }
   ~StepScale() {
@@ -37,6 +40,7 @@ struct StepScale {
     DualSimplex::set_ratio_range(-1);
     DualSimplex::set_safe_hidden(-1);
     DualSimplex::set_ratio_degen(-1);
+    DualSimplex::set_refused_bound(-1);
     DualSimplex::set_col_scale(-1);
   }
 };
@@ -69,9 +73,9 @@ double two(int e) { return std::ldexp(1.0, e); }
 
 }  // namespace
 
-// Off by default (read once per process), and the override.
+// On by default (read once per process), and the override.
 TEST(lp_step_scale_mode) {
-  if (std::getenv("MILP_LP_STEP_FTRAN_SCALE") == nullptr) CHECK(!DualSimplex::step_ftran_scale_enabled());
+  if (std::getenv("MILP_LP_STEP_FTRAN_SCALE") == nullptr) CHECK(DualSimplex::step_ftran_scale_enabled());
   for (const int mode : {1, 0}) {
     DualSimplex::set_step_ftran_scale(mode);
     CHECK_EQ(DualSimplex::step_ftran_scale_enabled(), mode != 0);

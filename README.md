@@ -129,6 +129,20 @@ farther apart than requested, the status stays OPTIMAL, a line `WARNING: the gap
 with a requested gap of 1e-6 or less, and at the default gap on small models with very large numbers. The C and Python
 interfaces tell it by `popso_get_gap_open` and `result.gap_open`.
 
+A model with a convex quadratic objective, linear constraints and only continuous variables has no search. There
+`Status: OPTIMAL` means that the method that solved it reached its own accuracy; the bound printed is the objective
+again, not a proof. `MILP_QP_BOUND=2` in the environment (off by default) asks for the proof: popso then computes a bound
+from the solution and its dual values, and the status is OPTIMAL only where that bound is within the requested gap of the
+solution (or within 1e-6, if less is requested). Otherwise it is NUMERIC, and a log line
+`QP: the bound ... proves the point ... to a gap of ...` gives the distance. The switch is off because it also acts on
+continuous models with quadratic constraints, and some that are solved in seconds without it run to the time limit.
+
+For a quadratic model that is not convex, where popso solves it by spatial branch-and-bound, OPTIMAL always means that
+the bound proves the solution to within the requested gap (or 1e-6). Where the gap is open at the end of the
+search, popso searches once more from the solution found, and log lines `Spatial gap: ...` give the gap that is proven.
+If it stays open, the status is TIME_LIMIT or NODE_LIMIT where the time limit or your own node limit ended that second
+search, and NUMERIC in every other case, a memory limit reached in it among them.
+
 With `--sol` it also writes the solution as a plain `name value` file:
 
 ```
@@ -363,7 +377,8 @@ r.objectives        # [cost, lateness, overtime] at the solution
 Each stage is an ordinary solve of the model with one more row per earlier stage, and starts from the
 solution of the stage before. The **time limit covers all stages**; a stage that stops at a limit ends
 the sequence with its best solution, which still respects the earlier stages. Deterministic mode is
-deterministic over the whole sequence. The result reports every objective's value; the bound is that
+deterministic over the whole sequence. Where the model is not convex, each stage follows the rule for
+OPTIMAL given under [Usage](#usage). The result reports every objective's value; the bound is that
 of the first objective when it alone has the highest priority. No dual values are returned, and the
 objectives must be linear.
 
@@ -566,14 +581,89 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   than in mature solvers. It has no homogeneous self-dual model: when it only suspects an
   infeasible or unbounded LP, the simplex confirms it. MIP root LPs use the dual simplex unless
   `--lp-method barrier` is given.
-- **Nearly unbounded LPs:** popso calls a linear program optimal when no reduced cost has the wrong
-  sign by more than 1e-7. A model whose objective improves without limit, but by less than about
-  1e-7 for each unit of the variable that moves most, can therefore be answered OPTIMAL instead of
-  UNBOUNDED. If such small costs matter, multiply the objective by a constant, or use a larger unit
-  for that variable. Neither always works: on the models we tried, each cured three of four, and
-  the objective times a constant can end NUMERIC.
+- **Numbers:** see [Numerical limits](#numerical-limits) below.
 - **Maturity:** this is young software. It is tuned on a limited benchmark set, and
   performance varies from instance to instance and with the random seed. Expect rough edges.
+
+### Numerical limits
+
+<!-- For the next writer: when a release cures a class below, change or remove its entry in that release. -->
+
+popso computes in double precision. With `OPTIMAL` it aims at a solution that meets every constraint and bound to 1e-6
+(absolute), has every integer variable within 1e-6 of a whole number, and has an objective within the requested gap
+(`--gap`, default 1e-4 relative) of the bound. At the end it computes the constraints and bounds once more at the
+solution, without rounding error, and a second time with the integer variables rounded (SOS sets and indicator
+constraints are not part of this check). What it does about a miss of more than 1e-6 there depends on the model:
+
+- In a linear model, a miss in a constraint with a term (coefficient times value) of about 1.7e10 or more, or in a
+  bound of a variable with a value of that size, makes the status `NUMERIC`: a refusal, not a wrong answer. With
+  smaller numbers the status **stays `OPTIMAL`**, and a line `WARNING: the returned point misses ...` or
+  `WARNING: with its integer columns rounded the returned point misses ...` names the constraint or variable and the
+  miss. So read the warnings, or set `MILP_ANSWER_EXACT=2` in the environment: then every such miss gives `NUMERIC`.
+- In a model with quadratic terms every miss gives `NUMERIC`, apart from what rounding explains at the size of the
+  constraint's largest term.
+
+In rare cases the gap ends above the requested one: the status stays `OPTIMAL`, with a line `WARNING: the gap reached
+is ...`. [Usage](#usage) has the details of both statuses.
+
+popso's answers are tested on many thousands of small constructed models, built to sit where a rounding in presolve,
+the LP or the search must decide, and whose exact optimum is known from rational arithmetic. Where all numbers of these
+test models stay within 1e6, a wrong answer is rare, and those we know are of the second or the last kind below. The
+classes where popso can still be wrong:
+
+- **Numbers beyond about 1e6.** Nearly all the wrong answers we know of are on models where the coefficients of one
+  constraint or one variable differ by a factor of more than about 1e6, or a right-hand side, a bound or the costs
+  span more than that, or the optimal solution has values beyond 1e6. An example is the equation
+  `-7.63e-05 x0 - 1.14e-04 x2 - 186276.1191857861 x1 + 1.86e-09 x3 = -20862925.349036925`, with coefficients from
+  1e-9 to 2e5, beside one ordinary row; popso up to v0.17.9 answered it `INFEASIBLE`, and now finds its optimum. On
+  others of this kind popso can still answer `INFEASIBLE` although there is a solution, or
+  `OPTIMAL` with a worse objective than the best one; more often it answers `NUMERIC`. What to do: choose units so
+  that the numbers of each row and each variable stay within a few orders of magnitude. A second solve with
+  `--no-presolve` is a useful check: it gave the right answer on most of the wrong ones of this class that we know,
+  and where the two answers differ, trust neither. Two of the defaults that guard against such answers belong
+  together: do not set `MILP_FARKAS_FREE_TOL=0` in the environment without `MILP_SINGLETON_OUT=0`, or a model with
+  numbers near 5e15 can be answered `INFEASIBLE` although it has a solution.
+- **Constraints that are copies of each other up to their last digits.** Two rows that differ only by 1e-9 relative
+  or less, where that small difference decides the optimum or is all that bounds the model, such as the equations
+  `0.0609 x3 + 0.53 x1 + 0.027 x0 = 1.2062` and
+  `0.18270000000018272 x3 + 1.58999999999841 x1 + 0.081 x0 = 3.618599999999872`: the second is three times the first
+  up to 1e-12. Minimizing `-5 x0 + 3 x1 - x3`, plus three variables outside these rows, popso answers `OPTIMAL`
+  with -260.57363 as both the objective and the bound, but the optimum is -260.57396: the bound is wrong. Such
+  a wrong answer needs no large numbers, but it is rare: `OPTIMAL` with an objective worse than the best one. Far more
+  often popso answers `NUMERIC`. What to do: if the rows mean the same, write them alike or drop one; if their
+  difference matters, make it larger than 1e-9 relative. A second solve with `--no-presolve` can expose such an answer
+  but gives no better one: on the few wrong ones we know it ended `NUMERIC`, or was wrong as well.
+- **An objective or a coefficient that is the small difference of huge terms.** Equations such as `x1 = 5 x0` link
+  variables whose values reach 1e12 and more, and the costs of those variables cancel up to a remainder 2^-40
+  (1e-12) or less of their size. For example: minimize `-320.00000000000085 x0 + 64 x1` with `x1 = 5 x0` and
+  `x1 <= 43980465111040`, whose optimum -7.5 lies at `x0 = 8796093022208`; popso answers 0. Presolve's substitution
+  of the equations can round such a remainder away. What to do: where you can, substitute such equations yourself
+  and give the variable its net cost. `MILP_SUBST_EXACT=1` in the environment (off by default, for its cost in
+  presolve time) keeps the remainders exact and gave the right answer on most of the wrong ones we know;
+  `--no-presolve` helped on fewer of them.
+- **Integer variables with coefficients of about 1e9 and more,** in a row whose side admits a whole value only up
+  to a miss of a few millionths, for example `-9126805504 x0 >= -9126805503.999992` with `x0` binary: `x0 = 1`
+  misses this row by 8e-6, more than the tolerance, but by only 1e-15 of its coefficient. popso can take such a
+  value and answer `OPTIMAL` with an objective better than the true optimum. All such answers we know came with the line
+  `WARNING: with its integer columns rounded the returned point misses ...`, and `MILP_ANSWER_EXACT=2` turned each into
+  `NUMERIC`. What to do: divide such a row by its coefficient, so that the tolerance applies to the variable, or round
+  its side to the value you mean.
+- **Continuous convex QPs with constraint sides of about 1e12.** On two real models of the Maros-Meszaros set,
+  BOYD1 and BOYD2 (sides up to 3.75e12; of 270 continuous QPs we checked, only these two), popso up to v0.17.9
+  answers `OPTIMAL` with the right objective, but at a solution that misses some constraints by more than the 1e-6
+  tolerance (by up to 0.03): the QP solver measures its residual relative to the side, which at 1e12 allows far
+  more than 1e-6. Since then the final check covers quadratic models too, and a solution that misses is moved onto the
+  constraints: both models end `OPTIMAL` at a solution that meets them. Where no such solution is found close by, or its
+  objective is not within the requested gap of the bound, popso answers `NUMERIC`, with a warning that names the worst
+  row. What to do then: state such rows in larger units, for example every row whose side exceeds 1e6 divided by 1e6.
+  That is a looser demand, not a more accurate solution: 1e-6 of the larger unit is 1 in the original one.
+- **Nearly unbounded linear programs:** popso calls a linear program optimal when no reduced cost has the wrong
+  sign by more than 1e-7. A model whose objective improves without limit, but by less than about
+  1e-7 for each unit of the variable that moves most, is therefore not seen to be unbounded. It usually ends
+  `NUMERIC`, with a finite solution and no proof; in rare cases it is answered `OPTIMAL` instead of `UNBOUNDED`
+  (up to v0.17.9 nearly always). If such small costs matter, multiply the objective by a constant, or use a
+  larger unit for that variable. Neither always works: on the models we tried, each cured three of four, and
+  the others still ended `NUMERIC`.
 
 ## Repository layout
 

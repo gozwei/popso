@@ -97,9 +97,14 @@ struct SepaContext {
   bool expensive = true;  // false: skip expensive separation variants (flat bound on a degenerate LP)
   double work_scale = 1.0;  // factor on the separators' per-call work budgets (node separation: MILP_NODE_SEP_WORK)
   // >= 0: the caller has this much work left for this call and the re-solve after it. The RLT separator takes a
-  // part of it and makes its relations column by column (the probe of the RLT stage's budget, MILP_RLT=4; no other
-  // separator reads it).
+  // part of it and makes its relations column by column (the probe of the RLT stage's budget, MILP_RLT=4); the order
+  // cycle separator ends its search there (its trial, MILP_ORDER_CYCLE=1). No other separator reads it.
   long long max_work = -1;
+  // >= 0: the tableau c-MIR separator skips a tableau row with more structural entries than this (those above its
+  // drop level, 1e-11 of the row's largest) before it makes cuts of it, and counts the row in *tableau_dense_rows
+  // when that is set (node separation with MILP_TMIR_DENSE, T-0945). -1: every row is taken.
+  Index tableau_max_struct = -1;
+  long long* tableau_dense_rows = nullptr;
   // Threads a separator may use (the caller's included; the main search's root cut loops only). The cuts must
   // not depend on it (c-MIR's start rows, MirSeparator::separate_ordered).
   int threads = 1;
@@ -144,14 +149,14 @@ class Separator {
   virtual bool begin_tableau(const SepaContext&) { return false; }
 };
 
-// MILP_TMIR_DROPVAL (T-0188, on by default; 0 restores the old drop): the tableau c-MIR's base row leaves out an
-// entry below its drop level whose relaxing-side bound is infinite only when |t_j| max(1, |x_j|) <= 1e-9 (mir.cpp,
-// separate_tableau). 2 (T-0763, opt-in): it never does, as x_j's LP value says nothing about its values elsewhere; the
-// entry stays, with the value that the row's multipliers give error-free, and clean_cut takes the cut's tiny
+// MILP_TMIR_DROPVAL (2 by default since T-0771; 0 restores the old drop), at 1 (T-0188): the tableau c-MIR's base row
+// leaves out an entry below its drop level whose relaxing-side bound is infinite only when |t_j| max(1, |x_j|) <= 1e-9
+// (mir.cpp, separate_tableau). 2 (T-0763): it never does, as x_j's LP value says nothing about its values elsewhere;
+// the entry stays, with the value that the row's multipliers give error-free, and clean_cut takes the cut's tiny
 // coefficient to a bound or refuses the cut. Only the entries that 1 leaves out: one that 1 keeps too (x_j large at the
 // LP point) can still lose its term in the fraction of its coefficient, which is MILP_CUT_FRAC_SAFE's to prevent.
 // set_tmir_dropval(mode): a test's override, 0, 1 or 2, -1 the environment (read once per process; unset or any other
-// value: 1).
+// value: 2).
 int tmir_dropval_mode();
 void set_tmir_dropval(int mode);
 // What 2 did (statistics of the whole process, sub-MIPs included): the tableau rows whose base row it changed (an entry
@@ -217,6 +222,33 @@ void set_mir_cancel(double rel);
 // transformations given up because the relaxing bound was infinite. Printed on stderr at exit when the environment
 // sets the switch ("MILP_MIR_CANCEL: ...", benchmarks/run.py reads it).
 void mir_cancel_counts(long long* relaxed, long long* given_up);
+// MILP_MIR_BETA_EXACT (mir.cpp, T-0900; off by default, =1 on; read once per process): the c-MIR cuts that
+// MILP_TMIR_EXACT does not cover (the aggregation paths, the pairs, the network cut-sets; the tableau rows with
+// MILP_TMIR_EXACT=0) cover the rounding of their beta: the terms that transform moves to the side (a bound times a
+// coefficient, for the fixed columns, the columns at a bound and the integers' complementation) are summed again
+// error-free, and the cut's side is relaxed by the error over 1 - f0 where that exceeds half of clean_cut's margin
+// (as round_cut); a cut whose error is not covered is dropped. The reason and the case are at MirSeparator::beta_cover
+// (mir.cpp). With MILP_TMIR_EXACT also the tableau rows' cuts that round_cut covers: the base's structural entries
+// as used (exact_structurals' or the LP's) differ from their exact sums by up to half an ulp; that difference times
+// the column (exact at a fixed column's value, the worst over the box otherwise) goes into round_cut's beta, which
+// took the entries as exact (the reason at MirSeparator::tableau_residuals). MILP_DEBUG_MIR_BETA_EXACT=1: a line per
+// cut it relaxes or drops on stderr, and per tableau cut whose entries' difference decides its relaxation.
+// set_mir_beta_exact(mode): a test's override, 0 or 1, -1 the environment.
+bool mir_beta_exact_enabled();
+void set_mir_beta_exact(int mode);
+// What it did (statistics of the whole process, every separator and thread, sub-MIPs included): the cuts it checked,
+// those whose side it relaxed, of them those that were still made (efficacy 1e-4 with the relaxation), and the cuts it
+// dropped (an error it cannot bound: an integer's variable-bound coefficient without the bound that matters); the
+// tableau cuts: round_cut's with an entry's difference to its exact sum (tcuts), those relaxed for that difference
+// (tdecided: without it round_cut keeps the cut as computed, or its part alone exceeds round_cut's margin), of them
+// made, and those with a difference on a column without the bound that matters (tuncovered: that column's part is not
+// covered, as round_cut's coefficients). With none relaxed, decided or dropped the search is the one without the
+// switch. solve() prints what one solve added.
+struct MirBetaCounts {
+  long long cuts = 0, relaxed = 0, made = 0, dropped = 0;
+  long long tcuts = 0, tdecided = 0, tmade = 0, tuncovered = 0;
+};
+MirBetaCounts mir_beta_counts();
 // MILP_MIR_SKIP_CHECK=1 (mir.cpp, T-0285): the c-MIR candidates skipped by the bound on the violation and verified in
 // full so far in this process (every separator and thread), for the tests.
 long long mir_skip_checked();
@@ -235,6 +267,9 @@ std::unique_ptr<Separator> make_mir_separator(bool flowcover = true);
 std::unique_ptr<Separator> make_tableau_mir_separator();
 // Network cut-set c-MIR cuts on detected multi-commodity flow structure (cuts/mcf.hpp; root only).
 std::unique_ptr<Separator> make_mcf_separator();
+// c-MIR and knapsack cover cuts on the row sums in which the continuous columns cancel (cuts/cancel_agg.hpp,
+// MILP_CANCEL_AGG; root only).
+std::unique_ptr<Separator> make_cancel_agg_separator();
 std::unique_ptr<Separator> make_clique_separator();
 std::unique_ptr<Separator> make_implied_bound_separator();
 std::unique_ptr<Separator> make_zerohalf_separator();

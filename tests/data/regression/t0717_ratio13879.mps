@@ -1,0 +1,26 @@
+* T-0717 (MILP_LP_DUAL_FLOOR_REL): T-0693's family "ratio" seed 1 #13879. Optimum -46.25054931640625 (exact):
+* X0 = -25165824, X1 = 6442450944, X2 = 2.5. X1's cost -1.5 * 2^-44 times its box of 2^32.6 is 5.5e-4.
+NAME t0717_ratio13879
+ROWS
+ N OBJ
+ G R0
+ G R1
+COLUMNS
+ X0 OBJ 0.0
+ X0 R0 -8.0
+ X0 R1 -1024.0
+ X1 OBJ -8.526512829121202e-14
+ X1 R1 -4.0
+ X2 OBJ -18.5
+ X2 R0 -5.960464477539063e-08
+RHS
+ b R0 -0.5
+ b R1 0.0
+BOUNDS
+ MI b X0
+ UP b X0 0.0
+ LO b X1 128.0
+ UP b X1 6442450944.0
+ LO b X2 0.0
+ UP b X2 2.5
+ENDATA

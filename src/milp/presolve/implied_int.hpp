@@ -25,6 +25,24 @@ struct ImpliedIntStats {
   Index row_far = 0;           // flags dropped by mark_implied_integers: rounding them moves a row beyond row_tol
 };
 
+// MILP_NO_IMPLINT=1 (off by default; an ablation, T-0968): the detection finds nothing, in presolve, for the objective
+// in the search, in sub-MIPs and restarts, and input flags are dropped too: every continuous column is treated as
+// continuous everywhere. (MILP_PRESOLVE_OFF=implint leaves out presolve's detection only; the search then detects for
+// the objective.) Read on every call.
+bool implied_int_off();
+
+// What the detection did in this process, sub-MIPs and restarts included (statistics; solve() prints one solve's
+// share): the calls that found a column and the columns they found (one column counts once a call; before
+// mark_implied_integers drops any), and the cuts built with an implied integer column's integrality: Gomory cuts (a
+// nonbasic column, or a logical that is integral through one) and c-MIR cuts (tableau and mcf ones included). With
+// no column found, MILP_NO_IMPLINT=1 leaves the solve as it is.
+struct ImpliedIntCounts {
+  long long calls = 0, cols = 0, gomory = 0, mir = 0;
+};
+ImpliedIntCounts implied_int_counts();
+void count_implied_int_gomory();
+void count_implied_int_mir();
+
 // Flags per column (1 = implied integer; integer columns are 0). Columns already flagged in
 // p.implied_int count as implied integers. bound_tol: a finite bound within this distance of an
 // integer counts as integral for the dual rule (the caller snaps it). The dual rule is skipped

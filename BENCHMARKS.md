@@ -4,10 +4,10 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-20 for popso v0.17.9: the 240-instance
+_Last updated 2026-12-22 for popso v0.18.0: the 240-instance
 MIPLIB table and plot are v0.15.0's (popso at a
 relative gap of 1e-6, HiGHS and SCIP at 1e-9), with each later release against the one before measured on the
-same set beside them (v0.17.9 against v0.17.8), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
+same set beside them (v0.18.0 against v0.17.9), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
 the quadratic sections name their versions._
 
 ## Setup
@@ -279,6 +279,17 @@ This run (popso v0.15.0) used a second machine:
   v0.17.8 over seeds 0, 1 and 2, ran on the same Linux server through the job queue, not on the Mac as for earlier
   releases: 1.026 (90% interval 0.996-1.061), and 1.010 (0.989-1.032) without neos-911970; 182 of the 189 runs are
   solved by each, with no wrong answer.
+  v0.18.0 (38 corrections, nearly all for wrong answers on models with very large or very small numbers, and four rare
+  kinds of model recognised and solved by a method of their own), over seeds 1, 2 and 3 on the same Linux server, solved
+  95, 94 and 97 against v0.17.9's 94, 92 and 96 (286 of 720 runs against 282), shifted geometric mean 45.1 s against
+  47.6 s: 0.948 (90% interval 0.895-0.992), no wrong answer. One answer (rocI-4-11, seed 1) is counted as within the
+  feasibility tolerance. All of the gain comes from the four models recognised, one of each kind (supportcase18, qap10,
+  eil33-2, neos-911970): on the other 236 it is the same time (1.006, 90% interval 0.996-1.017), with 274 runs solved
+  against 275. That run measured the release candidate before two switches for quadratic models went back to off; in
+  deterministic runs the release searches all 240 models as that candidate did. In deterministic runs of all 240 against
+  v0.17.9 (2 threads, work limit 2e11, the default gap of 1e-4) it solves 98 against 96 (supportcase18 and supportcase26
+  gained, none lost), with no wrong answer, and 168 of the 240 runs are identical. The 63 instances of the first section
+  were not run again.
 
 ![MIPLIB 2017 benchmark set: instances solved vs. time](docs/miplib_benchmark.svg)
 

@@ -52,7 +52,12 @@ std::string name_of(const std::vector<std::string>& names, Index i) {
 
 bool answer_exact_quad() {
   const char* e = std::getenv("MILP_ANSWER_EXACT_QUAD");
-  return e && std::strtol(e, nullptr, 10) > 0 && answer_exact_mode() > 0;
+  return (!e || !*e || std::strtol(e, nullptr, 10) > 0) && answer_exact_mode() > 0;  // on by default since T-0836
+}
+
+bool answer_retry_same() {
+  const char* e = std::getenv("MILP_ANSWER_RETRY_SAME");
+  return e && *e && std::strtol(e, nullptr, 10) > 0;
 }
 
 double QuadAnswerCheck::worst() const {

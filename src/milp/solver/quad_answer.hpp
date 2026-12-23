@@ -1,10 +1,11 @@
 #pragma once
-// MILP_ANSWER_EXACT_QUAD (T-0787; off; read per call; nothing with MILP_ANSWER_EXACT=0): the check of answer_check.hpp for
-// a model with a quadratic objective or quadratic rows, which that check leaves alone ("not made (quadratic model)"). The
-// point that the top solve returns is measured against the model as read, every sum without rounding error, by the rule
-// for a feasible point (project rules): a row may be missed by 1e-6 plus 4 ulp of its largest term at the point, a bound
-// by 1e-6 plus 4 ulp of the column's value, and an integer column may be 1e-6 off its integer. A semi-continuous (or
-// semi-integer) column misses by its distance from its bounds or from 0, the smaller one, as in Model::violation.
+// MILP_ANSWER_EXACT_QUAD (T-0787; the default since T-0836, 0 = off; read per call; nothing with MILP_ANSWER_EXACT=0): the
+// check of answer_check.hpp for a model with a quadratic objective or quadratic rows, which that check leaves alone ("not
+// made (quadratic model)"). The point that the top solve returns is measured against the model as read, every sum
+// without rounding error, by the rule for a feasible point (project rules): a row may be missed by 1e-6 plus 4 ulp of its
+// largest term at the point, a bound by 1e-6 plus 4 ulp of the column's value, and an integer column may be 1e-6 off its
+// integer. A semi-continuous (or semi-integer) column misses by its distance from its bounds or from 0, the smaller one,
+// as in Model::violation.
 // Quadratic rows have the same absolute rule as linear ones: the search's own measure is relative to a row's terms and
 // takes points that miss a constraint of size 1e4 by 1e-3 (T-0780). As with MILP_ANSWER_EXACT_ROUND, the point is
 // measured a second time with its integer columns rounded, and the worse measurement counts.
@@ -16,6 +17,11 @@
 // left of the limits (solver.cpp, solve_quadratic_checked); without one, or when that solve has no point that holds
 // either, the status OPTIMAL (or a limit) becomes NUMERIC, the point still returned. The route's own objective value is
 // compared with the point's too: 1e-6 relative, at least 1e-6, plus 4 ulp of the objective's largest term.
+//
+// MILP_ANSWER_RETRY_SAME (T-0936; off by default, 1 = on; read per call): no solve without presolve where the presolve
+// of the answer's route changed nothing (PresolveSummary::identity, the QP presolve's own record: the reduced problem
+// is the model, bit for bit). That solve repeats the first one on the same problem, iteration for iteration, and ends at
+// the same point: NUMERIC, as it is now at once. The Maros-Meszaros QPs BOYD1 and BOYD2 took twice the time for it.
 //
 // Not measured: SOS sets and indicator constraints, as in the linear check; and whether the objective is the optimum.
 
@@ -31,6 +37,8 @@ struct SolveResult;
 
 // The switch, and MILP_ANSWER_EXACT not 0.
 bool answer_exact_quad();
+// MILP_ANSWER_RETRY_SAME: not 0 (and set).
+bool answer_retry_same();
 
 struct QuadAnswerCheck {
   // How many are missed beyond the tolerance, the worst of them (its miss, kInf if it is not a number) and which it is.

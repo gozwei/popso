@@ -2,8 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
+#include <limits>
 #include <map>
+#include <set>
+#include <utility>
+
+#include "milp/core/exact_sum.hpp"
 
 namespace milp {
 
@@ -52,6 +58,155 @@ bool pivoted_factor(std::vector<double> S, Index k, std::vector<std::vector<doub
   return true;
 }
 
+using SparseRow = std::vector<std::pair<Index, double>>;
+
+// MILP_CONIC_SPARSE=1 (T-0954; 0 by default; read per call): a quadratic row that the dense factorization's work limit
+// refuses (one of more than 2080 columns, or the row that passes it) is factored on its nonzeros instead. 2: every row
+// with products is (for tests: the two factorizations on the same models).
+int conic_sparse_rows() {
+  const char* e = std::getenv("MILP_CONIC_SPARSE");
+  return e ? std::atoi(e) : 0;
+}
+
+enum class Factored { Done, NotPsd, TooLarge };
+
+// pivoted_factor on the nonzeros: diag and off (each row's off-diagonal entries by column, both triangles) hold S, F gets
+// sparse rows by column. The pivot is the row with the fewest entries among those whose diagonal kept 1e-4 of its first
+// value (little cancelled: its digits are good), then the largest diagonal; it ends as the dense one does, with every
+// diagonal left below 1e-12 of the largest first one. What is left must be nothing off the diagonal either: a row of S that
+// is not PSD can hide there. `work` counts the entries touched, over all rows of the model; TooLarge past its limit, or with
+// more than max_nnz entries in F.
+Factored sparse_factor(std::vector<double> diag, std::vector<SparseRow> off, double& work, double max_work,
+                       long long max_nnz, std::vector<SparseRow>& F) {
+  F.clear();
+  const Index k = static_cast<Index>(diag.size());
+  const double dmax0 = k > 0 ? *std::max_element(diag.begin(), diag.end()) : 0.0;
+  const double tol = 1e-12 * std::max(dmax0, 0.0);
+  std::vector<double> first = diag;
+  std::vector<char> done(static_cast<size_t>(k), 0);
+  std::set<std::pair<size_t, Index>> good;     // (entries, row): the pivots to take first
+  std::set<std::pair<double, Index>> reduced;  // (-diagonal, row): those of which little is left
+  auto enter = [&](Index i) {
+    if (!(diag[i] > tol)) return;
+    if (diag[i] >= 1e-4 * first[i]) good.emplace(off[i].size(), i);
+    else reduced.emplace(-diag[i], i);
+  };
+  auto leave = [&](Index i) { good.erase({off[i].size(), i}), reduced.erase({-diag[i], i}); };
+  for (Index i = 0; i < k; ++i) enter(i);
+  long long nnz = 0;
+  SparseRow merged;
+  while (!good.empty() || !reduced.empty()) {
+    const Index piv = !good.empty() ? good.begin()->second : reduced.begin()->second;
+    leave(piv);
+    done[piv] = 1;
+    const double sd = std::sqrt(diag[piv]);
+    SparseRow col = std::move(off[piv]);
+    off[piv].clear();
+    for (auto& e : col) e.second /= sd;
+    nnz += static_cast<long long>(col.size()) + 1;
+    for (const auto& [i, ci] : col) work += static_cast<double>(off[i].size() + col.size());
+    if (work > max_work || nnz > max_nnz) return Factored::TooLarge;
+    for (const auto& [i, ci] : col) {
+      leave(i);
+      merged.clear();
+      const SparseRow& a = off[i];
+      size_t s = 0, t = 0;
+      while (s < a.size() || t < col.size()) {
+        if (t == col.size() || (s < a.size() && a[s].first < col[t].first)) {
+          if (a[s].first != piv) merged.push_back(a[s]);
+          ++s;
+        } else if (s == a.size() || col[t].first < a[s].first) {
+          if (col[t].first != i) merged.emplace_back(col[t].first, -ci * col[t].second);
+          ++t;
+        } else {
+          const double v = a[s].second - ci * col[t].second;
+          if (v != 0.0) merged.emplace_back(a[s].first, v);
+          ++s, ++t;
+        }
+      }
+      off[i] = merged;
+      diag[i] -= ci * ci;
+      enter(i);
+    }
+    col.insert(std::lower_bound(col.begin(), col.end(), piv, [](const auto& e, Index j) { return e.first < j; }), {piv, sd});
+    F.push_back(std::move(col));
+  }
+  for (Index i = 0; i < k; ++i) {
+    if (done[i]) continue;
+    if (diag[i] < -1e-7 * dmax0) return Factored::NotPsd;
+    for (const auto& e : off[i]) {
+      if (std::abs(e.second) > 1e-7 * dmax0) return Factored::NotPsd;
+    }
+  }
+  return Factored::Done;
+}
+
+// At most |x'(F'F - S)x| over |x_i| <= reach_i (S as sparse_factor takes it): each entry's difference with its rounding.
+// Infinite where a column that can go anywhere meets one that is not fixed at 0.
+double factor_gap(const std::vector<double>& diag, const std::vector<SparseRow>& off, const std::vector<SparseRow>& F,
+                  const std::vector<double>& reach) {
+  const size_t k = diag.size();
+  std::vector<SparseRow> by_col(k);
+  for (size_t r = 0; r < F.size(); ++r) {
+    for (const auto& [j, v] : F[r]) by_col[j].emplace_back(static_cast<Index>(r), v);
+  }
+  std::vector<double> d(k, 0.0), size(k, 0.0), terms(k, 0.0);
+  std::vector<Index> seen;
+  double gap = 0.0;
+  auto add = [&](Index j, double v) {
+    if (terms[j] == 0.0) seen.push_back(j);
+    d[j] += v, size[j] += std::abs(v), terms[j] += 1.0;
+  };
+  for (size_t i = 0; i < k; ++i) {
+    const Index at = static_cast<Index>(i);
+    if (reach[i] == 0.0) continue;
+    seen.clear();
+    add(at, -diag[i]);
+    for (const auto& [j, v] : off[i]) {
+      if (j > at) add(j, -v);
+    }
+    for (const auto& [r, a] : by_col[i]) {
+      for (const auto& [j, b] : F[r]) {
+        if (j >= at) add(j, a * b);
+      }
+    }
+    for (const Index j : seen) {
+      const double e = std::abs(d[j]) + (terms[j] + 1.0) * std::numeric_limits<double>::epsilon() * size[j];
+      if (e > 0.0 && reach[j] > 0.0) gap += (j == at ? 1.0 : 2.0) * e * reach[i] * reach[j];
+      d[j] = size[j] = terms[j] = 0.0;
+    }
+  }
+  return gap * (1.0 + 1e-8);
+}
+
+// sparse_factor on the quadratic part of q, sgn times it, over the row's columns (local: their places). gap: factor_gap
+// over the columns' reach.
+Factored sparse_row_factor(const QuadRow& q, double sgn, const std::map<Index, Index>& local,
+                           const std::vector<double>& reach, double& work, long long max_nnz, std::vector<SparseRow>& F,
+                           double& gap) {
+  constexpr double kMaxWork = 5e8;  // about a second
+  if (static_cast<double>(q.qc.size()) > 0.02 * kMaxWork) return Factored::TooLarge;
+  std::vector<double> diag(local.size(), 0.0);
+  std::vector<SparseRow> off(local.size());
+  for (size_t t = 0; t < q.qc.size(); ++t) {
+    const Index a = local.at(q.qi[t]), b = local.at(q.qj[t]);
+    if (a == b) diag[a] += sgn * q.qc[t];
+    else off[a].emplace_back(b, 0.5 * sgn * q.qc[t]), off[b].emplace_back(a, 0.5 * sgn * q.qc[t]);
+  }
+  for (SparseRow& r : off) {  // by column, a pair written more than once summed
+    std::stable_sort(r.begin(), r.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    size_t w = 0;
+    for (size_t t = 0; t < r.size(); ++t) {
+      if (w > 0 && r[w - 1].first == r[t].first) r[w - 1].second += r[t].second;
+      else r[w++] = r[t];
+    }
+    r.resize(w);
+  }
+  const Factored done = sparse_factor(diag, off, work, kMaxWork, max_nnz, F);
+  if (done == Factored::Done) gap = factor_gap(diag, off, F, reach);
+  return done;
+}
+
 }  // namespace
 
 bool conic_relaxation(const MipProblem& p, ConicProblem& out, std::string* why, ConicMap* map) {
@@ -76,8 +231,10 @@ bool conic_relaxation(const MipProblem& p, ConicProblem& out, std::string* why, 
   std::vector<ConeRows> cones;
   // Work limits: the dense factorizations (k^3 / 3 flops per non-diagonal row of k columns) and the factors' size
   // (a dense k x k matrix of full rank gives a dense cone block in every KKT factorization).
-  double flops = 0.0;
+  double flops = 0.0, sparse_work = 0.0;
   long long factor_nnz = 0;
+  const int sparse_rows = conic_sparse_rows();
+  constexpr long long kMaxFactorNnz = 5000000;
   for (Index j = 0; j < n; ++j) {
     const double lb = p.col_lb[j], ub = p.col_ub[j];
     if (lb == ub) {
@@ -140,6 +297,7 @@ bool conic_relaxation(const MipProblem& p, ConicProblem& out, std::string* why, 
       mp.cone_quad.push_back(static_cast<Index>(&q - p.quad_rows.data()));
       mp.cone_dir.push_back(is_finite(q.hi) ? 1.0 : -1.0);
       mp.cone_norm.push_back(1);
+      mp.cone_gap.push_back(0.0);
       continue;
     }
     // a'x + x'Sx <= hi in the row's direction (a lower side negated).
@@ -154,7 +312,8 @@ bool conic_relaxation(const MipProblem& p, ConicProblem& out, std::string* why, 
     };
     for (size_t k = 0; k < q.qc.size(); ++k) loc(q.qi[k]), loc(q.qj[k]);
     const Index k = static_cast<Index>(cols.size());
-    std::vector<std::vector<double>> F;
+    std::vector<SparseRow> F;  // over the row's columns (local)
+    double gap = 0.0;
     bool diagonal = true;
     for (size_t t = 0; t < q.qc.size(); ++t) diagonal = diagonal && q.qi[t] == q.qj[t];
     if (diagonal) {
@@ -165,37 +324,54 @@ bool conic_relaxation(const MipProblem& p, ConicProblem& out, std::string* why, 
           if (why) *why = "a quadratic row is not convex";
           return false;
         }
-        if (d[i] > 0.0) {
-          std::vector<double> row(static_cast<size_t>(k), 0.0);
-          row[i] = std::sqrt(d[i]);
-          F.push_back(std::move(row));
-        }
+        if (d[i] > 0.0) F.push_back({{i, std::sqrt(d[i])}});
       }
     } else {
-      flops += static_cast<double>(k) * k * k / 3.0;
-      if (flops > 3e9) {
+      const double dense = static_cast<double>(k) * k * k / 3.0;
+      const bool too_large = flops + dense > 3e9;
+      if (too_large && sparse_rows <= 0) {
         if (why) *why = "a dense quadratic row is too large for the conic form";
         return false;
       }
-      std::vector<double> S(static_cast<size_t>(k) * k, 0.0);
-      for (size_t t = 0; t < q.qc.size(); ++t) {
-        const Index a = local[q.qi[t]], b = local[q.qj[t]];
-        if (a == b) {
-          S[static_cast<size_t>(a) * k + a] += sgn * q.qc[t];
-        } else {
-          S[static_cast<size_t>(a) * k + b] += 0.5 * sgn * q.qc[t];
-          S[static_cast<size_t>(b) * k + a] += 0.5 * sgn * q.qc[t];
+      if (too_large || sparse_rows > 1) {
+        std::vector<double> reach;
+        for (const Index j : cols) reach.push_back(std::max(std::abs(p.col_lb[j]), std::abs(p.col_ub[j])));
+        const Factored done = sparse_row_factor(q, sgn, local, reach, sparse_work, kMaxFactorNnz - factor_nnz, F, gap);
+        if (done != Factored::Done) {
+          if (why) {
+            *why = done == Factored::NotPsd ? "a quadratic row is not positive semidefinite"
+                                            : "a quadratic row is too large for the conic form, on its nonzeros too";
+          }
+          return false;
+        }
+        mp.sparse = true;
+      } else {
+        flops += dense;
+        std::vector<double> S(static_cast<size_t>(k) * k, 0.0);
+        for (size_t t = 0; t < q.qc.size(); ++t) {
+          const Index a = local[q.qi[t]], b = local[q.qj[t]];
+          if (a == b) {
+            S[static_cast<size_t>(a) * k + a] += sgn * q.qc[t];
+          } else {
+            S[static_cast<size_t>(a) * k + b] += 0.5 * sgn * q.qc[t];
+            S[static_cast<size_t>(b) * k + a] += 0.5 * sgn * q.qc[t];
+          }
+        }
+        std::vector<std::vector<double>> D;
+        if (!pivoted_factor(std::move(S), k, D)) {
+          if (why) *why = "a quadratic row is not positive semidefinite";
+          return false;
+        }
+        for (const std::vector<double>& f : D) {
+          F.emplace_back();
+          for (Index i = 0; i < k; ++i) {
+            if (f[i] != 0.0) F.back().emplace_back(i, f[i]);
+          }
         }
       }
-      if (!pivoted_factor(std::move(S), k, F)) {
-        if (why) *why = "a quadratic row is not positive semidefinite";
-        return false;
-      }
     }
-    for (const auto& f : F) {
-      for (double v : f) factor_nnz += v != 0.0;
-    }
-    if (factor_nnz > 5000000) {
+    for (const SparseRow& f : F) factor_nnz += static_cast<long long>(f.size());
+    if (factor_nnz > kMaxFactorNnz) {
       if (why) *why = "the quadratic rows' factors are too large for the conic form";
       return false;
     }
@@ -204,17 +380,16 @@ bool conic_relaxation(const MipProblem& p, ConicProblem& out, std::string* why, 
     for (size_t t = 0; t < q.idx.size(); ++t) ra.emplace_back(q.idx[t], 0.5 * sgn * q.val[t]);
     cr.rows.push_back(ra), cr.rhs.push_back(0.5 * (1.0 + hi));
     cr.rows.push_back(ra), cr.rhs.push_back(0.5 * (hi - 1.0));
-    for (const auto& f : F) {
+    for (const SparseRow& f : F) {
       std::vector<std::pair<Index, double>> r;
-      for (Index i = 0; i < k; ++i) {
-        if (f[i] != 0.0) r.emplace_back(cols[i], -f[i]);
-      }
+      for (const auto& [i, v] : f) r.emplace_back(cols[i], -v);
       cr.rows.push_back(std::move(r)), cr.rhs.push_back(0.0);
     }
     cones.push_back(std::move(cr));
     mp.cone_quad.push_back(static_cast<Index>(&q - p.quad_rows.data()));
     mp.cone_dir.push_back(sgn);
     mp.cone_norm.push_back(0);
+    mp.cone_gap.push_back(gap);
   }
   // Assemble A (equalities) and G (orthant rows, then the cones).
   auto assemble = [&](const std::vector<std::vector<std::pair<Index, double>>>& rows, SparseMatrix& M) {
@@ -238,6 +413,82 @@ bool conic_relaxation(const MipProblem& p, ConicProblem& out, std::string* why, 
   if (!PV.empty()) out.P = SparseMatrix::from_triplets(n, n, PJ, PI, PV);
   if (map) *map = std::move(mp);
   return true;
+}
+
+bool conic_infeasible_proven(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const ConicResult& r,
+                             double tol) {
+  const size_t n = static_cast<size_t>(p.num_cols()), me = cp.b.size(), mi = cp.h.size();
+  if (static_cast<size_t>(cp.n) != n || r.y.size() != me || r.z.size() != mi || map.a_kind.size() != me) return false;
+  constexpr double eps = std::numeric_limits<double>::epsilon();
+  std::vector<double> y = r.y, z = r.z;
+  if (map.sparse) {
+    // The method stops at the first certificate it sees: on a chain of 5,000 columns in [0, 1e4] its small multipliers of
+    // all the bounds take 0.9999 of what the row proves. The charge of the residual over a column's two bounds, below, is
+    // never more than their multipliers' own, so those are left to it.
+    auto two = [&](Index j) { return is_finite(p.col_lb[j]) && is_finite(p.col_ub[j]); };
+    for (size_t i = 0; i < me; ++i) {
+      if (map.a_kind[i] == 1 && two(map.a_index[i])) y[i] = 0.0;
+    }
+    for (size_t i = 0; i < static_cast<size_t>(cp.l); ++i) {
+      if (map.g_kind[i] == 1 && two(map.g_index[i])) z[i] = 0.0;
+    }
+  }
+  double budget = 0.0;
+  for (size_t i = 0; i < me; ++i) {
+    if (map.a_kind[i] == 2) y[i] = 0.0;
+    budget += tol * std::abs(y[i]);
+  }
+  const size_t l = static_cast<size_t>(cp.l);
+  for (size_t i = 0; i < l; ++i) {
+    z[i] = std::max(z[i], 0.0);
+    budget += tol * z[i];
+  }
+  for (size_t k = 0, row = l; k < cp.cones.size(); row += static_cast<size_t>(cp.cones[k]), ++k) {
+    const size_t q = static_cast<size_t>(cp.cones[k]);
+    double tail = 0.0;
+    for (size_t i = 1; i < q; ++i) tail += z[row + i] * z[row + i];
+    z[row] = std::max(z[row], std::sqrt(tail) * (1.0 + static_cast<double>(q + 4) * eps));
+    budget += tol * z[row];  // the row's side by tol: both heads of the rotated form by tol / 2, the norm form's by tol
+    if (map.sparse && q > 1 && z[row] > 0.0) {
+      // The row's side by its gap: both heads by half of it, so its multiplier (z0 + z1) / 2 pays. The heads' constants are
+      // rounded one by one.
+      if (map.cone_gap[k] > 0.0) budget += map.cone_gap[k] * 0.5 * (z[row] + z[row + 1]) * (1.0 + 4.0 * eps);
+      budget += eps * (std::abs(cp.h[row]) + std::abs(cp.h[row + 1])) * z[row];
+    }
+  }
+  ExactSum value(0.0);
+  double mag = 0.0;
+  size_t terms = me + mi;
+  for (size_t i = 0; i < me; ++i) value.add_product(cp.b[i], y[i]), mag += std::abs(cp.b[i] * y[i]);
+  for (size_t i = 0; i < mi; ++i) value.add_product(cp.h[i], z[i]), mag += std::abs(cp.h[i] * z[i]);
+  for (size_t j = 0; j < n; ++j) {
+    const Index c = static_cast<Index>(j);
+    ExactSum res(0.0);
+    double rmag = 0.0;
+    size_t cnt = 0;
+    for (Index k = cp.A.begin(c); k < cp.A.end(c); ++k, ++cnt) {
+      res.add_product(cp.A.value[k], y[cp.A.index[k]]), rmag += std::abs(cp.A.value[k] * y[cp.A.index[k]]);
+    }
+    for (Index k = cp.G.begin(c); k < cp.G.end(c); ++k, ++cnt) {
+      res.add_product(cp.G.value[k], z[cp.G.index[k]]), rmag += std::abs(cp.G.value[k] * z[cp.G.index[k]]);
+    }
+    if (rmag == 0.0) continue;
+    // What the sum may be off by: its last rounding, and the second order of the others (Ogita, Rump, Oishi).
+    const double d = res.value(), cn = static_cast<double>(cnt + 2);
+    const double err = eps * std::abs(d) + cn * cn * eps * eps * rmag;
+    const double lo = p.col_lb[j], hi = p.col_ub[j];
+    // max of -d x over [lo, hi], for every d within err.
+    if (d + err > 0.0 && !is_finite(lo)) return false;
+    if (d - err < 0.0 && !is_finite(hi)) return false;
+    const double at = d > 0.0 ? lo : hi;
+    if (d != 0.0) value.add_product(-d, at), mag += std::abs(d * at), ++terms;
+    budget += err * std::max(is_finite(lo) ? std::abs(lo) : 0.0, is_finite(hi) ? std::abs(hi) : 0.0);
+    budget += std::abs(d) * tol;
+  }
+  const double cn = static_cast<double>(terms + 2);
+  budget += cn * cn * eps * eps * mag;
+  const double v = value.value();
+  return std::isfinite(v) && std::isfinite(budget) && v < -budget * (1.0 + 1e-9);
 }
 
 // Cones that fixed columns flatten: the head equal to a member (plus or minus) over the free columns and the

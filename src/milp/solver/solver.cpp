@@ -17,6 +17,7 @@
 #include <string>
 #include <thread>
 
+#include "milp/conic/infeasible.hpp"
 #include "milp/conic/relaxation.hpp"
 #include "milp/conic/socp.hpp"
 #include "milp/core/heap_count.hpp"
@@ -25,37 +26,62 @@
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/core/work.hpp"
+#include "milp/cuts/cancel_agg.hpp"
 #include "milp/cuts/cut.hpp"
 #include "milp/cuts/cut_frac.hpp"
 #include "milp/cuts/cut_loop.hpp"
+#include "milp/cuts/mcf.hpp"
+#include "milp/cuts/order_cycle.hpp"
+#include "milp/cuts/row_hull.hpp"
 #include "milp/heuristics/fpr.hpp"
+#include "milp/heuristics/group_lns.hpp"
 #include "milp/heuristics/lattice.hpp"
 #include "milp/heuristics/lmip.hpp"
 #include "milp/heuristics/pack_repair.hpp"
+#include "milp/heuristics/paired_patterns.hpp"
+#include "milp/heuristics/stage_beam.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/io/solution.hpp"
 #include "milp/lp/recession.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/presolve/fixed_sides.hpp"
+#include "milp/presolve/implied_int.hpp"
+#include "milp/presolve/int_fold.hpp"
+#include "milp/presolve/merge_items.hpp"
+#include "milp/presolve/parity_fix.hpp"
 #include "milp/presolve/presolve.hpp"
+#include "milp/presolve/schedule_pred.hpp"
 #include "milp/qp/miqp.hpp"
 #include "milp/qp/qp.hpp"
 #include "milp/qp/qp_presolve.hpp"
+#include "milp/qp/quad_ray.hpp"
 #include "milp/search/branch_and_bound.hpp"
+#include "milp/search/exact_repair.hpp"
 #include "milp/search/orbitope.hpp"
+#include "milp/search/quad_fold.hpp"
 #include "milp/search/sst.hpp"
 #include "milp/search/symmetry.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/answer_check.hpp"
+#include "milp/solver/answer_repair.hpp"
+#include "milp/solver/argmin_weights.hpp"
+#include "milp/solver/assign_enum.hpp"
+#include "milp/solver/block_color.hpp"
 #include "milp/solver/col_unit.hpp"
+#include "milp/solver/cumulative.hpp"
+#include "milp/solver/cut_pack.hpp"
 #include "milp/solver/gap_check.hpp"
 #include "milp/solver/duals.hpp"
 #include "milp/solver/exact_cover.hpp"
 #include "milp/solver/obj_shift.hpp"
+#include "milp/solver/partition_max.hpp"
+#include "milp/solver/peak_load.hpp"
+#include "milp/solver/balance_split.hpp"
 #include "milp/solver/postsolve.hpp"
 #include "milp/solver/quad_answer.hpp"
 #include "milp/solver/quad_point.hpp"
 #include "milp/solver/quad_presolve.hpp"
+#include "milp/solver/recogniser_log.hpp"
 #include "milp/solver/reformulate.hpp"
 #include "milp/solver/soft_grid.hpp"
 #include "milp/solver/square_terms.hpp"
@@ -83,6 +109,7 @@ const char* to_string(Status s) {
 
 namespace {
 std::atomic<long long> g_restart_worse{0}, g_restart_kept{0};  // restart_keep_inc_counts
+std::atomic<long long> g_debug_restart_discards{0};            // debug_restart_discards
 
 // refused_resolve_counts (resolve_beside_refused): RefusedResolveCounts' fields, process-wide.
 struct RefusedResolveTally {
@@ -90,9 +117,43 @@ struct RefusedResolveTally {
       returned{0};
 };
 RefusedResolveTally g_refused_resolves;
+
+// MILP_ANSWER_RETRY: set while this thread solves a model again after a refused answer (retry_refused_answer), for
+// the searches' SearchOptions::answer_exact.
+thread_local bool t_answer_exact = false;
+struct AnswerExactScope {
+  AnswerExactScope() { t_answer_exact = true; }
+  ~AnswerExactScope() { t_answer_exact = false; }
+  AnswerExactScope(const AnswerExactScope&) = delete;
+  AnswerExactScope& operator=(const AnswerExactScope&) = delete;
+};
+
+// unbounded_original_counts (judge_unbounded): UnboundedOriginalCounts' fields, process-wide.
+struct UnboundedOriginalTally {
+  std::atomic<long long> claims{0}, rays{0}, again{0}, numeric{0}, exact{0};
+};
+UnboundedOriginalTally g_unbd_orig;
+
+// band_ray_counts (judge_band_ray): BandRayCounts' fields, process-wide.
+struct BandRayTally {
+  std::atomic<long long> checked{0}, columns{0}, exact{0}, lps{0}, rays{0}, unconfirmed{0}, work{0};
+};
+BandRayTally g_band_ray;
 }  // namespace
 
+UnboundedOriginalCounts unbounded_original_counts() {
+  const UnboundedOriginalTally& n = g_unbd_orig;
+  return {n.claims.load(), n.rays.load(), n.again.load(), n.numeric.load(), n.exact.load()};
+}
+
+BandRayCounts band_ray_counts() {
+  const BandRayTally& n = g_band_ray;
+  return {n.checked.load(), n.columns.load(),     n.exact.load(), n.lps.load(),
+          n.rays.load(),    n.unconfirmed.load(), n.work.load()};
+}
+
 RestartKeepIncCounts restart_keep_inc_counts() { return {g_restart_worse.load(), g_restart_kept.load()}; }
+long long debug_restart_discards() { return g_debug_restart_discards.load(); }
 
 RefusedResolveCounts refused_resolve_counts() {
   const RefusedResolveTally& n = g_refused_resolves;
@@ -147,7 +208,7 @@ MipResult search(const MipProblem& q, const SolverParams& params, const Logger& 
       ok.stop_flag = &stop;
       ok.shared = &shared;
       ok.feasibility_jump = opts.feasibility_jump && k == 0;
-      if (k > 0) ok.candidate.clear();  // offered once; the others get it as a shared incumbent
+      if (k > 0) ok.candidate.clear(), ok.group_lns.clear();  // offered once; the others get it as a shared incumbent
       res[k] = branch_and_bound(q, pk, k == 0 ? log : lk, timer, ok);
       if (res[k].status != Status::Interrupted) {
         int expected = -1;
@@ -313,6 +374,7 @@ MipResult solve_without_presolve(const MipProblem& p, const SolverParams& params
 constexpr double kRefusedResolveFactor = 2.0;
 constexpr double kRefusedResolveWork = 1e7;   // deterministic mode: the least bound, work units
 constexpr double kRefusedResolveTime = 1.0;   // default mode: the least bound, seconds
+constexpr double kResolvedTerm = 17179869184.0;  // 2^34: half an ulp of a smaller term is below 1e-6 (answer_check.cpp)
 
 MipResult resolve_beside_refused(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
                                  SearchOptions o, MipResult first, bool race) {
@@ -458,13 +520,9 @@ int numeric_resolve_mode() {
   return v && *v ? std::atoi(v) : 2;
 }
 
-MipResult resolve_numeric(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
-                          SearchOptions o, MipResult first) {
-  const int mode = numeric_resolve_mode();
-  if (mode <= 0 || (mode == 2 && !first.refused_root_ray)) {
-    log.log(2, "The presolved search ended NUMERIC (no re-solve; MILP_NUMERIC_RESOLVE=1 makes one)\n");
-    return first;
-  }
+// The re-solve itself. why: the log's name for `first`, whose status is NUMERIC.
+MipResult resolve_unproven(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
+                           SearchOptions o, MipResult first, const char* why) {
   if (interrupted()) return first;
   MipResult d;  // the presolved search, discarded for the re-solve (as solve_presolved's discard)
   d.discarded = true;
@@ -472,14 +530,12 @@ MipResult resolve_numeric(const MipProblem& p, const SolverParams& params, const
   d.lp_iterations = first.lp_iterations;
   if (first.has_solution) d.resolve_start = start_of(p, timer, params.time_limit, first.x);
   if (const Status limit = limit_reached(params, timer, o, first.nodes); limit != Status::Unknown) {
-    log.log(1, "The presolved search ended NUMERIC (MILP_NUMERIC_RESOLVE): no re-solve without presolve, %s reached\n",
-            to_string(limit));
+    log.log(1, "%s: no re-solve without presolve, %s reached\n", why, to_string(limit));
     return first;
   }
   char point[64] = "no point";
   if (first.has_solution) std::snprintf(point, sizeof point, "objective %.12g", p.display_sense * first.objective);
-  log.log(1, "The presolved search ended NUMERIC (MILP_NUMERIC_RESOLVE), %s%s; re-solving without presolve with what is "
-          "left of the limits (%s)\n", point,
+  log.log(1, "%s, %s%s; re-solving without presolve with what is left of the limits (%s)\n", why, point,
           !first.has_solution ? "" : d.resolve_start.empty() ? " (its rounded point misses the model: no start)" : " (the start)",
           limits_left(params, timer, o, first.nodes).c_str());
   MipResult re = solve_without_presolve(p, params, log, timer, std::move(o), d, false);
@@ -503,6 +559,163 @@ MipResult resolve_numeric(const MipProblem& p, const SolverParams& params, const
   }
   if (re.has_solution) re.bound = std::min(re.bound, re.objective);
   return re;
+}
+
+MipResult resolve_numeric(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
+                          SearchOptions o, MipResult first) {
+  const int mode = numeric_resolve_mode();
+  if (mode <= 0 || (mode == 2 && !first.refused_root_ray)) {
+    log.log(2, "The presolved search ended NUMERIC (no re-solve; MILP_NUMERIC_RESOLVE=1 makes one)\n");
+    return first;
+  }
+  return resolve_unproven(p, params, log, timer, std::move(o), std::move(first),
+                          "The presolved search ended NUMERIC (MILP_NUMERIC_RESOLVE)");
+}
+
+// MILP_UNBD_ORIG (T-0840; on by default since T-0850; 0: off; read per solve): an answer UNBOUNDED (or INF_OR_UNBD) of the presolved
+// search needs a ray of p. `first` is that answer, postsolved into p's columns. MILP_LP_RAY_VERIFY proves the ray on the
+// rows the LP has, the presolved ones, and these can have a ray that p has not: of two rows that are copies of each other
+// but for the last bits one is dropped (parallel rows), or their difference is rounded away (an equation substituted),
+// and with unbounded columns a difference of any size is all that bounds the model. No reduction has to be named here:
+// what counts is whether p's own rows have a ray. A small recession cone says it in exact arithmetic, the LP over a larger
+// one with a proven ray or none (lp/recession.hpp; T-0850: that LP alone missed 1 true ray in 1,000 of such models).
+// Without a ray p is solved again without presolve, as after a NUMERIC end, and the claim is gone: that solve's answer is
+// taken, or the answer is NUMERIC. If it is UNBOUNDED too, its ray is one of p's rows, and it is taken unless the exact
+// cone has none. The points of both are points of p. Linear problems only: the cone of another says nothing.
+bool unbounded_original_enabled() {
+  const char* v = std::getenv("MILP_UNBD_ORIG");
+  return !(v && *v) || std::atoi(v) > 0;
+}
+
+// The ray of p's own recession cone, if it has one: in exact arithmetic, or (exact false) by the LP over a cone that is
+// too large for that. any_gain: recession_ray's, and then the LP's ray counts only as exact arithmetic confirms it over its
+// own columns (else Undecided, and unconfirmed is set); the exact cone takes a ray of any gain. The work is that of all.
+struct ModelCone {
+  RecessionResult cone;
+  bool exact = false, unconfirmed = false;
+};
+ModelCone model_cone(const MipProblem& p, const SolverParams& params, const Timer& timer, bool any_gain) {
+  ModelCone c{recession_ray_exact(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub)};
+  c.exact = c.cone.verdict != RecessionResult::Verdict::Undecided;
+  if (c.exact) return c;
+  const long long work = c.cone.work;
+  LpOptions lo;
+  lo.tol = params.tol;
+  lo.time_limit = std::max(0.0, params.time_limit - timer.elapsed());
+  lo.iteration_limit = 10000 + 10 * (static_cast<long long>(p.num_rows()) + p.num_cols());  // as the search's own cone
+  c.cone = recession_ray(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub, lo, params.seed, any_gain);
+  c.cone.work += work;
+  if (any_gain && c.cone.verdict == RecessionResult::Verdict::Ray) {
+    RecessionResult e = recession_ray_confirm(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub, c.cone.ray);
+    c.cone.work += e.work;
+    c.unconfirmed = e.verdict != RecessionResult::Verdict::Ray;
+    if (c.unconfirmed) c.cone.verdict = RecessionResult::Verdict::Undecided;
+    c.cone.ray = std::move(e.ray);
+  }
+  return c;
+}
+
+MipResult judge_unbounded(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
+                          SearchOptions o, MipResult first) {
+  if (p.nonlinear() || p.quadratic() || !p.implications.empty()) return first;
+  g_unbd_orig.claims.fetch_add(1);
+  const double t0 = timer.elapsed();
+  const ModelCone own = model_cone(p, params, timer, false);
+  const RecessionResult& cone = own.cone;
+  const bool exact = own.exact;
+  if (exact) {
+    g_unbd_orig.exact.fetch_add(1);
+  } else {
+    first.lp_iterations += cone.iterations;
+  }
+  log.log(1, "The presolved search ended %s; the model's own recession cone (MILP_UNBD_ORIG; %d rows, %d cols): %s (%s, %d LPs, "
+             "%lld iterations, %.2fs)\n",
+          to_string(first.status), cone.rows, cone.cols, to_string(cone.verdict), exact ? "exact" : "not exact", cone.rounds,
+          cone.iterations, timer.elapsed() - t0);
+  if (cone.verdict == RecessionResult::Verdict::Ray) {
+    g_unbd_orig.rays.fetch_add(1);
+    return first;
+  }
+  first.status = Status::NumericalError;
+  first.bound = first.root_bound = -kInf;
+  MipResult re = resolve_unproven(p, params, log, timer, std::move(o), std::move(first),
+                                  "No ray of the presolved search is one of the model (MILP_UNBD_ORIG)");
+  if (re.status == Status::Unbounded || re.status == Status::InfeasibleOrUnbounded) {
+    g_unbd_orig.again.fetch_add(1);
+    if (exact) {  // no ray is proven, and the search's own proof of one counts a last part in 1e22 as nothing
+      log.log(1, "The search without presolve ended %s too; the model has no ray: NUMERIC\n", to_string(re.status));
+      re.status = Status::NumericalError;
+      re.bound = re.root_bound = -kInf;
+    }
+  }
+  if (re.status == Status::NumericalError) g_unbd_orig.numeric.fetch_add(1);
+  return re;
+}
+
+// MILP_LP_BAND_RAY (T-0957; off; 1: on; read per solve): a solve that would end NUMERIC with a point of the model is
+// asked whether the model has an improving ray, however little it gains. Every ray test of the LP asks for a gain beyond
+// the dual tolerance per unit of the ray's largest entry, so a model whose rays all gain less is OPTIMAL there within that
+// tolerance; where the LP's bound is taken away as unproven (MILP_LP_REFUSED_BOUND=3 with MILP_FIXED_LP_SAFE=2) the solve
+// ends NUMERIC, though point and ray prove UNBOUNDED. First a single column by the signs of its entries, its cost and the
+// open sides, at any size of the model; then the recession cone (model_cone, any gain). Either way the ray is one in exact
+// arithmetic. An integer column may move too: the data is rational, so a ray has a multiple of whole steps. mr is the
+// answer in the model's own columns and p the model as it was given. Linear problems only, and no relaxation of the
+// caller's model: its ray says nothing of the model.
+bool band_ray_enabled() {
+  const char* v = std::getenv("MILP_LP_BAND_RAY");
+  return v && std::atoi(v) > 0;
+}
+
+// A column that is an improving ray by itself, or -1.
+Index single_column_ray(const MipProblem& p) {
+  for (Index j = 0; j < p.num_cols(); ++j) {
+    const double c = p.cost[j];
+    if (c == 0.0 || !std::isfinite(c)) continue;
+    const bool up = c < 0.0;
+    if (is_finite(up ? p.col_ub[j] : p.col_lb[j])) continue;
+    bool open = true;
+    for (Index k = p.A.begin(j); k < p.A.end(j) && open; ++k) {
+      const double a = p.A.value[k];
+      const Index i = p.A.index[k];
+      open = a == 0.0 || !is_finite((a > 0.0) == up ? p.row_ub[i] : p.row_lb[i]);
+    }
+    if (open) return j;
+  }
+  return -1;
+}
+
+void judge_band_ray(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer, MipResult& mr) {
+  if (mr.status != Status::NumericalError || !mr.has_solution) return;
+  if (p.nonlinear() || p.quadratic() || !p.implications.empty()) return;
+  if (static_cast<Index>(mr.x.size()) != p.num_cols() || !(p.max_violation(mr.x) <= 1e-6)) return;
+  g_band_ray.checked.fetch_add(1);
+  const double t0 = timer.elapsed();
+  char found[96] = "";
+  const char* missed = "";
+  if (const Index j = single_column_ray(p); j >= 0) {
+    g_band_ray.columns.fetch_add(1);
+    std::snprintf(found, sizeof found, "column %d alone", static_cast<int>(j));
+  } else if (!interrupted() && timer.elapsed() < params.time_limit) {
+    const ModelCone own = model_cone(p, params, timer, true);
+    (own.exact ? g_band_ray.exact : g_band_ray.lps).fetch_add(1);
+    g_band_ray.work.fetch_add(own.cone.work);
+    if (!own.exact) mr.lp_iterations += own.cone.iterations;
+    if (own.unconfirmed) g_band_ray.unconfirmed.fetch_add(1), missed = ", one of its LP not confirmed in exact arithmetic";
+    if (own.cone.verdict == RecessionResult::Verdict::Ray) {
+      g_band_ray.rays.fetch_add(1);
+      std::snprintf(found, sizeof found, "of the recession cone (%s, %lld iterations)",
+                    own.exact ? "exact" : "its LP, confirmed exactly", own.cone.iterations);
+    }
+  }
+  if (!*found) {
+    log.log(1, "The solve ends NUMERIC with a point; no ray of the model found%s (MILP_LP_BAND_RAY; %.2fs)\n", missed,
+            timer.elapsed() - t0);
+    return;
+  }
+  log.log(1, "The solve would end NUMERIC with a point, and the model has an improving ray, %s: UNBOUNDED (MILP_LP_BAND_RAY; "
+             "%.2fs)\n", found, timer.elapsed() - t0);
+  mr.status = Status::Unbounded;
+  mr.bound = mr.root_bound = -kInf;
 }
 
 // Symmetry-breaking rows (search/sst.hpp) for the presolved problem q: detection, then SST rows
@@ -664,14 +877,50 @@ struct MatrixLoan {
   }
 };
 
+// MILP_FOLD_INT (presolve/int_fold.hpp): the fold of q, a presolved problem, and its line in the log.
+std::optional<IntFold> fold_integers(const MipProblem& q, const Logger& log, const Timer& timer) {
+  const double t0 = timer.elapsed();
+  IntFoldStats st;
+  IntFoldOptions options;
+  if (fold_int_mode() >= 2) options.max_remain = 1.0;
+  std::optional<IntFold> fold = IntFold::make(q, options, &st);
+  if (fold) {
+    log.log(1, "Integer fold: %d classes of integer columns, %d tested, %d passed (%d columns), %d of them by "
+            "rows; %d rows, %d cols, %d nnz -> %d rows, %d cols, %d nnz (work %lld, %.2fs) (MILP_FOLD_INT)\n", st.classes,
+            st.tested, st.passed, st.passed_cols, st.by_rows, st.rows, st.cols, st.nnz, st.fold_rows, st.fold_cols,
+            st.fold_nnz, st.work, timer.elapsed() - t0);
+  } else if (st.would_remain > 0) {
+    log.log(1, "Integer fold: not folded: %.2f of the columns remain (%d of %d; at most %.2f); %d classes of integer columns, "
+            "%d tested, %d passed (%d columns) (work %lld, %.2fs) (MILP_FOLD_INT)\n",
+            static_cast<double>(st.would_remain) / st.cols, st.would_remain, st.cols, options.max_remain, st.classes, st.tested,
+            st.passed, st.passed_cols, st.work, timer.elapsed() - t0);
+  } else {
+    log.log(1, "Integer fold: none, %s; %d classes of integer columns, %d tested, %d passed (%d columns) (work %lld, "
+            "%.2fs) (MILP_FOLD_INT)\n", st.why, st.classes, st.tested, st.passed, st.passed_cols, st.work,
+            timer.elapsed() - t0);
+  }
+  return fold;
+}
+
+bool solve_int_folded(const MipProblem& q, const SolverParams& params, const Logger& log, const Timer& timer,
+                      const SearchOptions& o, MipResult* out);
+
+// own_rows: p's rows and integer bounds are the user's model's, to the bit (rows_unchanged). MILP_PARITY_FIX needs them so;
+// the calls for a restart, for the symmetry-breaking rows and for the integer fold leave it false.
 bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
-                     MipResult* out, const SearchOptions& opts = {}, MatrixLoan loan = {}) {
+                     MipResult* out, const SearchOptions& opts = {}, MatrixLoan loan = {}, bool own_rows = false) {
   const long long work0 = work::now();  // MipResult::presolved_work, presolved_time
   const double time0 = timer.elapsed();
   const RestartRule rule = RestartRule::from_env();
   Presolver pre;
   PresolveOptions popt = PresolveOptions::from_env();
   popt.threads = params.threads > 0 ? params.threads : static_cast<int>(std::thread::hardware_concurrency());
+  if (!opts.as_given) popt.copy_diff_last = false;  // it reads the decimals of the user's numbers
+  popt.parity_fix = popt.parity_fix && own_rows;
+  // The nested calls (a restart, the symmetry rows) presolve a problem whose items this one has merged.
+  popt.merge_items = popt.merge_items && opts.restarts_done + opts.tree_restarts_done == 0 && !opts.sst_done;
+  popt.obj_upper = opts.presolve_cutoff;
+  popt.obj_lower = std::min(opts.presolve_bound, opts.presolve_cutoff);
   const PresolveStatus ps = pre.run(p, popt, log);
   const PresolveStats& st = pre.stats();
   log.log(1, "Presolve: %d rows, %d cols, %d nnz -> %d rows, %d cols, %d nnz (%.2fs)\n", st.rows_before,
@@ -683,6 +932,8 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   summary.rows_before = st.rows_before, summary.cols_before = st.cols_before, summary.nnz_before = st.nnz_before;
   summary.rows = st.rows_after, summary.cols = st.cols_after, summary.nnz = st.nnz_after;
   summary.time = st.time;
+  summary.singleton_out = st.singleton_out, summary.forcing_short = st.forcing_short;
+  summary.subst_roundoff = st.subst_roundoff + st.subst_roundoff_value + st.subst_roundoff_side;
   if (ps == PresolveStatus::Infeasible) {
     log.log(1, "Presolve: problem is infeasible\n");
     out->status = Status::Infeasible;
@@ -693,6 +944,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   // Unbounded-or-infeasible: let the full search classify it precisely.
   if (ps == PresolveStatus::Unbounded) {
     log.log(1, "Presolve: problem is unbounded or infeasible\n");
+    summary.unbounded_or_infeasible = true;
     out->presolve = summary;
     return false;
   }
@@ -750,6 +1002,10 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     // Everything was removed; remaining rows (if any) have no columns.
     for (Index i = 0; i < q.num_rows(); ++i) {
       if (q.row_lb[i] > params.tol.primal_feas || q.row_ub[i] < -params.tol.primal_feas) {
+        if (st.singleton_int > 0) {  // MILP_SINGLETON_INT: no proof, as below (T-0809)
+          out->presolve = summary;
+          return false;
+        }
         out->status = Status::Infeasible;
         out->bound = kInf;
         return true;
@@ -760,6 +1016,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     mr.objective = mr.bound = mr.root_bound = q.offset;
   } else {
     SearchOptions o = opts;
+    o.as_given = false;  // q is this presolve's
     if (opts.on_incumbent) {
       // Incumbents of q are reported in p's columns.
       o.on_incumbent = [&pre, outer = opts.on_incumbent](const std::vector<double>& x, double bound) {
@@ -790,6 +1047,14 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     if (!o.candidate.empty()) {
       o.candidate = pre.crush(o.candidate);
       if (pack_repair_hooks().projected) pack_repair_hooks().projected(o.candidate);
+      if (stage_beam_hooks().projected) stage_beam_hooks().projected(o.candidate);
+    }
+    // SearchOptions::group_lns likewise: a plan whose choices presolve changed is dropped.
+    if (!o.group_lns.empty()) {
+      if (const char* fault = map_group_lns_plan(pre, o.group_lns)) {
+        count_group_lns_lost();
+        log.log(1, "Group LNS: the restriction is dropped, presolve changed its choices (%s)\n", fault);
+      }
     }
     if (!o.pc_init.empty()) o.pc_init = o.pc_init.mapped(pre.col_map());
     o.allow_restart = opts.allow_restart && opts.restarts_done < rule.max_restarts;
@@ -809,7 +1074,14 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
       }
     }
     MipProblem qs;
-    if (symmetry_rows(q, params, timer, log, opts, &qs)) {
+    if (solve_int_folded(q, params, log, timer, o, &mr)) {
+      // Solved as a presolved problem of its own, symmetry-breaking rows and restarts included; mr is q's.
+    } else if (mr.discarded) {
+      // The fold's answer could not be split: q is searched with what is left of the limits.
+      o.sst_done = o.int_fold_done = true;
+      const MipResult first = std::move(mr);
+      mr = solve_without_presolve(q, params, log, timer, o, first, true);
+    } else if (symmetry_rows(q, params, timer, log, opts, &qs)) {
       // Solved as a presolved problem of its own (presolve uses the fixings and new rows); its
       // restarts happen inside, and its columns are q's.
       o.sst_done = true;
@@ -820,6 +1092,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
       }
       if (!solve_presolved(qs, params, log, timer, &mr, o)) {
         o.candidate.clear();  // not again
+        o.group_lns.clear();
         mr = solve_without_presolve(qs, params, log, timer, o, mr, true);
       }
     } else {
@@ -856,11 +1129,14 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
       q2.row_ub.insert(q2.row_ub.end(), mr.cut_ub.begin(), mr.cut_ub.end());
     }
     SearchOptions o2 = opts;
+    o2.as_given = false;
     o2.on_incumbent = q_hook;  // q2 has q's columns
     o2.refused_check = q_check;
     o2.soft_grid = q_grid;
     o2.sst_done = true;  // symmetry-breaking rows only before the first search
+    o2.int_fold_done = true;  // the same
     o2.candidate.clear();  // offered to the first search only (and in p's columns here)
+    o2.group_lns.clear();  // likewise
     // Root and in-tree restarts are counted separately (MILP_MAX_RESTARTS / MILP_MAX_TREE_RESTARTS).
     // The estimation-driven tree restart: once per solve, apart from the fixing-driven ones.
     o2.restarts_done = opts.restarts_done + (mr.tree_restart ? 0 : 1);
@@ -896,6 +1172,10 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     // 101282.65).
     o2.start = mr.has_solution ? mr.x : q_start;
     o2.start_objective = mr.has_solution ? q.objective(mr.x) : q_start_obj;
+    // vi_prop: the restart's presolve needs the points between the bound and the incumbent alone, both of this search or
+    // of one before it (a start that no search accepted gives none).
+    if (mr.has_solution) o2.presolve_cutoff = std::min(o2.presolve_cutoff, o2.start_objective);
+    if (is_finite(mr.bound)) o2.presolve_bound = std::max(o2.presolve_bound, mr.bound);
     o2.debug_point = mr.debug_point;
     o2.feasibility_jump = false;  // it already ran
     // After a restart from a quick root (set packing/covering: a few hundred LP iterations on a few hundred rows), a second
@@ -904,9 +1184,18 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     o2.no_zerohalf = !restart_zh && mr.root_lp_work < 1e6;
     o2.root_lns = !mr.root_lns_ran || mr.root_lns_improved;
     MipResult mr2;
-    if (!solve_presolved(q2, params, log, timer, &mr2, o2)) mr2 = solve_without_presolve(q2, params, log, timer, o2, mr2, true);
+    if (!solve_presolved(q2, params, log, timer, &mr2, o2)) {
+      // This search is the last one: nothing below acts on another restart request, and a search that ends with one is
+      // unfinished whatever its status says (T-0994: drayage-25-23 with the presolved answer discarded by force came
+      // back OPTIMAL at the incumbent 101344.27; the optimum is 101282.65).
+      o2.allow_restart = o2.allow_tree_restart = o2.allow_est_restart = false;
+      mr2 = solve_without_presolve(q2, params, log, timer, o2, mr2, true);
+    }
     mr2.nodes += mr.nodes;
     mr2.lp_iterations += mr.lp_iterations;
+    mr2.presolve.singleton_out += mr.presolve.singleton_out;
+    mr2.presolve.forcing_short += mr.presolve.forcing_short;
+    mr2.presolve.subst_roundoff += mr.presolve.subst_roundoff;
     mr2.root_bound = mr.root_bound;
     mr2.restarts += mr.restarts + (mr.tree_restart ? 0 : 1);
     mr2.tree_restarts += mr.tree_restarts + (mr.tree_restart ? 1 : 0);
@@ -958,6 +1247,9 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     mr = std::move(mr2);
   }
   loan.give_back();
+  summary.singleton_out += mr.presolve.singleton_out;  // the presolves made inside this one
+  summary.forcing_short += mr.presolve.forcing_short;
+  summary.subst_roundoff += mr.presolve.subst_roundoff;
   // The search's answer discarded: what the caller's re-solve without presolve continues from
   // (solve_without_presolve): the search's nodes and LP iterations, and a point of p from it; with MILP_HOLDS_EXACT=2
   // also the point that only the rows' exact miss refused and this solve's effort.
@@ -971,10 +1263,28 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     out->presolved_work = work::now() - work0;
     out->presolved_time = timer.elapsed() - time0;
   };
+  // MILP_DEBUG_DISCARD_RESTART=1, a test knob (T-0994; read in a restarted problem's solve only): the answer of the
+  // solve's first restarted problem is discarded as if its point had failed.
+  if (opts.restarts_done + opts.tree_restarts_done == 1 && std::getenv("MILP_DEBUG_DISCARD_RESTART")) {
+    log.log(1, "Restart: the presolved answer is discarded (MILP_DEBUG_DISCARD_RESTART)\n");
+    g_debug_restart_discards.fetch_add(1);
+    discard({});
+    out->bound = -kInf;
+    return false;
+  }
   if (refused_point_holds(p, pre, params, timer, log, mr, &mr.fallback, &kept)) {
     // MILP_INT_SLACK=1: the reduced problem lost a point of p; its bound and verdict do not hold for p. Its incumbent
     // is still a point of p, if it holds p's rows once postsolved.
     discard(mr.has_solution ? postsolved_start(p, pre, timer, params.time_limit, mr.x) : std::vector<double>{});
+    out->bound = -kInf;
+    return false;
+  }
+  if (mr.status == Status::Infeasible && !mr.has_solution && st.singleton_int > 0) {
+    // MILP_SINGLETON_INT (T-0809): presolve kept singleton rows that an integer misses by less than the tolerance the
+    // steps carried into them; a point of p within its rows' tolerance may be there (PresolveOptions::singleton_int).
+    log.log(1, "Presolve: the reduced problem is infeasible with %lld singleton rows kept (MILP_SINGLETON_INT); solving "
+               "again without presolve\n", st.singleton_int);
+    discard({});
     out->bound = -kInf;
     return false;
   }
@@ -991,6 +1301,125 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   if (q_check && !opts.refused_check) round_postsolved(p, params, timer, log, &mr);
   *out = std::move(mr);
   out->presolve = summary;
+  return true;
+}
+
+// MILP_FOLD_INT: solves q, a presolved problem, through its integer fold (presolve/int_fold.hpp), with the options o of
+// q's search. True: *out is q's result. False: q is to be searched without the fold; if a search was made whose answer
+// could not be split or was not finished, out->discarded is set, with its nodes and LP iterations. Only before the first
+// search of a solve.
+bool solve_int_folded(const MipProblem& q, const SolverParams& params, const Logger& log, const Timer& timer,
+                      const SearchOptions& o, MipResult* out) {
+  if (fold_int_mode() <= 0 || o.int_fold_done || o.sst_done || !o.sub_mip_heuristics || o.restarts_done > 0 ||
+      o.tree_restarts_done > 0 || o.soft_grid) {
+    return false;
+  }
+  const std::optional<IntFold> fold = fold_integers(q, log, timer);
+  if (!fold) return false;
+  const MipProblem& qf = fold->problem();
+  const auto left = [&params, &timer] { return std::max(1.0, params.time_limit - timer.elapsed()); };
+  SearchOptions f = o;
+  f.int_fold_done = true;
+  f.pc_init = PseudocostSnapshot{};
+  f.group_lns.clear();  // q's columns; group_lns_bounds would write past the end of the fold's
+  if (!f.start.empty()) f.start = fold->sums(f.start);  // with the objective it had (start_objective)
+  if (!f.candidate.empty()) f.candidate = fold->sums(f.candidate);
+  if (!f.debug_point.empty()) {
+    f.debug_point = fold->sums(f.debug_point);
+    if (qf.max_violation(f.debug_point) > 1e-6) {
+      log.log(0, "DEBUG-SOL: the debug point is cut off by the integer fold (violation %.3g)\n",
+              qf.max_violation(f.debug_point));
+      f.debug_point.clear();
+    }
+  }
+  std::atomic<long long> points{0}, failures{0};  // split, and of them those without a point
+  const auto split = [&](const std::vector<double>& y, double limit, std::vector<double>& x) {
+    const bool ok = fold->split(y, limit, x);
+    ++points, failures += !ok;
+    return ok;
+  };
+  if (o.on_incumbent) {
+    f.on_incumbent = [&split, left, outer = o.on_incumbent](const std::vector<double>& y, double bound) {
+      std::vector<double> x;
+      bool ok;
+      {
+        // Not counted: the work count does not depend on whether somebody listens.
+        long long uncounted = 0;
+        work::Collect collect(&uncounted);
+        ok = split(y, left(), x);
+      }
+      if (ok) outer(x, bound);
+    };
+  }
+  if (o.refused_check) {
+    f.refused_check = [&split, left, outer = o.refused_check](const std::vector<double>& y) {
+      std::vector<double> x;
+      return split(y, left(), x) ? outer(x) : kInf;
+    };
+  }
+  MipResult mr;
+  bool answered = solve_presolved(qf, params, log, timer, &mr, f);
+  const int debug_discard = fold_discard_debug();
+  if (answered && debug_discard > 0) {
+    log.log(1, "Integer fold: the presolved answer discarded (MILP_DEBUG_FOLD_DISCARD)\n");
+    MipResult none;
+    none.discarded = true;
+    none.nodes = mr.nodes, none.lp_iterations = mr.lp_iterations;
+    mr = std::move(none);
+    answered = false;
+  }
+  if (!answered) {
+    count_fold_again();
+    f.candidate.clear();  // not again
+    // The restarts of the fold are made inside the call above. Nobody makes one that this search asks for, so it must not.
+    if (debug_discard < 2) f.allow_restart = f.allow_tree_restart = f.allow_est_restart = false;
+    const MipResult first = std::move(mr);
+    mr = solve_without_presolve(qf, params, log, timer, f, first, true);
+  }
+  if (mr.restart) {
+    // The search stopped for a restart that was not made: its status and bound are not those of a finished one, and the
+    // request (bounds, cuts) is in the fold's columns; the caller would apply it to q's (drayage-25-23 with an answer
+    // discarded as above, --deterministic --seed 3: 101344.27 as optimal; the optimum is 101282.65).
+    count_fold_open_restart();
+    log.log(1, "WARNING: the integer fold's search ended with a restart left to make (%.2fs); solving without the fold "
+            "(MILP_FOLD_INT)\n", timer.elapsed());
+    out->discarded = true;
+    out->nodes = mr.nodes;
+    out->lp_iterations = mr.lp_iterations;
+    return false;
+  }
+  // The points back in q's columns; also after an interrupt or at the time limit (the answer is there, a network LP away).
+  const InterruptScope none(nullptr);
+  const double t0 = timer.elapsed();
+  const double limit = std::max(params.time_limit - t0, std::clamp(0.05 * params.time_limit, 2.0, 10.0));
+  const auto replace = [&](std::vector<double>& y) {
+    std::vector<double> x;
+    const bool ok = split(y, limit, x);
+    y = ok ? std::move(x) : std::vector<double>();
+    return ok;
+  };
+  if (!mr.refused_x.empty() && !replace(mr.refused_x)) mr.refused_objective = kInf;
+  if (!mr.polish_x.empty()) replace(mr.polish_x);
+  mr.fallback.clear();
+  mr.debug_point.clear();
+  mr.pc = PseudocostSnapshot{};
+  if (mr.has_solution) {
+    const double value = mr.objective;
+    if (!replace(mr.x)) {
+      log.log(1, "WARNING: the integer fold's answer %.10g could not be split (%.2fs; %lld of %lld points failed); solving "
+              "without the fold (MILP_FOLD_INT)\n", q.display_sense * value, timer.elapsed() - t0, failures.load(),
+              points.load());
+      out->discarded = true;
+      out->nodes = mr.nodes;
+      out->lp_iterations = mr.lp_iterations;
+      return false;
+    }
+    mr.objective = q.objective(mr.x);
+    if (mr.status != Status::Unbounded) mr.bound = std::min(mr.bound, mr.objective);
+    log.log(1, "Integer fold: the answer %.10g split back into %d columns (%.2fs); %lld points split, %lld failed\n",
+            q.display_sense * mr.objective, q.num_cols(), timer.elapsed() - t0, points.load(), failures.load());
+  }
+  *out = std::move(mr);
   return true;
 }
 
@@ -1019,18 +1448,32 @@ Model reduced_model(const MipProblem& q, const std::vector<std::string>* orig_na
   return m;
 }
 
+// Are the bounds of p's integer columns the model's, not rounded by from_model (an integer column in [5e-7, 1] is read as
+// [0, 1])? Its rows and matrix are, until a shift, a fold or a scaling. Asked for with MILP_PARITY_FIX only.
+bool rows_unchanged(const Model& model, const MipProblem& p) {
+  if (!PresolveOptions::from_env().parity_fix) return false;
+  for (Index j = 0; j < p.num_cols(); ++j) {
+    if (p.is_int[j] && (p.col_lb[j] != model.col_lb[j] || p.col_ub[j] != model.col_ub[j])) return false;
+  }
+  return true;
+}
+
 // Presolve tooling (no search): MILP_PRESOLVE_ONLY=1 just presolves; MILP_PRESOLVE_DUMP=<file.mps> writes the
 // reduced problem; MILP_PRESOLVE_CHECK=<file.sol> postsolves a solution of that dump and reports its violation
 // and objective; MILP_PRESOLVE_ONLY=symmetry also reports symmetry detection. Returns false if no such variable is set.
-// p's columns are the model's moved by `shift`, then scaled by `units`.
+// p's columns are the model's moved by `shift`, then scaled by `units`. as_given: SearchOptions::as_given. own_rows: as
+// for solve_presolved.
 bool presolve_tool(const Model& model, const MipProblem& p, const ObjectiveShift& shift, const ColumnUnits& units,
-                   const Logger& log, SolveResult* r) {
+                   bool as_given, bool own_rows, const Logger& log, SolveResult* r) {
   const char* only = std::getenv("MILP_PRESOLVE_ONLY");
   const char* dump = std::getenv("MILP_PRESOLVE_DUMP");
   const char* check = std::getenv("MILP_PRESOLVE_CHECK");
   if (!only && !dump && !check) return false;
   Presolver pre;
-  const PresolveStatus ps = pre.run(p, PresolveOptions::from_env(), log);
+  PresolveOptions popt = PresolveOptions::from_env();
+  if (!as_given) popt.copy_diff_last = false;  // as in solve_presolved
+  popt.parity_fix = popt.parity_fix && own_rows;
+  const PresolveStatus ps = pre.run(p, popt, log);
   const PresolveStats& st = pre.stats();
   log.log(1, "Presolve: %d rows, %d cols, %d nnz -> %d rows, %d cols, %d nnz (%.2fs)\n", st.rows_before,
           st.cols_before, st.nnz_before, st.rows_after, st.cols_after, st.nnz_after, st.time);
@@ -1067,15 +1510,25 @@ bool presolve_tool(const Model& model, const MipProblem& p, const ObjectiveShift
             sym.log10_order(), sym.work, sym.work_limit, sym.seconds, sym.gave_up,
             !sym.aborted ? "" : sym.work_stop ? " (aborted at the work limit)" : " (aborted at the time limit)");
   }
+  // MILP_FOLD_INT: the dump and the check are of the folded problem.
+  std::optional<IntFold> fold;
+  if (fold_int_mode() > 0) fold = fold_integers(pre.reduced(), log, Timer());
   const bool keep_names = std::getenv("MILP_PRESOLVE_NAMES") != nullptr;  // original column names in the dump
-  const Model red = keep_names ? reduced_model(pre.reduced(), &model.col_names, &pre.col_map()) : reduced_model(pre.reduced());
+  const Model red = fold ? reduced_model(fold->problem())
+                    : keep_names ? reduced_model(pre.reduced(), &model.col_names, &pre.col_map())
+                                 : reduced_model(pre.reduced());
   if (dump) write_mps(red, dump);
   if (check) {
     std::vector<double> xr = read_solution(check, red);
     for (double& v : xr) {
       if (v != v) v = 0.0;
     }
-    std::vector<double> x = pre.postsolve(xr);
+    std::vector<double> xq = xr;
+    if (fold && !fold->split(xr, kInf, xq)) {
+      std::printf("Postsolve check: the point does not split (MILP_FOLD_INT)\n");
+      return true;
+    }
+    std::vector<double> x = pre.postsolve(xq);
     const double viol = p.max_violation(x);
     units.to_model(x);
     shift.to_model(x);
@@ -1193,10 +1646,14 @@ class IncumbentTracer {
     std::lock_guard<std::mutex> lk(mu_);
     return std::move(events_);
   }
+  std::string last_source() const {  // "presolve": no search had an incumbent
+    std::lock_guard<std::mutex> lk(mu_);
+    return events_.empty() ? "presolve" : events_.back().source;
+  }
 
  private:
   const double sense_;
-  std::mutex mu_;
+  mutable std::mutex mu_;
   double best_ = kInf;
   std::vector<IncumbentEvent> events_;
 };
@@ -1256,9 +1713,56 @@ void add_duals(const MipProblem& p, const ColumnUnits& units, const SolverParams
   r.stats.time = timer.elapsed();
 }
 
-// MILP_PACK_REPAIR (T-0731, off): the constructor of heuristics/pack_repair.hpp on the model as read, within the limits
-// of the solve (work_stop: SearchOptions::work_stop, -1 without one). Its work goes on this thread's count, also where
-// the model is not of its form (the scan, at most a few times the model's entries).
+// MILP_SCHED_PRED (T-0730, off; presolve/schedule_pred.hpp): p, built from `model` with the same columns, with the rows
+// that its sets of jobs give it; empty when there are none. Once per solve, for the problem that the first presolve
+// reads: restarts, the symmetry-breaking rows and sub-MIPs work on what came of that one. work_stop:
+// SearchOptions::work_stop, -1 without one. Its work goes on this thread's count, also where nothing is found.
+// The rows have integer columns only, with the model's numbers: they hold beside MILP_COL_UNIT, which scales continuous
+// columns, and MILP_FIXED_SIDE_EXACT's fold, which keeps a fixed column at its value.
+std::optional<MipProblem> with_sched_pred(const Model& model, const MipProblem& p, const SolverParams& params,
+                                          const ObjectiveShift& shift, long long work_stop, const Timer& timer,
+                                          const Logger& log, SchedPredResult* found) {
+  const int mode = sched_pred_mode();
+  auto skip = [&](const char* why) {
+    log.log(1, "Schedule rows (MILP_SCHED_PRED=%d): not tried: %s\n", mode, why);
+    return std::nullopt;
+  };
+  if (!params.presolve) return skip("no presolve");
+  if (shift.active()) return skip("shifted columns");  // the model's numbers are not p's
+  const long long work0 = work::now();
+  const double time0 = timer.elapsed();
+  SchedPredOptions opt;
+  opt.mode = mode;
+  opt.broken = sched_pred_break();
+  opt.stop = [&](long long work) {
+    return interrupted_or_expired() || timer.elapsed() >= params.time_limit || (work_stop >= 0 && work0 + work >= work_stop);
+  };
+  *found = find_schedule_rows(model, opt);
+  const SchedPredResult& r = *found;
+  std::optional<MipProblem> q;
+  if (!r.rows.empty()) q.emplace(with_schedule_rows(p, r.rows));
+  work::add(r.work + (q ? q->A.nnz() : 0));
+  count_sched_pred(r);
+  std::string skipped;
+  for (int k = 0; k < kSchedPredSkips; ++k) {
+    if (r.skipped[k] > 0) {
+      skipped += (skipped.empty() ? "; left alone: " : ", ") + std::to_string(r.skipped[k]) + " " +
+                 sched_pred_skip_name(static_cast<SchedPredSkip>(k));
+    }
+  }
+  int jobs = 0;
+  for (const SchedPredComponent& c : r.components) jobs += c.jobs();
+  log.log(1, "Schedule rows (MILP_SCHED_PRED=%d): %zu rows, %lld nonzeros for %zu of %d sets of jobs (%d jobs)%s%s; %d "
+          "disjunctions, %d equations, %d repeated; scan work %lld, %.1f us\n", mode, r.rows.size(), r.nnz,
+          r.components.size(), r.found, jobs, skipped.c_str(), r.stopped ? "; stopped by a limit" : "", r.disjunctions,
+          r.equations, r.duplicates, r.work, 1e6 * (timer.elapsed() - time0));
+  if (const char* v = std::getenv("MILP_DEBUG_SCHED_PRED"); v && std::atoi(v) > 0) print_schedule_rows(stderr, model, r);
+  return q;
+}
+
+// MILP_PACK_REPAIR (T-0731; on by default): the constructor of heuristics/pack_repair.hpp on the model as read, within
+// the limits of the solve (work_stop: SearchOptions::work_stop, -1 without one). Its work goes on this thread's count,
+// also where the model is not of its form (the scan, at most a few times the model's entries).
 PackRepairReport run_pack_repair(const MipProblem& p, const SolverParams& params, long long work_stop,
                                  const Timer& timer, const Logger& log) {
   const long long work0 = work::now();
@@ -1298,8 +1802,154 @@ PackRepairReport run_pack_repair(const MipProblem& p, const SolverParams& params
   return r;
 }
 
+// MILP_PAIRED_PATTERNS (T-0739, off): the constructor of heuristics/paired_patterns.hpp on the model as read, within the
+// limits of the solve (work_stop: SearchOptions::work_stop, -1 without one). The scan's and the pattern search's work go
+// on this thread's count here, also where the model is not of its form; the master's search counts its own.
+PairedPatternsReport run_paired_patterns(const MipProblem& p, const SolverParams& params, long long work_stop,
+                                         const Timer& timer, const Logger& log) {
+  const long long work0 = work::now();
+  PairedPatternsReport r;
+  PairedPatternsLimits lim;
+  lim.stop = [&](long long work) {
+    return interrupted() || timer.elapsed() >= params.time_limit || (work_stop >= 0 && work0 + work >= work_stop);
+  };
+  lim.work_left = work_stop >= 0 ? std::max(0LL, work_stop - work0) : -1;
+  if (lim.stop(0) || params.mem_limit_mb < 64) {
+    log.log(2, "Paired patterns: not run (a limit of the solve)\n");
+    return r;
+  }
+  r = paired_patterns(p, paired_patterns_mode(), params, lim, timer, log);
+  work::add(r.scan_work + r.work);
+  count_paired_patterns(r);
+  if (!r.recognised) {
+    log.log(2, "Paired patterns: not repeated blocks under common ceilings (%s); scan work %lld, %.3g ms\n", r.reason,
+            r.scan_work, 1e3 * r.scan_seconds);
+    return r;
+  }
+  log.log(1, "Paired patterns: %d commodities with ceiling %d over %d blocks of %d rows (%d filled by the target)%s; "
+             "scan work %lld, %.3g ms\n",
+          r.commodities, r.ceiling, r.blocks, r.block_rows, r.tight_rows, r.deficit ? ", a deficit: not searched" : "",
+          r.scan_work, 1e3 * r.scan_seconds);
+  if (r.deficit) return r;
+  std::string sizes;
+  for (size_t k = 1; k < r.by_size.size(); ++k) sizes += (k > 1 ? "/" : "") + std::to_string(r.by_size[k]);
+  log.log(1, "Paired patterns: %d patterns (%s by size) in %lld trials; master %d x %d, %lld nonzeros: %s, %lld nodes, "
+             "work %lld, %.3g s; %s%s; work %lld, %.3g s\n",
+          r.patterns, sizes.c_str(), r.trials, r.master_rows, r.master_cols, r.master_nnz,
+          r.solved ? r.master_status : "not searched", r.master_nodes, r.master_work, r.master_seconds,
+          r.x.empty() ? "no point, " : "a point of ",
+          r.x.empty() ? r.reason : std::to_string(static_cast<long long>(r.objective)).c_str(), r.work + r.master_work,
+          r.seconds);
+  return r;
+}
+
+// MILP_PEAK_LOAD (T-0738, off): the bound and the point of solver/peak_load.hpp on the model as read, within the limits of
+// the solve, as run_pack_repair. point: whether a point is wanted (not beside a user's start). The bound goes into p's
+// height column here if it is above the one there, *given_lb.
+PeakLoadReport run_peak_load(MipProblem& p, const SolverParams& params, bool point, long long work_stop,
+                             const Timer& timer, const Logger& log, double* given_lb) {
+  PeakLoadReport r;
+  PeakLoadLimits lim;
+  lim.time_limit = std::max(0.0, params.time_limit - timer.elapsed());
+  lim.stop = [&](long long work) {
+    return interrupted() || timer.elapsed() >= params.time_limit || (work_stop >= 0 && work::now() + work >= work_stop);
+  };
+  constexpr long long kTablesMb = 16;  // the rows of the placements, and the LP relaxation
+  if (lim.stop(0) || params.mem_limit_mb < 8 * kTablesMb) {
+    log.log(2, "Peak load: not run (a limit of the solve)\n");
+    return r;
+  }
+  r = peak_load(p, peak_load_mode(), point, params.seed, work_stop, lim);
+  work::add(r.scan_work + r.work);
+  if (r.recognised) *given_lb = p.col_lb[r.height];
+  const bool raised = r.bound > 0 && static_cast<double>(r.bound) > p.col_lb[r.height];
+  if (raised) p.col_lb[r.height] = static_cast<double>(r.bound);
+  count_peak_load(r, raised);
+  if (!r.recognised) {
+    log.log(2, "Peak load: not a peak-load model (%s); scan work %lld, %.3g ms\n", r.reason, r.scan_work,
+            1e3 * r.scan_seconds);
+    return r;
+  }
+  log.log(1, "Peak load: %d jobs of total demand %lld on %d resource rows, %d placements; scan work %lld, %.3g ms\n",
+          r.jobs, r.total_demand, r.rows, r.placements, r.scan_work, 1e3 * r.scan_seconds);
+  if (r.lp_ok) {
+    log.log(1, "Peak load: LP relaxation %.10g, %lld iterations, work %lld, %.3g ms\n", r.lp_value, r.lp_iterations,
+            r.lp_work, 1e3 * r.lp_seconds);
+  } else if (r.tried_bound || r.tried_point) {
+    log.log(1, "Peak load: no LP relaxation (%lld iterations, work %lld, %.3g ms)\n", r.lp_iterations, r.lp_work,
+            1e3 * r.lp_seconds);
+  }
+  if (r.tried_bound) {
+    const PeakLoadProof& q = r.proof;
+    const std::string rest = q.reason ? std::string("; ended by ") + q.reason : q.capped ? "; divisors left out" : "";
+    if (q.divisor > 0) {
+      log.log(1, "Peak load: the peak is at least %lld: at a peak of %lld with divisor %d the jobs need %lld of %lld x %lld "
+                 "= %lld (weights %d); %lld steps, %.3g ms%s\n",
+              q.bound, q.capacity, q.divisor, q.sides.need, q.sides.weight, q.sides.most, q.sides.weight * q.sides.most,
+              q.prices, q.steps, 1e3 * r.proof_seconds, rest.c_str());
+    } else {
+      log.log(1, "Peak load: the peak is at least %lld, the largest demand; %lld steps, %.3g ms%s\n", q.bound, q.steps,
+              1e3 * r.proof_seconds, rest.c_str());
+    }
+  }
+  if (r.tried_point) {
+    const PeakLoadPlacement& q = r.placed;
+    log.log(1, "Peak load: %s%s; %lld attempts under %d height(s), the last %lld; %lld rows looked at, %.3g ms\n",
+            r.x.empty() ? "no point, " : "a point of ",
+            r.x.empty() ? q.reason : std::to_string(static_cast<long long>(r.objective)).c_str(), q.attempts, q.heights,
+            q.height, q.visits, 1e3 * r.place_seconds);
+  }
+  if (r.contradiction) log.log(0, "WARNING: Peak load: the point lies below the proven bound; neither is used\n");
+  return r;
+}
+
+// MILP_BALANCE_SPLIT (T-0745, off): the proof and the point of solver/balance_split.hpp on the model as read, within the
+// limits of the solve, as run_peak_load. point: whether a point is wanted (not beside a user's start or another point).
+// The proven indicators' lower bounds go to 1 in p here; the caller sets them back after the searches.
+BalanceSplitReport run_balance_split(MipProblem& p, const SolverParams& params, bool point, long long work_stop,
+                                     const Timer& timer, const Logger& log) {
+  BalanceSplitReport r;
+  BalanceSplitLimits lim;
+  lim.stop = [&](long long work) {
+    return interrupted() || timer.elapsed() >= params.time_limit || (work_stop >= 0 && work::now() + work >= work_stop);
+  };
+  constexpr long long kTablesMb = 16;
+  if (lim.stop(0) || params.mem_limit_mb < 8 * kTablesMb) {
+    log.log(2, "Balance split: not run (a limit of the solve)\n");
+    return r;
+  }
+  r = balance_split(p, balance_split_mode(), point, static_cast<std::uint64_t>(params.seed), lim);
+  work::add(r.scan_work + r.work);
+  count_balance_split(r);
+  if (!r.recognised) {
+    log.log(2, "Balance split: not items in bins under category quotas (%s); scan work %lld, %.3g ms\n", r.reason,
+            r.scan_work, 1e3 * r.scan_seconds);
+    return r;
+  }
+  log.log(1, "Balance split: %d items in %d bins, %d categories with an indicator and %d without; scan work %lld, "
+             "%.3g ms\n",
+          r.items, r.bins, r.paid, r.others, r.scan_work, 1e3 * r.scan_seconds);
+  log.log(1, "Balance split: %d indicators proven 1 (%d by the sizes of their categories, %d by a count's bounds), %d "
+             "of them already 1, %d fixed\n",
+          r.by_size + r.by_bounds, r.by_size, r.by_bounds, r.already, r.fixed);
+  if (!r.zeroed_cols.empty()) {
+    log.log(0, "WARNING: Balance split: %zu indicators fixed to 0 (MILP_DEBUG_BALANCE_SPLIT=1, a broken proof)\n",
+            r.zeroed_cols.size());
+  }
+  if (r.tried_point) {
+    const BalanceSplitPlacement& q = r.placed;
+    log.log(1, "Balance split: %s%s; %lld splits, %d shuffles, %lld iterations, %lld moves; work %lld, %.3g ms\n",
+            r.x.empty() ? "no point, " : "a point of ",
+            r.x.empty() ? q.reason : std::to_string(static_cast<long long>(r.objective)).c_str(), q.splits, q.shuffles,
+            q.iterations, q.moves, r.work, 1e3 * r.seconds);
+  }
+  if (r.invalid) log.log(0, "WARNING: Balance split: its point does not hold the model; not used\n");
+  return r;
+}
+
 // MILP_SOFT_GRID (T-0734): the model's certificate for this solve, null with the switch off or a model without one (the
-// reason is logged). The scan's entries count as work.
+// reason is logged at verbosity 2: nearly every model, now that the switch is on by default). The scan's entries count as
+// work.
 std::shared_ptr<SoftGridUse> soft_grid_start(const Model& model, const SolverParams& params, const Logger& log) {
   const int mode = soft_grid_mode();
   if (mode == 0) return nullptr;
@@ -1311,7 +1961,8 @@ std::shared_ptr<SoftGridUse> soft_grid_start(const Model& model, const SolverPar
   const double us = 1e6 * timer.elapsed();
   soft_grid_count({.models = 1, .certified = cert ? 1 : 0});
   if (!cert) {
-    log.log(1, "Soft grid (MILP_SOFT_GRID=%d): no certificate: %s; %lld columns, rows and entries looked at in %.1f us\n",
+    log.log(recogniser_level("MILP_SOFT_GRID", false),
+            "Soft grid (MILP_SOFT_GRID=%d): no certificate: %s; %lld columns, rows and entries looked at in %.1f us\n",
             mode, reason, scanned, us);
     return nullptr;
   }
@@ -1363,7 +2014,8 @@ void soft_grid_report(const SoftGridUse& use, const Logger& log) {
 
 // The columns of m that MILP_COL_UNIT leaves alone (1): those of a quadratic term, a semi-continuous column, an SOS set or
 // an indicator constraint. m's reformulation writes them into rows and columns of its own, with values in these units
-// (MILP_COL_UNIT=2 scales m before its reformulation instead, see solve_logical; a product's columns stay out there too).
+// (from MILP_COL_UNIT=2 on, m is scaled before its reformulation instead, see solve_logical; a product's columns stay out
+// there too).
 std::vector<char> unit_bound_columns(const Model& m) {
   std::vector<char> keep(static_cast<size_t>(m.num_cols()), 0);
   for (Index j = 0; j < m.num_cols(); ++j) keep[j] = is_semi_type(m.col_type[j]);
@@ -1380,7 +2032,7 @@ std::vector<char> unit_bound_columns(const Model& m) {
 
 std::vector<double> with_exact_zeros(const Model& model, const std::vector<double>& x);
 
-// MILP_COL_UNIT=2: the LP optimum of p with its integer columns at the rounded values of x; empty if there is none. The
+// MILP_COL_UNIT >= 2: the LP optimum of p with its integer columns at the rounded values of x; empty if there is none. The
 // search takes a point that uses the row tolerance up, or an integer 2e-8 off where a big-M of 50 makes it a row's 1e-6.
 // Such a point misses its rows once a column goes to its bound, and this one has room for that.
 std::vector<double> fixed_integers_point(MipProblem p, const std::vector<double>& x, const SolverParams& params,
@@ -1397,13 +2049,13 @@ std::vector<double> fixed_integers_point(MipProblem p, const std::vector<double>
   return r.has_solution ? std::move(r.x) : std::vector<double>{};
 }
 
-// MILP_COL_UNIT=2: may a repaired point, worse by this much than the one that the search ended with, take its place? What
+// MILP_COL_UNIT >= 2: may a repaired point, worse by this much than the one that the search ended with, take its place? What
 // the tolerance was worth is 1e-6 times the rows' duals; farther from the bound OPTIMAL would not hold.
 bool repair_holds(double worse, double objective, Status status) {
   return worse <= 1e-6 * std::max(1.0, std::abs(objective)) || (is_finite(worse) && status != Status::Optimal);
 }
 
-// MILP_COL_UNIT=2: r, the answer of the solve again without the scaling, claims no better bound than the scaled search
+// MILP_COL_UNIT >= 2: r, the answer of the solve again without the scaling, claims no better bound than the scaled search
 // proved (both as in a SolveResult: the user's sense, with the offset). That solve is the one whose verdicts are unreliable:
 // it calls the start optimal, the repaired point that was refused for being worse than this bound. Example (T-0783, a
 // schedule with near ties): the scaled search proves 4.20e-4, the start has 5.49e-4 and came back as the bound, the optimum
@@ -1416,19 +2068,90 @@ void keep_scaled_bound(SolveResult& r, double scaled_bound, bool maximize, const
   r.bound = scaled_bound;
 }
 
+// MILP_GROUP_LNS (T-0748, off): the scan of heuristics/group_lns.hpp on the model as read. Its work goes on this
+// thread's count, also where the model is not of its form.
+GroupLnsPlan run_group_lns_scan(const MipProblem& p, const SolverParams& params, long long work_stop, const Timer& timer,
+                                const Logger& log) {
+  // The tables, at most about 40 bytes per row and column and an entry's four numbers per choice.
+  const long long tables_mb = (64LL * (static_cast<long long>(p.num_rows()) + p.num_cols()) >> 20) + 1;
+  if (interrupted() || timer.elapsed() >= params.time_limit || (work_stop >= 0 && work::now() >= work_stop) ||
+      params.mem_limit_mb < 8 * tables_mb) {
+    log.log(2, "Group LNS: not run (a limit of the solve)\n");
+    return {};
+  }
+  GroupLnsLimits lim;
+  lim.immediate = group_lns_mode() == 2;
+  GroupLnsReport r = group_lns_scan(p, lim);
+  work::add(r.scan_work);
+  count_group_lns_scan(r);
+  if (!r.recognised) {
+    log.log(2, "Group LNS: not a staged assignment with group penalties (%s); scan work %lld, %.3g ms\n", r.reason,
+            r.scan_work, 1e3 * r.scan_seconds);
+    return {};
+  }
+  log.log(1, "Group LNS: %d stages, %d open first choices of %d items in %d groups at %d places, at least %d of them; "
+             "scan work %lld, %.3g ms\n",
+          r.stages, r.live, r.items, r.groups, r.cliques, r.demand, r.scan_work, 1e3 * r.scan_seconds);
+  if (r.reason) {
+    log.log(1, "Group LNS: no restriction: %s\n", r.reason);
+  } else {
+    log.log(1, "Group LNS: one group a place, by its %d cheapest: %zu choices of %d items kept, %zu to close\n", r.quota,
+            r.plan.keep.size(), r.covered, r.plan.close.size());
+  }
+  return std::move(r.plan);
+}
+
+// MILP_STAGE_BEAM (T-0733, off): the constructor of heuristics/stage_beam.hpp on the model as read, within the limits of
+// the solve (work_stop: SearchOptions::work_stop, -1 without one). Its work goes on this thread's count, also where the
+// model is not of its form (the scan, at most a few times the model's entries).
+StageBeamReport run_stage_beam(const MipProblem& p, const SolverParams& params, long long work_stop, const Timer& timer,
+                               const Logger& log) {
+  const long long work0 = work::now();
+  StageBeamReport r;
+  StageBeamLimits lim;
+  lim.stop = [&](long long work) {
+    return interrupted() || timer.elapsed() >= params.time_limit || (work_stop >= 0 && work0 + work >= work_stop);
+  };
+  // The tables: a few numbers per row and column, the states of the beam, a point; 4 MB covers the largest model taken.
+  constexpr long long kTablesMb = 4;
+  if (lim.stop(0) || params.mem_limit_mb < 8 * kTablesMb) {
+    log.log(2, "Stage beam: not run (a limit of the solve)\n");
+    return r;
+  }
+  r = stage_beam(p, lim);
+  work::add(r.scan_work + r.work);
+  count_stage_beam(r);
+  if (!r.recognised) {
+    log.log(2, "Stage beam: not a transition model (%s); scan work %lld, %.3g ms\n", r.reason, r.scan_work,
+            1e3 * r.scan_seconds);
+    return r;
+  }
+  log.log(1, "Stage beam: %d states of %d binaries, %d actions (at most %d a stage), %d side rows; scan work %lld, %.3g ms\n",
+          r.layers, r.components, r.actions, r.max_actions, r.side_rows, r.scan_work, 1e3 * r.scan_seconds);
+  log.log(1, "Stage beam: %lld states expanded, %lld actions allowed, %lld different next states, %lld left out in %d "
+             "layers, depth %d of %d; %lld pairs looked at%s; %lld sequences, %lld checked, %lld missed a side row: %s%s; "
+             "work %lld, %.3g ms\n",
+          r.expanded, r.legal, r.unique, r.dropped, r.narrowed, r.depth, r.layers - 1, r.tests,
+          r.exhausted ? " (at the limit)" : "", r.finals, r.tried, r.misses, r.x.empty() ? "no point, " : "a point of ",
+          r.x.empty() ? r.reason : std::to_string(static_cast<long long>(r.objective)).c_str(), r.work, 1e3 * r.seconds);
+  return r;
+}
+
 // Solves a plain MILP; `implications` (logical constraints without a big-M form) go into the
 // searched problem, and presolve is skipped when there are any. source: the model that `model` reformulates (its first
 // columns are the source's), or null. allow_shift = false: without MILP_OBJ_SHIFT; allow_units: the same for MILP_COL_UNIT;
 // allow_fold: without the fold of MILP_FIXED_SIDE_EXACT (presolve's part of the switch stays). source_units: the units
-// that the source's columns were brought to before the reformulation (MILP_COL_UNIT=2), or null. The start and the result
+// that the source's columns were brought to before the reformulation (MILP_COL_UNIT >= 2), or null. The start and the result
 // are in them; the points of the incumbent callback and the debug point are the user's. grid: MILP_SOFT_GRID's certificate
 // of the model, or null. own_solve: the caller's model itself, for the first time (not a relaxation, a stage or a re-solve).
+// own_model: the caller's model itself, also when solved again (MILP_SCHED_PRED: not a relaxation or a stage).
 SolveResult solve_plain(const Model& model, const std::vector<Implication>& implications, const SolverParams& params_in,
                         const std::vector<double>& start, const Timer& timer, const Logger& log,
                         IncumbentReporter* reporter, IncumbentTracer* tracer, bool allow_duals,
                         const Model* source = nullptr, bool allow_shift = true, bool allow_units = true,
                         bool allow_fold = true, const ColumnUnits* source_units = nullptr,
-                        const std::shared_ptr<SoftGridUse>& grid = nullptr, bool own_solve = false) {
+                        const std::shared_ptr<SoftGridUse>& grid = nullptr, bool own_solve = false,
+                        bool own_model = false) {
   const long long work_start = work::now();
   // Deterministic mode: the memory limit on the counted heap from here on (SearchOptions::heap_base, T-0063).
   static const bool mem_count = [] {
@@ -1472,6 +2195,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
                                column_units_mode());
   }
   const double sense = model.sense == ObjSense::Maximize ? -1.0 : 1.0;
+  const bool own_rows = !shift.active() && !fold.active() && !units.active() && !source_units && rows_unchanged(model, p);
   MipResult mr;
   SearchOptions opts;
   opts.allow_restart = true;
@@ -1479,6 +2203,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
   opts.allow_est_restart = true;
   opts.heap_base = heap_base;
   opts.fold_fixed = allow_fold;
+  opts.as_given = own_solve && !shift.active() && !fold.active() && !units.active();
   // SolverParams::work_limit (deterministic mode): the searches stop at this thread's work count (the searches run on
   // it in deterministic mode; restarts copy the options, sub-MIPs do not).
   if (params.deterministic && params.work_limit >= 0.0) {
@@ -1492,7 +2217,83 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     opts.candidate = std::move(pack.x);
     opts.candidate_objective = pack.objective;
   }
-  if (params.presolve && presolve_tool(model, p, shift, units, log, &r)) return r;
+  // MILP_PAIRED_PATTERNS (T-0739): likewise, once per solve, without a user start or a point of the above.
+  if (own_solve && start.empty() && opts.candidate.empty() && !shift.active() && !fold.active() && !units.active() &&
+      paired_patterns_mode() > 0) {
+    PairedPatternsReport pat = run_paired_patterns(p, params, opts.work_stop, timer, log);
+    if (!pat.x.empty()) {
+      opts.candidate = std::move(pat.x);
+      opts.candidate_objective = pat.objective;
+      opts.candidate_origin = &kPairedPatternsOrigin;
+    }
+  }
+  // MILP_STAGE_BEAM (T-0733): likewise, once per solve, without a user start or a point of the above. A transition
+  // model has nothing to shift or to scale.
+  if (own_solve && start.empty() && opts.candidate.empty() && !shift.active() && !fold.active() && !units.active() &&
+      stage_beam_mode() > 0) {
+    StageBeamReport beam = run_stage_beam(p, params, opts.work_stop, timer, log);
+    if (!beam.x.empty()) {
+      opts.candidate = std::move(beam.x);
+      opts.candidate_objective = beam.objective;
+      opts.candidate_origin = &kStageBeamOrigin;
+    }
+  }
+  // MILP_PEAK_LOAD: in the same place, with a user start for its bound alone. The bound stands in p's height column until
+  // the searches are done: it holds at every point of the model, as one the user might have given.
+  Index peak_column = -1;
+  double peak_bound = -kInf, peak_column_lb = 0.0;
+  if (own_solve && !shift.active() && !fold.active() && !units.active() && peak_load_mode() > 0) {
+    PeakLoadReport peak = run_peak_load(p, params, start.empty(), opts.work_stop, timer, log, &peak_column_lb);
+    if (peak.bound > 0) {
+      peak_column = peak.height;
+      peak_bound = static_cast<double>(peak.bound);
+    }
+    if (!peak.x.empty()) {
+      opts.candidate = std::move(peak.x);
+      opts.candidate_objective = peak.objective;
+      opts.candidate_origin = &kPeakLoadOrigin;
+    }
+  }
+  // MILP_BALANCE_SPLIT: likewise, with a user start or a point of the above for its proof alone. The proven indicators
+  // stay at 1 in p until the searches are done: that holds at every point of the model, as a bound the user might give.
+  std::vector<Index> balance_fixed, balance_zeroed;
+  double balance_bound = -kInf;
+  if (own_solve && !shift.active() && !fold.active() && !units.active() && balance_split_mode() > 0) {
+    BalanceSplitReport bal =
+        run_balance_split(p, params, start.empty() && opts.candidate.empty(), opts.work_stop, timer, log);
+    balance_fixed = std::move(bal.fixed_cols);
+    balance_zeroed = std::move(bal.zeroed_cols);
+    if (!balance_fixed.empty()) {
+      // Every cost is 0 but the indicators' 1, and they are at least their lower bounds.
+      balance_bound = 0.0;
+      for (Index j = 0; j < p.num_cols(); ++j) balance_bound += p.cost[j] * p.col_lb[j];
+    }
+    if (!bal.x.empty()) {
+      opts.candidate = std::move(bal.x);
+      opts.candidate_objective = bal.objective;
+      opts.candidate_origin = &kBalanceSplitOrigin;
+    }
+  }
+  // MILP_GROUP_LNS (T-0748): once per solve, without a user start; a point of the above does not matter to it. Before the
+  // presolve tool, as MILP_PACK_REPAIR.
+  if (own_solve && start.empty() && !shift.active() && !fold.active() && !units.active() && group_lns_mode() > 0) {
+    opts.group_lns = run_group_lns_scan(p, params, opts.work_stop, timer, log);
+  }
+  // MILP_SCHED_PRED: what the presolved solve works on in the place of p, where the rows were added. p stays the model
+  // for everything else: the start, the solves without presolve, the final checks and the duals. The presolve tool gets
+  // the rows too: its counts and its dump (MILP_PRESOLVE_DUMP) are of the problem that a search would get.
+  SchedPredResult sched;
+  std::optional<MipProblem> stronger;
+  if (own_model && sched_pred_mode() > 0) {
+    stronger = with_sched_pred(model, p, params, shift, opts.work_stop, timer, log, &sched);
+  }
+  // MILP_PARITY_FIX reads the model's own rows, to the bit (own_rows): not those of the stronger problem. Nor does
+  // MILP_COPY_DIFF_LAST (SearchOptions::as_given): the stronger problem is a reformulation, its rows are not the file's.
+  if (stronger) opts.as_given = false;
+  if (params.presolve &&
+      presolve_tool(model, stronger ? *stronger : p, shift, units, opts.as_given, own_rows && !stronger, log, &r)) {
+    return r;
+  }
   if (reporter) {
     opts.on_incumbent = [reporter, &shift, &units, source, source_units](const std::vector<double>& x, double bound) {
       if (!shift.active() && !units.active() && !source_units) return reporter->report(x, bound);
@@ -1526,10 +2327,28 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
       std::fclose(fp);
     }
     if (static_cast<Index>(opts.debug_point.size()) != p.num_cols()) opts.debug_point.clear();
+    // MILP_SCHED_PRED: a point of the model that one of its rows cuts off (every row is valid, so there is none).
+    for (const SchedPredRow& row : sched.rows) {
+      if (opts.debug_point.empty()) break;
+      if (const long long s = schedule_row_slack(row, opts.debug_point); s < 0) {
+        log.log(0, "DEBUG-SOL: a schedule row of job %s (t = %lld) cuts off the point by %lld\n",
+                model.col_names[static_cast<size_t>(row.start)].c_str(), row.side, -s);
+      }
+    }
     if (!opts.debug_point.empty()) {
       if (source_units) source_units->to_scaled(opts.debug_point);
       shift.to_shifted(opts.debug_point);
       units.to_scaled(opts.debug_point, p);
+      if (peak_column >= 0 && opts.debug_point[peak_column] < peak_bound - 1e-6) {
+        log.log(0, "DEBUG-SOL: the debug point is cut off by the peak-load bound %.10g (its peak %.10g)\n", peak_bound,
+                opts.debug_point[peak_column]);
+      }
+      for (const Index j : balance_fixed) {
+        if (opts.debug_point[j] < 1.0 - 1e-6) {
+          log.log(0, "DEBUG-SOL: the debug point has %.10g at the indicator %s that balance split fixed to 1\n",
+                  opts.debug_point[j], model.col_names[static_cast<size_t>(j)].c_str());
+        }
+      }
     }
   }
   // User start: made feasible here (original columns), then followed through presolve as the first incumbent.
@@ -1540,7 +2359,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
       shift.to_shifted(given);
       units.to_scaled(given, p);
     }
-    StartOutcome so = prepare_start(p, given, params, timer);
+    StartOutcome so = prepare_start(p, given, params, timer, t_answer_exact);
     log.log(1, "%s\n", so.message.c_str());
     start_x = std::move(so.x);
     opts.start = start_x;
@@ -1559,13 +2378,27 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     plain.heap_base = opts.heap_base;
     plain.soft_grid = opts.soft_grid;  // the same problem, in the model's columns
     plain.fold_fixed = opts.fold_fixed;
+    plain.answer_exact = t_answer_exact && implications.empty();
     if (!params.presolve) {  // else the presolved search had it
       plain.candidate = opts.candidate;
       plain.candidate_objective = opts.candidate_objective;
+      plain.candidate_origin = opts.candidate_origin;
+      plain.group_lns = opts.group_lns;
     }
     return plain;
   };
-  if (!params.presolve || !solve_presolved(p, params, log, timer, &mr, opts, loan)) {
+  // With the schedule rows p is not read before the presolved solve has ended, so its matrix can go for that time; the
+  // stronger problem keeps its own (the model's would lack the rows).
+  auto run_presolved = [&] {
+    if (!stronger) return solve_presolved(p, params, log, timer, &mr, opts, loan, own_rows);
+    loan.drop();
+    const bool done = solve_presolved(*stronger, params, log, timer, &mr, opts);
+    loan.give_back();
+    stronger.reset();
+    if (mr.presolve.ran) mr.presolve.rows_before = p.num_rows(), mr.presolve.nnz_before = p.A.nnz();
+    return done;
+  };
+  if (!params.presolve || !run_presolved()) {
     // A failed presolved solve may still leave a valid bound (postsolve failure).
     const double presolved_bound = params.presolve && is_finite(mr.bound) ? mr.bound : -kInf;
     const PresolveSummary presolved = mr.presolve;  // a presolve that gave up still ran
@@ -1574,8 +2407,27 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     if (!(mr.has_solution && presolved_bound > mr.objective)) raise_bound(mr, presolved_bound);
   } else if (mr.status == Status::NumericalError) {
     mr = resolve_numeric(p, params, log, timer, plain_options(), std::move(mr));
+  } else if ((mr.status == Status::Unbounded || mr.status == Status::InfeasibleOrUnbounded) &&
+             unbounded_original_enabled()) {
+    mr = judge_unbounded(p, params, log, timer, plain_options(), std::move(mr));
   } else if (mr.polish_refused > 0.0) {
     mr = resolve_polish_refusal(p, params, log, timer, plain_options(), std::move(mr));
+  }
+  if (peak_column >= 0) {
+    // The proof holds whatever ended the searches, also before they had a bound of their own. A point within the
+    // tolerances may lie below it.
+    if (mr.status != Status::Infeasible && mr.status != Status::Unbounded && mr.status != Status::InfeasibleOrUnbounded) {
+      raise_bound(mr, mr.has_solution ? std::min(peak_bound, mr.objective) : peak_bound);
+    }
+    p.col_lb[peak_column] = peak_column_lb;  // the duals are the model's
+  }
+  if (!balance_fixed.empty() || !balance_zeroed.empty()) {
+    if (balance_bound > -kInf && mr.status != Status::Infeasible && mr.status != Status::Unbounded &&
+        mr.status != Status::InfeasibleOrUnbounded) {
+      raise_bound(mr, mr.has_solution ? std::min(balance_bound, mr.objective) : balance_bound);
+    }
+    for (const Index j : balance_fixed) p.col_lb[j] = 0.0;  // the duals are the model's
+    for (const Index j : balance_zeroed) p.col_ub[j] = 1.0;
   }
   if (!start_x.empty()) {
     // The start is feasible; the search may have lost it (presolve reductions can cut it off, and its
@@ -1653,7 +2505,8 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
                 viol, scaled_viol);
         count_column_unit_again();
         SolveResult s = solve_plain(model, implications, remaining(), known.empty() ? start : known, timer, log, reporter,
-                                    tracer, allow_duals, source, allow_shift, false, allow_fold, source_units, grid);
+                                    tracer, allow_duals, source, allow_shift, false, allow_fold, source_units, grid, false,
+                                    own_model);
         if (column_units_mode() >= 2) keep_scaled_bound(s, sense * mr.bound, model.sense == ObjSense::Maximize, log);
         return s;
       }
@@ -1690,7 +2543,8 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
                 "them (MILP_FIXED_SIDE_EXACT)\n");
       }
       SolveResult s = solve_plain(model, implications, remaining(), start, timer, log, reporter, tracer, allow_duals,
-                                  source, allow_shift, allow_units, false, source_units, grid);
+                                  source, allow_shift, allow_units, false, source_units, grid, false,
+                                  own_model);
       bool taken = misses && s.status == Status::Infeasible;
       if (s.has_solution) {
         std::vector<double> x = s.x;
@@ -1732,7 +2586,8 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
         log.log(1, "Objective shift: the point violates the model by %.3g (%.3g shifted); solved again without it\n",
                 viol, shifted_viol);
         return solve_plain(model, implications, remaining(), start, timer, log, reporter, tracer, allow_duals, source,
-                           false, allow_units, true, source_units, grid);
+                           false, allow_units, true, source_units, grid, false,
+                           own_model);
       }
       // Rounded, the point may be better than the optimum the search proved (by up to half an ulp of its largest
       // term); the Bound does not exclude it.
@@ -1740,6 +2595,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
       mr.bound = std::min(mr.bound, sense * z);
     }
   }
+  if (!source && band_ray_enabled()) judge_band_ray(p, params, log, timer, mr);
   r.status = mr.status;
   r.has_solution = mr.has_solution;
   if (mr.has_solution) {
@@ -1805,8 +2661,11 @@ void snap_logical(const Model& model, std::vector<double>& x) {
   if (y != x && model.violation(y).max() <= std::max(1e-9, model.violation(x).max())) x = std::move(y);
 }
 
-// squares false: never by solve_square_milp, which solves its own continuous relaxation here (T-0742).
 SolveResult solve_quadratic(const Model& model, const SolverParams& params, const std::vector<double>& start,
+                            const Timer& timer, const Logger& log, IncumbentTracer* tracer);
+// solve_quadratic after its question for a direction of descent (MILP_QUAD_DESCENT). squares false: never by
+// solve_square_milp, which solves its own continuous relaxation here (T-0742).
+SolveResult quadratic_route(const Model& model, const SolverParams& params, const std::vector<double>& start,
                             const Timer& timer, const Logger& log, IncumbentTracer* tracer, bool squares = true);
 
 // Convex quadratic rows (and with them, or with MILP_MIQP_OA=1, a convex quadratic objective as the epigraph row
@@ -1884,8 +2743,32 @@ bool detect_cone(QuadRow& q, const std::vector<double>& lb, const std::vector<do
   q.cone_b = std::move(b);
   q.cone_h = std::move(h);
   q.cone_h0 = h0;
+  // H is a difference of completed squares. Its rounding (1e-4 where they are 1e12) taken for gamma keeps every point 1e-2
+  // away from the apex: cone_slack is how much of gamma may be that rounding. MILP_CONIC_INFEAS's proof pays for it, and
+  // after a refused claim the method runs once with gamma lowered by it (lower_cone_constants); gamma itself is the row's.
+  double squares = h0 * h0, rounding = 0.0;
+  for (const double s : q.cone_b) squares += s * s;
+  if (squares > 0.0) {
+    rounding = 2.0 * static_cast<double>(q.cone_b.size() + 3) * std::numeric_limits<double>::epsilon() * (std::abs(side) + squares);
+  }
   q.cone_gamma = std::max(0.0, -H);
+  q.cone_slack = std::max(0.0, q.cone_gamma + H + rounding);
   return true;
+}
+
+// MILP_CONIC_INFEAS, after a refused claim: every cone's constant lowered by the rounding it may hold (detect_cone), which
+// stops being slack. The cones then hold every point of their rows, and the method's point may miss a row by that rounding
+// (the default's cones keep such points out: on them the method's claim was refused). False when no cone changes.
+bool lower_cone_constants(MipProblem& p) {
+  bool any = false;
+  for (QuadRow& q : p.quad_rows) {
+    if (!q.cone || !(q.cone_gamma > 0.0) || !(q.cone_slack > 0.0)) continue;
+    const double g = std::max(0.0, q.cone_gamma - q.cone_slack);
+    q.cone_slack = std::max(0.0, q.cone_slack - q.cone_gamma);
+    q.cone_gamma = g;
+    any = true;
+  }
+  return any;
 }
 
 // Products of binaries linearized exactly: a product of two binaries becomes a column y in [0, 1] with
@@ -1899,15 +2782,23 @@ bool detect_cone(QuadRow& q, const std::vector<double>& lb, const std::vector<do
 // 60 s, its bound stuck at the root's; linearized OPTIMAL in 10 s), and a nonconvex one becomes solvable. The
 // objective's Q likewise when `objective` and every term qualifies. At most max_products new columns (QPLIB_10007's
 // row has 9.5 million terms).
+// MILP_QUAD_INT_SLACK (T-0864): not with a factor z beyond +-1e8. With x = 1 the rows above hold y to z only through
+// u (1 - x), and their activities' rounding (MILP_INT_SLACK's allowance, 8 eps (|y| + |z| + u)) is beyond the tolerance
+// from u = 2e8 on: a point with z = 4.925 passed beside y = 4.5e-2 at u = 1e16. Such a product stays one, and the search
+// judges its row with x folded in (quad_fold.hpp).
 struct BinaryProducts {
   const Model& m;
   bool with_bounded;
+  double widest = quad_int_slack_enabled() ? 1e8 : kInf;
   bool fixed(Index j) const { return m.col_lb[j] == m.col_ub[j]; }
   bool binary(Index j) const {
     return (m.col_type[j] == VarType::Integer || m.col_type[j] == VarType::Binary) && m.col_lb[j] >= 0.0 &&
            m.col_ub[j] <= 1.0;
   }
-  bool bounded(Index j) const { return with_bounded && is_finite(m.col_lb[j]) && is_finite(m.col_ub[j]); }
+  bool bounded(Index j) const {
+    return with_bounded && is_finite(m.col_lb[j]) && is_finite(m.col_ub[j]) && m.col_lb[j] >= -widest &&
+           m.col_ub[j] <= widest;
+  }
   bool linearizable(Index a, Index b) const {
     if (fixed(a) || fixed(b)) return true;
     if (a == b) return binary(a);
@@ -2111,12 +3002,13 @@ std::optional<SolveResult> solve_linearized(const Model& model, bool objective, 
 SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, const std::vector<double>& start,
                           const Timer& timer, const Logger& log, IncumbentTracer* tracer,
                           const std::vector<Bilinear>* products = nullptr,
-                          const std::vector<MipProblem::LiftedRow>* lifted = nullptr);
+                          const std::vector<MipProblem::LiftedRow>* lifted = nullptr, bool exact_products = false);
 
 // A model found not convex: an error, unless spatial branch-and-bound takes it from there (solve_model sets the flag
 // for the calling thread; the reason then goes to the debug log only).
 thread_local bool t_spatial_next = false;
 thread_local int t_spatial_fix_depth = 0;  // inside solve_spatial's fix-and-solve heuristic: no nesting
+thread_local int t_spatial_depth = 0;  // inside solve_spatial: the point is corrected at its end (MILP_QC_POINT), not in its parts
 void log_nonconvex(const Logger& log, const std::string& msg) {
   if (t_spatial_next) log.log(2, "Not convex: %s\n", msg.c_str());
   else log.log(1, "ERROR: %s\n", msg.c_str());
@@ -2235,11 +3127,11 @@ SolveResult solve_oa_search(const Model& model, const SolverParams& params_in, c
 }
 
 // A model with quadratic constraints, or a quadratic objective by its epigraph: the search above, and its point brought
-// onto the quadratic rows where it misses them (MILP_QC_POINT, off by default; quad_point.hpp).
+// onto the quadratic rows where it misses them (MILP_QC_POINT, 0: off; quad_point.hpp).
 SolveResult solve_oa(const Model& model, const SolverParams& params, const std::vector<double>& start, const Timer& timer,
                      const Logger& log, IncumbentTracer* tracer) {
   SolveResult r = solve_oa_search(model, params, start, timer, log, tracer);
-  settle_quad_point(model, params, r, timer, log);
+  if (t_spatial_depth == 0) settle_quad_point(model, params, r, timer, log);
   return r;
 }
 
@@ -2268,9 +3160,79 @@ bool oa_exact_enabled() {
   return !(e && *e == '0');
 }
 
+// MILP_SPATIAL_GAP (T-0863; 1 by default since T-0883, 0: off): the nonconvex route's status follows its proven gap.
+// The search values a point at its product columns, each allowed 1e-6 of max(1, |x y|) off its factors' product; the
+// answer's objective is then recomputed from the factors, and where the products' terms are large and cancel it moved
+// away from the bound the search had closed on: OPTIMAL with "the gap reached is ... above the requested" (T-0798's 511
+// boxes: 47 at gap 1e-4, 155 at 1e-6, wrong answers among them). With the switch, a gap still open by the quadratic
+// route's measure (T-0798's ruling 4: at most max(requested gap, 1e-6) times max(1, |objective|), or the absolute gap)
+// sends the model to a second search that values every point at its recomputed products (MipProblem::exact_products)
+// and splits the product whose error weighs most in the objective, from the first search's point, for at most
+// kSpatialGapNodes nodes (and the time left). The answer is the better point of the two and the better bound that the
+// point does not beat by more than the measure (a bound so beaten is disproved); OPTIMAL if their gap is within, else
+// TIME_LIMIT at the time limit, NODE_LIMIT at the user's node limit and NUMERIC otherwise, with the proven gap printed
+// (SolveResult::gap_ruled).
+bool spatial_gap_enabled() {
+  const char* e = std::getenv("MILP_SPATIAL_GAP");
+  return !(e && *e == '0');
+}
+constexpr double kSpatialGapTol = 1e-6;         // the least gap OPTIMAL needs (relative to max(1, |objective|))
+constexpr long long kSpatialGapNodes = 100000;  // the second search's nodes at most
+
+// MILP_SPATIAL_POINT=1 (T-0881; 0 by default; read per call): the nonconvex route's check of its point (verify in
+// solve_spatial) by the rule of the judges and of the returned point's check: every row and bound within 1e-6, absolute,
+// and 4 ulp of the row's largest term at the point, the rows summed without rounding error (quad_point_miss). Without the
+// switch a row passes within 1.5e-6 of max(1, its largest product term), so with terms of 1e10 a row may miss by 1e4
+// (T-0798's nonconvex sets in small units, before its flip: OPTIMAL on points off by 5.6e-6 and 1.48e-5), and a point
+// beyond that is refused, NUMERIC with none. With it, a point that misses is moved onto the rows first, as MILP_QC_POINT
+// moves the outer approximation's (bring_back_quad_point: the least movement of the continuous columns, the integers at
+// their rounded values), and refused only if that finds no point that holds. A point so moved has its own objective, and
+// the status rule is MILP_QC_POINT's: OPTIMAL only if that objective is within the requested gap of the bound (a bound
+// it beats by less than that becomes the objective), else NUMERIC with the point. Where MILP_SPATIAL_GAP rules the
+// status after the check, that rule is its own, and the second search's point is only checked and moved.
+bool spatial_point_enabled() {
+  const char* e = std::getenv("MILP_SPATIAL_POINT");
+  return e && std::atoi(e) > 0;
+}
+// The points the check judged with the switch (every call of solve_spatial, process-wide): checked, held as they were,
+// brought back (`numeric`: of these, OPTIMAL no longer), refused; `relative`: of all, those that the check without the
+// switch refuses (so a solve whose counts are all `held` and none `relative` went as it goes without the switch).
+struct SpatialPointTally {
+  std::atomic<long long> checked{0}, held{0}, brought{0}, numeric{0}, refused{0}, relative{0};
+};
+SpatialPointTally g_spatial_point;
+struct SpatialPointCounts {
+  long long checked = 0, held = 0, brought = 0, numeric = 0, refused = 0, relative = 0;
+};
+SpatialPointCounts spatial_point_counts() {
+  SpatialPointCounts c;
+  c.checked = g_spatial_point.checked.load(), c.held = g_spatial_point.held.load();
+  c.brought = g_spatial_point.brought.load(), c.numeric = g_spatial_point.numeric.load();
+  c.refused = g_spatial_point.refused.load(), c.relative = g_spatial_point.relative.load();
+  return c;
+}
+
+// MILP_OA_PROOF=1 (T-0839; 0 by default): the outer approximation closes nothing on an unproven "infeasible" of the conic
+// method, neither the model here nor an assignment of the integers in the search (Search::oa_proof_).
+bool oa_proof_enabled() {
+  const char* e = std::getenv("MILP_OA_PROOF");
+  return e && std::atof(e) > 0.0;
+}
+
+// MILP_QP_BOUND (T-0780; 0 by default): what proves the bound of a continuous quadratic model. 0: nothing, the bound is a
+// copy of the objective (QP route); 1: the duals (qp_dual_gap); 2: and the answer is OPTIMAL only where they prove it, also
+// where the conic method ends at reduced accuracy on a model with quadratic rows (solve_oa_core). 2 was the default from
+// T-0798 to T-1012: there the outer approximation has to prove what the duals do not, and on five convex QPLIB models
+// (2468, 2784, 2862, 3185, 3312: OPTIMAL at 0 in 0.1 to 6 s) it has no bound at the time limit.
+int qp_bound_level() {
+  const char* qb = std::getenv("MILP_QP_BOUND");
+  return qb && *qb ? std::atoi(qb) : 0;
+}
+
 SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, const std::vector<double>& start,
                           const Timer& timer, const Logger& log, IncumbentTracer* tracer,
-                          const std::vector<Bilinear>* products, const std::vector<MipProblem::LiftedRow>* lifted) {
+                          const std::vector<Bilinear>* products, const std::vector<MipProblem::LiftedRow>* lifted,
+                          bool exact_products) {
   SolveResult r;
   if (model.has_logical()) throw std::runtime_error("quadratic constraints with logical constraints are not supported yet");
   const double sense = model.sense == ObjSense::Maximize ? -1.0 : 1.0;
@@ -2385,6 +3347,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
   if (products) {  // spatial branching (solve_spatial)
     p.bilinear = *products;
     for (Bilinear& b : p.bilinear) b.x_int = p.is_int[b.x] != 0, b.y_int = p.is_int[b.y] != 0;
+    p.exact_products = exact_products;  // MILP_SPATIAL_GAP: solve_spatial's second search
   }
   if (lifted) {
     // The model's row indices become the search's: the quadratic rows left the linear part.
@@ -2398,9 +3361,29 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
       p.lifted_rows.back().row = pos[lr.row];
     }
   }
+  // MILP_QUAD_DESCENT (qp/quad_ray.hpp): an OPTIMAL on quadratic rows is asked whether a direction or a curve of the
+  // model's own data falls without end. Signs first, on the linear rows alone; then quad_ray with what time is left.
+  const Index model_rows = p.num_rows();
+  const bool descent = quad_descent_enabled() && !products && model.has_quadratic_rows() &&
+                       std::none_of(p.quad_rows.begin(), p.quad_rows.end(), [](const QuadRow& q) { return q.cone; });
+  const auto descent_left = [&](const std::vector<double>& x, bool signs) {
+    std::vector<double> lo, hi;
+    const double t0 = timer.elapsed();
+    if (signs && no_descent_by_signs(p, SparseMatrix{}, lo, hi, model_rows)) {
+      log.log(1, "Direction of descent (MILP_QUAD_DESCENT): none, by signs (%.2fs)\n", timer.elapsed() - t0);
+      return QuadRay::None;
+    }
+    const QuadRay ray = quad_ray(p, model_rows, nullptr, p.col_lb, p.col_ub, x, std::max(1.0, params_in.time_limit - t0));
+    log.log(1, "Direction of descent (MILP_QUAD_DESCENT): %s (%.2fs)\n",
+            ray.verdict == QuadRay::None ? "none" : ray.verdict == QuadRay::Unknown ? "not decided"
+                                                  : ray.curve ? "proven, a curve" : "proven",
+            timer.elapsed() - t0);
+    return ray.verdict;
+  };
   // The continuous relaxation by the conic interior-point method (conic/socp.hpp, MILP_CONIC=0: off): it solves a
   // continuous model outright (the outer approximation stays the fallback); with integers, its point gives tangents.
   std::vector<double> relax_x, round_start;
+  std::vector<double> held;  // the conic point of reduced accuracy that holds, where the search starts from it (below)
   {
     bool any_int = false;
     for (Index j = 0; j < p.num_cols(); ++j) any_int = any_int || p.is_int[j];
@@ -2411,6 +3394,9 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     // (Not with products: the relaxation's point says nothing about them, and its verdicts are for the search.)
     const bool built = !products && !(env && *env == '0') && conic_relaxation(p, cp, &why, &cmap);
     if (!built && !why.empty()) log.log(1, "Conic relaxation skipped: %s\n", why.c_str());
+    if (built && cmap.sparse) {
+      for (QuadRow& q : p.quad_rows) q.exact_side = q.epigraph < 0;
+    }
     if (built) {
       ConicOptions co;
       co.log = &log;
@@ -2418,7 +3404,47 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
       const double left = std::max(0.0, params_in.time_limit - timer.elapsed());
       co.time_limit = any_int ? 0.2 * left : left;
       co.threads = params_in.threads > 0 ? params_in.threads : 1;
-      const ConicResult cr = solve_conic(cp, co);
+      ConicResult cr = solve_conic(cp, co);
+      if (!any_int && conic_infeas_enabled()) {
+        // MILP_CONIC_INFEAS: an infeasibility claim is the model's only if its own rows prove it. Refused, the method once
+        // more on cones whose constants are lowered by their rounding (where any is: lower_cone_constants; the cones of the
+        // rest of the solve then), then once with its other column sizes; a claim of either kind after that counts as a
+        // numerical failure unless it is that proof. Without a claim the method's run is the default's.
+        bool lowered = false;
+        while (cr.status == ConicStatus::PrimalInfeasible) {
+          // (At most half of the time left: a claim that stays open needs the rest. In deterministic mode all of it, as the
+          // method's own run has, so that the clock decides only where the solve ends at its time limit; the proof's other
+          // limits, its LPs and the operations of its convexity tests, are counts.)
+          const double left_now = params_in.time_limit - timer.elapsed();
+          const InfeasProof proof =
+              prove_infeasible(p, cp, cmap, cr.z, params_in.deterministic ? left_now : 0.5 * left_now);
+          log.log(1, "  conic method: %s, %s on the model's rows (%d LPs, MILP_CONIC_INFEAS)\n", to_string(cr.status),
+                  to_string(proof.verdict), proof.rounds);
+          if (proof.verdict == InfeasProof::Proven) break;
+          r.infeasible_refused = true;
+          co.time_limit = params_in.time_limit - timer.elapsed();
+          if (co.careful || !(co.time_limit > 0.0)) {
+            cr.status = ConicStatus::NumericalError;
+            break;
+          }
+          if (!lowered && lower_cone_constants(p)) {
+            lowered = true;
+            log.log(1, "  conic method again with the cones' constants lowered by their rounding (MILP_CONIC_INFEAS)\n");
+            if (!conic_relaxation(p, cp, nullptr, &cmap)) {
+              cr.status = ConicStatus::NumericalError;
+              break;
+            }
+          } else {
+            co.careful = true;
+          }
+          cr = solve_conic(cp, co);
+        }
+        // A second claim of the other kind: where MILP_QUAD_RAY takes it up below (no cones), it is no answer there either,
+        // only a lead to a proof, and the answer that follows is checked as after any such claim (T-0857); a numerical
+        // failure here would skip both. Elsewhere it would be UNBOUNDED as it stands.
+        if (r.infeasible_refused && cr.status == ConicStatus::DualInfeasible && !(quad_ray_enabled() && cones == 0))
+          cr.status = ConicStatus::NumericalError;
+      }
       if (cr.status == ConicStatus::Optimal && any_int && start.empty()) {
         // Rounding heuristic: the relaxation's integers rounded and fixed, the continuous rest by the conic method;
         // a feasible point starts the search (MISOCP layouts and flows have no incumbent for a long time without it).
@@ -2465,6 +3491,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
           std::vector<double> x(cr.x.begin(), cr.x.begin() + n);
           const double viol = model.violation(x).max();
           if (viol <= 1e-6) {
+            SolveResult before = r;
             r.status = Status::Optimal;
             r.has_solution = true;
             r.x = std::move(x);
@@ -2526,15 +3553,66 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
               r.reduced_cost = std::move(d);
               r.has_duals = true;
             }
-            r.stats.time = timer.elapsed();
-            return r;
+            // MILP_QP_BOUND=2 (T-0798): the bound of an iterate of reduced accuracy (the method stopped on a numerical error
+            // or at its iteration limit) proves nothing. The duals prove one over the tangents at its point
+            // (qc_tangent_bound), or the outer approximation solves the model from that point, which is its start.
+            bool proven = !(cr.reduced_accuracy && qp_bound_level() > 1);
+            if (!proven) {
+              std::vector<const QuadRow*> rows_of(static_cast<size_t>(m), nullptr);
+              for (Index i = 0; i < m; ++i) {
+                if (quad[i]) rows_of[i] = &p.quad_rows[slot[i]];
+              }
+              const QcTangentBound tb = qc_tangent_bound(model, rows_of, r.x, r.row_dual);
+              const double rel = tb.gap / std::max(1.0, std::abs(r.objective));
+              proven = tb.proven && (rel <= std::max(params_in.mip_rel_gap, kQpGapTol) || tb.gap <= params_in.mip_abs_gap);
+              if (tb.proven) {
+                log.log(1, "  conic method: reduced accuracy; the duals over the tangents at its point prove a gap of %.3g "
+                        "(relative %.3g%s): %s\n", tb.gap, rel, tb.polished ? ", polished" : "",
+                        proven ? "within the requested one" : "outer approximation from its point");
+                if (proven) r.bound = sense > 0 ? std::min(tb.bound, r.objective) : std::max(tb.bound, r.objective);
+              } else {
+                log.log(1, "  conic method: reduced accuracy, and no bound from the duals: outer approximation from its point\n");
+              }
+            }
+            if (proven) {
+              // MILP_QUAD_DESCENT: "optimal (reduced accuracy)" at 7.5e8 on an unbounded model (T-0856's plant-a1-148).
+              const QuadRay::Verdict v = descent ? descent_left(relax_x, true) : QuadRay::None;
+              if (v == QuadRay::Proven) {
+                // The point as MILP_QUAD_RAY_POINT asks of one where it is on (within 1e-6, summed exactly).
+                const QuadPointMiss w = quad_point_miss(model, r.x);
+                const bool point = w.holds && (!quad_ray_point_enabled() || w.miss <= 1e-6);
+                r.status = point ? Status::Unbounded : Status::InfeasibleOrUnbounded;
+                r.has_solution = point;
+                r.bound = -sense * kInf;
+                r.has_duals = false;
+                r.row_dual.clear(), r.reduced_cost.clear();
+              } else if (v == QuadRay::Unknown) {
+                r.status = Status::NumericalError;
+              }
+              r.stats.time = timer.elapsed();
+              return r;
+            }
+            if (start.empty()) round_start = r.x;  // the search's start
+            held = r.x;
+            r = std::move(before);
+          } else {
+            log.log(1, "  conic solution violates the model by %.2e: outer approximation from its point\n", viol);
           }
-          log.log(1, "  conic solution violates the model by %.2e: outer approximation from its point\n", viol);
+        } else if (cr.status == ConicStatus::PrimalInfeasible &&
+                   (oa_proof_enabled() || (cmap.sparse && !conic_infeas_enabled())) &&
+                   !conic_infeasible_proven(p, cp, cmap, cr, params_in.tol.primal_feas)) {
+          // (A row factored on its nonzeros, MILP_CONIC_SPARSE: MILP_CONIC_INFEAS has proven the claim above, on free
+          // columns too, where conic_infeasible_proven has no proof.)
+          log.log(1, "  the conic method's proof of infeasibility does not hold on the model's rows: outer approximation\n");
         } else if (cr.status == ConicStatus::PrimalInfeasible) {
           r.status = Status::Infeasible;
           r.bound = sense * kInf;
           r.stats.time = timer.elapsed();
           return r;
+        } else if (cr.status == ConicStatus::DualInfeasible && quad_ray_enabled() && cones == 0) {
+          // MILP_QUAD_RAY: a certificate within tolerances and no feasible point; the linear relaxation's ray decides.
+          r.unbounded_refused = true;
+          log.log(1, "  conic method: %s, to be proven (MILP_QUAD_RAY)\n", to_string(cr.status));
         } else if (cr.status == ConicStatus::DualInfeasible) {
           r.status = Status::Unbounded;
           r.bound = -sense * kInf;
@@ -2547,6 +3625,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
   // Initial cuts as rows (tangent planes, valid everywhere): each row's at the bounds' point nearest 0, and for a column
   // free in some direction at 1e3 along it, so that the first LP is bounded where the rows' curvature allows; at the
   // conic relaxation's point for each row nearly active there.
+  const Index own_rows = p.num_rows();  // the model's; tangents follow
   {
     const Index nc = p.num_cols();
     std::vector<double> x0(static_cast<size_t>(nc), 0.0), grad(static_cast<size_t>(nc), 0.0);
@@ -2626,7 +3705,161 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
       p.set_epigraph(opts.start);
     }
   }
-  const MipResult mr = branch_and_bound(p, params, log, timer, opts);
+  MipResult mr = branch_and_bound(p, params, log, timer, opts);
+  // MILP_QUAD_RAY: the search's UNBOUNDED is the linear relaxation's. The model's only on a direction of its own data;
+  // without one, tangents that bound the relaxation, and the search again from the point it has.
+  bool bounded_by_tangents = false;
+  const auto holds = [&](const std::vector<double>& x) {
+    return static_cast<Index>(x.size()) >= n && quad_point_miss(model, {x.begin(), x.begin() + n}).holds;
+  };
+  // With a way down proven any feasible point makes the model UNBOUNDED: a search without the objective, whose points need
+  // not be far out, looks for one. It replaces mr; true if its point holds.
+  // MILP_QUAD_RAY_POINT: such a point must miss no row or bound by more than 1e-6, summed exactly; holding within 4 ulp of
+  // its rows' largest terms is not enough: far out those ulps hide an infeasible model's miss (T-0856's inf-a1-166,
+  // infeasible by 1e-6: the search's point, x of 4e11 and terms of 1e23, missed its quadratic row by 110 and held). The
+  // points of the planted unbounded models missed by 1.2e-7 at most, with x of 1e9. A point is moved onto the rows only
+  // without logical constraints, which quad_point_miss does not see.
+  const bool point_on = quad_ray_point_enabled();
+  const bool point_fix = point_on && !model.has_logical();
+  const auto near = [&](const std::vector<double>& x) {
+    if (static_cast<Index>(x.size()) < n) return false;
+    const QuadPointMiss w = quad_point_miss(model, {x.begin(), x.begin() + n});
+    return w.holds && w.miss <= 1e-6;
+  };
+  const auto feasible = [&](const std::vector<double>& x) { return point_on ? near(x) : holds(x); };
+  const auto any_point = [&] {
+    std::fill(p.cost.begin(), p.cost.end(), 0.0);
+    opts.start.clear();
+    opts.on_trace = nullptr;  // its objective, 0, is not the model's
+    MipResult any = branch_and_bound(p, params, log, timer, opts);
+    any.nodes += mr.nodes, any.lp_iterations += mr.lp_iterations;
+    bool point = any.has_solution && feasible(any.x);
+    // MILP_QUAD_RAY_POINT: the search takes a point within its row tolerance, relative to the row's terms (with a right
+    // side of 1e8 the point of plant-v1large-40-row-c missed by 1.4e8); brought back onto the rows, it holds. Else, or
+    // where the search has no point but did not prove the relaxation infeasible: from the bounds' point nearest 0
+    // (plant-v4large-294-row-c: the root's point missed the quadratic row by 2e-6 of its terms, and the search ended there,
+    // NUMERIC).
+    if (!point && point_fix && (any.has_solution || any.status != Status::Infeasible)) {
+      std::vector<double> full = any.has_solution ? any.x : std::vector<double>();
+      full.resize(std::max(full.size(), static_cast<size_t>(p.num_cols())), 0.0);
+      for (const bool from_zero : {false, true}) {
+        if (!from_zero && !any.has_solution) continue;
+        std::vector<double> x = from_zero ? std::vector<double>(static_cast<size_t>(n), 0.0)
+                                          : std::vector<double>(full.begin(), full.begin() + n);
+        const double miss = quad_point_miss(model, x).miss;
+        QuadPointFix fix;
+        point = bring_back_quad_point(model, x, std::max(1.0, params.time_limit - timer.elapsed()), &fix) && near(x);
+        any.lp_iterations += fix.pivots;
+        log.log(1, "The %s misses a row by %.3g: %s (MILP_QUAD_RAY_POINT; %d rounds, %lld pivots)\n",
+                from_zero ? "bounds' point nearest 0" : "point of the search without the objective", miss,
+                point ? "brought back" : "no point within 1e-6 was found next to it", fix.rounds, fix.pivots);
+        if (point) {
+          std::copy(x.begin(), x.end(), full.begin());
+          p.set_epigraph(full);
+          any.x = std::move(full);
+          any.has_solution = true;
+          break;
+        }
+      }
+    }
+    mr = std::move(any);
+    return point;
+  };
+  for (int round = 0; !products && quad_ray_enabled() &&
+                      (mr.status == Status::Unbounded || mr.status == Status::InfeasibleOrUnbounded);
+       ++round) {
+    const double left = params.time_limit - timer.elapsed();
+    const QuadRay ray = quad_ray(p, own_rows, nullptr, p.col_lb, p.col_ub, mr.x, std::max(1.0, left));
+    if (ray.verdict == QuadRay::Proven) {
+      log.log(1, "Unbounded: a %s of the model's own rows and quadratic terms (MILP_QUAD_RAY)\n",
+              ray.curve ? "curve" : "direction");
+      // MILP_QUAD_RAY_POINT (T-0868): the search has no point (its root's sub-MIP without the objective found none, or
+      // was undecided): ask the search without the objective, as the late check below does.
+      if (mr.status == Status::InfeasibleOrUnbounded && point_on) {
+        const bool point = any_point();
+        log.log(1, "Search without the objective (MILP_QUAD_RAY_POINT): %s\n",
+                point ? "a feasible point, so UNBOUNDED" : "no feasible point is known");
+        mr.status = point ? Status::Unbounded : Status::InfeasibleOrUnbounded;
+        mr.has_solution = point;
+        mr.bound = -kInf;
+      }
+      break;
+    }
+    const char* what = ray.verdict == QuadRay::None ? "no direction or curve of the model falls without end"
+                                                    : "no direction proven";
+    if (round == kQuadRayRounds || !(left > 0.0)) {
+      mr.status = left > 0.0 ? Status::NumericalError : Status::TimeLimit;
+      mr.bound = -kInf;
+      log.log(1, "Unbounded linear relaxation, %s (MILP_QUAD_RAY): not an answer\n", what);
+      break;
+    }
+    std::vector<double> centre = mr.x;
+    if (static_cast<Index>(centre.size()) != p.num_cols()) {
+      centre.assign(static_cast<size_t>(p.num_cols()), 0.0);
+      for (Index j = 0; j < p.num_cols(); ++j) centre[j] = std::clamp(0.0, p.col_lb[j], p.col_ub[j]);
+    }
+    const int added = bounding_tangents(p, ray, centre, round);
+    log.log(1, "Unbounded linear relaxation, %s (MILP_QUAD_RAY): %d tangents to bound it, the search again\n", what, added);
+    // Tangents this far out have terms that cancel, and within tolerances the search would close on them (OPTIMAL with 4e13
+    // for 1e-5): from here the epigraph row is exact and an open gap is no answer, as with MILP_OA_EXACT=1.
+    for (QuadRow& q : p.quad_rows) q.exact = q.exact || q.epigraph >= 0;
+    bounded_by_tangents = true;
+    // The start's objective bounds the search even if the new tangents refuse the point, and the search's tolerance is
+    // relative to a quadratic row's terms: with x of 1e9 a point of objective -8e9 passed where the optimum is 0, and
+    // the answer was INFEASIBLE (T-0857). Only a point that holds starts the search again.
+    if (mr.has_solution && holds(mr.x)) {
+      opts.start = mr.x;
+      p.set_epigraph(opts.start);
+    } else if (!opts.start.empty() && !holds(opts.start)) {
+      opts.start.clear();
+    }
+    const long long nodes = mr.nodes, iterations = mr.lp_iterations;
+    mr = branch_and_bound(p, params, log, timer, opts);
+    mr.nodes += nodes, mr.lp_iterations += iterations;
+  }
+  // The conic method's claim was put aside above, and the first tangents bound the relaxation, so no round asked whether it
+  // is true: along a curve with x of 1e7 and terms of 1e15 the search closed within tolerances on a point of the way down
+  // (OPTIMAL -4700, T-0857). Asked here. With a way down any feasible point makes the model UNBOUNDED: the search's, or one
+  // of a search without the objective (any_point).
+  // MILP_QUAD_DESCENT: an OPTIMAL is asked too, claim or not: 10 of T-0857's 553 models along a curve only closed on
+  // tangents that bounded the relaxation (the conic method had failed, so nothing was claimed).
+  const bool ask = descent && mr.status == Status::Optimal && !bounded_by_tangents;
+  if ((r.unbounded_refused || ask) && !bounded_by_tangents && mr.status != Status::Infeasible &&
+      mr.status != Status::Unbounded && mr.status != Status::InfeasibleOrUnbounded) {
+    bool point = mr.has_solution && feasible(mr.x);
+    const auto left = [&] { return std::max(1.0, params.time_limit - timer.elapsed()); };
+    QuadRay::Verdict verdict = QuadRay::None;
+    if (point || mr.status == Status::Optimal || mr.status == Status::NumericalError) {
+      verdict = r.unbounded_refused ? quad_ray(p, own_rows, nullptr, p.col_lb, p.col_ub, mr.x, left()).verdict
+                                    : descent_left(mr.x, true);
+    }
+    if (verdict == QuadRay::Unknown && ask) {
+      log.log(1, "No answer whether a way down is left (MILP_QUAD_DESCENT): OPTIMAL is not one\n");
+      mr.status = Status::NumericalError;
+    }
+    if (verdict == QuadRay::Proven) {
+      if (!point) point = any_point();
+      log.log(1, "%s: the model's own rows and quadratic terms leave a way down without end (%s)%s\n",
+              r.unbounded_refused ? "The conic method's claim holds" : "Not OPTIMAL",
+              r.unbounded_refused ? "MILP_QUAD_RAY" : "MILP_QUAD_DESCENT", point ? "" : ", but no feasible point is known");
+      mr.status = point ? Status::Unbounded : Status::InfeasibleOrUnbounded;
+      mr.has_solution = point;
+      mr.bound = -kInf;
+    }
+  }
+  if (r.infeasible_refused && (mr.status == Status::Infeasible ||
+                               (!quad_ray_enabled() && (mr.status == Status::Unbounded ||
+                                                        mr.status == Status::InfeasibleOrUnbounded)))) {
+    // MILP_CONIC_INFEAS: in place of the refused claim another one without a proof. An unbounded linear relaxation's ray need
+    // not be the model's, whose tangents end somewhere (with MILP_QUAD_RAY it has a proof); an infeasible one has tangents
+    // within tolerances, and was INFEASIBLE where a point had refuted the claim. Nor after a claim left open: the point that
+    // was not found may be there (where there is none, planted models lost their answer at margins of 1e-6 of the data only).
+    // (After the MILP_QUAD_RAY block above: it never answers INFEASIBLE, so the last word on one is this.)
+    log.log(1, "%s linear relaxation after a refused infeasibility claim (MILP_CONIC_INFEAS): not an answer\n",
+            mr.status == Status::Infeasible ? "Infeasible" : "Unbounded");
+    mr.status = Status::NumericalError;
+    mr.bound = -kInf;
+  }
   r.status = mr.status;
   r.has_solution = mr.has_solution;
   if (mr.has_solution) {
@@ -2634,10 +3867,32 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     r.objective = model.objective_value(r.x);
   }
   r.bound = sense * mr.bound;
+  r.unbounded_refused = r.unbounded_refused || bounded_by_tangents;
+  // MILP_QP_BOUND=2 (T-0798): the search began at a conic point of reduced accuracy that holds. Its tolerance on a
+  // quadratic row is relative to the row's terms, so its own point can miss the row where the conic point did not (by
+  // 0.06 with terms of 1e6 on T-0857's generator, and the point brought back then lay 0.06 from the bound). The conic
+  // point is the answer where the search's bound proves it, by the measure of the duals' proof above.
+  if (!held.empty() && r.status == Status::Optimal && r.has_solution && !r.unbounded_refused && !holds(r.x) &&
+      holds(held)) {
+    const double f = p.exact_epigraph() ? model.exact_objective_value(0, held) : model.objective_value(held);
+    const double gap = sense * (f - r.bound);
+    const double allowed =
+        std::max(std::max(params_in.mip_rel_gap, kQpGapTol) * std::max(1.0, std::abs(f)), params_in.mip_abs_gap);
+    if (std::isfinite(gap) && std::abs(gap) <= allowed) {
+      log.log(1, "  the search's point misses a quadratic row by %.3g; the conic point holds, and the search's bound "
+              "proves it within %.3g (MILP_QP_BOUND): objective %.10g, bound %.10g\n",
+              quad_point_miss(model, r.x).miss, gap, f, r.bound);
+      r.x = held;
+      r.objective = f;
+      if (gap < 0.0) r.bound = f;
+    }
+  }
   if (p.exact_epigraph()) {
     r.oa_exact = true;
     if (r.has_solution) r.objective = model.exact_objective_value(0, r.x);
     // Before a caller acts on the status: the race stops its other arm on an OPTIMAL.
+    // A search repeated for MILP_QUAD_RAY: no LP over the tangents knows the objective better than its terms' rounding.
+    if (bounded_by_tangents && r.has_solution) r.bound -= sense * objective_rounding(p, mr.x);
     refuse_open_gap(model, params_in, r, log);
   }
   r.stats.nodes = mr.nodes;
@@ -2788,10 +4043,67 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
     }
     return worst;
   };
+  // MILP_SPATIAL_POINT (see spatial_point_enabled): r's point (integers rounded, values finite) by the judges' rule,
+  // moved onto the rows if it misses. settle: the status follows the moved point here (else the caller rules it). False
+  // if the point is refused.
+  auto verify_point = [&](SolveResult& r, bool settle) {
+    g_spatial_point.checked.fetch_add(1);
+    const QuadPointMiss before = quad_point_miss(model, r.x);
+    if (before.holds) {
+      g_spatial_point.held.fetch_add(1);
+      return true;
+    }
+    const std::string where = before.row < 0                          ? "a bound"
+                              : model.row_names[before.row].empty() ? "row " + std::to_string(before.row)
+                                                                     : "row " + model.row_names[before.row];
+    std::vector<double> x = r.x;
+    QuadPointFix fix;
+    // The time limit may be what ended the search: a second then, for a few pivots (as MILP_QC_POINT).
+    const bool found = bring_back_quad_point(model, x, std::max(1.0, params.time_limit - timer.elapsed()), &fix);
+    r.stats.lp_iterations += fix.pivots;
+    const double objective = found ? model.objective_value(x) : kInf;
+    if (!found || !std::isfinite(objective)) {
+      log.log(1, "ERROR: the solution misses %s by %.3g (absolute, MILP_SPATIAL_POINT), and no point that holds was "
+                 "found next to it (%d rounds, %lld pivots); discarded\n",
+              where.c_str(), before.miss, fix.rounds, fix.pivots);
+      g_spatial_point.refused.fetch_add(1);
+      return false;
+    }
+    const double old = r.objective;
+    r.x = std::move(x);
+    r.objective = objective;
+    g_spatial_point.brought.fetch_add(1);
+    log.log(1, "The solution missed %s by %.3g and was brought back (MILP_SPATIAL_POINT): now %.3g, %d rounds, %lld "
+               "pivots; the objective moved by %.3g to %.10g\n",
+            where.c_str(), before.miss, quad_point_miss(model, r.x).miss, fix.rounds, fix.pivots,
+            sense * (r.objective - old), r.objective);
+    if (!settle) return true;
+    // MILP_QC_POINT's rule (quad_point.cpp, correct_point): better than the bound by more than the gap, one of the two is
+    // wrong; and a gap open after the move is one the search did not close.
+    const double beyond = sense * (r.bound - r.objective), size = std::abs(r.objective);
+    const bool contradicts = beyond > std::max({params.mip_abs_gap, params.mip_rel_gap * size, 1e-9 * std::max(1.0, size)});
+    if (beyond > 0.0) r.bound = r.objective;
+    if (r.status == Status::Optimal && (contradicts || gap_left_open(model, params, r))) {
+      log.log(1, "WARNING: the moved point's objective %.10g is not within the requested gap of the bound %.10g: the "
+                 "status is numerical trouble\n",
+              r.objective, r.bound);
+      r.status = Status::NumericalError;
+      g_spatial_point.numeric.fetch_add(1);
+    }
+    return true;
+  };
   // A solution against the model as given: no answer rather than a wrong one.
-  auto verify = [&](SolveResult& r) {
-    const double worst = rel_violation(r.x);
+  auto verify = [&](SolveResult& r, bool settle) {
+    const bool point = spatial_point_enabled();
+    const double worst = point ? 0.0 : rel_violation(r.x);  // (it rounds the integers)
+    if (point) {
+      for (Index j = 0; j < n; ++j) {
+        if (model.col_type[j] != VarType::Continuous) r.x[j] = std::round(r.x[j]);
+      }
+    }
     r.objective = model.objective_value(r.x);
+    bool finite = std::isfinite(r.objective);
+    for (const double v : r.x) finite = finite && std::isfinite(v);
     // MILP_INC_FINITE (T-0203): nor a value beyond 1e30 or an objective not finite (a point on an improving ray, e.g.
     // at DBL_MAX: no optimum). The objective's magnitude is the search's test (it knows the direction and the bounds).
     if (incumbent_finite_check() && beyond_incumbent_limits(r.x, r.objective, false)) {
@@ -2800,6 +4112,15 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
       r.has_solution = false;
       r.x.clear();
       r.status = Status::NumericalError;
+    } else if (point) {
+      if (!finite) log.log(1, "ERROR: the solution's objective or a value is not finite; discarded\n");
+      std::vector<double> y = r.x;
+      if (finite && !(rel_violation(y) <= 1.5e-6)) g_spatial_point.relative.fetch_add(1);  // refused without the switch
+      if (!finite || !verify_point(r, settle)) {
+        r.has_solution = false;
+        r.x.clear();
+        r.status = Status::NumericalError;
+      }
     } else if (!(worst <= 1.5e-6) || !std::isfinite(r.objective)) {
       // The products' tolerances added up in some row.
       log.log(1, "ERROR: the solution violates a row of the model by %.2e (relative to the row's terms); discarded\n", worst);
@@ -2900,7 +4221,7 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
       if (!all || bp.linearizable(i, j)) return;
       ++open_terms;
       if (expand[i] || expand[j]) return;
-      const double ri = bounded(j) ? range(i) : -1.0, rj = bounded(i) ? range(j) : -1.0;
+      const double ri = bp.bounded(j) ? range(i) : -1.0, rj = bp.bounded(i) ? range(j) : -1.0;
       if (ri < 0.0 && rj < 0.0) all = false;
       else expand[(rj < 0.0 || (ri >= 0.0 && ri < rj)) ? i : j] = 1;
     };
@@ -2996,7 +4317,7 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
         if (r.has_solution) {
           r.x.resize(static_cast<size_t>(n));
           r.objective = model.objective_value(r.x);
-          verify(r);
+          verify(r, true);
         }
         if (r.has_duals) {
           r.row_dual.resize(static_cast<size_t>(m));
@@ -3377,10 +4698,75 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
     for (const Bilinear& b : terms) st.push_back(st[b.x] * st[b.y]);
   }
   SolveResult r = solve_oa_core(L, params, st, timer, log, tracer, &terms, &lifted);
+  const double searched = r.objective;  // the search's value of its point, at the product columns
+  const bool gap_rules = spatial_gap_enabled() && t_spatial_fix_depth == 0 && model.objectives.empty();
   if (r.has_solution) {
     r.x.resize(static_cast<size_t>(n));
     r.objective = model.objective_value(r.x);
-    verify(r);
+    verify(r, !gap_rules);
+  }
+  // MILP_SPATIAL_GAP (see spatial_gap_enabled): the status follows the gap proven for the point as recomputed.
+  if (gap_rules && r.status == Status::Optimal && r.has_solution) {
+    r.gap_ruled = true;
+    const double tol = std::max(params.mip_rel_gap, kSpatialGapTol);
+    auto gap = [&] { return sense * (r.objective - r.bound); };
+    auto slack = [&] { return std::max(params.mip_abs_gap, tol * std::max(1.0, std::abs(r.objective))); };
+    // A point that holds and beats a bound by more than that disproves the bound: no proof either way (the Mac Pro's
+    // path of T-0798's 770914 #304 in small units: the first search closed on -98.80 at a bound of -98.80, and the
+    // second found -100.0000949; the optimum is -100).
+    auto holds = [&](double b) { return sense * (r.objective - b) >= -slack(); };
+    auto within = [&] { return gap() <= slack() && holds(r.bound); };
+    if (!within()) {
+      const long long nodes1 = r.stats.nodes;
+      const long long user = params.node_limit >= 0 ? std::max(0LL, params.node_limit - nodes1) : -1;
+      static const long long cap = [] {
+        const char* e = std::getenv("MILP_SPATIAL_GAP_NODES");
+        return e && *e ? std::atoll(e) : kSpatialGapNodes;
+      }();
+      SolverParams p2 = params;
+      p2.mip_rel_gap = tol;  // with the absolute gap: tol times max(1, |objective|), the measure above
+      p2.mip_abs_gap = std::max(params.mip_abs_gap, tol);
+      p2.node_limit = user >= 0 ? std::min(user, cap) : cap;
+      log.log(1, "Spatial gap: the point's objective %.10g with its products recomputed (%.10g in the search) is %.3g from "
+                 "the bound %.10g, %s max(requested gap, %g) of max(1, |objective|): a second search values every "
+                 "point so (MILP_SPATIAL_GAP), at most %lld nodes\n",
+              r.objective, searched, gap(), r.bound, gap() > 0 ? "above" : "beyond", kSpatialGapTol, p2.node_limit);
+      SolveResult r2;
+      if (p2.node_limit > 0 && timer.elapsed() < params.time_limit) {
+        std::vector<double> st2 = r.x;
+        for (const Bilinear& b : terms) st2.push_back(st2[b.x] * st2[b.y]);
+        r2 = solve_oa_core(L, p2, st2, timer, log, tracer, &terms, &lifted, true);
+        if (r2.has_solution) {
+          r2.x.resize(static_cast<size_t>(n));
+          r2.objective = model.objective_value(r2.x);
+          verify(r2, false);
+        }
+        r.stats.nodes += r2.stats.nodes;
+        r.stats.lp_iterations += r2.stats.lp_iterations;
+        r.stats.time = timer.elapsed();
+        if (r2.has_solution && sense * r2.objective < sense * r.objective) r.x = std::move(r2.x), r.objective = r2.objective;
+        const bool proved = r2.status == Status::Optimal || r2.status == Status::TimeLimit ||
+                            r2.status == Status::NodeLimit || r2.status == Status::IterationLimit;
+        if (proved && std::isfinite(r2.bound)) {
+          // The larger of the two bounds that the answer does not beat; if it beats both, the larger (not within).
+          const bool second_higher = sense * r2.bound > sense * r.bound;
+          const double upper = second_higher ? r2.bound : r.bound, lower = second_higher ? r.bound : r2.bound;
+          r.bound = holds(upper) || !holds(lower) ? upper : lower;
+        }
+      }
+      if (!within()) {
+        r.status = timer.elapsed() >= params.time_limit                   ? Status::TimeLimit
+                   : user >= 0 && user <= cap && r2.stats.nodes >= user ? Status::NodeLimit
+                                                                        : Status::NumericalError;
+      }
+    }
+    log.log(1, "Spatial gap: objective %.10g, bound %.10g: the proven gap is %.3g (relative to max(1, |objective|) "
+               "%.3g), %s\n",
+            r.objective, r.bound, gap(), gap() / std::max(1.0, std::abs(r.objective)),
+            r.status == Status::Optimal              ? "within the requested one"
+            : !holds(r.bound)                        ? "the point beats the bound: no proof, the status is not optimal"
+            : r.status == Status::NumericalError     ? "more than requested: the status is numerical trouble"
+                                                     : "more than requested at the limit");
   }
   return r;
 }
@@ -3410,7 +4796,7 @@ SolveResult solve_square_milp(const Model& model, SquareTerms& sq, const SolverP
       if (t == VarType::Integer || t == VarType::Binary) t = VarType::Continuous;
     }
     const Logger quiet(log.verbosity() >= 2 ? 1 : 0);
-    const SolveResult rr = solve_quadratic(rel, params, {}, timer, quiet, nullptr, false);
+    const SolveResult rr = quadratic_route(rel, params, {}, timer, quiet, nullptr, false);
     if (rr.has_solution) sq.center_at(rr.x);
     log.log(1, "  relaxation %s %.10g (%.2fs); %zu tangent rows\n", to_string(rr.status), rr.objective,
             timer.elapsed(), sq.num_tangents());
@@ -3488,7 +4874,7 @@ SolveResult solve_square_milp(const Model& model, SquareTerms& sq, const SolverP
 // A model with a quadratic objective: the QP presolve (qp/qp_presolve.hpp), the convexity test,
 // then the barrier (continuous QP) or the MIQP branch-and-bound. A separable convex objective on integer
 // columns goes to solve_square_milp (MILP_SQ_MILP=0: the MIQP search).
-// The MIQP race's own thread runs solve_quadratic without racing again (the MIQP branch-and-bound route).
+// The MIQP race's own thread runs quadratic_route without racing again (the MIQP branch-and-bound route).
 thread_local bool t_in_race = false;
 
 bool conclusive(Status s) {
@@ -3512,7 +4898,7 @@ SolveResult race_miqp(const Model& model, const SolverParams& params, const std:
   std::thread t(inherit_interrupt([&] {
     LocalStopScope scope(&stop_miqp);
     t_in_race = true;
-    rm = solve_quadratic(model, pm, start, timer, quiet, nullptr);
+    rm = quadratic_route(model, pm, start, timer, quiet, nullptr);
     if (conclusive(rm.status)) stop_oa = true;
   }));
   {
@@ -3547,7 +4933,229 @@ SolveResult race_miqp(const Model& model, const SolverParams& params, const std:
   return r;
 }
 
+// MILP_QP_DEFECT=1 (T-0862; 0 by default): a continuous QP whose Q is convex only up to the diagonal's increase s
+// (check_convexity) is solved with Q + diag(s), and its bound is that of the objective less what the increase can be in
+// the box (qp_dual_gap, qp_polish: at most s_j (u_j - l_j)^2 / 8 per column). In a box of width 100 or 1000 that is real:
+// T-0798's boxes, 43 of 1,283 right answers NUMERIC at the default gap after its flip (93 at 1e-6), the proven gap
+// 1.6e-4 to 3.2. Where the gap is above the requested one (MILP_QP_BOUND=2), the box of the increased columns is split
+// (qp_defect_branch) until it is closed: each part solved by this route again, its bound the larger of its own and its
+// parent's, its point an incumbent. The increase that the bound loses falls with the square of the width.
+// A part does not try the second methods (the conic method again, the barrier as well) when its gap stays open: what
+// is left there is the box's share, which another method does not take off. MILP_QP_DEFECT=2: it does (as the model).
+// The switch turns on MILP_QP_SHIFT_MARGIN as well (qp_shift_margin): without it qp_polish's bound of a narrowed box can be
+// above the minimum, and a part's bound with it (73 #88 of T-0798's boxes: OPTIMAL, wrong).
+bool qp_defect_enabled() { return qp_defect_level() > 0; }
+// The parts solved at most (MILP_QP_DEFECT_NODES to change it): each is a QP solve of the whole model.
+constexpr long long kQpDefectNodes = 1000;
+thread_local int t_qp_defect_depth = 0;  // > 0: a part of the branch is solved (it does not branch again)
+
+struct DefectAnswer {
+  bool ran = false;       // false: no box to split (an increased column without finite bounds, implied ones included)
+  Status status = Status::NumericalError;
+  long long nodes = 0;    // the parts solved
+  long long iterations = 0;
+  bool improved = false;  // x / objective: a better point than the one given
+  std::vector<double> x;
+  double objective = 0.0;  // the model's sense
+  double bound = 0.0;      // the minimization's (sense times the model's)
+};
+
+// The branch on the defect. `shift` is the diagonal's increase in the model's columns, `value` the given point's objective
+// and `bound` its proven bound, both in the minimization's sense (sense times the model's); `p` the model as a MipProblem
+// (a point holds if it violates it by at most 1e-6). Best first: the part with the least bound is split at the middle of the
+// increased column whose increase can be largest there (s_j (u_j - l_j)^2), until the best point is within max(requested
+// gap, kQpGapTol) of max(1, |objective|) of the least bound (or the absolute gap), the parts are kQpDefectNodes (or the
+// user's node limit), or the time is up. A part without an answer keeps its parent's bound and is split in turn.
+DefectAnswer qp_defect_branch(const Model& model, const MipProblem& p, const SolverParams& params, const Timer& timer,
+                              const Logger& log, const std::vector<double>& shift, double value, double bound) {
+  DefectAnswer out;
+  const Index n = model.num_cols();
+  std::vector<double> lo = model.col_lb, hi = model.col_ub;
+  implied_bounds(model, lo, hi);
+  std::vector<Index> cols;  // the increased columns: those split
+  for (Index j = 0; j < n; ++j) {
+    if (!(static_cast<size_t>(j) < shift.size() && shift[j] > 0.0)) continue;
+    if (!std::isfinite(lo[j]) || !std::isfinite(hi[j])) return out;
+    cols.push_back(j);
+  }
+  if (cols.empty()) return out;
+  out.ran = true;
+  const double sense = model.sense == ObjSense::Maximize ? -1.0 : 1.0;
+  static const long long cap = [] {
+    const char* e = std::getenv("MILP_QP_DEFECT_NODES");
+    return e && *e ? std::atoll(e) : kQpDefectNodes;
+  }();
+  const bool user = params.node_limit >= 0 && params.node_limit < cap;
+  const long long limit = user ? params.node_limit : cap;
+  double best = value;  // the incumbent, the minimization's
+  auto slack = [&] {
+    return std::max(params.mip_abs_gap, std::max(params.mip_rel_gap, kQpGapTol) * std::max(1.0, std::abs(best)));
+  };
+  struct Part {
+    double bound;
+    std::vector<double> lo, hi;  // of cols
+  };
+  auto later = [](const Part& a, const Part& b) { return a.bound > b.bound; };  // a min-heap on the bound
+  std::vector<Part> open;
+  {
+    Part root{bound, {}, {}};
+    for (const Index j : cols) root.lo.push_back(lo[j]), root.hi.push_back(hi[j]);
+    open.push_back(std::move(root));
+  }
+  std::vector<double> stuck;  // the bounds of parts that cannot be split
+  log.log(1, "QP: the increased diagonal's share of the gap is split off in the box of %zu columns (MILP_QP_DEFECT), at "
+             "most %lld parts\n", cols.size(), limit);
+  Model part = model;
+  SolverParams pp = params;
+  pp.verbosity = 0;
+  const Logger quiet(log.verbosity() >= 4 ? 1 : -1);
+  struct Inside {
+    Inside() { ++t_qp_defect_depth; }
+    ~Inside() { --t_qp_defect_depth; }
+  };
+  std::optional<Inside> inside;
+  inside.emplace();
+  enum class End { Closed, Limit, Time, Stuck } end = End::Stuck;
+  while (!open.empty()) {
+    std::pop_heap(open.begin(), open.end(), later);
+    Part at = std::move(open.back());
+    open.pop_back();
+    if (best - at.bound <= slack()) {
+      open.push_back(std::move(at));
+      std::push_heap(open.begin(), open.end(), later);
+      end = End::Closed;
+      break;
+    }
+    const bool full = out.nodes + 2 > limit, late = !(timer.elapsed() < params.time_limit);
+    if (full || late) {
+      open.push_back(std::move(at));
+      std::push_heap(open.begin(), open.end(), later);
+      end = late ? End::Time : End::Limit;
+      break;
+    }
+    size_t k = cols.size();
+    double widest = 0.0;
+    for (size_t c = 0; c < cols.size(); ++c) {
+      const double w = at.hi[c] - at.lo[c];
+      if (!(w > 1e-9 * std::max(1.0, std::abs(at.lo[c])))) continue;
+      const double weight = shift[cols[c]] * w * w;
+      if (weight > widest) widest = weight, k = c;
+    }
+    if (k == cols.size()) {
+      stuck.push_back(at.bound);
+      continue;
+    }
+    const double mid = at.lo[k] + 0.5 * (at.hi[k] - at.lo[k]);
+    bool timed_out = false;
+    for (int side = 0; side < 2; ++side) {
+      Part c{at.bound, at.lo, at.hi};
+      (side == 0 ? c.hi[k] : c.lo[k]) = mid;
+      for (size_t q = 0; q < cols.size(); ++q) part.col_lb[cols[q]] = c.lo[q], part.col_ub[cols[q]] = c.hi[q];
+      // Not solve_quadratic: a direction of descent of the part is one of the model, which has been asked (MILP_QUAD_DESCENT).
+      const SolveResult s = quadratic_route(part, pp, {}, timer, quiet, nullptr);
+      ++out.nodes;
+      out.iterations += s.stats.lp_iterations;
+      if (s.status == Status::Infeasible) continue;  // nothing in this part
+      if (s.has_solution) {
+        if (sense * s.objective < best && p.max_violation(s.x) <= 1e-6) {
+          best = sense * s.objective;
+          out.improved = true, out.x = s.x, out.objective = s.objective;
+        }
+        if ((s.status == Status::Optimal || s.status == Status::NumericalError) && std::isfinite(s.bound)) {
+          c.bound = std::max(c.bound, sense * s.bound);
+        }
+      }
+      if (s.status == Status::TimeLimit) timed_out = true;
+      open.push_back(std::move(c));
+      std::push_heap(open.begin(), open.end(), later);
+    }
+    if (out.nodes % 100 == 0 || out.nodes == 2) {
+      log.log(2, "QP: %lld parts, %zu open, the point %.10g, the least bound %.10g\n", out.nodes, open.size(),
+              sense * best, open.empty() ? sense * best : sense * open.front().bound);
+    }
+    if (timed_out) {
+      end = End::Time;
+      break;
+    }
+  }
+  inside.reset();
+  double low = best;
+  for (const Part& o : open) low = std::min(low, o.bound);
+  for (const double b : stuck) low = std::min(low, b);
+  out.bound = low;
+  const double proven = best - low;
+  if (proven <= slack()) {
+    out.status = Status::Optimal;
+  } else {
+    out.status = end == End::Time ? Status::TimeLimit : end == End::Limit ? Status::NodeLimit : Status::NumericalError;
+  }
+  log.log(1, "QP: %lld parts: the bound %.10g proves the point %.10g to a gap of %.3g (relative %.3g), %s\n", out.nodes,
+          sense * low, sense * best, proven, proven / std::max(1.0, std::abs(best)),
+          out.status == Status::Optimal     ? "within the requested one"
+          : out.status == Status::TimeLimit ? "more than requested at the time limit"
+          : out.status == Status::NodeLimit ? (user ? "more than requested at the node limit"
+                                                    : "more than requested after the parts allowed")
+                                            : "more than requested: no part left to split, the status is numerical trouble");
+  return out;
+}
+
+// MILP_QUAD_DESCENT (qp/quad_ray.hpp): the model is asked for a direction along which its objective falls without end, on
+// its own data, before any route solves it. quad_ray's LP gets a share of the time (dense least squares with 1000 free
+// columns: 1.2 s, the solve 0.6 s); cut off there, it is asked again once the answer is OPTIMAL, with all that is left.
+constexpr double kDescentShare = 0.1;
+
 SolveResult solve_quadratic(const Model& model, const SolverParams& params, const std::vector<double>& start,
+                            const Timer& timer, const Logger& log, IncumbentTracer* tracer) {
+  MipProblem p;
+  if (!quad_descent_enabled() || !MipProblem::from_model(model, &p)) {
+    return quadratic_route(model, params, start, timer, log, tracer);
+  }
+  std::vector<double> lo, hi;
+  const auto say = [&](QuadRay::Verdict v, const char* how, double t0) {
+    log.log(1, "Direction of descent (MILP_QUAD_DESCENT): %s%s (%.2fs)\n",
+            v == QuadRay::None ? "none" : v == QuadRay::Proven ? "proven" : "not decided", how, timer.elapsed() - t0);
+    return v;
+  };
+  const auto ask = [&](double share) {
+    const double t0 = timer.elapsed();
+    return say(quad_ray(p, p.num_rows(), &p.Q, lo, hi, {}, share * (params.time_limit - t0)).verdict, "", t0);
+  };
+  const double begun = timer.elapsed();
+  QuadRay::Verdict verdict = no_descent_by_signs(p, p.Q, lo, hi) ? say(QuadRay::None, ", by signs", begun) : ask(kDescentShare);
+  const double sense = model.sense == ObjSense::Maximize ? -1.0 : 1.0;
+  SolveResult r;
+  if (verdict != QuadRay::Proven) {
+    r = quadratic_route(model, params, start, timer, log, tracer);
+    if (verdict == QuadRay::None || r.status != Status::Optimal) return r;
+    verdict = ask(1.0);
+    r.stats.time = timer.elapsed();
+    if (verdict == QuadRay::None) return r;
+    if (verdict == QuadRay::Unknown) {
+      log.log(1, "The point %.10g is optimal only without such a direction: not proven\n", r.objective);
+      r.status = Status::NumericalError;
+      return r;
+    }
+    r.row_dual.clear(), r.reduced_cost.clear();
+    r.has_duals = false;
+  } else {
+    // Any feasible point will do: the direction leads from it without end (with integer columns too: the data is rational).
+    Model points = model;
+    points.obj.assign(points.obj.size(), 0.0);
+    points.obj_offset = 0.0;
+    points.q_row.clear(), points.q_col.clear(), points.q_val.clear();
+    r = solve_plain(points, {}, params, start, timer, log, nullptr, nullptr, false);
+  }
+  r.bound = r.status == Status::Infeasible ? sense * kInf : -sense * kInf;
+  r.stats.root_bound = r.bound;
+  if (r.has_solution) {
+    r.status = Status::Unbounded;
+    r.objective = model.objective_value(r.x);
+  }
+  r.stats.time = timer.elapsed();
+  return r;
+}
+
+SolveResult quadratic_route(const Model& model, const SolverParams& params, const std::vector<double>& start,
                             const Timer& timer, const Logger& log, IncumbentTracer* tracer, bool squares) {
   {
     const char* on = std::getenv("MILP_SQ_MILP");
@@ -3599,6 +5207,7 @@ SolveResult solve_quadratic(const Model& model, const SolverParams& params, cons
     ps.rows_before = p.num_rows(), ps.cols_before = p.num_cols(), ps.nnz_before = p.A.nnz();
     if (qps != QpPresolveStatus::Infeasible) {
       ps.rows = pre.reduced().num_rows(), ps.cols = pre.reduced().num_cols(), ps.nnz = pre.reduced().A.nnz();
+      ps.identity = pre.identity();
     }
     ps.time = timer.elapsed() - t0;
     if (qps == QpPresolveStatus::Infeasible) {
@@ -3611,7 +5220,8 @@ SolveResult solve_quadratic(const Model& model, const SolverParams& params, cons
     sp = &pre.reduced();
   }
   // Convexity of the problem solved (cross terms with fixed columns are linear terms).
-  const ConvexityResult cv = check_convexity(sp->Q);
+  const int bound_level = qp_bound_level();
+  const ConvexityResult cv = check_convexity(sp->Q, bound_level > 1 && model.num_integers() == 0);
   if (!cv.convex) {
     std::string msg = cv.message;
     if (model.sense == ObjSense::Maximize) msg += " (maximization needs a concave objective)";
@@ -3628,13 +5238,12 @@ SolveResult solve_quadratic(const Model& model, const SolverParams& params, cons
     if (!start.empty()) log.log(1, "QP: the start solution is not used (the barrier has no warm start)\n");
     QpSolution qs;
     bool no_duals = false;
-    // MILP_QP_BOUND (T-0780; 0 by default: the bound is a copy of the objective, and a wrong answer shows no gap). 1: the bound
-    // that the duals prove (qp_dual_gap). 2: and an answer is OPTIMAL only if that bound is within kQpGapTol of it. If not,
-    // the methods that have not run yet solve the problem too (careful_conic, then the barrier) until a point is proved;
-    // the answer is the one with the smallest gap, the bound the best of all, and if the gap is still open the status is
-    // NUMERIC with the point and the bound, as the MIQP search ends.
-    const char* qb = std::getenv("MILP_QP_BOUND");
-    const int bound_level = qb && *qb ? std::atoi(qb) : 0;
+    // MILP_QP_BOUND (T-0780; qp_bound_level). 0, the default: the bound is a copy of the objective, and a wrong answer shows
+    // no gap. 1: the bound that the duals prove (qp_dual_gap). 2: and an answer is OPTIMAL only if that bound proves it. If the
+    // gap is above kQpGapTol the point is polished (qp_polish), and the methods that have not run yet solve the problem too
+    // (careful_conic, then the barrier, each polished as well) until it is below. The answer is the one with the smallest
+    // gap, the bound the best of all. The status is OPTIMAL if that gap is within the requested one or kQpGapTol,
+    // whichever is larger, else NUMERIC with the point and the bound, as the MIQP search ends.
     bool barrier_ran = false;
     auto run_barrier = [&] {
       barrier_ran = true;
@@ -3642,6 +5251,7 @@ SolveResult solve_quadratic(const Model& model, const SolverParams& params, cons
       qo.time_limit = params.time_limit - timer.elapsed();
       qo.threads = std::max(1, threads);
       qo.log = &log;
+      qo.ray_as_read = bound_level > 1;  // the shift's steps of MILP_QP_BOUND=2: never in place of a ray of the model as read
       qs = solve_qp(*sp, sp->col_lb, sp->col_ub, qo, shift);
     };
     ConicProblem cp;
@@ -3766,7 +5376,7 @@ SolveResult solve_quadratic(const Model& model, const SolverParams& params, cons
       auto answer = [&](const QpSolution& q) {
         Answer a;
         a.x = postsolve(q.x);
-        a.objective = model.objective_value(a.x);
+        a.objective = model.reported_objective(0, a.x, model.objective_value(a.x));
         if (no_duals) return a;
         if (sp == &p) {
           a.y = q.y;
@@ -3781,34 +5391,66 @@ SolveResult solve_quadratic(const Model& model, const SolverParams& params, cons
       r.bound = a.objective;
       if (qs.approximate) log.log(1, "QP: solved only to about 1e-6 (numerical difficulties)\n");
       if (bound_level > 0 && !no_duals) {
-        auto measure = [&](const Answer& b) {
-          const QpDualGap g = qp_dual_gap(p, b.x, b.y);
+        std::vector<double> perturbation;  // the shift in p's columns
+        if (!shift.empty()) {
+          perturbation.assign(static_cast<size_t>(p.num_cols()), 0.0);
+          for (Index j = 0; j < sp->num_cols(); ++j) perturbation[sp == &p ? j : pre.col_map()[j]] = shift[j];
+        }
+        Index unlimited = 0;  // columns in which the bound is only that of the objective with twice the shift (qp_dual_gap)
+        auto measured = [&](const Answer& b, const QpDualGap& g) {
           log.log(1, "QP: bound from the duals: gap %.3g (relative %.3g; rows %.3g, columns %.3g, column %d), free duals %.3g\n",
                   g.gap, std::max(0.0, g.gap) / std::max(1.0, std::abs(b.objective)), g.rows, g.cols, g.worst_col, g.free_dual);
+          if (!shift.empty()) {
+            log.log(1, "QP: the quadratic objective is convex only up to a perturbation: the bound is lowered by %.3g\n", g.perturbed);
+            unlimited = std::max(unlimited, g.unlimited);
+          }
           return std::max(0.0, g.gap);
         };
-        double gap = measure(a);
+        double gap = measured(a, qp_dual_gap(p, a.x, a.y, perturbation));
         double bound = sense * a.objective - gap;  // p's minimization
-        if (!shift.empty()) {
-          // Q is convex only with the test's shift: the bound can miss by 1/2 sum shift_j (t_j - x_j)^2.
-          double miss = 0.0;
-          for (Index j = 0; j < sp->num_cols(); ++j) {
-            const double far = std::max(qs.x[j] - sp->col_lb[j], sp->col_ub[j] - qs.x[j]);
-            if (shift[j] != 0.0) miss += 0.5 * shift[j] * far * far;
-          }
-          log.log(1, "QP: the quadratic objective is convex only up to a perturbation: the bound can miss by %.3g\n", miss);
-        }
+        double lowest = sense * a.objective;       // of the points
         if (bound_level > 1) {
-          auto open = [&] { return !(sense * a.objective - bound <= kQpGapTol * std::max(1.0, std::abs(a.objective))); };
+          auto within = [&](double tol) { return sense * a.objective - bound <= tol * std::max(1.0, std::abs(a.objective)); };
+          auto open = [&] { return !within(kQpGapTol); };
+          auto compare = [&](Answer b, const QpDualGap& g) {
+            const double gap_b = measured(b, g);
+            const bool holds = p.max_violation(b.x) <= 1e-6, better = gap_b < gap && holds;
+            if (holds) lowest = std::min(lowest, sense * b.objective);
+            if (unlimited == 0) bound = std::max(bound, sense * b.objective - gap_b);
+            if (better) a = std::move(b), gap = gap_b;
+            // Each pair's shifted objective is another one then, its bound no bound for the next pair's point. A point below it
+            // shows that it is none for the model as read either.
+            if (unlimited > 0) bound = std::min(sense * a.objective - gap, lowest);
+          };
+          auto missing = [&](const char* name) {
+            log.log(1, "QP: the bound %.10g does not meet the objective %.10g: %s\n", sense * bound, a.objective, name);
+          };
+          // The gap that gap_report warns of: relative to the objective itself, so it can be far below kQpGapTol.
+          auto warned = [&] {
+            const double f = std::abs(a.objective);
+            return sense * a.objective - bound > std::max({params.mip_abs_gap, params.mip_rel_gap * f, 1e-9 * std::max(1.0, f)});
+          };
+          auto polish = [&](const Answer& b) {
+            if (!(open() || warned()) || !(params.time_limit - timer.elapsed() > 0.0)) return;
+            missing("the active set's equations");
+            Answer c;
+            c.x = b.x, c.y = b.y;
+            const QpDualGap g = qp_polish(p, c.x, c.y, perturbation);
+            if (!(g.gap < kInf)) return;
+            c.objective = model.reported_objective(0, c.x, model.objective_value(c.x));
+            c.d = qp_reduced_costs(p, c.x, c.y);
+            compare(std::move(c), g);
+          };
           auto second = [&](const char* name, auto&& solve_again) {
             if (!open()) return;
-            log.log(1, "QP: the bound %.10g does not meet the objective %.10g: %s\n", sense * bound, a.objective, name);
+            if (t_qp_defect_depth > 0 && qp_defect_level() < 2) return;  // a part of MILP_QP_DEFECT's branch
+            missing(name);
             if (!solve_again()) return;
-            Answer b = answer(qs);
-            const double gap_b = measure(b);
-            bound = std::max(bound, sense * b.objective - gap_b);
-            if (gap_b < gap && p.max_violation(b.x) <= 1e-6) a = std::move(b), gap = gap_b;
+            const Answer b = answer(qs);
+            compare(b, qp_dual_gap(p, b.x, b.y, perturbation));
+            polish(b);
           };
+          polish(Answer(a));
           second("the conic method again", careful_conic);
           second("the barrier as well", [&] {
             if (barrier_ran || sp->num_cols() == 0 || !(params.time_limit - timer.elapsed() > 0.0)) return false;
@@ -3819,7 +5461,48 @@ SolveResult solve_quadratic(const Model& model, const SolverParams& params, cons
           });
           r.stats.barrier_iterations = r.stats.lp_iterations = qs.iterations;
           if (open()) {
-            log.log(1, "QP: the bound %.10g does not prove the point %.10g optimal\n", sense * bound, a.objective);
+            const double proven = sense * a.objective - bound;
+            const bool enough = within(std::max(params.mip_rel_gap, kQpGapTol)) || proven <= params.mip_abs_gap;
+            log.log(1, "QP: the bound %.10g proves the point %.10g to a gap of %.3g (relative %.3g), %s\n", sense * bound,
+                    a.objective, proven, proven / std::max(1.0, std::abs(a.objective)),
+                    enough ? "within the requested one" : "more than requested: the status is numerical trouble");
+            if (!enough) r.status = Status::NumericalError;
+            // MILP_QP_DEFECT (see qp_defect_enabled): the gap of the increased diagonal closed by splitting its box.
+            if (!enough && qp_defect_enabled() && t_qp_defect_depth == 0 && !shift.empty() && unlimited == 0 &&
+                model.objectives.empty()) {
+              const DefectAnswer d = qp_defect_branch(model, p, params, timer, log, perturbation, sense * a.objective, bound);
+              if (d.ran) {
+                if (d.improved) {
+                  // The part's duals are those of its box: none for the model.
+                  a.x = d.x, a.objective = d.objective, a.y.clear(), a.d.clear();
+                  no_duals = true;
+                }
+                bound = d.bound;
+                r.status = d.status;
+                r.gap_ruled = true;
+                r.stats.nodes = d.nodes;
+                r.stats.lp_iterations += d.iterations;
+              }
+            }
+          }
+        }
+        if (unlimited > 0) {
+          log.log(1,
+                  "WARNING: the bound is that of the objective with the increased diagonal (twice the increase that makes Q "
+                  "convex; %d columns have no limits)\n",
+                  unlimited);
+          // That objective has an optimum along every direction. Where the model as read falls without end there is none, and
+          // where the gap above allows for it (a slope of 1e-6 and an increase of 2e-6, twice the shift: -1/4) only the proof
+          // tells.
+          const double left = params.time_limit - timer.elapsed();
+          const QuadRay ray = quad_ray(p, p.num_rows(), &p.Q, p.col_lb, p.col_ub, a.x, std::max(1.0, left));
+          if (ray.verdict == QuadRay::Proven) {
+            log.log(1, "Unbounded: a direction of the model's own rows and quadratic terms\n");
+            r.status = Status::Unbounded;
+            bound = -kInf;
+            no_duals = true;
+          } else if (ray.verdict == QuadRay::Unknown && r.status == Status::Optimal) {
+            log.log(1, "QP: not known whether the objective falls without end: the status is numerical trouble\n");
             r.status = Status::NumericalError;
           }
         }
@@ -3886,7 +5569,7 @@ SolveResult solve(const Model& model, const SolverParams& params) { return solve
 
 namespace {
 
-// MILP_COL_UNIT=2: the point x of R.model, the reformulation of `scaled`, in the user's units, with a violation of at most
+// MILP_COL_UNIT >= 2: the point x of R.model, the reformulation of `scaled`, in the user's units, with a violation of at most
 // 1e-6 there; empty if it is not found. A zero that a logical constraint asks for is one within 1e-6 in the search, which is
 // 2^45 times as much in the user's unit. So it has to be exact: set to 0 in x if the rows allow it, else by the LP
 // with the integers of x and its zeros fixed. (Example: an SOS member at 1e-6, whose row is violated by 3e-6 without it.)
@@ -3934,7 +5617,7 @@ SolveResult solve_logical(const Model& user, const SolverParams& params, const s
                           const Timer& timer, const Logger& log, IncumbentReporter* reporter, IncumbentTracer* tracer,
                           bool allow_units = true) {
   const long long work_start = work::now();
-  // MILP_COL_UNIT=2 (col_unit.hpp): from here to the point's way back below, the model is in scaled columns.
+  // MILP_COL_UNIT >= 2 (col_unit.hpp): from here to the point's way back below, the model is in scaled columns.
   Model scaled;
   ColumnUnits units;
   const bool whole = column_units_mode() >= 2;
@@ -4017,7 +5700,18 @@ SolveResult solve_quadratic_model(const Model& model, const SolverParams& params
     t_spatial_next = false;
     if (r.status != Status::NonConvex || !spatial) return r;
     std::string why;
-    if (auto rs = solve_spatial(model, params, start, timer, log, tracer, why)) return *rs;
+    ++t_spatial_depth;
+    auto rs = [&] {
+      struct Leave {
+        ~Leave() { --t_spatial_depth; }
+      } leave;
+      return solve_spatial(model, params, start, timer, log, tracer, why);
+    }();
+    if (rs) {
+      if (t_spatial_depth == 0) settle_quad_point(model, params, *rs, timer, log);
+      rs->stats.presolve.identity = false;  // (its own solves; MILP_ANSWER_RETRY_SAME reads only the QP presolve's route)
+      return *rs;
+    }
     log.log(1, "ERROR: the model is not convex, and spatial branch-and-bound does not apply: %s\n", why.c_str());
     return r;
   }
@@ -4175,8 +5869,14 @@ SolveResult solve_quadratic_units(const Model& user, const SolverParams& params,
       // A logical constraint may have a finite big-M in the scaled columns only.
       log.log(1, "Column units: no solve without the scaling: %s\n", e.what());
     }
-    if (s && s->has_solution && s->status != Status::NumericalError) return *s;
-    return keep_scaled_answer(user, scaled, units, searched, std::move(r), std::move(s), params, timer, log);
+    // Two solves (and keep_scaled_answer's own): none of them is the identity of the chain (MILP_ANSWER_RETRY_SAME).
+    if (s && s->has_solution && s->status != Status::NumericalError) {
+      s->stats.presolve.identity = false;
+      return *s;
+    }
+    SolveResult k = keep_scaled_answer(user, scaled, units, searched, std::move(r), std::move(s), params, timer, log);
+    k.stats.presolve.identity = false;
+    return k;
   }
   r.objective = user.objective_value(r.x);
   // A value put on its bound may make the point better than the optimum that was found, as in solve_plain.
@@ -4185,9 +5885,9 @@ SolveResult solve_quadratic_units(const Model& user, const SolverParams& params,
   return r;
 }
 
-// MILP_ANSWER_EXACT_QUAD (T-0787, off; quad_answer.hpp): the caller's own solve of a quadratic model, solved once more
-// without presolve when presolve took part and the OPTIMAL answer's point does not hold. The second answer is the solve's
-// if it is finished (OPTIMAL with a point that holds; INFEASIBLE or unbounded) or stopped at a limit with a point that
+// MILP_ANSWER_EXACT_QUAD (T-0787, the default since T-0836; quad_answer.hpp): the caller's own solve of a quadratic model,
+// solved once more without presolve when presolve took part and the OPTIMAL answer's point does not hold. The second
+// answer is the solve's if it is finished (OPTIMAL with a point that holds; INFEASIBLE or unbounded) or stopped at a limit with a point that
 // holds; else the one of the two whose point misses by less, for answer_exact_report to call NUMERIC. Nodes and LP
 // iterations are those of both. An answer whose objective, as the route computes it, is not its point's is NUMERIC here:
 // solve() replaces that value by the point's own.
@@ -4210,6 +5910,52 @@ SolveResult solve_quadratic_checked(const Model& model, const SolverParams& para
   QuadAnswer c;
   const std::string missed = judge(r, c);
   if (missed.empty()) return r;
+  // MILP_QP_BRING_BACK (quad_point.hpp): an OPTIMAL point that misses is moved onto the rows first, before the solve
+  // without presolve and MILP_ANSWER_RETRY_SAME. Only where bring_back_quad_point works (no logical constraints) and the
+  // objective is one (gap_left_open does not judge several).
+  if (r.status == Status::Optimal && quad_bring_back_enabled() && !model.has_logical() && model.objectives.empty()) {
+    const double t0 = timer.elapsed();
+    std::vector<double> y = r.x;
+    QuadPointFix fix;
+    // The time limit may be what ended the solve: a second then, for a few pivots (as MILP_QC_POINT).
+    const bool found = bring_back_quad_point(model, y, std::max(1.0, params.time_limit - timer.elapsed()), &fix);
+    r.stats.lp_iterations += fix.pivots;
+    char what[160];
+    std::snprintf(what, sizeof what, "MILP_QP_BRING_BACK; %d rounds, %lld pivots, %.3gs", fix.rounds, fix.pivots,
+                  timer.elapsed() - t0);
+    if (!found) {
+      log.log(1, "The returned point does not hold (MILP_ANSWER_EXACT_QUAD): %s; not brought back (%s): no point that "
+                 "holds was found next to it\n",
+              missed.c_str(), what);
+    } else {
+      SolveResult b = r;
+      b.x = std::move(y);
+      b.objective = r.oa_exact ? model.exact_objective_value(0, b.x) : model.objective_value(b.x);
+      QuadAnswer d;
+      const std::string still = judge(b, d);
+      // MILP_QC_POINT's rule (quad_point.cpp, correct_point): better than the bound by more than the gap, one of the two
+      // is wrong; a gap open after the move is one that nothing closed.
+      const double sense = model.sense == ObjSense::Maximize ? -1.0 : 1.0;
+      const double beyond = sense * (b.bound - b.objective), size = std::abs(b.objective);
+      const bool contradicts =
+          beyond > std::max({params.mip_abs_gap, params.mip_rel_gap * size, 1e-9 * std::max(1.0, size)});
+      if (beyond > 0.0) b.bound = b.objective;
+      const bool taken = still.empty() && !contradicts && !gap_left_open(model, params, b);
+      char moved[160];
+      std::snprintf(moved, sizeof moved, "the objective moved by %.3g to %.10g, bound %.10g", sense * (b.objective - r.objective),
+                    b.objective, b.bound);
+      log.log(1, "The returned point does not hold (MILP_ANSWER_EXACT_QUAD): %s; brought back (%s): %s; %s%s\n",
+              missed.c_str(), what, moved,
+              !still.empty() ? "not taken, it still misses: "
+              : taken        ? "taken"
+                             : "not taken, the objective is not within the requested gap of the bound",
+              still.c_str());
+      if (taken) {
+        b.stats.time = timer.elapsed();
+        return b;
+      }
+    }
+  }
   const auto numeric_objective = [&](SolveResult& a) {
     if (quad_objective_miss(model, a.x, a.objective) > 0.0 && a.status == Status::Optimal) {
       a.status = Status::NumericalError;
@@ -4226,6 +5972,14 @@ SolveResult solve_quadratic_checked(const Model& model, const SolverParams& para
     log.log(1, "The returned point does not hold (MILP_ANSWER_EXACT_QUAD): %s; %s\n", missed.c_str(),
             r.status == Status::Optimal ? "no solve without presolve" : to_string(r.status));
     numeric_objective(r);
+    return r;
+  }
+  if (r.stats.presolve.identity && answer_retry_same()) {
+    // The solve without presolve is this one again (quad_answer.hpp): it ends at this point, which it does not take.
+    log.log(1, "The returned point does not hold (MILP_ANSWER_EXACT_QUAD): %s; presolve changed nothing, no solve "
+               "without presolve (MILP_ANSWER_RETRY_SAME): the status is NUMERIC\n", missed.c_str());
+    r.status = Status::NumericalError;
+    r.stats.time = timer.elapsed();
     return r;
   }
   log.log(1, "The returned point does not hold (MILP_ANSWER_EXACT_QUAD): %s; solved again without presolve\n",
@@ -4294,7 +6048,7 @@ ExactCoverAttempt exact_cover_attempt(const Model& model, const SolverParams& pa
                       : params.node_limit >= 0 ? "a node limit, which partial covers have no count in"
                                                : nullptr;
   if (other) {
-    log.log(1, "Exact cover (MILP_EXACT_COVER=%d): not tried: %s\n", mode, other);
+    log.log(recogniser_level("MILP_EXACT_COVER", false), "Exact cover (MILP_EXACT_COVER=%d): not tried: %s\n", mode, other);
     return out;
   }
   const Timer reading;
@@ -4322,7 +6076,8 @@ ExactCoverAttempt exact_cover_attempt(const Model& model, const SolverParams& pa
   if (*reason) {
     record.fallbacks = record.recognized;
     exact_cover_count(count);
-    log.log(1, "Exact cover (MILP_EXACT_COVER=%d): not tried: %s; %lld rows, columns and entries looked at in %.1f us\n",
+    log.log(recogniser_level("MILP_EXACT_COVER", eligible),
+            "Exact cover (MILP_EXACT_COVER=%d): not tried: %s; %lld rows, columns and entries looked at in %.1f us\n",
             mode, reason, looked, us);
     return out;
   }
@@ -4424,6 +6179,9 @@ ExactCoverAttempt exact_cover_attempt(const Model& model, const SolverParams& pa
 SolveResult solve_ordinary(const Model& model, const SolverParams& params, const std::vector<double>& start,
                            const Timer& timer, const Logger& log, IncumbentReporter* reporter, IncumbentTracer* tracer,
                            bool top) {
+  if (top && sched_pred_mode() > 0 && (model.has_quadratic_rows() || model.has_quadratic() || model.has_logical())) {
+    log.log(1, "Schedule rows (MILP_SCHED_PRED=%d): not tried: not a linear model\n", sched_pred_mode());
+  }
   if (model.has_quadratic_rows() || model.has_quadratic()) {
     return top ? solve_quadratic_checked(model, params, start, timer, log, tracer)
                : solve_quadratic_units(model, params, start, timer, log, tracer);
@@ -4432,15 +6190,184 @@ SolveResult solve_ordinary(const Model& model, const SolverParams& params, const
     // MILP_SOFT_GRID (T-0734): in the caller's own solve only, not in one that a solve makes itself.
     const std::shared_ptr<SoftGridUse> grid = top ? soft_grid_start(model, params, log) : nullptr;
     SolveResult r = solve_plain(model, {}, params, start, timer, log, reporter, tracer, true, nullptr, true, true, true,
-                                nullptr, grid, top);
+                                nullptr, grid, top, top);
     if (grid) soft_grid_report(*grid, log);
     return r;
   }
   return solve_logical(model, params, start, timer, log, reporter, tracer);
 }
 
+// MILP_DEBUG_ANSWER (T-0765): a line on stderr for an answer whose point the final check refuses: the status, what found
+// the point, its objective, the incumbents before it and the best objective among those that the check passes.
+void answer_debug(const Model& model, const SolveResult& r, const std::vector<std::vector<double>>& seen,
+                  const IncumbentTracer& tracer) {
+  if (!r.has_solution || model.has_quadratic_rows() || !answer_refused(model, r.x)) return;
+  const double sense = model.sense == ObjSense::Maximize ? -1.0 : 1.0;
+  int passing = 0;
+  double best = kInf;
+  for (const std::vector<double>& x : seen) {
+    if (answer_refused(model, x)) continue;
+    ++passing;
+    best = std::min(best, sense * model.objective_value(x));
+  }
+  std::fprintf(stderr, "ANSWER-REFUSED %s source '%s' obj %.17g incumbents %zu passing %d best %.17g\n",
+               to_string(r.status), tracer.last_source().c_str(), model.objective_value(r.x), seen.size(), passing,
+               sense * best);
+}
+
+// MILP_ANSWER_RETRY=1 (T-0765; off by default, read per solve): `first` is the caller's solve's answer, after `seconds`
+// and `work` units. Where the final check would make it NUMERIC (answer_refused: the point misses a row with a term of
+// 2^34 or more), the point is repaired: its integers kept, its continuous columns chosen by the exact distances to the
+// rows' sides (exact_repair).
+//  - A status at a limit stays, with the repaired point if there is one. The bound stays too: it is at most the
+//    refused point's objective already.
+//  - OPTIMAL rests on the refused point: the tree closed on it, and better points with other integers may be left (24 of
+//    the 2651 NUMERIC answers of T-0754's chain record hide a wrong one). So the model is solved once more, without
+//    presolve, whose own arithmetic made most of those points, from the repaired point, by a search whose points hold the
+//    rows exactly (SearchOptions::answer_exact). It is bounded as the re-solve beside a refused point
+//    (resolve_beside_refused): kRefusedResolveFactor times the first solve's effort, at least a floor, within the
+//    caller's limits. Its answer is taken if it is OPTIMAL with a point that holds (answer_holds); otherwise `first`
+//    stays, and ends NUMERIC as without the switch.
+//  - That second proof is made in the same double arithmetic, and it can lose what the first one saw: on 59 models of
+//    the adversary (seed 7650011; 54 of them of its prod family) it was OPTIMAL at a wrong value, with a bound above what
+//    the refused point's own integers allow. So it has to agree with exact_repair about those: its bound may not be
+//    above theirs (ExactRepair::bound). Where nothing is proven about them (-inf) no second solve could be taken, and
+//    none is made.
+//  - Where they are proven infeasible there is no such bound. Then the model is solved again only if doubles resolve
+//    1e-6 of its rows as the second solve has them, the fixed columns out (fixed_columns_out): each row's terms sum to
+//    less than 2^34. Par #18907 of seed 7650013 was OPTIMAL -38 (optimum -43) while a fixed column's term of 4.2e11
+//    stayed in a row of integer terms of 1.5e-5.
+// Linear models without logical constraints only.
+SolveResult retry_refused_answer(const Model& model, const SolverParams& params, SolveResult first, double seconds,
+                                 long long work, IncumbentReporter* reporter, IncumbentTracer* tracer) {
+  if (!first.has_solution || model.has_quadratic() || model.has_quadratic_rows() || model.has_logical()) return first;
+  const bool optimal = first.status == Status::Optimal;
+  const bool at_limit = first.status == Status::TimeLimit || first.status == Status::NodeLimit ||
+                        first.status == Status::MemoryLimit || first.status == Status::IterationLimit;
+  if (!(optimal || at_limit) || interrupted() || !answer_refused(model, first.x)) return first;
+  MipProblem p;
+  if (!MipProblem::from_model(model, &p)) return first;
+  const Logger log(params.verbosity);
+  const Timer timer;
+  const long long work_start = work::now();
+  AnswerRetryCounts n;
+  n.refused = 1;
+  ExactRepairLimits lim;
+  // As the final polish: it may pass the time limit a little.
+  if (!params.deterministic) {
+    lim.time_limit = std::min(2.0, std::max(0.5, 0.01 * (is_finite(params.time_limit) ? params.time_limit : 200.0)));
+  }
+  const ExactRepair repair = exact_repair(p, first.x, p.col_lb, p.col_ub, lim);
+  n.repaired = repair.holds;
+  const double refused_obj = first.objective;
+  char found[96];
+  if (repair.holds) std::snprintf(found, sizeof found, "repaired to %.12g", p.display_sense * repair.objective);
+  else std::snprintf(found, sizeof found, "not repaired");
+  if (at_limit) {
+    n.limit = repair.holds;
+    count_answer_retry(n);
+    log.log(1, "Refused answer (MILP_ANSWER_RETRY): the final check refuses the point with objective %.12g; %s; %s\n",
+            refused_obj, found, repair.holds ? "taken, the status stays" : "kept");
+    if (repair.holds) {
+      first.x = repair.x;
+      first.objective = model.objective_value(first.x);
+      first.bound = p.display_sense * std::min(p.display_sense * first.bound, repair.objective);
+      first.row_dual.clear(), first.reduced_cost.clear(), first.col_basis.clear(), first.row_basis.clear();
+      first.has_duals = first.fixed_mip_duals = false;  // of the refused point
+    }
+    return first;
+  }
+  if (first.stats.presolve.unbounded_or_infeasible) {
+    // With a feasible point that verdict says unbounded, and `first` is already a search's without presolve: a second one
+    // that overlooks the ray again does not refute it (T-0754's ratio record, #6315: unbounded, both OPTIMAL -4096).
+    count_answer_retry(n);
+    log.log(1, "Refused answer (MILP_ANSWER_RETRY): the final check refuses the point with objective %.12g; %s; not solved "
+               "again: presolve calls the model unbounded or infeasible\n", refused_obj, found);
+    return first;
+  }
+  if (!repair.infeasible && !is_finite(repair.bound)) {
+    n.unproven = 1;
+    count_answer_retry(n);
+    log.log(1, "Refused answer (MILP_ANSWER_RETRY): the final check refuses the point with objective %.12g; %s; not solved "
+               "again: nothing is proven about its integers, which a second answer would have to agree with\n",
+            refused_obj, found);
+    return first;
+  }
+  const FixedColumnsOut rows = fixed_columns_out(model);
+  if (repair.infeasible && !(rows.largest < kResolvedTerm)) {
+    // No point has those integers, so there is nothing for a second bound to agree with.
+    n.unproven = 1;
+    count_answer_retry(n);
+    log.log(1, "Refused answer (MILP_ANSWER_RETRY): the final check refuses the point with objective %.12g; %s; not solved "
+               "again: no point has its integers, and with rows of up to %.3g a second proof cannot be checked\n",
+            refused_obj, found, rows.largest);
+    return first;
+  }
+  SolverParams again = params;
+  again.presolve = false;
+  const double time_left = params.time_limit - seconds - timer.elapsed();
+  if (params.deterministic) {
+    again.time_limit = time_left;
+    again.work_limit = std::max(kRefusedResolveWork, kRefusedResolveFactor * static_cast<double>(work));
+    if (params.work_limit >= 0.0) {
+      again.work_limit = std::min(again.work_limit, params.work_limit - static_cast<double>(work) -
+                                                        static_cast<double>(work::now() - work_start));
+    }
+  } else {
+    again.time_limit = std::min(time_left, std::max(kRefusedResolveTime, kRefusedResolveFactor * seconds));
+  }
+  if (params.node_limit >= 0) again.node_limit = params.node_limit - first.stats.nodes;
+  const bool left = again.time_limit > 0.0 && (again.work_limit > 0.0 || !params.deterministic) &&
+                    (params.node_limit < 0 || again.node_limit > 0);
+  log.log(1, "Refused answer (MILP_ANSWER_RETRY): the final check refuses the point with objective %.12g; %s; %s\n",
+          refused_obj, found,
+          left ? "solving again without presolve, points judged by the final check" : "nothing left of the limits");
+  if (!left) {
+    count_answer_retry(n);
+    return first;
+  }
+  n.resolves = 1;
+  SolveResult re;
+  {
+    const AnswerExactScope scope;
+    // top = false: a solve that this one makes itself (no certificate of MILP_SOFT_GRID, no detector of a model class).
+    re = solve_ordinary(rows.model, again, repair.holds ? repair.x : std::vector<double>{}, Timer(), log, reporter,
+                        tracer, false);
+  }
+  if (re.has_duals) {  // the reduced costs of model's columns
+    for (const FixedColumnsOut::Entry& e : rows.out) {
+      re.reduced_cost[static_cast<size_t>(e.col)] -= e.value * re.row_dual[static_cast<size_t>(e.row)];
+    }
+  }
+  const bool proven = re.status == Status::Optimal && re.has_solution && answer_holds(model, re.x);
+  const bool agrees = repair.infeasible || p.display_sense * re.bound <=
+                                               repair.bound + 1e-6 * std::max(1.0, std::abs(repair.bound));
+  const bool taken = proven && agrees;
+  n.taken = taken;
+  n.refuted = proven && !agrees;
+  count_answer_retry(n);
+  char answer[64] = "", why[128] = "taken";
+  if (re.has_solution) std::snprintf(answer, sizeof answer, " %.12g", re.objective);
+  if (!proven) {
+    std::snprintf(why, sizeof why, "not proven, the refused answer stays");
+  } else if (!agrees) {
+    std::snprintf(why, sizeof why, "not taken: the refused point's integers may allow %.12g; the refused answer stays",
+                  p.display_sense * repair.bound);
+  }
+  log.log(1, "Refused answer (MILP_ANSWER_RETRY): solved again: %s%s; %s\n", to_string(re.status), answer, why);
+  SolveResult& out = taken ? re : first;
+  const SolveStats a = first.stats, b = re.stats;
+  out.stats.time = seconds + timer.elapsed();
+  out.stats.nodes = a.nodes + b.nodes;
+  out.stats.lp_iterations = a.lp_iterations + b.lp_iterations;
+  out.stats.presolve = a.presolve;
+  return out;
+}
+
 SolveResult solve_model(const Model& model, const SolverParams& params, const std::vector<double>& start,
-                        IncumbentReporter* reporter, IncumbentTracer* tracer, bool top, ExactCoverRecord& record) {
+                        IncumbentReporter* reporter, IncumbentTracer* tracer, bool top, ExactCoverRecord& record,
+                        AssignEnumRecord& assign, BlockColorRecord& coloring, PartitionRecord& partition,
+                        CutPackRecord& pack, CumulativeRecord& cumulative, ArgminRecord& argmin) {
   const Timer timer;
   const Logger log(params.verbosity);
   if (top && exact_cover_mode() > 0) {
@@ -4454,6 +6381,110 @@ SolveResult solve_model(const Model& model, const SolverParams& params, const st
       const ExactCoverPoint& known = cover.rest->known;
       if (const char* what = exact_cover_keep(r, known)) {
         log.log(1, "Exact cover: the cover of %.12g %s\n", known.objective, what);
+      }
+      return r;
+    }
+  }
+  // MILP_ASSIGN_ENUM (T-0740, assign_enum.hpp): in the caller's own solve only, on the model as read. No model is both an
+  // exact cover, whose sides are all 1, and an assignment, whose linking equations have side 0.
+  if (top && assign_enum_mode() > 0) {
+    const auto found = [&](const std::vector<double>& x, double objective) {
+      if (tracer) tracer->record(objective, "assignment enumeration", timer.elapsed());
+      if (reporter) reporter->report(x, -kInf);
+    };
+    AssignEnumAttempt attempt = assign_enum_solve(model, params, start, timer, log, found, &assign);
+    if (attempt.answer) return std::move(*attempt.answer);
+    if (assign.fallbacks > 0) {
+      SolverParams rest = params;
+      rest.work_limit = attempt.work_limit;
+      return solve_ordinary(model, rest, attempt.point, timer, log, reporter, tracer, top);
+    }
+  }
+  // MILP_BLOCK_COLOR (T-0744, block_color.hpp): in the caller's own solve only, on the model as read. Its rows are no
+  // equations with side 0, as an assignment's, and not all equations with side 1, as an exact cover's.
+  if (top && block_color_mode() > 0) {
+    const auto found = [&](const std::vector<double>& x, double objective) {
+      if (tracer) tracer->record(objective, "block coloring", timer.elapsed());
+      if (reporter) reporter->report(x, -kInf);
+    };
+    BlockColorAttempt attempt = block_color_solve(model, params, start, timer, log, found, &coloring);
+    if (attempt.answer) return std::move(*attempt.answer);
+    if (coloring.fallbacks > 0) {
+      SolverParams rest = params;
+      rest.work_limit = attempt.work_limit;
+      return solve_ordinary(model, rest, start, timer, log, reporter, tracer, top);
+    }
+  }
+  // MILP_PARTITION_MAX (T-0747, partition_max.hpp): the same for partitions. No model is one of the three above as well: its
+  // rows have one side other than 0 or 1 at least, the bins' sizes, and its continuous columns a cost.
+  if (top && partition_max_mode() > 0) {
+    const auto found = [&](const std::vector<double>& x, double objective) {
+      if (tracer) tracer->record(objective, "partition enumeration", timer.elapsed());
+      if (reporter) reporter->report(x, -kInf);
+    };
+    PartitionAttempt attempt = partition_max_solve(model, params, start, timer, log, found, &partition);
+    if (attempt.answer) return std::move(*attempt.answer);
+    if (partition.fallbacks > 0) {
+      SolverParams rest = params;
+      rest.work_limit = attempt.work_limit;
+      return solve_ordinary(model, rest, attempt.point, timer, log, reporter, tracer, top);
+    }
+  }
+  // MILP_CUT_PACK (T-0741, cut_pack.hpp): the same, for disjoint cuts of a graph in interchangeable slots. Such a model
+  // has inequalities and costs of -1: it is no exact cover, whose rows are equations with side 1, and no assignment,
+  // whose costs are not negative; its columns are all binary, a partition's continuous columns have a cost.
+  if (top && cut_pack_mode() > 0) {
+    const auto found = [&](const std::vector<double>& x, double objective) {
+      if (tracer) tracer->record(objective, "cut packing", timer.elapsed());
+      if (reporter) reporter->report(x, -kInf);
+    };
+    CutPackAttempt attempt = cut_pack_solve(model, params, start, timer, log, found, &pack);
+    if (attempt.answer) return std::move(*attempt.answer);
+    if (pack.fallbacks > 0) {
+      SolverParams rest = params;
+      rest.work_limit = attempt.work_limit;
+      return solve_ordinary(model, rest, attempt.point, timer, log, reporter, tracer, top);
+    }
+  }
+  // MILP_CUMULATIVE (T-0746, cumulative.hpp): the same, for jobs on one resource and their makespan. Its one column with
+  // a cost is continuous: the models of the four above whose columns are all binary are not one, and a partition's
+  // continuous columns are several. A cap leaves the ordinary solve the makespan's lower bound that the deadlines
+  // excluded proved, on a copy of the model.
+  if (top && cumulative_mode() > 0) {
+    const auto found = [&](const std::vector<double>& x, double objective) {
+      if (tracer) tracer->record(objective, "cumulative schedule", timer.elapsed());
+      if (reporter) reporter->report(x, -kInf);
+    };
+    CumulativeAttempt attempt = cumulative_solve(model, params, start, timer, log, found, &cumulative);
+    if (attempt.answer) return std::move(*attempt.answer);
+    if (cumulative.fallbacks > 0) {
+      SolverParams rest = params;
+      rest.work_limit = attempt.work_limit;
+      if (attempt.lower) {
+        Model raised = model;
+        raised.col_lb[attempt.makespan] = *attempt.lower;
+        return solve_ordinary(raised, rest, attempt.point, timer, log, reporter, tracer, top);
+      }
+      return solve_ordinary(model, rest, attempt.point, timer, log, reporter, tracer, top);
+    }
+  }
+  // MILP_ARGMIN_WEIGHTS (T-0964, argmin_weights.hpp): the same, for groups of values over a few weights and their smallest
+  // ones. Its costs are on binaries only and its weights continuous, so no model of the ones above is one. A cap leaves a
+  // bound, which the answer of the ordinary solve gets where it is the better one.
+  if (top && argmin_weights_mode() > 0) {
+    const auto found = [&](const std::vector<double>& x, double objective) {
+      if (tracer) tracer->record(objective, "weight search", timer.elapsed());
+      if (reporter) reporter->report(x, -kInf);
+    };
+    ArgminAttempt attempt = argmin_weights_solve(model, params, start, timer, log, found, &argmin);
+    if (attempt.answer) return std::move(*attempt.answer);
+    if (argmin.fallbacks > 0) {
+      SolverParams rest = params;
+      rest.work_limit = attempt.work_limit;
+      SolveResult r = solve_ordinary(model, rest, attempt.point.empty() ? start : attempt.point, timer, log, reporter,
+                                     tracer, top);
+      if (attempt.bound && argmin_weights_tighten(model, params, *attempt.bound, r)) {
+        log.log(1, "Weight search: its bound %.12g is the better one: %s\n", *attempt.bound, to_string(r.status));
       }
       return r;
     }
@@ -4478,17 +6509,73 @@ struct SolveDepth {
 
 }  // namespace
 
+// What MILP_PARITY_FIX did since c0 (parity_fix.hpp; T-0737): the counters of tools/regress_report.md, then its own.
+// Printed whenever the switch is on, zeros included (no attempt: a model without a presolve, or one changed before it).
+// A nested solve prints its share first; the last line is the whole solve's.
+static void parity_fix_report(const ParityFixCounts& c0, const SolverParams& params) {
+  if (!PresolveOptions::from_env().parity_fix) return;
+  const ParityFixCounts c = parity_fix_counts();
+  const Logger log(params.verbosity);
+  const long long attempts = c.attempts - c0.attempts;
+  log.log(1, "Detector MILP_PARITY_FIX=1 (whole solve): attempts %lld, early_rejects %lld, recognized %lld, constructed "
+             "%lld, budget_exhausted %lld, accepted %lld, fallbacks %lld, scan_s %.7f, action_s %.7f, work %lld, "
+             "peak_scratch_bytes %lld\n",
+          attempts, c.early_rejects - c0.early_rejects, c.recognized - c0.recognized, c.constructed - c0.constructed,
+          c.budget_exhausted - c0.budget_exhausted, c.accepted - c0.accepted, c.fallbacks - c0.fallbacks,
+          c.scan_time - c0.scan_time, c.action_time - c0.action_time, c.work - c0.work, attempts > 0 ? c.scratch : 0);
+  auto n = [&](ParityOutcome o) { return c.outcome[static_cast<int>(o)] - c0.outcome[static_cast<int>(o)]; };
+  log.log(1, "Parity equations (MILP_PARITY_FIX): %lld over %lld binaries, %lld binaries fixed; components: %lld fixed, "
+             "%lld underdetermined, %lld over the size limit, %lld over the work limit, %lld rank deficient, %lld "
+             "inconsistent, %lld refused\n",
+          c.rows - c0.rows, c.binaries - c0.binaries, c.fixed - c0.fixed, n(ParityOutcome::Fixed),
+          n(ParityOutcome::Underdetermined), n(ParityOutcome::Capped), n(ParityOutcome::Budget),
+          n(ParityOutcome::Deficient), n(ParityOutcome::Inconsistent), n(ParityOutcome::Refused));
+}
+
+// The same for MILP_MERGE_ITEMS (merge_items.hpp; T-0962). The passes of a solve: one on the model as read, one on the
+// presolved model; more where a solve presolves its model again from the start.
+static void merge_items_report(const MergeItemsCounts& c0, const SolverParams& params) {
+  if (!PresolveOptions::from_env().merge_items) return;
+  const MergeItemsCounts c = merge_items_counts();
+  const Logger log(params.verbosity);
+  const long long attempts = c.attempts - c0.attempts;
+  log.log(1, "Detector MILP_MERGE_ITEMS=1 (whole solve): attempts %lld, early_rejects %lld, recognized %lld, constructed "
+             "%lld, budget_exhausted %lld, accepted %lld, fallbacks %lld, scan_s %.7f, action_s %.7f, work %lld, "
+             "peak_scratch_bytes %lld\n",
+          attempts, c.early_rejects - c0.early_rejects, c.recognized - c0.recognized, c.constructed - c0.constructed,
+          c.budget_exhausted - c0.budget_exhausted, c.accepted - c0.accepted, c.fallbacks - c0.fallbacks,
+          c.scan_time - c0.scan_time, c.action_time - c0.action_time, c.work - c0.work, attempts > 0 ? c.scratch : 0);
+  MergeItemsCounts::At at[2];
+  for (int k = 0; k < 2; ++k) {
+    at[k].classes = c.at[k].classes - c0.at[k].classes, at[k].items = c.at[k].items - c0.at[k].items;
+    at[k].before = c.at[k].before - c0.at[k].before, at[k].after = c.at[k].after - c0.at[k].after;
+  }
+  log.log(1, "Interchangeable items (MILP_MERGE_ITEMS): as read %lld classes, %lld items, integers %lld -> %lld; "
+             "presolved %lld classes, %lld items, integers %lld -> %lld\n",
+          at[0].classes, at[0].items, at[0].before, at[0].after, at[1].classes, at[1].items, at[1].before, at[1].after);
+}
+
 SolveResult solve(const Model& model, const SolverParams& params_in, const std::vector<double>& start) {
   const SolveDepth depth;
+  const ParityFixCounts parity0 = parity_fix_counts();
+  const MergeItemsCounts items0 = merge_items_counts();
   // Several objectives: a sequence of ordinary solves (each comes back here with one objective).
   if (!model.objectives.empty()) {
     SolveResult r = solve_multi_objective(model, params_in, start);
     if (depth.top()) answer_exact_report(model, params_in, r);  // MILP_ANSWER_EXACT (T-0665): the point of the last stage
+    parity_fix_report(parity0, params_in);
+    merge_items_report(items0, params_in);
     return r;
   }
   const TmirKeepfreeCounts keepfree0 = tmir_keepfree_counts();  // MILP_TMIR_KEEPFREE's reach in this solve (T-0551)
+  const ImpliedIntCounts implint0 = implied_int_counts();       // what MILP_NO_IMPLINT would take away (T-0968)
   const TmirDropvalCounts dropval0 = tmir_dropval_counts();     // MILP_TMIR_DROPVAL=2's (T-0763)
   const CutFracCounts frac0 = cut_frac_counts();                // MILP_CUT_FRAC_SAFE's (T-0758)
+  const MirBetaCounts beta0 = mir_beta_counts();                // MILP_MIR_BETA_EXACT's (T-0900)
+  const McfCounts mcf0 = mcf_counts();                          // the network separator's (T-0977)
+  const CancelAggCounts cagg0 = cancel_agg_counts();            // MILP_CANCEL_AGG's (T-0978)
+  const OrderCycleCounts order0 = order_cycle_counts();         // MILP_ORDER_CYCLE's (T-0975)
+  const RowHullCounts hull0 = row_hull_counts();                // MILP_ROW_HULL's (T-0976)
   // The interrupt flags of this solve: the caller's (never written here) and a local one, set when
   // the incumbent callback asks to stop (so the caller's flag stays clear for its next solve).
   std::atomic<bool> local_flag{false};
@@ -4499,9 +6586,20 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   SolverParams cb_params = params;
   cb_params.on_incumbent = params_in.on_incumbent;
   std::optional<IncumbentReporter> reporter;
-  if (params_in.on_incumbent && !model.has_quadratic()) reporter.emplace(model, cb_params);
+  // MILP_DEBUG_ANSWER=1 (development, T-0765): the caller's solve notes each incumbent as a callback gets it, and
+  // answer_debug says after it how many of them the final check passes.
+  std::vector<std::vector<double>> seen;
+  const bool debug_answer = depth.top() && !model.has_quadratic() && std::getenv("MILP_DEBUG_ANSWER") != nullptr;
+  if (debug_answer) {
+    cb_params.on_incumbent = [&seen, user = params_in.on_incumbent](const std::vector<double>& x, double obj,
+                                                                    double bound) {
+      seen.push_back(x);
+      return user ? user(x, obj, bound) : false;
+    };
+  }
+  if (cb_params.on_incumbent && !model.has_quadratic()) reporter.emplace(model, cb_params);
   std::optional<IncumbentTracer> tracer;
-  if (params_in.trace_incumbents) tracer.emplace(model.sense);
+  if (params_in.trace_incumbents || debug_answer) tracer.emplace(model.sense);
   const long long agg_round0 = Presolver::agg_round_total();
   const long long agg_round_vs10 = Presolver::agg_round_vs1_total();
   const long long agg_round_runs0 = Presolver::agg_round_exact_runs();
@@ -4513,16 +6611,27 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const long long side_nearest0 = Presolver::side_nearest_total();
   const long long dual_bound_err0 = Presolver::dual_bound_err_total();
   const long long parallel_equation0 = Presolver::parallel_equation_total();
+  const long long parallel_carry_out0 = Presolver::parallel_carry_out_total();
   const long long singleton_out0 = Presolver::singleton_out_total();
+  const long long singleton_int0 = Presolver::singleton_int_total();
   const long long dominated_carry0 = Presolver::dominated_carry_total();
+  const long long dominated_carry_round0 = Presolver::dominated_carry_round_total();
   const long long forcing_exact0 = Presolver::forcing_exact_total();
   const long long row_infeas_abs0 = Presolver::row_infeas_abs_total();
   const long long fixed_value_err0 = Presolver::fixed_value_err_total();
   const long long coef_err_range0 = Presolver::coef_err_range_total();
   const long long implied_margin0 = Presolver::implied_margin_total();
   const long long subst_exact0 = Presolver::subst_exact_total();
+  const long long subst_roundoff0 = Presolver::subst_roundoff_total();
+  const long long cost_cancel_round0 = Presolver::cost_cancel_round_total();
+  const long long copy_diff0 = Presolver::copy_diff_total();
+  const long long copy_diff_last0 = Presolver::copy_diff_last_total();
+  const ViCounts vi0 = Presolver::vi_total();
   const DualSimplex::CheckCounts checks0 = DualSimplex::check_counts();
   const RecessionCounts cones0 = recession_counts();
+  const UnboundedOriginalCounts unbd_orig0 = unbounded_original_counts();
+  const BandRayCounts band_ray0 = band_ray_counts();
+  const ImpliedBoundsCounts implied0 = implied_bounds_counts();
   const CutLoopFreshCounts fresh0 = cutloop_fresh_counts();
   const RltStageCounts rlt0 = rlt_stage_counts();
   const ContradictCounts contra0 = contradict_counts();
@@ -4532,28 +6641,128 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const FixedSideCounts fixed0 = fixed_side_counts();
   const ColumnUnitCounts units0 = column_unit_counts(), quad_units0 = column_unit_counts(true);
   const QpPresolveRowCounts qp_rows0 = qp_presolve_row_counts();
+  const SpatialPointCounts spatial_point0 = spatial_point_counts();
   const FixedLpSafeCounts fixed_safe0 = fixed_lp_safe_counts();
+  const RoundMissCounts round_miss0 = round_miss_counts();
+  const ContObjCounts contobj0 = contobj_counts();
   const SbAbsCounts sb_abs0 = sb_abs_counts();
+  const RootLnsCounts root_lns0 = root_lns_counts();
+  const AnswerRetryCounts retry0 = answer_retry_counts();
+  const PolishPoolCounts polish_pool0 = polish_pool_counts();
   const PackRepairCounts pack0 = pack_repair_counts();
+  const PairedPatternsCounts paired0 = paired_patterns_counts();
+  const PeakLoadCounts peak0 = peak_load_counts();
+  const BalanceSplitCounts balance0 = balance_split_counts();
+  const StageBeamCounts beam0 = stage_beam_counts();
+  const GroupLnsCounts group0 = group_lns_counts();
   ExactCoverRecord cover;
+  AssignEnumRecord assign;
+  BlockColorRecord coloring;
+  PartitionRecord partition;
+  CutPackRecord cut_pack;
+  CumulativeRecord cumulative;
+  ArgminRecord argmin;
+  const Timer solve_timer;
   SolveResult r = solve_model(model, params, start, reporter ? &*reporter : nullptr, tracer ? &*tracer : nullptr,
-                              depth.top(), cover);
+                              depth.top(), cover, assign, coloring, partition, cut_pack, cumulative, argmin);
+  if (debug_answer) answer_debug(model, r, seen, *tracer);
+  const bool retry = depth.top() && answer_retry();
+  if (retry) {
+    r = retry_refused_answer(model, params, std::move(r), solve_timer.elapsed(), work::now() - work_start,
+                             reporter ? &*reporter : nullptr, tracer ? &*tracer : nullptr);
+  }
   r.stats.work = work::now() - work_start;
-  // MILP_EXACT_COVER (T-0732): the attempt of the caller's solve, the only one that makes any (the solves inside it never
+  // MILP_ANSWER_RETRY (T-0765): as the next line. Nothing refused: the solve is that without the switch.
+  if (retry) {
+    const AnswerRetryCounts c = answer_retry_counts(), &o = retry0;
+    Logger(params.verbosity).log(1, "Answers refused by the final check (MILP_ANSWER_RETRY): %lld, %lld repaired, %lld "
+                                    "taken at a limit, %lld solved again, %lld taken from it; in those searches %lld "
+                                    "points refused, %lld repaired, %lld nodes closed with every integer fixed; not "
+                                    "solved again %lld with nothing proven about the integers, not taken %lld beyond "
+                                    "what they may allow\n",
+                                 c.refused - o.refused, c.repaired - o.repaired, c.limit - o.limit,
+                                 c.resolves - o.resolves, c.taken - o.taken, c.points - o.points,
+                                 c.points_repaired - o.points_repaired, c.leaves - o.leaves, c.unproven - o.unproven,
+                                 c.refuted - o.refuted);
+  }
+  // MILP_ARGMIN_WEIGHTS (T-0964): the attempt of the caller's solve, the only one that makes any (the solves inside it never
   // do). Printed whenever the switch is on, zeros included; tools/regress_report.md has the fields.
-  if (depth.top() && exact_cover_mode() > 0) {
-    Logger(params.verbosity).log(1, "Detector MILP_EXACT_COVER=%d (whole solve): attempts %d, early_rejects %d, recognized"
+  if (depth.top() && argmin_weights_mode() > 0) {
+    Logger(params.verbosity).log(1, "Detector MILP_ARGMIN_WEIGHTS=%d (whole solve): attempts %d, early_rejects %d, recognized"
                                     " %d, constructed %d, budget_exhausted %d, accepted %d, fallbacks %d, scan_s %.7f,"
-                                    " action_s %.7f, work %lld, peak_scratch_bytes %lld\n", exact_cover_mode(),
+                                    " action_s %.7f, work %lld, peak_scratch_bytes %lld\n", argmin_weights_mode(),
+                                 argmin.attempts, argmin.early_rejects, argmin.recognized, argmin.constructed,
+                                 argmin.budget_exhausted, argmin.accepted, argmin.fallbacks, argmin.scan_s,
+                                 argmin.action_s, argmin.work, argmin.peak_scratch_bytes);
+  }
+  // MILP_CUMULATIVE (T-0746): the attempt of the caller's solve, the only one that makes any (the solves inside it never
+  // do). Printed whenever the switch is on, zeros included; tools/regress_report.md has the fields.
+  if (depth.top() && cumulative_mode() > 0) {
+    Logger(params.verbosity).log(1, "Detector MILP_CUMULATIVE=%d (whole solve): attempts %d, early_rejects %d, recognized"
+                                    " %d, constructed %d, budget_exhausted %d, accepted %d, fallbacks %d, scan_s %.7f,"
+                                    " action_s %.7f, work %lld, peak_scratch_bytes %lld\n", cumulative_mode(),
+                                 cumulative.attempts, cumulative.early_rejects, cumulative.recognized,
+                                 cumulative.constructed, cumulative.budget_exhausted, cumulative.accepted,
+                                 cumulative.fallbacks, cumulative.scan_s, cumulative.action_s, cumulative.work,
+                                 cumulative.peak_scratch_bytes);
+  }
+  // MILP_CUT_PACK (T-0741): the attempt of the caller's solve, the only one that makes any (the solves inside it never
+  // do). Printed whenever the switch is on, zeros included; tools/regress_report.md has the fields.
+  if (depth.top() && cut_pack_mode() > 0) {
+    Logger(params.verbosity).log(1, "Detector MILP_CUT_PACK=%d (whole solve): attempts %d, early_rejects %d, recognized"
+                                    " %d, constructed %d, budget_exhausted %d, accepted %d, fallbacks %d, scan_s %.7f,"
+                                    " action_s %.7f, work %lld, peak_scratch_bytes %lld\n", cut_pack_mode(),
+                                 cut_pack.attempts, cut_pack.early_rejects, cut_pack.recognized, cut_pack.constructed,
+                                 cut_pack.budget_exhausted, cut_pack.accepted, cut_pack.fallbacks, cut_pack.scan_s,
+                                 cut_pack.action_s, cut_pack.work, cut_pack.peak_scratch_bytes);
+  }
+  // MILP_BLOCK_COLOR (T-0744): the attempt of the caller's solve, the only one that makes any (the solves inside it never
+  // do). Printed whenever the switch is on, zeros included; tools/regress_report.md has the fields.
+  if (depth.top() && block_color_mode() > 0) {
+    Logger(params.verbosity).log(1, "Detector MILP_BLOCK_COLOR=%d (whole solve): attempts %d, early_rejects %d, recognized"
+                                    " %d, constructed %d, budget_exhausted %d, accepted %d, fallbacks %d, scan_s %.7f,"
+                                    " action_s %.7f, work %lld, peak_scratch_bytes %lld\n", block_color_mode(),
+                                 coloring.attempts, coloring.early_rejects, coloring.recognized, coloring.constructed,
+                                 coloring.budget_exhausted, coloring.accepted, coloring.fallbacks, coloring.scan_s,
+                                 coloring.action_s, coloring.work, coloring.peak_scratch_bytes);
+  }
+  // MILP_ASSIGN_ENUM (T-0740): the attempt of the caller's solve, the only one that makes any (the solves inside it never
+  // do). Printed whenever the switch is on, zeros included (recogniser_level); tools/regress_report.md has the fields.
+  if (depth.top() && assign_enum_mode() > 0) {
+    Logger(params.verbosity).log(recogniser_level("MILP_ASSIGN_ENUM", assign.recognized > 0),
+                                 "Detector MILP_ASSIGN_ENUM=%d (whole solve): attempts %d, early_rejects %d, recognized"
+                                 " %d, constructed %d, budget_exhausted %d, accepted %d, fallbacks %d, scan_s %.7f,"
+                                 " action_s %.7f, work %lld, peak_scratch_bytes %lld\n", assign_enum_mode(),
+                                 assign.attempts, assign.early_rejects, assign.recognized, assign.constructed,
+                                 assign.budget_exhausted, assign.accepted, assign.fallbacks, assign.scan_s,
+                                 assign.action_s, assign.work, assign.peak_scratch_bytes);
+  }
+  // MILP_PARTITION_MAX (T-0747): likewise.
+  if (depth.top() && partition_max_mode() > 0) {
+    Logger(params.verbosity).log(1, "Detector MILP_PARTITION_MAX=%d (whole solve): attempts %d, early_rejects %d, recognized"
+                                    " %d, constructed %d, budget_exhausted %d, accepted %d, fallbacks %d, scan_s %.7f,"
+                                    " action_s %.7f, work %lld, peak_scratch_bytes %lld\n", partition_max_mode(),
+                                 partition.attempts, partition.early_rejects, partition.recognized, partition.constructed,
+                                 partition.budget_exhausted, partition.accepted, partition.fallbacks, partition.scan_s,
+                                 partition.action_s, partition.work, partition.peak_scratch_bytes);
+  }
+  // MILP_EXACT_COVER (T-0732): the attempt of the caller's solve, the only one that makes any (the solves inside it never
+  // do). Printed whenever the switch is on, zeros included (recogniser_level); tools/regress_report.md has the fields.
+  if (depth.top() && exact_cover_mode() > 0) {
+    Logger(params.verbosity).log(recogniser_level("MILP_EXACT_COVER", cover.recognized > 0),
+                                 "Detector MILP_EXACT_COVER=%d (whole solve): attempts %d, early_rejects %d, recognized"
+                                 " %d, constructed %d, budget_exhausted %d, accepted %d, fallbacks %d, scan_s %.7f,"
+                                 " action_s %.7f, work %lld, peak_scratch_bytes %lld\n", exact_cover_mode(),
                                  cover.attempts, cover.early_rejects, cover.recognized, cover.constructed,
                                  cover.budget_exhausted, cover.accepted, cover.fallbacks, cover.scan_s, cover.action_s,
                                  cover.work, cover.peak_scratch_bytes);
   }
   // MILP_PACK_REPAIR (T-0731): what it did in this solve, at every level (process-wide: concurrent solves too). Printed
-  // whenever the switch is on, zeros included; in the caller's solve only, the one that can run it.
+  // whenever the switch is on, zeros included (recogniser_level); in the caller's solve only, the one that can run it.
   if (pack_repair_mode() > 0 && depth.top()) {
     const PackRepairCounts c = pack_repair_counts(), &o = pack0;
-    Logger(params.verbosity).log(1, "Pack repair over the whole solve (MILP_PACK_REPAIR=%d): %lld models scanned, %lld "
+    const int level = recogniser_level("MILP_PACK_REPAIR", c.recognised > o.recognised);
+    Logger(params.verbosity).log(level, "Pack repair over the whole solve (MILP_PACK_REPAIR=%d): %lld models scanned, %lld "
                                     "recognised (work %lld, %.3g ms); %lld repacked, %lld at the search limit, %lld "
                                     "matchings failed, %lld points refused by the model (work %lld, %.3g ms); %lld points"
                                     " offered: %lld lost in presolve, %lld not taken, %lld taken\n",
@@ -4564,7 +6773,7 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  c.points - o.points, c.lost - o.lost, c.refused - o.refused, c.accepted - o.accepted);
     // The line of tools/regress_report.md. One scan a solve at most, so the sum of the tables is their peak.
     const long long scans = c.scans - o.scans, early = c.early - o.early, accepted = c.accepted - o.accepted;
-    Logger(params.verbosity).log(1, "Detector MILP_PACK_REPAIR=%d (whole solve): attempts %lld, early_rejects %lld, "
+    Logger(params.verbosity).log(level, "Detector MILP_PACK_REPAIR=%d (whole solve): attempts %lld, early_rejects %lld, "
                                     "recognized %lld, constructed %lld, budget_exhausted %lld, accepted %lld, fallbacks "
                                     "%lld, scan_s %.9f, action_s %.9f, work %lld, peak_scratch_bytes %lld\n",
                                  pack_repair_mode(), scans, early, c.recognised - o.recognised, c.points - o.points,
@@ -4572,6 +6781,130 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  1e-9 * static_cast<double>(c.scan_ns - o.scan_ns),
                                  1e-9 * static_cast<double>(c.ns - o.ns),
                                  c.scan_work - o.scan_work + c.work - o.work, c.scratch_bytes - o.scratch_bytes);
+  }
+  // MILP_PAIRED_PATTERNS (T-0739): likewise (process-wide counts; one scan a solve at most, so the sum of the tables is
+  // their peak). Printed whenever the switch is on, zeros included; in the caller's solve only.
+  if (paired_patterns_mode() > 0 && depth.top()) {
+    const PairedPatternsCounts c = paired_patterns_counts(), &o = paired0;
+    Logger(params.verbosity).log(1, "Paired patterns over the whole solve (MILP_PAIRED_PATTERNS=%d): %lld models scanned,"
+                                    " %lld recognised (work %lld, %.3g ms), %lld refused by a deficit; %lld pattern "
+                                    "searches, %lld masters, %lld without a point, %lld at a limit, %lld points refused"
+                                    " by the model (work %lld, %.3g ms); %lld points offered: %lld lost in presolve, "
+                                    "%lld not taken, %lld taken\n",
+                                 paired_patterns_mode(), c.scans - o.scans, c.recognised - o.recognised,
+                                 c.scan_work - o.scan_work, 1e-6 * static_cast<double>(c.scan_ns - o.scan_ns),
+                                 c.deficits - o.deficits, c.searched - o.searched, c.masters - o.masters,
+                                 c.failures - o.failures, c.capped - o.capped, c.invalid - o.invalid, c.work - o.work,
+                                 1e-6 * static_cast<double>(c.ns - o.ns), c.points - o.points, c.lost - o.lost,
+                                 c.refused - o.refused, c.accepted - o.accepted);
+    const long long scans = c.scans - o.scans, early = c.early - o.early, accepted = c.accepted - o.accepted;
+    Logger(params.verbosity).log(1, "Detector MILP_PAIRED_PATTERNS=%d (whole solve): attempts %lld, early_rejects %lld, "
+                                    "recognized %lld, constructed %lld, budget_exhausted %lld, accepted %lld, fallbacks "
+                                    "%lld, scan_s %.9f, action_s %.9f, work %lld, peak_scratch_bytes %lld\n",
+                                 paired_patterns_mode(), scans, early, c.recognised - o.recognised,
+                                 c.points - o.points, c.capped - o.capped, accepted, scans - early - accepted,
+                                 1e-9 * static_cast<double>(c.scan_ns - o.scan_ns),
+                                 1e-9 * static_cast<double>(c.ns - o.ns),
+                                 c.scan_work - o.scan_work + c.work - o.work, c.scratch_bytes - o.scratch_bytes);
+  }
+  // MILP_PEAK_LOAD (T-0738): as for MILP_PACK_REPAIR.
+  if (peak_load_mode() > 0 && depth.top()) {
+    const PeakLoadCounts c = peak_load_counts(), &o = peak0;
+    Logger(params.verbosity).log(1, "Peak load over the whole solve (MILP_PEAK_LOAD=%d): %lld models scanned, %lld "
+                                    "recognised (work %lld, %.3g ms); %lld bounds raised (%lld knapsack steps), %lld "
+                                    "placements failed (%lld attempts, %lld rows looked at), %lld at a limit, %lld refused"
+                                    " by the model (work %lld and %lld of the LP, %.3g ms); %lld points offered: %lld lost"
+                                    " in presolve, %lld not taken, %lld taken\n",
+                                 peak_load_mode(), c.scans - o.scans, c.recognised - o.recognised,
+                                 c.scan_work - o.scan_work, 1e-6 * static_cast<double>(c.scan_ns - o.scan_ns),
+                                 c.bounds - o.bounds, c.steps - o.steps, c.misses - o.misses, c.attempts - o.attempts,
+                                 c.visits - o.visits, c.capped - o.capped, c.invalid - o.invalid, c.work - o.work,
+                                 c.lp_work - o.lp_work, 1e-6 * static_cast<double>(c.ns - o.ns), c.points - o.points,
+                                 c.lost - o.lost, c.refused - o.refused, c.accepted - o.accepted);
+    // Every model it does not know it leaves before it allocates anything: an early reject. constructed: a bound above
+    // the model's or a point; accepted: such a bound, or the point taken by the search.
+    const long long scans = c.scans - o.scans, known = c.recognised - o.recognised, used = c.used - o.used;
+    const long long accepted = std::min(used, std::max(c.bounds - o.bounds, c.accepted - o.accepted));
+    Logger(params.verbosity).log(1, "Detector MILP_PEAK_LOAD=%d (whole solve): attempts %lld, early_rejects %lld, "
+                                    "recognized %lld, constructed %lld, budget_exhausted %lld, accepted %lld, fallbacks "
+                                    "%lld, scan_s %.9f, action_s %.9f, work %lld, peak_scratch_bytes %lld\n",
+                                 peak_load_mode(), scans, scans - known, known, used, c.capped - o.capped, accepted,
+                                 known - accepted, 1e-9 * static_cast<double>(c.scan_ns - o.scan_ns),
+                                 1e-9 * static_cast<double>(c.ns - o.ns),
+                                 c.scan_work - o.scan_work + c.work - o.work + c.lp_work - o.lp_work,
+                                 c.scratch_bytes - o.scratch_bytes);
+  }
+  // MILP_BALANCE_SPLIT (T-0745): as for MILP_PEAK_LOAD.
+  if (balance_split_mode() > 0 && depth.top()) {
+    const BalanceSplitCounts c = balance_split_counts(), &o = balance0;
+    Logger(params.verbosity).log(1, "Balance split over the whole solve (MILP_BALANCE_SPLIT=%d): %lld models scanned, %lld "
+                                    "refused at once, %lld recognised (work %lld, %.3g ms); %lld indicators fixed to 1 "
+                                    "(%lld proven ones already 1) in %lld models; %lld constructions: %lld without a point"
+                                    ", %lld at a limit, %lld refused by the model (work %lld, %.3g ms); %lld points "
+                                    "offered: %lld lost in presolve, %lld not taken, %lld taken\n",
+                                 balance_split_mode(), c.scans - o.scans, c.early - o.early, c.recognised - o.recognised,
+                                 c.scan_work - o.scan_work, 1e-6 * static_cast<double>(c.scan_ns - o.scan_ns),
+                                 c.fixed - o.fixed, c.already - o.already, c.proofs - o.proofs, c.tried - o.tried,
+                                 c.misses - o.misses, c.capped - o.capped, c.invalid - o.invalid, c.work - o.work,
+                                 1e-6 * static_cast<double>(c.ns - o.ns), c.points - o.points, c.lost - o.lost,
+                                 c.refused - o.refused, c.accepted - o.accepted);
+    // constructed: a fixing or a point; accepted: a fixing, or the point taken by the search.
+    const long long known = c.recognised - o.recognised, used = c.used - o.used;
+    const long long accepted = std::min(used, std::max(c.proofs - o.proofs, c.accepted - o.accepted));
+    Logger(params.verbosity).log(1, "Detector MILP_BALANCE_SPLIT=%d (whole solve): attempts %lld, early_rejects %lld, "
+                                    "recognized %lld, constructed %lld, budget_exhausted %lld, accepted %lld, fallbacks "
+                                    "%lld, scan_s %.9f, action_s %.9f, work %lld, peak_scratch_bytes %lld\n",
+                                 balance_split_mode(), c.scans - o.scans, c.early - o.early, known, used,
+                                 c.capped - o.capped, accepted, known - accepted,
+                                 1e-9 * static_cast<double>(c.scan_ns - o.scan_ns),
+                                 1e-9 * static_cast<double>(c.ns - o.ns), c.scan_work - o.scan_work + c.work - o.work,
+                                 c.scratch_bytes - o.scratch_bytes);
+  }
+  // MILP_GROUP_LNS (T-0748): as for MILP_STAGE_BEAM.
+  if (group_lns_mode() > 0 && depth.top()) {
+    const GroupLnsCounts c = group_lns_counts(), &o = group0;
+    const Logger out(params.verbosity);
+    out.log(1, "Group LNS over the whole solve (MILP_GROUP_LNS=%d): %lld models scanned, %lld refused at once, %lld "
+               "recognised (work %lld, %.3g ms); %lld restrictions: %lld lost in presolve, %lld without the budget, %lld "
+               "solved: %lld at a limit, %lld empty, %lld with a point (%lld nodes, LP work %lld, %.3g s); of the points "
+               "%lld improved by RENS, %lld not taken, %lld taken\n",
+            group_lns_mode(), c.scans - o.scans, c.early - o.early, c.recognised - o.recognised, c.scan_work - o.scan_work,
+            1e-6 * static_cast<double>(c.scan_ns - o.scan_ns), c.plans - o.plans, c.lost - o.lost, c.shorts - o.shorts,
+            c.attempts - o.attempts, c.capped - o.capped, c.empty - o.empty, c.found - o.found, c.nodes - o.nodes,
+            c.lp_work - o.lp_work, 1e-9 * static_cast<double>(c.ns - o.ns), c.beaten - o.beaten, c.refused - o.refused,
+            c.accepted - o.accepted);
+    // The line of tools/regress_report.md. constructed: a sub-MIP's point; accepted: taken by the search.
+    out.log(1, "Detector MILP_GROUP_LNS=%d (whole solve): attempts %lld, early_rejects %lld, recognized %lld, "
+               "constructed %lld, budget_exhausted %lld, accepted %lld, fallbacks %lld, scan_s %.9f, action_s %.9f, "
+               "work %lld, peak_scratch_bytes %lld\n",
+            group_lns_mode(), c.scans - o.scans, c.early - o.early, c.recognised - o.recognised, c.found - o.found,
+            c.capped - o.capped, c.accepted - o.accepted, c.recognised - o.recognised - (c.accepted - o.accepted),
+            1e-9 * static_cast<double>(c.scan_ns - o.scan_ns), 1e-9 * static_cast<double>(c.ns - o.ns),
+            c.scan_work - o.scan_work + c.lp_work - o.lp_work, c.scratch_bytes - o.scratch_bytes);
+  }
+  // MILP_STAGE_BEAM (T-0733): what it did in this solve, at every level (process-wide: concurrent solves too). Printed
+  // whenever the switch is on, zeros included; in the caller's solve only, the one that can run it.
+  if (stage_beam_mode() > 0 && depth.top()) {
+    const StageBeamCounts c = stage_beam_counts(), &o = beam0;
+    const Logger out(params.verbosity);
+    out.log(1, "Stage beam over the whole solve (MILP_STAGE_BEAM=%d): %lld models scanned, %lld recognised (work %lld, "
+               "%.3g ms); %lld states expanded, %lld found, %lld left out, %lld pairs, %lld searches at a limit, %lld "
+               "sequences, %lld refused by the side rows (work %lld, %.3g ms); %lld points offered: %lld lost in "
+               "presolve, %lld not taken, %lld taken\n",
+            stage_beam_mode(), c.scans - o.scans, c.recognised - o.recognised, c.scan_work - o.scan_work,
+            1e-6 * static_cast<double>(c.scan_ns - o.scan_ns), c.expanded - o.expanded, c.unique - o.unique,
+            c.dropped - o.dropped, c.tests - o.tests, c.exhausted - o.exhausted, c.finals - o.finals, c.misses - o.misses,
+            c.work - o.work, 1e-6 * static_cast<double>(c.ns - o.ns), c.points - o.points, c.lost - o.lost,
+            c.refused - o.refused, c.accepted - o.accepted);
+    // The line of tools/regress_report.md. One scan a solve at most, so the sum of the tables is their peak.
+    const long long scans = c.scans - o.scans, early = c.early - o.early, accepted = c.accepted - o.accepted;
+    out.log(1, "Detector MILP_STAGE_BEAM=%d (whole solve): attempts %lld, early_rejects %lld, recognized %lld, "
+               "constructed %lld, budget_exhausted %lld, accepted %lld, fallbacks %lld, scan_s %.9f, action_s %.9f, "
+               "work %lld, peak_scratch_bytes %lld\n",
+            stage_beam_mode(), scans, early, c.recognised - o.recognised, c.points - o.points, c.exhausted - o.exhausted,
+            accepted, scans - early - accepted, 1e-9 * static_cast<double>(c.scan_ns - o.scan_ns),
+            1e-9 * static_cast<double>(c.ns - o.ns), c.scan_work - o.scan_work + c.work - o.work,
+            c.scratch_bytes - o.scratch_bytes);
   }
   // MILP_HOLDS_EXACT (T-0660): every check of the solve, its restarts', sub-MIPs' and re-solve's included
   // (process-wide: concurrent solves too). Printed whenever the switch is on, zeros included.
@@ -4583,25 +6916,33 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                     " %lld that the plain sum takes (polish %lld, postsolved %lld, rounded %lld, start "
                                     "%lld)\n", a + b + c + d, a, b, c, d);
   }
-  // MILP_LMIP_EXACT (T-0760): every local MIP of the solve, as above. Printed whenever the switch is on, zeros included.
+  // MILP_LMIP_EXACT (T-0760): every local MIP of the solve, as above. Printed whenever the switch is on, at verbosity 2
+  // when 0 (the default since T-0771: no line in an ordinary log): the search is then the one without the switch.
   if (lmip_exact()) {
     const LocalMipExactCounts c = lmip_exact_counts();
-    Logger(params.verbosity).log(1, "Local MIP points refused by the rows' exact miss (MILP_LMIP_EXACT; every local MIP"
-                                    " of the solve): %lld that the plain sum takes, in %lld runs\n",
-                                 c.refused - lmip_exact0.refused, c.runs - lmip_exact0.runs);
+    const long long refused = c.refused - lmip_exact0.refused;
+    Logger(params.verbosity).log(refused > 0 ? 1 : 2,
+                                 "Local MIP points refused by the rows' exact miss (MILP_LMIP_EXACT; every local MIP"
+                                 " of the solve): %lld that the plain sum takes, in %lld runs\n",
+                                 refused, c.runs - lmip_exact0.runs);
   }
   // MILP_FIXED_SIDE_EXACT (T-0683): printed in the same way, with every presolve of the solve, the sub-MIPs' and a
-  // restart's included. All zero: the switch changed nothing in this solve.
+  // restart's included. All zero: the switch changed nothing in this solve. With the variable set, zeros included;
+  // at the default (2 since T-0830, the variable not set) only a line with a count, as the other switches' lines.
   if (fixed_side_exact_enabled()) {
     const FixedSideCounts c = fixed_side_counts();
-    Logger(params.verbosity).log(1, "Rows changed by their fixed columns' exact sum (MILP_FIXED_SIDE_EXACT; every presolve "
-                                    "of the solve, sub-MIPs included): %lld folded, %lld moved, %lld by more than 1e-9 of "
-                                    "the side, %lld carries, %lld fixed early\n", c.folded - fixed0.folded,
-                                 c.moved - fixed0.moved,
-                                 c.folded_rel - fixed0.folded_rel + c.moved_rel - fixed0.moved_rel,
-                                 c.carries - fixed0.carries, c.early - fixed0.early);
+    const bool zeros = std::getenv("MILP_FIXED_SIDE_EXACT") != nullptr;
+    const long long folded = c.folded - fixed0.folded, moved = c.moved - fixed0.moved,
+                    rel = c.folded_rel - fixed0.folded_rel + c.moved_rel - fixed0.moved_rel,
+                    carries = c.carries - fixed0.carries, early = c.early - fixed0.early;
+    if (zeros || folded || moved || rel || carries || early) {
+      Logger(params.verbosity).log(1, "Rows changed by their fixed columns' exact sum (MILP_FIXED_SIDE_EXACT; every "
+                                      "presolve of the solve, sub-MIPs included): %lld folded, %lld moved, %lld by more "
+                                      "than 1e-9 of the side, %lld carries, %lld fixed early\n", folded, moved, rel,
+                                   carries, early);
+    }
     // Value 2 (T-0724): how many of those rows value 1 leaves, or gives other sides. Zero: the solve is value 1's.
-    if (fixed_side_exact_level() >= 2) {
+    if (fixed_side_exact_level() >= 2 && (zeros || c.scaled != fixed0.scaled)) {
       Logger(params.verbosity).log(1, "Rows changed for the least coefficient of their unfixed columns "
                                       "(MILP_FIXED_SIDE_EXACT=2; every presolve of the solve, sub-MIPs included): %lld\n",
                                    c.scaled - fixed0.scaled);
@@ -4636,6 +6977,17 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  "every problem of the solve): %lld columns in %lld problems, %lld solved again without\n",
                                  cols, c.problems - quad_units0.problems, c.again - quad_units0.again);
   }
+  // MILP_SPATIAL_POINT (T-0881): every point the nonconvex route checked in the solve, as above. Printed whenever the
+  // switch is on, at verbosity 2 when none was checked.
+  if (spatial_point_enabled()) {
+    const SpatialPointCounts c = spatial_point_counts(), &s = spatial_point0;
+    Logger(params.verbosity).log(c.checked > s.checked ? 1 : 2,
+                                 "Points of the nonconvex route checked by the judges' rule (MILP_SPATIAL_POINT; every "
+                                 "check of the solve): %lld, %lld held as they were, %lld brought back (%lld of them no "
+                                 "longer OPTIMAL), %lld refused; %lld refused by the check without the switch\n",
+                                 c.checked - s.checked, c.held - s.held, c.brought - s.brought, c.numeric - s.numeric,
+                                 c.refused - s.refused, c.relative - s.relative);
+  }
   // MILP_QP_PRESOLVE_ROWS (T-0786): every quadratic presolve of the solve, as above.
   if (qp_presolve_rows_enabled()) {
     const QpPresolveRowCounts c = qp_presolve_row_counts();
@@ -4645,7 +6997,16 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  "solve): %lld decisions changed in %lld problems, %lld left unreduced\n",
                                  c.decisions - qp_rows0.decisions, problems, c.given_up - qp_rows0.given_up);
   }
-  // MILP_FIXED_LP_SAFE (T-0698): every search of the solve, as above. Printed whenever the switch is on, zeros included.
+  // MILP_ROUND_MISS (T-0890): every search of the solve, as above. Printed whenever the switch is on, zeros included.
+  if (round_miss_enabled()) {
+    const RoundMissCounts rm = round_miss_counts();
+    Logger(params.verbosity).log(1, "Nodes branched on an integer within its tolerance whose rounding breaks a row "
+                                    "(MILP_ROUND_MISS; every search of the solve, sub-MIPs included): %lld; node LPs "
+                                    "solved again for such an integer past its node bound: %lld\n",
+                                 rm.branches - round_miss0.branches, rm.resolves - round_miss0.resolves);
+  }
+  // MILP_FIXED_LP_SAFE (T-0698, 2 by default since T-0723): every search of the solve, as above. Printed whenever the
+  // switch is on, zeros included.
   if (fixed_lp_safe_enabled()) {
     const FixedLpSafeCounts c = fixed_lp_safe_counts();
     Logger(params.verbosity).log(1, "Nodes with every integer fixed judged by their LP's safe bound (MILP_FIXED_LP_SAFE;"
@@ -4653,6 +7014,39 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                     "than the first, %lld given up\n",
                                  c.leaves - fixed_safe0.leaves, c.second - fixed_safe0.second,
                                  c.refused - fixed_safe0.refused);
+    if (fixed_lp_point_enabled()) {
+      Logger(params.verbosity).log(1, "Such nodes closed only by MILP_FIXED_LP_POINT (every search of the solve, sub-MIPs "
+                                      "included): %lld by the refined duals, %lld by the point's error-free objective\n",
+                                   c.refined - fixed_safe0.refined, c.point - fixed_safe0.point);
+    }
+    if (fixed_lp_safe_level() >= 2) {  // T-0848
+      Logger(params.verbosity).log(1, "Repaired points of nodes with every integer fixed judged by their LP's safe bound "
+                                      "(MILP_FIXED_LP_SAFE=2; every search of the solve, sub-MIPs included): %lld, "
+                                      "%lld not closed on\n",
+                                   c.repaired - fixed_safe0.repaired, c.repaired_open - fixed_safe0.repaired_open);
+    }
+  }
+  // MILP_SAFE_CONTOBJ (T-0776; on by default since T-0896): every search of the solve, as above. Printed whenever the
+  // switch is on, zeros included, at verbosity 2 when every count is 0: the solve is then the one without the switch.
+  if (DualSimplex::safe_contobj_enabled()) {
+    const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
+    const ContObjCounts c = contobj_counts();
+    const long long tight = ck.contobj_tight - checks0.contobj_tight, fired = ck.contobj_fired - checks0.contobj_fired;
+    const long long below = ck.contobj_below - checks0.contobj_below, round = ck.contobj_round - checks0.contobj_round;
+    const long long points = c.points - contobj0.points, splits = c.splits - contobj0.splits;
+    const long long leaves = c.leaves - contobj0.leaves;
+    const long long coarse = ck.contobj_coarse - checks0.contobj_coarse;
+    const long long coarse_ok = ck.contobj_coarse_ok - checks0.contobj_coarse_ok;
+    const long long rays = ck.contobj_ray - checks0.contobj_ray;
+    const bool acted = tight || fired || below || round || points || splits || leaves || coarse || rays;
+    Logger(params.verbosity).log(acted ? 1 : 2, "Closing margin of a continuous objective (MILP_SAFE_CONTOBJ; every "
+                                                "search of the solve, sub-MIPs included): narrower than the old trust "
+                                                "%lld times; %lld range repairs fired by it; %lld safe bounds below "
+                                                "their objective by it (%lld within the rounding); %lld integral points "
+                                                "not closed, %lld domain splits; %lld leaves closed without a proof; "
+                                                "%lld repairs ended Unbounded and tried again by the old pricing, %lld "
+                                                "of them repaired; %lld rays proven before a repair fired by it\n",
+                                 tight, fired, below, round, points, splits, leaves, coarse, coarse_ok, rays);
   }
   // Every presolve of this solve, the sub-MIPs' and a restart's included (process-wide: concurrent solves too; T-0549).
   if (const long long n = Presolver::agg_round_total() - agg_round0; n > 0) {
@@ -4704,15 +7098,30 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
     Logger(params.verbosity).log(1, "Parallel rows merged otherwise for a dropped equation's rounding (MILP_PARALLEL_EQ; "
                                     "every presolve of the solve, sub-MIPs included): %lld\n", n);
   }
+  // The same for parallel_carry_out (T-0873): none, and the switch changed nothing in this solve.
+  if (const long long n = Presolver::parallel_carry_out_total() - parallel_carry_out0; n > 0) {
+    Logger(params.verbosity).log(1, "Parallel rows' given-back sides rounded outward (MILP_PARALLEL_CARRY_OUT; every "
+                                    "presolve of the solve, sub-MIPs included): %lld\n", n);
+  }
   // The same for singleton_out (T-0705): none, and the switch changed nothing in this solve.
   if (const long long n = Presolver::singleton_out_total() - singleton_out0; n > 0) {
     Logger(params.verbosity).log(1, "Singleton rows' bounds rounded outward (MILP_SINGLETON_OUT; every presolve of the "
                                     "solve, sub-MIPs included): %lld\n", n);
   }
+  // The same for singleton_int (T-0809): none, and the switch changed nothing in this solve.
+  if (const long long n = Presolver::singleton_int_total() - singleton_int0; n > 0) {
+    Logger(params.verbosity).log(1, "Singleton rows on integer columns kept, the domain misses them (MILP_SINGLETON_INT; "
+                                    "every presolve of the solve, sub-MIPs included): %lld\n", n);
+  }
   // The same for dominated_carry (T-0703): none, and the switch changed nothing in this solve.
   if (const long long n = Presolver::dominated_carry_total() - dominated_carry0; n > 0) {
     Logger(params.verbosity).log(1, "Dominated columns decided otherwise by their rows' rounding (MILP_DOM_CARRY; every "
                                     "presolve of the solve, sub-MIPs included): %lld\n", n);
+  }
+  // The same for dominated_carry_round (T-0858), against dominated_carry alone.
+  if (const long long n = Presolver::dominated_carry_round_total() - dominated_carry_round0; n > 0) {
+    Logger(params.verbosity).log(1, "Dominated columns decided without their fixed columns' tolerance "
+                                    "(MILP_DOM_CARRY_ROUND; every presolve of the solve, sub-MIPs included): %lld\n", n);
   }
   // The same for forcing_exact (T-0706): none, and the switch changed nothing in this solve.
   if (const long long n = Presolver::forcing_exact_total() - forcing_exact0; n > 0) {
@@ -4729,6 +7138,44 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
     Logger(params.verbosity).log(1, "Cancelled coefficients and costs kept as data (MILP_SUBST_EXACT; every presolve of "
                                     "the solve, sub-MIPs included): %lld\n", n);
   }
+  // The same for subst_roundoff (T-0861; T-0867: the coefficients dropped or kept at their exact values, the sides of
+  // the rows left with nothing else stored at theirs, and the points postsolved with them): none, and the switch
+  // changed nothing in this solve.
+  if (const long long n = Presolver::subst_roundoff_total() - subst_roundoff0; n > 0) {
+    Logger(params.verbosity).log(1, "Cancelled coefficients taken at their exact values (MILP_SUBST_ROUNDOFF; such "
+                                    "rows' sides and every presolve of the solve, sub-MIPs, included): %lld\n", n);
+  }
+  // The same for cost_cancel_round (T-0946): none, and the switch changed nothing in this solve.
+  if (const long long n = Presolver::cost_cancel_round_total() - cost_cancel_round0; n > 0) {
+    Logger(params.verbosity).log(1, "Costs cancelled or kept by their steps' rounding, not the 1e-14 band "
+                                    "(MILP_COST_CANCEL_ROUND; every presolve of the solve, sub-MIPs included): %lld\n", n);
+  }
+  // The same for copy_diff (T-0851) and copy_diff_last (T-0860): none, and the switch changed nothing in this solve.
+  // copy_diff_last acts only in the first presolve of the user's own model (SearchOptions::as_given), but its count, like
+  // copy_diff's, would see any presolve of the solve.
+  if (const long long n = Presolver::copy_diff_total() - copy_diff0; n > 0) {
+    Logger(params.verbosity).log(1, "Near copies of an equation replaced by their exact difference (MILP_COPY_DIFF; every "
+                                    "presolve of the solve, sub-MIPs included): %lld\n", n);
+  }
+  if (const long long n = Presolver::copy_diff_last_total() - copy_diff_last0; n > 0) {
+    Logger(params.verbosity).log(1, "Last-bit copies of an equation replaced by the one term they differ in "
+                                    "(MILP_COPY_DIFF_LAST; every presolve of the solve, sub-MIPs included): %lld\n", n);
+  }
+  // The same for vi_agg and vi_prop (T-0967): no line, and the switch changed nothing in this solve.
+  {
+    const ViCounts vi = Presolver::vi_total();
+    if (const long long n = vi.merged - vi0.merged, nb = vi.merged_binary - vi0.merged_binary; n + nb > 0) {
+      Logger(params.verbosity).log(1, "Variable bounds merged over cliques (MILP_VI_AGG; every presolve of the solve, "
+                                      "sub-MIPs included): %lld rows for %lld more, %lld of binaries for %lld more\n",
+                                   n, vi.rows - vi0.rows, nb, vi.rows_binary - vi0.rows_binary);
+    }
+    if (const long long f = vi.fixed - vi0.fixed, b = vi.bounds - vi0.bounds, c = vi.conflicts - vi0.conflicts;
+        f + b + c > 0) {
+      Logger(params.verbosity).log(1, "Rows propagated with variable implications (MILP_VI_PROP; every presolve of the "
+                                      "solve, sub-MIPs included): %lld binaries fixed, %lld integer bounds, %lld of these "
+                                      "by the objective; %lld conflicts\n", f, b, vi.by_objective - vi0.by_objective, c);
+    }
+  }
   // The same for fixed_value_err (T-0756): none, and the switch changed nothing in this solve.
   if (const long long n = Presolver::fixed_value_err_total() - fixed_value_err0; n > 0) {
     Logger(params.verbosity).log(1, "Fixed columns' own rounding errors taken into their rows (MILP_FIXED_VALUE_ERR; every "
@@ -4739,6 +7186,8 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
     Logger(params.verbosity).log(1, "Rows' rounding errors less by their columns' present bounds (MILP_COEF_ERR_RANGE; "
                                     "every presolve of the solve, sub-MIPs included): %lld\n", n);
   }
+  parity_fix_report(parity0, params);
+  merge_items_report(items0, params);
   // The same for implied_margin (T-0729): none, and the switch changed nothing in this solve.
   if (const long long n = Presolver::implied_margin_total() - implied_margin0; n > 0) {
     Logger(params.verbosity).log(1, "Implied bounds not taken at the integer next to them (MILP_IMPLIED_MARGIN; every "
@@ -4763,9 +7212,9 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
              ck.ratio_logical_fired - checks0.ratio_logical_fired,
              ck.ratio_logical_below - checks0.ratio_logical_below);
   }
-  // MILP_LP_RATIO_DEGEN (T-0699, off by default; off: never counted, no line), in every LP of this solve as above. No
-  // column at the nominal step and no repair with a column that nothing blocks (no line), and the solve is the one without
-  // the switch.
+  // MILP_LP_RATIO_DEGEN (T-0699, =2 by default since T-0723; off: never counted, no line), in every LP of this solve as
+  // above. No column at the nominal step and no repair with a column that nothing blocks (no line), and the
+  // solve is the one without the switch.
   if (const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
       ck.degen_cols > checks0.degen_cols || ck.degen_refused > checks0.degen_refused ||
       ck.degen_rays > checks0.degen_rays) {
@@ -4777,8 +7226,18 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
              ck.degen_repaired - checks0.degen_repaired, ck.degen_iterations - checks0.degen_iterations,
              ck.degen_refused - checks0.degen_refused, ck.degen_rays - checks0.degen_rays);
   }
-  // MILP_LP_STEP_FTRAN_SCALE (T-0752, off by default; off: never counted, no line), in every LP of this solve as above.
-  // No step found or changed (no line), and the solve is the one without the switch.
+  // MILP_LP_REFUSED_BOUND (T-0806, =3 by default since T-0723; off: never counted, no line), in every LP of this solve as
+  // above.
+  if (const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
+      ck.open_refused + ck.open_unrepaired > checks0.open_refused + checks0.open_unrepaired) {
+    Logger(params.verbosity)
+        .log(1, "LPs without a bound (MILP_LP_REFUSED_BOUND; every LP of the solve): %lld with their range repair refused,"
+                " %lld others; %lld bounds asked of them; %lld with a column that only refined duals show (=3)\n",
+             ck.open_refused - checks0.open_refused, ck.open_unrepaired - checks0.open_unrepaired,
+             ck.open_bounds - checks0.open_bounds, ck.open_unseen - checks0.open_unseen);
+  }
+  // MILP_LP_STEP_FTRAN_SCALE (T-0752, on by default since T-0723; off: never counted, no line), in every LP of this
+  // solve as above. No step found or changed (no line), and the solve is the one without the switch.
   if (const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
       ck.step_found > checks0.step_found || ck.step_changed > checks0.step_changed) {
     Logger(params.verbosity)
@@ -4786,6 +7245,21 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                 " measured so, %lld steps found only so, %lld steps of another length\n",
              ck.step_cols - checks0.step_cols, ck.step_found - checks0.step_found,
              ck.step_changed - checks0.step_changed);
+  }
+  // MILP_LP_REFINE_STEPS (T-0846, 4 by default since T-0938), in every LP of this solve as above. Printed whenever the
+  // switch is on, at verbosity 2 when no verdict took a second step or was given up: the solve is then the one without
+  // the switch.
+  if (DualSimplex::refine_steps() > 0) {
+    const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
+    const long long again = ck.refine_again - checks0.refine_again, open = ck.refine_open - checks0.refine_open;
+    Logger(params.verbosity)
+        .log(again + open > 0 ? 1 : 2,
+             "LP values refined again (MILP_LP_REFINE_STEPS=%d; every LP of the solve, sub-MIPs included): %lld of %lld"
+             " refined verdicts took a second step, %lld a third, %lld steps after the first; %lld not settled; %lld"
+             " verdicts whose first step raises the objective, not taken\n",
+             DualSimplex::refine_steps(), again, ck.refine_applied - checks0.refine_applied,
+             ck.refine_third - checks0.refine_third, ck.refine_steps - checks0.refine_steps, open,
+             ck.refine_other - checks0.refine_other);
   }
   // MILP_FARKAS_TOL_VERIFY and MILP_FARKAS_TOL_MODEL (T-0562's line; T-0566 adds the last number): the widened
   // re-solves refused, those widened by the model's tolerance (and of them the optimal ones, the LPs kept open), and
@@ -4823,6 +7297,19 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
              "by the rule alone\n",
              sides, certain);
   }
+  // MILP_FARKAS_INF_FLOOR (T-0894): a ray's columns certain by their rounding bound alone (an evaluation's count: one
+  // ray may be evaluated several times), in every LP of this solve, the sub-MIPs', a restart's, the solve without
+  // presolve and postsolve's included (process-wide, as above; counts only). Printed whenever the switch is on, at
+  // verbosity 2 when it is 0: the solve then took the path it takes with the switch at 0.
+  if (DualSimplex::farkas_inf_floor_enabled()) {
+    const DualSimplex::CheckCounts c = DualSimplex::check_counts();
+    const long long certain = c.inf_floor_certain - checks0.inf_floor_certain;
+    Logger(params.verbosity)
+        .log(certain > 0 ? 1 : 2,
+             "Farkas rays at infinite sides over the whole solve (MILP_FARKAS_INF_FLOOR; every LP of the solve, sub-MIPs "
+             "included): %lld ray columns certain by their rounding bound alone\n",
+             certain);
+  }
   // MILP_FARKAS_RETRY_CAP: every LP of this solve, the root's, the tree's, a restart's, the sub-MIPs' and a pure LP's
   // (process-wide: concurrent solves too; T-0559). Printed whenever the switch is on, at verbosity 2 when 0: with both
   // counts 0 the solve took the path it takes without the switch.
@@ -4855,11 +7342,41 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
         DualSimplex::col_scale_mode() == 2
             ? ", " + std::to_string(ck.col_scale_int_cols - checks0.col_scale_int_cols) + " of the columns integer"
             : "";
+    // T-0790: only where a refused ray (MILP_LP_RAY_VERIFY) took scales off.
+    const long long off = ck.col_scale_off - checks0.col_scale_off;
+    std::string taken = off > 0 ? "; taken off by a refused ray " + std::to_string(off) + " times, put back " +
+                                      std::to_string(ck.col_scale_back - checks0.col_scale_back)
+                                : "";
+    // The same: only where rows that came or went (or such a ray) had the scales chosen again.
+    const long long again = ck.col_scale_again - checks0.col_scale_again;
+    if (again > 0)
+      taken += "; chosen again in " + std::to_string(again) + " solves, changed in " +
+               std::to_string(ck.col_scale_moved - checks0.col_scale_moved);
     Logger(params.verbosity).log(cols > 0 ? 1 : 2,
                                  "LP columns tiny in every row, scaled (MILP_LP_COL_SCALE; every LP of the solve,"
-                                 " sub-MIPs included): %lld columns in %lld LPs, %lld solves%s\n",
+                                 " sub-MIPs included): %lld columns in %lld LPs, %lld solves%s%s\n",
                                  cols, ck.col_scale_lps - checks0.col_scale_lps,
-                                 ck.col_scale_solves - checks0.col_scale_solves, ints.c_str());
+                                 ck.col_scale_solves - checks0.col_scale_solves, ints.c_str(), taken.c_str());
+  }
+  // MILP_LP_OPEN_RAY=2 (T-0844, the default since T-0879; process-wide as above): at verbosity 2 when no row passed the
+  // filter before the ftrans, and the solve took the path it takes at =1.
+  if (DualSimplex::open_ray_mode() == 2) {
+    const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
+    const long long lps = ck.open_row_solves - checks0.open_row_solves;
+    Logger(params.verbosity).log(lps > 0 ? 1 : 2,
+                                 "Row rays (MILP_LP_OPEN_RAY=2; every LP of the solve, sub-MIPs included): %lld optimal LPs"
+                                 " with a candidate, %lld rows, %lld measured, %lld tested, %lld rays accepted (%lld after a"
+                                 " margin), %lld refused; %lld node LPs below the root unbounded; %lld nonzeros read, work"
+                                 " %lld\n",
+                                 lps, ck.open_row_rows - checks0.open_row_rows,
+                                 ck.open_row_ftrans - checks0.open_row_ftrans,
+                                 ck.open_row_tested - checks0.open_row_tested,
+                                 ck.open_row_accepted - checks0.open_row_accepted,
+                                 ck.open_row_margin - checks0.open_row_margin,
+                                 ck.open_row_refused - checks0.open_row_refused,
+                                 ck.open_row_nodes - checks0.open_row_nodes,
+                                 ck.open_row_scanned - checks0.open_row_scanned,
+                                 ck.open_row_work - checks0.open_row_work);
   }
   // MILP_LP_RAY_VERIFY: every LP of this solve, the sub-MIPs', a restart's and a pure LP's included (process-wide:
   // concurrent solves too; T-0681). Printed whenever the switch is on, at verbosity 2 without a refused claim: then
@@ -4884,6 +7401,16 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  ck.ray_verify_numeric - checks0.ray_verify_numeric,
                                  ck.ray_verify_final - checks0.ray_verify_final);
   }
+  // MILP_LP_RAY_ZERO (T-0851; process-wide as above): at verbosity 2 when no ray was refused by it.
+  if (DualSimplex::ray_zero_enabled()) {
+    const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
+    const long long refused = ck.ray_zero_refused - checks0.ray_zero_refused;
+    Logger(params.verbosity).log(refused > 0 ? 1 : 2,
+                                 "Small entries of refined rays (MILP_LP_RAY_ZERO; every LP of the solve, sub-MIPs"
+                                 " included): %lld tested, %lld refused their ray, %lld not tested\n",
+                                 ck.ray_zero_tested - checks0.ray_zero_tested, refused,
+                                 ck.ray_zero_untested - checks0.ray_zero_untested);
+  }
   // MILP_LP_RAY_CONE (T-0795; process-wide as above): at verbosity 2 when no root asked for its cone.
   if (ray_cone_enabled()) {
     const RecessionCounts rc = recession_counts();
@@ -4893,6 +7420,49 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  " ray, %lld without, %lld undecided), %lld LPs, %lld iterations, work %lld\n",
                                  calls, rc.rays - cones0.rays, rc.none - cones0.none, rc.undecided - cones0.undecided,
                                  rc.lps - cones0.lps, rc.iterations - cones0.iterations, rc.work - cones0.work);
+  }
+  // MILP_LP_CONE_SWAP (T-0877; process-wide as above): at verbosity 2 when no such basis was tried.
+  if (ray_cone_enabled() && cone_swap_enabled()) {
+    const RecessionCounts rc = recession_counts();
+    const long long tried = rc.swaps - cones0.swaps;
+    Logger(params.verbosity).log(tried > 0 ? 1 : 2,
+                                 "Recession cones, tight lifted rows given back to their rows (MILP_LP_CONE_SWAP): %lld"
+                                 " bases tried, %lld rays taken\n",
+                                 tried, rc.swap_rays - cones0.swap_rays);
+  }
+  // MILP_UNBD_ORIG (T-0840; process-wide as above): at verbosity 2 when no presolved search claimed an unbounded model.
+  if (unbounded_original_enabled()) {
+    const UnboundedOriginalCounts u = unbounded_original_counts();
+    const long long claims = u.claims - unbd_orig0.claims, rays = u.rays - unbd_orig0.rays;
+    Logger(params.verbosity).log(claims > 0 ? 1 : 2,
+                                 "Unbounded answers judged on the model before presolve (MILP_UNBD_ORIG): %lld, %lld with"
+                                 " a ray, %lld without (%lld unbounded again without presolve, %lld ended numeric);"
+                                 " %lld judged exactly\n",
+                                 claims, rays, claims - rays, u.again - unbd_orig0.again, u.numeric - unbd_orig0.numeric,
+                                 u.exact - unbd_orig0.exact);
+  }
+  // MILP_LP_BAND_RAY (T-0957; process-wide as above): at verbosity 2 when no solve ended NUMERIC with a point.
+  if (band_ray_enabled()) {
+    const BandRayCounts b = band_ray_counts();
+    const long long checked = b.checked - band_ray0.checked;
+    Logger(params.verbosity).log(checked > 0 ? 1 : 2,
+                                 "Numeric answers with a point asked for a ray (MILP_LP_BAND_RAY): %lld, %lld with a single"
+                                 " column; %lld cones judged exactly, %lld by their LP, %lld with a ray, work %lld; %lld"
+                                 " rays of the LP not confirmed exactly\n",
+                                 checked, b.columns - band_ray0.columns, b.exact - band_ray0.exact, b.lps - band_ray0.lps,
+                                 b.rays - band_ray0.rays, b.work - band_ray0.work, b.unconfirmed - band_ray0.unconfirmed);
+  }
+  // MILP_IMPLIED_HUGE (T-0918; process-wide as above, every implied_bounds of the solve: the products' factor bounds,
+  // the logical reformulation's, the quadratic presolve's): printed whatever the switch, at verbosity 2 when both are
+  // 0 (the switch then changes nothing; level 1 nothing without the first). A nested solve prints its share first; the
+  // last line is the whole solve's.
+  {
+    const ImpliedBoundsCounts c = implied_bounds_counts();
+    const long long huge = c.huge_terms - implied0.huge_terms, inexact = c.inexact_rests - implied0.inexact_rests;
+    Logger(params.verbosity).log(huge > 0 || inexact > 0 ? 1 : 2,
+                                 "Implied bounds of the rows (MILP_IMPLIED_HUGE=%d): %lld terms above 1e15, %lld"
+                                 " residuals rounded off their exact value\n",
+                                 implied_huge_level(), huge, inexact);
   }
   // Every LP of this solve, the sub-MIPs' included (process-wide: concurrent solves too; T-0640): how often the safe
   // bound was asked of an LP whose rows had changed since its factorization, mostly the cut loop's gap test.
@@ -4944,6 +7514,36 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                    c.above - sb_abs0.above, root);
     }
   }
+  // MILP_ROOT_LNS_SKIP_GAP, MILP_ROOT_RENS_SKIP_GAP, MILP_ROOT_LNS_FIRST=2 (T-0950): where they changed the root
+  // heuristics of this solve, every search's (a restart's and the sub-MIPs' included; process-wide: concurrent solves
+  // too). Printed whenever one is on, zeros included (all zero: the solve took the path it takes without them); in the
+  // caller's solve only.
+  if (root_lns_enabled() && depth.top()) {
+    const RootLnsCounts c = root_lns_counts(), &o = root_lns0;
+    Logger(params.verbosity).log(1, "Root LNS near the bound (MILP_ROOT_LNS_SKIP_GAP=%g, MILP_ROOT_RENS_SKIP_GAP=%g, "
+                                    "MILP_ROOT_LNS_FIRST=%d; every search of the solve): LNS rounds %lld run inside "
+                                    "the 0.5%% skip (%lld improved), %lld skipped outside it; RENS %lld run inside it "
+                                    "(%lld found), %lld skipped outside it; %lld rounds before the dives (%lld "
+                                    "improved, %lld closed the gap)\n",
+                                 root_lns_skip_gap(), root_rens_skip_gap(), root_lns_first_mode(),
+                                 c.lns_inside - o.lns_inside, c.lns_inside_won - o.lns_inside_won,
+                                 c.lns_outside - o.lns_outside, c.rens_inside - o.rens_inside,
+                                 c.rens_inside_found - o.rens_inside_found, c.rens_outside - o.rens_outside,
+                                 c.first_rounds - o.first_rounds, c.first_won - o.first_won,
+                                 c.first_closed - o.first_closed);
+  }
+  // The final polishes of this solve that gave an earlier incumbent instead of the polished point (process-wide:
+  // concurrent solves too; T-0804). Printed whenever the switch is on, at verbosity 2 when there was none (the solve then
+  // took the path it takes without the switch).
+  if (polish_pool_enabled()) {
+    const PolishPoolCounts c = polish_pool_counts();
+    const long long answers = c.answers - polish_pool0.answers, restarts = c.restarts - polish_pool0.restarts;
+    Logger(params.verbosity).log(answers + restarts > 0 ? 1 : 2,
+                                 "Earlier incumbents taken for the polished point (MILP_POLISH_POOL; every main search of"
+                                 " the solve): %lld results, %lld starts of a restart, %lld of them no longer in the"
+                                 " solution pool\n",
+                                 answers, restarts, c.kept - polish_pool0.kept);
+  }
   // Every main search of this solve, a restart's included (process-wide: concurrent solves too; T-0589). Always
   // printed, zeros included: a log without it is a solve that did not reach its end. 0 searches: no search with an
   // integer column ran (an LP, or presolve solved the model).
@@ -4981,6 +7581,15 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                     " every search of the solve, sub-MIPs included): %lld, %lld of them with a cut\n",
                                  tmir_keepfree_enabled() ? 1 : 0, kf.rows - keepfree0.rows, kf.cuts - keepfree0.cuts);
   }
+  // Likewise the implied integers found and the cuts built with them: without any found, the solve is the one with
+  // MILP_NO_IMPLINT=1.
+  if (const ImpliedIntCounts ic = implied_int_counts(); ic.calls > implint0.calls) {
+    Logger(params.verbosity).log(2, "Implied integers (every presolve and search of the solve, sub-MIPs included): "
+                                    "detections that found some %lld, columns in them %lld; cuts built with one: "
+                                    "Gomory %lld, c-MIR %lld\n",
+                                 ic.calls - implint0.calls, ic.cols - implint0.cols, ic.gomory - implint0.gomory,
+                                 ic.mir - implint0.mir);
+  }
   // Likewise the rows that MILP_TMIR_DROPVAL=2 changed: without any, the search is the one with 1.
   if (const TmirDropvalCounts dv = tmir_dropval_counts(); dv.rows > dropval0.rows) {
     Logger(params.verbosity).log(2, "Tableau rows that keep a tiny entry without a bound on its side (MILP_TMIR_DROPVAL=2;"
@@ -4988,6 +7597,75 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                     " column, not a logical: %lld, %lld with a cut\n",
                                  dv.rows - dropval0.rows, dv.cuts - dropval0.cuts, dv.col_rows - dropval0.col_rows,
                                  dv.col_cuts - dropval0.col_cuts);
+  }
+  // Likewise the networks of the cut-set separator: without any, MILP_MCF_MODULES changes nothing; without one by the
+  // second rule, neither does MILP_MCF_LONG.
+  if (const McfCounts mc = mcf_counts(); mc.nets1 > mcf0.nets1 || mc.nets2 > mcf0.nets2) {
+    Logger(params.verbosity).log(2, "Multi-commodity networks (every search of the solve, sub-MIPs included): %lld by rule 1,"
+                                    " %lld by rule 2 (MILP_MCF_LONG); MILP_MCF_MODULES=%d: %lld node sets, cuts %lld by a"
+                                    " module's size and %lld by a capacity in place, %lld of them with a flow term, %lld in"
+                                    " a final LP, work %.4g\n",
+                                 mc.nets1 - mcf0.nets1, mc.nets2 - mcf0.nets2, mcf_modules_enabled() ? 1 : 0,
+                                 mc.sets - mcf0.sets, mc.cuts_module - mcf0.cuts_module, mc.cuts_place - mcf0.cuts_place,
+                                 mc.cuts_flow - mcf0.cuts_flow, mc.lp_cuts - mcf0.lp_cuts,
+                                 static_cast<double>(mc.work - mcf0.work));
+  }
+  // Likewise the c-MIR cuts whose beta MILP_MIR_BETA_EXACT checked, and the tmir cuts with their entries' rounding:
+  // without any relaxed (for it) or dropped, the search is the one without the switch. At verbosity 1 while the switch
+  // is on, zeros included (benchmarks/run.py reads them; a nested solve prints its own share first: the last line is
+  // the whole).
+  if (const MirBetaCounts bc = mir_beta_counts();
+      mir_beta_exact_enabled() || bc.cuts > beta0.cuts || bc.tcuts > beta0.tcuts) {
+    Logger(params.verbosity).log(mir_beta_exact_enabled() ? 1 : 2,
+                                 "c-MIR cuts checked against their exact beta (MILP_MIR_BETA_EXACT; every search of the"
+                                    " solve, sub-MIPs included): %lld, side relaxed %lld (%lld of them made), dropped"
+                                    " %lld\n",
+                                 bc.cuts - beta0.cuts, bc.relaxed - beta0.relaxed, bc.made - beta0.made,
+                                 bc.dropped - beta0.dropped);
+    Logger(params.verbosity).log(mir_beta_exact_enabled() ? 1 : 2,
+                                 "tmir cuts checked with their entries' rounding (MILP_MIR_BETA_EXACT with"
+                                    " MILP_TMIR_EXACT): %lld, relaxed for it %lld (%lld of them made), not covered"
+                                    " %lld\n",
+                                 bc.tcuts - beta0.tcuts, bc.tdecided - beta0.tdecided, bc.tmade - beta0.tmade,
+                                 bc.tuncovered - beta0.tuncovered);
+  }
+  // Likewise the row sums of MILP_CANCEL_AGG: without a source row the search is the one without the switch. At
+  // verbosity 1 while it is on, zeros included (benchmarks/run.py reads it; the last line is the whole).
+  if (cancel_agg_enabled()) {
+    const CancelAggCounts c = cancel_agg_counts();
+    Logger(params.verbosity).log(1, "Row sums without their continuous columns (MILP_CANCEL_AGG; every cut loop of the"
+                                    " solve, sub-MIPs included): %lld of %lld problems with one, %lld row sets, %lld"
+                                    " source rows from %lld rows, %lld columns cancelled; %lld cuts, %lld in the last"
+                                    " LPs; work %lld to detect, %lld to separate, stopped %lld\n",
+                                 c.fired - cagg0.fired, c.calls - cagg0.calls, c.components - cagg0.components,
+                                 c.sources - cagg0.sources, c.rows - cagg0.rows, c.cancelled - cagg0.cancelled,
+                                 c.cuts - cagg0.cuts, c.kept - cagg0.kept, c.detect_work - cagg0.detect_work,
+                                 c.sepa_work - cagg0.sepa_work, c.stopped - cagg0.stopped);
+  }
+  // Likewise the cycle and subtour cuts of MILP_ORDER_CYCLE: with 0 cut loops the search is the one without the switch.
+  if (const OrderCycleCounts oc = order_cycle_counts(); order_cycle_enabled() || oc.loops > order0.loops) {
+    Logger(params.verbosity).log(1, "Order cycles (MILP_ORDER_CYCLE; every search of the solve, sub-MIPs included): cut"
+                                    " loops with a cycle %lld, arcs %lld, nodes %lld, components %lld, packing rows"
+                                    " %lld; cuts found: cycle %lld, subtour %lld; rows left in the LPs %lld, work"
+                                    " %.4g; trials %lld, kept %lld, work of the others %.4g\n",
+                                 oc.loops - order0.loops, oc.arcs - order0.arcs, oc.nodes - order0.nodes,
+                                 oc.components - order0.components, oc.pack_rows - order0.pack_rows,
+                                 oc.cycle_cuts - order0.cycle_cuts, oc.subtour_cuts - order0.subtour_cuts,
+                                 oc.rows_left - order0.rows_left, static_cast<double>(oc.work - order0.work),
+                                 oc.trials - order0.trials, oc.kept - order0.kept,
+                                 static_cast<double>(oc.undone_work - order0.undone_work));
+  }
+  // Likewise the rows that MILP_ROW_HULL takes: without any side, the search is the one without the switch. At
+  // verbosity 1 while the switch is on, zeros included.
+  if (row_hull_mode() > 0) {
+    const RowHullCounts h = row_hull_counts();
+    Logger(params.verbosity).log(1, "Row hull cuts (MILP_ROW_HULL; every cut loop of the solve): %lld row sides (classes 2: %lld,"
+                                    " 3: %lld, 4: %lld, 5: %lld, 6: %lld), %lld small problems with %lld points, %lld LPs,"
+                                    " %lld cuts, %lld in the final LPs, work %lld\n",
+                                 h.accepted() - hull0.accepted(), h.sides[2] - hull0.sides[2], h.sides[3] - hull0.sides[3],
+                                 h.sides[4] - hull0.sides[4], h.sides[5] - hull0.sides[5], h.sides[6] - hull0.sides[6],
+                                 h.patterns - hull0.patterns, h.points - hull0.points, h.lps - hull0.lps,
+                                 h.cuts - hull0.cuts, h.final_cuts - hull0.final_cuts, h.work - hull0.work);
   }
   // Likewise the cuts that MILP_CUT_FRAC_SAFE built again: without any, the search is the one without the switch.
   {
@@ -5005,6 +7683,10 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                    f.lost[2], f.refused[2]);
     }
   }
+  // MILP_ANSWER_REPAIR (T-0825; 1 by default since T-0938): a point that misses a row only by the double one of its wide
+  // columns sits on is moved onto it; at 1 only where MILP_SINGLETON_OUT moved a bound of this solve. The caller's solve
+  // only, before anything reads the point that is returned. Nothing at 0.
+  if (depth.top()) answer_repair_step(model, params, r);
   // MILP_OBJ_EXACT: the point's objective, error-free. Here, where every route has ended: the bound and the status
   // stay as the search proved them, against the objective as it computes it.
   if (r.has_solution) r.objective = model.reported_objective(0, r.x, r.objective);

@@ -156,6 +156,8 @@ class Miqp {
   long long check_lost_ = 0, check_boxes_ = 0;
   const bool rule_ = miqp_row_rule_enabled();  // MILP_MIQP_ROW_RULE (qp_active.hpp)
   long long rule_refused_ = 0, rule_again_ = 0, rule_settled_ = 0;
+  const bool proof_ = miqp_box_proof_enabled();  // MILP_MIQP_BOX_PROOF (qp_active.hpp)
+  long long proof_boxes_ = 0, proof_restarts_ = 0;
 };
 
 QpSolution Miqp::relax(const std::vector<double>& lb, const std::vector<double>& ub, bool root) {
@@ -206,6 +208,8 @@ NodeQp Miqp::solve_node(const std::vector<double>& lb, const std::vector<double>
     check_sharpened_ += a.sharpened;
     check_refused_ += a.refactored;
     rule_refused_ += a.ruled;
+    proof_boxes_ += a.proven;
+    proof_restarts_ += a.restarted;
     if (a.status == ActiveSetResult::Status::Infeasible) {
       NodeQp r;
       r.status = QpStatus::Infeasible;
@@ -1052,6 +1056,10 @@ MiqpResult Miqp::run() {
   if (rule_) {
     log_.log(1, "MIQP: MILP_MIQP_ROW_RULE: %lld misses refused by the rows' rule, %lld nodes with fixed integers solved "
              "again, %lld of them settled\n", rule_refused_, rule_again_, rule_settled_);
+  }
+  if (proof_) {
+    log_.log(1, "MIQP: MILP_MIQP_BOX_PROOF: %lld boxes proven empty by a combination of rows, %lld restarts from a new "
+             "factorization\n", proof_boxes_, proof_restarts_);
   }
   if (limit_status_ != Status::Unknown) {
     res.bound = std::min(bound, settled_bound_);

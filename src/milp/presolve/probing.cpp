@@ -29,18 +29,23 @@ class Prober {
   };
   // ProbingOptions::exact_slack: a column's bounds without the propagation's outward slack (give_back). When hl is
   // set, x_j >= tl - el holds (tl the value computed, el >= 0 a bound on its rounding error; 0 when the arithmetic
-  // was exact), else the lower bound is lb_ itself; likewise hu, tu, eu for x_j <= tu + eu.
+  // was exact), else the lower bound is lb_ itself; likewise hu, tu, eu for x_j <= tu + eu. Those hold for the rows'
+  // sides as stored; ProbingOptions::exact_bounds: kl (ku) when the value leans on a row's carry, the row it came
+  // from or one whose value it read in turn (with carry_bounds the stored bound allows it; the sides hold only
+  // within it), so that the value is no bound of the model.
   struct Back {
     double tl = 0.0, tu = 0.0, el = 0.0, eu = 0.0;
     bool hl = false, hu = false;
+    bool kl = false, ku = false;
   };
   // ProbingOptions::exact_slack: sums over the terms a_k b_k of one row, b_k column k's bound without its slack (the
   // lower one for a_k > 0: side 0, the minimal activity; the upper one: side 1, the maximal activity): of the terms
   // on the grid (a_k and b_k on_grid) and of the others apart, the number of those others and of infinite b_k, the
-  // magnitudes sum |a_k b_k| and the carried errors sum |a_k| e_k (row_sums, give_back).
+  // magnitudes sum |a_k b_k| and the carried errors sum |a_k| e_k (row_sums, give_back); with exact_bounds the
+  // number of b_k that lean on a carry (Back::kl, ku).
   struct RowSums {
     double grid[2], off[2], mag[2], err[2];
-    Index noff[2], ninf[2];
+    Index noff[2], ninf[2], nk[2];
   };
 
   Prober(const MipProblem& p, long long work_limit, const ProbingOptions& opt)
@@ -55,6 +60,7 @@ class Prober {
     lift_dyadic_ = opt.lift_dyadic;
     exact_slack_ = opt.exact_slack;
     exact_lift_ = opt.exact_slack && opt.exact_slack_lift;
+    exact_bounds_ = opt.exact_slack && opt.exact_bounds;
     carry_bounds_ = opt.carry_bounds;
     if (carry_bounds_ && opt.round_tol) {
       round_tol_ = *opt.round_tol;
@@ -245,7 +251,7 @@ class Prober {
       }
       if (f0 && f1) {
         // Implications of both settings: union of the two domains; equivalent binaries.
-        std::vector<Change> global;
+        std::vector<Change> global, exact;
         for (const Change& c : trail_) {
           const Index j = c.j;
           if (j == x || stamp_[j] != x) continue;
@@ -253,6 +259,7 @@ class Prober {
           const double l = std::min(lb0_[j], lb_[j]), u = std::max(ub0_[j], ub_[j]);
           const double rl = root_lb(j), ru = root_ub(j);
           if (l > rl || u < ru) global.push_back({j, std::max(l, rl), std::min(u, ru)});
+          if (exact_bounds_) exact_join(j, l, u, exact);
           double v0, v1;
           if (!skip[j] && equivalent(j, &v0, &v1)) {
             res.equiv.push_back({j, x, v0, v1});
@@ -262,6 +269,7 @@ class Prober {
         undo();
         idle = !global.empty() || res.equiv.size() > found || (lift_useful_ && new_lift) ? 0 : idle + work_ - work0;
         for (const Change& g : global) set_bounds(g.j, g.lb, g.ub);
+        for (const Change& e : exact) keep_exact(e.j, e.lb, e.ub);
         if (!global.empty() && !propagate()) {
           res.infeasible = true;
           break;
@@ -281,6 +289,7 @@ class Prober {
     }
     res.lb = lb_;
     res.ub = ub_;
+    if (exact_bounds_) exact_result(res);
     res.work = work_;
     res.round_acts = round_acts_;
     return res;
@@ -303,9 +312,10 @@ class Prober {
     std::vector<ProbingResult::Equiv> equiv;
     std::vector<double> gl, gu;  // global bounds implied by both settings, of the columns gj
     std::vector<Index> gj;
+    std::vector<Change> exact;  // exact_bounds: the exact union of both settings (exact_join)
     void clear() {
       f0 = f1 = true, work = 0;
-      conf.clear(), lifts.clear(), equiv.clear(), gl.clear(), gu.clear(), gj.clear();
+      conf.clear(), lifts.clear(), equiv.clear(), gl.clear(), gu.clear(), gj.clear(), exact.clear();
     }
   };
 
@@ -364,6 +374,7 @@ class Prober {
         const double l = std::min(lb0_[j], lb_[j]), u = std::max(ub0_[j], ub_[j]);
         const double rl = root_lb(j), ru = root_ub(j);
         if (l > rl || u < ru) out.gj.push_back(j), out.gl.push_back(std::max(l, rl)), out.gu.push_back(std::min(u, ru));
+        if (exact_bounds_) exact_join(j, l, u, out.exact);
         double v0, v1;
         if (equivalent(j, &v0, &v1)) {
           out.equiv.push_back({j, x, v0, v1});
@@ -372,6 +383,39 @@ class Prober {
     }
     undo();
     out.work = work_ - work0;
+  }
+
+  // ProbingOptions::exact_bounds. Column j's lower bound under one probe, whose bounds were [lb, ...] and exact_slack's
+  // record b: the value without slack where it is exact and leans on no carry (x_j >= tl then holds in the model under
+  // the probe's bounds), else the stored bound; likewise the upper one.
+  static double exact_lo(double lb, const Back& b) { return b.hl && b.el == 0.0 && !b.kl ? std::max(lb, b.tl) : lb; }
+  static double exact_up(double ub, const Back& b) { return b.hu && b.eu == 0.0 && !b.ku ? std::min(ub, b.tu) : ub; }
+  // Column j, changed by both probes of a binary (lb0_, ub0_, back0_ at x = 0; the current ones at x = 1), joined to
+  // [l, u] with the stored bounds: the union of the exact ones, appended to `out` where it is tighter. Each side holds
+  // under one of the two settings, so their union holds whatever x is.
+  void exact_join(Index j, double l, double u, std::vector<Change>& out) const {
+    if (p_.is_int[j]) return;
+    const double xl = std::min(exact_lo(lb0_[j], back0_[j]), exact_lo(lb_[j], back_[j]));
+    const double xu = std::max(exact_up(ub0_[j], back0_[j]), exact_up(ub_[j], back_[j]));
+    if (xl > l || xu < u) out.push_back({j, xl, xu});
+  }
+  // At the root (after the union's bounds were set): j's record takes the exact union [xl, xu] where it is tighter than
+  // the stored bound and than the record's own value (the equivalences and liftings read the record too). Nothing is
+  // trailed: the root's records are not undone.
+  void keep_exact(Index j, double xl, double xu) {
+    Back& b = back_[j];
+    if (xl > lb_[j] && xl <= ub_[j] && !(b.hl && b.tl - b.el >= xl)) b.hl = true, b.tl = xl, b.el = 0.0, b.kl = false;
+    if (xu < ub_[j] && xu >= lb_[j] && !(b.hu && b.tu + b.eu <= xu)) b.hu = true, b.tu = xu, b.eu = 0.0, b.ku = false;
+  }
+  // The result's continuous bounds: the root's exact values where they are tighter (and do not cross).
+  void exact_result(ProbingResult& res) const {
+    for (Index j = 0; j < p_.num_cols(); ++j) {
+      if (p_.is_int[j]) continue;
+      const double nl = exact_lo(lb_[j], back_[j]), nu = exact_up(ub_[j], back_[j]);
+      if (nl > nu || (nl == lb_[j] && nu == ub_[j])) continue;
+      res.exact_bounds += (nl != lb_[j]) + (nu != ub_[j]);
+      res.lb[j] = nl, res.ub[j] = nu;
+    }
   }
 
   // Prober 0: tightens j to [l, u] intersected with its bounds; false if they cross (beyond rounding errors of a
@@ -543,6 +587,9 @@ class Prober {
             useful = true;
           }
           for (size_t t = 0; t < o.gj.size() && ok; ++t) ok = m.tighten_global(o.gj[t], o.gl[t], o.gu[t], &changed);
+          if (ok) {
+            for (const Change& e : o.exact) m.keep_exact(e.j, e.lb, e.ub);
+          }
           idle = changed || useful ? 0 : idle + o.work;
           if (!ok || (changed && !m.propagate())) {
             res.infeasible = true;
@@ -571,6 +618,7 @@ class Prober {
     for (std::thread& t : crew) t.join();
     res.lb = m.lb_;
     res.ub = m.ub_;
+    if (m.exact_bounds_) m.exact_result(res);
     res.work = total;
     for (const auto& q : pr) res.round_acts += q->round_acts_;
     return res;
@@ -1029,6 +1077,10 @@ class Prober {
           s.off[side] += t, ++s.noff[side];
         }
         s.mag[side] += std::abs(t), s.err[side] += std::abs(ak) * e;
+        if (exact_bounds_) {
+          const Back& bc = back_[c];
+          s.nk[side] += low ? bc.hl && bc.kl : bc.hu && bc.ku;
+        }
       }
     }
   }
@@ -1052,16 +1104,18 @@ class Prober {
   // x_j <= v + e then holds under the probe's bounds whatever the stored bound's own derivation was (the value at
   // the start of process_row, a midpoint of crossed bounds): the other columns' bounds when the sums were taken
   // still hold (a probe's bounds only tighten). v is kept only when it lies inside the stored bound.
-  void give_back(Index i, Index j, double a, const Back& own, bool lo, bool up) {
+  // exact_bounds: carry, the row's own carry is in the stored bound (process_row's `carried`); the value leans on a
+  // carry (Back::kl, ku) with it or when one of the other columns' values it read does.
+  void give_back(Index i, Index j, double a, const Back& own, bool lo, bool up, bool carry) {
     const RowSums& s = sums_;
     const double ulp = (static_cast<double>(rows_.end(i) - rows_.begin(i)) + 8.0) *
                        std::numeric_limits<double>::epsilon();
     const bool ga = on_grid(a);
-    // The other columns' activity r on a side (0 minimal, 1 maximal), with j's own bound bj (error ej) there: its
-    // magnitude m, chained error ce, grid flag grid; false when a bound is infinite.
-    auto residual = [&](int side, double bj, double ej, double* r, double* m, double* ce, bool* grid) {
+    // The other columns' activity r on a side (0 minimal, 1 maximal), with j's own bound bj (error ej, carry flag
+    // kj) there: its magnitude m, chained error ce, grid flag grid, carry flag k; false when a bound is infinite.
+    auto residual = [&](int side, double bj, double ej, bool kj, double* r, double* m, double* ce, bool* grid, bool* k) {
       double gs = s.grid[side], os = s.off[side], tje = 0.0;
-      Index noff = s.noff[side], ninf = s.ninf[side];
+      Index noff = s.noff[side], ninf = s.ninf[side], nk = s.nk[side];
       if (std::abs(bj) < kBigBound) {
         const double tj = a * bj;
         tje = std::abs(a) * ej;
@@ -1070,6 +1124,7 @@ class Prober {
         } else {
           os -= tj, --noff;
         }
+        nk -= kj;
       } else {
         --ninf;
       }
@@ -1078,6 +1133,7 @@ class Prober {
       *m = s.mag[side];
       *ce = std::max(0.0, s.err[side] - tje) + ulp * s.err[side];
       *grid = ga && noff == 0;
+      *k = carry || nk > 0;
       return true;
     };
     // The bound from the side `side` with residual activity r: the value v and its error e; false when there is none.
@@ -1096,13 +1152,14 @@ class Prober {
       const bool upper = (side == 0) == (a > 0);
       if (!(upper ? up : lo)) continue;
       double r, m, ce, v, e;
-      bool grid;
-      if (!residual(side, upper ? own.tl : own.tu, upper ? own.el : own.eu, &r, &m, &ce, &grid) ||
+      bool grid, k;
+      if (!residual(side, upper ? own.tl : own.tu, upper ? own.el : own.eu, upper ? own.kl : own.ku, &r, &m, &ce,
+                    &grid, &k) ||
           !tight(side == 0 ? rhi : rlo, r, m, ce, grid, &v, &e)) {
         continue;
       }
-      if (upper && v < ub_[j]) bk.hu = true, bk.tu = v, bk.eu = e;
-      if (!upper && v > lb_[j]) bk.hl = true, bk.tl = v, bk.el = e;
+      if (upper && v < ub_[j]) bk.hu = true, bk.tu = v, bk.eu = e, bk.ku = k;
+      if (!upper && v > lb_[j]) bk.hl = true, bk.tl = v, bk.el = e, bk.kl = k;
     }
   }
 
@@ -1259,10 +1316,11 @@ class Prober {
         if (give) {
           if (!summed) row_sums(i), summed = true;
           own.tl = tight_lo(j, &own.el), own.tu = tight_up(j, &own.eu);
+          own.kl = back_[j].hl && back_[j].kl, own.ku = back_[j].hu && back_[j].ku;
         }
         set_bounds(j, nl, nu);
         // Activities of this row changed; it was re-queued by set_bounds.
-        if (give) give_back(i, j, a, own, lb_[j] != l1, ub_[j] != u1);
+        if (give) give_back(i, j, a, own, lb_[j] != l1, ub_[j] != u1, carried > 0.0);
       }
     }
     return true;
@@ -1322,6 +1380,7 @@ class Prober {
   // bound), the old values per trail entry, and the values of the x = 0 probe (with lb0_, ub0_).
   bool exact_slack_ = false;
   bool exact_lift_ = false;  // exact_slack with ProbingOptions::exact_slack_lift: the liftings use it too
+  bool exact_bounds_ = false;  // exact_slack with ProbingOptions::exact_bounds
   bool carry_bounds_ = false;  // ProbingOptions::carry_bounds
   // ProbingOptions::round_tol (with carry_bounds, given: carry_round_): a continuous bound's allowance per row,
   // instead of row_tol_.

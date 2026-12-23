@@ -48,7 +48,7 @@ void soft_grid_count(const SoftGridCounts& more) {
 
 int soft_grid_mode() {
   const char* v = std::getenv("MILP_SOFT_GRID");
-  return !v || !*v ? 0 : std::clamp(std::atoi(v), 0, 2);
+  return !v || !*v ? 2 : std::clamp(std::atoi(v), 0, 2);
 }
 
 int soft_grid_break() {

@@ -1,0 +1,33 @@
+NAME          QP
+ROWS
+ N  obj
+ G  r0
+ L  r1
+COLUMNS
+    x1  obj  1.3969838619232178e-09
+    x1  r0  -2.3283064365386963e-10
+    MARKER  'MARKER'  'INTORG'
+    x0  obj  2.0
+    x0  r0  -1.0
+    x0  r1  4.0
+    MARKER  'MARKER'  'INTEND'
+RHS
+    RHS  r0  215.3125
+    RHS  r1  286.5
+BOUNDS
+ LO BND  x0  0.0
+ UP BND  x0  10.0
+ LO BND  x1  0.0
+ UP BND  x1  10737418240.0
+QUADOBJ
+    x0  x1  -1.3969838619232178e-09
+QCMATRIX   r0
+    x0  x0  1.0
+    x1  x0  9.313225746154785e-10
+    x0  x1  9.313225746154785e-10
+    x1  x1  -2.168404344971009e-19
+QCMATRIX   r1
+    x0  x0  2.0
+    x1  x0  4.656612873077393e-10
+    x0  x1  4.656612873077393e-10
+ENDATA

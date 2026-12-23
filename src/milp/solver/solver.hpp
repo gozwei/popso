@@ -93,6 +93,15 @@ struct PresolveSummary {
   Index rows_before = 0, cols_before = 0, nnz_before = 0;
   Index rows = 0, cols = 0, nnz = 0;
   double time = 0.0;
+  bool unbounded_or_infeasible = false;  // its verdict; the solve then went on without presolve
+  // The presolve changed nothing: the problem solved is the one without presolve, bit for bit (QP presolve only:
+  // QpPresolver::identity; false elsewhere). MILP_ANSWER_RETRY_SAME reads it.
+  bool identity = false;
+  // Singleton rows' bounds that MILP_SINGLETON_OUT moved (PresolveStats::singleton_out), coefficients and sides that
+  // MILP_SUBST_ROUNDOFF dropped or stored otherwise (the sum of its three counts there), and rows forced only by their
+  // slack in doubles (forcing_short; counted with MILP_ANSWER_REPAIR=1), the later presolves (restarts,
+  // symmetry-breaking rows) included, the sub-MIPs' not. MILP_ANSWER_REPAIR=1 reads the three.
+  long long singleton_out = 0, subst_roundoff = 0, forcing_short = 0;
 };
 
 // New incumbents of a solve (SolverParams::trace_incumbents). Local search can improve thousands of
@@ -132,9 +141,20 @@ struct SolveResult {
   // Optimal, but objective and bound are farther apart than the requested gap (mip_rel_gap, mip_abs_gap): the search
   // closed it, and postsolve or the final polish then moved the objective (solver/gap_check.hpp).
   bool gap_open = false;
+  // The nonconvex route under MILP_SPATIAL_GAP (T-0863), and the convex route's branch on the increased diagonal under
+  // MILP_QP_DEFECT (T-0862): the status follows the gap proven for the point, and that gap is measured as the quadratic
+  // route's (at most max(requested gap, 1e-6) of max(1, |objective|), or the absolute gap), by gap_left_open too.
+  bool gap_ruled = false;
   // The outer approximation's answer under MILP_OA_EXACT (T-0788): OPTIMAL with its gap open is not kept as such, the
   // status becomes NumericalError (refuse_open_gap).
   bool oa_exact = false;
+  // The outer approximation's answer after MILP_QUAD_RAY refused an UNBOUNDED claim on the way, the conic method's or
+  // the linear relaxation's (T-0857): its points lie far out, so the point is judged by the absolute tolerance, and
+  // OPTIMAL stays only with one that holds (settle_quad_point).
+  bool unbounded_refused = false;
+  // The outer approximation's answer after MILP_CONIC_INFEAS left an infeasibility claim of the conic method open
+  // (T-0991): OPTIMAL stays only with a point that breaks no row by more than 1e-6 (1 + |side|) (settle_quad_point).
+  bool infeasible_refused = false;
   std::vector<double> x;     // primal solution (if has_solution)
   // Duals (continuous QPs and, with SolverParams::duals, LPs solved to optimality and fixed-MIP
   // duals of MILPs with a solution; empty otherwise): row duals y and reduced costs
@@ -187,6 +207,10 @@ struct RestartKeepIncCounts {
 };
 RestartKeepIncCounts restart_keep_inc_counts();
 
+// MILP_DEBUG_DISCARD_RESTART=1 (T-0994, a test knob): the presolved answers of restarted problems that it has discarded
+// so far in this process.
+long long debug_restart_discards();
+
 // MILP_HOLDS_EXACT=2 (T-0673): the re-solves without presolve beside a refused point so far in this process (every
 // solve and level), by how they ended: optimal with a point that holds the rows exactly, optimal with one that does
 // not, infeasible or unbounded, at the re-solve's own bound, at a limit of the caller's, numerical trouble; and of all
@@ -195,5 +219,23 @@ struct RefusedResolveCounts {
   long long resolves = 0, optimal = 0, optimal_misses = 0, verdict = 0, bound = 0, limit = 0, numeric = 0, returned = 0;
 };
 RefusedResolveCounts refused_resolve_counts();
+
+// MILP_UNBD_ORIG (T-0840): the presolved searches of this process that ended UNBOUNDED or INF_OR_UNBD and were judged on
+// the model before presolve; of them those where that model has a ray (the answer stands). The others were solved again
+// without presolve: those that ended unbounded all the same, and those whose answer is NUMERIC. Of all of them those that
+// exact arithmetic settled (T-0850). For the log and the tests.
+struct UnboundedOriginalCounts {
+  long long claims = 0, rays = 0, again = 0, numeric = 0, exact = 0;
+};
+UnboundedOriginalCounts unbounded_original_counts();
+
+// MILP_LP_BAND_RAY (T-0957): the solves of this process that ended NUMERIC with a point of a linear model and were asked
+// for a ray of it; of them those where a single column is one, those whose recession cone was settled in exact arithmetic
+// and those that took the LP over it instead, the rays of these two, the LP's rays that exact arithmetic did not confirm
+// (not among them), and the work. columns + rays of the solves ended UNBOUNDED. For the log and the tests.
+struct BandRayCounts {
+  long long checked = 0, columns = 0, exact = 0, lps = 0, rays = 0, unconfirmed = 0, work = 0;
+};
+BandRayCounts band_ray_counts();
 
 }  // namespace milp

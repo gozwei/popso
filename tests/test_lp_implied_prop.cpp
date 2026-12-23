@@ -19,6 +19,7 @@
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
+#include "col_scale.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -101,12 +102,17 @@ TEST(lp_implied_prop_default_off) {
 }
 
 // lpz1: min -f, -5 f + y = 0, -1e9 f + z = 0, f >= 0, y in [0, 1], z free. z's only row has f, with no upper bound:
-// no one-row bound; the two rows together give z <= 2e8, and the range repair reaches -0.2.
+// no one-row bound; the two rows together give z <= 2e8, and the range repair reaches -0.2. With z's column scaled
+// (MILP_LP_COL_SCALE, the default since T-0771) the LP is proven without those bounds, so they are asked for at 0.
 TEST(lp_implied_prop_lpz1) {
   PropOn on;
-  const long long built = DualSimplex::check_counts().prop_bounds;
+  {
+    const milp_test::ColScale unscaled(0);
+    const long long built = DualSimplex::check_counts().prop_bounds;
+    check_lp("t0166_lpz1.mps", -0.2);
+    CHECK(DualSimplex::check_counts().prop_bounds > built);
+  }
   check_lp("t0166_lpz1.mps", -0.2);
-  CHECK(DualSimplex::check_counts().prop_bounds > built);
   check_mip("t0166_lpz1.mps", no_presolve(), -0.2);
   check_mip("t0166_lpz1.mps", SolverParams{}, -0.2);
 }

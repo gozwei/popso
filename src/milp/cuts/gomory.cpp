@@ -53,6 +53,7 @@
 
 #include "milp/cuts/cut.hpp"
 #include "milp/cuts/cut_frac.hpp"
+#include "milp/presolve/implied_int.hpp"
 
 namespace milp {
 
@@ -158,6 +159,11 @@ void GomorySeparator::begin(const SepaContext& ctx) {
     for (Index k = R.begin(i); k < R.end(i) && int_row_[i]; ++k) {
       const double a = R.value[k] * us;
       int_row_[i] = int_col(p, R.index[k]) && a == std::round(a);
+    }
+    // 2: integer through an implied integer (for the count only).
+    if (int_row_[i] && !p.implied_int.empty()) {
+      for (Index k = R.begin(i); k < R.end(i) && int_row_[i] == 1; ++k)
+        if (!p.is_int[R.index[k]]) int_row_[i] = 2;
     }
   }
 
@@ -562,6 +568,7 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     // maximum, so many of them can make the second the larger one.
     GmiLoss frac_lp, frac_act;
     bool frac_lost = false;
+    bool implied = false;  // a term's integrality is an implied integer's (implied_int_counts)
     // The range of y_j for the logical of row i. Read only where the LP's range leaves a charge that is not negligible
     // (below), and no more entries than the substitution of the same logical.
     auto logical_range = [&](Index i, double l, double u, bool at_upper) {
@@ -589,6 +596,7 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
       } else {
         integer = int_row_[j - n] && near_int(bound, 1e-9);
       }
+      implied |= integer && (j < n ? !p.is_int[j] : int_row_[j - n] == 2);
       double g;
       if (integer) {
         const double fj = a - std::floor(a);
@@ -794,6 +802,7 @@ void GomorySeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
         continue;
       }
     }
+    if (implied) count_implied_int_gomory();
     out.push_back(std::move(c));
   }
   all_dense_ = out.size() == out_size0 && dense_rows > 0;

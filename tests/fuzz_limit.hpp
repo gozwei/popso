@@ -194,8 +194,22 @@ inline milp::SolveResult solve_unchecked(const milp::Model& m, const milp::Solve
   return r;
 }
 
+// MILP_FUZZ_GAP=<g> (T-0896): every fuzz_solve at the relative gap g instead of the case's own (the unbounded fuzz at
+// the benchmarks' 1e-6, where MILP_SAFE_CONTOBJ's margin is narrower than the old trust on every LP). -1: unset.
+inline double fuzz_gap() {
+  static const double g = [] {
+    const char* e = std::getenv("MILP_FUZZ_GAP");
+    const double v = e != nullptr && *e != '\0' ? std::strtod(e, nullptr) : -1.0;
+    if (v >= 0.0) std::printf("  fuzz: MILP_FUZZ_GAP %g (every fuzz_solve at this relative gap)\n", v);
+    return v;
+  }();
+  return g;
+}
+
 // A solve of a fuzz case, by its name in the case's lines ("no presolve", "full pipeline", ...): the file's comment.
-inline milp::SolveResult fuzz_solve(const milp::Model& m, const milp::SolverParams& p, const std::string& solve) {
+inline milp::SolveResult fuzz_solve(const milp::Model& m, const milp::SolverParams& p_in, const std::string& solve) {
+  milp::SolverParams p = p_in;
+  if (fuzz_gap() >= 0.0) p.mip_rel_gap = fuzz_gap();
   bool checked = false;
   const milp::SolveResult r = solve_unchecked(m, p, &checked);
   if (checked) FuzzCase::note_check(r, solve);

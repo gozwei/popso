@@ -1,0 +1,28 @@
+NAME          QP
+ROWS
+ N  obj
+ G  r0
+COLUMNS
+    x0  obj  -0.0
+    x0  r0  1.0
+    x1  obj  0.0
+    x1  r0  1.0
+    x2  obj  0.0
+    x2  r0  1.0
+RHS
+    RHS  r0  -2000.0
+BOUNDS
+ LO BND  x0  -1000.0
+ UP BND  x0  1000.0
+ LO BND  x1  -1000.0
+ UP BND  x1  1000.0
+ LO BND  x2  -1000.0
+ UP BND  x2  1000.0
+QUADOBJ
+    x0  x0  2.2499999701976776
+    x0  x1  2.2500000298023224
+    x1  x1  2.2499999701976776
+    x0  x2  2.9802322387695312e-08
+    x1  x2  -2.9802322387695312e-08
+    x2  x2  -2.9802322387695312e-08
+ENDATA

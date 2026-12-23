@@ -1,4 +1,5 @@
-// The range repair and a ratio step that is zero or ends after one pivot (T-0699, MILP_LP_RATIO_DEGEN, off by default).
+// The range repair and a ratio step that is zero or ends after one pivot (T-0699, MILP_LP_RATIO_DEGEN, 2 by default since
+// T-0723).
 // A nonbasic column whose reduced cost has the wrong sign inside the dual tolerance is measured by its ratio step over the
 // basis at hand. Behind a degenerate pivot that step is 0, and where the way is several pivots long the first one can be
 // short: the loss was not seen (T-0694's mechanism M4: 58 of the 136 wrong answers of the private family "ratio" without
@@ -15,6 +16,7 @@
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
+#include "col_scale.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -101,9 +103,9 @@ Model chain(int k, int s, int links, double gap, bool mirrored) {
 
 }  // namespace
 
-// Off by default (read once per process), and the override.
+// =2 by default since T-0723 (read once per process), and the override.
 TEST(lp_ratio_degen_mode) {
-  if (std::getenv("MILP_LP_RATIO_DEGEN") == nullptr) CHECK_EQ(DualSimplex::ratio_degen_mode(), 0);
+  if (std::getenv("MILP_LP_RATIO_DEGEN") == nullptr) CHECK_EQ(DualSimplex::ratio_degen_mode(), 2);
   for (const int mode : {2, 1, 0}) {
     DualSimplex::set_ratio_degen(mode);
     CHECK_EQ(DualSimplex::ratio_degen_mode(), mode);
@@ -114,7 +116,8 @@ TEST(lp_ratio_degen_mode) {
 // Cases of the private family "ratio" (exact optima). from: the least value of the switch that cures it; floor: needs
 // MILP_LP_DUAL_FLOOR_REL too; presolve: the mode that was wrong. Without the switch nothing is counted. le3_m24 and
 // chain2_k12 are T-0749's: min -q with p >= 2^24 q and p - v within [0, 1] (wrong at default settings, 0 for -1), and
-// two equations with a ratio of 2^12 each before the same row.
+// two equations with a ratio of 2^12 each before the same row. The counts with MILP_COL_UNIT=0: on (the default since
+// T-0938) it hands some of the models to the LP in other units, where the switch has nothing to do; then the answers only.
 TEST(lp_ratio_degen_cases) {
   struct Case {
     const char* name;
@@ -133,20 +136,23 @@ TEST(lp_ratio_degen_cases) {
                         Case{"t0699_ratio11_15876.mps", -15.753662109375, 1, true, true}}) {
     const Model m = read_regression(c.name);
     const double tol = tolerance(c.opt);
-    for (const int mode : {0, 1, 2}) {
+    for (const int run : {0, 1, 2, 3, 4, 5}) {
+      const int mode = run % 3;
+      const bool unit = run >= 3;  // MILP_COL_UNIT as shipped
       const Degen sw(mode, c.floor);
+      const milp_test::ScopedEnv env("MILP_COL_UNIT", unit ? nullptr : "0");
       const Counts c0 = counts();
       const SolveResult r = solve(m, params(c.presolve));
       const Counts d = since(c0);
-      std::printf("  %s, switch %d: %s %.12g (optimum %.12g; %lld nominal steps, %lld repairs, %lld accepted, %lld"
-                  " pivots)\n",
-                  c.name, mode, to_string(r.status), r.objective, c.opt, d.cols, d.fired, d.repaired, d.iterations);
+      std::printf("  %s, switch %d, unit %d: %s %.12g (optimum %.12g; %lld nominal steps, %lld repairs, %lld accepted, "
+                  "%lld pivots)\n",
+                  c.name, mode, unit, to_string(r.status), r.objective, c.opt, d.cols, d.fired, d.repaired, d.iterations);
       if (mode == 0) CHECK_EQ(d.cols + d.fired + d.repaired + d.iterations, 0);
       if (mode < c.from) continue;
       CHECK(r.status == Status::Optimal);
       CHECK_NEAR(r.objective, c.opt, tol);
       CHECK(r.bound <= c.opt + tol);
-      CHECK(d.cols > 0);
+      if (!unit) CHECK(d.cols > 0);
       // The other mode too: right before, right still.
       const SolveResult o = solve(m, params(!c.presolve));
       CHECK(o.status == Status::Optimal);
@@ -377,8 +383,9 @@ TEST(lp_ratio_degen_dropped_block) {
 // T-0781: the same in a repair that no nominal step is part of. Ratio 1 #19112 (T-0752), optimum -0.0015: with the relative
 // noise floor the repair ends at -3e-08, where a column of largest entry 2^-49 has lost the entry that blocks it. Accepted
 // with the switch off; refused at 1 and 2. Measured on the scaled column (MILP_LP_STEP_FTRAN_SCALE) the step is found and
-// nothing is left to refuse.
+// nothing is left to refuse. With MILP_LP_COL_SCALE (the default since T-0771) the column loses no entry: held at 0 here.
 TEST(lp_ratio_degen_dropped_block_without_nominal_step) {
+  const milp_test::ColScale unscaled(0);
   const Model m = read_regression("t0752_ratio1_19112.mps");
   struct Scale {
     ~Scale() { DualSimplex::set_step_ftran_scale(-1); }

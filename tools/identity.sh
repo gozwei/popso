@@ -5,6 +5,6 @@
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 for i in cflp_medium_1 gap_medium_1; do
-  echo "$i: $("$B"/popso --threads 2 --deterministic --mem-limit 2048 benchmarks/instances/$i.mps | grep -E '^Nodes|^LP iter' | tr '\n' ' ')"
+  echo "$i: $("$B"/popso --threads 2 --deterministic --mem-limit 2048 benchmarks/instances/$i.mps | grep -E '^Nodes:|^LP iter' | tr '\n' ' ')"
 done
-echo "mas74: $("$B"/popso --threads 2 --deterministic --mem-limit 2048 --node-limit 2000 benchmarks/miplib/mas74.mps | grep -E '^Nodes|^LP iter' | tr '\n' ' ')"
+echo "mas74: $("$B"/popso --threads 2 --deterministic --mem-limit 2048 --node-limit 2000 benchmarks/miplib/mas74.mps | grep -E '^Nodes:|^LP iter' | tr '\n' ' ')"

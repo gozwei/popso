@@ -41,6 +41,33 @@ struct PropRobustDdStats {
 };
 PropRobustDdStats prop_robust_dd_stats();
 
+// MILP_PROP_INT_ABS (T-0876; off by default, 1 on): an integer column's bound implied by a row is rounded with an
+// epsilon of 1e-9 in x (floor(v + 1e-9)), which on a coefficient of 7e8 admits a value that misses the row by 0.7.
+// With the switch, on the model's rows (not the objective's cutoff row), the epsilon is at most what the model's
+// feasibility tolerance and the quotient's rounding are worth in x there: min(1e-9, (1e-6 + 8u (|side| + |rmin| +
+// |rmax| + slack)) / |a|), u = 2^-53, on top of the row's own slack (kFeasTol relative, the rounding term). Rows with
+// |a| up to about 1000 round as before. A value it drops misses the row by more than the slack plus 1e-6 at every
+// point of the box, so no point that the model check takes (1e-6, or the rows' rounding allowance) is lost. A row that
+// fails with 1e-9 too fails with the bounds 1e-9 gives (the trail's conflict as before): where the count below stays 0,
+// the search is the one without the switch.
+// T-0876: np8090002-1111/pre1.mps without presolve, 703879609.042392 c0 <= 703879609.0416212 on a binary: c0 <= 1 - 1.1e-12
+// rounded to 1, every node LP kept c0 at 1 - 1.1e-12, integral within the tolerance, and the search ran to its node
+// limit with the bound 0.0438 (c0's cost) below the optimum. set_prop_int_abs(mode): a test's override, 0 off, 1 on,
+// -1 the environment (read once per process).
+bool prop_int_abs_enabled();
+void set_prop_int_abs(int mode);
+// MILP_DEBUG_PROP_INT_ABS=1 (with MILP_PROP_INT_ABS; a control, never for use): where the switch acts, the bound is
+// rounded with neither the row's slack nor the margin, as if the row were exact and its arithmetic too. The adversary's
+// control arm and tests/test_prop_int_abs.cpp show with it that their models see a margin that is too small.
+bool prop_int_abs_debug();
+void set_prop_int_abs_debug(int mode);
+// MILP_PROP_INT_ABS's counts over the process (every propagator, sub-MIPs and restarts included): bounds that came out
+// one step tighter than with the 1e-9 epsilon, and propagations that failed only so (each a node or a probe closed).
+struct PropIntAbsStats {
+  long long tighter = 0, failed = 0;
+};
+PropIntAbsStats prop_int_abs_stats();
+
 class DomainPropagator {
  public:
   // rows: shared_rows(p), to share one row copy among the propagators of a problem (a worker each); else an own copy.

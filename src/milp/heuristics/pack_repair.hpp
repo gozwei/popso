@@ -10,10 +10,10 @@
 
 namespace milp {
 
-// MILP_PACK_REPAIR (T-0731; default 0: off, nothing is read or scanned; read once per process). 1: the packing by best-fit
-// decreasing, matched to the model's bins. 2: the lightest packs repacked into one fewer first (one bin saved at most).
-// solve_plain runs it once, on the model as read, when there is no user start; the point goes to the first search as
-// SearchOptions::candidate, never as its start.
+// MILP_PACK_REPAIR (T-0731; 2 by default since T-0802; read once per process). 0: off, nothing is read or scanned. 1:
+// the packing by best-fit decreasing, matched to the model's bins. 2: the lightest packs repacked into one fewer first
+// (one bin saved at most). solve_plain runs it once, on the model as read, when there is no user start; the point goes
+// to the first search as SearchOptions::candidate, never as its start.
 int pack_repair_mode();
 // Tests: mode >= 0 overrides the environment for the whole process; -1 goes back to it.
 void set_pack_repair_mode(int mode);
@@ -99,6 +99,15 @@ PackRepairCounts pack_repair_counts();
 void count_pack_repair(const PackRepairReport& r);
 enum class CandidateOutcome { Lost, Refused, Accepted };
 void count_candidate(CandidateOutcome o);
+
+// Which constructor made a search's candidate (SearchOptions::candidate_origin): its name in the log, the source of its
+// incumbent in the trace, and its count of what became of the point.
+struct CandidateOrigin {
+  const char* title;
+  const char* source;
+  void (*count)(CandidateOutcome);
+};
+extern const CandidateOrigin kPackRepairOrigin;
 
 // Tests: called with the point after its construction (before the check against the model) and with its image in the
 // searched problem's columns (before candidate_fault). Not thread-safe; empty in every other run.

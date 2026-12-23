@@ -36,8 +36,8 @@ bool env_switch(const char* name, bool def) {
 int tmir_dropval_mode() {
   static const int env = [] {
     const char* v = std::getenv("MILP_TMIR_DROPVAL");
-    const int k = v && *v ? std::atoi(v) : 1;
-    return k == 0 || k == 2 ? k : 1;
+    const int k = v && *v ? std::atoi(v) : 2;  // the default since T-0771
+    return k == 0 || k == 1 ? k : 2;
   }();
   const int o = g_tmir_dropval_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o;

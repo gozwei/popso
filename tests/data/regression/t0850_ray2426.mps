@@ -1,0 +1,43 @@
+* T-0850: adversary copy:8400911:2426, unbounded (the best ray computed in rationals)
+NAME m2426
+ROWS
+ N OBJ
+ E R0
+ L R1
+ G R2
+ L R3
+COLUMNS
+ X0 OBJ 5.0
+ X0 R0 -20.0000000002
+ X0 R1 200.0
+ X0 R2 0.007839
+ X0 R3 0.36
+ X1 OBJ 2.0
+ X1 R0 -6.618000000000001e-06
+ X1 R1 6.618e-05
+ X1 R3 -34.9
+ X2 OBJ 0.0
+ X2 R2 5.12
+ X2 R3 -0.49
+ X3 OBJ 5.0
+ X3 R0 4.4399999999556e-05
+ X3 R1 -0.000444
+ X3 R3 0.0007
+ X4 OBJ 3.0
+RHS
+ b R0 0.0
+ b R1 1000000.0
+ b R2 -1.0
+ b R3 1000.0
+BOUNDS
+ MI b X0
+ PL b X0
+ MI b X1
+ PL b X1
+ MI b X2
+ PL b X2
+ MI b X3
+ UP b X3 0.0
+ LO b X4 0.0
+ PL b X4
+ENDATA

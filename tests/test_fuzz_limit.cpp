@@ -104,9 +104,12 @@ TEST(fuzz_case_ended_by_the_answer_check) {
   bool checked = true;
   CHECK(milp_test::solve_unchecked(large, p, &checked).status == Status::Optimal);
   CHECK(!checked);
-  // The judge's solve has the search's status whatever the run's switch is, in its process and in this one.
+  // The judge's solve has the search's status whatever the run's switch is, in its process and in this one. Its own
+  // process has none of this one's MILP_* variables: MILP_FIXED_SIDE_EXACT at its default (2 since T-0830) sees the
+  // miss there, INFEASIBLE; in this one it is held at 0.
   env.set("MILP_ANSWER_EXACT", "2");
-  CHECK(milp_test::judge_solve(large, p).status == Status::Optimal);
+  CHECK(milp_test::judge_solve(large, p).status ==
+        (milp_test::judge_apart() ? Status::Infeasible : Status::Optimal));
   milp_test::judge_stop();
 }
 

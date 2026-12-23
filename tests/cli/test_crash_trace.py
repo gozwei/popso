@@ -33,6 +33,17 @@ def can_resolve():
 
 @unittest.skipIf(os.name == "nt", "POSIX only")
 class CrashTrace(unittest.TestCase):
+    def test_frame_lines(self):
+        """The frame lines of every backtrace_symbols_fd are read: glibc 2.39 writes no space before the address,
+        glibc 2.43 one, macOS another form (T-0834)."""
+        report = ("popso: fatal signal 11 (SIGSEGV, code 1) at address 0x0, thread 7\n"
+                  "popso: popso 0.17.8, executable /b/popso, load base 0x1000\n%s\npopso: end of the crash report\n")
+        for line, module in (("/b/popso(+0x234)[0x1234]", "/b/popso"), ("/b/popso(+0x234) [0x1234]", "/b/popso"),
+                             ("/b (2)/popso(main+0x4)[0x1234]", "/b (2)/popso"),
+                             ("3   popso      0x0000000000001234 main + 4", "popso")):
+            with self.subTest(line=line):
+                self.assertEqual(crash_trace.find_report(report % line)["frames"], [(module, 0x1234)])
+
     def test_null_write(self):
         rc, out = run({"MILP_CRASH_TRACE": "1", "MILP_DEBUG_CRASH": "root_heur"})
         self.assertEqual(rc, -signal.SIGSEGV, out[-2000:])
@@ -110,5 +121,6 @@ if __name__ == "__main__":
     MODEL = os.path.join(SOURCE, "benchmarks", "instances", "cflp_small_1.mps")
     sys.path.insert(0, os.path.join(SOURCE, "benchmarks"))
     from lib import crash_trace  # noqa: E402
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # gate_order.py; PYTHONSAFEPATH=1 leaves it out (T-0913)
     import gate_order
     unittest.main(argv=sys.argv[:1], **gate_order.options())

@@ -37,6 +37,7 @@ BENCH = Path(__file__).resolve().parents[1]
 ROOT = BENCH.parent
 sys.path.insert(0, str(BENCH))
 
+from lib import localcap  # noqa: E402
 from lib import mps as mpsmod  # noqa: E402
 from lib.modeler import lp_text  # noqa: E402
 
@@ -138,6 +139,7 @@ def main() -> int:
     ap.add_argument("--scip", type=int, default=0, metavar="N", help="also cross-check N instances via SCIP-written LP")
     ap.add_argument("--time-limit", type=float, default=30.0)
     args = ap.parse_args()
+    localcap.keep(1)
 
     instances = args.instances or sorted((BENCH / "instances").glob("*.mps"))
     tmp = None

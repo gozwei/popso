@@ -598,12 +598,16 @@ TEST(coef_err_range_exact_coefficients) {
 TEST(coef_err_range_model) {
   // ratio 7562 #6025, the whole solve: with MILP_FIXED_VALUE_ERR alone a side of row 0 moves out by 0.255 and the point
   // misses the row (the answer then comes from a solve without presolve); with this switch beside it the model is solved.
+  // As shipped MILP_SINGLETON_OUT (on since T-0938) moves the singleton rows' bounds outward as well, and the point misses
+  // a row by 2.4e-6: NUMERIC, or right, and never another verdict (INFEASIBLE with MILP_FARKAS_FREE_TOL=0).
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0772_ratio6025.mps");
   const double opt = 4915970552628356.0;
   const milp_test::ExactOptimum e = milp_test::exact_optimum(m);
   if (e.why.empty()) CHECK(std::abs(e.high - opt) <= 1.0);
   const milp_test::ScopedEnv value("MILP_FIXED_VALUE_ERR", "1"), on("MILP_COEF_ERR_RANGE", "1");
-  for (int s = 0; s < 4; ++s) {
+  for (int s = 0; s < 8; ++s) {
+    const bool shipped = s & 4;
+    const milp_test::ScopedEnv out("MILP_SINGLETON_OUT", shipped ? nullptr : "0");
     SolverParams p;
     p.verbosity = 0;
     p.threads = s & 1 ? 4 : 1;
@@ -613,16 +617,17 @@ TEST(coef_err_range_model) {
     const long long n0 = Presolver::coef_err_range_total();
     const SolveResult r = solve(m, p);
     CHECK(Presolver::coef_err_range_total() > n0);
-    if (!CHECK(r.status == Status::Optimal && r.has_solution && std::abs(r.objective - opt) <= 1e-9 * opt)) {
+    const bool right = r.status == Status::Optimal && r.has_solution && std::abs(r.objective - opt) <= 1e-9 * opt;
+    if (!CHECK(right || (shipped && r.status == Status::NumericalError))) {
       std::printf("  setting %d: %s %.17g\n", s, to_string(r.status), r.objective);
     }
   }
 }
 
 TEST(coef_err_range_option) {
-  CHECK(!PresolveOptions{}.coef_err_range);  // off by default
+  CHECK(PresolveOptions{}.coef_err_range);  // on by default since T-0830
   milp_test::ScopedEnv env("MILP_COEF_ERR_RANGE", nullptr);
-  CHECK(!PresolveOptions::from_env().coef_err_range);
+  CHECK(PresolveOptions::from_env().coef_err_range);
   env.set("MILP_COEF_ERR_RANGE", "1");
   CHECK(PresolveOptions::from_env().coef_err_range);
   env.set("MILP_COEF_ERR_RANGE", "0");

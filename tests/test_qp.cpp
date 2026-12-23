@@ -17,11 +17,14 @@
 #include "milp/io/lp_reader.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/barrier.hpp"
+#include "milp/lp/simplex.hpp"
 #include "milp/qp/qp.hpp"
 #include "milp/qp/qp_active.hpp"
 #include "milp/qp/qp_presolve.hpp"
+#include "milp/qp/quad_ray.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/gap_check.hpp"
+#include "milp/solver/quad_point.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
@@ -623,7 +626,7 @@ TEST(miqp_check_keeps_the_optimum) {
 // MILP_MIQP_ROW_RULE (T-0831): x + M z <= M, min -x - 5 z - 2 y + y^2 / 2, x <= 0.05: -7 at x = 0, z = 1, y = 2. The
 // active-set method held the row within 1e-13 M^2, so that x = 0.05 at z = 1 gave the node a bound of -7.05 and the
 // search ended NUMERIC. With presolve the answer also needs MILP_QP_PRESOLVE_ROWS: without it presolve drops the row of
-// 1e9 as redundant and -7.05 is returned as OPTIMAL (T-0786).
+// 1e9 as redundant and -7.05 is returned as OPTIMAL (T-0786). Both are the default (T-0836); the control has both at 0.
 TEST(miqp_row_rule_big_m_row) {
   const Model file = read_lp(std::string(MILP_SOURCE_DIR) + "/tests/data/miqp_check/bigm-row-1e9.lp");
   int lost = 0;
@@ -644,8 +647,8 @@ TEST(miqp_row_rule_big_m_row) {
       p.deterministic = det;
       p.mip_rel_gap = 1e-6;
       for (const bool presolve : {false, true}) {
-        milp_test::ScopedEnv env("MILP_MIQP_ROW_RULE", "1");
-        milp_test::ScopedEnv rows("MILP_QP_PRESOLVE_ROWS", presolve ? "1" : nullptr);
+        milp_test::ScopedEnv env("MILP_MIQP_ROW_RULE", nullptr);
+        milp_test::ScopedEnv rows("MILP_QP_PRESOLVE_ROWS", nullptr);
         p.presolve = presolve;
         const SolveResult r = solve(m, p);
         CHECK(r.status == Status::Optimal);
@@ -654,7 +657,8 @@ TEST(miqp_row_rule_big_m_row) {
         CHECK(r.has_solution && m.violation(r.x).max() <= 1e-6);
       }
       p.presolve = false;
-      milp_test::ScopedEnv env("MILP_MIQP_ROW_RULE", nullptr);
+      milp_test::ScopedEnv env("MILP_MIQP_ROW_RULE", "0");
+      milp_test::ScopedEnv rows("MILP_QP_PRESOLVE_ROWS", "0");
       const SolveResult r = solve(m, p);
       CHECK(r.status != Status::Optimal || std::abs(r.objective + 7.0) <= 1e-5);
       lost += r.status == Status::NumericalError;
@@ -672,13 +676,103 @@ TEST(miqp_row_rule_fixed_integers_again) {
     p.presolve = false;
     p.deterministic = det;
     p.mip_rel_gap = 1e-6;
-    milp_test::ScopedEnv env("MILP_MIQP_ROW_RULE", "1");
+    milp_test::ScopedEnv env("MILP_MIQP_ROW_RULE", nullptr);
     const SolveResult r = solve(m, p);
     CHECK(r.status == Status::Optimal);
     CHECK_NEAR(r.objective, -10.1015625, 1e-5);
     CHECK_NEAR(r.bound, -10.1015625, 2e-5);
     CHECK(r.has_solution && m.violation(r.x).max() <= 1e-6);
   }
+}
+
+// box_proven_empty: x + 1e9 z <= 1e9 at z = 1 and x >= lo. The proof must beat what the rule lets a point miss: 1e-6 and
+// 4 ulp of 1e9 (0.9e-6) for the row, 1e-6 for x's bound.
+TEST(box_proven_empty_beyond_the_rule) {
+  ModelBuilder b;
+  const Index x = b.add_col("x", 0.0, 0.0, 0.5);
+  const Index z = b.add_col("z", 0.0, 0.0, 1.0, VarType::Integer);
+  const Index c = b.add_row("c", -kInf, 1e9);
+  b.add_coef(c, x, 1.0);
+  b.add_coef(c, z, 1e9);
+  MipProblem p;
+  CHECK(MipProblem::from_model(b.build(), &p));
+  auto proven = [&](double y, double lo, double hi, double zlo = 1.0) {
+    return box_proven_empty(p, {y}, {lo, zlo}, {hi, 1.0});
+  };
+  CHECK(proven(-1.0, 0.125, 0.5));
+  CHECK(proven(-1e-7, 0.125, 0.5) && proven(-1e7, 0.125, 0.5));  // the multipliers' scale does not matter
+  CHECK(proven(-1.0, 4e-6, 0.5));
+  CHECK(!proven(-1.0, 2e-6, 0.5));  // empty, but x = 1e-6 with a miss of 1e-6 passes for an answer
+  CHECK(!proven(-1.0, 0.0, 0.5));   // x = 0 is in the box
+  CHECK(!proven(-1.0, 0.125, 0.5, 0.0));  // z is free
+  CHECK(!proven(1.0, 0.125, 0.5) && !proven(0.0, 0.125, 0.5));  // no lower side; no proof
+  CHECK(proven(-1.0, 0.125, kInf));  // only the end that counts must be finite
+  CHECK(!proven(-1.0, -kInf, 0.5));
+  CHECK(!proven(-kInf, 0.125, 0.5) && !proven(std::nan(""), 0.125, 0.5));
+  CHECK(!box_proven_empty(p, {}, {0.125, 1.0}, {0.5, 1.0}));  // not a vector of the rows
+}
+
+// A column without a lower bound: at x = -2 the rows' terms are 2e10, and each row may be missed by 1.9e-5. x = -2 misses
+// two of them by 1.5e-5, so there is no proof, though the only finite end of the box is 0.
+TEST(box_proven_empty_open_column) {
+  ModelBuilder b;
+  const Index x = b.add_col("x", 0.0, -kInf, 0.0, VarType::Integer);
+  const double off = 4.0 * std::ldexp(1.0, -18);  // 4 ulp of 2e10
+  auto build = [&](double miss) {
+    ModelBuilder c = b;
+    c.add_coef(c.add_row("le", -kInf, -2e10 - miss), x, 1e10);
+    c.add_coef(c.add_row("ge", -2e10 + miss, kInf), x, 1e10);
+    c.add_coef(c.add_row("low", -5.0, kInf), x, 1.0);
+    MipProblem p;
+    CHECK(MipProblem::from_model(c.build(), &p));
+    return p;
+  };
+  const MipProblem p = build(off);
+  CHECK(!box_proven_empty(p, {-100.0, 100.0, 1e-8}, {-kInf}, {0.0}));
+  CHECK(!box_proven_empty(p, {-100.0, 100.0, 0.0}, {-kInf}, {0.0}));
+  CHECK(box_proven_empty(build(1.0), {-100.0, 100.0, 1.0}, {-kInf}, {0.0}));  // beyond the rule, and the slope is enough
+}
+
+// MILP_MIQP_BOX_PROOF (T-0838): small big-M models that ended NUMERIC at the optimum, one per cause. lower: the box z = 1,
+// x >= 0.125 is empty, and the certificate's gap of 0.125 was below 1e-9 times its largest terms. open: a step of 1.09 was
+// taken for 0 beside a fixed binary's 1e18, and a box with points called empty. restart: x1 <= 1e8 z stayed in the working
+// set at z = 1. dependent: a working set that could not be factored. rounding: a bound missed by 9e-9, where no proof can
+// exist. cycle: two constraints took turns up to the iteration limit.
+TEST(miqp_box_proof_big_m) {
+  const std::pair<const char*, double> models[] = {{"bigm-box-lower-1e9.lp", -4.125},
+                                                   {"bigm-box-open-1e9.lp", 1.75},
+                                                   {"bigm-box-restart-1e8.lp", -4.154375},
+                                                   {"bigm-box-dependent-1e9.lp", -7.20625},
+                                                   {"bigm-box-rounding-1e9.lp", 3.775},
+                                                   {"bigm-box-cycle-1e8.lp", -1.0903125}};
+  milp_test::ScopedEnv rule("MILP_MIQP_ROW_RULE", "1");
+  milp_test::ScopedEnv rows("MILP_QP_PRESOLVE_ROWS", "1");
+  milp_test::ScopedEnv oa("MILP_OA_PROOF", "1");
+  int lost = 0;
+  for (const auto& [file, opt] : models) {
+    const Model m = read_lp(std::string(MILP_SOURCE_DIR) + "/tests/data/miqp_check/" + file);
+    for (const bool det : {false, true}) {
+      for (const bool presolve : {false, true}) {
+        SolverParams p = quiet();
+        p.presolve = presolve;
+        p.deterministic = det;
+        p.mip_rel_gap = 1e-6;
+        {
+          milp_test::ScopedEnv env("MILP_MIQP_BOX_PROOF", "1");
+          const SolveResult r = solve(m, p);
+          CHECK(r.status == Status::Optimal);
+          CHECK_NEAR(r.objective, opt, 1e-5);
+          CHECK_NEAR(r.bound, opt, 2e-5);
+          CHECK(r.has_solution && m.violation(r.x).max() <= 2e-6);
+        }
+        milp_test::ScopedEnv env("MILP_MIQP_BOX_PROOF", nullptr);
+        const SolveResult r = solve(m, p);
+        CHECK(r.status != Status::Optimal || std::abs(r.objective - opt) <= 1e-5);
+        lost += r.status == Status::NumericalError;
+      }
+    }
+  }
+  CHECK(lost >= 1);  // the control
 }
 
 // MILP_MIQP_CHECK: over a box of 1e9 the safe bound goes through double-double arithmetic. Q is [1 1+1e-7; 1+1e-7 1],
@@ -1099,6 +1193,337 @@ TEST(qp_dual_gap_bounds) {
   CHECK(qp_dual_gap(w, {0.5, 0.0, 1.5, 0.0, 0.0}, {1e-12, 0.0}).gap == kInf);
 }
 
+// A Q that is convex only up to the perturbation (T-0798): 1/2 (x^2 + y^2) + (1 + 5e-7) x y has the eigenvalue -5e-7. In the
+// box of +-1000 the methods end at 0 with the objective 0, and the duals "prove" 0, but (1000, -1000) has -0.5. What the
+// perturbation can hide is taken off the bound, and such an answer is not OPTIMAL.
+TEST(qp_bound_perturbed) {
+  auto build = [](double lo, double hi, bool budget) {
+    ModelBuilder b;
+    b.add_col("x", 0.0, lo, hi), b.add_col("y", 0.0, lo, hi);
+    if (budget) {
+      const Index r = b.add_row("sum", 1.0, 1.0);
+      b.add_coef(r, 0, 1.0), b.add_coef(r, 1, 1.0);
+    }
+    Model m = b.build();
+    m.add_q(0, 0, 1.0), m.add_q(1, 1, 1.0), m.add_q(1, 0, 1.0 + 5e-7);
+    return m;
+  };
+  auto gap = [](const Model& m, const std::vector<double>& x, const std::vector<double>& y) {
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    const ConvexityResult cv = check_convexity(p.Q);
+    CHECK(cv.convex && cv.perturbed);
+    return qp_dual_gap(p, x, y, cv.diag_shift);
+  };
+  // At 0 each column can hide 1/2 1e-6 1000^2. (Q's own part is a tangent's: 0 at x.)
+  QpDualGap g = gap(build(-1000.0, 1000.0, false), {0.0, 0.0}, {});
+  CHECK_NEAR(g.gap, 1.0, 1e-9);
+  CHECK_NEAR(g.perturbed, 1.0, 1e-9);
+  CHECK(g.unlimited == 0);
+  // x, y >= 0 and x + y = 1 (a portfolio): the row implies x, y <= 1. d = (1 + 5e-7 / 2) - y_0 in both columns.
+  g = gap(build(0.0, kInf, true), {0.5, 0.5}, {1.0});
+  CHECK(g.unlimited == 0);
+  CHECK(g.gap >= 0.0 && g.gap <= 1e-6);
+  // No limits: the bound is that of the objective with twice the shift on the diagonal. At its optimum 0 nothing is lost.
+  // A column pressed towards infinity (the duals push x by d = -1e-3) costs d^2 / (2 s).
+  g = gap(build(-kInf, kInf, false), {0.0, 0.0}, {});
+  CHECK(g.unlimited == 2);
+  CHECK(g.gap == 0.0);
+  g = gap(build(-kInf, kInf, true), {0.5, 0.5}, {1.0 + 2.5e-7 + 1e-3});
+  CHECK(g.unlimited == 2);
+  CHECK_NEAR(g.gap, 2.0 * 0.5e-6 / 1e-6, 1e-3);
+
+  for (const bool presolve : {true, false}) {
+    SolverParams params = quiet();
+    params.presolve = presolve;
+    for (const char* level : {"1", "2"}) {
+      const milp_test::ScopedEnv env("MILP_QP_BOUND", level);
+      const SolveResult r = solve(build(-1000.0, 1000.0, false), params);
+      CHECK(r.has_solution);
+      CHECK(r.bound <= r.objective);
+      CHECK(r.bound <= -0.5 + 1e-9);
+      CHECK(r.status == (*level == '1' ? Status::Optimal : Status::NumericalError));
+      const SolveResult s = solve(build(0.0, kInf, true), params);
+      CHECK(s.status == Status::Optimal);
+      CHECK_NEAR(s.objective, 0.5, 1e-6);
+      CHECK(s.bound <= 0.5 + 1.3e-7 && s.bound >= 0.5 - 1e-6);
+    }
+    for (const char* level : {static_cast<const char*>(nullptr), "", "0"}) {  // the default (T-1012), and 0 itself
+      const milp_test::ScopedEnv env("MILP_QP_BOUND", level);
+      const SolveResult r = solve(build(-1000.0, 1000.0, false), params);
+      CHECK(r.status == Status::Optimal);  // documents what the default does not see
+      CHECK(r.bound > -0.5);
+    }
+  }
+}
+
+// The shift is the smallest power of 10 that covers what Q lacks (T-0798), up to 1e-6; from 1e-10 down nothing is said.
+TEST(qp_convexity_fine_steps) {
+  auto lacks = [](double e) {
+    return SparseMatrix::from_triplets(2, 2, {0, 0, 1}, {0, 1, 1}, {1.0, 1.0 + e, 1.0});
+  };
+  const struct {
+    double lack, fine, coarse;  // the eigenvalue is -lack; the shifts
+  } cases[] = {{0.5e-10, 0.0, 0.0}, {0.5e-9, 1e-9, 1e-6}, {0.5e-8, 1e-8, 1e-6}, {0.5e-7, 1e-7, 1e-6}, {0.5e-6, 1e-6, 1e-6}};
+  for (const auto& c : cases) {
+    for (const bool fine : {true, false}) {
+      const ConvexityResult cv = check_convexity(lacks(c.lack), fine);
+      const double shift = fine ? c.fine : c.coarse;
+      CHECK(cv.convex);
+      CHECK(cv.perturbed == (shift > 0.0));
+      if (shift == 0.0) continue;
+      REQUIRE(cv.diag_shift.size() == 2);
+      for (const double s : cv.diag_shift) CHECK_NEAR(s, shift, 1e-3 * shift);
+      char step[16];
+      std::snprintf(step, sizeof step, "relative 1e%d;", static_cast<int>(std::lround(std::log10(shift))));
+      CHECK(cv.message.find(step) != std::string::npos);
+    }
+  }
+  for (const bool fine : {true, false}) CHECK(!check_convexity(lacks(2e-6), fine).convex);
+}
+
+// qp_polish (T-0798): the optimum of the active set that a pair shows.
+TEST(qp_polish_pairs) {
+  // min 1/2 (x - 1)^2 + 1e-12 z, x + y = 2 with y, z in 0..1e9: an interior-point method's noise (1e-9 in x, 1e-10 in the
+  // dual) leaves 0.1 in the gap, as d_y times the width 1e9. The equations give 0.
+  ModelBuilder b;
+  b.add_col("x", -1.0, -10.0, 10.0), b.add_col("y", 0.0, 0.0, 1e9), b.add_col("z", 1e-12, 0.0, 1e9);
+  const Index r = b.add_row("r", 2.0, 2.0);
+  b.add_coef(r, 0, 1.0), b.add_coef(r, 1, 1.0);
+  Model m = b.build();
+  m.add_q(0, 0, 1.0);
+  MipProblem p;
+  REQUIRE(MipProblem::from_model(m, &p));
+  std::vector<double> x = {1.0 + 1e-9, 1.0 - 1e-9, 1e-9}, y = {1e-10};
+  CHECK(qp_dual_gap(p, x, y).gap > 0.09);
+  QpDualGap g = qp_polish(p, x, y);
+  CHECK(g.gap >= 0.0 && g.gap <= 1e-15);
+  CHECK_NEAR(x[0], 1.0, 1e-15);
+  CHECK(x[2] == 0.0);
+  CHECK_NEAR(p.objective(x) - g.gap, -0.5, 1e-15);
+  // Not finite: nothing is touched.
+  std::vector<double> bad = {kInf, 0.0, 0.0}, no_dual;
+  CHECK(qp_polish(p, bad, no_dual).gap == kInf);
+  CHECK(bad[0] == kInf);
+
+  // Random convex models written with 7 digits, and boxes up to 1e4: the bound never above the objective of a point of the
+  // box (the vertices and points between them), and the gap closed for nearly all. The methods leave 1e-6 (the old shift)
+  // times width^2 / 8 for each column.
+  std::mt19937 rng(798);
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  auto digits = [](double v) {
+    char t[32];
+    std::snprintf(t, sizeof t, "%.7g", v);
+    return std::atof(t);
+  };
+  int perturbed = 0, closed = 0;
+  const int trials = milp_test::sanitized_count(200, 20);
+  for (int trial = 0; trial < trials; ++trial) {
+    const Index n = 3 + static_cast<Index>(rng() % 8), f = 1 + static_cast<Index>(rng() % 3);
+    const double width = std::pow(10.0, static_cast<double>(rng() % 5));
+    std::vector<double> F(static_cast<size_t>(n * f));
+    for (double& v : F) v = u(rng);
+    ModelBuilder c;
+    for (Index j = 0; j < n; ++j) c.add_col("x" + std::to_string(j), 0.1 * u(rng), 0.0, width);
+    const Index sum = c.add_row("sum", 1.0, 1.0);
+    for (Index j = 0; j < n; ++j) c.add_coef(sum, j, 1.0);
+    Model cm = c.build();
+    for (Index j = 0; j < n; ++j) {
+      for (Index k = 0; k <= j; ++k) {
+        double v = 0.0;
+        for (Index h = 0; h < f; ++h) v += F[j * f + h] * F[k * f + h];
+        cm.add_q(j, k, digits(v));
+      }
+    }
+    MipProblem q;
+    REQUIRE(MipProblem::from_model(cm, &q));
+    const ConvexityResult cv = check_convexity(q.Q, true);
+    if (!cv.convex || !cv.perturbed) continue;
+    ++perturbed;
+    const milp_test::ScopedEnv env("MILP_QP_BOUND", "0");
+    const SolveResult start = solve(cm, quiet());
+    REQUIRE(start.has_solution && start.has_duals);
+    std::vector<double> at = start.x, dual = start.row_dual;
+    const QpDualGap gap = qp_polish(q, at, dual, cv.diag_shift);
+    CHECK(gap.gap >= 0.0 && gap.gap < kInf);
+    CHECK(q.max_violation(at) <= 1e-6);
+    const double bound = q.objective(at) - gap.gap;
+    closed += gap.gap <= kQpGapTol;
+    std::vector<double> t(static_cast<size_t>(n));
+    for (int s = 0; s < 200; ++s) {  // points of the simplex, most with few columns
+      double total = 0.0;
+      for (double& v : t) v = rng() % 3 == 0 ? std::abs(u(rng)) : 0.0, total += v;
+      if (total == 0.0) t[0] = total = 1.0;
+      for (double& v : t) v /= total;
+      CHECK(bound <= q.objective(t) + 1e-12);
+    }
+  }
+  CHECK(perturbed >= trials / 4);
+  CHECK(closed >= perturbed * 95 / 100);
+}
+
+// With the perturbation a direction that the model as read is unbounded along stays one with MILP_QP_BOUND=2 (T-0798):
+// (x + y)^2 / 2 with a cost along (1, -1), beside a pair of columns whose Q lacks 5e-9 to be convex, which brings in the
+// shift for every column. The shifted objective has an optimum, at 1 / shift. By default, as up to v0.17.9, that is the
+// answer: OPTIMAL, for a model that is unbounded (T-1012; not asserted).
+TEST(qp_perturbed_true_ray) {
+  const milp_test::ScopedEnv env("MILP_QP_BOUND", "2");
+  for (const double slope : {1.0, 1e-3, 1e-6}) {
+    for (const double lack : {5e-10, 5e-9, 5e-7}) {
+      for (const bool sign : {true, false}) {  // x, y free, or x, -y >= 0
+        ModelBuilder b;
+        b.add_col("x", -slope, sign ? 0.0 : -kInf, kInf), b.add_col("y", slope, -kInf, sign ? 0.0 : kInf);
+        b.add_col("u", 0.0, -1.0, 1.0), b.add_col("v", 0.0, -1.0, 1.0);
+        Model m = b.build();
+        m.add_q(0, 0, 1.0), m.add_q(1, 0, 1.0), m.add_q(1, 1, 1.0);
+        m.add_q(2, 2, 1.0), m.add_q(3, 2, 1.0 + lack), m.add_q(3, 3, 1.0);
+        MipProblem p;
+        REQUIRE(MipProblem::from_model(m, &p));
+        const ConvexityResult cv = check_convexity(p.Q, true);
+        CHECK(cv.convex && cv.perturbed);
+        // Wherever the pair is on the ray, the shifted optimum (t = slope / shift) among them: a gap as large as the objective.
+        const double best = slope / cv.diag_shift[0];
+        for (const double t : {0.0, 1.0, 0.5 * best, best, 4.0 * best, 1e4 * best}) {
+          std::vector<double> x = {t, -t, 0.0, 0.0}, y;
+          const double f = std::abs(p.objective(x));
+          CHECK(qp_dual_gap(p, x, y, cv.diag_shift).gap >= 0.99 * f);
+          const QpDualGap g = qp_polish(p, x, y, cv.diag_shift);
+          CHECK(g.gap >= 0.9 * std::abs(p.objective(x)));
+        }
+        for (const bool presolve : {true, false}) {
+          SolverParams params = quiet();
+          params.presolve = presolve;
+          const SolveResult r = solve(m, params);
+          CHECK(r.status == Status::Unbounded);  // proven on the data (quad_ray), whatever the gap allows for
+          if (r.status != Status::Unbounded) {
+            std::printf("  slope %g, lack %g%s%s: %s\n", slope, lack, sign ? ", signs" : "", presolve ? "" : ", no presolve",
+                        to_string(r.status));
+          }
+        }
+      }
+    }
+  }
+}
+
+// The status by the requested gap with MILP_QP_BOUND=2 (T-0798): min 1/2 (x^2 + y^2) + (1 + e) x y in a box of +-w has the
+// proven gap e w^2 for the point 0, which is the methods' (the optimum is the corner). OPTIMAL if that is within the gap
+// asked for.
+TEST(qp_status_by_requested_gap) {
+  ModelBuilder b;
+  b.add_col("x", 0.0, -100.0, 100.0), b.add_col("y", 0.0, -100.0, 100.0);
+  Model m = b.build();
+  m.add_q(0, 0, 1.0), m.add_q(1, 1, 1.0), m.add_q(1, 0, 1.0 + 9e-10);
+  const milp_test::ScopedEnv env("MILP_QP_BOUND", "2");
+  for (const bool presolve : {true, false}) {
+    SolverParams params = quiet();
+    params.presolve = presolve;
+    for (const double gap : {1e-4, 1e-6, 0.0}) {
+      params.mip_rel_gap = gap;
+      const SolveResult r = solve(m, params);
+      REQUIRE(r.has_solution);
+      CHECK(r.bound <= -9e-6 + 1e-9);  // the corner's
+      const double proven = r.objective - r.bound;
+      CHECK(r.status == (proven <= std::max(gap, 1e-6) ? Status::Optimal : Status::NumericalError));
+      CHECK(r.status == Status::Optimal || gap < 1e-4);
+    }
+    params.mip_rel_gap = 0.0, params.mip_abs_gap = 1e-3;
+    CHECK(solve(m, params).status == Status::Optimal);
+  }
+}
+
+// MILP_QP_DEFECT (T-0862; it acts with MILP_QP_BOUND=2): the box above split where the proven gap is more than asked for:
+// each part's bound loses e w^2 of its own width, so the parts near the corner close the gap. OPTIMAL within max(gap,
+// 1e-6) of a bound that the corner's -9e-6 does not beat; at a node limit below what that takes NODE_LIMIT, the bound
+// still one. Where the root proves enough (gap 1e-4) nothing is split.
+TEST(qp_defect_splits_the_box) {
+  ModelBuilder b;
+  b.add_col("x", 0.0, -100.0, 100.0), b.add_col("y", 0.0, -100.0, 100.0);
+  Model m = b.build();
+  m.add_q(0, 0, 1.0), m.add_q(1, 1, 1.0), m.add_q(1, 0, 1.0 + 9e-10);
+  const double corner = m.objective_value({100.0, -100.0});
+  CHECK_NEAR(corner, -9e-6, 1e-11);  // terms of 1e4 that cancel
+  milp_test::ScopedEnv env("MILP_QP_BOUND", "2");
+  env.set("MILP_QP_DEFECT", "1");
+  for (const bool presolve : {true, false}) {
+    SolverParams params = quiet();
+    params.presolve = presolve;
+    for (const double gap : {1e-6, 0.0}) {
+      params.mip_rel_gap = gap;
+      const SolveResult r = solve(m, params);
+      REQUIRE(r.has_solution);
+      CHECK(r.status == Status::Optimal);
+      CHECK(r.stats.nodes > 0);
+      CHECK(r.bound <= corner + 1e-12);
+      CHECK(r.objective - r.bound <= 1e-6);
+      CHECK(r.objective <= corner + 1e-6);
+      CHECK_NEAR(r.objective, m.objective_value(r.x), 1e-10);
+      CHECK(!r.gap_open);
+    }
+    params.mip_rel_gap = 1e-6;
+    params.node_limit = 2;
+    const SolveResult cut = solve(m, params);
+    REQUIRE(cut.has_solution);
+    CHECK(cut.status == Status::NodeLimit);
+    CHECK(cut.stats.nodes <= 2);
+    CHECK(cut.bound <= corner + 1e-12);
+    params.node_limit = -1;
+    params.mip_rel_gap = 1e-4;
+    const SolveResult root = solve(m, params);
+    CHECK(root.status == Status::Optimal && root.stats.nodes == 0);
+  }
+  // T-0798's boxes, seed 71 #5: 7 columns of width 1000, Q convex up to 2^-20 of it; the proven gap 3.22 at the point
+  // -0.0660809434, NUMERIC without the switch.
+  const Model box = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0862_indef_71_5.mps");
+  SolverParams params = quiet();
+  const double best = -0.06608094343652628;  // the optimum (each face's stationary points, exactly judged)
+  env.set("MILP_QP_DEFECT", nullptr);
+  const SolveResult off = solve(box, params);
+  CHECK(off.status == Status::NumericalError);
+  CHECK(off.objective - off.bound > 1.0);
+  env.set("MILP_QP_DEFECT", "1");
+  const SolveResult on = solve(box, params);
+  REQUIRE(on.has_solution);
+  CHECK(on.status == Status::Optimal);
+  CHECK(on.objective <= best + 1e-9);
+  CHECK(on.bound <= best);
+  CHECK(on.objective - on.bound <= 1e-4);
+  CHECK(box.violation(on.x).max() <= 1e-6);
+}
+
+TEST(qp_shift_margin_keeps_the_bound) {
+  // T-0798's boxes, seed 73 #88: 4 columns in [-1000, 1000], Q's least eigenvalue -2.0e-10 (-1.3e-10 scaled to its
+  // diagonal); the optimum -2.4630019e-4 at (-454.5, -818.2, -1000, -727.3), the point 0 is not. qp_polish's shift of the
+  // narrowed box passed check_convexity's test, which adds 1e-10 of the diagonal, and left Q + diag(shift) with the
+  // eigenvalue -1.5e-10: the bound -1.53e-4, above the optimum. With MILP_QP_SHIFT_MARGIN it is below; MILP_QP_DEFECT
+  // takes the margin too and closes the gap.
+  const Model box = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0862_box_73_88.mps");
+  const double opt = -2.4630019461464246e-4;
+  CHECK_NEAR(box.objective_value({-1000.0 * 5.0 / 11.0, -1000.0 * 9.0 / 11.0, -1000.0, -1000.0 * 8.0 / 11.0}), opt, 1e-9);
+  milp_test::ScopedEnv env("MILP_QP_BOUND", "2");
+  env.set("MILP_QP_DEFECT", nullptr);
+  env.set("MILP_QP_SHIFT_MARGIN", nullptr);
+  for (const double gap : {1e-4, 1e-6}) {
+    SolverParams params = quiet();
+    params.mip_rel_gap = gap;
+    const SolveResult off = solve(box, params);
+    CHECK(off.status != Status::Optimal);
+    CHECK(off.bound > opt);  // the case the margin is for
+    env.set("MILP_QP_SHIFT_MARGIN", "1");
+    const SolveResult margin = solve(box, params);
+    CHECK(margin.bound <= opt);
+    env.set("MILP_QP_SHIFT_MARGIN", nullptr);
+    env.set("MILP_QP_DEFECT", "1");
+    const SolveResult on = solve(box, params);
+    env.set("MILP_QP_DEFECT", nullptr);
+    REQUIRE(on.has_solution);
+    CHECK(on.status == Status::Optimal);
+    CHECK(on.bound <= opt);
+    CHECK(on.objective <= opt + gap);
+    CHECK(on.objective - on.bound <= gap);
+    CHECK_NEAR(on.objective, box.objective_value(on.x), 1e-9);  // terms of 1e6 that cancel, in doubles
+  }
+}
+
 TEST(qp_presolve_reductions) {
   // min (x - 1)^2 + (y - 2)^2 + x y + z + w^2 with z fixed at 3 (in Q with x), w only in Q,
   // a singleton row 2 y <= 1 (active: y = 0.5 with the dual on the row), a row x + y <= 10
@@ -1176,10 +1601,10 @@ TEST(qp_presolve_reductions) {
   CHECK(kkt_residual(mf, rf, 1.0) <= 1e-12);
 }
 
-// MILP_QP_PRESOLVE_ROWS (T-0786, off): a row that the QP presolve drops holds at the returned point. Each model is wrong
-// without the switch, with presolve (since v0.5.0); those answers are the known issue and not asserted.
+// MILP_QP_PRESOLVE_ROWS (T-0786; the default since T-0836): a row that the QP presolve drops holds at the returned point.
+// Each model was wrong without it, with presolve (since v0.5.0); those answers are not asserted.
 TEST(qp_presolve_rows_hold) {
-  const milp_test::ScopedEnv env("MILP_QP_PRESOLVE_ROWS", "1");
+  const milp_test::ScopedEnv env("MILP_QP_PRESOLVE_ROWS", nullptr);
   auto holds = [](const Model& m, const SolveResult& r) { return m.violation(r.x).max() <= 1.01e-6; };
   // z is column 0: it comes first in every objective, or second to a column that the test does not read.
   auto row_model = [](const std::string& rows, const std::string& bounds, const std::string& objective) {
@@ -1215,14 +1640,18 @@ TEST(qp_presolve_rows_hold) {
     CHECK(r.status == Status::Optimal && holds(m, r));
   }
   // x + 1e9 z <= 1e9 is missed by 0.05 at the bounds, which is not redundant: without the switch -7.05, OPTIMAL. The search
-  // gets the row and finds -7; its check (MILP_MIQP_CHECK, the default) does not settle the node, whose relaxation misses
-  // the row by the 0.05 with no column to branch on, and ends NUMERIC at that point, as it does without presolve.
-  for (const char* check : {"0", static_cast<const char*>(nullptr)}) {
-    const milp_test::ScopedEnv search("MILP_MIQP_CHECK", check);
+  // gets the row and finds -7. Without MILP_MIQP_ROW_RULE its check (MILP_MIQP_CHECK) does not settle the node, whose
+  // relaxation misses the row by the 0.05 with no column to branch on, and ends NUMERIC at that point, as it does without
+  // presolve; with the rule (the default, T-0836) and without the check it is OPTIMAL.
+  struct Search {
+    const char *check, *rule;
+  };
+  for (const Search& s : {Search{nullptr, nullptr}, Search{nullptr, "0"}, Search{"0", nullptr}}) {
+    const milp_test::ScopedEnv search("MILP_MIQP_CHECK", s.check), rule("MILP_MIQP_ROW_RULE", s.rule);
     const Model m = row_model(" a: x + 1000000000 z <= 1000000000\n", " x <= 0.05\n y <= 5\n z <= 1\n",
                               "- x - 5 z - 2 y + [ y ^2 ] / 2");
     const SolveResult r = solve(m, quiet());
-    CHECK(r.status == Status::Optimal || (!check && r.status == Status::NumericalError));
+    CHECK(r.status == Status::Optimal || (s.rule && r.status == Status::NumericalError));
     REQUIRE(r.has_solution);
     CHECK(holds(m, r));
     CHECK_NEAR(r.objective, -7.0, 1e-6);
@@ -1306,10 +1735,14 @@ TEST(qp_presolve_rows_control) {
     MipProblem p;
     if (!MipProblem::from_model(m, &p)) continue;
     QpPresolver off, on;
-    const QpPresolveStatus s = off.run(p, log);
+    QpPresolveStatus s;
+    {
+      const milp_test::ScopedEnv env("MILP_QP_PRESOLVE_ROWS", "0");
+      s = off.run(p, log);
+    }
     const QpPresolveRowCounts before = qp_presolve_row_counts();
     {
-      const milp_test::ScopedEnv env("MILP_QP_PRESOLVE_ROWS", "1");
+      const milp_test::ScopedEnv env("MILP_QP_PRESOLVE_ROWS", nullptr);
       CHECK(on.run(p, log) == s);
     }
     CHECK(qp_presolve_row_counts().problems == before.problems);
@@ -1853,6 +2286,487 @@ TEST(oa_exact_switch) {
   CHECK(solve(m, quiet()).oa_exact);
   env.set("MILP_OA_EXACT", "0");
   CHECK(!solve(m, quiet()).oa_exact);
+}
+
+// MILP_OA_PROOF (T-0839, off): big-M rows of 1e9 fail the root's barrier, and the outer approximation that takes over closed
+// the leaf with the optimum on an unproven "primal infeasible" of the conic method. Shrunk from the models of T-0831's
+// review (9101-397, 9101-834, 9103-828) and, the last, from the same generator with lower bounds. Without the switch they
+// end INFEASIBLE, OPTIMAL 1.9525, OPTIMAL 2.75 and OPTIMAL -0.4375, which is the known issue and not asserted.
+TEST(oa_proof_big_m_leaves) {
+  const milp_test::ScopedEnv env("MILP_OA_PROOF", "1");
+  struct Case {
+    const char* text;
+    double optimum;
+  };
+  const Case cases[] = {
+      {"Minimize\n obj: - x1 + z1 + [ 0.25 x0 ^2 ] / 2\nSubject To\n r0: x0 + 1000000000 z0 <= 1000000000\n"
+       " r1: x1 + 1000000000 z1 <= 1000000000\n r2: x1 - 1000000000 z1 <= 0\n cap: x0 + x1 <= 1\n need: x0 + x1 >= 0.4375\n"
+       "Bounds\n x0 <= 0.5\n x1 <= 0.05\n z0 <= 1\n z1 <= 1\nGenerals\n z0 z1\nEnd\n",
+       0.02392578125},
+      {"Minimize\n obj: x1 + z2 + [ 2 x0 ^2 ] / 2\nSubject To\n r0: x1 + 1000000000 z0 <= 1000000000\n"
+       " r1: x0 - 1000000000 z1 <= 0\n r2: x1 - 1000000000 z2 <= 0\n cap: x0 + x1 <= 1\n need: x0 + x1 >= 1\n"
+       "Bounds\n x0 <= 1\n x1 <= 0.05\n z0 <= 1\n z1 <= 1\n z2 <= 1\nGenerals\n z0 z1 z2\nEnd\n",
+       1.0},
+      {"Minimize\n obj: - x1 + 3.75 z0 + 0.625 z1 + [ 2 x2 ^2 ] / 2\nSubject To\n r0: x0 + 1000000000 z0 <= 1000000000\n"
+       " r1: x1 - 1000000000 z0 <= 0\n r2: x2 - 1000000000 z1 <= 0\n cap: x0 + x1 + x2 <= 5\n"
+       " need: x0 + x1 + x2 >= 0.4375\nBounds\n x0 <= 0.05\n x1 <= 1\n x2 <= 0.5\n z0 <= 1\n z1 <= 1\n"
+       "Generals\n z0 z1\nEnd\n",
+       0.77515625},
+      // A column with a lower bound, 0.25 <= x0: its tangents' rows have a positive side.
+      {"Minimize\n obj: - x1 + 0.25 z0 - z1 + [ 2 x0 ^2 ] / 2\nSubject To\n r0: x0 - 1000000000 z0 <= 0\n"
+       " r1: x1 + 1000000000 z1 <= 1000000000\n cap: x0 + x1 <= 1\n need: x0 + x1 >= 0\n"
+       "Bounds\n 0.25 <= x0 <= 1\n x1 <= 1\n z0 <= 1\n z1 <= 1\nGenerals\n z0 z1\nEnd\n",
+       -0.6875}};
+  for (const Case& c : cases) {
+    const Model m = read_lp_string(c.text);
+    SolverParams p = quiet();
+    p.mip_rel_gap = 1e-6;
+    p.presolve = false;
+    const SolveResult r = solve(m, p);
+    CHECK(r.status == Status::Optimal);
+    REQUIRE(r.has_solution);
+    CHECK_NEAR(r.objective, c.optimum, 1e-6);
+    CHECK(r.bound <= c.optimum + 1e-6);
+    CHECK(m.violation(r.x).max() <= 1.01e-6);
+  }
+}
+
+namespace {
+
+// The direction's verdict for a model without quadratic rows, and the direction or the point v of the tangent.
+QuadRay ray_of(const Model& m) {
+  MipProblem p;
+  REQUIRE(MipProblem::from_model(m, &p));
+  return quad_ray(p, p.num_rows(), &p.Q, p.col_lb, p.col_ub, {}, 10.0);
+}
+
+}  // namespace
+
+// MILP_QUAD_RAY (T-0800): a direction counts only with Q d = 0 and c^T d < 0 on the data, and inside the recession cones.
+TEST(quad_ray_verdicts) {
+  // min q/2 x^2 - x + c y, y - x >= 0 (row r), y free.
+  const auto model = [](double q, double c, double ub) {
+    ModelBuilder b;
+    b.add_col("x", -1.0, -kInf, ub);
+    b.add_col("y", c, -kInf, kInf);
+    const Index r = b.add_row("r", 0.0, kInf);
+    b.add_coef(r, 0, -1.0);
+    b.add_coef(r, 1, 1.0);
+    Model m = b.build();
+    if (q != 0.0) m.add_q(0, 0, q);
+    return m;
+  };
+  const QuadRay up = ray_of(model(0.0, 0.5, kInf));  // (1, 1) costs -1/2
+  CHECK(up.verdict == QuadRay::Proven);
+  REQUIRE(up.d.size() == 2);
+  CHECK(up.d[0] > 0.0 && up.d[1] >= up.d[0] && -up.d[0] + 0.5 * up.d[1] < 0.0);
+  CHECK(ray_of(model(0.0, 0.5, 10.0)).verdict == QuadRay::None);   // x stops at its bound
+  CHECK(ray_of(model(0.0, 1.0, kInf)).verdict == QuadRay::None);   // (1, 1) costs 0
+  CHECK(ray_of(model(1e-9, 0.5, kInf)).verdict == QuadRay::None);  // the slightest curvature ends it
+  CHECK(ray_of(model(1.0, -1.0, kInf)).verdict == QuadRay::Proven);  // y alone, x = 0
+  // min (x - y)^2 + x - y, both free: flat along (1, 1), where the cost is 0.
+  ModelBuilder b;
+  b.add_col("x", 1.0, -kInf, kInf);
+  b.add_col("y", -1.0, -kInf, kInf);
+  Model m = b.build();
+  m.add_q(0, 0, 2.0), m.add_q(1, 0, -2.0), m.add_q(1, 1, 2.0);
+  CHECK(ray_of(m).verdict == QuadRay::None);
+  m.obj[1] = -1.5;
+  CHECK(ray_of(m).verdict == QuadRay::Proven);
+  // min (x - y - 1e7)^2 - y / 8: the costs are 2e7, and (1, 1) falls by 1/8, below an LP's dual tolerance beside them.
+  m.obj = {-2e7, 2e7 - 0.125};
+  const QuadRay small = ray_of(m);
+  CHECK(small.verdict == QuadRay::Proven);
+  REQUIRE(small.d.size() == 2);
+  CHECK(small.d[0] > 0.0 && small.d[0] == small.d[1]);
+  m.obj[1] = 2e7;  // bounded, the tangent at x - y = 1e7
+  const QuadRay none = ray_of(m);
+  CHECK(none.verdict == QuadRay::None);
+}
+
+// The tangent at the point that the direction LP's duals give bounds the linear relaxation by itself, in any units.
+TEST(quad_ray_tangent_bounds_the_relaxation) {
+  for (const double unit : {1.0, 1e6, 1e-6}) {
+    // min 1/2 (unit x)^2 - 3 unit x as eta - 3 unit x: the minimum is at x = 3 / unit.
+    MipProblem p;
+    ModelBuilder b;
+    b.add_col("x", -3.0 * unit, -kInf, kInf);
+    b.add_col("eta", 1.0, -kInf, kInf);
+    REQUIRE(MipProblem::from_model(b.build(), &p));
+    QuadRow q;
+    q.qi = {0}, q.qj = {0}, q.qc = {0.5 * unit * unit};
+    q.idx = {1}, q.val = {-1.0}, q.hi = 0.0, q.epigraph = 1;
+    p.quad_rows.push_back(q);
+    const QuadRay ray = quad_ray(p, p.num_rows(), nullptr, p.col_lb, p.col_ub, {}, 10.0);
+    REQUIRE(ray.verdict == QuadRay::None);
+    REQUIRE(ray.at.size() == 1 && ray.at[0].size() == 2);
+    CHECK_NEAR(ray.at[0][0] * unit, 3.0, 1e-6);
+    const int added = bounding_tangents(p, ray, {}, 0);
+    CHECK(added == 3 && p.num_rows() == 3);
+    DualSimplex lp;
+    lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+    REQUIRE(lp.solve(LpOptions()) == LpStatus::Optimal);
+    CHECK_NEAR(lp.objective(), -4.5, 1e-5);
+  }
+}
+
+// Sums of squares with free and one-sided columns, from T-0779's review (free415 and free370: optima 0 within the gap) and
+// T-0799 (mixed124: -35.77663369). The MIQP root fails, and the outer approximation took its linear relaxation's ray for
+// the model's: UNBOUNDED with MILP_QUAD_RAY=0. By default (T-0857) never, and an OPTIMAL must be one (free415 ends at its
+// limit).
+TEST(quad_ray_bounded_models_are_not_unbounded) {
+  milp_test::ScopedEnv env("MILP_QUAD_RAY", nullptr);
+  struct Case {
+    const char* file;
+    double optimum, tol;
+  };
+  for (const Case& c : {Case{"free415", 0.0, 1e-3}, Case{"free370", 0.0, 1e-3}, Case{"mixed124", -35.77663369, 1e-2}}) {
+    const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0800_" + c.file + ".mps");
+    SolverParams p = quiet();
+    p.time_limit = 2.0;
+    const SolveResult r = solve(m, p);
+    CHECK(r.status != Status::Unbounded && r.status != Status::InfeasibleOrUnbounded && r.status != Status::Infeasible);
+    REQUIRE(r.has_solution);
+    if (r.status == Status::Optimal) CHECK_NEAR(r.objective, c.optimum, c.tol);
+    CHECK(r.bound <= c.optimum + c.tol);
+    milp_test::ScopedEnv off("MILP_QUAD_RAY", "0");
+    // mixed124 is right with MILP_COL_UNIT_QUAD=1 alone (T-0798): the old answer needs both off, whatever the default.
+    milp_test::ScopedEnv unit("MILP_COL_UNIT_QUAD", "0");
+    CHECK(solve(m, p).status == Status::Unbounded);
+  }
+}
+
+// A quadratic row with data of 1e4 and points of 1e9 (T-0857, the generator of T-0800's review; optima in rational
+// arithmetic). With MILP_QUAD_RAY=0 all three are UNBOUNDED where products and sums are fused (arm64, x86 with FMA) and
+// two of them on plain x86: which of the old answers is wrong is rounding, that one is at least is not. conic10: the conic
+// method's claim refused, and the outer approximation's point missed the row by 8.6 (now brought back). start86: a first
+// point that missed the row bounded the search from below, INFEASIBLE. round125: OPTIMAL -0.00123 at a point that missed
+// the row by 33, within 4 ulp of its terms.
+TEST(quad_ray_rows_with_points_far_out) {
+  milp_test::ScopedEnv env("MILP_QUAD_RAY", nullptr);
+  milp_test::ScopedEnv point("MILP_QC_POINT", nullptr);
+  struct Case {
+    const char* file;
+    double optimum;
+    bool optimal;
+  };
+  int unbounded_without = 0;
+  for (const Case& c : {Case{"conic10", 67741130.25, true}, Case{"start86", 0.0, false}, Case{"round125", 0.0, false}}) {
+    const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0857_" + c.file + ".mps");
+    SolverParams p = quiet();
+    p.mip_rel_gap = 1e-4;
+    p.time_limit = 10.0;
+    const SolveResult r = solve(m, p);
+    const bool no_answer = r.status == Status::NumericalError || r.status == Status::TimeLimit;
+    CHECK(r.status == Status::Optimal || (no_answer && !c.optimal));
+    if (r.status == Status::Optimal) {
+      const double tol = std::max(1e-6, 1e-4 * std::abs(c.optimum));
+      CHECK(r.objective >= c.optimum - 1e-6 && r.objective <= c.optimum + tol);
+      CHECK(r.bound <= c.optimum + 1e-6 * std::max(1.0, std::abs(c.optimum)));
+      CHECK(quad_point_miss(m, r.x).miss <= 1e-6);
+    }
+    milp_test::ScopedEnv off("MILP_QUAD_RAY", "0");
+    unbounded_without += solve(m, p).status == Status::Unbounded;
+  }
+  CHECK(unbounded_without >= 1);
+}
+
+// min (x - 2 y - 1)^2 + (z - 3)^2 - x + y, x and y integer, x >= 0, y free: along (2, 1, 0) the squares stand still and the
+// cost falls by 1 a step. UNBOUNDED on both routes, with the switch on as without it.
+TEST(quad_ray_keeps_an_unbounded_model) {
+  ModelBuilder b;
+  b.add_col("x", -1.0 - 2.0, 0.0, kInf, VarType::Integer);
+  b.add_col("y", 1.0 + 4.0, -kInf, kInf, VarType::Integer);
+  b.add_col("z", -6.0, -kInf, 10.0);
+  const Index c = b.add_row("c", -1.0, kInf);  // x - y >= -1: the direction gains 1
+  b.add_coef(c, 0, 1.0);
+  b.add_coef(c, 1, -1.0);
+  Model m = b.build();
+  m.add_q(0, 0, 2.0), m.add_q(1, 0, -4.0), m.add_q(1, 1, 8.0), m.add_q(2, 2, 2.0);
+  for (const char* ray : {"0", static_cast<const char*>(nullptr)}) {  // off, and the default
+    milp_test::ScopedEnv env("MILP_QUAD_RAY", ray);
+    CHECK(solve(m, quiet()).status == Status::Unbounded);
+    milp_test::ScopedEnv oa("MILP_MIQP_OA", "1");
+    CHECK(solve(m, quiet()).status == Status::Unbounded);
+  }
+}
+
+// MILP_QUAD_DESCENT (T-0818): what signs alone close, and what they leave to quad_ray.
+TEST(quad_descent_by_signs) {
+  // min -x + c y + q/2 x^2 with a row lo <= a x + b y <= hi.
+  struct Side {
+    double a, b, lo, hi;
+  };
+  const auto none = [](double q, double c, const Side& s, double xl, double xu, double yl, double yu) {
+    ModelBuilder b;
+    b.add_col("x", -1.0, xl, xu);
+    b.add_col("y", c, yl, yu);
+    const Index r = b.add_row("r", s.lo, s.hi);
+    b.add_coef(r, 0, s.a);
+    b.add_coef(r, 1, s.b);
+    Model m = b.build();
+    if (q != 0.0) m.add_q(0, 0, q);
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    std::vector<double> lo, hi;
+    const bool closed = no_descent_by_signs(p, p.Q, lo, hi);
+    // Closed by signs is closed for the LP as well, and the box it leaves changes no verdict of the LP.
+    const QuadRay whole = quad_ray(p, p.num_rows(), &p.Q, p.col_lb, p.col_ub, {}, 10.0);
+    const QuadRay boxed = quad_ray(p, p.num_rows(), &p.Q, lo, hi, {}, 10.0);
+    CHECK(whole.verdict == boxed.verdict);
+    if (closed) CHECK(whole.verdict == QuadRay::None);
+    return closed;
+  };
+  const Side budget{1.0, 1.0, -kInf, 1.0}, over{1.0, 1.0, 1.0, kInf}, tied{1.0, -1.0, 0.0, 0.0}, flipped{-1.0, -1.0, -1.0, kInf};
+  CHECK(none(0.0, 0.0, budget, 0.0, 5.0, -kInf, kInf));       // x is bounded
+  CHECK(none(0.0, 0.0, budget, 0.0, kInf, 0.0, kInf));        // a budget over columns >= 0
+  CHECK(none(0.0, 0.0, flipped, 0.0, kInf, 0.0, kInf));       // the same with the signs turned
+  CHECK(!none(0.0, 0.0, over, 0.0, kInf, 0.0, kInf));         // the other side does not hold x
+  CHECK(!none(0.0, 0.0, budget, 0.0, kInf, -kInf, kInf));     // y makes up for x
+  CHECK(none(1e-9, 0.0, budget, -kInf, kInf, -kInf, kInf));   // the slightest curvature holds x
+  CHECK(!none(1e-9, 1.0, budget, -kInf, kInf, -kInf, kInf));  // but not y
+  CHECK(none(0.0, 0.0, tied, 0.0, kInf, 0.0, 7.0));           // x = y, y bounded
+  CHECK(none(1.0, 1.0, tied, -kInf, kInf, -kInf, kInf));      // x held by its square, and y by x
+  CHECK(!none(0.0, 2.0, tied, -kInf, kInf, -kInf, kInf));     // both can fall together
+}
+
+// Unbounded convex models answered OPTIMAL at the first point: the reduced costs of their free columns are 0 within the
+// tolerance (terms of 1e7, a fall of 1/8 a step). plant137: integer columns, T-0800's generator; cont48: continuous.
+TEST(quad_descent_unbounded_is_not_optimal) {
+  for (const char* file : {"plant137", "cont48"}) {
+    const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0818_" + file + ".mps");
+    milp_test::ScopedEnv env("MILP_QUAD_DESCENT", "1");
+    for (const bool presolve : {true, false}) {
+      SolverParams p = quiet();
+      p.presolve = presolve;
+      const SolveResult r = solve(m, p);
+      CHECK(r.status == Status::Unbounded);
+      REQUIRE(r.has_solution);
+      CHECK(m.violation(r.x).max() <= 1e-6);
+      CHECK(r.bound == -kInf);
+      CHECK_NEAR(r.objective, m.objective_value(r.x), 1e-9 * std::abs(r.objective));
+    }
+  }
+}
+
+// Convex models that are unbounded though no straight direction falls (T-0857): min x with x^2 <= y, y free, along (-t, t^2).
+// UNBOUNDED by default as with MILP_QUAD_RAY=0. One bound, or the smallest price on the column that gives the room, ends it.
+TEST(quad_ray_curves) {
+  struct Square {
+    Index x, y;  // x^2 <= y + 4
+  };
+  struct Case {
+    std::vector<double> cost, lb, ub;
+    std::vector<Square> squares;
+    bool unbounded;
+  };
+  const double inf = kInf;
+  const std::vector<Case> cases = {
+      {{1, 0}, {-inf, -inf}, {inf, inf}, {{0, 1}}, true},
+      {{1, 0}, {-inf, -inf}, {inf, 1e6}, {{0, 1}}, false},
+      {{1, 1e-3}, {-inf, -inf}, {inf, inf}, {{0, 1}}, false},
+      {{1, -1e-3}, {-inf, -inf}, {inf, inf}, {{0, 1}}, true},  // y itself: a direction
+      {{1, 0, 0}, {-inf, 0, 0}, {inf, inf, inf}, {{0, 1}, {1, 2}}, true},  // t, t^2, t^4
+      {{1, 0, 0}, {-inf, 0, 0}, {inf, inf, inf}, {{1, 2}, {0, 1}}, true},
+      {{1, 0, 0}, {-inf, 0, 0}, {inf, inf, 50}, {{0, 1}, {1, 2}}, false},
+      {{1, 0, 0}, {-inf, 0, 0}, {inf, inf, inf}, {{0, 1}, {0, 2}}, true},
+      {{1, 0, 0}, {-inf, 0, 0}, {inf, inf, 50}, {{0, 1}, {0, 2}}, false},
+  };
+  milp_test::ScopedEnv env("MILP_QUAD_RAY", nullptr);
+  for (const Case& c : cases) {
+    for (const VarType type : {VarType::Continuous, VarType::Integer}) {
+      ModelBuilder b;
+      for (size_t j = 0; j < c.cost.size(); ++j) b.add_col("x" + std::to_string(j), c.cost[j], c.lb[j], c.ub[j], type);
+      Model m = b.build();
+      MipProblem p;
+      REQUIRE(MipProblem::from_model(m, &p));
+      for (size_t s = 0; s < c.squares.size(); ++s) {
+        const auto [x, y] = c.squares[s];
+        QuadRow q;
+        q.qi = {x}, q.qj = {x}, q.qc = {1.0};
+        q.idx = {y}, q.val = {-1.0}, q.hi = 4.0;
+        p.quad_rows.push_back(q);
+      }
+      const QuadRay ray = quad_ray(p, p.num_rows(), nullptr, p.col_lb, p.col_ub, {}, 10.0);
+      CHECK(ray.verdict == (c.unbounded ? QuadRay::Proven : QuadRay::None));
+      CHECK(ray.curve == (c.unbounded && c.cost[1] == 0.0));
+      if (c.unbounded) {
+        REQUIRE(ray.d.size() == c.cost.size());
+        double fall = 0.0;
+        for (size_t j = 0; j < c.cost.size(); ++j) fall += c.cost[j] * ray.d[j];
+        CHECK(fall < 0.0);
+      }
+    }
+  }
+}
+
+// min (x - y)^2 - x with x and y integer falls along (1, 1). Where no point is feasible that is INFEASIBLE, and a
+// maximization's bound is +inf. A bound on y ends it: the optimum is as without the switch.
+TEST(quad_descent_needs_a_feasible_point) {
+  const auto model = [](double rhs, double ub) {
+    ModelBuilder b;
+    b.add_col("x", -1.0, -kInf, kInf, VarType::Integer);
+    b.add_col("y", 0.0, -kInf, ub, VarType::Integer);
+    const Index r = b.add_row("r", rhs, rhs);  // 2 x - 2 y = rhs
+    b.add_coef(r, 0, 2.0);
+    b.add_coef(r, 1, -2.0);
+    Model m = b.build();
+    m.add_q(0, 0, 2.0), m.add_q(1, 0, -2.0), m.add_q(1, 1, 2.0);
+    return m;
+  };
+  milp_test::ScopedEnv env("MILP_QUAD_DESCENT", "1");
+  CHECK(solve(model(4.0, kInf), quiet()).status == Status::Unbounded);
+  CHECK(solve(model(1.0, kInf), quiet()).status == Status::Infeasible);
+  Model up = model(4.0, kInf);
+  up.sense = ObjSense::Maximize;
+  for (double& c : up.obj) c = -c;
+  for (double& v : up.q_val) v = -v;
+  const SolveResult r = solve(up, quiet());
+  CHECK(r.status == Status::Unbounded);
+  CHECK(r.bound == kInf);
+  const SolveResult held = solve(model(4.0, 10.0), quiet());  // x = 12, y = 10
+  CHECK(held.status == Status::Optimal);
+  CHECK_NEAR(held.objective, 4.0 - 12.0, 1e-6);
+}
+
+// Quadratic rows: rows148 (T-0856's plant-a1-148) falls along a direction, and the conic method ended "optimal (reduced
+// accuracy)" at 7.5e8 (6.2e8 without fused multiply-adds); the curve model (T-0857's 85714-153) falls along a curve only,
+// and the search closed on tangents that bounded its relaxation (OPTIMAL -1000.77; NUMERIC since T-0723, below). Both
+// UNBOUNDED with the switch; the priced and the bounded ones keep their optimum. (Not plant-a1-106: without fused
+// multiply-adds, as on Linux, the conic method calls it primal infeasible, T-0856's fault, and no OPTIMAL is left to ask
+// about.)
+TEST(quad_descent_on_quadratic_rows) {
+  milp_test::ScopedEnv env("MILP_QUAD_DESCENT", "1");
+  const Model rows148 = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0818_rows148.mps");
+  const std::string rows =
+      " q0: - 1 x1 + 2 x2 - 2 x4 + [ 9 x0 ^2 - 18 x0 * x2 + 18 x0 * x3 + 9 x2 ^2 - 18 x2 * x3 + 10 x3 ^2 ] <= 40\n"
+      " q1: - 6 x0 + 20 x2 + 19 x3 + 12 x4 + [ 2 x0 ^2 - 8 x0 * x2 - 6 x0 * x3 - 4 x0 * x4 + 10 x2 ^2 + 18 x2 * x3"
+      " + 12 x2 * x4 + 9 x3 ^2 + 12 x3 * x4 + 4 x4 ^2 ] <= 15\n"
+      " q2: 9 x0 + 2 x1 + 10 x2 - 23 x3 + 23 x4 + [ x0 ^2 + 2 x0 * x2 - 4 x0 * x3 + 4 x0 * x4 + x2 ^2 - 4 x2 * x3"
+      " + 4 x2 * x4 + 4 x3 ^2 - 8 x3 * x4 + 4 x4 ^2 ] <= 178\n"
+      " q3: - 10 x0 + 10 x2 + 2 x3 + [ 9 x0 ^2 - 18 x0 * x2 + 9 x2 ^2 ] <= 55\n"
+      "Bounds\n -inf <= x0 <= 11\n x1 free\n -inf <= x2 <= 7\n -inf <= x3 <= 5\n x4 free\nEnd\n";
+  const std::string head = "Minimize\n obj: - 2 x0 + 2 x2\nSubject To\n";
+  const Model curve = read_lp_string(head + rows);
+  const auto falls = [](const Model& m) {
+    const SolveResult r = solve(m, quiet());
+    CHECK(r.status == Status::Unbounded);
+    REQUIRE(r.has_solution);
+    CHECK(m.violation(r.x).max() <= 1e-6);
+  };
+  falls(rows148);
+  // The curve model's LPs on tangents have a range repair refused. Since T-0723 (MILP_LP_REFUSED_BOUND=3) they give no
+  // bound, so the search does not close on them: it ends NUMERIC with the bound -inf, and the switch asks an OPTIMAL only.
+  if (DualSimplex::refused_bound_mode() >= 2) {
+    const SolveResult r = solve(curve, quiet());
+    CHECK(r.status == Status::NumericalError || r.status == Status::Unbounded);
+    CHECK(r.bound == -kInf);
+  }
+  struct RefusedBoundOff {
+    RefusedBoundOff() { DualSimplex::set_refused_bound(0); }
+    ~RefusedBoundOff() { DualSimplex::set_refused_bound(-1); }
+  };
+  {
+    const RefusedBoundOff old;
+    falls(curve);
+  }
+  const SolveResult priced = solve(
+      read_lp_string("Minimize\n obj: x + 0.001 y\nSubject To\n q: [ x ^2 ] - y <= 0\nBounds\n x free\n y free\nEnd\n"),
+      quiet());
+  CHECK(priced.status == Status::Optimal);
+  CHECK_NEAR(priced.objective, -250.0, 1e-3);
+  // curve.py's closed twin: x1 - 2 x2 + 2 x4 <= 998 ends q0's room, and no direction or curve is left (rational test).
+  const SolveResult h = solve(read_lp_string(head + " r0: x1 - 2 x2 + 2 x4 <= 998\n" + rows), quiet());
+  CHECK(h.status == Status::Optimal);
+  CHECK_NEAR(h.objective, -7.241376199, 1e-6);
+}
+
+// The same through solve(), with linear rows, a turned square and an integer column; and bounded ones.
+TEST(quad_ray_curves_solved) {
+  const auto solved = [](const char* text) { return solve(read_lp_string(text), quiet()); };
+  const char* unbounded[] = {
+      "Minimize\n obj: x\nSubject To\n q: [ x ^2 ] - y <= 0\nBounds\n x free\n y free\nEnd\n",
+      "Minimize\n obj: x + w\nSubject To\n q: [ x ^2 + 2 x * w + 2 w ^2 ] - y - z <= 10\n r: y - z <= 3\n"
+      "Bounds\n x free\n w free\nEnd\n",
+      "Minimize\n obj: x + [ w ^2 ] / 2\nSubject To\n q: [ x ^2 + w ^2 ] - y <= 4\nBounds\n x free\n w free\nEnd\n",
+      "Maximize\n obj: x + n\nSubject To\n q: [ x ^2 + n ^2 ] - y <= 4\nBounds\n x free\n 0 <= n <= 7\nGeneral\n n\nEnd\n",
+  };
+  for (const char* text : unbounded) {
+    for (const char* ray : {"0", static_cast<const char*>(nullptr)}) {
+      milp_test::ScopedEnv env("MILP_QUAD_RAY", ray);
+      CHECK(solved(text).status == Status::Unbounded);
+    }
+  }
+  milp_test::ScopedEnv env("MILP_QUAD_RAY", nullptr);
+  // The first tangents bound the relaxation of these, so the search itself never asks: OPTIMAL -4700, -3999 and NUMERIC.
+  const char* far_out[] = {
+      "Minimize\n obj: x1 + 2 x2\nSubject To\n q0: - 7 x0 - x1 + [ 9 x0 ^2 ] <= 143968017\n"
+      " q1: - 2 x0 + 1000 x1 + 2000 x2 + [ 2 x1 ^2 + 8 x1 * x2 + 8 x2 ^2 ] <= 39472005\n"
+      " q2: - x0 + 800 x1 + 1600 x2 + [ x1 ^2 + 4 x1 * x2 + 4 x2 ^2 ] <= 20996002\n"
+      "Bounds\n 3990 <= x0\n x1 free\n -inf <= x2 <= 103\nEnd\n",
+      "Minimize\n obj: - 2 x0 - x1 - x2\nSubject To\n q0: 6 x0 - 3 x1 + [ 18 x0 ^2 ] <= 648060012\n"
+      " q1: - 403 x0 - 200 x1 - 200 x2 + [ 4 x0 ^2 + 4 x0 * x1 + 4 x0 * x2 + x1 ^2 + 2 x1 * x2 + x2 ^2 ] <= 15174212\n"
+      "Bounds\n 5998 <= x0\n -8008 <= x1\n x2 free\nEnd\n",
+      "Minimize\n obj: x0 + 2 x1\nSubject To\n r0: 2 x2 <= 202\n q0: x0 - x1 - 3 x2 + [ x2 ^2 ] <= 13698\n"
+      " q1: - x1 - 4 x2 + [ 9 x2 ^2 ] <= 93617\n"
+      " q2: 198 x0 + 396 x1 + 2 x2 + [ 2 x0 ^2 + 8 x0 * x1 + 8 x1 ^2 ] <= 126575273\n"
+      " q3: 600 x0 + 1200 x1 + 3 x2 + [ x0 ^2 + 4 x0 * x1 + 4 x1 ^2 ] <= 59277339\n"
+      "Bounds\n x0 free\n -4008 <= x1\n x2 free\nEnd\n",
+  };
+  for (const char* text : far_out) {
+    const Status s = solved(text).status;  // the last one's points miss a row by more than 1e-6 at terms of 1e8
+    CHECK(s == Status::Unbounded || (text == far_out[2] && s == Status::InfeasibleOrUnbounded));
+  }
+  // The search for any point has objective 0: no incumbent of the model.
+  SolverParams traced = quiet();
+  traced.trace_incumbents = true;
+  for (const IncumbentEvent& e : solve(read_lp_string(far_out[2]), traced).incumbent_trace) CHECK(e.objective != 0.0);
+  const SolveResult priced = solved(
+      "Minimize\n obj: x + 0.001 y\nSubject To\n q: [ x ^2 ] - y <= 0\nBounds\n x free\n y free\nEnd\n");
+  CHECK(priced.status == Status::Optimal);
+  CHECK_NEAR(priced.objective, -250.0, 1e-3);
+  const SolveResult empty = solved(
+      "Minimize\n obj: x\nSubject To\n q: [ x ^2 ] - y <= 0\n e: [ z ^2 ] <= -1\nBounds\n x free\n y free\n z free\nEnd\n");
+  CHECK(empty.status == Status::Infeasible || empty.status == Status::InfeasibleOrUnbounded);
+}
+
+TEST(quad_ray_point_of_a_proven_way_down) {
+  // T-0868: quad_ray proves the way down of these, the search has no point that holds (INF_OR_UNBD). With
+  // MILP_QUAD_RAY_POINT the search without the objective gives one: its point brought back onto the rows (v1large-40
+  // misses the quadratic row by 1.4e8 there; far_out[2] of quad_ray_curves_solved by 1e-4), or, where that search has none
+  // (v4large-294: its root's LP point is dropped, NUMERIC), the bounds' point nearest 0 brought back.
+  const std::string dir = std::string(MILP_SOURCE_DIR) + "/tests/data/regression/";
+  const std::vector<Model> models = {
+      read_mps(dir + "t0868_plant_v1large_40.mps"), read_mps(dir + "t0868_plant_v4large_294.mps"),
+      read_lp_string("Minimize\n obj: x0 + 2 x1\nSubject To\n r0: 2 x2 <= 202\n q0: x0 - x1 - 3 x2 + [ x2 ^2 ] <= 13698\n"
+                     " q1: - x1 - 4 x2 + [ 9 x2 ^2 ] <= 93617\n"
+                     " q2: 198 x0 + 396 x1 + 2 x2 + [ 2 x0 ^2 + 8 x0 * x1 + 8 x1 ^2 ] <= 126575273\n"
+                     " q3: 600 x0 + 1200 x1 + 3 x2 + [ x0 ^2 + 4 x0 * x1 + 4 x1 ^2 ] <= 59277339\n"
+                     "Bounds\n x0 free\n -4008 <= x1\n x2 free\nEnd\n")};
+  milp_test::ScopedEnv ray("MILP_QUAD_RAY", nullptr);
+  for (const Model& m : models) {
+    for (const char* on : {static_cast<const char*>(nullptr), "1"}) {
+      milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", on);
+      const SolveResult r = solve(m, quiet());
+      if (!on) {
+        CHECK(r.status == Status::InfeasibleOrUnbounded);  // the default, as before
+        continue;
+      }
+      CHECK(r.status == Status::Unbounded);
+      REQUIRE(r.has_solution && r.x.size() == static_cast<size_t>(m.num_cols()));
+      CHECK(quad_point_miss(m, r.x).holds);
+    }
+  }
+  // Infeasible models stay so. The first has no point to bring back; the second (T-0856's inf-a1-166, its quadratic row
+  // missed by 1e-6 at least) a way down, along which the search's point (x of 4e11, terms of 1e23) misses the row by 110,
+  // within 4 ulp of its terms: no point within 1e-6.
+  milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", "1");
+  const Model empty = read_lp_string(
+      "Minimize\n obj: x\nSubject To\n q: [ x ^2 ] - y <= 0\n e: [ z ^2 ] <= -1\nBounds\n x free\n y free\n z free\nEnd\n");
+  for (const Model& m : {empty, read_mps(dir + "t0868_inf_a1_166.mps")}) {
+    const Status s = solve(m, quiet()).status;
+    CHECK(s == Status::Infeasible || s == Status::InfeasibleOrUnbounded);
+  }
 }
 
 TEST(oa_exact_refuses_an_open_gap) {

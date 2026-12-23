@@ -13,6 +13,8 @@ constexpr double kBigBound = 1e12;  // larger bounds are treated as infinite
 std::atomic<int> g_prop_robust_override{-1};  // a test's (-1: the environment)
 std::atomic<int> g_prop_robust_dd_override{-1};
 std::atomic<long long> g_dd_rechecks{0}, g_dd_tighter{0}, g_dd_work{0};
+std::atomic<int> g_prop_int_abs_override{-1}, g_prop_int_abs_debug_override{-1};
+std::atomic<long long> g_int_abs_tighter{0}, g_int_abs_failed{0};
 
 // The sum of a_k b_k over the entries [rb, re) of a row except column `skip`, b_k = value(k's column, a_k), with no
 // rounding error in its terms: Dot2 of Ogita, Rump and Oishi ("Accurate sum and dot product", SIAM J. Sci. Comput. 26,
@@ -74,6 +76,35 @@ PropRobustDdStats prop_robust_dd_stats() {
   return s;
 }
 
+bool prop_int_abs_enabled() {
+  static const bool env = [] {  // off by default (unset, empty or 0: off)
+    const char* v = std::getenv("MILP_PROP_INT_ABS");
+    return v && *v && std::atoi(v) != 0;
+  }();
+  const int o = g_prop_int_abs_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void set_prop_int_abs(int mode) { g_prop_int_abs_override.store(mode, std::memory_order_relaxed); }
+
+bool prop_int_abs_debug() {
+  static const bool env = [] {
+    const char* v = std::getenv("MILP_DEBUG_PROP_INT_ABS");
+    return v && *v && std::atoi(v) != 0;
+  }();
+  const int o = g_prop_int_abs_debug_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void set_prop_int_abs_debug(int mode) { g_prop_int_abs_debug_override.store(mode, std::memory_order_relaxed); }
+
+PropIntAbsStats prop_int_abs_stats() {
+  PropIntAbsStats s;
+  s.tighter = g_int_abs_tighter.load(std::memory_order_relaxed);
+  s.failed = g_int_abs_failed.load(std::memory_order_relaxed);
+  return s;
+}
+
 namespace {
 // The costs as a row: indices and values of the nonzero ones.
 void objective_row(const MipProblem& p, std::vector<Index>& idx, std::vector<double>& val) {
@@ -131,6 +162,9 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
   long long work = 0;
   const bool dd = robust && prop_robust_dd_enabled();  // MILP_PROP_ROBUST_DD: see the column loop
   long long dd_n = 0, dd_t = 0, dd_w = 0;
+  const bool int_abs = prop_int_abs_enabled();  // MILP_PROP_INT_ABS: see the column loop
+  const bool int_abs_broken = int_abs && prop_int_abs_debug();
+  long long ia_t = 0, ia_f = 0;
   queue_.clear();
   // The objective row is dense on many models: processed at most once per call.
   bool obj_seen = false;
@@ -344,8 +378,30 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
       double new_lb = l, new_ub = u;
       const double slack = kFeasTol * (1.0 + std::abs(rmin) + std::abs(rmax)) + rtol;
       // Integers round; continuous bounds keep the slack and must move by a meaningful amount.
-      auto down = [&](double v) { return is_int ? std::floor(v + 1e-9) : v; };
-      auto up = [&](double v) { return is_int ? std::ceil(v - 1e-9) : v; };
+      // MILP_PROP_INT_ABS (T-0876; propagation.hpp): the integer's epsilon is at most what 1e-6 and the quotient's
+      // rounding are worth in x on this row; 1e-9 as before wherever that is larger (|a| up to about 1000). Without
+      // `robust` (rtol 0) the margin takes the activity sums' rounding as well, which a 1e-9 |a| margin used to hide.
+      double ie = 1e-9;
+      if (int_abs && is_int && i != obj_row_ && std::abs(a) * 1e-9 > kFeasTol) {
+        constexpr double uu = 0x1p-53;
+        const double side = std::max(is_finite(rhi) ? std::abs(rhi) : 0.0, is_finite(rlo) ? std::abs(rlo) : 0.0);
+        const double sums = robust ? 0.0 : activity_rounding(static_cast<double>(re - rb), asum);
+        ie = std::min(1e-9, (kFeasTol + sums + 8.0 * uu * (side + std::abs(rmin) + std::abs(rmax) + slack)) / std::abs(a));
+        if (int_abs_broken) ie = -slack / std::abs(a);  // MILP_DEBUG_PROP_INT_ABS: no slack and no margin (a control)
+      }
+      bool ie_down = false, ie_up = false;  // an upper / lower bound came out one step tighter than with 1e-9
+      auto down = [&](double v) {
+        if (!is_int) return v;
+        const double r = std::floor(v + ie);
+        if (ie < 1e-9 && r < std::floor(v + 1e-9)) ie_down = true;
+        return r;
+      };
+      auto up = [&](double v) {
+        if (!is_int) return v;
+        const double r = std::ceil(v - ie);
+        if (ie < 1e-9 && r > std::ceil(v - 1e-9)) ie_up = true;
+        return r;
+      };
       if (is_finite(rhi) && rmin_ok) {
         const double bound = (rhi - rmin) / a;
         if (a > 0) new_ub = std::min(new_ub, down(bound + slack / a));
@@ -436,7 +492,16 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
         if (is_finite(rlo) && rmax_ok) recheck(false);
       }
       if (known_same && (new_lb > lb[j] || new_ub < ub[j])) std::abort();  // MILP_PROP_CHECK only
+      // MILP_PROP_INT_ABS's count: the bounds with 1e-9 were one step wider on each side it acted on (and no tighter
+      // than the column's own; exact without MILP_PROP_ROBUST_DD, at most wider with its recheck).
+      const bool ie_any = ie_down || ie_up;
+      const double old_ub = ie_down && new_ub < u ? new_ub + 1.0 : new_ub;
+      const double old_lb = ie_up && new_lb > l ? new_lb - 1.0 : new_lb;
       if (new_lb > new_ub + (is_int ? 0.0 : kFeasTol * (1.0 + std::abs(new_lb)))) {
+        // A row that fails with 1e-9 too fails as before, with the bounds that 1e-9 gives on the trail (its conflict):
+        // where the count stays 0 the search is the same as without the switch.
+        if (ie_any && old_lb > old_ub) new_lb = old_lb, new_ub = old_ub;
+        else if (ie_any) ++ia_f;
         if (trail) {
           ensure_levels();
           if (new_lb > lb[j]) trail->push(j, false, new_lb, BoundTrail::kRow, i, nullptr, implied_level(j, a > 0));
@@ -476,6 +541,7 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
         tightened.push_back(j);
         tightened_col(j, l0, u0);
         row_tightened = true;
+        if (ie_any && (new_ub < old_ub || new_lb > old_lb)) ++ia_t;
         // The activity of this row changed too; it is re-queued by enqueue_col.
       }
     }
@@ -490,6 +556,8 @@ bool DomainPropagator::propagate(std::vector<double>& lb, std::vector<double>& u
     g_dd_tighter.fetch_add(dd_t, std::memory_order_relaxed);
     g_dd_work.fetch_add(dd_w, std::memory_order_relaxed);
   }
+  if (ia_t > 0) g_int_abs_tighter.fetch_add(ia_t, std::memory_order_relaxed);
+  if (ia_f > 0) g_int_abs_failed.fetch_add(ia_f, std::memory_order_relaxed);
   return feasible;
 }
 

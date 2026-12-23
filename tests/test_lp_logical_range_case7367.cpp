@@ -9,7 +9,8 @@
 // silent. With MILP_LP_LOGICAL_RANGE the row's term is y times its largest activity, the excess 59.5, and the
 // repair is accepted at the optimum after 2 pivots. The LP optimum is the model's: c3 and c4 are integral there.
 // The model (t0372_case7367.mps) answers 36.00253102 with presolve at every setting without the switch (the
-// presolved model, t0372_pre7367.mps, the same); without presolve the search finds -21.43752227 by itself.
+// presolved model, t0372_pre7367.mps, the same); without presolve the search finds -21.43752227 by itself. At gap 0
+// that is so only with MILP_SAFE_CONTOBJ=0: its closing margin, the default since T-0896, finds the optimum there.
 
 #include <algorithm>
 #include <cmath>
@@ -34,16 +35,18 @@ Model read_regression(const char* name) {
 // MILP_LP_LOGICAL_RANGE set for the scope (-1: the default, no override), then back to the environment. The
 // switch is on by default since T-0384: the arm "on" runs at the default, and is skipped when the environment
 // sets the switch (the default is then not what this build ships). The arm "off" pins the wrong answer, so it keeps
-// MILP_LP_RATIO_DEGEN off as well: at 2 that switch finds the optimum by itself (T-0699).
+// MILP_LP_RATIO_DEGEN off as well: at 2 that switch finds the optimum by itself (T-0699). So does MILP_COL_UNIT (on
+// since T-0938) for the model with presolve.
 struct Logical {
   explicit Logical(int mode) {
     DualSimplex::set_logical_range(mode);
-    if (mode == 0) DualSimplex::set_ratio_degen(0);
+    if (mode == 0) DualSimplex::set_ratio_degen(0), unit.set("MILP_COL_UNIT", "0");
   }
   ~Logical() {
     DualSimplex::set_logical_range(-1);
     DualSimplex::set_ratio_degen(-1);
   }
+  milp_test::ScopedEnv unit;
 };
 
 // The arms: the default (on since T-0384), then the switch off.
@@ -112,7 +115,8 @@ TEST(lp_logical_range_case7367_pre_lp) {
 
 // The model as the fuzz solves it (with presolve and without), the presolved model and its LP without presolve,
 // at the three settings: the optimum at the default (the switch on). With it off, the model with presolve and the presolved model
-// answer 36.00253102 at every setting (pinned, as above).
+// answer 36.00253102 at settings 1 and 2 (pinned, as above), and at setting 0 (gap 0) the optimum since
+// MILP_SAFE_CONTOBJ became the default (T-0896; 36.00253102 with MILP_SAFE_CONTOBJ=0).
 TEST(lp_logical_range_case7367_mip) {
   struct Run {
     const char* file;
@@ -135,7 +139,9 @@ TEST(lp_logical_range_case7367_mip) {
                     on, run.file, static_cast<int>(run.presolve), setting, to_string(r.status), r.objective, kOpt,
                     r.bound);
         CHECK(r.status == Status::Optimal);
-        if (!on) {
+        // At setting 0 (gap 0) MILP_SAFE_CONTOBJ (on by default since T-0896) cures it without the switch too: the
+        // node at 36.0025 is no longer closed on an LP value trusted to 1e-6 relative above its safe bound.
+        if (!on && !(setting == 0 && DualSimplex::safe_contobj_enabled())) {
           CHECK_NEAR(r.objective, kOff, 1e-6 * kOff);
           continue;
         }

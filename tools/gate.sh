@@ -20,17 +20,30 @@
 # - What is likely to fail runs first: identity; a few instances that failed in past gates; then ctest and the four
 #   run.py parts by failures per second, and in each what the commit changes, what failed before, the shortest next.
 #   tools/gate_record.py has the record of past gates and the rules.
-# A gate that passes prints the same lines both ways, in the order the parts ran.
+# - ctest's two workers share the unit tests (T-0813): they run in two parts, each a process of its own, with the other
+#   suites before the second; each test once, unit is still one test of ctest's count. tools/gate_ctest.py says how.
+#   --serial (or GATE_SERIAL=1) runs them in one process, as ctest does and --keep-going too: for a failure that may
+#   come from what an earlier test left in the process, or from its absence.
+# A gate that passes prints the same lines in all three ways, in the order the parts ran.
 # A gate that is ended from outside (Ctrl-C, SIGTERM: the queue's time limit, a cancelled job) prints "gate: interrupted
 # (<part>; ...)", exits 143 and is in the record as stopped, which is no failure of a test (T-0826).
 # Beside the lines it leaves <build-dir>/gate-verdict.json (T-0814; in a job of the queue, among the job's output files):
 # every test and model with its result, for tools/gate_verdict.py check, which says whether the gate passed.
 set -o pipefail
 cd "$(dirname "$0")/.." || exit 1
-keep=${GATE_KEEP_GOING:-0}
-[ "${1:-}" != --keep-going ] || { keep=1; shift; }
-[ "${2:-}" != --keep-going ] || keep=1
-B=${1:-build}
+# Started without a slot on the development Mac: takes one by itself (tools/local_cap.py; elsewhere there is no such file).
+if [ -z "$POPSO_BENCH_SLOT" ] && [ -f tools/local_cap.py ] && python3 tools/local_cap.py --here; then
+  exec python3 tools/bench_slot.py -- bash tools/gate.sh "$@"
+fi
+keep=${GATE_KEEP_GOING:-0} serial=${GATE_SERIAL:-0} B=
+for a; do
+  case $a in
+    --keep-going) keep=1 ;;
+    --serial) serial=1 ;;
+    *) B=${B:-$a} ;;
+  esac
+done
+B=${B:-build}
 failed=0 part=build left=6 begun=$SECONDS  # left: the parts that have not run, beside this one
 tmp=$(mktemp -d) || exit 1                 # the plan of this run (gate_record.py plan), and what it did (... outcome)
 trap 'rm -rf "$tmp"' EXIT
@@ -84,6 +97,7 @@ if [ "$keep" != 1 ]; then
   [ -z "$note" ] || echo "$note"
   [ -s "$tmp/parts" ] || printf '%s\n' "$parts" | grep -v identity > "$tmp/parts"
   touch "$tmp/suites" "$tmp/tests" "$tmp/front"
+  [ "$serial" != 1 ] || touch "$tmp/serial"
   parts=$'identity\n'$(cat "$tmp/parts")
 fi
 
@@ -94,10 +108,10 @@ run_ctest() {
   if [ "$keep" = 1 ]; then
     out=$(cd "$B" && ctest -j 2 2>&1)
   else
-    out=$(python3 tools/gate_ctest.py "$B" "$tmp" 2>&1)
+    out=$(GATE_PID=$$ python3 tools/gate_ctest.py $([ ! -f "$tmp/serial" ] || echo --serial) "$B" "$tmp" 2>&1)
   fi
   rc=$?
-  grep -E "tests passed|Failed|\*\*\*" <<< "$out"
+  grep -E "tests passed|Failed|\*\*\*|^gate: " <<< "$out"
   # A failed test: "ctest failed: <test>: <subtest>" lines and its whole output ("| " lines), from ctest's LastTest.log.
   if [ "$keep" = 1 ]; then
     python3 tools/ctest_failures.py "$B"
@@ -111,7 +125,7 @@ run_ctest() {
 identity() {  # <name> <popso's arguments>
   local name=$1 line got
   shift
-  line="$name: $("$B"/popso --threads 2 --deterministic "$@" | grep -E '^Nodes|^LP iter' | tr '\n' ' ')"
+  line="$name: $("$B"/popso --threads 2 --deterministic "$@" | grep -E '^Nodes:|^LP iter' | tr '\n' ' ')"
   echo "$line" | tee -a "$tmp/identity"
   if ! [[ $line =~ ^$name:\ Nodes:\ +([0-9]+)\ LP\ iterations:\ +([0-9]+)\ *$ ]]; then
     fail "identity $name: no node and LP iteration counts"

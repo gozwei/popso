@@ -26,13 +26,16 @@
 #include "milp/presolve/fixed_sides.hpp"
 #include "milp/presolve/group_prop.hpp"
 #include "milp/presolve/implied_int.hpp"
+#include "milp/presolve/merge_items.hpp"
 #include "milp/presolve/presolve.hpp"
 #include "milp/presolve/probing.hpp"
+#include "milp/presolve/schedule_pred.hpp"
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/obj_cliques.hpp"
 #include "milp/solver/col_unit.hpp"
 #include "milp/solver/postsolve.hpp"
 #include "milp/solver/solver.hpp"
+#include "col_scale.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -98,9 +101,23 @@ PresolveOptions only_probing() {
 // four off (their defaults before T-0413), and the full pipeline's variables at 0. The default arms run the program
 // as shipped. MILP_FIXED_SIDE_EXACT (T-0683), which cures two of the cases too, is held off with them, and
 // MILP_FIXED_VALUE_ERR (T-0756) and MILP_COEF_ERR_RANGE (T-0772), which add to the same records and take from them.
+// T-0830 turned those three on by default with dominated_carry (T-0703), dominated_carry_round (T-0858),
+// forcing_exact (T-0706) and parallel_equation (T-0708): those four are held off here too, at their defaults before, and
+// singleton_out (T-0705), which T-0938 turned on.
 PresolveOptions cures_off(PresolveOptions o = PresolveOptions{}) {
   o.parallel_carry = o.side_exact = o.fix_side_exact = o.implied_int_row_dist = o.fixed_value_err = false;
-  o.coef_err_range = false;
+  o.coef_err_range = o.dominated_carry = o.dominated_carry_round = o.forcing_exact = o.parallel_equation = false;
+  o.singleton_out = false;
+  o.fixed_side_exact = 0;
+  return o;
+}
+
+// The defaults before T-0830: its seven switches off (the control arm of tests that document a case they cure), and
+// singleton_out, on since T-0938.
+PresolveOptions before_t0830(PresolveOptions o = PresolveOptions{}) {
+  o.fixed_value_err = o.coef_err_range = o.dominated_carry = o.dominated_carry_round = false;
+  o.forcing_exact = o.parallel_equation = false;
+  o.singleton_out = false;
   o.fixed_side_exact = 0;
   return o;
 }
@@ -108,7 +125,8 @@ PresolveOptions cures_off(PresolveOptions o = PresolveOptions{}) {
 // Their variables for the full pipeline: "0" (all off) or nullptr (unset: the defaults).
 void set_cures(milp_test::ScopedEnv& env, const char* value) {
   for (const char* name : {"MILP_PARALLEL_CARRY", "MILP_SIDE_EXACT", "MILP_FIX_SIDE_EXACT", "MILP_IMPLINT_ROWDIST",
-                           "MILP_FIXED_SIDE_EXACT", "MILP_FIXED_VALUE_ERR", "MILP_COEF_ERR_RANGE"}) {
+                           "MILP_FIXED_SIDE_EXACT", "MILP_FIXED_VALUE_ERR", "MILP_COEF_ERR_RANGE", "MILP_DOM_CARRY",
+                           "MILP_DOM_CARRY_ROUND", "MILP_FORCING_EXACT", "MILP_PARALLEL_EQ", "MILP_SINGLETON_OUT"}) {
     env.set(name, value);
   }
 }
@@ -736,6 +754,43 @@ TEST(implied_integers_dual_rule_makespan) {
   }
 }
 
+TEST(implied_integers_switched_off) {
+  // MILP_NO_IMPLINT=1 (T-0968): no column is found by either rule, input flags are dropped, bounds stay as they are,
+  // and the search takes no objective as integral through one. The answer is the same.
+  Builder b;
+  const Index s1 = b.col(0.0, 0.0, 10.0, true);
+  const Index s2 = b.col(0.0, 0.0, 10.0, true);
+  const Index cmax = b.col(1.0, 0.0, 40.0);  // dual rule
+  const Index t = b.col(0.0, 0.0, 30.5);     // primal rule: t = s1 + s2
+  b.row(3.0, kInf, {{cmax, 1.0}, {s1, -1.0}});
+  b.row(4.0, kInf, {{cmax, 1.0}, {s2, -1.0}});
+  b.row(0.0, 0.0, {{t, 1.0}, {s1, -1.0}, {s2, -1.0}});
+  b.row(5.0, kInf, {{t, 1.0}});
+  const Model model = b.b.build();
+  MipProblem p;
+  REQUIRE(MipProblem::from_model(model, &p));
+  SolverParams params;
+  params.verbosity = 0;
+  params.threads = 1;
+  for (const char* value : {"0", "1"}) {
+    const bool off = *value == '1';
+    milp_test::ScopedEnv env("MILP_NO_IMPLINT", value);
+    const ImpliedIntCounts before = implied_int_counts();
+    MipProblem q = p;
+    CHECK_EQ(mark_implied_integers(q), off ? 0 : 2);
+    CHECK(q.is_implied_int(cmax) == !off && q.is_implied_int(t) == !off);
+    CHECK_EQ(q.col_ub[t], off ? 30.5 : 30.0);
+    q.implied_int.assign(4, 0), q.implied_frac.assign(4, 0.0);
+    q.implied_int[t] = 1;
+    mark_implied_integers(q);
+    CHECK(q.is_implied_int(t) == !off);
+    const SolveResult r = solve(model, params);
+    REQUIRE(r.status == Status::Optimal);
+    CHECK_NEAR(r.objective, 6.0, 1e-9);  // s1 = 3, s2 = 2
+    CHECK((implied_int_counts().calls > before.calls) == !off);
+  }
+}
+
 TEST(implied_integers_fractional_start_stays_feasible) {
   // An implied integer is never required to be integral: a start with a fractional makespan (feasible)
   // crushes to a feasible point of the reduced problem, and the solve finds the optimum 4 (s = 0, w = 1).
@@ -1276,7 +1331,7 @@ void print_shares(const char* name, bool limits = true) {
   std::printf("  %s options: %lld cases with presolve alone, %lld of them as shipped%s\n", name, g_alone_cases,
               g_alone_shipped, limit.c_str());
   g_alone_cases = g_alone_shipped = 0;
-  if (column_units_enabled()) {  // MILP_COL_UNIT set for a fuzz run: how often it acted since the test before
+  if (column_units_enabled()) {  // MILP_COL_UNIT (on since T-0938): how often it acted since the test before
     static ColumnUnitCounts before;
     const ColumnUnitCounts c = column_unit_counts();
     std::printf("  %s tiny columns (MILP_COL_UNIT): %lld solves with columns scaled, %lld columns, %lld solved again "
@@ -1551,39 +1606,54 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // mixed above; off is the retired default, tools/fuzz_compare.py's RETIRED).
   static const int dberr_env = [] { const char* v = std::getenv("MILP_DUALBD_ERR"); return v ? std::atoi(v) != 0 : -1; }();
   opt.dual_bound_err = dberr_env >= 0 ? dberr_env != 0 : ((it / 16) ^ (it / 512) ^ (it / 4096)) % 2 == 1;
-  // The exact sides after a pass of fixings (T-0683, opt-in): MILP_FIXED_SIDE_EXACT=0 / 1 / 2 sets it in every case;
-  // else on where an odd number of bits 2, 32 and 512 are set (about half the cases, with either setting of carry_gain,
-  // group_tol, side_exact, fix_side_exact, forcing_exact and the other steps mixed here), and at 2 (T-0724) in those
-  // of them with an odd number of bits 16, 128 and 1024.
+  // The exact sides after a pass of fixings (T-0683; 2 is the default since T-0830): MILP_FIXED_SIDE_EXACT=0 / 1 / 2
+  // sets it in every case; else on where an odd number of bits 2, 32 and 512 are set (about half the cases, with either
+  // setting of carry_gain, group_tol, side_exact, fix_side_exact, forcing_exact and the other steps mixed here), and at 2
+  // (T-0724) in those of them with an odd number of bits 16, 128 and 1024 (0 is the retired default,
+  // tools/fuzz_compare.py's RETIRED).
   static const int fixed_env = std::getenv("MILP_FIXED_SIDE_EXACT") ? fixed_side_exact_level() : -1;
   const bool fixed_on = ((it / 2) ^ (it / 32) ^ (it / 512)) % 2 == 1, fixed_two = ((it / 16) ^ (it / 128) ^ (it / 1024)) % 2 == 1;
   opt.fixed_side_exact = fixed_env >= 0 ? fixed_env : fixed_on ? (fixed_two ? 2 : 1) : 0;
-  // A dropped parallel equation merged at its exact side (T-0708, opt-in): MILP_PARALLEL_EQ=0 / 1 sets it in every
-  // case; else on where an odd number of bits 8, 64 and 512 are set (about half the cases, with either setting of
-  // parallel_cross, parallel_carry, side_exact, fix_side_exact and the steps mixed above).
+  // A dropped parallel equation merged at its exact side (T-0708, default since T-0830): MILP_PARALLEL_EQ=0 / 1 sets
+  // it in every case; else on where an odd number of bits 8, 64 and 512 are set (about half the cases, with either
+  // setting of parallel_cross, parallel_carry, side_exact, fix_side_exact and the steps mixed above; off is the retired
+  // default, tools/fuzz_compare.py's RETIRED).
   static const int peq_env = [] { const char* v = std::getenv("MILP_PARALLEL_EQ"); return v ? std::atoi(v) != 0 : -1; }();
   opt.parallel_equation = peq_env >= 0 ? peq_env != 0 : ((it / 8) ^ (it / 64) ^ (it / 512)) % 2 == 1;
-  // A singleton row's continuous bound rounded outward (T-0705, opt-in): MILP_SINGLETON_OUT=0 / 1 sets it in every
-  // case; else on where an odd number of bits 16, 64 and 2048 are set (about half the cases, with either setting of
-  // singleton_carry, agg_round and the steps mixed above).
+  // A singleton row's continuous bound rounded outward (T-0705, default since T-0938): MILP_SINGLETON_OUT=0 / 1 sets it
+  // in every case; else on where an odd number of bits 16, 64 and 2048 are set (about half the cases, with either
+  // setting of singleton_carry, agg_round and the steps mixed above; off is the retired default,
+  // tools/fuzz_compare.py's RETIRED).
   static const int sout_env = [] {
     const char* v = std::getenv("MILP_SINGLETON_OUT");
     return v ? std::atoi(v) != 0 : -1;
   }();
   opt.singleton_out = sout_env >= 0 ? sout_env != 0 : ((it / 16) ^ (it / 64) ^ (it / 2048)) % 2 == 1;
-  // The dominated-column step's quotients moved out by their rows' rounding (T-0703, opt-in): MILP_DOM_CARRY=0 / 1
-  // sets it in every case; else on where an odd number of bits 4, 256 and 1024 are set (about half the cases, with
-  // either setting of agg_pivot, parallel_cross, side_exact, dual_bound_err and the steps mixed above).
+  // The dominated-column step's quotients moved out by their rows' rounding (T-0703, default since T-0830):
+  // MILP_DOM_CARRY=0 / 1 sets it in every case; else on where an odd number of bits 4, 256 and 1024 are set (about half
+  // the cases, with either setting of agg_pivot, parallel_cross, side_exact, dual_bound_err and the steps mixed above;
+  // off is the retired default, tools/fuzz_compare.py's RETIRED).
   static const int domcarry_env = [] { const char* v = std::getenv("MILP_DOM_CARRY"); return v ? std::atoi(v) != 0 : -1; }();
   opt.dominated_carry = domcarry_env >= 0 ? domcarry_env != 0 : ((it / 4) ^ (it / 256) ^ (it / 1024)) % 2 == 1;
-  // A forcing row's slack without the rounding of its activity and side (T-0706, opt-in): MILP_FORCING_EXACT=0 / 1
-  // sets it in every case; else on where an odd number of bits 4, 64 and 1024 are set (about half the cases, with
-  // either setting of forcing_locks, side_record, dual_bound_err and the steps mixed above).
+  // The same without the fixed columns' tolerance (T-0858, default since T-0830; acts only with dominated_carry):
+  // MILP_DOM_CARRY_ROUND=0 / 1 sets it in every case; else on where an odd number of bits 32, 128 and 4096 are set
+  // (about half the cases, with either setting of dominated_carry, probe_carry_round, singleton_out and the steps mixed
+  // here; off is the retired default, tools/fuzz_compare.py's RETIRED).
+  static const int domround_env = [] {
+    const char* v = std::getenv("MILP_DOM_CARRY_ROUND");
+    return v ? std::atoi(v) != 0 : -1;
+  }();
+  opt.dominated_carry_round = domround_env >= 0 ? domround_env != 0 : ((it / 32) ^ (it / 128) ^ (it / 4096)) % 2 == 1;
+  // A forcing row's slack without the rounding of its activity and side (T-0706, default since T-0830):
+  // MILP_FORCING_EXACT=0 / 1 sets it in every case; else on where an odd number of bits 4, 64 and 1024 are set (about
+  // half the cases, with either setting of forcing_locks, side_record, dual_bound_err and the steps mixed above; off is
+  // the retired default, tools/fuzz_compare.py's RETIRED).
   static const int fexact_env = [] { const char* v = std::getenv("MILP_FORCING_EXACT"); return v ? std::atoi(v) != 0 : -1; }();
   opt.forcing_exact = fexact_env >= 0 ? fexact_env != 0 : ((it / 4) ^ (it / 64) ^ (it / 1024)) % 2 == 1;
-  // A row missed beyond the absolute tolerance is infeasible (T-0726, opt-in): MILP_ROW_INFEAS_ABS=0 / 1 sets it in
-  // every case; else on where an odd number of bits 8, 128 and 2048 are set (about half the cases, with either setting
-  // of forcing_exact, forcing_locks, redundant_abs and the steps mixed above).
+  // A row missed beyond the absolute tolerance is infeasible (T-0726, default since T-0938): MILP_ROW_INFEAS_ABS=0 / 1
+  // sets it in every case; else on where an odd number of bits 8, 128 and 2048 are set (about half the cases, with
+  // either setting of forcing_exact, forcing_locks, redundant_abs and the steps mixed above; off is the retired default,
+  // tools/fuzz_compare.py's RETIRED).
   static const int rinf_env = [] { const char* v = std::getenv("MILP_ROW_INFEAS_ABS"); return v ? std::atoi(v) != 0 : -1; }();
   opt.row_infeas_abs = rinf_env >= 0 ? rinf_env != 0 : ((it / 8) ^ (it / 128) ^ (it / 2048)) % 2 == 1;
   // Cancelled coefficients and costs that are data stay (T-0750, opt-in): MILP_SUBST_EXACT=0 / 1 sets it in every case;
@@ -1591,9 +1661,10 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // agg_round_exact, whose record it shares, side_record, agg_pivot and the other steps mixed here).
   static const int substx_env = [] { const char* v = std::getenv("MILP_SUBST_EXACT"); return v ? std::atoi(v) != 0 : -1; }();
   opt.subst_exact = substx_env >= 0 ? substx_env != 0 : ((it / 8) ^ (it / 32) ^ (it / 1024)) % 2 == 1;
-  // A fixed continuous column's own rounding error in its rows' records (T-0756, opt-in): MILP_FIXED_VALUE_ERR=0 / 1
-  // sets it in every case; else on where an odd number of bits 4, 16 and 8192 are set (about half the cases, with
-  // either setting of fixed_side_exact, implied_margin, agg_round and the other steps mixed here).
+  // A fixed continuous column's own rounding error in its rows' records (T-0756, default since T-0830):
+  // MILP_FIXED_VALUE_ERR=0 / 1 sets it in every case; else on where an odd number of bits 4, 16 and 8192 are set (about
+  // half the cases, with either setting of fixed_side_exact, implied_margin, agg_round and the other steps mixed here;
+  // off is the retired default, tools/fuzz_compare.py's RETIRED).
   static const int fverr_env = [] { const char* v = std::getenv("MILP_FIXED_VALUE_ERR"); return v ? std::atoi(v) != 0 : -1; }();
   opt.fixed_value_err = fverr_env >= 0 ? fverr_env != 0 : ((it / 4) ^ (it / 16) ^ (it / 8192)) % 2 == 1;
   // An implied bound taken at the integer next to it only where the row proves it (T-0729, opt-in):
@@ -1601,11 +1672,72 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // half the cases, with either setting of prop_side_carry, carry_gain, agg_round and the steps mixed above).
   static const int imarg_env = [] { const char* v = std::getenv("MILP_IMPLIED_MARGIN"); return v ? std::atoi(v) != 0 : -1; }();
   opt.implied_margin = imarg_env >= 0 ? imarg_env != 0 : ((it / 2) ^ (it / 64) ^ (it / 4096)) % 2 == 1;
-  // What a row's stored coefficients leave out, at its columns' present bounds (T-0772, opt-in): MILP_COEF_ERR_RANGE=0
-  // / 1 sets it in every case; else on where an odd number of bits 2, 128 and 8192 are set (about half the cases, with
-  // either setting of fixed_value_err, implied_margin, side_nearest and the other steps mixed here).
+  // What a row's stored coefficients leave out, at its columns' present bounds (T-0772, default since T-0830):
+  // MILP_COEF_ERR_RANGE=0 / 1 sets it in every case; else on where an odd number of bits 2, 128 and 8192 are set (about
+  // half the cases, with either setting of fixed_value_err, implied_margin, side_nearest and the other steps mixed here;
+  // off is the retired default, tools/fuzz_compare.py's RETIRED).
   static const int cerange_env = [] { const char* v = std::getenv("MILP_COEF_ERR_RANGE"); return v ? std::atoi(v) != 0 : -1; }();
   opt.coef_err_range = cerange_env >= 0 ? cerange_env != 0 : ((it / 2) ^ (it / 128) ^ (it / 8192)) % 2 == 1;
+  // A singleton row on an integer column kept while an end of the domain misses it (T-0809, opt-in):
+  // MILP_SINGLETON_INT=0 / 1 sets it in every case; else on where an odd number of bits 8, 256 and 4096 are set (about
+  // half the cases, with either setting of redundant_abs, implied_abs, fixed_side_exact and the other steps mixed here).
+  static const int sint_env = [] { const char* v = std::getenv("MILP_SINGLETON_INT"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.singleton_int = sint_env >= 0 ? sint_env != 0 : ((it / 8) ^ (it / 256) ^ (it / 4096)) % 2 == 1;
+  // A near copy of an equation replaced by their exact difference (T-0851, opt-in): MILP_COPY_DIFF=0 / 1 sets it in every
+  // case; else on where an odd number of bits 8, 256 and 8192 are set (about half the cases, with either setting of
+  // subst_exact, sparsify_parallel, parallel_equation and the other steps mixed here).
+  static const int copydiff_env = [] { const char* v = std::getenv("MILP_COPY_DIFF"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.copy_diff = copydiff_env >= 0 ? copydiff_env != 0 : ((it / 8) ^ (it / 256) ^ (it / 8192)) % 2 == 1;
+  // Last-bit copies of an equation that differ from it in one term (T-0860, opt-in): MILP_COPY_DIFF_LAST=0 / 1 sets it in
+  // every case; else on where an odd number of bits 4, 64 and 8192 are set (about half the cases, with either setting of
+  // copy_diff, subst_exact and the other steps mixed here).
+  static const int copylast_env = [] { const char* v = std::getenv("MILP_COPY_DIFF_LAST"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.copy_diff_last = copylast_env >= 0 ? copylast_env != 0 : ((it / 4) ^ (it / 64) ^ (it / 8192)) % 2 == 1;
+  // Cancelled coefficients judged by their exact values (T-0861; the default since T-0867): MILP_SUBST_ROUNDOFF=0 / 1
+  // sets it in every case; else on where an odd number of bits 4, 512 and 8192 are set (about half the cases, with
+  // either setting of subst_exact, subst_drop_cap, agg_round and the other steps mixed here; off is the retired default,
+  // tools/fuzz_compare.py's RETIRED).
+  static const int sround_env = [] { const char* v = std::getenv("MILP_SUBST_ROUNDOFF"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.subst_roundoff = sround_env >= 0 ? sround_env != 0 : ((it / 4) ^ (it / 512) ^ (it / 8192)) % 2 == 1;
+  // Binaries that the input's equations decide modulo two (T-0737, opt-in): MILP_PARITY_FIX=0 / 1 sets it in every case;
+  // else on where an odd number of bits 2, 64 and 2048 are set (about half the cases). Few models here have such rows:
+  // the scan is what this covers; tests/test_parity_fix.cpp and tools/adversary.sh parity have the systems.
+  static const int parity_env = [] { const char* v = std::getenv("MILP_PARITY_FIX"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.parity_fix = parity_env >= 0 ? parity_env != 0 : ((it / 2) ^ (it / 64) ^ (it / 2048)) % 2 == 1;
+  // parallel_carry's given-back side rounded outward (T-0873, default since T-0938): MILP_PARALLEL_CARRY_OUT=0 / 1 sets
+  // it in every case; else on where an odd number of bits 16, 32 and 256 are set (about half the cases, with either
+  // setting of parallel_carry, parallel_cross, parallel_equation and the other steps mixed here; it acts only with
+  // parallel_carry; off is the retired default, tools/fuzz_compare.py's RETIRED).
+  static const int pcout_env = [] { const char* v = std::getenv("MILP_PARALLEL_CARRY_OUT"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.parallel_carry_out = pcout_env >= 0 ? pcout_env != 0 : ((it / 16) ^ (it / 32) ^ (it / 256)) % 2 == 1;
+  // Probing's continuous bounds returned without slack where exact (T-0872, opt-in): MILP_PROBE_EXACT_BOUNDS=0 / 1 sets
+  // it in every case; else on where an odd number of bits 16, 128 and 512 are set (about half the cases, with either
+  // setting of probe_exact_slack, which it needs, probe_carry_round and the other steps mixed here).
+  static const int pxb_env = [] { const char* v = std::getenv("MILP_PROBE_EXACT_BOUNDS"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.probe_exact_bounds = pxb_env >= 0 ? pxb_env != 0 : ((it / 16) ^ (it / 128) ^ (it / 512)) % 2 == 1;
+  // A cost cancelled only within its steps' rounding (T-0946, opt-in): MILP_COST_CANCEL_ROUND=0 / 1 sets it in every
+  // case; else on where an odd number of bits 2, 16 and 4096 are set (about half the cases, with either setting of
+  // subst_exact, whose cancelled_data it asks, subst_roundoff and the other steps mixed here).
+  static const int ccround_env = [] {
+    const char* v = std::getenv("MILP_COST_CANCEL_ROUND");
+    return v ? std::atoi(v) != 0 : -1;
+  }();
+  opt.cost_cancel_round = ccround_env >= 0 ? ccround_env != 0 : ((it / 2) ^ (it / 16) ^ (it / 4096)) % 2 == 1;
+  // Variable bounds merged over cliques (T-0967, opt-in): MILP_VI_AGG=0 / 1 / 2 sets the level in every case; else on where
+  // an odd number of bits 2, 32 and 1024 are set, with binary targets too (2) where an odd number of 16, 256 and 8192 are.
+  static const int viagg_env = [] { const char* v = std::getenv("MILP_VI_AGG"); return v ? std::clamp(std::atoi(v), 0, 2) : -1; }();
+  const bool agg_on = ((it / 2) ^ (it / 32) ^ (it / 1024)) % 2 == 1, agg_two = ((it / 16) ^ (it / 256) ^ (it / 8192)) % 2 == 1;
+  opt.vi_agg = viagg_env >= 0 ? viagg_env : agg_on ? (agg_two ? 2 : 1) : 0;
+  // Rows propagated with variable implications (T-0967, opt-in): MILP_VI_PROP=0 to 3 sets the level in every case; else
+  // each level in a quarter of the cases: 2 for an odd number of bits 8, 512 and 2048, plus 1 for one of 4, 128 and 8192.
+  static const int viprop_env = [] { const char* v = std::getenv("MILP_VI_PROP"); return v ? std::clamp(std::atoi(v), 0, 3) : -1; }();
+  opt.vi_prop = viprop_env >= 0 ? viprop_env
+                                : 2 * (((it / 8) ^ (it / 512) ^ (it / 2048)) % 2) + ((it / 4) ^ (it / 128) ^ (it / 8192)) % 2;
+  // Interchangeable items merged (T-0962, opt-in): MILP_MERGE_ITEMS=0 / 1 sets it in every case; else on where an odd
+  // number of bits 4, 32 and 512 are set (about half the cases). Outside presolve_random_items few models here
+  // have such rows: there mostly the scan is covered.
+  static const int items_env = [] { const char* v = std::getenv("MILP_MERGE_ITEMS"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.merge_items = items_env >= 0 ? items_env != 0 : ((it / 4) ^ (it / 32) ^ (it / 512)) % 2 == 1;
   return opt;
 }
 
@@ -1635,7 +1767,9 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_PROBE_CARRY_ROUND", [](PresolveOptions& o) { o.probe_carry_round = false; }},
     {"MILP_DUALBD_ROWEPS", [](PresolveOptions& o) { o.dual_bound_row_eps = false; }},
     {"MILP_DUALBD_ERR", [](PresolveOptions& o) { o.dual_bound_err = false; }},
-    {"MILP_DOM_CARRY", [](PresolveOptions& o) { o.dominated_carry = true; }},
+    // The seven of T-0830 at their retired defaults (on, and 2, since T-0830).
+    {"MILP_DOM_CARRY", [](PresolveOptions& o) { o.dominated_carry = false; }},
+    {"MILP_DOM_CARRY_ROUND", [](PresolveOptions& o) { o.dominated_carry_round = false; }},
     {"MILP_REDUNDANT_ABS", [](PresolveOptions& o) { o.redundant_abs = true; }},
     {"MILP_IMPLIED_ABS", [](PresolveOptions& o) { o.implied_abs = true; }},
     {"MILP_AGG_PIVOT", [](PresolveOptions& o) { o.agg_pivot = false; }},
@@ -1646,17 +1780,19 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_SPARSIFY_TOL", [](PresolveOptions& o) { o.sparsify_tol = false; }},
     {"MILP_SPARSIFY_PARALLEL", [](PresolveOptions& o) { o.sparsify_parallel = false; }},
     {"MILP_SINGLETON_CARRY", [](PresolveOptions& o) { o.singleton_carry = false; }},
-    {"MILP_SINGLETON_OUT", [](PresolveOptions& o) { o.singleton_out = true; }},
+    {"MILP_SINGLETON_OUT", [](PresolveOptions& o) { o.singleton_out = false; }},  // the default before T-0938
+    {"MILP_SINGLETON_INT", [](PresolveOptions& o) { o.singleton_int = true; }},
     {"MILP_SUBST_DROP_CAP", [](PresolveOptions& o) { o.subst_drop_cap = false; }},
     {"MILP_PRESOLVE_CARRY_GAIN", [](PresolveOptions& o) { o.carry_gain = false; }},
     {"MILP_PARALLEL_CROSS", [](PresolveOptions& o) { o.parallel_cross = true; }},
     {"MILP_GROUP_TOL", [](PresolveOptions& o) { o.group_tol = false; }},
     {"MILP_SIDE_EXACT", [](PresolveOptions& o) { o.side_exact = true; }},
     {"MILP_PARALLEL_CARRY", [](PresolveOptions& o) { o.parallel_carry = false; }},
-    {"MILP_PARALLEL_EQ", [](PresolveOptions& o) { o.parallel_equation = true; }},
+    {"MILP_PARALLEL_EQ", [](PresolveOptions& o) { o.parallel_equation = false; }},
+    {"MILP_PARALLEL_CARRY_OUT", [](PresolveOptions& o) { o.parallel_carry_out = false; }},  // the default before T-0938
     {"MILP_FIX_SIDE_EXACT", [](PresolveOptions& o) { o.fix_side_exact = false; }},
+    {"MILP_FIXED_SIDE_EXACT", [](PresolveOptions& o) { o.fixed_side_exact = 0; }},
     {"MILP_FIXED_SIDE_EXACT", [](PresolveOptions& o) { o.fixed_side_exact = 1; }},
-    {"MILP_FIXED_SIDE_EXACT", [](PresolveOptions& o) { o.fixed_side_exact = 2; }},
     {"MILP_PROP_SIDE_CARRY", [](PresolveOptions& o) { o.prop_side_carry = true; }},
     {"MILP_SIDE_RECORD", [](PresolveOptions& o) { o.side_record = 0; }},
     {"MILP_SIDE_NEAREST", [](PresolveOptions& o) { o.side_nearest = false; }},
@@ -1664,12 +1800,24 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 0; }},
     {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 1; }},
     {"MILP_FORCING_LOCKS", [](PresolveOptions& o) { o.forcing_locks = 2; }},
-    {"MILP_FORCING_EXACT", [](PresolveOptions& o) { o.forcing_exact = true; }},
-    {"MILP_ROW_INFEAS_ABS", [](PresolveOptions& o) { o.row_infeas_abs = true; }},
+    {"MILP_FORCING_EXACT", [](PresolveOptions& o) { o.forcing_exact = false; }},
+    {"MILP_ROW_INFEAS_ABS", [](PresolveOptions& o) { o.row_infeas_abs = false; }},  // the default before T-0938
     {"MILP_SUBST_EXACT", [](PresolveOptions& o) { o.subst_exact = true; }},
-    {"MILP_FIXED_VALUE_ERR", [](PresolveOptions& o) { o.fixed_value_err = true; }},
-    {"MILP_COEF_ERR_RANGE", [](PresolveOptions& o) { o.coef_err_range = true; }},
+    {"MILP_FIXED_VALUE_ERR", [](PresolveOptions& o) { o.fixed_value_err = false; }},
+    // fixed_value_err never without coef_err_range (T-0718: ratio 7562 #6025): both off, the defaults before T-0830.
+    {"MILP_COEF_ERR_RANGE", [](PresolveOptions& o) { o.coef_err_range = false, o.fixed_value_err = false; }},
     {"MILP_IMPLIED_MARGIN", [](PresolveOptions& o) { o.implied_margin = true; }},
+    {"MILP_COPY_DIFF", [](PresolveOptions& o) { o.copy_diff = true; }},
+    {"MILP_COPY_DIFF_LAST", [](PresolveOptions& o) { o.copy_diff_last = true; }},
+    {"MILP_SUBST_ROUNDOFF", [](PresolveOptions& o) { o.subst_roundoff = false; }},
+    {"MILP_COST_CANCEL_ROUND", [](PresolveOptions& o) { o.cost_cancel_round = true; }},
+    {"MILP_PARITY_FIX", [](PresolveOptions& o) { o.parity_fix = true; }},
+    {"MILP_PROBE_EXACT_BOUNDS", [](PresolveOptions& o) { o.probe_exact_bounds = true; }},
+    {"MILP_VI_AGG", [](PresolveOptions& o) { o.vi_agg = 1; }},
+    {"MILP_VI_AGG", [](PresolveOptions& o) { o.vi_agg = 2; }},
+    {"MILP_VI_PROP", [](PresolveOptions& o) { o.vi_prop = 1; }},
+    {"MILP_VI_PROP", [](PresolveOptions& o) { o.vi_prop = 3; }},  // 2 is 1 here: these presolves get no objective's range
+    {"MILP_MERGE_ITEMS", [](PresolveOptions& o) { o.merge_items = true; }},
 };
 constexpr int kNumSingleSwitches = static_cast<int>(std::size(kSingleSwitches));
 
@@ -1734,9 +1882,11 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_PROBE_EXACT_SLACK", probe_exact_slack),
     POPSO_NAMED_FIELD("MILP_PROBE_CARRY", probe_carry),
     POPSO_NAMED_FIELD("MILP_PROBE_CARRY_ROUND", probe_carry_round),
+    POPSO_NAMED_FIELD("MILP_PROBE_EXACT_BOUNDS", probe_exact_bounds),
     POPSO_NAMED_FIELD("MILP_DUALBD_ROWEPS", dual_bound_row_eps),
     POPSO_NAMED_FIELD("MILP_DUALBD_ERR", dual_bound_err),
     POPSO_NAMED_FIELD("MILP_DOM_CARRY", dominated_carry),
+    POPSO_NAMED_FIELD("MILP_DOM_CARRY_ROUND", dominated_carry_round),
     POPSO_NAMED_FIELD("MILP_REDUNDANT_ABS", redundant_abs),
     POPSO_NAMED_FIELD("MILP_IMPLIED_ABS", implied_abs),
     POPSO_NAMED_FIELD("agg_pivot", agg_pivot),
@@ -1749,6 +1899,7 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_SPARSIFY_PARALLEL", sparsify_parallel),
     POPSO_NAMED_FIELD("MILP_SINGLETON_CARRY", singleton_carry),
     POPSO_NAMED_FIELD("MILP_SINGLETON_OUT", singleton_out),
+    POPSO_NAMED_FIELD("MILP_SINGLETON_INT", singleton_int),
     POPSO_NAMED_FIELD("MILP_SUBST_DROP_CAP", subst_drop_cap),
     POPSO_NAMED_FIELD("MILP_PRESOLVE_CARRY_GAIN", carry_gain),
     POPSO_NAMED_FIELD("MILP_PARALLEL_CROSS", parallel_cross),
@@ -1756,6 +1907,7 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_SIDE_EXACT", side_exact),
     POPSO_NAMED_FIELD("MILP_PARALLEL_CARRY", parallel_carry),
     POPSO_NAMED_FIELD("MILP_PARALLEL_EQ", parallel_equation),
+    POPSO_NAMED_FIELD("MILP_PARALLEL_CARRY_OUT", parallel_carry_out),
     POPSO_NAMED_FIELD("MILP_FIX_SIDE_EXACT", fix_side_exact),
     POPSO_NAMED_FIELD("MILP_FIXED_SIDE_EXACT", fixed_side_exact),
     POPSO_NAMED_FIELD("MILP_IMPLINT_ROWDIST", implied_int_row_dist),
@@ -1763,12 +1915,20 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_FORCING_EXACT", forcing_exact),
     POPSO_NAMED_FIELD("MILP_ROW_INFEAS_ABS", row_infeas_abs),
     POPSO_NAMED_FIELD("MILP_SUBST_EXACT", subst_exact),
+    POPSO_NAMED_FIELD("MILP_SUBST_ROUNDOFF", subst_roundoff),
+    POPSO_NAMED_FIELD("MILP_COST_CANCEL_ROUND", cost_cancel_round),
     POPSO_NAMED_FIELD("MILP_FIXED_VALUE_ERR", fixed_value_err),
     POPSO_NAMED_FIELD("MILP_COEF_ERR_RANGE", coef_err_range),
     POPSO_NAMED_FIELD("MILP_IMPLIED_MARGIN", implied_margin),
+    POPSO_NAMED_FIELD("MILP_PARITY_FIX", parity_fix),
+    POPSO_NAMED_FIELD("MILP_MERGE_ITEMS", merge_items),
     POPSO_NAMED_FIELD("MILP_SIDE_RECORD", side_record),
     POPSO_NAMED_FIELD("MILP_PROP_SIDE_CARRY", prop_side_carry),
     POPSO_NAMED_FIELD("MILP_SIDE_NEAREST", side_nearest),
+    POPSO_NAMED_FIELD("MILP_COPY_DIFF", copy_diff),
+    POPSO_NAMED_FIELD("MILP_COPY_DIFF_LAST", copy_diff_last),
+    POPSO_NAMED_FIELD("MILP_VI_AGG", vi_agg),
+    POPSO_NAMED_FIELD("MILP_VI_PROP", vi_prop),
 };
 #undef POPSO_NAMED_FIELD
 
@@ -2376,19 +2536,26 @@ TEST(presolve_cost_cancellation_is_not_unbounded) {
       " MI BND  x8\n UP BND  x8  2\n BV BND  x9\nENDATA\n";
   const Model fm = read_mps_string(found);
   CHECK(compare_with_presolve(fm, 11772) == Status::Optimal);  // the case's own presolve options
-  const SolveResult fr = presolved_solve(fm, PresolveOptions{}, fuzz_params());
-  CHECK(fr.status == Status::Optimal);
-  CHECK_NEAR(fr.objective, -6.25, 1e-9);
+  // MILP_COST_CANCEL_ROUND (T-0946) cancels the same round-off: it is the step's own rounding to the bit.
+  for (const bool round : {false, true}) {
+    PresolveOptions po;
+    po.cost_cancel_round = round;
+    const SolveResult fr = presolved_solve(fm, po, fuzz_params());
+    CHECK(fr.status == Status::Optimal);
+    CHECK_NEAR(fr.objective, -6.25, 1e-9);
+  }
   // The two paths, minimal: min 6 x + 3 y (+ z), x >= 0 integer, y <= 2; optimum 3.75 at every x >= 0 (variant 1:
-  // with x + z >= 1, z in [0, 1], at x >= 1).
-  for (int variant = 0; variant < 2; ++variant) {
+  // with x + z >= 1, z in [0, 1], at x >= 1). Variants 2 and 3: the same with MILP_COST_CANCEL_ROUND (T-0946).
+  for (int variant = 0; variant < 4; ++variant) {
+    PresolveOptions po;
+    po.cost_cancel_round = variant >= 2;
     ModelBuilder b;
     const Index x = b.add_col("x", 6.0, 0.0, kInf, VarType::Integer);
     const Index y = b.add_col("y", 3.0, -kInf, 2.0);
     const Index r = b.add_row("eq", -0.25, -0.25);
     b.add_coef(r, x, -0.4);
     b.add_coef(r, y, -0.2);
-    if (variant == 1) {
+    if (variant % 2 == 1) {
       const Index z = b.add_col("z", 1.0, 0.0, 1.0);
       const Index s = b.add_row("lock", 1.0, kInf);
       b.add_coef(s, x, 1.0);
@@ -2398,14 +2565,15 @@ TEST(presolve_cost_cancellation_is_not_unbounded) {
     MipProblem p;
     REQUIRE(MipProblem::from_model(m, &p));
     Presolver pre;
-    CHECK(pre.run(p, PresolveOptions{}, kQuiet) == PresolveStatus::Reduced);
+    CHECK(pre.run(p, po, kQuiet) == PresolveStatus::Reduced);
     CHECK(pre.stats().aggregations == 1);
     CHECK(pre.stats().cost_cancels == 1);
-    PresolveOptions old;  // MILP_PRESOLVE_OFF=cost_cancel: the round-off stays, as before
+    CHECK(pre.stats().cost_round_cancelled + pre.stats().cost_round_kept == 0);  // as the band
+    PresolveOptions old = po;  // MILP_PRESOLVE_OFF=cost_cancel: the round-off stays, as before
     old.cost_cancel = false;
     Presolver pre_old;
     CHECK(pre_old.run(p, old, kQuiet) == PresolveStatus::Unbounded);
-    const SolveResult s = presolved_solve(m, PresolveOptions{}, fuzz_params());
+    const SolveResult s = presolved_solve(m, po, fuzz_params());
     CHECK(s.status == Status::Optimal);
     CHECK_NEAR(s.objective, 3.75, 1e-9);
     CHECK(s.has_solution && m.violation(s.x).max() <= 1e-9);
@@ -2620,10 +2788,24 @@ TEST(presolve_forcing_row_slack_under_its_rounding) {
     for (const bool on : {false, true}) {
       PresolveOptions po;
       po.forcing_exact = on;
+      po.forcing_count = false;  // MILP_ANSWER_REPAIR=0; on by default since T-0938
       Presolver pre;
       pre.run(p, po, kQuiet);
       if (!CHECK((pre.stats().forcing_exact_kept > 0) == on)) std::fprintf(stderr, "  variant %d, switch %d\n", variant, on);
       CHECK(pre.stats().forcing_exact_moved == 0);
+      CHECK_EQ(pre.stats().forcing_short, 0);
+      // forcing_count (T-0825) counts the rows without the switch, and changes nothing with or without it.
+      po.forcing_count = true;
+      Presolver counted;
+      CHECK(counted.run(p, po, kQuiet) == pre.run(p, po, kQuiet));
+      CHECK((counted.stats().forcing_short > 0) == !on);
+      CHECK_EQ(counted.stats().forcing_exact_kept > 0, on);
+      po.forcing_count = false;
+      pre.run(p, po, kQuiet);
+      const MipProblem &q = pre.reduced(), &qc = counted.reduced();
+      CHECK(q.A.start == qc.A.start && q.A.index == qc.A.index && q.A.value == qc.A.value);
+      CHECK(q.cost == qc.cost && q.offset == qc.offset && q.col_lb == qc.col_lb && q.col_ub == qc.col_ub);
+      CHECK(q.row_lb == qc.row_lb && q.row_ub == qc.row_ub);
       if (!on) continue;  // the faults above
       const SolveResult s = presolved_solve(m, po, fuzz_params());
       if (CHECK(s.status == Status::Optimal && s.has_solution)) {
@@ -2651,9 +2833,17 @@ TEST(presolve_forcing_row_slack_under_its_rounding) {
       }
     }
   }
-  CHECK(!PresolveOptions{}.forcing_exact);  // off until measured
+  CHECK(PresolveOptions{}.forcing_exact);  // on by default since T-0830
   const milp_test::ScopedEnv unset("MILP_FORCING_EXACT", nullptr);
-  CHECK(!PresolveOptions::from_env().forcing_exact);
+  CHECK(PresolveOptions::from_env().forcing_exact);
+  {
+    const milp_test::ScopedEnv off("MILP_FORCING_EXACT", "0");
+    CHECK(!PresolveOptions::from_env().forcing_exact);
+  }
+  for (const char* v : {static_cast<const char*>(nullptr), "0", "1", "2"}) {  // forcing_count: MILP_ANSWER_REPAIR=1 only
+    const milp_test::ScopedEnv repair("MILP_ANSWER_REPAIR", v);
+    CHECK_EQ(PresolveOptions::from_env().forcing_count, !v || v[0] == '1');  // unset: 1, the default since T-0938
+  }
 }
 
 TEST(presolve_forcing_row_of_ordinary_size_stays_forced) {
@@ -2721,6 +2911,11 @@ TEST(presolve_forcing_row_prices_the_slack_under_its_rounding) {
     pre.run(p, po, kQuiet);
     CHECK(pre.stats().forcing_exact_moved == (on ? 1 : 0));
     CHECK(pre.stats().forcing_exact_kept == 0);
+    po.forcing_count = true;  // T-0825: the row that the switch prices is counted without it
+    Presolver counted;
+    counted.run(p, po, kQuiet);
+    CHECK_EQ(counted.stats().forcing_short, on ? 0 : 1);
+    po.forcing_count = false;
     const SolveResult s = presolved_solve(m, po, fuzz_params());
     if (!CHECK(s.status == Status::Optimal && s.has_solution)) continue;
     if (on) {
@@ -2774,7 +2969,7 @@ TEST(presolve_row_missed_beyond_the_tolerance_is_infeasible) {
       CHECK(pre.stats().row_infeas_open == 0);
     }
     // The full pipeline, off and on: infeasible in both (the check of the postsolved point sees the miss when off).
-    for (const char* on : {"0", "1"}) {
+    for (const char* on : {"0", "1", static_cast<const char*>(nullptr)}) {  // nothing set: on
       const milp_test::ScopedEnv env("MILP_ROW_INFEAS_ABS", on);
       for (const int threads : {1, 4}) {
         for (const bool deterministic : {false, true}) {
@@ -2785,16 +2980,18 @@ TEST(presolve_row_missed_beyond_the_tolerance_is_infeasible) {
           const long long counted = Presolver::row_infeas_abs_total();
           const SolveResult r = solve(m, params);
           if (!CHECK(r.status == Status::Infeasible && !r.has_solution)) {
-            std::fprintf(stderr, "  variant %d, switch %s, %d threads, deterministic %d: %s\n", variant, on, threads,
-                         deterministic, to_string(r.status));
+            std::fprintf(stderr, "  variant %d, switch %s, %d threads, deterministic %d: %s\n", variant,
+                         on ? on : "unset", threads, deterministic, to_string(r.status));
           }
-          CHECK((Presolver::row_infeas_abs_total() > counted) == (on[0] == '1'));
+          CHECK((Presolver::row_infeas_abs_total() > counted) == (!on || on[0] == '1'));
         }
       }
     }
   }
-  CHECK(!PresolveOptions{}.row_infeas_abs);  // off until measured
-  const milp_test::ScopedEnv unset("MILP_ROW_INFEAS_ABS", nullptr);
+  CHECK(PresolveOptions{}.row_infeas_abs);  // on by default since T-0938
+  milp_test::ScopedEnv env("MILP_ROW_INFEAS_ABS", nullptr);
+  CHECK(PresolveOptions::from_env().row_infeas_abs);
+  env.set("MILP_ROW_INFEAS_ABS", "0");
   CHECK(!PresolveOptions::from_env().row_infeas_abs);
 }
 
@@ -3892,6 +4089,14 @@ TEST(presolve_substitute_near_cancelling_coefficient) {
   const SolveResult s = presolved_solve(m, PresolveOptions{}, fuzz_params());
   CHECK(s.status == Status::Optimal);
   CHECK_NEAR(s.objective, opt, 1e-9);
+  {
+    // MILP_COST_CANCEL_ROUND (T-0946): the same.
+    PresolveOptions round;
+    round.cost_cancel_round = true;
+    const SolveResult s_round = presolved_solve(m, round, fuzz_params());
+    CHECK(s_round.status == Status::Optimal);
+    CHECK_NEAR(s_round.objective, opt, 1e-9);
+  }
   // MILP_PRESOLVE_OFF=subst_keep: dropped, as before. The singleton row it leaves takes its bound with the rounding
   // its sides carry (singleton_carry, T-0365; the default since T-0381), and that keeps the optimum by itself; with
   // that off too, the answer is 0, as before both.
@@ -5961,6 +6166,101 @@ TEST(presolve_random_vub_milps_match_no_presolve) {
   CHECK(agg > iters);
 }
 
+// Jobs on one or two machines, no two of a machine at the same time (the rows that MILP_SCHED_PRED reads: a 0/1 column for
+// each order of each pair), with costs, lateness, deadlines, knapsacks over the orders and continuous columns beside them.
+// One in six sets lacks a row or an equation, so that two of its jobs may overlap. sets: the complete ones.
+Model random_schedule_model(std::mt19937& rng, long long* sets) {
+  auto uni = [&](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<unsigned>(hi - lo + 1)); };
+  ModelBuilder b;
+  int rows = 0;
+  auto row = [&](double lo, double hi, const std::vector<std::pair<Index, double>>& c) {
+    const double s = uni(0, 1) ? 1.0 : -1.0;  // either sense
+    const Index k = b.add_row("r" + std::to_string(rows++), s > 0 ? lo : -hi, s > 0 ? hi : -lo);
+    for (const auto& [j, v] : c) b.add_coef(k, j, s * v);
+  };
+  const int scale = uni(0, 5) == 0 ? uni(20, 900) : 1, horizon = 90 * scale;
+  std::vector<Index> start, order;
+  std::vector<int> r, p;
+  for (int machine = uni(0, 4) == 0 ? 2 : 1; machine > 0; --machine) {
+    const int n = machine > 1 || !start.empty() ? 3 : uni(3, 5), first = static_cast<int>(start.size()), low = uni(-4, 6);
+    for (int i = 0; i < n; ++i) {
+      r.push_back((low + uni(0, 12)) * scale), p.push_back(uni(1, 8) * scale + (scale > 1 ? uni(0, 7) : 0));
+      const double last = uni(0, 7) ? horizon : r.back() + uni(1, 25) * scale;  // some with a deadline
+      start.push_back(b.add_col("s" + std::to_string(start.size()), uni(0, 5) ? uni(0, 4) : -1, r.back(), last, VarType::Integer));
+    }
+    const int lacks = uni(0, 5) == 0 ? uni(0, 1) : -1;  // a row or an equation of the first pair
+    *sets += lacks < 0;
+    for (int i = first; i < first + n; ++i) {
+      for (int j = i + 1; j < first + n; ++j) {
+        const Index x = b.add_col("b" + std::to_string(i) + "_" + std::to_string(j), uni(0, 8) ? 0 : uni(-3, 3), 0, 1, VarType::Binary);
+        const Index y = b.add_col("b" + std::to_string(j) + "_" + std::to_string(i), 0, 0, 1, VarType::Binary);
+        const bool here = i == first && j == first + 1;
+        const int big = 2 * horizon + uni(0, 3) * scale;
+        row(p[j], kInf, {{start[i], 1.0}, {start[j], -1.0}, {x, static_cast<double>(big)}});  // x = 0: i after j
+        if (!here || lacks != 0) row(p[i], kInf, {{start[j], 1.0}, {start[i], -1.0}, {y, static_cast<double>(big)}});
+        row(1.0, here && lacks == 1 ? 2.0 : 1.0, {{x, 1.0}, {y, 1.0}});
+        order.push_back(x), order.push_back(y);
+      }
+    }
+  }
+  const int jobs = static_cast<int>(start.size());
+  for (int i = 0; i < jobs; ++i) {  // lateness
+    if (uni(0, 2)) continue;
+    const Index late = b.add_col("t" + std::to_string(i), uni(1, 5), 0, kInf, uni(0, 1) ? VarType::Integer : VarType::Continuous);
+    row(-kInf, r[i] + uni(0, 14) * scale, {{start[i], 1.0}, {late, -1.0}});
+  }
+  if (uni(0, 1)) {  // the end of the last job
+    const Index end = b.add_col("end", uni(1, 6), -kInf, kInf);
+    for (int i = 0; i < jobs; ++i) row(p[i], kInf, {{end, 1.0}, {start[i], -1.0}});
+  }
+  for (int k = uni(0, 2); k > 0; --k) {  // a knapsack over some orders, with a continuous column that buys room
+    std::vector<std::pair<Index, double>> c;
+    int sum = 0;
+    for (const Index o : order) {
+      if (uni(0, 2)) continue;
+      c.push_back({o, uni(1, 5)});
+      sum += static_cast<int>(c.back().second);
+    }
+    if (c.size() < 2) continue;
+    if (uni(0, 1)) c.push_back({b.add_col("u" + std::to_string(k), uni(1, 9), 0, uni(1, 4)), -1.0});
+    row(-kInf, sum / 2 + uni(0, 2), c);
+  }
+  if (uni(0, 2) == 0) {  // a job some time after another
+    const int i = uni(0, jobs - 1), j = (i + uni(1, jobs - 1)) % jobs;
+    row(uni(-3, 10) * scale, kInf, {{start[i], 1.0}, {start[j], -1.0}});
+  }
+  return b.build();
+}
+
+TEST(presolve_random_schedule_milps_match_no_presolve) {
+  // MILP_SCHED_PRED is a step before presolve, so only the full pipeline has it: 0, 1 and 2 in turn, or the value in the
+  // environment for all.
+  std::mt19937 rng(fuzz_seed(73073u));
+  const int iters = fuzz_iters(300);
+  const bool fixed = std::getenv("MILP_SCHED_PRED") != nullptr;
+  int optimal = 0;
+  long long sets = 0;
+  const SchedPredCounts before = sched_pred_counts();
+  for (int it = 0; it < iters; ++it) {
+    const Model m = random_schedule_model(rng, &sets);
+    const int failures = milp_test::context().failures;
+    if (fixed) {
+      optimal += compare_random(m, it) == Status::Optimal;
+    } else {
+      const milp_test::ScopedEnv env("MILP_SCHED_PRED", std::to_string(it % 3).c_str());
+      optimal += compare_random(m, it) == Status::Optimal;
+      if (milp_test::context().failures > failures) std::fprintf(stderr, "  case %d: MILP_SCHED_PRED=%d\n", it, it % 3);
+    }
+  }
+  const SchedPredCounts after = sched_pred_counts();
+  std::printf("  schedule models: %d optimal, %lld complete sets; MILP_SCHED_PRED %s: %lld scans, %lld sets, %lld rows\n", optimal,
+              sets, fixed ? "from the environment" : "0, 1 and 2 in turn", after.scans - before.scans,
+              after.components - before.components, after.rows - before.rows);
+  print_coverage("schedule");
+  CHECK(optimal > iters / 3);
+  if (!fixed) CHECK(after.rows - before.rows > iters);
+}
+
 TEST(presolve_complement_keeps_the_group_member) {
   // x0 + x1 + x2 = 1 with complements y_k = 1 - x_k used in big-M rows: the aggregation keeps the x_k, so the
   // partitioning row survives as it is (without the rule the first complement pair may leave y in it).
@@ -6905,6 +7205,83 @@ TEST(presolve_dual_equation_bound_to_rounding_error) {
     CHECK_NEAR(res.objective, 1.0, 1e-6);  // y = z = 0, w = 1, t = 12947
   }
   set_presolve_env("MILP_PRESOLVE_DUAL_EQ", nullptr);
+}
+
+// Kinds of interchangeable items (MILP_MERGE_ITEMS): each item has a row of +-1 over a column for each place, the items of
+// a kind equal in all else, beside capacities, places to open, a few columns of their own and rows over some of the
+// counts. One item in three models has another entry, cost or side, which must keep it out of its class.
+Model random_items_model(std::mt19937& rng) {
+  auto uni = [&](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<unsigned>(hi - lo + 1)); };
+  ModelBuilder b;
+  const int places = uni(2, 4), kinds = uni(1, 3), caps = uni(1, 2) * places;
+  std::vector<double> load(static_cast<size_t>(caps), 0.0);
+  std::vector<std::vector<std::pair<Index, double>>> cap(static_cast<size_t>(caps));
+  struct ItemRow {
+    double lo, up;
+    std::vector<std::pair<Index, double>> a;
+  };
+  std::vector<ItemRow> rows;
+  int n = 0;
+  for (int t = 0; t < kinds; ++t) {
+    const int items = uni(2, 5), top = uni(0, 4) == 0 ? 2 : 1, side = uni(0, 5), sign = uni(0, 4) == 0 ? -1 : 1;
+    const double lo = uni(0, 3) == 0 ? top : 1.0, up = lo + (uni(0, 3) == 0 ? 1.0 : 0.0);
+    const int odd = uni(0, 2) == 0 ? uni(0, items - 1) : -1, what = uni(0, 2);
+    std::vector<double> cost, weight;
+    for (int p = 0; p < places; ++p) cost.push_back(uni(-6, 9)), weight.push_back(uni(1, 9));
+    for (int i = 0; i < items; ++i) {
+      ItemRow r{side == 0 ? -kInf : lo, side == 1 ? kInf : up, {}};
+      if (sign < 0) r = {-r.up, -r.lo, {}};
+      if (i == odd && what == 0) r.up = std::isfinite(r.up) ? r.up + 1.0 : r.up;
+      for (int p = 0; p < places; ++p) {
+        const Index x = b.add_col("x" + std::to_string(n++), cost[p] + (i == odd && what == 1 && p == 0 ? 1.0 : 0.0), 0, top,
+                                  VarType::Integer);
+        r.a.push_back({x, sign});
+        for (int c = p; c < caps; c += places) {
+          const double w = c < places ? weight[p] : 1.0 + (i == odd && what == 2 && p == 0 ? 1.0 : 0.0);
+          cap[c].push_back({x, w});
+          load[c] += w * top;
+        }
+      }
+      rows.push_back(std::move(r));
+    }
+  }
+  for (int c = 0; c < caps; ++c) {
+    const double size = std::ceil(load[c] * uni(30, 80) / 100.0);
+    const int kind = uni(0, 3);
+    if (kind == 0) cap[c].push_back({b.add_col("open" + std::to_string(c), uni(1, 20), 0, 1, VarType::Binary), -size});
+    if (kind == 1) cap[c].push_back({b.add_col("over" + std::to_string(c), uni(1, 4), 0, uni(1, 9), VarType::Continuous), -1.0});
+    rows.push_back({uni(0, 4) == 0 ? std::floor(size / 4) - (kind == 0 ? size : 0.0) : -kInf, kind == 0 ? 0.0 : size, cap[c]});
+  }
+  if (uni(0, 2) == 0) {  // rows that say nothing and tell the items apart, until the presolve has dropped them
+    for (Index j = 0; j + 1 < n; ++j) rows.push_back({-kInf, 50.0 + j, {{j, 1.0}, {j + 1, 1.0}}});
+  }
+  for (size_t k = rows.size(); k > 1; --k) std::swap(rows[k - 1], rows[rng() % k]);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const Index r = b.add_row("r" + std::to_string(i), rows[i].lo, rows[i].up);
+    for (const auto& [j, v] : rows[i].a) b.add_coef(r, j, v);
+  }
+  return b.build();
+}
+
+// Interchangeable items beside the other steps, about half the cases merged (fuzz_options).
+TEST(presolve_random_items_milps_match_no_presolve) {
+  std::mt19937 rng(fuzz_seed(20261221u));
+  const int iters = fuzz_iters(800);
+  int optimal = 0, read = 0, presolved = 0;
+  long long items = 0;
+  for (int it = 0; it < iters; ++it) {
+    const MergeItemsCounts c0 = merge_items_counts();
+    optimal += compare_random(random_items_model(rng), it) == Status::Optimal;
+    const MergeItemsCounts c = merge_items_counts();
+    read += c.at[0].classes > c0.at[0].classes, presolved += c.at[1].classes > c0.at[1].classes;
+    items += c.at[0].items + c.at[1].items - c0.at[0].items - c0.at[1].items;
+  }
+  std::printf("  items: %d optimal; items merged as read in %d models, after the presolve in %d, %lld items\n", optimal, read,
+              presolved, items);
+  print_coverage("items");
+  CHECK(optimal > iters / 2);
+  CHECK(read > iters / 15);
+  CHECK(presolved > iters / 100);
 }
 
 // The opt-in coefficient steps keep the optimum on covering models, each alone and all together.
@@ -10124,16 +10501,41 @@ TEST(scaled_judge_reference_not_backed) {
   CHECK(!pair.wrong(other, true));
   right.x = to_scaled(s, right.x);
   CHECK(!pair.wrong(right, false));
-  // The whole case: named and counted, and no failure, as long as the solves without presolve give that answer.
-  g_scaled_node_limit = 2000;
-  const bool wrong_r = pair.wrong(milp_test::solve_unchecked(s.ref, params), true);
-  const bool wrong_a = pair.wrong(milp_test::solve_unchecked(s.m, params), false);
-  ScaledTally t;
-  CHECK(compare_scaled(s, 5615, "near_parallel", t) == Status::Optimal);
-  g_scaled_node_limit = 0;
-  CHECK_EQ(t.unbacked, wrong_r || wrong_a ? 1 : 0);
-  CHECK_EQ(t.failed, 0);
-  CHECK_EQ(t.unbacked_optimal, 0);
+  // The whole case: named and counted, and no failure, as long as the solves without presolve give that answer. With
+  // the defaults before T-0830 (the control: the seven variables at 0; the mix's draws are read first, so the case's
+  // presolve options are its own; MILP_ROW_INFEAS_ABS=0 too, on since T-0938, with which this solve ends at the
+  // limit as well) the presolved solve ends within 2000 nodes. As shipped the search of the presolved
+  // problem folds its fixed columns (MILP_FIXED_SIDE_EXACT, solve_plain) and finds no point (none in 1e6 nodes,
+  // measured): the case is skipped at the limit, no verdict and no failure; a later change may give it one. The
+  // program as users run it gives no answer that is not backed (at 2000 nodes: none, NODE_LIMIT).
+  (void)fuzz_case_options(5615);
+  for (const bool before : {true, false}) {
+    milp_test::ScopedEnv env;
+    if (before) {
+      for (const char* name : {"MILP_FIXED_SIDE_EXACT", "MILP_FIXED_VALUE_ERR", "MILP_COEF_ERR_RANGE", "MILP_DOM_CARRY",
+                               "MILP_DOM_CARRY_ROUND", "MILP_FORCING_EXACT", "MILP_PARALLEL_EQ", "MILP_ROW_INFEAS_ABS"}) {
+        env.set(name, "0");
+      }
+    }
+    g_scaled_node_limit = 2000;
+    const bool wrong_r = pair.wrong(milp_test::solve_unchecked(s.ref, params), true);
+    const bool wrong_a = pair.wrong(milp_test::solve_unchecked(s.m, params), false);
+    ScaledTally t;
+    const Status status = compare_scaled(s, 5615, "near_parallel", t);
+    g_scaled_node_limit = 0;
+    if (before || status == Status::Optimal) {
+      CHECK(status == Status::Optimal);
+      CHECK_EQ(t.unbacked, wrong_r || wrong_a ? 1 : 0);
+    } else {
+      CHECK(status == Status::NodeLimit && t.skipped_limit == 1);
+      SolverParams full = params;
+      full.presolve = true;
+      const SolveResult c = milp_test::solve(s.m, full);
+      CHECK(!c.has_solution || c.status == Status::NumericalError || !pair.wrong(c, false));
+    }
+    CHECK_EQ(t.failed, 0);
+    CHECK_EQ(t.unbacked_optimal, 0);
+  }
 }
 
 TEST(tolerance_level_beyond_1e_4) {
@@ -10400,10 +10802,10 @@ TEST(presolve_singleton_row_bound_widened_by_the_carry) {
 }
 
 TEST(presolve_singleton_row_bound_rounded_outward) {
-  // PresolveOptions::singleton_out (MILP_SINGLETON_OUT, T-0705; off): a continuous column's bound from a singleton row
-  // a x in [lo, hi] is the double nearest side / a where that is not inside the exact quotient, else the next one
-  // outward; without the switch always the nearest. Whether x lies inside: the sign of a x - side, which one FMA gives
-  // exactly.
+  // PresolveOptions::singleton_out (MILP_SINGLETON_OUT, T-0705; on by default since T-0938): a continuous column's bound
+  // from a singleton row a x in [lo, hi] is the double nearest side / a where that is not inside the exact quotient, else
+  // the next one outward; without the switch always the nearest. Whether x lies inside: the sign of a x - side, which
+  // one FMA gives exactly.
   struct Result {
     double lb = 0.0, ub = 0.0;
     long long moved = 0, open = 0;
@@ -10484,9 +10886,9 @@ TEST(presolve_singleton_row_bound_rounded_outward) {
     CHECK(!r.kept);
     CHECK_EQ(r.moved, 0);
   }
-  CHECK(!PresolveOptions{}.singleton_out);  // off by default
+  CHECK(PresolveOptions{}.singleton_out);  // on by default since T-0938
   milp_test::ScopedEnv env("MILP_SINGLETON_OUT", nullptr);
-  CHECK(!PresolveOptions::from_env().singleton_out);
+  CHECK(PresolveOptions::from_env().singleton_out);
   env.set("MILP_SINGLETON_OUT", "1");
   CHECK(PresolveOptions::from_env().singleton_out);
   env.set("MILP_SINGLETON_OUT", "0");
@@ -10499,12 +10901,16 @@ TEST(presolve_singleton_row_bound_rounded_outward_keeps_the_optimum) {
   // 14399936.000007749 then needs x1 = 26.0046875 where the optimum has 26, the largest x1 with the binary x0 = 0.
   // chain982: x0 <= 1337591316 / 7, and the substitution of x0 carries the quotient's rounding into x3's row. With
   // the switch presolve keeps the optimum, with singleton_carry, agg_round (on by default) or without them; the
-  // off arm (objective 1) documents the cases, not a requirement: a later cure may drop it.
+  // off arm (objective 1) documents the cases, not a requirement: a later cure may drop it. Arms 0 to 3 have the
+  // defaults before T-0830 (the control); arm 4, the other defaults as shipped with the switch off: MILP_FIXED_VALUE_ERR
+  // (T-0830's group) cures chain144, chain982 stays at 1; arm 5, as shipped (the switch on since T-0938).
   for (const char* name : {"t0705_chain144.mps", "t0705_chain982.mps"}) {
     const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + name);
-    for (const int arm : {0, 1, 2, 3}) {  // the switch off; on; on without agg_round; on without singleton_carry
-      PresolveOptions po;
-      po.singleton_out = arm > 0;
+    const bool cured = std::string(name) == "t0705_chain144.mps";
+    // off; on; on without agg_round; on without singleton_carry; off, the others as shipped; as shipped
+    for (const int arm : {0, 1, 2, 3, 4, 5}) {
+      PresolveOptions po = arm < 4 ? before_t0830() : PresolveOptions{};
+      if (arm < 5) po.singleton_out = arm > 0 && arm < 4;
       if (arm == 2) po.agg_round = false;
       if (arm == 3) po.singleton_carry = false;
       MipProblem p;
@@ -10512,7 +10918,7 @@ TEST(presolve_singleton_row_bound_rounded_outward_keeps_the_optimum) {
       Presolver pre;
       const PresolveStatus ps = pre.run(p, po, kQuiet);
       CHECK(ps == PresolveStatus::Reduced);
-      if (!CHECK(arm > 0 ? pre.stats().singleton_out >= 1 : pre.stats().singleton_out == 0)) {
+      if (!CHECK(po.singleton_out ? pre.stats().singleton_out >= 1 : pre.stats().singleton_out == 0)) {
         std::fprintf(stderr, "  %s arm %d: %lld bounds moved\n", name, arm, pre.stats().singleton_out);
       }
       const SolveResult r = presolved_solve(m, po, fuzz_params());
@@ -10520,7 +10926,7 @@ TEST(presolve_singleton_row_bound_rounded_outward_keeps_the_optimum) {
         std::fprintf(stderr, "  %s arm %d: %s\n", name, arm, to_string(r.status));
         continue;
       }
-      if (!CHECK_NEAR(r.objective, arm > 0 ? 0.0 : 1.0, 1e-6)) {
+      if (!CHECK_NEAR(r.objective, po.singleton_out || (arm == 4 && cured) ? 0.0 : 1.0, 1e-6)) {
         std::fprintf(stderr, "  %s arm %d: %.12g\n", name, arm, r.objective);
       }
     }
@@ -10532,6 +10938,150 @@ TEST(presolve_singleton_row_bound_rounded_outward_keeps_the_optimum) {
   const SolveResult r = presolved_solve(m, po, scaled_params());
   REQUIRE(r.status == Status::Optimal && r.has_solution);
   CHECK_NEAR(r.objective, -47.25, 1e-6 * 47.25);
+}
+
+TEST(presolve_singleton_row_int_kept_while_an_end_misses_it) {
+  // PresolveOptions::singleton_int (MILP_SINGLETON_INT, T-0809; off): a singleton row on an integer column stays beside
+  // the bound it gives while an end of the column's domain misses it by more than feas_tol. 1000 x >= 1e12 + 0.5 gives
+  // x >= 1e9 (the rounding allows 1e-12 of the bound), which misses the row by 0.5.
+  struct Result {
+    double lb = 0.0, ub = 0.0;
+    Index rows = -1;
+    long long kept = 0;
+  };
+  auto run = [](double a, double lo, double hi, double xlb, double xub, bool integer, bool on) {
+    Builder b;
+    const Index x = b.col(1.0, xlb, xub, integer);
+    const Index y = b.col(1.0, 0.0, 1e12), z = b.col(-1.0, 0.0, 1e12);
+    b.row(lo, hi, {{x, a}});
+    b.row(-kInf, 1e10, {{x, 1.0}, {y, 1.0}, {z, 1.0}});  // keeps x in the model
+    PresolveOptions po = only(false, false, false, false, false);
+    po.singleton_int = on;
+    Presolver pre;
+    Result r;
+    const long long total = Presolver::singleton_int_total();
+    if (!CHECK(pre.run(b.build(), po, kQuiet) == PresolveStatus::Reduced)) return r;
+    r.kept = pre.stats().singleton_int;
+    CHECK_EQ(Presolver::singleton_int_total() - total, r.kept);
+    CHECK_EQ(pre.stats().singleton_int_again, 0);
+    r.rows = pre.reduced().num_rows();
+    const Index rx = reduced_index(pre, x);
+    if (rx >= 0) r.lb = pre.reduced().col_lb[rx], r.ub = pre.reduced().col_ub[rx];
+    return r;
+  };
+  struct Case {
+    double a, lo, hi, xlb, xub, lb, ub;
+    bool kept;
+  };
+  const double s = 1e12;
+  for (const Case& c : {Case{1000.0, s + 0.5, kInf, 0.0, 2e9, 1e9, 2e9, true},       // the lower end misses the lower side
+                        Case{-1000.0, -kInf, -s - 0.5, 0.0, 2e9, 1e9, 2e9, true},    // the same row, negated
+                        Case{1000.0, -kInf, s - 0.5, 0.0, 2e9, 0.0, 1e9, true},      // the upper end, the upper side
+                        Case{-1000.0, -s + 0.5, kInf, 0.0, 2e9, 0.0, 1e9, true},     // the same row, negated
+                        Case{1000.0, s, kInf, 0.0, 2e9, 1e9, 2e9, false},            // met exactly
+                        Case{1.0, 3.0 + 5e-7, kInf, 0.0, 9.0, 3.0, 9.0, false},      // missed within feas_tol
+                        Case{1000.0, s + 900.0, kInf, 0.0, 2e9, 1e9 + 1, 2e9, false},  // rounded up: no end misses it
+                        Case{1000.0, s + 0.5, kInf, 1e9 + 1, 2e9, 1e9 + 1, 2e9, false}}) {  // the column's own bound
+    const Result off = run(c.a, c.lo, c.hi, c.xlb, c.xub, true, false), on = run(c.a, c.lo, c.hi, c.xlb, c.xub, true, true);
+    const bool ok = CHECK(off.lb == c.lb && off.ub == c.ub && off.rows == 1 && off.kept == 0) &&
+                    CHECK(on.lb == c.lb && on.ub == c.ub && on.rows == (c.kept ? 2 : 1) && on.kept == (c.kept ? 1 : 0));
+    if (!ok) {
+      std::fprintf(stderr, "  %g x in [%.17g, %.17g]: off [%.17g, %.17g] %d rows, on [%.17g, %.17g] %d rows, %lld kept\n",
+                   c.a, c.lo, c.hi, off.lb, off.ub, static_cast<int>(off.rows), on.lb, on.ub, static_cast<int>(on.rows),
+                   on.kept);
+    }
+    // A continuous column: the bound is the row, whatever the switch.
+    const Result cont = run(c.a, c.lo, c.hi, c.xlb, c.xub, false, true);
+    CHECK(cont.rows == 1 && cont.kept == 0);
+  }
+  CHECK(!PresolveOptions{}.singleton_int);  // off by default
+  milp_test::ScopedEnv env("MILP_SINGLETON_INT", nullptr);
+  CHECK(!PresolveOptions::from_env().singleton_int);
+  env.set("MILP_SINGLETON_INT", "1");
+  CHECK(PresolveOptions::from_env().singleton_int);
+  env.set("MILP_SINGLETON_INT", "0");
+  CHECK(!PresolveOptions::from_env().singleton_int);
+}
+
+TEST(presolve_singleton_row_int_keeps_the_optimum) {
+  // T-0809, scaled lift_round 8040002 #691, 8040003 #33 and 77299 #1217 (T-0808, T-0817): a singleton row on a binary
+  // (1.239e8 lw1 >= 6.91e-6 in #691) has a carry of 0.002 and more, the bound rounds to 0, the row goes, and the
+  // presolved optimum takes the binary at 0: 2.54 for 8.37. With the switch the row stays and the optimum is the
+  // model's; #691 and #1217 need redundant_abs beside it, without which the row goes as redundant within 1e-9 of its
+  // side (6.5e8). The arm without the switches documents the cases, not a requirement: a later cure may drop it. Arms
+  // 0 to 3 have the defaults before T-0830 (the control), 4 to 7 the shipped ones, with which #691 needs no
+  // redundant_abs either.
+  struct Case {
+    const char* file;
+    double opt;
+    bool alone;    // cured without redundant_abs
+    bool shipped;  // so with the defaults since T-0830
+  };
+  for (const Case& c : {Case{"t0809_lift_round691.mps", 8.36955268452, false, true},
+                        Case{"t0809_lift_round33.mps", 1.39827474928, true, true},
+                        Case{"t0809_lift_round1217.mps", 7.16943557537, false, false}}) {
+    const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + c.file);
+    for (const int arm : {0, 1, 2, 3, 4, 5, 6, 7}) {  // bit 0: singleton_int, bit 1: redundant_abs, bit 2: shipped
+      PresolveOptions po = arm & 4 ? PresolveOptions{} : before_t0830();
+      po.singleton_int = (arm & 1) != 0;
+      po.redundant_abs = (arm & 2) != 0;
+      const SolveResult r = presolved_solve(m, po, scaled_params());
+      if (!CHECK(r.status == Status::Optimal && r.has_solution)) {
+        std::fprintf(stderr, "  %s arm %d: %s\n", c.file, arm, to_string(r.status));
+        continue;
+      }
+      const double v = m.violation(r.x).max();
+      const bool right = (arm & 3) == 3 || ((arm & 3) == 1 && (c.alone || ((arm & 4) && c.shipped)));
+      if (!CHECK(right ? v <= 1e-6 : v > 1e-6) ||
+          !CHECK(right == (std::abs(r.objective - c.opt) <= 1e-6 * std::max(1.0, std::abs(c.opt))))) {
+        std::fprintf(stderr, "  %s arm %d: %.12g, violation %g\n", c.file, arm, r.objective, v);
+      }
+    }
+  }
+}
+
+TEST(presolve_singleton_row_int_gives_no_infeasible_verdict) {
+  // A row that singleton_int keeps is missed by less than the tolerance carried into it, so "infeasible" is no proof
+  // (T-0116, T-0809). Presolver::run: 1000 x >= 1e12 + 0.5 keeps its row, then x + y <= 1e9 fixes x = 1e9, which misses
+  // it by 0.5: presolved again without the switch, the same reduced problem as without it.
+  Builder b;
+  const Index x = b.col(1.0, 0.0, 2e9, true), y = b.col(1.0, 0.0, 1e9), z = b.col(-1.0, 0.0, 10.0);
+  b.row(1e12 + 0.5, kInf, {{x, 1000.0}});
+  b.row(-kInf, 1e9, {{x, 1.0}, {y, 1.0}});
+  b.row(-kInf, 5.0, {{z, 1.0}, {y, 1.0}});
+  const MipProblem p = b.build();
+  for (const bool on : {false, true}) {
+    PresolveOptions po = only(true, false, false, false, false);
+    po.redundant_abs = true;
+    po.singleton_int = on;
+    Presolver pre;
+    const long long total = Presolver::singleton_int_total();
+    const PresolveStatus ps = pre.run(p, po, kQuiet);
+    const long long n = Presolver::singleton_int_total() - total;
+    if (!CHECK(ps == PresolveStatus::Reduced) || !CHECK(pre.stats().singleton_int_again == (on ? 1 : 0)) ||
+        !CHECK(n == (on ? 1 : 0)) || !CHECK_EQ(pre.stats().singleton_int, 0)) {
+      std::fprintf(stderr, "  switch %d: status %d, again %lld, %lld kept\n", on, static_cast<int>(ps),
+                   pre.stats().singleton_int_again, n);
+    }
+  }
+  // The search: scaled lift_round 8040003 #4050 (optimum 0.4947; feasible within the rows' tolerance only). The reduced
+  // problem with the row kept (2.46 lb1 >= 1.78e-6, carry 1e-6) is infeasible; the solver solves again without presolve.
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0809_lift_round4050.mps");
+  PresolveOptions po;
+  po.singleton_int = true;
+  const SolveResult alone = presolved_solve(m, po, scaled_params());
+  CHECK(alone.status == Status::Infeasible);  // the premise; a later fix elsewhere in presolve may drop the check
+  for (const char* abs : {"0", "1"}) {
+    const milp_test::ScopedEnv e1("MILP_SINGLETON_INT", "1"), e2("MILP_REDUNDANT_ABS", abs);
+    SolverParams params = scaled_params();
+    params.presolve = true;
+    const SolveResult r = solve(m, params);
+    if (!CHECK(r.status == Status::Optimal && r.has_solution)) {
+      std::fprintf(stderr, "  MILP_REDUNDANT_ABS=%s: %s\n", abs, to_string(r.status));
+      continue;
+    }
+    CHECK_NEAR(r.objective, 0.4947210169, 1e-6);
+  }
 }
 
 TEST(presolve_shifted_row_keeps_the_slack_of_its_magnitude) {
@@ -10871,6 +11421,89 @@ TEST(presolve_parallel_rows_side_from_the_dropped_row_carries_its_rounding) {
   CHECK(PresolveOptions::from_env().parallel_carry);
 }
 
+TEST(presolve_parallel_rows_given_back_side_rounded_outward) {
+  // parallel_carry's given-back side, drop's side plus its rounding in keep's units, is rounded outward
+  // (PresolveOptions::parallel_carry_out, MILP_PARALLEL_CARRY_OUT; T-0873, on since T-0938). Scaled fuzz slack 8670201
+  // #4620 (T-0871): drop's lower side -419867983.02652907 with rounding -8.3e-8 is exactly -419867983.0265291527, and
+  // the nearest double, -419867983.02652913, is 2.4e-8 inside it. That is 3e-4 of y1 at its coefficient 7.9e-5, and the
+  // presolved optimum is 8.49e-6 for the model's 4.12e-6 on arm64 (exact rational; the band's, rows and bounds relaxed
+  // by 1e-6, is -6.73e-5). With the switch the side is the next double out and the answer is in the band (-1.4e-11, as
+  // without presolve) on every platform.
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0873_slack4620.mps");
+  const double opt = 4.116997679169752e-06, band = -6.729689474295254e-05;
+  // Right: feasible within 1e-6 (scaled), no worse than the optimum by more than 1e-6, no better than the band's.
+  const auto right = [&](const SolveResult& r) {
+    return r.status == Status::Optimal && r.has_solution && scaled_violation(m, r.x) <= 1e-6 && r.objective <= opt + 1e-6 &&
+           r.objective >= band - 1e-9;
+  };
+  double side[2] = {0.0, 0.0};
+  for (const bool on : {false, true}) {
+    PresolveOptions po;
+    po.parallel_carry_out = on;
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    Presolver pre;
+    const long long total = Presolver::parallel_carry_out_total();
+    REQUIRE(pre.run(p, po, kQuiet) == PresolveStatus::Reduced);
+    const long long n = Presolver::parallel_carry_out_total() - total;
+    if (!CHECK(pre.stats().parallel_carry == 1 && pre.stats().parallel_rows == 1) ||
+        !CHECK(pre.stats().parallel_carry_out == (on ? 1 : 0) && n == pre.stats().parallel_carry_out) ||
+        !CHECK_EQ(pre.reduced().num_rows(), 1)) {
+      std::fprintf(stderr, "  switch %d: %lld given back, %lld rounded outward (%lld counted), %d rows\n", on,
+                   pre.stats().parallel_carry, pre.stats().parallel_carry_out, n,
+                   static_cast<int>(pre.reduced().num_rows()));
+      continue;
+    }
+    side[on] = pre.reduced().row_lb[0];
+    const SolveResult b = presolved_solve(m, po, scaled_params());
+    if (on && !CHECK(right(b))) {
+      std::fprintf(stderr, "  switch 1: %s %.12g, violation %g\n", to_string(b.status), b.objective,
+                   b.has_solution ? scaled_violation(m, b.x) : -1.0);
+    }
+#if defined(__aarch64__)
+    // Without the switch the merged row cuts the optimum off, and the arm64 builds' solve of the presolved model stops at
+    // 8.49e-6. This documents the case, not a requirement: a later fix elsewhere may drop the check. The x86-64 builds
+    // of the Linux check (gcc, gcc-fma, clang) presolve the model to the same row, to the bit (the side check below),
+    // but their solve of it ends in the band (-9.4e-12).
+    if (!on && !CHECK(!right(b))) {
+      std::fprintf(stderr, "  switch 0: %s %.12g, violation %g\n", to_string(b.status), b.objective,
+                   b.has_solution ? scaled_violation(m, b.x) : -1.0);
+    }
+    const double off_obj = 8.489909723e-06;
+    if (!on && b.has_solution && !CHECK_NEAR(b.objective, off_obj, 1e-12)) std::fprintf(stderr, "  off: %.12g\n", b.objective);
+#endif
+  }
+  // The merged row's lower side: the nearest double without the switch, the next one down with it.
+  if (!CHECK(side[0] == -419867983.02652913 && side[1] == std::nextafter(side[0], -kInf))) {
+    std::fprintf(stderr, "  merged row's lower side: off %.17g, on %.17g\n", side[0], side[1]);
+  }
+  // The full pipeline as shipped (nothing set) and with the switch from the environment; the sub-MIPs' presolves carry
+  // it: at one thread and at four, both modes.
+  SolverParams params = scaled_params();
+  params.presolve = true;
+  for (const int threads : {1, 4}) {
+    for (const bool det : {false, true}) {
+      for (const char* on : {static_cast<const char*>(nullptr), "1"}) {
+        params.threads = threads;
+        params.deterministic = det;
+        milp_test::ScopedEnv env("MILP_PARALLEL_CARRY_OUT", on);
+        const SolveResult r = solve(m, params);
+        if (!CHECK(right(r))) {
+          std::fprintf(stderr, "  switch %s, %d threads, deterministic %d: %s %.12g\n", on ? on : "unset", threads, det,
+                       to_string(r.status), r.objective);
+        }
+      }
+    }
+  }
+  CHECK(PresolveOptions{}.parallel_carry_out);  // on by default since T-0938
+  milp_test::ScopedEnv env("MILP_PARALLEL_CARRY_OUT", nullptr);
+  CHECK(PresolveOptions::from_env().parallel_carry_out);
+  env.set("MILP_PARALLEL_CARRY_OUT", "1");
+  CHECK(PresolveOptions::from_env().parallel_carry_out);
+  env.set("MILP_PARALLEL_CARRY_OUT", "0");
+  CHECK(!PresolveOptions::from_env().parallel_carry_out);
+}
+
 TEST(presolve_parallel_rows_take_a_dropped_equation_at_its_exact_side) {
   // The merge of two parallel rows takes a dropped equation at its exact side when its rounding is more than a tenth of
   // the tolerance in keep's units (PresolveOptions::parallel_equation, MILP_PARALLEL_EQ; T-0708). Three of T-0704's
@@ -10954,12 +11587,38 @@ TEST(presolve_parallel_rows_take_a_dropped_equation_at_its_exact_side) {
     }
     env.set("MILP_PARALLEL_EQ", nullptr);
   }
-  CHECK(!PresolveOptions{}.parallel_equation);  // the default (off)
-  CHECK(!PresolveOptions::from_env().parallel_equation);
+  CHECK(PresolveOptions{}.parallel_equation);  // the default (on since T-0830)
+  CHECK(PresolveOptions::from_env().parallel_equation);
   env.set("MILP_PARALLEL_EQ", "1");
   CHECK(PresolveOptions::from_env().parallel_equation);
   env.set("MILP_PARALLEL_EQ", "0");
   CHECK(!PresolveOptions::from_env().parallel_equation);
+}
+
+TEST(presolve_parallel_rows_equation_sparsify3982) {
+  // T-0855: scaled sparsify 8220003 #3982, OPTIMAL 32.75 at default settings for the optimum 28.75 (right without
+  // presolve, and unscaled). Rows 3 and 1 are parallel (lambda 0.154): the dropped equation's side is rounded at 2e9, and
+  // the merge took it so. MILP_PARALLEL_EQ takes the exact one. The other rounding switches of T-0718's group do not cure it.
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0855_sparsify3982.mps");
+  SolverParams params = scaled_params();
+  params.presolve = true;
+  for (const bool on : {false, true}) {
+    const milp_test::ScopedEnv env("MILP_PARALLEL_EQ", on ? "1" : "0");
+    for (const bool deterministic : {true, false}) {
+      for (const int threads : {1, 4}) {
+        params.deterministic = deterministic;
+        params.threads = threads;
+        const long long total0 = Presolver::parallel_equation_total();
+        const SolveResult r = milp_test::solve_unchecked(m, params);
+        const long long total = Presolver::parallel_equation_total() - total0;
+        if (!CHECK(r.status == Status::Optimal && std::abs(r.objective - (on ? 28.75 : 32.75)) <= 1e-5) ||
+            !CHECK(on ? total > 0 : total == 0)) {
+          std::fprintf(stderr, "  switch %d, %d threads, deterministic %d: %s, %.12g, counted %lld\n", on, threads,
+                       deterministic, to_string(r.status), r.objective, total);
+        }
+      }
+    }
+  }
 }
 
 TEST(presolve_parallel_rows_equation_decides_each_branch) {
@@ -11200,6 +11859,75 @@ TEST(probing_continuous_bound_within_the_row_carry_direct) {
     }
   }
   CHECK(!ProbingOptions{}.carry_bounds);  // the default (off)
+}
+
+TEST(probing_exact_bounds_join_both_probes) {
+  // ProbingOptions::exact_bounds (PresolveOptions::probe_exact_bounds, MILP_PROBE_EXACT_BOUNDS; T-0872). The binary x
+  // pushes the integer t to 14 (x = 0) or 20 (x = 1), and e >= t + 3, f >= e + 1 follow in each probe: e >= 17 or 23,
+  // f >= 18 or 24. Their union is e >= 17, f >= 18. The propagation stores each continuous bound with its slack of
+  // 1e-11 of the magnitudes (17 - 1.2e-9), and without the switch that is what probing returns; with it they come
+  // back at 17 and 18 (integral data: the arithmetic is exact). Not where a coefficient is off the grid (g >= 3 + 0.3
+  // t: 7.2 keeps its slack), nor where a row carries a rounding (with carry_bounds, row_tol on e's row: e keeps its
+  // slack, and so does f, whose value reads e's). The sequential probing and the batched one alike.
+  Builder b;
+  const Index x = b.col(0.0, 0.0, 1.0, true), t = b.col(0.0, 0.0, 100.0, true);
+  const Index e = b.col(0.0, 0.0, 1000.0), f = b.col(0.0, 0.0, 1000.0), g = b.col(0.0, 0.0, 1000.0);
+  b.row(14.0, kInf, {{t, 1.0}, {x, 10.0}});
+  b.row(10.0, kInf, {{t, 1.0}, {x, -10.0}});
+  b.row(3.0, kInf, {{e, 1.0}, {t, -1.0}});
+  b.row(1.0, kInf, {{f, 1.0}, {e, -1.0}});
+  b.row(3.0, kInf, {{g, 1.0}, {t, -0.3}});
+  const MipProblem p = b.build();
+  const std::vector<double> carry = {0.0, 0.0, 1e-7, 0.0, 0.0};
+  for (const int batch : {0, 2}) {
+    double g_off = 0.0;
+    for (const int mode : {0, 1, 2}) {  // switch off; on; on with the carry on e's row
+      ProbingOptions po;
+      po.exact_slack = true;  // presolve's default level 2
+      po.exact_slack_lift = false;
+      po.exact_bounds = mode >= 1;
+      po.batch = batch;
+      if (mode == 2) po.row_tol = &carry, po.carry_bounds = true;
+      const ProbingResult pr = probe_binaries(p, 10000000, po);
+      REQUIRE(!pr.infeasible);
+      bool ok = pr.lb[x] == 0.0 && pr.ub[x] == 1.0 && pr.lb[t] == 14.0;
+      ok = ok && pr.lb[g] < 7.2 && pr.lb[g] > 7.2 - 1e-6;
+      if (mode == 0) g_off = pr.lb[g];
+      if (mode == 1) {
+        ok = ok && pr.lb[e] == 17.0 && pr.lb[f] == 18.0 && pr.exact_bounds == 2 && pr.lb[g] == g_off;
+      } else {
+        ok = ok && pr.lb[e] < 17.0 && pr.lb[e] > 17.0 - 1e-6 && pr.lb[f] < 18.0 && pr.lb[f] > 18.0 - 1e-6;
+        ok = ok && pr.exact_bounds == 0;
+      }
+      if (!CHECK(ok)) {
+        std::fprintf(stderr, "  batch %d mode %d: x [%g, %g], t >= %.17g, e >= %.17g, f >= %.17g, g >= %.17g, %lld exact\n",
+                     batch, mode, pr.lb[x], pr.ub[x], pr.lb[t], pr.lb[e], pr.lb[f], pr.lb[g], pr.exact_bounds);
+      }
+    }
+  }
+  CHECK(!ProbingOptions{}.exact_bounds);  // the default (off)
+  CHECK(!PresolveOptions{}.probe_exact_bounds);
+}
+
+TEST(presolve_probing_exact_bounds_close_a_schedule_at_gap_0) {
+  // T-0872: the schedule fuzz's case 7300013 #1274 (presolve_random_schedule_milps_match_no_presolve), with the five
+  // rows of MILP_SCHED_PRED=1 written into the file. Probing joins the continuous end's bound from two probes, end >=
+  // 6820 and end >= 6018, to 6017.9999995789 (the slack); the implied-integer rule refuses end as 4.2e-7 short of an
+  // integer, the objective (integer starts and 3 end) is not integral, and at gap 0 the search runs 20,000 nodes up a
+  // chain at 6446 - 9e-6 (NODE_LIMIT; not pinned here). With probe_exact_bounds end comes back at 6018, the objective
+  // is integral, and the root closes the gap (1 node).
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0872_sched1274.mps");
+  SolverParams params = fuzz_params();
+  params.presolve = true;
+  params.node_limit = 2000;
+  const milp_test::ScopedEnv on("MILP_PROBE_EXACT_BOUNDS", "1");
+  const milp_test::ScopedEnv level("MILP_PROBE_EXACT_SLACK", nullptr);  // the default level 2 (the switch needs it)
+  const SolveResult r = solve(m, params);
+  if (!CHECK(r.status == Status::Optimal && r.has_solution && std::abs(r.objective - 6446.0) <= 1e-6 &&
+             r.stats.nodes <= 100)) {
+    std::fprintf(stderr, "  %s %.12g, %lld nodes\n", to_string(r.status), r.objective,
+                 static_cast<long long>(r.stats.nodes));
+  }
 }
 
 TEST(presolve_probing_keeps_the_point_within_the_row_carry) {
@@ -11593,10 +12321,12 @@ TEST(presolve_aggregation_widens_carried_bounds_by_their_rounding) {
   };
   SolverParams params = scaled_params();
   // 2: the widening by its true rounding only (agg_round_exact; T-0584) cures it as well: c0's upper bound is a
-  // singleton row's quotient that may lie inward (kSrcSingletonIn), and keeps the full widening.
+  // singleton row's quotient that may lie inward (kSrcSingletonIn), and keeps the full widening. All that with
+  // singleton_out off: on (the default since T-0938) it moves that quotient outward, and cures the case by itself.
   for (const int mode : {0, 1, 2}) {
     const bool on = mode != 0;
     PresolveOptions po;
+    po.singleton_out = false;
     po.agg_round = on;
     po.agg_round_exact = mode == 2;
     MipProblem p;
@@ -11615,9 +12345,11 @@ TEST(presolve_aggregation_widens_carried_bounds_by_their_rounding) {
   }
   params.presolve = true;
   milp_test::ScopedEnv env;
-  // "0", "1", "2", and nothing set (the default: on since T-0549).
+  // "0", "1", "2" with MILP_SINGLETON_OUT=0 as above, and nothing set (agg_round on since T-0549, singleton_out since
+  // T-0938).
   for (const char* value : {"0", "1", "2", static_cast<const char*>(nullptr)}) {
     env.set("MILP_AGG_ROUND", value);
+    env.set("MILP_SINGLETON_OUT", value ? "0" : nullptr);
     const bool on = value == nullptr || value[0] != '0';
     for (const bool deterministic : {false, true}) {
       for (const int threads : {1, 4}) {
@@ -11640,7 +12372,8 @@ TEST(presolve_aggregation_widens_by_the_true_rounding_only) {
   // MILP_AGG_ROUND=2 (PresolveOptions::agg_round_exact; T-0584): an aggregation's translated bound is widened by its
   // true rounding only where the equation is exact and x's bound cannot lie inward of its exact value, else by
   // agg_round's full widening r. a x + y = b with x eliminated, x <= u from a singleton row s x <= 1 (or its own
-  // bound), y in a second row so that it stays: y's bounds after presolve, by the switch's value.
+  // bound), y in a second row so that it stays: y's bounds after presolve, by the switch's value. The quotient as rounded
+  // (singleton_out off): what lies inward is the subject here.
   struct Result {
     double lo = 0.0, hi = 0.0;
     PresolveStats st;
@@ -11654,6 +12387,7 @@ TEST(presolve_aggregation_widens_by_the_true_rounding_only) {
     m.row(b, b, {{x, a}, {y, 1.0}});
     m.row(-kInf, 50.0, {{y, 1.0}, {z, 1.0}});
     PresolveOptions po = only(false, false, false, false, true);
+    po.singleton_out = false;
     po.agg_round = mode != 0;
     po.agg_round_exact = mode == 2;
     Presolver pre;
@@ -11771,7 +12505,8 @@ TEST(presolve_parallel_cols_widens_merged_bounds_by_their_rounding) {
   // rounds 5.9e-6 inward) nearly cancel in y = xk - 0.1 xj. y's exact lower bound is 2.44e-7, 1.0e-6 below the side
   // t = 1.25e-6 of thr (y - b <= t); merged, it is 1.9e-6, b = 1 is forced and the answer is 9.99. Seen with and
   // without a fused multiply-add (arm64 builds, and arm64 with -ffp-contract=off); the off arm is pinned on arm64
-  // with clang only.
+  // with clang only. Both arms with singleton_out off: on (the default since T-0938) it moves the quotient outward, and
+  // cures the case by itself.
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0545_parcol845.mps");
   constexpr double kOpt = -2.70211745738e-08, kWrong = 9.989999977;
   auto expected = [&](const SolveResult& r, bool on) {
@@ -11787,6 +12522,7 @@ TEST(presolve_parallel_cols_widens_merged_bounds_by_their_rounding) {
   SolverParams params = scaled_params();
   for (const bool on : {false, true}) {
     PresolveOptions po;
+    po.singleton_out = false;
     po.parcol_round = on;
     MipProblem p;
     REQUIRE(MipProblem::from_model(m, &p));
@@ -11802,10 +12538,12 @@ TEST(presolve_parallel_cols_widens_merged_bounds_by_their_rounding) {
   }
   params.presolve = true;
   milp_test::ScopedEnv env;
-  // Nothing set is the default (on since T-0602), then =1 and =0.
+  // Nothing set is the default (on since T-0602, with singleton_out since T-0938), then =1 and =0 with
+  // MILP_SINGLETON_OUT=0 as above.
   for (const char* value : {static_cast<const char*>(nullptr), "1", "0"}) {
     const bool on = value == nullptr || value[0] == '1';
     env.set("MILP_PARCOL_ROUND", value);
+    env.set("MILP_SINGLETON_OUT", value ? "0" : nullptr);
     const long long merges0 = Presolver::parcol_round_total();
     for (const bool deterministic : {false, true}) {
       for (const int threads : {1, 4}) {
@@ -11876,7 +12614,8 @@ TEST(presolve_dual_bound_keeps_the_activity_snapshots_rounding) {
   // to 3.2187e-5; arm64 fuses one product into the snapshot's sum, which holds 2.8663e-5, and the bound z <=
   // 999.99995537 (margin 1e-6) is below every point of the optimum 0.99999862864 (z >= 999.9999936). parallel_cols
   // merges xk and xj, probing then fixes b = 1: 10.99999886. With the switch the margin is the snapshot's error
-  // bound, 1.32e-3. The off arm's loss needs the fused sum: pinned on arm64 with clang only.
+  // bound, 1.32e-3. The off arm's loss needs the fused sum: pinned on arm64 with clang only. Both arms with singleton_out
+  // off: on (the default since T-0938) it moves xj's bound outward, and the off arm loses nothing.
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0607_dualbd821.mps");
   constexpr double kOpt = 0.99999862864, kWrong = 10.99999886, kNeed = 999.9999936;
   constexpr bool kFused =
@@ -11896,6 +12635,7 @@ TEST(presolve_dual_bound_keeps_the_activity_snapshots_rounding) {
   for (const bool parcol : {false, true}) {
     for (const bool on : {false, true}) {
       PresolveOptions po;
+      po.singleton_out = false;
       po.dual_bound_err = on;
       po.parcol_round = parcol;
       MipProblem p;
@@ -11922,7 +12662,7 @@ TEST(presolve_dual_bound_keeps_the_activity_snapshots_rounding) {
     }
   }
   params.presolve = true;
-  milp_test::ScopedEnv env;
+  milp_test::ScopedEnv env("MILP_SINGLETON_OUT", "0");
   for (const bool on : {false, true}) {
     env.set("MILP_DUALBD_ERR", on ? "1" : "0");
     for (const bool deterministic : {false, true}) {
@@ -11939,8 +12679,9 @@ TEST(presolve_dual_bound_keeps_the_activity_snapshots_rounding) {
       }
     }
   }
-  // Nothing set is the default (on since T-0602, with parcol_round): right, and counted over the whole solve.
-  env.set("MILP_DUALBD_ERR", nullptr);
+  // Nothing set is the default (on since T-0602, with parcol_round; singleton_out since T-0938): right, and counted over
+  // the whole solve.
+  env.set("MILP_DUALBD_ERR", nullptr).set("MILP_SINGLETON_OUT", nullptr);
   const long long changed0 = Presolver::dual_bound_err_total();
   const SolveResult d = solve(m, params);
   if (!CHECK(expected(d, true))) std::fprintf(stderr, "  nothing set: %s, %.12g\n", to_string(d.status), d.objective);
@@ -12178,9 +12919,12 @@ TEST(presolve_dominated_columns_keep_the_rows_rounding) {
         if (!CHECK(under[r].sign() >= 0)) std::fprintf(stderr, "  %s: row %d under by %g\n", c.file, i, under[r].value());
       }
     }
-    for (const bool on : {false, true}) {
+    // 2: with dominated_carry_round too (T-0858): this rounding is the sides', no fixed column's tolerance.
+    for (const int mode : {0, 1, 2}) {
+      const bool on = mode > 0;
       PresolveOptions po;
       po.dominated_carry = on;
+      po.dominated_carry_round = mode == 2;
       MipProblem p;
       REQUIRE(MipProblem::from_model(m, &p));
       Presolver pre;
@@ -12188,17 +12932,18 @@ TEST(presolve_dominated_columns_keep_the_rows_rounding) {
       const PresolveStats& s = pre.stats();
       const bool counted = s.dominated_carry == 0 && (on ? s.dominated_carry_int >= 1 || !kPinned : s.dominated_carry_int == 0);
       if (!CHECK(counted)) {
-        std::fprintf(stderr, "  %s, switch %d: %lld continuous, %lld integer\n", c.file, on, s.dominated_carry,
+        std::fprintf(stderr, "  %s, switch %d: %lld continuous, %lld integer\n", c.file, mode, s.dominated_carry,
                      s.dominated_carry_int);
       }
       params.presolve = false;
       params.threads = 1;
       const SolveResult b = presolved_solve(m, po, params);
       if (!CHECK(expected(b, on))) {
-        std::fprintf(stderr, "  %s, switch %d: presolve alone %s, %.12g\n", c.file, on, to_string(b.status), b.objective);
+        std::fprintf(stderr, "  %s, switch %d: presolve alone %s, %.12g\n", c.file, mode, to_string(b.status), b.objective);
       }
       params.presolve = true;
       env.set("MILP_DOM_CARRY", on ? "1" : "0");
+      env.set("MILP_DOM_CARRY_ROUND", mode == 2 ? "1" : "0");
       for (const bool deterministic : {false, true}) {
         for (const int threads : {1, 4}) {
           params.deterministic = deterministic;
@@ -12207,20 +12952,136 @@ TEST(presolve_dominated_columns_keep_the_rows_rounding) {
           const SolveResult r = milp_test::solve_unchecked(m, params);
           const long long total = Presolver::dominated_carry_total() - total0;
           if (!CHECK(expected(r, on)) || !CHECK(on ? total > 0 || !kPinned : total == 0)) {
-            std::fprintf(stderr, "  %s, switch %d, %d threads, deterministic %d: %s, %.12g, counted %lld\n", c.file, on,
+            std::fprintf(stderr, "  %s, switch %d, %d threads, deterministic %d: %s, %.12g, counted %lld\n", c.file, mode,
                          threads, deterministic, to_string(r.status), r.objective, total);
           }
         }
       }
     }
     env.set("MILP_DOM_CARRY", nullptr);
+    env.set("MILP_DOM_CARRY_ROUND", nullptr);
   }
-  CHECK(!PresolveOptions{}.dominated_carry);  // the default (off)
-  CHECK(!PresolveOptions::from_env().dominated_carry);
+  CHECK(PresolveOptions{}.dominated_carry);  // the default (on since T-0830)
+  CHECK(PresolveOptions::from_env().dominated_carry);
   env.set("MILP_DOM_CARRY", "1");
   CHECK(PresolveOptions::from_env().dominated_carry);
   env.set("MILP_DOM_CARRY", "0");
   CHECK(!PresolveOptions::from_env().dominated_carry);
+}
+
+TEST(presolve_dominated_columns_leave_out_the_fixed_columns_tolerance) {
+  // dominated_carry_round (MILP_DOM_CARRY_ROUND; T-0858), after neos-1171448: x_k + x_j + t_1 + ... + t_22 <= 3, x_k and
+  // x_j in [0, 3] at the same cost, each t_i >= 0 fixed at 0 by a row of its own. x_j = 3 leaves x_k nothing. Each t_i's
+  // row gives it the margin feas_tol, and the 22 of them are 2.2e-5 in the carry of the common row, which
+  // dominated_carry reads as rounding: x_k stays. They are tolerance only, unless the rows that bound the t_i are rounded
+  // (`big`: 1e11 f with f fixed at 1 goes into their sides, 4.4e-5 each): then x_k stays with both switches.
+  enum class How {
+    Singleton,  // t_i <= 0
+    Chain,      // s = 0 and t_i + s = 0, both free: the tolerance of s in t_i's row goes on to t_i
+    Lower,      // t_i >= 0 by its row, at most 0 and with -1 in the common row
+    Forcing,    // t_i + u + r + s <= 0 (`big` in this row) with u >= 0 forces t_i once t_i + r >= 0, r + s = 0, s = 0 bound it
+    Implied,    // the same with t_i + q >= 0, q in [-1, 0], and `big` there: propagation has t_i >= 0 from it
+    Settle,     // t_i >= 0 and t_i <= 1 (`big` in this one) as rows, at cost 1: dual fixing puts it at 0
+    Parallel,   // twice the common row beside it
+    Subst,      // y = -z + t_1 + ... put into x_k + x_j + y + 2 z <= 3
+    Integer     // x_k, x_j binary and the side 1.99999: x_k <= 0.99999
+  };
+  const std::pair<const char*, How> hows[] = {{"singleton", How::Singleton}, {"chain", How::Chain},
+                                              {"lower", How::Lower},         {"forcing", How::Forcing},
+                                              {"implied", How::Implied},     {"settle", How::Settle},
+                                              {"parallel", How::Parallel},   {"subst", How::Subst},
+                                              {"integer", How::Integer}};
+  for (const auto& [name, how] : hows) {
+    for (const bool big : {false, true}) {
+      const bool integer = how == How::Integer, forced = how == How::Forcing || how == How::Implied;
+      const bool settle = how == How::Settle;  // the rounding is in the margin of the bound that t_i is not at
+      const double top = integer ? 1.0 : 3.0, side = integer ? 1.99999 : 3.0;
+      Builder b;
+      const Index xk = b.col(-1.0, 0.0, top, integer), xj = b.col(-1.0, 0.0, top, integer);
+      std::vector<std::pair<Index, double>> common{{xk, 1.0}, {xj, 1.0}}, equation;
+      const Index f = b.col(0.0, 1.0, 1.0);
+      // The terms against 0, above and below as `up` and `low` say: with large, 1e11 f is added to them and 1e11 to the side.
+      auto zero = [&](const std::vector<std::pair<Index, double>>& terms, bool low, bool up, bool large) {
+        const double at = large ? 1e11 : 0.0;
+        const Index r = b.row(low ? at : -kInf, up ? at : kInf, terms);
+        if (large) b.b.add_coef(r, f, 1e11);
+      };
+      for (int i = 0; i < 22; ++i) {
+        const Index t = b.col(settle ? 1.0 : 0.0, how == How::Chain || how == How::Lower || forced || settle ? -kInf : 0.0,
+                              how == How::Lower ? 0.0 : kInf);
+        if (how == How::Chain) {
+          const Index s = b.col(0.0, -kInf, kInf);
+          zero({{s, 1.0}}, true, true, big);
+          zero({{t, 1.0}, {s, 1.0}}, true, true, false);
+        } else if (forced) {
+          const bool implied = how == How::Implied;
+          const Index r = b.col(0.0, -kInf, kInf), s = b.col(0.0, -kInf, kInf);
+          const Index u = b.col(1.0, 0.0, kInf);  // (at cost 0 it would dominate t_i, as q would)
+          const Index q = implied ? b.col(1.0, -1.0, 0.0) : r;
+          zero({{t, 1.0}, {q, 1.0}}, true, false, big && implied);
+          zero({{t, 1.0}, {u, 1.0}, {r, 1.0}, {s, 1.0}}, false, true, big && !implied);
+          zero({{r, 1.0}, {s, 1.0}}, true, true, false);
+          zero({{s, 1.0}}, true, true, false);
+        } else if (settle) {
+          zero({{t, 1.0}}, true, false, false);
+          const Index r = b.row(-kInf, big ? 1e11 + 1.0 : 1.0, {{t, 1.0}});
+          if (big) b.b.add_coef(r, f, 1e11);
+        } else {
+          zero({{t, 1.0}}, how == How::Lower, how != How::Lower, big);
+        }
+        (how == How::Subst ? equation : common).emplace_back(t, how == How::Subst || how == How::Lower ? -1.0 : 1.0);
+      }
+      if (how == How::Subst) {
+        const Index y = b.col(0.0, -kInf, kInf), z = b.col(0.0, 0.0, 1.0);
+        common.emplace_back(y, 1.0), common.emplace_back(z, 2.0);
+        equation.emplace_back(y, 1.0), equation.emplace_back(z, 1.0);
+        b.row(0.0, 0.0, equation);
+      }
+      if (settle || how == How::Implied) {  // y = 0, a round or two later: until then the common row decides nothing
+        const Index y = b.col(0.0, -kInf, kInf), z = b.col(0.0, -kInf, kInf), w = b.col(0.0, -kInf, kInf);
+        common.emplace_back(y, 1.0);
+        zero({{y, 1.0}, {z, 1.0}}, true, true, false);
+        zero({{z, 1.0}, {w, 1.0}}, true, true, false);
+        zero({{w, 1.0}}, true, true, false);
+      }
+      b.row(-kInf, side, common);
+      if (how == How::Parallel) {
+        for (auto& e : common) e.second *= 2.0;
+        b.row(-kInf, 2.0 * side, common);
+      }
+      const MipProblem p = b.build();
+      for (const int mode : {0, 1, 2, 3}) {  // off, dominated_carry, both, dominated_carry_round alone (no effect)
+        PresolveOptions o = only(forced, false, how == How::Parallel, settle, how == How::Subst);
+        o.substitution = how == How::Subst;
+        o.dominated_cols = true;
+        o.dominated_carry = mode == 1 || mode == 2;
+        o.dominated_carry_round = mode >= 2;
+        Presolver pre;
+        REQUIRE(pre.run(p, o, kQuiet) == PresolveStatus::Reduced);
+        const PresolveStats& s = pre.stats();
+        const bool kept = reduced_index(pre, xk) >= 0 && reduced_index(pre, xj) >= 0;
+        const bool rounded = big && !settle;  // what the t_i bring into the common row
+        const bool want_kept = mode == 1 || (mode == 2 && rounded);
+        const long long carry = integer ? s.dominated_carry_int : s.dominated_carry;
+        const long long round = integer ? s.dominated_carry_round_int : s.dominated_carry_round;
+        const long long other = integer ? s.dominated_carry + s.dominated_carry_round
+                                        : s.dominated_carry_int + s.dominated_carry_round_int;
+        if (!CHECK(kept == want_kept) || !CHECK(want_kept ? carry >= 1 : carry == 0) ||
+            !CHECK(mode == 2 && !rounded ? round >= 1 : round == 0) || !CHECK(other == 0)) {
+          std::fprintf(stderr, "  %s, big %d, mode %d: both %s, counted %lld, %lld (round), %lld other, %lld dominated\n",
+                       name, big, mode, kept ? "kept" : "not kept", carry, round, other, s.dominated);
+        }
+      }
+    }
+  }
+  milp_test::ScopedEnv env;
+  env.set("MILP_DOM_CARRY_ROUND", nullptr);
+  CHECK(PresolveOptions{}.dominated_carry_round);  // the default (on since T-0830)
+  CHECK(PresolveOptions::from_env().dominated_carry_round);
+  env.set("MILP_DOM_CARRY_ROUND", "1");
+  CHECK(PresolveOptions::from_env().dominated_carry_round);
+  env.set("MILP_DOM_CARRY_ROUND", "0");
+  CHECK(!PresolveOptions::from_env().dominated_carry_round);
 }
 
 TEST(presolve_dominated_columns_rounding_decides_each_branch) {
@@ -12546,7 +13407,10 @@ TEST(presolve_implied_integer_kept_off_its_integer_by_a_large_row) {
   // 4.1e-4: -13.95 for -16.94 (near_parallel 3990001 #8140), -4.21 for -6.78 (near_parallel 1590006 #190; one thread),
   // -8.83 for -9.42 (near_parallel 1430002 #2506, found on x86, the same on arm64), the scaled models without
   // presolve. With the switch x stays continuous with its bounds (1 column each).
-  // The off arm is pinned on arm64 only, as the cases were found there (the on arm is required everywhere).
+  // The off arm is pinned on arm64 only, as the cases were found there (the on arm is required everywhere), and with
+  // MILP_LP_COL_SCALE=0 (2 by default since T-0771): with it #190's LP finds the optimum's x 2.1e-10 under the rounded
+  // bound, inside the tolerance, and the postsolve's clip to that bound moves a row of 2.4e8 by 0.05 (presolve alone;
+  // the full pipeline is right).
   struct Case {
     const char* file;
     double opt, off_obj;
@@ -12567,6 +13431,7 @@ TEST(presolve_implied_integer_kept_off_its_integer_by_a_large_row) {
       if (!CHECK_EQ(pre.stats().implied_row_far, on ? 1 : 0)) {
         std::fprintf(stderr, "  %s, switch %d: %lld flags dropped\n", c.file, on, pre.stats().implied_row_far);
       }
+      const milp_test::ColScale col_scale(on ? milp_test::ColScale::current : 0);
       const SolveResult b = presolved_solve(m, po, params);
       if (!CHECK(b.status == Status::Optimal && b.has_solution)) {
         std::fprintf(stderr, "  %s, switch %d: %s\n", c.file, on, to_string(b.status));

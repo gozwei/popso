@@ -14,6 +14,10 @@
 #include "milp/core/interrupt.hpp"
 #include "milp/core/worker_pool.hpp"
 #include "milp/core/work.hpp"
+#include "milp/cuts/cancel_agg.hpp"
+#include "milp/cuts/mcf.hpp"
+#include "milp/cuts/order_cycle.hpp"
+#include "milp/cuts/row_hull.hpp"
 
 namespace milp {
 
@@ -306,6 +310,7 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
   opt.stop = stop;
   opt.zerohalf = !sub_mip;
   if (const char* v = std::getenv("MILP_MCF")) opt.mcf = *v != '0';
+  opt.row_hull = row_hull_mode() == 2 || (row_hull_mode() == 1 && !sub_mip);
   opt.tol = params.tol;
   // Spend at most a fifth of the remaining time on cuts, not counting the initial LP solve
   // (needed anyway; on large models it can take most of that fifth).
@@ -505,7 +510,8 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   };
   // MILP_SAFE_OBJINT (on by default; off, closing_tol is kInf): the LP's objective z ends the rounds only as far as its
   // safe bound closes the gap too, since the node is closed on that one (the rounds left out would have to make up
-  // for it).
+  // for it). MILP_SAFE_CONTOBJ (on by default): the same for a continuous objective, where the gap asked is below the
+  // old trust.
   auto gap_closed_at = [&](double z) {
     if (!opt.gap_closed || !opt.gap_closed(z)) return false;
     if (!is_finite(lp.closing_tol(z))) return true;
@@ -525,6 +531,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   }
 
   RltStage* const stage = opt.in_stage;  // this call is the RLT stage of another (below)
+  long long order_detect = 0;  // MILP_ORDER_CYCLE: the detection's work (no separate() call counts it: added below, once)
   auto make_separators = [&] {
     std::vector<std::unique_ptr<Separator>> seps;
     if (stage && (opt.rlt_only || stage->probe)) {
@@ -536,12 +543,17 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     if (opt.mir) seps.push_back(make_mir_separator());
     if (opt.mir && std::getenv("MILP_ROOT_TMIR")) seps.push_back(make_tableau_mir_separator());
     if (opt.mcf) seps.push_back(make_mcf_separator());
+    if (opt.mir && cancel_agg_enabled()) seps.push_back(make_cancel_agg_separator());  // MILP_CANCEL_AGG
+    if (opt.row_hull) seps.push_back(make_row_hull_separator());
     if (opt.clique) seps.push_back(make_clique_separator());
     if (opt.implied_bound && !std::getenv("MILP_NO_IMPLBD")) seps.push_back(make_implied_bound_separator());
     if (opt.zerohalf && !std::getenv("MILP_NO_ZEROHALF")) seps.push_back(make_zerohalf_separator());
     if (stage) seps.push_back(std::move(stage->sepa));
     else if (rlt_mode() == 1 || rlt_mode() == 2) seps.push_back(make_rlt_separator());
     if (!p.quad_rows.empty()) seps.push_back(make_quad_oa_separator());  // outer approximation of quadratic rows
+    if (opt.order_cycle && order_cycle_enabled()) {  // MILP_ORDER_CYCLE: none where the order rows close no cycle
+      if (std::unique_ptr<Separator> s = make_order_cycle_separator(p, &order_detect)) seps.push_back(std::move(s));
+    }
     if (const char* only = std::getenv("MILP_ONLY_SEPA")) {
       // Diagnostics: keep only the named separators (comma list, e.g. "mir,implbd").
       const std::string list = std::string(",") + only + ",";
@@ -766,7 +778,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       log.log(2, "  reduced-cost fixing skipped: LP objective %.10g above its safe bound\n", p.display_sense * (z + p.offset));
       return;
     }
-    if (rc.below) slack = co - rc.uncarried;  // MILP_SAFE_OBJINT: from the safe bound
+    if (rc.below) slack = co - rc.uncarried;  // MILP_SAFE_OBJINT, MILP_SAFE_CONTOBJ: from the safe bound
     slack += rc.carry;  // MILP_CUT_ROWTOL=128: z - D bounds the widened model (0 otherwise)
     rc_cutoff = std::min(rc_cutoff, co);
     for (Index j = 0; j < n; ++j) {
@@ -887,6 +899,82 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   const Index frac_initial = count_frac();
   Index frac_now = frac_initial, frac_best = frac_initial;
   int frac_best_round = 0;
+  // MILP_ORDER_CYCLE=1: do the cycle and subtour cuts alone move the bound (order_cycle.hpp)? A few rounds of them on a
+  // copy of the LP, within a share of the LP work so far; stops at the first rise. Nothing of it stays: if the bound
+  // rises the loop below starts as without the trial, with the separator; if not, without it, and this thread's work
+  // count is as before (the counter has the trial's).
+  auto order_cuts_pay = [&](Separator& sepa) {
+    constexpr int kRounds = 3;
+    constexpr double kRise = 1e-4, kShare = 0.02, kLeast = 2e6;  // of max(1, |bound|); of the LP work so far
+    const double z0 = lp.objective(), t0 = timer.elapsed();
+    double cap = std::max(kLeast, kShare * std::max(static_cast<double>(lp.work()), initial_work)), rise = 0.0;
+    if (const long long left = work::stop_left(); left >= 0) cap = std::min(cap, static_cast<double>(left));
+    long long spent = 0;
+    int rounds = 0;
+    size_t added = 0;
+    bool pays = false;
+    {
+      work::Collect collect(&spent);
+      const long long start_count = work::now();
+      auto left = [&] { return static_cast<long long>(cap) - (work::now() - start_count); };
+      work::add(order_detect);
+      std::unique_ptr<DualSimplex> trial;
+      std::vector<Cut> cand;
+      for (; rounds < kRounds && !pays && left() > 0; ++rounds) {
+        DualSimplex& at = trial ? *trial : lp;
+        SepaContext ctx{p, at, at.x(), m0, data, rounds + 1, popt.max_nnz};
+        ctx.max_work = left();
+        cand.clear();
+        sepa.separate(ctx, cand);
+        work::add(sepa.work());
+        CutPool pool(p, popt);
+        for (Cut& c : cand) pool.add(std::move(c), ctx.x);
+        const std::vector<Cut> cuts = pool.select();
+        if (cuts.empty() || left() <= 0) break;
+        if (!trial) trial = std::make_unique<DualSimplex>(lp);
+        std::vector<Index> start{0}, idx;
+        std::vector<double> val, lo(cuts.size(), -kInf), up;
+        for (const Cut& c : cuts) {
+          idx.insert(idx.end(), c.idx.begin(), c.idx.end());
+          val.insert(val.end(), c.val.begin(), c.val.end());
+          start.push_back(static_cast<Index>(idx.size()));
+          up.push_back(c.rhs);
+        }
+        added += cuts.size();
+        trial->add_rows(static_cast<Index>(cuts.size()), start, idx, val, lo, up);
+        const long long lim = trial->work() + left(), outer = trial->work_limit();
+        trial->set_work_limit(outer >= 0 ? std::min(outer, lim) : lim);
+        LpOptions to = lpo;
+        to.farkas_tol_resolve = false;  // as in the rounds below
+        to.time_limit = std::max(0.0, opt.time_limit - timer.elapsed());
+        const LpStatus st = trial->solve(to);
+        trial->set_work_limit(outer);
+        if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) pays = true;
+        else if (st == LpStatus::Optimal || st == LpStatus::TimeLimit) rise = trial->objective() - z0;  // a bound already
+        pays = pays || rise > kRise * std::max(1.0, std::abs(z0));
+        if (st != LpStatus::Optimal) break;
+      }
+    }
+    if (pays) work::add(spent);
+    count_order_cycle_trial(pays, spent);
+    log.log(2, "  order cycle cuts, trial: %zu cuts in %d rounds, bound %.10g + %.4g, work %.3g of %.3g, %.2fs: %s\n", added,
+            rounds, p.display_sense * (z0 + p.offset), rise, static_cast<double>(spent), cap, timer.elapsed() - t0,
+            pays ? "kept" : "the loop does without them");
+    return pays;
+  };
+  bool order_cuts = opt.order_cycle;
+  auto is_order = [](const std::unique_ptr<Separator>& s) { return std::strcmp(s->name(), "ordcyc") == 0; };
+  if (const auto it = std::find_if(seps.begin(), seps.end(), is_order); it != seps.end()) {
+    if (!order_cycle_trial() || stage) {  // no trial, which counts the detection's work: here
+      work::add(order_detect);
+      sep_units += order_detect;
+      if (opt.sepa_work) loop_work += static_cast<double>(order_detect);
+    } else if (!order_cuts_pay(**it)) {
+      order_cuts = false;
+      seps.erase(it);
+      ref_seps.erase(std::remove_if(ref_seps.begin(), ref_seps.end(), is_order), ref_seps.end());
+    }
+  }
   std::vector<double> sep_time(seps.size(), 0.0);
   // CutLoopOptions::threads > 1: the separators called in a round, their cuts (separate_round), its pool.
   std::vector<size_t> sep_calls;
@@ -1474,6 +1562,15 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       }
     }
   }
+  if (mcf_modules_enabled()) {
+    McfCounts c;
+    for (const Cut& r : row_cuts) c.lp_cuts += std::strcmp(r.origin, "mcfmod") == 0;
+    if (c.lp_cuts > 0) count_mcf(c);
+  }
+  if (order_cycle_enabled()) {
+    count_order_cycle_rows(std::count_if(row_cuts.begin(), row_cuts.end(),
+                                         [](const Cut& c) { return std::strcmp(c.origin, "ordcyc") == 0; }));
+  }
   if (log.verbosity() >= 2 && stats.rounds > 0) {
     char buf[400];
     int len = 0;
@@ -1577,6 +1674,16 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   // LP state is consistent for the caller.
   LpStatus end_status = LpStatus::Optimal;
   if (stats.rounds > 0 || !rc_saved.empty()) end_status = solve();
+  if (cancel_agg_enabled() && lp.num_rows() == r0 + static_cast<Index>(row_cuts.size())) {  // else they have left
+    CancelAggCounts c;
+    for (const Cut& k : row_cuts) c.kept += std::strcmp(k.origin, "cagg") == 0;
+    add_cancel_agg_counts(c);
+  }
+  // MILP_ROW_HULL's rows in this LP (none when the loop's cuts have all left; an RLT stage kept below may drop some).
+  if (opt.row_hull && !stage && lp.num_rows() == r0 + static_cast<Index>(row_cuts.size())) {
+    count_row_hull_final(std::count_if(row_cuts.begin(), row_cuts.end(),
+                                       [](const Cut& c) { return std::strcmp(c.origin, "rowhull") == 0; }));
+  }
   // The RLT stage (CutLoopOptions::rlt_stage). The LP and everything the loop returns are as without it up to here and
   // stay so unless the stage is kept: it works on copies, calls none of the search's callbacks (on_lp records
   // global bounds, fix_fn fixes columns for good) and takes its work off this thread's count.
@@ -1631,6 +1738,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       st.dropped = dropped;
       CutLoopOptions so = opt;
       so.rlt_stage = false;
+      so.order_cycle = order_cuts;
       so.in_stage = &st;
       so.max_rounds = opt.rlt_rounds, so.max_rounds_cheap = 0;
       so.max_cuts_per_round = popt.max_cuts;

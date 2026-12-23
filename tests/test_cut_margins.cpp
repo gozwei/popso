@@ -1,12 +1,12 @@
 // T-0188: two cut rules for models whose columns sit at 1e8 to 1e9 (shifted integer and affine columns), both found by
-// the search fuzz (T-0187). Both are on by default (MILP_TMIR_DROPVAL since T-0188, MILP_IMPLBD_MARGIN since T-0287;
-// =0 restores the old code); each test sets its rule off and on through its override, so they hold whatever the
-// environment says.
+// the search fuzz (T-0187). Both are on by default (MILP_TMIR_DROPVAL since T-0188, at 2 since T-0771, MILP_IMPLBD_MARGIN
+// since T-0287; =0 restores the old code); each test sets its rule off and on through its override, so they hold
+// whatever the environment says.
 // - MILP_TMIR_DROPVAL (mir.cpp, separate_tableau): the tableau c-MIR's base row left out an entry below the row's
 //   rounding level (1e-4 x 1e-11 max |t|) whose relaxing-side bound is infinite. Implied 1780003 #9434: the logical of
 //   a row with rhs -5.0255e8 sits at 5.0255e8 with t = -4.03e-14, a term of -2.0e-5 that the base inequality lost; the
-//   node cuts built on it closed the node holding the optimum, OPTIMAL -11050.48 against the planted -17516.45. On, the
-//   entry is left out only when |t_j| max(1, |x_j|) <= 1e-9.
+//   node cuts built on it closed the node holding the optimum, OPTIMAL -11050.48 against the planted -17516.45. At 1 the
+//   entry is left out only when |t_j| max(1, |x_j|) <= 1e-9, at 2 (T-0763, test_cut_frac.cpp) never.
 // - MILP_IMPLBD_MARGIN (implied.cpp and CutData::build's implied variable-bound store): s_v = b - rest - ay v is a
 //   difference of numbers of 2e9 whose rounding, divided by |ax| = 1.5e-8, moved the bound past the optimum, tight on
 //   the row. Implied 1110003 #9797: row im1 (-0.00093 y0 - 5 v1 + 4 v2 - 1.5366e-8 x1 <= -1.6e9) implied

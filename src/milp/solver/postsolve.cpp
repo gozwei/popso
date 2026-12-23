@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "milp/lp/simplex.hpp"
+#include "milp/search/quad_fold.hpp"
 
 namespace milp {
 
@@ -24,6 +25,19 @@ bool holds_exact() { return holds_exact_level() > 0; }
 
 namespace {
 
+// MILP_ACCEPT_EXACT (T-0547's switch; 0, the default: off; read per call, so tests can set it, and as the search's
+// knob reads it): the search's measure for an incumbent, used by postsolve_result too (T-0663).
+int accept_exact_level() {
+  const char* v = std::getenv("MILP_ACCEPT_EXACT");
+  return v ? static_cast<int>(std::atof(v)) : 0;
+}
+
+// The search's slack_k_ (MILP_INT_SLACK_K), for MILP_ACCEPT_EXACT=4.
+double int_slack_k() {
+  const char* v = std::getenv("MILP_INT_SLACK_K");
+  return v ? std::atof(v) : 2.0;
+}
+
 // holds_exact_counts: the points each site's plain check took and the exact miss refused (process-wide).
 enum HoldsSite { kHoldsPolish, kHoldsPostsolved, kHoldsRounded, kHoldsStart, kHoldsSites };
 std::atomic<long long> g_holds_exact[kHoldsSites];
@@ -32,8 +46,19 @@ std::atomic<long long> g_holds_exact[kHoldsSites];
 // MILP_HOLDS_EXACT (see postsolve.hpp): where that is within 1e-6, the rows' miss computed error-free
 // (max_violation_exact, no ulp allowance) instead when it is beyond 1e-6, so that the check refuses the point; site
 // counts such refusals.
+// MILP_QUAD_INT_SLACK: where the plain check takes x, the quadratic rows and the rows with products judged with the
+// integers folded in (quad_fold.hpp), as the search judged its points.
+// MILP_ACCEPT_EXACT=4 (T-0892): where the plain check takes x, the rows' miss with the integers rounded, as in the search.
 double checked_violation(const MipProblem& p, const std::vector<double>& x, HoldsSite site) {
   const double v = p.max_violation(x);
+  if (v <= 1e-6 && accept_exact_level() == 4) {
+    if (const double r = p.max_row_miss(x, int_slack_k(), 1e-6); !(r <= 1e-6)) return r;
+  }
+  if (v <= 1e-6 && p.nonlinear() && quad_int_slack_enabled()) {
+    if (const QuadFold f(p); !f.empty()) {
+      if (const double w = f.violation(x, 0.0, 1e-6); !(w <= 1e-6)) return w;
+    }
+  }
   if (!(v <= 1e-6) || !holds_exact()) return v;
   const double e = p.max_violation_exact(x, 0.0);
   if (e <= 1e-6) return v;
@@ -151,13 +176,6 @@ bool obj_margin_holds(const MipProblem& p, const SolverParams& params, double cl
   return !on;
 }
 
-// MILP_ACCEPT_EXACT (T-0547's switch; 0, the default: off; read per call, so tests can set it, and as the search's
-// knob reads it): the search's measure for an incumbent, used by postsolve_result too (T-0663).
-int accept_exact_level() {
-  const char* v = std::getenv("MILP_ACCEPT_EXACT");
-  return v ? static_cast<int>(std::atof(v)) : 0;
-}
-
 // The time limit of an LP without which the run returns no solution at all: from now at least a twentieth of the
 // solve's limit (2-10 s; MILP_REPAIR_GRACE seconds), also past that limit.
 double repair_limit(const SolverParams& params, const Timer& timer) {
@@ -190,11 +208,33 @@ bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverPar
     // 1.15e-4 in r1's double sum (terms of 8.6e13) and by 0 exactly, was dropped, and the re-solve without presolve
     // ran out of time with no answer. Only where the double sums miss (p.max_violation, not viol): a check that puts
     // the exact miss of a point whose sums are within 1e-6 in viol (MILP_HOLDS_EXACT, T-0660) refuses that point,
-    // and the refusal stands, also under =1's allowance.
-    if (const double ex = p.max_violation_exact(mr->x, ae == 1 ? 4.0 : 0.0); ex <= 1e-6) {
+    // and the refusal stands, also under =1's allowance. =4: exactly within 1e-6, as it is and with its integers
+    // rounded; without the allowance the search gives a row's continuous terms, which here kept points that are repaired
+    // without the switch (adversary iint 8921 #499: continuous X1 = 768 + 6.6e-12 times 9.3e6, row R2 missed by 5.7e-6 in
+    // the returned point; the LP over the continuous columns below finds one that holds, at the same objective).
+    if (const double ex = ae == 4 ? std::max(p.max_violation_exact(mr->x, 0.0),
+                                             p.max_row_miss(mr->x, int_slack_k(), 1e-6))
+                                  : p.max_violation_exact(mr->x, ae == 1 ? 4.0 : 0.0);
+        ex <= 1e-6) {
       log.log(1, "Postsolved solution misses the original problem by %.3g in the rows' double sums and by %.3g "
               "exactly: kept (MILP_ACCEPT_EXACT=%d)\n", p.max_violation(mr->x), ex, ae);
       viol = ex;
+    }
+  }
+  if (!(viol <= 1e-6) && pre.has_exact_steps()) {
+    // MILP_SUBST_ROUNDOFF (T-0867): the same point with the substituted columns from their equations' exact
+    // coefficients. The stored ones, rounded, put x at -2^28 + 2.4e-7 for -2^28: 1.19e-6 off, and the re-solve without
+    // presolve below lost the optimum that the presolved problem had.
+    std::vector<double> x2 = pre.postsolve(reduced, true);
+    const double v2 = checked_violation(p, x2, kHoldsPostsolved);
+    if (v2 <= 1e-6 && (mr->status != Status::Optimal ||
+                       (p.objective(x2) <= mr->objective + 1e-6 * scale &&
+                        obj_margin_holds(p, params, mr->claimed, mr->objective - mr->bound, "postsolve-exact",
+                                         p.objective(x2), mr->objective, mr->objective, 1e-6 * scale, x2, mr->x)))) {
+      log.log(2, "Postsolved solution violated the original problem by %.3g; with the substituted rows' exact "
+              "coefficients by %.3g (MILP_SUBST_ROUNDOFF)\n", viol, v2);
+      mr->x = std::move(x2);
+      viol = v2;
     }
   }
   if (!(viol <= 1e-6)) {

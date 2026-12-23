@@ -11,6 +11,7 @@
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/lp/exact_dot.hpp"
+#include "milp/search/mip_problem.hpp"
 #include "milp/solver/quad_answer.hpp"
 #include "milp/solver/solver.hpp"
 
@@ -65,6 +66,92 @@ std::string moved_most(const Model& m, Index i, const std::vector<double>& x, co
 
 std::atomic<long long> g_reports{0};
 thread_local std::optional<Status> t_replaced;  // answer_exact_take_replaced (the tests)
+
+// The measurement of both forms of a problem: p's matrix, sides and bounds (Model and MipProblem name them alike).
+// semi(j): column j may also be 0.
+template <class Problem, class Semi>
+AnswerCheck measure(const Problem& p, const Semi& semi, const std::vector<double>& x) {
+  AnswerCheck c;
+  const Index n = p.num_cols(), m = p.num_rows();
+  if (static_cast<Index>(x.size()) != n) return c;
+  // Each row's sum as Dot2 keeps it (exact_dot.hpp: hi the running sum of the rounded products, lo their errors and
+  // the additions'), its products' magnitudes and count (dot2_finish's error bound, far below 1e-6 here), and its
+  // largest term.
+  std::vector<double> hi(static_cast<size_t>(m), 0.0), lo(static_cast<size_t>(m), 0.0);
+  std::vector<double> abs_sum(static_cast<size_t>(m), 0.0), largest(static_cast<size_t>(m), 0.0);
+  std::vector<double> count(static_cast<size_t>(m), 0.0);
+  for (Index j = 0; j < n; ++j) {
+    const double xj = x[static_cast<size_t>(j)];
+    // The bound: x - ub (lb - x) exactly is d + e (TwoSum); a semi-continuous column may also be 0.
+    double miss = 0.0;
+    bool missed = false, missed_beyond = false;
+    for (const bool upper : {false, true}) {
+      const double b = upper ? p.col_ub[static_cast<size_t>(j)] : p.col_lb[static_cast<size_t>(j)];
+      if (std::isinf(b) && (upper ? b > 0.0 : b < 0.0)) continue;
+      const double d = upper ? xj - b : b - xj;
+      const double e = upper ? exact::two_sum_err(xj, -b, d) : exact::two_sum_err(b, -xj, d);
+      if (above(d, e, kAnswerTol)) missed = true, miss = std::max(miss, d);
+      if (beyond(d, e, std::abs(xj))) missed_beyond = true;
+    }
+    if (missed && xj == 0.0 && semi(j)) missed = false;
+    if (missed) {
+      ++c.bounds_missed;
+      if (!(std::abs(xj) < kLargeTerm)) {
+        ++c.bounds_missed_large;
+      } else if (missed_beyond) {
+        ++c.bounds_missed_beyond;
+        if (c.beyond_col < 0 || miss > c.beyond_bound_miss) c.beyond_bound_miss = miss, c.beyond_col = j;
+      }
+      if (c.worst_col < 0 || miss > c.worst_bound_miss) c.worst_bound_miss = miss, c.worst_col = j;
+    }
+    if (xj == 0.0) continue;
+    for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+      const size_t i = static_cast<size_t>(p.A.index[k]);
+      const double a = p.A.value[k];
+      exact::dot2_add(hi[i], lo[i], a, xj);
+      const double t = a * xj;
+      abs_sum[i] += std::abs(t);
+      largest[i] = std::max(largest[i], std::abs(t));
+      count[i] += 1.0;
+    }
+  }
+  for (Index i = 0; i < m; ++i) {
+    const size_t k = static_cast<size_t>(i);
+    if (largest[k] >= kLargeTerm) ++c.rows_large;
+    // lb - sum and sum - ub, each as r_hi + r_lo (dot2_finish computes c - sum).
+    double miss = 0.0;
+    bool missed = false, missed_beyond = false;
+    for (const bool upper : {false, true}) {
+      const double side = upper ? p.row_ub[k] : p.row_lb[k];
+      if (std::isinf(side) && (upper ? side > 0.0 : side < 0.0)) continue;
+      double r_hi = 0.0, r_lo = 0.0;
+      exact::dot2_finish(side, hi[k], lo[k], abs_sum[k], count[k], r_hi, r_lo);
+      if (upper) r_hi = -r_hi, r_lo = -r_lo;
+      if (above(r_hi, r_lo, kAnswerTol)) missed = true, miss = std::max(miss, std::isnan(r_hi) ? kInf : r_hi);
+      if (beyond(r_hi, r_lo, largest[k])) missed_beyond = true;
+    }
+    if (!missed) continue;
+    ++c.rows_missed;
+    if (largest[k] >= kLargeTerm || !std::isfinite(miss)) {
+      ++c.rows_missed_large;
+    } else if (missed_beyond) {
+      ++c.rows_missed_beyond;
+      if (c.beyond_row < 0 || miss > c.beyond_row_miss) c.beyond_row_miss = miss, c.beyond_row = i;
+    }
+    if (c.worst_row < 0 || miss > c.worst_row_miss) c.worst_row_miss = miss, c.worst_row = i, c.worst_row_term = largest[k];
+  }
+  return c;
+}
+
+// What the measurements c and w (integer columns rounded; c itself where none moves) say of a status, at `mode`.
+bool refuses(int mode, const AnswerCheck& c, const AnswerCheck& w) {
+  const bool missed = c.rows_missed + c.bounds_missed + w.rows_missed + w.bounds_missed > 0;
+  const bool missed_large =
+      c.rows_missed_large + c.bounds_missed_large + w.rows_missed_large + w.bounds_missed_large > 0;
+  const bool missed_beyond =
+      c.rows_missed_beyond + c.bounds_missed_beyond + w.rows_missed_beyond + w.bounds_missed_beyond > 0;
+  return mode == 2 ? missed : mode >= 3 && (missed_large || (mode >= 4 && missed_beyond));
+}
 
 // A status that claims the point: OPTIMAL or a limit becomes NUMERIC, any other stays.
 void refuse_point(SolveResult& r) {
@@ -153,83 +240,54 @@ RoundedPoint round_integers(const Model& model, const std::vector<double>& x) {
 }
 
 AnswerCheck check_answer_exact(const Model& model, const std::vector<double>& x) {
-  AnswerCheck c;
-  const Index n = model.num_cols(), m = model.num_rows();
-  if (static_cast<Index>(x.size()) != n) return c;
-  // Each row's sum as Dot2 keeps it (exact_dot.hpp: hi the running sum of the rounded products, lo their errors and
-  // the additions'), its products' magnitudes and count (dot2_finish's error bound, far below 1e-6 here), and its
-  // largest term.
-  std::vector<double> hi(static_cast<size_t>(m), 0.0), lo(static_cast<size_t>(m), 0.0);
-  std::vector<double> abs_sum(static_cast<size_t>(m), 0.0), largest(static_cast<size_t>(m), 0.0);
-  std::vector<double> count(static_cast<size_t>(m), 0.0);
-  for (Index j = 0; j < n; ++j) {
-    const double xj = x[static_cast<size_t>(j)];
-    // The bound: x - ub (lb - x) exactly is d + e (TwoSum); a semi-continuous column may also be 0.
-    double miss = 0.0;
-    bool missed = false, missed_beyond = false;
-    for (const bool upper : {false, true}) {
-      const double b = upper ? model.col_ub[static_cast<size_t>(j)] : model.col_lb[static_cast<size_t>(j)];
-      if (std::isinf(b) && (upper ? b > 0.0 : b < 0.0)) continue;
-      const double d = upper ? xj - b : b - xj;
-      const double e = upper ? exact::two_sum_err(xj, -b, d) : exact::two_sum_err(b, -xj, d);
-      if (above(d, e, kAnswerTol)) missed = true, miss = std::max(miss, d);
-      if (beyond(d, e, std::abs(xj))) missed_beyond = true;
-    }
-    if (missed && is_semi_type(model.col_type[static_cast<size_t>(j)]) && xj == 0.0) missed = false;
-    if (missed) {
-      ++c.bounds_missed;
-      if (!(std::abs(xj) < kLargeTerm)) {
-        ++c.bounds_missed_large;
-      } else if (missed_beyond) {
-        ++c.bounds_missed_beyond;
-        if (c.beyond_col < 0 || miss > c.beyond_bound_miss) c.beyond_bound_miss = miss, c.beyond_col = j;
-      }
-      if (c.worst_col < 0 || miss > c.worst_bound_miss) c.worst_bound_miss = miss, c.worst_col = j;
-    }
-    if (xj == 0.0) continue;
-    for (Index p = model.A.begin(j); p < model.A.end(j); ++p) {
-      const size_t i = static_cast<size_t>(model.A.index[p]);
-      const double a = model.A.value[p];
-      exact::dot2_add(hi[i], lo[i], a, xj);
-      const double t = a * xj;
-      abs_sum[i] += std::abs(t);
-      largest[i] = std::max(largest[i], std::abs(t));
-      count[i] += 1.0;
-    }
-  }
-  for (Index i = 0; i < m; ++i) {
-    const size_t k = static_cast<size_t>(i);
-    if (largest[k] >= kLargeTerm) ++c.rows_large;
-    // lb - sum and sum - ub, each as r_hi + r_lo (dot2_finish computes c - sum).
-    double miss = 0.0;
-    bool missed = false, missed_beyond = false;
-    for (const bool upper : {false, true}) {
-      const double side = upper ? model.row_ub[k] : model.row_lb[k];
-      if (std::isinf(side) && (upper ? side > 0.0 : side < 0.0)) continue;
-      double r_hi = 0.0, r_lo = 0.0;
-      exact::dot2_finish(side, hi[k], lo[k], abs_sum[k], count[k], r_hi, r_lo);
-      if (upper) r_hi = -r_hi, r_lo = -r_lo;
-      if (above(r_hi, r_lo, kAnswerTol)) missed = true, miss = std::max(miss, std::isnan(r_hi) ? kInf : r_hi);
-      if (beyond(r_hi, r_lo, largest[k])) missed_beyond = true;
-    }
-    if (!missed) continue;
-    ++c.rows_missed;
-    if (largest[k] >= kLargeTerm || !std::isfinite(miss)) {
-      ++c.rows_missed_large;
-    } else if (missed_beyond) {
-      ++c.rows_missed_beyond;
-      if (c.beyond_row < 0 || miss > c.beyond_row_miss) c.beyond_row_miss = miss, c.beyond_row = i;
-    }
-    if (c.worst_row < 0 || miss > c.worst_row_miss) c.worst_row_miss = miss, c.worst_row = i;
-  }
+  AnswerCheck c = measure(model, [&](Index j) { return is_semi_type(model.col_type[static_cast<size_t>(j)]); }, x);
   if (c.worst_row >= 0) {
     // The plain double sum, as the solver's own measure (Model::violation) computes it.
     const std::vector<double> act = model.row_activity(x);
     const size_t k = static_cast<size_t>(c.worst_row);
     c.worst_row_plain = std::max(model.row_lb[k] - act[k], act[k] - model.row_ub[k]);
-    c.worst_row_term = largest[k];
   }
   return c;
+}
+
+AnswerCheck check_answer_exact(const MipProblem& p, const std::vector<double>& x) {
+  return measure(p, [](Index) { return false; }, x);
+}
+
+bool answer_refused(const Model& model, const std::vector<double>& x) {
+  const int mode = answer_exact_mode();
+  if (mode < 2) return false;
+  const AnswerCheck c = check_answer_exact(model, x);
+  if (refuses(mode, c, c)) return true;
+  if (!answer_exact_round()) return false;
+  const RoundedPoint rp = round_integers(model, x);
+  return rp.moved && refuses(mode, c, check_answer_exact(model, rp.x));
+}
+
+bool answer_refused(const MipProblem& p, const std::vector<double>& x) {
+  const int mode = answer_exact_mode();
+  if (mode < 2) return false;
+  const AnswerCheck c = check_answer_exact(p, x);
+  if (refuses(mode, c, c)) return true;
+  if (!answer_exact_round()) return false;
+  std::vector<double> y = x;
+  bool moved = false;
+  for (size_t j = 0; j < std::min(y.size(), p.is_int.size()); ++j) {
+    if (!p.is_int[j] || !std::isfinite(y[j]) || std::round(y[j]) == y[j]) continue;
+    y[j] = std::round(y[j]);
+    moved = true;
+  }
+  return moved && refuses(mode, c, check_answer_exact(p, y));
+}
+
+bool answer_holds(const Model& model, const std::vector<double>& x) {
+  const auto holds = [&](const std::vector<double>& y) {
+    const AnswerCheck c = check_answer_exact(model, y);
+    return c.rows_missed == 0 && c.bounds_missed == 0;
+  };
+  if (static_cast<Index>(x.size()) != model.num_cols() || !holds(x)) return false;
+  const RoundedPoint rp = round_integers(model, x);
+  return !rp.moved || holds(rp.x);
 }
 
 void answer_exact_report(const Model& model, const SolverParams& params, SolveResult& r) {
@@ -260,10 +318,6 @@ void answer_exact_report(const Model& model, const SolverParams& params, SolveRe
   const AnswerCheck w = rp.moved ? check_answer_exact(model, rp.x) : c;
   const double secs = timer.elapsed();
   const bool missed = c.rows_missed + c.bounds_missed + w.rows_missed + w.bounds_missed > 0;
-  const bool missed_large =
-      c.rows_missed_large + c.bounds_missed_large + w.rows_missed_large + w.bounds_missed_large > 0;
-  const bool missed_beyond =
-      c.rows_missed_beyond + c.bounds_missed_beyond + w.rows_missed_beyond + w.bounds_missed_beyond > 0;
   // Value 3: how many of the missed rows (bounds) have the large term its status asks for. Value 4: also how many of the
   // others are missed by more than rounding at their size explains, and the worst of those.
   const auto with_large = [mode](Index large, Index others, const std::string& worst, double miss, const char* size) {
@@ -316,9 +370,7 @@ void answer_exact_report(const Model& model, const SolverParams& params, SolveRe
             c.rows_large, c.rows_large == 1 ? " has" : "s have");
   }
   const Status before = r.status;
-  if (mode == 2 ? missed : mode >= 3 && (missed_large || (mode >= 4 && missed_beyond))) {
-    refuse_point(r);
-  }
+  if (refuses(mode, c, w)) refuse_point(r);
   std::string status = to_string(before);
   if (r.status != before) status += std::string(" -> ") + to_string(r.status);
   const auto s = [](Index k) { return k == 1 ? "" : "s"; };

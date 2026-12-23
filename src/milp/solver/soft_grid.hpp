@@ -1,6 +1,6 @@
 #pragma once
-// MILP_SOFT_GRID (T-0734; 0, off by default; read once per solve): the optimal values that a model of binary decisions
-// with independent continuous penalties can have, against the last open part of the gap.
+// MILP_SOFT_GRID (T-0734; 2 by default since T-0802, 0: off; read once per solve): the optimal values that a model of
+// binary decisions with independent continuous penalties can have, against the last open part of the gap.
 //
 // The model, as read (before presolve): minimize sum_i y_i, no constant, over binary columns x without cost and 1 to 64
 // continuous columns y_i >= 0 without an upper bound, cost 1, whose only entry is -1 in a row a_i x - y_i <= b_i of its
@@ -48,7 +48,7 @@
 
 namespace milp {
 
-// The switch: 0, 1 or 2 (unset or empty: 0; larger values as 2).
+// The switch: 0, 1 or 2 (unset or empty: 2, the default since T-0802; larger values as 2).
 int soft_grid_mode();
 // MILP_DEBUG_SOFT_GRID, for the control of the exact tests only (tests/test_soft_grid.cpp, tools/adversary.sh soft):
 // breaks one step of the proof on purpose, so that the checks can be seen to fail. 1: the bound on a grid of 1/10 in

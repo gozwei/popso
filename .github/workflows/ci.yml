@@ -92,15 +92,16 @@ jobs:
 
   sanitizers:
     if: github.repository == 'gozwei/popso'
-    # Two runners share the unit tests (T-0645: one took 38 to 53 minutes, and over 60 once). Not two processes
-    # on one runner: tests with threads or time limits must not share cores.
+    # Four runners share the unit tests: with two, a job took 33 to 46 minutes on v0.17.9's 1,152 tests, and
+    # v0.18.0 has 1,635 (T-0645, T-1011). Not several processes on one runner: tests with threads or time
+    # limits must not share cores.
     name: linux-sanitizers (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: ['1/2', '2/2']
+        shard: ['1/4', '2/4', '3/4', '4/4']
     env:
       ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -121,8 +122,8 @@ jobs:
         run: build/popso_tests --shard ${{ matrix.shard }}
 
       - name: Tests (C API, CLI)
-        # Once, not in every shard (about 20 seconds).
-        if: matrix.shard == '2/2'
+        # Once, not in every shard (6 to 7 minutes): in the shard whose unit tests are expected to be the shortest.
+        if: matrix.shard == '2/4'
         # The Python binding test is left out: python itself is not built with the sanitizers,
         # so it cannot load the instrumented library.
         run: ctest --test-dir build --output-on-failure -E '^(unit|python)$'

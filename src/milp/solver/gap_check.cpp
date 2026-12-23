@@ -21,6 +21,8 @@ bool gap_left_open(const Model& model, const SolverParams& params, const SolveRe
   const double ahead = model.sense == ObjSense::Maximize ? r.bound - r.objective : r.objective - r.bound;
   if (std::isnan(ahead)) return true;
   const double v = std::abs(r.objective);
+  // MILP_SPATIAL_GAP (T-0863): the nonconvex route's measure (SolveResult::gap_ruled), as its status follows it.
+  if (r.gap_ruled) return ahead > std::max(params.mip_abs_gap, std::max(params.mip_rel_gap, 1e-6) * std::max(1.0, v));
   const double allowed =
       std::max({params.mip_abs_gap, params.mip_rel_gap * std::max(v, 1e-10), 1e-9 * std::max(1.0, v)});
   return ahead > allowed;

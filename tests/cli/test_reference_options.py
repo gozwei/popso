@@ -169,6 +169,7 @@ def main():
     sys.path.insert(0, os.path.join(SOURCE, "benchmarks"))
     import reference
     ref = reference
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # gate_order.py; PYTHONSAFEPATH=1 leaves it out (T-0913)
     import gate_order
     unittest.main(**gate_order.options())
 

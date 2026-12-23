@@ -172,6 +172,7 @@ struct CutLoopOptions {
   long long probe_work = -1;     // probing work limit (matrix entries; -1: from the problem size)
   bool gomory = true, cover = true, mir = true, clique = true, implied_bound = true, zerohalf = true;
   bool mcf = true;  // network cut-sets (MILP_MCF=0: off)
+  bool row_hull = false;  // exact hulls of rows with few distinct coefficients (MILP_ROW_HULL, T-0976; row_hull.hpp)
   Tolerances tol;
   // Called with the LP after every optimal solve of the loop (the initial one and each round's):
   // the root search records reduced costs of all these LP optima for reduced-cost fixing.
@@ -256,6 +257,8 @@ struct CutLoopOptions {
   std::function<double()> rlt_cutoff_fn;
   // Set by cut_loop for the stage's own call (the state it goes on from; cut_loop.cpp).
   RltStage* in_stage = nullptr;
+  // false: no cycle and subtour cuts even with MILP_ORDER_CYCLE (the RLT stage of a loop whose trial of them was in vain).
+  bool order_cycle = true;
   // Diagnostics (MILP_DEBUG_SOL): the known optimal point the cuts are checked against, as the search holds it
   // (canonicalized for its orbitopes; empty when the search dropped it). nullptr: read from the file. The search
   // passes its own: cuts derived from bounds that the orbitopes fixed (root strong branching's global fixings)

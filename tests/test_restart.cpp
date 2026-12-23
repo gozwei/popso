@@ -377,6 +377,42 @@ TEST(restart_fuzz_keeps_optimum) {
   CHECK(restarted >= compared / 4);  // the restarts happen
 }
 
+// T-0994: a restarted problem whose presolved answer is discarded (forced here: MILP_DEBUG_DISCARD_RESTART) is solved
+// again without presolve. That search could ask for another restart, which nobody acts on, and its unfinished answer was
+// returned as OPTIMAL (drayage-25-23 with the discard forced: 101344.27 for 101282.65). The optimum of a solve without
+// restarts, with restarts asked for at every root and in the tree.
+TEST(restart_discarded_presolved_answer_keeps_optimum) {
+  std::mt19937 rng(20261221u);
+  const long long before = debug_restart_discards();
+  int wrong = 0;
+  for (int it = 0; it < 28; ++it) {
+    const Model m = restart_fuzz_model(rng);
+    SolveResult ref;
+    {
+      RestartEnv env({{"MILP_MAX_RESTARTS", "0"}, {"MILP_MAX_TREE_RESTARTS", "0"}});
+      ref = solve_restart_model(m, 1, true, 1);
+    }
+    REQUIRE(ref.status == Status::Optimal);
+    RestartEnv env({{"MILP_DEBUG_DISCARD_RESTART", "1"},
+                    {"MILP_RESTART_FRAC", "0.001"},
+                    {"MILP_RESTART_FRAC2", "0.001"},
+                    {"MILP_RESTART_MIN", "1"},
+                    {"MILP_RESTART_MINRED", "0"},
+                    {"MILP_RESTART_WORK", "1e9"},
+                    {"MILP_TREE_RESTART", "0.001"},
+                    {"MILP_TREE_RESTART_NODES", "1e9"}});
+    const SolveResult r = solve_restart_model(m, 1, true, 1);
+    if (!CHECK(r.status == Status::Optimal) || !CHECK_NEAR(r.objective, ref.objective, 1e-6)) {
+      ++wrong;
+      std::fprintf(stderr, "  case %d: %s %.10g, without restarts %.10g\n", it, to_string(r.status), r.objective,
+                   ref.objective);
+    }
+  }
+  const long long discards = debug_restart_discards() - before;
+  std::printf("  %lld presolved answers discarded, %d wrong\n", discards, wrong);
+  CHECK(discards >= 10);  // the path is taken (25 of 28; without the correction cases 10 and 27 are wrong)
+}
+
 // T-0614: scaled_vub 6020001 #6936 (T-0610; tests/data/regression/t0614_scaled_vub_case6936.mps, MIN, exact optimum 4).
 // The root closes only by the cut tolerance's carry (MILP_CUT_ROWTOL=128): it stays open by 3.3e-7 and restarts with
 // the incumbent 4. The restart's root cuts and bounds were made for points below the cutoff, so q2 does not hold the
@@ -396,6 +432,7 @@ TEST(restart_keep_incumbent_scaled_vub6936) {
     for (const Run run : {Run{1, true, false}, Run{4, true, false}, Run{1, false, false}, Run{4, false, false},
                           Run{1, true, true}}) {
       milp_test::ScopedEnv env("MILP_RESTART_KEEP_INC", setting);
+      env.set("MILP_VI_PROP", "0");  // with 3 (T-0967) no restart of this case is worse: 4 in every run, kept 0
       if (run.fuzz) env.set("MILP_FJ_FIRST_RELEASE", "1e5").set("MILP_CDS_FIRST", "1e6");
       SolverParams p;
       p.verbosity = 0;

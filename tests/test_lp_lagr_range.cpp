@@ -27,6 +27,7 @@
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
+#include "col_scale.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -142,11 +143,23 @@ TEST(lp_lagr_range_default_on) {
 
 // #297's LP relaxation (its optimum is at most the MIP's -10) with the cutoff -9.999999 tested at every iteration.
 // Off: CutoffReached at c^T x = -9.99998416 (f free at 0, d_f = -1.6e-13). On (=1 and =2): f's term at its implied
-// upper bound (1.2e10, from one row) puts the Lagrangian below the cutoff, and the solve goes on.
+// upper bound (1.2e10, from one row) puts the Lagrangian below the cutoff, and the solve goes on. That is f's unscaled
+// column; scaled (MILP_LP_COL_SCALE, the default since T-0771) the LP comes to its optimum with the switch off too.
 TEST(lp_lagr_range_conflict297_lp) {
   const Model m = read_regression("t0180_conflict297.mps");
   for (int mode = 0; mode <= 2; ++mode) {
     LagrRange sw(mode);
+    {
+      const milp_test::ColScale scaled(2);
+      DualSimplex lp;
+      lp.load(m.A, m.obj, m.col_lb, m.col_ub, m.row_lb, m.row_ub);
+      lp.set_cutoff_inc(true);
+      LpOptions opt;
+      opt.objective_cutoff = -9.999999;
+      CHECK(lp.solve(opt) == LpStatus::Optimal);
+      CHECK(lp.objective() <= -10.0 + 1e-6);
+    }
+    const milp_test::ColScale unscaled(0);
     DualSimplex lp;
     lp.load(m.A, m.obj, m.col_lb, m.col_ub, m.row_lb, m.row_ub);
     lp.set_cutoff_inc(true);

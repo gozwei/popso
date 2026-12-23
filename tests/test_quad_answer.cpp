@@ -1,5 +1,6 @@
-// MILP_ANSWER_EXACT_QUAD (T-0787, off; solver/quad_answer.hpp): the returned point of a quadratic model measured
-// error-free against the model as read; a point that misses is solved again without presolve, or the status is NUMERIC.
+// MILP_ANSWER_EXACT_QUAD (T-0787, the default since T-0836; solver/quad_answer.hpp): the returned point of a quadratic
+// model measured error-free against the model as read; a point that misses is solved again without presolve, or the
+// status is NUMERIC. The tests run with nothing set; the old value 0 is kept as a control where it was pinned.
 
 #include <algorithm>
 #include <cmath>
@@ -12,8 +13,11 @@
 #include "milp/core/model.hpp"
 #include "milp/io/lp_reader.hpp"
 #include "milp/io/mps_reader.hpp"
+#include "milp/qp/qp_presolve.hpp"
+#include "milp/search/mip_problem.hpp"
 #include "milp/solver/answer_check.hpp"
 #include "milp/solver/quad_answer.hpp"
+#include "milp/solver/quad_point.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
@@ -51,7 +55,7 @@ const char* const kBigM =
 }  // namespace
 
 TEST(quad_answer_switch) {
-  for (const auto& [v, want] : {std::pair<const char*, bool>{nullptr, false}, {"", false}, {"0", false}, {"1", true}}) {
+  for (const auto& [v, want] : {std::pair<const char*, bool>{nullptr, true}, {"", true}, {"0", false}, {"1", true}}) {
     const QuadSwitch e(v);
     CHECK_EQ(answer_exact_quad(), want);
     const milp_test::ScopedEnv none("MILP_ANSWER_EXACT", "0");
@@ -121,12 +125,14 @@ TEST(quad_answer_objective) {
   CHECK(quad_objective_miss(m, x, std::numeric_limits<double>::quiet_NaN()) == kInf);
 }
 
-// The report's status: with the switch a missed point keeps no status that claims it; without it nothing changes.
+// The report's status: with the switch (nothing set, or 1) a missed point keeps no status that claims it; at 0 nothing
+// changes.
 TEST(quad_answer_status) {
   const Model m = read_lp_string(kMixed);
   const SolverParams params = quiet();
-  for (const bool on : {false, true}) {
-    const QuadSwitch e(on ? "1" : nullptr);
+  for (const char* v : {"0", static_cast<const char*>(nullptr), "1"}) {
+    const bool on = v == nullptr || *v != '0';
+    const QuadSwitch e(v);
     for (const bool miss : {false, true}) {
       for (const Status st : {Status::Optimal, Status::TimeLimit, Status::NodeLimit, Status::MemoryLimit,
                               Status::IterationLimit, Status::Interrupted, Status::NumericalError, Status::Unbounded}) {
@@ -152,10 +158,18 @@ TEST(quad_answer_status) {
   }
 }
 
-// Points that presolve got wrong: the solve without presolve answers.
+// Points that presolve got wrong: the solve without presolve answers. Since T-0836 the QP presolve keeps kBigM's row by
+// its own tolerance (MILP_QP_PRESOLVE_ROWS), so the point holds the first time; at that switch's old value 0 it does not.
 TEST(quad_answer_solved_again) {
-  const QuadSwitch e("1");
+  const QuadSwitch e(nullptr);
   const Model m = read_lp_string(kBigM);
+  {
+    const SolveResult r = solve(m, quiet());
+    CHECK(r.status == Status::Optimal);
+    CHECK_NEAR(r.objective, 10.140625, 1e-6);
+    CHECK(check_quad_answer(m, r.x).holds());
+  }
+  const milp_test::ScopedEnv rows("MILP_QP_PRESOLVE_ROWS", "0");
   const SolveResult r = solve(m, quiet());
   CHECK(r.status == Status::Optimal);
   CHECK_NEAR(r.objective, 10.140625, 1e-6);
@@ -176,7 +190,9 @@ TEST(quad_answer_solved_again) {
 
 // #125 of T-0780's generator (seed 780005): the outer approximation's point misses the quadratic row by more than 1e-6,
 // and there is no presolve to leave out. The model is in test_quad_point.cpp too, with its cure (MILP_QC_POINT).
+// MILP_QP_BRING_BACK cures it as well, after the check: it is pinned off, the case of a point that misses.
 TEST(quad_answer_outer_approximation) {
+  const milp_test::ScopedEnv bring("MILP_QP_BRING_BACK", "0");
   const Model m = read_mps_string(
       "NAME QP\nROWS\n N obj\n E r0\n G r1\n L r2\nCOLUMNS\n x0 obj -1.75\n x0 r0 1.0\n x0 r1 0.875\n x0 r2 -1.625\n"
       " x1 obj 2.125\n x1 r0 1.0\n x1 r1 0.5\n x2 obj -9.0\n x2 r0 1.0\n x2 r1 0.375\n x2 r2 -1.25\n x3 obj 1.75\n"
@@ -191,7 +207,7 @@ TEST(quad_answer_outer_approximation) {
   p.deterministic = false;  // in deterministic mode its point holds
   for (const bool cure : {false, true}) {
     const milp_test::ScopedEnv point("MILP_QC_POINT", cure ? "1" : "0");
-    const QuadSwitch e("1");
+    const QuadSwitch e(nullptr);
     const SolveResult r = solve(m, p);
     REQUIRE(r.has_solution);
     const QuadAnswerCheck c = check_quad_answer(m, r.x);
@@ -205,7 +221,7 @@ TEST(quad_answer_outer_approximation) {
 // Semi-continuous columns at zero come back as 1e-10 to 6e-8 (from the barrier at the nodes): they hold. With 0 taken
 // as exactly 0.0 only, both of these right answers were NUMERIC (#6 and #90 of the review's generator, seed 787002).
 TEST(quad_answer_semicontinuous) {
-  const QuadSwitch e("1");
+  const QuadSwitch e(nullptr);
   const std::pair<const char*, double> models[] = {
       {"Minimize\n obj: 8 x0 + 5.75 x1 - 6.5 x2 + 1.5 x3 + 7.5 x4 + 5.25 x5 - 6 x6 + 7.75 x7 + [ 1.125 x0 ^2 + 1.625 x1 ^2"
        " + 1.25 x2 ^2 + 0.5 x3 ^2 + 1.375 x4 ^2 + 1.125 x5 ^2 + 1.875 x6 ^2 + 2 x7 ^2 ] / 2\nSubject To\n"
@@ -248,11 +264,11 @@ TEST(quad_answer_same_solve) {
     const Model m = read_lp_string(text);
     SolveResult off, on;
     {
-      const QuadSwitch e(nullptr);
+      const QuadSwitch e("0");
       off = solve(m, quiet());
     }
     {
-      const QuadSwitch e("1");
+      const QuadSwitch e(nullptr);
       on = solve(m, quiet());
     }
     CHECK(off.status == Status::Optimal && on.status == off.status);
@@ -260,5 +276,191 @@ TEST(quad_answer_same_solve) {
     CHECK_EQ(on.stats.nodes, off.stats.nodes);
     CHECK_EQ(on.stats.lp_iterations, off.stats.lp_iterations);
     CHECK_EQ(on.stats.work, off.stats.work);
+  }
+}
+
+// MILP_ANSWER_RETRY_SAME (T-0936): where the QP presolve changed nothing, the solve without presolve is the same solve
+// again, so it is not made. t0936_identity_qp.lp: four dense equations over 100 columns, coefficients up to 1e9 (a small
+// BOYD1); the barrier's point misses r1 by 1.5e-5, the rule allows 4.8e-6 there. Without the switch the model is solved
+// twice and ends NUMERIC at the point of the first solve; with it once, the same status and point. MILP_QP_BRING_BACK
+// (T-0949) brings that point back, OPTIMAL: it is pinned off, the case of a point that misses.
+TEST(quad_answer_retry_same) {
+  const QuadSwitch e(nullptr);
+  const milp_test::ScopedEnv bring("MILP_QP_BRING_BACK", "0");
+  const Model m = read_lp(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0936_identity_qp.lp");
+  REQUIRE(m.num_cols() == 100 && m.num_rows() == 4);
+  SolveResult two, one, off;
+  {
+    const milp_test::ScopedEnv same("MILP_ANSWER_RETRY_SAME", nullptr);
+    CHECK(!answer_retry_same());
+    two = solve(m, quiet());
+  }
+  {
+    const milp_test::ScopedEnv same("MILP_ANSWER_RETRY_SAME", "1");
+    CHECK(answer_retry_same());
+    one = solve(m, quiet());
+  }
+  {
+    const QuadSwitch none("0");
+    off = solve(m, quiet());
+  }
+  std::printf("  without the switch: %s %.10g, %lld iterations; with it: %s %.10g, %lld iterations; no check: %s, %lld\n",
+              to_string(two.status), two.objective, two.stats.lp_iterations, to_string(one.status), one.objective,
+              one.stats.lp_iterations, to_string(off.status), off.stats.lp_iterations);
+  REQUIRE(two.has_solution && one.has_solution && off.has_solution);
+  CHECK(!check_quad_answer(m, off.x).holds());  // the point that the check refuses
+  CHECK(off.status == Status::Optimal);
+  CHECK(two.stats.presolve.ran && two.stats.presolve.identity);
+  CHECK(two.status == Status::NumericalError && one.status == Status::NumericalError);
+  CHECK(one.x == two.x && one.objective == two.objective && one.bound == two.bound);
+  CHECK(one.x == off.x && one.objective == off.objective);
+  CHECK(off.stats.lp_iterations > 0);
+  CHECK_EQ(one.stats.lp_iterations, off.stats.lp_iterations);       // one solve
+  CHECK_EQ(two.stats.lp_iterations, 2 * off.stats.lp_iterations);   // two
+  // Without presolve there is no second solve either way.
+  const milp_test::ScopedEnv same("MILP_ANSWER_RETRY_SAME", "1");
+  SolverParams p = quiet();
+  p.presolve = false;
+  const SolveResult np = solve(m, p);
+  CHECK(!np.stats.presolve.ran && !np.stats.presolve.identity);
+  CHECK(np.status == Status::NumericalError && np.x == off.x);
+}
+
+// MILP_QP_BRING_BACK (T-0949, the default since T-0985; solver/quad_point.hpp): off at 0 only, read per call.
+TEST(quad_bring_back_switch) {
+  for (const auto& [v, want] :
+       {std::pair<const char*, bool>{nullptr, true}, {"", true}, {"0", false}, {"1", true}, {"2", true}}) {
+    const milp_test::ScopedEnv e("MILP_QP_BRING_BACK", v);
+    CHECK_EQ(quad_bring_back_enabled(), want);
+  }
+}
+
+// quad_point_miss and bring_back_quad_point beside the check, on two rows that the check refuses at x = 1 and y as given.
+// big: 200 terms of 1.875e10 and BOYD1's side 3.75e12, missed by y = 1e-4, which is less than half an ulp of the side
+// (2.4e-4): the activity rounded to a double is the side. w: a term of 3.4e10 (just below 2^35) missed by y = 2.5e-5,
+// more than the check's 1e-6 + 4 ulp (1.6e-5) and less than the old 1e-6 + 4 eps 3.4e10 (3.1e-5). Without the switch both
+// hold there and the point stays as it is; with it both miss, and the point brought back passes the check.
+TEST(quad_bring_back_exact_sides) {
+  std::string big = "Minimize\n obj: y\nSubject To\n big:";
+  for (int j = 0; j < 200; ++j) big += " + 18750000000 x" + std::to_string(j);
+  big += " + y = 3750000000000\nBounds\n";
+  for (int j = 0; j < 200; ++j) big += " x" + std::to_string(j) + " <= 2\n";
+  big += " y <= 1\nEnd\n";
+  const struct {
+    std::string text;
+    double y;
+  } cases[] = {{big, 1e-4},
+               {"Minimize\n obj: y\nSubject To\n w: 34000000000 x + y = 34000000000\nBounds\n x <= 2\n y <= 1\nEnd\n", 2.5e-5}};
+  for (const auto& c : cases) {
+    const Model m = read_lp_string(c.text);
+    const size_t yj = static_cast<size_t>(std::find(m.col_names.begin(), m.col_names.end(), "y") - m.col_names.begin());
+    REQUIRE(yj < m.col_names.size());
+    std::vector<double> at(static_cast<size_t>(m.num_cols()), 1.0);
+    at[yj] = c.y;
+    const QuadAnswerCheck check = check_quad_answer(m, at);
+    CHECK_EQ(check.linear.missed, 1);
+    CHECK_NEAR(check.linear.worst, c.y, 1e-12);
+    {
+      const milp_test::ScopedEnv off("MILP_QP_BRING_BACK", "0");
+      CHECK(quad_point_miss(m, at).holds);
+      std::vector<double> x = at;
+      QuadPointFix fix;
+      CHECK(bring_back_quad_point(m, x, 1.0, &fix));
+      CHECK(x == at && fix.rounds == 0);
+    }
+    const milp_test::ScopedEnv on("MILP_QP_BRING_BACK", nullptr);
+    const QuadPointMiss miss = quad_point_miss(m, at);
+    CHECK(!miss.holds && miss.row == 0);
+    CHECK_NEAR(miss.miss, c.y, 1e-12);
+    std::vector<double> x = at;
+    QuadPointFix fix;
+    CHECK(bring_back_quad_point(m, x, 1.0, &fix));
+    const QuadAnswerCheck after = check_quad_answer(m, x);
+    std::printf("  %s: %d rounds, %lld pivots, y %.3g, the check: %s\n", m.row_names[0].c_str(), fix.rounds, fix.pivots,
+                x[yj], after.holds() ? "holds" : after.text(m).c_str());
+    CHECK(fix.rounds >= 1);
+    CHECK(quad_point_miss(m, x).holds && after.holds());
+  }
+}
+
+// T-0949: t0949_huge_sides_qp.lp, four equations of side 7.9e11 to 9.0e11 over 100 columns with terms of about 1e10 (a
+// small BOYD1). The barrier's point misses r3 by 4.4e-4 (aarch64); without MILP_QP_BRING_BACK the answer is NUMERIC
+// after the solve without presolve (with MILP_ANSWER_RETRY_SAME without it); with the switch the point is brought back
+// in a round of a few pivots and is OPTIMAL, its objective its own, before either: the same with MILP_ANSWER_RETRY_SAME.
+TEST(quad_bring_back_solve) {
+  const QuadSwitch e(nullptr);
+  const Model m = read_lp(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0949_huge_sides_qp.lp");
+  REQUIRE(m.num_cols() == 100 && m.num_rows() == 4);
+  SolveResult first, off, on, both;
+  {
+    const QuadSwitch none("0");
+    first = solve(m, quiet());  // the barrier's point, not checked
+  }
+  {
+    const milp_test::ScopedEnv bring("MILP_QP_BRING_BACK", "0");
+    off = solve(m, quiet());
+  }
+  {
+    milp_test::ScopedEnv bring("MILP_QP_BRING_BACK", nullptr);
+    on = solve(m, quiet());
+    bring.set("MILP_ANSWER_RETRY_SAME", "1");
+    both = solve(m, quiet());
+  }
+  REQUIRE(first.has_solution && off.has_solution && on.has_solution && both.has_solution);
+  const QuadAnswerCheck barrier = check_quad_answer(m, first.x);
+  std::printf("  the barrier's point: %s; without the switch %s, with it %s %.10g (%lld iterations, %lld without)\n",
+              barrier.holds() ? "holds" : barrier.text(m).c_str(), to_string(off.status), to_string(on.status),
+              on.objective, on.stats.lp_iterations, first.stats.lp_iterations);
+#if defined(__aarch64__)
+  CHECK(!barrier.holds());  // documents the case
+#endif
+  CHECK(on.status == Status::Optimal);
+  CHECK(check_quad_answer(m, on.x).holds());
+  CHECK_NEAR(on.objective, m.objective_value(on.x), 1e-9 * std::abs(on.objective));
+  CHECK_NEAR(on.objective, first.objective, 1e-6 * std::abs(first.objective));
+  CHECK(on.bound <= on.objective && on.objective - on.bound <= 1e-6 * std::abs(on.objective));
+  CHECK(both.status == on.status && both.x == on.x && both.objective == on.objective && both.bound == on.bound);
+  CHECK_EQ(both.stats.lp_iterations, on.stats.lp_iterations);
+  if (!barrier.holds()) {
+    CHECK(off.status == Status::NumericalError);
+    CHECK(on.x != first.x);
+    CHECK(on.stats.lp_iterations > first.stats.lp_iterations);  // the bring-back's pivots; no second solve
+  } else {
+    CHECK(on.x == first.x && on.objective == first.objective);
+  }
+}
+
+// QpPresolver::identity: the presolve's own record that the reduced problem is the model. One changed thing of each kind
+// makes it false: a column fixed, a side dropped (the row stays), a singleton row, a bound of an integer tightened, an
+// explicit zero in A.
+TEST(quad_answer_presolve_identity) {
+  const auto identity = [](const char* text) {
+    const Model m = read_lp_string(text);
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    QpPresolver pre;
+    REQUIRE(pre.run(p, Logger(0)) == QpPresolveStatus::Reduced);
+    return pre.identity();
+  };
+  CHECK(identity("Minimize\n obj: x + y + [ x ^2 + y ^2 ] / 2\nSubject To\n c: x + y >= 2\n d: x - y <= 1\nEnd\n"));
+  CHECK(!identity("Minimize\n obj: x + y + [ x ^2 + y ^2 ] / 2\nSubject To\n c: x + y >= 2\n d: x - y <= 1\n"
+                  "Bounds\n x = 3\nEnd\n"));
+  CHECK(!identity("Minimize\n obj: x + y + [ x ^2 + y ^2 ] / 2\nSubject To\n c: 2 <= x + y <= 100\n d: x - y <= 1\n"
+                  "Bounds\n x <= 10\n y <= 10\nEnd\n"));
+  CHECK(!identity("Minimize\n obj: x + y + [ x ^2 + y ^2 ] / 2\nSubject To\n c: x + y >= 2\n s: x <= 4\nEnd\n"));
+  CHECK(!identity("Minimize\n obj: x + y + [ x ^2 + y ^2 ] / 2\nSubject To\n c: x + 2 y <= 7\n d: x - y >= -3\n"
+                  "Bounds\n x <= 10\nGenerals\n y\nEnd\n"));
+  {
+    const Model m = read_lp_string("Minimize\n obj: x + y + [ x ^2 + y ^2 ] / 2\nSubject To\n c: x + y >= 2\n"
+                                   " d: x - y <= 1\nEnd\n");
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    p.A = SparseMatrix::from_triplets(2, 2, {0, 0, 1, 1}, {0, 1, 0, 1}, {1.0, 1.0, 1.0, -1.0});
+    QpPresolver pre;
+    REQUIRE(pre.run(p, Logger(0)) == QpPresolveStatus::Reduced);
+    CHECK(pre.identity());
+    p.A.value[1] = 0.0;  // d: x's coefficient an explicit 0, which the reduced problem leaves out
+    REQUIRE(pre.run(p, Logger(0)) == QpPresolveStatus::Reduced);
+    CHECK(!pre.identity());
   }
 }

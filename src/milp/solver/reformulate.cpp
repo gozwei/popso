@@ -1,10 +1,14 @@
 #include "milp/solver/reformulate.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <utility>
+
+#include "milp/core/exact_sum.hpp"
 
 namespace milp {
 
@@ -12,6 +16,8 @@ namespace {
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr double kNonzero = 1e-9;  // |x| above this counts as nonzero when deriving auxiliary values
+constexpr double kHugeTerm = 1e15;  // implied_bounds derives no bound beyond this (MILP_IMPLIED_HUGE: nor from such a term)
+std::atomic<long long> g_implied_huge{0}, g_implied_inexact{0};  // implied_bounds_counts
 
 // Segment (pair of neighbours t, t+1) of an SOS2 point: -1 if all members are zero, -2 if the point
 // violates the set or a value is unknown. `ord` lists the members in weight order.
@@ -33,12 +39,25 @@ int sos2_segment(const std::vector<Index>& ord, const std::vector<double>& x) {
 
 }  // namespace
 
+int implied_huge_level() {
+  const char* e = std::getenv("MILP_IMPLIED_HUGE");
+  return e ? std::clamp(std::atoi(e), 0, 2) : 0;
+}
+
+ImpliedBoundsCounts implied_bounds_counts() { return {g_implied_huge.load(), g_implied_inexact.load()}; }
+
 void implied_bounds(const Model& m, std::vector<double>& lo, std::vector<double>& hi, int max_rounds) {
   const SparseMatrix R = m.A.transpose();  // row-wise
   const Index nr = m.num_rows();
+  // MILP_IMPLIED_HUGE (T-0918): 1, a term above kHugeTerm counts as infinite; 2, also the residuals are the exact sums
+  // of the other terms. The counts are kept whatever the switch.
+  const int huge_level = implied_huge_level();
+  const bool huge_on = huge_level >= 1, exact_on = huge_level >= 2;
+  ImpliedBoundsCounts cnt;
+  auto huge = [](double c) { return std::isfinite(c) && std::abs(c) > kHugeTerm; };
   bool changed = false;
   auto tighten = [&](Index j, double b, bool upper) {
-    if (!std::isfinite(b) || std::abs(b) > 1e15) return;
+    if (!std::isfinite(b) || std::abs(b) > kHugeTerm) return;
     const bool integral = is_integral_type(m.col_type[j]);
     if (upper) {
       if (integral) b = std::floor(b + 1e-6);
@@ -60,37 +79,61 @@ void implied_bounds(const Model& m, std::vector<double>& lo, std::vector<double>
       if (!std::isfinite(L) && !std::isfinite(U)) continue;
       double minf = 0.0, maxf = 0.0;
       int min_inf = 0, max_inf = 0;
+      // The bound that gives a x_j its least (greatest) value, and that value; with MILP_IMPLIED_HUGE one above
+      // kHugeTerm is infinite.
       auto contrib = [&](double a, Index j, double* cmin, double* cmax) {
         *cmin = a > 0 ? a * lo[j] : a * hi[j];
         *cmax = a > 0 ? a * hi[j] : a * lo[j];
+        if (huge_on) {
+          if (huge(*cmin)) *cmin = -kInf;
+          if (huge(*cmax)) *cmax = kInf;
+        }
       };
+      auto bmin = [&](double a, Index j) { return a > 0 ? lo[j] : hi[j]; };
+      auto bmax = [&](double a, Index j) { return a > 0 ? hi[j] : lo[j]; };
+      // The same sums of the finite terms, exact (their products too).
+      ExactSum xmin(0.0), xmax(0.0);
       for (Index k = R.begin(i); k < R.end(i); ++k) {
+        const double a = R.value[k];
+        const Index j = R.index[k];
         double cmin, cmax;
-        contrib(R.value[k], R.index[k], &cmin, &cmax);
-        if (std::isfinite(cmin)) minf += cmin;
+        if (round == 0 && (huge(a > 0 ? a * lo[j] : a * hi[j]) || huge(a > 0 ? a * hi[j] : a * lo[j]))) ++cnt.huge_terms;
+        contrib(a, j, &cmin, &cmax);
+        if (std::isfinite(cmin)) minf += cmin, xmin.add_product(a, bmin(a, j));
         else ++min_inf;
-        if (std::isfinite(cmax)) maxf += cmax;
+        if (std::isfinite(cmax)) maxf += cmax, xmax.add_product(a, bmax(a, j));
         else ++max_inf;
       }
+      // The residual: the rounded sum less the term (level 2: the exact sum of the others). A residual whose exact
+      // value differs is counted.
+      auto residual = [&](double rounded, const ExactSum& sum, double a, double b, bool less) {
+        ExactSum x = sum;
+        if (less) x.add_product(-a, b);
+        const double exact = x.value();
+        if (exact != rounded) ++cnt.inexact_rests;
+        return exact_on ? exact : rounded;
+      };
       for (Index k = R.begin(i); k < R.end(i); ++k) {
         const double a = R.value[k];
         const Index j = R.index[k];
         if (std::abs(a) < 1e-9) continue;
         double cmin, cmax;
         contrib(a, j, &cmin, &cmax);
+        // x_j's bounds as the sums took them: the U side's tighten below may change them before the L side.
+        const double bjmin = bmin(a, j), bjmax = bmax(a, j);
         if (std::isfinite(U)) {  // a x_j <= U - (minimal activity of the others)
           double rest = 0.0;
           bool ok = true;
-          if (min_inf == 0) rest = minf - cmin;
-          else if (min_inf == 1 && !std::isfinite(cmin)) rest = minf;
+          if (min_inf == 0) rest = residual(minf - cmin, xmin, a, bjmin, true);
+          else if (min_inf == 1 && !std::isfinite(cmin)) rest = residual(minf, xmin, a, bjmin, false);
           else ok = false;
           if (ok) tighten(j, (U - rest) / a, a > 0);
         }
         if (std::isfinite(L)) {  // a x_j >= L - (maximal activity of the others)
           double rest = 0.0;
           bool ok = true;
-          if (max_inf == 0) rest = maxf - cmax;
-          else if (max_inf == 1 && !std::isfinite(cmax)) rest = maxf;
+          if (max_inf == 0) rest = residual(maxf - cmax, xmax, a, bjmax, true);
+          else if (max_inf == 1 && !std::isfinite(cmax)) rest = residual(maxf, xmax, a, bjmax, false);
           else ok = false;
           if (ok) tighten(j, (L - rest) / a, a < 0);
         }
@@ -98,6 +141,8 @@ void implied_bounds(const Model& m, std::vector<double>& lo, std::vector<double>
     }
     if (!changed) break;
   }
+  if (cnt.huge_terms > 0) g_implied_huge.fetch_add(cnt.huge_terms, std::memory_order_relaxed);
+  if (cnt.inexact_rests > 0) g_implied_inexact.fetch_add(cnt.inexact_rests, std::memory_order_relaxed);
 }
 
 std::vector<double> LogicalReformulation::extend(const std::vector<double>& x) const {

@@ -1,6 +1,7 @@
 #include "milp/presolve/implied_int.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -29,7 +30,21 @@ bool integral(double v, double range = 1.0) { return frac(v, range) <= 1e-9; }
 // The largest magnitude column j takes (infinite when a bound is).
 double col_range(const MipProblem& p, Index j) { return std::max(std::abs(p.col_lb[j]), std::abs(p.col_ub[j])); }
 
+std::atomic<long long> g_calls{0}, g_cols{0}, g_gomory{0}, g_mir{0};  // ImpliedIntCounts
+
 }  // namespace
+
+bool implied_int_off() {
+  const char* v = std::getenv("MILP_NO_IMPLINT");
+  return v && std::atoi(v) != 0;
+}
+
+ImpliedIntCounts implied_int_counts() {
+  constexpr auto r = std::memory_order_relaxed;
+  return {g_calls.load(r), g_cols.load(r), g_gomory.load(r), g_mir.load(r)};
+}
+void count_implied_int_gomory() { g_gomory.fetch_add(1, std::memory_order_relaxed); }
+void count_implied_int_mir() { g_mir.fetch_add(1, std::memory_order_relaxed); }
 
 std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double bound_tol, ImpliedIntStats* stats,
                                           int one_sided, std::vector<double>* fracs) {
@@ -38,7 +53,7 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
   const Index n = p.num_cols(), m = p.num_rows();
   std::vector<char> impl(static_cast<size_t>(n), 0);
   if (fracs) fracs->assign(static_cast<size_t>(n), kInf);
-  if (n == 0) return impl;
+  if (n == 0 || implied_int_off()) return impl;
   dual = dual && !p.quadratic() && p.implications.empty();
   const SparseMatrix R = p.A.transpose();  // CSR: row i's entries in R.begin(i) .. R.end(i)
   // intlike: integer, integrally fixed, or implied integer (found so far). dist: a bound on an intlike column's
@@ -179,6 +194,10 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
     for (Index j = 0; j < n; ++j) {
       if (intlike[j]) (*fracs)[j] = dist[j];
     }
+  }
+  if (const auto found = std::count(impl.begin(), impl.end(), char{1}); found > 0) {
+    g_calls.fetch_add(1, std::memory_order_relaxed);
+    g_cols.fetch_add(static_cast<long long>(found), std::memory_order_relaxed);
   }
   return impl;
 }

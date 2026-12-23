@@ -20,6 +20,7 @@
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
+#include "col_scale.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -58,11 +59,20 @@ TEST(lp_repair_tiny_block_default_on) {
 
 // The presolved model's LP relaxation. Off: the dual simplex stops above the optimum, and the repair's clean-up
 // steps past a tiny entry and is rejected (printed, not checked). On: the tiny entry blocks, and the repair is
-// accepted at the optimum.
+// accepted at the optimum. With the tiny columns scaled (MILP_LP_COL_SCALE, the default since T-0771) the dual simplex
+// stops at the optimum in both modes and repairs nothing.
 TEST(lp_repair_tiny_block_pre_lp) {
   const Model m = read_regression("t0380_case4507_pre.mps");
   for (const int mode : {0, 1}) {
     TinyBlock tb(mode);
+    {
+      const milp_test::ColScale scaled(2);
+      DualSimplex lp;
+      lp.load(m.A, m.obj, m.col_lb, m.col_ub, m.row_lb, m.row_ub);
+      CHECK(lp.solve(LpOptions()) == LpStatus::Optimal);
+      CHECK_NEAR(lp.objective() + m.obj_offset, kOptimum, 1e-6 * kOptimum);
+    }
+    const milp_test::ColScale unscaled(0);
     DualSimplex lp;
     lp.load(m.A, m.obj, m.col_lb, m.col_ub, m.row_lb, m.row_ub);
     lp.set_objective_offset(m.obj_offset);
