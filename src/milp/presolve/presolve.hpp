@@ -172,6 +172,25 @@ struct PresolveOptions {
   // 1.1e-13 c3 of 29.5 - 29.5 in a third row, and that row read c3 = 0: 0 against the optimum -2^46 (default settings
   // from v0.16.0 until T-0867, "unbounded" before; unbounded_random_near_rays 8510101 #2156).
   bool subst_roundoff = true;
+  // With subst_roundoff: each row also knows its sides as the exact rows give them, combined with the exact quotients
+  // whose coefficients subst_roundoff records (PresolveWork::xside_). After a substitution a side's rounding record is
+  // cut to what those sides and the coefficients' records leave, where that is less, and a side that the step moved out
+  // to its exact side (fix_side_exact) goes back in by as much, at most as far as it went (MILP_EXACT_SIDE_RECORD=1
+  // switches it on; T-0926). Off: the record is that of the rows combined with the rounded quotients, in which the
+  // quotient's rounding is the free columns' residual, which nothing records; a coefficient stored at its exact value
+  // takes that rounding in a second time. Unfused (x86-64), x out of a row with f = -45 carried the rounding of z's
+  // coefficient into a third row's record as 4.7e-6 and its side 0 moved out to that, where the exact rows leave 0: the
+  // optimum 7.6e-6 read 1.2e-5 (19 of T-0861's review's 41 on x86-64, with subst_roundoff on or off). The exact value
+  // also decides for a cancelled coefficient that goes as a few ulps of the terms: where it is data (its term beyond
+  // kDropTol) it is stored at that value, as subst_roundoff stores one that stays (unfused, z's 1.8e-15 for the exact
+  // -5.7e-14 went, and the optimum -5.7e-14 2^27 with it); only between rows that substitutions alone have changed, whose
+  // coefficients' roundings are all recorded, and only beyond what the input's decimals leave of an exact cancellation
+  // (0.33 - 1.1 (0.33 / 1.1) is 0 as written; PresolveWork::xdoubt_).
+  bool exact_side_record = false;
+  // ... that last rule, about cancelled coefficients. No switch of its own: the caller takes it away for a restart, a
+  // sub-MIP, a second pass and shifted or scaled columns (as copy_diff_last; SearchOptions::as_given), since it reads the
+  // decimals of the user's numbers, and a presolved row's coefficients carry roundings that no record tells.
+  bool exact_side_keep = true;
   // A forcing row's slack has a price: the continuous column that it pays most is fixed off its bound where the row
   // is exact (the row its only one), and the row is not forced when the rest could cost the objective more than
   // 1e-6 (T-0139). MILP_PRESOLVE_OFF=forcing_price: every column at its bound, as before ("all" leaves it on).
@@ -752,6 +771,9 @@ struct PresolveStats {
   // subst_roundoff: coefficients dropped that would have stayed without the switch; coefficients that stayed at their
   // exact value (among subst_kept); sides of rows with nothing but such coefficients stored at their exact value
   long long subst_roundoff = 0, subst_roundoff_value = 0, subst_roundoff_side = 0;
+  // exact_side_record: sides' records cut to the exact rows' (by more than 1e-12 of the side), sides moved back in, and
+  // cancelled coefficients stored at their exact value where the stored one went as a few ulps.
+  long long exact_side_cut = 0, exact_side_back = 0, exact_side_kept = 0;
   long long forcing_locked = 0;  // forcing_locks: rows not forced
   long long forcing_moved = 0, forcing_kept = 0;  // forcing_price: columns fixed off their bound; rows not forced
   // forcing_exact: rows that only the exact slack keeps from being forced; rows forced with another column, or another
@@ -931,6 +953,10 @@ class Presolver {
   // postsolved with the exact coefficients and sides stored at their exact values (subst_roundoff_side; T-0867).
   // Counts only. Zero over a solve: the switch changed nothing in it.
   static long long subst_roundoff_total();
+  // Records that exact_side_record cut, sides it moved back in and coefficients it kept (PresolveStats::exact_side_cut +
+  // exact_side_back + exact_side_kept) in every presolve of the process so far, the sub-MIPs' included (T-0926). Counts
+  // only. Zero over a solve: the switch changed nothing in it.
+  static long long exact_side_record_total();
   // Costs that cost_cancel_round decided otherwise than the 1e-14 band (PresolveStats::cost_round_cancelled +
   // cost_round_kept) in every presolve of the process so far, the sub-MIPs' included (T-0946). Counts only. Zero over a
   // solve: the switch changed nothing in it.

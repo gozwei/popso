@@ -15,18 +15,20 @@ problems. It is built with heavy use of AI coding agents. More problem classes a
 
 ![MIPLIB: instances solved vs. time](docs/miplib_core.svg)
 
-On a 63-instance [MIPLIB 2017](https://miplib.zib.de) subset it currently solves more
-instances, and is faster overall, than the open-source solvers HiGHS and SCIP:
+On a 63-instance [MIPLIB 2017](https://miplib.zib.de) subset popso v0.19.0 solves more
+instances, and is faster overall, than the open-source solvers HiGHS and SCIP (2 minutes per
+instance; popso has been tuned on this set):
 
 | solver | solved | shifted geomean (s) |
 |---|---|---|
-| popso | 62/63 | 8.8 |
-| HiGHS 1.15 | 53/63 | 18.9 |
-| SCIP 10 | 50/63 | 21.3 |
+| popso v0.19.0 | 62/63 | 2.9 |
+| HiGHS 1.15.1 | 53/63 | 18.9 |
+| SCIP 10.0 | 50/63 | 21.3 |
 
 On the 43 harder instances of the same collection that no solver finishes in 2 minutes, with a
 10-minute limit, popso solves 16, HiGHS 12 and SCIP 6. On the full 240-instance MIPLIB 2017
-benchmark set (2 minutes, another machine) it solves 96, HiGHS 74 and SCIP 65. On 346 models with
+benchmark set (2 minutes, another machine), on which popso has been developed, v0.19.0 solves 113,
+HiGHS 71 and SCIP 58. On 346 models with
 quadratic constraints, second-order cones or nonconvex quadratics over binaries from
 [QPLIB](https://qplib.zib.de) and [CBLIB](https://cblib.zib.de) (2 minutes, 1 thread, another
 machine) it solves 196 and SCIP 101.

@@ -1725,6 +1725,15 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
     return v ? std::atoi(v) != 0 : -1;
   }();
   opt.cost_cancel_round = ccround_env >= 0 ? ccround_env != 0 : ((it / 2) ^ (it / 16) ^ (it / 4096)) % 2 == 1;
+  // The exact rows' sides next to the coefficients' roundings (T-0926, opt-in; acts only with subst_roundoff):
+  // MILP_EXACT_SIDE_RECORD=0 / 1 sets it in every case; else on where an odd number of bits 16, 64 and 8192 are set
+  // (about half the cases, with either setting of subst_roundoff, side_nearest, coef_err_range and the other steps mixed
+  // here).
+  static const int xside_env = [] {
+    const char* v = std::getenv("MILP_EXACT_SIDE_RECORD");
+    return v ? std::atoi(v) != 0 : -1;
+  }();
+  opt.exact_side_record = xside_env >= 0 ? xside_env != 0 : ((it / 16) ^ (it / 64) ^ (it / 8192)) % 2 == 1;
   // Variable bounds merged over cliques (T-0967, opt-in): MILP_VI_AGG=0 / 1 / 2 sets the level in every case; else on where
   // an odd number of bits 2, 32 and 1024 are set, with binary targets too (2) where an odd number of 16, 256 and 8192 are.
   static const int viagg_env = [] { const char* v = std::getenv("MILP_VI_AGG"); return v ? std::clamp(std::atoi(v), 0, 2) : -1; }();
@@ -1813,6 +1822,7 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_COPY_DIFF_LAST", [](PresolveOptions& o) { o.copy_diff_last = true; }},
     {"MILP_SUBST_ROUNDOFF", [](PresolveOptions& o) { o.subst_roundoff = false; }},
     {"MILP_COST_CANCEL_ROUND", [](PresolveOptions& o) { o.cost_cancel_round = true; }},
+    {"MILP_EXACT_SIDE_RECORD", [](PresolveOptions& o) { o.exact_side_record = true; }},
     {"MILP_PARITY_FIX", [](PresolveOptions& o) { o.parity_fix = false; }},
     {"MILP_PROBE_EXACT_BOUNDS", [](PresolveOptions& o) { o.probe_exact_bounds = true; }},
     {"MILP_VI_AGG", [](PresolveOptions& o) { o.vi_agg = 1; }},
@@ -1919,6 +1929,7 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_SUBST_EXACT", subst_exact),
     POPSO_NAMED_FIELD("MILP_SUBST_ROUNDOFF", subst_roundoff),
     POPSO_NAMED_FIELD("MILP_COST_CANCEL_ROUND", cost_cancel_round),
+    POPSO_NAMED_FIELD("MILP_EXACT_SIDE_RECORD", exact_side_record),
     POPSO_NAMED_FIELD("MILP_FIXED_VALUE_ERR", fixed_value_err),
     POPSO_NAMED_FIELD("MILP_COEF_ERR_RANGE", coef_err_range),
     POPSO_NAMED_FIELD("MILP_IMPLIED_MARGIN", implied_margin),

@@ -878,7 +878,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   Presolver pre;
   PresolveOptions popt = PresolveOptions::from_env();
   popt.threads = params.threads > 0 ? params.threads : static_cast<int>(std::thread::hardware_concurrency());
-  if (!opts.as_given) popt.copy_diff_last = false;  // it reads the decimals of the user's numbers
+  if (!opts.as_given) popt.copy_diff_last = popt.exact_side_keep = false;  // they read the decimals of the user's numbers
   popt.parity_fix = popt.parity_fix && own_rows;
   // The nested calls (a restart, the symmetry rows) presolve a problem whose items this one has merged.
   popt.merge_items = popt.merge_items && opts.restarts_done + opts.tree_restarts_done == 0 && !opts.sst_done;
@@ -1434,7 +1434,7 @@ bool presolve_tool(const Model& model, const MipProblem& p, const ObjectiveShift
   if (!only && !dump && !check) return false;
   Presolver pre;
   PresolveOptions popt = PresolveOptions::from_env();
-  if (!as_given) popt.copy_diff_last = false;  // as in solve_presolved
+  if (!as_given) popt.copy_diff_last = popt.exact_side_keep = false;  // as in solve_presolved
   popt.parity_fix = popt.parity_fix && own_rows;
   const PresolveStatus ps = pre.run(p, popt, log);
   const PresolveStats& st = pre.stats();
@@ -6810,6 +6810,7 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const long long subst_exact0 = Presolver::subst_exact_total();
   const long long subst_roundoff0 = Presolver::subst_roundoff_total();
   const long long cost_cancel_round0 = Presolver::cost_cancel_round_total();
+  const long long exact_side_record0 = Presolver::exact_side_record_total();
   const long long copy_diff0 = Presolver::copy_diff_total();
   const long long copy_diff_last0 = Presolver::copy_diff_last_total();
   const ViCounts vi0 = Presolver::vi_total();
@@ -7380,6 +7381,12 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   if (const long long n = Presolver::cost_cancel_round_total() - cost_cancel_round0; n > 0) {
     Logger(params.verbosity).log(1, "Costs cancelled or kept by their steps' rounding, not the 1e-14 band "
                                     "(MILP_COST_CANCEL_ROUND; every presolve of the solve, sub-MIPs included): %lld\n", n);
+  }
+  // The same for exact_side_record (T-0926): none, and the switch changed nothing in this solve.
+  if (const long long n = Presolver::exact_side_record_total() - exact_side_record0; n > 0) {
+    Logger(params.verbosity).log(1, "Side records cut to the exact rows', sides moved back in and coefficients kept at "
+                                    "their exact values (MILP_EXACT_SIDE_RECORD; every presolve of the solve, sub-MIPs "
+                                    "included): %lld\n", n);
   }
   // The same for copy_diff (T-0851) and copy_diff_last (T-0860): none, and the switch changed nothing in this solve.
   // copy_diff_last acts only in the first presolve of the user's own model (SearchOptions::as_given), but its count, like

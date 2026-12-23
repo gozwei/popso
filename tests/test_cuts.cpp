@@ -1219,6 +1219,90 @@ TEST(cuts_random_validity_multicommodity_network) {
   CHECK_EQ(ninvalid, 0);
 }
 
+namespace {
+
+// Line planning in small: a line runs at one of a few frequencies (a set-packing row over its binaries, at times an
+// equation), an edge needs a capacity from the lines over it (a covering row with integer coefficients; neighbouring
+// edges share most lines). Some models have a general integer or a continuous column in the edges' rows, and rows
+// with both sides finite.
+Model random_line_plan(std::mt19937& rng) {
+  ModelBuilder b;
+  const int nl = 3 + rng() % 2, nf = 2 + rng() % 2, ne = 3 + rng() % 4;
+  std::vector<std::vector<Index>> x(nl);
+  for (int l = 0; l < nl; ++l) {
+    const double base = 20.0 + static_cast<int>(rng() % 30);
+    const Index row = b.add_row("line" + std::to_string(l), rng() % 6 == 0 ? 1.0 : -kInf, 1.0);
+    for (int f = 0; f < nf; ++f) {
+      x[l].push_back(b.add_col("x" + std::to_string(l) + "_" + std::to_string(f), base * (0.5 + f) + static_cast<int>(rng() % 9),
+                               0.0, 1.0, VarType::Binary));
+      b.add_coef(row, x[l][f], 1.0);
+    }
+  }
+  Index extra = -1;
+  const unsigned kind = rng() % 4;
+  if (kind == 0) extra = b.add_col("y", 35.0, 0.0, 2.0, VarType::Integer);
+  if (kind == 1) extra = b.add_col("s", 9.0, 0.0, 10.0);
+  for (int e = 0; e < ne; ++e) {
+    std::vector<Index> idx;
+    std::vector<double> val;
+    double most = 0.0;
+    for (int l = 0; l < nl; ++l) {
+      if (rng() % 5 == 0) continue;
+      const double cap = 3.0 + static_cast<int>(rng() % 9);
+      for (int f = 0; f < nf; ++f) idx.push_back(x[l][f]), val.push_back(cap * (f + 1));
+      most += cap * nf;
+    }
+    if (idx.empty()) continue;
+    if (extra >= 0 && rng() % 2) idx.push_back(extra), val.push_back(kind == 0 ? 4.0 : 1.0);
+    const double need = std::floor(most * (0.3 + 0.05 * static_cast<int>(rng() % 8)));
+    const Index row = b.add_row("edge" + std::to_string(e), need, rng() % 5 == 0 ? need + 6.0 : kInf);
+    for (size_t k = 0; k < idx.size(); ++k) b.add_coef(row, idx[k], val[k]);
+  }
+  return b.build();
+}
+
+}  // namespace
+
+// MILP_MIR_LONG (T-0714): the pairs of tight covering rows chosen on the LP support. Every cut of the c-MIR loop holds
+// at every feasible point (with the separator's threads path in every third model), and over the models the loop's
+// bound with the step is above the one without, never above the optimum.
+TEST(cuts_mir_long_pairs_valid) {
+  milp_test::ScopedEnv env("MILP_MIR_LONG", nullptr);
+  env.set("MILP_MIR_LONG_LEN", "3");  // the models' rows are short: without these the step leaves them alone
+  env.set("MILP_MIR_LONG_ROW", "4");
+  std::mt19937 rng(714);
+  int ncuts = 0, ninvalid = 0, feasible = 0, higher = 0, lower = 0, above = 0;
+  double sum[2] = {0.0, 0.0};
+  for (int t = 0; t < iters(200); ++t) {
+    const MipProblem p = make_problem(random_line_plan(rng));
+    const double opt = enumerate_optimum(p);
+    if (opt == kInf) continue;
+    ++feasible;
+    env.set("MILP_MIR_PAR", t % 3 == 2 ? "1" : nullptr);
+    double bound[2];
+    for (int on = 0; on < 2; ++on) {
+      env.set("MILP_MIR_LONG", on ? "20" : nullptr);
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      Logger log(0);
+      Timer timer;
+      bound[on] = cut_loop(p, lp, only(false, false, true), log, timer, kInf).bound_after + p.offset;
+      above += bound[on] > opt + 1e-6 * std::max(1.0, std::abs(opt));
+      sum[on] += bound[on];
+    }
+    higher += bound[1] > bound[0] + 1e-6, lower += bound[1] < bound[0] - 1e-6;
+    if (t % 4 == 0) check_cuts_valid(p, only(false, false, true), &ncuts, &ninvalid);  // with the step; an enumeration a cut
+  }
+  std::printf("  line plans: %d feasible, %d cuts checked, %d invalid; the bounds sum to %.2f without the step, %.2f with"
+              " it (%d higher, %d lower)\n", feasible, ncuts, ninvalid, sum[0], sum[1], higher, lower);
+  g_origin_count.clear();
+  CHECK(ncuts > milp_test::sanitized_count(300, 4));
+  CHECK_EQ(ninvalid, 0);
+  CHECK_EQ(above, 0);
+  CHECK(higher > lower);
+  CHECK(sum[1] > sum[0]);
+}
+
 // MILP_DEBUG_MIR_TERMS=1: every c-MIR transformation (paths, also in chunks on threads, tableau rows, network
 // cut-sets) is compared with the column-by-column version from before the per-call terms (transform_ref), and the
 // run aborts on the first difference: the kept terms must give the same transformation to the bit.

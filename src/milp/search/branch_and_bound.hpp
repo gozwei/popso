@@ -160,7 +160,8 @@ struct SharedIncumbent {
 struct SearchOptions {
   double cutoff = kInf;            // only solutions with internal objective (incl. offset) below this matter
   // The problem has the numbers of the user's model: no column shifted, folded or scaled, no reformulation, and no presolve
-  // before this one (solver.cpp sets it for the first presolve only). PresolveOptions::copy_diff_last needs it.
+  // before this one (solver.cpp sets it for the first presolve only). PresolveOptions::copy_diff_last and
+  // exact_side_keep need it.
   bool as_given = false;
   bool sub_mip_heuristics = true;  // RENS/RINS; disabled inside sub-MIPs to avoid recursion
   bool allow_restart = false;      // may return a root restart request (MipResult::restart)

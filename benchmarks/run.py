@@ -732,6 +732,10 @@ def log_stats(log_path):
                     r"every presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0946 (as T-0552's line)
         rec["cost_cancel_round"] = int(ms[-1])
+    ms = re.findall(r"^Side records cut to the exact rows', sides moved back in and coefficients kept at their exact "
+                    r"values \(MILP_EXACT_SIDE_RECORD; every presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-0926 (as T-0552's line)
+        rec["exact_side_record"] = int(ms[-1])
     ms = re.findall(r"^Near copies of an equation replaced by their exact difference \(MILP_COPY_DIFF; every presolve "
                     r"of the solve, sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0851's step, its line from T-0860 (as T-0552's line)

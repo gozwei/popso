@@ -48,6 +48,8 @@ PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent) {
   // Last-bit copies are read by the decimals of the user's numbers; a sub-MIP's are what the presolve above left, and one
   // ulp between two of its rows is rounding (T-0860).
   o.copy_diff_last = false;
+  // The same of a cancelled coefficient that exact_side_record would keep (T-0926); its side records stay.
+  o.exact_side_keep = false;
   // A sub-MIP's rows are a presolve's output, not the model's own (parity_fix.hpp; T-0737).
   o.parity_fix = false;
   // Its items were merged by the top presolve, if they were worth it (merge_items.hpp; T-0962).

@@ -589,6 +589,20 @@ class MirSeparator : public Separator {
   // 3: -443.5 / 0.52 s, 10: -439.8 / 0.54 s.
   double pair_rel_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_REL"); return v ? std::atof(v) : 5.0; }();
   double pair_flat_rel_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_FLATREL"); return v ? std::atof(v) : 1.0; }();
+  // MILP_MIR_LONG = k (0: off): pairs of tight covering rows, chosen on the LP point's support, at most k of them
+  // aggregated in full per call (separate_long). Only on a model with a row that the paths leave out for its length
+  // (MILP_MIR_LONG_ROW entries, default mir_row_len()); there each row of more than MILP_MIR_LONG_LEN entries starts
+  // pairs. MILP_MIR_LONG_WORK: a cap on the work per call in units of nnz(A).
+  void separate_long(std::vector<Cut>& out);
+  void long_setup();
+  int long_k_ = [] { const char* v = std::getenv("MILP_MIR_LONG"); return v ? std::atoi(v) : 0; }();
+  double long_work_ = [] { const char* v = std::getenv("MILP_MIR_LONG_WORK"); return v ? std::atof(v) : 100.0; }();
+  Index long_len_ = [] { const char* v = std::getenv("MILP_MIR_LONG_LEN"); return v ? static_cast<Index>(std::atoi(v)) : Index{20}; }();
+  Index long_row_ = [] { const char* v = std::getenv("MILP_MIR_LONG_ROW"); return v ? static_cast<Index>(std::atoi(v)) : mir_row_len(); }();
+  bool long_built_ = false, long_on_ = false;  // long_on_: the model has such a row
+  std::vector<char> long_pack_;                // per problem row: a set-packing row (no part of a pair)
+  std::vector<double> long_a_, long_z_;        // the pair in hand on the support: coefficients, distances to the bounds
+  double long_rate(double len);                // its best efficacy there (0: none), for a row of len entries
   // The elimination candidates of column j (tight_beg_ / tight_end_ / tight_k_); charge: its work now (else
   // tight_due_[j] is set: the first path that eliminates j pays it, see use_tight).
   void build_tight(Index j, bool charge = true);
@@ -3079,6 +3093,215 @@ void MirSeparator::aggregate_pairs(Index i0, double sign, std::vector<Cut>& out)
   }
 }
 
+// The set-packing rows (binaries with sum <= 1 or = 1, up to a common factor), and whether another row is long.
+void MirSeparator::long_setup() {
+  long_built_ = true, long_on_ = false;
+  const MipProblem& p = ctx_->p;
+  const SparseMatrix& R = ctx_->lp.scaled_row_matrix();
+  const Index m0 = ctx_->num_problem_rows;
+  long_pack_.assign(m0, 0);
+  for (Index i = 0; i < m0; ++i) {
+    const Index len = R.end(i) - R.begin(i);
+    if (len < 2) continue;
+    const double v = R.value[R.begin(i)];
+    bool pack = v != 0.0;
+    for (Index k = R.begin(i); k < R.end(i) && pack; ++k) {
+      const Index j = R.index[k];
+      pack = R.value[k] == v && p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0;
+    }
+    const double a = v * ctx_->lp.row_unscale(i);
+    long_pack_[i] = pack && (a > 0.0 ? p.row_ub[i] : p.row_lb[i]) == a;
+    long_on_ = long_on_ || (len > long_row_ && !long_pack_[i]);
+  }
+}
+
+// MILP_MIR_LONG (off, T-0714): c-MIR cuts from two tight rows, no set-packing rows, the second with the multiplier
+// that eliminates a column strictly inside its bounds. Line planning (blp-ic98): the covering rows of neighbouring
+// edges share most of their lines, so little is left of two of them; the pairs with the tight set-packing rows
+// instead end below the root bound without the step. At the LP point only the columns off their bounds (the support,
+// 50 to 100 of a row's 500 to 5000 entries) decide a cut's violation, the slacks of tight rows being 0: every
+// distinct pair is rated there (long_rate), and the long_k_ best ones are aggregated in full, by the separator's own
+// add_row / try_cut, which alone make the cuts.
+double MirSeparator::long_rate(double len) {
+  const size_t n = long_a_.size();
+  double beta = 0.0, amax = 0.0;
+  for (size_t k = 0; k < n; ++k) beta += long_a_[k] * long_z_[k], amax = std::max(amax, std::abs(long_a_[k]));
+  double deltas[8];
+  int nd = 0;
+  for (size_t k = 0; k < n && nd < 8; ++k) {
+    const double d = std::abs(long_a_[k]);
+    if (d < 1e-6 * amax || d < 1e-9) continue;
+    bool dup = false;
+    for (int e = 0; e < nd; ++e) dup = dup || std::abs(deltas[e] - d) <= 1e-9 * d;
+    if (!dup) deltas[nd++] = d;
+  }
+  double best = 0.0, best_d = 0.0;
+  auto rate = [&](double d) {
+    const double bd = beta / d, fl = std::floor(bd), f0 = bd - fl;
+    if (std::abs(bd) > 1e8 || f0 < 1e-4 || f0 > 0.999) return;
+    const double s = 1.0 / (1.0 - f0);
+    double act = -fl, norm = 0.0;
+    for (size_t k = 0; k < n; ++k) {
+      const double q = long_a_[k] / d, fq = std::floor(q);
+      const double g = fq + std::max(0.0, q - fq - f0) * s;
+      act += g * long_z_[k], norm += g * g;
+    }
+    work_count_ += static_cast<long long>(n);
+    if (act <= 0.0 || norm <= 0.0) return;
+    // The norm over the whole row, as if the support were a sample of it.
+    const double e = act / std::sqrt(norm / static_cast<double>(n) * std::max(len, static_cast<double>(n)));
+    if (e > best) best = e, best_d = d;
+  };
+  for (int e = 0; e < nd; ++e) rate(deltas[e]);
+  if (const double d = best_d; d > 0.0) rate(d / 2.0), rate(d / 4.0), rate(d / 8.0);
+  return best;
+}
+
+void MirSeparator::separate_long(std::vector<Cut>& out) {
+  if (!long_built_) long_setup();
+  if (!long_on_) return;
+  const MipProblem& p = ctx_->p;
+  const DualSimplex& lp = ctx_->lp;
+  const SparseMatrix& R = lp.scaled_row_matrix();
+  const Index m0 = ctx_->num_problem_rows;
+  const long long w0 = work_count_;
+  const double nnz = static_cast<double>(std::max<size_t>(p.A.index.size(), 20000));
+  // The first half of the budget is the rating's, so that some of it is left for the cuts.
+  const double cap = long_work_ * ctx_->work_scale * nnz;
+  double budget = static_cast<double>(w0) + 0.5 * cap;
+  auto in_budget = [&] { return static_cast<double>(work_count_) < budget && !interrupted_or_expired(); };
+  // The support: per integer column off its closest bound the distance z (complemented there: a -> -a), as transform.
+  constexpr Index kAtBound = -1, kOpen = -2;  // kOpen: a row with such a column is left out
+  std::vector<Index> pos(n_, kAtBound);
+  std::vector<double> z;
+  std::vector<char> comp;
+  for (Index j = 0; j < n_; ++j) {
+    const double l = lower(j), u = upper(j), x = ctx_->x[j];
+    if (l == u) continue;
+    const bool c = !is_finite(l) || (is_finite(u) && u - x < x - l);
+    const double d = c ? u - x : x - l;
+    if (d <= 1e-6) continue;
+    if (!is_int(j) || !is_finite(d)) {
+      pos[j] = kOpen;
+      continue;
+    }
+    pos[j] = static_cast<Index>(z.size());
+    z.push_back(d), comp.push_back(c);
+  }
+  const Index nf = static_cast<Index>(z.size());
+  // The tight rows on the support, by row and by column.
+  struct Entry { Index at; double a; };  // at: the column's place (by row) or the row's (by column)
+  std::vector<Index> rows, beg{0};
+  std::vector<Entry> ent;
+  for (Index i = 0; i < m0; ++i) {
+    if (row_dist_[i] > kTightDist || R.end(i) - R.begin(i) < 2 || long_pack_[i]) continue;
+    const double us = lp.row_unscale(i);
+    bool ok = true;
+    for (Index k = R.begin(i); k < R.end(i) && ok; ++k) {
+      const Index f = pos[R.index[k]];
+      ok = f != kOpen;
+      if (f >= 0) ent.push_back({f, R.value[k] * us});
+    }
+    work_count_ += R.end(i) - R.begin(i);
+    if (!ok || static_cast<Index>(ent.size()) == beg.back()) {
+      ent.resize(beg.back());
+      continue;
+    }
+    rows.push_back(i), beg.push_back(static_cast<Index>(ent.size()));
+  }
+  const Index nr = static_cast<Index>(rows.size());
+  std::vector<Index> cbeg(nf + 1, 0), next;
+  std::vector<Entry> cent(ent.size());
+  for (const Entry& e : ent) ++cbeg[e.at + 1];
+  for (Index f = 0; f < nf; ++f) cbeg[f + 1] += cbeg[f];
+  next = cbeg;
+  for (Index t = 0; t < nr; ++t) {
+    for (Index k = beg[t]; k < beg[t + 1]; ++k) cent[next[ent[k].at]++] = {t, ent[k].a};
+  }
+  std::vector<Index> col_of(nf);
+  for (Index j = 0; j < n_; ++j) {
+    if (pos[j] >= 0) col_of[pos[j]] = j;
+  }
+  struct Cand { double rate; Index s, t, f; double ratio, sign; };
+  struct Pair { Index t; double ratio; Index f; };
+  std::vector<Cand> cand;
+  std::vector<Pair> pairs;
+  std::vector<double> as(nf, 0.0), ar(nf, 0.0);
+  long long nstart = 0, rated = 0;
+  for (Index s = 0; s < nr && in_budget(); ++s) {
+    const Index i0 = rows[s], len0 = R.end(i0) - R.begin(i0);
+    if (len0 <= long_len_) continue;
+    ++nstart;
+    pairs.clear();
+    for (Index k = beg[s]; k < beg[s + 1]; ++k) {
+      as[ent[k].at] = ent[k].a;
+      for (Index c = cbeg[ent[k].at]; c < cbeg[ent[k].at + 1]; ++c) {
+        if (cent[c].at != s) pairs.push_back({cent[c].at, ent[k].a / cent[c].a, ent[k].at});
+      }
+    }
+    std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) {
+      return a.t != b.t ? a.t < b.t : a.ratio != b.ratio ? a.ratio < b.ratio : a.f < b.f;
+    });
+    work_count_ += static_cast<long long>(pairs.size());
+    Index at = -1;  // the row in ar
+    for (size_t q = 0; q < pairs.size() && in_budget(); ++q) {
+      const Pair& pr = pairs[q];
+      if (q > 0 && pairs[q - 1].t == pr.t && std::abs(pairs[q - 1].ratio - pr.ratio) <= 1e-9 * std::abs(pr.ratio)) continue;
+      if (pr.t != at) {
+        if (at >= 0) for (Index k = beg[at]; k < beg[at + 1]; ++k) ar[ent[k].at] = 0.0;
+        at = pr.t;
+        for (Index k = beg[at]; k < beg[at + 1]; ++k) ar[ent[k].at] = ent[k].a;
+      }
+      const Index total = beg[s + 1] - beg[s] + beg[at + 1] - beg[at];
+      const double len = static_cast<double>(len0 + R.end(rows[at]) - R.begin(rows[at]));
+      for (const double sign : {1.0, -1.0}) {
+        if (!is_finite(sign > 0.0 ? p.row_ub[i0] : p.row_lb[i0])) continue;
+        long_a_.clear(), long_z_.clear();
+        auto put = [&](Index f, double a) {
+          if (f != pr.f && std::abs(a) > 1e-9) long_a_.push_back(comp[f] ? -a : a), long_z_.push_back(z[f]);
+        };
+        for (Index k = beg[s]; k < beg[s + 1]; ++k) put(ent[k].at, sign * (ent[k].a - pr.ratio * ar[ent[k].at]));
+        for (Index k = beg[at]; k < beg[at + 1]; ++k) {
+          if (as[ent[k].at] == 0.0) put(ent[k].at, -sign * pr.ratio * ent[k].a);
+        }
+        work_count_ += total;
+        ++rated;
+        if (long_a_.empty()) continue;
+        const double e = long_rate(len * static_cast<double>(long_a_.size()) / static_cast<double>(total));
+        if (e > 1e-4) cand.push_back({e, s, pr.t, pr.f, pr.ratio, sign});
+      }
+    }
+    if (at >= 0) for (Index k = beg[at]; k < beg[at + 1]; ++k) ar[ent[k].at] = 0.0;
+    for (Index k = beg[s]; k < beg[s + 1]; ++k) as[ent[k].at] = 0.0;
+  }
+  const long long wrate = work_count_ - w0;
+  const size_t violated = cand.size(), keep = std::min(cand.size(), static_cast<size_t>(long_k_));
+  std::partial_sort(cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(keep), cand.end(), [](const Cand& a, const Cand& b) {
+    return a.rate != b.rate ? a.rate > b.rate : a.s != b.s ? a.s < b.s : a.t != b.t ? a.t < b.t
+           : a.ratio != b.ratio ? a.ratio < b.ratio : a.sign < b.sign;
+  });
+  cand.resize(keep);
+  budget = static_cast<double>(w0) + cap;
+  long long tried = 0, found = 0;
+  for (const Cand& c : cand) {
+    if (!in_budget()) break;
+    clear_agg();
+    add_row(rows[c.s], c.sign);
+    add_row(rows[c.t], -c.sign * c.ratio);
+    zero_agg(col_of[c.f]);  // exact elimination
+    Cut cut;
+    ++tried;
+    if (try_cut(0.0, &cut)) out.push_back(std::move(cut)), ++found;
+  }
+  if (std::getenv("MILP_MIR_LONG_STATS")) {
+    std::fprintf(stderr,
+                 "MIR_LONG round %d: %lld start rows, support %d, %lld pairs rated, %zu violated, %lld tried, %lld cuts,"
+                 " work %lld + %lld of %.0f (paths %lld)\n",
+                 ctx_->round, nstart, static_cast<int>(nf), rated, violated, tried, found, wrate,
+                 work_count_ - w0 - wrate, cap, w0);
+  }
+}
+
 // sum_i rho_i a_ij over column j alone (rho_i: the logicals' entries in tab_), error-free up to about 2^-100 of its
 // terms; 0 where that error hides the sign (on a column at 1e15 such an entry is worth 1e-15 of those terms).
 double MirSeparator::open_entry(Index j) const {
@@ -3764,6 +3987,7 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     // Root cut loops only: node separation (round 0) stays sequential.
     separate_chunked(budget, max_starts, out);
     depth_end_call(ctx.round, call_t0, work_count_ >= budget);
+    if (long_k_ > 0) separate_long(out);
     clear_agg();
     mode1_update(work_count_, t_call);
     return;
@@ -3860,6 +4084,7 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
                    pair_found_, work_count_ - w0, pair_cap, w0);
     }
   }
+  if (long_k_ > 0 && ctx.round > 0) separate_long(out);
 
   if (repeats_ > 0) g_repeats.fetch_add(repeats_, std::memory_order_relaxed);
   clear_agg();
