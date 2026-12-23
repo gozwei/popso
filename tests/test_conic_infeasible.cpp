@@ -375,7 +375,8 @@ TEST(conic_infeas_no_proof_on_squares_written_with_few_digits) {
     std::vector<double> a(n), x0(n);
     double sum = 0.0;
     for (size_t j = 0; j < n; ++j) {
-      a[j] = (rng() % 2 ? 1.0 : -1.0) * uni(0.5, 3.0);
+      const double sign = rng() % 2 ? 1.0 : -1.0;
+      a[j] = sign * uni(0.5, 3.0);
       x0[j] = j + 1 < n ? uni(-size, size) : -sum / a[j];
       sum += a[j] * x0[j];
     }

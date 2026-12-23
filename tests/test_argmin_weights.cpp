@@ -490,7 +490,10 @@ Data rounded_ties(Rng& rng, int k, int groups) {
   Data d;
   d.k = k;
   d.unit = 0x1p-53;
-  const auto big = [&](int bits) { return static_cast<long long>((static_cast<uint64_t>(rng()) << 32 | rng()) >> (64 - bits)); };
+  const auto big = [&](int bits) {
+    const uint64_t high = rng();
+    return static_cast<long long>((high << 32 | rng()) >> (64 - bits));
+  };
   for (int g = 0; g < groups; ++g) {
     Group group;
     for (int t = 0; t < 3; ++t) group.days.push_back({Ints(static_cast<size_t>(k)), 1LL << 46});
@@ -639,7 +642,8 @@ TEST(argmin_weights_units_of_the_gains) {
   for (int i = 0; i < 2000; ++i) {
     std::vector<double> gain;
     for (int n = draw(rng, 1, 40); n > 0; --n) {
-      const double v = std::ldexp(1.0 + draw(rng, 0, 1 << 20) * 0x1p-20, i % 4 == 0 ? 0 : draw(rng, -i % 200, i % 200));
+      const double mantissa = 1.0 + draw(rng, 0, 1 << 20) * 0x1p-20;
+      const double v = std::ldexp(mantissa, i % 4 == 0 ? 0 : draw(rng, -i % 200, i % 200));
       gain.push_back(draw(rng, 0, 4) ? v : 0.0);
     }
     if (i % 4 == 0) std::fill(gain.begin(), gain.end(), 1.0);

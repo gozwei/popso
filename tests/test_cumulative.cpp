@@ -70,7 +70,8 @@ CumulInstance family(Rng& rng, int kind, long long most = 20000, int lag = 0) {
     long long area = 0, product = 1;
     int longest = 0, horizon = 0;
     for (CumulJob& j : jobs) {
-      j.duration = draw(rng, 1, 2) + (draw(rng, 0, 3) == 0);
+      const int base = draw(rng, 1, 2);
+      j.duration = base + (draw(rng, 0, 3) == 0);
       j.demand = draw(rng, 1, capacity);
       area += j.duration * j.demand;
       longest = std::max(longest, j.duration);
@@ -248,8 +249,12 @@ TEST(cumulative_against_every_schedule) {
   const int count = 1000;
   int feasible = 0, infeasible = 0, at_root = 0, none = 0;
   long long most = 0;
+  const auto random_chain = [&] {
+    const int n = draw(rng, 3, 6);
+    return chain(rng, n, draw(rng, 0, 2));
+  };
   for (int i = 0; i < count; ++i) {
-    const CumulInstance in = i % 10 == 9 ? chain(rng, draw(rng, 3, 6), draw(rng, 0, 2)) : family(rng, i % 4);
+    const CumulInstance in = i % 10 == 9 ? random_chain() : family(rng, i % 4);
     std::vector<int> best;
     const int least = optimum(in, &best);
     const int deadline = some_deadline(rng, in, least);

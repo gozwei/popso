@@ -401,7 +401,7 @@ class Enumeration {
     for (size_t t = 0; t < q_; ++t) {
       size_t u = t;
       if (opt_.equal_bins && !(t == 0 && larger_first_)) {
-        while (!(sets[u] & (left & -left))) ++u;
+        while (!(sets[u] & (left & (~left + 1)))) ++u;
       }
       std::swap(sets[t], sets[u]);
       for (uint32_t s = left; s && opt_.equal_items; s &= s - 1) {
@@ -422,7 +422,7 @@ class Enumeration {
   }
   // The first of `twins` that `set` does not hold although it holds a later one, as a set; 0: none.
   static uint32_t first_missing(uint32_t set, uint32_t twins) {
-    const uint32_t missing = twins & ~set, first = missing & -missing;
+    const uint32_t missing = twins & ~set, first = missing & (~missing + 1);
     return first && (set & twins) > first ? first : 0;
   }
 
@@ -608,7 +608,7 @@ class Enumeration {
     Lanes open;
     open.v.fill(0);
     if (opt_.equal_bins) {
-      chosen = left & -left;
+      chosen = left & (~left + 1);
       from ^= chosen;
       open = column_[static_cast<size_t>(std::countr_zero(chosen))];
     }

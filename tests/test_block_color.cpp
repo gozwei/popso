@@ -1368,7 +1368,8 @@ TEST(block_color_changed_models_are_solved) {
   int infeasible = 0, solved = 0;
   const int count = milp_test::sanitized_count(30, 5);
   while (solved < count) {
-    Draft d = draft(ears(rng, draw(rng, 1, 2), 2), draw(rng, 3, 4));
+    const Graph g = ears(rng, draw(rng, 1, 2), 2);
+    Draft d = draft(g, draw(rng, 3, 4));
     for (int k = 1 + solved % 3 * 3; k > 0; k -= exchange_members(rng, d)) {}
     if (same_groups(d) || d.points() > 20000) continue;
     const Model m = build(d, &rng);

@@ -661,7 +661,8 @@ Draft random_schedule(std::mt19937& rng, std::vector<int>* machine) {
   for (int k = uni(0, 3) == 0 ? 2 : 1; k > 0; --k) {
     const int n = k > 1 || !jobs.empty() ? 3 : uni(3, 5), spread = uni(0, 15), low = uni(-5, 5);
     for (int i = 0; i < n; ++i) {
-      jobs.push_back({(low + uni(0, spread)) * scale + (scale > 1 ? uni(0, 9) : 0), uni(1, 9) * scale, horizon, uni(0, 4)});
+      const int from = (low + uni(0, spread)) * scale;
+      jobs.push_back({from + (scale > 1 ? uni(0, 9) : 0), uni(1, 9) * scale, horizon, uni(0, 4)});
       if (uni(0, 9) == 0) jobs.back().ub = jobs.back().r + uni(0, 3) * 10 * scale;
       machine->push_back(k);
     }
@@ -670,7 +671,8 @@ Draft random_schedule(std::mt19937& rng, std::vector<int>* machine) {
   Draft d = jobs_model(jobs, *machine, [&](int, int) { return uni(0, 3) ? loose : loose + uni(0, 100 * scale); });
   for (int i = 0; i < d.n; ++i) {
     if (uni(0, 2)) continue;
-    const int late = d.add_col("t" + std::to_string(i), uni(1, 5), 0, kInf, uni(0, 1) ? VarType::Integer : VarType::Continuous);
+    const int pay = uni(1, 5);
+    const int late = d.add_col("t" + std::to_string(i), pay, 0, kInf, uni(0, 1) ? VarType::Integer : VarType::Continuous);
     d.add_row(-kInf, jobs[i].r + uni(0, 15) * scale, {{d.start[i], 1}, {late, -1}});
   }
   if (uni(0, 2) == 0) {

@@ -679,7 +679,10 @@ TEST(partition_max_reads_nothing_else) {
   };
   const auto item = [](Rng& r, Draft& d) -> Draft::Row& { return at(d.rows, draw(r, 0, d.n - 1)); };
   const auto bin = [](Rng& r, Draft& d) -> Draft::Row& { return at(d.rows, d.n + draw(r, 0, d.q - 1)); };
-  const auto load = [](Rng& r, Draft& d) -> Draft::Row& { return at(d.rows, d.load(draw(r, 0, d.n - 1), draw(r, 0, d.q - 1))); };
+  const auto load = [](Rng& r, Draft& d) -> Draft::Row& {
+    const int i = draw(r, 0, d.n - 1);
+    return at(d.rows, d.load(i, draw(r, 0, d.q - 1)));
+  };
   const auto binary = [](Rng& r, Draft& d) -> Draft::Col& { return at(d.cols, draw(r, 0, d.n * d.q - 1)); };
   const auto paid = [](Rng& r, Draft& d) -> Draft::Col& { return at(d.cols, d.z(draw(r, 0, d.n - 1))); };
   const auto entry = [](Rng& r, Draft::Row& row) -> double& { return at(row.a, draw(r, 0, static_cast<int>(row.a.size()) - 1)).second; };

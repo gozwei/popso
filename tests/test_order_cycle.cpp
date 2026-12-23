@@ -254,7 +254,8 @@ Net random_net(Rng& rng) {
     o.big = rng.chance(0.1) ? 0.8 * free : free * (1.0 + (rng.chance(0.5) ? 0.0 : 2.0 * rng.unit()));
     if (integral) o.big = std::ceil(o.big);
     const double scales[] = {1.0, 1.0, 1.0, 2.0, 0.01, 30.0};
-    net.link(std::move(o), scales[rng.below(6)], rng.chance(0.3));
+    const double scale = scales[rng.below(6)];
+    net.link(std::move(o), scale, rng.chance(0.3));
   }
   // The degree rows, entering (0) and leaving (1): an equation, a packing, a knapsack whose items exclude each other
   // (or all but one do), one with an arc missing, or none; or only entering ones, every other one with an arc missing.

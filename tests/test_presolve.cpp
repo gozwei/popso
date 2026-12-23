@@ -6184,7 +6184,8 @@ Model random_schedule_model(std::mt19937& rng, long long* sets) {
   for (int machine = uni(0, 4) == 0 ? 2 : 1; machine > 0; --machine) {
     const int n = machine > 1 || !start.empty() ? 3 : uni(3, 5), first = static_cast<int>(start.size()), low = uni(-4, 6);
     for (int i = 0; i < n; ++i) {
-      r.push_back((low + uni(0, 12)) * scale), p.push_back(uni(1, 8) * scale + (scale > 1 ? uni(0, 7) : 0));
+      r.push_back((low + uni(0, 12)) * scale), p.push_back(uni(1, 8) * scale);
+      if (scale > 1) p.back() += uni(0, 7);
       const double last = uni(0, 7) ? horizon : r.back() + uni(1, 25) * scale;  // some with a deadline
       start.push_back(b.add_col("s" + std::to_string(start.size()), uni(0, 5) ? uni(0, 4) : -1, r.back(), last, VarType::Integer));
     }
@@ -6206,7 +6207,8 @@ Model random_schedule_model(std::mt19937& rng, long long* sets) {
   const int jobs = static_cast<int>(start.size());
   for (int i = 0; i < jobs; ++i) {  // lateness
     if (uni(0, 2)) continue;
-    const Index late = b.add_col("t" + std::to_string(i), uni(1, 5), 0, kInf, uni(0, 1) ? VarType::Integer : VarType::Continuous);
+    const int pay = uni(1, 5);
+    const Index late = b.add_col("t" + std::to_string(i), pay, 0, kInf, uni(0, 1) ? VarType::Integer : VarType::Continuous);
     row(-kInf, r[i] + uni(0, 14) * scale, {{start[i], 1.0}, {late, -1.0}});
   }
   if (uni(0, 1)) {  // the end of the last job
@@ -6222,7 +6224,10 @@ Model random_schedule_model(std::mt19937& rng, long long* sets) {
       sum += static_cast<int>(c.back().second);
     }
     if (c.size() < 2) continue;
-    if (uni(0, 1)) c.push_back({b.add_col("u" + std::to_string(k), uni(1, 9), 0, uni(1, 4)), -1.0});
+    if (uni(0, 1)) {
+      const int pay = uni(1, 9);
+      c.push_back({b.add_col("u" + std::to_string(k), pay, 0, uni(1, 4)), -1.0});
+    }
     row(-kInf, sum / 2 + uni(0, 2), c);
   }
   if (uni(0, 2) == 0) {  // a job some time after another
@@ -7249,7 +7254,10 @@ Model random_items_model(std::mt19937& rng) {
     const double size = std::ceil(load[c] * uni(30, 80) / 100.0);
     const int kind = uni(0, 3);
     if (kind == 0) cap[c].push_back({b.add_col("open" + std::to_string(c), uni(1, 20), 0, 1, VarType::Binary), -size});
-    if (kind == 1) cap[c].push_back({b.add_col("over" + std::to_string(c), uni(1, 4), 0, uni(1, 9), VarType::Continuous), -1.0});
+    if (kind == 1) {
+      const int pay = uni(1, 4);
+      cap[c].push_back({b.add_col("over" + std::to_string(c), pay, 0, uni(1, 9), VarType::Continuous), -1.0});
+    }
     rows.push_back({uni(0, 4) == 0 ? std::floor(size / 4) - (kind == 0 ? size : 0.0) : -kInf, kind == 0 ? 0.0 : size, cap[c]});
   }
   if (uni(0, 2) == 0) {  // rows that say nothing and tell the items apart, until the presolve has dropped them

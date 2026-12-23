@@ -90,6 +90,10 @@ TEST(exact_cone_trivial) {
 TEST(exact_cone_planted) {
   std::mt19937 rng(850);
   const auto u = [&] { return static_cast<double>(rng()) / 4294967296.0 + 0x1p-33; };  // in (0, 1), no library distribution
+  const auto u2 = [&] {  // in (-1, 1)
+    const double v = u();
+    return v - u();
+  };
   int rays = 0, pivots = 0;
   for (int it = 0; it < 120; ++it) {
     const Index n = 3 + it % 8, m = 2 + it % 7;
@@ -100,14 +104,14 @@ TEST(exact_cone_planted) {
     std::vector<std::vector<double>> a(m, std::vector<double>(n));
     for (std::vector<double>& row : a) {
       double along = 0.0;
-      for (Index j = 0; j < n; ++j) row[j] = (u() - u()) * 0.7, along += row[j] * d[j];
+      for (Index j = 0; j < n; ++j) row[j] = u2() * 0.7, along += row[j] * d[j];
       if (ray && along < 0.0)
         for (double& v : row) v = -v;
     }
     double gain = 0.0;
     for (Index j = 0; j < n; ++j) {
       for (Index i = 0; i < m; ++i) cost[j] += a[i][j] * y[i];
-      cost[j] = ray ? u() - u() : cost[j] + 1e-9;
+      cost[j] = ray ? u2() : cost[j] + 1e-9;
       gain += cost[j] * d[j];
     }
     if (ray && gain > 0.0)

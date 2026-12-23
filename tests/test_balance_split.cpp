@@ -238,8 +238,8 @@ Bal random_bal(std::mt19937& rng) {
     }
   }
   if (rng() % 6 != 0) {
-    const long long lo = q.n / q.K;
-    q.total(rng() % 2 ? lo : 0, rng() % 2 ? lo + (q.n % q.K != 0) : q.n);
+    const long long lo = q.n / q.K, least = rng() % 2 ? lo : 0;
+    q.total(least, rng() % 2 ? lo + (q.n % q.K != 0) : q.n);
   }
   if (rng() % 3) q.order = static_cast<unsigned>(rng() % 100000) + 1;
   return q;
