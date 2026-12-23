@@ -4,7 +4,7 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-22 for popso v0.18.0: the 240-instance
+_Last updated 2026-12-23 for popso v0.18.0: the 240-instance
 MIPLIB table and plot are v0.15.0's (popso at a
 relative gap of 1e-6, HiGHS and SCIP at 1e-9), with each later release against the one before measured on the
 same set beside them (v0.18.0 against v0.17.9), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;

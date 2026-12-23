@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## v0.18.0 — 2026-12-22
+## v0.18.0 — 2026-12-23
 
 Forty-two internal switches have a new default. Thirty-eight of them are corrections, nearly all for wrong answers on
 models whose numbers are very large, very small or far apart; four recognise rare kinds of model and solve them by a

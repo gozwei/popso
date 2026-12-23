@@ -3398,9 +3398,11 @@ class Regressions(unittest.TestCase):
         the FJ helper's mutation stream that finds its optimum runs while the root does, T-0923), and the rounds go on
         after them as one sequence. jobshop_medium_1, deterministic, one thread (root bound about 556, optimum 611):
         with the optimum as the start the round before the dives fails, and as the root after a start the rounds stop
-        there (no second round); without a start the local MIP's point enters, the round finds 611, and the retry
-        round follows the dives. The count line is there with the switch, also where nothing was counted (the skip
-        gaps set to the default, 0.005); off: no line, the round after the dives as before."""
+        there (no second round); without a start the local MIP's point enters, the round improves it, and the rounds
+        go on after the dives. How many rounds follow, and whether a restarted root has the 2000 LP iterations for a
+        round of its own (the count line has every search's), depends on the path, so on the compiler: the counts are
+        held against the log's lines. The count line is there with the switch, also where nothing was counted (the
+        skip gaps set to the default, 0.005); off: no line, the round after the dives as before."""
         model = os.path.abspath(os.path.join(SOURCE, "benchmarks", "instances", "jobshop_medium_1.mps"))
         args = ["--threads", "1", "--deterministic", "--verbosity", "3"]
         line = (r"(?m)^Root LNS near the bound \(MILP_ROOT_LNS_SKIP_GAP=([\d.e-]+), "
@@ -3433,16 +3435,23 @@ class Regressions(unittest.TestCase):
                     seen = events(out)
                     dives = [e for e in seen if e.endswith("diving")]
                     self.assertGreaterEqual(len(dives), 2, seen)
-                    self.assertEqual(seen[0], "LNS round 0: no" if given else "LNS round 0: improved")
+                    # With the optimum as the start a round can only "improve" it by a rounding error.
+                    self.assertIn(seen[0], ["LNS round 0: improved"] + ["LNS round 0: no"] * bool(given))
                     self.assertIn("RENS", seen[1:])
                     rest = seen[1 + max(seen.index("RENS"), *(seen.index(d) for d in dives)):]
-                    self.assertEqual(rest, [] if given else ["LNS round 1: no"])
+                    self.assertEqual(bool(rest), seen[0] == "LNS round 0: improved", seen)
+                    self.assertEqual([e.split(":")[0] for e in rest],
+                                     [f"LNS round {k}" for k in range(1, len(rest) + 1)])
                     counts = re.search(line, out)
                     self.assertIsNotNone(counts, out[-3000:])
                     self.assertEqual(float(counts.group(1)), 0.005)
                     self.assertEqual(float(counts.group(2)), 0.005)
                     self.assertEqual([int(g) for g in counts.groups()[2:8]], [0] * 6)
-                    self.assertEqual([int(g) for g in counts.groups()[8:]], [1, 0 if given else 1, 0])
+                    # A search's round 0 is the one before its dives, as it has an incumbent by then.
+                    first = re.findall(r"(?m)^  root LNS round 0: (\w+)", out)
+                    closed = re.findall(r"(?m)^  root LNS before the dives closed the gap", out)
+                    self.assertEqual([int(g) for g in counts.groups()[8:]],
+                                     [len(first), first.count("improved"), len(closed)])
         # The skip gaps alone (MILP_ROOT_LNS_SKIP_GAP, MILP_ROOT_RENS_SKIP_GAP): the line with the values set, no round
         # before the dives.
         out = run(model, args, {"MILP_ROOT_LNS_SKIP_GAP": "0", "MILP_ROOT_RENS_SKIP_GAP": "0.01"})

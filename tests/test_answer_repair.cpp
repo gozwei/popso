@@ -69,11 +69,16 @@ void check_kept(const Model& m, const SolverParams& p, const SolveResult& before
 }  // namespace
 
 TEST(answer_repair_switch) {
-  for (const auto& [v, mode] : {std::pair<const char*, int>{nullptr, 1}, {"", 0}, {"0", 0}, {"1", 1}, {"2", 2}, {"7", 2},
+  for (const auto& [v, mode] : {std::pair<const char*, int>{nullptr, 1}, {"0", 0}, {"1", 1}, {"2", 2}, {"7", 2},
                                 {"-1", 0}, {"on", 0}}) {
     const milp_test::ScopedEnv e("MILP_ANSWER_REPAIR", v);
     CHECK_EQ(answer_repair_mode(), mode);
   }
+#ifndef _WIN32
+  // An empty value means 0. Windows has no empty variable: _putenv_s(name, "") removes it, and the default (1) holds.
+  const milp_test::ScopedEnv e("MILP_ANSWER_REPAIR", "");
+  CHECK_EQ(answer_repair_mode(), 0);
+#endif
 }
 
 // #820's row alone: the point goes to the double inside, its objective (worse by one ulp of its term) with it. The step
