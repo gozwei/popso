@@ -19,7 +19,7 @@ jobs:
     if: github.repository == 'gozwei/popso'
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.minutes }}
     strategy:
       fail-fast: false
       matrix:
@@ -28,18 +28,24 @@ jobs:
             os: ubuntu-latest
             cxx: g++
             werror: ON
+            minutes: 45
           - name: linux-clang
             os: ubuntu-latest
             cxx: clang++
             werror: ON
+            minutes: 45
           - name: macos-clang
             os: macos-latest
             cxx: clang++
             werror: ON
+            minutes: 45
           - name: windows-msvc
             os: windows-latest
             cxx: ''
             werror: ON
+            # Its runners differ by 1.6 times in speed: v0.18.0's build took 9 to 15 minutes and its unit tests 25
+            # to more than 31, so that 45 minutes ended two runs in which no test had failed (T-0988).
+            minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -68,13 +74,21 @@ jobs:
           # Visual Studio generators put the binaries in build/Release/ and add .exe.
           if [ -f build/Release/popso.exe ]; then dir=build/Release; ext=.exe; else dir=build; ext=; fi
           echo "solver=$dir/popso$ext" >> "$GITHUB_OUTPUT"
+          echo "tests=$dir/popso_tests$ext" >> "$GITHUB_OUTPUT"
           "$dir/popso$ext" --version
 
-      - name: Tests (unit, C API, Python bindings)
-        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Unit tests
+        shell: bash
+        # The runner itself (ctest's entry `unit`), as in the sanitizer job: the log shows each test with its seconds
+        # as it ends, so a job that runs out of time shows whether a test hangs or the runner is slow (T-0988).
+        run: ${{ steps.bin.outputs.tests }}
 
-      # The two end-to-end steps run after a failed ctest too, so that one run shows every fault (T-0793); the job
-      # stays red. Without a binary (a failed build) there is nothing to run.
+      # This step and the two end-to-end steps run after a failed one too, so that one run shows every fault (T-0793);
+      # the job stays red. Without a binary (a failed build) there is nothing to run.
+      - name: Tests (C API, CLI, Python bindings)
+        if: (success() || failure()) && steps.bin.outcome == 'success'
+        run: ctest --test-dir build -C Release --output-on-failure -E '^unit$'
+
       - name: End-to-end (tiny instances, answers verified)
         if: (success() || failure()) && steps.bin.outcome == 'success'
         shell: bash
