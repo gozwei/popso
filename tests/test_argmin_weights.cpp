@@ -1,4 +1,4 @@
-// MILP_ARGMIN_WEIGHTS (T-0964; solver/argmin_weights.hpp; off by default): groups of values over a few weights and which of
+// MILP_ARGMIN_WEIGHTS (T-0964; solver/argmin_weights.hpp; 2 by default since T-0993): groups of values over a few weights and which of
 // them is the smallest, solved by a search over the weights. The oracle shares nothing with it. The data are integers times one
 // unit. The weights with one pattern of ties and gaps are a polytope whose corners lie on k - 1 of the planes "two days of a
 // group are equal", "a day is its gap above another one" and "a weight is 0": all of these corners are gone through in integer
@@ -940,16 +940,19 @@ TEST(argmin_weights_solves_against_the_optimum) {
     const double best = best_of(vertices(d));
     const SolverParams p = quiet(1 + i % 3, i % 2 == 0);
     ArgminCounts before = argmin_weights_counts();
-    const SolveResult off = solve(m, p);
+    const SolveResult off = [&] {
+      const milp_test::ScopedEnv env("MILP_ARGMIN_WEIGHTS", "0");
+      return solve(m, p);
+    }();
     CHECK(off.status == (best < 0.0 ? Status::Infeasible : Status::Optimal) && holds(m, off, best, p));
     CHECK_EQ(since(before).looked, 0);  // off: not even a look
-    for (const char* mode : {"1", "2"}) {
+    for (const char* mode : {"1", static_cast<const char*>(nullptr)}) {  // not set: 2
       const milp_test::ScopedEnv env("MILP_ARGMIN_WEIGHTS", mode);
       before = argmin_weights_counts();
       const SolveResult r = solve(m, p);
       CHECK(since(before).looked == 1 && since(before).tried == 1 && since(before).complete == 1);
       CHECK(r.status == off.status && holds(m, r, best, p) && !r.gap_open);
-      if (*mode == '1' || best < 0.0) continue;
+      if (mode || best < 0.0) continue;
       CHECK(r.stats.nodes == 0 && r.stats.lp_iterations == 0 && r.stats.work > 0);
       CHECK(m.violation(r.x).max() <= 1e-9 && same(std::abs(r.objective), best));
       CHECK_EQ(r.bound, r.objective);
@@ -970,7 +973,10 @@ TEST(argmin_weights_changed_models_are_solved) {
     if (i % 3 == 2) at(w.cols, w.w[0]).type = VarType::Integer;
     const Model m = build(w, &rng);
     const SolverParams p = quiet();
-    const SolveResult off = solve(m, p);
+    const SolveResult off = [&] {
+      const milp_test::ScopedEnv env("MILP_ARGMIN_WEIGHTS", "0");
+      return solve(m, p);
+    }();
     const milp_test::ScopedEnv env("MILP_ARGMIN_WEIGHTS", "2");
     const ArgminCounts before = argmin_weights_counts();
     const SolveResult r = solve(m, p);

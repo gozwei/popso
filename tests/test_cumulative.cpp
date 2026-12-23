@@ -1,5 +1,5 @@
-// MILP_CUMULATIVE (T-0746; solver/cumulative.hpp; off by default): the least makespan of jobs that share one resource,
-// proven deadline by deadline. The oracles share nothing with it: every schedule of the jobs (a plain backtracking over the
+// MILP_CUMULATIVE (T-0746; solver/cumulative.hpp; on by default since T-0898): the least makespan of jobs that share one
+// resource, proven deadline by deadline. The oracles share nothing with it: every schedule of the jobs (a plain backtracking over the
 // starts in the order given, the load of each slot summed as a job is put on it), and for models whose rows were changed,
 // the ordinary solve with the switch off. The first tests look at the search alone (its answers, its steps broken on
 // purpose as their control, its exits at every place it can fall), the next at what is read from a model, the others at
@@ -564,6 +564,42 @@ TEST(cumulative_stops_at_every_place) {
   }
 }
 
+// With the proof and the local search both (mode 1), a deadline's first kCumulativeFirstStates states come before any
+// move: no move where they settle every deadline, and the states of the proof alone; past them the local search has its
+// turn and then the whole search, which begins again.
+TEST(cumulative_a_short_proof_comes_first) {
+  Rng rng(18);
+  int settled = 0, open = 0;
+  for (int i = 0; i < 12; ++i) {
+    const CumulInstance in = i % 3 == 2 ? chain(rng, 7, 0) : family(rng, i % 4);
+    CumulRunOptions o;
+    o.mode = 2;
+    const CumulRun alone = cumulative_run(in, o);
+    o.mode = 1;
+    o.deadline_moves = 3000;
+    const CumulRun both = cumulative_run(in, o);
+    CHECK(both.end == alone.end && both.deadline == alone.deadline && both.lower == alone.lower);
+    CHECK_EQ(both.excluded, alone.excluded);
+    CHECK_EQ(both.searched, alone.searched);
+    if (alone.most_states <= kCumulativeFirstStates) {
+      CHECK(both.moves == 0 && both.placed == 0);
+      CHECK(both.states == alone.states && both.work == alone.work && both.start == alone.start);
+      ++settled;
+    } else {
+      CHECK(both.moves > 0 && both.states >= kCumulativeFirstStates);
+      if (both.end == CumulRunEnd::Optimal) CHECK(schedule_holds(in, both.start, both.deadline));
+      // A cap of the deadline below the first states: they are the whole search, and nothing is searched twice.
+      o.deadline_states = 500;
+      const CumulRun capped = cumulative_run(in, o);
+      CHECK(capped.most_states <= 500 && capped.states <= 500LL * capped.searched);
+      CHECK(capped.lower <= both.lower);
+      ++open;
+    }
+  }
+  std::printf("  %d settled by the first states, %d with moves\n", settled, open);
+  CHECK(settled > 0 && open > 0);
+}
+
 TEST(cumulative_work_is_counted) {
   Rng rng(8);
   const CumulInstance in = chain(rng, 6, 0);
@@ -895,6 +931,12 @@ TEST(cumulative_reads_linear_models_only) {
     if (t == VarType::Binary) t = VarType::SemiContinuous;
   }
   CHECK(!cumulative_read(semi, &r, &reason, &looked, &scratch, 1LL << 40));
+  // Demands of 2^40: read while durations times demands stay within 2^53 in sum, where every sum of loads is exact.
+  const long long large = 1LL << 40;
+  for (const int last : {4095, 4096}) {
+    const CumulInstance heavy = jobs_of(large, 8200, {{1, 2, 4096, large}, {1, 2, last, large}, {1, 2, 1, large}});
+    CHECK_EQ(cumulative_read(build(draft(heavy)), &r, &reason, &looked, &scratch, 1LL << 40), last == 4095);
+  }
 }
 
 TEST(cumulative_solves_against_the_optimum) {
@@ -909,11 +951,12 @@ TEST(cumulative_solves_against_the_optimum) {
     const double best = best_of(in);
     const SolverParams p = quiet(1 + i % 3, i % 2 == 0);
     const CumulativeCounts before = cumulative_counts();
+    milp_test::ScopedEnv env("MILP_CUMULATIVE", "0");
     const SolveResult off = solve(m, p);
     CHECK(holds(m, off, best, p) && off.status == (best == kInf ? Status::Infeasible : Status::Optimal));
     CHECK_EQ(since(before).looked, 0);  // off: not even a look
     for (const char* mode : {"1", "2", "3"}) {
-      const milp_test::ScopedEnv env("MILP_CUMULATIVE", mode);
+      env.set("MILP_CUMULATIVE", mode);
       const CumulativeCounts was = cumulative_counts();
       const SolveResult r = solve(m, p);
       const CumulativeCounts n = since(was);
@@ -944,6 +987,38 @@ TEST(cumulative_solves_against_the_optimum) {
   std::printf("  %d models, %d proven, %d without a point, %d placed alone\n", count, proven, infeasible, placed);
   CHECK_EQ(since(c0).proven, 2 * proven);
   CHECK(proven > count / 2 && infeasible > 0 && placed > 0);
+}
+
+// Nothing set, or set to nothing, is 1 (T-0898): the same solve in every field, the answer the makespan proven; 0 is off,
+// without even a look at the model.
+TEST(cumulative_default) {
+  Rng rng(898);
+  int proven = 0;
+  for (int i = 0; i < 12; ++i) {
+    const CumulInstance in = family(rng, i % 4, 400);
+    const Model m = build(draft(in), &rng);
+    const double best = best_of(in);
+    if (best == kInf) continue;  // nothing concluded: the ordinary solve's (the test above)
+    const SolverParams p = quiet();
+    milp_test::ScopedEnv env("MILP_CUMULATIVE", "1");
+    const SolveResult set = solve(m, p);
+    for (const char* value : {static_cast<const char*>(nullptr), ""}) {
+      env.set("MILP_CUMULATIVE", value);
+      const CumulativeCounts before = cumulative_counts();
+      const SolveResult r = solve(m, p);
+      CHECK(since(before).looked == 1 && since(before).proven == 1);
+      CHECK(r.status == Status::Optimal && r.objective == best && r.bound == best);
+      CHECK(r.status == set.status && r.objective == set.objective && r.bound == set.bound && r.x == set.x);
+      CHECK_EQ(r.stats.nodes, 0);
+      CHECK_EQ(r.stats.work, set.stats.work);
+    }
+    env.set("MILP_CUMULATIVE", "0");
+    const CumulativeCounts before = cumulative_counts();
+    CHECK(holds(m, solve(m, p), best, p));
+    CHECK_EQ(since(before).looked, 0);
+    ++proven;
+  }
+  CHECK(proven > 6);
 }
 
 // The control of the whole solves: a step of the proof broken on purpose must give answers that the oracle calls wrong, on

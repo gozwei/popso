@@ -1,4 +1,5 @@
-// The conic method's infeasibility claim proven on the model's rows (conic/infeasible.hpp, MILP_CONIC_INFEAS, T-0856).
+// The conic method's infeasibility claim proven on the model's rows (conic/infeasible.hpp, MILP_CONIC_INFEAS, T-0856;
+// on by default, so nothing is set here).
 
 #include <cmath>
 #include <limits>
@@ -19,7 +20,7 @@ using namespace milp;
 namespace {
 
 SolveResult solve_on(const std::string& text, double time_limit = kInf) {
-  const milp_test::ScopedEnv on("MILP_CONIC_INFEAS", "1");
+  const milp_test::ScopedEnv on("MILP_CONIC_INFEAS", nullptr);  // on by default
   SolverParams p;
   p.verbosity = 0;
   p.threads = 1;
@@ -211,7 +212,7 @@ TEST(conic_infeas_shifted_cone_at_its_apex) {
 // 0.7 (x0 + 11221.5)^2 + (x1 + 67488.558)^2 <= (t - 51862.138)^2 - 0.99999993 written out: at t's upper bound the row's
 // points are within 3e-4 of the apex, and the cones' constants lowered by their rounding (2e-5) gave a point that missed the
 // row and an objective 0.009 below the optimum (175618.75339, exact; with the row relaxed by 1e-6, 175618.75159). Without a
-// claim the method's run is the default's.
+// claim the method's run is that of the switch off.
 TEST(conic_infeas_no_claim_keeps_the_default_cones) {
   const std::string m = "min\n x0 - 2 x1 + t\nst\n q: 15710.099999999999 x0 + 134977.116 x1 + 103724.276 t + [ 0.7 x0^2 + x1^2"
                         " - t^2 ] <= -1953169547.5633206\nbounds\n -11231.5 <= x0 <= -11211.5\n -67498.558 <= x1 <= -67478.558\n"
@@ -224,6 +225,7 @@ TEST(conic_infeas_no_claim_keeps_the_default_cones) {
   p.verbosity = 0;
   p.threads = 1;
   p.mem_limit_mb = milp_test::kTestMemLimitMb;
+  const milp_test::ScopedEnv env("MILP_CONIC_INFEAS", "0");
   const SolveResult off = solve(read_lp_string(m), p);
   CHECK(off.status == on.status);
   CHECK(off.objective == on.objective);
@@ -231,12 +233,13 @@ TEST(conic_infeas_no_claim_keeps_the_default_cones) {
 
 // nc fuzz 85612-204 (q0 nonconvex: spatial branching on x1 = sqrt(5.5) at x0 = 1): 236 nodes with every integer fixed and
 // x1 within 1e-7 below sqrt(5.5) miss q0's lifted row by 1.1e-6, and their claims were left open (products, and the LP at
-// 1e-6 took them for points): every node dropped, NUMERIC. Proven at 1e-9, as the default prunes them: OPTIMAL.
+// 1e-6 took them for points): every node dropped, NUMERIC. Proven at 1e-9, as the search with the switch off prunes them:
+// OPTIMAL.
 TEST(conic_infeas_nodes_with_products_proven) {
   const std::string m = "min\n - 5 x0 + 2 x1\nst\n q0: x0 + [ 2 x1^2 ] >= 12\n q1: [ x0^2 ] <= 25\n"
                         " q2: - 3 x0 - 2 x1 + [ - 2 x1^2 - 2 x0 * x1 - 3 x0^2 ] <= 3\n l0: - 4 x0 + 2 x1 <= 1\n"
                         " l1: - 3 x0 - 2 x1 <= 7\nbounds\n 0 <= x0 <= 1\n 0 <= x1 <= 4\ngeneral\n x0\nend\n";
-  const milp_test::ScopedEnv on("MILP_CONIC_INFEAS", "1");
+  const milp_test::ScopedEnv on("MILP_CONIC_INFEAS", nullptr);  // on by default
   SolverParams p;
   p.verbosity = 0;
   p.threads = 1;
@@ -245,6 +248,31 @@ TEST(conic_infeas_nodes_with_products_proven) {
   const SolveResult r = solve(read_lp_string(m), p);
   CHECK(r.status == Status::Optimal);
   CHECK(std::abs(r.objective - (2.0 * std::sqrt(5.5) - 5.0)) <= 1e-6);
+}
+
+// The switches that ask for a proof of the claim themselves (T-0993) take MILP_CONIC_INFEAS's. With MILP_OA_PROOF the model
+// above has products, where solve_fixed_conic_proven gives up; with MILP_QUAD_INT_SLACK the fold leaves its leaves no
+// quadratic row: NUMERIC, every such node dropped. The chain's free columns are out of conic_infeasible_proven's reach.
+TEST(conic_infeas_proof_taken_by_the_other_switches) {
+  const std::string m = "min\n - 5 x0 + 2 x1\nst\n q0: x0 + [ 2 x1^2 ] >= 12\n q1: [ x0^2 ] <= 25\n"
+                        " q2: - 3 x0 - 2 x1 + [ - 2 x1^2 - 2 x0 * x1 - 3 x0^2 ] <= 3\n l0: - 4 x0 + 2 x1 <= 1\n"
+                        " l1: - 3 x0 - 2 x1 <= 7\nbounds\n 0 <= x0 <= 1\n 0 <= x1 <= 4\ngeneral\n x0\nend\n";
+  SolverParams p;
+  p.verbosity = 0;
+  p.threads = 1;
+  p.mip_rel_gap = 1e-6;
+  p.mem_limit_mb = milp_test::kTestMemLimitMb;
+  milp_test::ScopedEnv env("MILP_CONIC_INFEAS", "1");
+  for (const char* oa : {"0", "1"}) {
+    for (const char* slack : {"0", "1"}) {
+      env.set("MILP_OA_PROOF", oa);
+      env.set("MILP_QUAD_INT_SLACK", slack);
+      const SolveResult r = solve(read_lp_string(m), p);
+      CHECK(r.status == Status::Optimal);
+      CHECK(std::abs(r.objective - (2.0 * std::sqrt(5.5) - 5.0)) <= 1e-6);
+      CHECK(solve_on(chain(std::vector<int>(59, 1), 100.0, false)).status == Status::Infeasible);
+    }
+  }
 }
 
 TEST(conic_infeas_infeasible_models_stay_infeasible) {

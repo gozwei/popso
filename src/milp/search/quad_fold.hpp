@@ -18,7 +18,7 @@
 
 namespace milp {
 
-// MILP_QUAD_INT_SLACK (0, the default: off; read per call, so tests can set it). The search (branch_and_bound.cpp,
+// MILP_QUAD_INT_SLACK (1, the default since T-0993; 0: off; read per call, so tests can set it). The search (branch_and_bound.cpp,
 // fold_) and postsolve's checks of a point (postsolve.cpp, checked_violation).
 bool quad_int_slack_enabled();
 

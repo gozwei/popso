@@ -1,6 +1,9 @@
 #pragma once
 // The log level of a recogniser that is on by default (T-0802: MILP_SOFT_GRID, MILP_EXACT_COVER, MILP_ASSIGN_ENUM,
-// MILP_PACK_REPAIR). Each acts on one rare kind of model and looks at every other for microseconds.
+// MILP_PACK_REPAIR; T-0898: MILP_PARITY_FIX, MILP_PARTITION_MAX, MILP_SCHED_PRED, MILP_PAIRED_PATTERNS, MILP_BLOCK_COLOR,
+// MILP_CUT_PACK, MILP_STAGE_BEAM, MILP_CUMULATIVE; T-0993: MILP_ARGMIN_WEIGHTS, MILP_BALANCE_SPLIT, MILP_MERGE_ITEMS,
+// MILP_FOLD_INT, MILP_ITEMSET_ENUM, MILP_DICUT). Each acts on one rare kind of model and looks at every other for
+// microseconds.
 
 #include <cstdlib>
 

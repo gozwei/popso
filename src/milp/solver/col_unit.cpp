@@ -306,7 +306,7 @@ bool column_units_enabled() { return column_units_mode() != 0; }
 
 bool quadratic_units_enabled() {
   const char* v = std::getenv("MILP_COL_UNIT_QUAD");
-  return v && std::atoi(v) != 0;
+  return !v || !*v || std::atoi(v) != 0;
 }
 
 ColumnUnitCounts column_unit_counts(bool quadratic) {

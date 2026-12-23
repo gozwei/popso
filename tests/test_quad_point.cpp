@@ -499,6 +499,66 @@ TEST(qc_tangent_bound_disc) {
   CHECK(!disc_bound(m, {c}, y).proven);
 }
 
+// MILP_QP_BOUND=3 (T-1013), QPLIB_2784's parts in small: every column is free, and the disc of u and v is not active, so
+// its multiplier and the dual of their row are noise, 100% of what the reduced costs are made of. With the discs in the
+// objective, their own box for their columns and w's row dual corrected the duals prove the optimum -sqrt(2). (Here the
+// tangents' bound gets by too, by setting the noise to 0; where it cannot: qp_dual_gap_equations in test_qp.cpp.)
+TEST(qc_priced_bound_free_columns) {
+  Model m = read_lp_string(
+      "min\n z\nst\n a: z - x - y = 0\n b: u - v + w = 0\n c: [ x^2 + y^2 ] <= 1\n d: [ u^2 + v^2 ] <= 1\n"
+      "bounds\n z free\n x free\n y free\n u free\n v free\n w free\nend\n");
+  const Index n = m.num_cols(), rows = m.num_rows();
+  const auto row = [&](const char* name) {
+    return static_cast<size_t>(std::find(m.row_names.begin(), m.row_names.end(), name) - m.row_names.begin());
+  };
+  const auto col = [&](const char* name) { return static_cast<size_t>(column(m, name)); };
+  const auto disc = [&](const char* i, const char* j) {
+    QuadRow q;
+    q.hi = 1.0;
+    q.qi = {static_cast<Index>(col(i)), static_cast<Index>(col(j))}, q.qj = q.qi, q.qc = {1.0, 1.0};
+    return q;
+  };
+  const QuadRow first = disc("x", "y"), second = disc("u", "v");
+  std::vector<const QuadRow*> of(static_cast<size_t>(rows), nullptr);
+  of[row("c")] = &first, of[row("d")] = &second;
+  const double s = std::sqrt(0.5), best = -2.0 * s;
+  std::vector<double> x(static_cast<size_t>(n), 0.0), y(static_cast<size_t>(rows), 0.0);
+  std::vector<double> lo(static_cast<size_t>(n), -kInf), hi(static_cast<size_t>(n), kInf);
+  for (const char* name : {"x", "y", "u", "v"}) lo[col(name)] = -1.0, hi[col(name)] = 1.0;
+  x[col("z")] = best, x[col("x")] = x[col("y")] = -s;
+  x[col("u")] = 0.25, x[col("v")] = -0.125, x[col("w")] = -0.375;
+  y[row("a")] = 1.0, y[row("c")] = -s;  // 0 = -(-1) + y (2 x)
+  y[row("b")] = 3e-12, y[row("d")] = -2e-12;
+  QcTangentBound b = qc_priced_bound(m, of, lo, hi, x, y);
+  std::printf("  noise: bound %.15g, gap %.3g\n", b.bound, b.gap);
+  CHECK(b.proven);
+  CHECK(b.gap <= 1e-10);
+  CHECK(b.bound <= best + 1e-12);
+  // A point 1e-3 inside the disc is off by its distance, whatever the duals: every bound is one.
+  std::vector<double> in = x;
+  in[col("x")] += 1e-3, in[col("y")] += 1e-3, in[col("z")] += 2e-3;
+  b = qc_priced_bound(m, of, lo, hi, in, y);
+  CHECK(b.proven);
+  CHECK(b.bound <= best + 1e-12);
+  CHECK_NEAR(b.gap, 2e-3, 1e-5);
+  std::vector<double> off = y;
+  off[row("c")] *= 1.1;
+  b = qc_priced_bound(m, of, lo, hi, x, off);
+  CHECK(b.proven);
+  CHECK(b.bound <= best + 1e-12);
+  // The maximum of -z: the duals in the model's sense.
+  Model mx = m;
+  mx.sense = ObjSense::Maximize;
+  for (double& v : mx.obj) v = -v;
+  std::vector<double> ymax = y;
+  for (double& v : ymax) v = -v;
+  b = qc_priced_bound(mx, of, lo, hi, x, ymax);
+  CHECK(b.proven);
+  CHECK(b.bound >= -best - 1e-12);
+  CHECK(b.gap <= 1e-10);
+  CHECK(!qc_priced_bound(m, of, lo, hi, {0.0}, y).proven);  // sizes that do not fit
+}
+
 // 798054 #70 of T-0770's generator in units of 2^-[2, 10, 13] (T-0798): the column scaling of MILP_COL_UNIT_QUAD leaves
 // the conic method at reduced accuracy, OPTIMAL 4779.734 with its own bound 4779.7338, for 4779.6427. The duals over the
 // tangents prove a gap of 0.09 at that point, and the outer approximation from it answers. MILP_QP_BOUND=1 is the
@@ -506,15 +566,18 @@ TEST(qc_tangent_bound_disc) {
 TEST(qc_tangent_bound_reduced_accuracy) {
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0798_qc70.mps");
   const double best = 4779.642749;
-  milp_test::ScopedEnv env;  // T-0798's three switches together, whatever their defaults
-  env.set("MILP_QP_BOUND", "2").set("MILP_COL_UNIT_QUAD", "1").set("MILP_QC_POINT", "1");
-  for (const bool presolve : {true, false}) {
-    const SolveResult r = solve(m, quiet(presolve));
-    std::printf("  t0798_qc70%s: %s %.10g, bound %.10g\n", presolve ? "" : ", no presolve", to_string(r.status), r.objective,
-                r.bound);
-    CHECK(r.status == Status::Optimal);
-    CHECK_NEAR(r.objective, best, 1e-6 * best);
-    CHECK(r.bound <= best + 1e-6 * best);
+  milp_test::ScopedEnv env;  // T-0798's three switches together (unset: on)
+  env.set("MILP_COL_UNIT_QUAD", nullptr).set("MILP_QC_POINT", nullptr);
+  for (const char* level : {"2", static_cast<const char*>(nullptr)}) {  // (unset: 3)
+    env.set("MILP_QP_BOUND", level);
+    for (const bool presolve : {true, false}) {
+      const SolveResult r = solve(m, quiet(presolve));
+      std::printf("  t0798_qc70, %s%s: %s %.10g, bound %.10g\n", level ? level : "3", presolve ? "" : ", no presolve",
+                  to_string(r.status), r.objective, r.bound);
+      CHECK(r.status == Status::Optimal);
+      CHECK_NEAR(r.objective, best, 1e-6 * best);
+      CHECK(r.bound <= best + 1e-6 * best);
+    }
   }
 #if defined(__aarch64__)
   env.set("MILP_QP_BOUND", "1");
@@ -531,16 +594,19 @@ TEST(qc_tangent_bound_reduced_accuracy) {
 TEST(qc_reduced_accuracy_point_held) {
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0798_row28.mps");
   milp_test::ScopedEnv env;
-  env.set("MILP_QP_BOUND", "2").set("MILP_QC_POINT", "1");
-  for (const bool presolve : {true, false}) {
-    SolverParams p = quiet(presolve);
-    p.mip_rel_gap = 1e-4;
-    const SolveResult r = solve(m, p);
-    std::printf("  t0798_row28%s: %s %.10g, bound %.10g\n", presolve ? "" : ", no presolve", to_string(r.status),
-                r.objective, r.bound);
-    CHECK(r.status == Status::Optimal);
-    CHECK(std::abs(r.objective) <= 1e-4);
-    CHECK(r.bound <= 1e-6);
-    CHECK(r.has_solution && quad_point_miss(m, r.x).holds);
+  env.set("MILP_QC_POINT", "1");
+  for (const char* level : {"2", static_cast<const char*>(nullptr)}) {  // (unset: 3)
+    env.set("MILP_QP_BOUND", level);
+    for (const bool presolve : {true, false}) {
+      SolverParams p = quiet(presolve);
+      p.mip_rel_gap = 1e-4;
+      const SolveResult r = solve(m, p);
+      std::printf("  t0798_row28, %s%s: %s %.10g, bound %.10g\n", level ? level : "3", presolve ? "" : ", no presolve",
+                  to_string(r.status), r.objective, r.bound);
+      CHECK(r.status == Status::Optimal);
+      CHECK(std::abs(r.objective) <= 1e-4);
+      CHECK(r.bound <= 1e-6);
+      CHECK(r.has_solution && quad_point_miss(m, r.x).holds);
+    }
   }
 }

@@ -79,6 +79,7 @@ PresolveOptions only(bool bt, bool coef, bool par, bool dual, bool aggr) {
   o.int_divisors = false;
   o.keep_members = false;
   o.lift_live = false;
+  o.merge_items = false;
   return o;
 }
 
@@ -1699,9 +1700,10 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // tools/fuzz_compare.py's RETIRED).
   static const int sround_env = [] { const char* v = std::getenv("MILP_SUBST_ROUNDOFF"); return v ? std::atoi(v) != 0 : -1; }();
   opt.subst_roundoff = sround_env >= 0 ? sround_env != 0 : ((it / 4) ^ (it / 512) ^ (it / 8192)) % 2 == 1;
-  // Binaries that the input's equations decide modulo two (T-0737, opt-in): MILP_PARITY_FIX=0 / 1 sets it in every case;
-  // else on where an odd number of bits 2, 64 and 2048 are set (about half the cases). Few models here have such rows:
-  // the scan is what this covers; tests/test_parity_fix.cpp and tools/adversary.sh parity have the systems.
+  // Binaries that the input's equations decide modulo two (T-0737, on by default since T-0898): MILP_PARITY_FIX=0 / 1
+  // sets it in every case; else on where an odd number of bits 2, 64 and 2048 are set (about half the cases). Few models
+  // here have such rows: the scan is what this covers; tests/test_parity_fix.cpp and tools/adversary.sh parity have the
+  // systems.
   static const int parity_env = [] { const char* v = std::getenv("MILP_PARITY_FIX"); return v ? std::atoi(v) != 0 : -1; }();
   opt.parity_fix = parity_env >= 0 ? parity_env != 0 : ((it / 2) ^ (it / 64) ^ (it / 2048)) % 2 == 1;
   // parallel_carry's given-back side rounded outward (T-0873, default since T-0938): MILP_PARALLEL_CARRY_OUT=0 / 1 sets
@@ -1733,7 +1735,7 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   static const int viprop_env = [] { const char* v = std::getenv("MILP_VI_PROP"); return v ? std::clamp(std::atoi(v), 0, 3) : -1; }();
   opt.vi_prop = viprop_env >= 0 ? viprop_env
                                 : 2 * (((it / 8) ^ (it / 512) ^ (it / 2048)) % 2) + ((it / 4) ^ (it / 128) ^ (it / 8192)) % 2;
-  // Interchangeable items merged (T-0962, opt-in): MILP_MERGE_ITEMS=0 / 1 sets it in every case; else on where an odd
+  // Interchangeable items merged (T-0962, on since T-0993): MILP_MERGE_ITEMS=0 / 1 sets it in every case; else on where an odd
   // number of bits 4, 32 and 512 are set (about half the cases). Outside presolve_random_items few models here
   // have such rows: there mostly the scan is covered.
   static const int items_env = [] { const char* v = std::getenv("MILP_MERGE_ITEMS"); return v ? std::atoi(v) != 0 : -1; }();
@@ -1811,13 +1813,13 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_COPY_DIFF_LAST", [](PresolveOptions& o) { o.copy_diff_last = true; }},
     {"MILP_SUBST_ROUNDOFF", [](PresolveOptions& o) { o.subst_roundoff = false; }},
     {"MILP_COST_CANCEL_ROUND", [](PresolveOptions& o) { o.cost_cancel_round = true; }},
-    {"MILP_PARITY_FIX", [](PresolveOptions& o) { o.parity_fix = true; }},
+    {"MILP_PARITY_FIX", [](PresolveOptions& o) { o.parity_fix = false; }},
     {"MILP_PROBE_EXACT_BOUNDS", [](PresolveOptions& o) { o.probe_exact_bounds = true; }},
     {"MILP_VI_AGG", [](PresolveOptions& o) { o.vi_agg = 1; }},
     {"MILP_VI_AGG", [](PresolveOptions& o) { o.vi_agg = 2; }},
     {"MILP_VI_PROP", [](PresolveOptions& o) { o.vi_prop = 1; }},
     {"MILP_VI_PROP", [](PresolveOptions& o) { o.vi_prop = 3; }},  // 2 is 1 here: these presolves get no objective's range
-    {"MILP_MERGE_ITEMS", [](PresolveOptions& o) { o.merge_items = true; }},
+    {"MILP_MERGE_ITEMS", [](PresolveOptions& o) { o.merge_items = false; }},  // the default before T-0993
 };
 constexpr int kNumSingleSwitches = static_cast<int>(std::size(kSingleSwitches));
 

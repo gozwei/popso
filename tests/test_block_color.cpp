@@ -1,5 +1,5 @@
-// MILP_BLOCK_COLOR (T-0744; solver/block_color.hpp; off by default): the least number of colors of a conflict graph,
-// proven block by block. The oracles share nothing with it: the chromatic number from the least cover of the vertices by
+// MILP_BLOCK_COLOR (T-0744; solver/block_color.hpp; on by default since T-0898): the least number of colors of a conflict
+// graph, proven block by block. The oracles share nothing with it: the chromatic number from the least cover of the vertices by
 // independent sets (every subset), from plain backtracking in the order of the vertices, and for the smallest graphs from
 // every assignment of colors; the blocks from another rule (two edges at a vertex are in one block when their other ends are
 // joined without it); and for models whose rows were changed, every point of the model held against its rows as written
@@ -1333,10 +1333,11 @@ TEST(block_color_solves_against_the_optimum) {
     const double best = chi <= k ? chi : kInf;
     const SolverParams p = quiet(1 + i % 3, i % 2 == 0);
     const BlockColorCounts before = block_color_counts();
+    milp_test::ScopedEnv env("MILP_BLOCK_COLOR", "0");
     const SolveResult off = solve(m, p);
     CHECK(off.status == (best == kInf ? Status::Infeasible : Status::Optimal) && holds(m, off, best, p));
     CHECK_EQ(since(before).looked, 0);  // off: not even a look
-    const milp_test::ScopedEnv env("MILP_BLOCK_COLOR", "1");
+    env.set("MILP_BLOCK_COLOR", "1");
     const SolveResult r = solve(m, p);
     CHECK(since(before).looked == 1 && since(before).tried == 1);
     if (best == kInf) {
@@ -1358,6 +1359,34 @@ TEST(block_color_solves_against_the_optimum) {
   std::printf("  %d models, %d proven, %d without a point\n", count, proven, infeasible);
   CHECK_EQ(since(c0).proven, proven);
   CHECK(proven > count / 2 && infeasible > 0);
+}
+
+// Nothing set, or set to nothing, is 1 (T-0898): the same solve in every field, the answer the number of colors proven;
+// 0 is off, without even a look at the model.
+TEST(block_color_default) {
+  Rng rng(898);
+  for (int i = 0; i < 10; ++i) {
+    const Graph g = i % 2 ? chain(rng, 3, chain_part) : some_edges(rng);
+    const int chi = chromatic_by_blocks(line_graph(g));
+    const Model m = build(draft(g, std::max(chi, 2)), &rng);
+    const SolverParams p = quiet();
+    milp_test::ScopedEnv env("MILP_BLOCK_COLOR", "1");
+    const SolveResult set = solve(m, p);
+    for (const char* value : {static_cast<const char*>(nullptr), ""}) {
+      env.set("MILP_BLOCK_COLOR", value);
+      const BlockColorCounts before = block_color_counts();
+      const SolveResult r = solve(m, p);
+      CHECK(since(before).looked == 1 && since(before).proven == 1);
+      CHECK(r.status == Status::Optimal && r.objective == chi && r.bound == chi);
+      CHECK(r.status == set.status && r.objective == set.objective && r.bound == set.bound && r.x == set.x);
+      CHECK_EQ(r.stats.nodes, 0);
+      CHECK_EQ(r.stats.work, set.stats.work);
+    }
+    env.set("MILP_BLOCK_COLOR", "0");
+    const BlockColorCounts before = block_color_counts();
+    CHECK(holds(m, solve(m, p), chi, p));
+    CHECK_EQ(since(before).looked, 0);
+  }
 }
 
 // Models with other groups, with the attempt on: the ordinary solve's, whatever their optimum, and the solve without the

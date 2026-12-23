@@ -1,6 +1,7 @@
 #pragma once
-// MILP_SCHED_PRED (T-0730; 0, the default: off; read per solve): rows that add up the jobs done before a job, for sets of
-// jobs of which no two overlap (a machine's), written with a start column per job and two order binaries per pair.
+// MILP_SCHED_PRED (T-0730; 2 by default since T-0898, 0: off; read per solve): rows that add up the jobs done before a job,
+// for sets of jobs of which no two overlap (a machine's), written with a start column per job and two order binaries per
+// pair.
 //
 // The structure, all of it read from the model's own rows and bounds, every number compared exactly:
 //   - a job i has a start s_i, an explicitly integer column with a finite integral lower bound r_i (its release), and a
@@ -42,7 +43,8 @@
 
 namespace milp {
 
-// MILP_SCHED_PRED: 0 off; 1 the rows with t = the set's least release only (one per job); 2 all t.
+// MILP_SCHED_PRED: 0 off; 1 the rows with t = the set's least release only (one per job); 2 all t (unset or empty: 2;
+// larger values as 2).
 int sched_pred_mode();
 
 // One step of the proof left out on purpose (MILP_DEBUG_SCHED_PRED_BREAK; tests and tools/adversary: a check that finds

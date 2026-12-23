@@ -36,7 +36,8 @@ bool same_size(double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(s
 }  // namespace
 
 bool mcf_modules_enabled() {
-  static const bool env = [] { const char* v = std::getenv("MILP_MCF_MODULES"); return v && *v && std::atoi(v) != 0; }();
+  // On by default since T-0993.
+  static const bool env = [] { const char* v = std::getenv("MILP_MCF_MODULES"); return !v || !*v || std::atoi(v) != 0; }();
   const int o = g_modules_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o != 0;
 }

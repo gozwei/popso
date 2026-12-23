@@ -1,5 +1,5 @@
-// MILP_CUT_PACK (T-0741; solver/cut_pack.hpp; off by default): the most disjoint cuts of a graph in interchangeable slots.
-// The oracle shares nothing with it: every 0-1 value of a slot's vertices, held against the slot's rows as written here,
+// MILP_CUT_PACK (T-0741; solver/cut_pack.hpp; on by default since T-0898): the most disjoint cuts of a graph in
+// interchangeable slots. The oracle shares nothing with it: every 0-1 value of a slot's vertices, held against the slot's rows as written here,
 // gives the sets of edges that the slot can have; the most slots with disjoint nonempty sets come from a recursion on the
 // lowest edge not yet decided (the same sets in every slot) or slot by slot. No basis, no Gray code, no order by size. The
 // first tests look at the search alone (its answers, its proof broken on purpose as their control, each of its exits at
@@ -1097,10 +1097,11 @@ TEST(cut_pack_solves_against_the_optimum) {
     const double best = -optimum(c.g);
     const SolverParams p = quiet(1 + i % 3, i % 2 == 0);
     const CutPackCounts before = cut_pack_counts();
+    milp_test::ScopedEnv env("MILP_CUT_PACK", "0");
     const SolveResult off = solve(m, p);
     CHECK(off.status == Status::Optimal && holds(m, off, best, p));
     CHECK_EQ(since(before).looked, 0);  // off: not even a look
-    const milp_test::ScopedEnv env("MILP_CUT_PACK", "1");
+    env.set("MILP_CUT_PACK", "1");
     const SolveResult r = solve(m, p);
     CHECK(since(before).looked == 1 && since(before).proven == 1);
     CHECK(r.status == Status::Optimal && r.has_solution && !r.gap_open);
@@ -1112,6 +1113,34 @@ TEST(cut_pack_solves_against_the_optimum) {
     CHECK_EQ(r.bound, best);
   }
   CHECK_EQ(since(c0).proven, count);
+}
+
+// Nothing set, or set to nothing, is 1 (T-0898): the same solve in every field, the answer the packing proven; 0 is off,
+// without even a look at the model.
+TEST(cut_pack_default) {
+  Rng rng(898);
+  for (int i = 0; i < 8; ++i) {
+    const Case c = random_case(rng, i % 4 == 3 ? kCycle : kRandom, 5 + i % 2, i);
+    const Model m = build(draft(c.g), &rng);
+    const double best = -optimum(c.g);
+    const SolverParams p = quiet();
+    milp_test::ScopedEnv env("MILP_CUT_PACK", "1");
+    const SolveResult set = solve(m, p);
+    for (const char* value : {static_cast<const char*>(nullptr), ""}) {
+      env.set("MILP_CUT_PACK", value);
+      const CutPackCounts before = cut_pack_counts();
+      const SolveResult r = solve(m, p);
+      CHECK(since(before).looked == 1 && since(before).proven == 1);
+      CHECK(r.status == Status::Optimal && r.objective == best && r.bound == best);
+      CHECK(r.status == set.status && r.objective == set.objective && r.bound == set.bound && r.x == set.x);
+      CHECK_EQ(r.stats.nodes, 0);
+      CHECK_EQ(r.stats.work, set.stats.work);
+    }
+    env.set("MILP_CUT_PACK", "0");
+    const CutPackCounts before = cut_pack_counts();
+    CHECK(holds(m, solve(m, p), best, p));
+    CHECK_EQ(since(before).looked, 0);
+  }
 }
 
 // Models with a slot of other cuts, with the attempt on: the ordinary solve's, whatever their optimum.

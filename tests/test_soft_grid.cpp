@@ -746,9 +746,11 @@ TEST(soft_grid_point_and_gap) {
 // ---- whole solves ---------------------------------------------------------------------------------------------------
 
 // Off, logging and on, over gaps down to 0 and data on and just off the grid: the same search for 0 and 1 (the work
-// differs by the scan), never more nodes with 2, and every answer against the exact optimum.
+// differs by the scan), never more nodes with 2, and every answer against the exact optimum. MILP_FOLD_INT at 0: a model
+// with a certificate is not folded, so its scan would be in the work of the solve without the switch alone.
 TEST(soft_grid_solves_against_the_optimum) {
   milp_test::ScopedEnv env;
+  env.set("MILP_FOLD_INT", "0");
   Rng rng(7);
   const SoftGridCounts c0 = soft_grid_counts();
   const Shape shapes[] = {{9, 3, 4, 6, 1}, {8, 4, 2, 6, 1}, {10, 3, 3, 12, 2}, {9, 3, 3, 40, 3}};

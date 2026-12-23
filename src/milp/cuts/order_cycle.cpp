@@ -22,12 +22,12 @@ std::atomic<long long> g_loops{0}, g_arcs{0}, g_nodes{0}, g_components{0}, g_pac
 std::atomic<long long> g_cycle_cuts{0}, g_subtour_cuts{0}, g_rows_left{0}, g_work{0};
 std::atomic<long long> g_trials{0}, g_kept{0}, g_undone_work{0};
 
-int env_int(const char* name) {
+int env_int(const char* name, int def) {
 #ifdef _MSC_VER
 #pragma warning(suppress : 4996)
 #endif
   const char* v = std::getenv(name);
-  return v && *v ? std::atoi(v) : 0;
+  return v && *v ? std::atoi(v) : def;
 }
 
 void add(std::atomic<long long>& a, long long v) { a.fetch_add(v, std::memory_order_relaxed); }
@@ -37,7 +37,7 @@ void add(std::atomic<long long>& a, long long v) { a.fetch_add(v, std::memory_or
 namespace {
 
 int order_cycle_mode() {
-  static const int env = env_int("MILP_ORDER_CYCLE");
+  static const int env = env_int("MILP_ORDER_CYCLE", 1);  // 1 by default since T-0993
   const int o = g_mode_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o;
 }
@@ -50,7 +50,7 @@ bool order_cycle_trial() { return order_cycle_mode() == 1; }
 void set_order_cycle(int mode) { g_mode_override.store(mode, std::memory_order_relaxed); }
 
 OrderCycleBreak order_cycle_break() {
-  static const int env = env_int("MILP_DEBUG_ORDER_CYCLE_BREAK");
+  static const int env = env_int("MILP_DEBUG_ORDER_CYCLE_BREAK", 0);
   const int o = g_break_override.load(std::memory_order_relaxed);
   const int v = o < 0 ? env : o;
   return v >= 1 && v <= 4 ? static_cast<OrderCycleBreak>(v) : OrderCycleBreak::None;

@@ -50,6 +50,7 @@
 #include "milp/lp/recession.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/presolve/implied_int.hpp"
+#include "milp/search/band_ray.hpp"
 #include "milp/search/branch_score.hpp"
 #include "milp/search/conflict.hpp"
 #include "milp/search/exact_repair.hpp"
@@ -95,6 +96,10 @@ std::atomic<long long> g_slack_margin_points{0}, g_slack_margin_rounded{0};
 
 // round_miss_counts (branch_and_bound.hpp): MILP_ROUND_MISS's branchings and node LPs solved again.
 std::atomic<long long> g_round_miss_branches{0}, g_round_miss_resolves{0};
+
+// node_band_ray_counts (branch_and_bound.hpp).
+std::atomic<long long> g_node_band_nodes{0}, g_node_band_failed{0}, g_node_band_sub{0}, g_node_band_asked{0};
+std::atomic<long long> g_node_band_rays{0}, g_node_band_stops{0}, g_node_band_work{0};
 
 // fixed_lp_safe_counts (branch_and_bound.hpp).
 std::atomic<long long> g_fixed_safe_leaves{0}, g_fixed_safe_second{0}, g_fixed_safe_refused{0};
@@ -1099,6 +1104,7 @@ class Search : public BasisOwner {
     // The node LP's objective is not confirmed by its safe bound (lp_bound): gains relative to it are no
     // bounds (root strong branching's bound, MILP_SB_BOUNDS).
     bool lp_unsafe = false;
+    bool lp_no_bound = false;  // the node's LP is optimal and has no proven bound (DualSimplex::no_bound): band_ray_node
     // Node LP solved again inside select_branch after strong-branching fixings (MILP_SB_FIX >= 2): the new
     // objective, safe bound and basis for the children.
     bool sbr = false;
@@ -1554,8 +1560,9 @@ class Search : public BasisOwner {
   long long accept_exact_verdicts0_ = 0;  // g_accept_exact_verdicts when this search started
   long long accept_exact0_[3][2] = {};  // the process's counts (g_accept_exact) when this search started
   long long accept_exact_nodes0_ = 0, accept_exact_splits0_ = 0;  // g_accept_exact_nodes, _splits then (T-0663)
-  // MILP_QUAD_INT_SLACK (T-0864; 0, the default: off; read per search; needs MILP_INT_SLACK >= 2): MILP_INT_SLACK's rule
-  // for quadratic rows and rows with products, each judged with the rounded integers folded into it (quad_fold.hpp).
+  // MILP_QUAD_INT_SLACK (T-0864; the default since T-0993, 0: off; read per search; needs MILP_INT_SLACK >= 2):
+  // MILP_INT_SLACK's rule for quadratic rows and rows with products, each judged with the rounded integers folded into
+  // it (quad_fold.hpp).
   // Without it two classes of points pass that hold only through their integers' offsets:
   //   - a quadratic row alone broken by the rounding keeps the point unrounded when the repair fails (quad_only in
   //     verified_point): a binary at 2.5e-9 times 1e8 opened a convex row by 0.25, OPTIMAL -39.47 for -28.48 (T-0839's
@@ -1689,13 +1696,13 @@ class Search : public BasisOwner {
   // row of tiny entries far tighter than the model does: scaled presolve fuzz sparsify 3370003 #11559 closed the
   // node holding the optimum (32 against 36.75) on a row -0.0041 c1 = rhs' that c1's upper bound misses by 4.3e-8.
   const int reduced_point_ = static_cast<int>(knob("MILP_REDUCED_POINT", 1));
-  // MILP_OA_PROOF=1 (T-0839; 0 by default; read per search): with quadratic rows, an assignment of the integers is closed
+  // MILP_OA_PROOF=1 (T-0839; the default since T-0993; read per search): with quadratic rows, an assignment of the integers is closed
   // only on a proof. The LP with the integers fixed that failed numerically is solved again over the continuous columns
   // (solve_fixed_reduced, with its tangent rounds), as for a linear model, and "primal infeasible" of the conic method
   // counts only if its certificate holds on the model's data (conic_infeasible_proven). Without it that word closed the
   // leaf: T-0831's models with rows x + 1e9 z <= 1e9, where the conic method calls feasible assignments infeasible
   // (INFEASIBLE for an optimum of -1.183).
-  const bool oa_proof_ = knob("MILP_OA_PROOF", 0) > 0;
+  const bool oa_proof_ = knob("MILP_OA_PROOF", 1) > 0;
   // MILP_INC_FINITE (T-0203, branch_and_bound.hpp): no incumbent beyond kIncumbentLimit or not finite, from any
   // source (the workers' try_incumbent, accept_incumbent); the points so refused that would have been taken, those
   // of them that were node LP points, and the least objective of the latter: such a point still closes its node
@@ -2089,6 +2096,37 @@ class Search : public BasisOwner {
   // MILP_ROOT_UNBD_FEAS (T-0170): the root LP is unbounded and no feasible point is known yet: look for one (sub-MIP
   // with zero objective) so that the status is UNBOUNDED rather than INF_OR_UNBD whatever the helpers' timing.
   void root_unbounded_point(Worker& w);
+  // Its sub-MIP: a point of the problem within lb and ub in x, if one is found (why: the log line's).
+  bool point_for_ray(const std::vector<double>& lb, const std::vector<double>& ub, std::vector<double>& x, const char* why);
+  // MILP_NODE_BAND_RAY (T-0984; node_band_ray_enabled). An open column whose reduced cost lies inside the dual tolerance
+  // leaves an optimal LP without a proven bound (MILP_LP_REFUSED_BOUND). On a ray that gains less than the tolerance this
+  // holds in every node: an integer column on the ray is split at the LP's point, and the child beyond it contains the
+  // ray again, so the search ran to its limit with no bound. On some of these rays the node's LP fails instead, and the
+  // node is branched without it (unsolved_branch): the same without end. band_ray_node counts a node branched with children
+  // without a bound, for either reason, whatever the switch; true: the search has ended with a ray, no children.
+  // band_ray_judge: the switch; the main search of a linear problem asks once whether the problem has a ray of any gain
+  // (search/band_ray.hpp). With one: UNBOUNDED at a feasible point (the data is rational, so some multiple of the ray
+  // moves every integer column by whole steps), INF_OR_UNBD without a point. With none proven the search goes on, as it
+  // may still end by itself, and ends NUMERIC only where the branching itself is endless (endless_split), and after
+  // kBandNodes nodes whose LP ended in the band. Many such nodes alone say nothing: a tree over binaries beside the ray
+  // ends by itself. Nor do nodes whose LP failed: their children's LPs may well be solved, and the search end OPTIMAL. No
+  // bound rests on the ray. Called with nodes open, where the search is serial, or opportunistic: at the root and at
+  // deterministic mode's round barrier, else from the node.
+  bool band_ray_node(Worker& w, const Node& node, const Node* children);
+  void band_ray_judge();
+  // The child c of w's node lies beyond a split on the open side of an integer column, the path to it has split the column
+  // there kBandNodes times (or a multiple: asked again then), and the node's LP relaxation still has a point kBandAhead
+  // times as far on as these splits have come. Without that point the column ends within reach, and so may the search.
+  bool endless_split(Worker& w, const Node& c);
+  static constexpr long long kBandNodes = 100;
+  static constexpr double kBandAhead = 1e4;
+  const bool band_ray_on_ = node_band_ray_enabled();
+  std::atomic<long long> band_nodes_{0};  // band_ray_node's
+  std::atomic<long long> band_open_{0};   // those of them with an optimal LP without a proven bound
+  std::atomic<bool> band_deep_{false};    // one of these had an endless_split
+  std::atomic<int> band_asked_{0};        // band_ray_judge: 1 asked, 2 answered, no ray
+  std::atomic<bool> band_stop_{false};    // it ended the search at kBandNodes
+  bool band_claim_ = false;               // it ended the search with a ray (set before root_unbounded_)
   // MILP_LP_RAY_CONE (T-0795; lp/recession.hpp): every claim of an unbounded root LP was refused; true: the LP over the
   // recession cone has a proven ray. False: the search goes on as without the switch, also when the cone's LP finds that
   // there is none (within its tolerances: no verdict on the model, and no bound either).
@@ -3271,7 +3309,9 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
   // then the continuous part by the conic method, exactly (its infeasibility certificate settles the subproblem too).
   if (!p_.quad_rows.empty() && (st != LpStatus::Optimal || p_.max_violation(out) > 0.1 * kFeasTol) &&
       st != LpStatus::Infeasible && st != LpStatus::CutoffReached) {
-    if (oa_proof_) {
+    // (With products solve_fixed_conic_proven gives up. MILP_CONIC_INFEAS then asks its own proof below, which leaves them
+    // out: the rest of q is a relaxation.)
+    if (oa_proof_ && (p_.bilinear.empty() || !conic_infeas_enabled())) {
       const double left = clock_free() && kDetDeadline ? std::max(0.1, params_.time_limit - timer_.elapsed())
                           : is_finite(o.time_limit)             ? std::max(0.1, o.time_limit)
                                                                 : kInf;
@@ -3385,7 +3425,9 @@ LpStatus Search::solve_fixed_folded(const std::vector<double>& lb, const std::ve
     }
   }
   if (st == LpStatus::Optimal) out = point(lp.col_values());
-  if (!q.quad_rows.empty() && st != LpStatus::Infeasible && st != LpStatus::CutoffReached &&
+  // MILP_CONIC_INFEAS: also where every quadratic row lost its columns to the integers, as the leaf without the fold is asked.
+  if ((!q.quad_rows.empty() || (!p_.quad_rows.empty() && conic_infeas_enabled())) &&
+      st != LpStatus::Infeasible && st != LpStatus::CutoffReached &&
       (st != LpStatus::Optimal || fold_->violation(out, 0.0, kFeasTol) > 0.1 * kFeasTol)) {
     // Its "primal infeasible" counts only with a proof on q's rows, as with MILP_OA_PROOF (solve_fixed_conic_proven): the
     // bare word closed leaves that hold a point. The rows of the epigraph column, which the conic form holds at 0, left out.
@@ -3403,6 +3445,7 @@ LpStatus Search::solve_fixed_folded(const std::vector<double>& lb, const std::ve
       co.time_limit = clock_free() && kDetDeadline ? std::max(0.1, params_.time_limit - timer_.elapsed())
                       : is_finite(o.time_limit)             ? std::max(0.1, o.time_limit)
                                                             : kInf;
+      const double conic_start = timer_.elapsed();
       const ConicResult cr = solve_conic(cp, co);
       if (cr.status == ConicStatus::Optimal) {
         std::vector<double> y = point({cr.x.begin(), cr.x.begin() + p_.num_cols()});
@@ -3416,7 +3459,9 @@ LpStatus Search::solve_fixed_folded(const std::vector<double>& lb, const std::ve
           st = LpStatus::Optimal;
         }
       } else if (cr.status == ConicStatus::PrimalInfeasible) {
-        if (conic_infeasible_proven(q, cp, map, cr, primal_tol + rounded)) return LpStatus::Infeasible;
+        if (conic_claim_proven(q, cp, map, cr, primal_tol + rounded, co.time_limit - (timer_.elapsed() - conic_start),
+                               1e-9 + rounded))
+          return LpStatus::Infeasible;
         ++oa_unproven_;
       }
     }
@@ -3480,6 +3525,7 @@ LpStatus Search::solve_fixed_conic_proven(const std::vector<double>& lb, const s
   if (!conic_relaxation(q, cp, nullptr, &map)) return LpStatus::NumericalError;
   ConicOptions co;
   co.time_limit = time_limit;
+  const double conic_start = timer_.elapsed();
   const ConicResult cr = solve_conic(cp, co);
   if (cr.status == ConicStatus::Optimal) {
     std::vector<double> y(cr.x.begin(), cr.x.begin() + n);
@@ -3492,7 +3538,9 @@ LpStatus Search::solve_fixed_conic_proven(const std::vector<double>& lb, const s
     return LpStatus::Optimal;
   }
   if (cr.status == ConicStatus::PrimalInfeasible) {
-    if (conic_infeasible_proven(q, cp, map, cr, tol + rounded)) return LpStatus::Infeasible;
+    // (At 1e-9, as solve_fixed_ints asks it: a pruned node needs no point, not none within the tolerance.)
+    if (conic_claim_proven(q, cp, map, cr, tol + rounded, time_limit - (timer_.elapsed() - conic_start), 1e-9 + rounded))
+      return LpStatus::Infeasible;
     ++oa_unproven_;
   }
   return LpStatus::NumericalError;
@@ -9144,7 +9192,19 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
       std::lock_guard<std::mutex> lk(clh_mu_);
       rec_no_guided = !clh_rec_due_[kClhDive] && clh_dive_guided_ && !clh_dive_limit_;
     }
+    // MILP_ROOT_DIVE_ONE = k (default 0: off; T-0986): the main search with fewer than k threads (2: one thread only;
+    // 3: one and two) runs the vector-length dive alone. With few threads the dives run one after another before the
+    // tree: 78 of the 145 s of root heuristics on 54 short core models at one thread, 13 improvements in 258 dives
+    // (T-0952); without the vector-length dive decomp2, neos-950242 and drayage-25-23 lose their point. The search's
+    // own thread count, not nthr: the heuristics beside the tree (MILP_ROOT_HEUR_RULE) have nthr = 1 at 4 threads.
+    static const int root_dive_one = static_cast<int>(knob("MILP_ROOT_DIVE_ONE", 0));
+    const bool one_dive = opts_.sub_mip_heuristics && threads_ < root_dive_one;
+    if (one_dive) {  // one line for each root where it acts (restarted roots too)
+      log_.log(1, "Root dives: the vector-length dive alone at %d thread%s (MILP_ROOT_DIVE_ONE=%d)\n", threads_,
+               threads_ == 1 ? "" : "s", root_dive_one);
+    }
     for (DiveRule rule : kRules) {
+      if (one_dive && rule != DiveRule::VectorLength) continue;
       if (dedup && rule == DiveRule::Guided && inc_p->empty()) continue;
       if (rec_no_guided && rule == DiveRule::Guided) {
         ++clh_skip_dives_;
@@ -10381,6 +10441,7 @@ carry_resolved:
   w.phase(kPhAfterLp);
   double bnd = lp_bound(lp, &unsafe, node.id);
   w.lp_unsafe = unsafe;
+  w.lp_no_bound = lp.no_bound();
   const bool short_by_margin = unsafe && lp.safe_closing() && !obj_integral_;  // MILP_SAFE_CONTOBJ (counted)
   // No reduced-cost fixing from an unconfirmed obj. MILP_SAFE_OBJINT, below by the bound's rounding term only: from
   // bnd, as on a large objective that term alone is more than the closing margin at most nodes.
@@ -11660,6 +11721,7 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
   // MILP_NODE_LP_CAP: capped as the node's own LPs; stopped at the cap, it is the split below (no LP point).
   const LpStatus st = node_solve(w, fresh, o);
   lp_iters_ += fresh.iterations() - it0;
+  w.lp_no_bound = false;  // this LP's from here on, also where it fails after one that ended in the band
   if (st == LpStatus::Infeasible && fresh.farkas_within_tol()) DualSimplex::count_farkas_tol_node();
   if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) return 0;
   // A ray proven over the model rows (T-0736); they leave out a nonlinear model's cuts, so there it says nothing.
@@ -11682,6 +11744,7 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
   bool short_by_margin = false;  // MILP_SAFE_CONTOBJ: an integral point, its safe bound short by the margin (counted)
   if (st == LpStatus::Optimal) {
     bound = std::max(bound, lp_bound(fresh, &unsafe, node.id));
+    w.lp_no_bound = fresh.no_bound();
     if (bound >= cutoff(w)) return 0;
     const std::vector<double> x = fresh.col_values();
     double best = 0.0;
@@ -12242,7 +12305,8 @@ int Search::unbounded_leaf(Worker& w, Node& node) {
   return 0;
 }
 
-void Search::root_unbounded_point(Worker& w) {
+bool Search::point_for_ray(const std::vector<double>& lb, const std::vector<double>& ub, std::vector<double>& x,
+                           const char* why) {
   MipProblem q = p_;
   std::fill(q.cost.begin(), q.cost.end(), 0.0);
   SubMipLimits lim = sub_limits();
@@ -12256,13 +12320,126 @@ void Search::root_unbounded_point(Worker& w) {
   lim.min_fixed_fraction = 0.0;
   lim.stop = opts_.stop_flag;
   if (params_.deterministic) lim.iteration_limit = 10000000;
-  std::vector<double> sol;
   const double t0 = timer_.elapsed();
-  const bool found = solve_sub_mip(q, w.lb, w.ub, kInf, lim, sol) && p_.max_violation(sol) <= kFeasTol;
-  log_.log(2, "  root LP unbounded, no point known (MILP_ROOT_UNBD_FEAS): %s, %lld nodes, %.2fs\n",
+  const bool found = solve_sub_mip(q, lb, ub, kInf, lim, x) && p_.max_violation(x) <= kFeasTol;
+  log_.log(2, "  %s: %s, %lld nodes, %.2fs\n", why,
            found ? "a feasible point" : stats.exhausted ? "no feasible point (answer stays INF_OR_UNBD)" : "undecided",
            stats.nodes, timer_.elapsed() - t0);
-  if (found) try_incumbent(w, sol, "unbounded");
+  return found;
+}
+
+void Search::root_unbounded_point(Worker& w) {
+  std::vector<double> sol;
+  if (point_for_ray(w.lb, w.ub, sol, "root LP unbounded, no point known (MILP_ROOT_UNBD_FEAS)")) {
+    try_incumbent(w, sol, "unbounded");
+  }
+}
+
+bool Search::endless_split(Worker& w, const Node& c) {
+  const BoundChange& own = c.change;
+  const Index j = own.col;  // -1: more than one change (orbital fixings), not asked
+  if (c.bound > -kInf || j < 0 || !p_.is_int[j]) return false;
+  // A change has the column's own bound as infinite too (set_child_change).
+  const bool up = is_finite(own.lb) && !is_finite(own.ub) && !is_finite(p_.col_ub[j]);
+  const bool down = is_finite(own.ub) && !is_finite(own.lb) && !is_finite(p_.col_lb[j]);
+  if (!up && !down) return false;
+  const double at = up ? own.lb : own.ub;
+  double first = at;
+  long long n = 1;
+  for (const PathSeg* s = c.path.get(); s; s = s->parent()) {
+    s->for_each([&](const BoundChange& b) {
+      const double v = up ? b.lb : b.ub;
+      if (b.col == j && is_finite(v)) ++n, first = v;
+    });
+  }
+  if (n % kBandNodes != 0) return false;
+  std::vector<double> lb = w.lb, ub = w.ub;
+  const double far = at + kBandAhead * (up ? 1.0 : -1.0) * std::max(std::abs(at - first), static_cast<double>(n));
+  lb[j] = up ? far : -kInf;
+  ub[j] = up ? kInf : far;
+  DualSimplex lp;
+  lp.load(p_.A, std::vector<double>(p_.cost.size(), 0.0), lb, ub, p_.row_lb, p_.row_ub);
+  LpOptions o;
+  o.tol = params_.tol;
+  o.time_limit = params_.time_limit - timer_.elapsed();
+  const LpStatus st = node_solve(w, lp, o);
+  lp_iters_ += lp.iterations();
+  log_.log(2, "  node %lld: integer column %d split %lld times on its path, from %.10g to %.10g and open beyond; the LP %s "
+              "%.10g (MILP_NODE_BAND_RAY)\n", c.parent, static_cast<int>(j), n, first, at,
+           st == LpStatus::Optimal ? "still has a point at" : st == LpStatus::Infeasible ? "has no point at" : "does not say for", far);
+  return st == LpStatus::Optimal;
+}
+
+bool Search::band_ray_node(Worker& w, const Node& node, const Node* children) {
+  ++(opts_.sub_mip_heuristics ? g_node_band_nodes : g_node_band_sub);
+  if (w.lp_no_bound) {
+    ++band_open_;
+  } else if (opts_.sub_mip_heuristics) {
+    ++g_node_band_failed;
+  }
+  if (++band_nodes_ == 1) {
+    log_.log(2, "  node %lld: %s; branched, its children without a bound (MILP_NODE_BAND_RAY=%d)\n", node.id,
+             w.lp_no_bound ? "the LP is optimal without a proven bound, an open column's reduced cost lying inside the dual "
+                             "tolerance"
+                           : "the LP gave no bound",
+             band_ray_on_ ? 1 : 0);
+  }
+  if (!band_ray_on_) return false;
+  if (w.lp_no_bound && (endless_split(w, children[0]) || endless_split(w, children[1]))) band_deep_ = true;
+  if (w.det && node.id != 0) return false;  // deterministic mode: at the round barrier
+  band_ray_judge();
+  return root_unbounded_.load();
+}
+
+void Search::band_ray_judge() {
+  if (!band_ray_on_ || band_nodes_.load() == 0 || stop_.load() || !opts_.sub_mip_heuristics || p_.nonlinear() ||
+      p_.quadratic() || !p_.implications.empty()) {
+    return;
+  }
+  int fresh = 0;
+  if (band_asked_.compare_exchange_strong(fresh, 1)) {
+    const double t0 = timer_.elapsed();
+    ++g_node_band_asked;
+    char found[96] = "";
+    const char* missed = "";
+    if (const Index j = single_column_ray(p_); j >= 0) {
+      std::snprintf(found, sizeof found, "column %d alone", static_cast<int>(j));
+    } else {
+      const ModelCone own = model_cone(p_, params_, timer_, true, opts_.stop_flag);
+      if (!own.exact) lp_iters_ += own.cone.iterations;
+      g_node_band_work += own.cone.work;
+      if (own.unconfirmed) missed = ", one of its LP not confirmed in exact arithmetic";
+      if (own.cone.verdict == RecessionResult::Verdict::Ray) {
+        std::snprintf(found, sizeof found, "of the recession cone (%s, %lld iterations)",
+                      own.exact ? "exact" : "its LP, confirmed exactly", own.cone.iterations);
+      } else if (own.exact) {
+        missed = ": the exact recession cone has none";
+      }
+    }
+    if (*found) {
+      ++g_node_band_rays;
+      log_.log(1, "Branching on nodes without a bound, and the problem has an improving ray, %s: the search ends "
+                  "(MILP_NODE_BAND_RAY; %lld nodes, %.2fs)\n", found, band_nodes_.load(), timer_.elapsed() - t0);
+      std::vector<double> sol;
+      if (!is_finite(incumbent_.load()) &&
+          point_for_ray(p_.col_lb, p_.col_ub, sol, "a ray, no point known (MILP_NODE_BAND_RAY)")) {
+        try_incumbent(sol, "unbounded");
+      }
+      band_claim_ = true;
+      root_unbounded_ = true;
+      stop_ = true;
+      return;
+    }
+    log_.log(1, "Branching on nodes without a bound; no improving ray of the problem found%s (MILP_NODE_BAND_RAY; %.2fs)\n",
+             missed, timer_.elapsed() - t0);
+    band_asked_ = 2;
+  }
+  if (band_asked_.load() == 2 && band_deep_.load() && band_open_.load() >= kBandNodes && !band_stop_.exchange(true)) {
+    ++g_node_band_stops;
+    log_.log(1, "%lld nodes branched on whose LP is optimal without a proven bound, an integer column split again and again "
+                "with no end in sight, and no ray proven: the search ends NUMERIC (MILP_NODE_BAND_RAY)\n", band_open_.load());
+    stop_ = true;
+  }
 }
 
 bool Search::root_cone_ray(Worker& w) {
@@ -12786,10 +12963,16 @@ int Search::process(Worker& w, Node& node, Node* children) {
   w.cap_node = node_cap_ >= 0 && node.id != 0;  // MILP_NODE_LP_CAP: the node's LPs (node_solve)
   const RepairStop repair_stop(w.cap_node ? w.det_stop_at : -1, false);  // ... and its repair LPs (t_repair_stop)
   w.tm_node0 = work::now();  // the node's work (statistics, T-0945)
+  w.lp_no_bound = false;
   const int nc = process_impl(w, node, children);
   tm_node_work_ += work::now() - w.tm_node0;
   w.cap_node = false;
   w.phase(kPhTree);
+  // Where the columns' bounds alone bound the objective there is no ray, and the search has that bound.
+  if (nc == 2 && std::min(children[0].bound, children[1].bound) == -kInf && !is_finite(trivial_lb_) &&
+      band_ray_node(w, node, children)) {
+    return 0;
+  }
   // The node's debug point (with MILP_ORBITOPE_FULL its own symmetric copy of the optimum: orb_point).
   const std::vector<double>& ds = dbg_point(w);
   if (!ds.empty() && static_cast<Index>(ds.size()) == w.lp.num_cols()) {
@@ -13653,6 +13836,7 @@ void Search::run_deterministic() {
       fj_wait += secs(tf, Clock::now());
     }
     det_lb_ = pool_->lower_bound();
+    if (det_lb_ < kInf && !gap_closed(det_lb_)) band_ray_judge();  // a search that this round finished keeps its answer
     hunt_update(det_lb_, timer_.elapsed());
     fj_iters_mark_ = lp_iters_.load();
     if (params_.node_limit >= 0 && nodes_.load() >= params_.node_limit) {
@@ -16444,6 +16628,7 @@ MipResult Search::run() {
   }
   res.refused_root_ray = refused_root_ray_;
   if (root_unbounded_) {
+    res.band_ray = band_claim_;
     res.status = res.has_solution ? Status::Unbounded : Status::InfeasibleOrUnbounded;
     if (res.has_solution) final_polish(res, inc, -kInf);
     res.bound = -kInf;
@@ -16470,6 +16655,11 @@ MipResult Search::run() {
     res.status = res.has_solution ? Status::Optimal : Status::Infeasible;
     res.restart = false;
     lb = res.has_solution ? inc : kInf;
+  } else if (band_stop_.load()) {
+    // MILP_NODE_BAND_RAY: ended by its own rule with nodes open, whatever limit came at the same moment; the bound is
+    // the tree's.
+    res.status = Status::NumericalError;
+    res.restart = false;
   } else if (stop_reason_ == Status::TimeLimit || stop_reason_ == Status::NodeLimit || stop_reason_ == Status::MemoryLimit ||
              stop_reason_ == Status::Interrupted || stop_reason_ == Status::IterationLimit) {
     res.status = stop_reason_;
@@ -16653,6 +16843,13 @@ int fixed_lp_safe_level() { return static_cast<int>(knob("MILP_FIXED_LP_SAFE", 2
 bool fixed_lp_safe_enabled() { return fixed_lp_safe_level() > 0; }
 
 bool fixed_lp_point_enabled() { return knob("MILP_FIXED_LP_POINT", 1) > 0; }
+
+bool node_band_ray_enabled() { return knob("MILP_NODE_BAND_RAY", 1) > 0; }
+
+NodeBandRayCounts node_band_ray_counts() {
+  return {g_node_band_nodes.load(), g_node_band_failed.load(), g_node_band_sub.load(), g_node_band_asked.load(),
+          g_node_band_rays.load(),  g_node_band_stops.load(),  g_node_band_work.load()};
+}
 
 bool round_miss_enabled() { return knob("MILP_ROUND_MISS", 0) > 0; }
 

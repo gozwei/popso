@@ -1,5 +1,5 @@
-// MILP_QUAD_INT_SLACK (T-0864, off by default): quadratic and product rows judged with the integer columns rounded and
-// folded in (search/quad_fold.hpp). The models are from tools/adversary/quadint.py (seed 900) and from the review of
+// MILP_QUAD_INT_SLACK (T-0864; on by default, so nothing is set here): quadratic and product rows judged with the
+// integer columns rounded and folded in (search/quad_fold.hpp). The models are from tools/adversary/quadint.py (seed 900) and from the review of
 // T-0839; the optima are exact, by enumeration of the integers. What the solver answers without the switch is the known
 // issue and is not asserted; the measures of QuadFold are shown against those that let the points through.
 
@@ -54,7 +54,7 @@ MipProblem cancelling_product(double rhs = 4.0) {
 }
 
 SolveResult solve_on(const Model& m, bool presolve, long long nodes = -1) {
-  const milp_test::ScopedEnv env("MILP_QUAD_INT_SLACK", "1");
+  const milp_test::ScopedEnv env("MILP_QUAD_INT_SLACK", nullptr);
   SolverParams p;
   p.verbosity = 0;
   p.threads = 1;

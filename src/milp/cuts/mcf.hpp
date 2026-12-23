@@ -50,9 +50,9 @@ McfNetwork detect_mcf_network(const MipProblem& p);
 // than two candidate equality flow rows drops only the longest of them instead of all (see mcf.cpp).
 extern int g_mcf_drop_long;
 
-// MILP_MCF_MODULES (T-0977, off by default; 1: on): the network separator also looks for cut-set cuts with integer
-// capacity modules (McfModuleSearch below), and detects as with MILP_MCF_LONG=1 unless that is set to 0. Without a
-// network the search is the one without the switch. set_mcf_modules: a test's override, 0 or 1, -1 the environment
+// MILP_MCF_MODULES (T-0977; on by default since T-0993, 0: off): the network separator also looks for cut-set cuts with
+// integer capacity modules (McfModuleSearch below), and detects as with MILP_MCF_LONG=1 unless that is set to 0. Without
+// a network the search is the one without the switch. set_mcf_modules: a test's override, 0 or 1, -1 the environment
 // (read once per process).
 bool mcf_modules_enabled();
 void set_mcf_modules(int mode);

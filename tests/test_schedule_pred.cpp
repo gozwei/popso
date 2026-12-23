@@ -749,6 +749,34 @@ TEST(schedule_pred_random_schedules_match_the_enumeration) {
   CHECK(found > controls / 4);
 }
 
+// Nothing set, or set to nothing, is 2 (T-0898): the same solve in every field; 0 is off, without even a look.
+TEST(schedule_pred_default) {
+  const Draft d = one_machine({{4, 5, kInf, 3}, {0, 3, kInf, 1}, {7, 2, kInf, 6}, {2, 4, kInf, 2}});
+  const Model m = build(d);
+  milp_test::ScopedEnv env("MILP_SCHED_PRED", "2");
+  const SchedPredCounts c0 = sched_pred_counts();
+  const SolveResult set = solve(m, exact_params());
+  const SchedPredCounts c1 = sched_pred_counts();
+  CHECK(set.status == Status::Optimal && c1.scans == c0.scans + 1 && c1.rows > c0.rows);
+  env.set("MILP_SCHED_PRED", "1");  // fewer rows than 2: the comparison below tells the two apart
+  solve(m, exact_params());
+  CHECK(sched_pred_counts().rows - c1.rows < c1.rows - c0.rows);
+  for (const char* value : {static_cast<const char*>(nullptr), ""}) {
+    env.set("MILP_SCHED_PRED", value);
+    CHECK_EQ(sched_pred_mode(), 2);
+    const SchedPredCounts before = sched_pred_counts();
+    const SolveResult r = solve(m, exact_params());
+    const SchedPredCounts after = sched_pred_counts();
+    CHECK(after.scans == before.scans + 1 && after.rows - before.rows == c1.rows - c0.rows);
+    CHECK(r.status == set.status && r.objective == set.objective && r.bound == set.bound && r.x == set.x);
+    CHECK(r.stats.nodes == set.stats.nodes && r.stats.work == set.stats.work);
+  }
+  env.set("MILP_SCHED_PRED", "0");
+  const SchedPredCounts before = sched_pred_counts();
+  CHECK_NEAR(solve(m, exact_params()).objective, set.objective, 1e-9);
+  CHECK_EQ(sched_pred_counts().scans, before.scans);
+}
+
 TEST(schedule_pred_start_and_other_paths) {
   const Draft d = one_machine({{4, 5, kInf, 3}, {0, 3, kInf, 1}, {7, 2, kInf, 6}, {2, 4, kInf, 2}});
   const Model m = build(d);

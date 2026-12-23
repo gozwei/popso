@@ -145,11 +145,6 @@ struct PresolveOptions {
   // "unbounded", and the search without presolve answered 0 for -1 (default settings, since v0.7.1 or earlier); a cost
   // of 64 - (192 + 3 x 2^-41) / 3 likewise became 0 (0 for -0.375).
   bool subst_exact = false;
-  // An equation is not aggregated or substituted from while that would leave another row, its near copy, with nothing but
-  // what is left of cancelled coefficients, one of them the rounding of a difference and not the difference: off by more
-  // than 1% (PresolveWork::leaves_copy; MILP_SUBST_COPY=1 switches it on; T-0840). In a near copy whose coefficients are
-  // known better than that, those that stay are stored as the exact differences. Off: such a row can read x = 0.
-  bool subst_copy = false;
   // A row that is a near copy of an equation (the same columns, every coefficient the same multiple of the equation's to
   // within 4e-9, not all of them exactly) becomes its exact difference from that multiple, before any other step, while
   // both rows are the input's (PresolveWork::copy_differences; MILP_COPY_DIFF=1 switches it on; T-0851). Not where the
@@ -216,14 +211,14 @@ struct PresolveOptions {
   // Before anything else, binaries that the input's equations over them and integers with the coefficient +-2 decide
   // modulo two are fixed, where a whole component of them is decided (parity_fix.hpp; T-0737). It reads the input's
   // sides and bounds as exact: solver.cpp asks for it in the first presolve of an unchanged model only, and the sub-MIPs'
-  // presolves never do it. Off until measured; MILP_PARITY_FIX=1 switches it on.
-  bool parity_fix = false;
+  // presolves never do it. On since T-0898; MILP_PARITY_FIX=0 switches it off.
+  bool parity_fix = true;
   // Interchangeable items (rows with the entries +-1 over integers whose columns match one to one) are merged into one
   // row over their sums, on the input and once more on the presolved problem, which is then presolved again;
   // postsolve() splits the sums (merge_items.hpp; T-0962). Exact on any input; solver.cpp asks for it in the first
   // presolve of a solve only (a restart's problem is that presolve's output), and the sub-MIPs' presolves never do it.
-  // Off until measured; MILP_MERGE_ITEMS=1 switches it on.
-  bool merge_items = false;
+  // On by default since T-0993; MILP_MERGE_ITEMS=0 switches it off.
+  bool merge_items = true;
   // Also substitute non-singleton continuous columns with a nonzero objective coefficient whose bounds the
   // equation does not imply (the bounds stay as the row's sides; MILP_PRESOLVE_ON=subst_bounded). Off: such a
   // column keeps its bounds and variable bounds for the cut separators (tr12-30: the stock columns of the
@@ -752,9 +747,6 @@ struct PresolveStats {
   // subst_exact: coefficients and costs stored otherwise than without the switch (kept where it drops them or relaxes
   // the row for them, or kept at another value). Counted only with the switch on.
   long long subst_exact = 0, subst_exact_cost = 0;
-  // subst_copy: aggregations and substitutions not done; coefficients stored as the exact difference, otherwise than
-  // without the switch. Counted only with the switch on.
-  long long subst_copy = 0, subst_copy_value = 0;
   long long copy_diff = 0;  // copy_diff: rows replaced by their difference from an equation
   long long copy_diff_last = 0;  // copy_diff_last: last-bit copies replaced so (not counted in copy_diff)
   // subst_roundoff: coefficients dropped that would have stayed without the switch; coefficients that stayed at their
@@ -926,10 +918,6 @@ class Presolver {
   // presolve of the process so far, the sub-MIPs' included (T-0750). Counts only. Zero over a solve: the switch changed
   // nothing in it.
   static long long subst_exact_total();
-  // Aggregations and substitutions that subst_copy declined and coefficients it stored otherwise (PresolveStats::
-  // subst_copy + subst_copy_value) in every presolve of the process so far, the sub-MIPs' included (T-0840). Counts only.
-  // Zero over a solve: the switch changed nothing in it.
-  static long long subst_copy_total();
   // Rows that copy_diff replaced (PresolveStats::copy_diff) in every presolve of the process so far, the sub-MIPs'
   // included (T-0851). Counts only. Zero over a solve: the switch changed nothing in it.
   static long long copy_diff_total();

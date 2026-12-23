@@ -4,10 +4,10 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-23 for popso v0.18.0: the 240-instance
+_Last updated 2026-12-23 for popso v0.19.0: the 240-instance
 MIPLIB table and plot are v0.15.0's (popso at a
 relative gap of 1e-6, HiGHS and SCIP at 1e-9), with each later release against the one before measured on the
-same set beside them (v0.18.0 against v0.17.9), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
+same set beside them (v0.19.0 against v0.18.0), and "popso over time" has v0.15.0. The 63-instance numbers are v0.8.0's and the hard-instance run is v0.7.0's;
 the quadratic sections name their versions._
 
 ## Setup
@@ -290,6 +290,15 @@ This run (popso v0.15.0) used a second machine:
   v0.17.9 (2 threads, work limit 2e11, the default gap of 1e-4) it solves 98 against 96 (supportcase18 and supportcase26
   gained, none lost), with no wrong answer, and 168 of the 240 runs are identical. The 63 instances of the first section
   were not run again.
+  v0.19.0 (ten switches that make popso faster, most of them on common kinds of model, eight more rare kinds recognised,
+  and ten corrections), over seeds 1, 2 and 3 on the same Linux server, solved 111, 109 and 106 against v0.18.0's 98, 98
+  and 96 (326 of 720 runs against 292), shifted geometric mean 32.5 s against 45.1 s: 0.727 (90% interval 0.653-0.802),
+  no wrong answer. One answer (rocI-4-11, seed 1) is counted as within the feasibility tolerance, as v0.18.0's is.
+  Thirteen models are solved by the new version only (34 of their 39 runs); on the other 227 it is 0.862 (90% interval
+  0.810-0.913), with 292 runs solved by each. That run measured the release candidate before five switches for continuous
+  quadratic models went on; in deterministic runs the release searches all 240 models as that candidate did. In
+  deterministic runs of all 240 against v0.18.0 (one seed, 2 threads, work limit 2e11, the default gap of 1e-4) it solves
+  108 against 96, none lost, with no wrong answer. The 63 instances of the first section were not run again.
 
 ![MIPLIB 2017 benchmark set: instances solved vs. time](docs/miplib_benchmark.svg)
 

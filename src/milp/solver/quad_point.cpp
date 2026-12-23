@@ -439,4 +439,98 @@ QcTangentBound qc_tangent_bound(const Model& model, const std::vector<const Quad
   return out;
 }
 
+QcTangentBound qc_priced_bound(const Model& model, const std::vector<const QuadRow*>& rows, const std::vector<double>& lo,
+                               const std::vector<double>& hi, const std::vector<double>& x, const std::vector<double>& y) {
+  QcTangentBound out;
+  const Index n = model.num_cols(), m = model.num_rows();
+  const auto fits = [](const auto& v, Index k) { return static_cast<Index>(v.size()) == k; };
+  if (!fits(x, n) || !fits(lo, n) || !fits(hi, n) || !fits(y, m) || !fits(rows, m)) return out;
+  for (const double v : x) {
+    if (!std::isfinite(v)) return out;
+  }
+  MipProblem p;
+  if (!MipProblem::from_model(model, &p)) return out;
+  for (Index j = 0; j < n; ++j) {
+    if (p.is_int[j]) return out;
+  }
+  const MipProblem own = p;  // for the objective of a point
+  for (Index j = 0; j < n; ++j) {
+    const double l = std::max(p.col_lb[j], lo[j]), u = std::min(p.col_ub[j], hi[j]);
+    if (l <= u) p.col_lb[j] = l, p.col_ub[j] = u;
+  }
+  const double sense = model.sense == ObjSense::Maximize ? -1.0 : 1.0;
+  std::vector<double> dual(static_cast<size_t>(m));  // p's minimization
+  for (Index i = 0; i < m; ++i) dual[i] = sense * y[i];
+  std::vector<Index> J, I, QJ, QI;
+  std::vector<double> V, QV;
+  for (Index j = 0; j < n; ++j) {
+    for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+      if (!rows[p.A.index[k]]) J.push_back(j), I.push_back(p.A.index[k]), V.push_back(p.A.value[k]);
+    }
+  }
+  for (Index j = 0; j < p.Q.num_major; ++j) {
+    for (Index k = p.Q.begin(j); k < p.Q.end(j); ++k) QJ.push_back(j), QI.push_back(p.Q.index[k]), QV.push_back(p.Q.value[k]);
+  }
+  const auto inside = [n](Index j) { return j >= 0 && j < n; };
+  std::vector<double> multiplier(static_cast<size_t>(m), 0.0);  // of a priced row g(x) <= 0, >= 0
+  for (Index i = 0; i < m; ++i) {
+    const QuadRow* q = rows[i];
+    if (!q) continue;
+    for (const Index j : q->idx) {
+      if (!inside(j)) return out;
+    }
+    for (size_t k = 0; k < q->qc.size(); ++k) {
+      if (!inside(q->qi[k]) || !inside(q->qj[k])) return out;
+    }
+    p.row_lb[i] = -kInf, p.row_ub[i] = kInf;
+    const double yi = dual[i];
+    dual[i] = 0.0;
+    if (q->cone) return out;  // not convex as it is written: the tangents' bound
+    const double dir = is_finite(q->hi) ? 1.0 : -1.0, by = std::max(0.0, -dir * yi);
+    if (!(by > 0.0) || !is_finite(dir > 0.0 ? q->hi : q->lo)) continue;
+    multiplier[i] = by;
+    for (size_t k = 0; k < q->idx.size(); ++k) p.cost[q->idx[k]] += by * dir * q->val[k];
+    for (size_t k = 0; k < q->qc.size(); ++k) {
+      const Index a = std::max(q->qi[k], q->qj[k]), b = std::min(q->qi[k], q->qj[k]);
+      QI.push_back(a), QJ.push_back(b), QV.push_back(by * dir * (a == b ? 2.0 : 1.0) * q->qc[k]);
+    }
+  }
+  p.A = SparseMatrix::from_triplets(n, m, J, I, V);
+  p.Q = SparseMatrix::from_triplets(n, n, QJ, QI, QV);
+  std::vector<double> perturbation;
+  if (p.Q.nnz() > 0) {
+    const ConvexityResult cv = check_convexity(p.Q, true);
+    if (!cv.convex) return out;
+    if (cv.perturbed) perturbation = cv.diag_shift;
+  }
+  // The priced objective at a point is the model's less what the multipliers take for the slack of their rows.
+  const auto bound_of = [&](const std::vector<double>& at, const QpDualGap& d) {
+    if (!(d.gap < kInf) || d.unlimited != 0) return -kInf;
+    ExactSum slack(0.0);
+    for (Index i = 0; i < m; ++i) {
+      if (!(multiplier[i] > 0.0)) continue;
+      const QuadRow& q = *rows[i];
+      const double dir = is_finite(q.hi) ? 1.0 : -1.0;
+      ExactSum s(dir > 0.0 ? q.hi : -q.lo);
+      for (size_t k = 0; k < q.idx.size(); ++k) s.add_product(-dir * q.val[k], at[q.idx[k]]);
+      for (size_t k = 0; k < q.qc.size(); ++k) s.add_product(-dir * q.qc[k], at[q.qi[k]], at[q.qj[k]]);
+      slack.add_product(multiplier[i], s.value());
+    }
+    return own.objective(at) - std::max(0.0, d.gap + slack.value());
+  };
+  const double f = own.objective(x);
+  double bound = bound_of(x, qp_dual_gap(p, x, dual, perturbation, true));
+  if (!(f - bound <= kQpGapTol * std::max(1.0, std::abs(f)))) {
+    std::vector<double> xp = x, yp = dual;
+    const QpDualGap d = qp_polish(p, xp, yp, perturbation);
+    const double polished = bound_of(xp, d);
+    if (polished > bound) bound = polished, out.polished = true;
+  }
+  if (!(bound > -kInf)) return out;
+  out.proven = true;
+  out.bound = sense * bound;
+  out.gap = std::max(0.0, f - bound);
+  return out;
+}
+
 }  // namespace milp

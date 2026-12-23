@@ -17,11 +17,11 @@ class Logger;
 class Timer;
 struct SolverParams;
 
-// MILP_PAIRED_PATTERNS (T-0739; default 0: off, nothing is read or scanned; read once per process). 1: patterns of one
-// to three commodities with amounts 1..D-1, the master pairs each commodity's amounts as q and D-q in two blocks.
-// 2 (a control): as 1 with the amounts 1 and D-1 only. 3 (a control): patterns of up to eight commodities, the master
-// asks only that each commodity's amounts sum to D. solve_plain runs it once, on the model as read, when there is no
-// user start and no other constructed point; the point goes to the first search as SearchOptions::candidate.
+// MILP_PAIRED_PATTERNS (T-0739; 1 by default since T-0898; read once per process). 0: off, nothing is read or scanned.
+// 1: patterns of one to three commodities with amounts 1..D-1, the master pairs each commodity's amounts as q and D-q in
+// two blocks. 2 (a control): as 1 with the amounts 1 and D-1 only. 3 (a control): patterns of up to eight commodities, the
+// master asks only that each commodity's amounts sum to D. solve_plain runs it once, on the model as read, when there is
+// no user start and no other constructed point; the point goes to the first search as SearchOptions::candidate.
 int paired_patterns_mode();
 // Tests: mode >= 0 overrides the environment for the whole process; -1 goes back to it.
 void set_paired_patterns_mode(int mode);

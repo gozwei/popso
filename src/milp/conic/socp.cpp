@@ -718,7 +718,7 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
     }
     if (pres <= kReduced && dres <= kReduced && (gap <= kReduced || relgap <= kReduced) &&
         (ogap <= kReduced || orel <= kReduced)) {
-      const double merit = std::max({pres, dres, std::min(gap, relgap)});
+      const double merit = std::max({opt.residual_weight * pres, opt.residual_weight * dres, std::min(gap, relgap)});
       if (merit < saved.merit) saved = Saved{x, y, z, s, tau, kappa, merit, pres, dres, gap};
     }
     // Certificates (the embedding's tau -> 0): primal infeasibility (b'y + h'z < 0, A'y + G'z ~ 0), dual

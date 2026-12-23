@@ -1,5 +1,5 @@
 #pragma once
-// MILP_FOLD_INT (T-0989; 0, off by default; read once per solve): classes of interchangeable integer columns are replaced by
+// MILP_FOLD_INT (T-0989; 1 by default since T-0993, 0: off; read once per solve): classes of interchangeable integer columns are replaced by
 // one integer column each, their sum, where the sum can always be split back into integers. After the last presolve round,
 // before the symmetry detection; the folded problem is then solved as a presolved problem of its own (solver.cpp).
 //
@@ -70,7 +70,7 @@
 
 namespace milp {
 
-// MILP_FOLD_INT: 0 (off, the default), 1, or 2 (1 without IntFoldOptions::max_remain).
+// MILP_FOLD_INT: 0 (off), 1 (the default), or 2 (1 without IntFoldOptions::max_remain).
 int fold_int_mode();
 
 struct IntFoldOptions {

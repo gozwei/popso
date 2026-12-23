@@ -140,7 +140,7 @@ TEST(subst_roundoff_near_ray_2156) {
   const std::vector<double> planted = {-0x1p43, 3.0, -1649267441664.0, 0x1p42};
   REQUIRE(m.violation(planted).max() == 0.0);
   milp_test::ScopedEnv env("MILP_SUBST_ROUNDOFF", "0");
-  for (const char* sibling : {"", "MILP_SUBST_COPY", "MILP_SUBST_EXACT"}) {
+  for (const char* sibling : {"", "MILP_SUBST_EXACT"}) {
     milp_test::ScopedEnv other;
     if (*sibling != '\0') other.set(sibling, "1");
     for (int s = 0; s < 4; ++s) {
@@ -372,6 +372,7 @@ TEST(subst_roundoff_exact_postsolve_merged_items) {
   opt.insert(opt.end(), items.begin(), items.end());
   REQUIRE(m.violation(opt).max() <= 1e-9);
   PresolveOptions o = substitution_only(true);
+  o.merge_items = false;
   Presolver plain;
   plain.run(p, o, kQuiet);
   o.merge_items = true;

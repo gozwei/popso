@@ -1,10 +1,10 @@
 #pragma once
-// MILP_CUT_PACK (T-0741; 0, off by default; read once per solve): the most edge-disjoint cuts of one graph, written as a
-// binary linear model with S interchangeable slots, each of which may choose a cut and is paid for it, and the edges
-// shared between the slots. The linear relaxation pays every slot (graph20-20-1rand: -37 against an optimum of -9), and
-// the slots are the same: the tree search goes through many orders of one collection of cuts. A cut of the graph is the
-// XOR of the incidence vectors of the vertices on its one side; with a rank of at most 19 all of them are a few hundred
-// thousand bit masks, and the most disjoint ones a short search over them.
+// MILP_CUT_PACK (T-0741; 1 by default since T-0898, 0: off; read once per solve): the most edge-disjoint cuts of one
+// graph, written as a binary linear model with S interchangeable slots, each of which may choose a cut and is paid for it,
+// and the edges shared between the slots. The linear relaxation pays every slot (graph20-20-1rand: -37 against an optimum
+// of -9), and the slots are the same: the tree search goes through many orders of one collection of cuts. A cut of the
+// graph is the XOR of the incidence vectors of the vertices on its one side; with a rank of at most 19 all of them are a
+// few hundred thousand bit masks, and the most disjoint ones a short search over them.
 //
 // The model, as read (before presolve, shifts or any other transformation), for S from 2 to 64 slots and m from 2 to 63
 // edges: minimize c x, no constant, over columns with bounds exactly 0 and 1 that are integer:
@@ -62,7 +62,7 @@
 
 namespace milp {
 
-// The switch: 0 or 1 (unset or empty: 0; larger values as 1).
+// The switch: 0 or 1 (unset or empty: 1; larger values as 1).
 int cut_pack_mode();
 // MILP_DEBUG_CUT_PACK, for the control of the exact tests only (tests/test_cut_pack.cpp, tools/adversary.sh cutpack):
 // breaks one step of the proof on purpose, so that the checks can be seen to fail. 1: the size bound is floor(e / (k +

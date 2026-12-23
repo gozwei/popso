@@ -1,8 +1,8 @@
 #pragma once
-// MILP_CUMULATIVE (T-0746; 0, off by default; read once per solve): the least makespan of jobs that share one resource,
-// proven deadline by deadline by a search of start windows with compulsory loads, with a local search for a placement
-// beside it. Written as a time-indexed binary model, the linear relaxation spreads each job over its starts and leaves
-// the bound at the longest job; the tree search does not raise it far.
+// MILP_CUMULATIVE (T-0746; 1 by default since T-0898, 0: off; read once per solve): the least makespan of jobs that share
+// one resource, proven deadline by deadline by a search of start windows with compulsory loads, with a local search for a
+// placement beside it. Written as a time-indexed binary model, the linear relaxation spreads each job over its starts and
+// leaves the bound at the longest job; the tree search does not raise it far.
 //
 // The model, as read (before presolve, shifts or any other transformation), every row, column and entry one of these
 // and nothing else, in any order and under any names:
@@ -36,10 +36,12 @@
 //   start alone, then the rest of its window; both children exhausted before a node is. A leaf has every window one
 //   start, and its schedule is checked again from nothing (loads, windows, deadline). Only a search that ended exhausted
 //   excludes H; a cap leaves the deadline open, and nothing after it is excluded.
-//   The local search (placement): up to 500,000 moves at each deadline before the proof, in the windows after the
-//   propagation; random starts, a restart every 50,000 moves; a job moved to a start drawn with weight
-//   exp((best - cost) / T) of its overload, T = 4 * 0.04^((move mod 5000) / 5000); a schedule without overload is checked
-//   from nothing. Its randomness and scores decide only where to look, never what is excluded.
+//   The local search (placement), at each deadline that the first kCumulativeFirstStates states of its search leave open,
+//   before that search in full: up to 500,000 moves in the windows after the propagation; random starts, a restart every
+//   50,000 moves; a job moved to a start drawn with weight exp((best - cost) / T) of its overload,
+//   T = 4 * 0.04^((move mod 5000) / 5000); a schedule without overload is checked from nothing. Its randomness and scores
+//   decide only where to look, never what is excluded. The first states come first because a deadline without a schedule
+//   takes all of the moves, and is most often excluded in a few states.
 //   A schedule at H after every deadline below it was excluded is optimal: its point is put together and checked on
 //   the model's rows, without any miss, and its objective must be H.
 //
@@ -69,7 +71,7 @@
 
 namespace milp {
 
-// The switch: 0 to 3 (unset or empty: 0; larger values as 3).
+// The switch: 0 to 3 (unset or empty: 1; larger values as 3).
 int cumulative_mode();
 // MILP_DEBUG_CUMULATIVE, for the control of the exact tests only (tests/test_cumulative.cpp, tools/adversary.sh cumul):
 // breaks one step of the proof on purpose, so that the checks can be seen to fail. 1: the scans of the propagation run
@@ -179,6 +181,7 @@ CumulPlacement cumulative_place(const CumulInstance& in, int deadline, const std
 // The deadlines in turn, as the switch's mode says (1, 2 or 3).
 inline constexpr long long kCumulativeStates = 4000000;     // states in the whole solve
 inline constexpr long long kCumulativeDeadlineStates = 1000000;
+inline constexpr long long kCumulativeFirstStates = 10000;  // mode 1: of a deadline, before the local search
 inline constexpr long long kCumulativeMoves = 2000000;      // local search moves in the whole solve
 inline constexpr long long kCumulativeDeadlineMoves = 500000;
 

@@ -1,4 +1,4 @@
-// MILP_BALANCE_SPLIT (T-0745; solver/balance_split.hpp; off by default): the indicators fixed to 1 by the sizes of their
+// MILP_BALANCE_SPLIT (T-0745; solver/balance_split.hpp; 3 by default since T-0993): the indicators fixed to 1 by the sizes of their
 // categories and the balanced split, against every assignment of the items on tiny models. Then the proof broken on purpose
 // as the control of those tests (models near the form, where the broken step takes them), what the recogniser refuses, the
 // limits, and whole solves.
@@ -790,7 +790,7 @@ TEST(balance_split_planted_generator) {
 TEST(balance_split_solves_match_the_oracle) {
   const char* it_env = std::getenv("MILP_FUZZ_ITERS");
   const char* seed_env = std::getenv("MILP_FUZZ_SEED");
-  const int iters = it_env ? std::atoi(it_env) : milp_test::sanitized_count(200, 5);
+  const int iters = it_env ? std::atoi(it_env) : 200;  // sanitizer builds too: the counts below need them, and it is cheap
   std::mt19937 rng(seed_env ? static_cast<unsigned>(std::atoi(seed_env)) : 74505u);
   const BalanceSplitCounts all0 = balance_split_counts();
   int infeasible = 0;

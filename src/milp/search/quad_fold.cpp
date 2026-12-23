@@ -21,7 +21,7 @@ inline double worse(double worst, double v) { return v <= worst ? worst : std::i
 
 bool quad_int_slack_enabled() {
   const char* v = std::getenv("MILP_QUAD_INT_SLACK");
-  return v && std::atof(v) > 0.0;
+  return !v || std::atof(v) > 0.0;
 }
 
 QuadFold::QuadFold(const MipProblem& p) : p_(p) {

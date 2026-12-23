@@ -454,7 +454,7 @@ CancelAggRows detect_cancel_agg(const MipProblem& p, Index max_nnz) { return Det
 bool cancel_agg_enabled() {
   static const bool env = [] {
     const char* v = std::getenv("MILP_CANCEL_AGG");
-    return v && *v && std::atoi(v) != 0;
+    return !v || !*v || std::atoi(v) != 0;  // on by default since T-0993
   }();
   const int o = g_cancel_agg_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o != 0;

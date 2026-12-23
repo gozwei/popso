@@ -1,4 +1,4 @@
-// MILP_MERGE_ITEMS (T-0962; off): interchangeable items merged into integer counts (presolve/merge_items.hpp). Small models
+// MILP_MERGE_ITEMS (T-0962; on by default since T-0993): interchangeable items merged into integer counts (presolve/merge_items.hpp). Small models
 // against every integer point they have, the split on its own, what must keep a row out of a class, a step of the proof
 // left out, the limits, and the presolver and the solver around it.
 
@@ -585,11 +585,11 @@ TEST(merge_items_solver) {
     enumerate(p, [&](const Point& x) {
       if (cost_of(p, x) < best) best = cost_of(p, x), at = x;
     });
-    for (const char* on : {"0", "1"}) {
-      const milp_test::ScopedEnv env("MILP_MERGE_ITEMS", on);
+    for (const char* set : {"0", static_cast<const char*>(nullptr)}) {  // not set: on
+      const milp_test::ScopedEnv env("MILP_MERGE_ITEMS", set);
       const MergeItemsCounts c0 = merge_items_counts();
       const SolveResult r = solve(m, quiet(), it % 2 ? at : Point{});
-      CHECK_EQ(merge_items_counts().attempts > c0.attempts, *on == '1');
+      CHECK_EQ(merge_items_counts().attempts > c0.attempts, set == nullptr);
       if (best == kInf) {
         CHECK(r.status == Status::Infeasible);
         continue;
@@ -633,17 +633,18 @@ Sys bins(std::mt19937& rng, int kinds, int items, int count) {
 
 }  // namespace
 
-// Off unless set; the passes are the first presolve's only, not a restart's, not a sub-MIP's; without a presolve none.
+// Off at 0; the passes are the first presolve's only, not a restart's, not a sub-MIP's; without a presolve none.
 TEST(merge_items_once) {
-  CHECK(!PresolveOptions{}.merge_items);
+  CHECK(PresolveOptions{}.merge_items);
   std::mt19937 rng(962);
   const Model m = bins(rng, 5, 4, 7).model();
   SolverParams p = quiet();
   p.node_limit = 400;
   const MergeItemsCounts c0 = merge_items_counts();
+  milp_test::ScopedEnv env("MILP_MERGE_ITEMS", "0");
   const SolveResult off = solve(m, p);
   CHECK_EQ(merge_items_counts().attempts, c0.attempts);
-  const milp_test::ScopedEnv on("MILP_MERGE_ITEMS", "1");
+  env.set("MILP_MERGE_ITEMS", nullptr);
   CHECK(PresolveOptions::from_env().merge_items);
   const SolveResult r = solve(m, p);
   const MergeItemsCounts c = merge_items_counts();
@@ -667,10 +668,11 @@ TEST(merge_items_start) {
   const MipProblem p = problem(m);
   SolverParams q = quiet();
   q.node_limit = 1;
+  milp_test::ScopedEnv env("MILP_MERGE_ITEMS", "0");
   const SolveResult first = solve(m, q);
   REQUIRE(first.has_solution);
   REQUIRE(miss(p, first.x) <= 1e-6);
-  const milp_test::ScopedEnv on("MILP_MERGE_ITEMS", "1");
+  env.set("MILP_MERGE_ITEMS", "1");
   q.node_limit = 0;
   const SolveResult r = solve(m, q, first.x);
   REQUIRE(r.has_solution);

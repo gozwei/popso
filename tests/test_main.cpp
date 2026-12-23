@@ -266,6 +266,12 @@ int main(int argc, char** argv) {
                 " %lld with a ray, %lld not confirmed), work %lld\n",
                 c.checked, c.columns, c.exact, c.lps, c.rays, c.unconfirmed, c.work);
   }
+  // And the nodes branched on without a bound, whatever the switch (MILP_NODE_BAND_RAY, T-0984).
+  if (const milp::NodeBandRayCounts c = milp::node_band_ray_counts(); c.nodes + c.sub_nodes > 0) {
+    std::printf("nodes without a bound branched on: %lld (%lld by an LP that gave none), %lld in sub-MIPs (%lld searches"
+                " asked for a ray, %lld with one, %lld ended numeric), work %lld\n", c.nodes, c.failed, c.sub_nodes, c.asked,
+                c.rays, c.stops, c.work);
+  }
   // The same for the refinement steps after the first (MILP_LP_REFINE_STEPS, T-0846): always with the switch.
   if (const milp::DualSimplex::CheckCounts c = milp::DualSimplex::check_counts();
       milp::DualSimplex::refine_steps() > 0 || c.refine_again > 0 || c.refine_open > 0) {

@@ -1074,6 +1074,8 @@ TEST(qp_dual_gap_bounds) {
       for (double& v : x) v += far * u(rng);
       for (double& v : y) v += far * u(rng);
       const QpDualGap any = qp_dual_gap(p, x, y);
+      const QpDualGap solved = qp_dual_gap(p, x, y, {}, true);  // the duals corrected by equations (T-1013)
+      CHECK(!(solved.gap < kInf) || p.objective(x) - solved.gap <= ref + tol);
       if (any.gap == kInf) continue;
       ++proved;
       CHECK(p.objective(x) - any.gap <= ref + tol);
@@ -1129,7 +1131,7 @@ TEST(qp_dual_gap_bounds) {
   }
   SolverParams proved_only = quiet();
   proved_only.presolve = false;
-  for (const char* level : {"1", "2"}) {
+  for (const char* level : {static_cast<const char*>(nullptr), "1", "2"}) {  // (unset: 3)
     const milp_test::ScopedEnv bound_env("MILP_QP_BOUND", level);
     const SolveResult r = solve(md, proved_only);
     CHECK(r.status == Status::Optimal);
@@ -1193,10 +1195,44 @@ TEST(qp_dual_gap_bounds) {
   CHECK(qp_dual_gap(w, {0.5, 0.0, 1.5, 0.0, 0.0}, {1e-12, 0.0}).gap == kInf);
 }
 
+// A chain of free columns that hangs on the cost by an entry of 1e-6 (T-1013; QPLIB_2784 and 2468 have many): min z,
+// z = 1e-6 w_0, w_0 = w_1 = .. = -u, -1 <= u <= 1, optimum -1e-6. The chain's row duals are all 1e-6, and with noise of 1e-10
+// in them every w is open. One column at a time the correction hands the noise on, sets duals to 0 in the end, and z, whose
+// cost is 1, has nothing against it: no bound. Solved together they are right.
+TEST(qp_dual_gap_equations) {
+  for (const int n : {3, 40}) {
+    const double weak = 1e-6;
+    ModelBuilder b;
+    b.add_col("z", 1.0, -kInf, kInf);
+    for (int k = 0; k < n; ++k) b.add_col("w" + std::to_string(k), 0.0, -kInf, kInf);
+    b.add_col("u", 0.0, -1.0, 1.0);
+    b.add_row("a", 0.0, 0.0);
+    b.add_coef(0, 0, 1.0), b.add_coef(0, 1, -weak);
+    std::vector<double> x(static_cast<size_t>(n) + 2, -1.0), y{1.0};
+    x[0] = -weak, x[n + 1] = 1.0;
+    for (int k = 0; k < n; ++k) {
+      const Index i = b.add_row("r" + std::to_string(k), 0.0, 0.0);
+      b.add_coef(i, 1 + k, 1.0), b.add_coef(i, 2 + k, k + 1 < n ? -1.0 : 1.0);
+      y.push_back(weak + 1e-10 * ((7 * k) % 5 - 2));
+    }
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(b.build(), &p));
+    CHECK(!(qp_dual_gap(p, x, y).gap < kInf));  // documents the case
+    const QpDualGap g = qp_dual_gap(p, x, y, {}, true);
+    CHECK(g.unlimited == 0);
+    CHECK(g.gap >= 0.0 && g.gap <= 1e-12);
+    // At a point off by 0.5 in u alone (the rows missed): the bound is the same, -1e-6.
+    x[n + 1] = 0.5;
+    CHECK(p.objective(x) - qp_dual_gap(p, x, y, {}, true).gap <= -weak + 1e-15);
+  }
+}
+
 // A Q that is convex only up to the perturbation (T-0798): 1/2 (x^2 + y^2) + (1 + 5e-7) x y has the eigenvalue -5e-7. In the
 // box of +-1000 the methods end at 0 with the objective 0, and the duals "prove" 0, but (1000, -1000) has -0.5. What the
-// perturbation can hide is taken off the bound, and such an answer is not OPTIMAL.
+// perturbation can hide is taken off the bound, and such an answer is not OPTIMAL. MILP_QP_DEFECT, on by default (T-1016), goes
+// on from there and finds the corner; the bound alone is tested without it.
 TEST(qp_bound_perturbed) {
+  milp_test::ScopedEnv defect("MILP_QP_DEFECT", "0");
   auto build = [](double lo, double hi, bool budget) {
     ModelBuilder b;
     b.add_col("x", 0.0, lo, hi), b.add_col("y", 0.0, lo, hi);
@@ -1236,25 +1272,28 @@ TEST(qp_bound_perturbed) {
   for (const bool presolve : {true, false}) {
     SolverParams params = quiet();
     params.presolve = presolve;
-    for (const char* level : {"1", "2"}) {
+    for (const char* level : {static_cast<const char*>(nullptr), "", "1", "2", "3"}) {  // unset and empty: 3 (T-1016)
       const milp_test::ScopedEnv env("MILP_QP_BOUND", level);
       const SolveResult r = solve(build(-1000.0, 1000.0, false), params);
       CHECK(r.has_solution);
       CHECK(r.bound <= r.objective);
       CHECK(r.bound <= -0.5 + 1e-9);
-      CHECK(r.status == (*level == '1' ? Status::Optimal : Status::NumericalError));
+      CHECK(r.status == (level && *level == '1' ? Status::Optimal : Status::NumericalError));
       const SolveResult s = solve(build(0.0, kInf, true), params);
       CHECK(s.status == Status::Optimal);
       CHECK_NEAR(s.objective, 0.5, 1e-6);
       CHECK(s.bound <= 0.5 + 1.3e-7 && s.bound >= 0.5 - 1e-6);
     }
-    for (const char* level : {static_cast<const char*>(nullptr), "", "0"}) {  // the default (T-1012), and 0 itself
-      const milp_test::ScopedEnv env("MILP_QP_BOUND", level);
-      const SolveResult r = solve(build(-1000.0, 1000.0, false), params);
-      CHECK(r.status == Status::Optimal);  // documents what the default does not see
-      CHECK(r.bound > -0.5);
-    }
+    const milp_test::ScopedEnv env("MILP_QP_BOUND", "0");
+    const SolveResult r = solve(build(-1000.0, 1000.0, false), params);
+    CHECK(r.status == Status::Optimal);  // documents what 0, the default up to v0.18.0, does not see
+    CHECK(r.bound > -0.5);
   }
+  defect.set("MILP_QP_DEFECT", nullptr);
+  const SolveResult r = solve(build(-1000.0, 1000.0, false), quiet());  // nothing set
+  CHECK(r.status == Status::Optimal);
+  CHECK_NEAR(r.objective, -0.5, 1e-4);
+  CHECK(r.bound <= -0.5 + 1e-9);
 }
 
 // The shift is the smallest power of 10 that covers what Q lacks (T-0798), up to 1e-6; from 1e-10 down nothing is said.
@@ -1362,12 +1401,12 @@ TEST(qp_polish_pairs) {
   CHECK(closed >= perturbed * 95 / 100);
 }
 
-// With the perturbation a direction that the model as read is unbounded along stays one with MILP_QP_BOUND=2 (T-0798):
-// (x + y)^2 / 2 with a cost along (1, -1), beside a pair of columns whose Q lacks 5e-9 to be convex, which brings in the
-// shift for every column. The shifted objective has an optimum, at 1 / shift. By default, as up to v0.17.9, that is the
-// answer: OPTIMAL, for a model that is unbounded (T-1012; not asserted).
+// With the perturbation a direction that the model as read is unbounded along stays one by default (T-0798; MILP_QP_BOUND
+// from 2 on): (x + y)^2 / 2 with a cost along (1, -1), beside a pair of columns whose Q lacks 5e-9 to be convex, which
+// brings in the shift for every column. The shifted objective has an optimum, at 1 / shift. At 0, the default up to
+// v0.18.0, that is the answer: OPTIMAL, for a model that is unbounded (T-1012; not asserted).
 TEST(qp_perturbed_true_ray) {
-  const milp_test::ScopedEnv env("MILP_QP_BOUND", "2");
+  const milp_test::ScopedEnv env("MILP_QP_BOUND", nullptr);
   for (const double slope : {1.0, 1e-3, 1e-6}) {
     for (const double lack : {5e-10, 5e-9, 5e-7}) {
       for (const bool sign : {true, false}) {  // x, y free, or x, -y >= 0
@@ -1405,15 +1444,16 @@ TEST(qp_perturbed_true_ray) {
   }
 }
 
-// The status by the requested gap with MILP_QP_BOUND=2 (T-0798): min 1/2 (x^2 + y^2) + (1 + e) x y in a box of +-w has the
-// proven gap e w^2 for the point 0, which is the methods' (the optimum is the corner). OPTIMAL if that is within the gap
-// asked for.
+// The status by the requested gap (T-0798; MILP_QP_BOUND from 2 on, 3 by default): min 1/2 (x^2 + y^2) + (1 + e) x y in a
+// box of +-w has the proven gap e w^2 for the point 0, which is the methods' (the optimum is the corner). OPTIMAL if that is
+// within the gap asked for. (Without MILP_QP_DEFECT, which closes the gap: the next test.)
 TEST(qp_status_by_requested_gap) {
   ModelBuilder b;
   b.add_col("x", 0.0, -100.0, 100.0), b.add_col("y", 0.0, -100.0, 100.0);
   Model m = b.build();
   m.add_q(0, 0, 1.0), m.add_q(1, 1, 1.0), m.add_q(1, 0, 1.0 + 9e-10);
-  const milp_test::ScopedEnv env("MILP_QP_BOUND", "2");
+  milp_test::ScopedEnv env("MILP_QP_BOUND", nullptr);
+  env.set("MILP_QP_DEFECT", "0");
   for (const bool presolve : {true, false}) {
     SolverParams params = quiet();
     params.presolve = presolve;
@@ -1431,8 +1471,8 @@ TEST(qp_status_by_requested_gap) {
   }
 }
 
-// MILP_QP_DEFECT (T-0862; it acts with MILP_QP_BOUND=2): the box above split where the proven gap is more than asked for:
-// each part's bound loses e w^2 of its own width, so the parts near the corner close the gap. OPTIMAL within max(gap,
+// MILP_QP_DEFECT (T-0862, the default since T-1016; it acts with MILP_QP_BOUND from 2 on): the box above split where the proven
+// gap is more than asked for: each part's bound loses e w^2 of its own width, so the parts near the corner close the gap. OPTIMAL within max(gap,
 // 1e-6) of a bound that the corner's -9e-6 does not beat; at a node limit below what that takes NODE_LIMIT, the bound
 // still one. Where the root proves enough (gap 1e-4) nothing is split.
 TEST(qp_defect_splits_the_box) {
@@ -1442,8 +1482,8 @@ TEST(qp_defect_splits_the_box) {
   m.add_q(0, 0, 1.0), m.add_q(1, 1, 1.0), m.add_q(1, 0, 1.0 + 9e-10);
   const double corner = m.objective_value({100.0, -100.0});
   CHECK_NEAR(corner, -9e-6, 1e-11);  // terms of 1e4 that cancel
-  milp_test::ScopedEnv env("MILP_QP_BOUND", "2");
-  env.set("MILP_QP_DEFECT", "1");
+  milp_test::ScopedEnv env("MILP_QP_BOUND", nullptr);
+  env.set("MILP_QP_DEFECT", nullptr);
   for (const bool presolve : {true, false}) {
     SolverParams params = quiet();
     params.presolve = presolve;
@@ -1476,11 +1516,11 @@ TEST(qp_defect_splits_the_box) {
   const Model box = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0862_indef_71_5.mps");
   SolverParams params = quiet();
   const double best = -0.06608094343652628;  // the optimum (each face's stationary points, exactly judged)
-  env.set("MILP_QP_DEFECT", nullptr);
+  env.set("MILP_QP_DEFECT", "0");
   const SolveResult off = solve(box, params);
   CHECK(off.status == Status::NumericalError);
   CHECK(off.objective - off.bound > 1.0);
-  env.set("MILP_QP_DEFECT", "1");
+  env.set("MILP_QP_DEFECT", nullptr);
   const SolveResult on = solve(box, params);
   REQUIRE(on.has_solution);
   CHECK(on.status == Status::Optimal);
@@ -1499,22 +1539,22 @@ TEST(qp_shift_margin_keeps_the_bound) {
   const Model box = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0862_box_73_88.mps");
   const double opt = -2.4630019461464246e-4;
   CHECK_NEAR(box.objective_value({-1000.0 * 5.0 / 11.0, -1000.0 * 9.0 / 11.0, -1000.0, -1000.0 * 8.0 / 11.0}), opt, 1e-9);
-  milp_test::ScopedEnv env("MILP_QP_BOUND", "2");
-  env.set("MILP_QP_DEFECT", nullptr);
-  env.set("MILP_QP_SHIFT_MARGIN", nullptr);
+  milp_test::ScopedEnv env("MILP_QP_BOUND", nullptr);
   for (const double gap : {1e-4, 1e-6}) {
     SolverParams params = quiet();
     params.mip_rel_gap = gap;
+    env.set("MILP_QP_DEFECT", "0");
+    env.set("MILP_QP_SHIFT_MARGIN", "0");
     const SolveResult off = solve(box, params);
     CHECK(off.status != Status::Optimal);
     CHECK(off.bound > opt);  // the case the margin is for
-    env.set("MILP_QP_SHIFT_MARGIN", "1");
+    env.set("MILP_QP_SHIFT_MARGIN", nullptr);  // the default (T-1016)
     const SolveResult margin = solve(box, params);
     CHECK(margin.bound <= opt);
-    env.set("MILP_QP_SHIFT_MARGIN", nullptr);
-    env.set("MILP_QP_DEFECT", "1");
+    env.set("MILP_QP_SHIFT_MARGIN", "0");
+    env.set("MILP_QP_DEFECT", nullptr);  // the default (T-1016): it takes the margin whatever its own switch says
+    CHECK(qp_shift_margin());
     const SolveResult on = solve(box, params);
-    env.set("MILP_QP_DEFECT", nullptr);
     REQUIRE(on.has_solution);
     CHECK(on.status == Status::Optimal);
     CHECK(on.bound <= opt);
@@ -2288,12 +2328,13 @@ TEST(oa_exact_switch) {
   CHECK(!solve(m, quiet()).oa_exact);
 }
 
-// MILP_OA_PROOF (T-0839, off): big-M rows of 1e9 fail the root's barrier, and the outer approximation that takes over closed
-// the leaf with the optimum on an unproven "primal infeasible" of the conic method. Shrunk from the models of T-0831's
-// review (9101-397, 9101-834, 9103-828) and, the last, from the same generator with lower bounds. Without the switch they
-// end INFEASIBLE, OPTIMAL 1.9525, OPTIMAL 2.75 and OPTIMAL -0.4375, which is the known issue and not asserted.
+// MILP_OA_PROOF (T-0839; on by default since T-0993, nothing set here): big-M rows of 1e9 fail the root's barrier, and the
+// outer approximation that takes over closed the leaf with the optimum on an unproven "primal infeasible" of the conic
+// method. Shrunk from the models of T-0831's review (9101-397, 9101-834, 9103-828) and, the last, from the same generator
+// with lower bounds. Without the switch they end INFEASIBLE, OPTIMAL 1.9525, OPTIMAL 2.75 and OPTIMAL -0.4375, which is the
+// known issue and not asserted.
 TEST(oa_proof_big_m_leaves) {
-  const milp_test::ScopedEnv env("MILP_OA_PROOF", "1");
+  const milp_test::ScopedEnv env("MILP_OA_PROOF", nullptr);
   struct Case {
     const char* text;
     double optimum;

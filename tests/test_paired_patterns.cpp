@@ -669,6 +669,13 @@ TEST(paired_patterns_recognition_is_strict) {
     g.ceiling[2] = 6;
     refused(g, false);
   }
+  for (const double side : {-3e9, -1.0, 0.0, 65.0, 1e19}) {  // ceilings that no int holds, and others out of range
+    Gen g(4, 4, 5, tmpl);
+    g.ceiling.assign(4, side);
+    const PairedPatternsReport r = run(problem(g.model()), 1);
+    CHECK(!r.recognised && r.reason != nullptr && r.x.empty());
+    CHECK_EQ(r.ceiling, 0);
+  }
   {
     Gen g(4, 4, 5, tmpl);  // a second activation for a quantity
     g.rows[0].push_back({{{0, 1}, {4 + 1, -5}}, -kInf, 0});
@@ -760,6 +767,27 @@ TEST(paired_patterns_limits) {
   r = run(p, 1, lim);
   CHECK(!r.recognised);
   CHECK(r.early);
+}
+
+// Nothing set is 1 (T-0898). The environment is read once per process; tests/cli/test_regressions.py has solves with
+// nothing set and with 0 (test_detector_line_of_pack_repair).
+TEST(paired_patterns_default) {
+  const char* v = std::getenv("MILP_PAIRED_PATTERNS");
+  if (v && *v) return;  // run with the switch set
+  CHECK_EQ(paired_patterns_mode(), 1);
+  Gen g(6, 6, 5, resource_template(6, 5, 6, 10));
+  g.shuffle = 5;
+  const Model m = g.model();
+  const PairedPatternsCounts c0 = paired_patterns_counts();
+  const SolveResult r = solve(m, quiet());
+  const PairedPatternsCounts c = minus(paired_patterns_counts(), c0);
+  CHECK(c.scans == 1 && c.recognised == 1 && c.points == 1 && c.accepted == 1);
+  CHECK(r.status == Status::Optimal);
+  CHECK_NEAR(r.objective, -static_cast<double>(g.C * g.D), 1e-9);
+  ModeScope scope(1);
+  const SolveResult set = solve(m, quiet());
+  CHECK(r.status == set.status && r.objective == set.objective && r.bound == set.bound && r.x == set.x);
+  CHECK(r.stats.nodes == set.stats.nodes && r.stats.work == set.stats.work);
 }
 
 // A corrupted master point or point leaves the solve as without the switch: no cutoff, nothing fixed.

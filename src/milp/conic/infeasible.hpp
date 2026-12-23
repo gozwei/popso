@@ -22,7 +22,7 @@
 
 namespace milp {
 
-// MILP_CONIC_INFEAS=1 (off by default; read on every call).
+// MILP_CONIC_INFEAS=1 (the default since T-0993, 0: off; read on every call).
 bool conic_infeas_enabled();
 
 struct InfeasProof {
@@ -42,8 +42,15 @@ const char* to_string(InfeasProof::Verdict v);
 // says that p has no point; a looser one leaves open what is that close to a point. The model's INFEASIBLE asks the LP's
 // own (1e-6). A node of the search only needs to have no point to be pruned and asks 1e-9: nc fuzz 85612-204's nodes of x1
 // within 1e-7 of sqrt(5.5) miss a lifted row by 1.1e-6, which the LP at 1e-6 took for a point (the claims open, every
-// node dropped, the result NUMERIC). The default trusts the claims.
+// node dropped, the result NUMERIC). With the switch off the claims are trusted.
 InfeasProof prove_infeasible(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const std::vector<double>& z,
                              double time_limit, double feas_tol = Tolerances{}.primal_feas);
+
+// A claim r where another switch asks for a proof (MILP_OA_PROOF, MILP_QUAD_INT_SLACK): conic_infeasible_proven at tol, or,
+// with MILP_CONIC_INFEAS, prove_infeasible at feas_tol. The first has no proof on free columns (sum (x_i - x_{i+1})^2 <= r,
+// x_0 = 0, the last at least 100), and nodes within its tolerance are left open (T-0993: with all three switches on, claims
+// that MILP_CONIC_INFEAS proves ended NUMERIC).
+bool conic_claim_proven(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const ConicResult& r, double tol,
+                        double time_limit, double feas_tol);
 
 }  // namespace milp

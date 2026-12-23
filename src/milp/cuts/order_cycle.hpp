@@ -1,7 +1,7 @@
 #pragma once
-// MILP_ORDER_CYCLE (T-0975; off by default; =1 on, in the cut loops where a trial shows a gain; =2 in every loop with a
-// cycle, for tests and diagnostics): cycle and subtour inequalities on the switches of big-M order rows
-// (Miller-Tucker-Zemlin rows of routing models, sequencing with optional arcs), separated in the root cut loops.
+// MILP_ORDER_CYCLE (T-0975; =1, the default since T-0993: on, in the cut loops where a trial shows a gain; =2 in every
+// loop with a cycle, for tests and diagnostics; =0 off): cycle and subtour inequalities on the switches of big-M order
+// rows (Miller-Tucker-Zemlin rows of routing models, sequencing with optional arcs), separated in the root cut loops.
 //
 // An order row c t_p - c t_q + M b + (other terms) <= side says with b = 1 that t_q >= t_p + d, d > 0: the binary b is
 // an arc p -> q of a graph with the time columns as nodes. In the LP the row says nothing (a fractional b leaves nearly
