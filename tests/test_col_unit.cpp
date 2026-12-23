@@ -1,5 +1,5 @@
-// MILP_COL_UNIT (T-0762; 0 by default): a continuous column whose entries are all tiny is brought to ordinary units
-// before presolve, by an exact power of two (solver/col_unit.hpp).
+// MILP_COL_UNIT (T-0762; 3 by default since T-0938): a continuous column whose entries are all tiny is brought to ordinary
+// units before presolve, by an exact power of two (solver/col_unit.hpp).
 
 #include <algorithm>
 #include <cmath>
@@ -11,16 +11,53 @@
 
 #include "milp/core/log.hpp"
 #include "milp/core/model.hpp"
+#include "milp/cuts/cut_frac.hpp"
 #include "milp/io/mps_reader.hpp"
+#include "milp/lp/simplex.hpp"
 #include "milp/presolve/fixed_sides.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/col_unit.hpp"
 #include "milp/solver/solver.hpp"
+#include "col_scale.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
 
 namespace {
+
+// The controls' LP. The correctness switches that T-0723 turned on (MILP_LP_DUAL_FLOOR_REL, MILP_LP_RATIO_DEGEN,
+// MILP_LP_STEP_FTRAN_SCALE, MILP_LP_REFUSED_BOUND, MILP_FIXED_LP_SAFE, and MILP_FIXED_LP_POINT, which needs the one before)
+// cure some of the wrong answers below without any scaling, and make others NUMERIC. A control shows what the scaling alone
+// is worth, so it runs with them at 0 (on = false: nothing is changed).
+class OldLp {
+ public:
+  explicit OldLp(bool on = true) : on_(on) {
+    if (on_) set(0), env_.set("MILP_FIXED_LP_SAFE", "0");
+  }
+  ~OldLp() {
+    if (on_) set(-1);
+  }
+  OldLp(const OldLp&) = delete;
+  OldLp& operator=(const OldLp&) = delete;
+
+ private:
+  static void set(int mode) {
+    DualSimplex::set_dual_floor(mode);
+    DualSimplex::set_ratio_degen(mode);
+    DualSimplex::set_step_ftran_scale(mode);
+    DualSimplex::set_refused_bound(mode);
+  }
+  bool on_;
+  milp_test::ScopedEnv env_;
+};
+
+// MILP_FARKAS_FREE_TOL (1 by default since T-0938) at mode for the time of the scope, then the environment's value (-1).
+struct FreeTol {
+  explicit FreeTol(int mode) { DualSimplex::set_farkas_free_tol(mode); }
+  FreeTol(const FreeTol&) = delete;
+  FreeTol& operator=(const FreeTol&) = delete;
+  ~FreeTol() { DualSimplex::set_farkas_free_tol(-1); }
+};
 
 SolverParams quiet(bool presolve) {
   SolverParams p;
@@ -74,20 +111,26 @@ Model tiny() { return one_column(0.0, 22.5 / kE); }
 
 // Models of T-0759 and T-0696 (private/analysis/t0759/report.md), each with one such column; the optima are exact. The
 // controls, with the switch off: a wrong OPTIMAL or NUMERIC, but for tiny674, which only presolve gets wrong, and m81,
-// which ends NUMERIC in the default mode only (with presolve; not deterministic, so no control here).
+// which ends NUMERIC in the default mode only (with presolve; not deterministic, so no control here). That is the LP of
+// before T-0723 (OldLp) with MILP_LP_COL_SCALE=0 and MILP_CUT_FRAC_SAFE=0. At the defaults of these two (2 and 1 since
+// T-0771) that LP and the cuts are right on all of them, and without this switch only the presolve of m129, m131 and m180
+// is not. With nothing but this switch off no answer without presolve is a wrong OPTIMAL: right or NUMERIC. With presolve
+// one can be: presolve takes the column out before any LP sees it.
 TEST(col_unit_answers) {
   struct {
     const char* file;
     double best;
-    bool fails[2];  // without, with presolve, the switch off
+    bool fails[2];   // without, with presolve, the switch off, MILP_LP_COL_SCALE=0 and MILP_CUT_FRAC_SAFE=0
+    bool scaled[2];  // the same at 2 and 1
   } const cases[] = {
-      {"t0762_m131", -10.75, {true, true}},  {"t0762_m129", -25.0, {true, true}},
-      {"t0762_m180", -22.25, {true, true}},  {"t0762_m81", -20.0, {false, false}},
-      {"t0762_tiny70", -35.5, {true, true}}, {"t0762_tiny674", -7.5, {false, true}},
+      {"t0762_m131", -10.75, {true, true}, {false, true}},   {"t0762_m129", -25.0, {true, true}, {false, true}},
+      {"t0762_m180", -22.25, {true, true}, {false, true}},   {"t0762_m81", -20.0, {false, false}, {false, false}},
+      {"t0762_tiny70", -35.5, {true, true}, {false, false}}, {"t0762_tiny674", -7.5, {false, true}, {false, false}},
   };
   for (const auto& c : cases) {
     const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + c.file + ".mps");
     for (const bool presolve : {false, true}) {
+      bool claims = false;  // the last answer was OPTIMAL
       auto right = [&](const char* value) {
         milp_test::ScopedEnv env("MILP_COL_UNIT", value);
         const ColumnUnitCounts n0 = column_unit_counts();
@@ -97,20 +140,30 @@ TEST(col_unit_answers) {
         CHECK(n1.columns - n0.columns == (on ? 1 : 0));
         CHECK(n1.again == n0.again);
         if (r.has_solution) CHECK(m.violation(r.x).max() <= 1e-6);
-        return r.status == Status::Optimal && r.has_solution && std::abs(r.objective - c.best) <= 1e-6 &&
-               std::abs(r.bound - c.best) <= 1e-6;
+        claims = r.status == Status::Optimal;
+        return claims && r.has_solution && std::abs(r.objective - c.best) <= 1e-6 && std::abs(r.bound - c.best) <= 1e-6;
       };
-      const bool on = right("1"), off = right("0");
+      const bool on = right("1");
+      const bool unscaled = right("0");
+      const bool wrong = !unscaled && claims;
+      CHECK(!wrong || presolve);
+      if (wrong) std::printf("  %s%s is wrong with the switch off\n", c.file, presolve ? "" : " without presolve");
       CHECK(on);
       if (!on) std::printf("  %s%s is not right with MILP_COL_UNIT=1\n", c.file, presolve ? "" : " without presolve");
 #if defined(__aarch64__)
       // Documents the cases: a cure elsewhere may make one of them right, and then its entry goes.
-      CHECK(off == !c.fails[presolve]);
-      if (off == c.fails[presolve]) {
-        std::printf("  %s%s is %s with the switch off\n", c.file, presolve ? "" : " without presolve", off ? "right" : "wrong");
+      for (const int scale : {0, 2}) {
+        const OldLp old;
+        const milp_test::ColScale col_scale(scale);
+        set_cut_frac_safe(scale != 0);
+        const bool off = right("0"), fails = scale ? c.scaled[presolve] : c.fails[presolve];
+        CHECK(off == !fails);
+        if (off == fails) {
+          std::printf("  %s%s is %s with the switch off, MILP_LP_COL_SCALE=%d\n", c.file, presolve ? "" : " without presolve",
+                      off ? "right" : "wrong", scale);
+        }
       }
-#else
-      (void)off;
+      set_cut_frac_safe(-1);
 #endif
     }
   }
@@ -538,14 +591,14 @@ std::string scaled_columns(const Model& m, int mode = 2) {
 }  // namespace
 
 // The answers in units of 2^-30 to 2^-50 are those in ordinary units, in every mode. With 0 and 1 no column is scaled, and
-// some answers of the first three are not right (the controls).
+// some answers of the first three are not right (the controls, with OldLp).
 TEST(col_unit2_answers) {
   struct {
     const char* name;
     Model m;
     std::vector<Index> cols;
     double best;
-    bool fails;  // with the switch at 0 or 1, in some unit and mode
+    bool fails;  // with the switch at 0 or 1, in some unit and mode, MILP_LP_COL_SCALE=0 (at 2 the SOS1 set's is right)
   } const cases[] = {
       {"indicator, value 1", two_jobs(1), {0, 1, 2}, 8.5, true},
       {"indicator, value 0", two_jobs(0), {0, 1, 2}, 8.5, true},
@@ -560,11 +613,14 @@ TEST(col_unit2_answers) {
       const Model m = in_units(c.m, c.cols, e);
       for (const bool presolve : {false, true}) {
         for (const char* value : {"0", "1", "2"}) {
+          const bool on = value[0] == '2';
           const milp_test::ScopedEnv env("MILP_COL_UNIT", value);
+          const milp_test::ColScale col_scale(on ? milp_test::ColScale::current : 0);
+          const OldLp old(!on);
           const ColumnUnitCounts n0 = column_unit_counts();
           const SolveResult r = solve(m, quiet(presolve));
           const ColumnUnitCounts n1 = column_unit_counts();
-          const bool on = value[0] == '2', right = r.status == Status::Optimal && r.has_solution &&
+          const bool right = r.status == Status::Optimal && r.has_solution &&
                                                    std::abs(r.objective - c.best) <= 1e-6 && std::abs(r.bound - c.best) <= 1e-6;
           CHECK(n1.again == n0.again);
           CHECK(n1.columns - n0.columns == (on && e < 1.0 ? static_cast<long long>(c.cols.size()) : 0));
@@ -667,6 +723,7 @@ TEST(col_unit2_all_tiny) {
     scaled += column_unit_counts().columns > n0.columns;
     optimal += ref.status == Status::Optimal;
     bad += !ok;
+    const OldLp old;  // the control
     lost += !agrees("1");
     CHECK(ok);
     if (!ok) std::printf("  model %d differs with MILP_COL_UNIT=2\n", rep);
@@ -890,7 +947,8 @@ Model schedule(Pick& pick, std::vector<Index>* all) {
 }
 
 // Schedules with every continuous column in units of 2^-30 to 2^-50, so that the rows without a binary hold only tiny
-// columns. Right at 2, not all of them at 1.
+// columns. Right at 2, not all of them at 1 (the control, with MILP_FARKAS_FREE_TOL at 0, the default until T-0938: with it
+// all of them are right at 1 too, where 79 of the first 120 and 7 of the 9 were not).
 // The models of the second run need the repair of the point in solve_plain: the search ends with a point that uses the row
 // tolerance up (b = 2e-8 is 1e-6 of its row), and a start of -5e-7 put on its bound then misses the row. Solved again
 // without the scaling instead, seven of the nine ended INFEASIBLE.
@@ -927,7 +985,10 @@ TEST(col_unit2_schedules) {
       again += n1.again - n0.again;
       ++models;
       bad += !ok;
-      lost += !agrees("1");
+      {
+        const FreeTol old(0);
+        lost += !agrees("1");
+      }
       CHECK(ok);
       if (!ok) std::printf("  schedule %d of seed %llu differs with MILP_COL_UNIT=2\n", rep, run.seed);
     }
@@ -935,7 +996,8 @@ TEST(col_unit2_schedules) {
 #if defined(__aarch64__)
     CHECK(lost >= (run.only.empty() ? 20 : 5));  // the control
 #endif
-    std::printf("  %d schedules: %d differ at 2, %d at 1; %lld solved again without the scaling\n", models, bad, lost, again);
+    std::printf("  %d schedules: %d differ at 2, %d at 1 without MILP_FARKAS_FREE_TOL; %lld solved again without the "
+                "scaling\n", models, bad, lost, again);
   }
 }
 
@@ -946,33 +1008,38 @@ TEST(col_unit2_schedules) {
 // well (an indicator constraint that always holds). These are arm64's numbers. On x86 the start is the optimum and the bound
 // 3.14e-4: how far below the optimum it is depends on how much of the rows' tolerance the search uses. c^T x is 672 without
 // the offset, so 1e-3 below is about 1e-6 relative.
+// All that is with MILP_FARKAS_FREE_TOL at 0, the default until T-0938. With it the solve without the scaling finds a
+// point of its own, 3.43e-4 within the rows' tolerance, and closes the gap there: the arm as shipped, nothing set, also
+// the shipped MILP_COL_UNIT's (3) test that comes to the solve without the scaling.
 TEST(col_unit2_kept_bound) {
   const Model schedule = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0783_sched616.mps");
   const double exact = 480.0 * 0x1p-20;
   REQUIRE(schedule.num_cols() == 12 && schedule.col_names[1] == "s0" && schedule.col_names[6] == "b0_1");
-  const milp_test::ScopedEnv env("MILP_COL_UNIT", "2");
-  for (const bool logical : {false, true}) {
-    for (const bool maximize : {false, true}) {
-      Model m = schedule;
-      const double sign = maximize ? -1.0 : 1.0;
-      if (maximize) {
-        m.sense = ObjSense::Maximize;
-        for (double& v : m.obj) v = -v;
-        m.obj_offset = -m.obj_offset;
-      }
-      if (logical) m.indicators.push_back({"i", 6, 1, {1}, {kE}, 0.0, kInf});
-      const ColumnUnitCounts n0 = column_unit_counts();
-      const SolveResult r = solve(m, quiet(false));
-      const long long again = column_unit_counts().again - n0.again;
-      CHECK(again == 1);  // else the case no longer comes to the solve that it is here for
-      CHECK(r.status == Status::Optimal && r.has_solution);
-      if (r.has_solution) CHECK(m.violation(r.x).max() <= 1e-6);
-      CHECK(sign * r.bound <= exact + 1e-12);
-      CHECK(sign * r.bound >= exact - 1e-3);
-      CHECK(r.gap_open);
-      std::printf("  %s, %s: %s %.6g, bound %.6g, gap %s, %lld solved again\n", logical ? "indicator" : "plain",
-                  maximize ? "max" : "min", to_string(r.status), r.objective, r.bound, r.gap_open ? "open" : "closed", again);
+  for (const int arm : {0, 1, 2, 3, 4, 5, 6, 7}) {
+    const bool logical = arm & 1, maximize = arm & 2, shipped = arm & 4;
+    const FreeTol free_tol(shipped ? -1 : 0);
+    const milp_test::ScopedEnv env("MILP_COL_UNIT", shipped ? nullptr : "2");
+    Model m = schedule;
+    const double sign = maximize ? -1.0 : 1.0;
+    if (maximize) {
+      m.sense = ObjSense::Maximize;
+      for (double& v : m.obj) v = -v;
+      m.obj_offset = -m.obj_offset;
     }
+    if (logical) m.indicators.push_back({"i", 6, 1, {1}, {kE}, 0.0, kInf});
+    const ColumnUnitCounts n0 = column_unit_counts();
+    const SolveResult r = solve(m, quiet(false));
+    const long long again = column_unit_counts().again - n0.again;
+    CHECK(again == 1);  // else the case no longer comes to the solve that it is here for
+    CHECK(r.status == Status::Optimal && r.has_solution);
+    if (r.has_solution) CHECK(m.violation(r.x).max() <= 1e-6);
+    CHECK(sign * r.bound <= exact + 1e-12);
+    CHECK(sign * r.bound >= exact - 1e-3);
+    CHECK(sign * r.objective >= sign * r.bound - 1e-12);
+    if (!shipped) CHECK(r.gap_open);
+    std::printf("  %s, %s, %s: %s %.6g, bound %.6g, gap %s, %lld solved again\n",
+                shipped ? "as shipped" : "MILP_FARKAS_FREE_TOL=0", logical ? "indicator" : "plain",
+                maximize ? "max" : "min", to_string(r.status), r.objective, r.bound, r.gap_open ? "open" : "closed", again);
   }
 }
 
@@ -1035,7 +1102,11 @@ Model nearest_sos() {
 // MILP_COL_UNIT_QUAD (T-0770), and MILP_COL_UNIT (nullptr: unset).
 struct QuadEnv {
   milp_test::ScopedEnv env;
-  QuadEnv(const char* quad, const char* unit = nullptr) { env.set("MILP_COL_UNIT_QUAD", quad).set("MILP_COL_UNIT", unit); }
+  // before: MILP_QP_BOUND and MILP_QC_POINT at 0, the defaults before T-0798; else at T-0798's defaults, 2 and 1
+  QuadEnv(const char* quad, const char* unit = nullptr, bool before = false) {
+    env.set("MILP_COL_UNIT_QUAD", quad).set("MILP_COL_UNIT", unit);
+    env.set("MILP_QP_BOUND", before ? "0" : "2").set("MILP_QC_POINT", before ? "0" : "1");
+  }
 };
 
 // The columns that MILP_COL_UNIT_QUAD scales in m, as a string of their indices.
@@ -1050,8 +1121,9 @@ std::string scaled_quadratic(const Model& m, Model* out = nullptr) {
 
 // The models of T-0770: two least-squares models (benchmarks/instances) with some of the columns that have a bound in units
 // of 2^-25, 2^-30 and 2^-45. With MILP_COL_UNIT_QUAD the answers are those in ordinary units, whatever MILP_COL_UNIT is.
-// Without it no column is scaled, at MILP_COL_UNIT=2 neither, and every answer is a wrong OPTIMAL or not OPTIMAL (the
-// controls).
+// It is off by default (T-1012). At 0 or unset no column is scaled, at MILP_COL_UNIT=2 neither, and with MILP_QP_BOUND and
+// MILP_QC_POINT at 0 every answer is a wrong OPTIMAL or not OPTIMAL (the controls). With those at 2 and 1 it is right at 0
+// too.
 TEST(col_unit_quad_least_squares) {
   const struct {
     const char* file;
@@ -1070,13 +1142,15 @@ TEST(col_unit_quad_least_squares) {
       const Model t = in_units(m, cols, e);
       const struct {
         const char *quad, *unit;
-      } arms[] = {{"0", "0"}, {"0", "2"}, {"1", "0"}, {"1", "2"}};
+        bool before;
+      } arms[] = {{"0", "0", true},      {"0", "2", true}, {"0", "0", false}, {"0", "2", false},
+                  {nullptr, nullptr, false}, {"1", nullptr, false}, {"1", "0", false}, {"1", "2", false}};  // (unset: off)
       for (const auto& arm : arms) {
-        const QuadEnv env(arm.quad, arm.unit);
+        const QuadEnv env(arm.quad, arm.unit, arm.before);
         const ColumnUnitCounts n0 = column_unit_counts(true), linear0 = column_unit_counts();
         const SolveResult r = solve(t, quiet(true));
         const ColumnUnitCounts n1 = column_unit_counts(true);
-        const bool on = arm.quad[0] == '1' && e < 1.0;
+        const bool on = arm.quad && arm.quad[0] == '1' && e < 1.0;
         const bool right = r.status == Status::Optimal && r.has_solution && std::abs(r.objective - c.best) <= 1e-5 * c.best;
         CHECK(n1.columns - n0.columns == (on ? static_cast<long long>(cols.size()) : 0) && n1.again == n0.again);
         CHECK(column_unit_counts().columns == linear0.columns);
@@ -1085,11 +1159,13 @@ TEST(col_unit_quad_least_squares) {
           if (r.has_solution) CHECK(t.violation(r.x).max() <= 1e-6);
         }
         if (!right) {
-          std::printf("  %s in units of %g, MILP_COL_UNIT_QUAD=%s, MILP_COL_UNIT=%s: %s %.8g, not %.8g\n", c.file, e, arm.quad,
-                      arm.unit, to_string(r.status), r.has_solution ? r.objective : 0.0, c.best);
+          std::printf("  %s in units of %g, MILP_COL_UNIT_QUAD=%s, MILP_COL_UNIT=%s%s: %s %.8g, not %.8g\n", c.file, e,
+                      arm.quad ? arm.quad : "unset", arm.unit ? arm.unit : "unset", arm.before ? ", before T-0798" : "",
+                      to_string(r.status), r.has_solution ? r.objective : 0.0, c.best);
         }
+        if (!arm.before) CHECK(right || r.status != Status::Optimal);
 #if defined(__aarch64__)
-        if (!on && e < 1.0) CHECK(!right);  // documents the case, as in col_unit_answers
+        if (!on && e < 1.0) CHECK(right == !arm.before);  // documents the case, as in col_unit_answers
 #endif
       }
     }
@@ -1120,7 +1196,7 @@ TEST(conic_col_size_least_squares) {
         for (const bool on : {false, true}) {
           for (const bool proved : {false, true}) {
             milp_test::ScopedEnv env;
-            env.set("MILP_CONIC_COL_SIZE", on ? "1" : "0").set("MILP_QP_BOUND", proved ? "2" : "0");
+            env.set("MILP_CONIC_COL_SIZE", on ? "1" : nullptr).set("MILP_QP_BOUND", proved ? "2" : nullptr);  // (unset: 0 and 0)
             env.set("MILP_COL_UNIT_QUAD", "0").set("MILP_COL_UNIT", "0");
             const SolveResult r = solve(t, quiet(presolve));
             const bool right = r.status == Status::Optimal && r.has_solution && std::abs(r.objective - c.best) <= 1e-5 * c.best;
@@ -1191,7 +1267,7 @@ TEST(conic_col_size_small_models) {
        {19, 16, 0, 0, 15, 16, 16, 15, 17},
        -1073.818085},
   };
-  int wrong_off = 0, missed_off = 0;
+  int wrong_off = 0, missed_off = 0, refused = 0;
   for (const auto& c : cases) {
     const Model m = read_mps_string(c.text);
     Model t = m;
@@ -1201,8 +1277,12 @@ TEST(conic_col_size_small_models) {
         for (const bool on : {false, true}) {
           for (const bool proved : {false, true}) {
             milp_test::ScopedEnv env;
-            env.set("MILP_CONIC_COL_SIZE", on ? "1" : "0").set("MILP_QP_BOUND", proved ? "2" : "0");
+            env.set("MILP_CONIC_COL_SIZE", on ? "1" : nullptr).set("MILP_QP_BOUND", proved ? "2" : nullptr);  // (unset: 0 and 0)
             env.set("MILP_COL_UNIT_QUAD", "0").set("MILP_COL_UNIT", "0");
+            // The arm without either switch documents the old answers, so the check of the returned point is at its old
+            // value there too: MILP_ANSWER_EXACT_QUAD, the default since T-0836, refuses a point outside the tolerance.
+            const bool control = !on && !proved && tiny;
+            if (control) env.set("MILP_ANSWER_EXACT_QUAD", "0");
             const SolveResult r = solve(tiny ? t : m, quiet(presolve));
             const double scale = std::max(1.0, std::abs(c.best));
             const bool right = r.status == Status::Optimal && r.has_solution && std::abs(r.objective - c.best) <= 1e-5 * scale;
@@ -1213,7 +1293,13 @@ TEST(conic_col_size_small_models) {
             }
             const bool kept = r.has_solution && (tiny ? t : m).violation(r.x).max() <= 1e-6;
             if (right && (on || proved)) CHECK(kept);
-            if (!on && !proved && tiny) wrong_off += !right, missed_off += right && !kept;
+            if (control) wrong_off += !right, missed_off += right && !kept;
+            if (control && right && !kept) {  // the same solve with the check at its default: not OPTIMAL at that point
+              env.set("MILP_ANSWER_EXACT_QUAD", nullptr);
+              const SolveResult d = solve(t, quiet(presolve));
+              CHECK(d.status != Status::Optimal || (d.has_solution && t.violation(d.x).max() <= 1e-6));
+              refused += d.status != Status::Optimal;
+            }
             if (!right) {
               std::printf("  %s%s%s, MILP_CONIC_COL_SIZE=%d MILP_QP_BOUND=%d: %s %.10g (bound %.10g), not %.10g\n", c.name,
                           tiny ? ", small units" : "", presolve ? "" : ", no presolve", on, proved ? 2 : 0, to_string(r.status),
@@ -1224,10 +1310,48 @@ TEST(conic_col_size_small_models) {
       }
     }
   }
-  std::printf("  without either switch, of 8: not right %d, a point outside the tolerance %d\n", wrong_off, missed_off);
+  std::printf("  without either switch, of 8: not right %d, a point outside the tolerance %d (with the check: refused %d)\n",
+              wrong_off, missed_off, refused);
 #if defined(__aarch64__)
   CHECK(wrong_off > 0);  // documents the cases, as above
   CHECK(missed_off > 0);
+#endif
+}
+
+// Why MILP_CONIC_COL_SIZE needs MILP_QP_BOUND=2 (T-0798): two models with planted optima, Q down to 2^-20 and units of 2^-1 to 2^-19
+// (the conic method ends at its reduced accuracy, or fails and leaves the barrier's approximate point). With the column
+// sizes alone both are OPTIMAL with a wrong objective (2.4e-5 and 1e-4 relative). With the bound as well the
+// answer is right or it is not OPTIMAL, and the bound is never above the optimum.
+TEST(conic_col_size_needs_bound) {
+  const struct {
+    const char* file;
+    double best;
+  } cases[] = {{"t0798_planted467.mps", 580.965887}, {"t0798_planted534.mps", -23.54997587}};
+  int wrong_alone = 0;
+  for (const auto& c : cases) {
+    const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + c.file);
+    const double scale = std::max(1.0, std::abs(c.best));
+    for (const bool presolve : {true, false}) {
+      for (const bool proved : {true, false}) {
+        milp_test::ScopedEnv env;
+        env.set("MILP_CONIC_COL_SIZE", "1").set("MILP_QP_BOUND", proved ? "2" : "0").set("MILP_COL_UNIT_QUAD", "0");
+        const SolveResult r = solve(m, quiet(presolve));
+        const bool right = r.has_solution && std::abs(r.objective - c.best) <= 1e-5 * scale;
+        std::printf("  %s%s, MILP_QP_BOUND=%d: %s %.10g (bound %.10g), best %.10g\n", c.file, presolve ? "" : ", no presolve",
+                    proved ? 2 : 0, to_string(r.status), r.has_solution ? r.objective : 0.0, r.bound, c.best);
+        if (proved) {
+          CHECK(r.status == Status::Optimal ? right : r.status == Status::NumericalError);
+          CHECK(r.bound <= c.best + 1e-6 * scale);
+        } else {
+          wrong_alone += r.status == Status::Optimal && !right;
+        }
+      }
+    }
+  }
+#if defined(__aarch64__)
+  CHECK(wrong_alone > 0);  // documents the cases; where the conic method stops depends on the rounding
+#else
+  (void)wrong_alone;
 #endif
 }
 
@@ -1502,11 +1626,12 @@ TEST(col_unit_quad_linear) {
 }
 
 // Random convex models, a third of them with a quadratic constraint, with a random share of their columns in units of 2^-13
-// to 2^-45: with MILP_COL_UNIT_QUAD the answer in tiny units is the one in ordinary units.
+// to 2^-45: with MILP_COL_UNIT_QUAD=1 the answer in tiny units is the one in ordinary units. At 0, MILP_QP_BOUND=2 and
+// MILP_QC_POINT=1 leave fewer than half as many that are not right as those two at 0.
 TEST(col_unit_quad_random) {
   std::mt19937_64 rng(770);
   auto pick = [&](int k) { return static_cast<int>(rng() % static_cast<unsigned long long>(k)); };
-  int models = 0, scaled = 0, bad = 0, lost = 0;
+  int models = 0, scaled = 0, bad = 0, lost = 0, open = 0, wrong = 0, wrong_ball = 0;
   for (int rep = 0; rep < 250; ++rep) {
     ModelBuilder b;
     const int n = 3 + pick(8), rows = 1 + pick(4);
@@ -1547,9 +1672,11 @@ TEST(col_unit_quad_random) {
     const SolveResult ref = solve(m, quiet(true));
     CHECK(ref.status == Status::Optimal);
     if (some.empty() || ref.status != Status::Optimal) continue;
-    auto agrees = [&](const char* quad) {
-      const QuadEnv env(quad);
+    Status last = Status::Optimal;
+    auto agrees = [&](const char* quad, bool before = false) {
+      const QuadEnv env(quad, nullptr, before);
       const SolveResult r = solve(t, quiet(true));
+      last = r.status;
       return r.status == Status::Optimal && std::abs(r.objective - ref.objective) <= 1e-5 * (1.0 + std::abs(ref.objective)) &&
              t.violation(r.x).max() <= 1e-6;
     };
@@ -1560,32 +1687,44 @@ TEST(col_unit_quad_random) {
     scaled += n1.columns > n0.columns;
     ++models;
     bad += !ok;
-    lost += !agrees("0");
+    lost += !agrees("0", true);
+    if (!agrees("0")) {
+      ++open;
+      if (last != Status::NumericalError) ++(ball ? wrong_ball : wrong);
+      if (last != Status::NumericalError) std::printf("  model %d without the switch: %s, not right\n", rep, to_string(last));
+    }
     CHECK(ok);
     if (!ok) std::printf("  model %d differs with MILP_COL_UNIT_QUAD=1\n", rep);
   }
   CHECK(models >= 220 && scaled >= models - 10);
 #if defined(__aarch64__)
-  CHECK(lost >= 50);  // the control
+  CHECK(lost >= 100);      // the control, with the defaults before T-0798
+  CHECK(2 * open < lost);  // and since: 71 for 145
 #endif
-  std::printf("  %d models: %d scaled, %d differ with the switch, %d without\n", models, scaled, bad, lost);
+  CHECK(wrong == 0);  // the 48 that are not NUMERIC have the quadratic constraint: MILP_QP_BOUND does not check those
+  std::printf("  %d models: %d scaled, %d differ with the switch, %d without (%d of them not NUMERIC), %d with the defaults before T-0798\n",
+              models, scaled, bad, open, wrong + wrong_ball, lost);
 }
 
-// The switch off (0 or unset): nothing is scaled, and the two give one answer.
-TEST(col_unit_off) {
+// At 0 nothing is scaled. Unset is 3 (T-0938): the two give one solve, and the right answer.
+TEST(col_unit_off_and_default) {
   const Model m = tiny();
   for (const bool presolve : {false, true}) {
-    SolveResult r[2];
-    for (const int k : {0, 1}) {
-      milp_test::ScopedEnv env("MILP_COL_UNIT", k ? "0" : nullptr);
+    SolveResult r[3];
+    const char* const values[] = {"0", nullptr, "3"};
+    for (const int k : {0, 1, 2}) {
+      milp_test::ScopedEnv env("MILP_COL_UNIT", values[k]);
       const ColumnUnitCounts n0 = column_unit_counts();
       r[k] = solve(m, quiet(presolve));
       const ColumnUnitCounts n1 = column_unit_counts();
-      CHECK(n1.problems == n0.problems && n1.columns == n0.columns && n1.again == n0.again);
+      const int on = k > 0;
+      CHECK(n1.problems - n0.problems == on && n1.columns - n0.columns == on && n1.again == n0.again);
     }
-    CHECK(r[0].status == r[1].status && r[0].stats.nodes == r[1].stats.nodes);
-    CHECK(r[0].stats.lp_iterations == r[1].stats.lp_iterations);
-    CHECK(same(r[0].x, r[1].x));
+    CHECK(r[1].status == Status::Optimal);
+    CHECK_NEAR(r[1].objective, kBest, 1e-6);
+    CHECK(r[1].status == r[2].status && r[1].stats.nodes == r[2].stats.nodes);
+    CHECK(r[1].stats.lp_iterations == r[2].stats.lp_iterations);
+    CHECK(same(r[1].x, r[2].x));
   }
 }
 
@@ -1598,7 +1737,7 @@ TEST(col_unit3_answers) {
   struct {
     const char* file;
     double best;
-    bool fails[4];  // at 0 to 3, with presolve and gap 0
+    bool fails[4];  // at 0 to 3, with presolve and gap 0; 0 to 2 with OldLp
   } const cases[] = {
       {"t0782_limit20", -902.0 / 75.0, {true, true, true, false}},
       {"t0782_rev202_644", 655.0 / 52.0, {true, true, true, false}},
@@ -1611,6 +1750,7 @@ TEST(col_unit3_answers) {
       long long columns[4];
       for (const int mode : {0, 1, 2, 3}) {
         const milp_test::ScopedEnv env("MILP_COL_UNIT", std::to_string(mode).c_str());
+        const OldLp old(mode < 3);
         const ColumnUnitCounts n0 = column_unit_counts();
         const SolveResult r = solve(m, quiet(presolve));
         const ColumnUnitCounts n1 = column_unit_counts();
@@ -1683,7 +1823,7 @@ TEST(col_unit3_rule) {
     CHECK(scaled_columns(one_row, 2) == "01");
     CHECK(scaled_columns(one_row, 3) == (a < 0x1p-10 ? "0" : "01"));
   }
-  const std::pair<const char*, int> values[] = {{"0", 0}, {"1", 1}, {"2", 2}, {"3", 3}, {"4", 3}};
+  const std::pair<const char*, int> values[] = {{"0", 0}, {"1", 1}, {"2", 2}, {"3", 3}, {"4", 3}, {nullptr, 3}};
   for (const auto& [value, mode] : values) {
     const milp_test::ScopedEnv env("MILP_COL_UNIT", value);
     CHECK(column_units_mode() == mode);

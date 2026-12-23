@@ -82,7 +82,7 @@ std::vector<RowFold> rows_to_fold(const MipProblem& p) {
 
 int fixed_side_exact_level() {
   const char* v = std::getenv("MILP_FIXED_SIDE_EXACT");
-  return v ? std::clamp(std::atoi(v), 0, 2) : 0;
+  return v ? std::clamp(std::atoi(v), 0, 2) : 2;  // the default since T-0830
 }
 
 FixedSideCounts fixed_side_counts() {

@@ -127,11 +127,50 @@ bool linearize_exact(const QuadRow& q, const double* x, std::vector<std::pair<In
   return std::isfinite(rhs) && std::all_of(coef.begin(), coef.end(), [](const auto& e) { return std::isfinite(e.second); });
 }
 
+// The tangent of a quadratic row at x (not an epigraph row, not a cone) in its direction, g z <= g x - (f(x) - side), the
+// sums as in linearize_exact; their own error, second order in the unit roundoff, is paid for.
+bool linearize_exact_side(const QuadRow& q, const double* x, std::vector<std::pair<Index, double>>& coef, double& rhs) {
+  coef.clear();
+  const bool upper = is_finite(q.hi);
+  const double sign = upper ? 1.0 : -1.0;
+  Index n = 0;
+  for (size_t k = 0; k < q.qc.size(); ++k) n = std::max({n, q.qi[k] + 1, q.qj[k] + 1});
+  for (const Index j : q.idx) n = std::max(n, j + 1);
+  std::vector<ExactSum> d(static_cast<size_t>(n), ExactSum(0.0));
+  ExactSum side(upper ? q.hi : -q.lo);
+  double size = std::abs(upper ? q.hi : q.lo);
+  for (size_t k = 0; k < q.qc.size(); ++k) {
+    const double xi = x[q.qi[k]], xj = x[q.qj[k]];
+    if (xj != 0.0) d[q.qi[k]].add_product(sign * q.qc[k], xj);
+    if (xi != 0.0) d[q.qj[k]].add_product(sign * q.qc[k], xi);
+    size += std::abs(q.qc[k] * xi * xj);
+  }
+  for (size_t k = 0; k < q.idx.size(); ++k) {
+    d[q.idx[k]].add(sign * q.val[k]);
+    side.add_product(-sign * q.val[k], x[q.idx[k]]);
+    size += std::abs(q.val[k] * x[q.idx[k]]);
+  }
+  for (Index j = 0; j < n; ++j) {
+    const double v = d[j].value();
+    if (v == 0.0) continue;
+    coef.emplace_back(j, v);
+    side.add_product(v, x[j]);
+    size += std::abs(v * x[j]);
+  }
+  if (coef.empty()) return false;
+  add_quad(q, x, -sign, side);
+  const double terms = static_cast<double>(2 * (q.qc.size() + q.idx.size() + coef.size()) + 8);
+  const double unit = terms * std::numeric_limits<double>::epsilon();
+  rhs = std::nextafter(side.value() + unit * unit * size, kInf);
+  return std::isfinite(rhs) && std::all_of(coef.begin(), coef.end(), [](const auto& e) { return std::isfinite(e.second); });
+}
+
 }  // namespace
 
 bool QuadRow::linearize(const double* x, std::vector<double>& grad, std::vector<std::pair<Index, double>>& coef,
                         double& rhs) const {
   if (exact) return linearize_exact(*this, x, coef, rhs);
+  if (exact_side && !cone) return linearize_exact_side(*this, x, coef, rhs);
   double gval = 0.0;  // the convex function's value at x, with the cut grad (z - x) <= -gval
   if (cone) {
     coef.clear();
@@ -210,6 +249,14 @@ bool MipProblem::set_epigraph(std::vector<double>& x) const {
   const QuadRow* q = exact_epigraph();
   if (!q) return false;
   x[static_cast<size_t>(q->epigraph)] = quad_sum(*q, x.data()).value();
+  return true;
+}
+
+bool MipProblem::set_products(std::vector<double>& x) const {
+  if (!exact_products || bilinear.empty()) return false;
+  for (const Bilinear& b : bilinear) {
+    x[static_cast<size_t>(b.w)] = (b.x_int ? std::round(x[b.x]) : x[b.x]) * (b.y_int ? std::round(x[b.y]) : x[b.y]);
+  }
   return true;
 }
 
@@ -361,6 +408,53 @@ double MipProblem::max_violation_exact(const std::vector<double>& x, double ulps
   for (const Bilinear& b : bilinear) viol = std::max(viol, b.violation(x.data()));
   if (std::isnan(viol)) viol = kInf;
   return std::max(viol, iv);
+}
+
+double MipProblem::max_row_miss(const std::vector<double>& x, double k, double tol, std::vector<double>* rows) const {
+  const size_t m = static_cast<size_t>(num_rows());
+  // Each row's activity as Dot2 keeps it (hi + lo), its products added plainly; sum |a x| and the number of its
+  // continuous terms.
+  std::vector<double> hi(m, 0.0), lo(m, 0.0), cabs(m, 0.0), lifted(m, 0.0);
+  std::vector<Index> cnt(m, 0);
+  for (Index j = 0; j < num_cols(); ++j) {
+    const double v = is_int[j] ? std::round(x[static_cast<size_t>(j)]) : x[static_cast<size_t>(j)];
+    for (Index p = A.begin(j); p < A.end(j); ++p) {
+      const size_t i = static_cast<size_t>(A.index[p]);
+      exact::dot2_add(hi[i], lo[i], A.value[p], v);
+      if (is_int[j]) continue;
+      cabs[i] += std::abs(A.value[p] * v);
+      ++cnt[i];
+    }
+  }
+  for (const LiftedRow& lr : lifted_rows) {
+    const size_t i = static_cast<size_t>(lr.row);
+    double e = 0.0;
+    for (const auto& [t, c] : lr.terms) {
+      const double xy = x[bilinear[t].x] * x[bilinear[t].y], w = x[bilinear[t].w];
+      e += c * (xy - w);
+      cabs[i] += std::abs(c) * (std::abs(xy) + std::abs(w));
+      cnt[i] += 2;
+    }
+    lifted[i] = std::isfinite(e) ? lifted[i] + e : std::numeric_limits<double>::quiet_NaN();
+  }
+  if (rows) rows->assign(m, 0.0);
+  double viol = 0.0;
+  for (size_t i = 0; i < m; ++i) {
+    double rh = 0.0, rl = 0.0, below = -kInf, above = -kInf;
+    if (std::isfinite(row_lb[i])) {
+      exact::dot2_finish(row_lb[i], hi[i], lo[i], 0.0, 0.0, rh, rl);
+      below = rh - lifted[i];
+    }
+    if (std::isfinite(row_ub[i])) {
+      exact::dot2_finish(row_ub[i], hi[i], lo[i], 0.0, 0.0, rh, rl);
+      above = lifted[i] - rh;
+    }
+    double v = std::max(below, above) - row_allowance(cabs[i], cnt[i], k, tol);
+    if (std::isnan(below) || std::isnan(above) || std::isnan(v)) v = kInf;
+    if (rows) (*rows)[i] = std::max(0.0, v);
+    viol = std::max(viol, v);
+  }
+  return viol;
 }
 
 bool MipProblem::apply_implications(std::vector<double>& lb, std::vector<double>& ub, std::vector<Index>* changed) const {

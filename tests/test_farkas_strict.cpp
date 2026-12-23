@@ -25,6 +25,7 @@
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
+#include "col_scale.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -128,12 +129,22 @@ TEST(farkas_strict_slack_lp) {
 // meets the second row, and the ray (1.01 - 1 - e z, at z = 1) proves nothing; off: infeasible (printed, not checked),
 // on: optimal. e < 0: infeasible at any z, the same with the switch (z's entry is on its finite side). e = 4e-12,
 // under the smallest pivot: no verdict with the switch, and the LP says why (ray_charged). With MILP_FARKAS_RECHECK
-// (switch 2) the same.
+// (switch 2) the same. All that on the unscaled column (MILP_LP_COL_SCALE=0). At its default (T-0771) z's entry comes to
+// about 1 whatever e is: no ray is charged, and every LP has its right answer, z at 0.01 / e, with the switch off too.
 TEST(farkas_strict_two_rows) {
   for (const double e : {4e-10, -4e-10, 4e-12}) {
     const SparseMatrix A = SparseMatrix::from_triplets(2, 2, {0, 0, 1}, {0, 1, 1}, {1.0, 1.0, e});
     for (const int mode : {0, 1, 2}) {
       const Strict strict(mode > 0, mode > 1);
+      {
+        const milp_test::ColScale scaled(2);
+        DualSimplex lp;
+        lp.load(A, {0.0, 1.0}, {0.0, 1.0}, {10.0, kInf}, {-kInf, 1.01}, {1.0, kInf});
+        CHECK(lp.solve(LpOptions()) == (e > 0.0 ? LpStatus::Optimal : LpStatus::Infeasible));
+        CHECK(!lp.ray_charged());
+        if (e > 0.0) CHECK_NEAR(lp.objective() * e / 0.01, 1.0, 1e-6);
+      }
+      const milp_test::ColScale unscaled(0);
       DualSimplex lp;
       lp.load(A, {0.0, 1.0}, {0.0, 1.0}, {10.0, kInf}, {-kInf, 1.01}, {1.0, kInf});
       const LpStatus st = lp.solve(LpOptions());
@@ -152,15 +163,19 @@ TEST(farkas_strict_two_rows) {
 // A root LP without a verdict: x + y <= 1, x + 4e-12 z >= 1.01, x - y >= -5, x and y integers in [0, 10], z >= 1
 // without an upper bound, min -x - y + 1e-12 z; no presolve. z's entry is under the smallest pivot, so with the switch
 // the root's LP fails on the refused ray. The root is branched on without its LP, not dropped (NUMERIC): the answer is
-// OPTIMAL at x = 1, y = 0, z = 2.5e9.
+// OPTIMAL at x = 1, y = 0, z = 2.5e9. With z's column scaled, in the LP (MILP_LP_COL_SCALE, the default since T-0771) or
+// before (MILP_COL_UNIT, the default since T-0938), the root has its LP, and the answer is the same.
 TEST(farkas_strict_root_branched) {
   const Model m = read_mps_string(
       "NAME root\nROWS\n N OBJ\n L u\n G l\n G k\nCOLUMNS\n"
       " M0 'MARKER' 'INTORG'\n x OBJ -1\n x u 1\n x l 1\n x k 1\n y OBJ -1\n y u 1\n y k -1\n M1 'MARKER' 'INTEND'\n"
       " z OBJ 1e-12\n z l 4e-12\nRHS\n RHS u 1\n RHS l 1.01\n RHS k -5\n"
       "BOUNDS\n UP BND x 10\n UP BND y 10\n LO BND z 1\nENDATA\n");
-  for (const int recheck : {0, 1}) {
+  for (const int k : {0, 1, 2, 3, 4, 5}) {
+    const int recheck = k & 1, scale = k & 2, unit = k & 4;  // unit: with MILP_COL_UNIT as shipped, else 0
     const Strict strict(1, recheck);
+    const milp_test::ColScale col_scale(scale);
+    const milp_test::ScopedEnv env("MILP_COL_UNIT", unit ? nullptr : "0");
     SolverParams p;
     p.presolve = false;
     p.verbosity = 0;
@@ -171,12 +186,12 @@ TEST(farkas_strict_root_branched) {
     const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
     const SolveResult r = solve(m, p);
     const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
-    std::printf("  recheck %d: %s, objective %.12g; LPs unproven %lld, roots without their LP %lld\n", recheck,
-                to_string(r.status), r.objective, c1.strict_unproven - c0.strict_unproven,
-                c1.strict_roots - c0.strict_roots);
+    std::printf("  recheck %d, column scaling %d, units %s: %s, objective %.12g; LPs unproven %lld, roots without their LP "
+                "%lld\n", recheck, scale, unit ? "as shipped" : "off", to_string(r.status), r.objective,
+                c1.strict_unproven - c0.strict_unproven, c1.strict_roots - c0.strict_roots);
     CHECK(r.status == Status::Optimal);
     CHECK_NEAR(r.objective, -0.9975, 1e-6);
-    CHECK(c1.strict_roots == c0.strict_roots + 1);
+    CHECK(c1.strict_roots == c0.strict_roots + (scale || unit ? 0 : 1));
   }
 }
 
@@ -224,7 +239,8 @@ TEST(farkas_recheck_default_on) {
 // closed on the error-free margin, which is above what the model's tolerance is worth on the ray.
 // u = 1 and e > 0: z's charge leaves the ray a proof, so it is evaluated again, and refused whatever the arithmetic:
 // z's entry is certain on an infinite side. z at (d + e) / e is a point, which the pivot on 4e-10 reaches; 4e-12 is
-// under the smallest pivot.
+// under the smallest pivot. All that on z's unscaled column; with MILP_LP_COL_SCALE (the default since T-0771) the pivot
+// is about 1, and the LP ends at that point under every setting of the switches.
 TEST(farkas_recheck_rounding_lp) {
   const Index k = 40;
   struct Case {
@@ -250,10 +266,18 @@ TEST(farkas_recheck_rounding_lp) {
           const Strict strict(mode > 0, mode > 1);
           DualSimplex::set_farkas_tol(tol);
           DualSimplex::set_safe_exact(exact);
-          DualSimplex lp;
-          lp.load(A, cost, lo, up, {-kInf, 1.0 + d + c.e}, {1.0, kInf});
           LpOptions opt;
           opt.farkas_tol_resolve = false;  // as in the root cut loop and the dives
+          if (c.e != 0.0) {
+            const milp_test::ColScale scaled(2);
+            DualSimplex lp;
+            lp.load(A, cost, lo, up, {-kInf, 1.0 + d + c.e}, {1.0, kInf});
+            CHECK(lp.solve(opt) == LpStatus::Optimal);
+            CHECK_NEAR(lp.objective() / (1.0 + (d + c.e) / c.e), 1.0, 1e-6);
+          }
+          const milp_test::ColScale unscaled(0);
+          DualSimplex lp;
+          lp.load(A, cost, lo, up, {-kInf, 1.0 + d + c.e}, {1.0, kInf});
           const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
           const LpStatus st = lp.solve(opt);
           const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();

@@ -1,8 +1,8 @@
-// MILP_LP_COL_SCALE (T-0696, off by default): a continuous column whose entries are tiny in every row is scaled inside
-// DualSimplex; at 2 an integer one too (T-0766). The reference of most tests here is the LP's "twin": a small LP of
-// ordinary integers; the LP itself is the twin with one column in another unit (x_k = 2^e times the twin's: entries and
-// cost times 2^-e, bounds times 2^e), so its status, objective, duals and tableau are the twin's, exactly up to that
-// unit. Most tests run twice: with the tiny column continuous at 1, and with it integer at 2.
+// MILP_LP_COL_SCALE (T-0696; 2 by default since T-0771): a continuous column whose entries are tiny in every row is
+// scaled inside DualSimplex; at 2 an integer one too (T-0766). The reference of most tests here is the LP's "twin": a
+// small LP of ordinary integers; the LP itself is the twin with one column in another unit (x_k = 2^e times the twin's:
+// entries and cost times 2^-e, bounds times 2^e), so its status, objective, duals and tableau are the twin's, exactly up
+// to that unit. Most tests run twice: with the tiny column continuous at 1, and with it integer at 2.
 
 #include <algorithm>
 #include <cmath>
@@ -18,21 +18,14 @@
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
+#include "col_scale.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
 
 namespace {
 
-// The switch on (1, 2) or off (0) for the time of the scope; scopes nest.
-struct ColScale {
-  explicit ColScale(int mode) : outer(current) { DualSimplex::set_col_scale(current = mode); }
-  ColScale(const ColScale&) = delete;
-  ColScale& operator=(const ColScale&) = delete;
-  ~ColScale() { DualSimplex::set_col_scale(current = outer); }
-  static inline int current = -1;
-  const int outer;
-};
+using milp_test::ColScale;
 struct RayVerify {
   explicit RayVerify(int mode) { DualSimplex::set_ray_verify(mode); }
   RayVerify(const RayVerify&) = delete;
@@ -74,7 +67,9 @@ struct Lp {
 // Small integers; free, half-bounded and boxed columns, one- and two-sided rows; every row holds at least two columns, so
 // that a column brought to 2^-30 and below is tiny in each of its rows. k: a column with an entry.
 // The random numbers are drawn one statement after another, here and in the tests: two draws in one expression or in the
-// arguments of one call come in the compiler's order, and gcc then had other LPs than clang (T-0790).
+// arguments of one call come in the compiler's order, and gcc then had other LPs than clang (T-0790), MSVC others again
+// (T-0902: the test below failed on Windows on its 394th LP, col_scale_windows_lp_394_band_ray). The two sides of an
+// assignment are drawn in two statements too, the value first: C++17 orders them so, and the order is then written out.
 struct Range {
   Index lo, count;  // lo, ..., lo + count - 1
 };
@@ -96,7 +91,8 @@ Lp twin_lp(std::mt19937& rng, Range rows, Range cols, Index* k) {
     lp.cu.push_back(kind >= 2 ? static_cast<double>(1 + rng() % 5) : kInf);
   }
   *k = rng() % n;
-  lp.a[rng() % m][*k] = entry();
+  const double v = entry();
+  lp.a[rng() % m][*k] = v;
   for (Index i = 0; i < m; ++i) {
     const Index j = (*k + 1 + rng() % (n - 1)) % n;  // not k
     if (lp.a[i][j] == 0.0) lp.a[i][j] = entry();
@@ -234,37 +230,6 @@ Model model_of(const Lp& lp, const std::vector<char>& is_int = {}) {
   return b.build();
 }
 
-// T-0902: on MSVC alone (the public CI's windows-msvc; Linux and macOS passed) iteration 394 of
-// col_scale_two_tiny_columns_chosen_again ended OPTIMAL -85 at "a row of a alone" where its twin is UNBOUNDED: MSVC drew
-// other LPs then (the draws were not yet one statement each, see twin_lp), and that LP is answered so on every platform.
-// Now every compiler draws clang's LPs; as a fallback for this release that test does not fail on MSVC on a step that
-// differs from its twin, and prints the model instead.
-#if defined(_MSC_VER)
-constexpr bool kMsvc = true;
-#else
-constexpr bool kMsvc = false;
-#endif
-
-// The LP in full, in hex floats (exact; "inf" for no bound): enough to rebuild it on another machine (T-0902).
-void print_lp(const char* what, const Lp& lp) {
-  std::printf("  T-0902 %s: %d rows, %d columns\n", what, static_cast<int>(lp.m()), static_cast<int>(lp.n()));
-  const auto values = [](const char* name, const std::vector<double>& v) {
-    std::printf("  T-0902   %s", name);
-    for (const double x : v) std::printf(" %a", x);
-    std::printf("\n");
-  };
-  values("c", lp.c);
-  values("cl", lp.cl);
-  values("cu", lp.cu);
-  values("rl", lp.rl);
-  values("ru", lp.ru);
-  for (Index i = 0; i < lp.m(); ++i) {
-    std::printf("  T-0902   row %d:", static_cast<int>(i));
-    for (Index j = 0; j < lp.n(); ++j) std::printf(" %a", lp.a[i][j]);
-    std::printf("\n");
-  }
-}
-
 SolverParams quiet(bool presolve) {
   SolverParams p;
   p.verbosity = 0;
@@ -280,15 +245,17 @@ DualSimplex::CheckCounts since(const DualSimplex::CheckCounts& c0) {
   DualSimplex::CheckCounts c = DualSimplex::check_counts();
   c.col_scale_lps -= c0.col_scale_lps, c.col_scale_cols -= c0.col_scale_cols;
   c.col_scale_int_cols -= c0.col_scale_int_cols;
+  c.col_scale_off -= c0.col_scale_off, c.col_scale_back -= c0.col_scale_back;
+  c.col_scale_again -= c0.col_scale_again, c.col_scale_moved -= c0.col_scale_moved;
   c.col_scale_solves -= c0.col_scale_solves, c.ray_verify_retries -= c0.ray_verify_retries;
   return c;
 }
 
 }  // namespace
 
-TEST(col_scale_off_by_default) {
-  const char* e = std::getenv("MILP_LP_COL_SCALE");
-  CHECK(DualSimplex::col_scale_enabled() == (e != nullptr && std::atof(e) != 0.0));
+// The default since T-0771 (integer columns too), where the environment does not say otherwise.
+TEST(col_scale_two_by_default) {
+  if (std::getenv("MILP_LP_COL_SCALE") == nullptr) CHECK(DualSimplex::col_scale_mode() == 2);
   for (const int mode : {1, 2}) {
     const ColScale on(mode);
     CHECK(DualSimplex::col_scale_enabled() && DualSimplex::col_scale_mode() == mode);
@@ -560,11 +527,16 @@ TEST(col_scale_changes_after_the_first_solve) {
 // Two tiny columns, a and b. A row that holds a alone takes both scales off and the next solve scales b only; when the row
 // is gone a is scaled again, beside b's scale, which is still in force and has to stay. Until the review of 3c19414c it was
 // overwritten by 1 while b's entries, cost and bounds kept it: b read 2^-30 of its value, and the last step of the first LP
-// below was answered -5, OPTIMAL, for -3. Every second LP at 2 with a integer, b continuous. On MSVC a step that differs
-// from its twin is printed with its model, not failed (T-0902, above).
+// below was answered -5, OPTIMAL, for -3. Every second LP at 2 with a integer, b continuous.
+//
+// With one scale off that column is tiny again, and a claim may rest on it: one of the LPs here (it = 229) is unbounded,
+// but its ray moves a bounded column by 6e-10. MILP_LP_RAY_VERIFY refuses it and solves again without any scale; that solve
+// may end NUMERIC, as it has lost the column, and the next one has the scales back. Until T-0790 they stayed off, and the
+// same LP, still unbounded, ended OPTIMAL at -44.53 after the change of b's bounds.
 TEST(col_scale_two_tiny_columns_chosen_again) {
+  const RayVerify verify(1);
   std::mt19937 rng(697);
-  int optimal = 0, chosen = 0, msvc_differ = 0;
+  int optimal = 0, chosen = 0, refused = 0, after = 0;
   for (int it = 0; it < milp_test::sanitized_count(400, 4); ++it) {
     Lp t;
     Index a = 2, b = 3;
@@ -578,7 +550,8 @@ TEST(col_scale_two_tiny_columns_chosen_again) {
     } else {
       t = twin_lp(rng, {2, 5}, {4, 5}, &a);
       b = (a + 1 + rng() % (t.n() - 1)) % t.n();
-      t.a[rng() % t.m()][b] = 1.0 + rng() % 4;
+      const double v = 1.0 + rng() % 4;
+      t.a[rng() % t.m()][b] = v;
       for (Index i = 0; i < t.m(); ++i) {  // an ordinary column in every row: a and b are tiny in all of them
         Index o = rng() % t.n();
         while (o == a || o == b) o = (o + 1) % t.n();
@@ -588,12 +561,7 @@ TEST(col_scale_two_tiny_columns_chosen_again) {
     }
     std::vector<double> u(t.n(), 1.0);
     u[a] = std::ldexp(1.0, ea), u[b] = std::ldexp(1.0, eb);
-    const Lp loaded = t;  // the twin before the steps (T-0902's print)
     const ColScale on(mode);
-    // With one scale off the other column is tiny again, and a claim may rest on that: LP 228 is unbounded, but its
-    // ray moves b, which is bounded, by 6e-10. MILP_LP_RAY_VERIFY refuses it and takes the scales off for good (the
-    // test below), and later solves of this LP then end wrong (T-0790). This test is about which scales are chosen.
-    const RayVerify verify(0);
     DualSimplex s;
     in_unit(in_unit(t, a, ea), b, eb).load(s);
     s.set_integer_columns(ints_at(mode, t.n(), {a}));
@@ -603,25 +571,18 @@ TEST(col_scale_two_tiny_columns_chosen_again) {
         const ColScale off(0);
         t.load(ref);
       }
+      const bool off = s.rows_unscaled();
       const LpStatus want = ref.solve(LpOptions{}), st = s.solve(LpOptions{});
+      after += off;
+      refused += s.rows_unscaled();
+      if (s.rows_unscaled() && st == LpStatus::NumericalError) return;
       bool ok = st == want;
       if (want == LpStatus::Optimal) {
         ++optimal;
         ok = ok && std::abs(s.objective() - ref.objective()) <= 1e-6 * (1.0 + std::abs(ref.objective())) &&
              reads_as_twin(s, t, in_unit(in_unit(t, a, ea), b, eb), u);
       }
-      if constexpr (kMsvc) {
-        if (!ok) {
-          ++msvc_differ;
-          std::printf("  T-0902 (MSVC: printed, not failed): it %d, %s: %s %.17g, twin %s %.17g\n", it, step,
-                      to_string(st), s.objective(), to_string(want), ref.objective());
-          std::printf("  T-0902 switch %d (at 2 column a is integer), a = %d in the unit 2^%d, b = %d in the unit 2^%d; "
-                      "the LP solved is the twin with those units, after the steps of this test up to this one\n",
-                      mode, static_cast<int>(a), ea, static_cast<int>(b), eb);
-          print_lp("the twin as loaded", loaded);
-          print_lp("the twin at this step", t);
-        }
-      } else if (!CHECK(ok)) {
+      if (!CHECK(ok)) {
         std::printf("  it %d, %s: %s %.17g, twin %s %.17g\n", it, step, to_string(st), s.objective(), to_string(want),
                     ref.objective());
       }
@@ -639,17 +600,21 @@ TEST(col_scale_two_tiny_columns_chosen_again) {
       t.cl[j] = lo, t.cu[j] = hi;
       s.set_col_bounds(j, lo * u[j], hi * u[j]);
     };
+    // Which scales are in force after a solve: none where its own claim was refused.
+    const auto scales = [&](double wa, double wb) {
+      return s.rows_unscaled() ? s.col_scale(a) == 1.0 && s.col_scale(b) == 1.0 : s.col_scale(a) == wa && s.col_scale(b) == wb;
+    };
     same("loaded");
     const double sa = s.col_scale(a), sb = s.col_scale(b);
     if (!CHECK(sa > 1.0 && sb > 1.0)) continue;
     if (it < 2) CHECK(std::abs(s.objective() + 5.0) <= 1e-6);
     add(a, 1.0);
     same("a row of a alone");
-    CHECK(s.col_scale(a) == 1.0 && s.col_scale(b) == sb);
+    CHECK(scales(1.0, sb));
     if (it < 2) CHECK(std::abs(s.objective() + 4.0) <= 1e-6);
     remove(t.m() - 1);
     same("that row removed");
-    CHECK(s.col_scale(a) == sa && s.col_scale(b) == sb);
+    CHECK(scales(sa, sb));
     chosen += s.col_scale(a) == sa && s.col_scale(b) == sb;
     if (it < 2) CHECK(std::abs(s.objective() + 5.0) <= 1e-6);
     bounds(b, 0.0, 1.0);
@@ -658,7 +623,7 @@ TEST(col_scale_two_tiny_columns_chosen_again) {
     // The other way round, with a's scale in force; then a row that is in nobody's way: the scales stay as they are.
     add(b, 0.5);
     same("a row of b alone");
-    CHECK(s.col_scale(a) == sa && s.col_scale(b) == 1.0);
+    CHECK(scales(sa, 1.0));
     bounds(a, -1.0, 2.0);
     same("a's bounds");
     Index o = 0;
@@ -667,19 +632,213 @@ TEST(col_scale_two_tiny_columns_chosen_again) {
     same("a row of an ordinary column");
     remove(t.m() - 2);
     same("b's row removed");
-    CHECK(s.col_scale(a) == sa && s.col_scale(b) == sb);
+    CHECK(scales(sa, sb));
     const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+    const bool off = s.rows_unscaled();
     remove(t.m() - 1);
     same("the ordinary column's row removed");
-    CHECK(s.col_scale(a) == sa && s.col_scale(b) == sb && since(c0).col_scale_cols == 0);
+    CHECK(scales(sa, sb) && (off || since(c0).col_scale_cols == 0));
   }
   CHECK(optimal > 8 && chosen > 0);
-  std::printf("  %d optimal, %d LPs with both scales back\n", optimal, chosen);
-  if (msvc_differ > 0) std::printf("  T-0902: %d steps differ from their twins (MSVC, not failed)\n", msvc_differ);
+  if (milp_test::sanitized_count(400, 4) == 400) CHECK(after > 0);  // it = 229
+  std::printf("  %d optimal, %d LPs with both scales back, %d solves with a refused ray, %d after one\n", optimal, chosen,
+              refused, after);
+}
+
+// T-0902: the LP that failed the test above on Windows in v0.17.9's dev CI ("it 394, a row of a alone: optimal
+// -84.999999999999986, twin unbounded -66"). That version of the test drew the two numbers of an entry in one expression
+// and two arguments of one call in the compiler's order, so MSVC drew other LPs than clang and gcc (main draws each number
+// in a statement of its own since T-0790: the same LPs everywhere, and this one is not among them). Its 394th: a = x1 in
+// the unit 2^26, b = x0 in 2^29, the switch at 1. Unbounded in rationals before and after the row x1 <= 1 (the ray below,
+// cost -5), but in the LP's own units no ray gains more than 173 / 2^33 = 2.0e-8 per unit of its largest entry, under the
+// dual tolerance 1e-7: the class band-ray (T-0841), where OPTIMAL is told apart from UNBOUNDED, not wrong. Loaded, every
+// mode answers UNBOUNDED, and so does a fresh load of the LP with the row (the CLI too). After the row of a alone (a keeps
+// scale 1: the case the switch does not cover, simplex.hpp) the next solve ends OPTIMAL at -85 at once, with the switch
+// off as well: the default's answer, not the switch's. Today's answer is pinned; when a cure of band-ray (T-0901) answers
+// it UNBOUNDED, this check changes with it.
+TEST(col_scale_windows_lp_394_band_ray) {
+  const RayVerify verify(1);
+  enum { kB = 0, kA = 1 };
+  Lp t;
+  t.c = {-1.0, -1.0, 0.0, -2.0, -1.0, 3.0, -1.0};
+  t.cl = {-kInf, -kInf, 0.0, -kInf, 0.0, -2.0, 0.0}, t.cu = {kInf, kInf, 2.0, kInf, 5.0, 5.0, kInf};
+  t.a = {{-1.0, 4.0, 0.0, 0.0, 0.0, -3.0, 5.0},
+         {1.0, 0.0, 2.0, -5.0, 4.0, 0.0, 1.0},
+         {0.0, 0.0, 4.0, 0.0, 3.0, 0.0, 1.0},
+         {0.0, 5.0, 3.0, 1.0, -5.0, -4.0, 3.0}};
+  t.rl = {-4.0, 0.0, -6.0, -kInf}, t.ru = {kInf, kInf, kInf, 8.0};
+  const std::vector<double> ray{61.0 / 21.0, -1.0, 0.0, 6.0 / 7.0, 0.0, 0.0, 29.0 / 21.0};
+  Lp with_row = t;
+  with_row.a.push_back({0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0}), with_row.rl.push_back(-kInf), with_row.ru.push_back(1.0);
+  CHECK(is_ray(t, ray) && is_ray(with_row, ray));
+  const double ua = std::ldexp(1.0, 26), ub = std::ldexp(1.0, 29);
+  for (const int mode : {0, 1, 2}) {
+    const ColScale on(mode);
+    const double wa = mode == 0 ? 1.0 : 8192.0, wb = mode == 0 ? 1.0 : 262144.0;
+    DualSimplex s;
+    in_unit(in_unit(t, kA, 26), kB, 29).load(s);
+    s.set_integer_columns(ints_at(mode, t.n(), {kA}));
+    CHECK(s.solve(LpOptions{}) == LpStatus::Unbounded);
+    CHECK(s.col_scale(kA) == wa && s.col_scale(kB) == wb);
+    s.add_rows(1, {0, 1}, {kA}, {1.0 / ua}, {-kInf}, {1.0});  // x1 <= 1
+    const LpStatus st = s.solve(LpOptions{});
+    CHECK(s.col_scale(kA) == 1.0 && s.col_scale(kB) == wb);
+    std::vector<double> x = s.col_values();
+    x[kA] /= ua, x[kB] /= ub;
+    if (!CHECK(st == LpStatus::Optimal && std::abs(s.objective() + 85.0) <= 1e-6 && feasible(with_row, x, 1e-6)))
+      std::printf("  mode %d, a row of a alone: %s %.17g (pinned: optimal -85)\n", mode, to_string(st), s.objective());
+    DualSimplex fresh;
+    in_unit(in_unit(with_row, kA, 26), kB, 29).load(fresh);
+    fresh.set_integer_columns(ints_at(mode, t.n(), {kA}));
+    CHECK(fresh.solve(LpOptions{}) == LpStatus::Unbounded);
+  }
+}
+
+// T-0790: a column that is tiny in every row only since rows came or went is chosen at the next solve, as a fresh load() of
+// the same rows would. Until then it kept scale 1 until the next load(), and its entries were lost.
+// max y over y - t x <= 0, y + z <= 4, x, y, z >= 0, t = 2^-e: 4; without the second row unbounded.
+TEST(col_scale_column_tiny_only_after_a_change_of_rows) {
+  enum { kX, kY, kZ, kW };
+  for (const int e : {30, 40, 50, 60}) {
+    for (const int mode : {1, 2}) {
+      const ColScale on(mode);
+      const double t = std::ldexp(1.0, -e), unit = std::ldexp(1.0, e);
+      const std::vector<double> cost{0.0, -1.0, 0.0, 0.0}, lo(4, 0.0), up(4, kInf);
+      const auto loaded = [&](DualSimplex& s, Index rows, const std::vector<Index>& J, const std::vector<Index>& I,
+                              const std::vector<double>& V, const std::vector<double>& ru) {
+        s.load(SparseMatrix::from_triplets(4, rows, J, I, V), cost, lo, up, std::vector<double>(rows, -kInf), ru);
+        s.set_integer_columns(ints_at(mode, 4, {kX}));
+      };
+      const auto ends = [&](DualSimplex& s, LpStatus want) {
+        CHECK(s.solve(LpOptions{}) == want);
+        CHECK(s.col_scale(kX) == unit && s.col_scale(kY) == 1.0 && s.col_scale(kZ) == 1.0);
+        if (want == LpStatus::Optimal) CHECK(std::abs(s.objective() + 4.0) <= 1e-6);
+      };
+      const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+      // x is empty at load(), and its row comes later.
+      DualSimplex s;
+      loaded(s, 1, {kY, kZ}, {0, 0}, {1.0, 1.0}, {4.0});
+      CHECK(s.solve(LpOptions{}) == LpStatus::Optimal && s.col_scale(kX) == 1.0);
+      s.add_rows(1, {0, 2}, {kX, kY}, {-t, 1.0}, {-kInf}, {0.0});
+      ends(s, LpStatus::Optimal);
+      s.remove_rows({0});
+      ends(s, LpStatus::Unbounded);
+      // x - w <= 0 holds x as an ordinary column; without it x is tiny in its other row.
+      DualSimplex r;
+      loaded(r, 3, {kX, kW, kX, kY, kY, kZ}, {0, 0, 1, 1, 2, 2}, {1.0, -1.0, -t, 1.0, 1.0, 1.0}, {0.0, 0.0, 4.0});
+      r.solve(LpOptions{});
+      CHECK(r.col_scale(kX) == 1.0);
+      r.remove_rows({0});
+      ends(r, LpStatus::Optimal);
+      r.remove_rows({1});
+      ends(r, LpStatus::Unbounded);
+      CHECK(since(c0).col_scale_cols == 2 && since(c0).col_scale_moved == 2 && since(c0).col_scale_again == 4);
+    }
+  }
+  // No row with a tiny entry: rows come and go and nothing is looked at again.
+  const ColScale on(2);
+  DualSimplex s;
+  s.load(SparseMatrix::from_triplets(2, 1, {0, 1}, {0, 0}, {1.0, 1.0}), {-1.0, 0.0}, {0.0, 0.0}, {kInf, kInf}, {-kInf}, {4.0});
+  CHECK(s.solve(LpOptions{}) == LpStatus::Optimal);
+  const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+  s.add_rows(1, {0, 2}, {0, 1}, {1.0, 3.0}, {-kInf}, {3.0});
+  CHECK(s.solve(LpOptions{}) == LpStatus::Optimal && std::abs(s.objective() + 3.0) <= 1e-9);
+  s.remove_rows({1});
+  CHECK(s.solve(LpOptions{}) == LpStatus::Optimal && std::abs(s.objective() + 4.0) <= 1e-9);
+  CHECK(since(c0).col_scale_again == 0);
+}
+
+// One object through rows that come and go, bounds and sides, with one or two tiny columns that may be empty or ordinary
+// in a row for a while: at every solve it has the scales of a fresh object of the same LP (T-0790), and where no tiny
+// column is empty or alone in a row (it has scale 1 then) it ends as the twin.
+TEST(col_scale_is_a_fresh_objects_after_every_change) {
+  std::mt19937 rng(790);
+  int optimal = 0, unbounded = 0;
+  const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+  for (int it = 0; it < milp_test::sanitized_count(1500, 10); ++it) {
+    Index a = 0;
+    Lp t = twin_lp(rng, {2, 5}, {4, 5}, &a);
+    const Index b = (a + 1 + rng() % (t.n() - 1)) % t.n();
+    const auto ordinary = [&] {
+      Index o = rng() % t.n();
+      while (o == a || o == b) o = (o + 1) % t.n();
+      return o;
+    };
+    if (it % 3 == 0)
+      for (auto& row : t.a) row[a] = 0.0;  // empty at load()
+    for (auto& row : t.a)
+      if (const Index o = ordinary(); row[o] == 0.0) row[o] = 1.0 + rng() % 4;
+    std::vector<double> u(t.n(), 1.0);
+    const int ea = 24 + rng() % 30, eb = rng() % 2 ? 24 + rng() % 30 : 0;
+    u[a] = std::ldexp(1.0, ea), u[b] = std::ldexp(1.0, eb);
+    const int mode = 1 + it % 2;
+    const ColScale on(mode);
+    const auto load = [&](DualSimplex& s) {
+      in_unit(in_unit(t, a, ea), b, eb).load(s);
+      s.set_integer_columns(ints_at(mode, t.n(), {a}));
+    };
+    DualSimplex s;
+    load(s);
+    for (int step = 0; step < 10; ++step) {
+      DualSimplex ref, fresh;
+      load(fresh);
+      {
+        const ColScale off(0);
+        t.load(ref);
+      }
+      const LpStatus st = s.solve(LpOptions{}), want = ref.solve(LpOptions{});
+      fresh.solve(LpOptions{});
+      bool ok = true, judged = true;
+      if (!s.rows_unscaled() && !fresh.rows_unscaled()) {
+        for (Index j = 0; j < t.n(); ++j) ok = ok && s.col_scale(j) == fresh.col_scale(j);
+        for (Index i = 0; i < t.m(); ++i) ok = ok && s.row_scale(i) == fresh.row_scale(i);
+      }
+      for (const Index j : {a, b}) judged = judged && (u[j] == 1.0 || s.col_scale(j) > 1.0);
+      if (judged) {
+        ok = ok && st == want;
+        if (want == LpStatus::Optimal) ok = ok && std::abs(s.objective() - ref.objective()) <= 1e-6 * (1.0 + std::abs(ref.objective()));
+        optimal += want == LpStatus::Optimal, unbounded += want == LpStatus::Unbounded;
+      }
+      if (!CHECK(ok)) {
+        std::printf("  it %d, step %d: %s %.17g, twin %s %.17g, scales %g %g, fresh %g %g\n", it, step, to_string(st),
+                    s.objective(), to_string(want), ref.objective(), s.col_scale(a), s.col_scale(b), fresh.col_scale(a),
+                    fresh.col_scale(b));
+      }
+      const int kind = rng() % 5;
+      if (kind == 0) {
+        const Index j = rng() % 2 ? a : b;
+        t.cl[j] = rng() % 3 ? -static_cast<double>(rng() % 4) : -kInf, t.cu[j] = rng() % 3 ? static_cast<double>(rng() % 5) : kInf;
+        s.set_col_bounds(j, t.cl[j] * u[j], t.cu[j] * u[j]);
+      } else if (kind <= 2) {  // a row with an ordinary column and maybe a, or with a tiny column alone
+        std::vector<double> row(t.n(), 0.0), v;
+        if (rng() % 4) {
+          const double w = 1.0 + rng() % 3;
+          row[ordinary()] = w;
+          row[a] = static_cast<double>(rng() % 3) - 1.0;
+        } else {
+          row[rng() % 2 ? a : b] = 1.0;
+        }
+        std::vector<Index> idx;
+        for (Index j = 0; j < t.n(); ++j)
+          if (row[j] != 0.0) idx.push_back(j), v.push_back(row[j] / u[j]);
+        const double side = static_cast<double>(rng() % 12);
+        t.a.push_back(row), t.rl.push_back(-kInf), t.ru.push_back(side);
+        s.add_rows(1, {0, static_cast<Index>(idx.size())}, idx, v, {-kInf}, {side});
+      } else if (t.m() > 1) {
+        const Index i = rng() % t.m();
+        t.a.erase(t.a.begin() + i), t.rl.erase(t.rl.begin() + i), t.ru.erase(t.ru.begin() + i);
+        s.remove_rows({i});
+      }
+    }
+  }
+  const DualSimplex::CheckCounts c = since(c0);
+  std::printf("  %d optimal, %d unbounded; chosen again in %lld solves, changed in %lld, after a refused ray %lld\n", optimal,
+              unbounded, c.col_scale_again, c.col_scale_moved, c.col_scale_back);
+  CHECK(optimal > 5 && c.col_scale_moved > 5 && c.col_scale_again > c.col_scale_moved);
 }
 
 // With MILP_LP_RAY_VERIFY too: the third refused claim solves again with the columns' scales off, as the rows', and the LP
-// ends as its twin. Every second LP at 2, its tiny column integer.
+// ends as its twin; the solve after it has both scales again (T-0790). Every second LP at 2, its tiny column integer.
 TEST(col_scale_goes_with_the_rows_at_a_refused_ray) {
   const char* cold = std::getenv("MILP_LP_PRIMAL_COLD");
   if (!DualSimplex::unbounded_check_enabled() || (cold && std::atof(cold) != 0.0)) return;
@@ -718,8 +877,38 @@ TEST(col_scale_goes_with_the_rows_at_a_refused_ray) {
     // The costs differ by 1e-7 to 1e-5 only, so a basis inside the dual tolerance may be another one than the twin's.
     if (!CHECK(st == LpStatus::Optimal && std::abs(s.objective() - ref.objective()) <= 1e-5 * (1.0 + ref.objective())))
       std::printf("  it %d: %s %.17g, twin %.17g\n", it, to_string(st), s.objective(), ref.objective());
-    s.set_col_bounds(k, 0.0, 0x1p20);
-    CHECK(s.solve(LpOptions{}) == LpStatus::Optimal && s.col_scale(k) == 1.0);
+    CHECK(since(c0).col_scale_off == 1 && since(c0).col_scale_back == 0);
+    // The next solve puts all scales back (T-0790), the rows' as load() chose them, whatever came in between: a basis
+    // saved under the old scales, one saved without them, rows added and removed, new sides.
+    DualSimplex fresh;
+    in_unit(t, k, 30).load(fresh);
+    fresh.set_integer_columns(ints_at(mode, n, {k}));
+    REQUIRE(fresh.solve(LpOptions{}) == LpStatus::Optimal && fresh.col_scale(k) > 1.0);
+    DualSimplex::State unscaled;
+    s.save_state(unscaled);
+    if (it % 3 == 0) {
+      s.add_rows(1, {0, 1}, {(k + 1) % n}, {3.0}, {-kInf}, {1e6});
+      CHECK(s.row_scale(m) == 1.0);
+      if (it % 2) s.remove_rows({m});
+    }
+    s.set_row_bounds(0, t.rl[0] + 1.0, kInf);
+    s.set_row_bounds(0, t.rl[0], kInf);
+    s.set_col_bounds(k, 0.0, 0x1p50);  // 2^20 in the twin's unit: far from binding
+    const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+    CHECK(s.solve(LpOptions{}) == LpStatus::Optimal && !s.rows_unscaled() && s.col_scale(k) == fresh.col_scale(k));
+    CHECK(since(c1).col_scale_back == 1 && since(c1).col_scale_cols == 1 && since(c1).col_scale_off == 0);
+    for (Index i = 0; i < m; ++i) CHECK(s.row_scale(i) == fresh.row_scale(i));
+    CHECK(std::abs(s.objective() - ref.objective()) <= 1e-5 * (1.0 + ref.objective()));
+    if (s.num_rows() == m) {
+      DualSimplex::State scaled;
+      s.save_state(scaled);
+      s.restore_state(unscaled);  // of the unscaled LP: its basis only
+      CHECK(s.solve(LpOptions{}) == LpStatus::Optimal && s.col_scale(k) == fresh.col_scale(k));
+      CHECK(std::abs(s.objective() - ref.objective()) <= 1e-5 * (1.0 + ref.objective()));
+      s.restore_state(scaled);
+      CHECK(s.solve(LpOptions{}) == LpStatus::Optimal && since(c1).col_scale_back == 1);
+      CHECK(std::abs(s.objective() - ref.objective()) <= 1e-5 * (1.0 + ref.objective()));
+    }
   }
   CHECK(retried > retried_int && retried_int > 0);
   std::printf("  %d solved again unscaled, %d with an integer column\n", retried, retried_int);
@@ -728,7 +917,8 @@ TEST(col_scale_goes_with_the_rows_at_a_refused_ray) {
 // Small MIPs with one tiny continuous column through the whole solver: the twin's optimum. With presolve only to e = 34:
 // beyond, about 1 of 100 is still wrong, with the switch or without, by two other causes. Presolve calls the column an
 // implied integer and a Gomory or MIR cut loses its coefficient (a - floor(a) is 1 for a = -2^-54), or presolve leaves the
-// column alone in a row, where it is not tiny, with a cost under the dual tolerance.
+// column alone in a row, where it is not tiny, with a cost under the dual tolerance. With MILP_COL_UNIT=0, else the search
+// gets the column in the twin's unit and the LP has nothing to scale; and as shipped (on since T-0938).
 TEST(col_scale_random_mips_end_as_their_twins) {
   std::mt19937 rng(5);
   int optimal = 0;
@@ -749,15 +939,18 @@ TEST(col_scale_random_mips_end_as_their_twins) {
     }
     const ColScale on(1);
     const Model m = model_of(in_unit(t, k, e), is_int);
-    for (const bool presolve : {false, true}) {
-      if (presolve && e > 34) continue;
-      const SolveResult r = solve(m, quiet(presolve));
-      const double tol = 1e-6 * (1.0 + std::abs(want.objective));
-      const bool ok = r.status == want.status &&
-                      (want.status != Status::Optimal || std::abs(r.objective - want.objective) <= tol);
-      if (!CHECK(ok)) {
-        std::printf("  it %d, e %d, presolve %d: %s %.17g, twin %s %.17g\n", it, e, presolve, to_string(r.status),
-                    r.objective, to_string(want.status), want.objective);
+    for (const bool shipped : {false, true}) {
+      const milp_test::ScopedEnv unit("MILP_COL_UNIT", shipped ? nullptr : "0");
+      for (const bool presolve : {false, true}) {
+        if (presolve && e > 34) continue;
+        const SolveResult r = solve(m, quiet(presolve));
+        const double tol = 1e-6 * (1.0 + std::abs(want.objective));
+        const bool ok = r.status == want.status &&
+                        (want.status != Status::Optimal || std::abs(r.objective - want.objective) <= tol);
+        if (!CHECK(ok)) {
+          std::printf("  it %d, e %d, presolve %d, shipped %d: %s %.17g, twin %s %.17g\n", it, e, presolve, shipped,
+                      to_string(r.status), r.objective, to_string(want.status), want.objective);
+        }
       }
     }
     optimal += want.status == Status::Optimal;
@@ -966,9 +1159,57 @@ TEST(col_scale_keeps_what_the_dual_floor_cures) {
   }
 }
 
+// T-0771: a scaled column's cost is its scale times the model's: 2.5 * 2^33. The rounding of the duals then leaves a basic
+// column a reduced cost above the absolute dual tolerance, and with an infinite bound on it the safe bound was -inf at an
+// optimum that the unscaled LP's duals prove (the first LP of the next test without a fused multiply-add, so on x86; here
+// full 53-bit data, so that every build rounds). The tiny column is free with a cost of about 1, the others are boxed.
+TEST(col_scale_safe_bound_holds_at_a_basic_column) {
+  std::mt19937 rng(771);
+  const auto blur = [&rng](double& v) { v *= 1.0 + std::ldexp(static_cast<double>(rng()), -34); };
+  int proven = 0;
+  for (int it = 0; it < milp_test::sanitized_count(1500, 5); ++it) {
+    Index k = 0;
+    Lp t = twin_lp(rng, {2, 5}, {2, 6}, &k);
+    for (double& v : t.c) blur(v);
+    for (auto& row : t.a)
+      for (double& v : row) blur(v);
+    for (Index j = 0; j < t.n(); ++j) t.cl[j] = std::max(t.cl[j], -50.0), t.cu[j] = std::min(t.cu[j], 50.0);
+    t.cl[k] = -kInf, t.cu[k] = kInf;
+    const int e = 30 + static_cast<int>(rng() % 11);
+    t.c[k] = std::ldexp(1.0, e);
+    blur(t.c[k]);
+    const Lp lp = in_unit(t, k, e);
+    DualSimplex ref;
+    bool below = false;
+    {
+      const ColScale off(0);
+      lp.load(ref);
+      if (ref.solve(LpOptions{}) != LpStatus::Optimal) continue;
+      ref.safe_objective(1e-7, &below);
+      if (below) continue;
+    }
+    for (const int mode : {1, 2}) {
+      const ColScale on(mode);
+      DualSimplex s;
+      lp.load(s);
+      s.set_integer_columns(ints_at(mode, t.n(), {k}));
+      if (!CHECK(s.solve(LpOptions{}) == LpStatus::Optimal && s.col_scale(k) > 1.0)) continue;
+      const double v = s.safe_objective(1e-7, &below);
+      // The duals are of size 2^e, so the bound carries their rounding on the boxes of 50 as well.
+      const double tol = 1e-6 * (1.0 + std::abs(ref.objective())) + 4.0 * std::ldexp(50.0, e - 52);
+      if (!CHECK(std::abs(v - ref.objective()) <= tol))
+        std::printf("  it %d, mode %d, e %d: safe bound %.17g, unscaled %.17g\n", it, mode, e, v, ref.objective());
+    }
+    ++proven;
+  }
+  CHECK(proven > 100);
+  std::printf("  %d optima proven\n", proven);
+}
+
 // #2358 and #3542 of the same family, right without the switch. A scaled column's value is tiny (x3 = -896 is 2^-46 times
 // that), and the part of a pivot that an entry below the ftran's drop tolerance makes was missing from the basic values:
-// the point missed the model's row by 3e-5 and passed the residual test, which is relative (primal_residuals_small).
+// the point missed the model's row by 3e-5 and passed the residual test, which is relative (primal_residuals_small). The
+// solves with MILP_COL_UNIT=0, which leaves the scaling to the LP; the last ones as shipped (on since T-0938).
 TEST(col_scale_values_meet_the_models_rows) {
   const double I = kInf;
   const std::vector<Lp> lps = {
@@ -997,10 +1238,24 @@ TEST(col_scale_values_meet_the_models_rows) {
       CHECK((since(c0).col_scale_cols > 0) == (mode != 0));
       CHECK(feasible(lp, s.col_values(), 1e-6));
       obj[mode] = s.objective();
+      const milp_test::ScopedEnv unit("MILP_COL_UNIT", "0");
+      {
+        const milp_test::ScopedEnv unproven("MILP_FIXED_LP_SAFE", "0");
+        CHECK(solve(model_of(lp), quiet(false)).status == Status::Optimal);
+      }
+      // With nothing set the LP must prove its optimum too (MILP_FIXED_LP_SAFE, on since T-0723). Scaled, the first LP's
+      // safe bound is -inf where no product is fused (x86): NUMERIC with the right value. Unscaled it is proven everywhere.
       const SolveResult r = solve(model_of(lp), quiet(false));
-      CHECK(r.status == Status::Optimal);
+      CHECK(r.status == Status::Optimal || (mode != 0 && r.status == Status::NumericalError));
+      CHECK_NEAR(r.objective, obj[mode], 1e-9 * (1.0 + std::abs(obj[mode])));
     }
     CHECK_NEAR(obj[1], obj[0], 1e-9 * (1.0 + std::abs(obj[0])));
     CHECK_NEAR(obj[2], obj[1], 1e-12 * (1.0 + std::abs(obj[0])));
+    const SolveResult r = solve(model_of(lp), quiet(false));
+    CHECK(r.status == Status::Optimal || r.status == Status::NumericalError);  // NUMERIC on x86, as above
+#if defined(__aarch64__)
+    CHECK(r.status == Status::Optimal);
+#endif
+    CHECK_NEAR(r.objective, obj[0], 1e-9 * (1.0 + std::abs(obj[0])));
   }
 }

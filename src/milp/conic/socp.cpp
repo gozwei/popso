@@ -472,7 +472,7 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
   const bool hasP = P.num_major == n && P.nnz() > 0;
   if (!hasP) P = SparseMatrix{};
   std::vector<double> D(static_cast<size_t>(n), 1.0), E(static_cast<size_t>(p), 1.0), F(static_cast<size_t>(m), 1.0);
-  // MILP_CONIC_COL_SIZE=1 (conic_col_size, T-0780; 0 by default): a row with one entry (a bound, a fixed column) does not
+  // MILP_CONIC_COL_SIZE (conic_col_size, T-0780; off by default): a row with one entry (a bound, a fixed column) does not
   // count towards its column's size. The entry 1 of a bound row says nothing about the column's unit: with it a column
   // whose other entries are 2^-k was taken for an ordinary one and kept a reduced cost of about 2^-k, below the dual
   // tolerance from 2^-15 on, and a bound of about 2^k in h, whose norm the primal residuals are relative to. The method

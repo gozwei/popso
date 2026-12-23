@@ -324,18 +324,20 @@ McfNetwork detect(const MipProblem& p, bool drop_long) {
   }
   net.col_arc.assign(n, -1);
   net.col_cap.assign(n, 0.0);
+  net.col_tail.assign(n, -1), net.col_head.assign(n, -1);
   std::vector<Index> cap_arc(m, -1);
   bool any_cap = false;
   for (Index j = 0; j < n; ++j) {
     if (net.col_comm[j] < 0) continue;
     const Index t = tail[j] >= 0 ? node_of[tail[j]] : -1, h = head[j] >= 0 ? node_of[head[j]] : -1;
     const Index c = best_cap[j];
+    net.col_tail[j] = t, net.col_head[j] = h;
     if (c >= 0 && cap_arc[c] >= 0) {
       net.col_arc[j] = cap_arc[c];
     } else {
       net.col_arc[j] = static_cast<Index>(net.arcs.size());
       McfNetwork::Arc a;
-      a.tail = t, a.head = h, a.cap_row = c;
+      a.tail = t, a.head = h, a.cap_row = c, a.undirected = c >= 0 && undirected[c];
       net.arcs.push_back(a);
       if (c >= 0) cap_arc[c] = net.col_arc[j], any_cap = true;
     }
@@ -357,11 +359,17 @@ McfNetwork detect(const MipProblem& p, bool drop_long) {
 }  // namespace
 
 McfNetwork detect_mcf_network(const MipProblem& p) {
-  static const bool env_long = [] { const char* v = std::getenv("MILP_MCF_LONG"); return v && *v && *v != '0'; }();
+  // Unset (-1): as MILP_MCF_MODULES.
+  static const int env_long = [] { const char* v = std::getenv("MILP_MCF_LONG"); return v && *v ? int{*v != '0'} : -1; }();
   McfNetwork net = detect(p, false);
+  net.rule = net.empty() ? 0 : 1;
   // Only where the first rule finds nothing: the second rule can lose a network the first one finds
   // (neos-3627168-kasai), so it never replaces a found one.
-  if (net.empty() && (g_mcf_drop_long >= 0 ? g_mcf_drop_long != 0 : env_long)) net = detect(p, true);
+  const int second = g_mcf_drop_long >= 0 ? g_mcf_drop_long : env_long;
+  if (net.empty() && (second >= 0 ? second != 0 : mcf_modules_enabled())) {
+    net = detect(p, true);
+    net.rule = net.empty() ? 0 : 2;
+  }
   return net;
 }
 

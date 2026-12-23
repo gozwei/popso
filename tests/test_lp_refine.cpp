@@ -136,6 +136,112 @@ TEST(final_polish_refine_tight_row8221) {
 #endif
 }
 
+// MILP_LP_REFINE_STEPS (T-0846, 4 by default since T-0938): the step repeated until it is small.
+//
+// The adversary's copy 4 #1099 (T-0845, t0845_copy4_1099.mps): its presolved LP has two rows in the optimal basis that
+// are multiples of each other up to 1.9e-12 of their determinant's terms. The basis is the optimal one, the values through
+// it are off by 4.46e7, and the one step, made with the same factorization, leaves 1377 of that: OPTIMAL -125784786.1
+// (-125784189.7 on x86) for -125786163.52. The steps after it shrink by the same factor.
+namespace {
+
+struct RefineSteps {
+  explicit RefineSteps(int steps) { DualSimplex::set_refine_steps(steps); }
+  ~RefineSteps() { DualSimplex::set_refine_steps(-1); }
+};
+
+constexpr double kCopyOpt = -1e6 / 0.00795;  // x1 alone, at R2's side: -125786163.5220126
+
+// That presolved LP with R1 = 3 R0 + d (-x0 + 3 x2) in place of its own R1; the optimum is kCopyOpt for every d > 0.
+Model two_close_rows(double d) {
+  char text[1024];
+  std::snprintf(text, sizeof text,
+                "NAME t0846\nROWS\n N OBJ\n E R0\n L R1\n G R2\nCOLUMNS\n x0 OBJ 2.0\n x0 R0 0.00775\n x0 R1 %.17g\n"
+                " x1 OBJ -1.0\n x1 R2 -0.00795\n x2 OBJ -0.001841269841269841\n x2 R0 0.08460317460317461\n x2 R1 %.17g\n"
+                " x2 R2 3.222222222222223e-05\n x3 OBJ 5.0\n x3 R0 -0.052\n x3 R1 -0.156\nRHS\n b R2 -1000000.0\nRANGES\n"
+                " r R1 1000000.0\nBOUNDS\n FR b x0\n LO b x2 -31034482758.96208\nENDATA\n",
+                3 * 0.00775 - d, 3 * 0.08460317460317461 + 3 * d);
+  return read_mps_string(text);
+}
+
+}  // namespace
+
+TEST(lp_refine_steps_default) {
+  if (std::getenv("MILP_LP_REFINE_STEPS") != nullptr) return;
+  CHECK(DualSimplex::refine_steps() == 4);
+}
+
+// Rows ever closer, the cap at 0 (off), 1 and 4. A refined value is the optimum with the switch on, or the solve fails at
+// the cap; off it is wrong on some. A value that the first step would raise is not refined: it is the one of the switch off.
+TEST(lp_refine_steps_two_close_rows) {
+  Refine sw(1);
+  int wrong_off = 0, failed[5] = {}, third[5] = {};
+  for (int k = 43; k <= 46; ++k) {
+    for (int num = 128; num < 256; ++num) {
+      const Model m = two_close_rows(std::ldexp(num / 128.0, -k));
+      double off = 0.0;
+      for (const int steps : {0, 1, 4}) {
+        RefineSteps cap(steps);
+        DualSimplex lp;
+        lp.load(m.A, m.obj, m.col_lb, m.col_ub, m.row_lb, m.row_ub);
+        const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+        const LpStatus st = lp.solve(LpOptions{});
+        const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+        const double z = lp.objective(), miss = std::abs(z - kCopyOpt) / std::abs(kCopyOpt);
+        const bool refined = c1.refine_applied > c0.refine_applied, open = c1.refine_open > c0.refine_open;
+        if (steps == 0) {
+          off = z;
+          wrong_off += st == LpStatus::Optimal && refined && miss > 1e-6;
+          CHECK(c1.refine_again == c0.refine_again && c1.refine_open == c0.refine_open);
+          CHECK(c1.refine_steps == c0.refine_steps && c1.refine_other == c0.refine_other);
+          continue;
+        }
+        failed[steps] += open;
+        third[steps] += c1.refine_third > c0.refine_third;
+        if (open) CHECK(st == LpStatus::NumericalError);
+        if (st != LpStatus::Optimal) continue;
+        if (refined) CHECK(miss <= 2e-9);
+        if (!refined) CHECK(z == off);
+      }
+    }
+  }
+  std::printf("  512 LPs: %d refined to a wrong value with the switch off; cap 1: %d not settled; cap 4: %d not settled, %d"
+              " with a third step\n", wrong_off, failed[1], failed[4], third[4]);
+  CHECK(wrong_off > 0);
+  CHECK(failed[1] > 0);  // one more step is not enough for the closest rows: no value is better than a wrong one
+  CHECK(third[1] == 0);
+  CHECK(third[4] > 0);
+  CHECK(failed[4] < failed[1]);
+}
+
+// The model through the solver: right with the switch, at the safe bound's judgement of fixed leaves (MILP_FIXED_LP_SAFE)
+// right or NUMERIC (the bound is -inf: the duals' rounding to doubles alone leaves the free columns reduced costs of 4e-5
+// and 4e-4, whatever their refinement), and the point is the optimum either way.
+// The default cap is 4. With MILP_COPY_DIFF=1 presolve replaces the near copies the second step is for (T-0877): the model
+// is right there without it, so the test that a verdict takes one holds the switch at 0.
+TEST(lp_refine_steps_copy4_1099) {
+  Refine sw(1);
+  const Model m = read_regression("t0845_copy4_1099.mps");
+  for (const char* safe : {"0", "1"}) {
+    const milp_test::ScopedEnv env("MILP_FIXED_LP_SAFE", safe);
+    for (int arm = 0; arm < 3; ++arm) {  // without presolve; with it and the near copies kept; and replaced
+      const bool pre = arm > 0;
+      const milp_test::ScopedEnv copies("MILP_COPY_DIFF", arm == 2 ? "1" : "0");
+      const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+      const SolveResult r = solve_as_fuzz(m, pre);
+      const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+      std::printf("  MILP_FIXED_LP_SAFE=%s, MILP_COPY_DIFF=%d, presolve %d: %s, objective %.12g, bound %.12g"
+                  " (optimum %.12g), %lld verdicts took a second step\n", safe, arm == 2, pre, to_string(r.status), r.objective, r.bound, kCopyOpt,
+                  c1.refine_again - c0.refine_again);
+      CHECK(r.status == Status::Optimal || r.status == Status::NumericalError);
+      if (r.status == Status::Optimal) CHECK(std::abs(r.objective - kCopyOpt) <= 1e-6 * std::abs(kCopyOpt));
+      if (!pre) continue;
+      CHECK(*safe == '1' || r.status == Status::Optimal);
+      CHECK(std::abs(r.objective - kCopyOpt) <= 1e-8 * std::abs(kCopyOpt));
+      if (arm == 1) CHECK(c1.refine_again > c0.refine_again);
+    }
+  }
+}
+
 // The MIP with and without presolve: the optimum (presolve's reduced model has the same LP noise: -79.38 off).
 TEST(lp_refine_tight_row1937_mip) {
   Refine sw(1);

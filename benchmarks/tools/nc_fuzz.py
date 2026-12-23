@@ -9,7 +9,13 @@ statuses and objectives must agree (relative 1e-4 by default, popso run with --g
 2-6 bounded columns (continuous / integer / binary), a linear objective with indefinite quadratic terms in two
 thirds of the cases, 0-3 quadratic rows with random terms and sides (<=, >=, both, equality), 0-3 linear rows. A
 case counts as a mismatch when one solver proves optimality and the other reports another optimum or infeasibility;
-cases SCIP does not finish in its time limit are skipped. Exit status 1 on any mismatch. --cases prints a line per
+cases SCIP does not finish in its time limit are skipped. An OPTIMAL answer that misses is counted 'band' instead
+(a line "  band <model>: ...") when it is in the project's tolerance band (T-0882): its own point, read from popso's
+.sol as doubles, holds every row and bound within 1e-6 absolute with exact products (integers exact), the .sol's
+objective is its point's, and it lies between SCIP's optimum and SCIP's dual bound of the model with rows and finite
+continuous bounds relaxed by 1e-6 (feasibility tolerance 1e-9, gap 1e-9). With a square in a row the 1e-6 moves a
+column by about 1e-3 (seed 83834 #26). A mismatch line ends with the reason the band check gave. Exit status 1 on any
+mismatch; band cases do not count. --cases prints a line per
 case, "case <k> popso <status> <objective> scip <status> <objective>" ("case <k> scip rejects" when SCIP cannot read
 the model, which popso then does not solve), so that two runs compare model by model.
 """
@@ -17,16 +23,20 @@ the model, which popso then does not solve), so that two runs compare model by m
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import random
+import subprocess
 import sys
 import tempfile
+from fractions import Fraction
 from pathlib import Path
 
 BENCH = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BENCH))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from lib import localcap  # noqa: E402
 from qc_fuzz import bracket, popso_result, term  # noqa: E402
 
 
@@ -83,6 +93,163 @@ def gen(rng, k, open_bounds=False):
     return "\n".join(lines) + "\n"
 
 
+# The project's tolerance band (roles/project.md): an answer whose own point holds every row and bound within 1e-6
+# (absolute; integers exact) and whose objective lies between the exact optimum and the optimum of the model with rows
+# and bounds relaxed by 1e-6 is no wrong answer. With a square in a row, the 1e-6 moves a column by about 1e-3 and the
+# objective by as much (T-0882: seed 83834 #26, 2.999577 against 2.999977; the band reaches 2.99929).
+BAND = 1e-6
+
+
+def read_sol(path):
+    """popso's .sol: (the objective of its header line or None, {column: value}), values read as the doubles."""
+    obj, vals = None, {}
+    with open(path) as f:
+        lines = f.read().splitlines()
+    for line in lines:
+        if line.startswith("#"):
+            if "Objective value" in line and "=" in line:
+                try:
+                    obj = float(line.split("=", 1)[1])
+                except ValueError:
+                    pass
+            continue
+        tok = line.split()
+        if len(tok) == 2:
+            vals[tok[0]] = float(tok[1])
+    return obj, vals
+
+
+def anon_model(popso, path):
+    """The model of an LP file as lib/mps.py reads it, from popso's MPS copy in the original order, and the map from
+    original names to the copy's (columns and rows alike)."""
+    from lib.mps import read_mps
+
+    mps, amap = path + ".anon.mps", path + ".anon.map"
+    subprocess.run([popso, path, "--write-anon", mps, "--anon-keep-order", "--anon-map", amap], capture_output=True)
+    names = {}
+    with open(amap) as f:
+        lines = f.read().splitlines()
+    for line in lines:
+        tok = line.split()
+        if len(tok) == 2 and not line.startswith("#"):
+            names[tok[1]] = tok[0]
+    return read_mps(mps), names
+
+
+def point_miss(model, x):
+    """The largest absolute miss of a row or a bound by the point x (a list of doubles in the model's column order),
+    with exact products and sums, and where it is: (miss, "row <name>" / "bound <name>"). An integer column off an
+    integer value gives (inf, "integer <name>")."""
+    X = [Fraction(v) for v in x]
+    worst, where = Fraction(0), ""
+    for j, v in enumerate(X):
+        if model.is_int[j] and v.denominator != 1:
+            return math.inf, f"integer {model.col_names[j]}"
+        for miss in ((Fraction(model.lb[j]) - v) if math.isfinite(model.lb[j]) else None,
+                     (v - Fraction(model.ub[j])) if math.isfinite(model.ub[j]) else None):
+            if miss is not None and miss > worst:
+                worst, where = miss, f"bound {model.col_names[j]}"
+    for i, name in enumerate(model.row_names):
+        act = sum((Fraction(c) * X[j] for j, c in zip(model.row_cols[i], model.row_vals[i])), Fraction(0))
+        act += sum((Fraction(c) * X[a] * X[b] for (a, b), c in model.qrows.get(i, {}).items()), Fraction(0))
+        lo, hi = model.row_lo[i], model.row_hi[i]
+        for miss in ((Fraction(lo) - act) if math.isfinite(lo) else None,
+                     (act - Fraction(hi)) if math.isfinite(hi) else None):
+            if miss is not None and miss > worst:
+                worst, where = miss, f"row {name}"
+    return float(worst), where
+
+
+def point_objective(model, x):
+    """The objective of the point x, exact (a Fraction)."""
+    X = [Fraction(v) for v in x]
+    lin = sum((Fraction(c) * X[j] for j, c in enumerate(model.obj) if c), Fraction(0))
+    quad = sum((Fraction(v) * X[i] * X[j] * (Fraction(1, 2) if i == j else 1) for (i, j), v in model.quad.items()),
+               Fraction(0))
+    return Fraction(model.obj_const) + lin + quad
+
+
+def relaxed_bound(path, rows, timelimit=30):
+    """SCIP on the LP file with every row named in `rows` and every finite bound of a continuous column relaxed by
+    BAND (integer columns keep theirs), at its feasibility tolerance 1e-9 and gap 1e-9: (SCIP's status, its dual bound,
+    a lower bound of the relaxed optimum when minimizing, an upper one when maximizing)."""
+    import pyscipopt
+
+    m = pyscipopt.Model()
+    m.hideOutput()
+    m.readProblem(path)
+    for c in m.getConss():
+        if c.name not in rows:  # the objective's own row and column (quadobj, quadobjvar) stay as they are
+            continue
+        lhs, rhs = m.getLhs(c), m.getRhs(c)
+        if lhs > -m.infinity():
+            m.chgLhs(c, lhs - BAND)
+        if rhs < m.infinity():
+            m.chgRhs(c, rhs + BAND)
+    for v in m.getVars():
+        if v.vtype() != "CONTINUOUS" or v.name.startswith("quadobj"):
+            continue
+        lb, ub = v.getLbOriginal(), v.getUbOriginal()
+        if lb > -m.infinity():
+            m.chgVarLb(v, lb - BAND)
+        if ub < m.infinity():
+            m.chgVarUb(v, ub + BAND)
+    m.setParam("limits/time", timelimit)
+    m.setParam("limits/gap", 1e-9)
+    m.setParam("limits/absgap", 0)
+    m.setParam("numerics/feastol", 1e-9)
+    try:
+        m.optimize()
+    except Exception as e:  # SCIP gives up (numerical troubles in an LP): the band is not decided
+        return f"error ({e})", None
+    return m.getStatus(), m.getDualbound()
+
+
+def band_verdict(sense, value, ref, miss, where, point_obj, bound_status, bound):
+    """Whether popso's OPTIMAL answer `value` (the .sol's objective) is in the tolerance band, and why (pure: the
+    measured parts come in). sense 1 minimizes, -1 maximizes; ref is the exact optimum (None when SCIP proves the model
+    infeasible); miss and where come from point_miss, point_obj from point_objective; bound_status and bound from
+    relaxed_bound. In band: the point holds within BAND, the objective is its point's (relative 1e-9), the answer is
+    no worse than ref and no better than the relaxed model's bound."""
+    if value is None:
+        return False, "no objective"
+    if not miss <= BAND:
+        return False, f"the point misses {where} by {miss:.3g}"
+    if abs(float(point_obj) - value) > 1e-9 * max(1.0, abs(value)):
+        return False, f"the objective is not its point's ({float(point_obj)!r})"
+    if ref is not None and sense * (value - ref) > 0:
+        return False, "worse than the optimum"
+    if bound_status != "optimal":
+        return False, f"band not decided (SCIP on the relaxed model: {bound_status})"
+    if sense * (value - bound) < -1e-9 * max(1.0, abs(bound)):
+        return False, f"beyond the band (the relaxed model's bound {bound!r})"
+    return True, (f"in band: the point misses {where or 'nothing'} by {miss:.3g}, the optimum with rows and bounds "
+                  f"relaxed by 1e-6 is {bound!r}")
+
+
+def judge_band(popso, path, sol, sense, ref):
+    """band_verdict for popso's answer in the .sol file `sol` of the LP file `path`."""
+    value, vals = read_sol(sol)
+    model, names = anon_model(popso, path)
+    orig = {a: o for o, a in names.items()}
+    x = [None] * len(model.col_names)
+    for name, v in vals.items():
+        j = model.col_index.get(names.get(name))
+        if j is None:
+            return False, f"the .sol names an unknown column {name}"
+        x[j] = v
+    if None in x:
+        return False, "the .sol leaves columns out"
+    miss, where = point_miss(model, x)
+    if where:
+        kind, name = where.split(" ", 1)
+        where = f"{kind} {orig.get(name, name)}"
+    status, bound = "not run", None
+    if miss <= BAND:
+        status, bound = relaxed_bound(path, {orig[r] for r in model.row_names if r in orig})
+    return band_verdict(sense, value, ref, miss, where, point_objective(model, x), status, bound)
+
+
 def main(argv=None):
     import pyscipopt
 
@@ -96,10 +263,11 @@ def main(argv=None):
     ap.add_argument("--out", help="directory for the models (default: a temporary one)")
     ap.add_argument("--cases", action="store_true", help="a line per case: popso's and SCIP's status and objective")
     args = ap.parse_args(argv)
+    localcap.keep(2)  # (popso_result: 2 threads)
     out = args.out or tempfile.mkdtemp(prefix="nc_fuzz_")
     os.makedirs(out, exist_ok=True)
     rng = random.Random(args.seed)
-    bad = skipped = 0
+    bad = skipped = band = 0
     tally = {}
     for k in range(args.n):
         path = os.path.join(out, f"nc{k}.lp")
@@ -117,7 +285,8 @@ def main(argv=None):
                 print(f"case {k} scip rejects", flush=True)
             continue
         st = m.getStatus()
-        pst, pob = popso_result(args.popso, args.popso_args.split(), path)
+        sol = os.path.join(out, f"nc{k}.sol")
+        pst, pob = popso_result(args.popso, args.popso_args.split() + ["--sol", sol], path)
         tally[pst] = tally.get(pst, 0) + 1
         if args.cases:
             sob = m.getObjVal() if m.getNSols() > 0 else None
@@ -147,10 +316,21 @@ def main(argv=None):
             if pob is None or ref is None or sense * (pob - ref) >= -args.tol * max(1, abs(ref)):
                 print(f"  note {path}: popso {pst} {pob}, SCIP {st} {ref}")
                 continue
+        why = ""
+        if not ok and pst == "OPTIMAL" and os.path.exists(sol):
+            with open(path) as f:
+                sense = -1 if "Maximize" in f.read() else 1
+            in_band, why = judge_band(args.popso, path, sol, sense, ref)
+            if in_band:
+                band += 1
+                print(f"  band {path}: popso {pst} {pob}, SCIP {st} {ref}; {why}")
+                continue
+            why = f"; {why}"
         if not ok:
             bad += 1
-            print(f"MISMATCH {path}: popso {pst} {pob}, SCIP {st} {ref}")
-    print(f"{args.n} cases, {skipped} skipped (SCIP limit), {bad} mismatches; popso statuses {tally}; models in {out}")
+            print(f"MISMATCH {path}: popso {pst} {pob}, SCIP {st} {ref}{why}")
+    print(f"{args.n} cases, {skipped} skipped (SCIP limit), {bad} mismatches, {band} in band; popso statuses {tally}; "
+          f"models in {out}")
     return 1 if bad else 0
 
 

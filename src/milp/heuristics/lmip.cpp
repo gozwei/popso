@@ -720,7 +720,7 @@ class LocalMip {
 
 bool lmip_exact() {
   const char* v = std::getenv("MILP_LMIP_EXACT");
-  return v != nullptr && std::atoi(v) > 0;
+  return v == nullptr || *v == '\0' || std::atoi(v) > 0;  // on by default since T-0771; 0: off
 }
 
 LocalMipExactCounts lmip_exact_counts() {

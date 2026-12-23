@@ -311,8 +311,9 @@ TEST(cut_frac_separators_keep_integer_points) {
 }
 
 // T-0763, MILP_TMIR_DROPVAL: the same problems where the tiny column has no upper bound. At 1 (the control) the tableau
-// c-MIR's base row leaves the column's negative entry out, and cuts cut off integer points by up to 6; at 2 the entry
-// stays and none does, with either value of MILP_CUT_FRAC_SAFE. The columns with a bound: 2 changes no cut.
+// c-MIR's base row leaves the column's negative entry out, and cuts cut off integer points by up to 6; at 2 (the default
+// since T-0771) the entry stays and none does, with either value of MILP_CUT_FRAC_SAFE. The columns with a bound: 2
+// changes no cut.
 TEST(tmir_dropval_keeps_integer_points) {
   FracOverride restore;
   for (int frac = 0; frac < 2; ++frac) {

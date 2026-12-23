@@ -45,11 +45,30 @@ double row_tol(double largest_term) { return kFeasTol + ulp4(largest_term); }
 
 std::atomic<long long> g_problems{0}, g_decisions{0}, g_given_up{0};
 
+// QpPresolver::identity: r, built from p, is p: by the presolve's counts, and by the data (an explicit zero of A that
+// the reduced problem leaves out, or anything of p that it does not carry, makes it another problem).
+bool same_problem(const MipProblem& p, const MipProblem& r, const QpPresolveStats& s) {
+  if (s.fixed_cols || s.empty_cols || s.dual_fixed || s.empty_rows || s.singleton_rows || s.redundant_rows ||
+      s.bound_changes || s.sides_dropped) {
+    return false;
+  }
+  const auto same_matrix = [](const SparseMatrix& a, const SparseMatrix& b) {
+    return a.num_major == b.num_major && a.num_minor == b.num_minor && a.start == b.start && a.index == b.index &&
+           a.value == b.value;
+  };
+  return r.num_cols() == p.num_cols() && r.num_rows() == p.num_rows() && r.cost == p.cost && r.col_lb == p.col_lb &&
+         r.col_ub == p.col_ub && r.row_lb == p.row_lb && r.row_ub == p.row_ub && r.is_int == p.is_int &&
+         r.offset == p.offset && same_matrix(r.A, p.A) && same_matrix(r.Q, p.Q) &&
+         std::none_of(p.implied_int.begin(), p.implied_int.end(), [](char v) { return v != 0; }) &&
+         p.implied_frac.empty() && p.quad_rows.empty() && p.bilinear.empty() && p.lifted_rows.empty() &&
+         p.implications.empty() && !p.exact_products;
+}
+
 }  // namespace
 
 bool qp_presolve_rows_enabled() {
   const char* v = std::getenv("MILP_QP_PRESOLVE_ROWS");
-  return v && std::atoi(v) != 0;
+  return !(v && *v == '0');
 }
 
 QpPresolveRowCounts qp_presolve_row_counts() { return {g_problems.load(), g_decisions.load(), g_given_up.load()}; }
@@ -58,6 +77,7 @@ QpPresolveStatus QpPresolver::run(const MipProblem& p, const Logger& log) {
   orig_ = p;
   const Index n = p.num_cols(), m = p.num_rows();
   stats_ = QpPresolveStats();
+  identity_ = false;
   stats_.rows_before = m;
   stats_.cols_before = n;
   std::vector<double> lb = p.col_lb, ub = p.col_ub, c = p.cost, rlo = p.row_lb, rhi = p.row_ub;
@@ -446,12 +466,12 @@ QpPresolveStatus QpPresolver::run(const MipProblem& p, const Logger& log) {
       if (is_finite(rlo[i]) && nmin == 0 && amin >= rlo[i] - kRedundantTol * (1.0 + std::abs(rlo[i])) &&
           (!own || drop_side(i, false, slo[i] - low, tmin))) {
         rlo[i] = -kInf;
-        ++changes;
+        ++stats_.sides_dropped, ++changes;
       }
       if (is_finite(rhi[i]) && nmax == 0 && amax <= rhi[i] + kRedundantTol * (1.0 + std::abs(rhi[i])) &&
           (!own || drop_side(i, true, high - shi[i], tmax))) {
         rhi[i] = kInf;
-        ++changes;
+        ++stats_.sides_dropped, ++changes;
       }
       if (!is_finite(rlo[i]) && !is_finite(rhi[i])) {
         remove_row(i);
@@ -528,6 +548,7 @@ QpPresolveStatus QpPresolver::run(const MipProblem& p, const Logger& log) {
     stats_.rows_before = stats_.rows_after = m;
     stats_.cols_before = stats_.cols_after = n;
     stats_.rounds = rounds;
+    identity_ = true;
     log.log(1, "Presolve: a row missed by more than its tolerance, and no proof: solved without reductions\n");
     return QpPresolveStatus::Reduced;
   }
@@ -581,6 +602,7 @@ QpPresolveStatus QpPresolver::run(const MipProblem& p, const Logger& log) {
   r.Q = SparseMatrix::from_triplets(rn, rn, J, I, V);
   stats_.rows_after = rm;
   stats_.cols_after = rn;
+  identity_ = same_problem(p, r, stats_);
   log.log(1,
           "Presolve: %d rows, %d columns -> %d rows, %d columns (%lld fixed, %lld empty and %lld dual-fixed columns; "
           "%lld singleton, %lld redundant and %lld empty rows; %lld integer bounds; %d rounds)\n",

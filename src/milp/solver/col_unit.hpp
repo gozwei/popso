@@ -1,8 +1,8 @@
 #pragma once
-// MILP_COL_UNIT (T-0762; 0 by default; read per solve): a continuous column whose entries are all tiny is brought to
-// ordinary units before presolve, by an exact power of two. 2 (T-0768) takes in two classes that 1 leaves alone, and 3
-// (T-0782) the columns that one just above 2's limit keeps from it; both below. Quadratic models have a switch of their
-// own, MILP_COL_UNIT_QUAD (T-0770), at the end.
+// MILP_COL_UNIT (T-0762; 3 by default since T-0938, 0: off; read per solve): a continuous column whose entries are all
+// tiny is brought to ordinary units before presolve, by an exact power of two. 2 (T-0768) takes in two classes that 1
+// leaves alone, and 3 (T-0782) the columns that one just above 2's limit keeps from it; both below. Quadratic models have
+// a switch of their own, MILP_COL_UNIT_QUAD (T-0770), at the end.
 //
 // Example (T-0759's m131): x in [0, 5.8e17] with entries and cost of about 2^-56. An amount in grams where the rows
 // count in thousands of tons looks like this. The numbers are exact, but the column then meets one absolute tolerance
@@ -62,14 +62,15 @@
 // is only scaled if its box stays at least 1 wide, so that the tolerances on x' are small against what x can do.
 //
 // MILP_COL_UNIT_QUAD=1 (T-0770; 0 by default; read per solve) does the same for models with a quadratic objective or
-// quadratic constraints, which MILP_COL_UNIT leaves alone, whole, at every value. The two switches are independent: this
-// one does not touch a model without quadratic terms, and the MILPs that a quadratic route builds from its model are
-// MILP_COL_UNIT's. Q_ij goes with s_i s_j, exact as well. lsq_small_1 with 73 columns in units of 2^-30: OPTIMAL 328.82
-// for 20.61 without it. The conic method equilibrates the columns, and the entry 1 of a column's bound row is the
-// largest that a tiny column has: it is taken for an ordinary one, its reduced cost stays under the dual tolerance, and
-// the method ends where the column happens to be. The MIQP search, the barrier and the outer approximation have fixed
-// tolerances of their own. The model is scaled once, before any of these routes. The rule is that of MILP_COL_UNIT=2, but
-// for
+// quadratic constraints, which MILP_COL_UNIT leaves alone, whole, at every value. It was the default from T-0798 to T-1012:
+// the convex QPLIB_8515, OPTIMAL at node 0 in 0.05 s without it, has no solution at the time limit with it (T-1013). The two
+// switches are independent: this one does not touch a model without quadratic terms, and the MILPs that a quadratic
+// route builds from its model are MILP_COL_UNIT's. Q_ij goes with s_i s_j, exact as well. lsq_small_1 with 73 columns
+// in units of 2^-30: OPTIMAL 328.82 for 20.61 without it. The conic method equilibrates the columns, and the entry 1
+// of a column's bound row is the largest that a tiny column has: it is taken for an ordinary one, its reduced cost
+// stays under the dual tolerance, and the method ends where the column happens to be. The MIQP search, the barrier and
+// the outer approximation have fixed tolerances of their own. The model is scaled once, before any of these routes.
+// The rule is that of MILP_COL_UNIT=2, but for
 // - squares. v x^2 counts as an entry sqrt|v|, which is what it scales like: in its row for a constraint, in one further
 //   row for the objective. So a column with tiny entries and an ordinary square is an ordinary column. If all squares of
 //   the objective are tiny, it has no say, like a row of tiny columns, and it is evidence of a tiny unit if a square is
@@ -101,10 +102,10 @@
 
 namespace milp {
 
-// MILP_COL_UNIT: 0, 1, 2 or 3 (a larger number too).
+// MILP_COL_UNIT: 0, 1, 2 or 3 (unset or a larger number too).
 int column_units_mode();
 bool column_units_enabled();  // not 0
-bool quadratic_units_enabled();  // MILP_COL_UNIT_QUAD: not 0
+bool quadratic_units_enabled();  // MILP_COL_UNIT_QUAD: set and not 0
 
 struct ColumnUnits {
   struct Col {

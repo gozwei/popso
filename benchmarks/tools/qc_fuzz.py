@@ -26,6 +26,8 @@ from pathlib import Path
 BENCH = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BENCH))
 
+from lib import localcap  # noqa: E402
+
 
 def term(c, a, b=None):
     s = "+" if c >= 0 else "-"
@@ -180,6 +182,7 @@ def main(argv=None):
     ap.add_argument("--popso-args", default="--gap 1e-6")
     ap.add_argument("--out", help="directory for the models (default: a temporary one)")
     args = ap.parse_args(argv)
+    localcap.keep(2)  # (popso_result: 2 threads)
     out = args.out or tempfile.mkdtemp(prefix="qc_fuzz_")
     os.makedirs(out, exist_ok=True)
     rng = random.Random(args.seed)

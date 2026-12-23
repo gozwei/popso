@@ -10,6 +10,7 @@
 #include "milp/core/timer.hpp"
 #include "milp/io/lp_reader.hpp"
 #include "milp/io/mps_reader.hpp"
+#include "milp/search/mip_problem.hpp"
 #include "milp/solver/quad_point.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
@@ -70,6 +71,17 @@ std::string model_125(const std::string& bound = "") {
          " x2 x4 -3.0\n x4 x4 5.0\n x5 x5 1.0\nENDATA\n";
 }
 
+// The arms with MILP_QC_POINT=0 document the old answers, so the check of the returned point is at its old value there
+// too (MILP_ANSWER_EXACT_QUAD=0). With that check at its default (on since T-0836) the same solve does not answer OPTIMAL
+// with a point that misses a row. Returns whether it refused one.
+bool old_point_refused(const Model& m, const SolverParams& params) {
+  const milp_test::ScopedEnv env("MILP_ANSWER_EXACT_QUAD", nullptr);
+  const SolveResult d = solve(m, params);
+  const bool holds = d.has_solution && quad_point_miss(m, d.x).holds;
+  CHECK(d.status != Status::Optimal || holds);
+  return d.status != Status::Optimal && !holds;
+}
+
 }  // namespace
 
 // Three of the 17 models of T-0780's generator (seed 780005: #4, #175 and #125) whose point missed the constraint by
@@ -117,8 +129,8 @@ TEST(quad_point_generated_models) {
     for (const bool presolve : {true, false}) {
       for (const bool on : {false, true}) {
         milp_test::ScopedEnv env;
-        env.set("MILP_QC_POINT", on ? "1" : "0").set("MILP_CONIC_COL_SIZE", c.col_size).set("MILP_QP_BOUND", "0");
-        env.set("MILP_COL_UNIT_QUAD", "0").set("MILP_COL_UNIT", "0");
+        env.set("MILP_QC_POINT", on ? nullptr : "0").set("MILP_CONIC_COL_SIZE", c.col_size).set("MILP_QP_BOUND", "0");  // (unset: on)
+        env.set("MILP_COL_UNIT_QUAD", "0").set("MILP_COL_UNIT", "0").set("MILP_ANSWER_EXACT_QUAD", on ? nullptr : "0");
         const SolveResult r = solve(c.m, quiet(presolve));
         REQUIRE(r.has_solution);
         const QuadPointMiss miss = quad_point_miss(c.m, r.x);
@@ -130,6 +142,7 @@ TEST(quad_point_generated_models) {
           CHECK_NEAR(r.objective, c.m.objective_value(r.x), 1e-12 * std::abs(best));
         } else {
           missed_off += !miss.holds;
+          if (!miss.holds) old_point_refused(c.m, quiet(presolve));
         }
         std::printf("  %s%s, MILP_QC_POINT=%d: %s %.10g, missed by %.3g\n", c.name, presolve ? "" : ", no presolve", on,
                     to_string(r.status), r.objective, miss.miss);
@@ -157,7 +170,8 @@ TEST(quad_point_integer_model) {
       " l0: - 2 x0 - 3 x1 - 4 x2 + 3 x3 - 2 x5 + 2 x6 + 3 x7 + 2 x8 <= 6\nBounds\n -10 <= x0 <= 10\n -5 <= x1 <= 5\n"
       " -5 <= x3 <= 5\n -10 <= x4 <= 10\n -5 <= x6 <= 5\n -5 <= x7 <= 5\nGeneral\n x1 x3 x6 x7\nBinary\n x2 x5 x8\nEnd\n");
   for (const bool on : {false, true}) {
-    const milp_test::ScopedEnv env("MILP_QC_POINT", on ? "1" : "0");
+    milp_test::ScopedEnv env("MILP_QC_POINT", on ? nullptr : "0");
+    env.set("MILP_ANSWER_EXACT_QUAD", on ? nullptr : "0");
     const SolveResult r = solve(m, quiet(true));
     REQUIRE(r.has_solution);
     const QuadPointMiss miss = quad_point_miss(m, r.x);
@@ -168,6 +182,7 @@ TEST(quad_point_integer_model) {
       CHECK(r.status == Status::Optimal);
       CHECK(!miss.holds);
 #endif
+      if (!miss.holds) old_point_refused(m, quiet(true));
       continue;
     }
     CHECK(miss.holds);
@@ -267,7 +282,8 @@ TEST(quad_point_rows_that_hold_solve) {
   for (const char* bound : {" LI BND k 0\n UI BND k 10\n", " FX BND k 3.0\n"}) {
     const Model m = read_mps_string(model_125(bound));
     for (const bool on : {false, true}) {
-      const milp_test::ScopedEnv env("MILP_QC_POINT", on ? "1" : "0");
+      milp_test::ScopedEnv env("MILP_QC_POINT", on ? nullptr : "0");
+      env.set("MILP_ANSWER_EXACT_QUAD", on ? nullptr : "0");
       const SolveResult r = solve(m, quiet(true));
       REQUIRE(r.has_solution);
       const QuadPointMiss miss = quad_point_miss(m, r.x);
@@ -278,6 +294,7 @@ TEST(quad_point_rows_that_hold_solve) {
 #if defined(__aarch64__)
       if (!on) CHECK(!miss.holds);  // documents the case
 #endif
+      if (!on && !miss.holds) old_point_refused(m, quiet(true));
     }
   }
 }
@@ -290,7 +307,7 @@ TEST(quad_point_none_near) {
   CHECK(!bring_back_quad_point(m, x, 1.0));
   CHECK(x == at);
   // An answer with that point is not OPTIMAL; the point is returned as it is.
-  const milp_test::ScopedEnv env("MILP_QC_POINT", "1");
+  const milp_test::ScopedEnv env("MILP_QC_POINT", nullptr);
   SolveResult r;
   r.status = Status::Optimal, r.has_solution = true;
   r.x = at, r.objective = r.bound = 100.00001;
@@ -301,10 +318,49 @@ TEST(quad_point_none_near) {
   CHECK(solve(m, quiet(true)).status != Status::Optimal);
 }
 
+// Two models that are not convex (seed 555102 of T-0770's generator, #195 and #52), in ordinary units. The point of the spatial
+// search is checked at its end: #195's had been corrected inside one of the search's parts and missed a row by more than 1e-6
+// in the answer; #52's misses a convex row by 1.5e-6 and was not corrected at all (T-0798).
+TEST(quad_point_nonconvex) {
+  const struct {
+    const char* file;
+    double best;
+    bool misses;
+  } cases[] = {{"t0798_nc195.mps", 13.4863, false}, {"t0798_nc52.mps", -149.6067, true}};
+  for (const auto& c : cases) {
+    const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + c.file);
+    int missed_off = 0;
+    for (const bool presolve : {true, false}) {
+      for (const bool on : {false, true}) {
+        milp_test::ScopedEnv env("MILP_QC_POINT", on ? nullptr : "0");
+        env.set("MILP_ANSWER_EXACT_QUAD", on ? nullptr : "0");
+        SolverParams params = quiet(presolve);
+        params.mip_rel_gap = 1e-4;  // the default
+        const SolveResult r = solve(m, params);
+        REQUIRE(r.has_solution);
+        const QuadPointMiss miss = quad_point_miss(m, r.x);
+        std::printf("  %s%s, MILP_QC_POINT=%d: %s %.10g, missed by %.3g\n", c.file, presolve ? "" : ", no presolve", on,
+                    to_string(r.status), r.objective, miss.miss);
+        CHECK(r.status == Status::Optimal);
+        CHECK_NEAR(r.objective, c.best, 1e-4 * std::abs(c.best));
+        if (on) CHECK(miss.holds);
+        if (on) CHECK_NEAR(r.objective, m.objective_value(r.x), 1e-9 * std::abs(c.best));
+        if (!on) missed_off += !miss.holds;
+        if (!on && !miss.holds) old_point_refused(m, params);
+      }
+    }
+#if defined(__aarch64__)
+    if (c.misses) CHECK(missed_off > 0);  // documents the case; the search's point depends on the rounding
+#else
+    (void)missed_off;
+#endif
+  }
+}
+
 // What becomes of the status: the objective of the corrected point against the search's bound.
 TEST(quad_point_status) {
   const Model m = read_lp_string(kDisc);
-  const milp_test::ScopedEnv env("MILP_QC_POINT", "1");
+  const milp_test::ScopedEnv env("MILP_QC_POINT", nullptr);
   const Timer timer;
   const Logger log(0);
   const double best = -5.0 * std::sqrt(2.0), c = 5.0 / std::sqrt(2.0);
@@ -359,4 +415,132 @@ TEST(quad_point_status) {
   settle_quad_point(m, quiet(true), r, timer, log);
   CHECK(r.status == Status::Optimal);
   CHECK(r.x == at);
+  // Off, but the answer of a search that went on as MILP_QUAD_RAY refused an UNBOUNDED claim (T-0857): brought back.
+  r = answer(1e-5, best - 1e-7, Status::Optimal);
+  r.unbounded_refused = true;
+  settle_quad_point(m, quiet(true), r, timer, log);
+  CHECK(r.status == Status::Optimal);
+  CHECK(quad_point_miss(m, r.x).holds);
+  CHECK_NEAR(r.objective, best, 1e-6);
+}
+
+// T-0857: x = 3 y + 1 in the row's square, at 1e9: the terms are 1e18, 4 ulp of them 512 or more, so a point that misses
+// the row by 1 holds for the judge. After a refused UNBOUNDED claim it is no OPTIMAL; any other status stays.
+TEST(quad_point_refused_claim_needs_the_row) {
+  const Model m = read_lp_string("min\n t\nst\n c: [ x^2 - 6 x * y + 9 y^2 ] - t <= 0\nbounds\n x free\n y free\n"
+                                 " t free\nend\n");
+  const milp_test::ScopedEnv env("MILP_QC_POINT", "0");
+  const Timer timer;
+  const Logger log(0);
+  SolveResult r;
+  r.has_solution = true;
+  r.x.assign(static_cast<size_t>(m.num_cols()), 0.0);
+  r.x[column(m, "x")] = 3e9 + 1.0, r.x[column(m, "y")] = 1e9;
+  r.objective = r.bound = 0.0;  // t = 0, and the square is 1
+  REQUIRE(quad_point_miss(m, r.x).holds);
+  CHECK_NEAR(quad_point_miss(m, r.x).miss, 1.0, 1e-12);
+  for (const bool refused : {false, true}) {
+    for (const Status status : {Status::Optimal, Status::TimeLimit}) {
+      r.status = status, r.unbounded_refused = refused;
+      settle_quad_point(m, quiet(true), r, timer, log);
+      CHECK(r.status == (refused && status == Status::Optimal ? Status::NumericalError : status));
+    }
+  }
+}
+
+namespace {
+
+// kDisc's quadratic row as the outer approximation holds it, and the bound that y proves at x.
+QcTangentBound disc_bound(const Model& m, const std::vector<double>& x, const std::vector<double>& y) {
+  QuadRow q;
+  q.hi = 25.0;
+  q.qi = {0, 1}, q.qj = {0, 1}, q.qc = {1.0, 1.0};
+  std::vector<const QuadRow*> rows(static_cast<size_t>(m.num_rows()), nullptr);
+  for (Index i = 0; i < m.num_rows(); ++i) {
+    if (m.row_names[i] == "c") rows[i] = &q;
+  }
+  return qc_tangent_bound(m, rows, x, y);
+}
+
+}  // namespace
+
+// MILP_QP_BOUND=2 on a conic answer of reduced accuracy (T-0798): the bound that the duals prove over the tangents at the
+// point. At the optimum with its dual the gap is 0; a point 1e-3 inside the disc is proven to be about 2e-3 off; with no
+// duals at all the bound is the box's. Every bound is one, the same for the maximum.
+TEST(qc_tangent_bound_disc) {
+  const Model m = read_lp_string(kDisc);
+  const double c = 5.0 / std::sqrt(2.0), best = -2.0 * c;
+  std::vector<double> y(static_cast<size_t>(m.num_rows()), 0.0);
+  const Index row = static_cast<Index>(std::find(m.row_names.begin(), m.row_names.end(), "c") - m.row_names.begin());
+  y[row] = -1.0 / (2.0 * c);  // -1 = y (2 x): the objective's gradient along the row's
+  QcTangentBound b = disc_bound(m, {c, c}, y);
+  CHECK(b.proven);
+  CHECK(b.gap <= 1e-12);
+  CHECK(b.bound <= best + 1e-12);
+  CHECK_NEAR(b.bound, best, 1e-12);
+  b = disc_bound(m, {c - 1e-3, c - 1e-3}, y);
+  CHECK(b.proven);
+  CHECK(b.bound <= best + 1e-12);
+  CHECK_NEAR(b.gap, 2e-3, 1e-5);
+  b = disc_bound(m, {c, c}, std::vector<double>(static_cast<size_t>(m.num_rows()), 0.0));
+  CHECK(b.proven);
+  CHECK(b.bound <= best + 1e-12);
+  // The maximum of x + y: the duals in the model's sense (the minimization's negated).
+  Model mx = m;
+  mx.sense = ObjSense::Maximize;
+  for (double& v : mx.obj) v = -v;
+  std::vector<double> ymax = y;
+  for (double& v : ymax) v = -v;
+  b = disc_bound(mx, {c - 1e-3, c - 1e-3}, ymax);
+  CHECK(b.proven);
+  CHECK(b.bound >= -best - 1e-12);
+  CHECK_NEAR(b.gap, 2e-3, 1e-5);
+  // Sizes that do not fit: no bound.
+  CHECK(!disc_bound(m, {c}, y).proven);
+}
+
+// 798054 #70 of T-0770's generator in units of 2^-[2, 10, 13] (T-0798): the column scaling of MILP_COL_UNIT_QUAD leaves
+// the conic method at reduced accuracy, OPTIMAL 4779.734 with its own bound 4779.7338, for 4779.6427. The duals over the
+// tangents prove a gap of 0.09 at that point, and the outer approximation from it answers. MILP_QP_BOUND=1 is the
+// control (it depends on the rounding: on arm64 only).
+TEST(qc_tangent_bound_reduced_accuracy) {
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0798_qc70.mps");
+  const double best = 4779.642749;
+  milp_test::ScopedEnv env;  // T-0798's three switches together, whatever their defaults
+  env.set("MILP_QP_BOUND", "2").set("MILP_COL_UNIT_QUAD", "1").set("MILP_QC_POINT", "1");
+  for (const bool presolve : {true, false}) {
+    const SolveResult r = solve(m, quiet(presolve));
+    std::printf("  t0798_qc70%s: %s %.10g, bound %.10g\n", presolve ? "" : ", no presolve", to_string(r.status), r.objective,
+                r.bound);
+    CHECK(r.status == Status::Optimal);
+    CHECK_NEAR(r.objective, best, 1e-6 * best);
+    CHECK(r.bound <= best + 1e-6 * best);
+  }
+#if defined(__aarch64__)
+  env.set("MILP_QP_BOUND", "1");
+  const SolveResult r = solve(m, quiet(true));
+  CHECK(r.status == Status::Optimal);
+  CHECK(r.objective > best + 1e-5 * best);  // documents the case
+#endif
+}
+
+// free-q1ord-28-row-c of T-0857's generator (T-0798): min t over a convex quadratic row of rank-deficient Q with free
+// columns, optimum 0. The conic method ends at reduced accuracy without a bound from its duals, and the outer
+// approximation from its point accepted an LP point that misses the row by 0.0636 (6e-8 of its terms of 1e6): brought
+// back by MILP_QC_POINT it lay 0.06 from the bound, NUMERIC. The conic point holds, and the search's bound proves it.
+TEST(qc_reduced_accuracy_point_held) {
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0798_row28.mps");
+  milp_test::ScopedEnv env;
+  env.set("MILP_QP_BOUND", "2").set("MILP_QC_POINT", "1");
+  for (const bool presolve : {true, false}) {
+    SolverParams p = quiet(presolve);
+    p.mip_rel_gap = 1e-4;
+    const SolveResult r = solve(m, p);
+    std::printf("  t0798_row28%s: %s %.10g, bound %.10g\n", presolve ? "" : ", no presolve", to_string(r.status),
+                r.objective, r.bound);
+    CHECK(r.status == Status::Optimal);
+    CHECK(std::abs(r.objective) <= 1e-4);
+    CHECK(r.bound <= 1e-6);
+    CHECK(r.has_solution && quad_point_miss(m, r.x).holds);
+  }
 }

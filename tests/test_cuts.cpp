@@ -373,6 +373,164 @@ Model random_netdesign(std::mt19937& rng, bool undirected, bool big = false, boo
   return b.build();
 }
 
+// Random network design with integer capacity modules, with its structure (MILP_MCF_MODULES, T-0977): 3-5 nodes (big:
+// 6-8), 1-4 commodities, per arc 2-3 module columns of common sizes and sometimes a constant capacity,
+//   sum_k x_ak <= base_a + sum_m size_m y_am,
+// undirected: both directions of every commodity share it; totals: the arcs' total flows and their equations, as in
+// n5-3. wide: the module counts are unbounded in effect (no enumeration), else at most 2^10 assignments.
+struct ModuleNet {
+  int nodes = 0;
+  bool undirected = false;
+  std::vector<std::pair<int, int>> arcs;
+  std::vector<int> from, to;  // per commodity
+  std::vector<double> demand, base, size;
+  std::vector<std::vector<Index>> y;                 // [arc][module]
+  std::vector<std::vector<std::vector<Index>>> x;  // [arc][commodity][direction]
+  Model m;
+};
+
+ModuleNet random_modules(std::mt19937& rng, bool undirected, bool totals, bool wide, bool big = false) {
+  ModuleNet N;
+  ModelBuilder b;
+  N.undirected = undirected;
+  N.nodes = big ? 6 + rng() % 3 : 3 + rng() % 3;
+  for (int v = 1; v < N.nodes; ++v) N.arcs.emplace_back(static_cast<int>(rng() % v), v);
+  const size_t max_arcs = big ? 2 * static_cast<size_t>(N.nodes) : wide ? 7 : 5;
+  while (N.arcs.size() < max_arcs && (big || rng() % 4)) {
+    const int i = rng() % N.nodes, j = rng() % N.nodes;
+    if (i != j) N.arcs.emplace_back(i, j);
+  }
+  const int nk = 1 + rng() % 4;
+  const size_t nm = N.arcs.size() <= 3 || wide || big ? 2 + rng() % 2 : 2;
+  N.size = {2.0 + rng() % 3, 5.0 + rng() % 5, 11.0 + rng() % 7};
+  if (rng() % 3 == 0) N.size[1] = 3.0 * N.size[0];  // sizes that divide each other
+  N.size.resize(nm);
+  const bool bases = rng() % 3 == 0;
+  N.x.resize(N.arcs.size()), N.y.resize(N.arcs.size());
+  for (size_t a = 0; a < N.arcs.size(); ++a) {
+    N.base.push_back(bases && rng() % 2 ? 1.0 + rng() % 3 : 0.0);
+    const Index cap = b.add_row("cap" + std::to_string(a), -kInf, N.base[a]);
+    const Index cap2 = totals ? b.add_row("capT" + std::to_string(a), -kInf, N.base[a]) : -1;
+    for (size_t t = 0; t < nm; ++t) {
+      const Index y = b.add_col("y" + std::to_string(a) + "_" + std::to_string(t),
+                                (1.0 + 0.8 * N.size[t]) * (0.7 + 0.1 * (rng() % 7)), 0.0, wide ? 1000.0 : big ? 3.0 : 1.0,
+                                VarType::Integer);
+      N.y[a].push_back(y);
+      b.add_coef(cap, y, -N.size[t]);
+      if (totals) b.add_coef(cap2, y, -N.size[t]);
+    }
+    const Index def = totals ? b.add_row("def" + std::to_string(a), 0.0, 0.0) : -1;
+    if (totals) {
+      const Index tot = b.add_col("T" + std::to_string(a), 0.0, 0.0, kInf);
+      b.add_coef(def, tot, -1.0), b.add_coef(cap2, tot, 1.0);
+    }
+    N.x[a].resize(nk);
+    for (int k = 0; k < nk; ++k) {
+      for (int dir = 0; dir < (undirected ? 2 : 1); ++dir) {
+        const Index j = b.add_col("x" + std::to_string(a) + "_" + std::to_string(k) + "_" + std::to_string(dir),
+                                  0.1 * (rng() % 5), 0.0, kInf);
+        N.x[a][k].push_back(j);
+        b.add_coef(cap, j, 1.0);
+        if (totals) b.add_coef(def, j, 1.0);
+      }
+    }
+  }
+  for (int k = 0; k < nk; ++k) {
+    int o = rng() % N.nodes, d = rng() % N.nodes;
+    if (d == o) d = (o + 1) % N.nodes;
+    if (!undirected && o > d) std::swap(o, d);  // the tree's arcs lead to larger nodes
+    N.from.push_back(o), N.to.push_back(d);
+    N.demand.push_back(1.0 + 0.5 * (rng() % 9));
+    for (int v = 0; v < N.nodes; ++v) {
+      const double s = v == o ? N.demand[k] : v == d ? -N.demand[k] : 0.0;
+      const Index r = b.add_row("bal" + std::to_string(k) + "_" + std::to_string(v), s, s);
+      for (size_t a = 0; a < N.arcs.size(); ++a) {
+        for (size_t dir = 0; dir < N.x[a][k].size(); ++dir) {
+          if ((dir == 0 ? N.arcs[a].first : N.arcs[a].second) == v) b.add_coef(r, N.x[a][k][dir], 1.0);
+          if ((dir == 0 ? N.arcs[a].second : N.arcs[a].first) == v) b.add_coef(r, N.x[a][k][dir], -1.0);
+        }
+      }
+    }
+  }
+  b.model().sense = ObjSense::Minimize;
+  N.m = b.build();
+  return N;
+}
+
+// The cut-set cut of the contract (mcf.hpp, McfModuleSearch), written out: S as a mask of nodes, the commodities that
+// must cross into S (rev: out of S, the same for S's complement; both: either way, undirected only), the arcs of `cap`
+// (a mask) by their capacity and the others by their flow, the divisor delta:
+//   sum_{A1} x_a / (delta f) + sum_{A2} sum_m (floor(c_m / delta) + min(1, frac(c_m / delta) / f)) y_am >= ceil(D / delta),
+// D less the constant capacities of A2. False if there is no such cut (no demand, f out of the c-MIR's range).
+// wrong: 1 the side one too large; 2 f of the divisor delta2; 3 a commodity counted that does not cross.
+bool module_cut(const ModuleNet& N, unsigned S, int mode, unsigned cap, double delta, Cut* cut, int wrong = 0,
+                double delta2 = 0.0) {
+  double D = 0.0;
+  bool extra = false;
+  std::vector<int> dir(N.from.size(), 0);  // 1: into S, -1: out of S, 0: not counted
+  for (size_t k = 0; k < N.from.size(); ++k) {
+    const bool o = S >> N.from[k] & 1, d = S >> N.to[k] & 1;
+    if (!o && d && mode != 1) dir[k] = 1;
+    if (o && !d && mode != 0) dir[k] = -1;
+    if (dir[k] != 0) D += N.demand[k];
+    if (wrong == 3 && dir[k] == 0 && !extra) D += N.demand[k], extra = true;
+  }
+  if (wrong == 3 && !extra) return false;
+  std::vector<size_t> flow, capacity;
+  for (size_t a = 0; a < N.arcs.size(); ++a) {
+    const bool t = S >> N.arcs[a].first & 1, h = S >> N.arcs[a].second & 1;
+    if (t == h || (!N.undirected && (mode == 0 ? t : h))) continue;
+    (cap >> a & 1 ? capacity : flow).push_back(a);
+    if (cap >> a & 1) D -= N.base[a];
+  }
+  if (D <= 1e-6 || flow.size() + capacity.size() == 0) return false;
+  auto frac = [](double v) { return v - std::floor(v); };
+  double f = frac(D / delta);
+  if (f < 1.001e-3 || f > 0.9999) return false;
+  const double side = std::ceil(D / delta) + (wrong == 1);
+  if (wrong == 2) {
+    f = frac(D / delta2);
+    if (f < 1.001e-3 || f > 0.9999) return false;
+  }
+  cut->idx.clear(), cut->val.clear();
+  for (size_t a : flow) {
+    for (size_t k = 0; k < N.from.size(); ++k) {
+      for (size_t r = 0; r < N.x[a][k].size() && dir[k] != 0; ++r) {
+        const int head = r == 0 ? N.arcs[a].second : N.arcs[a].first;
+        if ((S >> head & 1) == (dir[k] > 0)) cut->idx.push_back(N.x[a][k][r]), cut->val.push_back(-1.0 / (delta * f));
+      }
+    }
+  }
+  for (size_t a : capacity) {
+    for (size_t t = 0; t < N.size.size(); ++t) {
+      const double q = N.size[t] / delta;
+      const double c = std::floor(q + 1e-12) + std::min(1.0, std::max(0.0, q - std::floor(q + 1e-12)) / f);
+      if (c > 0.0) cut->idx.push_back(N.y[a][t]), cut->val.push_back(-c);
+    }
+  }
+  cut->rhs = -side;
+  return true;
+}
+
+// The feasible assignments of the integer columns.
+std::vector<std::vector<double>> feasible_ints(const MipProblem& p) {
+  std::vector<std::vector<double>> out;
+  const std::vector<double> zero(p.num_cols(), 0.0);
+  enumerate_ints(p, [&](const std::vector<double>& x) {
+    if (solve_fixed(p, x, zero) != kInf) out.push_back(x);
+  });
+  return out;
+}
+
+// cut_max_violation over those assignments.
+double cut_violation_at(const MipProblem& p, const Cut& cut, const std::vector<std::vector<double>>& points) {
+  std::vector<double> c(p.num_cols(), 0.0);
+  for (size_t k = 0; k < cut.idx.size(); ++k) c[cut.idx[k]] -= cut.val[k];
+  double worst = -kInf;
+  for (const std::vector<double>& x : points) worst = std::max(worst, -solve_fixed(p, x, c) - cut.rhs);
+  return worst;
+}
+
 // Runs the cut loop with the given separators and checks every cut.
 void check_cuts_valid(const MipProblem& p, const CutLoopOptions& opt, int* ncuts, int* ninvalid) {
   // Flow cover cuts are opt-in in the solver; the validity tests always include them.
@@ -1425,6 +1583,196 @@ TEST(cuts_mcf_random_validity) {
   g_origin_count.clear();
   CHECK(nmcf > milp_test::sanitized_count(50, 4));
   CHECK_EQ(ninvalid, 0);
+}
+
+TEST(cuts_mcf_modules_formula) {
+  // The contract's cut (module_cut) for random node sets, commodities, splits and divisors holds at every feasible
+  // point; the three wrong versions of it do not: the test sees such errors.
+  std::mt19937 rng(977);
+  int nets = 0, cuts = 0, invalid = 0;
+  int tried[4] = {0, 0, 0, 0}, violated[4] = {0, 0, 0, 0};
+  for (int t = 0; t < iters(milp_test::sanitized_count(120, 4)); ++t) {
+    const ModuleNet N = random_modules(rng, t % 2 == 1, t % 3 == 0, false);
+    const MipProblem p = make_problem(N.m);
+    const auto points = feasible_ints(p);
+    if (points.empty()) continue;
+    ++nets;
+    for (int c = 0; c < 6; ++c) {
+      const unsigned S = 1 + rng() % ((1u << N.nodes) - 2), cap = rng() % 4 == 0 ? ~0u : rng();
+      const int mode = rng() % (N.undirected ? 3 : 2);
+      const double delta = N.size[rng() % N.size.size()], delta2 = N.size[rng() % N.size.size()];
+      for (int wrong = 0; wrong < 4; ++wrong) {
+        Cut cut;
+        if ((wrong == 2 && delta2 == delta) || !module_cut(N, S, mode, cap, delta, &cut, wrong, delta2)) continue;
+        const bool bad = cut_violation_at(p, cut, points) > 1e-6 * std::max(1.0, std::abs(cut.rhs));
+        ++tried[wrong], violated[wrong] += bad;
+        cuts += wrong == 0, invalid += wrong == 0 && bad;
+      }
+    }
+  }
+  std::printf("  cut-set cuts with modules, written out: %d networks, %d cuts, %d invalid; violated with the side one too "
+              "large %d of %d, with another divisor's f %d of %d, with a commodity that does not cross %d of %d\n",
+              nets, cuts, invalid, violated[1], tried[1], violated[2], tried[2], violated[3], tried[3]);
+  CHECK(cuts > milp_test::sanitized_count(200, 4));
+  CHECK_EQ(invalid, 0);
+  for (int wrong = 1; wrong < 4; ++wrong) CHECK(violated[wrong] > 0);
+}
+
+TEST(cuts_mcf_modules_best_set) {
+  // The search against the best cut of the contract over all node sets, commodities by direction, splits and divisors, at
+  // LP points of small networks: its best base is never better than that (its grade is the violation of a real cut) and
+  // nearly always as good (the sets of these networks are few steps from a node or an arc).
+  std::mt19937 rng(978);
+  set_mcf_modules(1);
+  int nets = 0, points = 0, over = 0, equal = 0, flow_terms = 0, places = 0;
+  for (int t = 0; t < iters(milp_test::sanitized_count(1200, 4)); ++t) {
+    const ModuleNet N = random_modules(rng, t % 2 == 1, t % 3 == 0, true);
+    const MipProblem p = make_problem(N.m);
+    const McfNetwork net = detect_mcf_network(p);
+    // Not the generated one: nodes not told apart, or a single commodity's totals taken for flow rows.
+    if (net.num_nodes != N.nodes || net.num_comms != static_cast<Index>(N.from.size())) continue;
+    DualSimplex lp;
+    lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+    if (lp.solve(LpOptions()) != LpStatus::Optimal) continue;  // no way for a commodity (directed arcs)
+    if (t % 4 != 0) {
+      CutLoopOptions opt = only(true, false, true);  // the point after 1-3 rounds of other cuts: arcs with slack capacity
+      opt.max_rounds = t % 4;
+      Logger log(0);
+      Timer timer;
+      cut_loop(p, lp, opt, log, timer, kInf);
+    }
+    ++nets;
+    std::vector<double> x = lp.col_values();
+    x.resize(p.num_cols());
+    const SparseMatrix R = p.A.transpose();
+    std::vector<double> xs = x;
+    for (Index i = 0; i < p.num_rows(); ++i) {
+      double act = 0.0;
+      for (Index k = R.begin(i); k < R.end(i); ++k) act += R.value[k] * x[R.index[k]];
+      xs.push_back(-act);
+    }
+    std::vector<double> divisors = N.size;
+    for (double c : N.base) {
+      if (c > 0.0) divisors.push_back(c);
+    }
+    double best = 0.0;
+    for (unsigned S = 1; S + 1 < 1u << N.nodes; ++S) {
+      for (int mode = 0; mode < (N.undirected ? 3 : 1); ++mode) {
+        for (unsigned cap = 0; cap < 1u << N.arcs.size(); ++cap) {
+          for (double d : divisors) {
+            Cut cut;
+            if (!module_cut(N, S, mode, cap, d, &cut)) continue;
+            best = std::max(best, (cut.activity(x.data()) - cut.rhs) / std::max(1.0, -cut.rhs));
+          }
+        }
+      }
+    }
+    McfModuleSearch search(p, net);
+    std::vector<McfModuleSearch::Base> bases;
+    search.run(p, xs.data(), {0}, {}, 100000000, 200, &bases);
+    const double found = bases.empty() ? 0.0 : bases[0].violation;
+    for (size_t k = 1; k < bases.size(); ++k) CHECK(bases[k].violation <= bases[k - 1].violation + 1e-9);
+    if (best <= 1e-4 && found == 0.0) continue;
+    ++points;
+    over += found > best + 1e-6;
+    equal += found > best - 1e-6;
+    flow_terms += !bases.empty() && bases[0].flow_term, places += !bases.empty() && bases[0].in_place;
+  }
+  set_mcf_modules(-1);
+  std::printf("  module search against all sets: %d networks, %d with a violated cut, best found in %d (%d with a flow term, "
+              "%d by a capacity in place), graded above it in %d\n", nets, points, equal, flow_terms, places, over);
+  CHECK(points > milp_test::sanitized_count(60, 4));
+  CHECK_EQ(over, 0);
+  CHECK(equal >= points * 9 / 10);
+  CHECK(flow_terms > 0);
+}
+
+TEST(cuts_mcf_modules_random_validity) {
+  // MILP_MCF_MODULES: every cut of the cut loop, with the network separator alone and with all, holds at every feasible
+  // point (enumeration of the module counts, an LP over the flows).
+  std::mt19937 rng(979);
+  set_mcf_modules(1);
+  g_origin_count.clear();
+  const McfCounts c0 = mcf_counts();
+  int nets = 0, checked = 0, invalid = 0;
+  for (int t = 0; t < iters(milp_test::sanitized_count(60, 4)); ++t) {
+    const ModuleNet N = random_modules(rng, t % 2 == 1, t % 3 == 0, false);
+    const MipProblem p = make_problem(N.m);
+    const auto points = feasible_ints(p);
+    if (points.empty()) continue;
+    ++nets;
+    for (int all = 0; all < (t % 5 == 0 ? 2 : 1); ++all) {
+      const CutLoopOptions opt = only(all, all, all, all, true);
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      Logger log(0);
+      Timer timer;
+      std::vector<Cut> cuts;
+      cut_loop(p, lp, opt, log, timer, kInf, &cuts);
+      for (const Cut& c : cuts) {
+        ++checked, ++g_origin_count[c.origin];
+        const double viol = cut_violation_at(p, c, points);
+        if (viol <= 1e-6 * std::max(1.0, std::abs(c.rhs))) continue;
+        ++invalid;
+        std::fprintf(stderr, "  network %d: %s cut violated by %g\n", t, c.origin, viol);
+      }
+    }
+  }
+  set_mcf_modules(-1);
+  const McfCounts c1 = mcf_counts();
+  const int nmod = g_origin_count["mcfmod"];
+  g_origin_count.clear();
+  std::printf("  cut-sets with modules: %d networks, %d cuts checked (%d mcfmod), %d invalid; counted: %lld and %lld networks "
+              "by rule, %lld sets, cuts %lld by a size, %lld by a capacity in place, %lld with a flow term, %lld in a final "
+              "LP\n", nets, checked, nmod, invalid, c1.nets1 - c0.nets1, c1.nets2 - c0.nets2, c1.sets - c0.sets,
+              c1.cuts_module - c0.cuts_module, c1.cuts_place - c0.cuts_place, c1.cuts_flow - c0.cuts_flow,
+              c1.lp_cuts - c0.lp_cuts);
+  CHECK(nmod > milp_test::sanitized_count(50, 4));
+  CHECK_EQ(invalid, 0);
+  CHECK(c1.nets2 > c0.nets2 && c1.cuts_module > c0.cuts_module && c1.cuts_flow > c0.cuts_flow && c1.lp_cuts > c0.lp_cuts);
+}
+
+TEST(cuts_mcf_modules_same_optimum) {
+  // Larger networks: the solver finds the same optimum with MILP_MCF_MODULES as without cuts, and every cut of the
+  // separator holds at that optimum.
+  std::mt19937 rng(980);
+  SolverParams params;
+  params.verbosity = 0;
+  params.threads = 1;
+  params.mip_rel_gap = 1e-9;
+  params.mip_abs_gap = 1e-9;
+  params.node_limit = 20000;
+  int solved = 0, checked = 0, bad = 0;
+  for (int t = 0; t < iters(milp_test::sanitized_count(24, 4)); ++t) {
+    const ModuleNet N = random_modules(rng, t % 2 == 1, t % 3 == 0, false, true);
+    SolveResult r0;
+    {
+      milp_test::ScopedEnv no_cuts("MILP_NO_CUTS", "1");
+      r0 = solve(N.m, params);
+    }
+    if (r0.status != Status::Optimal) continue;
+    ++solved;
+    const MipProblem p = make_problem(N.m);
+    DualSimplex lp;
+    lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+    Logger log(0);
+    Timer timer;
+    std::vector<Cut> cuts;
+    set_mcf_modules(1);
+    cut_loop(p, lp, only(false, false, false, false, true), log, timer, kInf, &cuts);
+    for (const Cut& c : cuts) {
+      ++checked;
+      bad += c.activity(r0.x.data()) - c.rhs > 1e-6 * std::max(1.0, std::abs(c.rhs));
+    }
+    const SolveResult r1 = solve(N.m, params);
+    set_mcf_modules(-1);
+    if (r1.status != Status::Optimal) continue;
+    CHECK_NEAR(r1.objective, r0.objective, 1e-6 * std::max(1.0, std::abs(r0.objective)));
+  }
+  std::printf("  larger networks with modules: %d solved, %d cuts checked against optima, %d violated\n", solved, checked, bad);
+  CHECK(solved >= milp_test::sanitized_count(12, 4));
+  CHECK(checked > milp_test::sanitized_count(20, 4));
+  CHECK_EQ(bad, 0);
 }
 
 TEST(cuts_mir_multicommodity_cut_set) {

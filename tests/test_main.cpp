@@ -22,6 +22,9 @@
 #include "judge_process.hpp"
 #include "milp/core/memory.hpp"
 #include "milp/lp/recession.hpp"
+#include "milp/lp/simplex.hpp"
+#include "milp/search/branch_and_bound.hpp"
+#include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
 #if MILP_TEST_SANITIZED
@@ -251,6 +254,34 @@ int main(int argc, char** argv) {
   if (const milp::RecessionCounts c = milp::recession_counts(); c.calls > 0) {
     std::printf("recession cones: %lld (%lld with a ray, %lld without, %lld undecided), %lld LPs, %lld iterations, work %lld\n",
                 c.calls, c.rays, c.none, c.undecided, c.lps, c.iterations, c.work);
+  }
+  // And how often an unbounded answer after presolve was judged on the model itself (MILP_UNBD_ORIG, T-0840).
+  if (const milp::UnboundedOriginalCounts c = milp::unbounded_original_counts(); c.claims > 0) {
+    std::printf("unbounded answers judged: %lld (%lld with a ray, %lld unbounded without presolve, %lld numeric; %lld judged"
+                " exactly)\n", c.claims, c.rays, c.again, c.numeric, c.exact);
+  }
+  // And how often a NUMERIC answer was asked for a ray of the model (MILP_LP_BAND_RAY, T-0957).
+  if (const milp::BandRayCounts c = milp::band_ray_counts(); c.checked > 0) {
+    std::printf("numeric answers asked for a ray: %lld (%lld a single column; %lld cones judged exactly, %lld by their LP:"
+                " %lld with a ray, %lld not confirmed), work %lld\n",
+                c.checked, c.columns, c.exact, c.lps, c.rays, c.unconfirmed, c.work);
+  }
+  // The same for the refinement steps after the first (MILP_LP_REFINE_STEPS, T-0846): always with the switch.
+  if (const milp::DualSimplex::CheckCounts c = milp::DualSimplex::check_counts();
+      milp::DualSimplex::refine_steps() > 0 || c.refine_again > 0 || c.refine_open > 0) {
+    std::printf("LP values refined again: %lld verdicts checked, %lld refined, %lld took a second step, %lld a third, %lld "
+                "steps after the first, %lld not settled; %lld with a first step that raises the objective\n",
+                c.refine_checked, c.refine_applied, c.refine_again, c.refine_third, c.refine_steps, c.refine_open,
+                c.refine_other);
+  }
+  // And what the exact miss decided in the place of the rounding allowance (MILP_ACCEPT_EXACT; MILP_ACCEPT_EXACT_FIXED, T-0855).
+  {
+    const milp::AcceptExactCounts c = milp::accept_exact_counts();
+    const long long refused = c.refused[0] + c.refused[1] + c.refused[2], taken = c.taken[0] + c.taken[1] + c.taken[2];
+    if (refused + taken + c.verdicts > 0) {
+      std::printf("rows' exact miss: %lld points refused, %lld taken, %lld nodes given up, %lld fixed-integer LPs infeasible\n",
+                  refused, taken, c.nodes, c.verdicts);
+    }
   }
   if (left > 0) std::printf("\nstopped at the first failure: %d tests not run (POPSO_TESTS_STOP)\n", left);
   std::printf("\n%d tests, %d passed, %d failed (%d checks, %d failed)\n", run, run - failed, failed,

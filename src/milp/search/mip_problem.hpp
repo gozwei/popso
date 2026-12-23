@@ -38,6 +38,10 @@ struct QuadRow {
   // The terms of a flat direction cancel: (x0 - 3 x3 + x4)^2 at (9099, 333336361, 1e9) has terms of 1e18 (one ulp 128)
   // for a sum of 256, and the search took that point at the objective -12.38, below the optimum 0.0625, for its 39.0625.
   bool exact = false;
+  // MILP_CONIC_SPARSE (T-0954; set by solve_oa_core where a row was factored on its nonzeros): the tangent's side is summed
+  // without rounding error and rounded up. Plain sums at |x| = 2^30 miss by more than the 4 that a chain of 4,097 columns
+  // has as its side: tangents at the conic method's point cut off its feasible points.
+  bool exact_side = false;
   double activity(const double* x) const;
   // Sum of the absolute values of the terms at x: the scale of the row's violation (separation and acceptance
   // tolerances are relative to max(1, it)). The epigraph row: |eta| instead, the objective's scale (its violation is
@@ -62,6 +66,9 @@ struct QuadRow {
   std::vector<double> cone_b;
   std::vector<std::pair<Index, double>> cone_h;
   double cone_gamma = 0.0, cone_h0 = 0.0;
+  // The row's own constant is at least cone_gamma - cone_slack (its tolerance and the rounding of completed squares): what a
+  // proof on the cone form has to allow for (conic/infeasible.cpp).
+  double cone_slack = 0.0;
   // A valid cut at x, sum coef x <= rhs: the tangent plane of the row's convex function (the row's own, or g of the cone
   // form). False where there is none (zero gradient, the cone's apex, values that are not finite).
   bool linearize(const double* x, std::vector<double>& grad, std::vector<std::pair<Index, double>>& coef,
@@ -118,6 +125,11 @@ struct MipProblem {
     std::vector<std::pair<Index, double>> terms;  // (index into bilinear, coefficient)
   };
   std::vector<LiftedRow> lifted_rows;
+  // MILP_SPATIAL_GAP (T-0863; solve_spatial's second pass): the search values a point with every product column at its
+  // factors' product (set_products), not at the value within its tolerance that the LP left. Each product may be off by
+  // 1e-6 of max(1, |x y|) in a point that holds; in the objective those errors add up, and terms of 1e6 that cancel to
+  // 0.1 left the incumbent 2.7 better than its point (indef boxes, T-0798's 511).
+  bool exact_products = false;
   // Rows outside the LP or products: presolve, symmetry handling, restarts and conflict analysis are off.
   bool nonlinear() const { return !quad_rows.empty() || !bilinear.empty(); }
   // Quadratic objective 1/2 x^T Q x (lower triangle, CSC; sign-adjusted for minimization). Empty
@@ -138,6 +150,9 @@ struct MipProblem {
   const QuadRow* exact_epigraph() const;
   // With such a row: eta set to the quadratic objective's value at x (both ways). Returns whether there is one.
   bool set_epigraph(std::vector<double>& x) const;
+  // With exact_products: every product column set to its factors' product at x (integer factors rounded, as
+  // Bilinear::violation counts them). Returns whether it did.
+  bool set_products(std::vector<double>& x) const;
   // Max violation of bounds, rows, quadratic rows, integrality and implications (|x[col]| where x[z] rounds to zval).
   // lin_viol: the same without the quadratic rows.
   double max_violation(const std::vector<double>& x, double* int_viol = nullptr, double* lin_viol = nullptr) const;
@@ -154,6 +169,13 @@ struct MipProblem {
   // tol + ulps ulp(max_j |a_ij x_j|), without the k (nnz + 1) eps sum_j |a_ij x_j| that max_violation_resolved allows
   // for a computed activity's rounding. Bounds, integrality, implications and quadratic rows as there.
   double max_violation_exact(const std::vector<double>& x, double ulps) const;
+  // MILP_ACCEPT_EXACT=4 (T-0892): the largest miss of a linear row at x with its integers rounded, each computed
+  // error-free as in max_violation_exact, less row_allowance(.., k, tol) over the row's continuous terms alone (a lifted
+  // row's products count as such terms, and are taken at x as it is). A rounded integer is known exactly, so a row of
+  // integers alone has no rounding error to allow for: it is held to tol. A continuous value is the LP's, known to its
+  // rounding only. Rows only: the bounds, integrality and the other kinds of rows are max_violation's. rows: each row's
+  // value (0 where it holds).
+  double max_row_miss(const std::vector<double>& x, double k, double tol, std::vector<double>* rows = nullptr) const;
   // The part of a row's allowance above tol: max(0, k (nnz + 1) eps sabs - tol), sabs = sum_j |a_ij x_j| over its nnz
   // terms. tol + row_allowance(..) = max(tol, k (nnz + 1) eps sabs). The larger of the two, not their sum: a row
   // scaled by a constant (presolve halves or doubles rows) keeps its verdict where the rounding error dominates,

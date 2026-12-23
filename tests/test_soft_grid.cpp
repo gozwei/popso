@@ -1,8 +1,9 @@
-// MILP_SOFT_GRID (T-0734; solver/soft_grid.hpp; off by default): the grid certificate of a sum of independent penalties on
-// binary decisions, against an exact oracle that reads nothing but the model: every assignment of the binaries, in fixed
-// point of 2^-90. The first tests look at the certificate alone (its E, its bound at and next to every grid boundary, what
-// it must refuse), with its proof broken on purpose as their control; the others at whole solves: the gap that it
-// closes, limits, interrupts, failed node LPs, restarts, starts with slack, solves side by side and nested ones.
+// MILP_SOFT_GRID (T-0734; solver/soft_grid.hpp; 2 by default since T-0802): the grid certificate of a sum of independent
+// penalties on binary decisions, against an exact oracle that reads nothing but the model: every assignment of the
+// binaries, in fixed point of 2^-90. The first tests look at the certificate alone (its E, its bound at and next to every
+// grid boundary, what it must refuse), with its proof broken on purpose as their control; the others at whole solves: the
+// gap that it closes, limits, interrupts, failed node LPs, restarts, starts with slack, solves side by side and nested
+// ones, and the default.
 
 #include <algorithm>
 #include <atomic>
@@ -974,6 +975,39 @@ TEST(soft_grid_solves_side_by_side) {
       CHECK_EQ(a.stats.nodes, r->stats.nodes);
     }
   }
+}
+
+// Nothing set is 2 (T-0802): the same solve in every field, answers on the certificate among them; 0 is off, without even
+// a look at the model.
+TEST(soft_grid_default) {
+  const Plain plain;
+  Rng rng(802);
+  long long answers = 0;
+  for (int i = 0; i < 12; ++i) {
+    const Soft s = placement(rng, {9, 3, 4, 6, 1}, i % 2 ? 1e-9 : 0.0);
+    const SolverParams p = params(1e-4);
+    const SoftGridCounts c0 = soft_grid_counts();
+    const SolveResult set = run(s, "2", p);
+    const SoftGridCounts n = since(c0);
+    const SoftGridCounts c1 = soft_grid_counts();
+    const SolveResult unset = run(s, nullptr, p);
+    const SoftGridCounts d = since(c1);
+    CHECK(answer_ok(s, unset, p));
+    CHECK(set.status == unset.status && set.objective == unset.objective && set.bound == unset.bound && set.x == unset.x);
+    CHECK_EQ(set.stats.nodes, unset.stats.nodes);
+    CHECK_EQ(set.stats.lp_iterations, unset.stats.lp_iterations);
+    CHECK_EQ(set.stats.work, unset.stats.work);
+    CHECK_EQ(d.models, 1);
+    CHECK_EQ(d.closes, n.closes);
+    CHECK_EQ(d.answers, n.answers);
+    answers += d.answers;
+    const SoftGridCounts c2 = soft_grid_counts();
+    CHECK(answer_ok(s, run(s, "0", p), p));
+    CHECK_EQ(since(c2).models, 0);
+  }
+  std::printf("  12 models with nothing set: %lld answers on the certificate\n", answers);
+  CHECK(answers > 0);
+  CHECK(!g_inexact);
 }
 
 // Solves that a solve makes itself get no certificate: the stages of several objectives, the reformulated model of an

@@ -1,6 +1,7 @@
 #pragma once
-// MILP_CUT_FRAC_SAFE (T-0758; off by default; read once per process): no Gomory or MIR cut is built from a fractional
-// part that rounding has moved onto the next integer.
+// MILP_CUT_FRAC_SAFE (T-0758; on by default since T-0771, 0: off; read once per process): no Gomory or MIR cut is built
+// from a fractional part that rounding has moved onto the next integer. Meant to go with MILP_LP_COL_SCALE=2 and
+// MILP_TMIR_DROPVAL=2: each of the three alone turns some right answer wrong.
 //
 // Both roundings read the fraction of a coefficient as a - floor(a). In doubles that is 1.0 for a = -5.5e-17, so the
 // GMI function's 1 - f is 0 (exactly: 5.5e-17) and the c-MIR function's floor(a) + (f - f0) / (1 - f0) is -1 + 1 = 0

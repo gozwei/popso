@@ -49,12 +49,26 @@ struct SafeBound {
 // Read at each call.
 bool miqp_check_enabled();
 
-// MILP_MIQP_ROW_RULE=1 (T-0831; off by default, and off with MILP_MIQP_CHECK=0): the active-set method also takes a row or
-// a bound for violated when it is missed by more than 1e-7 plus 4 ulp of its largest term. MILP_MIQP_CHECK's own tolerance
-// grows with the side times the row's norm, so that the plain big-M row x + 1e9 z <= 1e9 was held up to 1e5 and the node's
-// bound was that of a point outside it. And the MIQP search solves a node whose integers are all fixed once more in its box
-// before it keeps the node's bound as not settled. Read at each call.
+// MILP_MIQP_ROW_RULE (T-0831; the default since T-0836, 0 = off, and off with MILP_MIQP_CHECK=0): the active-set method also
+// takes a row or a bound for violated when it is missed by more than 1e-7 plus 4 ulp of its largest term. MILP_MIQP_CHECK's
+// own tolerance grows with the side times the row's norm, so that the plain big-M row x + 1e9 z <= 1e9 was held up to 1e5
+// and the node's bound was that of a point outside it. And the MIQP search solves a node whose integers are all fixed once
+// more in its box before it keeps the node's bound as not settled. Read at each call.
 bool miqp_row_rule_enabled();
+
+// MILP_MIQP_BOX_PROOF=1 (T-0838; off by default, and off with MILP_MIQP_CHECK=0): where the active-set method finds a box
+// empty but its own test refuses the certificate, box_proven_empty decides. That test asks for a gap of 1e-9 times the
+// largest terms: 2 for x1 + x2 + 1e9 z <= 1e9 at z = 1, where x1 >= 0.125 leaves a gap of 0.125, so that the node's bound
+// was kept as not settled and the search ended NUMERIC at the optimum. Read at each call.
+bool miqp_box_proof_enabled();
+
+// Whether the row multipliers y (any: they need not be accurate) prove that no point of the box lb <= x <= ub holds the
+// rows of p, and neither does one that uses up what the solver lets a point miss: 1e-6 plus 4 ulp of its largest term for
+// a row, 1e-6 for the bound of a continuous column. An integer column is taken at its bounds exactly. y_i > 0 stands for
+// row i's lower side, y_i < 0 for its upper one; a multiplier on an infinite side counts as 0. The sums are evaluated in
+// twice the precision and their rounding is allowed for.
+bool box_proven_empty(const MipProblem& p, const std::vector<double>& y, const std::vector<double>& lb,
+                      const std::vector<double>& ub);
 
 // Q: lower triangle of the Hessian (with any convexity shift already added), qx = Q x (full
 // symmetric product). check (MILP_MIQP_CHECK): the bound is lowered by the rounding error of d over the box, and
@@ -84,6 +98,8 @@ struct ActiveSetResult {
   int sharpened = 0;        // MILP_MIQP_CHECK: steps in double-double arithmetic for the safe bound
   int refactored = 0;       // MILP_MIQP_CHECK: 1 if a point was refused and its working set factored again
   int ruled = 0;            // MILP_MIQP_ROW_RULE: misses that only this rule refused
+  int proven = 0;           // MILP_MIQP_BOX_PROOF: 1 if only box_proven_empty settled the box
+  int restarted = 0;        // MILP_MIQP_BOX_PROOF: new factorizations where the method gave up without it
 };
 
 class ActiveSetQp {
@@ -112,6 +128,7 @@ class ActiveSetQp {
   Index n_ = 0, m_ = 0;
   bool check_ = false;        // MILP_MIQP_CHECK
   bool rule_ = false;         // MILP_MIQP_ROW_RULE
+  bool proof_ = false;        // MILP_MIQP_BOX_PROOF
   std::vector<double> shift_;  // diag_shift
   std::vector<double> Qd_;    // dense symmetric Q (+ shift), row-major n x n
   std::vector<double> eps_;   // proximal regularization per column

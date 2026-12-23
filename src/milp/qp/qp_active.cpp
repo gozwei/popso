@@ -4,34 +4,13 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "milp/core/exact_sum.hpp"
+#include "milp/qp/dd.hpp"
+
 namespace milp {
 
 namespace {
 constexpr double kUlp = 2.3e-16;  // a little over 2^-52: a sum of k terms is off by at most k * kUlp * the sum of their sizes
-
-// The unevaluated sum hi + lo of two doubles (106 bits). A sum or product of k terms is off by at most k * kDdUlp * the sum
-// of their sizes.
-constexpr double kDdUlp = 1e-30;
-struct Dd {
-  double hi = 0.0, lo = 0.0;
-  void add(double b, double bl = 0.0) {
-    const double t = hi + b, z = t - hi;
-    const double e = (hi - (t - z)) + (b - z);
-    const double l = lo + bl + e;
-    hi = t + l;
-    lo = l - (hi - t);
-  }
-  void add_product(double a, const Dd& b) {  // += a * b
-    const double q = a * b.hi;
-    const double e = std::fma(a, b.hi, -q), f = std::fma(a, b.lo, e);
-    add(q, f);
-  }
-  void add_product(const Dd& a, const Dd& b) {
-    const double q = a.hi * b.hi;
-    const double e = std::fma(a.hi, b.hi, -q), f = std::fma(a.hi, b.lo, e), g = std::fma(a.lo, b.hi, f);
-    add(q, g);
-  }
-};
 
 // MILP_MIQP_CHECK: the safe bound at (x, y) given as double-doubles, evaluated in that arithmetic. The bound holds for any
 // x and y, so a point that no double can hold may be used: with x_j = 1e5 the nearest doubles leave reduced costs of
@@ -150,7 +129,65 @@ bool miqp_check_enabled() {
 
 bool miqp_row_rule_enabled() {
   const char* v = std::getenv("MILP_MIQP_ROW_RULE");
+  return !(v && *v == '0') && miqp_check_enabled();
+}
+
+bool miqp_box_proof_enabled() {
+  const char* v = std::getenv("MILP_MIQP_BOX_PROOF");
   return v && *v && *v != '0' && miqp_check_enabled();
+}
+
+// For x in the box with a_i x >= row_lb_i - t_i (y_i > 0) or <= row_ub_i + t_i (y_i < 0):
+//   sum_i y_i side_i - sum_i |y_i| t_i <= y^T A x = v^T x <= sum_j v_j (ub_j if v_j > 0, else lb_j) + sum_j |v_j| s_j,
+// v = A^T y, s_j what the bound may be missed by. The box is empty if the left side exceeds the right one.
+bool box_proven_empty(const MipProblem& p, const std::vector<double>& y_in, const std::vector<double>& lb,
+                      const std::vector<double>& ub) {
+  constexpr double kRowTol = 1e-6;  // the rule for an answer's rows and bounds (kFeasTol of miqp.cpp)
+  constexpr double eps = kUlp;
+  const Index n = p.num_cols(), m = p.num_rows();
+  if (static_cast<Index>(y_in.size()) != m) return false;
+  std::vector<double> y = y_in, big(static_cast<size_t>(m), 0.0);  // big: a row's largest term over the box's finite ends
+  for (Index i = 0; i < m; ++i)
+    if (!std::isfinite(y[i]) || (y[i] > 0.0 && !is_finite(p.row_lb[i])) || (y[i] < 0.0 && !is_finite(p.row_ub[i])))
+      y[i] = 0.0;
+  ExactSum gap(0.0);
+  double mag = 0.0, allow = 0.0;
+  Index terms = 0;
+  for (Index j = 0; j < n; ++j) {
+    const double far = std::max(is_finite(lb[j]) ? std::abs(lb[j]) : 0.0, is_finite(ub[j]) ? std::abs(ub[j]) : 0.0);
+    ExactSum v(0.0);
+    double size = 0.0;
+    Index cnt = 0;
+    for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+      const Index i = p.A.index[k];
+      if (y[i] == 0.0) continue;
+      const double a = p.A.value[k];
+      v.add_product(a, y[i]);
+      size += std::abs(a * y[i]);
+      big[i] = std::max(big[i], std::abs(a) * far);
+      ++cnt;
+    }
+    if (size == 0.0) continue;
+    // What the sum may be off by: its last rounding, and the second order of the others (Ogita, Rump, Oishi).
+    const double d = v.value(), c = static_cast<double>(cnt + 2);
+    const double err = eps * std::abs(d) + c * c * eps * eps * size;
+    // Towards an infinite end v_j x_j must fall by more than the rows' allowance grows with their term a_ij x_j there.
+    const double grow = err + 4.0 * kUlp * size;
+    if ((!is_finite(ub[j]) && d > -grow) || (!is_finite(lb[j]) && d < grow)) return false;
+    const double end = d > 0.0 ? ub[j] : lb[j];
+    if (d != 0.0) gap.add_product(-d, end), mag += std::abs(d * end), ++terms;
+    allow += err * far;
+    if (!p.is_int[j]) allow += (std::abs(d) + err) * kRowTol;
+  }
+  for (Index i = 0; i < m; ++i) {
+    if (y[i] == 0.0) continue;
+    const double side = y[i] > 0.0 ? p.row_lb[i] : p.row_ub[i];
+    gap.add_product(y[i], side), mag += std::abs(y[i] * side), ++terms;
+    allow += std::abs(y[i]) * (kRowTol + 4.0 * kUlp * big[i]);
+  }
+  const double c = static_cast<double>(terms + 2), g = gap.value();
+  allow += c * c * eps * eps * mag + eps * std::abs(g);
+  return std::isfinite(g) && std::isfinite(allow) && g > allow * (1.0 + 1e-9);
 }
 
 SafeBound qp_safe_bound(const MipProblem& p, const std::vector<double>& qx, const std::vector<double>& x,
@@ -298,6 +335,7 @@ ActiveSetQp::ActiveSetQp(const MipProblem& p, const std::vector<double>& diag_sh
   m_ = p.num_rows();
   check_ = miqp_check_enabled();
   rule_ = miqp_row_rule_enabled();
+  proof_ = miqp_box_proof_enabled();
   Qd_.assign(static_cast<size_t>(n_) * n_, 0.0);
   for (Index j = 0; j < p.Q.num_major; ++j) {
     for (Index k = p.Q.begin(j); k < p.Q.end(j); ++k) {
@@ -962,6 +1000,20 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
   };
   if (!repair_signs()) return res;
 
+  // MILP_MIQP_BOX_PROOF: the solve goes on from a new factorization of the working set at hand. A factorization made with
+  // z free keeps x <= 1e9 z in the working set when the box fixes z at 1 and x at 0: the borders lose the contradiction in
+  // the rounding of 1e18, and the directions that follow are noise. factor(true) drops such a row.
+  auto restart = [&]() {
+    constexpr int kMaxRestarts = 3;
+    if (!proof_ || res.restarted >= kMaxRestarts) return false;
+    ++res.restarted;
+    pend = false;
+    pend_u = 0.0;
+    if (!factor(true)) return false;
+    eqp();
+    return repair_signs();
+  };
+
   // MILP_MIQP_CHECK: the safe bound at a point better than doubles can hold: Newton steps on the working set (with the
   // factorization at hand) from residuals in double-double arithmetic. One step takes the reduced costs of the free
   // columns from 1e-10 to 1e-18, two to the end of that arithmetic. x and y themselves stay.
@@ -998,10 +1050,18 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
     }
   };
 
-  const int max_iter = 5 * (n + m) + 50;
+  int max_iter = 5 * (n + m) + 50;
+  // MILP_MIQP_BOX_PROOF: after a box was called empty for a miss of at most this (a tenth of what an answer may miss), a
+  // miss up to it counts as none.
+  constexpr double kLoose = 1e-7;
+  double loose = 0.0;
   std::vector<double> z, dcol, drow, dout, dv;
   int prox_rounds = 0;
   while (true) {
+    if (proof_ && res.iterations > max_iter && res.restarted == 0 && flops <= flop_budget && restart()) {
+      max_iter += res.iterations;  // two constraints taking turns on a solution that holds neither
+      continue;
+    }
     if (res.iterations > max_iter || flops > flop_budget) {
       res.reason = res.iterations > max_iter ? "iteration limit" : "work limit";
       res.flops = flops;
@@ -1013,8 +1073,8 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
       for (Index j = 0; j < n; ++j) {
         if (cst[j] != 0) continue;
         const double vl = lb[j] - x[j], vu = x[j] - ub[j];
-        const double tl = check_ ? vtol(lb[j], 1.0) : ptol * (1.0 + std::abs(lb[j]));
-        const double tu = check_ ? vtol(ub[j], 1.0) : ptol * (1.0 + std::abs(ub[j]));
+        const double tl = check_ ? std::max(loose, vtol(lb[j], 1.0)) : ptol * (1.0 + std::abs(lb[j]));
+        const double tu = check_ ? std::max(loose, vtol(ub[j], 1.0)) : ptol * (1.0 + std::abs(ub[j]));
         const bool rl = rule_ && !(vl > tl) && col_missed(j, vl), ru = rule_ && !(vu > tu) && col_missed(j, vu);
         res.ruled += rl + ru;
         if ((vl > tl || rl) && vl > best) best = vl, pend_idx = j, pend_col = true, pend_s = 1.0;
@@ -1023,8 +1083,8 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
       for (Index i = 0; i < m; ++i) {
         if (rst[i] != 0) continue;
         const double vl = (rlb[i] - act[i]) / row_norm_[i], vu = (act[i] - rub[i]) / row_norm_[i];
-        const double tl = check_ ? vtol(rlb[i], row_norm_[i]) / row_norm_[i] : ptol * (1.0 + std::abs(rlb[i]));
-        const double tu = check_ ? vtol(rub[i], row_norm_[i]) / row_norm_[i] : ptol * (1.0 + std::abs(rub[i]));
+        const double tl = check_ ? std::max(loose, vtol(rlb[i], row_norm_[i])) / row_norm_[i] : ptol * (1.0 + std::abs(rlb[i]));
+        const double tu = check_ ? std::max(loose, vtol(rub[i], row_norm_[i])) / row_norm_[i] : ptol * (1.0 + std::abs(rub[i]));
         const bool rl = rule_ && !(vl > tl) && row_missed(i, rlb[i] - act[i]);
         const bool ru = rule_ && !(vu > tu) && row_missed(i, act[i] - rub[i]);
         res.ruled += rl + ru;
@@ -1100,11 +1160,15 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
       npn = 1.0;
     } else {
       for (Index k = rows_.begin(pend_idx); k < rows_.end(pend_idx); ++k) {
+        // MILP_MIQP_BOX_PROOF: only the columns that can move count. With the 1e18 of a fixed binary in npn, x1 + x2 <=
+        // 1e9 z at z = 0 had a rate of 1.09 taken for 0, and a box with feasible points was called empty.
+        if (proof_ && cst[rows_.index[k]] != 0) continue;
         rate += pend_s * rows_.value[k] * z[rows_.index[k]];
         npn += rows_.value[k] * rows_.value[k];
       }
     }
-    for (Index j = 0; j < n; ++j) rmax = std::max(rmax, std::abs(dcol[j]));
+    for (Index j = 0; j < n; ++j)
+      if (!proof_ || cst[j] != 3) rmax = std::max(rmax, std::abs(dcol[j]));  // a fixed column never limits the step
     for (Index i = 0; i < m; ++i) rmax = std::max(rmax, std::abs(drow[i]));
     // Step lengths.
     const double viol = pend_col ? (pend_s > 0 ? lb[pend_idx] - x[pend_idx] : x[pend_idx] - ub[pend_idx])
@@ -1161,6 +1225,15 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
         res.status = St::Infeasible;
         return res;
       }
+      if (proof_ && box_proven_empty(p_, yr, lb, ub)) {
+        res.status = St::Infeasible;
+        res.proven = 1;
+        return res;
+      }
+      // A miss of rounding size: x + 1e9 z <= 1e9 at z = 1 gave x = -9e-9 for 0, and no proof can exist.
+      if (viol <= kLoose) loose = kLoose;
+      if (restart()) continue;
+      res.flops = flops;
       res.reason = "unverified infeasibility";
       return res;
     }
@@ -1175,6 +1248,7 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
     }
     if (!c_ok || static_cast<Index>(borders.size()) > kMaxBorders) {
       if (!factor(false)) {
+        if (restart()) continue;
         res.reason = "dependent working set";
         res.flops = flops;
         return res;

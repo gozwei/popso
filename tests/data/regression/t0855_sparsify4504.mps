@@ -1,0 +1,132 @@
+* T-0855 (MILP_ACCEPT_EXACT_FIXED): the presolve fuzz's family scaled_sparsify, seed 8220003 #4504, optimum 18.1428571.
+* Without presolve, node 18's fixed-integer LP fails and is re-solved over the continuous columns alone; with the
+* integers' activity taken as Dot2's high part (not the plain sum, which clang contracts to fused multiply-adds on arm64)
+* row 3's sides moved by 2.4e-10, that LP failed too, the leaf was dropped and the answer NUMERIC.
+NAME
+OBJSENSE
+    MAX
+ROWS
+ N  OBJ
+ E  r0
+ E  r1
+ G  r2
+ G  r3
+ G  r4
+ G  r5
+ G  r6
+ L  r7
+ L  r8
+ L  r9
+ L  r10
+ G  r11
+ L  link12
+COLUMNS
+    x10  r0  1.1799723510257333e-05
+    x10  r1  -0.0011327734581174772
+    x10  r2  -0.0011327734569847039
+    x10  r3  -3.539917056617117e-06
+    x10  r4  -3.775911523282347e-05
+    x10  r5  -0.0011327734581174774
+    x10  r6  -0.00022230363181648276
+    x10  r7  -5.899861755128666e-06
+    x10  r9  0.0011327734581174772
+    x10  r10  -0.011802728450961737
+    x10  r11  0.0007902241076779461
+    MARKER0  'MARKER'  'INTORG'
+    x9  OBJ  5
+    x9  r2  -2
+    x9  r5  -60.00000006
+    x9  r9  -3.000000003
+    x9  link12  1169863.3620225594
+    MARKER1  'MARKER'  'INTEND'
+    x8  r2  3
+    x8  r7  -3
+    x7  OBJ  4
+    x7  r1  -21.000000020999998
+    x7  r2  -21
+    x7  r4  -0.7000000000000001
+    x7  r6  -4.12119143449278
+    x7  r9  21.000000020999998
+    x7  r10  -218.80570730352426
+    MARKER2  'MARKER'  'INTORG'
+    x6  OBJ  5
+    x6  r2  3
+    x6  r7  -1
+    x6  r8  4
+    MARKER3  'MARKER'  'INTEND'
+    x5  OBJ  -0.019746713027055614
+    x5  r1  0.2369605565616279
+    x5  r3  -0.059240139140406975
+    x5  r4  0.007898685210822246
+    x5  r5  0.23696055656162793
+    x5  r6  0.04650284833513634
+    x5  r9  -0.2369605565616279
+    x5  r10  2.468967720459783
+    MARKER4  'MARKER'  'INTORG'
+    x4  OBJ  4
+    x4  r11  200.9091417246384
+    MARKER5  'MARKER'  'INTEND'
+    x3  OBJ  -4
+    x3  r0  0.75
+    x3  r1  -18.000000017999998
+    x3  r2  -18
+    x3  r3  -0.22500000022500002
+    x3  r4  -0.6000000000000001
+    x3  r5  -18.000000018
+    x3  r6  -3.532449800993812
+    x3  r7  -0.375
+    x3  r8  0.75
+    x3  r10  -187.54774911730652
+    x3  link12  648476.0544736501
+    MARKER6  'MARKER'  'INTORG'
+    x2  r0  -2
+    x2  r3  0.6000000006
+    x2  r4  1
+    x2  r7  1
+    x2  r8  -2
+    x2  r10  31.257958186217753
+    x2  r11  -133.9394278164256
+    x1  OBJ  2
+    x1  r1  6.000000006
+    x1  r2  6
+    x1  r3  -6.000000006
+    x1  r4  0.2
+    x1  r5  6.0000000060000005
+    x1  r6  -5.887416334989686
+    x1  r9  -6.000000006
+    MARKER7  'MARKER'  'INTEND'
+RHS
+    RHS  OBJ  -682662590.4460357
+    RHS  r0  7529.098097740211
+    RHS  r1  -1808772201.6237264
+    RHS  r2  -2000716751.1857312
+    RHS  r3  1952009943.884473
+    RHS  r4  -60292403.66049847
+    RHS  r5  -1808772275.8737264
+    RHS  r6  2e+09
+    RHS  r7  -10330.530700810397
+    RHS  r8  -1.25
+    RHS  r9  1808772183.6237264
+    RHS  r10  1992463490.9412377
+    RHS  r11  504372.2274488246
+    RHS  link12  3890799.2891121414
+RANGES
+    RNG  r2  3
+    RNG  r3  6
+    RNG  r11  200.90914172463818
+BOUNDS
+ LO BND  x10  638434289.6841251
+ UP BND  x10  638519037.4325898
+ BV BND  x9
+ LO BND  x8  2185.660550646764
+ UP BND  x8  2188.660550646764
+ UP BND  x7  2
+ BV BND  x6
+ LO BND  x5  810055041.7742541
+ UP BND  x5  810055143.0569333
+ BV BND  x4
+ UP BND  x3  6
+ UP BND  x2  4
+ LO BND  x1  -333333333
+ PL BND  x1
+ENDATA

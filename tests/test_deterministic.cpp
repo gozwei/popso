@@ -497,3 +497,49 @@ TEST(deterministic_pool_held_cut) {
     CHECK_EQ(a.pool_reheld, b.pool_reheld);
   }
 }
+
+// MILP_TMIR_DENSE (T-0945): at nodes the tableau c-MIR separator skips the rows with more structural entries than the
+// factor times the node pool's max_nnz. gap_medium_1's rows have up to 2.1 times it: at 1.5 most are skipped, and the
+// search stays reproducible; at 4 no row can be skipped (the limit is above n), and the search is the one without the
+// switch, its separator's work included (the count it adds is not charged).
+TEST(deterministic_tmir_dense) {
+  Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/benchmarks/instances/gap_medium_1.mps");
+  MipProblem p;
+  CHECK(MipProblem::from_model(m, &p));
+  const bool verbose = std::getenv("MILP_TEST_VERBOSE") != nullptr;
+  Logger log(0);
+  for (int threads : {1, 2}) {
+    auto run = [&](const char* dense) {
+      milp_test::ScopedEnv env("MILP_TMIR_DENSE", dense);  // read per search
+      SolverParams sp;
+      sp.verbosity = 0;
+      sp.threads = threads;
+      sp.deterministic = true;
+      sp.seed = 1;
+      sp.node_limit = 1500;
+      Timer timer;
+      return branch_and_bound(p, sp, log, timer);
+    };
+    const MipResult off = run("0"), wide = run("4"), a = run("1.5"), b = run("1.5");
+    if (verbose) {
+      std::printf("  gap_medium_1, %d threads: off %lld nodes, %lld tableau calls, work %lld; at 1.5 %lld nodes, %lld calls, "
+                  "work %lld, %lld rows skipped\n",
+                  threads, off.nodes, off.tmir_calls, off.tmir_work, a.nodes, a.tmir_calls, a.tmir_work, a.tmir_dense_rows);
+    }
+    CHECK(off.tmir_calls > 0);
+    CHECK_EQ(off.tmir_dense_rows, 0LL);
+    CHECK_EQ(wide.tmir_dense_rows, 0LL);
+    CHECK_EQ(wide.nodes, off.nodes);
+    CHECK_EQ(wide.lp_iterations, off.lp_iterations);
+    CHECK_EQ(wide.tmir_calls, off.tmir_calls);
+    CHECK_EQ(wide.tmir_work, off.tmir_work);
+    CHECK(a.tmir_dense_rows > 0);
+    CHECK(a.tmir_calls > 0);
+    // Less work per call (the rows skipped make no cuts).
+    CHECK(static_cast<double>(a.tmir_work) / a.tmir_calls < 0.5 * static_cast<double>(off.tmir_work) / off.tmir_calls);
+    CHECK_EQ(a.nodes, b.nodes);
+    CHECK_EQ(a.lp_iterations, b.lp_iterations);
+    CHECK_EQ(a.tmir_dense_rows, b.tmir_dense_rows);
+    CHECK_EQ(a.tmir_work, b.tmir_work);
+  }
+}

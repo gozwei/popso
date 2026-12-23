@@ -49,7 +49,7 @@ void exact_cover_count(const ExactCoverCounts& more) {
 
 int exact_cover_mode() {
   const char* v = std::getenv("MILP_EXACT_COVER");
-  return !v || !*v ? 0 : std::clamp(std::atoi(v), 0, 1);
+  return !v || !*v ? 1 : std::clamp(std::atoi(v), 0, 1);
 }
 
 int exact_cover_break() {

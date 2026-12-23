@@ -441,7 +441,7 @@ AtomicCounts g_counts;
 int pack_repair_mode() {
   static const int mode = [] {
     const char* v = std::getenv("MILP_PACK_REPAIR");
-    return v ? std::atoi(v) : 0;
+    return !v || !*v ? 2 : std::atoi(v);
   }();
   const int o = g_mode_override.load(std::memory_order_relaxed);
   return o >= 0 ? o : mode;
@@ -543,5 +543,7 @@ void count_pack_repair(const PackRepairReport& r) {
 void count_candidate(CandidateOutcome o) {
   ++(o == CandidateOutcome::Lost ? g_counts.lost : o == CandidateOutcome::Refused ? g_counts.refused : g_counts.accepted);
 }
+
+const CandidateOrigin kPackRepairOrigin{"Pack repair", "pack repair", count_candidate};
 
 }  // namespace milp

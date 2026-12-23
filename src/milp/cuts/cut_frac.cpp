@@ -17,7 +17,7 @@ std::atomic<long long> g_again[3], g_lost[3], g_refused[3];
 bool cut_frac_safe_enabled() {
   static const bool env = [] {
     const char* v = std::getenv("MILP_CUT_FRAC_SAFE");
-    return v && std::atoi(v) != 0;
+    return v == nullptr || *v == '\0' || std::atoi(v) != 0;  // on by default since T-0771; 0: off
   }();
   const int o = g_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o != 0;

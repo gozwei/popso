@@ -92,6 +92,7 @@ from pathlib import Path
 BENCH = Path(__file__).resolve().parent
 RUN = BENCH / "run.py"
 sys.path.insert(0, str(BENCH))
+from lib import localcap  # noqa: E402
 from lib.primal import pgap as primal_gap  # noqa: E402
 from lib.proc import crash_of  # noqa: E402
 from lib.verdict import IN_BAND, JUDGE  # noqa: E402
@@ -105,7 +106,7 @@ def crash_msg(r):
     is the unit's, not the solver's)."""
     if r.get("class") == "CRASH":
         return r.get("message") or "died"
-    if r.get("class") == "error" and not str(r.get("message", "")).startswith("queue unit failed"):
+    if r.get("class") == "error" and not str(r.get("message", "")).startswith(NO_RESULT):
         c = crash_of(r.get("returncode"))
         if c:
             return f"died: {c} (recorded as an error: {r.get('message', '')})"
@@ -341,7 +342,7 @@ def run_plan_queue(plan, args):
                 why = "cancelled" if u["exit"] is None else f"exit {u['exit']}"
                 rec = {"instance": run_inst_name(f), "file": f, "time": 0.0, "class": "error", "status": None,
                        "objective": None, "returncode": u["exit"],
-                       "message": f"queue unit failed ({why}; tools/jobq.py log "
+                       "message": f"{NO_RESULT} ({why}; tools/jobq.py log "
                                   + (f"{u['retry']} 0" if u.get("retry") else f"{name} {u['idx']}") + ")"}
             rec["machine"] = u["machine"]
             got[(seed, label, f)] = rec
@@ -357,7 +358,7 @@ def run_plan_queue(plan, args):
         raise
     if final != "done":
         raise SystemExit(f"[ab] queue job {name} {final}")
-    bad = [r for r in got.values() if r["class"] == "error" and r["message"].startswith("queue unit failed")]
+    bad = [r for r in got.values() if r["class"] == "error" and r["message"].startswith(NO_RESULT)]
     if bad:
         print(f"[ab] WARNING: {len(bad)} run(s) came back without a result, counted as errors: "
               + ", ".join(sorted({r['instance'] for r in bad})[:10]), flush=True)
@@ -386,6 +387,9 @@ def run_plan(plan, args):
     """Runs the plan (make_plan): its run.py results, in the plan's order."""
     if args.queue:
         return run_plan_queue(plan, args)
+    localcap.refuse("ab.py", args.jobs, args.threads, sys.argv[1:],
+                    "python3 benchmarks/ab.py --queue --queue-name <task>-<what> --queue-tags node "
+                    "--a-commit <A> --b-commit <B> {}")
     if args.jobs > 1 and not args.sequential:
         # All runs at once over one pool (slots.py): each run.py would otherwise idle down to its last instances
         # before the next one starts (on the 12-job server, minutes per run).
@@ -679,6 +683,8 @@ def pool_jobs(files, move=0.10):
               f"CRASH {len(crash[s])}  INVALID {len(invalid[s])}  gap open {gapopen[s]}  "
               f"numeric point off {pointoff[s]}  "
               f"shifted geomean {sgm([per[n][0 if s == 'A' else 1] for n in names]):.3f}s")
+    if lost_line(invalid, len(names) * nseeds):
+        print(lost_line(invalid, len(names) * nseeds))
     verdict = "FASTER" if hi < 1.0 else "SLOWER" if lo > 1.0 else "no significant difference"
     print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}"
           + not_a_pass(wrong, crash, invalid))
@@ -715,6 +721,17 @@ def void_line(void):
     return (f"  {len(void)} pair{'s' * (len(void) != 1)} without a verdict on speed (an arm wrong or invalid), counted "
             "at a ratio of 1: " + ", ".join(f"{n} seed {s}" for n, s in sorted(void)[:20])
             + (", ..." if len(void) > 20 else ""))
+
+
+NO_RESULT = "queue unit failed"  # the start of the message of a run whose queue unit left no record
+
+
+def lost_line(invalid, npairs):
+    """The summary's line on the pairs dropped because a queue unit left no result in an arm (T-0980): how many, and
+    which; "" for none. invalid: {side: [(instance, seed, message)]}. They are among void_line's pairs."""
+    lost = sorted({(n, s) for side in ("A", "B") for n, s, msg in invalid[side] if msg.startswith(NO_RESULT)})
+    return (f"  {len(lost)} of {npairs} pairs dropped, a queue unit without a result: "
+            + ", ".join(f"{n} seed {s}" for n, s in lost[:20]) + (", ..." if len(lost) > 20 else "")) if lost else ""
 
 
 def report_failures(wrong, crash, inband, invalid):
@@ -1336,6 +1353,8 @@ def main():
               f"shifted geomean {sgm(a_all if side == 'A' else b_all):.3f}s")
     if void:
         print(void_line(void))
+    if lost_line(invalid, npairs):
+        print(lost_line(invalid, npairs))
     verdict = "FASTER" if hi < 1.0 else "SLOWER" if lo > 1.0 else "no significant difference"
     print(f"  ratio B/A of shifted geomeans: {ratio:.3f}   90% CI [{lo:.3f}, {hi:.3f}]  -> B is {verdict}"
           + not_a_pass(wrong, crash, invalid))

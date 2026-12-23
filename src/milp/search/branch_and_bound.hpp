@@ -8,12 +8,15 @@
 
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
+#include "milp/heuristics/group_lns.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/soft_grid.hpp"
 #include "milp/solver/solver.hpp"
 
 namespace milp {
+
+struct CandidateOrigin;  // heuristics/pack_repair.hpp
 
 // Pseudocosts handed from a search to its restart (solver.cpp): per (column, direction) entry, key
 // 2 j + (dir > 0), the sum of the objective gains per unit and their count, and the same for the
@@ -89,6 +92,9 @@ struct MipResult {
   // Node cut pool (statistics): cuts deleted from the pool and no longer held that a stored basis held again from
   // the storing worker's LP, and warm starts that found no cut for a pool row of their basis (started cold; T-0192).
   long long pool_reheld = 0, pool_held_misses = 0;
+  // Node tableau c-MIR separation (statistics, T-0945): its calls and their work (the separator's count), the tree
+  // nodes' work (all of it, the calls' included), and the tableau rows MILP_TMIR_DENSE skipped.
+  long long tmir_calls = 0, tmir_work = 0, tmir_node_work = 0, tmir_dense_rows = 0;
   // Deterministic mode with the counted heap (SearchOptions::heap_base): the memory-limit stop came from the
   // resident-size safety net (not reproducible), not from the counted bytes.
   bool mem_resident_stop = false;
@@ -152,6 +158,9 @@ struct SharedIncumbent {
 
 struct SearchOptions {
   double cutoff = kInf;            // only solutions with internal objective (incl. offset) below this matter
+  // The problem has the numbers of the user's model: no column shifted, folded or scaled, no reformulation, and no presolve
+  // before this one (solver.cpp sets it for the first presolve only). PresolveOptions::copy_diff_last needs it.
+  bool as_given = false;
   bool sub_mip_heuristics = true;  // RENS/RINS; disabled inside sub-MIPs to avoid recursion
   bool allow_restart = false;      // may return a root restart request (MipResult::restart)
   int restarts_done = 0;           // root restarts before this search (solver.cpp)
@@ -193,13 +202,21 @@ struct SearchOptions {
   // cutoff below the optimum 6307996, and 6315970 came back as optimal).
   std::vector<double> start;
   double start_objective = kInf;
-  // A point a constructor of the solver made for the problem (MILP_PACK_REPAIR, T-0731), in this problem's columns,
+  // A restart's presolve (solver.cpp; PresolveOptions::obj_lower, obj_upper): the objective, with the offset, of the best
+  // point that the searches before found, and their best bound.
+  double presolve_cutoff = kInf, presolve_bound = -kInf;
+  // A point a constructor of the solver made for the problem (MILP_PACK_REPAIR, MILP_PEAK_LOAD), in this problem's columns,
   // with the objective (incl. the offset) it had where it was made. Unlike `start` it is a guess: it is offered to the
   // search once, after the start and before the root LP, if it still holds this problem exactly (candidate_fault) and
   // keeps its objective. Otherwise it is dropped: no repair, no cutoff from its objective, nothing fixed or bounded by
   // it. For the first search of a solve only: restarts, re-solves and sub-MIPs do not get it.
   std::vector<double> candidate;
   double candidate_objective = kInf;
+  const CandidateOrigin* candidate_origin = nullptr;  // who made it (null: MILP_PACK_REPAIR)
+  // MILP_GROUP_LNS (T-0748): a restriction of a staged assignment model, in this problem's columns. The root's RENS step
+  // spends a part of its allowance on it, once (Search::root_rens_group). For the first search of a solve only, as
+  // `candidate`.
+  GroupLnsPlan group_lns;
   bool no_zerohalf = false;  // root cut loop without zero-half cuts
   bool root_lns = true;  // root LNS rounds allowed (restart: only if they improved before it)
   std::atomic<long long>* progress = nullptr;  // LP iterations of this search are added here as it goes
@@ -232,6 +249,8 @@ struct SearchOptions {
   std::vector<double> debug_point;
   // Symmetry-breaking rows were already considered for this problem (solver.cpp symmetry_rows).
   bool sst_done = false;
+  // MILP_FOLD_INT was already considered for this problem (solver.cpp solve_int_folded).
+  bool int_fold_done = false;
   // MILP_NUMERIC_RESOLVE=2 with MILP_LP_RAY_VERIFY (T-0736, the defaults; solver.cpp sets it to search a presolved problem):
   // a root whose Unbounded claim was refused and that the recovery could not solve ends the search (NUMERIC,
   // MipResult::refused_root_ray) instead of being branched without its LP: the problem is solved again without presolve,
@@ -257,6 +276,13 @@ struct SearchOptions {
   // takes the point as with the switch off. Called from several threads at once; the same answer for the same
   // point. Copied into restarts and racing searches; sub-MIPs start from fresh options.
   std::function<double(const std::vector<double>& x)> refused_check;
+  // MILP_ANSWER_RETRY (T-0765; solver.cpp sets it for the one solve after a refused answer): an incumbent holds every row
+  // and bound within 1e-6 in exact arithmetic, its integers integral (holds_exactly, search/exact_repair.hpp). A point
+  // that does not is repaired (exact_repair) or not taken, so that the tree does not close on it; one that does is taken
+  // although the plain sums miss. A node with every integer fixed whose LP point does not is decided by exact_repair's
+  // bound: the LP's own value may be no point's. Linear models without implications only. Not copied into sub-MIPs,
+  // whose points come back through the same test.
+  bool answer_exact = false;
   // Tests (T-0684): called for each node branched on after its LP, as its two children are made, with the node's id,
   // the column and the bounds assigned to the down and the up child (internal, without the offset). Called from
   // several threads at once in a search with several. Not copied into sub-MIPs.
@@ -353,29 +379,67 @@ OrbitalFixingCounts orbital_fixing_counts();
 // repair LP's point. refused: within the allowance and not by the exact miss; taken: the other way round.
 // nodes (T-0663): the nodes given up on an integral LP point refused that way (no children, their bound lost);
 // splits: those decided as without the switch, within a worker's budget (MILP_ACCEPT_EXACT_SPLITS).
+// verdicts (T-0855, MILP_ACCEPT_EXACT_FIXED): the fixed-integer LPs found infeasible by the exact miss that the rounding
+// allowance leaves without a verdict.
 struct AcceptExactCounts {
   long long refused[3] = {0, 0, 0}, taken[3] = {0, 0, 0};
-  long long nodes = 0, splits = 0;
+  long long nodes = 0, splits = 0, verdicts = 0;
 };
 AcceptExactCounts accept_exact_counts();
 
-// MILP_FIXED_LP_SAFE (T-0698, after T-0694's M3; 0, off by default; read when a search starts): a node with every
-// integer fixed whose LP was solved once more from scratch (linear models; every pure LP whose first optimum its safe
-// bound did not confirm ends there) closes only at such an LP's safe bound: it reaches the cutoff, or the point's
-// objective within what OPTIMAL claims (the final bound is then the safe bound where that lies below the pruning
+// MILP_FIXED_LP_SAFE (T-0698, after T-0694's M3; 2 by default since T-0723; read when a search starts): a node with
+// every integer fixed whose LP was solved once more from scratch (linear models; every pure LP whose first optimum
+// its safe bound did not confirm ends there) closes only at such an LP's safe bound: it reaches the cutoff, or the
+// point's objective within what OPTIMAL claims (the final bound is then the safe bound where that lies below the pruning
 // margin). Else the point is kept, the node's bound stays open at the best safe bound, and the search cannot end
 // OPTIMAL above it (NUMERIC). The safe bound is DualSimplex::safe_objective's, strict but
 // for dual infeasibilities within the tolerance on infinite sides, which it charges by an estimate: T-0694's case 2
 // stays open at -0.00048827, its optimum -0.00051117.
+// =2 (T-0848): also a node with every integer fixed whose integral LP point misses the model and is repaired by such an
+// LP (MILP_INT_CLOSE_EXACT): it closes on the repaired point only where that LP proved it, by the same rule; else it
+// goes on to the leaf above.
 bool fixed_lp_safe_enabled();
+int fixed_lp_safe_level();
 // The nodes it judged so far in this process (every search and thread, sub-MIPs included, counted as they happen;
 // nothing with the switch off): leaves: with a point the model takes (or one that reaches the cutoff over the model's
 // bounds); second: those closed after the first such LP proved nothing; refused: those given up. With refused at 0
 // and second at 0 every node closed where it closes without the switch (the final bound may be lower, as above).
+// repaired (=2): repaired points judged before a node closed on one; repaired_open: those whose LP did not prove them.
+// point, refined: MILP_FIXED_LP_POINT's, of the nodes closed.
 struct FixedLpSafeCounts {
-  long long leaves = 0, second = 0, refused = 0;
+  long long leaves = 0, second = 0, refused = 0, repaired = 0, repaired_open = 0, point = 0, refined = 0;
 };
 FixedLpSafeCounts fixed_lp_safe_counts();
+// MILP_FIXED_LP_POINT (T-0816; on by default since T-0723; read when a search starts; nothing without
+// MILP_FIXED_LP_SAFE): two more ways for such a node to close, tried only where it would not.
+//   refined: the bound of the LP's duals beyond double precision (DualSimplex::refined_bound), where the safe bound
+//   proves less: at costs of 2^40 the duals are no doubles and the safe bound is -inf beside the exact optimum.
+//   point: the point's objective summed error-free, where the plain sum, rounded, lies beyond the bound. The incumbent
+//   then takes that value, so that the final bound is not the rounded one.
+bool fixed_lp_point_enabled();
+
+// MILP_ROUND_MISS (T-0890; 0, off by default; read when a search starts): a node (not the root) with fractional
+// candidates is branched first on an integer inside the integrality tolerance whose rounding breaks a model row by more
+// than 1e-6; where that integer lies past its node bound instead, the node's LP is solved again, cold (see
+// Search::round_miss_ in branch_and_bound.cpp). branches, resolves: those so far in this process (every search and
+// thread, sub-MIPs included; nothing with the switch off).
+bool round_miss_enabled();
+struct RoundMissCounts {
+  long long branches = 0;
+  long long resolves = 0;
+};
+RoundMissCounts round_miss_counts();
+
+// MILP_SAFE_CONTOBJ (simplex.hpp, T-0776; on by default since T-0896): what the closing margin of a continuous
+// objective did to integral LP points so far in this process (every search and thread, sub-MIPs included, counted as they happen;
+// nothing with the switch off). points: node LPs whose integral optimum was taken but whose safe bound fell short of
+// the cutoff by the margin alone, so that the node was solved once more from scratch instead of closed; splits: those
+// where the second LP's did too and an integer column's domain was split; leaves: nodes with every integer fixed that
+// closed on an LP whose safe bound leaves more below the point than OPTIMAL claims (MILP_FIXED_LP_SAFE gives them up).
+struct ContObjCounts {
+  long long points = 0, splits = 0, leaves = 0;
+};
+ContObjCounts contobj_counts();
 
 // MILP_NODE_LP_CAP (T-0513; on by default since T-0591): the node LPs stopped so far in this process (every search
 // and thread, sub-MIPs included, counted as they happen) at the relative cap (rel) and at a deterministic tree task's
@@ -423,6 +487,20 @@ ContradictCounts contradict_counts();
 // incumbent is feasible within it: the answer of the model relaxed by the tolerance), anything else NUMERIC with it.
 bool root_contradict_enabled();
 
+// MILP_POLISH_POOL (T-0804; on by default since T-0938, 0 switches it off; read when a search starts): where the final
+// polish takes its polished point, an earlier incumbent of the search that is better by more than the pruning margin and
+// as feasible (no more violation, or, with other integers, at most 1e-9) is taken instead. The search itself is the same;
+// only its result changes, and with a restart's result the start of the restarted search.
+bool polish_pool_enabled();
+// What it did so far in this process (every main search; sub-MIPs are not polished): the results that are an earlier
+// incumbent, answers (an answer, or a restarted search's result) and restarts (the start handed to a restart), and of
+// both those that had left the solution pool (kept: the last exact incumbent pushed out of its 10). solve() prints the
+// difference over the solve.
+struct PolishPoolCounts {
+  long long answers = 0, restarts = 0, kept = 0;
+};
+PolishPoolCounts polish_pool_counts();
+
 // MILP_SB_ABS_BOUND (T-0684; default 1 since T-0722, 0 as before; read when a search starts): a strong-branching probe
 // solved to optimality hands on its child's safe bound z as the LP gave it. The children of the branching and the
 // root's bound, max(parent, min(z_down, z_up)) over the candidates, take z; the gain max(z - obj, 0) over the parent's
@@ -442,6 +520,35 @@ struct SbAbsCounts {
   long long children = 0, moved = 0, differ = 0, above = 0, root = 0;
 };
 SbAbsCounts sb_abs_counts();
+
+// The root's neighbourhood searches near the root bound (T-0950; all off by default, read once per process):
+//  - MILP_ROOT_LNS_SKIP_GAP = g (default 0.005, the skip as before): the root LNS rounds (RINS and mutation after the
+//    dives and RENS) are skipped when the incumbent is within g x max(1, |incumbent|) of the root LP bound. Any other
+//    value also skips them when the gap is closed by the solve's own tolerances (gap_closed_at); 0: only then.
+//    neos-1171448: RENS reaches -307.5, 0.49% from the bound -309, and the rounds that find -309 in 0.03 s never ran.
+//  - MILP_ROOT_RENS_SKIP_GAP = g (default 0.005): the same for RENS after the cut loop with the loop's record
+//    (MILP_CUTLOOP_HEUR=2), which skips it at the rounds' gap.
+//  - MILP_ROOT_LNS_FIRST = 2: with an incumbent at the start of the root heuristics, one LNS round runs before the
+//    dives and the sub-MIPs; if it closes the gap the root heuristics end there, otherwise the dives and RENS run as
+//    before (neos-960392: the FJ helper's mutation stream that finds its optimum runs while the root does) and the
+//    usual rounds follow, the first of them counted as done (a failed first round is followed by the retry round).
+//    1 (gozwei/popso#4, v0.9): every round before the dives, again after them only if they improved the incumbent.
+// root_lns_enabled: one of them is set to a value other than its default. root_lns_counts: what they changed so far
+// in this process (every search and thread, restarts and sub-MIPs included; counted with the switches on only):
+// rounds that ran inside the 0.005 skip (lns_inside, of them lns_inside_won improved the incumbent) and rounds
+// skipped outside it (lns_outside); RENS likewise (rens_inside, rens_inside_found with a point below its cutoff,
+// rens_outside); MILP_ROOT_LNS_FIRST=2's rounds before the dives (first_rounds, first_won improved the incumbent,
+// first_closed then closed the gap and ended the root heuristics).
+bool root_lns_enabled();
+double root_lns_skip_gap();
+double root_rens_skip_gap();
+int root_lns_first_mode();
+struct RootLnsCounts {
+  long long lns_inside = 0, lns_inside_won = 0, lns_outside = 0;
+  long long rens_inside = 0, rens_inside_found = 0, rens_outside = 0;
+  long long first_rounds = 0, first_won = 0, first_closed = 0;
+};
+RootLnsCounts root_lns_counts();
 
 // MILP_INT_ROW_SIDE (T-0386; default 0, off; read when a search starts): the search reads an integral row's side
 // with the row's tolerance. In a row whose columns are all integers and whose coefficients are all integral, every

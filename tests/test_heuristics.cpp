@@ -582,8 +582,8 @@ MipProblem rounding_gadget(int e, bool extra) {
 
 }  // namespace
 
-// MILP_LMIP_EXACT (T-0760): no point is reported that only the rounding of a row's plain sum makes feasible, and the
-// search goes on after the refusal. Control: with the switch off such points are reported.
+// MILP_LMIP_EXACT (T-0760, on by default since T-0771): no point is reported that only the rounding of a row's plain sum
+// makes feasible, and the search goes on after the refusal. Control: with the switch off such points are reported.
 TEST(lmip_exact_refuses_points_feasible_by_rounding) {
   for (const bool extra : {false, true}) {
     // (At the objective -12 a better point is 1.2e-4 below: more than half an ulp of M up to 2^39.)
@@ -989,16 +989,19 @@ const PresolveSwitch kPresolveSwitches[] = {
     {"MILP_LIFT_CARRY", "0", [](const PresolveOptions& o) { return !o.lift_carry; }, "carried"},
     {"MILP_LIFT_DYADIC", "1", [](const PresolveOptions& o) { return o.lift_dyadic; }, "carried"},
     {"MILP_PROBE_EXACT_SLACK", "0", [](const PresolveOptions& o) { return o.probe_exact_slack == 0; }, "carried"},
+    {"MILP_PROBE_EXACT_BOUNDS", "1", [](const PresolveOptions& o) { return o.probe_exact_bounds; }, "carried"},
     {"MILP_UNIT_ROWS", "1", [](const PresolveOptions& o) { return o.unit_rows; }, "carried"},
     {"MILP_DUALBD_ROWEPS", "0", [](const PresolveOptions& o) { return !o.dual_bound_row_eps; }, "carried"},
     {"MILP_DUALBD_ERR", "0", [](const PresolveOptions& o) { return !o.dual_bound_err; }, "carried"},
-    {"MILP_DOM_CARRY", "1", [](const PresolveOptions& o) { return o.dominated_carry; }, "carried"},
+    {"MILP_DOM_CARRY", "0", [](const PresolveOptions& o) { return !o.dominated_carry; }, "carried"},
+    {"MILP_DOM_CARRY_ROUND", "0", [](const PresolveOptions& o) { return !o.dominated_carry_round; }, "carried"},
     {"MILP_REDUNDANT_ABS", "1", [](const PresolveOptions& o) { return o.redundant_abs; }, "carried"},
     {"MILP_IMPLIED_ABS", "1", [](const PresolveOptions& o) { return o.implied_abs; }, "carried"},
     {"MILP_PRESOLVE_CARRY_GAIN", "0", [](const PresolveOptions& o) { return !o.carry_gain; }, "carried"},
     {"MILP_PARALLEL_CROSS", "1", [](const PresolveOptions& o) { return o.parallel_cross; }, "carried"},
     {"MILP_PARALLEL_CARRY", "0", [](const PresolveOptions& o) { return !o.parallel_carry; }, "carried"},
-    {"MILP_PARALLEL_EQ", "1", [](const PresolveOptions& o) { return o.parallel_equation; }, "carried"},
+    {"MILP_PARALLEL_EQ", "0", [](const PresolveOptions& o) { return !o.parallel_equation; }, "carried"},
+    {"MILP_PARALLEL_CARRY_OUT", "0", [](const PresolveOptions& o) { return !o.parallel_carry_out; }, "carried"},
     {"MILP_DOMCOL_RESUME", "1", [](const PresolveOptions& o) { return o.dominated_resume; }, "carried"},
     {"MILP_AGG_PIVOT", "0", [](const PresolveOptions& o) { return !o.agg_pivot; }, "override: off"},
     {"MILP_AGG_PIVOT_MAX", "50", [](const PresolveOptions& o) { return o.agg_pivot_max == 50.0; }, "carried"},
@@ -1008,14 +1011,15 @@ const PresolveSwitch kPresolveSwitches[] = {
     {"MILP_SPARSIFY_TOL", "0", [](const PresolveOptions& o) { return !o.sparsify_tol; }, "carried"},
     {"MILP_SPARSIFY_PARALLEL", "0", [](const PresolveOptions& o) { return !o.sparsify_parallel; }, "carried"},
     {"MILP_SINGLETON_CARRY", "0", [](const PresolveOptions& o) { return !o.singleton_carry; }, "carried"},
-    {"MILP_SINGLETON_OUT", "1", [](const PresolveOptions& o) { return o.singleton_out; }, "carried"},
+    {"MILP_SINGLETON_OUT", "0", [](const PresolveOptions& o) { return !o.singleton_out; }, "carried"},
+    {"MILP_SINGLETON_INT", "1", [](const PresolveOptions& o) { return o.singleton_int; }, "carried"},
     {"MILP_GROUP_TOL", "0", [](const PresolveOptions& o) { return !o.group_tol; }, "carried"},
     {"MILP_SIDE_EXACT", "1", [](const PresolveOptions& o) { return o.side_exact; }, "carried"},
     {"MILP_FIX_SIDE_EXACT", "0", [](const PresolveOptions& o) { return !o.fix_side_exact; }, "carried"},
+    {"MILP_FIXED_SIDE_EXACT", "0", [](const PresolveOptions& o) { return o.fixed_side_exact == 0; }, "carried"},
     {"MILP_FIXED_SIDE_EXACT", "1", [](const PresolveOptions& o) { return o.fixed_side_exact == 1; }, "carried"},
-    {"MILP_FIXED_SIDE_EXACT", "2", [](const PresolveOptions& o) { return o.fixed_side_exact == 2; }, "carried"},
-    {"MILP_FIXED_VALUE_ERR", "1", [](const PresolveOptions& o) { return o.fixed_value_err; }, "carried"},
-    {"MILP_COEF_ERR_RANGE", "1", [](const PresolveOptions& o) { return o.coef_err_range; }, "carried"},
+    {"MILP_FIXED_VALUE_ERR", "0", [](const PresolveOptions& o) { return !o.fixed_value_err; }, "carried"},
+    {"MILP_COEF_ERR_RANGE", "0", [](const PresolveOptions& o) { return !o.coef_err_range; }, "carried"},
     {"MILP_PROP_SIDE_CARRY", "1", [](const PresolveOptions& o) { return o.prop_side_carry; }, "carried"},
     {"MILP_SIDE_RECORD", "0", [](const PresolveOptions& o) { return o.side_record == 0; }, "carried"},
     {"MILP_SIDE_NEAREST", "0", [](const PresolveOptions& o) { return !o.side_nearest; }, "carried"},
@@ -1025,10 +1029,22 @@ const PresolveSwitch kPresolveSwitches[] = {
     {"MILP_FORCING_LOCKS", "0", [](const PresolveOptions& o) { return o.forcing_locks == 0; }, "carried"},
     {"MILP_FORCING_LOCKS", "1", [](const PresolveOptions& o) { return o.forcing_locks == 1; }, "carried"},
     {"MILP_FORCING_LOCKS", "2", [](const PresolveOptions& o) { return o.forcing_locks == 2; }, "carried"},
-    {"MILP_FORCING_EXACT", "1", [](const PresolveOptions& o) { return o.forcing_exact; }, "carried"},
-    {"MILP_ROW_INFEAS_ABS", "1", [](const PresolveOptions& o) { return o.row_infeas_abs; }, "carried"},
+    {"MILP_FORCING_EXACT", "0", [](const PresolveOptions& o) { return !o.forcing_exact; }, "carried"},
+    {"MILP_ROW_INFEAS_ABS", "0", [](const PresolveOptions& o) { return !o.row_infeas_abs; }, "carried"},
     {"MILP_SUBST_EXACT", "1", [](const PresolveOptions& o) { return o.subst_exact; }, "carried"},
+    {"MILP_SUBST_COPY", "1", [](const PresolveOptions& o) { return o.subst_copy; }, "carried"},
+    {"MILP_COPY_DIFF", "1", [](const PresolveOptions& o) { return o.copy_diff; }, "carried"},
+    {"MILP_COPY_DIFF_LAST", "1", [](const PresolveOptions& o) { return o.copy_diff_last; }, "override: off"},
+    {"MILP_SUBST_ROUNDOFF", "0", [](const PresolveOptions& o) { return !o.subst_roundoff; }, "carried"},
+    {"MILP_COST_CANCEL_ROUND", "1", [](const PresolveOptions& o) { return o.cost_cancel_round; }, "carried"},
     {"MILP_IMPLIED_MARGIN", "1", [](const PresolveOptions& o) { return o.implied_margin; }, "carried"},
+    {"MILP_PARITY_FIX", "1", [](const PresolveOptions& o) { return o.parity_fix; }, "override: off"},
+    {"MILP_VI_AGG", "1", [](const PresolveOptions& o) { return o.vi_agg == 1; }, "carried"},
+    {"MILP_VI_AGG", "2", [](const PresolveOptions& o) { return o.vi_agg == 2; }, "carried"},
+    {"MILP_VI_PROP", "1", [](const PresolveOptions& o) { return o.vi_prop == 1; }, "carried"},
+    {"MILP_VI_PROP", "2", [](const PresolveOptions& o) { return o.vi_prop == 2; }, "carried"},
+    {"MILP_VI_PROP", "3", [](const PresolveOptions& o) { return o.vi_prop == 3; }, "carried"},
+    {"MILP_MERGE_ITEMS", "1", [](const PresolveOptions& o) { return o.merge_items; }, "override: off"},
     {"MILP_PRESOLVE_ON", "subst_bounded,probing_cliques",
      [](const PresolveOptions& o) { return o.substitution_bounded && o.probing_cliques; }, "carried"},
     {"MILP_PRESOLVE_OFF", "cost_cancel,forcing_price,subst_keep,implint_frac",
@@ -1055,8 +1071,12 @@ PresolveOptions nested_expected(const PresolveOptions& parent) {
   o.threads = 1;
   o.probing_batch = -1;
   o.agg_pivot = false;
+  o.copy_diff_last = false;
+  o.parity_fix = false;
+  o.merge_items = false;
   o.stop = nullptr;
   o.time_limit = kInf;
+  o.obj_lower = -kInf, o.obj_upper = kInf;  // the parent's objective is not the sub-MIP's cutoff
   return o;
 }
 

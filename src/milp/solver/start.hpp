@@ -22,7 +22,9 @@ struct StartOutcome {
   std::string message;    // what happened, for the log
 };
 
+// exact_rows (MILP_ANSWER_RETRY, T-0765): a complete start is feasible if it holds the rows within the tolerance
+// exactly, whatever their plain sums say.
 StartOutcome prepare_start(const MipProblem& p, const std::vector<double>& start, const SolverParams& params,
-                           const Timer& timer);
+                           const Timer& timer, bool exact_rows = false);
 
 }  // namespace milp

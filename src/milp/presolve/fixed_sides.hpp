@@ -1,6 +1,6 @@
 #pragma once
-// MILP_FIXED_SIDE_EXACT (T-0683; off; read per solve): what fixed columns contribute to a row's side, with its rounding
-// error known.
+// MILP_FIXED_SIDE_EXACT (T-0683; read per solve; 2 by default since T-0830, 0 the old behaviour): what fixed columns
+// contribute to a row's side, with its rounding error known.
 //
 // A column with lb = ub = v moves the sides of its rows by a v. Summed in plain doubles, each product and each
 // difference is rounded at the size of the terms, and where the terms cancel that rounding is all that is left:
@@ -56,7 +56,8 @@
 
 namespace milp {
 
-// MILP_FIXED_SIDE_EXACT: 0 (off), 1, or 2 (and more): the error scaled by the row's coefficients.
+// MILP_FIXED_SIDE_EXACT: 0 (off), 1, or 2 (and more): the error scaled by the row's coefficients. Not set: 2 (the
+// default since T-0830).
 int fixed_side_exact_level();
 inline bool fixed_side_exact_enabled() { return fixed_side_exact_level() > 0; }
 

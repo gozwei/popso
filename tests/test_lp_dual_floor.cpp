@@ -1,4 +1,5 @@
-// The noise floor of a reduced cost relative to its own terms (T-0697, MILP_LP_DUAL_FLOOR_REL, off by default).
+// The noise floor of a reduced cost relative to its own terms (T-0697, MILP_LP_DUAL_FLOOR_REL, on by default since
+// T-0723).
 // A nonbasic column whose reduced cost has the wrong sign inside the dual tolerance is left to the range repair, the
 // ratio steps and the safe bound's hidden charge, which all called it noise below about 1e-13, an absolute floor. With
 // a long step or a long box such a column is worth more than the objective's tolerance (T-0694's mechanism M1: 29 of
@@ -23,17 +24,20 @@ using namespace milp;
 namespace {
 
 // MILP_LP_DUAL_FLOOR_REL set for the scope, then back to the environment. The ratio steps and the hidden charges are
-// set to their defaults with it, so the tests hold in any run.
+// set to their defaults with it, so the tests hold in any run. So is MILP_LP_REFUSED_BOUND, 3, but for the arms without
+// the floor: 3 makes the floor's measure for its own use (counted here) and takes the bound away where they expect one.
 struct DualFloor {
   explicit DualFloor(int mode) {
     DualSimplex::set_dual_floor(mode);
     DualSimplex::set_ratio_range(2);
     DualSimplex::set_safe_hidden(1);
+    DualSimplex::set_refused_bound(mode > 0 ? 3 : 2);
   }
   ~DualFloor() {
     DualSimplex::set_dual_floor(-1);
     DualSimplex::set_ratio_range(-1);
     DualSimplex::set_safe_hidden(-1);
+    DualSimplex::set_refused_bound(-1);
   }
 };
 
@@ -149,9 +153,9 @@ double two(int e) { return std::ldexp(1.0, e); }
 
 }  // namespace
 
-// Off by default (read once per process), and the override.
+// On by default (read once per process), and the override.
 TEST(lp_dual_floor_mode) {
-  if (std::getenv("MILP_LP_DUAL_FLOOR_REL") == nullptr) CHECK(!DualSimplex::dual_floor_enabled());
+  if (std::getenv("MILP_LP_DUAL_FLOOR_REL") == nullptr) CHECK(DualSimplex::dual_floor_enabled());
   DualSimplex::set_dual_floor(1);
   CHECK(DualSimplex::dual_floor_enabled());
   DualSimplex::set_dual_floor(0);
@@ -166,6 +170,10 @@ TEST(lp_dual_floor_mode) {
 // dual 64 + 2^-k carries a rounding of up to 2^-47 of its own, and the old floor is 6.5e-12; the objective's two terms
 // of 64 * 2^s cancel, so it is compared up to their rounding. 4: as 2, mirrored (x <= 0).
 // Form 3 with presolve only up to k = 40: below 1e-14 of its two terms presolve makes the cancelled cost 0 itself.
+// Form 3 at a step of 2^47: the objective's two terms are 2^53, so the LP's own value is off by up to 0.25 of them, and the
+// safe bound, which is right, does not confirm it. MILP_FIXED_LP_SAFE alone ends such an LP NUMERIC; the point's error-free
+// objective confirms it (MILP_FIXED_LP_POINT, on with it since T-0723). Before, OPTIMAL with a bound past the optimum (-142
+// for -142.25, k = 40).
 // (A step of zero in the basis at hand, as with x <= w and w nonbasic, is another mechanism: T-0694's M4.)
 TEST(lp_dual_floor_long_step) {
   Tally t;
@@ -242,6 +250,22 @@ TEST(lp_dual_floor_cases) {
   check_model(read_regression("t0697_case154.mps"), -0.0005111694267774941, "case 2 (#154)", &t);
   check_model(read_regression("t0697_case314.mps"), -7.000011424232752, "case 3 (#314)", &t);
   CHECK_EQ(t.acted, 2);
+}
+
+// The five smallest of the 29 models of T-0693's family "ratio" (seed 1) that the new floor cures at default settings
+// (T-0697, T-0717), with their exact optima.
+TEST(lp_dual_floor_ratio_smallest) {
+  const struct {
+    const char* file;
+    double opt;
+  } cases[] = {{"t0717_ratio2675.mps", -8.500022888183594},
+               {"t0717_ratio9597.mps", -87.0003662109375},
+               {"t0717_ratio13879.mps", -46.25054931640625},
+               {"t0717_ratio14039.mps", -177.759765625},
+               {"t0717_ratio11359.mps", -140.005859375}};
+  Tally t;
+  for (const auto& c : cases) check_model(read_regression(c.file), c.opt, c.file, &t);
+  CHECK_EQ(t.acted, 5);
 }
 
 // A repair started by the new floor and rejected is not tried again while the excess is the same: at each node of a

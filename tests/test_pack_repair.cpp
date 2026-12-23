@@ -1,5 +1,6 @@
-// Tests for MILP_PACK_REPAIR (heuristics/pack_repair.hpp, T-0731): the packing constructor against an exhaustive oracle,
-// what it recognises, its limits, and that a point that does not hold leaves the search as it was.
+// Tests for MILP_PACK_REPAIR (heuristics/pack_repair.hpp, T-0731; 2 by default since T-0802): the packing constructor
+// against an exhaustive oracle, what it recognises, its limits, and that a point that does not hold leaves the search
+// as it was.
 
 #include <algorithm>
 #include <atomic>
@@ -731,6 +732,22 @@ TEST(pack_repair_point_survives_equal_columns) {
     CHECK_EQ(c.lost, 0LL);
     CHECK_EQ(c.accepted, 1LL);
   }
+}
+
+// Nothing set is 2 (T-0802). The environment is read once per process; tests/cli/test_regressions.py has the solves with
+// nothing set and with 0 (test_detector_line_of_pack_repair).
+TEST(pack_repair_default) {
+  const char* v = std::getenv("MILP_PACK_REPAIR");
+  if (v && *v) return;  // run with the switch set
+  CHECK_EQ(pack_repair_mode(), 2);
+  const Pack q = improvable();
+  const PackRepairCounts c0 = pack_repair_counts();
+  const SolveResult r = solve(q.model(), quiet());
+  const PackRepairCounts c = minus(pack_repair_counts(), c0);
+  CHECK(r.status == Status::Optimal);
+  CHECK_EQ(r.objective, 2.0);
+  CHECK_EQ(c.recognised, 1LL);
+  CHECK_EQ(c.improved, 1LL);  // repacked: mode 2's step
 }
 
 // Where it does not run: a user start, several objectives, logical constraints; and at the limits.

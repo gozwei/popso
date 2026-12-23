@@ -1,8 +1,9 @@
 #pragma once
-// MILP_EXACT_COVER (T-0732; 0, off by default; read once per solve): small dense set partitions solved by enumeration,
-// in place of the branch-and-bound search. Such a model has few rows and many columns: fixing one column to 0 changes
-// next to nothing, so a tree that branches on columns grows chains hundreds of levels deep and pays an LP on each
-// (eil33-2). Choosing the column that covers one row decides many rows at once, for a few word operations.
+// MILP_EXACT_COVER (T-0732; 1 by default since T-0802, 0: off; read once per solve): small dense set partitions solved
+// by enumeration, in place of the branch-and-bound search. Such a model has few rows and many columns: fixing one
+// column to 0 changes next to nothing, so a tree that branches on columns grows chains hundreds of levels deep and pays
+// an LP on each (eil33-2). Choosing the column that covers one row decides many rows at once, for a few word
+// operations.
 //
 // The model, as read (before presolve, shifts or any other transformation): minimize c x, no constant, over binary
 // columns x with finite costs c_j >= 0, each in one row or more; every row is the equation "the sum of some columns is 1",
@@ -46,7 +47,7 @@ namespace milp {
 
 struct SolveResult;
 
-// The switch: 0 or 1 (unset or empty: 0; larger values as 1).
+// The switch: 0 or 1 (unset or empty: 1; larger values as 1).
 int exact_cover_mode();
 // MILP_DEBUG_EXACT_COVER, for the control of the exact tests only (tests/test_exact_cover.cpp, tools/adversary.sh cover):
 // breaks one step of the proof on purpose, so that the checks can be seen to fail. 1: the bound also asks for the cheapest

@@ -1,0 +1,74 @@
+* T-0855 (MILP_PARALLEL_EQ): the presolve fuzz's family scaled_sparsify, seed 8220003 #3982. Optimum 28.75; with presolve
+* 32.75 was called OPTIMAL: two parallel rows were merged with the dropped equation's side as rounded at 2e9.
+NAME
+ROWS
+ N  OBJ
+ E  r0
+ E  r1
+ G  r2
+ G  r3
+ L  r4
+ L  r5
+COLUMNS
+    MARKER0  'MARKER'  'INTORG'
+    x9  OBJ  -3
+    x9  r0  -12.148789865698005
+    x9  r1  -1.5
+    x9  r2  -9.719031892558402
+    x9  r3  -9.719031892558405
+    x9  r4  -0.15000000000000002
+    x9  r5  -231183.6314862197
+    x8  OBJ  4
+    x8  r5  -308244.8419816263
+    x7  OBJ  0
+    MARKER1  'MARKER'  'INTEND'
+    x6  OBJ  0.003776185029191709
+    x6  r1  0.003776185029191709
+    x6  r3  0.02446724182061054
+    x6  r5  581.9947788082906
+    MARKER2  'MARKER'  'INTORG'
+    x5  OBJ  4
+    x5  r2  -6.479354595038934
+    x5  r4  3
+    x5  r5  616489.6839632526
+    x4  OBJ  -4
+    x4  r0  32.39677297519468
+    MARKER3  'MARKER'  'INTEND'
+    x3  r1  -0.25
+    x3  r2  -1.6198386487597336
+    x3  r3  -1.619838648759734
+    x3  r4  -0.025
+    x3  r5  -38530.605247703286
+    x2  OBJ  1
+    x2  r0  -32.39677297519468
+    x2  r1  5
+    x2  r2  32.39677297519467
+    x2  r3  32.39677297519468
+    x2  r4  0.5
+    MARKER4  'MARKER'  'INTORG'
+    x1  OBJ  3
+    x1  r0  -8.09919324379867
+    MARKER5  'MARKER'  'INTEND'
+RHS
+    RHS  OBJ  61734542.76433192
+    RHS  r0  -1999999850.164925
+    RHS  r1  308672712.0626858
+    RHS  r2  1999999886.3413215
+    RHS  r3  1999999935.82843
+    RHS  r4  30867283.609169234
+    RHS  r5  1594549.557844692
+RANGES
+    RNG  r2  4.319569826126099
+BOUNDS
+ BV BND  x9
+ UP BND  x8  7
+ BV BND  x7
+ LO BND  x6  -1066.9515715755101
+ UP BND  x6  1581.2237489385104
+ UP BND  x5  8
+ UP BND  x4  3
+ UP BND  x3  2
+ LO BND  x2  61734536.79333847
+ UP BND  x2  61734543.79333847
+ BV BND  x1
+ENDATA

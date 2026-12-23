@@ -1,8 +1,9 @@
-// MILP_EXACT_COVER (T-0732; solver/exact_cover.hpp; off by default): set partitions solved by enumeration, against two
-// oracles that share nothing with it: every subset of the columns, and for more columns a table over every set of rows,
-// filled one column at a time. Both count in the integer units that the generator drew the costs in, so neither converts a
-// cost. The first tests look at the enumeration alone (its answers, its proof broken on purpose as their control, each of
-// its exits at every place it can fall), the next at what is read from a model, the others at whole solves.
+// MILP_EXACT_COVER (T-0732; solver/exact_cover.hpp; on by default since T-0802): set partitions solved by enumeration,
+// against two oracles that share nothing with it: every subset of the columns, and for more columns a table over every
+// set of rows, filled one column at a time. Both count in the integer units that the generator drew the costs in, so
+// neither converts a cost. The first tests look at the enumeration alone (its answers, its proof broken on purpose as
+// their control, each of its exits at every place it can fall), the next at what is read from a model, the others at
+// whole solves.
 
 #include <algorithm>
 #include <atomic>
@@ -642,10 +643,11 @@ TEST(exact_cover_solves_against_the_optimum) {
     infeasible += best == kNone;
     const SolverParams p = quiet(1 + i % 3, i % 2 == 0);
     const ExactCoverCounts before = exact_cover_counts();
+    milp_test::ScopedEnv env("MILP_EXACT_COVER", "0");
     const SolveResult off = solve(c.m, p);
     CHECK(holds(c, off, best, p));
     CHECK_EQ(since(before).looked, 0);  // off: not even a look
-    const milp_test::ScopedEnv env("MILP_EXACT_COVER", "1");
+    env.set("MILP_EXACT_COVER", "1");
     const SolveResult r = solve(c.m, p);
     const ExactCoverCounts n = since(before);
     CHECK(n.looked == 1 && n.tried == 1 && n.optimal == (best != kNone) && n.infeasible == (best == kNone));
@@ -665,6 +667,34 @@ TEST(exact_cover_solves_against_the_optimum) {
   const ExactCoverCounts n = since(c0);
   std::printf("  %d models, %d without a cover; %lld optimal, %lld infeasible\n", count, infeasible, n.optimal, n.infeasible);
   CHECK(n.optimal > count / 4 && n.infeasible > count / 12);
+}
+
+// Nothing set, or set to nothing, is 1 (T-0802): the same solve in every field, the answer the enumeration's; 0 is off,
+// without even a look at the model.
+TEST(exact_cover_default) {
+  Rng rng(802);
+  for (int i = 0; i < 12; ++i) {
+    const Cover c = dense(rng, 12, 160, -3, i % 4 != 3);
+    const long long best = best_by_rows(c);
+    const SolverParams p = quiet();
+    milp_test::ScopedEnv env("MILP_EXACT_COVER", "1");
+    const SolveResult set = solve(c.m, p);
+    for (const char* value : {static_cast<const char*>(nullptr), ""}) {
+      env.set("MILP_EXACT_COVER", value);
+      const ExactCoverCounts before = exact_cover_counts();
+      const SolveResult r = solve(c.m, p);
+      const ExactCoverCounts n = since(before);
+      CHECK(n.looked == 1 && n.tried == 1 && n.optimal + n.infeasible == 1);
+      CHECK(r.status == (best == kNone ? Status::Infeasible : Status::Optimal) && holds(c, r, best, p));
+      CHECK(r.status == set.status && r.objective == set.objective && r.bound == set.bound && r.x == set.x);
+      CHECK_EQ(r.stats.nodes, 0);
+      CHECK_EQ(r.stats.work, set.stats.work);
+    }
+    env.set("MILP_EXACT_COVER", "0");
+    const ExactCoverCounts before = exact_cover_counts();
+    CHECK(holds(c, solve(c.m, p), best, p));
+    CHECK_EQ(since(before).looked, 0);
+  }
 }
 
 // The control of the whole solves: the proof broken on purpose must give answers that the oracle calls wrong.
@@ -705,8 +735,9 @@ TEST(exact_cover_cap_goes_on) {
     const Cover c = dense(rng, 12, 160, -3, i % 4 != 3);
     const long long best = best_by_rows(c);
     const SolverParams p = quiet(1 + i % 2, i % 4 < 2);
+    milp_test::ScopedEnv env("MILP_EXACT_COVER", "0");
     const SolveResult off = solve(c.m, p);
-    const milp_test::ScopedEnv env("MILP_EXACT_COVER", "1");
+    env.set("MILP_EXACT_COVER", "1");
     for (const char* states : {"1", "3", "14", "40"}) {
       const milp_test::ScopedEnv cap("MILP_DEBUG_EXACT_COVER_STATES", states);
       const ExactCoverCounts before = exact_cover_counts();

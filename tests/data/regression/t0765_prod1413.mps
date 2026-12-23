@@ -1,0 +1,43 @@
+NAME adv_prod_7650011_1413
+ROWS
+ N OBJ
+ E R0
+ E R1
+ L R2
+ E R3
+ E R4
+COLUMNS
+ X0 OBJ 0.0
+ X0 R1 1.0
+ X0 R2 -1.0
+ X1 OBJ -5.0
+ X1 R1 3.0
+ X1 R3 137438953472.0
+ X2 OBJ 0.0
+ X2 R0 1.0
+ X2 R4 4.0
+ X3 OBJ 0.0
+ X3 R1 -1.0
+ X3 R2 1.0
+ X3 R4 -0.015625
+ X4 OBJ 0.0
+ X4 R0 -256.0
+ X4 R3 -1.0
+RHS
+ b R0 0.0
+ b R1 0.0
+ b R2 9.0
+ b R3 0.0
+ b R4 0.0
+BOUNDS
+ LO b X0 0.0
+ PL b X0
+ LO b X1 0.0
+ UP b X1 285.0
+ LO b X2 0.0
+ PL b X2
+ LO b X3 0.0
+ PL b X3
+ LO b X4 0.0
+ PL b X4
+ENDATA

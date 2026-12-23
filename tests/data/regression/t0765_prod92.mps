@@ -1,0 +1,71 @@
+NAME adv_prod_7650011_92
+ROWS
+ N OBJ
+ E R0
+ E R1
+ G R2
+ E R3
+ L R4
+ E R5
+ E R6
+COLUMNS
+ X0 OBJ 0.0
+ X0 R3 -12288.0
+ X0 R6 1.0
+ X1 OBJ -5.0
+ X1 R1 -4096.0
+ X1 R5 -1.0
+ X2 OBJ 0.0
+ X2 R3 1.0
+ X2 R4 1.0
+ X2 R5 1.0
+ X3 OBJ 0.0
+ X3 R4 -1.0
+ X3 R5 -1.0
+ X4 OBJ 0.0
+ X4 R0 1.0
+ X4 R6 -4096.0
+ M5 'MARKER' 'INTORG'
+ X5 OBJ -4.0
+ X5 R2 -7.0
+ X5 R4 1.0
+ N5 'MARKER' 'INTEND'
+ X6 OBJ 0.0
+ X6 R0 -2048.0
+ X6 R1 0.5
+ M7 'MARKER' 'INTORG'
+ X7 OBJ -2.0
+ X7 R2 -2.0
+ N7 'MARKER' 'INTEND'
+ M8 'MARKER' 'INTORG'
+ X8 OBJ -9.0
+ X8 R2 -5.0
+ N8 'MARKER' 'INTEND'
+RHS
+ b R0 0.0
+ b R1 0.0
+ b R2 -14.0
+ b R3 0.0
+ b R4 2.0
+ b R5 0.0
+ b R6 0.0
+BOUNDS
+ LO b X0 0.0
+ PL b X0
+ LO b X1 0.0
+ PL b X1
+ LO b X2 0.0
+ PL b X2
+ MI b X3
+ PL b X3
+ LO b X4 0.0
+ PL b X4
+ LO b X5 0.0
+ UP b X5 1.0
+ LO b X6 0.0
+ PL b X6
+ LO b X7 0.0
+ UP b X7 1.0
+ LO b X8 0.0
+ UP b X8 3.0
+ENDATA

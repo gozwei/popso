@@ -14,6 +14,7 @@
 #include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
 #include "fuzz_limit.hpp"
+#include "col_scale.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -487,9 +488,11 @@ TEST(unbounded_ray_verify_on_by_default) {
 
 // Case A's family in the LP engine, M = 2^40 to 2^52: the bounded LP is Optimal at -2^(e-1), the one without the second
 // row Unbounded with a ray that is one on the model's data. At 2^48 and above the first claim is refused (y's column,
-// scaled by 1 / M, comes back empty from the ftran) and the LP is solved again without its row scaling.
+// scaled by 1 / M, comes back empty from the ftran) and the LP is solved again without its row scaling. That is with y's
+// column unscaled (MILP_LP_COL_SCALE=0, as in the tests of the retry below); the next test has the default's.
 TEST(unbounded_ray_verify_case_a_in_the_lp) {
   const RayVerify on(1);
+  const milp_test::ColScale unscaled(0);
   long long retries = 0, claims = 0;
   for (int e = 40; e <= 52; ++e) {
     for (int k = 0; k < 12; ++k) {
@@ -519,6 +522,31 @@ TEST(unbounded_ray_verify_case_a_in_the_lp) {
   std::printf("  %lld claims, %lld solved again unscaled\n", claims, retries);
 }
 
+// The same LPs with y's column scaled (MILP_LP_COL_SCALE, the default since T-0771): the right answer at the first try, the
+// row scaling kept, with MILP_LP_RAY_VERIFY on and off.
+TEST(unbounded_ray_case_a_scaled_column_needs_no_retry) {
+  const milp_test::ColScale scaled(2);
+  for (const int verify : {1, 0}) {
+    const RayVerify ray(verify);
+    for (int e = 40; e <= 52; ++e) {
+      for (int k = 0; k < 12; ++k) {
+        const bool bounded = k % 2 == 0;
+        const Lp lp = lp_of(case_a(e, k / 2 % 2 == 1, k / 4, false, bounded));
+        DualSimplex s;
+        s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+        const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+        const LpStatus st = s.solve(LpOptions{});
+        CHECK(verify_counts(c0).ray_verify_retries == 0 && !s.rows_unscaled());
+        std::vector<double> d;
+        double obj = 0.0;
+        const bool ok = bounded ? st == LpStatus::Optimal && std::abs(s.objective() / -std::ldexp(1.0, e - 1) - 1.0) <= 1e-9
+                                : st == LpStatus::Unbounded && s.primal_ray(d) && is_ray(lp, d, &obj);
+        if (!CHECK(ok)) std::printf("  e %d, form %d, switch %d: %s %.17g\n", e, k, verify, to_string(st), s.objective());
+      }
+    }
+  }
+}
+
 // The same family through the solver: as an LP and with x integer, with and without presolve.
 TEST(unbounded_ray_verify_case_a_in_the_solver) {
   const RayVerify on(1);
@@ -537,20 +565,14 @@ TEST(unbounded_ray_verify_case_a_in_the_solver) {
   }
 }
 
-// The bounded integer forms end OPTIMAL 0 with MILP_LMIP_EXACT (T-0760), in both modes, under MILP_LP_RAY_VERIFY=1 (the
-// default since T-0736) and under MILP_LP_COL_SCALE=1 with MILP_LP_RAY_VERIFY=0. (With both off the LP claims a ray from
-// 2^47 on.) Control: without MILP_LMIP_EXACT local MIP hands over points that only the rounding of y + M makes feasible,
+// The bounded integer forms end OPTIMAL 0 with MILP_LMIP_EXACT (T-0760; the default since T-0771), in both modes, under
+// MILP_LP_RAY_VERIFY=1 alone and under MILP_LP_COL_SCALE=1 alone. (With both off the LP claims a ray from 2^47 on.)
+// Control: without MILP_LMIP_EXACT local MIP hands over points that only the rounding of y + M makes feasible,
 // and deterministic solves end NUMERIC. (In default mode that depends on the threads' timing.)
 TEST(lmip_exact_case_a_in_the_solver) {
-  struct ColScale {
-    explicit ColScale(int mode) { DualSimplex::set_col_scale(mode); }
-    ColScale(const ColScale&) = delete;
-    ColScale& operator=(const ColScale&) = delete;
-    ~ColScale() { DualSimplex::set_col_scale(-1); }
-  };
   for (const bool scale : {false, true}) {
     const RayVerify ray(scale ? 0 : 1);
-    const ColScale col(scale ? 1 : 0);
+    const milp_test::ColScale col(scale ? 1 : 0);
     const char* arm = scale ? "MILP_LP_COL_SCALE" : "MILP_LP_RAY_VERIFY";
     int numeric = 0;
     for (int e = 36; e <= 52; ++e) {
@@ -659,6 +681,7 @@ TEST(unbounded_ray_verify_keeps_true_rays) {
 // The root LP's first claim is refused, also on unscaled rows, and the recovery ladder proves a ray: that is the root's
 // verdict (T-0736; before, the ladder went on past it, the root was dropped and the answer NUMERIC). T-0693's ratio model
 // 2947, seed 78: -1.25 x0 + 1.25 * 2^-9 x2 - 1.4e12 x3 = 18432 with x2 free, unbounded along x0 = 2^-9 x2.
+// With x3's column scaled (MILP_LP_COL_SCALE, the default since T-0771) the first claim holds.
 TEST(unbounded_ray_verify_takes_the_recovery_ray) {
   if (!DualSimplex::unbounded_check_enabled() || primal_cold_on()) return;
   const RayVerify on(1);
@@ -674,6 +697,8 @@ TEST(unbounded_ray_verify_takes_the_recovery_ray) {
     b.add_coef(r, 0, -1.25), b.add_coef(r, 2, 0.00244140625), b.add_coef(r, 3, -1374389534720.0);
     const Model m = b.build();
     for (const bool presolve : {false, true}) {
+      CHECK(solve(m, quiet(presolve)).status == Status::Unbounded);
+      const milp_test::ColScale unscaled(0);
       const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
       const SolveResult s = solve(m, quiet(presolve));
       const DualSimplex::CheckCounts c = verify_counts(c0);
@@ -886,6 +911,7 @@ TEST(unbounded_ray_verify_second_refusal_is_numeric) {
 TEST(unbounded_ray_verify_finds_tiny_entries_on_unscaled_rows) {
   if (!DualSimplex::unbounded_check_enabled() || primal_cold_on()) return;
   const RayVerify on(1);
+  const milp_test::ColScale unscaled(0);  // else there is no retry that unscales the rows; so in the next two
   for (int e = 48; e <= 52; ++e) {
     for (int k = 0; k < 6; ++k) {
       const bool b_first = k % 2 == 1;
@@ -913,6 +939,7 @@ TEST(unbounded_ray_verify_finds_tiny_entries_on_unscaled_rows) {
 // is taken. Rows added after the retry are not scaled, and load() starts afresh.
 TEST(unbounded_ray_verify_states_rows_and_load_after_the_retry) {
   const RayVerify on(1);
+  const milp_test::ColScale unscaled(0);
   const double opt = -0x1p47;
   const Lp lp = lp_of(case_a(48, false, 0, false, true));
   DualSimplex s;
@@ -955,6 +982,7 @@ TEST(unbounded_ray_verify_states_rows_and_load_after_the_retry) {
 // it whatever the tolerance is.)
 TEST(unbounded_ray_verify_row_added_after_the_retry_keeps_its_dual_tolerance) {
   const RayVerify on(1);
+  const milp_test::ColScale unscaled(0);
   struct NoRatioRange {
     NoRatioRange() { DualSimplex::set_ratio_range(0); }
     ~NoRatioRange() { DualSimplex::set_ratio_range(-1); }
@@ -986,4 +1014,134 @@ TEST(unbounded_ray_verify_row_added_after_the_retry_keeps_its_dual_tolerance) {
   s.set_basis(start);
   REQUIRE(s.solve(LpOptions{}) == LpStatus::Optimal);
   CHECK_NEAR(s.objective() / (-0x1p47 - 0x1p44), 1.0, 1e-9);
+}
+
+// MILP_LP_RAY_ZERO (T-0851). Three bounded models of the adversary's copy family (seeds 8 and 9) that end Unbounded: the
+// refined direction misses a finite side by 1.2e-27 to 9.8e-26 of the row's terms, under the 1e-22 that counts as zero.
+struct RayZero {
+  explicit RayZero(int mode) { DualSimplex::set_ray_zero(mode); }
+  RayZero(const RayZero&) = delete;
+  RayZero& operator=(const RayZero&) = delete;
+  ~RayZero() { DualSimplex::set_ray_zero(-1); }
+};
+
+TEST(unbounded_ray_zero_sees_small_blockers) {
+  const double I = kInf;
+  const std::vector<Reduced> models = {
+      {"copy:8:6905", {-3, 4, -1, 1}, {-I, -I, 0, -I}, {0, I, I, I},
+       {{-3.573, 0, 8.637, -2.94, -1e6, I}, {-4.130000000413, 0, -3.50000000035, 8.60000000086, -I, 1000},
+        {0, 1.264, 0, 3.527, -1000, I}, {4.13, 0, 3.5, -8.6, -I, 0}}, 0.0, true},
+      {"copy:9:3879", {0, -4, 0}, {0, -I, -I}, {I, I, I},
+       {{0.8374, -0.0002, -14.64, 0, 1}, {-0.00216, 47.6, 0.03275, -1e6, 1000}, {0.00108, -23.8, -0.016375, -I, 0},
+        {0, 0.1421, -0.5618, -I, 0}, {0.8374, -0.00020000000000000004, -14.64, -1e6, I},
+        {8, 0.4607, -0.003087, -1e6, I}}, 0.0, true},
+      {"copy:9:9689 relaxed", {5, 4, -4}, {0, 0, 0}, {2, I, I},
+       {{1.249, 3.7, -3.6, -1000, I}, {0, -8, -8.4, -I, 1e6}, {-0.62449999993755, -1.849999999815, 1.79999999982, -1, I}},
+       0.0, true}};
+  const RayVerify verify(1);
+  for (const Reduced& r : models) {
+    const Model m = model_of(r);
+    // Without presolve: with it, the presolved model's verdict stands unless MILP_UNBD_ORIG asks for the model's own
+    // (test_unbounded_original.cpp has that pair).
+    for (const int on : {0, 1}) {
+      const RayZero zero(on);
+      const auto c0 = DualSimplex::check_counts();
+      const SolveResult s = solve(m, quiet(false));
+      const auto c1 = DualSimplex::check_counts();
+      CHECK((c1.ray_zero_refused > c0.ray_zero_refused) == (on == 1));
+      if (!CHECK((s.status == Status::Unbounded) == (on == 0)))
+        std::printf("  %s, MILP_LP_RAY_ZERO=%d: %s\n", r.name, on, to_string(s.status));
+    }
+  }
+}
+
+// True rays stay: free columns, equations with whole coefficients whose only common direction d is no vector of doubles
+// (thirds, sevenths), and rows with two finite sides that are whole combinations of the equations, so exactly 0 along d.
+// Equation e1 is N e0 + u with N up to 2^35, so the two nearly agree, and u, a row of its own, sees their residuals N
+// times as large as its own terms' error: the entries that the switch has to measure.
+TEST(unbounded_ray_zero_keeps_true_rays) {
+  std::mt19937 rng(851);
+  const RayVerify verify(1);
+  const auto c0 = DualSimplex::check_counts();
+  int rays = 0, held = 0;
+  for (int it = 0; it < 400; ++it) {
+    const auto pick = [&](int k) { return static_cast<long long>(rng() % (2 * static_cast<unsigned>(k) + 1)) - k; };
+    long long a[3][4], c[4], e1[4];  // a[1] is u
+    for (auto& row : a) {
+      for (long long& v : row) v = pick(9);
+    }
+    for (long long& v : c) v = pick(5);
+    const long long N = 1LL << (10 + rng() % 26);
+    for (int j = 0; j < 4; ++j) e1[j] = N * a[0][j] + a[1][j];
+    // d by the minors of the equations, exactly.
+    long long cd = 0;
+    for (int j = 0; j < 4; ++j) {
+      int k[3], n = 0;
+      for (int l = 0; l < 4; ++l) {
+        if (l != j) k[n++] = l;
+      }
+      const long long det = a[0][k[0]] * (a[1][k[1]] * a[2][k[2]] - a[1][k[2]] * a[2][k[1]]) -
+                            a[0][k[1]] * (a[1][k[0]] * a[2][k[2]] - a[1][k[2]] * a[2][k[0]]) +
+                            a[0][k[2]] * (a[1][k[0]] * a[2][k[1]] - a[1][k[1]] * a[2][k[0]]);
+      cd += (j % 2 == 0 ? det : -det) * c[j];
+    }
+    if (cd == 0) continue;
+    ++rays;
+    ModelBuilder b;
+    for (int j = 0; j < 4; ++j) b.add_col("x" + std::to_string(j), static_cast<double>(c[j]), -kInf, kInf);
+    const auto add = [&](const char* name, double lb, double ub, const long long* v) {
+      const Index i = b.add_row(name, lb, ub);
+      for (int j = 0; j < 4; ++j) {
+        if (v[j] != 0) b.add_coef(i, j, static_cast<double>(v[j]));
+      }
+    };
+    add("e0", 0, 0, a[0]), add("e1", 0, 0, e1), add("e2", -2, -2, a[2]);
+    for (int r = 0; r < 3; ++r) {
+      const long long w[3] = {r == 0 ? 0 : pick(5), pick(5), r == 0 ? 0 : pick(5)};
+      long long v[4], any = 0;
+      for (int j = 0; j < 4; ++j) v[j] = w[0] * a[0][j] + w[1] * a[1][j] + w[2] * a[2][j], any |= v[j];
+      if (any != 0) add(("r" + std::to_string(r)).c_str(), -1e6, 1e6, v);
+    }
+    const Model m = b.build();
+    for (const bool presolve : {false, true}) {
+      Status st[2];
+      for (const int on : {0, 1}) {
+        const RayZero zero(on);
+        st[on] = solve(m, quiet(presolve)).status;
+      }
+      // The larger N can end without an answer (the point, or the factor); no ray proven without the switch is lost with
+      // it. Its two more steps may prove one more (case 99).
+      const auto right = [](Status v) { return v == Status::Unbounded || v == Status::NumericalError; };
+      if (!CHECK(right(st[0]) && right(st[1]) && (st[0] != Status::Unbounded || st[1] == Status::Unbounded)))
+        std::printf("  case %d, presolve %d: %s, with MILP_LP_RAY_ZERO %s\n", it, presolve, to_string(st[0]), to_string(st[1]));
+      held += st[1] == Status::Unbounded;
+    }
+  }
+  const auto c1 = DualSimplex::check_counts();
+  std::printf("  %d true rays, %d of %d answers Unbounded, %lld small entries tested, %lld refused\n", rays, held, 2 * rays,
+              c1.ray_zero_tested - c0.ray_zero_tested, c1.ray_zero_refused - c0.ray_zero_refused);
+  CHECK(rays > 300 && held > rays && c1.ray_zero_tested > c0.ray_zero_tested + 50 && c1.ray_zero_refused == c0.ray_zero_refused);
+}
+
+// near_rays, seed 8510102, case 9105: the steps beyond the first tight one bring in a column at 1e-33 of the ray, alone in
+// its row. Beside that row's terms it is no small entry, and the true ray was refused (NUMERIC). It is tested instead.
+TEST(unbounded_ray_zero_keeps_late_round_off) {
+  const double I = kInf;
+  const Model m = model_of({"late", {0, 2, 4, -1.25, 5}, {-I, 0, 0, 0, 0}, {0, 3, 3, I, 3},
+                            {{0, 0, -5, 0, 0, -I, 2}, {0.03125, 0, -0.375, 0.09375, 0.125, 0, 0},
+                             {0.009765625, 0.03125, -0.0625, 0.029296875, 0, -0.0234375, 0.0234375}}, 0.0, false});
+  const RayVerify verify(1);
+  for (const int on : {0, 1}) {
+    const RayZero zero(on);
+    const auto c0 = DualSimplex::check_counts();
+    CHECK(solve(m, quiet(false)).status == Status::Unbounded);
+    const auto c1 = DualSimplex::check_counts();
+    CHECK(c1.ray_verify_refined > c0.ray_verify_refined && c1.ray_zero_refused == c0.ray_zero_refused);
+    if (on == 0) CHECK(c1.ray_zero_tested == c0.ray_zero_tested);
+  }
+}
+
+TEST(unbounded_ray_zero_off_by_default) {
+  const char* e = std::getenv("MILP_LP_RAY_ZERO");
+  CHECK(DualSimplex::ray_zero_enabled() == (e != nullptr && std::atof(e) != 0.0));
 }

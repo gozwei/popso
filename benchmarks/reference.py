@@ -53,7 +53,7 @@ BENCH = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH))
 
 import slots  # noqa: E402
-from lib import mps  # noqa: E402
+from lib import localcap, mps  # noqa: E402
 from lib.solu import load_solu_json  # noqa: E402
 from lib.solfile import INF_OR_UNBD, INFEASIBLE, OPTIMAL, TIMELIMIT, UNBOUNDED  # noqa: E402
 from lib.verdict import band_check, in_band  # noqa: E402
@@ -136,8 +136,10 @@ def run_task(solver, path, time_limit, threads, mem_mb, rel_gap, abs_gap):
     from lib.proc import run_capped
 
     cmd = worker_cmd(solver, path, time_limit, threads, mem_mb, rel_gap, abs_gap)
-    # POPSO_SLOTS: each solve holds its threads and memory in the shared pool (slots.py), as run.py's do.
-    with slots.slot(threads, mem_mb or 0), tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+    # POPSO_SLOTS: each solve holds its threads and memory in the shared pool (slots.py), as run.py's do; and its threads
+    # on a shared development machine (lib/localcap.py; nothing elsewhere).
+    with slots.slot(threads, mem_mb or 0), localcap.hold(threads, f"{solver} {path}"), \
+            tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
         # grace: the worker also reads the model in Python (minutes for the largest MIPLIB files)
         rc, reason, wall, peak = run_capped(cmd, time_limit * 1.5 + 300, mem_mb * 1.1 if mem_mb else None,
                                             stdout=out, stderr=err)
@@ -390,7 +392,7 @@ def build_parser():
     ap.add_argument("--time-limit", type=float, default=600.0)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--jobs", type=int, default=2,
-                    help="concurrent solver processes (shared machine: keep <= 3)")
+                    help="concurrent solver processes (shared machine: keep <= 2)")
     ap.add_argument("--mem-limit", type=int, default=2048,
                     help="memory cap per solver process in MB (0 = none)")
     ap.add_argument("--rel-gap", type=gap_value, default=refsolvers.REL_GAP,
@@ -523,6 +525,10 @@ def main(argv=None):
         return recompute(Path(args.out), {inst_name(Path(p)) for p in args.instances})
     if args.merge:
         return merge(Path(args.out), args.merge, args.note)
+    localcap.refuse("reference.py", args.jobs, args.threads, sys.argv[1:] if argv is None else argv,
+                    f"python3 tools/jobq.py submit -n <task>-reference --tags node --no-build -t {args.threads} -m 4096 -- "
+                    "bash -c 'python3 benchmarks/reference.py {} --jobs 1 --out \"$POPSO_UNIT_OUT\"/reference.json'\n"
+                    "(then --merge the file that tools/jobq.py result names)")
 
     from generators import lp_sanity
     expected = lp_sanity.expected_by_instance()

@@ -11,6 +11,8 @@
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/lp/simplex.hpp"
+#include "milp/qp/qp.hpp"
+#include "milp/search/mip_problem.hpp"
 #include "milp/solver/gap_check.hpp"
 #include "milp/solver/solver.hpp"
 
@@ -21,9 +23,13 @@ namespace {
 constexpr double kPointTol = 1e-6;
 constexpr int kMaxRounds = 12;
 
-// Every row's activity at x, summed without rounding error, and its largest term.
+// Every row's activity at x, summed without rounding error, and its largest term; below and above: how far the activity
+// is below the row's lower side and above its upper one (row_lb - sum, sum - row_ub; positive: missed). With
+// MILP_QP_BRING_BACK a finite side is subtracted inside the exact sum; without it from the sum rounded to a double, as
+// before the switch, to the bit. exact: the switch, for `within` too.
 struct Activities {
-  std::vector<double> value, largest;
+  std::vector<double> largest, below, above;
+  bool exact = false;
 };
 
 Activities exact_activities(const Model& m, const std::vector<double>& x) {
@@ -43,24 +49,45 @@ Activities exact_activities(const Model& m, const std::vector<double>& x) {
     sum[i].add_product(m.qr_val[k], x[m.qr_i[k]], x[m.qr_j[k]]);
     a.largest[i] = std::max(a.largest[i], std::abs(m.qr_val[k] * x[m.qr_i[k]] * x[m.qr_j[k]]));
   }
-  a.value.reserve(rows);
-  for (const ExactSum& s : sum) a.value.push_back(s.value());
+  a.exact = quad_bring_back_enabled();
+  a.below.resize(rows), a.above.resize(rows);
+  for (size_t i = 0; i < rows; ++i) {
+    const double value = sum[i].value(), lb = m.row_lb[i], ub = m.row_ub[i];
+    a.below[i] = lb - value, a.above[i] = value - ub;
+    if (!a.exact) continue;
+    if (std::isfinite(lb)) {
+      ExactSum d = sum[i];
+      d.add(-lb);
+      a.below[i] = -d.value();
+    }
+    if (std::isfinite(ub)) {
+      ExactSum d = sum[i];
+      d.add(-ub);
+      a.above[i] = d.value();
+    }
+  }
   return a;
 }
 
-// A row or bound missed by `miss` holds if its largest term is `size`. False for NaN.
-bool within(double miss, double size) {
+// A row or bound missed by `miss` holds if its largest term is `size`. False for NaN. exact (MILP_QP_BRING_BACK): 4 ulp
+// of size itself, the answer's check's allowance (quad_answer.cpp); else 4 eps |size|, which is 4 to 8 ulp of it, so that
+// a point held here and the check refused it (a row of terms of 1.9e11 missed by 1.5e-4: 1.7e-4 here, 1.2e-4 there).
+bool within(double miss, double size, bool exact) {
+  if (exact) {
+    const double s = std::abs(size);
+    return miss <= kPointTol + 4.0 * (std::nextafter(s, kInf) - s);
+  }
   return miss <= kPointTol + 4.0 * std::numeric_limits<double>::epsilon() * std::abs(size);
 }
 
 QuadPointMiss judge(const Model& m, const std::vector<double>& x, const Activities& a) {
   QuadPointMiss w;
   const auto take = [&](double miss, double size, Index row) {
-    if (!within(miss, size)) w.holds = false;
+    if (!within(miss, size, a.exact)) w.holds = false;
     if (miss > w.miss) w.miss = miss, w.row = row;
   };
   for (Index i = 0; i < m.num_rows(); ++i) {
-    take(std::max(m.row_lb[i] - a.value[i], a.value[i] - m.row_ub[i]), a.largest[i], i);
+    take(std::max(a.below[i], a.above[i]), a.largest[i], i);
   }
   for (Index j = 0; j < m.num_cols(); ++j) take(std::max(m.col_lb[j] - x[j], x[j] - m.col_ub[j]), x[j], -1);
   return w;
@@ -113,15 +140,16 @@ bool least_movement(const Model& m, const std::vector<char>& fixed, const Activi
   double unit = 0.0;
   std::vector<char> holds(static_cast<size_t>(rows), 0);
   for (Index i = 0; i < rows; ++i) {
-    const double miss = std::max(m.row_lb[i] - a.value[i], a.value[i] - m.row_ub[i]);
-    holds[i] = within(miss, a.largest[i]);
+    const double miss = std::max(a.below[i], a.above[i]);
+    holds[i] = within(miss, a.largest[i], a.exact);
     if (!holds[i]) unit = std::max(unit, row_size[i] * miss);
   }
   if (!(unit > 0.0) || !std::isfinite(unit)) return false;
   std::vector<double> lo(static_cast<size_t>(rows)), hi(static_cast<size_t>(rows));
+  // -above is row_ub - sum to the bit: rounding to nearest is symmetric, and the sign of a zero is lost in + slack.
   const auto set_sides = [&](double slack) {  // slack: how far a row may be missed after the movement
     for (Index i = 0; i < rows; ++i) {
-      double l = m.row_lb[i] - a.value[i] - slack, u = m.row_ub[i] - a.value[i] + slack;
+      double l = a.below[i] - slack, u = -a.above[i] + slack;
       if (holds[i]) l = std::min(l, 0.0), u = std::max(u, 0.0);
       const double f = row_size[i] / unit;
       lo[i] = is_finite(m.row_lb[i]) ? l * f : -kInf;
@@ -193,7 +221,12 @@ bool least_movement(const Model& m, const std::vector<char>& fixed, const Activi
 
 bool quad_point_enabled() {
   const char* e = std::getenv("MILP_QC_POINT");
-  return e && *e && *e != '0';
+  return !(e && *e == '0');
+}
+
+bool quad_bring_back_enabled() {
+  const char* e = std::getenv("MILP_QP_BRING_BACK");
+  return !e || !*e || std::strtol(e, nullptr, 10) > 0;  // on by default since T-0985
 }
 
 QuadPointMiss quad_point_miss(const Model& model, const std::vector<double>& x) {
@@ -224,14 +257,44 @@ bool bring_back_quad_point(const Model& model, std::vector<double>& x, double ti
   }
 }
 
-void settle_quad_point(const Model& model, const SolverParams& params, SolveResult& r, const Timer& timer,
-                       const Logger& log) {
-  if (!quad_point_enabled() || !r.has_solution || !model.has_quadratic_rows() || model.has_logical()) return;
+namespace {
+
+// The worst miss of a quadratic row at x, the row summed without rounding error and nothing allowed for its terms' size.
+double quad_rows_miss(const Model& m, const std::vector<double>& x) {
+  const Activities a = exact_activities(m, x);
+  double worst = 0.0;
+  for (const Index i : m.qr_row) worst = std::max({worst, a.below[i], a.above[i]});
+  return worst;
+}
+
+std::string name_of(const Model& m, Index row) {
+  return m.row_names[row].empty() ? "row " + std::to_string(row) : "row " + m.row_names[row];
+}
+
+// MILP_CONIC_INFEAS: the row that x breaks most, relative to 1 + |its side|, summed without rounding error and nothing
+// allowed for its terms' size. A miss that is not a number counts as infinite.
+struct SideMiss {
+  double miss = 0.0, relative = 0.0;
+  Index row = -1;
+};
+SideMiss worst_side_miss(const Model& m, const std::vector<double>& x) {
+  const Activities a = exact_activities(m, x);
+  SideMiss w;
+  const auto take = [&](double miss, double side, Index row) {
+    if (!std::isfinite(side) || miss <= 0.0) return;
+    if (std::isnan(miss)) miss = kInf;
+    const double relative = miss / (1.0 + std::abs(side));
+    if (relative > w.relative) w = {miss, relative, row};
+  };
+  for (Index i = 0; i < m.num_rows(); ++i) take(a.below[i], m.row_lb[i], i), take(a.above[i], m.row_ub[i], i);
+  return w;
+}
+
+void correct_point(const Model& model, const SolverParams& params, SolveResult& r, const Timer& timer,
+                   const Logger& log) {
   const QuadPointMiss before = quad_point_miss(model, r.x);
   if (before.holds) return;
-  const std::string where = before.row < 0                          ? "a bound"
-                            : model.row_names[before.row].empty() ? "row " + std::to_string(before.row)
-                                                                   : "row " + model.row_names[before.row];
+  const std::string where = before.row < 0 ? "a bound" : name_of(model, before.row);
   std::vector<double> x = r.x;
   QuadPointFix fix;
   // The time limit may be what ended the search: a second then, for a few pivots.
@@ -264,6 +327,116 @@ void settle_quad_point(const Model& model, const SolverParams& params, SolveResu
             r.objective, r.bound);
     r.status = Status::NumericalError;
   }
+}
+
+}  // namespace
+
+void settle_quad_point(const Model& model, const SolverParams& params, SolveResult& r, const Timer& timer,
+                       const Logger& log) {
+  if (!r.has_solution || !model.has_quadratic_rows() || model.has_logical()) return;
+  if (quad_point_enabled() || r.unbounded_refused) correct_point(model, params, r, timer, log);
+  if (r.infeasible_refused && r.status == Status::Optimal) {
+    const SideMiss w = worst_side_miss(model, r.x);
+    if (w.relative > kPointTol) {
+      log.log(1, "WARNING: after an infeasibility claim left open the point breaks %s by %.3g, %.3g of 1 + |side| "
+                 "(MILP_CONIC_INFEAS): the status is numerical trouble\n",
+              name_of(model, w.row).c_str(), w.miss, w.relative);
+      r.status = Status::NumericalError;
+    } else {
+      log.log(1, "After an infeasibility claim left open the point holds every row within %.3g of 1 + |side| "
+                 "(MILP_CONIC_INFEAS)\n",
+              w.relative);
+    }
+  }
+  if (!r.unbounded_refused || r.status != Status::Optimal) return;
+  const double miss = quad_rows_miss(model, r.x);
+  if (miss <= kPointTol) return;
+  log.log(1, "WARNING: the point misses a quadratic row by %.3g, within the rounding of its terms only (MILP_QUAD_RAY): "
+             "the status is numerical trouble\n",
+          miss);
+  r.status = Status::NumericalError;
+}
+
+QcTangentBound qc_tangent_bound(const Model& model, const std::vector<const QuadRow*>& rows, const std::vector<double>& x,
+                                const std::vector<double>& y) {
+  QcTangentBound out;
+  const Index n = model.num_cols(), m = model.num_rows();
+  if (static_cast<Index>(x.size()) != n || static_cast<Index>(y.size()) != m || static_cast<Index>(rows.size()) != m) {
+    return out;
+  }
+  for (const double v : x) {
+    if (!std::isfinite(v)) return out;
+  }
+  MipProblem p;
+  if (!MipProblem::from_model(model, &p)) return out;
+  for (Index j = 0; j < n; ++j) {
+    if (p.is_int[j]) return out;
+  }
+  const double sense = model.sense == ObjSense::Maximize ? -1.0 : 1.0;
+  std::vector<double> dual(static_cast<size_t>(m));  // p's minimization
+  for (Index i = 0; i < m; ++i) dual[i] = sense * y[i];
+  // The linear rows as they are; a quadratic row's coefficients are its tangent's, its upper side the tangent's side.
+  std::vector<Index> J, I;
+  std::vector<double> V;
+  for (Index j = 0; j < n; ++j) {
+    for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+      if (!rows[p.A.index[k]]) J.push_back(j), I.push_back(p.A.index[k]), V.push_back(p.A.value[k]);
+    }
+  }
+  std::vector<double> grad(static_cast<size_t>(n), 0.0), own(static_cast<size_t>(n), 0.0);
+  std::vector<std::pair<Index, double>> coef, g;
+  auto inside = [n](Index j) { return j >= 0 && j < n; };
+  for (Index i = 0; i < m; ++i) {
+    const QuadRow* q = rows[i];
+    if (!q) continue;
+    bool ours = true;  // every column the row's own one (the tangent is in the model's columns)
+    for (const Index j : q->idx) ours = ours && inside(j);
+    for (size_t k = 0; k < q->qc.size(); ++k) ours = ours && inside(q->qi[k]) && inside(q->qj[k]);
+    for (const auto& part : q->cone_a)
+      for (const auto& e : part) ours = ours && inside(e.first);
+    for (const auto& e : q->cone_h) ours = ours && inside(e.first);
+    if (!ours) return out;
+    const double yi = dual[i];
+    dual[i] = 0.0;
+    p.row_lb[i] = -kInf;
+    p.row_ub[i] = kInf;
+    double rhs = 0.0;
+    if (!q->linearize(x.data(), grad, coef, rhs)) continue;  // no tangent there: the row is left out, a relaxation still
+    // y_i multiplies the row's own gradient at x; the tangent's dual is its part along the tangent's coefficients (the same
+    // up to the sign for a convex row, 1 / (2 h(x)) of it for a cone's norm form g(x) = |A x + b| - h(x)).
+    q->gradient(x.data(), grad, g);
+    for (const auto& [j, v] : g) own[j] = v;
+    double along = 0.0, norm2 = 0.0;
+    for (const auto& [j, v] : coef) along += own[j] * v, norm2 += v * v;
+    for (const auto& [j, v] : g) own[j] = 0.0;
+    for (const auto& [j, v] : coef) J.push_back(j), I.push_back(i), V.push_back(v);
+    p.row_ub[i] = rhs;
+    if (norm2 > 0.0 && std::isfinite(along / norm2)) dual[i] = yi * along / norm2;
+  }
+  p.A = SparseMatrix::from_triplets(n, m, J, I, V);
+  std::vector<double> perturbation;
+  if (p.Q.num_major > 0) {
+    const ConvexityResult cv = check_convexity(p.Q, true);
+    if (!cv.convex) return out;
+    if (cv.perturbed) perturbation = cv.diag_shift;
+  }
+  // A bound of the objective with twice the shift is no bound for this one (qp_dual_gap's `unlimited`).
+  auto bound_of = [&](const std::vector<double>& at, const QpDualGap& d) {
+    return d.gap < kInf && d.unlimited == 0 ? p.objective(at) - std::max(0.0, d.gap) : -kInf;
+  };
+  const double f = p.objective(x);
+  double bound = bound_of(x, qp_dual_gap(p, x, dual, perturbation));
+  if (!(f - bound <= kQpGapTol * std::max(1.0, std::abs(f)))) {
+    std::vector<double> xp = x, yp = dual;
+    const QpDualGap d = qp_polish(p, xp, yp, perturbation);
+    const double polished = bound_of(xp, d);
+    if (polished > bound) bound = polished, out.polished = true;
+  }
+  if (!(bound > -kInf)) return out;
+  out.proven = true;
+  out.bound = sense * bound;
+  out.gap = std::max(0.0, f - bound);
+  return out;
 }
 
 }  // namespace milp

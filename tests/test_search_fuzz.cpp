@@ -33,9 +33,9 @@
 //   neartie   conflict's structure with f's equation over two or three y (alphas of 1e8 to 4e9, f's cost as large as
 //             the y's), and one y's cost moved so that a point comes to within 2e-6 to about 1e-6 relative of the best
 //             one. Solved at gap 0, not moved by scale(), and judged by the answer alone, to 1e-6: a node bound above
-//             its box's optimum by less than safe_objective's trust loses the better point (T-0773). It fails until the
-//             closing margin follows the gap for a continuous objective (T-0776). The fault lines are printed with a
-//             wrong answer and counted with a right one.
+//             its box's optimum by less than safe_objective's trust loses the better point (T-0773). It failed until the
+//             closing margin followed the gap for a continuous objective (T-0776, MILP_SAFE_CONTOBJ, the default since
+//             T-0896). The fault lines are printed with a wrong answer and counted with a right one.
 //   intclose  A y - v >= -(V - Delta), Delta / A 1e-8..1e-4: a binary within the integrality tolerance buys the slack
 //             (T-0107's W1, integral_point_closes; T-0112).
 //   margin    choose one option of value base + delta_k (delta 1e-2..1e1) through v_k >= L_k y_k with costs 1e2..1e4:
@@ -74,6 +74,11 @@
 //             symmetric there (conflicts, inherited reduced-cost fixings; the reach is in the test's summary, most
 //             of it without cuts), its prune of a node whose orbit has a 0 and a 1, and its closure of the root's
 //             reduced-cost fixings; with MILP_ORBITOPE_FULL the copies are a full orbitope.
+//   rowhull   1 to 3 rows over 7 to 12 binaries (perhaps an integer 0..2 beside them) whose coefficients take 2 to 6
+//             values (integers up to 30, neighbours K and K + 1..3 with K 50..400, or tenths), covers priced to stay
+//             low and packings priced to fill, half of the rows with a continuous column of their own that buys the
+//             rest of a cover or takes room in a packing: the rows of MILP_ROW_HULL (cuts/row_hull.hpp, T-0976), whose
+//             cuts come from a list of the row's points. scale() moves the sides by up to 1e9 times a coefficient.
 //
 // The oracle. Each case is solved once (default settings but presolve off, one thread, a node limit of 20000, in
 // deterministic mode: one binary gives a case the same verdict in every run and alone; see search_params) with
@@ -172,6 +177,7 @@
 #endif
 
 #include "milp/core/model.hpp"
+#include "milp/cuts/row_hull.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/lexred.hpp"
@@ -1215,6 +1221,60 @@ Spec orbfix_model(Draw& d) {
   return s;
 }
 
+Spec rowhull_model(Draw& d) {
+  Spec s;
+  const int nb = d.uni(7, 12);
+  const int with_int = d.uni(0, 2) == 0;
+  const int kind = d.uni(0, 2);  // all covers, all packings, both
+  std::vector<int> x;
+  std::vector<double> xub;
+  for (int j = 0; j < nb + with_int; ++j) {
+    const int c = d.uni(2, 12);
+    const int flip = d.uni(0, 1);
+    const double cost = kind == 0 || (kind == 2 && flip) ? c : -c;
+    const bool bin = j < nb;
+    x.push_back(s.col("x" + std::to_string(j), cost, 0.0, bin ? 1.0 : 2.0, bin ? VarType::Binary : VarType::Integer, kCore));
+    xub.push_back(bin ? 1.0 : 2.0);
+  }
+  const int rows = d.uni(1, 3);
+  for (int i = 0; i < rows; ++i) {
+    const std::string t = std::to_string(i);
+    const bool cover = kind == 0 || (kind == 2 && i % 2 == 0);
+    const int classes = d.uni(2, 6);
+    const int form = d.uni(0, 2);
+    const int K = d.uni(50, 400);
+    std::vector<double> c;
+    for (int k = 0; k < classes; ++k) {
+      const int v = d.uni(1, 30);
+      const int step = d.uni(0, 3);
+      c.push_back(form == 0 ? v : form == 1 ? (k == 0 ? 1.0 : k % 3 + 1.0) * K + step : 0.1 * v);
+    }
+    const int r = s.row("hull" + t, -kInf, kInf);
+    double total = 0.0;
+    for (size_t j = 0; j < x.size(); ++j) {
+      const int in = d.uni(0, 5);
+      const int k = d.uni(0, classes - 1);
+      if (in == 0) continue;
+      s.coef(r, x[j], c[static_cast<size_t>(k)]);
+      total += c[static_cast<size_t>(k)] * xub[j];
+    }
+    const double share = 0.25 + 0.5 * d.unit();
+    const double side = form == 2 ? std::round(10.0 * share * total) / 10.0 : std::round(share * total);
+    (cover ? s.rows[static_cast<size_t>(r)].lb : s.rows[static_cast<size_t>(r)].ub) = side;
+    const int slack = d.uni(0, 1);
+    const int a = d.uni(1, 4);
+    const int price = d.uni(1, 30);
+    if (slack) {
+      const int f = s.col("s" + t, (cover ? 1.0 : -1.0) * price * 5.0 * a / std::max(1.0, total), 0.0, cover ? kInf : total,
+                          VarType::Continuous, kFree);
+      s.coef(r, f, a);
+    }
+  }
+  s.guard_pref.push_back(x[0]);
+  add_noise(s, d);
+  return s;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The move to large magnitudes (a sequenced copy of T-0107's scale_model without its link rows; the planted point
 // is mapped with the columns).
@@ -2151,6 +2211,8 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen, co
   } ofix;
   const int shifted_before = shifted_cases, scaled_unit_before = scaled_unit_cases;
   const SbAbsCounts sb0 = sb_abs_counts();
+  const RowHullCounts rh0 = row_hull_counts();
+  int hull_cases = 0;
   for (int it = 0; it < iters; ++it) {
     Spec spec = gen(d);
     const Planted pl = plant(spec);
@@ -2172,8 +2234,10 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen, co
     t.guarded += spec.cols.size() > before;
     count_symmetry(s.m, sym);
     const OrbitalFixingCounts o0 = orbital_fixing_counts();
+    const long long hull_cuts = row_hull_counts().cuts;
     run_case(s, name, s0, it, only >= 0, t, arm);
     const OrbitalFixingCounts o1 = orbital_fixing_counts();
+    hull_cases += row_hull_counts().cuts > hull_cuts;
     ofix.root += o1.root > o0.root;
     ofix.closure += o1.closure > o0.closure;
     ofix.node += o1.node > o0.node;
@@ -2191,8 +2255,13 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen, co
   const FixedLpSafeCounts fls1 = fixed_lp_safe_counts();
   std::printf("  search %s fixed leaves by their safe bound (MILP_FIXED_LP_SAFE=%d): %lld judged, %lld closed by a later "
               "LP than the first, %lld given up\n",
-              name, fixed_lp_safe_enabled() ? 1 : 0, fls1.leaves - fls0.leaves, fls1.second - fls0.second,
+              name, fixed_lp_safe_level(), fls1.leaves - fls0.leaves, fls1.second - fls0.second,
               fls1.refused - fls0.refused);
+  if (fixed_lp_safe_level() >= 2) {
+    std::printf("  search %s repaired points by their LP's safe bound (MILP_FIXED_LP_SAFE=2): %lld judged, %lld not closed "
+                "on\n",
+                name, fls1.repaired - fls0.repaired, fls1.repaired_open - fls0.repaired_open);
+  }
   std::printf("  search %s generator: %d cases not judged (an answer worse than a planted point that misses the scaled "
               "model by more than rounding)\n",
               name, t.infeasible_plant);
@@ -2211,6 +2280,11 @@ void run_search_fuzz(const char* name, unsigned seed, int def_iters, Gen gen, co
   std::printf("  search %s orbital fixing (MILP_ORB_FIX): %d cases with fixings: %d at the root (%d closing the global "
               "bounds), %d at nodes, %d in probes; %d with nodes pruned by an orbit with a 0 and a 1\n",
               name, ofix.any, ofix.root, ofix.closure, ofix.node, ofix.probe, ofix.pruned);
+  if (row_hull_mode() > 0) {
+    const RowHullCounts rh1 = row_hull_counts();
+    std::printf("  search %s hull cuts (MILP_ROW_HULL): %d cases with cuts, %lld row sides, %lld cuts, %lld in the final LPs\n",
+                name, hull_cases, rh1.accepted() - rh0.accepted(), rh1.cuts - rh0.cuts, rh1.final_cuts - rh0.final_cuts);
+  }
   const SbAbsCounts sb1 = sb_abs_counts();
   std::printf("  search %s strong-branching child bounds (MILP_SB_ABS_BOUND=%d): %lld children, %lld with a bound that "
               "is not parent plus gain, %lld by more than 1e-9 relative (%lld with parent plus gain above it); %lld "
@@ -2468,7 +2542,7 @@ TEST(search_fuzz_exact_optimum) {
   };
   family(objint_model), family(aggcover_model), family(zerohalf_model), family(implied_model), family(conflict_model);
   family(intclose_model), family(margin_model), family(symmetric_model), family(involution_model);
-  family(fullorb_model), family(orbfix_model);
+  family(fullorb_model), family(orbfix_model), family(rowhull_model);
   CHECK(cases > 380);
   CHECK(same >= cases - cases / 50);
 }
@@ -2620,8 +2694,8 @@ TEST(search_random_scaled_aggcover_models) { run_search_fuzz("aggcover", 1100002
 TEST(search_random_scaled_zerohalf_models) { run_search_fuzz("zerohalf", 1100003u, 0, zerohalf_model); }
 TEST(search_random_scaled_implied_models) { run_search_fuzz("implied", 1100004u, 0, implied_model); }
 TEST(search_random_scaled_conflict_models) { run_search_fuzz("conflict", 1100005u, 0, conflict_model); }
-// Near ties at gap 0, judged by the answer: wrong answers on main until the closing margin follows the gap for a
-// continuous objective too (T-0773, T-0776).
+// Near ties at gap 0, judged by the answer: wrong answers until the closing margin followed the gap for a continuous
+// objective too (T-0773, T-0776; MILP_SAFE_CONTOBJ, the default since T-0896).
 TEST(search_random_scaled_neartie_models) {
   run_search_fuzz("neartie", 1100012u, 0, neartie_model, Arm{0.0, 1e-6, true, false});
 }
@@ -2631,3 +2705,4 @@ TEST(search_random_scaled_symmetric_models) { run_search_fuzz("symmetric", 11000
 TEST(search_random_scaled_involution_models) { run_search_fuzz("involution", 1100009u, 0, involution_model); }
 TEST(search_random_scaled_fullorb_models) { run_search_fuzz("fullorb", 1100010u, 0, fullorb_model); }
 TEST(search_random_scaled_orbfix_models) { run_search_fuzz("orbfix", 1100011u, 0, orbfix_model); }
+TEST(search_random_scaled_rowhull_models) { run_search_fuzz("rowhull", 1100013u, 0, rowhull_model); }

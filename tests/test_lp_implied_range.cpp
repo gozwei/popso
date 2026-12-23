@@ -23,6 +23,7 @@
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
+#include "col_scale.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -130,9 +131,14 @@ TEST(lp_implied_range_objint23_lp) {
 // ray, below the ratio test's 1e-9. x3's implied lower bound (-1.44e9) makes the clean-up's next ratio test let
 // that entry block. With MILP_REPAIR_TINY_BLOCK (T-0380, the default since T-0381) that entry blocks in the
 // optimal repair's clean-up before the Unbounded end, so =1's retry is not needed: the implied retry is checked with
-// that switch off, the answer in both settings.
+// that switch off, the answer in both settings. All that with x3's tiny column unscaled; with MILP_LP_COL_SCALE (the
+// default since T-0771) or MILP_COL_UNIT (since T-0938) no clean-up meets that entry, and the answer is the same.
 TEST(lp_implied_range_objint8757_clean_up) {
   ImpliedOn on;
+  check_lp("t0151_objint8757.mps", 1.6205862379500091);
+  check_mip("t0151_objint8757.mps", fuzz_params(), 1.787252904);
+  const milp_test::ColScale unscaled(0);
+  const milp_test::ScopedEnv unit("MILP_COL_UNIT", "0");
   for (const int tiny : {1, 0}) {
     DualSimplex::set_repair_tiny_block(tiny);
     check_lp("t0151_objint8757.mps", 1.6205862379500091);
@@ -153,6 +159,9 @@ TEST(lp_implied_range_objint8757_clean_up) {
 // end) still repairs it; =2's rule (implied_block_) is for proof repairs only.
 TEST(lp_implied_range_objint8757_clean_up_block) {
   ImpliedBlock two;
+  check_mip("t0151_objint8757.mps", fuzz_params(), 1.787252904);
+  const milp_test::ColScale unscaled(0);  // as above
+  const milp_test::ScopedEnv unit("MILP_COL_UNIT", "0");
   check_lp("t0151_objint8757.mps", 1.6205862379500091);
   const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
   check_mip("t0151_objint8757.mps", fuzz_params(), 1.787252904);

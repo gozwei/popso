@@ -45,7 +45,15 @@ PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent) {
   // Threshold pivoting stays off in nested presolves: T-0252 measured MILP_AGG_PIVOT=1 on a build whose sub-MIPs
   // did not pivot, and a flip ships the program that was measured (project rules, 2026-12-07).
   o.agg_pivot = false;
-  // The parent's stop and time limit are its own (the top level sets neither): the caller sets the sub-MIP's.
+  // Last-bit copies are read by the decimals of the user's numbers; a sub-MIP's are what the presolve above left, and one
+  // ulp between two of its rows is rounding (T-0860).
+  o.copy_diff_last = false;
+  // A sub-MIP's rows are a presolve's output, not the model's own (parity_fix.hpp; T-0737).
+  o.parity_fix = false;
+  // Its items were merged by the top presolve, if they were worth it (merge_items.hpp; T-0962).
+  o.merge_items = false;
+  // The objective's range, the parent's stop and its time limit are its own: the caller sets the sub-MIP's.
+  o.obj_lower = -kInf, o.obj_upper = kInf;
   o.stop = nullptr;
   o.time_limit = kInf;
   return o;
@@ -127,6 +135,7 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
   // solve's end in parallel_cols).
   po.stop = limits.stop;
   po.time_limit = limits.time_limit;
+  po.obj_upper = cutoff;  // only a better point counts (vi_prop)
   static const long long presolve_nnz = [] {
     const char* e = std::getenv("MILP_SUBMIP_PRESOLVE_NNZ");
     return e ? std::atoll(e) : 20000LL;

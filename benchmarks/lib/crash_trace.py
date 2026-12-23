@@ -10,9 +10,9 @@ The report, on stderr after the solver's last output:
     <backtrace_symbols_fd lines>
     popso: end of the crash report
 
-backtrace_symbols_fd's lines are "path(symbol+0x1f) [0x55d0c0a1234]" or "path(+0x1234) [0x...]" with glibc and
-"3   popso   0x0000000104a1c43c symbol + 100" on macOS. Only the frames inside the executable are resolved; the
-handler's own frame (on_fatal) is left out.
+backtrace_symbols_fd's lines are "path(symbol+0x1f) [0x55d0c0a1234]" or "path(+0x1234) [0x...]" with glibc (2.39
+has no space before the bracket, 2.43 has one) and "3   popso   0x0000000104a1c43c symbol + 100" on macOS. Only the
+frames inside the executable are resolved; the handler's own frame (on_fatal) is left out.
 """
 
 import os
@@ -24,7 +24,7 @@ SIGNAL_RE = re.compile(r"^popso: fatal signal .*$", re.M)
 EXE_RE = re.compile(r"^popso: popso (.*), executable (.*), load base (0x[0-9a-fA-F]+)(?:, named in the frames (.*))?$",
                     re.M)
 STACK_RE = re.compile(r"^popso: thread stack .*$", re.M)
-GLIBC_FRAME_RE = re.compile(r"^(.*)\((.*)\) \[(0x[0-9a-fA-F]+)\]$")
+GLIBC_FRAME_RE = re.compile(r"^(.*)\((.*)\) ?\[(0x[0-9a-fA-F]+)\]$")
 MAC_FRAME_RE = re.compile(r"^\d+\s+(\S+)\s+(0x[0-9a-fA-F]+) (.*)$")
 END = "popso: end of the crash report"
 

@@ -1,0 +1,18 @@
+NAME
+ROWS
+ N  OBJ
+ G  r0
+COLUMNS
+    MARKER0  'MARKER'  'INTORG'
+    x  OBJ  1e-07
+    x  r0  1
+    MARKER1  'MARKER'  'INTEND'
+    y  OBJ  1000
+    y  r0  1
+RHS
+    RHS  r0  9862964.0020347
+BOUNDS
+ UP BND  x  19725928
+ LO BND  y  0.0020338
+ UP BND  y  1
+ENDATA

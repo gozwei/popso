@@ -54,6 +54,8 @@ struct ProbingResult {
   // round_tol: a smaller allowance only tightens the candidates, so a row that changes nothing with it changes
   // nothing with row_tol either.
   long long round_acts = 0;
+  // ProbingOptions::exact_bounds: bounds in lb / ub that are exact_slack's value without the slack (each side counts).
+  long long exact_bounds = 0;
 };
 
 struct ProbingOptions {
@@ -72,6 +74,15 @@ struct ProbingOptions {
   // With exact_slack: the liftings use the bounds without the slack too (off: only the equivalences do, and the
   // liftings keep the rule without exact_slack; MILP_PROBE_EXACT_SLACK=2).
   bool exact_slack_lift = true;
+  // With exact_slack: a continuous column's bound comes back without the propagation's slack where exact_slack's
+  // value is exact (error 0: integral data) and leans on no row's carry, the row's own or one of the bounds it read
+  // (the value as the propagation stores it allows the carry with carry_bounds, and the sides hold only within it).
+  // Both probes of a binary keeping such values join to one: their union is exact too. Off, the union of the two
+  // stored bounds keeps their slack: two probes giving x >= 6820 and x >= 6018 left 6017.9999995789 (1e-11 of the
+  // row's 4e4), the implied-integer rule refused the column as 4.2e-7 short of an integer, the objective stayed
+  // "not integral" and a search at gap 0 ran 20,000 nodes up a chain at 6446 - 9e-6 (T-0872; with the bound, the
+  // root closes). PresolveOptions::probe_exact_bounds (off; MILP_PROBE_EXACT_BOUNDS=1).
+  bool exact_bounds = false;
   size_t max_conflicts = 0;  // keep and propagate up to this many conflicting literal pairs (incl. seeds)
   const std::vector<std::pair<Index, Index>>* seeds = nullptr;  // known conflicts (binaries of p)
   // Batched probing (0 or 1: off, one candidate at a time): `batch` candidates are probed side by side from the

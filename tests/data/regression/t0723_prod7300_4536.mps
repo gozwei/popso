@@ -1,0 +1,58 @@
+NAME t0723_prod7300_4536
+ROWS
+ N OBJ
+ L R0
+ E R1
+ E R2
+ L R3
+ E R4
+ E R5
+COLUMNS
+ M0 'MARKER' 'INTORG'
+ X0 OBJ -2.0
+ X0 R3 5.0
+ N0 'MARKER' 'INTEND'
+ X1 OBJ 0.0
+ X1 R0 -1.0
+ X1 R5 -1.0
+ X2 OBJ 0.0
+ X2 R2 1.0
+ X2 R4 16384.0
+ X3 OBJ -6.0
+ X3 R1 -8192.0
+ X3 R5 -1.0
+ X4 OBJ 0.0
+ X4 R1 1.0
+ X4 R2 -8192.0
+ X5 OBJ 0.0
+ X5 R0 1.0
+ X5 R4 -1.0
+ X5 R5 1.0
+ M6 'MARKER' 'INTORG'
+ X6 OBJ -1.0
+ X6 R0 1.0
+ X6 R3 2.0
+ N6 'MARKER' 'INTEND'
+RHS
+ b R0 1.0
+ b R1 0.0
+ b R2 0.0
+ b R3 11.0
+ b R4 0.0
+ b R5 0.0
+BOUNDS
+ LO b X0 0.0
+ UP b X0 3.0
+ LO b X1 0.0
+ PL b X1
+ LO b X2 0.0
+ PL b X2
+ LO b X3 0.0
+ PL b X3
+ LO b X4 0.0
+ PL b X4
+ LO b X5 0.0
+ PL b X5
+ LO b X6 0.0
+ UP b X6 2.0
+ENDATA

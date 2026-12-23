@@ -298,7 +298,7 @@ void count_and_log(const ColumnUnits& units, double smallest, const Logger& log,
 
 int column_units_mode() {
   const char* v = std::getenv("MILP_COL_UNIT");
-  const int mode = v ? std::atoi(v) : 0;
+  const int mode = v ? std::atoi(v) : 3;
   return mode == 0 ? 0 : mode >= 3 ? 3 : mode == 2 ? 2 : 1;
 }
 

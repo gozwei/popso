@@ -20,7 +20,7 @@ std::string format(const char* fmt, double a, double b = 0.0, double c = 0.0) {
 }  // namespace
 
 StartOutcome prepare_start(const MipProblem& p, const std::vector<double>& start, const SolverParams& params,
-                           const Timer& timer) {
+                           const Timer& timer, bool exact_rows) {
   StartOutcome out;
   const Index n = p.num_cols();
   if (static_cast<Index>(start.size()) != n) {
@@ -40,7 +40,7 @@ StartOutcome prepare_start(const MipProblem& p, const std::vector<double>& start
   }
   std::string prefix;
   if (given == n) {
-    const double viol = p.max_violation(start);
+    const double viol = exact_rows ? p.max_violation_exact(start, 0.0) : p.max_violation(start);
     if (viol <= kTol) {
       out.x = start;
       out.message = format("Start solution: feasible, objective %.10g", p.display_sense * p.objective(start));
