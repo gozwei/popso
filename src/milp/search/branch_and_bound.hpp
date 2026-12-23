@@ -147,6 +147,7 @@ struct MipResult {
   bool soft_grid = false;
   double soft_grid_value = -kInf, soft_grid_lower = -kInf;
   bool refused_root_ray = false;  // the search ended at its root by SearchOptions::stop_refused_ray
+  bool band_ray = false;  // UNBOUNDED or INF_OR_UNBD by a ray that may gain less than the tolerance (MILP_NODE_BAND_RAY)
 };
 
 // Incumbent shared between concurrent (racing) searches.
@@ -429,6 +430,20 @@ struct RoundMissCounts {
   long long resolves = 0;
 };
 RoundMissCounts round_miss_counts();
+
+// MILP_NODE_BAND_RAY (T-0984; on by default since T-0993; read when a search starts): a search that branches on a node
+// with children without a bound, as its LP is optimal without a proven one (MILP_LP_REFUSED_BOUND: an open column's
+// reduced cost lies inside the dual tolerance) or gave none (it failed), asks once whether the problem has an improving
+// ray, however little it gains, and ends UNBOUNDED with one; without, NUMERIC after 100 nodes of the first kind, if one
+// path has split the same integer column 100 times on its open side and the LP lets it go on far beyond
+// (Search::band_ray_judge and endless_split in branch_and_bound.cpp). A search with no node left open keeps its answer.
+// nodes, sub_nodes: such nodes so far in this process, of the main searches (failed: of the second kind) and of the
+// sub-MIPs, whatever the switch; asked, rays, stops: the searches that asked, had a ray, ended NUMERIC; work: the cones'.
+bool node_band_ray_enabled();
+struct NodeBandRayCounts {
+  long long nodes = 0, failed = 0, sub_nodes = 0, asked = 0, rays = 0, stops = 0, work = 0;
+};
+NodeBandRayCounts node_band_ray_counts();
 
 // MILP_SAFE_CONTOBJ (simplex.hpp, T-0776; on by default since T-0896): what the closing margin of a continuous
 // objective did to integral LP points so far in this process (every search and thread, sub-MIPs included, counted as they happen;

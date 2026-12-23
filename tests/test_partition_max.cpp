@@ -1,5 +1,5 @@
-// MILP_PARTITION_MAX (T-0747; solver/partition_max.hpp; off by default): items in bins whose highest loads are paid, solved by
-// enumeration. The oracles share nothing with it: the price of every labelled partition from the generator's own loads, and
+// MILP_PARTITION_MAX (T-0747; solver/partition_max.hpp; on by default since T-0898): items in bins whose highest loads are
+// paid, solved by enumeration. The oracles share nothing with it: the price of every labelled partition from the generator's own loads, and
 // for models whose rows were changed every choice of a bin for every item, held against every row as written here. The first
 // tests look at the enumeration alone (its answers, its bound at every set, the partitions its rules keep, its proof broken
 // on purpose as their control, each of its exits at every place it can fall), the next at what is read from a model, the
@@ -1023,10 +1023,11 @@ TEST(partition_max_solves_against_the_optimum) {
     const double best = best_of_partitions(d);
     const SolverParams p = quiet(1 + i % 3, i % 2 == 0);
     const PartitionCounts before = partition_max_counts();
+    milp_test::ScopedEnv env("MILP_PARTITION_MAX", "0");
     const SolveResult off = solve(m, p);
     CHECK(off.status == (best == kInf ? Status::Infeasible : Status::Optimal) && holds(m, off, best, p));
     CHECK_EQ(since(before).looked, 0);  // off: not even a look
-    const milp_test::ScopedEnv env("MILP_PARTITION_MAX", "1");
+    env.set("MILP_PARTITION_MAX", "1");
     const SolveResult r = solve(m, p);
     CHECK(since(before).looked == 1 && since(before).proven == 1);
     CHECK(r.status == off.status && r.has_solution == (best < kInf) && !r.gap_open);
@@ -1042,6 +1043,34 @@ TEST(partition_max_solves_against_the_optimum) {
   CHECK_EQ(since(c0).proven, count);
   std::printf("  %d models, %d without a solution\n", count, none);
   if (!milp_test::kSanitized) CHECK(none > 0);
+}
+
+// Nothing set, or set to nothing, is 1 (T-0898): the same solve in every field, the answer the enumeration's; 0 is off,
+// without even a look at the model.
+TEST(partition_max_default) {
+  Rng rng(898);
+  for (int i = 0; i < 10; ++i) {
+    const Draft d = random_draft(rng, {3, 2, 2}, kKinds[i % 5], 5, i % 3 == 0);
+    const Model m = build(d, &rng);
+    const double best = best_of_partitions(d);
+    const SolverParams p = quiet();
+    milp_test::ScopedEnv env("MILP_PARTITION_MAX", "1");
+    const SolveResult set = solve(m, p);
+    for (const char* value : {static_cast<const char*>(nullptr), ""}) {
+      env.set("MILP_PARTITION_MAX", value);
+      const PartitionCounts before = partition_max_counts();
+      const SolveResult r = solve(m, p);
+      CHECK(since(before).looked == 1 && since(before).proven == 1);
+      CHECK(r.status == (best == kInf ? Status::Infeasible : Status::Optimal) && holds(m, r, best, p));
+      CHECK(r.status == set.status && r.objective == set.objective && r.bound == set.bound && r.x == set.x);
+      CHECK_EQ(r.stats.nodes, 0);
+      CHECK_EQ(r.stats.work, set.stats.work);
+    }
+    env.set("MILP_PARTITION_MAX", "0");
+    const PartitionCounts before = partition_max_counts();
+    CHECK(holds(m, solve(m, p), best, p));
+    CHECK_EQ(since(before).looked, 0);
+  }
 }
 
 // Models with other rows, with the attempt on: the ordinary solve's, whatever their optimum.

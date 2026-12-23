@@ -1,5 +1,5 @@
 #pragma once
-// Exact hull cuts of rows with few distinct coefficients (MILP_ROW_HULL, T-0976; off by default).
+// Exact hull cuts of rows with few distinct coefficients (MILP_ROW_HULL, T-0976; 1 by default since T-0993).
 //
 // A row over non-negative integer columns whose coefficients take the values c_1 .. c_k (k <= 6) says something about
 // the k integer sums Y_i = (sum of the columns with coefficient c_i) only:
@@ -19,7 +19,7 @@
 
 namespace milp {
 
-// MILP_ROW_HULL (read once per process): 0 off (the default), 1 the root cut loops of the main search (restarts
+// MILP_ROW_HULL (read once per process): 0 off, 1 (the default) the root cut loops of the main search (restarts
 // included), 2 also those of the sub-MIPs. set_row_hull(mode): a test's override, -1 the environment.
 int row_hull_mode();
 void set_row_hull(int mode);

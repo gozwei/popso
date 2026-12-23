@@ -83,7 +83,7 @@ bool bring_back_quad_point(const Model& model, std::vector<double>& x, double ti
 void settle_quad_point(const Model& model, const SolverParams& params, SolveResult& r, const Timer& timer,
                        const Logger& log);
 
-// MILP_QP_BOUND=2 (0 by default; qp_bound_level in solver.cpp, used in solve_oa_core): the bound that row duals y (the
+// MILP_QP_BOUND=2 (3 by default; qp_bound_level in solver.cpp, used in solve_oa_core): the bound that row duals y (the
 // model's sense, as SolveResult::row_dual) prove for a continuous model at a point x, its quadratic rows convex towards
 // their finite side or cones over the columns' bounds (rows[i]: model row i's QuadRow, null for a linear row). Each
 // quadratic row is replaced by its tangent at x (QuadRow::linearize: valid everywhere, so the model with the tangents is a relaxation of it), with
@@ -99,5 +99,18 @@ struct QcTangentBound {
 };
 QcTangentBound qc_tangent_bound(const Model& model, const std::vector<const QuadRow*>& rows, const std::vector<double>& x,
                                 const std::vector<double>& y);
+
+// MILP_QP_BOUND=3 (T-1013; the default since T-1016): the same from the Lagrangian of the quadratic rows. Each row
+// g_i(x) <= 0 leaves the constraints and goes with its multiplier into the objective, which stays convex; the minimum of c'x + sum_i u_i g_i(x) over
+// the linear rows is a bound for every u >= 0, and qp_dual_gap bounds it, qp_polish too if more than kQpGapTol is open. It is
+// never below the tangents' bound with the same duals: the rows keep their curvature, so a reduced cost d in a column with
+// the square q costs d^2 / (2 q) and not the distance to a bound.
+// lo, hi: limits of the columns that the quadratic rows imply (quad_row_bounds in solver.cpp). In a row that is not active
+// the multiplier is noise, 1e-12, and so is all that its columns' reduced costs are made of: for a column that is free as
+// written that was no bound at all (QPLIB_2784: 1,448 of 4,501 columns, all in discs x^2 + y^2 <= 1, which hold them in
+// [-1, 1]). For the free columns in no quadratic row the row duals are corrected by equations (qp_dual_gap's `equations`).
+// proven = false with a cone row too (convex only over the columns' bounds): qc_tangent_bound takes those.
+QcTangentBound qc_priced_bound(const Model& model, const std::vector<const QuadRow*>& rows, const std::vector<double>& lo,
+                               const std::vector<double>& hi, const std::vector<double>& x, const std::vector<double>& y);
 
 }  // namespace milp

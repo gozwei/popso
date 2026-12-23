@@ -58,6 +58,8 @@ struct ConicOptions {
   // A second attempt: the column sizes of conic_col_size, no stall test, and the step without the second-order correction
   // where that one is longer (a third solve per iteration).
   bool careful = false;
+  // What a residual weighs against the gap in the choice of the iterate that is returned at reduced accuracy.
+  double residual_weight = 1.0;
   const Logger* log = nullptr;  // level 1: summary, 2: one line per iteration
 };
 
@@ -78,7 +80,7 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt);
 
 // MILP_CONIC_COL_SIZE=1 (T-0780; off by default; read per call): the equilibration takes a column's size from its entries in
 // rows with more than one entry, in cones and in P, not from its bound rows. solve_quadratic then also judges the point
-// within the bounds, not the one that the method stopped at. Off, although it cures models in small units: MILP_COL_UNIT_QUAD=1
+// within the bounds, not the one that the method stopped at. Off, although it cures models in small units: MILP_COL_UNIT_QUAD
 // cures the same ones, and with this switch beside it a few right answers became wrong (T-0798: 3 of 5200 convex models
 // in ordinary and large units, and a nonconvex one). ConicOptions::careful uses these sizes for its second attempt.
 bool conic_col_size();

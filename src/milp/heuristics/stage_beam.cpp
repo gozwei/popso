@@ -417,7 +417,7 @@ AtomicCounts g_counts;
 int stage_beam_mode() {
   static const int mode = [] {
     const char* v = std::getenv("MILP_STAGE_BEAM");
-    return v ? std::atoi(v) : 0;
+    return !v || !*v ? 1 : std::atoi(v);
   }();
   const int o = g_mode_override.load(std::memory_order_relaxed);
   return o >= 0 ? o : mode;

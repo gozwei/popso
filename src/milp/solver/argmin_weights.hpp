@@ -1,5 +1,5 @@
 #pragma once
-// MILP_ARGMIN_WEIGHTS (T-0964; 0, off by default; read once per solve): models in which a few continuous weights decide which
+// MILP_ARGMIN_WEIGHTS (T-0964; 2 by default since T-0993, 0: off; read once per solve): models in which a few continuous weights decide which
 // value of each group is the smallest, solved by a search over the weights in place of the tree search. A binary per value
 // says "this one is the smallest", through a gap of 1e-5 against a constant of 1, so the linear relaxation says next to
 // nothing and a branch on one binary settles one value out of thousands.

@@ -291,6 +291,9 @@ const char* recognise(const MipProblem& p, const PairedPatternsLimits& lim, Bloc
     }
     work += 2LL * R;
   }
+  r.commodities = C, r.blocks = B, r.block_rows = R;
+  if (ceiling < 1.0 || ceiling > static_cast<double>(kMaxCeiling)) return "the ceiling";  // before it is an integer
+  r.ceiling = static_cast<Index>(ceiling);
   // The template: block 0's rows.
   M.C = C, M.B = B, M.D = static_cast<long long>(ceiling);
   for (const Index i : by_block[0]) {
@@ -300,8 +303,6 @@ const char* recognise(const MipProblem& p, const PairedPatternsLimits& lim, Bloc
     M.rhi.push_back(side(p.row_ub[i], kNoHi));
   }
   M.tight.assign(static_cast<size_t>(R), 0);
-  r.commodities = C, r.blocks = B, r.ceiling = static_cast<Index>(std::min<double>(ceiling, 1e9)), r.block_rows = R;
-  if (ceiling < 1.0 || ceiling > static_cast<double>(kMaxCeiling)) return "the ceiling";
   // The deficit test. At the target every ceiling is met, each commodity's quantities sum to D. A block row of
   // quantities with positive coefficients a then sums over the blocks to D sum a, which B times a side must allow; at
   // equality every block meets that side (the target search requires it; nothing else does).
@@ -636,7 +637,7 @@ AtomicCounts g_counts;
 int paired_patterns_mode() {
   static const int mode = [] {
     const char* v = std::getenv("MILP_PAIRED_PATTERNS");
-    return v ? std::atoi(v) : 0;
+    return !v || !*v ? 1 : std::atoi(v);
   }();
   const int o = g_mode_override.load(std::memory_order_relaxed);
   return o >= 0 ? o : mode;

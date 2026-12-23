@@ -152,11 +152,12 @@ TEST(unbounded_original_infeasible_model) {
   }
 }
 
-// MILP_SUBST_COPY (T-0840): copy:3:526 of the adversary. e2 is half of e1 with every number rounded: the two together say
+// Near copies of an equation whose difference decides, answered right since MILP_SUBST_ROUNDOFF is the default (T-0867);
+// at 0 the fault is there. (The switch of T-0840 that declined these substitutions, MILP_SUBST_COPY, is gone: T-0878.)
+// copy:3:526 of the adversary. e2 is half of e1 with every number rounded: the two together say
 // x3 = 6.7 x1 (x2 = 0), the optimum is -0.0697. Substituting x0 out of e1 into e2 left -5.0e-16 x3 = 0
-// (the x1 term dropped as round-off), and the answer was 0. With MILP_SUBST_ROUNDOFF (the default since T-0867) the x1
-// term stays, at its exact value, and the answer is right without MILP_SUBST_COPY too.
-TEST(subst_copy_half_copy_of_an_equation) {
+// (the x1 term dropped as round-off), and the answer was 0. Now the x1 term stays, at its exact value.
+TEST(subst_roundoff_half_copy_of_an_equation) {
   const Model m = read_lp_string(
       "Minimize\n obj: 0 x0 + 0 x1 + 2 x2 - 3 x3\nSubject To\n"  // the columns in this order: x0 is the pivot
       " r0: 0.36999999999999966 x3 - 0.05 x1 - 0.6809999999999999 x2 - 0.6999999999999993 x0 <= 1000\n"
@@ -165,83 +166,43 @@ TEST(subst_copy_half_copy_of_an_equation) {
       " r3: 3.7 x3 - 0.5 x1 - 6.81 x2 - 7 x0 >= -1\nEnd\n");
   for (int mode = 0; mode < 3; ++mode) {
     Judge env(nullptr);
-    env.env.set("MILP_SUBST_COPY", nullptr);
     env.env.set("MILP_SUBST_EXACT", nullptr);
     env.env.set("MILP_SUBST_ROUNDOFF", "0");
-    const long long before = Presolver::subst_copy_total();
     const SolveResult off = solve(m, quiet(mode));
     CHECK(off.status == Status::Optimal && off.objective > -0.06);  // the fault
-    CHECK(Presolver::subst_copy_total() == before);
     env.env.set("MILP_SUBST_ROUNDOFF", nullptr);
-    const SolveResult kept = solve(m, quiet(mode));
-    if (!CHECK(kept.status == Status::Optimal && kept.objective < -0.069 && m.violation(kept.x).max() <= 1e-6))
-      std::printf("  mode %d, exact terms: %s %.17g\n", mode, to_string(kept.status), kept.objective);
-    CHECK(Presolver::subst_copy_total() == before);
-    env.env.set("MILP_SUBST_COPY", "1");
     const SolveResult on = solve(m, quiet(mode));
-    if (!CHECK(on.status != Status::Optimal || on.objective < -0.069))
+    if (!CHECK(on.status == Status::Optimal && on.objective < -0.069 && m.violation(on.x).max() <= 1e-6))
       std::printf("  mode %d: %s %.17g\n", mode, to_string(on.status), on.objective);
-    CHECK(on.status != Status::Infeasible);
-    CHECK(Presolver::subst_copy_total() > before);
   }
 }
 
 // copy:5:2142: r0 is -3 times e1 with one coefficient 8 ulps off. Substituting x2 left every coefficient of r0 at 7 or 8 ulps
 // of its terms, that of x0, which has no lower bound, 5% off the exact one: 0 against the optimum -3.77. With
-// MILP_SUBST_ROUNDOFF (the default since T-0867) x0's is stored exactly, x1's and x3's (exactly -1.41e-14 and 1.95e-16)
-// go as terms below kDropTol, and the side moves out by them (side_round_step): an answer no worse than the optimum, a
-// better one within the rows' tolerance. MILP_SUBST_COPY judges those terms beside x0's (leaves_copy) at either setting.
-TEST(subst_copy_leftovers_off_by_percents) {
+// MILP_SUBST_ROUNDOFF x0's is stored exactly, x1's and x3's (exactly -1.41e-14 and 1.95e-16) go as terms below kDropTol,
+// and the side moves out by them (side_round_step): an answer no worse than the optimum, a better one within the rows'
+// tolerance.
+TEST(subst_roundoff_leftovers_off_by_percents) {
   const Model m = read_lp_string(
       "Minimize\n obj: 4 x0 + 2 x1 - 3 x2 + 3 x3\nSubject To\n"
       " r0: 0.17400000000000002 x0 - 14.687999999999999 x1 - 2.3999999999999977 x2 + 0.192 x3 >= 0\n"
       " e1: - 0.058 x0 + 4.896 x1 + 0.8 x2 - 0.064 x3 = 0\n"
       "Bounds\n -inf <= x0 <= 0\n x1 <= 2\n x2 free\n x3 <= 3\nGenerals\n x1 x3\nEnd\n");
-  for (const char* roundoff : {"0", "1"}) {
-    for (int mode = 0; mode < 3; ++mode) {
-      Judge env(nullptr);
-      env.env.set("MILP_SUBST_ROUNDOFF", roundoff);
-      env.env.set("MILP_SUBST_COPY", nullptr);
-      const SolveResult off = solve(m, quiet(mode));
-      if (*roundoff == '0') {
-        CHECK(off.status == Status::Optimal && off.objective > -1.0);  // the fault
-      } else if (!CHECK(off.status == Status::Optimal && off.objective < -3.7 && m.violation(off.x).max() <= 1e-6)) {
-        std::printf("  without the switch, mode %d: %s %.17g\n", mode, to_string(off.status), off.objective);
-      }
-      env.env.set("MILP_SUBST_COPY", "1");
-      const long long before = Presolver::subst_copy_total();
-      const SolveResult on = solve(m, quiet(mode));
-      if (!CHECK(on.status != Status::Optimal || on.objective < -3.7))
-        std::printf("  MILP_SUBST_ROUNDOFF=%s, mode %d: %s %.17g\n", roundoff, mode, to_string(on.status), on.objective);
-      CHECK(Presolver::subst_copy_total() > before);
-    }
-  }
-}
-
-// Copies whose difference is the arithmetic's own (a factor of 3, of 1/10 in decimals) are substituted as before, and so
-// is an equation beside rows that are no copies of it: the switch does nothing and the answers are the same.
-TEST(subst_copy_declines_only_near_copies) {
-  const char* const rows[] = {" e2: 0.9 x0 + 1.8 x1 - 2.1 x2 = 3\n", " e2: 0.03 x0 + 0.06 x1 - 0.07 x2 = 0.1\n",
-                              " e2: 0.3 x0 + 0.5 x1 - 0.7 x2 >= 0.5\n"};
-  for (const char* row : rows) {
-    const Model m = read_lp_string(std::string("Minimize\n obj: x0 + 2 x1 + x2\nSubject To\n"
-                                               " e1: 0.3 x0 + 0.6 x1 - 0.7 x2 = 1\n") + row + " r3: x0 + x1 + x2 <= 50\nEnd\n");
+  for (int mode = 0; mode < 3; ++mode) {
     Judge env(nullptr);
-    env.env.set("MILP_SUBST_COPY", nullptr);
-    const SolveResult off = solve(m, quiet());
-    env.env.set("MILP_SUBST_COPY", "1");
-    const long long before = Presolver::subst_copy_total();
-    const SolveResult on = solve(m, quiet());
-    CHECK(off.status == Status::Optimal && on.status == Status::Optimal);
-    CHECK(off.objective == on.objective);
-    if (!CHECK(Presolver::subst_copy_total() == before)) std::printf("  declined beside%s", row);
+    env.env.set("MILP_SUBST_ROUNDOFF", "0");
+    const SolveResult off = solve(m, quiet(mode));
+    CHECK(off.status == Status::Optimal && off.objective > -1.0);  // the fault
+    env.env.set("MILP_SUBST_ROUNDOFF", nullptr);
+    const SolveResult on = solve(m, quiet(mode));
+    if (!CHECK(on.status == Status::Optimal && on.objective < -3.7 && m.violation(on.x).max() <= 1e-6))
+      std::printf("  mode %d: %s %.17g\n", mode, to_string(on.status), on.objective);
   }
 }
 
 // copy:6:2283: r1 is ten times e0 but for 1e-12 of two coefficients. What the substitution leaves is known to 1e-4 only
 // unless it is taken from the exact difference: -1.4403781 against the optimum -1.4403854 (MILP_SUBST_ROUNDOFF=0).
-// MILP_SUBST_ROUNDOFF (the default since T-0867) stores the exact difference itself, with the switch or without.
-TEST(subst_copy_stores_the_exact_difference) {
+TEST(subst_roundoff_stores_the_exact_difference) {
   const Model m = read_lp_string(
       "Minimize\n obj: - 2 x0 + 4 x1 - 3 x2 + 4 x3 + 4 x4\nSubject To\n"
       " e0: - 0.6 x0 - 0.63 x1 + 0.5880000000005879 x2 + 0.8947999999991052 x3 = 0\n"
@@ -252,25 +213,14 @@ TEST(subst_copy_stores_the_exact_difference) {
       "Bounds\n -inf <= x1 <= 0\n x2 free\n x3 free\n -inf <= x4 <= 0\nEnd\n");
   const double best = -1.4403854293036238;
   Judge env(nullptr);
+  env.env.set("MILP_COPY_DIFF", "0");  // it replaces r1 first, and the fault is gone at MILP_SUBST_ROUNDOFF=0 too
   env.env.set("MILP_SUBST_ROUNDOFF", "0");
-  env.env.set("MILP_COPY_DIFF", "0");  // it replaces r1 first, and the fault is gone without MILP_SUBST_COPY
-  env.env.set("MILP_SUBST_COPY", nullptr);
   const SolveResult off = solve(m, quiet());
   CHECK(off.status == Status::Optimal && off.objective > best + 5e-6);  // the fault
-  env.env.set("MILP_SUBST_COPY", "1");
-  const long long before = Presolver::subst_copy_total();
+  env.env.set("MILP_SUBST_ROUNDOFF", nullptr);
   const SolveResult on = solve(m, quiet());
-  if (!CHECK(on.status != Status::Optimal || on.objective < best + 2e-6))
+  if (!CHECK(on.status == Status::Optimal && std::abs(on.objective - best) <= 2e-6))
     std::printf("  %s %.17g\n", to_string(on.status), on.objective);
-  CHECK(Presolver::subst_copy_total() > before);
-  env.env.set("MILP_SUBST_ROUNDOFF", "1");
-  for (const char* copy : {static_cast<const char*>(nullptr), "1"}) {
-    env.env.set("MILP_SUBST_COPY", copy);
-    const SolveResult r = solve(m, quiet());
-    if (!CHECK(r.status == Status::Optimal && std::abs(r.objective - best) <= 2e-6))
-      std::printf("  MILP_SUBST_ROUNDOFF=1, MILP_SUBST_COPY %s: %s %.17g\n", copy ? copy : "unset", to_string(r.status),
-                  r.objective);
-  }
 }
 
 // MILP_COPY_DIFF (T-0851): a row that is a near copy of an equation becomes its exact difference from it before any other
@@ -308,7 +258,7 @@ const CopyCase kCopyCases[] = {
      " e3: 0.00035 x0 - 3 x1 - 0.00064 x2 + 34.52 x3 = 0\n"
      "Bounds\n x1 <= 2\nGenerals\n x1\nEnd\n",
      -221913.67952302095, true},
-    // Two of the 32 right answers that MILP_SUBST_COPY turned into NUMERIC.
+    // One of the 32 right answers that MILP_SUBST_COPY (T-0840; taken out again by T-0878) turned into NUMERIC.
     {"copy:8:4",
      "Minimize\n obj: - 3 x0 - 5 x1 - 5 x2 - 3 x3 + 0 x4\nSubject To\n"
      " r0: - 0.03 x1 - 0.03 x3 <= 1000\n r1: - 0.00012 x0 + 0.82 x3 >= 0\n"
@@ -326,7 +276,6 @@ TEST(copy_diff_cures_near_copies_of_equations) {
     const Model m = read_lp_string(c.text);
     for (int mode = 0; mode < 3; ++mode) {
       Judge env("1");
-      env.env.set("MILP_SUBST_COPY", nullptr);
       env.env.set("MILP_SUBST_EXACT", nullptr);
       env.env.set("MILP_COPY_DIFF", nullptr);
       env.env.set("MILP_SUBST_ROUNDOFF", "0");

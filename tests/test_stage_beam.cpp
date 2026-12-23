@@ -880,6 +880,24 @@ TEST(stage_beam_solves_match_the_enumeration) {
   CHECK(infeasible > 0);
 }
 
+// Nothing set is 1 (T-0898). The environment is read once per process; tests/cli/test_regressions.py has the solves with
+// nothing set and with 0 (test_detector_line_of_stage_beam).
+TEST(stage_beam_default) {
+  const char* v = std::getenv("MILP_STAGE_BEAM");
+  if (v && *v) return;  // run with the switch set
+  CHECK_EQ(stage_beam_mode(), 1);
+  const Model m = searching(3).form().model();
+  const StageBeamCounts c0 = stage_beam_counts();
+  const SolveResult r = solve(m, quiet());
+  const StageBeamCounts c = minus(stage_beam_counts(), c0);
+  CHECK(c.scans == 1 && c.recognised == 1 && c.points == 1 && c.accepted == 1);
+  CHECK(r.status == Status::Optimal);
+  ModeScope scope(1);
+  const SolveResult set = solve(m, quiet());
+  CHECK(r.status == set.status && r.objective == set.objective && r.bound == set.bound && r.x == set.x);
+  CHECK(r.stats.nodes == set.stats.nodes && r.stats.work == set.stats.work);
+}
+
 // A corrupted point, whether refused against the model or lost in the searched problem, leaves the solve as without the
 // switch: no cutoff, no fixing.
 TEST(stage_beam_corrupted_points_change_nothing) {

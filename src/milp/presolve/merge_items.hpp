@@ -1,5 +1,5 @@
 #pragma once
-// MILP_MERGE_ITEMS (T-0962; 0: off, the default; 1: on): interchangeable items merged into integer counts, exactly.
+// MILP_MERGE_ITEMS (T-0962; 1: on, the default since T-0993; 0: off): interchangeable items merged into integer counts, exactly.
 //
 // An item is a row  lo <= sum_j s_j x_j <= up  with s_j = +-1 over integer columns with integral bounds and integral
 // sides (or infinite ones). Items r_1..r_k are interchangeable where their columns match one to one: the same sign in

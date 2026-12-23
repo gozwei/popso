@@ -337,7 +337,7 @@ TEST(lp_open_row_ray_1_257) {
 // OPTIMAL 0 for a model that is unbounded (the judge's band-ray, T-0841). With the LP group's defaults (T-0723) it is
 // NUMERIC there: MILP_LP_REFUSED_BOUND (2 or more) gives the LP no bound, since x1 could still improve the objective and no
 // measured step says by how much, and MILP_FIXED_LP_SAFE then gives the node up. Either of the two set back alone gives
-// OPTIMAL again.
+// OPTIMAL again. Where it is NUMERIC, MILP_LP_BAND_RAY (the default since T-0993) proves a ray: UNBOUNDED.
 TEST(lp_open_row_ray_1_257_solver) {
   const Model m = model257(Case257{});
   const bool env = std::getenv("MILP_LP_OPEN_RAY") != nullptr;
@@ -353,6 +353,8 @@ TEST(lp_open_row_ray_1_257_solver) {
       p.deterministic = true;
       p.time_limit = 60.0;
       p.mem_limit_mb = milp_test::kTestMemLimitMb;
+      CHECK(milp::solve(m, p).status == (mode == 1 && at1 == Status::Optimal ? at1 : Status::Unbounded));
+      const milp_test::ScopedEnv band("MILP_LP_BAND_RAY", "0");
       CHECK(milp::solve(m, p).status == (mode == 1 ? at1 : Status::Unbounded));
     }
   }

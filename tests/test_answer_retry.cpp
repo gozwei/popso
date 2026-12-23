@@ -291,13 +291,17 @@ TEST(answer_retry_integers_integral) {
 // kind, and the answer stays NUMERIC. With MILP_LP_REFUSED_BOUND at 2 or more (3 since T-0723) the search's LPs get no
 // bound and it ends NUMERIC by itself: nothing reaches the final check. By default (MILP_LP_OPEN_RAY=2 since T-0879) the
 // LP's row check proves the ray: UNBOUNDED, with no point refused, the switch on or off; that arm is checked only where
-// MILP_LP_OPEN_RAY is not set (the environment's mode is read once).
+// MILP_LP_OPEN_RAY is not set (the environment's mode is read once). The NUMERIC arms with MILP_LP_BAND_RAY at 0: on (the
+// default since T-0993) it proves the ray where the answer has a point within the tolerance, as on x86-64: UNBOUNDED.
 TEST(answer_retry_not_against_presolve) {
   const Model m = chain("ratio6315");
   for (const bool pinned : {false, true}) {
     const OpenRayMode columns(1);
     const std::unique_ptr<RefusedBoundOff> old(pinned ? new RefusedBoundOff : nullptr);
     const bool quiet = DualSimplex::refused_bound_mode() >= 2;
+    const Status now = run(m, params(), "0").r.status;
+    CHECK(now == Status::Unbounded || now == Status::NumericalError);
+    const milp_test::ScopedEnv band("MILP_LP_BAND_RAY", "0");
     CHECK(run(m, params(), "0").r.status == Status::NumericalError);
     const Run on = run(m, params(), "1");
     CHECK(on.r.status == Status::NumericalError);
@@ -322,8 +326,11 @@ TEST(answer_retry_not_against_presolve) {
 // prod #92 right by itself (a cancelled coefficient taken at its exact value), on arm64 and x86-64 alike.
 // With MILP_FIXED_LP_SAFE on and MILP_LP_REFUSED_BOUND at 2 or more (the defaults since T-0723) the search on #19978 ends
 // NUMERIC by itself: the node with every integer fixed proves no bound and is given up, and nothing reaches the final
-// check. Its refusal is checked with MILP_LP_REFUSED_BOUND at 0, after the loop.
+// check. Its refusal is checked with MILP_LP_REFUSED_BOUND at 0, after the loop. All of that with MILP_LP_BAND_RAY at 0: on
+// (the default since T-0993) it proves a ray where the answer would be NUMERIC, and #19978 is UNBOUNDED, as it should be.
 TEST(answer_retry_second_proof_wrong) {
+  CHECK(run(chain("ratio19978"), params(), "0").r.status == Status::Unbounded);
+  const milp_test::ScopedEnv band("MILP_LP_BAND_RAY", "0");
   {
     const Model m = chain("prod92");
     const Run now = run(m, params(), "0");

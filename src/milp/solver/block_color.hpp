@@ -1,9 +1,9 @@
 #pragma once
-// MILP_BLOCK_COLOR (T-0744; 0, off by default; read once per solve): the least number of colors of a conflict graph,
-// proven by coloring each of its biconnected blocks on its own, in place of the tree search. Written as a binary linear
-// model with a column for each object and color, its linear relaxation has the bound 1 (every object 1/K of each color),
-// and the symmetry of the colors leaves the search no way to raise it; a block of a few dozen objects is colored or
-// proven uncolorable in a few hundred steps.
+// MILP_BLOCK_COLOR (T-0744; 1 by default since T-0898, 0: off; read once per solve): the least number of colors of a
+// conflict graph, proven by coloring each of its biconnected blocks on its own, in place of the tree search. Written as a
+// binary linear model with a column for each object and color, its linear relaxation has the bound 1 (every object 1/K of
+// each color), and the symmetry of the colors leaves the search no way to raise it; a block of a few dozen objects is
+// colored or proven uncolorable in a few hundred steps.
 //
 // The model, as read (before presolve, shifts or any other transformation): minimize the sum of the activations over
 // binary columns (integer, bounds exactly 0 and 1):
@@ -67,7 +67,7 @@
 
 namespace milp {
 
-// The switch: 0 or 1 (unset or empty: 0; larger values as 1).
+// The switch: 0 or 1 (unset or empty: 1; larger values as 1).
 int block_color_mode();
 // MILP_DEBUG_BLOCK_COLOR, for the control of the exact tests only (tests/test_block_color.cpp, tools/adversary.sh color):
 // breaks one step of the proof on purpose, so that the checks can be seen to fail. 1: the colors used so far are taken

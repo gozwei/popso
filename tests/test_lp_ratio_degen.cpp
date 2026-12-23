@@ -333,7 +333,8 @@ TEST(lp_ratio_degen_second_try) {
 // stops, p has the reduced cost -2^-k and is blocked by an entry of 2^-k alone. The ftran drops it from k = 47 on (1e-14),
 // nothing blocks p, and the value 0 was accepted at both levels (at =2 by the second try). Refused now: the value is not
 // proven. Controls: k = 30 is repaired to the optimum; k = 46, the last entry kept, is rejected by the pivot limit, not by
-// this test; without its last row the LP is unbounded, and no value of it is proven either (0 was, from k = 30 on).
+// this test; without its last row the LP is unbounded, and no value of it is proven either (0 was, from k = 30 on): NUMERIC,
+// and UNBOUNDED with MILP_LP_BAND_RAY (the default since T-0993), which proves a ray where that would be the answer.
 TEST(lp_ratio_degen_dropped_block) {
   const auto product = [](int k, bool closed) {
     ModelBuilder b;
@@ -373,7 +374,9 @@ TEST(lp_ratio_degen_dropped_block) {
         } else {
           CHECK(st == LpStatus::Optimal && lp.range_rejected());
           CHECK(lp.safe_objective(LpOptions().tol.dual_feas) < -5e-6);  // 0 less the nominal step's charge
-          CHECK(r.status == Status::NumericalError);
+          CHECK(r.status == (closed ? Status::NumericalError : Status::Unbounded));
+          const milp_test::ScopedEnv band("MILP_LP_BAND_RAY", "0");
+          CHECK(solve(m, params(false)).status == Status::NumericalError);
         }
       }
     }

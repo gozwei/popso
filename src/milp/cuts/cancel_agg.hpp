@@ -1,6 +1,6 @@
 #pragma once
-// Row sums in which the continuous columns cancel (MILP_CANCEL_AGG, off by default; T-0978): source rows for the c-MIR
-// and the cover cuts (cuts/mir.cpp, "cagg"), never rows of the LP. In pg5_34 100 rows sum_k a_ik x_ik >= L_i z_i and 25
+// Row sums in which the continuous columns cancel (MILP_CANCEL_AGG; T-0978, on by default since T-0993): source rows for
+// the c-MIR and the cover cuts (cuts/mir.cpp, "cagg"), never rows of the LP. In pg5_34 100 rows sum_k a_ik x_ik >= L_i z_i and 25
 // rows sum_i a_ik x_ik <= c_k share 2500 continuous x; their sum is a knapsack over the 100 binaries,
 // sum_i L_i z_i <= sum_k c_k, whose covers are most of what the root bound misses. The c-MIR's paths add up a few rows.
 //
@@ -68,7 +68,7 @@ struct CancelAggRows {
 // The source rows of the problem; at most max_nnz nonzeros each.
 CancelAggRows detect_cancel_agg(const MipProblem& p, Index max_nnz = 10000);
 
-// MILP_CANCEL_AGG=1; set_cancel_agg(mode): a test's override, 0 or 1, -1 the environment.
+// Unless MILP_CANCEL_AGG=0; set_cancel_agg(mode): a test's override, 0 or 1, -1 the environment.
 bool cancel_agg_enabled();
 void set_cancel_agg(int mode);
 

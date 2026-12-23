@@ -340,7 +340,10 @@ int env_int(const char* name) {
 
 }  // namespace
 
-int sched_pred_mode() { return std::clamp(env_int("MILP_SCHED_PRED"), 0, 2); }
+int sched_pred_mode() {
+  const char* v = std::getenv("MILP_SCHED_PRED");
+  return !v || !*v ? 2 : std::clamp(std::atoi(v), 0, 2);
+}
 
 SchedPredBreak sched_pred_break() {
   const int v = env_int("MILP_DEBUG_SCHED_PRED_BREAK");

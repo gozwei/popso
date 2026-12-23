@@ -15,6 +15,7 @@
 #include "milp/core/interrupt.hpp"
 #include "milp/core/memory.hpp"
 #include "milp/core/work.hpp"
+#include "milp/solver/recogniser_log.hpp"
 
 namespace milp {
 
@@ -60,7 +61,7 @@ long long build_graph(ColorInstance& in, std::vector<uint64_t>& keys) {
 
 int block_color_mode() {
   const char* v = std::getenv("MILP_BLOCK_COLOR");
-  return !v || !*v ? 0 : std::clamp(std::atoi(v), 0, 1);
+  return !v || !*v ? 1 : std::clamp(std::atoi(v), 0, 1);
 }
 
 int block_color_break() {
@@ -624,7 +625,8 @@ BlockColorAttempt block_color_solve(const Model& model, const SolverParams& para
                        : params.node_limit >= 0 ? "a node limit, which the search's calls have no count in"
                                                 : "";
   if (*reason) {
-    log.log(1, "Block coloring (MILP_BLOCK_COLOR=%d): not tried: %s\n", mode, reason);
+    log.log(recogniser_level("MILP_BLOCK_COLOR", false), "Block coloring (MILP_BLOCK_COLOR=%d): not tried: %s\n", mode,
+            reason);
     return out;
   }
   ++g_looked;
@@ -641,7 +643,8 @@ BlockColorAttempt block_color_solve(const Model& model, const SolverParams& para
   if (!eligible) {
     if (reason == kBlockColorMemory) record->budget_exhausted = 1;
     else record->peak_scratch_bytes = scratch;
-    log.log(1, "Block coloring (MILP_BLOCK_COLOR=%d): not tried: %s; %lld rows, columns and entries looked at in %.1f us\n",
+    log.log(recogniser_level("MILP_BLOCK_COLOR", false),
+            "Block coloring (MILP_BLOCK_COLOR=%d): not tried: %s; %lld rows, columns and entries looked at in %.1f us\n",
             mode, reason, looked, 1e6 * record->scan_s);
     return out;
   }

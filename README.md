@@ -129,13 +129,15 @@ farther apart than requested, the status stays OPTIMAL, a line `WARNING: the gap
 with a requested gap of 1e-6 or less, and at the default gap on small models with very large numbers. The C and Python
 interfaces tell it by `popso_get_gap_open` and `result.gap_open`.
 
-A model with a convex quadratic objective, linear constraints and only continuous variables has no search. There
-`Status: OPTIMAL` means that the method that solved it reached its own accuracy; the bound printed is the objective
-again, not a proof. `MILP_QP_BOUND=2` in the environment (off by default) asks for the proof: popso then computes a bound
-from the solution and its dual values, and the status is OPTIMAL only where that bound is within the requested gap of the
-solution (or within 1e-6, if less is requested). Otherwise it is NUMERIC, and a log line
-`QP: the bound ... proves the point ... to a gap of ...` gives the distance. The switch is off because it also acts on
-continuous models with quadratic constraints, and some that are solved in seconds without it run to the time limit.
+A model with a convex quadratic objective, linear constraints and only continuous variables needs no search. There popso
+computes a bound from the solution and its dual values, and `--gap` limits the distance between the two:
+`Status: OPTIMAL` means that the bound proves the solution to within the requested gap (or to within 1e-6, if less is
+requested). If it does not, the status is NUMERIC, the solution and the bound are still printed, and a log line
+`QP: the bound ... proves the point ... to a gap of ...` gives the distance. The same holds for a continuous model with
+convex quadratic constraints where the interior-point method stops short of its accuracy. If the solution is then found
+and not proven, popso looks for a proof with a limited amount of work, and without one the status is NUMERIC with that
+solution. `MILP_QP_BOUND=0` in the environment gives the behaviour up to v0.18.0: OPTIMAL means that the method reached
+its own accuracy, and with linear constraints the bound printed is the objective again, not a proof.
 
 For a quadratic model that is not convex, where popso solves it by spatial branch-and-bound, OPTIMAL always means that
 the bound proves the solution to within the requested gap (or 1e-6). Where the gap is open at the end of the
@@ -162,7 +164,7 @@ x1 1
 | `--format <mps\|lp>` | input format (default: from the file extension) |
 | `--time-limit <sec>` | wall-clock time limit (default: none) |
 | `--threads <n>` | number of threads (0 = all cores, the default) |
-| `--gap <rel>` | relative optimality gap at which the search stops (default 1e-4); the answer's own gap can end slightly above it (see above) |
+| `--gap <rel>` | relative optimality gap at which the search stops (default 1e-4); the answer's own gap can end slightly above it (see above). For a continuous quadratic model: the distance within which the bound must prove the solution |
 | `--deterministic` | reproducible parallel search (slower; the default is opportunistic) |
 | `--seed <n>` | random seed |
 | `--racing <k>` | run k differently seeded searches at the same time |
@@ -239,8 +241,20 @@ End
 - A **convex** objective (Q positive semidefinite when minimizing, negative semidefinite when
   maximizing) is solved by the methods above. popso checks convexity before solving (a sparse
   factorization of the scaled Q); Q that is semidefinite only up to a relative 1e-6 (round-off in
-  the input) is accepted with that much added to its diagonal. An objective that is **not convex**
-  goes to spatial branch-and-bound (since v0.10, see below).
+  the input) is accepted with as much added to its diagonal as it lacks. With continuous variables
+  the bound still holds for the objective as given, as long as bounds or constraints limit every
+  variable concerned; if one has no limits, the bound is that of the objective with twice that
+  increase on its diagonal (so up to 2e-6 relative), and a line `WARNING: the bound is that of
+  the objective with the increased diagonal` says so. Over a wide range of these variables the
+  increase can be worth more than the requested gap. If all of them have limits, popso then halves
+  their range, again and again, until the gap is closed: at most 1,000 parts (or `--node-limit` if
+  that is less), each one a solve of the whole model, counted in the line `Nodes:`. If the parts are
+  used up first, the status is NODE_LIMIT, with the best solution and the bound so far. If the
+  better solution comes from such a part, there are no dual values.
+  An objective can also be convex only together with the equality constraints: it has products with
+  variables that have no square of their own, and an equation defines each of these variables. popso
+  puts the equations into the products, and where the objective is convex then, it counts as convex.
+  An objective that is **not convex** goes to spatial branch-and-bound (since v0.10, see below).
   A nonconvex objective whose quadratic terms all involve **binaries** (products of two
   binaries, a binary's square, a binary times a column with finite bounds, any term with a fixed
   column) is linearized exactly (a product of binaries becomes a new column y with
@@ -338,7 +352,11 @@ End
   the first tangent planes, so the root LP starts at the continuous relaxation's bound. A
   continuous model gets **dual values** too (row duals, a quadratic row's multiplier, reduced costs
   d = c + Qx - A'y - sum_q y_q grad q(x); none at a cone's apex, where no finite multiplier exists);
-  no basis.
+  no basis. Where the interior-point method stops short of its accuracy, its point is OPTIMAL only
+  if a bound from its dual values proves it within the requested gap (or 1e-6, as for a continuous
+  QP above): over each quadratic row's tangent, or with the quadratic rows in the objective.
+  Otherwise the outer approximation goes on from that point with a limited amount of work, and the
+  answer is NUMERIC with that point where this proves nothing better.
 
 Conic models can also be read in the **CBF** format of CBLIB (`.cbf`, `.cbf.gz`, or `--format cbf`): cones
 F, L+, L-, L= and Q, QR on variables and on affine rows (a member that is not a single column gets its own
@@ -507,7 +525,8 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
 - **QP and MIQP:** convexity test by a sparse factorization of the scaled Hessian; the conic
   interior-point method and the barrier method with the Hessian in the augmented system; branch-and-bound with a warm-started dual
   active-set QP solver at the nodes, safe Lagrangian bounds, reliability branching and QP-based
-  heuristics. Sums of squares of integer variables are solved as a MILP with exact tangent rows.
+  heuristics. A continuous variable measured in such a small unit that all its coefficients are tiny beside the others
+  is brought to an ordinary unit first (in linear models too). Sums of squares of integer variables are solved as a MILP with exact tangent rows.
 - **LP:** bounded dual simplex with hyper-sparse LU factorization, Forrest–Tomlin updates and
   dual steepest-edge pricing, plus a primal simplex for cleanup. An interior-point (barrier)
   method: Mehrotra predictor-corrector with Gondzio correctors, AMD ordering and a supernodal
@@ -659,11 +678,11 @@ classes where popso can still be wrong:
   That is a looser demand, not a more accurate solution: 1e-6 of the larger unit is 1 in the original one.
 - **Nearly unbounded linear programs:** popso calls a linear program optimal when no reduced cost has the wrong
   sign by more than 1e-7. A model whose objective improves without limit, but by less than about
-  1e-7 for each unit of the variable that moves most, is therefore not seen to be unbounded. It usually ends
-  `NUMERIC`, with a finite solution and no proof; in rare cases it is answered `OPTIMAL` instead of `UNBOUNDED`
-  (up to v0.17.9 nearly always). If such small costs matter, multiply the objective by a constant, or use a
-  larger unit for that variable. Neither always works: on the models we tried, each cured three of four, and
-  the others still ended `NUMERIC`.
+  1e-7 for each unit of the variable that moves most, passes that test with a finite solution. Before it answers,
+  popso therefore looks for such a direction in exact arithmetic, and nearly always ends `UNBOUNDED` (up to v0.17.9
+  mostly `OPTIMAL`, in v0.18.0 `NUMERIC`). In rare cases it still ends `NUMERIC`, where the solution at hand misses a
+  constraint, or `OPTIMAL`, or, with integer variables, at a limit. If such small costs matter, multiply the objective
+  by a constant, or use a larger unit for that variable. Neither always works.
 
 ## Repository layout
 

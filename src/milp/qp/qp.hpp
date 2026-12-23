@@ -107,8 +107,10 @@ struct QpDualGap {
 // come out as bounded; at an optimum d_j is 0. The centre w is another one for another pair: with `unlimited` a gap
 // holds for its own x only, and the bounds of two pairs must not be compared. A column without a perturbation has
 // d_j = 0 up to 1e-12 of its terms then, not kQpDualTol.
+// equations (MILP_QP_BOUND=3, T-1013): the duals are corrected by the least change that makes every open column's d_j 0 at
+// once (one sparse factorization) before it is tried one column at a time.
 QpDualGap qp_dual_gap(const MipProblem& p, const std::vector<double>& x, std::vector<double> y,
-                      const std::vector<double>& perturbation = {});
+                      const std::vector<double>& perturbation = {}, bool equations = false);
 // A better pair from the point x and the row duals y: the bounds and sides that they show as active are taken as equations
 // with d_j = 0 for the other columns, solved (a regularized factorization and corrections by the residuals of the equations
 // as they are), and the active set is mended where the solution contradicts it, at most ten times. What it removes is an
@@ -121,13 +123,15 @@ QpDualGap qp_dual_gap(const MipProblem& p, const std::vector<double>& x, std::ve
 // is moved to the columns that are narrow then, and the pair of that model is next: the bound is the smaller of its own and
 // the best objective. It is in y only in part, so qp_dual_gap(x, y) can be larger than the gap returned.
 QpDualGap qp_polish(const MipProblem& p, std::vector<double>& x, std::vector<double>& y, const std::vector<double>& perturbation = {});
-// MILP_QP_DEFECT (T-0862; 0 by default): the level of the branch on the increased diagonal (solver.cpp, qp_defect_branch).
+// MILP_QP_DEFECT (T-0862; 1 by default since T-1016): the level of the branch on the increased diagonal (solver.cpp,
+// qp_defect_branch).
 int qp_defect_level();
-// MILP_QP_SHIFT_MARGIN=1 (T-0862; 0 by default, on with MILP_QP_DEFECT too): qp_polish's shift of a narrowed box is
-// tested with a margin, so that Q + diag(shift) is positive semidefinite (see sparing_shift in qp.cpp).
+// MILP_QP_SHIFT_MARGIN=1 (T-0862; the default since T-1016; 0 is off only with MILP_QP_DEFECT=0, whose branch needs it):
+// qp_polish's shift of a narrowed box is tested with a margin, so that Q + diag(shift) is positive semidefinite (see
+// sparing_shift in qp.cpp).
 bool qp_shift_margin();
-// MILP_QP_BOUND=2 (0 by default): the gap, relative to max(1, |objective|), above which a continuous QP is solved again.
-// The answer is OPTIMAL up to the requested gap if that is larger.
+// MILP_QP_BOUND at 2 and at 3, the default: the gap, relative to max(1, |objective|), above which a continuous QP is solved
+// again. The answer is OPTIMAL up to the requested gap if that is larger.
 constexpr double kQpGapTol = 1e-6;
 
 // Solves the continuous relaxation of p (integrality ignored) with column bounds lb, ub and

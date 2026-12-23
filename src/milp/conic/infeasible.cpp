@@ -15,7 +15,7 @@ namespace milp {
 
 bool conic_infeas_enabled() {
   const char* e = std::getenv("MILP_CONIC_INFEAS");
-  return e && *e && *e != '0';
+  return !e || !*e || *e != '0';
 }
 
 const char* to_string(InfeasProof::Verdict v) {
@@ -773,6 +773,13 @@ class Prover {
 InfeasProof prove_infeasible(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const std::vector<double>& z,
                              double time_limit, double feas_tol) {
   return Prover(p, cp, map, z).run(time_limit, feas_tol);
+}
+
+bool conic_claim_proven(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const ConicResult& r, double tol,
+                        double time_limit, double feas_tol) {
+  if (conic_infeasible_proven(p, cp, map, r, tol)) return true;
+  return conic_infeas_enabled() && time_limit > 0.0 &&
+         prove_infeasible(p, cp, map, r.z, time_limit, feas_tol).verdict == InfeasProof::Proven;
 }
 
 }  // namespace milp

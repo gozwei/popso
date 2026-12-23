@@ -86,6 +86,46 @@ TEST(conic_lp_and_cone_optima) {
   }
 }
 
+// The iterate returned at reduced accuracy (tolerances of 0: the method ends stalled), and ConicOptions::residual_weight
+// (MILP_QP_BOUND=3, T-1013): with a weight on the residuals it is never one with larger residuals, and still within 1e-6.
+TEST(conic_reduced_accuracy_iterate) {
+  std::mt19937 rng(1013);
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  int other = 0;
+  for (int t = 0; t < 40; ++t) {
+    // min c'v, A v = b in a ball of radius 3 and a box, entries of 1e-3 to 1e3.
+    const int n = 6, rows = 2;
+    std::vector<double> c, b, h(2 * n, 1.5), inside;
+    std::vector<std::vector<double>> A(rows), G;
+    for (int j = 0; j < n; ++j) c.push_back(u(rng)), inside.push_back(u(rng));
+    for (int i = 0; i < rows; ++i) {
+      double at = 0.0;
+      for (int j = 0; j < n; ++j) A[i].push_back(u(rng) * std::pow(10.0, 3.0 * u(rng))), at += A[i][j] * inside[j];
+      b.push_back(at);
+    }
+    for (int j = 0; j < 2 * n; ++j) {
+      G.emplace_back(n, 0.0);
+      G.back()[j / 2] = j % 2 ? 1.0 : -1.0;
+    }
+    h.push_back(3.0), G.emplace_back(n, 0.0);
+    for (int j = 0; j < n; ++j) h.push_back(0.0), G.emplace_back(n, 0.0), G.back()[j] = -1.0;
+    const ConicProblem p = make(c, A, b, G, h, 2 * n, {n + 1});
+    ConicOptions opt;
+    const double want = solve_conic(p, opt).pobj;
+    opt.feastol = opt.abstol = opt.reltol = 0.0;
+    const ConicResult plain = solve_conic(p, opt);
+    opt.residual_weight = 100.0;
+    const ConicResult r = solve_conic(p, opt);
+    CHECK(plain.status == ConicStatus::Optimal && plain.reduced_accuracy);
+    CHECK(r.status == ConicStatus::Optimal && r.reduced_accuracy);
+    CHECK(std::max(r.pres, r.dres) <= std::max(plain.pres, plain.dres));
+    CHECK_NEAR(r.pobj, want, 1e-5);
+    other += r.pobj != plain.pobj;
+  }
+  std::printf("  another iterate in %d of 40\n", other);
+  CHECK(other > 0);
+}
+
 TEST(conic_certificates) {
   ConicOptions opt;
   // Infeasible: x >= 1 and x <= 0.
@@ -437,9 +477,10 @@ TEST(conic_sparse_far_chain) {
 }
 
 // sum (x_i - x_{i+1})^2 <= r over 3,000 columns, x_0 = 0, the last at least 100, the rest free: possible from
-// r = 1e4 / 2999 on. conic_infeasible_proven has no proof on free columns; with MILP_CONIC_INFEAS its proof is the one asked.
+// r = 1e4 / 2999 on. conic_infeasible_proven has no proof on free columns; with MILP_CONIC_INFEAS (the default)
+// its proof is the one asked.
 TEST(conic_sparse_free_chain_with_infeas) {
-  milp_test::ScopedEnv sparse("MILP_CONIC_SPARSE", "1"), infeas("MILP_CONIC_INFEAS", "1");
+  milp_test::ScopedEnv sparse("MILP_CONIC_SPARSE", "1"), infeas("MILP_CONIC_INFEAS", nullptr);
   SolverParams params;
   params.verbosity = 0, params.threads = 1, params.time_limit = 30.0;
   for (const bool possible : {false, true}) {

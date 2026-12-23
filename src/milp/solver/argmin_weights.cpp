@@ -16,6 +16,7 @@
 #include "milp/core/sparse.hpp"
 #include "milp/core/work.hpp"
 #include "milp/lp/simplex.hpp"
+#include "milp/solver/recogniser_log.hpp"
 
 namespace milp {
 
@@ -56,7 +57,7 @@ void clean(std::vector<double>& w) {
 
 int argmin_weights_mode() {
   const char* v = std::getenv("MILP_ARGMIN_WEIGHTS");
-  return !v || !*v ? 0 : std::clamp(std::atoi(v), 0, 2);
+  return !v || !*v ? 2 : std::clamp(std::atoi(v), 0, 2);  // 2 by default since T-0993
 }
 
 int argmin_weights_break() {
@@ -1072,7 +1073,8 @@ ArgminAttempt argmin_weights_solve(const Model& model, const SolverParams& param
                        : params.node_limit >= 0 ? "a node limit, which regions of the weights have no count in"
                                                 : "";
   if (*reason) {
-    log.log(1, "Weight search (MILP_ARGMIN_WEIGHTS=%d): not tried: %s\n", mode, reason);
+    log.log(recogniser_level("MILP_ARGMIN_WEIGHTS", false), "Weight search (MILP_ARGMIN_WEIGHTS=%d): not tried: %s\n", mode,
+            reason);
     return out;
   }
   ++g_looked;
@@ -1104,7 +1106,8 @@ ArgminAttempt argmin_weights_solve(const Model& model, const SolverParams& param
                   in.days(), in.weights, in.sign > 0.0 ? "smallest" : "largest",
                   static_cast<int>(std::count_if(in.marked.begin(), in.marked.end(), [](Index m) { return m >= 0; })));
   }
-  log.log(1, "Weight search (MILP_ARGMIN_WEIGHTS=%d): %s%s; %lld rows, columns and entries looked at in %.1f us\n", mode,
+  log.log(recogniser_level("MILP_ARGMIN_WEIGHTS", record->recognized > 0),
+          "Weight search (MILP_ARGMIN_WEIGHTS=%d): %s%s; %lld rows, columns and entries looked at in %.1f us\n", mode,
           eligible ? "" : "not tried: ", eligible ? shape : reason, looked, 1e6 * record->scan_s);
   if (!eligible) return out;
 

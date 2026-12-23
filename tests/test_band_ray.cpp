@@ -1,16 +1,20 @@
-// MILP_LP_BAND_RAY (T-0957; off by default): a model whose every improving ray gains less than the dual tolerance per unit
+// MILP_LP_BAND_RAY (T-0957; on by default): a model whose every improving ray gains less than the dual tolerance per unit
 // of its largest entry is unbounded, and no ray test of the LP says so. With T-0723's group of LP switches such a solve
 // ends NUMERIC with a point; the switch asks the model itself for a ray there. The models are the adversary's (family ratio, by
 // seed and index), each unbounded or bounded in exact arithmetic.
+// MILP_NODE_BAND_RAY (T-0984; on by default): with an integer column on the ray that solve does not end NUMERIC; at 0 it
+// branches to its limit. The switch asks the search's problem for a ray (the tests from node_band_ray_small on).
 #include <cmath>
 #include <cstdio>
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include "milp/core/model.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/recession.hpp"
 #include "milp/lp/simplex.hpp"
+#include "milp/search/branch_and_bound.hpp"
 #include "milp/solver/solver.hpp"
 #include "col_scale.hpp"
 #include "test_framework.hpp"
@@ -44,7 +48,8 @@ Model regression(const std::string& name) {
   return read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + name);
 }
 
-// T-0723's six switches at the values of its flip, MILP_LP_BAND_RAY (nullptr: not set) and MILP_LP_COL_SCALE, for the scope.
+// T-0723's six switches at the values of its flip, MILP_LP_BAND_RAY (nullptr: not set, on) and MILP_LP_COL_SCALE, for the
+// scope.
 // At scale 0 MILP_COL_UNIT is 0 as well: on, it scales the same column before the LP.
 struct Group {
   Group(const char* band_ray, int scale) : env("MILP_LP_BAND_RAY", band_ray), col_scale(scale) {
@@ -132,15 +137,15 @@ TEST(band_ray_named_models) {
     for (const int scale : kScales) {
       const bool needed = scale == 0 || !r.scaled_enough;
       for (const bool presolve : {true, false}) {
-        for (const char* off : {static_cast<const char*>(nullptr), "0"}) {
-          const Group g(off, scale);
+        {
+          const Group g("0", scale);
           const BandRayCounts c0 = band_ray_counts();
           const SolveResult s = run(m, presolve);
           if (!CHECK(s.status == (needed ? Status::NumericalError : Status::Unbounded) && s.has_solution &&
                      since(c0).checked == 0))
             std::printf("  off, %s, scale %d, presolve %d: %s\n", r.file, scale, presolve, to_string(s.status));
         }
-        const Group g("1", scale);
+        const Group g(nullptr, scale);
         const BandRayCounts c0 = band_ray_counts();
         const SolveResult s = run(m, presolve);
         const BandRayCounts c = since(c0);
@@ -161,7 +166,7 @@ TEST(band_ray_maximize) {
     m.sense = ObjSense::Maximize;
     for (double& c : m.obj) c = 0.0 - c;
     for (const int scale : kScales) {
-      const Group g("1", scale);
+      const Group g(nullptr, scale);
       const SolveResult s = run(m, true);
       if (!CHECK(s.status == Status::Unbounded && s.bound == kInf))
         std::printf("  %s, scale %d: %s\n", f, scale, to_string(s.status));
@@ -178,10 +183,10 @@ TEST(band_ray_bounded_stays_numeric) {
       const bool asked = scale == 0 || f == kBounded[1];
       SolveResult off;
       {
-        const Group g(nullptr, scale);
+        const Group g("0", scale);
         off = run(m, true);
       }
-      const Group g("1", scale);
+      const Group g(nullptr, scale);
       const BandRayCounts c0 = band_ray_counts();
       const SolveResult s = run(m, true);
       const BandRayCounts c = since(c0);
@@ -209,7 +214,7 @@ TEST(band_ray_large_cone) {
   for (const char* f : kBounded) CHECK(cone_of(regression(f), true).verdict != Verdict::Ray);
   for (const int scale : kScales) {
     for (const Model* m : {&small, &large}) {
-      const Group g("1", scale);
+      const Group g(nullptr, scale);
       const BandRayCounts c0 = band_ray_counts();
       const SolveResult s = run(*m, true);
       const BandRayCounts c = since(c0);
@@ -243,12 +248,12 @@ TEST(band_ray_rounded_copy) {
   CHECK(exact_cone_of(small) == Verdict::None && exact_cone_of(large) == Verdict::Undecided);
   CHECK(confirm(large, {1.0, 0.6}) == Verdict::None);
   for (const int scale : kScales) {
-    for (const char* band_ray : {static_cast<const char*>(nullptr), "1"}) {
+    for (const char* band_ray : {static_cast<const char*>(nullptr), "0"}) {
       const Group g(band_ray, scale);
       for (const Model* m : {&small, &large}) {
         const SolveResult s = run(*m, true);
         if (!CHECK(s.status != Status::Unbounded))
-          std::printf("  %d rows, scale %d, switch %s\n", m->num_rows(), scale, band_ray ? band_ray : "off");
+          std::printf("  %d rows, scale %d, switch %s\n", m->num_rows(), scale, band_ray ? band_ray : "not set");
       }
     }
   }
@@ -261,12 +266,346 @@ TEST(band_ray_mip) {
     m.col_type[a] = m.col_type[b] = VarType::Integer;
     for (const int scale : kScales) {
       const bool needed = scale == 0 || !r.scaled_enough;
-      const Group g("1", scale);
+      Group g(nullptr, scale);
+      g.env.set("MILP_NODE_BAND_RAY", "0");  // else the search may have the ray first
       const BandRayCounts c0 = band_ray_counts();
-      const SolveResult s = run(m, true);
+      SolveResult s = run(m, true);
       const BandRayCounts c = since(c0);
       if (!CHECK(s.status == Status::Unbounded && c.checked == needed && c.columns + c.rays == needed))
         std::printf("  %s, scale %d: %s; %lld asked\n", r.file, scale, to_string(s.status), c.checked);
+      g.env.set("MILP_NODE_BAND_RAY", nullptr);
+      s = run(m, true);
+      CHECK(s.status == Status::Unbounded);
+    }
+  }
+}
+
+namespace {
+
+SolveResult run_nodes(const Model& m, bool presolve, long long node_limit, int threads = 1, bool deterministic = true) {
+  SolverParams p;
+  p.verbosity = 0;
+  p.threads = threads;
+  p.deterministic = deterministic;
+  p.presolve = presolve;
+  p.time_limit = 20.0;
+  p.node_limit = node_limit;
+  p.mem_limit_mb = milp_test::kTestMemLimitMb;
+  return solve(m, p);
+}
+
+NodeBandRayCounts since(const NodeBandRayCounts& a) {
+  const NodeBandRayCounts b = node_band_ray_counts();
+  return {b.nodes - a.nodes, b.failed - a.failed, b.sub_nodes - a.sub_nodes, b.asked - a.asked,
+          b.rays - a.rays,   b.stops - a.stops,   b.work - a.work};
+}
+
+// cancelling(n) with x (bit 1) and y (bit 2) integer.
+Model cancelling_mip(Index n, int which) {
+  Model m = cancelling(n);
+  for (int k = 0; k < 2; ++k)
+    if (which >> k & 1) m.col_type[k] = VarType::Integer;
+  return m;
+}
+
+// The rounded copy: bounded, and every LP of its search ends in the band, with x integer beyond every split of x too.
+ModelBuilder rounded_copy() {
+  ModelBuilder b;
+  const Index x = b.add_col("x", 3.0 * (1.0 - std::ldexp(1.0, -30)), 0.0, kInf), y = b.add_col("y", -5.0, -kInf, kInf);
+  const Index r = b.add_row("r", -1.0, kInf), q = b.add_row("q", 0.0, 0.0);
+  b.add_coef(r, x, 1.2);
+  b.add_coef(r, y, -2.0);
+  b.add_coef(q, x, 1.2000000012);
+  b.add_coef(q, y, -2.000000002);
+  return b;
+}
+
+void print(const char* what, const SolveResult& s, const NodeBandRayCounts& c) {
+  std::printf("  %s: %s, bound %g, %lld nodes; %lld without a bound (%lld failed), %lld asked, %lld rays, %lld stops\n", what,
+              to_string(s.status), s.bound, s.stats.nodes, c.nodes, c.failed, c.asked, c.rays, c.stops);
+}
+
+}  // namespace
+
+// The fault: off, the search branches on the ray until its limit (here of nodes), and nothing is asked. On, it asks once
+// at its first such node: UNBOUNDED at a point, whichever of the ray's columns is integer.
+TEST(node_band_ray_small) {
+  for (const int which : {1, 2, 3}) {
+    const Model m = cancelling_mip(0, which);
+    for (const int scale : kScales) {
+      for (const bool presolve : {true, false}) {
+        {  // off
+          Group g(nullptr, scale);
+          g.env.set("MILP_NODE_BAND_RAY", "0");
+          const NodeBandRayCounts c0 = node_band_ray_counts();
+          const SolveResult s = run_nodes(m, presolve, 300);
+          const NodeBandRayCounts c = since(c0);
+          if (!CHECK(s.status == Status::NodeLimit && s.bound == -kInf && c.nodes > 100 && c.asked + c.rays + c.stops == 0))
+            print("off", s, c);
+        }
+        Group g(nullptr, scale);
+        g.env.set("MILP_NODE_BAND_RAY", nullptr);
+        const NodeBandRayCounts c0 = node_band_ray_counts();
+        const SolveResult s = run_nodes(m, presolve, 300);
+        const NodeBandRayCounts c = since(c0);
+        if (!CHECK(s.status == Status::Unbounded && s.has_solution && s.bound == -kInf && s.stats.nodes <= 2 && c.nodes == 1 &&
+                   c.asked == 1 && c.rays == 1 && c.stops == 0))
+          print("on", s, c);
+      }
+    }
+  }
+}
+
+// More threads, in both modes: the question is asked at the root, so the answer is the same.
+TEST(node_band_ray_threads) {
+  const Model m = cancelling_mip(0, 3);
+  Group g(nullptr, 2);
+  g.env.set("MILP_NODE_BAND_RAY", nullptr);
+  for (const bool deterministic : {true, false}) {
+    const NodeBandRayCounts c0 = node_band_ray_counts();
+    const SolveResult s = run_nodes(m, true, -1, 3, deterministic);
+    const NodeBandRayCounts c = since(c0);
+    if (!CHECK(s.status == Status::Unbounded && s.has_solution && s.bound == -kInf && c.asked >= 1 && c.rays >= 1 && c.stops == 0))
+      print(deterministic ? "deterministic" : "opportunistic", s, c);
+  }
+}
+
+// On this ray the node's LP fails ("unverified infeasibility proof") at the root and at every child beyond the split
+// (ratio 7231 #18659 of tools/adversary, x2 integer): the node is branched without it, and the same question ends it.
+TEST(node_band_ray_failed_lp) {
+  ModelBuilder b;
+  const Index x0 = b.add_col("x0", 0.0, 0.0, kInf);
+  const Index x1 = b.add_col("x1", -std::ldexp(1.0, -21), -12.0, 0.0);
+  const Index x2 = b.add_col("x2", 3.0 * std::ldexp(1.0, -20), -kInf, 0.0);
+  const Index r0 = b.add_row("r0", -16384.0, kInf), r1 = b.add_row("r1", -32.0, kInf), r2 = b.add_row("r2", -kInf, 1024.0);
+  b.add_coef(r0, x0, 3.0 * std::ldexp(1.0, -18));
+  b.add_coef(r1, x0, 3.0 * std::ldexp(1.0, -15));
+  b.add_coef(r2, x0, -48.0);
+  b.add_coef(r0, x1, -80.0);
+  b.add_coef(r1, x1, -4096.0);
+  b.add_coef(r2, x1, 40960.0);
+  b.add_coef(r0, x2, -std::ldexp(1.0, -13));
+  b.add_coef(r1, x2, 327680.0);
+  b.add_coef(r2, x2, -512.0);
+  Model m = b.build();
+  m.col_type[x2] = VarType::Integer;
+  CHECK(exact_cone_of(m) == Verdict::Ray);
+  for (const bool presolve : {true, false}) {
+    for (const bool on : {false, true}) {
+      Group g(nullptr, 2);
+      g.env.set("MILP_NODE_BAND_RAY", on ? nullptr : "0");
+      const NodeBandRayCounts c0 = node_band_ray_counts();
+      const SolveResult s = run_nodes(m, presolve, 1000);
+      const NodeBandRayCounts c = since(c0);
+      if (!CHECK(on ? s.status == Status::Unbounded && s.has_solution && c.asked == 1 && c.rays == 1
+                    : s.status == Status::NodeLimit && c.failed > 100 && c.asked == 0))
+        print(on ? "failed LP, on" : "failed LP, off", s, c);
+    }
+  }
+}
+
+// A bounded model whose root LP ends in the band and whose LPs then fail at more than 100 nodes, no ray: the search ends by
+// itself (367 nodes), and the switch must not end it before. Only nodes with an LP in the band count for the stop.
+TEST(node_band_ray_failed_lps_do_not_stop) {
+  const Model m = regression("t0984_flip_7230_17837.mps");
+  CHECK(exact_cone_of(m) == Verdict::None);
+  for (const bool presolve : {true, false}) {
+    for (const bool on : {false, true}) {
+      Group g(nullptr, 2);
+      g.env.set("MILP_NODE_BAND_RAY", on ? nullptr : "0");
+      const NodeBandRayCounts c0 = node_band_ray_counts();
+      const SolveResult s = run_nodes(m, presolve, 5000);
+      const NodeBandRayCounts c = since(c0);
+      if (!CHECK(s.status == Status::Optimal && c.failed > 100 && c.nodes > c.failed && c.asked == (on ? 1 : 0) &&
+                 c.rays + c.stops == 0))
+        print(on ? "failed LPs, on" : "failed LPs, off", s, c);
+    }
+  }
+}
+
+// A cone too large for exact arithmetic: the ray is that of its LP, confirmed over its own two columns, in the search's
+// problem and again in the model before presolve (MILP_UNBD_ORIG), whose LP looks for a ray of any gain then.
+TEST(node_band_ray_large_cone) {
+  const Model m = cancelling_mip(700, 1);
+  for (const int scale : kScales) {
+    for (const bool presolve : {true, false}) {
+      Group g(nullptr, scale);
+      g.env.set("MILP_NODE_BAND_RAY", nullptr);
+      const NodeBandRayCounts c0 = node_band_ray_counts();
+      const UnboundedOriginalCounts u0 = unbounded_original_counts();
+      const SolveResult s = run_nodes(m, presolve, 300);
+      const NodeBandRayCounts c = since(c0);
+      if (!CHECK(s.status == Status::Unbounded && s.has_solution && c.asked == 1 && c.rays == 1 &&
+                 unbounded_original_counts().again == u0.again))
+        print("large cone", s, c);
+    }
+  }
+}
+
+// Bounded models. The rounded copy of band_ray_rounded_copy with x integer: every LP lies in the band, the exact cone has
+// no ray, and the search ends NUMERIC once it has split x 100 times upward on one path; no bound is claimed. The ray closed
+// by a bound at 1e15: the LP's bound is proven, nothing is asked and the answer is the same.
+TEST(node_band_ray_bounded) {
+  Model copy = rounded_copy().build();
+  copy.col_type[0] = VarType::Integer;
+  CHECK(exact_cone_of(copy) == Verdict::None);
+  Model closed = cancelling_mip(0, 3);
+  closed.col_ub[0] = 1e15;
+  for (const int scale : kScales) {
+    for (const bool presolve : {true, false}) {
+      Group g(nullptr, scale);
+      g.env.set("MILP_NODE_BAND_RAY", nullptr);
+      NodeBandRayCounts c0 = node_band_ray_counts();
+      SolveResult s = run_nodes(copy, presolve, 1000);
+      NodeBandRayCounts c = since(c0);
+      if (!CHECK(s.status == Status::NumericalError && s.bound == -kInf && s.stats.nodes < 1000 && c.nodes >= 100 &&
+                 c.asked == 1 && c.rays == 0 && c.stops == 1))
+        print("rounded copy", s, c);
+      c0 = node_band_ray_counts();
+      s = run_nodes(closed, presolve, 1000);
+      c = since(c0);
+      if (!CHECK(s.status == Status::Optimal && c.nodes + c.asked == 0)) print("closed", s, c);
+    }
+  }
+}
+
+// The same end at deterministic mode's round barrier (2 threads and more), where no node decides.
+TEST(node_band_ray_barrier) {
+  Model copy = rounded_copy().build();
+  copy.col_type[0] = VarType::Integer;
+  for (const int threads : {2, 4}) {
+    Group g(nullptr, 2);
+    g.env.set("MILP_NODE_BAND_RAY", nullptr);
+    const NodeBandRayCounts c0 = node_band_ray_counts();
+    const SolveResult s = run_nodes(copy, true, 5000, threads);
+    const NodeBandRayCounts c = since(c0);
+    if (!CHECK(s.status == Status::NumericalError && s.bound == -kInf && s.stats.nodes < 5000 && c.asked == 1 && c.stops == 1))
+      print("barrier", s, c);
+  }
+}
+
+// Beside the rounded copy, x continuous, binaries in one equation without a solution: over 100 nodes in the band, and the
+// tree ends by itself. The switch leaves the answer and the nodes as they are, also at the barrier of the round that ends it.
+// 14 binaries: about 1,000 nodes in the band at each number of threads. 12: 193 at 2 threads and at 4, the 100th of them in
+// the round that ends the search; at 1 thread 106 on arm64 and 92 on x86-64, too close to 100 to be tested there.
+TEST(node_band_ray_finite_tree) {
+  struct Tree {
+    double sum;
+    std::vector<double> a;
+    std::vector<int> threads;
+  };
+  const Tree trees[] = {
+      {423528.0,
+       {26970, 46940, 67206, 56217, 58037, 33884, 91152, 98267, 68162, 74015, 55668, 50857, 29668, 90031},
+       {1, 2, 4}},
+      {380724.0, {88567, 46052, 93036, 36612, 23524, 83706, 34476, 70855, 49335, 84294, 52638, 98338}, {2, 4}}};
+  for (const Tree& tree : trees) {
+    ModelBuilder b = rounded_copy();
+    const Index k = b.add_row("k", tree.sum, tree.sum);
+    for (const double a : tree.a) b.add_coef(k, b.add_col("b" + std::to_string(int(a)), 0.0, 0.0, 1.0, VarType::Integer), a);
+    const Model m = b.build();
+    for (const int threads : tree.threads) {
+      for (const bool presolve : {true, false}) {
+        Group g(nullptr, 2);
+        g.env.set("MILP_NODE_BAND_RAY", "0");
+        const SolveResult off = run_nodes(m, presolve, 5000, threads);
+        g.env.set("MILP_NODE_BAND_RAY", nullptr);
+        const NodeBandRayCounts c0 = node_band_ray_counts();
+        const SolveResult on = run_nodes(m, presolve, 5000, threads);
+        const NodeBandRayCounts c = since(c0);
+        if (!CHECK(off.status == Status::Infeasible && on.status == Status::Infeasible && on.stats.nodes == off.stats.nodes &&
+                   c.nodes - c.failed > 100 && c.asked == 1 && c.stops == 0))
+          print("finite tree", on, c);
+      }
+    }
+  }
+}
+
+// Beside the rounded copy, x continuous, a climb with an end: a - z must lie strictly between 0 and 1, a and z integer and at
+// most U, which only two rows together say (no bound propagation sees it). The search splits them step by step to U, every
+// LP in the band. Past 100 splits of one column the LP has no point far beyond, so the search goes on to INFEASIBLE.
+TEST(node_band_ray_climb) {
+  for (const double u : {50.0, 150.0, 400.0, 2000.0}) {
+    ModelBuilder b = rounded_copy();
+    const Index a = b.add_col("a", 0.0, 0.0, kInf, VarType::Integer), z = b.add_col("z", 0.0, -kInf, kInf, VarType::Integer);
+    const Index s = b.add_col("s", 0.0, 0.0, kInf), t = b.add_col("t", 0.0, -kInf, kInf);
+    const Index w1 = b.add_col("w1", 0.0, -kInf, kInf), w2 = b.add_col("w2", 0.0, -kInf, kInf);
+    int rows = 0;
+    const auto row = [&](double lo, double hi, std::initializer_list<std::pair<Index, double>> terms) {
+      const Index r = b.add_row("c" + std::to_string(rows++), lo, hi);
+      for (const auto& [j, v] : terms) b.add_coef(r, j, v);
+    };
+    row(0.0, kInf, {{a, 1.0}, {z, -1.0}, {s, -1.0}});
+    row(-kInf, 1.0, {{a, 1.0}, {z, -1.0}, {s, 1.0}});
+    row(0.3, kInf, {{s, 1.0}, {t, 1.0}});
+    row(0.3, kInf, {{s, 1.0}, {t, -1.0}});
+    for (const Index v : {a, z})
+      for (const double p : {1.0, -1.0})
+        for (const double q : {1.0, -1.0}) row(-kInf, u, {{v, 1.0}, {w1, p}, {w2, q}});
+    const Model m = b.build();
+    for (const int threads : {1, 2, 4}) {
+      if (u > 1000.0 && threads > 1) continue;  // 7981 nodes: seconds
+      for (const bool presolve : {true, false}) {
+        Group g(nullptr, 2);
+        g.env.set("MILP_NODE_BAND_RAY", "0");
+        const SolveResult off = run_nodes(m, presolve, 20000, threads);
+        g.env.set("MILP_NODE_BAND_RAY", nullptr);
+        const NodeBandRayCounts c0 = node_band_ray_counts();
+        const SolveResult on = run_nodes(m, presolve, 20000, threads);
+        const NodeBandRayCounts c = since(c0);
+        if (!CHECK(off.status == Status::Infeasible && on.status == Status::Infeasible && on.stats.nodes == off.stats.nodes &&
+                   c.nodes - c.failed > u && c.stops == 0))
+          print("climb", on, c);
+      }
+    }
+  }
+}
+
+// A ray, but no point: 6 a + 10 b + 15 c = 29 has none in whole numbers >= 0, and its LP has. No UNBOUNDED without a point.
+TEST(node_band_ray_no_point) {
+  ModelBuilder b;
+  const Index x = b.add_col("x", -1.0, 0.0, kInf), y = b.add_col("y", 1.0 - std::ldexp(1.0, -30), 0.0, kInf);
+  const Index r = b.add_row("r", -kInf, 0.0), k = b.add_row("k", 29.0, 29.0);
+  b.add_coef(r, x, 1.0);
+  b.add_coef(r, y, -1.0);
+  for (const double a : {6.0, 10.0, 15.0}) b.add_coef(k, b.add_col("a" + std::to_string(int(a)), 0.0, 0.0, 10.0), a);
+  Model m = b.build();
+  for (const Index j : {0, 2, 3, 4}) m.col_type[j] = VarType::Integer;
+  for (const bool presolve : {true, false}) {
+    Group g(nullptr, 2);
+    g.env.set("MILP_NODE_BAND_RAY", nullptr);
+    const NodeBandRayCounts c0 = node_band_ray_counts();
+    const SolveResult s = run_nodes(m, presolve, 1000);
+    if (!CHECK((s.status == Status::InfeasibleOrUnbounded || s.status == Status::Infeasible) && !s.has_solution))
+      print("no point", s, since(c0));
+  }
+}
+
+// The named models with a column of the ray integer: off, 956 (its column not scaled) is one that branches to the limit.
+// Not covered: 8858. Its LPs claim a finite bound (-20739.4, the open column's reduced cost of 1.7e-10 charged as zero),
+// with MILP_LP_REFUSED_BOUND and without, so no node is without a bound, and the search branches at that one.
+TEST(node_band_ray_named_models) {
+  for (const RayModel& r : kRays) {
+    for (int column = 0; column < 2; ++column) {
+      Model m = regression(r.file);
+      std::vector<Index> on_ray;
+      const RecessionResult e = recession_ray_exact(m.A, m.obj, m.col_lb, m.col_ub, m.row_lb, m.row_ub);
+      if (!CHECK(e.verdict == Verdict::Ray)) continue;
+      for (Index j = 0; j < static_cast<Index>(e.ray.size()); ++j)
+        if (e.ray[j] != 0.0) on_ray.push_back(j);
+      if (column >= static_cast<int>(on_ray.size())) continue;
+      m.col_type[on_ray[column]] = VarType::Integer;
+      for (const int scale : kScales) {
+        Group g("1", scale);
+        g.env.set("MILP_NODE_BAND_RAY", nullptr);
+        const NodeBandRayCounts c0 = node_band_ray_counts();
+        const SolveResult s = run_nodes(m, true, 2000);
+        const bool finite = std::string(r.file) == "t0957_ray_11_8858.mps";
+        if (!CHECK(finite ? s.status != Status::Optimal && since(c0).nodes == 0 : s.status == Status::Unbounded)) {
+          std::printf("  %s, column %d, scale %d", r.file, on_ray[column], scale);
+          print("", s, since(c0));
+        }
+      }
     }
   }
 }

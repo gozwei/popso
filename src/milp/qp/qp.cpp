@@ -488,6 +488,15 @@ struct DualGapTerms {
   // y, or 0 if the side of row i that it stands for is infinite.
   Dd valid(Index i, const Dd& y) const { return y.hi != 0.0 && is_finite(y.hi > 0.0 ? p.row_lb[i] : p.row_ub[i]) ? y : Dd{}; }
 
+  // What the reduced cost d of column j, which lacks no convexity, takes from the bound: inf without the bound that d presses
+  // it towards and without a square.
+  double loss(Index j, double d) const {
+    const double a = std::abs(d), q = quad[j], t = target(j, d);
+    const double step = !is_finite(t) ? kInf : d > 0.0 ? x[j] - t : t - x[j];
+    // With a square the minimum of d_j s + q s^2 / 2 can be inside the bounds.
+    return q > 0.0 && a < q * step ? 0.5 * a * (a / q) : step * (a - 0.5 * q * step);
+  }
+
   // Column j's reduced cost at the duals y, and the sum of the sizes of its terms.
   std::pair<double, double> reduced_cost(Index j, const std::vector<Dd>& y) const {
     Dd d = grad[j];
@@ -541,9 +550,7 @@ struct DualGapTerms {
         if (a > free_tol * terms) open = true, g.worst_col = j, worst = kInf;
         continue;
       }
-      const double step = !is_finite(t) ? kInf : d > 0.0 ? x[j] - t : t - x[j];
-      // With a square the minimum of d_j s + q s^2 / 2 can be inside the bounds.
-      const double term = q > 0.0 && a < q * step ? 0.5 * a * (a / q) : step * (a - 0.5 * q * step);
+      const double term = loss(j, d);
       g.cols += term;
       if (term > worst) worst = term, g.worst_col = j;
     }
@@ -616,6 +623,100 @@ struct DualGapTerms {
     }
   }
 
+  // The same by equations: the least change of the row duals that makes every open column's reduced cost 0 at once (close
+  // moves one column at a time, and in a chain of free columns whose duals are noise it carries the noise into the next).
+  // The change is measured in units of the largest term a_ij y_i or cost for an equality row, of the row's own dual for
+  // another one, whose sign it has to keep. One sparse factorization per round, the residuals in double-double
+  // arithmetic. A second and third round take in what a change has opened. False: no factor, or something is left open.
+  bool solve_open(std::vector<Dd>& y) const {
+    constexpr double kShift = 1e-8;
+    const Index n = p.num_cols(), m = p.num_rows();
+    std::vector<char> in(static_cast<size_t>(n), 0);
+    std::vector<Index> cols;
+    const auto missing = [&](Index j) {  // open, or with nothing to press against at all
+      if (quad[j] > 0.0 || (!concave.empty() && concave[j] > 0.0)) return false;
+      if (!is_finite(p.col_lb[j]) && !is_finite(p.col_ub[j])) return true;
+      const auto [d, terms] = reduced_cost(j, y);
+      return !is_finite(target(j, d)) && std::abs(d) > 0.5 * free_tol * terms;
+    };
+    for (int round = 0; round < 3; ++round) {
+      const size_t before = cols.size();
+      for (Index j = 0; j < n; ++j) {
+        if (!in[j] && missing(j)) in[j] = 1, cols.push_back(j);
+      }
+      if (cols.size() == before) return true;
+      double unit = 0.0;
+      std::vector<double> largest(static_cast<size_t>(m), 0.0), weight(static_cast<size_t>(m), 0.0);
+      for (const Index j : cols) {
+        unit = std::max(unit, size[j]);
+        for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+          const Index i = p.A.index[k];
+          largest[i] = std::max(largest[i], std::abs(p.A.value[k]));
+          unit = std::max(unit, std::abs(p.A.value[k] * y[i].hi));
+        }
+      }
+      if (!(unit > 0.0)) return true;
+      std::vector<Index> pos(static_cast<size_t>(m), -1);
+      const Index nc = static_cast<Index>(cols.size());
+      Index order = nc;
+      for (Index i = 0; i < m; ++i) {
+        if (!(largest[i] > 0.0)) continue;
+        weight[i] = p.row_lb[i] == p.row_ub[i] ? std::max(std::abs(y[i].hi), unit / largest[i]) : std::abs(y[i].hi);
+        if (weight[i] > 0.0) pos[i] = order++;
+      }
+      // [-s B'; B I] with B = weight A over the columns, each scaled to length 1.
+      std::vector<Index> start{0}, index;
+      std::vector<double> value, scale(cols.size(), 0.0);
+      for (Index c = 0; c < nc; ++c) {
+        const Index j = cols[c];
+        double most = 0.0, squares = 0.0;
+        for (Index k = p.A.begin(j); k < p.A.end(j); ++k) most = std::max(most, std::abs(p.A.value[k] * weight[p.A.index[k]]));
+        for (Index k = p.A.begin(j); k < p.A.end(j) && most > 0.0; ++k) {
+          const double v = p.A.value[k] * weight[p.A.index[k]] / most;
+          squares += v * v;
+        }
+        if (most > 0.0) scale[c] = 1.0 / most / std::sqrt(squares);
+        index.push_back(c), value.push_back(-kShift);
+        for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+          const Index i = p.A.index[k];
+          if (pos[i] >= 0 && p.A.value[k] != 0.0) index.push_back(pos[i]), value.push_back(p.A.value[k] * weight[i] * scale[c]);
+        }
+        start.push_back(static_cast<Index>(index.size()));
+      }
+      for (Index c = nc; c < order; ++c) {
+        index.push_back(c), value.push_back(1.0);
+        start.push_back(static_cast<Index>(index.size()));
+      }
+      std::vector<int8_t> signs(static_cast<size_t>(order), 1);
+      std::fill(signs.begin(), signs.begin() + nc, static_cast<int8_t>(-1));
+      SparseCholesky chol;
+      chol.dynamic_reg = kShift;
+      chol.nnz_limit = 20000000;
+      if (!chol.analyze(order, start, index, nullptr, &signs) || !chol.factorize(value)) return false;
+      std::vector<double> rhs(static_cast<size_t>(order));
+      double last = kInf;
+      for (int step = 0; step < 20; ++step) {
+        std::fill(rhs.begin(), rhs.end(), 0.0);
+        double worst = 0.0;  // relative to the column's terms
+        for (Index c = 0; c < nc; ++c) {
+          const auto [d, terms] = reduced_cost(cols[c], y);
+          if (terms > 0.0) worst = std::max(worst, std::abs(d) / terms);
+          rhs[c] = d * scale[c];
+        }
+        if (worst <= 1e-6 * free_tol || !(worst < kInf) || (step > 8 && worst > 0.5 * last)) break;
+        last = worst;
+        chol.solve(rhs);
+        for (Index i = 0; i < m; ++i) {
+          if (pos[i] >= 0) y[i].add(weight[i] * rhs[pos[i]]), y[i] = valid(i, y[i]);
+        }
+      }
+    }
+    for (Index j = 0; j < n; ++j) {
+      if (!in[j] && missing(j)) return false;
+    }
+    return true;
+  }
+
   // Moves w, the point whose tangent gives the bound, so that the columns that are still open and have a square get a
   // reduced cost of 0: one column at a time, the minimum along it. Two columns that are 0 in the answer, one of them free,
   // are open by 100% of their terms when the point has 1e-13 there.
@@ -665,13 +766,19 @@ struct DualGapTerms {
 }  // namespace
 
 QpDualGap qp_dual_gap(const MipProblem& p, const std::vector<double>& x, std::vector<double> duals,
-                      const std::vector<double>& perturbation) {
+                      const std::vector<double>& perturbation, bool equations) {
   DualGapTerms t(p, x, perturbation);
   duals.resize(static_cast<size_t>(p.num_rows()), 0.0);
   std::vector<Dd> y = widen(duals);
   for (Index i = 0; i < p.num_rows(); ++i) y[i] = t.valid(i, y[i]);
   QpDualGap g = t.gap(y);
   if (g.gap < kInf) return g;
+  if (equations) {
+    std::vector<Dd> solved = y;
+    t.solve_open(solved);
+    g = t.gap(solved);
+    if (g.gap < kInf) return g;
+  }
   t.close(y);
   g = t.gap(y);
   if (g.gap < kInf) return g;
@@ -991,12 +1098,12 @@ std::vector<double> sparing_shift(const MipProblem& p, const std::vector<double>
 
 int qp_defect_level() {
   const char* e = std::getenv("MILP_QP_DEFECT");
-  return e && *e ? std::atoi(e) : 0;
+  return e && *e ? std::atoi(e) : 1;
 }
 
 bool qp_shift_margin() {
   const char* e = std::getenv("MILP_QP_SHIFT_MARGIN");
-  return (e && *e && std::atoi(e) > 0) || qp_defect_level() > 0;
+  return !(e && *e) || std::atoi(e) > 0 || qp_defect_level() > 0;
 }
 
 QpDualGap qp_polish(const MipProblem& p, std::vector<double>& x, std::vector<double>& y, const std::vector<double>& perturbation) {

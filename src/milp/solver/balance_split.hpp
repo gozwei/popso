@@ -1,6 +1,6 @@
 #pragma once
-// MILP_BALANCE_SPLIT (T-0745; 0, off by default: nothing is read or scanned): items that each choose one of K bins, counts
-// of categories of items in every bin, and one paid binary per category that allows its counts to miss a common target.
+// MILP_BALANCE_SPLIT (T-0745; 3 by default since T-0993; 0: nothing is read or scanned): items that each choose one of K
+// bins, counts of categories of items in every bin, and one paid binary per category that allows its counts to miss a common target.
 //
 //   min sum_g A_g,  sum_k x_ik = 1 for every item i,  F_gk - sum_{i in g} x_ik = 0 for every category g and bin k,
 //   F_gk - A_g <= t_g  and  F_gk + A_g >= t_g  (|F_gk - t_g| <= A_g) for every category with an indicator A_g,

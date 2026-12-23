@@ -15,6 +15,7 @@
 #include "milp/core/interrupt.hpp"
 #include "milp/core/memory.hpp"
 #include "milp/core/work.hpp"
+#include "milp/solver/recogniser_log.hpp"
 
 namespace milp {
 
@@ -27,6 +28,7 @@ std::atomic<long long> g_looked{0}, g_recognized{0}, g_tried{0}, g_proven{0}, g_
 constexpr long long kMaxTime = 1LL << 24;
 constexpr long long kMaxJobs = 1LL << 22;
 constexpr double kMaxDemand = 1099511627776.0;  // 2^40
+constexpr double kMaxEnergy = 9007199254740992.0;  // 2^53, durations times demands: far inside a long long
 
 std::vector<double> read_point(const char* file) {
   std::vector<double> x;
@@ -283,7 +285,7 @@ class Search {
 
 int cumulative_mode() {
   const char* v = std::getenv("MILP_CUMULATIVE");
-  return !v || !*v ? 0 : std::clamp(std::atoi(v), 0, 3);
+  return !v || !*v ? 1 : std::clamp(std::atoi(v), 0, 3);
 }
 
 int cumulative_break() {
@@ -683,9 +685,12 @@ bool cumulative_read(const Model& model, CumulInstance* out, const char** reason
 
   // The windows: consecutive, each start once, the domain of s_i exactly the window.
   std::vector<int> first(sz(n) + 1, 0);
+  double energy = 0.0;  // of all jobs: no load, no sum of loads over time and no overload is larger
   for (int i = 0; i < n; ++i) {
     ++seen;
     if (count[sz(i)] == 0) return no("a job without starts");
+    energy += static_cast<double>(duration[sz(i)]) * static_cast<double>(demand[sz(i)]);
+    if (energy > kMaxEnergy) return no("more load than the search counts exactly");
     if (hi[sz(i)] - lo[sz(i)] + 1 != count[sz(i)]) return no("a window with a gap or a start twice");
     const Index s = start_var[sz(i)];
     if (!(model.col_lb[s] == lo[sz(i)] && model.col_ub[s] == hi[sz(i)])) {
@@ -888,7 +893,31 @@ CumulRun cumulative_run(const CumulInstance& in, const CumulRunOptions& options)
       }
       continue;
     }
-    if (place && out.moves < options.moves) {
+    // The deadline's search on at most cap states, on the run's counts.
+    auto search = [&](long long cap) {
+      CumulSearchOptions so;
+      so.states = cap;
+      so.stop = options.stop;
+      so.broken = options.broken;
+      if (witness_span >= 0 && witness_span <= deadline) so.witness = options.witness;
+      CumulDeadline d = cumulative_deadline(in, deadline, so);
+      out.states += d.states;
+      out.most_states = std::max(out.most_states, d.states);
+      out.work += d.work;
+      if (d.lost) lose(d.lost);
+      return d;
+    };
+    // With both, a short search first: a deadline without a schedule costs the local search all of its moves, and most
+    // of those deadlines need few states.
+    std::optional<CumulDeadline> d;
+    if (prove && place && out.states < options.states) {
+      const long long cap = std::min(options.deadline_states, options.states - out.states);
+      const long long few = std::min(cap, kCumulativeFirstStates);
+      d = search(few);
+      ++out.searched;
+      if (d->end == CumulEnd::Capped && few < cap) d.reset();
+    }
+    if (place && out.moves < options.moves && (!d || d->end == CumulEnd::Capped)) {
       const long long moves = std::min(options.deadline_moves, options.moves - out.moves);
       const uint64_t seed = (static_cast<uint64_t>(options.seed) << 32) ^ static_cast<uint64_t>(deadline);
       const CumulPlacement p = cumulative_place(in, deadline, a, b, seed, moves, options.stop);
@@ -929,31 +958,24 @@ CumulRun cumulative_run(const CumulInstance& in, const CumulRunOptions& options)
       }
       continue;
     }
-    if (out.states >= options.states) {
-      out.end = CumulRunEnd::Capped;
-      return out;
+    if (!d) {
+      if (out.states >= options.states) {
+        out.end = CumulRunEnd::Capped;
+        return out;
+      }
+      d = search(std::min(options.deadline_states, options.states - out.states));
+      if (!place) ++out.searched;
     }
-    CumulSearchOptions so;
-    so.states = std::min(options.deadline_states, options.states - out.states);
-    so.stop = options.stop;
-    so.broken = options.broken;
-    if (witness_span >= 0 && witness_span <= deadline) so.witness = options.witness;
-    const CumulDeadline d = cumulative_deadline(in, deadline, so);
-    ++out.searched;
-    out.states += d.states;
-    out.most_states = std::max(out.most_states, d.states);
-    out.work += d.work;
-    if (d.lost) lose(d.lost);
-    switch (d.end) {
+    switch (d->end) {
       case CumulEnd::Excluded:
         ++out.excluded;
         out.lower = deadline + 1;
         continue;
       case CumulEnd::Found:
         out.first_point_s = timer.elapsed();
-        out.start = d.start;
+        out.start = d->start;
         out.deadline = deadline;
-        if (options.broken != 2 && (cumulative_check(in, d.start, deadline, &out.makespan) || out.makespan != deadline)) {
+        if (options.broken != 2 && (cumulative_check(in, d->start, deadline, &out.makespan) || out.makespan != deadline)) {
           out.refused = "a schedule that ends before a deadline that was excluded";
           out.end = CumulRunEnd::Refused;
           return out;
@@ -967,7 +989,7 @@ CumulRun cumulative_run(const CumulInstance& in, const CumulRunOptions& options)
         return out;
       case CumulEnd::Stopped: out.end = CumulRunEnd::Stopped; return out;
       case CumulEnd::Refused:
-        out.refused = d.refused;
+        out.refused = d->refused;
         out.end = CumulRunEnd::Refused;
         return out;
     }
@@ -994,7 +1016,8 @@ CumulativeAttempt cumulative_solve(const Model& model, const SolverParams& param
                        : params.node_limit >= 0 ? "a node limit, which the search's states have no count in"
                                                 : "";
   if (*reason) {
-    log.log(1, "Cumulative schedule (MILP_CUMULATIVE=%d): not tried: %s\n", mode, reason);
+    log.log(recogniser_level("MILP_CUMULATIVE", false), "Cumulative schedule (MILP_CUMULATIVE=%d): not tried: %s\n", mode,
+            reason);
     return out;
   }
   ++g_looked;
@@ -1011,8 +1034,8 @@ CumulativeAttempt cumulative_solve(const Model& model, const SolverParams& param
   if (!eligible) {
     if (reason == kCumulativeMemory) record->budget_exhausted = 1;
     else record->peak_scratch_bytes = scratch;
-    log.log(1, "Cumulative schedule (MILP_CUMULATIVE=%d): not tried: %s; %lld rows, columns and entries looked at in "
-               "%.1f us\n",
+    log.log(recogniser_level("MILP_CUMULATIVE", false),
+            "Cumulative schedule (MILP_CUMULATIVE=%d): not tried: %s; %lld rows, columns and entries looked at in %.1f us\n",
             mode, reason, looked, 1e6 * record->scan_s);
     return out;
   }

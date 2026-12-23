@@ -1,5 +1,5 @@
 #pragma once
-// MILP_PARITY_FIX (T-0737; 0: off, the default; 1: on): binaries that integer equations decide modulo two.
+// MILP_PARITY_FIX (T-0737; 1 by default since T-0898, 0: off): binaries that integer equations decide modulo two.
 //
 // An equation  sum_j +-x_j +- 2 y = b  over binaries x_j, an integer y and an integer b says, modulo two, that the
 // number of ones among its x_j has the parity of b, whatever y is. Several such equations over the same binaries are a

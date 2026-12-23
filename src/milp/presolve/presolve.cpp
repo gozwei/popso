@@ -85,7 +85,6 @@ std::atomic<long long> g_fixed_value_err{0};  // Presolver::fixed_value_err_tota
 std::atomic<long long> g_coef_err_range{0};  // Presolver::coef_err_range_total
 std::atomic<long long> g_implied_margin{0};  // Presolver::implied_margin_total
 std::atomic<long long> g_subst_exact{0};  // Presolver::subst_exact_total
-std::atomic<long long> g_subst_copy{0};  // Presolver::subst_copy_total
 std::atomic<long long> g_copy_diff{0};  // Presolver::copy_diff_total
 std::atomic<long long> g_copy_diff_last{0};  // Presolver::copy_diff_last_total
 std::mutex g_vi_mu;
@@ -236,7 +235,6 @@ long long Presolver::fixed_value_err_total() { return g_fixed_value_err.load(std
 long long Presolver::coef_err_range_total() { return g_coef_err_range.load(std::memory_order_relaxed); }
 long long Presolver::implied_margin_total() { return g_implied_margin.load(std::memory_order_relaxed); }
 long long Presolver::subst_exact_total() { return g_subst_exact.load(std::memory_order_relaxed); }
-long long Presolver::subst_copy_total() { return g_subst_copy.load(std::memory_order_relaxed); }
 long long Presolver::copy_diff_total() { return g_copy_diff.load(std::memory_order_relaxed); }
 long long Presolver::copy_diff_last_total() { return g_copy_diff_last.load(std::memory_order_relaxed); }
 ViCounts Presolver::vi_total() {
@@ -4740,8 +4738,8 @@ class PresolveWork {
   // the substitution of a column of e leaves r's coefficients as round-off off by percents, drops one on a bounded column
   // beside one it keeps (copy:9:9517 of the adversary: UNBOUNDED for -1.0e16), or subtracts rows that earlier steps have
   // rounded (9:3611); sparsify does the same (2:1200); and the LP, given the two rows as they are, has a basis that is
-  // singular to within 1e-9 .. 1e-16 (32 answers of 20,000 models that MILP_SUBST_COPY lost, and those that end NUMERIC
-  // without presolve).
+  // singular to within 1e-9 .. 1e-16 (32 answers of 20,000 models lost by declining the substitution, T-0840's
+  // MILP_SUBST_COPY, taken out again by T-0878; and those that end NUMERIC without presolve).
   //
   // Left alone, as without the switch:
   // - a difference that is what rounding leaves of the input's decimals (input_doubt, four times): 0.3 x is three times
@@ -4983,73 +4981,6 @@ class PresolveWork {
     return live > present;
   }
 
-  // subst_copy (MILP_SUBST_COPY; T-0840): whether x_j = (rhs - sum terms) / coef from equation `skip` would leave a row
-  // that is a near copy of the equation as a row of unknown coefficients: every coefficient cancels to within 1e-9 of its
-  // terms, one of them stays by substitute()'s rules below, and one, stored or dropped, is off its exact value (the
-  // error-free numerator's: cancelled_data) by more than 1% of it, on a column whose range makes that more than kDropTol
-  // (infinite without a bound, where no record holds it). Nothing larger in such a row covers the error. Of
-  // -7.2 x1 + 0.5088 x3 + 0.08499 x0 - 0.068 x2 = 0 and its half, each number rounded, the rules dropped 3.1e-15 x1
-  // (within 4 ulps of 3.6; exactly 3.5e-15) and kept -5.0e-16 x3, and the row read x3 = 0 where the two equations say
-  // x3 = 6.7 x1: 0 against the optimum -0.0697 (copy:3:526 of the adversary). Copies further apart, 1e-12 say, leave
-  // coefficients known to several digits: substituted as ever, with the exact values (substitute()).
-  bool leaves_copy(Index j, double coef, const std::vector<Entry>& terms, Index skip) const {
-    for (const Entry& x : cols_[j]) {
-      const Index r = x.idx;
-      if (!row_alive_[r] || r == skip) continue;
-      const double f = x.val / coef;
-      if (row_keeps_coef(r, j, f, terms)) continue;
-      // subst_roundoff: what stays is stored at its exact value, and only what goes can be off it. A real difference
-      // goes where its term is at most kDropTol over x_k's range (cancelled_exactly), and that is no measure in such a
-      // row, whose other coefficients are as small: there it counts beside the largest that stays, as in the row scaled
-      // to it. r0 -3 times e1 but for 8 ulps left 1.84e-16 x0 - 1.41e-14 x1 + 1.95e-16 x3 >= 0, x0 <= 0 free below,
-      // x1 <= 2 and x3 <= 3: x0 stored exactly, the other two dropped as terms of 2.8e-14 and 5.9e-16, and the row read
-      // x0 >= 0: 0 against the optimum -3.77 (copy:5:2142, T-0840's 5% off x0 without the switch; T-0867). Substituted,
-      // the row's side takes what goes (side_round_step), and x0 >= -156.
-      const bool rounds = !cround_.empty();
-      const Rounding ef = rounds ? quotient_round(x.val, coef_round(r, j), coef, coef_round(skip, j), f) : Rounding{};
-      bool stays = false;
-      Index unknown = -1, gone = -1;
-      double was = 0.0, is = 0.0, gone_v = 0.0, gone_term = 0.0, smax = 0.0;
-      for (const Entry& t : terms) {
-        const Index k = t.idx;
-        const double cur = get_coef(r, k);
-        const double nv = cur - f * t.val;
-        const double big = std::max(std::abs(cur), std::abs(f * t.val));
-        const bool tiny = std::abs(nv) <= 1e-14 * big;
-        if (!tiny && std::max(std::abs(lb_[k]), std::abs(ub_[k])) < kBig) continue;  // the sides are relaxed by the term
-        bool kept = !tiny || (nv != 0.0 && dropped_term(nv, big, k) > kDropTol);
-        double exact = cancelled_data(cur, x.val, coef, t.val, 0.0), value = nv;
-        bool known = false;
-        if (rounds) {
-          const Rounding left = left_round(cur, coef_round(r, k), f, ef, t.val, coef_round(skip, k), nv);
-          if (left.err < kInf) {
-            exact = nv + left.off;
-            if (kept) kept = !cancelled_exactly(exact, left.err, big, k), value = exact;
-            if (std::abs(exact) <= left.err) exact = 0.0;
-            known = true;
-          }
-        }
-        stays = stays || kept;
-        const double stored = kept ? value : 0.0;
-        if (kept) smax = std::max(smax, std::abs(stored));
-        if (std::abs(stored - exact) > 0.01 * std::abs(exact) && term_size(stored - exact, k) > kDropTol) {
-          unknown = k, was = exact, is = stored;
-        }
-        if (known && !kept && std::abs(exact) > 0x1p-80 * big && term_size(exact, k) > gone_term) {
-          gone = k, gone_v = exact, gone_term = term_size(exact, k);
-        }
-      }
-      if (unknown < 0 && gone >= 0 && gone_term > kDropTol * std::min(1.0, smax)) unknown = gone, was = gone_v, is = 0.0;
-      if (!stays || unknown < 0) continue;
-      if (log_.verbosity() >= 4) {
-        log_.log(4, "  col %d not substituted from row %d: row %d is its near copy (col %d: %.3g stored for %.3g)\n", j, skip,
-                 r, unknown, is, was);
-      }
-      return true;
-    }
-    return false;
-  }
-
   // Substitutes x_j = (rhs - sum terms) / coef into the objective and every live row except `skip`, removes
   // column j and records the substitution for postsolve. The terms must be live columns other than j.
   void substitute(Index j, double rhs, double coef, const std::vector<Entry>& terms, Index skip) {
@@ -5202,7 +5133,6 @@ class PresolveWork {
       }
       // subst_drop_cap keeps a cancelled coefficient only in a row that keeps another, one not cancelled (below).
       const bool cap_row = opt_.subst_drop_cap && row_keeps_coef(r, j, f, terms);
-      const bool copy_row = opt_.subst_copy && !row_keeps_coef(r, j, f, terms);  // nothing but what is left (below)
       carry_round(r, f * rhs);
       // Exactly -f times the exact rhs (the lower side its least, the upper its most), and f's rounding: a_rj x_j
       // is f (rhs - terms) + (a_rj - f coef) x_j (exact residual).
@@ -5327,8 +5257,6 @@ class PresolveWork {
           if (std::isfinite(rub_[r])) rub_[r] += w;
           nv = 0.0;
         }
-        // subst_copy: a coefficient that stays in such a row is the exact difference, not its rounding. Two equations
-        // 1e-12 apart left -6.0e-12 x0 known to 1e-4 of it, and the optimum was off by 7e-6 (copy:6:2283; T-0840).
         if (rounds) {
           // subst_roundoff, the sides' records: a term that goes, by whichever rule above, leaves the row's exact
           // reading by at most its exact value over x_k's range (side_open without a bound, in a copy only if the value
@@ -5347,14 +5275,6 @@ class PresolveWork {
             } else {
               side_open = true;
             }
-          }
-        }
-        if (copy_row && nv != 0.0 && !rounds) {  // (subst_roundoff has stored the one that the records give)
-          const double v = cancelled_data(cur, x.val, coef, t.val, 0.0);
-          if (v != 0.0 && v != nv) {
-            nv = v;
-            ++stats_.subst_copy_value;
-            g_subst_copy.fetch_add(1, std::memory_order_relaxed);
           }
         }
         if (track_) {
@@ -6082,11 +6002,6 @@ class PresolveWork {
       const double aj = e[el].val, ak = e[1 - el].val;
       const double ratio = std::abs(ak / aj);
       if (ratio > 1e4 || ratio < 1e-4 || col_size_[j] > 64) continue;
-      if (opt_.subst_copy && leaves_copy(j, aj, {{k, ak}}, i)) {
-        ++stats_.subst_copy;
-        g_subst_copy.fetch_add(1, std::memory_order_relaxed);
-        continue;
-      }
       // Magnitudes: x_k may be shifted to a bound (b is then the row's new side), or the aggregation skipped.
       if (!keep_magnitude(j, b, aj, {{k, ak}}, i)) continue;
       if (!is_int_[j]) exact_equation(i, b);  // as in substitute_equations (side_exact; T-0385)
@@ -6412,11 +6327,6 @@ class PresolveWork {
       terms.clear();
       for (const Entry& e : r) {
         if (e.idx != j) terms.push_back(e);
-      }
-      if (opt_.subst_copy && leaves_copy(j, a, terms, i)) {
-        ++stats_.subst_copy;
-        g_subst_copy.fetch_add(1, std::memory_order_relaxed);
-        continue;
       }
       // Magnitudes: the other columns may be shifted to a bound (b is then the row's new side; the implied bounds
       // found above hold in either form), or the substitution skipped.
@@ -7732,7 +7642,6 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_PARALLEL_EQ")) o.parallel_equation = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_SUBST_DROP_CAP")) o.subst_drop_cap = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_SUBST_EXACT")) o.subst_exact = std::atoi(e) != 0;
-  if (const char* e = std::getenv("MILP_SUBST_COPY")) o.subst_copy = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_COPY_DIFF")) o.copy_diff = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_COPY_DIFF_LAST")) o.copy_diff_last = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_VI_AGG")) o.vi_agg = std::clamp(std::atoi(e), 0, 2);
@@ -7769,7 +7678,7 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_FIXED_VALUE_ERR")) o.fixed_value_err = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_COEF_ERR_RANGE")) o.coef_err_range = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_IMPLIED_MARGIN")) o.implied_margin = std::atoi(e) != 0;
-  if (const char* e = std::getenv("MILP_PARITY_FIX")) o.parity_fix = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_PARITY_FIX"); e && *e) o.parity_fix = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_MERGE_ITEMS")) o.merge_items = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_IMPLINT_ROWDIST")) o.implied_int_row_dist = std::atoi(e) != 0;
   if (const char* on = std::getenv("MILP_PRESOLVE_ON")) {
@@ -7989,11 +7898,6 @@ PresolveStatus Presolver::run_steps(const MipProblem& in, const PresolveOptions&
   if (stats_.subst_exact + stats_.subst_exact_cost > 0) {
     log.log(2, "Presolve coefficients: %lld coefficients and %lld costs cancelled by aggregations and substitutions and "
             "kept as data (MILP_SUBST_EXACT)\n", stats_.subst_exact, stats_.subst_exact_cost);
-  }
-  if (stats_.subst_copy + stats_.subst_copy_value > 0) {
-    log.log(2, "Presolve coefficients: %lld aggregations and substitutions not done, another row being a near copy of "
-            "the equation, %lld coefficients of such rows stored exactly (MILP_SUBST_COPY)\n", stats_.subst_copy,
-            stats_.subst_copy_value);
   }
   if (stats_.copy_diff > 0) {
     log.log(2, "Presolve coefficients: %lld rows, near copies of an equation, replaced by their exact difference from it "

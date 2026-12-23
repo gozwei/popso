@@ -1,7 +1,8 @@
 #pragma once
-// MILP_PARTITION_MAX (T-0747; 0, off by default; read once per solve): items put into bins of given sizes, where every item
-// also has a load row whose highest load over the bins is paid, solved by going through the partitions in place of the tree
-// search. The linear relaxation spreads every item evenly and sees the average load only, and the bins are interchangeable.
+// MILP_PARTITION_MAX (T-0747; 1 by default since T-0898, 0: off; read once per solve): items put into bins of given sizes,
+// where every item also has a load row whose highest load over the bins is paid, solved by going through the partitions in
+// place of the tree search. The linear relaxation spreads every item evenly and sees the average load only, and the bins
+// are interchangeable.
 //
 // The model, as read (before presolve, shifts or any other transformation), for n items (4 to 32) and q bins (2 or more):
 // minimize the sum of z_1 .. z_n, no constant, over binaries x_jt without cost and continuous z_i in [0, U], with
@@ -59,7 +60,7 @@
 
 namespace milp {
 
-// The switch: 0 or 1 (unset or empty: 0; larger values as 1).
+// The switch: 0 or 1 (unset or empty: 1; larger values as 1).
 int partition_max_mode();
 // MILP_DEBUG_PARTITION_MAX, for the control of the exact tests only (tests/test_partition_max.cpp, tools/adversary.sh
 // partition): breaks one step of the proof on purpose, so that the checks can be seen to fail. 1: the bound is one too high;

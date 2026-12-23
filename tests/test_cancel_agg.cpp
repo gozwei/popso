@@ -1,4 +1,4 @@
-// T-0978: MILP_CANCEL_AGG (cuts/cancel_agg.hpp; off by default), the row sums in which the continuous columns cancel.
+// T-0978: MILP_CANCEL_AGG (cuts/cancel_agg.hpp; on by default), the row sums in which the continuous columns cancel.
 // The family is pg5_34's structure: items with a least and a largest load over a few capacities, continuous amounts
 // x_ik, a binary per item, integers beside the binaries in the capacities, columns that do not cancel, noise rows. An
 // integer assignment is feasible if the amounts exist: a transportation problem, decided in closed form (minimum cut).

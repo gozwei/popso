@@ -19,7 +19,7 @@ namespace milp {
 
 int fold_int_mode() {
   const char* v = std::getenv("MILP_FOLD_INT");
-  return v ? std::clamp(std::atoi(v), 0, 2) : 0;
+  return v && *v ? std::clamp(std::atoi(v), 0, 2) : 1;  // on by default since T-0993
 }
 
 int fold_discard_debug() {

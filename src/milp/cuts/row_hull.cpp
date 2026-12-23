@@ -47,7 +47,7 @@ struct Activity {
 int row_hull_mode() {
   static const int env = [] {
     const char* v = std::getenv("MILP_ROW_HULL");
-    return v && *v ? std::atoi(v) : 0;
+    return v && *v ? std::atoi(v) : 1;  // 1 by default since T-0993
   }();
   const int o = g_mode.load(std::memory_order_relaxed);
   return o < 0 ? env : o;

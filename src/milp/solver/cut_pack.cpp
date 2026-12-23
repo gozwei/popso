@@ -13,6 +13,7 @@
 #include "milp/core/interrupt.hpp"
 #include "milp/core/memory.hpp"
 #include "milp/core/work.hpp"
+#include "milp/solver/recogniser_log.hpp"
 
 namespace milp {
 
@@ -61,7 +62,7 @@ bool combine(const std::vector<uint64_t>& basis, const std::vector<uint64_t>& co
 
 int cut_pack_mode() {
   const char* v = std::getenv("MILP_CUT_PACK");
-  return !v || !*v ? 0 : std::clamp(std::atoi(v), 0, 1);
+  return !v || !*v ? 1 : std::clamp(std::atoi(v), 0, 1);
 }
 
 int cut_pack_break() {
@@ -657,7 +658,7 @@ CutPackAttempt cut_pack_solve(const Model& model, const SolverParams& params, co
                        : params.node_limit >= 0 ? "a node limit, which the search's steps have no count in"
                                                 : "";
   if (*reason) {
-    log.log(1, "Cut packing (MILP_CUT_PACK=%d): not tried: %s\n", mode, reason);
+    log.log(recogniser_level("MILP_CUT_PACK", false), "Cut packing (MILP_CUT_PACK=%d): not tried: %s\n", mode, reason);
     return out;
   }
   ++g_looked;
@@ -686,7 +687,8 @@ CutPackAttempt cut_pack_solve(const Model& model, const SolverParams& params, co
     std::snprintf(what, sizeof what, "%d slots of a graph of %d edges, the same cuts of rank %d", static_cast<int>(in.slots),
                   static_cast<int>(in.edges), in.rank);
   }
-  log.log(1, "Cut packing (MILP_CUT_PACK=%d): %s%s; %lld rows, columns and entries looked at in %.1f us\n", mode,
+  log.log(recogniser_level("MILP_CUT_PACK", record->recognized > 0),
+          "Cut packing (MILP_CUT_PACK=%d): %s%s; %lld rows, columns and entries looked at in %.1f us\n", mode,
           eligible ? "" : "not tried: ", eligible ? what : reason, looked, 1e6 * record->scan_s);
   if (!eligible) return out;
 

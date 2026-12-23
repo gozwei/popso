@@ -15,6 +15,7 @@
 #include "milp/core/interrupt.hpp"
 #include "milp/core/memory.hpp"
 #include "milp/core/work.hpp"
+#include "milp/solver/recogniser_log.hpp"
 
 namespace milp {
 
@@ -40,7 +41,7 @@ bool whole(double v) { return v == std::floor(v); }
 
 int partition_max_mode() {
   const char* v = std::getenv("MILP_PARTITION_MAX");
-  return !v || !*v ? 0 : std::clamp(std::atoi(v), 0, 1);
+  return !v || !*v ? 1 : std::clamp(std::atoi(v), 0, 1);
 }
 
 int partition_max_break() {
@@ -743,7 +744,8 @@ PartitionAttempt partition_max_solve(const Model& model, const SolverParams& par
                        : params.node_limit >= 0 ? "a node limit, which partial partitions have no count in"
                                                 : "";
   if (*reason) {
-    log.log(1, "Partition enumeration (MILP_PARTITION_MAX=%d): not tried: %s\n", mode, reason);
+    log.log(recogniser_level("MILP_PARTITION_MAX", false),
+            "Partition enumeration (MILP_PARTITION_MAX=%d): not tried: %s\n", mode, reason);
     return out;
   }
   ++g_looked;
@@ -773,7 +775,8 @@ PartitionAttempt partition_max_solve(const Model& model, const SolverParams& par
   if (eligible) {
     std::snprintf(shape, sizeof shape, "%d items in %d bins of %d, the first of %d", in.items, in.bins, in.size, in.first);
   }
-  log.log(1, "Partition enumeration (MILP_PARTITION_MAX=%d): %s%s; %lld rows, columns and entries looked at in %.1f us\n",
+  log.log(recogniser_level("MILP_PARTITION_MAX", record->recognized > 0),
+          "Partition enumeration (MILP_PARTITION_MAX=%d): %s%s; %lld rows, columns and entries looked at in %.1f us\n",
           mode, eligible ? "" : "not tried: ", eligible ? shape : reason, looked, 1e6 * record->scan_s);
   if (!eligible) return out;
 

@@ -25,9 +25,9 @@ constexpr long long kPollSteps = 4096;  // work between two looks at the solve's
 
 std::atomic<int> g_mode_override{-1}, g_break_override{-1};
 
-int env_int(const char* name) {
+int env_int(const char* name, int def) {
   const char* v = std::getenv(name);
-  return v ? std::atoi(v) : 0;
+  return v && *v ? std::atoi(v) : def;
 }
 
 std::uint64_t splitmix(std::uint64_t& s) {
@@ -446,7 +446,7 @@ BalanceSplitHooks g_hooks;
 const CandidateOrigin kBalanceSplitOrigin{"Balance split", "balance split", count_outcome};
 
 int balance_split_mode() {
-  static const int mode = env_int("MILP_BALANCE_SPLIT");
+  static const int mode = env_int("MILP_BALANCE_SPLIT", 3);  // on by default since T-0993
   const int o = g_mode_override.load(std::memory_order_relaxed);
   return o >= 0 ? o : mode;
 }
@@ -454,7 +454,7 @@ int balance_split_mode() {
 void set_balance_split_mode(int mode) { g_mode_override.store(mode, std::memory_order_relaxed); }
 
 int balance_split_break() {
-  static const int step = env_int("MILP_DEBUG_BALANCE_SPLIT");
+  static const int step = env_int("MILP_DEBUG_BALANCE_SPLIT", 0);
   const int o = g_break_override.load(std::memory_order_relaxed);
   return o >= 0 ? o : step;
 }

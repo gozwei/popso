@@ -12,9 +12,9 @@
 
 namespace milp {
 
-// MILP_STAGE_BEAM (T-0733; default 0: off, nothing is read or scanned; read once per process). 1: the beam search.
-// solve_plain runs it once, on the model as read, when there is no user start; the point goes to the first search as
-// SearchOptions::candidate, never as its start.
+// MILP_STAGE_BEAM (T-0733; 1 by default since T-0898; read once per process). 0: off, nothing is read or scanned. 1: the
+// beam search. solve_plain runs it once, on the model as read, when there is no user start; the point goes to the first
+// search as SearchOptions::candidate, never as its start.
 int stage_beam_mode();
 // Tests: mode >= 0 overrides the environment for the whole process; -1 goes back to it.
 void set_stage_beam_mode(int mode);

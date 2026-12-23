@@ -1,4 +1,4 @@
-// T-0976: MILP_ROW_HULL (cuts/row_hull.hpp; off by default): cuts from the exact hull of a row whose integer columns
+// T-0976: MILP_ROW_HULL (cuts/row_hull.hpp; 1 by default): cuts from the exact hull of a row whose integer columns
 // take two to six different coefficients. The key test is validity: every cut is held against the full list of the
 // integer points of its row, in exact arithmetic (ExactSum: no tolerance). Three controls break the separator on
 // purpose and must give cuts that cut points off: a minimal point left out of the list, the side of the small LP taken

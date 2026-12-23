@@ -1,4 +1,4 @@
-// MILP_FOLD_INT (T-0989; presolve/int_fold.hpp; off by default): classes of interchangeable integer columns folded into their
+// MILP_FOLD_INT (T-0989; presolve/int_fold.hpp; 1 by default since T-0993): classes of interchangeable integer columns folded into their
 // sums. The first tests are small problems whose folded size is known by hand, among them those that must not fold; the next
 // ones take random problems made of copies of a block and go through every integer point of the folded problem: each one that
 // satisfies it must split into a point of the problem with these sums, which is what the fold claims. The last ones compare
@@ -629,6 +629,7 @@ TEST(int_fold_discarded_answer) {
   // A restart as soon as the root fixes a column; no cuts, so that it is not closed.
   const milp_test::ScopedEnv frac("MILP_RESTART_FRAC", "0.01"), frac2("MILP_RESTART_FRAC2", "0.01"), few("MILP_RESTART_MIN", "1");
   const milp_test::ScopedEnv removed("MILP_RESTART_MINRED", "0"), work("MILP_RESTART_WORK", "1000"), no_cuts("MILP_NO_CUTS", "1");
+  const milp_test::ScopedEnv items("MILP_MERGE_ITEMS", "0");  // it would take these groups in presolve (T-0962)
   const auto answer = [](const MipProblem& q, const char* fold, const char* discard) {
     const milp_test::ScopedEnv on("MILP_FOLD_INT", fold), debug("MILP_DEBUG_FOLD_DISCARD", discard);
     SolverParams params;
@@ -670,6 +671,7 @@ TEST(int_fold_discarded_answer) {
 
 // A larger one, with a listener and a start: the points come in the model's columns.
 TEST(int_fold_listener_and_start) {
+  const milp_test::ScopedEnv merge("MILP_MERGE_ITEMS", "0");  // it would take these items in presolve (T-0962)
   std::vector<Col> cols;
   std::vector<Row> rows;
   const int items = 24, bins = 5;
@@ -689,7 +691,7 @@ TEST(int_fold_listener_and_start) {
   const MipProblem q = problem(cols, rows);
   const SolveResult off = solve_with(q, "0");
   REQUIRE(off.status == Status::Optimal);
-  milp_test::ScopedEnv env("MILP_FOLD_INT", "1");
+  milp_test::ScopedEnv env("MILP_FOLD_INT", nullptr);  // not set: 1
   const Model m = model_of(q);
   SolverParams params;
   params.time_limit = 60;

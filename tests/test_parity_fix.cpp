@@ -1,5 +1,6 @@
-// MILP_PARITY_FIX (T-0737; off): binaries that integer equations decide modulo two (presolve/parity_fix.hpp). Tiny systems
-// against every integer point they have, the shapes it must leave alone, its limits, and the solver around it.
+// MILP_PARITY_FIX (T-0737; on by default since T-0898): binaries that integer equations decide modulo two
+// (presolve/parity_fix.hpp). Tiny systems against every integer point they have, the shapes it must leave alone, its
+// limits, and the solver around it.
 
 #include <algorithm>
 #include <bit>
@@ -669,9 +670,8 @@ TEST(parity_fix_solver) {
   }
 }
 
-// Only the first presolve makes a pass: not a restart's, not a sub-MIP's; and the switch is off unless set.
+// Only the first presolve makes a pass: not a restart's, not a sub-MIP's; and none does with the switch at 0.
 TEST(parity_fix_once) {
-  CHECK(!PresolveOptions{}.parity_fix);
   Sys s = grid(8, bits(64, 6));
   std::mt19937 rng(17);
   for (int k = 0; k < 40; ++k) s.col(-1.0 - static_cast<double>(rng() % 20), 0.0, 1.0);  // a knapsack beside it
@@ -684,12 +684,43 @@ TEST(parity_fix_once) {
   const ParityFixCounts c0 = parity_fix_counts();
   SolverParams p = quiet();
   p.node_limit = 2000;
+  milp_test::ScopedEnv env("MILP_PARITY_FIX", "0");
+  CHECK(!PresolveOptions::from_env().parity_fix);
   solve(m, p);
   CHECK_EQ(parity_fix_counts().attempts, c0.attempts);
-  const milp_test::ScopedEnv on("MILP_PARITY_FIX", "1");
+  env.set("MILP_PARITY_FIX", "1");
   CHECK(PresolveOptions::from_env().parity_fix);
   const SolveResult r = solve(m, p);
   CHECK(r.stats.nodes > 1);
   CHECK_EQ(parity_fix_counts().attempts - c0.attempts, 1);
   CHECK_EQ(parity_fix_counts().fixed - c0.fixed, 64);
+}
+
+// The default (T-0898): nothing set, or set to nothing, is the value 1, in the same steps; 0 makes no pass.
+TEST(parity_fix_default) {
+  CHECK(PresolveOptions{}.parity_fix);
+  const Model m = grid(8, bits(64, 6)).model();
+  milp_test::ScopedEnv env("MILP_PARITY_FIX", "1");
+  const ParityFixCounts c0 = parity_fix_counts();
+  const SolveResult set = solve(m, quiet());
+  CHECK(set.status == Status::Optimal);
+  CHECK_EQ(set.stats.nodes, 0);
+  CHECK_EQ(parity_fix_counts().fixed - c0.fixed, 64);
+  for (const char* v : {static_cast<const char*>(nullptr), ""}) {
+    env.set("MILP_PARITY_FIX", v);
+    CHECK(PresolveOptions::from_env().parity_fix);
+    const ParityFixCounts before = parity_fix_counts();
+    const SolveResult r = solve(m, quiet());
+    CHECK_EQ(parity_fix_counts().fixed - before.fixed, 64);
+    CHECK(r.status == set.status);
+    CHECK(r.x == set.x);
+    CHECK_EQ(r.objective, set.objective);
+    CHECK_EQ(r.bound, set.bound);
+    CHECK_EQ(r.stats.nodes, 0);
+    CHECK_EQ(r.stats.work, set.stats.work);
+  }
+  env.set("MILP_PARITY_FIX", "0");
+  const ParityFixCounts before = parity_fix_counts();
+  solve(m, quiet());
+  CHECK_EQ(parity_fix_counts().attempts, before.attempts);
 }
