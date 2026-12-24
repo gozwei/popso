@@ -25,13 +25,13 @@ instance; popso has been tuned on this set):
 | HiGHS 1.15.1 | 53/63 | 18.9 |
 | SCIP 10.0 | 50/63 | 21.3 |
 
-On the 43 harder instances of the same collection that no solver finishes in 2 minutes, with a
-10-minute limit, popso solves 16, HiGHS 12 and SCIP 6. On the full 240-instance MIPLIB 2017
-benchmark set (2 minutes, another machine), on which popso has been developed, v0.19.0 solves 113,
-HiGHS 71 and SCIP 58. On 346 models with
-quadratic constraints, second-order cones or nonconvex quadratics over binaries from
-[QPLIB](https://qplib.zib.de) and [CBLIB](https://cblib.zib.de) (2 minutes, 1 thread, another
-machine) it solves 196 and SCIP 101.
+On 43 harder instances of the same collection, which no solver finished in 2 minutes when they were
+chosen, popso v0.19.0 solves 22 with a 10-minute limit, HiGHS 1.15.1 solves 12 and SCIP 10.0 solves
+6. On the full 240-instance MIPLIB 2017 benchmark set (2 minutes, another machine), on which popso
+has been developed, popso v0.19.0 solves 113, against 71 for HiGHS 1.15.1 and 58 for SCIP 10.0. On
+346 models with quadratic constraints, second-order cones or nonconvex quadratics over binaries
+from [QPLIB](https://qplib.zib.de) and [CBLIB](https://cblib.zib.de) (2 minutes, 1 thread, another
+machine) popso v0.19.0 solves 195 and SCIP 10.0 solves 101.
 
 These numbers come from single runs and have caveats. See **[BENCHMARKS.md](BENCHMARKS.md)** for
 the setup, per-instance results, the hard instances, the full benchmark set, the generated benchmark

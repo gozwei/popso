@@ -1873,10 +1873,13 @@ class Regressions(unittest.TestCase):
             del sys.path[:1]
         agg = ("vi_agg_rows", "vi_agg_gone", "vi_agg_bin_rows", "vi_agg_bin_gone")
         prop = ("vi_prop_fixed", "vi_prop_bounds", "vi_prop_obj", "vi_prop_conflicts")
+        early = ("vi_early_rows", "vi_early_gone", "vi_early_entries")  # T-1046, the same model's b0 and b1
         for switches, keys, first, want in (
                 ({}, (), None, ()), ({"MILP_VI_AGG": "0", "MILP_VI_PROP": "0"}, (), None, ()),
                 ({"MILP_VI_AGG": "1"}, agg, "vi_agg_first", (5, 10, 0, 0)),
                 ({"MILP_VI_AGG": "2"}, agg, "vi_agg_first", (5, 10, 2, 2)),
+                ({"MILP_VI_BINARY_EARLY": "1"}, early, None, (2, 2, 2)),  # twice two rows of two entries for one of three
+                ({"MILP_VI_BINARY_EARLY": "1", "MILP_VI_AGG": "2"}, agg, "vi_agg_first", (5, 10, 2, 2)),
                 ({"MILP_VI_PROP": "1"}, prop, "vi_prop_first", (3, 0, 0, 0)),
                 ({"MILP_VI_PROP": "3"}, prop, "vi_prop_first", (3, 0, 0, 4))):
             for mode in ([], ["--deterministic"]):
@@ -3835,6 +3838,55 @@ class Regressions(unittest.TestCase):
                     self.assertEqual(bench.log_stats(log)["detectors"]["MILP_GROUP_LNS"], counts)
             out = run(model, [*args, "--work-limit", "500000000"], {"MILP_GROUP_LNS": "1"})
             self.assertRegex(out, r"Group LNS over the whole solve .* 1 without the budget, 0 solved: ")
+
+    def test_concurrent_lp_after_root_restart(self):
+        """T-1029 (MILP_CONCURRENT_RESTART=1, off): the first LP after a root restart is raced against the barrier too,
+        by the first root's size rule. Knapsacks of 120 binaries whose root fixes a third or more of them and restarts
+        (the thresholds lowered), the size rule and the delay set so that every root LP is raced: off, the first root
+        alone; on, the restarted root too, but not the root after a restart inside the tree (seed 3 has one). Whether
+        a run restarts depends on its timing, so each run is held against its own log and one of the three must
+        restart. Deterministic mode never races."""
+        every = {"MILP_RESTART_FRAC": "0.001", "MILP_RESTART_FRAC2": "0.001", "MILP_RESTART_MIN": "1",
+                 "MILP_RESTART_MINRED": "0", "MILP_RESTART_WORK": "1e9", "MILP_CONCURRENT_MIP_NNZ": "1",
+                 "MILP_CONCURRENT_DELAY": "0"}
+
+        def knapsack(seed, n=120, m=3):
+            rng = random.Random(seed)
+            draw = lambda k: int(rng.random() * k)
+            a = [[10 + draw(91) for _ in range(n)] for _ in range(m)]
+            cost = [round(draw(41) + sum(row[j] for row in a) / m) for j in range(n)]
+            terms = lambda v: " + ".join(f"{v[j]} x{j}" for j in range(n))
+            return "\n".join(["Maximize", " obj: " + terms(cost), "Subject To",
+                              *(f" c{i}: {terms(row)} <= {int(0.4 * sum(row))}" for i, row in enumerate(a)),
+                              "Binary", " " + " ".join(f"x{j}" for j in range(n)), "End", ""])
+
+        def races(out):
+            """Races at the first root, after the root restarts, and after a restart inside the tree."""
+            first, *rest = re.split(r"(?m)^Restart \d+: ", out)
+            rest, *tree = re.split(r"(?m)^Restart: .* in the tree ", "".join(rest), maxsplit=1)
+            return tuple(len(re.findall(r"(?m)^Concurrent LP: ", s)) for s in (first, rest, "".join(tree)))
+
+        restarted = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            for seed, best in ((3, 4172.0), (5, 4154.0), (8, 4268.0)):
+                model = os.path.join(tmp, f"knapsack{seed}.lp")
+                pathlib.Path(model).write_text(knapsack(seed))
+                args = ["--threads", "2", "--gap", "0"]
+                for switch in ("0", "1"):
+                    with self.subTest(seed=seed, switch=switch):
+                        out = run(model, args, {**every, "MILP_CONCURRENT_RESTART": switch})
+                        self.assertEqual(answer(out), ("OPTIMAL", best))
+                        first, after, in_tree = races(out)
+                        self.assertEqual((first, in_tree), (1, 0))
+                        if switch == "0":
+                            self.assertEqual(after, 0)
+                        elif re.search(r"(?m)^Restart 1: ", out):
+                            restarted += 1
+                            self.assertGreaterEqual(after, 1)
+                out = run(model, [*args, "--deterministic"], {**every, "MILP_CONCURRENT_RESTART": "1"})
+                self.assertEqual(answer(out), ("OPTIMAL", best))
+                self.assertEqual(races(out), (0, 0, 0))
+        self.assertGreaterEqual(restarted, 1)
 
 
 if __name__ == "__main__":

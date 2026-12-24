@@ -24,7 +24,8 @@ struct Cut {
   double score = 0.0;
   double objpar = 0.0, intsupport = 0.0;  // set by the pool
   int pool_id = -1;         // cut loop bookkeeping: index in the pool of dropped cuts
-  int sepa = -1;            // cut loop bookkeeping: the separator that found it (this round)
+  int sepa = -1;            // cut loop bookkeeping: the separator that found it (this round); a node pool's tableau
+                            // cut with MILP_TMIR_YIELD: -2 - class of its call (TmirYieldTally; statistics)
   // MILP_CUT_ROWTOL=64 (counting only, T-0258): the relaxation d_c that MILP_CUT_ROWTOL=1 would subtract from
   // the side (a x <= rhs + tol is valid for the model with its inexact rows widened by kCutRowTol); not applied.
   // 0 for cuts from exact rows and without the switch.
@@ -34,6 +35,10 @@ struct Cut {
     double s = 0.0;
     for (size_t k = 0; k < idx.size(); ++k) s += val[k] * x[idx[k]];
     return s;
+  }
+  // The same entries as o with a side no tighter: nothing beside o.
+  bool repeats(const Cut& o) const {
+    return idx.size() == o.idx.size() && rhs >= o.rhs && idx == o.idx && val == o.val;
   }
 };
 
@@ -105,6 +110,9 @@ struct SepaContext {
   // when that is set (node separation with MILP_TMIR_DENSE, T-0945). -1: every row is taken.
   Index tableau_max_struct = -1;
   long long* tableau_dense_rows = nullptr;
+  // Set: the tableau c-MIR separator stores the rows it had to look at and did not, its work budget being used up
+  // (the statistics of MILP_TMIR_YIELD, T-1043).
+  long long* tableau_rows_left = nullptr;
   // Threads a separator may use (the caller's included; the main search's root cut loops only). The cuts must
   // not depend on it (c-MIR's start rows, MirSeparator::separate_ordered).
   int threads = 1;

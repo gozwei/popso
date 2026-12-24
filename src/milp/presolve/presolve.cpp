@@ -48,6 +48,11 @@ constexpr double kDropTol = 1e-9;  // largest move of a row by a term left out (
 // Work count of a presolve round (core/work.hpp) per nonzero, row and column of the input: its steps pass over
 // the matrix several times.
 constexpr long long kPresolveRoundWork = 10;
+// PresolveOptions::vi_binary_early: what a row less is worth, and the most that its scan may cost. The two steps that
+// follow have limits of 400 (clique_extension()) and 2000 (probing()) per nonzero, and a row that goes takes at least one
+// nonzero with it; the cap is probing's.
+constexpr long long kViEarlyRowWorth = 2400;
+constexpr long long kViEarlyWorkCap = 500000000;
 
 struct Entry {
   Index idx;
@@ -93,6 +98,9 @@ void vi_add(ViCounts& to, const ViCounts& c) {
   to.merged += c.merged, to.rows += c.rows;
   to.merged_binary += c.merged_binary, to.rows_binary += c.rows_binary;
   to.fixed += c.fixed, to.bounds += c.bounds, to.by_objective += c.by_objective, to.conflicts += c.conflicts;
+  to.early_runs += c.early_runs, to.early_scans += c.early_scans, to.early_empty += c.early_empty;
+  to.early_merged += c.early_merged, to.early_rows += c.early_rows, to.early_entries += c.early_entries;
+  to.early_rejected += c.early_rejected, to.early_work += c.early_work;
 }
 std::atomic<long long> g_subst_roundoff{0};  // Presolver::subst_roundoff_total
 std::atomic<long long> g_cost_cancel_round{0};  // Presolver::cost_cancel_round_total
@@ -427,6 +435,7 @@ class PresolveWork {
       debug_check("variable bounds over cliques");
     }
     long long since_vi_prop = 0;
+    bool early_pending = opt_.vi_binary_early && opt_.vi_agg < 2;
     // MILP_PROBE_MORE = K (default 0: off): up to K probing passes while a pass is useful, each with at most twice
     // the work of the pass before, all within twice the first pass's limit (probing(): probe_more_). Bounds found
     // by probing feed the next pass (istanbul-no-cutoff: bounds of continuous columns travel one row per pass; 3
@@ -587,6 +596,21 @@ class PresolveWork {
         since_vi_agg += ch + pairs;
         if (ch > 0 && !last) continue;
       }
+      if ((ch == 0 || last) && early_pending && status_ == PresolveStatus::Reduced) {
+        // Once, on what the cheap reductions left: the clique extension and probing work on fewer rows. since_vi_agg is
+        // left alone: level 1 has no use for these rows.
+        early_pending = false;
+        compact();
+        Timer tv;
+        ch = vi_early_merge();
+        step_time_[15] += tv.elapsed();
+        debug_check("binary bounds over cliques");
+        since_sparsify += ch;
+        since_clique += ch;
+        since_group += ch;
+        since_vi_prop += ch;
+        if (ch > 0 && !last) continue;
+      }
       if ((ch == 0 || last) && opt_.clique_extension && status_ == PresolveStatus::Reduced && clique_runs < 4 &&
           (clique_runs == 0 || since_clique > 0) && (stats_.probing_passes <= 1 || opt_.probing_cliques)) {
         // Clique extension whenever the other reductions are exhausted (and something changed since its last run):
@@ -666,7 +690,7 @@ class PresolveWork {
                                     "parallel_cols", "aggregate", "substitute", "probing", "cliqueext", "sparsify",
                                     "dualagg", "groups", "vi_agg", "vi_prop"};
       std::string line = "Presolve step times:";
-      const int steps = opt_.vi_agg > 0 || opt_.vi_prop > 0 ? 17 : 15;
+      const int steps = opt_.vi_agg > 0 || opt_.vi_prop > 0 || opt_.vi_binary_early ? 17 : 15;
       for (int k = 0; k < steps; ++k) line += " " + std::string(names[k]) + " " + std::to_string(step_time_[k]).substr(0, 5);
       log_.log(3, "%s\n", line.c_str());
     }
@@ -3321,8 +3345,8 @@ class PresolveWork {
   // row is as redundant at their other value as before, on the points that satisfy R). M - beta <= b: T follows
   // from R and the bounds and is removed. roll3000: x142 + 238 x312 + 322 x313 + ... >= 627 over 28 integer
   // columns, with x314 + ... >= 2 over 22 of them: those contribute 476 at least, and the six columns outside
-  // get the coefficient 151 (the private reference's presolved model has exactly these rows; our LP optimum
-  // violated its row by 49.9).
+  // get the coefficient 151 (the LP optimum without the step violates the row
+  // with that coefficient by 49.9).
   // With bit 4 (nested_defer_) a row T that follows from R is only marked (nest_implied_) and skipped by the later
   // calls; the call with nested_flush_ after the loop visits the marked rows alone, checks them again against every
   // row R and removes those that still follow (no coefficient changes there). Except when R is T plus slacks
@@ -3481,8 +3505,8 @@ class PresolveWork {
       // max { sum_S a x : sum_S w x <= C - (the other columns of R at their lower bounds), l <= x <= u }, a
       // fractional knapsack; rounded down to a multiple of a when S is integer with one coefficient a (a
       // cardinality bound). neos-4413714-turia: sum of 950 binaries <= 950 y beside the bin's capacity row, into
-      // which 744 of them fit at most: <= 744 y (the private reference's row; 985 such rows violated by our LP
-      // optimum). neos-4954672-berkel: 100 x1 + 30 x2 + 50 x3 <= 17000 y with continuous x: <= 10980 y there.
+      // which 744 of them fit at most: <= 744 y (the LP optimum without the step violates 985 such
+      // rows). neos-4954672-berkel: 100 x1 + 30 x2 + 50 x3 <= 17000 y with continuous x: <= 10980 y there.
       if (row_alive_[i] && !implied && do_upper) {
         share_rows_.clear();
         for (const Entry& e : rows_[i]) {
@@ -3663,8 +3687,8 @@ class PresolveWork {
   //    it if no selection with sum floor(a_j / g) x_j <= ceil(b / g) - 1 reaches b (the columns with a_j < g all
   //    count there, and leave the row). The largest g that passes is taken.
   // leo1: 3, 4, 6, 7, 8, 9, 10 >= 10 becomes 3, 4, 6, 7, 7, 7, 10 >= 10 (8 and 9 need a 3 at least beside them), and
-  // 3, 4, 6, 7, 8, 9 >= 9 becomes 3, 3, 6, 6, 6, 9 >= 9 and then 1, 1, 2, 2, 2, 3 >= 3: the rows of the private
-  // reference's presolved model, of which our LP optimum violated 12.
+  // 3, 4, 6, 7, 8, 9 >= 9 becomes 3, 3, 6, 6, 6, 9 >= 9 and then 1, 1, 2, 2, 2, 3 >= 3 (the LP optimum without
+  // the step violates 12 of the rows with the smaller coefficients).
   long long cover_rounding() {
     long long ch = 0;
     std::vector<Entry> r;
@@ -3848,8 +3872,8 @@ class PresolveWork {
   // coef_tightening apply to the columns outside the groups (a_j < 0, general integers, ungrouped binaries):
   // the row is as redundant at the other value of x_j as before, on the points that satisfy the set-packing
   // rows. roll3000: x248 + x249 <= 3 z with x248 + x249 + ... <= 1 becomes x248 + x249 <= z, and with
-  // z <= x248 + x249 an equation (the private reference's presolved model has 988 rows, ours 1530; our cut loop on
-  // its model reaches 12545, on ours 12438).
+  // z <= x248 + x249 an equation (without the step 1530 rows are left and the cut loop
+  // reaches 12438; a smaller model with a stronger root bound is known to be reachable).
   long long clique_coef_tightening() {
     long long ch = 0;
     if (clique_pos_.size() != static_cast<size_t>(n_)) clique_pos_.assign(n_, -1);
@@ -4499,8 +4523,8 @@ class PresolveWork {
   // locks it downwards) and does not increase the objective. r becomes an equation; the aggregation and
   // substitution steps then remove x_j. Mirrored for c_j <= 0 and one up-lock. b1c1s1: the continuous y between a
   // flow and its setup binary (x <= 480 y, y <= u, cost 0) goes away as y = x / 480, the rows x <= 480 u remain, and
-  // the coefficient step makes them x <= 120 u (the private reference's presolved model has no y; its LP 4592.5,
-  // ours 4085.4).
+  // the coefficient step makes them x <= 120 u (the presolved model's LP 4085.4 ->
+  // 4588.1).
   long long dual_equations() {
     long long ch = 0;
     for (Index j = 0; j < n_ && status_ == PresolveStatus::Reduced; ++j) {
@@ -7055,6 +7079,49 @@ class PresolveWork {
     return c.merged + c.merged_binary;
   }
 
+  // PresolveOptions::vi_binary_early (T-1046): the binary targets of vi_aggregation() alone, with the scan priced
+  // (ViAggOptions::row_worth). The rows are merged only once their net saving is known to be worth it.
+  long long vi_early_merge() {
+    MipProblem q;
+    std::vector<Index> cols, rows;
+    assemble(q, cols);
+    for (Index i = 0; i < m_; ++i) {
+      if (row_alive_[i]) rows.push_back(i);
+    }
+    const std::vector<double> carry = live_carry();
+    const std::vector<std::pair<Index, Index>> conflicts = live_conflicts(cols);
+    ViAggOptions vo;
+    vo.conflicts = &conflicts;
+    vo.carry = &carry;
+    vo.binary_targets = true;
+    vo.grow = true;  // a model whose conflicts are all rows of two has no longer clique in the table
+    vo.row_worth = kViEarlyRowWorth;
+    vo.work_limit = kViEarlyWorkCap;
+    const ViAggResult r = find_vi_merges(q, vo);
+    ViCounts c;
+    c.early_runs = 1;
+    c.early_scans = r.best_rows > 0 && !r.too_dear;
+    c.early_merged = static_cast<long long>(r.merges.size());
+    c.early_empty = c.early_scans > 0 && r.merges.empty();
+    c.early_rows = r.gone - c.early_merged;
+    c.early_entries = r.entries;
+    c.early_rejected = r.adding + r.unpaid;
+    c.early_work = r.work;
+    for (const ViMerge& g : r.merges) {
+      apply_vi_merge(g, cols, rows);
+      c.early_work += static_cast<long long>(g.rows.size() + g.terms.size());
+    }
+    work::add(c.early_work);
+    vi_count(c);
+    log_.log(2, "Presolve early binary bounds: %d rows and %d entries, %d rows of two binaries, %d column sides with two or "
+             "more, at best %d rows fewer; %s, %lld cliques: %lld rows merged into %lld, %lld rows and %lld entries fewer, "
+             "the largest of %d; %d merges would add entries, %d not worth the scan; work %lld%s\n", q.num_rows(),
+             q.A.nnz(), r.bound_rows, r.sides, r.best_rows, c.early_scans ? "scanned" : "no scan", r.cliques, r.replaced,
+             c.early_merged, c.early_rows, c.early_entries, r.largest, r.adding, r.unpaid, c.early_work,
+             r.stopped ? " (the limit)" : "");
+    return c.early_merged;
+  }
+
   void apply_vi_merge(const ViMerge& g, const std::vector<Index>& cols, const std::vector<Index>& rows) {
     const Index y = cols[g.col];
     Index t = -1;  // the row that takes the merged one: the first without another side
@@ -7913,6 +7980,7 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_COPY_DIFF")) o.copy_diff = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_COPY_DIFF_LAST")) o.copy_diff_last = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_VI_AGG")) o.vi_agg = std::clamp(std::atoi(e), 0, 2);
+  if (const char* e = std::getenv("MILP_VI_BINARY_EARLY")) o.vi_binary_early = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_VI_PROP")) o.vi_prop = std::clamp(std::atoi(e), 0, 3);
   if (const char* e = std::getenv("MILP_SUBST_ROUNDOFF")) o.subst_roundoff = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_COST_CANCEL_ROUND")) o.cost_cancel_round = std::atoi(e) != 0;
@@ -7949,6 +8017,7 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_IMPLIED_MARGIN")) o.implied_margin = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PARITY_FIX"); e && *e) o.parity_fix = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_MERGE_ITEMS")) o.merge_items = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_PRODUCT_PARTITION")) o.product_partition = std::clamp(std::atoi(e), 0, 2);
   if (const char* e = std::getenv("MILP_IMPLINT_ROWDIST")) o.implied_int_row_dist = std::atoi(e) != 0;
   if (const char* on = std::getenv("MILP_PRESOLVE_ON")) {
     if ((std::string(",") + on + ",").find(",subst_bounded,") != std::string::npos) o.substitution_bounded = true;
@@ -8014,7 +8083,39 @@ bool Presolver::merge(const MipProblem& p, MergePlace where, const PresolveOptio
   return true;
 }
 
+// PresolveOptions::product_partition (product_partition.hpp; T-1050). True: `out` is p with *rows rows after its own.
+bool Presolver::add_products(const MipProblem& p, const PresolveOptions& opt, const Logger& log, MipProblem* out,
+                             long long* rows) {
+  if (opt.stop && opt.stop->load(std::memory_order_relaxed)) return false;
+  ProductPartitionOptions po;
+  po.pairs = opt.product_partition >= 2;
+  po.broken = product_partition_broken();
+  ProductPartitionResult r = product_partition(p, po);
+  product_partition_count(r);
+  if (r.added) work::add(r.work);  // as merge(): a model left alone keeps its deterministic run
+  *rows = r.equations + r.lower + r.pairs;
+  log.log(r.added ? 1 : 3, "Presolve products: %lld rows added (%lld group equations, %lld group inequalities, %lld pair "
+          "rows; %lld entries) for %lld complete groups over %d exactly-one rows (MILP_PRODUCT_PARTITION; %.4fs)%s\n",
+          *rows, r.equations, r.lower, r.pairs, r.entries, r.groups, r.partitions, r.scan_time + r.action_time,
+          r.budget ? "; over the limit" : "");
+  if (r.added) *out = std::move(r.problem);
+  return r.added;
+}
+
 PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, const Logger& log) {
+  if (opt.product_partition > 0) {
+    Timer timer;
+    MipProblem with;
+    long long rows = 0;
+    const bool added = add_products(in, opt, log, &with, &rows);
+    PresolveOptions next = opt;
+    next.product_partition = 0;
+    const PresolveStatus st = run(added ? with : in, next, log);
+    stats_.product_rows = rows;
+    stats_.rows_before = in.num_rows(), stats_.nnz_before = in.A.nnz();
+    stats_.time = timer.elapsed();
+    return st;
+  }
   merged_in_ = merged_out_ = ItemMerge{};
   again_.clear();
   full_map_.clear();
@@ -8039,6 +8140,7 @@ PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, 
     next.merge_items = false;
     next.copy_diff_last = next.exact_side_keep = false;  // they read the input's own numbers; these are a presolve's
     next.parity_fix = false;                             // output, and so does this
+    next.vi_binary_early = false;                        // one scan a solve
     again_.emplace_back();
     st = again_[0].run(merged, next, log);
     const PresolveStats& s = again_[0].stats();
@@ -8272,6 +8374,10 @@ PresolveStatus Presolver::run_steps(const MipProblem& in, const PresolveOptions&
   if (stats_.vi.any_merge()) {
     log.log(1, "Presolve variable bounds: %lld rows for %lld more, %lld of binaries for %lld more (MILP_VI_AGG)\n",
             stats_.vi.merged, stats_.vi.rows, stats_.vi.merged_binary, stats_.vi.rows_binary);
+  }
+  if (stats_.vi.early_merged > 0) {
+    log.log(1, "Presolve binary bounds: %lld rows for %lld more, %lld entries fewer (MILP_VI_BINARY_EARLY)\n",
+            stats_.vi.early_merged, stats_.vi.early_rows, stats_.vi.early_entries);
   }
   if (stats_.vi.any_prop()) {
     log.log(1, "Presolve variable implications: %lld binaries fixed, %lld integer bounds, %lld of these by the objective; "

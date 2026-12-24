@@ -20,6 +20,16 @@
 // and what leaves S again do not matter. What does: x_a >= 0, every arc into S counted, the supplies in S taken off,
 // and D_a being the demand reached by any arc of the model inside S, not by those with flow at the point.
 //
+// Two readings more (MILP_DICUT=2, T-1040):
+//   - Copies. Equations on the same flows with the same signs, up to a factor, are one node: the first of them. A cut
+//     needs none of the others, so leaving them out is always valid; with them a flow is in more than two node rows, and
+//     no network is seen.
+//   - Lower bounds. A column x >= l > 0 that leaves node v and enters no other node (it ends outside) takes at least l
+//     from v. With x = l + x', x' >= 0, the row of v reads (flow in) - (flow out, x' in the place of x) >= d_v + l, and
+//     the proof above holds for it word by word: x' leaves v, so it is an arc into no set, and the inequality has no
+//     term of it. Only the network's d_v changes (rounded down), not the model. A column that comes from outside keeps
+//     its x >= 0: there the same step would lower d_v. Nor is a column between two nodes read so.
+//
 // Separation (one maximum flow per sink t): with K = {t} the best split takes min(x*_a, min(u_a, d_t) y*_a) for an arc,
 // so the most violated set is a minimum cut between the supplies (and the outside) and t. Both ends of the minimum cuts
 // are taken, that nearest to t and that farthest, each also with K = all sinks of S; and the sets that grow from {t} by
@@ -34,7 +44,8 @@
 
 namespace milp {
 
-// MILP_DICUT: 0 off, 1 (the default) before presolve (presolve/dicut_rows.hpp).
+// MILP_DICUT: 0 off, 1 (the default) before presolve (presolve/dicut_rows.hpp), 2 the same with copies and lower bounds
+// read as above (DicutDetectOptions::copies, lower_bounds).
 int dicut_mode();
 
 // One step of the proof left out on purpose (MILP_DEBUG_DICUT_BREAK; tests and tools/adversary: a check that finds
@@ -44,6 +55,7 @@ enum class DicutBreak {
   Coefficient = 1,  // min(u_a, D_a) less one
   Supply = 2,       // the supplies in S are not taken off
   Arc = 3,          // one arc into S is left out
+  Bound = 4,        // the lower bound of a column that comes from outside is a demand too (detection, with lower_bounds)
 };
 DicutBreak dicut_break();
 
@@ -68,6 +80,8 @@ struct DicutNetwork {
   std::vector<Component> components;
   std::vector<Index> sinks;         // nodes with d_v > 0, by component
   Index switched = 0;               // columns with a switch in some component
+  Index copies = 0;                 // equations left out as copies of another (also where no network was found)
+  Index bounds = 0;                 // columns whose lower bound is in some d_v
   long long work = 0;               // elementary steps of the detection
   Index num_nodes() const { return static_cast<Index>(demand.size()); }
   bool empty() const { return components.empty(); }
@@ -77,6 +91,9 @@ struct DicutDetectOptions {
   Index min_nodes = 4;     // per component
   Index min_switches = 5;  // in the model
   bool both_ways = true;
+  bool copies = false;        // repeated equations are one node
+  bool lower_bounds = false;  // a lower bound of a column that ends outside is a demand
+  DicutBreak broken = DicutBreak::None;  // only Bound is read here
 };
 
 DicutNetwork detect_dicut_network(const MipProblem& p, const DicutDetectOptions& opt = {});

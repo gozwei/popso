@@ -23,6 +23,7 @@
 #include "milp/core/log.hpp"
 #include "milp/core/types.hpp"
 #include "milp/presolve/merge_items.hpp"
+#include "milp/presolve/product_partition.hpp"
 #include "milp/search/mip_problem.hpp"
 
 namespace milp {
@@ -238,6 +239,11 @@ struct PresolveOptions {
   // presolve of a solve only (a restart's problem is that presolve's output), and the sub-MIPs' presolves never do it.
   // On by default since T-0993; MILP_MERGE_ITEMS=0 switches it off.
   bool merge_items = true;
+  // Before anything else, rows that hold at every integral point are added where the input has the products of a column
+  // with every member of an exactly-one row: sum_i y_i = x (or >= x); at 2 also y + y' <= z for two exclusive columns
+  // (product_partition.hpp; T-1050). Nothing is taken away. solver.cpp asks for it in the first presolve of a
+  // solve only, and the sub-MIPs' presolves never do it. Off; MILP_PRODUCT_PARTITION=1 or 2 switches it on.
+  int product_partition = 0;
   // Also substitute non-singleton continuous columns with a nonzero objective coefficient whose bounds the
   // equation does not imply (the bounds stay as the row's sides; MILP_PRESOLVE_ON=subst_bounded). Off: such a
   // column keeps its bounds and variable bounds for the cut separators (tr12-30: the stock columns of the
@@ -345,6 +351,11 @@ struct PresolveOptions {
   // arXiv:2607.04313). 1: for a column y that is no binary; 2: for a binary y too (x1 <= y, x1 + y <= 1). At the start
   // and before the clique extension and probing. Off: the rows stay as they are.
   int vi_agg = 0;
+  // The rows x1 <= y, x2 <= y (or x1 + y <= 1) of binaries of which at most one can be 1 become one row, once: after the
+  // cheap reductions, before the first clique extension and probing, and only where the rows that go are worth more than
+  // the scan that finds them (MILP_VI_BINARY_EARLY=1 switches it on; T-1046). Not in a sub-MIP or a restart, and not
+  // beside vi_agg = 2, which merges such rows in every pass. Off: only vi_agg merges.
+  bool vi_binary_early = false;
   // Row propagation that takes a binary together with the columns it bounds (presolve/vi_prop.hpp; MILP_VI_PROP switches
   // it on; T-0967). 1: the rows; 2: also the objective, between obj_lower and obj_upper; 3: also pairs of literals, whose
   // conflicts go to probing, the clique extension and vi_agg. Only integer columns get bounds. Off: a row's least
@@ -702,6 +713,10 @@ struct ViCounts {
   // vi_prop: binaries fixed and bounds of other integer columns that the row's own activity does not give, how many of
   // the two the objective row gave (level 2), and new pairs of literals in conflict (level 3).
   long long fixed = 0, bounds = 0, by_objective = 0, conflicts = 0;
+  // vi_binary_early (T-1046): runs, how many of them scanned for cliques and how many of the scans gave nothing; merged
+  // rows, how many rows and entries fewer that makes; merges not made (more entries) or dropped (the scan cost more).
+  long long early_runs = 0, early_scans = 0, early_empty = 0, early_merged = 0, early_rows = 0, early_entries = 0;
+  long long early_rejected = 0, early_work = 0;
   bool any_merge() const { return merged + merged_binary > 0; }
   bool any_prop() const { return fixed + bounds + conflicts > 0; }
 };
@@ -787,6 +802,7 @@ struct PresolveStats {
   long long implied_margin = 0;
   long long parity_fixed = 0;  // parity_fix: binaries fixed
   long long merged_items = 0, merged_cols = 0;  // merge_items: items in the merged classes; columns saved (both places)
+  long long product_rows = 0;                   // product_partition: rows added
   long long carry_skipped = 0;  // continuous implied bounds not applied: the row's carry reaches the old bound (carry_gain)
   long long probes = 0, probing_fixed = 0, probing_bounds = 0, probing_equivs = 0;
   // probe_carry_round: continuous bounds probing derived (or dropped, or found crossing) from a row whose rounding
@@ -1006,6 +1022,7 @@ class Presolver {
   // then those of the merged input's presolve), or on its reduced problem (again_: the presolve of that one, merged).
   PresolveStatus run_steps(const MipProblem& in, const PresolveOptions& opt, const Logger& log);
   bool merge(const MipProblem& p, MergePlace where, const PresolveOptions& opt, const Logger& log, MipProblem* merged);
+  bool add_products(const MipProblem& p, const PresolveOptions& opt, const Logger& log, MipProblem* out, long long* rows);
   ItemMerge merged_in_;
   std::vector<Presolver> again_;  // at most one
   ItemMerge merged_out_;          // reduced_ -> again_'s input

@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 400" width="720" height="400" role="img" aria-label="MIPLIB 2017 hard instances — 43 instances: instances solved versus time">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 762 400" width="762" height="400" role="img" aria-label="MIPLIB 2017 hard instances — 43 instances: instances solved versus time">
 <style>svg{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}.bg{fill:#fcfcfb}.t1{fill:#0b0b0b}.t2{fill:#52514e}.grid{stroke:#e4e3df}.axis{stroke:#a3a29c}.s-ours{stroke:#2a78d6}.f-ours{fill:#2a78d6}.s-highs{stroke:#eb6834}.f-highs{fill:#eb6834}.s-scip{stroke:#1baf7a}.f-scip{fill:#1baf7a}@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.t1{fill:#f0efec}.t2{fill:#c3c2b7}.grid{stroke:#333331}.axis{stroke:#6b6a64}.s-ours{stroke:#3987e5}.f-ours{fill:#3987e5}.s-highs{stroke:#d95926}.f-highs{fill:#d95926}.s-scip{stroke:#199e70}.f-scip{fill:#199e70}}</style>
-<rect class="bg" width="720" height="400" rx="8"/>
+<rect class="bg" width="762" height="400" rx="8"/>
 <text class="t1" x="56" y="24" font-size="15" font-weight="600">MIPLIB 2017 hard instances — 43 instances</text>
 <text class="t2" x="56" y="42" font-size="12">4 threads (SCIP: 1 thread), 600 s limit. Higher and further left is better.</text>
 <line class="grid" x1="56" x2="602" y1="354.0" y2="354.0" stroke-width="1"/>
@@ -28,13 +28,13 @@
 <line class="axis" x1="56" x2="602" y1="354" y2="354" stroke-width="1"/>
 <text class="t2" x="329.0" y="392" font-size="12" text-anchor="middle">time limit per instance (seconds, log scale)</text>
 <text class="t2" transform="translate(16 206.0) rotate(-90)" font-size="12" text-anchor="middle">instances solved</text>
-<path class="s-ours" d="M56.0 354.0 L163.2 354.0 L163.2 347.1 L412.1 347.1 L412.1 340.2 L468.3 340.2 L468.3 333.3 L477.6 333.3 L477.6 326.5 L493.5 326.5 L493.5 319.6 L502.3 319.6 L502.3 312.7 L510.3 312.7 L510.3 305.8 L515.5 305.8 L515.5 298.9 L532.3 298.9 L532.3 292.0 L537.5 292.0 L537.5 285.2 L539.3 285.2 L539.3 278.3 L548.8 278.3 L548.8 271.4 L552.3 271.4 L552.3 264.5 L573.0 264.5 L573.0 257.6 L586.0 257.6 L586.0 250.7 L599.4 250.7 L599.4 243.9 L602.0 243.9" fill="none" stroke-width="2" stroke-linejoin="round"><title>popso: 16/43 solved</title></path>
-<path class="s-highs" d="M56.0 354.0 L525.1 354.0 L525.1 347.1 L534.2 347.1 L534.2 340.2 L537.2 340.2 L537.2 333.3 L545.3 333.3 L545.3 326.5 L558.2 326.5 L558.2 319.6 L562.5 319.6 L562.5 312.7 L571.6 312.7 L571.6 305.8 L574.4 305.8 L574.4 298.9 L581.3 298.9 L581.3 292.0 L592.0 292.0 L592.0 285.2 L599.2 285.2 L599.2 278.3 L599.6 278.3 L599.6 271.4 L602.0 271.4" fill="none" stroke-width="2" stroke-linejoin="round"><title>HiGHS: 12/43 solved</title></path>
-<path class="s-scip" d="M56.0 354.0 L533.2 354.0 L533.2 347.1 L580.2 347.1 L580.2 340.2 L583.1 340.2 L583.1 333.3 L584.9 333.3 L584.9 326.5 L600.1 326.5 L600.1 319.6 L600.8 319.6 L600.8 312.7 L602.0 312.7" fill="none" stroke-width="2" stroke-linejoin="round"><title>SCIP: 6/43 solved</title></path>
-<circle class="f-ours" cx="614.0" cy="243.9" r="4"/>
-<text class="t1" x="623.0" y="247.9" font-size="12">popso <tspan class="t2">16/43</tspan></text>
+<path class="s-ours" d="M56.0 354.0 L157.5 354.0 L157.5 347.1 L157.8 347.1 L157.8 340.2 L181.9 340.2 L181.9 333.3 L226.4 333.3 L226.4 326.5 L266.6 326.5 L266.6 319.6 L274.8 319.6 L274.8 312.7 L365.1 312.7 L365.1 305.8 L441.5 305.8 L441.5 298.9 L460.2 298.9 L460.2 292.0 L471.4 292.0 L471.4 285.2 L479.0 285.2 L479.0 278.3 L485.8 278.3 L485.8 271.4 L486.1 271.4 L486.1 264.5 L494.5 264.5 L494.5 257.6 L525.8 257.6 L525.8 250.7 L542.8 250.7 L542.8 243.9 L553.0 243.9 L553.0 237.0 L555.5 237.0 L555.5 230.1 L567.6 230.1 L567.6 223.2 L579.8 223.2 L579.8 216.3 L581.8 216.3 L581.8 209.4 L582.1 209.4 L582.1 202.6 L602.0 202.6" fill="none" stroke-width="2" stroke-linejoin="round"><title>popso v0.19.0: 22/43 solved</title></path>
+<path class="s-highs" d="M56.0 354.0 L525.1 354.0 L525.1 347.1 L534.2 347.1 L534.2 340.2 L537.2 340.2 L537.2 333.3 L545.3 333.3 L545.3 326.5 L558.2 326.5 L558.2 319.6 L562.5 319.6 L562.5 312.7 L571.6 312.7 L571.6 305.8 L574.4 305.8 L574.4 298.9 L581.3 298.9 L581.3 292.0 L592.0 292.0 L592.0 285.2 L599.2 285.2 L599.2 278.3 L599.6 278.3 L599.6 271.4 L602.0 271.4" fill="none" stroke-width="2" stroke-linejoin="round"><title>HiGHS 1.15.1: 12/43 solved</title></path>
+<path class="s-scip" d="M56.0 354.0 L533.2 354.0 L533.2 347.1 L580.2 347.1 L580.2 340.2 L583.1 340.2 L583.1 333.3 L584.9 333.3 L584.9 326.5 L600.1 326.5 L600.1 319.6 L600.8 319.6 L600.8 312.7 L602.0 312.7" fill="none" stroke-width="2" stroke-linejoin="round"><title>SCIP 10.0: 6/43 solved</title></path>
+<circle class="f-ours" cx="614.0" cy="202.6" r="4"/>
+<text class="t1" x="623.0" y="206.6" font-size="12">popso v0.19.0 <tspan class="t2">22/43</tspan></text>
 <circle class="f-highs" cx="614.0" cy="271.4" r="4"/>
-<text class="t1" x="623.0" y="275.4" font-size="12">HiGHS <tspan class="t2">12/43</tspan></text>
+<text class="t1" x="623.0" y="275.4" font-size="12">HiGHS 1.15.1 <tspan class="t2">12/43</tspan></text>
 <circle class="f-scip" cx="614.0" cy="312.7" r="4"/>
-<text class="t1" x="623.0" y="316.7" font-size="12">SCIP <tspan class="t2">6/43</tspan></text>
+<text class="t1" x="623.0" y="316.7" font-size="12">SCIP 10.0 <tspan class="t2">6/43</tspan></text>
 </svg>

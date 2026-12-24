@@ -1063,8 +1063,9 @@ IpmResult Ipm::run() {
   double pinf0 = 0.0, dinf0 = 0.0, mu0 = 0.0;
   double prev_pinf = kInf;  // the previous iteration's relative primal infeasibility
   // Best iterate so far (largest of the relative measures): when the method breaks down near the
-  // end (round-off), a point within kNearOptimal is still good enough for the crossover.
-  constexpr double kNearOptimal = 1e-6;
+  // end (round-off), a point within kNearOptimal (1e-6 unless the caller says otherwise) is still good enough
+  // for the crossover.
+  const double kNearOptimal = opt_.near_optimal;
   // Iterations without progress that end the method once the best iterate is within kNearOptimal
   // (MILP_IPM_STALL, default 30, the patience everywhere else: 4 ends a stall at a relative gap of 2.6e-8 after
   // 31 instead of 75 iterations on one LP, but measured 1.025 [1.007, 1.044] over the screening set).

@@ -90,6 +90,7 @@
 #include "milp/solver/soft_grid.hpp"
 #include "milp/solver/square_terms.hpp"
 #include "milp/solver/start.hpp"
+#include "milp/solver/start_replan.hpp"
 
 namespace milp {
 
@@ -518,7 +519,10 @@ MipResult resolve_polish_refusal(const MipProblem& p, const SolverParams& params
 // MILP_NUMERIC_RESOLVE=2 (T-0736; the default, 0: never): only where the presolved search ended at its root because no ray of its unbounded LP
 // held on the presolved data (MILP_LP_RAY_VERIFY; SearchOptions::stop_refused_ray, set with this value). Presolve's
 // aggregations round the coefficients, and a ray that cancels exactly in the model's rows can miss the presolved ones.
-// The search ends there at once: without its root LP it can use up the time limit (unbdroot 6812003 #9556).
+// The search ends there at once: without its root LP it can use up the time limit (unbdroot 6812003 #9556). And, with
+// MILP_INC_ORIG=1 (T-1021), where the search refused points that the model does not hold: a leaf it could not close
+// without them makes it NUMERIC, and with that switch off such a point is found out by postsolve_result, which leads to
+// the same re-solve.
 int numeric_resolve_mode() {
   const char* v = std::getenv("MILP_NUMERIC_RESOLVE");
   return v && *v ? std::atoi(v) : 2;
@@ -568,12 +572,14 @@ MipResult resolve_unproven(const MipProblem& p, const SolverParams& params, cons
 MipResult resolve_numeric(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
                           SearchOptions o, MipResult first) {
   const int mode = numeric_resolve_mode();
-  if (mode <= 0 || (mode == 2 && !first.refused_root_ray)) {
+  if (mode <= 0 || (mode == 2 && !first.refused_root_ray && !first.incumbent_refused)) {
     log.log(2, "The presolved search ended NUMERIC (no re-solve; MILP_NUMERIC_RESOLVE=1 makes one)\n");
     return first;
   }
-  return resolve_unproven(p, params, log, timer, std::move(o), std::move(first),
-                          "The presolved search ended NUMERIC (MILP_NUMERIC_RESOLVE)");
+  const char* why = mode == 2 && !first.refused_root_ray
+                        ? "The presolved search refused points that the model does not hold and ended NUMERIC (MILP_INC_ORIG)"
+                        : "The presolved search ended NUMERIC (MILP_NUMERIC_RESOLVE)";
+  return resolve_unproven(p, params, log, timer, std::move(o), std::move(first), why);
 }
 
 // MILP_UNBD_ORIG (T-0840; on by default since T-0850; 0: off; read per solve): an answer UNBOUNDED (or INF_OR_UNBD) of the presolved
@@ -882,6 +888,10 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   popt.parity_fix = popt.parity_fix && own_rows;
   // The nested calls (a restart, the symmetry rows) presolve a problem whose items this one has merged.
   popt.merge_items = popt.merge_items && opts.restarts_done + opts.tree_restarts_done == 0 && !opts.sst_done;
+  // ... and whose binary bounds it has scanned (T-1046).
+  popt.vi_binary_early = popt.vi_binary_early && opts.restarts_done + opts.tree_restarts_done == 0 && !opts.sst_done;
+  // They, and the integer fold's, have this one's product rows too.
+  if (opts.restarts_done + opts.tree_restarts_done > 0 || opts.sst_done || opts.int_fold_done) popt.product_partition = 0;
   popt.obj_upper = opts.presolve_cutoff;
   popt.obj_lower = std::min(opts.presolve_bound, opts.presolve_cutoff);
   const PresolveStatus ps = pre.run(p, popt, log);
@@ -939,19 +949,33 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   // polish_point's LP had no columns and its point was copied from address 0 (SIGSEGV; neos-848589, 4 threads, on
   // the server: a root heuristic's point refused once its repair deadline had passed), or, with no continuous
   // column, max_violation read past the matrix's arrays.
-  if (q_check && loan.out) {
+  // MILP_INC_ORIG (T-1021, off): SearchOptions::incumbent_check in q's columns, and the best point of p it saw. It reads
+  // p's matrix at the first incumbent: a loan ends there.
+  std::function<bool(const std::vector<double>&, double)> q_inc;
+  KeptPoint held;
+  if (inc_orig()) q_inc = incumbent_check(p, pre, params, timer, opts.incumbent_check, &held);
+  if ((q_check || q_inc) && loan.out) {
     auto mu = std::make_shared<std::mutex>();
-    q_check = [check = std::move(q_check), &loan, &log, &timer, mu](const std::vector<double>& x) {
-      {
-        std::lock_guard<std::mutex> lk(*mu);
-        if (loan.out) {
-          loan.give_back();
-          log.log(1, "Model matrix taken back from its loan for the check of a refused point (MILP_INT_SLACK_ORIG): "
-                  "%lld nonzeros, %.2fs\n", static_cast<long long>(loan.source->nnz()), timer.elapsed());
-        }
+    auto take_back = [&loan, &log, &timer, mu](const char* what) {
+      std::lock_guard<std::mutex> lk(*mu);
+      if (loan.out) {
+        loan.give_back();
+        log.log(1, "Model matrix taken back from its loan for the check of %s: %lld nonzeros, %.2fs\n", what,
+                static_cast<long long>(loan.source->nnz()), timer.elapsed());
       }
-      return check(x);
     };
+    if (q_check) {
+      q_check = [check = std::move(q_check), take_back](const std::vector<double>& x) {
+        take_back("a refused point (MILP_INT_SLACK_ORIG)");
+        return check(x);
+      };
+    }
+    if (q_inc) {
+      q_inc = [check = std::move(q_inc), take_back](const std::vector<double>& x, double objective) {
+        take_back("an incumbent (MILP_INC_ORIG)");
+        return check(x, objective);
+      };
+    }
   }
   // MILP_SOFT_GRID (T-0734): opts.soft_grid in q's columns. q has p's optimal value (a presolve keeps one of p's optima,
   // a restart's also every point below the cutoff it was made with), so the certificate stays as it is.
@@ -988,6 +1012,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     }
     q_hook = o.on_incumbent;
     o.refused_check = q_check;
+    o.incumbent_check = q_inc;
     o.soft_grid = q_grid;
     if (!o.start.empty() && static_cast<Index>(o.start.size()) != p.num_cols()) {
       // A start in other columns (a caller's bug; crush would read it as this problem's point) is dropped.
@@ -1095,6 +1120,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     o2.as_given = false;
     o2.on_incumbent = q_hook;  // q2 has q's columns
     o2.refused_check = q_check;
+    o2.incumbent_check = q_inc;
     o2.soft_grid = q_grid;
     o2.sst_done = true;  // symmetry-breaking rows only before the first search
     o2.int_fold_done = true;  // the same
@@ -1207,6 +1233,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
       mr2.refused_x = std::move(mr.refused_x);  // q2 has q's columns
       mr2.refused_objective = mr.refused_objective;
     }
+    mr2.incumbent_refused = mr2.incumbent_refused || mr.incumbent_refused;  // MILP_INC_ORIG
     mr = std::move(mr2);
   }
   loan.give_back();
@@ -1235,10 +1262,36 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     out->bound = -kInf;
     return false;
   }
+  // MILP_INC_ORIG: the best point of p that the search's check saw, as a re-solve's start (empty: none, or switch off).
+  auto held_start = [&]() -> std::vector<double> {
+    return held.x.empty() ? held.x : start_of(p, timer, params.time_limit, held.x);
+  };
   if (refused_point_holds(p, pre, params, timer, log, mr, &mr.fallback, &kept)) {
     // MILP_INT_SLACK=1: the reduced problem lost a point of p; its bound and verdict do not hold for p. Its incumbent
     // is still a point of p, if it holds p's rows once postsolved.
-    discard(mr.has_solution ? postsolved_start(p, pre, timer, params.time_limit, mr.x) : std::vector<double>{});
+    std::vector<double> start =
+        mr.has_solution ? postsolved_start(p, pre, timer, params.time_limit, mr.x) : std::vector<double>{};
+    if (start.empty() || held.objective < p.objective(start)) {
+      if (std::vector<double> x = held_start(); !x.empty()) start = std::move(x);
+    }
+    discard(std::move(start));
+    out->bound = -kInf;
+    return false;
+  }
+  if (mr.status == Status::Infeasible && !mr.has_solution && !held.x.empty()) {
+    // MILP_INC_ORIG: the search's check found a point of p.
+    log.log(1, "WARNING: the presolved search ends infeasible, but its check of an incumbent found a point of the "
+            "original problem (MILP_INC_ORIG); re-solving without presolve\n");
+    discard(held_start());
+    out->bound = -kInf;
+    return false;
+  }
+  if (mr.status == Status::InfeasibleOrUnbounded && !mr.has_solution && mr.incumbent_refused) {
+    // MILP_INC_ORIG: the presolved problem is unbounded, but the point it has to show for it is none of p. With the switch
+    // off postsolve_result finds that out; the same re-solve.
+    log.log(1, "WARNING: the presolved problem is unbounded, but the point found for it violates the original problem "
+            "(MILP_INC_ORIG); re-solving without presolve\n");
+    discard(held_start());
     out->bound = -kInf;
     return false;
   }
@@ -1254,11 +1307,22 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   // Handed on in p's columns (a restart or the symmetry-breaking rows solve p as a presolved problem of its own).
   if (!mr.refused_x.empty()) mr.refused_x = pre.postsolve(mr.refused_x);
   if (!mr.polish_x.empty()) mr.polish_x = pre.postsolve(mr.polish_x);  // the same (T-0358, solve_plain)
-  if (!postsolve_result(p, pre, params, timer, log, &mr, &kept)) {
+  if (!postsolve_result(p, pre, params, timer, log, &mr, &kept, &held)) {
+    if (mr.resolve_start.empty()) mr.resolve_start = held_start();
     discard(std::move(mr.resolve_start));  // a polished point of p, if any
     out->bound = proven_bound(mr);  // still a valid bound for the caller's re-solve
     return false;
   }
+  if (held_beats_optimal(p, params, held, mr)) {
+    // MILP_INC_ORIG: the search's check found a point of p better than OPTIMAL allows.
+    log.log(1, "WARNING: the presolved search ends optimal at %.10g, but its check of an incumbent found a point of the "
+            "original problem at %.10g (MILP_INC_ORIG); re-solving without presolve\n", p.display_sense * mr.objective,
+            p.display_sense * held.objective);
+    discard(held_start());
+    out->bound = -kInf;
+    return false;
+  }
+  answer_held(p, log, held, &mr);  // MILP_INC_ORIG
   // MILP_INT_SLACK_ORIG=1, the problem before the first presolve: a point refused_check took has its integers
   // integral only within the tolerance; they are rounded here (the check found the rounded point holds).
   if (q_check && !opts.refused_check) round_postsolved(p, params, timer, log, &mr);
@@ -1318,6 +1382,12 @@ bool solve_int_folded(const MipProblem& q, const SolverParams& params, const Log
     f.refused_check = [&split, left, outer = o.refused_check](const std::vector<double>& y) {
       std::vector<double> x;
       return split(y, left(), x) ? outer(x) : kInf;
+    };
+  }
+  if (o.incumbent_check) {
+    f.incumbent_check = [&split, left, outer = o.incumbent_check](const std::vector<double>& y, double objective) {
+      std::vector<double> x;
+      return split(y, left(), x) && outer(x, objective);
     };
   }
   MipResult mr;
@@ -1690,7 +1760,8 @@ std::optional<MipProblem> with_dicuts(const MipProblem& p, const SolverParams& p
   if (p.nonlinear() || p.quadratic() || !p.implications.empty()) return skip("not a linear model");
   const work::StopScope scope(work_stop);
   DicutLoopOptions opt;
-  opt.separate.broken = dicut_break();
+  opt.detect.copies = opt.detect.lower_bounds = dicut_mode() >= 2;
+  opt.detect.broken = opt.separate.broken = dicut_break();
   opt.time_limit = std::max(0.0, params.time_limit - timer.elapsed());
   opt.stop = [] { return interrupted_or_expired(); };
   opt.keep_all = std::getenv("MILP_DEBUG_SOL_ORIG") != nullptr;
@@ -1706,6 +1777,10 @@ std::optional<MipProblem> with_dicuts(const MipProblem& p, const SolverParams& p
     work::add(q->A.nnz());
   }
   count_dicut(r);
+  if (dicut_mode() >= 2) {
+    log.log(recogniser_level("MILP_DICUT", false), "Dicut network (MILP_DICUT=%d): %d equations left out as copies of "
+               "another, %d columns with a lower bound read as a demand\n", dicut_mode(), r.copies, r.bounds);
+  }
   if (!r.found()) {
     log.log(recogniser_level("MILP_DICUT", false), "Dicut rows (MILP_DICUT=%d): no network (scan work %lld, %.3f ms)\n",
             dicut_mode(), r.detect_work, 1e3 * r.detect_seconds);
@@ -2388,7 +2463,11 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
       shift.to_shifted(given);
       units.to_scaled(given, p);
     }
-    StartOutcome so = prepare_start(p, given, params, timer, t_answer_exact);
+    // MILP_START_REPLAN: the caller's own linear model, in its own numbers, and once (no re-solve tries it again).
+    const bool replan = own_solve && implications.empty() && !shift.active() && !fold.active() && !units.active() &&
+                        start_replan_enabled();
+    StartOutcome so = prepare_start(p, given, params, timer, t_answer_exact, replan, opts.work_stop);
+    if (!so.replan.empty()) log.log(1, "%s\n", so.replan.c_str());
     log.log(1, "%s\n", so.message.c_str());
     start_x = std::move(so.x);
     opts.start = start_x;
@@ -6741,19 +6820,43 @@ static void merge_items_report(const MergeItemsCounts& c0, const SolverParams& p
           at[0].classes, at[0].items, at[0].before, at[0].after, at[1].classes, at[1].items, at[1].before, at[1].after);
 }
 
+// The same for MILP_PRODUCT_PARTITION (product_partition.hpp; T-1050): one pass, on the model as read.
+static void product_partition_report(const ProductPartitionCounts& c0, const SolverParams& params) {
+  const int value = PresolveOptions::from_env().product_partition;
+  if (value == 0) return;
+  const ProductPartitionCounts c = product_partition_counts();
+  const Logger log(params.verbosity);
+  const long long attempts = c.attempts - c0.attempts;
+  const int level = recogniser_level("MILP_PRODUCT_PARTITION", c.recognized > c0.recognized);
+  log.log(level, "Detector MILP_PRODUCT_PARTITION=%d (whole solve): attempts %lld, early_rejects %lld, recognized %lld, "
+             "constructed %lld, budget_exhausted %lld, accepted %lld, fallbacks %lld, scan_s %.7f, action_s %.7f, work %lld, "
+             "peak_scratch_bytes %lld\n",
+          value, attempts, c.early_rejects - c0.early_rejects, c.recognized - c0.recognized, c.constructed - c0.constructed,
+          c.budget_exhausted - c0.budget_exhausted, c.accepted - c0.accepted, c.fallbacks - c0.fallbacks,
+          c.scan_time - c0.scan_time, c.action_time - c0.action_time, c.work - c0.work, attempts > 0 ? c.scratch : 0);
+  log.log(level, "Product groups (MILP_PRODUCT_PARTITION): %lld complete, %lld of them exact, %lld refused with members "
+             "missing, %lld link rows refused by their scale; rows added: %lld equations, %lld inequalities, %lld pairs (%lld "
+             "entries), %lld there already\n",
+          c.groups - c0.groups, c.exact - c0.exact, c.partial - c0.partial, c.scaled - c0.scaled, c.equations - c0.equations,
+          c.lower - c0.lower, c.pairs - c0.pairs, c.entries - c0.entries, c.present - c0.present);
+}
+
 SolveResult solve(const Model& model, const SolverParams& params_in, const std::vector<double>& start) {
   const SolveDepth depth;
   const ParityFixCounts parity0 = parity_fix_counts();
   const MergeItemsCounts items0 = merge_items_counts();
+  const ProductPartitionCounts products0 = product_partition_counts();
   // Several objectives: a sequence of ordinary solves (each comes back here with one objective).
   if (!model.objectives.empty()) {
     SolveResult r = solve_multi_objective(model, params_in, start);
     if (depth.top()) answer_exact_report(model, params_in, r);  // MILP_ANSWER_EXACT (T-0665): the point of the last stage
     parity_fix_report(parity0, params_in);
     merge_items_report(items0, params_in);
+    product_partition_report(products0, params_in);
     return r;
   }
   const TmirKeepfreeCounts keepfree0 = tmir_keepfree_counts();  // MILP_TMIR_KEEPFREE's reach in this solve (T-0551)
+  const TmirYieldTally tmyield0 = tmir_yield_counts();          // MILP_TMIR_YIELD's (T-1043)
   const ImpliedIntCounts implint0 = implied_int_counts();       // what MILP_NO_IMPLINT would take away (T-0968)
   const TmirDropvalCounts dropval0 = tmir_dropval_counts();     // MILP_TMIR_DROPVAL=2's (T-0763)
   const CutFracCounts frac0 = cut_frac_counts();                // MILP_CUT_FRAC_SAFE's (T-0758)
@@ -7407,6 +7510,12 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                       "sub-MIPs included): %lld rows for %lld more, %lld of binaries for %lld more\n",
                                    n, vi.rows - vi0.rows, nb, vi.rows_binary - vi0.rows_binary);
     }
+    if (const long long n = vi.early_merged - vi0.early_merged; n > 0) {
+      Logger(params.verbosity).log(1, "Binary bounds merged over cliques before probing (MILP_VI_BINARY_EARLY; the first "
+                                      "presolve alone): %lld rows for %lld more, %lld entries fewer, scan work %lld\n", n,
+                                   vi.early_rows - vi0.early_rows, vi.early_entries - vi0.early_entries,
+                                   vi.early_work - vi0.early_work);
+    }
     if (const long long f = vi.fixed - vi0.fixed, b = vi.bounds - vi0.bounds, c = vi.conflicts - vi0.conflicts;
         f + b + c > 0) {
       Logger(params.verbosity).log(1, "Rows propagated with variable implications (MILP_VI_PROP; every presolve of the "
@@ -7426,6 +7535,7 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   }
   parity_fix_report(parity0, params);
   merge_items_report(items0, params);
+  product_partition_report(products0, params);
   // The same for implied_margin (T-0729): none, and the switch changed nothing in this solve.
   if (const long long n = Presolver::implied_margin_total() - implied_margin0; n > 0) {
     Logger(params.verbosity).log(1, "Implied bounds not taken at the integer next to them (MILP_IMPLIED_MARGIN; every "
@@ -7830,6 +7940,11 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
     Logger(params.verbosity).log(2, "Tableau rows with a tiny entry of a free column (MILP_TMIR_KEEPFREE=%d decides;"
                                     " every search of the solve, sub-MIPs included): %lld, %lld of them with a cut\n",
                                  tmir_keepfree_enabled() ? 1 : 0, kf.rows - keepfree0.rows, kf.cuts - keepfree0.cuts);
+  }
+  // Likewise what became of the node tableau calls (counted with MILP_TMIR_YIELD > 0 only).
+  if (TmirYieldTally ty = tmir_yield_counts(); ty.c[0].calls + ty.c[1].calls > tmyield0.c[0].calls + tmyield0.c[1].calls) {
+    ty.add(tmyield0, -1);
+    Logger(params.verbosity).log(2, "%s", tmir_yield_text(ty, "every search of the solve, sub-MIPs included").c_str());
   }
   // Likewise the implied integers found and the cuts built with them: without any found, the solve is the one with
   // MILP_NO_IMPLINT=1.

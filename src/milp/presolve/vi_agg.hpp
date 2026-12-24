@@ -34,12 +34,18 @@ struct ViAggOptions {
   // Pairs of literals (2 j + v: column j at the value v) that cannot both be true.
   const std::vector<std::pair<Index, Index>>* conflicts = nullptr;
   const std::vector<double>* carry = nullptr;  // per row: the allowance that presolve's steps carried into its sides
-  // A clique of the table takes further implications that conflict with all its members. On the 240 set it merged nothing
-  // that the table's cliques do not (1.7 s against 0.007 s on neos-4763324-toguru).
+  // A clique of the table takes further implications that conflict with all its members. For a y that is no binary it
+  // merged nothing on the 240 set that the table's cliques do not (1.7 s against 0.007 s on neos-4763324-toguru).
   bool grow = false;
   // The rows of two binaries instead of those with one: y is a binary (x_i <= y, x_i + y <= 1), each row read for both of
   // its columns and used once.
   bool binary_targets = false;
+  // T-1046: the work that one row less is worth (0: every merge is taken, whatever it cost to find). Before any clique is
+  // looked for, the rows of two entries say how many rows could go at best; the scan ends at that many times row_worth,
+  // and does not start where a pass over the entries is above it. A merge that would add entries is not made, and the
+  // merges found are dropped where the rows they save are worth less than the scan was. So a scan that reaches this
+  // ceiling merges nothing (no merges save more than the best case): only one that work_limit ends sooner can keep some.
+  long long row_worth = 0;
 };
 
 // The row  scale y + sum terms >= side  (lower) or  <= side  in place of a side of each of `rows`.
@@ -67,7 +73,13 @@ struct ViAggResult {
   Index largest = 0;                    // implications in the largest merge
   long long cliques = 0;
   long long work = 0;
-  bool stopped = false;                 // the work limit ended it: the merges so far
+  bool stopped = false;                 // the work limit ended it: the merges so far, or none of them (row_worth)
+  long long entries = 0;                // entries fewer by the merges
+  // With row_worth alone:
+  Index best_rows = 0;                  // rows fewer at best, by the rows of two entries
+  bool too_dear = false;                // no scan: that is worth less than a pass over the entries
+  Index adding = 0;                     // merges not made: more entries than before
+  Index unpaid = 0;                     // merges dropped: the scan was worth more than their rows
 };
 
 ViAggResult find_vi_merges(const MipProblem& p, const ViAggOptions& opt = {});

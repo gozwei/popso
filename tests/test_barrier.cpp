@@ -259,6 +259,41 @@ TEST(ipm_random_lps_match_simplex) {
   CHECK(optimal > 60);
 }
 
+// IpmOptions::near_optimal (T-1029): a method that ends early within it returns its best iterate, marked approximate,
+// where the default (1e-6) gives the iterate up; the crossover and the simplex behind it still end at the optimum.
+TEST(ipm_near_optimal_point_ends_at_the_optimum) {
+  std::mt19937 rng(1029);
+  int taken = 0;
+  for (int t = 0; t < 80; ++t) {
+    const Index m = 5 + static_cast<Index>(rng() % 40), n = 5 + static_cast<Index>(rng() % 60);
+    Lp lp = random_lp(rng, m, n, 0.2);
+    double ref;
+    if (simplex_solve(lp, &ref) != LpStatus::Optimal) continue;
+    for (int cap = 2; cap < 30; ++cap) {
+      IpmOptions strict;
+      strict.max_iterations = cap;
+      IpmOptions wide = strict;
+      wide.near_optimal = 1e-3;
+      const IpmResult rs = ipm_solve(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru, strict);
+      if (rs.status == IpmStatus::Optimal) break;
+      const IpmResult rw = ipm_solve(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru, wide);
+      CHECK(!rs.approximate);
+      if (rw.status != IpmStatus::Optimal) continue;
+      ++taken;
+      CHECK(rw.approximate);
+      DualSimplex s;
+      s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+      BarrierOptions o;
+      o.ipm = wide;
+      BarrierStats bs;
+      REQUIRE(barrier_solve(s, lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru, o, &bs) == LpStatus::Optimal);
+      CHECK(bs.used);
+      CHECK(close(s.objective(), ref));
+    }
+  }
+  CHECK(taken >= 20);
+}
+
 // The crossover basis alone (before cleanup) must be a valid basis: m basic variables, and the simplex
 // from it must agree with a cold solve.
 static void check_crossover_bases(unsigned seed, int cases) {

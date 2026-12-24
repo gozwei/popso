@@ -56,6 +56,10 @@ struct KeptPoint {
   std::mutex mu;
   std::vector<double> x;  // in p's columns; empty: none
   double objective = kInf;
+  // incumbent_check: the least objective of a point of p found for a point that the check refused, so that the search
+  // does not have it (kInf: none). An answer worse than an accepted point is the final polish's, which gives up
+  // objective for exact rows; an answer worse than this one is not the best that p has.
+  double refused_objective = kInf;
 };
 
 // Postsolves mr (the search's answer on pre.reduced(): x in its columns, objective and bound with its
@@ -70,8 +74,11 @@ struct KeptPoint {
 // without presolve. When polish_point gave a point of p that is only worse than the search's objective (an
 // optimal answer), that point is left in mr->resolve_start for the re-solve to start from; with MILP_HOLDS_EXACT=2 a
 // point that only its exact miss refuses in mr->fallback, or the one in *kept where that is better.
+// MILP_INC_ORIG: a point that violates p and that no LP over the reduced problem's columns repairs gives way to *held
+// (incumbent_check's best point of p), at the search's objective or, where the search is not OPTIMAL, at any.
 bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
-                      const Logger& log, MipResult* mr, const KeptPoint* kept = nullptr);
+                      const Logger& log, MipResult* mr, const KeptPoint* kept = nullptr,
+                      const KeptPoint* held = nullptr);
 
 // MILP_INT_SLACK=1 (T-0141): true if the search on pre.reduced() refused points (mr.refused_x, the best: it held
 // the reduced rows only through its integers' offsets) and either found no solution (infeasible, numerical trouble
@@ -104,6 +111,48 @@ std::function<double(const std::vector<double>&)> refused_check(const MipProblem
                                                                 const Timer& timer, double time_limit,
                                                                 std::function<double(const std::vector<double>&)> outer,
                                                                 KeptPoint* kept = nullptr);
+
+// MILP_INC_ORIG (T-1021; 0, the default: off; =1 on; read per call, so tests can set it): the search of a presolved
+// problem takes a new incumbent only if the problem before presolve holds it. A row of the reduced problem met within
+// 1e-6 can stand for a row of p missed by far more (sparsify's r + lambda e, |lambda| up to 1000, and its division by
+// 2^k >= 1 + |lambda|), and a point that uses the tolerance of hundreds of rows at once buys objective with it.
+// milo-v12-6-r2-40-1 (120 s, 4 threads): an LNS point at 326376.95 with 859 rows 9e-7 off each (the repair with the rows
+// relaxed, MILP_INT_SLACK) replaced the true 326481.14 and pruned the tree; postsolved it missed R1852 by 1.15e-4 (128
+// times 9e-7), no LP over the continuous columns repaired it, postsolve_result refused it, and the re-solve without
+// presolve had no time left: TIME_LIMIT without a solution. With the switch such a point is refused when it is offered
+// (SearchOptions::incumbent_check), a node whose LP point it is is branched instead of closed (a leaf with every integer
+// fixed is given up at its bound), and the best point of p that the checks saw is kept: it is the answer where a stopped
+// search has none, or a worse one, or one that postsolve_result cannot bring back. A search that gave up such a leaf can
+// end NUMERIC; with limits left the model is then solved again without presolve, from its point (resolve_numeric), as
+// after a postsolved point that misses the model. The same re-solve follows
+// - a search that its refusals end, since the reduced problem can have its optimum only as points that p does not hold
+//   (Search::refusals_close): the bound meets the best refused point after 100 refusals, or, with no solution at hand,
+//   after a quarter more effort (LP iterations and nodes); or no solution comes in ten times the effort;
+// - an INF_OR_UNBD without a solution whose search refused points, and an OPTIMAL that a point of p found for a refused
+//   one beats by more than it claims (solve_presolved, held_beats_optimal).
+bool inc_orig();
+
+// MILP_INC_ORIG=1: SearchOptions::incumbent_check for the search of pre.reduced(), p the problem pre presolved. outer
+// empty: true if the point postsolved holds p by postsolve_result's own test (at whatever objective it has there: the
+// answer it would be), or if a repair of postsolve_result's does at no more than the point's objective (1e-6 relative):
+// the exact coefficients of the substituted columns, the continuous columns re-solved in pre.reduced(), and, where that
+// gives no point of p, re-solved in p. The LPs depend on the integers only and are kept per assignment, with their work,
+// which counts at every call (the same count whichever thread asks first); a point that holds p as it is costs a
+// postsolve and a pass over p's matrix. LPs that the time limit or an interrupt may have cut short give no verdict: false,
+// and not kept. The caller lifts the search's own stops. outer set (a restart): as refused_check. The best point of p
+// seen (outer empty) is left in *held. p, pre, params, timer and held must outlive the search.
+std::function<bool(const std::vector<double>&, double)> incumbent_check(
+    const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
+    std::function<bool(const std::vector<double>&, double)> outer, KeptPoint* held);
+
+// MILP_INC_ORIG=1, after postsolve_result took mr: a search stopped short of OPTIMAL and INFEASIBLE with no solution, or
+// one worse than a point of p it was refused (KeptPoint::refused_objective), answers *held (in p's columns; mr->bound
+// follows).
+void answer_held(const MipProblem& p, const Logger& log, const KeptPoint& held, MipResult* mr);
+
+// MILP_INC_ORIG=1, there too: whether such a point of p is better than mr, an OPTIMAL in p's columns, by more than
+// OPTIMAL claims (the margins of refused_point_holds): the answer is not the optimum, and p is to be solved again.
+bool held_beats_optimal(const MipProblem& p, const SolverParams& params, const KeptPoint& held, const MipResult& mr);
 
 // MILP_INT_SLACK_ORIG=1 (T-0161), after postsolve_result on the problem before the first presolve: a point taken by
 // refused_check holds p only through its integers' offsets, unrounded, though its rounded integers hold p (the

@@ -600,7 +600,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   CutPoolOptions popt;
   // Cuts per round: a tenth of the columns, between 50 and MILP_CUT_CAP (default 500). buildingenergy (141835
   // columns) finds 25000 violated single-row c-MIR cuts per round: with 500 its bound stands still for four
-  // rounds and the loop gives up at 33246.2; with 5000 two rounds reach 33273.1 (the private reference 33283.8).
+  // rounds and the loop gives up at 33246.2; with 5000 two rounds reach 33273.1 (optimum 33283.85).
   static const int cut_cap = [] { const char* v = std::getenv("MILP_CUT_CAP"); return v ? std::max(50, std::atoi(v)) : 500; }();
   popt.max_cuts = opt.max_cuts_per_round > 0 ? opt.max_cuts_per_round : std::clamp<int>(n / 10, 50, cut_cap);
   // Density limit: a quarter of the columns, but at least twice the longest problem row.
@@ -828,8 +828,8 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   log.log(2, "  initial LP %s dual degenerate\n", initial_degenerate ? "is" : "is not");
   // Degenerate moves (CutLoopOptions::degen_moves), repeated up to three times while the count of fractional
   // integer columns falls by a tenth. CMS750_4: the bound is 250 through every round and the first vertex has
-  // 1391 fractional binaries; with the moves 1100, then 591, 402, ..., 56 after 14 rounds (the reference's log
-  // shows 36 and then 6-16); kept (flat_cuts), the 151 binding cuts and that vertex give a tree of 169 nodes
+  // 1391 fractional binaries; with the moves 1100, then 591, 402, ..., 56 after 14 rounds; kept
+  // (flat_cuts), the 151 binding cuts and that vertex give a tree of 169 nodes
   // instead of 76,000.
   // Budget over the loop: 4 x the initial solve's iterations (at least 1000) pivots and the initial solve's work
   // (the LP's work counter; at least 1e9, about a second); 10 pivots per fractional column (at least 200) per

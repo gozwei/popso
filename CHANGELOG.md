@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Known issue of v0.19.0, first seen in v0.17.2: a search that had a solution can end at the time limit without one.**
+  Of the 240 models of the MIPLIB 2017 benchmark set v0.19.0 does it on milo-v12-6-r2-40-1 (3 of 6 runs, 120 s, 4
+  threads). The simplified model that presolve makes held, within its tolerance, a point that the model itself does not.
+  That point replaced the true solution, the final check refused it, and no time was left to solve again.
+  `MILP_INC_ORIG=1` (new, off by default) checks each new solution against the model itself during the search: the false
+  point is refused when it is found, and the best solution that passed is the answer. What it costs in time on other
+  models is not measured.
+- **`MILP_START_REPLAN=1` (new, off by default) repairs a complete integer start that a small change of the data made
+  infeasible.** Such a plan (a site lost some capacity, a machine is not available, a demand grew) was dropped when its
+  decisions, all kept, no longer fitted. With the switch popso frees the decisions behind the violated constraints,
+  keeps the others and looks once for a feasible plan, within the limits that a start has anyway. On 7 changed plans
+  made for the test 6 were dropped without it; it saved 5 of them, and no run ended with a worse objective at the same
+  work limit. The first solution can come later: in two of the five it did, after 48% and 76% more work, at about half
+  the cost of the first solution found without the repair.
+
 ## v0.19.0 — 2026-12-23
 
 This release is about speed. Twenty-eight internal switches have a new default. Ten make popso faster, most of them on

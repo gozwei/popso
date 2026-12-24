@@ -596,7 +596,7 @@ bool ConflictPool::propagate_impl(const std::vector<char>& is_int, const std::ve
                                   const std::vector<double>& gub, std::vector<double>& lb, std::vector<double>& ub,
                                   const std::vector<Index>& seeds, std::vector<Index>& tightened, long long now,
                                   BoundTrail* trail) {
-  last_work_ = last_clause_work_ = last_clause_hits_ = last_hits_ = 0;
+  last_work_ = last_clause_work_ = last_clause_hits_ = last_hits_ = last_closed_hits_ = 0;
   if (alive_ == 0 || (work_limit < 0 && clause_work_limit < 0)) return true;
   // Linear conflicts and clauses have separate work limits (clauses are cheap
   // to propagate with watched literals); work_limit < 0 disables the linear ones.
@@ -697,6 +697,7 @@ bool ConflictPool::propagate_impl(const std::vector<char>& is_int, const std::ve
     Entry& e = entries_[id];
     if (trail) trail->hold(e.c);
     ++last_hits_;
+    last_closed_hits_ += e.c->sb_closed;
     if (!ok) {
       e.last_used = now;
       culprit_ = e.c.get();

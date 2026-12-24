@@ -6,8 +6,9 @@ solution must be feasible, and its objective must match the known optimum.
 
 _Last updated 2026-12-23 for popso v0.19.0: the 240-instance MIPLIB table and plot are v0.19.0's, with HiGHS and SCIP
 measured in the same job at the same relative gap (1e-6). The 63-instance table and plot are v0.19.0's too, beside
-earlier runs of HiGHS and SCIP, and "popso over time" ends at v0.19.0. The hard-instance run is v0.7.0's; the quadratic
-sections name their versions._
+earlier runs of HiGHS and SCIP, and "popso over time" ends at v0.19.0. So are the hard-instance table and plot, beside
+earlier runs of HiGHS and SCIP. The section on quadratic constraints and cones is v0.19.0's, beside earlier runs of HiGHS
+and SCIP; its nonconvex subsection is v0.10.2's._
 
 ## Setup
 
@@ -134,79 +135,97 @@ mean 3.3 s (HiGHS 47 and 18.7 s, SCIP 44 and 23.4 s).
 
 ## Hard MIPLIB instances (10-minute limit)
 
-The 63 instances above were selected from a wider 106-instance set (MIPLIB 2017 benchmark set,
-"easy", at most about 200k nonzeros). The remaining 43 are the ones that none of popso, HiGHS or
-SCIP solved within 120 s. They are listed in
+This run: popso v0.19.0, HiGHS 1.15.1, SCIP 10.0. The 63 instances above were selected from a wider 106-instance set
+(MIPLIB 2017 benchmark set, "easy", at most about 200k nonzeros). The remaining 43 are the ones that none of popso
+(the version of that time), HiGHS or SCIP solved within 120 s. They are listed in
 [`benchmarks/sets/miplib_hard.txt`](benchmarks/sets/miplib_hard.txt) and were run with a
-600 s limit (popso v0.7.0), otherwise with the same settings as above. All have known optimal values, so every
+600 s limit, otherwise with the same settings as above. All have known optimal values, so every
 answer is checked.
 
 ![MIPLIB hard instances: instances solved vs. time](docs/miplib_hard.svg)
 
 | solver | solved | shifted geomean (s) |
 |---|---|---|
-| popso | 16/43 | 298.5 |
-| HiGHS | 12/43 | 487.5 |
-| SCIP | 6/43 | 564.7 |
+| popso v0.19.0 | 22/43 | 129.1 |
+| HiGHS 1.15.1 | 12/43 | 487.5 |
+| SCIP 10.0 | 6/43 | 564.7 |
 
-Most of these instances stay unsolved by all three solvers at 10 minutes. HiGHS hit its memory limit on
-supportcase18; popso stays within 2 GB on all 43. Earlier versions solved 9 (v0.3.0, shifted geometric
-mean 468.9 s), 15 (v0.5.0, 324.9 s) and 18 (v0.6.0, 281.5 s) of these instances. v0.7.0 solves
-neos-1171737 and neos-1456979 again (163 s and 170 s), but not app1-2, csched007, icir97_tension and
-supportcase26, which v0.6.0 solved in 308-472 s in its run. Those four depend on the seed: with seed 1,
-v0.6.3 and v0.7.0 each solve one of them (csched007, 260 s and 243 s) and none of the other three.
+The table and the plot are one run with seed 0. None of popso's answers was wrong. 18 of the 43 stay unsolved by all
+three solvers at 10 minutes. popso v0.19.0 is fastest on 22 instances and HiGHS on 3. popso solves 12 that neither
+reference solver does (app1-2, chromaticindex512-7, fhnw-binpack4-48, glass4, gmu-35-40, mas74, neos-1171737,
+supportcase18, supportcase26, supportcase40, trento1, wachplan); HiGHS solves three that popso does not (blp-ic98,
+neos-1456979, sct2), and SCIP one of them (neos-1456979). HiGHS hit its memory limit on supportcase18; popso's
+peak in this run was 1744 MB, under its 2048 MB limit on all 43.
+
+popso's run shared the machine with other work: the load average was between about 10 and 19 on the 12 cores when it was
+looked at, and popso ran at low priority. Its times are therefore rather too long than too short.
+
+The eight instances that v0.19.0 left unsolved with a gap below 1 % (50v-10, blp-ic98, cost266-UUE, gmu-35-50,
+icir97_tension, neos-1456979, reblock115, sct2) ran once more with the same binary, seed and settings on a less loaded
+machine (load average 5 to 11, median 7.7). popso v0.19.0 solved icir97_tension in that second run (475 s); the other
+seven stayed unsolved. The table, the plot and the count of 22 are the first run's. On gmu-35-50 the second run peaked at
+2094 MB, slightly over the limit.
+
+Five of the 43 are among the models whose structure v0.18.0 and v0.19.0 recognise
+([the list](#full-miplib-2017-benchmark-set-240-instances)): app1-2, chromaticindex512-7, csched008, neos-1171737 and
+supportcase18, each solved in under 1 s. On the other 38, popso v0.19.0 solves 17, shifted geometric mean 236.0 s (HiGHS 11
+and 491.8 s, SCIP 5 and 560.5 s).
+
+Earlier versions solved 9 (v0.3.0, shifted geometric mean 468.9 s), 15 (v0.5.0, 324.9 s), 18 (v0.6.0, 281.5 s) and 16
+(v0.7.0, 298.5 s) of these instances. Against v0.7.0's run, v0.19.0 gains app1-2, chromaticindex512-7, csched007, csched008,
+gmu-35-40, supportcase26 and trento1 and loses neos-1456979 (170 s with v0.7.0). It is also slower on glass4 (399 s against
+49 s), graphdraw-domain (383 s against 206 s), wachplan (401 s against 334 s) and nexp-150-20-8-5 (24 s against 13 s).
+These are single runs, and several of these instances depend on the seed.
 Unlike the 63-instance set, this set was not used for tuning until v0.5.0; since then several of its
-instances have been development targets. popso solves 7 that neither reference solver does
-(fhnw-binpack4-48, glass4, mas74, neos-1171737, supportcase18, supportcase40, wachplan); HiGHS solves
-four that popso does not (blp-ic98, csched007, csched008, sct2), SCIP one (csched008).
+instances have been development targets.
 
 <details><summary>Per instance (seconds; TL = time limit; bold = fastest)</summary>
 
-| instance | popso | HiGHS | SCIP |
+| instance | popso v0.19.0 | HiGHS 1.15.1 | SCIP 10.0 |
 |---|---|---|---|
 | 50v-10 | TL | TL | TL |
-| app1-2 | TL | TL | TL |
+| app1-2 | **0.1** | TL | TL |
 | blp-ic98 | TL | **571.3** | TL |
 | bppc4-08 | TL | TL | TL |
-| chromaticindex512-7 | TL | TL | TL |
+| chromaticindex512-7 | **0.1** | TL | TL |
 | cost266-UUE | TL | TL | TL |
-| csched007 | TL | **566.6** | TL |
-| csched008 | TL | **152.9** | 585.9 |
+| csched007 | **235.0** | 566.6 | TL |
+| csched008 | **0.7** | 152.9 | 585.9 |
 | fhnw-binpack4-48 | **0.1** | TL | TL |
-| gen-ip054 | 434.7 | **395.7** | TL |
+| gen-ip054 | **181.9** | 395.7 | TL |
 | germanrr | TL | TL | TL |
-| glass4 | **48.9** | TL | TL |
-| gmu-35-40 | TL | TL | TL |
+| glass4 | **399.5** | TL | TL |
+| gmu-35-40 | **223.3** | TL | TL |
 | gmu-35-50 | TL | TL | TL |
-| graphdraw-domain | **205.5** | 490.7 | 409.7 |
+| graphdraw-domain | **383.4** | 490.7 | 409.7 |
 | ic97_potential | TL | TL | TL |
 | icir97_tension | TL | TL | TL |
 | leo1 | TL | TL | TL |
 | lotsize | TL | TL | TL |
-| mas74 | **105.0** | TL | TL |
-| mcsched | **80.5** | 248.3 | 149.9 |
+| mas74 | **68.8** | TL | TL |
+| mcsched | **57.8** | 248.3 | 149.9 |
 | milo-v12-6-r2-40-1 | TL | TL | TL |
-| neos-1171737 | **163.5** | TL | TL |
-| neos-1456979 | **169.6** | 325.2 | 425.5 |
-| neos-3216931-puriri | **94.5** | 191.3 | TL |
+| neos-1171737 | **0.8** | TL | TL |
+| neos-1456979 | TL | **325.2** | 425.5 |
+| neos-3216931-puriri | **58.0** | 191.3 | TL |
 | neos-4338804-snowy | TL | TL | TL |
 | neos-4387871-tavua | TL | TL | TL |
 | neos-4954672-berkel | TL | TL | TL |
 | neos-5107597-kakapo | TL | TL | TL |
-| neos-933966 | **40.6** | TL | 577.9 |
-| nexp-150-20-8-5 | **13.1** | 127.4 | TL |
-| ran14x18-disj-8 | **67.4** | 344.1 | TL |
+| neos-933966 | **5.1** | TL | 577.9 |
+| nexp-150-20-8-5 | **23.7** | 127.4 | TL |
+| ran14x18-disj-8 | **34.5** | 344.1 | TL |
 | reblock115 | TL | TL | TL |
 | rmatr200-p5 | TL | TL | TL |
 | rococoB10-011000 | TL | TL | TL |
 | sct2 | TL | **270.6** | TL |
-| supportcase18 | **569.8** | TL | TL |
-| supportcase26 | TL | TL | TL |
-| supportcase40 | **147.3** | TL | TL |
-| tr12-30 | 220.2 | **162.7** | 386.4 |
-| trento1 | TL | TL | TL |
+| supportcase18 | **0.3** | TL | TL |
+| supportcase26 | **129.1** | TL | TL |
+| supportcase40 | **50.4** | TL | TL |
+| tr12-30 | **43.1** | 162.7 | 386.4 |
+| trento1 | **300.0** | TL | TL |
 | uct-subprob | TL | TL | TL |
-| wachplan | **334.2** | TL | TL |
+| wachplan | **401.4** | TL | TL |
 
 </details>
 
@@ -598,8 +617,8 @@ eil33-2, neos-911970): on the other 236 it is the same time (1.006, 90% interval
 against 275. That run measured the release candidate before two switches for quadratic models went back to off; in
 deterministic runs the release searches all 240 models as that candidate did. In deterministic runs of all 240 against
 v0.17.9 (2 threads, work limit 2e11, the default gap of 1e-4) it solves 98 against 96 (supportcase18 and supportcase26
-gained, none lost), with no wrong answer, and 168 of the 240 runs are identical. The 63 instances of the first section
-were not run again.
+gained, none lost), with no wrong answer, and 168 of the 240 runs are identical. This comparison
+did not include the 63 instances of the first section.
 
 v0.19.0 (ten switches that make popso faster, most of them on common kinds of model, eight more rare kinds recognised,
 and ten corrections), over seeds 1, 2 and 3 on the same Linux server, solved 111, 109 and 106 against v0.18.0's 98, 98
@@ -609,7 +628,8 @@ Thirteen models are solved by the new version only (34 of their 39 runs); on the
 0.810-0.913), with 292 runs solved by each. That run measured the release candidate before five switches for continuous
 quadratic models went on; in deterministic runs the release searches all 240 models as that candidate did. In
 deterministic runs of all 240 against v0.18.0 (one seed, 2 threads, work limit 2e11, the default gap of 1e-4) it solves
-108 against 96, none lost, with no wrong answer. The 63 instances of the first section were not run again.
+108 against 96, none lost, with no wrong answer. This comparison did not include the 63 instances of the first section,
+whose v0.19.0 run is described there.
 
 ## Generated instances
 
@@ -824,7 +844,8 @@ portqc_hard and qcrand_large).
 
 ## Quadratic constraints and cones (QPLIB, CBLIB)
 
-v0.8 adds quadratic constraints and second-order cones. These are measured on public libraries:
+popso solves models with quadratic constraints and second-order cones since v0.8. This section shows popso v0.19.0,
+SCIP 10.0 and HiGHS 1.15.1 on public libraries:
 
 - [QPLIB](https://qplib.zib.de) (CC BY 4.0), converted from its LP files with
   [`benchmarks/tools/qplib.py`](benchmarks/tools/qplib.py). Each conversion is checked with QPLIB's
@@ -838,11 +859,13 @@ v0.8 adds quadratic constraints and second-order cones. These are measured on pu
   with [`benchmarks/tools/cblib.py`](benchmarks/tools/cblib.py).
 
 Setup:
-- Machine: AMD EPYC 4465P (12 cores, Linux), twelve 1-thread runs at a time.
-- popso v0.9.0: 1 thread, 120 s, gap 1e-6.
-- SCIP 10.0: 1 thread, 300 s, feasibility tolerance 1e-9; a SCIP time counts as solved if it is at
-  most 120 s.
-- HiGHS has no quadratic constraints; it appears only on the QPs (300 s).
+- Machine: AMD EPYC 4465P (12 cores, 24 hardware threads, Linux).
+- popso v0.19.0: 1 thread, 120 s, gap 1e-6, one run per instance, up to twelve at a time. Other measurements ran on the
+  machine at the same time (mostly 12 to 20 busy threads in all).
+- SCIP 10.0: 1 thread, 300 s, feasibility tolerance 1e-9, from an earlier session with six to eight runs at a time; a SCIP
+  time counts as solved if it is at most 120 s.
+- HiGHS 1.15.1 has no quadratic constraints; it appears only on the QPs (1 thread, 300 s, six runs at a time, also
+  earlier).
 - Every returned point is verified. Quadratic rows are checked to 1e-6, scaled by their terms'
   magnitude; a cone is checked by the distance in its norm form, so a point near a cone's tip
   cannot use the squared form's looser tolerance. Reference points that fail this check (SCIP's on
@@ -852,87 +875,92 @@ Setup:
 
 ![Quadratic constraints and cones: instances solved vs. time](docs/quadratic.svg)
 
-| set | instances | popso solved (geomean s) | SCIP | HiGHS |
+| set | instances | popso v0.19.0 solved (geomean s) | SCIP 10.0 | HiGHS 1.15.1 |
 |---|---|---|---|---|
-| QPLIB convex QCQP / MIQCQP | 27 | 21 (11.0) | 6 (90.2) | - |
-| QPLIB convex QP | 17 | 15 (3.6) | 0 (120.0) | 7/17 (45.1) |
-| QPLIB convex MIQP | 17 | 4 (45.3) | 0 (120.0) | - |
-| QPLIB nonconvex over binaries | 128 | 39 (47.5) | 8 (113.5) | - |
-| CBLIB MISOCP | 157 | 117 (12.1) | 87 (23.5) | - |
-| **all** | 346 | **196** (20.3) | 101 (55.2) | |
+| QPLIB convex QCQP / MIQCQP | 27 | 21 (9.3) | 6 (90.2) | - |
+| QPLIB convex QP | 17 | 15 (4.1) | 0 (120.0) | 7/17 (45.1) |
+| QPLIB convex MIQP | 17 | 4 (45.4) | 0 (120.0) | - |
+| QPLIB nonconvex over binaries | 128 | 42 (47.5) | 8 (113.5) | - |
+| CBLIB MISOCP | 157 | 113 (13.1) | 87 (23.5) | - |
+| **all** | 346 | **195** (20.9) | 101 (55.2) | |
 
 Shifted geometric means of the run times: shift 1 s, an unsolved instance counts as 120 s.
 
-Notes:
+Notes (popso v0.19.0 unless another version is named):
+- **Against v0.9.0,** the version shown here before (196 solved, 20.3 s): v0.19.0 solves 7 instances that v0.9.0 did not
+  and misses 8 that it solved, all 8 in CBLIB. Six of these reach the time limit (`clay0305h`, `clay0305m`, `no7_ar5_1`,
+  `shortfall_50_3`, `slay10h`, `sssd-strong-25-8`). On the other two, `flay04m` and `sssd-strong-15-4`, v0.19.0 stops with
+  the status NUMERIC: it returns a verified solution but does not claim that it is optimal. They count as unsolved.
 - **Continuous QCQPs:** the conic interior-point method solves QPLIB's 13 continuous convex QCQPs
-  in 0.1 to 15 s each; SCIP solves 1 of them within 300 s (verified).
+  in 0.1 to 13 s each; SCIP solves 1 of them within 300 s (verified).
 - **Quadratic knapsack rows (QPLIB class LMC):** one dense quadratic row over binaries. Linearized
   exactly, it is solved as a MILP; popso solves 8 of 12 within 120 s, SCIP 5 (6 within 300 s).
-- **Nonconvex models over binaries:** with 300 s and 4 threads, popso proves 47 of the 128
-  optimal and SCIP 13 (1 thread). Where both finish, their objectives are equal, and equal to
-  QPLIB's. Where neither finishes, popso's solution is better on 68 of 70.
-- **CBLIB:** by family, popso solves more instances than SCIP in 12 of the 26 families and fewer
-  in 3: the layout families `no7` and `o7`, and `shortfall`. v0.9 solves 117 (v0.8: 108): its
-  presolve for quadratic models turns the `uflquad-nopsc` constraints into their perspective
-  cones, and integral points are completed by the conic method with the integers fixed.
+- **Nonconvex models over binaries:** with 300 s and 4 threads, a development version of popso
+  shortly before v0.8.0 proved 47 of the 128 optimal and SCIP 10.0 proved 13 (1 thread); v0.19.0 was not run at these
+  settings. In that run the objectives were equal where both finished, and equal to QPLIB's; where neither
+  finished, popso's solution was better on 68 of 70. The 42 objectives of v0.19.0's run in the table equal QPLIB's too.
+- **CBLIB:** by family, popso solves more instances than SCIP in 10 of the 25 families and fewer
+  in 4: the layout families `no7` and `o7` (with `o8` and `o9`), `shortfall` and `sssd-strong`. v0.8 solved 108 of the 157,
+  v0.9.0 117 and v0.19.0 solves 113. Since v0.9 the presolve for quadratic models turns the `uflquad-nopsc`
+  constraints into their perspective cones, and integral points are completed by the conic method with the integers fixed.
 - **QPs:** popso tries the conic method first and falls back to the QP barrier. SCIP finishes none
   of the 17 within 300 s; HiGHS finishes 7, with the same objectives where both finish (to 1e-5).
 
-<details><summary>Per instance (seconds; TL = time limit; - = no reference run)</summary>
+<details><summary>Per instance (seconds; TL = time limit; NUM = stopped with status NUMERIC; - = no reference run)</summary>
 
-| instance | set | popso | SCIP | HiGHS |
+| instance | set | popso v0.19.0 | SCIP 10.0 | HiGHS 1.15.1 |
 |---|---|---|---|---|
-| QPLIB_10001 | QCQP | **5.7** | 13.7 | - |
-| QPLIB_10002 | QCQP | **21.5** | 41.7 | - |
-| QPLIB_10003 | QCQP | 81.0 | TL | - |
+| QPLIB_10001 | QCQP | **1.3** | 13.7 | - |
+| QPLIB_10002 | QCQP | **17.9** | 41.7 | - |
+| QPLIB_10003 | QCQP | 50.5 | TL | - |
 | QPLIB_10004 | QCQP | TL | TL | - |
 | QPLIB_10005 | QCQP | TL | TL | - |
 | QPLIB_10006 | QCQP | TL | TL | - |
 | QPLIB_10007 | QCQP | TL | TL | - |
-| QPLIB_10008 | QCQP | **52.3** | 96.9 | - |
-| QPLIB_10009 | QCQP | 28.4 | **25.4** | - |
-| QPLIB_10010 | QCQP | 32.7 | **14.9** | - |
-| QPLIB_10011 | QCQP | 66.3 | TL | - |
-| QPLIB_10012 | QCQP | 51.2 | TL | - |
-| QPLIB_2456 | QCQP | 0.6 | TL | - |
-| QPLIB_2468 | QCQP | 2.7 | TL | - |
+| QPLIB_10008 | QCQP | **24.1** | 96.9 | - |
+| QPLIB_10009 | QCQP | **16.9** | 25.4 | - |
+| QPLIB_10010 | QCQP | 15.5 | **14.9** | - |
+| QPLIB_10011 | QCQP | 58.5 | TL | - |
+| QPLIB_10012 | QCQP | 32.3 | TL | - |
+| QPLIB_2456 | QCQP | 0.4 | TL | - |
+| QPLIB_2468 | QCQP | 1.5 | TL | - |
 | QPLIB_2482 | QCQP | 0.1 | TL | - |
-| QPLIB_2519 | QCQP | 0.3 | TL | - |
-| QPLIB_2626 | QCQP | 0.9 | TL | - |
+| QPLIB_2519 | QCQP | 0.2 | TL | - |
+| QPLIB_2626 | QCQP | 0.7 | TL | - |
 | QPLIB_2676 | QCQP | **0.1** | 57.8 | - |
 | QPLIB_2784 | QCQP | 0.2 | TL | - |
-| QPLIB_2862 | QCQP | 4.2 | TL | - |
+| QPLIB_2862 | QCQP | 6.8 | TL | - |
 | QPLIB_3029 | QCQP | 0.2 | TL | - |
 | QPLIB_3088 | QCQP | 0.2 | TL | - |
-| QPLIB_3105 | QCQP | 4.1 | TL | - |
-| QPLIB_3185 | QCQP | 1.5 | TL | - |
-| QPLIB_3312 | QCQP | 9.4 | TL | - |
+| QPLIB_3105 | QCQP | 4.4 | TL | - |
+| QPLIB_3185 | QCQP | 1.8 | TL | - |
+| QPLIB_3312 | QCQP | 12.6 | TL | - |
 | QPLIB_3678 | QCQP | TL | TL | - |
 | QPLIB_7579 | QCQP | TL | TL | - |
-| QPLIB_10034 | QP | 21.4 | - | TL |
-| QPLIB_10038 | QP | 37.2 | - | TL |
-| QPLIB_8495 | QP | 1.0 | - | TL |
+| QPLIB_10034 | QP | 25.8 | - | TL |
+| QPLIB_10038 | QP | 44.9 | - | TL |
+| QPLIB_8495 | QP | 1.4 | - | TL |
 | QPLIB_8500 | QP | TL | - | TL |
-| QPLIB_8515 | QP | 0.1 | - | TL |
-| QPLIB_8559 | QP | **9.2** | - | 30.5 |
-| QPLIB_8567 | QP | **11.2** | - | 28.0 |
+| QPLIB_8515 | QP | 0.2 | - | TL |
+| QPLIB_8559 | QP | **16.5** | - | 30.5 |
+| QPLIB_8567 | QP | **18.6** | - | 28.0 |
 | QPLIB_8602 | QP | TL | - | TL |
-| QPLIB_8616 | QP | **0.1** | - | 26.0 |
-| QPLIB_8785 | QP | 4.1 | - | TL |
+| QPLIB_8616 | QP | **0.2** | - | 26.0 |
+| QPLIB_8785 | QP | 4.0 | - | TL |
 | QPLIB_8790 | QP | 0.4 | - | TL |
 | QPLIB_8792 | QP | **0.3** | - | 3.1 |
 | QPLIB_8845 | QP | 0.2 | - | TL |
-| QPLIB_8906 | QP | 0.4 | - | **0.2** |
-| QPLIB_8938 | QP | **0.1** | - | 76.0 |
-| QPLIB_8991 | QP | **0.1** | - | 2.0 |
-| QPLIB_9002 | QP | 1.2 | - | TL |
+| QPLIB_8906 | QP | 0.6 | - | **0.2** |
+| QPLIB_8938 | QP | **0.2** | - | 76.0 |
+| QPLIB_8991 | QP | **0.2** | - | 2.0 |
+| QPLIB_9002 | QP | 1.4 | - | TL |
 | QPLIB_10050 | MIQP | 0.3 | TL | - |
 | QPLIB_10056 | MIQP | 0.2 | TL | - |
-| QPLIB_10069 | MIQP | 0.2 | TL | - |
+| QPLIB_10069 | MIQP | 0.1 | TL | - |
 | QPLIB_3547 | MIQP | TL | TL | - |
 | QPLIB_3694 | MIQP | TL | TL | - |
 | QPLIB_3698 | MIQP | TL | TL | - |
-| QPLIB_3708 | MIQP | 8.7 | TL | - |
+| QPLIB_3708 | MIQP | 9.7 | TL | - |
 | QPLIB_3792 | MIQP | TL | TL | - |
 | QPLIB_3861 | MIQP | TL | TL | - |
 | QPLIB_3871 | MIQP | TL | TL | - |
@@ -943,54 +971,54 @@ Notes:
 | QPLIB_5543 | MIQP | TL | TL | - |
 | QPLIB_5577 | MIQP | TL | TL | - |
 | QPLIB_5924 | MIQP | TL | TL | - |
-| QPLIB_0067 | binary | **9.2** | 14.3 | - |
+| QPLIB_0067 | binary | 25.1 | **14.3** | - |
 | QPLIB_0633 | binary | TL | TL | - |
 | QPLIB_0752 | binary | TL | TL | - |
 | QPLIB_10040 | binary | 0.2 | TL | - |
 | QPLIB_10041 | binary | 2.1 | TL | - |
 | QPLIB_10042 | binary | 0.1 | TL | - |
-| QPLIB_10043 | binary | 0.5 | TL | - |
+| QPLIB_10043 | binary | 0.4 | TL | - |
 | QPLIB_10044 | binary | 1.0 | TL | - |
-| QPLIB_10045 | binary | 2.3 | TL | - |
+| QPLIB_10045 | binary | 2.5 | TL | - |
 | QPLIB_10046 | binary | 0.2 | TL | - |
-| QPLIB_10047 | binary | 2.2 | TL | - |
-| QPLIB_10048 | binary | 37.5 | TL | - |
-| QPLIB_10049 | binary | 2.2 | TL | - |
+| QPLIB_10047 | binary | 2.1 | TL | - |
+| QPLIB_10048 | binary | 59.0 | TL | - |
+| QPLIB_10049 | binary | 2.1 | TL | - |
 | QPLIB_10051 | binary | 2.2 | TL | - |
-| QPLIB_10052 | binary | 0.7 | TL | - |
-| QPLIB_10053 | binary | 0.7 | TL | - |
-| QPLIB_10054 | binary | 19.7 | TL | - |
-| QPLIB_10055 | binary | 0.5 | TL | - |
-| QPLIB_10057 | binary | 0.3 | TL | - |
-| QPLIB_10058 | binary | 64.2 | TL | - |
+| QPLIB_10052 | binary | 1.1 | TL | - |
+| QPLIB_10053 | binary | 1.1 | TL | - |
+| QPLIB_10054 | binary | 28.8 | TL | - |
+| QPLIB_10055 | binary | 1.1 | TL | - |
+| QPLIB_10057 | binary | 1.5 | TL | - |
+| QPLIB_10058 | binary | 85.7 | TL | - |
 | QPLIB_10059 | binary | TL | TL | - |
-| QPLIB_10060 | binary | 0.6 | TL | - |
+| QPLIB_10060 | binary | 0.5 | TL | - |
 | QPLIB_10061 | binary | TL | TL | - |
-| QPLIB_10062 | binary | 2.6 | TL | - |
+| QPLIB_10062 | binary | 2.4 | TL | - |
 | QPLIB_10063 | binary | TL | TL | - |
-| QPLIB_10064 | binary | 2.7 | TL | - |
+| QPLIB_10064 | binary | 2.4 | TL | - |
 | QPLIB_10065 | binary | 1.3 | TL | - |
-| QPLIB_10066 | binary | 0.4 | TL | - |
-| QPLIB_10067 | binary | 0.5 | TL | - |
+| QPLIB_10066 | binary | 0.5 | TL | - |
+| QPLIB_10067 | binary | 0.6 | TL | - |
 | QPLIB_10068 | binary | TL | TL | - |
 | QPLIB_10070 | binary | TL | TL | - |
-| QPLIB_10071 | binary | 0.4 | TL | - |
-| QPLIB_10072 | binary | 0.5 | TL | - |
-| QPLIB_10073 | binary | 0.8 | TL | - |
-| QPLIB_10074 | binary | 9.0 | TL | - |
+| QPLIB_10071 | binary | 0.3 | TL | - |
+| QPLIB_10072 | binary | 0.4 | TL | - |
+| QPLIB_10073 | binary | 0.6 | TL | - |
+| QPLIB_10074 | binary | 9.4 | TL | - |
 | QPLIB_1976 | binary | TL | TL | - |
 | QPLIB_2017 | binary | TL | TL | - |
 | QPLIB_2022 | binary | TL | TL | - |
 | QPLIB_2029 | binary | TL | TL | - |
 | QPLIB_2036 | binary | TL | TL | - |
-| QPLIB_2047 | binary | TL | TL | - |
+| QPLIB_2047 | binary | 108.8 | TL | - |
 | QPLIB_2055 | binary | TL | TL | - |
 | QPLIB_2060 | binary | TL | TL | - |
 | QPLIB_2067 | binary | TL | TL | - |
 | QPLIB_2073 | binary | TL | TL | - |
 | QPLIB_2077 | binary | TL | TL | - |
 | QPLIB_2085 | binary | TL | TL | - |
-| QPLIB_2087 | binary | 100.8 | TL | - |
+| QPLIB_2087 | binary | 95.2 | TL | - |
 | QPLIB_2096 | binary | TL | TL | - |
 | QPLIB_2315 | binary | TL | TL | - |
 | QPLIB_2357 | binary | TL | TL | - |
@@ -1003,11 +1031,11 @@ Notes:
 | QPLIB_3307 | binary | TL | TL | - |
 | QPLIB_3347 | binary | TL | TL | - |
 | QPLIB_3361 | binary | TL | TL | - |
-| QPLIB_3380 | binary | 67.8 | TL | - |
+| QPLIB_3380 | binary | 51.0 | TL | - |
 | QPLIB_3402 | binary | TL | TL | - |
 | QPLIB_3413 | binary | TL | TL | - |
 | QPLIB_3506 | binary | TL | TL | - |
-| QPLIB_3565 | binary | TL | 63.1 | - |
+| QPLIB_3565 | binary | 86.2 | **63.1** | - |
 | QPLIB_3584 | binary | TL | TL | - |
 | QPLIB_3587 | binary | TL | TL | - |
 | QPLIB_3614 | binary | TL | TL | - |
@@ -1018,25 +1046,25 @@ Notes:
 | QPLIB_3705 | binary | TL | TL | - |
 | QPLIB_3706 | binary | TL | TL | - |
 | QPLIB_3709 | binary | TL | TL | - |
-| QPLIB_3714 | binary | **30.0** | 79.8 | - |
+| QPLIB_3714 | binary | **21.3** | 79.8 | - |
 | QPLIB_3738 | binary | TL | TL | - |
 | QPLIB_3745 | binary | TL | TL | - |
 | QPLIB_3750 | binary | TL | TL | - |
-| QPLIB_3751 | binary | TL | TL | - |
+| QPLIB_3751 | binary | 101.5 | TL | - |
 | QPLIB_3752 | binary | TL | TL | - |
 | QPLIB_3757 | binary | TL | TL | - |
-| QPLIB_3762 | binary | **50.3** | 76.4 | - |
+| QPLIB_3762 | binary | **30.9** | 76.4 | - |
 | QPLIB_3772 | binary | TL | TL | - |
 | QPLIB_3775 | binary | TL | TL | - |
 | QPLIB_3803 | binary | TL | TL | - |
-| QPLIB_3815 | binary | 88.5 | **55.6** | - |
+| QPLIB_3815 | binary | 62.8 | **55.6** | - |
 | QPLIB_3822 | binary | TL | TL | - |
 | QPLIB_3832 | binary | TL | TL | - |
 | QPLIB_3834 | binary | TL | TL | - |
 | QPLIB_3838 | binary | TL | TL | - |
 | QPLIB_3841 | binary | TL | TL | - |
 | QPLIB_3850 | binary | TL | TL | - |
-| QPLIB_3852 | binary | **61.2** | 75.4 | - |
+| QPLIB_3852 | binary | **71.3** | 75.4 | - |
 | QPLIB_3860 | binary | TL | TL | - |
 | QPLIB_3865 | binary | TL | TL | - |
 | QPLIB_3877 | binary | TL | TL | - |
@@ -1045,17 +1073,17 @@ Notes:
 | QPLIB_3931 | binary | TL | TL | - |
 | QPLIB_5721 | binary | TL | TL | - |
 | QPLIB_5725 | binary | TL | TL | - |
-| QPLIB_5755 | binary | 3.4 | TL | - |
+| QPLIB_5755 | binary | 3.6 | TL | - |
 | QPLIB_5875 | binary | TL | TL | - |
 | QPLIB_5881 | binary | TL | TL | - |
 | QPLIB_5882 | binary | TL | TL | - |
 | QPLIB_5909 | binary | TL | TL | - |
 | QPLIB_5922 | binary | TL | TL | - |
 | QPLIB_5935 | binary | TL | TL | - |
-| QPLIB_5944 | binary | **54.2** | 68.2 | - |
+| QPLIB_5944 | binary | **29.9** | 68.2 | - |
 | QPLIB_5962 | binary | TL | TL | - |
 | QPLIB_5971 | binary | TL | TL | - |
-| QPLIB_5980 | binary | 96.6 | TL | - |
+| QPLIB_5980 | binary | 57.9 | TL | - |
 | QPLIB_6324 | binary | TL | TL | - |
 | QPLIB_6487 | binary | TL | TL | - |
 | QPLIB_6597 | binary | TL | TL | - |
@@ -1064,81 +1092,81 @@ Notes:
 | QPLIB_6764 | binary | TL | TL | - |
 | QPLIB_6799 | binary | TL | TL | - |
 | QPLIB_6941 | binary | TL | TL | - |
-| QPLIB_7127 | binary | **0.4** | 20.1 | - |
-| QPLIB_7139 | binary | 54.3 | TL | - |
+| QPLIB_7127 | binary | **0.5** | 20.1 | - |
+| QPLIB_7139 | binary | 55.8 | TL | - |
 | QPLIB_7144 | binary | TL | TL | - |
 | QPLIB_7149 | binary | TL | TL | - |
 | QPLIB_7154 | binary | TL | TL | - |
 | QPLIB_7159 | binary | TL | TL | - |
 | QPLIB_7164 | binary | TL | TL | - |
-| achtziger_stolpe06-6.1flowc | CBLIB | 0.3 | TL | - |
+| achtziger_stolpe06-6.1flowc | CBLIB | 0.4 | TL | - |
 | achtziger_stolpe06-6.2flowc | CBLIB | TL | TL | - |
 | achtziger_stolpe06-6.5bflowc | CBLIB | TL | TL | - |
-| achtziger_stolpe06-6.5flowc | CBLIB | 64.1 | TL | - |
+| achtziger_stolpe06-6.5flowc | CBLIB | 88.8 | TL | - |
 | achtziger_stolpe07-5.1flowc | CBLIB | TL | TL | - |
 | achtziger_stolpe07-5.2bflowc | CBLIB | TL | TL | - |
-| achtziger_stolpe07-5.2flowc | CBLIB | TL | TL | - |
-| achtziger_stolpe07-5.3flowc | CBLIB | 4.1 | TL | - |
+| achtziger_stolpe07-5.2flowc | CBLIB | 101.1 | TL | - |
+| achtziger_stolpe07-5.3flowc | CBLIB | 5.6 | TL | - |
 | b1bigflowc | CBLIB | TL | TL | - |
 | classical_200_0 | CBLIB | TL | TL | - |
 | classical_200_1 | CBLIB | TL | TL | - |
 | classical_50_0 | CBLIB | TL | TL | - |
-| classical_50_1 | CBLIB | 33.3 | TL | - |
-| classical_50_2 | CBLIB | 31.6 | TL | - |
+| classical_50_1 | CBLIB | 59.3 | TL | - |
+| classical_50_2 | CBLIB | 42.2 | TL | - |
 | classical_50_3 | CBLIB | TL | TL | - |
-| classical_50_4 | CBLIB | 77.1 | TL | - |
-| clay0203h | CBLIB | 2.1 | **1.3** | - |
-| clay0203m | CBLIB | 1.2 | **0.6** | - |
-| clay0204h | CBLIB | 10.0 | **7.6** | - |
-| clay0204m | CBLIB | 4.5 | **1.5** | - |
-| clay0205h | CBLIB | 42.3 | **30.7** | - |
-| clay0205m | CBLIB | 66.0 | **9.7** | - |
-| clay0303h | CBLIB | 3.0 | TL | - |
-| clay0303m | CBLIB | 1.9 | **1.1** | - |
-| clay0304h | CBLIB | 8.2 | TL | - |
-| clay0304m | CBLIB | 12.1 | **3.8** | - |
-| clay0305h | CBLIB | 104.1 | **34.2** | - |
-| clay0305m | CBLIB | 105.5 | **14.1** | - |
-| du-opt | CBLIB | **3.0** | 3.1 | - |
-| du-opt5 | CBLIB | 6.5 | **1.4** | - |
+| classical_50_4 | CBLIB | 93.0 | TL | - |
+| clay0203h | CBLIB | 2.2 | **1.3** | - |
+| clay0203m | CBLIB | 1.8 | **0.6** | - |
+| clay0204h | CBLIB | 10.8 | **7.6** | - |
+| clay0204m | CBLIB | 46.0 | **1.5** | - |
+| clay0205h | CBLIB | 73.1 | **30.7** | - |
+| clay0205m | CBLIB | 79.0 | **9.7** | - |
+| clay0303h | CBLIB | 5.9 | TL | - |
+| clay0303m | CBLIB | 7.2 | **1.1** | - |
+| clay0304h | CBLIB | 12.5 | TL | - |
+| clay0304m | CBLIB | 25.7 | **3.8** | - |
+| clay0305h | CBLIB | TL | 34.2 | - |
+| clay0305m | CBLIB | TL | 14.1 | - |
+| du-opt | CBLIB | 4.1 | **3.1** | - |
+| du-opt5 | CBLIB | 2.7 | **1.4** | - |
 | estein4_A | CBLIB | 0.1 | TL | - |
 | estein4_B | CBLIB | **0.1** | 0.9 | - |
 | estein4_C | CBLIB | 0.1 | TL | - |
-| estein4_nr22 | CBLIB | 0.1 | TL | - |
-| estein5_A | CBLIB | 1.6 | TL | - |
-| estein5_B | CBLIB | 1.2 | TL | - |
-| estein5_C | CBLIB | 1.2 | TL | - |
-| estein5_nr1 | CBLIB | 1.6 | TL | - |
-| estein5_nr21 | CBLIB | 1.5 | TL | - |
+| estein4_nr22 | CBLIB | 0.2 | TL | - |
+| estein5_A | CBLIB | 4.7 | TL | - |
+| estein5_B | CBLIB | 1.5 | TL | - |
+| estein5_C | CBLIB | 2.8 | TL | - |
+| estein5_nr1 | CBLIB | 1.9 | TL | - |
+| estein5_nr21 | CBLIB | 3.7 | TL | - |
 | ex1223a | CBLIB | **0.0** | 0.0 | - |
 | fac3 | CBLIB | 0.1 | TL | - |
-| flay02h | CBLIB | 0.2 | TL | - |
-| flay02m | CBLIB | 0.1 | TL | - |
-| flay03h | CBLIB | 2.3 | TL | - |
+| flay02h | CBLIB | 0.1 | TL | - |
+| flay02m | CBLIB | 0.2 | TL | - |
+| flay03h | CBLIB | 1.4 | TL | - |
 | flay03m | CBLIB | 0.7 | TL | - |
-| flay04h | CBLIB | 14.4 | TL | - |
-| flay04m | CBLIB | 18.3 | TL | - |
+| flay04h | CBLIB | 19.0 | TL | - |
+| flay04m | CBLIB | NUM | TL | - |
 | flay05h | CBLIB | TL | TL | - |
 | flay05m | CBLIB | TL | TL | - |
 | flay06h | CBLIB | TL | TL | - |
 | flay06m | CBLIB | TL | TL | - |
 | gbd | CBLIB | **0.0** | 0.0 | - |
 | m3 | CBLIB | **0.1** | 0.2 | - |
-| m6 | CBLIB | **1.6** | 1.8 | - |
-| m7 | CBLIB | 4.6 | **3.2** | - |
-| m7_ar25_1 | CBLIB | 5.9 | **2.8** | - |
-| m7_ar2_1 | CBLIB | 9.6 | **6.8** | - |
-| m7_ar3_1 | CBLIB | 9.1 | **5.6** | - |
-| m7_ar4_1 | CBLIB | 2.7 | **2.6** | - |
-| m7_ar5_1 | CBLIB | 18.8 | **10.5** | - |
-| netmod_dol2 | CBLIB | **23.5** | 25.3 | - |
-| netmod_kar1 | CBLIB | **1.9** | 8.2 | - |
-| netmod_kar2 | CBLIB | **2.1** | 7.8 | - |
-| no7_ar25_1 | CBLIB | TL | 44.2 | - |
-| no7_ar2_1 | CBLIB | 76.6 | **21.1** | - |
+| m6 | CBLIB | 3.1 | **1.8** | - |
+| m7 | CBLIB | 6.1 | **3.2** | - |
+| m7_ar25_1 | CBLIB | 6.6 | **2.8** | - |
+| m7_ar2_1 | CBLIB | 9.5 | **6.8** | - |
+| m7_ar3_1 | CBLIB | 19.6 | **5.6** | - |
+| m7_ar4_1 | CBLIB | 4.8 | **2.6** | - |
+| m7_ar5_1 | CBLIB | 19.8 | **10.5** | - |
+| netmod_dol2 | CBLIB | **14.8** | 25.3 | - |
+| netmod_kar1 | CBLIB | **3.2** | 8.2 | - |
+| netmod_kar2 | CBLIB | **2.4** | 7.8 | - |
+| no7_ar25_1 | CBLIB | 116.9 | **44.2** | - |
+| no7_ar2_1 | CBLIB | 43.5 | **21.1** | - |
 | no7_ar3_1 | CBLIB | TL | 73.1 | - |
 | no7_ar4_1 | CBLIB | TL | TL | - |
-| no7_ar5_1 | CBLIB | 88.6 | **62.0** | - |
+| no7_ar5_1 | CBLIB | TL | 62.0 | - |
 | nvs03 | CBLIB | **0.0** | 0.0 | - |
 | o7 | CBLIB | TL | TL | - |
 | o7_2 | CBLIB | TL | TL | - |
@@ -1150,84 +1178,84 @@ Notes:
 | o8_ar4_1 | CBLIB | TL | TL | - |
 | o9_ar4_1 | CBLIB | TL | TL | - |
 | pp-n10-d10 | CBLIB | **0.0** | 0.1 | - |
-| pp-n10-d10000 | CBLIB | **0.0** | 3.3 | - |
-| pp-n100-d10 | CBLIB | **2.4** | 5.4 | - |
+| pp-n10-d10000 | CBLIB | **0.1** | 3.3 | - |
+| pp-n100-d10 | CBLIB | **2.5** | 5.4 | - |
 | pp-n100-d10000 | CBLIB | TL | TL | - |
 | pp-n1000-d10 | CBLIB | TL | TL | - |
 | pp-n1000-d10000 | CBLIB | TL | TL | - |
 | robust_100_0 | CBLIB | TL | TL | - |
 | robust_100_1 | CBLIB | TL | TL | - |
-| robust_50_0 | CBLIB | **1.1** | 1.3 | - |
-| robust_50_1 | CBLIB | 1.8 | TL | - |
-| robust_50_2 | CBLIB | 1.8 | TL | - |
-| robust_50_3 | CBLIB | 3.2 | TL | - |
-| robust_50_4 | CBLIB | 15.5 | TL | - |
+| robust_50_0 | CBLIB | **0.9** | 1.3 | - |
+| robust_50_1 | CBLIB | 1.5 | TL | - |
+| robust_50_2 | CBLIB | 2.4 | TL | - |
+| robust_50_3 | CBLIB | 2.2 | TL | - |
+| robust_50_4 | CBLIB | 41.2 | TL | - |
 | shortfall_100_0 | CBLIB | TL | TL | - |
 | shortfall_100_1 | CBLIB | TL | TL | - |
 | shortfall_50_0 | CBLIB | TL | 35.2 | - |
-| shortfall_50_1 | CBLIB | 37.1 | **3.9** | - |
-| shortfall_50_2 | CBLIB | 57.0 | **6.1** | - |
-| shortfall_50_3 | CBLIB | 115.5 | **26.5** | - |
-| shortfall_50_4 | CBLIB | 90.3 | **11.6** | - |
-| slay04h | CBLIB | **0.5** | 1.7 | - |
-| slay04m | CBLIB | **0.3** | 0.5 | - |
-| slay05h | CBLIB | 1.3 | **1.1** | - |
+| shortfall_50_1 | CBLIB | 44.9 | **3.9** | - |
+| shortfall_50_2 | CBLIB | 55.3 | **6.1** | - |
+| shortfall_50_3 | CBLIB | TL | 26.5 | - |
+| shortfall_50_4 | CBLIB | 117.5 | **11.6** | - |
+| slay04h | CBLIB | **0.9** | 1.7 | - |
+| slay04m | CBLIB | **0.5** | 0.5 | - |
+| slay05h | CBLIB | **0.9** | 1.1 | - |
 | slay05m | CBLIB | **0.5** | 0.6 | - |
-| slay06h | CBLIB | **1.4** | 4.4 | - |
+| slay06h | CBLIB | **1.9** | 4.4 | - |
 | slay06m | CBLIB | **0.8** | 1.3 | - |
-| slay07h | CBLIB | 5.2 | **3.6** | - |
-| slay07m | CBLIB | 1.1 | **1.0** | - |
-| slay08h | CBLIB | 11.1 | **6.3** | - |
-| slay08m | CBLIB | **1.2** | 1.6 | - |
-| slay09h | CBLIB | **11.5** | 15.1 | - |
-| slay09m | CBLIB | 4.3 | **1.2** | - |
-| slay10h | CBLIB | 57.9 | TL | - |
-| slay10m | CBLIB | 21.1 | **12.4** | - |
-| sssd-strong-15-4 | CBLIB | 7.7 | **3.3** | - |
-| sssd-strong-15-8 | CBLIB | **10.5** | 23.4 | - |
+| slay07h | CBLIB | **3.3** | 3.6 | - |
+| slay07m | CBLIB | 2.1 | **1.0** | - |
+| slay08h | CBLIB | 8.2 | **6.3** | - |
+| slay08m | CBLIB | 1.8 | **1.6** | - |
+| slay09h | CBLIB | 27.5 | **15.1** | - |
+| slay09m | CBLIB | 3.8 | **1.2** | - |
+| slay10h | CBLIB | TL | TL | - |
+| slay10m | CBLIB | 18.8 | **12.4** | - |
+| sssd-strong-15-4 | CBLIB | NUM | 3.3 | - |
+| sssd-strong-15-8 | CBLIB | **8.0** | 23.4 | - |
 | sssd-strong-20-4 | CBLIB | **0.9** | 1.7 | - |
-| sssd-strong-20-8 | CBLIB | **25.4** | 78.0 | - |
-| sssd-strong-25-4 | CBLIB | 30.5 | **5.1** | - |
-| sssd-strong-25-8 | CBLIB | 84.3 | TL | - |
-| sssd-strong-30-4 | CBLIB | 5.6 | **5.0** | - |
-| sssd-strong-30-8 | CBLIB | TL | 69.0 | - |
-| sssd-weak-15-4 | CBLIB | 5.8 | **3.7** | - |
-| sssd-weak-15-8 | CBLIB | 14.6 | **13.3** | - |
-| sssd-weak-20-4 | CBLIB | **0.4** | 3.5 | - |
-| sssd-weak-20-8 | CBLIB | **29.9** | 38.7 | - |
-| sssd-weak-25-4 | CBLIB | **1.4** | 1.8 | - |
-| sssd-weak-25-8 | CBLIB | 46.3 | TL | - |
-| sssd-weak-30-4 | CBLIB | 8.3 | **8.1** | - |
-| sssd-weak-30-8 | CBLIB | 50.1 | TL | - |
+| sssd-strong-20-8 | CBLIB | **26.3** | 78.0 | - |
+| sssd-strong-25-4 | CBLIB | **0.8** | 5.1 | - |
+| sssd-strong-25-8 | CBLIB | TL | TL | - |
+| sssd-strong-30-4 | CBLIB | 8.1 | **5.0** | - |
+| sssd-strong-30-8 | CBLIB | **61.8** | 69.0 | - |
+| sssd-weak-15-4 | CBLIB | 5.3 | **3.7** | - |
+| sssd-weak-15-8 | CBLIB | **8.6** | 13.3 | - |
+| sssd-weak-20-4 | CBLIB | **0.6** | 3.5 | - |
+| sssd-weak-20-8 | CBLIB | **35.8** | 38.7 | - |
+| sssd-weak-25-4 | CBLIB | **1.3** | 1.8 | - |
+| sssd-weak-25-8 | CBLIB | 54.7 | TL | - |
+| sssd-weak-30-4 | CBLIB | **5.5** | 8.1 | - |
+| sssd-weak-30-8 | CBLIB | 79.1 | TL | - |
 | tls12 | CBLIB | TL | TL | - |
-| tls2 | CBLIB | **0.1** | 0.4 | - |
-| tls4 | CBLIB | 11.4 | **7.1** | - |
+| tls2 | CBLIB | **0.2** | 0.4 | - |
+| tls4 | CBLIB | 10.5 | **7.1** | - |
 | tls5 | CBLIB | TL | TL | - |
 | tls6 | CBLIB | TL | TL | - |
 | tls7 | CBLIB | TL | TL | - |
 | turbine07 | CBLIB | 0.1 | **0.0** | - |
 | turbine07GF | CBLIB | **0.0** | 0.0 | - |
-| turbine07_aniso | CBLIB | 0.1 | TL | - |
-| turbine07_lowb | CBLIB | **0.7** | 1.9 | - |
-| turbine07_lowb_aniso | CBLIB | 0.7 | **0.5** | - |
-| turbine54 | CBLIB | 1.0 | **0.4** | - |
+| turbine07_aniso | CBLIB | 0.0 | TL | - |
+| turbine07_lowb | CBLIB | **1.0** | 1.9 | - |
+| turbine07_lowb_aniso | CBLIB | 0.9 | **0.5** | - |
+| turbine54 | CBLIB | **0.3** | 0.4 | - |
 | turbine54GF | CBLIB | **0.0** | 0.0 | - |
-| uflquad-nopsc-10-100 | CBLIB | **0.8** | 7.4 | - |
-| uflquad-nopsc-10-150 | CBLIB | **2.4** | 7.2 | - |
-| uflquad-nopsc-20-100 | CBLIB | **5.0** | 41.7 | - |
-| uflquad-nopsc-20-150 | CBLIB | **6.4** | 64.5 | - |
-| uflquad-nopsc-30-100 | CBLIB | **13.7** | 61.4 | - |
-| uflquad-nopsc-30-150 | CBLIB | **4.2** | 54.0 | - |
-| uflquad-nopsc-30-200 | CBLIB | 26.3 | TL | - |
-| uflquad-nopsc-30-300 | CBLIB | TL | TL | - |
-| uflquad-psc-10-100 | CBLIB | **0.8** | 2.6 | - |
-| uflquad-psc-10-150 | CBLIB | **4.2** | 5.8 | - |
-| uflquad-psc-20-100 | CBLIB | **6.8** | 21.0 | - |
-| uflquad-psc-20-150 | CBLIB | **5.6** | 39.5 | - |
-| uflquad-psc-30-100 | CBLIB | **26.0** | 32.7 | - |
-| uflquad-psc-30-150 | CBLIB | **2.3** | 27.1 | - |
-| uflquad-psc-30-200 | CBLIB | 27.6 | TL | - |
-| uflquad-psc-30-300 | CBLIB | 113.3 | TL | - |
+| uflquad-nopsc-10-100 | CBLIB | **0.7** | 7.4 | - |
+| uflquad-nopsc-10-150 | CBLIB | **1.9** | 7.2 | - |
+| uflquad-nopsc-20-100 | CBLIB | **5.2** | 41.7 | - |
+| uflquad-nopsc-20-150 | CBLIB | **3.3** | 64.5 | - |
+| uflquad-nopsc-30-100 | CBLIB | **16.2** | 61.4 | - |
+| uflquad-nopsc-30-150 | CBLIB | **2.6** | 54.0 | - |
+| uflquad-nopsc-30-200 | CBLIB | 18.3 | TL | - |
+| uflquad-nopsc-30-300 | CBLIB | 76.8 | TL | - |
+| uflquad-psc-10-100 | CBLIB | **0.6** | 2.6 | - |
+| uflquad-psc-10-150 | CBLIB | **1.9** | 5.8 | - |
+| uflquad-psc-20-100 | CBLIB | **6.2** | 21.0 | - |
+| uflquad-psc-20-150 | CBLIB | **8.7** | 39.5 | - |
+| uflquad-psc-30-100 | CBLIB | **13.9** | 32.7 | - |
+| uflquad-psc-30-150 | CBLIB | **2.7** | 27.1 | - |
+| uflquad-psc-30-200 | CBLIB | 9.4 | TL | - |
+| uflquad-psc-30-300 | CBLIB | 101.7 | TL | - |
 
 </details>
 

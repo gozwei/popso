@@ -54,6 +54,10 @@ PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent) {
   o.parity_fix = false;
   // Its items were merged by the top presolve, if they were worth it (merge_items.hpp; T-0962).
   o.merge_items = false;
+  // The same of the binary bounds that vi_binary_early merges (T-1046): one scan, in the top presolve.
+  o.vi_binary_early = false;
+  // The top presolve added the rows of its products, and the sub-MIP has them (product_partition.hpp; T-1050).
+  o.product_partition = 0;
   // The objective's range, the parent's stop and its time limit are its own: the caller sets the sub-MIP's.
   o.obj_lower = -kInf, o.obj_upper = kInf;
   o.stop = nullptr;

@@ -745,8 +745,8 @@ class MirSeparator : public Separator {
   // 551388). The
   // (l, S) inequalities of lot sizing are c-MIR cuts of a flow balance row plus the cut of the periods after
   // it (s_t + d y_t+1 >= d, eliminating the stock s_t), one period per round; from model rows alone the path
-  // over the balance rows gives s_t-1 + D y_t + D y_t+1 >= D only (b1c1s1: c-MIR alone 15313, the private
-  // reference's 20201, one of its aggregations worth four of ours).
+  // over the balance rows gives s_t-1 + D y_t + D y_t+1 >= D only (b1c1s1: c-MIR alone 15313, with
+  // the cut rows too 19955; optimum 24544.25).
   int cut_rows_ = [] { const char* v = std::getenv("MILP_MIR_CUTROWS"); return v ? std::atoi(v) : 0; }();
   Index mrows_ = 0;  // rows that may be aggregated: the problem's, or all LP rows (cut_rows_)
   std::vector<char> cut_cand_;  // per start row: bit 1 / 2: the path of the upper / lower side met a tight cut row
@@ -2737,7 +2737,7 @@ void MirSeparator::build_tight(Index j, bool charge) {
       // MILP_MIR_CUTROWS_FAM, bits for the families: 1 c-MIR, 2 flow cover, 4 covers and implied bounds, 8 all
       // the others and the rows of unknown family (default 15: all). b1c1s1: with the tableau cuts in the LP
       // they are the tight row with the largest dual and the lot sizing cuts are not built on (root bound 17852
-      // with all, 20044 with the rows of at most 10 entries; the private reference 19708).
+      // with all, 20044 with the rows of at most 10 entries; optimum 24544.25).
       static const Index cut_len = [] { const char* v = std::getenv("MILP_MIR_CUTROWS_LEN"); return v ? static_cast<Index>(std::atoi(v)) : Index{1 << 30}; }();
       static const int fam = [] { const char* v = std::getenv("MILP_MIR_CUTROWS_FAM"); return v ? std::atoi(v) : 15; }();
       if (rlen > cut_len) continue;
@@ -3056,8 +3056,8 @@ void MirSeparator::aggregate_pairs(Index i0, double sign, std::vector<Cut>& out)
   pair_cols_.clear();
   // Modes (MILP_MIR_PAIRS): 1 general integers, 2 binaries too, 4 continuous columns only, 5 / 6 = 1 / 2 with the
   // continuous ones. Continuous: b1c1s1 (lot sizing with setup times), c-MIR alone by rows added to a start row,
-  // ours / the private reference: 0: 8677 / 8445, 1: 10928 / 18773, 12: 15313 / 20201. The paths add one row
-  // per step for one column; the reference's first step is worth 10000.
+  // root bound: 0: 8677, 1: 10928, 12: 15313 (optimum 24544.25). The paths add one row per step for one
+  // column; stronger bounds are known to be reachable with fewer rows.
   const bool ints = (pair_mode_ & 3) != 0, conts = (pair_mode_ & 4) != 0;
   for (Index j : nz_) {
     if (j >= n_ || agg_[j] == 0.0) continue;
@@ -3426,8 +3426,12 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
   }
   const long long nnz = static_cast<long long>(p.A.index.size());
   const long long budget = static_cast<long long>(kWorkPerNnz * static_cast<double>(std::max<long long>(nnz, 20000)));
-  for (const auto& [score, jb] : cand) {
-    if (work_count_ >= budget) break;
+  for (size_t r = 0; r < cand.size(); ++r) {
+    const Index jb = cand[r].second;
+    if (work_count_ >= budget) {
+      if (ctx_->tableau_rows_left) *ctx_->tableau_rows_left = static_cast<long long>(cand.size() - r);
+      break;
+    }
     for (Index j : tnz_) tab_[j] = 0.0;
     tnz_.clear();
     if (!lp.tableau_row(jb, tab_, tnz_)) continue;

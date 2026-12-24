@@ -27,6 +27,12 @@ double divide_down(double a, double b) {
 }
 double divide_up(double a, double b) { return -divide_down(-a, b); }
 
+// a + b, rounded down: at most the exact sum (its error in double, by Knuth's two sums).
+double add_down(double a, double b) {
+  const double s = a + b, t = s - a;
+  return (a - (s - t)) + (b - t) < 0.0 ? std::nextafter(s, -kInf) : s;
+}
+
 bool small_integer(double v) { return v == std::round(v) && std::abs(v) <= 0x1p40; }
 
 uint64_t mix(uint64_t h) {
@@ -46,8 +52,69 @@ int dicut_mode() { return env_int("MILP_DICUT", 1); }
 
 DicutBreak dicut_break() {
   const int k = env_int("MILP_DEBUG_DICUT_BREAK", 0);
-  return k >= 1 && k <= 3 ? static_cast<DicutBreak>(k) : DicutBreak::None;
+  return k >= 1 && k <= 4 ? static_cast<DicutBreak>(k) : DicutBreak::None;
 }
+
+namespace {
+
+// By row: whether it is an equation among `node` (rows on continuous columns only, one |coefficient| each) that has the
+// columns of an earlier one, with the same signs or all of them turned. The rows' sums find the pairs, then every entry
+// is compared. The right sides are not: two that differ make the model infeasible, and one of the rows is enough.
+std::vector<char> copied_equations(const MipProblem& p, const std::vector<char>& node, long long* work) {
+  const Index n = p.num_cols(), m = p.num_rows();
+  const SparseMatrix& A = p.A;
+  struct Sum {
+    uint64_t hash = 0;
+    Index len = 0, first = -1;  // the earliest row with this sum
+    bool turned = false;        // the first entry is negative: the row is read times -1
+  };
+  std::vector<Sum> sum(static_cast<size_t>(m));
+  auto equation = [&](Index i) { return node[i] && p.row_lb[i] == p.row_ub[i]; };
+  for (Index j = 0; j < n; ++j) {
+    const uint64_t h = mix(static_cast<uint64_t>(j) + 1);
+    for (Index k = A.begin(j); k < A.end(j); ++k) {
+      const double a = A.value[k];
+      if (a == 0.0 || !equation(A.index[k])) continue;
+      Sum& s = sum[A.index[k]];
+      if (s.len++ == 0) s.turned = a < 0.0;
+      s.hash += (a < 0.0) == s.turned ? h : mix(~h);
+    }
+  }
+  std::vector<Index> order;
+  for (Index i = 0; i < m; ++i) {
+    if (equation(i)) order.push_back(i);
+  }
+  std::sort(order.begin(), order.end(), [&](Index a, Index b) {
+    if (sum[a].hash != sum[b].hash) return sum[a].hash < sum[b].hash;
+    return sum[a].len != sum[b].len ? sum[a].len < sum[b].len : a < b;
+  });
+  for (size_t k = 0; k < order.size(); ++k) {
+    Sum& s = sum[order[k]];
+    const bool same = k > 0 && sum[order[k - 1]].hash == s.hash && sum[order[k - 1]].len == s.len;
+    s.first = same ? sum[order[k - 1]].first : order[k];
+  }
+  // Entry by entry against the earliest row.
+  std::vector<Index> equal(static_cast<size_t>(m), 0), at(static_cast<size_t>(m), -1);  // `at`: the last column seen
+  std::vector<char> negative(static_cast<size_t>(m), 0);  // its sign there, turned rows turned
+  for (Index j = 0; j < n; ++j) {
+    for (Index k = A.begin(j); k < A.end(j); ++k) {
+      const Index i = A.index[k];
+      if (A.value[k] != 0.0 && equation(i)) at[i] = j, negative[i] = (A.value[k] < 0.0) != sum[i].turned;
+    }
+    for (Index k = A.begin(j); k < A.end(j); ++k) {
+      const Index i = A.index[k];
+      if (A.value[k] == 0.0 || !equation(i)) continue;
+      const Index f = sum[i].first;
+      equal[i] += f != i && at[f] == j && negative[f] == negative[i];
+    }
+  }
+  std::vector<char> copy(static_cast<size_t>(m), 0);
+  for (const Index i : order) copy[i] = sum[i].first != i && equal[i] == sum[i].len;
+  *work += 3 * A.nnz() + n + m + 8 * static_cast<long long>(order.size());
+  return copy;
+}
+
+}  // namespace
 
 DicutNetwork detect_dicut_network(const MipProblem& p, const DicutDetectOptions& opt) {
   DicutNetwork net;
@@ -95,6 +162,14 @@ DicutNetwork detect_dicut_network(const MipProblem& p, const DicutDetectOptions&
     switches += is_switch(i);
   }
   if (nodes < opt.min_nodes || switches < opt.min_switches) return net;
+  if (opt.copies) {  // a copy of an equation is no node
+    std::vector<char> node(static_cast<size_t>(m));
+    for (Index i = 0; i < m; ++i) node[i] = form[i].node;
+    const std::vector<char> copy = copied_equations(p, node, &net.work);
+    for (Index i = 0; i < m; ++i) {
+      if (copy[i]) form[i].node = false, ++net.copies;
+    }
+  }
 
   // 2. A column in more than two node rows drops an inequality among them first, then the longest if it is longer than
   // the others (models carry, next to the conservation rows, totals over many flows); else there is no network here.
@@ -207,17 +282,44 @@ DicutNetwork detect_dicut_network(const MipProblem& p, const DicutDetectOptions&
 
   // 5. The components, in one direction or in both.
   std::vector<Index> node_of(static_cast<size_t>(m), -1);
+  std::vector<double> least_out[2];  // by row and direction: what the lower bounds take from the node
+  std::vector<char> counted(opt.lower_bounds ? static_cast<size_t>(n) : 0, 0);  // in net.bounds
+  if (opt.lower_bounds) least_out[0].assign(static_cast<size_t>(m), 0.0), least_out[1] = least_out[0];
   for (size_t c = 0; c < comp_rows.size(); ++c) {
     if (comp_refused[c] || comp_switched[c] == 0 || static_cast<Index>(comp_rows[c].size()) < opt.min_nodes) continue;
-    // d of a row read with the sign s, rounded down; -inf: its side for this direction is not there.
-    auto demand_of = [&](Index i, int s) {
-      const double side = s > 0 ? p.row_lb[i] : -p.row_ub[i];
-      return is_finite(side) ? divide_down(side, form[i].mag) : -kInf;
+    // The row's side in direction w; -inf: it has none there and is no node.
+    auto side_of = [&](Index i, int w) { return (w == 0) == (sign[i] > 0) ? p.row_lb[i] : -p.row_ub[i]; };
+    std::vector<Index> bounded[2];
+    if (opt.lower_bounds) {
+      for (const Index j : comp_cols[c]) {
+        const double l = p.col_lb[j];
+        if (!(l > 0.0 && l <= 1e15)) continue;
+        const Ends e = ends_of(j);
+        for (int w = 0; w < 2; ++w) {
+          Index head = -1, tail = -1;
+          for (int k = 0; k < 2; ++k) {
+            if (e.row[k] < 0 || !is_finite(side_of(e.row[k], w))) continue;
+            (((e.coef[k] > 0.0) == ((w == 0) == (sign[e.row[k]] > 0))) ? head : tail) = e.row[k];
+          }
+          if (opt.broken == DicutBreak::Bound && tail < 0) std::swap(head, tail);
+          if (tail < 0 || head >= 0) continue;
+          least_out[w][tail] = add_down(least_out[w][tail], l);
+          bounded[w].push_back(j);
+        }
+      }
+      net.work += 2 * static_cast<long long>(comp_cols[c].size());
+    }
+    // d of a row in direction w, rounded down; -inf: its side for this direction is not there.
+    auto demand_of = [&](Index i, int w) {
+      const double side = side_of(i, w);
+      if (!is_finite(side)) return -kInf;
+      const double d = divide_down(side, form[i].mag);
+      return opt.lower_bounds && least_out[w][i] > 0.0 ? add_down(d, least_out[w][i]) : d;
     };
     int sinks[2] = {0, 0}, usable[2] = {0, 0};
     for (const Index i : comp_rows[c]) {
       for (int w = 0; w < 2; ++w) {
-        const double d = demand_of(i, w == 0 ? sign[i] : -sign[i]);
+        const double d = demand_of(i, w);
         usable[w] += d > -kInf, sinks[w] += d > 0.0;
       }
     }
@@ -231,7 +333,7 @@ DicutNetwork detect_dicut_network(const MipProblem& p, const DicutDetectOptions&
       out.integral = true, out.sinks = sinks[w], out.sources = out.stubs = out.switched = 0;
       double total = 0.0;
       for (const Index i : comp_rows[c]) {
-        const double d = demand_of(i, w == 0 ? sign[i] : -sign[i]);
+        const double d = demand_of(i, w);
         node_of[i] = -1;
         if (!(d > -kInf)) continue;
         node_of[i] = net.num_nodes();
@@ -259,14 +361,16 @@ DicutNetwork detect_dicut_network(const MipProblem& p, const DicutDetectOptions&
       }
       out.integral = out.integral && total <= 0x1p50;
       net.components.push_back(out);
+      for (const Index j : bounded[w]) net.bounds += !counted[j], counted[j] = 1;
       if (!taken) net.switched += out.switched;
       taken = true;
     }
   }
   if (net.switched < opt.min_switches) {
     const long long work = net.work;
+    const Index copies = net.copies;
     net = DicutNetwork{};
-    net.work = work;
+    net.work = work, net.copies = copies;
     return net;
   }
 

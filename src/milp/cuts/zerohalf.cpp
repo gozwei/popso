@@ -165,7 +165,7 @@ void ZeroHalfSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) 
 
   // MILP_ZH_CUTROWS=1 (off): the cut rows of the LP are row sides too, so that a cut can build on the cuts of
   // earlier rounds (with the problem's rows alone every cut has rank 1 and the loop stalls after a round:
-  // net12, 70.27 -> 70.61 where the private reference's zero-half cuts alone climb pass after pass to 110).
+  // net12, 70.27 -> 70.61; zero-half cuts of higher rank are known to reach a far stronger bound).
   // Each as the problem rows: continuous columns at the bound that relaxes the row, integral after a small
   // scale. Their integer coefficients are kept here (xidx / xval, already scaled and rounded).
   static const bool cut_rows = [] { const char* v = std::getenv("MILP_ZH_CUTROWS"); return v && *v && *v != '0'; }();

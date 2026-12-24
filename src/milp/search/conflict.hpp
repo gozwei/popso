@@ -27,6 +27,7 @@ struct Conflict {
   double rhs = 0.0;
   double cutoff = kInf;  // objective cutoff it relies on (kInf: none)
   int owner = -1;        // worker that found it
+  bool sb_closed = false;  // MILP_SB_PROOF: learned at a child strong branching had closed (a count)
   bool is_clause() const { return !upper.empty(); }
   // Whether point x violates it (by more than tol in the linear case).
   bool violated_by(const std::vector<double>& x, double tol = 1e-6) const;
@@ -117,6 +118,7 @@ class ConflictPool {
   long long last_clause_work() const { return last_clause_work_; }
   long long last_clause_hits() const { return last_clause_hits_; }  // bounds implied / failures by clauses
   long long last_hits() const { return last_hits_; }  // conflicts (linear and clauses) that tightened or failed
+  long long last_closed_hits() const { return last_closed_hits_; }  // of last_hits(), those with sb_closed
   const Conflict* culprit() const { return culprit_; }  // conflict that failed in the last propagate()
   int layout() const { return layout_; }
 
@@ -159,7 +161,7 @@ class ConflictPool {
   std::vector<char> queued_;
   std::vector<Index> queue_;
   size_t capacity_ = 0, alive_ = 0;
-  long long last_work_ = 0, last_clause_work_ = 0, last_clause_hits_ = 0, last_hits_ = 0;
+  long long last_work_ = 0, last_clause_work_ = 0, last_clause_hits_ = 0, last_hits_ = 0, last_closed_hits_ = 0;
   const Conflict* culprit_ = nullptr;
 };
 

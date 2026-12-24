@@ -130,6 +130,8 @@ def main(argv=None):
     ap.add_argument("--ymax", type=int, default=None, help="top of the y axis (default: number of instances)")
     ap.add_argument("--solvers", default="popso,highs,scip")
     ap.add_argument("--popso-version", default="", help="popso's version for its label, e.g. v0.19.0")
+    ap.add_argument("--highs-version", default="", help="HiGHS's version for its label, e.g. 1.15.1")
+    ap.add_argument("--scip-version", default="", help="SCIP's version for its label, e.g. 10.0")
     ap.add_argument("--reference", default=str(BENCH / "reference" / "solutions.json"))
     ap.add_argument("--miplib-solu", default=str(BENCH / "reference" / "miplib_solu.json"))
     ap.add_argument("--out", required=True)
@@ -138,9 +140,10 @@ def main(argv=None):
     refs = load_references(args.reference, args.miplib_solu)
     times, n = solve_times(args.result, solvers, refs)
     right = 118
-    if args.popso_version:
-        NAMES["ours"] = f"popso {args.popso_version}"
-        right = 160  # room for the longer label
+    for solver, version in (("ours", args.popso_version), ("highs", args.highs_version), ("scip", args.scip_version)):
+        if version:
+            NAMES[solver] = f"{NAMES[solver]} {version}"
+            right = 160  # room for the longer label
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(svg(times, n, args.title, args.subtitle, args.time_limit, right=right,
                                        tmin=args.tmin, ymax=args.ymax))

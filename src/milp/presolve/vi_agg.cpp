@@ -35,8 +35,9 @@ ViAggResult find_vi_merges(const MipProblem& p, const ViAggOptions& opt) {
   ViAggResult res;
   const Index n = p.num_cols(), m = p.num_rows();
   const SparseMatrix R = p.A.transpose();
-  const long long limit = opt.work_limit > 0 ? opt.work_limit : 20000000LL + 100LL * p.A.nnz();
+  long long limit = opt.work_limit > 0 ? opt.work_limit : 20000000LL + 100LL * p.A.nnz();
   long long& work = res.work;
+  if (opt.row_worth > 0) work += static_cast<long long>(p.A.nnz()) + m;  // the copy by rows and the pass over it
   const bool broken = (vi_debug_broken() & 1) != 0;
   auto carry = [&](Index i) { return opt.carry ? (*opt.carry)[i] : 0.0; };
 
@@ -107,6 +108,26 @@ ViAggResult find_vi_merges(const MipProblem& p, const ViAggOptions& opt) {
     for (size_t k = s; k < e; ++k) need[imps[k].lit] = 1;
   }
   if (res.sides == 0) return res;
+  if (opt.row_worth > 0) {
+    // At best every row at such a column side goes, each merge putting one back, and no merge is larger than its side.
+    std::vector<char> usable(static_cast<size_t>(m), 0);
+    Index rows = 0, longest = 0;
+    for (size_t s = 0, e = 0; s < imps.size(); s = e) {
+      while (e < imps.size() && imps[e].y == imps[s].y) ++e;
+      if (e - s < 2) continue;
+      longest = std::max(longest, static_cast<Index>(e - s));
+      for (size_t k = s; k < e; ++k) {
+        if (imps[k].goes && !usable[imps[k].row]) usable[imps[k].row] = 1, ++rows;
+      }
+    }
+    work += static_cast<long long>(imps.size());
+    res.best_rows = rows - (rows + longest - 1) / longest;
+    limit = std::min(limit, opt.row_worth * res.best_rows);
+    if (work + p.A.nnz() > limit) {
+      res.too_dear = true;
+      return res;
+    }
+  }
 
   // The cliques among them.
   LiteralCliques cl;
@@ -121,7 +142,9 @@ ViAggResult find_vi_merges(const MipProblem& p, const ViAggOptions& opt) {
   std::vector<Index> left(nq, 0);                               // per clique: the column side's implications left
   std::vector<Index> of(2 * static_cast<size_t>(n), -1);        // literal -> its first implication of the column side
   std::vector<char> state;
-  std::vector<size_t> in, again, seen_at(2 * static_cast<size_t>(n), 0);
+  std::vector<size_t> in, again;
+  // grow: per literal the last join that met it, and how many of the present merge's did.
+  std::vector<size_t> seen_at(opt.grow ? 2 * static_cast<size_t>(n) : 0, 0), near(seen_at.size(), 0);
   std::vector<char> row_used(opt.binary_targets ? static_cast<size_t>(m) : 0, 0);
   size_t tick = 0;
   for (size_t s = 0, e = 0; s < imps.size() && !res.stopped; s = e) {
@@ -173,23 +196,37 @@ ViAggResult find_vi_merges(const MipProblem& p, const ViAggOptions& opt) {
         if (o >= 0 && state[o] == 0) state[o] = 1, in.push_back(s + static_cast<size_t>(o));
       }
       if (opt.grow) {
-        // Further implications left, largest gain first, whose literal shares a clique with every member's.
-        for (size_t u = s; u < e && work <= limit; ++u) {
-          if (state[u - s] != 0) continue;
-          const Index lu = imps[u].lit;
+        // Further implications left, largest gain first, whose literal shares a clique with every member's: per literal
+        // the members that it shares one with are counted as they join. The limit is looked at before each clique read: a
+        // join that it cuts short, or leaves out, counts too few, so that nothing more joins.
+        const size_t base = ++tick;
+        const auto join = [&](Index lv) {
           ++tick;
-          size_t hits = 0;
-          for (size_t t = lstart[lu]; t < lstart[lu + 1]; ++t) {
+          work += static_cast<long long>(lstart[lv + 1] - lstart[lv]);
+          for (size_t t = lstart[lv]; t < lstart[lv + 1] && work <= limit; ++t) {
             const size_t q = lq[t];
             if (left[q] < 2) continue;
             work += static_cast<long long>(cstart[q + 1] - cstart[q]);
             for (size_t w = cstart[q]; w < cstart[q + 1]; ++w) {
-              const Index o = of[clit[w]];
-              if (o >= 0 && state[o] == 1 && seen_at[clit[w]] != tick) seen_at[clit[w]] = tick, ++hits;
+              const Index l2 = clit[w], o = of[l2];
+              if (o < 0 || state[o] != 0 || seen_at[l2] == tick) continue;
+              if (seen_at[l2] < base) near[l2] = 0;
+              seen_at[l2] = tick, ++near[l2];
             }
           }
-          if (hits == in.size()) state[u - s] = 1, in.push_back(u);
+        };
+        for (const size_t u : in) {
+          if (work > limit) break;
+          join(imps[u].lit);
         }
+        work += static_cast<long long>(e - s);
+        for (size_t u = s; u < e && work <= limit; ++u) {
+          const Index lu = imps[u].lit;
+          if (state[u - s] != 0 || seen_at[lu] < base || near[lu] != in.size()) continue;
+          state[u - s] = 1, in.push_back(u);
+          join(lu);
+        }
+        if (work > limit) res.stopped = true;  // this merge is still made: a clique, if not the largest
       }
       std::sort(in.begin(), in.end());
       // y's coefficient: the largest of the members'. Rows whose coefficients are far apart do not share a row: one far
@@ -245,6 +282,13 @@ ViAggResult find_vi_merges(const MipProblem& p, const ViAggOptions& opt) {
       }
       work += static_cast<long long>(e - k + again.size());
       if (in.size() < 2 || mg.gone < 2) continue;
+      // The rows that go have two entries each; one of them comes back with y and a term per member.
+      const long long fewer = 2LL * mg.gone - static_cast<long long>(in.size()) - 1;
+      if (opt.row_worth > 0 && fewer < 0) {
+        ++res.adding;
+        continue;
+      }
+      res.entries += fewer;
       mg.scale = scale;
       mg.side = side;
       mg.round = 4.0 * kEps * static_cast<double>(in.size() + 1) * size;
@@ -266,6 +310,12 @@ ViAggResult find_vi_merges(const MipProblem& p, const ViAggOptions& opt) {
       if (state[k - s] != 2) state[k - s] = 2, count(k, -1);
       of[imps[k].lit] = -1;
     }
+  }
+  if (opt.row_worth > 0 && opt.row_worth * (res.gone - static_cast<long long>(res.merges.size())) < work) {
+    res.unpaid = static_cast<Index>(res.merges.size());
+    res.merges.clear();
+    res.merged_lower = res.merged_upper = res.largest = 0;
+    res.replaced = res.gone = res.entries = 0;
   }
   return res;
 }

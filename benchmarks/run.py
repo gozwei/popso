@@ -748,6 +748,10 @@ def log_stats(log_path):
                     r"(\d+) rows for (\d+) more, (\d+) of binaries for (\d+) more", text, re.M)
     if ms:  # T-0967 (as T-0552's line): new rows and the rows that went, then the same for binary targets (level 2)
         rec["vi_agg_rows"], rec["vi_agg_gone"], rec["vi_agg_bin_rows"], rec["vi_agg_bin_gone"] = map(int, ms[-1])
+    ms = re.findall(r"^Binary bounds merged over cliques before probing \(MILP_VI_BINARY_EARLY; the first presolve alone\): "
+                    r"(\d+) rows for (\d+) more, (\d+) entries fewer", text, re.M)
+    if ms:  # T-1046 (as T-0552's line): new rows, the rows that went beyond them, entries fewer
+        rec["vi_early_rows"], rec["vi_early_gone"], rec["vi_early_entries"] = map(int, ms[-1])
     ms = re.findall(r"^Rows propagated with variable implications \(MILP_VI_PROP; every presolve of the solve, sub-MIPs "
                     r"included\): (\d+) binaries fixed, (\d+) integer bounds, (\d+) of these by the objective; (\d+) "
                     r"conflicts", text, re.M)
