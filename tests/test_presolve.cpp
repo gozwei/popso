@@ -1725,6 +1725,15 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
     return v ? std::atoi(v) != 0 : -1;
   }();
   opt.cost_cancel_round = ccround_env >= 0 ? ccround_env != 0 : ((it / 2) ^ (it / 16) ^ (it / 4096)) % 2 == 1;
+  // The exact rows' sides next to the coefficients' roundings (T-0926, opt-in; acts only with subst_roundoff):
+  // MILP_EXACT_SIDE_RECORD=0 / 1 sets it in every case; else on where an odd number of bits 16, 64 and 8192 are set
+  // (about half the cases, with either setting of subst_roundoff, side_nearest, coef_err_range and the other steps mixed
+  // here).
+  static const int xside_env = [] {
+    const char* v = std::getenv("MILP_EXACT_SIDE_RECORD");
+    return v ? std::atoi(v) != 0 : -1;
+  }();
+  opt.exact_side_record = xside_env >= 0 ? xside_env != 0 : ((it / 16) ^ (it / 64) ^ (it / 8192)) % 2 == 1;
   // Variable bounds merged over cliques (T-0967, opt-in): MILP_VI_AGG=0 / 1 / 2 sets the level in every case; else on where
   // an odd number of bits 2, 32 and 1024 are set, with binary targets too (2) where an odd number of 16, 256 and 8192 are.
   static const int viagg_env = [] { const char* v = std::getenv("MILP_VI_AGG"); return v ? std::clamp(std::atoi(v), 0, 2) : -1; }();
@@ -1735,11 +1744,28 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   static const int viprop_env = [] { const char* v = std::getenv("MILP_VI_PROP"); return v ? std::clamp(std::atoi(v), 0, 3) : -1; }();
   opt.vi_prop = viprop_env >= 0 ? viprop_env
                                 : 2 * (((it / 8) ^ (it / 512) ^ (it / 2048)) % 2) + ((it / 4) ^ (it / 128) ^ (it / 8192)) % 2;
+  // Binary targets merged once before probing (T-1046, opt-in; idle beside vi_agg = 2): MILP_VI_BINARY_EARLY=0 / 1 sets it
+  // in every case; else on where an odd number of bits 8, 64 and 1024 are set (about half the cases).
+  static const int viearly_env = [] { const char* v = std::getenv("MILP_VI_BINARY_EARLY"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.vi_binary_early = viearly_env >= 0 ? viearly_env != 0 : ((it / 8) ^ (it / 64) ^ (it / 1024)) % 2 == 1;
   // Interchangeable items merged (T-0962, on since T-0993): MILP_MERGE_ITEMS=0 / 1 sets it in every case; else on where an odd
   // number of bits 4, 32 and 512 are set (about half the cases). Outside presolve_random_items few models here
   // have such rows: there mostly the scan is covered.
   static const int items_env = [] { const char* v = std::getenv("MILP_MERGE_ITEMS"); return v ? std::atoi(v) != 0 : -1; }();
   opt.merge_items = items_env >= 0 ? items_env != 0 : ((it / 4) ^ (it / 32) ^ (it / 512)) % 2 == 1;
+  // Rows for complete groups of products (T-1050, opt-in): MILP_PRODUCT_PARTITION=0 to 2 sets the level in every case;
+  // else on where an odd number of bits 16, 64 and 1024 are set, half of them (bit 2) with the pair rows. Few models here
+  // have products over exactly-one rows: mostly the scan is what this covers; tests/test_product_partition.cpp has them.
+  static const int products_env = [] {
+    const char* v = std::getenv("MILP_PRODUCT_PARTITION");
+    return v ? std::clamp(std::atoi(v), 0, 2) : -1;
+  }();
+  opt.product_partition = products_env >= 0 ? products_env
+                          : ((it / 16) ^ (it / 64) ^ (it / 1024)) % 2 == 1 ? 1 + (it / 2) % 2 : 0;
+  // Coefficients tightened to no less than their gap (T-1089): MILP_COEF_TIGHT_ROUND=0 / 1 sets it in every case;
+  // else on where an odd number of bits 32, 512 and 2048 are set (about half the cases).
+  static const int ctround_env = [] { const char* v = std::getenv("MILP_COEF_TIGHT_ROUND"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.coef_tight_round = ctround_env >= 0 ? ctround_env != 0 : ((it / 32) ^ (it / 512) ^ (it / 2048)) % 2 == 1;
   return opt;
 }
 
@@ -1813,13 +1839,17 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_COPY_DIFF_LAST", [](PresolveOptions& o) { o.copy_diff_last = true; }},
     {"MILP_SUBST_ROUNDOFF", [](PresolveOptions& o) { o.subst_roundoff = false; }},
     {"MILP_COST_CANCEL_ROUND", [](PresolveOptions& o) { o.cost_cancel_round = true; }},
+    {"MILP_EXACT_SIDE_RECORD", [](PresolveOptions& o) { o.exact_side_record = true; }},
     {"MILP_PARITY_FIX", [](PresolveOptions& o) { o.parity_fix = false; }},
     {"MILP_PROBE_EXACT_BOUNDS", [](PresolveOptions& o) { o.probe_exact_bounds = true; }},
     {"MILP_VI_AGG", [](PresolveOptions& o) { o.vi_agg = 1; }},
     {"MILP_VI_AGG", [](PresolveOptions& o) { o.vi_agg = 2; }},
+    {"MILP_VI_BINARY_EARLY", [](PresolveOptions& o) { o.vi_binary_early = true; }},
     {"MILP_VI_PROP", [](PresolveOptions& o) { o.vi_prop = 1; }},
     {"MILP_VI_PROP", [](PresolveOptions& o) { o.vi_prop = 3; }},  // 2 is 1 here: these presolves get no objective's range
     {"MILP_MERGE_ITEMS", [](PresolveOptions& o) { o.merge_items = false; }},  // the default before T-0993
+    {"MILP_PRODUCT_PARTITION", [](PresolveOptions& o) { o.product_partition = 2; }},
+    {"MILP_COEF_TIGHT_ROUND", [](PresolveOptions& o) { o.coef_tight_round = false; }},  // the default before T-1092
 };
 constexpr int kNumSingleSwitches = static_cast<int>(std::size(kSingleSwitches));
 
@@ -1919,17 +1949,21 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_SUBST_EXACT", subst_exact),
     POPSO_NAMED_FIELD("MILP_SUBST_ROUNDOFF", subst_roundoff),
     POPSO_NAMED_FIELD("MILP_COST_CANCEL_ROUND", cost_cancel_round),
+    POPSO_NAMED_FIELD("MILP_COEF_TIGHT_ROUND", coef_tight_round),
+    POPSO_NAMED_FIELD("MILP_EXACT_SIDE_RECORD", exact_side_record),
     POPSO_NAMED_FIELD("MILP_FIXED_VALUE_ERR", fixed_value_err),
     POPSO_NAMED_FIELD("MILP_COEF_ERR_RANGE", coef_err_range),
     POPSO_NAMED_FIELD("MILP_IMPLIED_MARGIN", implied_margin),
     POPSO_NAMED_FIELD("MILP_PARITY_FIX", parity_fix),
     POPSO_NAMED_FIELD("MILP_MERGE_ITEMS", merge_items),
+    POPSO_NAMED_FIELD("MILP_PRODUCT_PARTITION", product_partition),
     POPSO_NAMED_FIELD("MILP_SIDE_RECORD", side_record),
     POPSO_NAMED_FIELD("MILP_PROP_SIDE_CARRY", prop_side_carry),
     POPSO_NAMED_FIELD("MILP_SIDE_NEAREST", side_nearest),
     POPSO_NAMED_FIELD("MILP_COPY_DIFF", copy_diff),
     POPSO_NAMED_FIELD("MILP_COPY_DIFF_LAST", copy_diff_last),
     POPSO_NAMED_FIELD("MILP_VI_AGG", vi_agg),
+    POPSO_NAMED_FIELD("MILP_VI_BINARY_EARLY", vi_binary_early),
     POPSO_NAMED_FIELD("MILP_VI_PROP", vi_prop),
 };
 #undef POPSO_NAMED_FIELD

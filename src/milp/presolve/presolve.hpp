@@ -23,6 +23,7 @@
 #include "milp/core/log.hpp"
 #include "milp/core/types.hpp"
 #include "milp/presolve/merge_items.hpp"
+#include "milp/presolve/product_partition.hpp"
 #include "milp/search/mip_problem.hpp"
 
 namespace milp {
@@ -172,6 +173,25 @@ struct PresolveOptions {
   // 1.1e-13 c3 of 29.5 - 29.5 in a third row, and that row read c3 = 0: 0 against the optimum -2^46 (default settings
   // from v0.16.0 until T-0867, "unbounded" before; unbounded_random_near_rays 8510101 #2156).
   bool subst_roundoff = true;
+  // With subst_roundoff: each row also knows its sides as the exact rows give them, combined with the exact quotients
+  // whose coefficients subst_roundoff records (PresolveWork::xside_). After a substitution a side's rounding record is
+  // cut to what those sides and the coefficients' records leave, where that is less, and a side that the step moved out
+  // to its exact side (fix_side_exact) goes back in by as much, at most as far as it went (MILP_EXACT_SIDE_RECORD=1
+  // switches it on; T-0926). Off: the record is that of the rows combined with the rounded quotients, in which the
+  // quotient's rounding is the free columns' residual, which nothing records; a coefficient stored at its exact value
+  // takes that rounding in a second time. Unfused (x86-64), x out of a row with f = -45 carried the rounding of z's
+  // coefficient into a third row's record as 4.7e-6 and its side 0 moved out to that, where the exact rows leave 0: the
+  // optimum 7.6e-6 read 1.2e-5 (19 of T-0861's review's 41 on x86-64, with subst_roundoff on or off). The exact value
+  // also decides for a cancelled coefficient that goes as a few ulps of the terms: where it is data (its term beyond
+  // kDropTol) it is stored at that value, as subst_roundoff stores one that stays (unfused, z's 1.8e-15 for the exact
+  // -5.7e-14 went, and the optimum -5.7e-14 2^27 with it); only between rows that substitutions alone have changed, whose
+  // coefficients' roundings are all recorded, and only beyond what the input's decimals leave of an exact cancellation
+  // (0.33 - 1.1 (0.33 / 1.1) is 0 as written; PresolveWork::xdoubt_).
+  bool exact_side_record = false;
+  // ... that last rule, about cancelled coefficients. No switch of its own: the caller takes it away for a restart, a
+  // sub-MIP, a second pass and shifted or scaled columns (as copy_diff_last; SearchOptions::as_given), since it reads the
+  // decimals of the user's numbers, and a presolved row's coefficients carry roundings that no record tells.
+  bool exact_side_keep = true;
   // A forcing row's slack has a price: the continuous column that it pays most is fixed off its bound where the row
   // is exact (the row its only one), and the row is not forced when the rest could cost the objective more than
   // 1e-6 (T-0139). MILP_PRESOLVE_OFF=forcing_price: every column at its bound, as before ("all" leaves it on).
@@ -219,6 +239,11 @@ struct PresolveOptions {
   // presolve of a solve only (a restart's problem is that presolve's output), and the sub-MIPs' presolves never do it.
   // On by default since T-0993; MILP_MERGE_ITEMS=0 switches it off.
   bool merge_items = true;
+  // Before anything else, rows that hold at every integral point are added where the input has the products of a column
+  // with every member of an exactly-one row: sum_i y_i = x (or >= x); at 2 also y + y' <= z for two exclusive columns
+  // (product_partition.hpp; T-1050). Nothing is taken away. solver.cpp asks for it in the first presolve of a
+  // solve only, and the sub-MIPs' presolves never do it. Off; MILP_PRODUCT_PARTITION=1 or 2 switches it on.
+  int product_partition = 0;
   // Also substitute non-singleton continuous columns with a nonzero objective coefficient whose bounds the
   // equation does not imply (the bounds stay as the row's sides; MILP_PRESOLVE_ON=subst_bounded). Off: such a
   // column keeps its bounds and variable bounds for the cut separators (tr12-30: the stock columns of the
@@ -326,6 +351,11 @@ struct PresolveOptions {
   // arXiv:2607.04313). 1: for a column y that is no binary; 2: for a binary y too (x1 <= y, x1 + y <= 1). At the start
   // and before the clique extension and probing. Off: the rows stay as they are.
   int vi_agg = 0;
+  // The rows x1 <= y, x2 <= y (or x1 + y <= 1) of binaries of which at most one can be 1 become one row, once: after the
+  // cheap reductions, before the first clique extension and probing, and only where the rows that go are worth more than
+  // the scan that finds them (MILP_VI_BINARY_EARLY=1 switches it on; T-1046). Not in a sub-MIP or a restart, and not
+  // beside vi_agg = 2, which merges such rows in every pass. Off: only vi_agg merges.
+  bool vi_binary_early = false;
   // Row propagation that takes a binary together with the columns it bounds (presolve/vi_prop.hpp; MILP_VI_PROP switches
   // it on; T-0967). 1: the rows; 2: also the objective, between obj_lower and obj_upper; 3: also pairs of literals, whose
   // conflicts go to probing, the clique extension and vi_agg. Only integer columns get bounds. Off: a row's least
@@ -495,6 +525,13 @@ struct PresolveOptions {
   // bounds) are computed without a rounding margin, like those of integral rows: 0.25 + 0.75 gives 1, not
   // 0.9999999996, and the row stays a clique (ProbingOptions::lift_dyadic; MILP_LIFT_DYADIC=1 switches it on).
   bool lift_dyadic = false;
+  // A coefficient tightening never leaves a coefficient below the gap it computed: its step |a| - gap is taken an ulp
+  // smaller where rounding made it larger (PresolveWork::coef_step; T-1089; on by default since T-1092,
+  // MILP_COEF_TIGHT_ROUND=0 switches it off).
+  // Off: the new coefficient is the gap rounded to a multiple of ulp(|a|), up to half of one short, and the row's
+  // margin does not hold |a| where the column's bound is 0: 2^37 y + 4.04 x >= 4.05323929 over binaries became
+  // 4.0532379150390625 y + ..., 1.37e-6 short, and y = 1 alone no longer met it (min 5 y + 9 x: 14 for 5).
+  bool coef_tight_round = true;
   // Probing gives back the outward slack of the continuous bounds its propagation derived, where that is provably
   // valid: liftings round to an integer again on integral data, and continuous columns pinned up to that slack
   // give equivalences (ProbingOptions::exact_slack). Levels: 0 off, 1 both, 2 the equivalences only (the liftings
@@ -683,6 +720,10 @@ struct ViCounts {
   // vi_prop: binaries fixed and bounds of other integer columns that the row's own activity does not give, how many of
   // the two the objective row gave (level 2), and new pairs of literals in conflict (level 3).
   long long fixed = 0, bounds = 0, by_objective = 0, conflicts = 0;
+  // vi_binary_early (T-1046): runs, how many of them scanned for cliques and how many of the scans gave nothing; merged
+  // rows, how many rows and entries fewer that makes; merges not made (more entries) or dropped (the scan cost more).
+  long long early_runs = 0, early_scans = 0, early_empty = 0, early_merged = 0, early_rows = 0, early_entries = 0;
+  long long early_rejected = 0, early_work = 0;
   bool any_merge() const { return merged + merged_binary > 0; }
   bool any_prop() const { return fixed + bounds + conflicts > 0; }
 };
@@ -742,6 +783,7 @@ struct PresolveStats {
   // cost_cancel_round: costs that the switch cancelled where the 1e-14 band keeps them, and kept where it cancels them.
   // Counted only with the switch on.
   long long cost_round_cancelled = 0, cost_round_kept = 0;
+  long long coef_tight_round = 0;  // coefficient tightenings whose step coef_tight_round made an ulp smaller
   long long subst_kept = 0;    // coefficients they cancelled to within 1e-14 and kept (subst_keep)
   long long subst_capped = 0;  // ... to within 1e-9 and kept: dropping them relaxed the row too much (subst_drop_cap)
   // subst_exact: coefficients and costs stored otherwise than without the switch (kept where it drops them or relaxes
@@ -752,6 +794,9 @@ struct PresolveStats {
   // subst_roundoff: coefficients dropped that would have stayed without the switch; coefficients that stayed at their
   // exact value (among subst_kept); sides of rows with nothing but such coefficients stored at their exact value
   long long subst_roundoff = 0, subst_roundoff_value = 0, subst_roundoff_side = 0;
+  // exact_side_record: sides' records cut to the exact rows' (by more than 1e-12 of the side), sides moved back in, and
+  // cancelled coefficients stored at their exact value where the stored one went as a few ulps.
+  long long exact_side_cut = 0, exact_side_back = 0, exact_side_kept = 0;
   long long forcing_locked = 0;  // forcing_locks: rows not forced
   long long forcing_moved = 0, forcing_kept = 0;  // forcing_price: columns fixed off their bound; rows not forced
   // forcing_exact: rows that only the exact slack keeps from being forced; rows forced with another column, or another
@@ -765,6 +810,7 @@ struct PresolveStats {
   long long implied_margin = 0;
   long long parity_fixed = 0;  // parity_fix: binaries fixed
   long long merged_items = 0, merged_cols = 0;  // merge_items: items in the merged classes; columns saved (both places)
+  long long product_rows = 0;                   // product_partition: rows added
   long long carry_skipped = 0;  // continuous implied bounds not applied: the row's carry reaches the old bound (carry_gain)
   long long probes = 0, probing_fixed = 0, probing_bounds = 0, probing_equivs = 0;
   // probe_carry_round: continuous bounds probing derived (or dropped, or found crossing) from a row whose rounding
@@ -931,10 +977,17 @@ class Presolver {
   // postsolved with the exact coefficients and sides stored at their exact values (subst_roundoff_side; T-0867).
   // Counts only. Zero over a solve: the switch changed nothing in it.
   static long long subst_roundoff_total();
+  // Records that exact_side_record cut, sides it moved back in and coefficients it kept (PresolveStats::exact_side_cut +
+  // exact_side_back + exact_side_kept) in every presolve of the process so far, the sub-MIPs' included (T-0926). Counts
+  // only. Zero over a solve: the switch changed nothing in it.
+  static long long exact_side_record_total();
   // Costs that cost_cancel_round decided otherwise than the 1e-14 band (PresolveStats::cost_round_cancelled +
   // cost_round_kept) in every presolve of the process so far, the sub-MIPs' included (T-0946). Counts only. Zero over a
   // solve: the switch changed nothing in it.
   static long long cost_cancel_round_total();
+  // Steps that coef_tight_round made smaller (PresolveStats::coef_tight_round) in every presolve of the process so far,
+  // the sub-MIPs' included (T-1089). Counts only. Zero over a solve: the switch changed nothing in it.
+  static long long coef_tight_round_total();
   // Rows' records that took the error of a continuous column's value (PresolveStats::fixed_value_err) in every presolve
   // of the process so far, the sub-MIPs' included (T-0756). Counts only. Zero over a solve: the switch changed nothing
   // in it.
@@ -980,6 +1033,7 @@ class Presolver {
   // then those of the merged input's presolve), or on its reduced problem (again_: the presolve of that one, merged).
   PresolveStatus run_steps(const MipProblem& in, const PresolveOptions& opt, const Logger& log);
   bool merge(const MipProblem& p, MergePlace where, const PresolveOptions& opt, const Logger& log, MipProblem* merged);
+  bool add_products(const MipProblem& p, const PresolveOptions& opt, const Logger& log, MipProblem* out, long long* rows);
   ItemMerge merged_in_;
   std::vector<Presolver> again_;  // at most one
   ItemMerge merged_out_;          // reduced_ -> again_'s input

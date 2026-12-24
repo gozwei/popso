@@ -24,6 +24,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "milp/cuts/cut.hpp"
 #include "milp/core/debug_crash.hpp"
@@ -40,19 +41,24 @@
 #include "milp/heuristics/cdsearch.hpp"
 #include "milp/heuristics/fpr.hpp"
 #include "milp/heuristics/lattice.hpp"
+#include "milp/heuristics/lattice_eq.hpp"
 #include "milp/heuristics/lmip.hpp"
 #include "milp/heuristics/localsearch.hpp"
 #include "milp/heuristics/pack_repair.hpp"
 #include "milp/heuristics/rounding.hpp"
 #include "milp/heuristics/submip.hpp"
 #include "milp/lp/crossover.hpp"
+#include "milp/lp/lazy_ratio.hpp"
 #include "milp/lp/lp_fold.hpp"
+#include "milp/lp/pivot_mask.hpp"
 #include "milp/lp/recession.hpp"
+#include "milp/lp/row_seed.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/presolve/implied_int.hpp"
 #include "milp/search/band_ray.hpp"
 #include "milp/search/branch_score.hpp"
 #include "milp/search/conflict.hpp"
+#include "milp/search/conflict_replay.hpp"
 #include "milp/search/exact_repair.hpp"
 #include "milp/search/lexred.hpp"
 #include "milp/search/orbitope.hpp"
@@ -66,6 +72,9 @@
 #include "milp/search/pool_arena.hpp"
 #include "milp/search/quad_fold.hpp"
 #include "milp/search/root_dive_budget.hpp"
+#include "milp/search/sb_child_tie.hpp"
+#include "milp/search/sb_local_win.hpp"
+#include "milp/search/sb_proof.hpp"
 
 namespace milp {
 
@@ -120,6 +129,9 @@ std::atomic<long long> g_polish_pool_answers{0}, g_polish_pool_restarts{0}, g_po
 
 // sb_abs_counts (branch_and_bound.hpp), MILP_SB_ABS_BOUND.
 std::atomic<long long> g_sb_abs_children{0}, g_sb_abs_moved{0}, g_sb_abs_differ{0}, g_sb_abs_above{0}, g_sb_abs_root{0};
+
+// dive_overlap_counts (branch_and_bound.hpp), MILP_BARRIER_DIVE_OVERLAP.
+std::atomic<long long> g_dive_overlap_left{0}, g_dive_overlap_ended{0}, g_dive_overlap_stopped{0}, g_dive_overlap_lns{0};
 
 // root_lns_counts (branch_and_bound.hpp), MILP_ROOT_LNS_SKIP_GAP, MILP_ROOT_RENS_SKIP_GAP, MILP_ROOT_LNS_FIRST.
 std::atomic<long long> g_rlns_inside{0}, g_rlns_inside_won{0}, g_rlns_outside{0};
@@ -1042,6 +1054,13 @@ class Search : public BasisOwner {
     long long sep_tries = 0, sep_wins = 0, ev_tries = 0, ev_needed = 0, ev_share = 0;
     long long tmir_turns = 0;  // fresh separation rounds of this worker (see tmir_interval_)
     long long tm_node0 = 0;  // the work count (core/work.hpp) at the start of the node in process() (tm_node_work_)
+    // MILP_TMIR_YIELD (tmir_yield.hpp): the rule; whether it skips the eligible call at hand; the work of the worker's
+    // finished nodes and of all its tableau calls; the counts since the last tm_yield_flush.
+    TmirYield ty;
+    bool ty_skip = false, ty_hit = false, ty_dirty = false;  // ty_hit: a call was useful so far
+    long long ty_calls = 0, ty_nodes = 0, ty_tab = 0;
+    std::vector<char> ty_seen;  // per pool id: a row of this worker's LP already (statistics)
+    TmirYieldTally ty_tally;
     // Pool evidence: the node LP with the base rows only (problem and root cuts), see pool_evidence.
     std::unique_ptr<DualSimplex> base_lp;
     long long base_iters = 0;
@@ -1112,6 +1131,16 @@ class Search : public BasisOwner {
     std::shared_ptr<const Basis> sbr_basis;
     std::vector<std::pair<Index, double>> sbr_fracs;
     std::vector<Index> sbr_seeds;
+    // MILP_SB_PROOF: what the last probe proved; the closed side of the node's selected column. With sbp_: whether the
+    // node is such a child; the conflicts and pseudocost updates of this worker so far.
+    SbClosure sbp_probe, sbp_sel;
+    bool sbp_child = false;
+    long long sbp_conflicts = 0, sbp_pc = 0;
+    // MILP_SB_LOCAL_WIN: the probes of the pass in select_branch; whether a probe of it gave no gain (a failed LP, the
+    // clock); whether the node carries a symmetry group.
+    SbLocalWin sb_lw;
+    bool probe_failed = false, node_orbital = false;
+    SbChildTie sb_ct;  // MILP_SB_CHILD_TIE: the candidates of the pass measured at the score's floor
   };
 
   double cutoff(const Worker& w) const { return w.det ? w.cutoff : cutoff_.load(); }
@@ -1125,6 +1154,7 @@ class Search : public BasisOwner {
     else incumbent_x_global(out);
   }
   void pc_update(Worker& w, Index j, int dir, double gain) {
+    ++w.sbp_pc;
     w.pc->update(j, dir, gain);
     if (w.det) w.pc_log.emplace_back(j, dir, gain);
   }
@@ -1285,14 +1315,31 @@ class Search : public BasisOwner {
   std::atomic<int> clh_skip_rens_{0}, clh_skip_dives_{0}, clh_skip_rins_{0};  // statistics: skipped after the loop
   // The root heuristics after the cut loop by kind (statistics, verbosity 2): runs, with a point, improved the
   // incumbent, seconds (thread time); and the wall time of their two phases (dives / RENS / pump, LNS rounds).
-  enum { kRhPump, kRhRens, kRhLpRens, kRhRins, kRhMutation, kRhFpr, kRhDive, kRhLattice = kRhDive + 4, kRhKinds };  // a dive per DiveRule
+  enum { kRhPump, kRhRens, kRhLpRens, kRhRins, kRhMutation, kRhFpr, kRhDive, kRhLattice = kRhDive + 4, kRhLatticeEq, kRhKinds };  // a dive per DiveRule
   struct RhAcct {
     int runs = 0, found = 0, wins = 0;
     double secs = 0.0;
   };
+  static const char* rh_name(int kind) {
+    static const char* const kNames[kRhKinds] = {"pump",           "RENS",             "LP sub-MIP",  "RINS",              "mutation",
+                                                 "FPR",            "fractional dive",  "coefficient dive", "guided dive", "vector-length dive",
+                                                 "lattice pair",   "lattice equations"};
+    return kind >= 0 && kind < kRhKinds ? kNames[kind] : "?";
+  }
   RhAcct rh_acct_[kRhKinds];  // guarded by rh_mu_
   std::mutex rh_mu_;
   double rh_wall_tasks_ = 0.0, rh_wall_lns_ = 0.0;
+  // The wait for the last root heuristic (T-1049; statistics at verbosity 2, no decision reads them): the first root of
+  // the main search in opportunistic mode, its root heuristics before the tree. Timer values (< 0: not reached): the
+  // first phase's last task was the only one left from alone0 to alone1, the LNS rounds after it ran from lns0 to lns1.
+  struct RootWait {
+    double alone0 = -1.0, alone1 = -1.0, lns0 = -1.0, lns1 = -1.0;
+    int kind = -1;         // kRh... of that task
+    int threads = 0;       // threads of the phase, all but one of them idle meanwhile
+    double inc = kInf;     // the incumbent when that task was alone
+    bool restart = false;  // the fixings then already asked for a root restart
+  };
+  RootWait root_wait_;
   // MILP_ROOT_HEUR_RULE_BUDGET (rule_heur_threads): the wait for a restart within reach, in seconds (0: no budget,
   // the root heuristics before the tree run to their end), and the threads of what it leaves to run beside the tree.
   double rule_wait_ = 0.0;
@@ -1330,11 +1377,48 @@ class Search : public BasisOwner {
   bool rens_side_ok_ = false;
   std::thread rens_side_th_;       // the RENS sub-MIP's thread, joinable until the tree's helper or rens_side_join joins it
   void rens_side_join(bool stop);  // stop: tell the sub-MIP to end (heur_stop_) before the join
+  // MILP_BARRIER_DIVE_OVERLAP=1 (T-1049; default 0: off): after a barrier root the vector-length dive, whose cap is the
+  // root LP's own time (MILP_BARRIER_DIVE_TL), runs on a thread of its own, which its task waits for. Once it has been
+  // the phase's only task for MILP_BARRIER_DIVE_OVERLAP_MIN seconds (default 0.5), an incumbent exists and no root
+  // restart is due, the task returns without it: the LNS rounds and then the tree run on one thread less, and the
+  // thread offers its point itself. The dive's budget and caps stay as they are. A root restart waits for its end, the
+  // end of the search stops it (heur_stop_). Opportunistic mode, the first root of the main search, its root
+  // heuristics before the tree (rens_side_ok_), not together with MILP_ROOT_RENS_ASYNC or MILP_ROOT_HEUR_RULE_BUDGET.
+  // Off: with five long dives left running (4 threads, 120 s) neither the bound nor the incumbent at the limit was better
+  // for it, though the tree started 8 to 27 s earlier than in the runs that waited.
+  // DiveSide: what the task and the thread share (owned by both: the thread may outlive root_heuristics).
+  struct DiveSide {
+    std::mutex mu;
+    std::condition_variable cv;
+    int left = 0;           // tasks of the running batch not ended yet, the dive's own included (run_tasks)
+    bool done = false;      // the dive has ended and its result is below: the task takes it
+    bool released = false;  // the task has returned: the thread offers the point itself
+    std::unique_ptr<DualSimplex> lp;  // the thread's own, freed when the dive ends
+    std::unique_ptr<DomainPropagator> prop;
+    std::shared_ptr<const std::vector<double>> inc;  // the incumbent when the task was made (may be empty)
+    DiveLimits lim;
+    double repair_end = kInf;  // try_incumbent's deadline (MILP_ROOT_REPAIR_CAP)
+    bool ok = false;
+    std::vector<double> sol;
+    DiveOutcome out;
+    long long iters = 0;
+    long long work = 0;  // the thread's work count (work::Collect), added after its join
+  };
+  std::shared_ptr<DiveSide> dive_side_;
+  std::thread dive_side_th_;                // joinable until its task, the tree's helper or dive_side_join joins it
+  std::atomic<bool> dive_side_on_{false};   // the dive goes on without its task: one thread less for the rest
+  // Starts the dive of `side` and waits for it; true: left running (released), the thread to be joined later.
+  bool dive_side_run(const std::shared_ptr<DiveSide>& side, const std::function<bool()>& restart_due);
+  void dive_side_join(bool stop);  // stop: tell the dive to end (heur_stop_) before the join
+  void dive_side_add_work();       // after the join
   // MILP_LATTICE_PAIR (T-0579; lattice.hpp): the pairs of p_, found once at the start of run() (main search only), and
   // the step's counts over this search's roots (the "Lattice step" line at the end).
   LatticePairs lattice_;
   std::atomic<int> lattice_calls_{0}, lattice_found_{0}, lattice_tried_{0};
   std::atomic<long long> lattice_nodes_{0};
+  // MILP_LATTICE_EQ (T-1054; lattice_eq.hpp): p_'s form, read once at the start of run() (main search only).
+  LatticeEqScan lattice_eq_;
+  std::atomic<bool> lattice_eq_ran_{false};
   void clh_point(const DualSimplex& lp);
   void clh_result(int kind, bool found, bool win, double secs);
   void clh_end();
@@ -1387,6 +1471,7 @@ class Search : public BasisOwner {
   std::atomic<bool> root_done_{false};  // the root node has been processed (ends the early LNS)
   // MILP_ROOT_HEUR_RULE: the early LNS goes on past the root while the root heuristics run beside the tree.
   std::atomic<bool> early_lns_open_{false};
+  std::atomic<bool> early_lns_on_{false};  // the helper thread is in that loop (MILP_BARRIER_DIVE_OVERLAP counts it)
   std::atomic<long long> lns_last_node_{0}, sub_iters_{0};
   std::atomic<long long> lns_last_iters_{0};  // search LP iterations at the last tree sub-MIP
   LnsState lns_;  // opportunistic mode; guarded by lns_mu_
@@ -1394,6 +1479,13 @@ class Search : public BasisOwner {
   // Reliability branching. Returns the branching variable, or -1 if strong
   // branching proved the node infeasible.
   Index select_branch(Worker& w, double obj, const Basis& basis);
+  // MILP_SB_LOCAL_WIN (sb_local_win.hpp): the column to branch on when the pass's winner is `best`: a measured candidate
+  // in the place of an unprobed, unreliable winner that does not hold against it. plain: the scores are the plain gain
+  // products and no other probing option acts.
+  Index local_win(Worker& w, Index best, bool plain);
+  // MILP_SB_CHILD_TIE (sb_child_tie.hpp): the column to branch on when the pass's winner is `best`: among the candidates
+  // measured at the floor on both sides, one whose children's points leave fewer of the node's fractional columns.
+  Index child_tie(Worker& w, Index best, bool plain);
   // Strong-branching probe: LP gain of bounds [lb, ub] on j (kInf if infeasible). bound: the gain of an
   // optimal probe is used as a bound (root strong branching, MILP_SB_BOUNDS), so it comes from the probe's
   // safe bound (lp_bound); otherwise only a cutoff verdict is checked that way. pt (MILP_SB_REUSE): the LP point's
@@ -1401,6 +1493,7 @@ class Search : public BasisOwner {
   // extra (MILP_ORB_FIX, an orbital down probe): further columns whose upper bound is ub too.
   // child_bound (with bound; MILP_SB_ABS_BOUND): the safe bound itself of a probe that ends optimal below the cutoff,
   // in the LP's objective; -kInf of any other probe (stopped early: no bound; infeasible or cut off: the gain says it).
+  // left (MILP_SB_CHILD_TIE): the fractional columns of the probe's point, when its gain is a measured one at the floor.
   struct ProbePoint {
     std::vector<double> x;
     double gain = 0.0;
@@ -1408,7 +1501,7 @@ class Search : public BasisOwner {
   };
   double probe(Worker& w, Index j, double lb, double ub, double obj, const Basis& basis, bool* exact,
                bool bound = false, ProbePoint* pt = nullptr, const std::vector<Index>* extra = nullptr,
-               double* child_bound = nullptr);
+               double* child_bound = nullptr, SbChildCount* left = nullptr);
   // Root strong branching rounds (see the definition): 0 = continue with branching, 1 = global
   // fixings applied (the root is processed again), 2 = the root is infeasible / cut off.
   int root_strong_branching(Worker& w, double obj, const Basis& basis);
@@ -1739,6 +1832,11 @@ class Search : public BasisOwner {
   // Deterministic mode: a worker's verdicts of the round (Worker::below_new) into the shared ones, at the merge.
   void below_merge(Worker& w);
   // below_bound_, the main search only (sub-MIPs and their callers keep their incumbents as they are).
+  // The root of the main search's first tree (CutLoopOptions::first_root).
+  bool first_root() const {
+    return opts_.sub_mip_heuristics && !opts_.no_zerohalf && opts_.restarts_done == 0 && opts_.tree_restarts_done == 0 &&
+           opts_.est_restarts_done == 0;
+  }
   bool below_on() const { return below_bound_ && below_ints_ && opts_.sub_mip_heuristics; }
   // The bound the search has proved (below_bound_resolve): the trivial bound and below_note_bound's (the root LP's
   // safe bound, the root bound, and the tree's bound once its workers ended; set under inc_mu_, only rises).
@@ -1873,6 +1971,49 @@ class Search : public BasisOwner {
     ++slack_orig_taken_;
     return true;
   }
+  // MILP_INC_ORIG (SearchOptions::incumbent_check): points asked for and points refused. A point asked for again (at the
+  // node whose LP point it is, after it was refused as an incumbent) counts again.
+  mutable std::atomic<long long> inc_orig_asked_{0}, inc_orig_refused_{0};
+  // Whether the problem before presolve holds x, of objective obj (internal, without the offset): true with the switch
+  // off. A refused point is noted for MipResult::refused_x. better: as SearchOptions::incumbent_check's.
+  bool held_before_presolve(const std::vector<double>& x, double obj, const char* source,
+                            std::vector<double>* better = nullptr) const;
+  // The same for a point about to become the incumbent. MILP_INC_ORIG_TAKE: with a yes, a better point that the check
+  // offers replaces x and obj (take_repaired; own: obj is own_objective's).
+  bool held_or_repaired(std::vector<double>& x, double& obj, const char* source, bool own) const {
+    if (!opts_.incumbent_check) return true;
+    std::vector<double> better;
+    if (!held_before_presolve(x, obj, source, &better)) return false;
+    if (!better.empty()) take_repaired(std::move(better), x, obj, source, own);
+    return true;
+  }
+  // y in place of x where it could be the incumbent as x can: this problem holds it within kFeasTol, its objective is
+  // lower, and neither below the proven bound (MILP_INC_BELOW_BOUND re-solved x, not y) nor beyond the limits
+  // (MILP_INC_FINITE). Not with rows outside the LP or an exact answer asked for: their points are adjusted first.
+  void take_repaired(std::vector<double> y, std::vector<double>& x, double& obj, const char* source, bool own) const;
+  mutable std::atomic<long long> inc_orig_taken_{0};  // points replaced
+  // The same for a point that closes a node: one that does not beat the cutoff claims nothing, and is not asked for.
+  bool closes_before_presolve(const Worker& w, const std::vector<double>& x, double obj) const {
+    return !opts_.incumbent_check || obj >= cutoff(w) || held_before_presolve(x, obj, "LP, to close a node");
+  }
+  // Whether the search is to end NUMERIC on its refusals (solver.cpp then solves without presolve): the presolved problem
+  // can have the optimum of the one before it only as points that one does not hold, and then the tree does not end.
+  // - lb, the tree's bound, meets the best refused point within the gap tolerances, which is where the search ends with
+  //   the switch off, and kIncOrigRefusals were not enough to get past it (t0821_near_parallel7534.mps, 6551 refusals in
+  //   20,000 nodes and no solution).
+  // - The same with fewer refusals in a search with nothing in hand (no incumbent, no cutoff from outside), after a
+  //   quarter of the effort made when the tree first asked, at least 1000 (t0683_near_parallel9532.mps: one refusal, at
+  //   the root, and no solution in 78,000 nodes; the re-solve needs 2). Effort: LP iterations and nodes.
+  // - Nothing in hand and lb short of the best refused point: after ten times that effort, at least 20,000. With the
+  //   switch off the false point cuts that tree down; here nothing does, and the re-solve must have time left (the same
+  //   model with a gap of 1e-12: the bound stays 6e-8 below the point).
+  // Asked where the gap is, in deterministic mode at the end of a round (the counts are the same in every run there).
+  bool refusals_close(double lb);
+  static constexpr long long kIncOrigRefusals = 100;
+  static constexpr long long kIncOrigEffortMet = 1000, kIncOrigEffortShort = 20000;
+  mutable std::atomic<double> inc_orig_best_{kInf};  // the least objective refused (internal, without the offset)
+  std::atomic<long long> inc_orig_effort_{-1};       // the effort when refusals_close first had nothing in hand
+  std::atomic<bool> inc_orig_stop_{false};           // refusals_close ended the search
   mutable std::atomic<long long> slack_reduced_{0};  // MILP_INT_SLACK: fixed-integer LPs re-solved without the integers
   mutable std::atomic<long long> slack_reduced_failed_{0};  // ... whose re-solve failed too (no verdict, no point)
   // MILP_REDUCED_TOL: rows of solve_fixed_reduced judged by their continuous part's range (infeasible, dropped,
@@ -2418,6 +2559,9 @@ class Search : public BasisOwner {
   bool use_concurrent_root() const;
   void concurrent_root(DualSimplex& lp);
   bool folded_root(DualSimplex& lp);
+  // MILP_ROOT_ROW_SEED: gives a tall root LP the basis of a scratch LP over a part of its rows (lp/row_seed.hpp).
+  void seed_root_rows(DualSimplex& lp, const std::atomic<bool>* stop, const std::function<bool(long long)>& checkpoint,
+                      long long checkpoint_every);
   // MILP_BARRIER_DSE (default 1; 0: off): the crossover basis gets exact dual steepest-edge weights for the
   // re-solves after it (set_basis: computed at the next solve, one unit btran per row). The weights the
   // crossover's primal cleanup leaves made the root cut rounds slow: uccase9, 23217 cleanup iterations, its
@@ -2731,6 +2875,17 @@ class Search : public BasisOwner {
   // nodes' work (also with the switch off) and the rows skipped. The knob is read per search.
   const double tm_dense_ = knob("MILP_TMIR_DENSE", 0.0);
   std::atomic<long long> tm_calls_{0}, tm_work_{0}, tm_node_work_{0}, tm_dense_rows_{0};
+  // MILP_TMIR_YIELD (T-1043; default 0, off; 1 counts, 2 acts; the rule and the counts: tmir_yield.hpp). It decides
+  // after tmir_turn, about the tableau separator's call only: the other separators, the pool's scans and tmir_result
+  // see a skipped call as a round that was not the tableau cuts' turn. The knob is read per search.
+  const int tm_yield_ = static_cast<int>(knob("MILP_TMIR_YIELD", 0));
+  std::mutex ty_mu_;
+  TmirYieldTally ty_total_;  // guarded by ty_mu_
+  bool tmir_yield_turn(Worker& w);
+  bool tmir_yield_dup(Worker& w, const Cut& c) const;
+  void tmir_yield_record(Worker& w, TmirOutcome& o, std::vector<Cut>* sel);
+  void tmir_yield_rows(Worker& w, const std::vector<int>& ids, bool scan);
+  void tmir_yield_flush(Worker& w);
   int pool_interval(const Worker& w) const { return w.det ? w.pool_interval : pool_interval_.load(); }
   void sep_result(Worker& w, bool win);
   void pool_evidence(Worker& w, int depth);
@@ -2755,6 +2910,10 @@ class Search : public BasisOwner {
   // Statistics (verbosity 2): held copies taken from the storing worker's LP (pool_hold), warm starts that found
   // no cut for a pool row of their basis and started cold (pool_prepare; none since T-0192).
   std::atomic<long long> ncp_reheld_{0}, ncp_held_miss_{0};
+  // For ncp_reheld_ in the rounds of the deterministic search (0: not in one): the round, and per id the one in
+  // which its held copy was last freed (T-1063).
+  long long ncp_round_ = 0;
+  std::vector<long long> ncp_freed_;
   // own: the storing worker's cuts by id (Worker::pool), which hold every row of its LP; null at the root.
   void pool_hold(const PackedBasis& b, int delta, const std::vector<std::shared_ptr<const Cut>>* own = nullptr);
   std::shared_ptr<const Cut> pool_held_cut(int id);
@@ -2820,6 +2979,18 @@ class Search : public BasisOwner {
   bool conf_gate_ = false;
   std::atomic<long long> cg_closes_{0}, cg_opens_{0}, cg_closed_nodes_{0};
   std::atomic<long long> trail_mismatch_{0};
+  // MILP_CONFLICT_REPLAY (conflict_replay.hpp; off): the first clause of each propagation failure loses the literals
+  // its others imply, once the search has learned kReplayOpenAt clauses from such failures (2: from the start, for
+  // tests). Not in sub-MIPs. The deterministic tree opens it at a round barrier (replay_open_, written there only);
+  // replay_late_ counts the clauses the rounds before had learned beyond that number. Read per search. Statistics: the
+  // uses of shortened clauses in the pools (bounds tightened or nodes closed), and the closed nodes of them.
+  const int replay_ = opts_.sub_mip_heuristics ? static_cast<int>(knob("MILP_CONFLICT_REPLAY", 0)) : 0;
+  const long long replay_open_at_ = replay_ >= 2 ? 0 : kReplayOpenAt;
+  bool replay_open_ = replay_ >= 2;
+  long long replay_late_ = 0;
+  std::atomic<long long> replay_hits_{0}, replay_prunes_{0};
+  std::mutex replay_mu_;
+  ConflictReplay replay_sum_;  // under replay_mu_
   // Cut-based conflict analysis (genres.hpp), MILP_GENRES: 0 off, 1 with the clauses (default), 2 clauses
   // only when resolution fails. Statistics: calls, learned (by outcome), steps, reductions, MIR, nonzeros.
   int genres_ = static_cast<int>(knob("MILP_GENRES", 1));
@@ -2832,6 +3003,22 @@ class Search : public BasisOwner {
   const bool sb_pairstop_ = knob("MILP_SB_PAIRSTOP", 0) > 0;
   std::atomic<long long> sb_pair_skips_{0};
   const bool sb_abs_ = sb_abs_bound_enabled();  // MILP_SB_ABS_BOUND (branch_and_bound.hpp), read per search
+  // MILP_SB_PROOF (sb_proof.hpp; 2 by default, 0 off): 1 follows the children strong branching closed, 2 gives them the
+  // probe's cutoff as their bound. Read per search.
+  const int sb_proof_ = sb_proof_mode();
+  const std::unique_ptr<SbProofObs> sbp_ = sb_proof_ & kSbProofCount ? std::make_unique<SbProofObs>() : nullptr;
+  // MILP_SB_LOCAL_WIN (sb_local_win.hpp; 0 off, 1 on, 2 count only). Read per search. What became of the branchings, and
+  // those changed after the search's first kSbLocalWinEarly branchings.
+  static constexpr long long kSbLocalWinEarly = 2048;
+  const int sb_local_win_ = static_cast<int>(knob("MILP_SB_LOCAL_WIN", 0));
+  std::atomic<long long> sblw_[kSbWinKinds] = {};
+  std::atomic<long long> sblw_late_{0};
+  // MILP_SB_CHILD_TIE (sb_child_tie.hpp; 0 off, 1 on, 2 count only). Read per search. What became of the branchings;
+  // those changed after the first kSbLocalWinEarly branchings; those the full counts speak against (count only); the
+  // columns read for the node's counts.
+  const int sb_child_tie_ = static_cast<int>(knob("MILP_SB_CHILD_TIE", 0));
+  std::atomic<long long> sbct_[kSbTieKinds] = {};
+  std::atomic<long long> sbct_late_{0}, sbct_reversed_{0}, sbct_cols_{0};
   // MILP_SB_STOP (T-0306; 0 off, 1 popso's budget, 2 SCIP's and HiGHS's): no probes beyond the strong-branching
   // iteration budget (select_branch); the branching decisions made without probes for it. Read per search.
   const int sb_stop_ = static_cast<int>(knob("MILP_SB_STOP", 0));
@@ -5165,6 +5352,69 @@ double Search::own_objective(const std::vector<double>& x) const {
   return s.value();
 }
 
+void Search::take_repaired(std::vector<double> y, std::vector<double>& x, double& obj, const char* source,
+                           bool own) const {
+  if (y.size() != x.size() || p_.nonlinear() || opts_.answer_exact || !(point_violation(y) <= kFeasTol)) return;
+  const double o = own ? own_objective(y) : p_.objective(y) - p_.offset;
+  if (!(o < obj) || (below_on() && below_slightly(o, below_proven()))) return;
+  if (inc_finite_ && beyond_incumbent_limits(y, o, obj_open_)) return;
+  const long long k = ++inc_orig_taken_;
+  log_.log(k <= 5 ? 2 : 3, "  point %.10g (%s) repaired to %.10g, taken in its place (MILP_INC_ORIG_TAKE)\n",
+           p_.display_sense * (obj + p_.offset), source, p_.display_sense * (o + p_.offset));
+  x = std::move(y);
+  obj = o;
+}
+
+bool Search::held_before_presolve(const std::vector<double>& x, double obj, const char* source,
+                                  std::vector<double>* better) const {
+  if (!opts_.incumbent_check) return true;
+  ++inc_orig_asked_;
+  const double o = obj + p_.offset;
+  bool holds;
+  long long spent = 0;
+  {
+    // The LPs of the check decide on a point that is found: not cut short where the tree has ended or a heuristic's share
+    // of the work is used up (a true point refused, and the refusal kept). Their work counts.
+    const SearchStopLift lift;
+    const work::Collect collect(&spent);
+    holds = opts_.incumbent_check(x, o, better);
+  }
+  work::add(spent);
+  if (holds) return true;
+  const long long k = ++inc_orig_refused_;
+  log_.log(k <= 5 ? 2 : 3, "  point %.10g (%s) refused: the problem before presolve does not hold it at its objective "
+           "(violation %.3g here; MILP_INC_ORIG)\n", p_.display_sense * o, source, p_.max_violation(x));
+  std::lock_guard<std::mutex> lk(refused_mu_);
+  if (o < refused_obj_ || (o == refused_obj_ && x < refused_x_)) refused_obj_ = o, refused_x_ = x;
+  if (obj < inc_orig_best_.load()) inc_orig_best_ = obj;
+  return false;
+}
+
+bool Search::refusals_close(double lb) {
+  const long long refused = opts_.incumbent_check ? inc_orig_refused_.load() : 0;
+  if (refused == 0) return false;
+  const double best = inc_orig_best_.load();
+  const bool met = gap_closed_at(lb, best);
+  bool ends = met && refused >= kIncOrigRefusals;
+  long long since = 0;
+  if (!ends && !is_finite(incumbent_.load()) && !is_finite(external_cutoff_)) {
+    const long long now = lp_iters_.load() + nodes_.load();
+    long long mark = -1;
+    if (inc_orig_effort_.compare_exchange_strong(mark, now)) mark = now;
+    since = now - mark;
+    ends = since >= (met ? std::max(kIncOrigEffortMet, mark / 4) : std::max(kIncOrigEffortShort, 10 * mark));
+  }
+  if (!ends) return false;
+  if (!inc_orig_stop_.exchange(true)) {
+    log_.log(1, "%lld points refused that the problem before presolve does not hold, the best, %.10g, with the bound "
+             "%.10g: the search ends NUMERIC%s (MILP_INC_ORIG)\n", refused, p_.display_sense * (best + p_.offset),
+             p_.display_sense * (lb + p_.offset),
+             since > 0 ? (", without a solution after " + std::to_string(since) + " more LP iterations and nodes").c_str()
+                       : "");
+  }
+  return true;
+}
+
 bool Search::try_incumbent(Worker& w, const std::vector<double>& x_in, const char* source, bool own) {
   if (!w.det) return try_incumbent(x_in, source, kInf, &w, own, own);
   std::vector<double> x;
@@ -5176,6 +5426,7 @@ bool Search::try_incumbent(Worker& w, const std::vector<double>& x_in, const cha
   if (!below_bound_resolve(x, obj, source, &w)) return false;  // refused at the repair stop
   if (opts_.answer_exact && !made_exact(x, &obj, nullptr)) return false;  // it may have replaced x
   if (obj >= w.incumbent || obj >= external_cutoff_) return false;
+  if (!held_or_repaired(x, obj, source, own)) return false;  // MILP_INC_ORIG; it may have replaced x
   if (refuse_beyond_limits(x, obj, source)) return false;
   w.incumbent = obj;
   w.cutoff = std::min(w.cutoff, prune_threshold(obj));
@@ -5195,7 +5446,7 @@ bool Search::try_incumbent(const std::vector<double>& x_in, const char* source, 
   if (own) obj = own_objective(x);
   std::vector<double> reported;
   const double tree_lb = obj < incumbent_.load() ? contra_tree_bound() : -kInf;  // before the point is taken
-  const double terms = contra_fix_ && is_finite(tree_lb) ? contra_terms(x) : 0.0;  // x moves into inc_x_ below
+  double terms = contra_fix_ && is_finite(tree_lb) ? contra_terms(x) : 0.0;  // x moves into inc_x_ below
   for (;;) {
     // MILP_INC_BELOW_BOUND: checked against the proven bound, and again when that rose before the point was taken
     // (the root's LP on the main thread; both under inc_mu_): its cutoff reaches no reduction unchecked.
@@ -5203,6 +5454,12 @@ bool Search::try_incumbent(const std::vector<double>& x_in, const char* source, 
     if (below_bound_ && obj < incumbent_.load()) {
       if (!below_bound_resolve(x, obj, source, node)) return false;
       if (opts_.answer_exact && !made_exact(x, &obj, nullptr)) return false;  // it may have replaced x
+    }
+    // MILP_INC_ORIG: the point as it would be taken, before the lock (an LP over the problem before presolve).
+    if (opts_.incumbent_check && obj < incumbent_.load() && obj < external_cutoff_) {
+      const double asked = obj;
+      if (!held_or_repaired(x, obj, source, own)) return false;
+      if (obj < asked && contra_fix_ && is_finite(tree_lb)) terms = contra_terms(x);  // MILP_INC_ORIG_TAKE replaced x
     }
     std::lock_guard<std::mutex> lk(inc_mu_);
     if (below_bound_ && below_proven() > proven) continue;
@@ -5842,6 +6099,10 @@ int Search::separate_node(Worker& w, bool tmir) {
     ctx.tableau_max_struct = static_cast<Index>(std::min(tm_dense_ * static_cast<double>(max_nnz), 2e9));
     ctx.tableau_dense_rows = &dense_rows;
   }
+  TmirOutcome tcall;  // MILP_TMIR_YIELD: the tableau call (tcall_ran), its cuts are the candidates from tcall_from on
+  bool tcall_ran = false;
+  size_t tcall_from = 0;
+  if (tm_yield_ > 0) ctx.tableau_rows_left = &tcall.rows_left;
   std::vector<Cut> cand;
   // The separators poll interrupted_or_expired(): the search's time limit is their deadline here.
   DeadlineScope sep_deadline(params_.time_limit - timer_.elapsed());
@@ -5879,6 +6140,8 @@ int Search::separate_node(Worker& w, bool tmir) {
       mir_ran = true;
     }
     const long long ns = now_ns();
+    const long long work0 = work::now();
+    const size_t cand0 = cand.size();
     w.seps[k]->separate(ctx, cand);
     work::add(w.seps[k]->work());
     if (k < kSepStats) sep_k_ns_[k] += now_ns() - ns;
@@ -5886,11 +6149,16 @@ int Search::separate_node(Worker& w, bool tmir) {
       ++tm_calls_;
       tm_work_ += w.seps[k]->work();
       if (dense_rows > 0) tm_dense_rows_ += dense_rows;
+      tcall_ran = tm_yield_ > 0;
+      tcall_from = cand0;
+      tcall.made = static_cast<long long>(cand.size() - cand0);
+      tcall.work = work::now() - work0;
     }
     if (interrupted_or_expired()) return 0;  // the node is abandoned: no further separator, no re-solve
   }
   if (cand.empty()) {
     mir_account(nullptr);
+    if (tcall_ran) tmir_yield_record(w, tcall, nullptr);
     return 0;
   }
   CutPoolOptions popt;
@@ -5898,9 +6166,12 @@ int Search::separate_node(Worker& w, bool tmir) {
   popt.max_nnz = max_nnz;
   popt.set_dense(p_, false);
   CutPool pool(p_, popt);
-  for (Cut& c : cand) pool.add(std::move(c), x);
+  for (size_t q = 0; q < cand.size(); ++q) {
+    if (!pool.add(std::move(cand[q]), x) && tcall_ran && q >= tcall_from) ++tcall.refused;
+  }
   std::vector<Cut> sel = pool.select();
   mir_account(&sel);
+  if (tcall_ran) tmir_yield_record(w, tcall, &sel);
   if (sel.empty()) return 0;
   carry_count_cuts(sel.data(), sel.size());
   for (const Cut& c : sel) {
@@ -5929,6 +6200,7 @@ int Search::separate_node(Worker& w, bool tmir) {
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     pool_add_rows(w, ids);
+    if (tm_yield_ > 0) tmir_yield_rows(w, ids, false);
     return static_cast<int>(ids.size());
   }
   {
@@ -5937,6 +6209,88 @@ int Search::separate_node(Worker& w, bool tmir) {
   }
   apply_global_cuts(w);
   return added;
+}
+
+// MILP_TMIR_YIELD: an eligible tableau call is at hand (tmir_turn said yes); false if the rule skips it.
+bool Search::tmir_yield_turn(Worker& w) {
+  if (tm_yield_ <= 0) return true;
+  w.ty_skip = w.ty.skip();
+  if (!w.ty_skip || tm_yield_ == 1) return true;  // 1 counts only: the call runs, tmir_yield_record knows its class
+  ++w.ty_tally.c[1].calls;
+  w.ty_dirty = true;
+  return false;
+}
+
+// Is c (selected at a node) a cut the worker's pool has already? pool_separate scans that one at every node: finding
+// it again adds nothing. Exact entries, as MILP_POOL_DEDUP; also the cuts of this round that wait for the barrier.
+bool Search::tmir_yield_dup(Worker& w, const Cut& c) const {
+  for (size_t id = 0; id < w.pool.size(); ++id) {
+    if (w.pool[id] && !w.pool_dead[id] && c.repeats(*w.pool[id])) return true;
+  }
+  for (const Cut& o : w.new_cuts) {
+    if (c.repeats(o)) return true;
+  }
+  return false;
+}
+
+// A tableau call ended (sel: the cuts the node's selection took, from every separator; null: no candidate at all).
+// With 1 nothing here is counted as work and no decision reads it.
+void Search::tmir_yield_record(Worker& w, TmirOutcome& o, std::vector<Cut>* sel) {
+  const int cls = w.ty_skip ? 1 : 0;
+  w.ty_tab += o.work;
+  const long long node_work = w.ty_nodes + (work::now() - w.tm_node0) - w.ty_tab;
+  for (size_t q = 0; sel && q < sel->size(); ++q) {
+    Cut& s = (*sel)[q];
+    if (s.origin[0] != 't') continue;  // the tableau separator's: "tmir", "tcover"
+    if (tmir_yield_dup(w, s)) {
+      ++o.dup;
+      continue;
+    }
+    s.sepa = -2 - cls;
+    ++o.fresh;
+  }
+  o.finite_gap = is_finite(cutoff(w));
+  w.ty_tally.count(cls, o);
+  ++w.ty_calls;
+  if (o.useful() && !w.ty_hit) {
+    w.ty_hit = true;
+    w.ty_tally.late_first += w.ty_calls > TmirYield::kGuard;
+  }
+  if (cls == 0) w.ty.record(o, node_work);
+  w.ty_tally.max_interval = std::max(w.ty_tally.max_interval, w.ty.interval);
+  w.ty_dirty = true;
+  // One line a call, to try a rule on (not in a sub-MIP: its log is silent).
+  static const bool trace = knob("MILP_DEBUG_TMIR_YIELD", 0) > 0;
+  if (trace && log_.verbosity() > 0) {
+    std::fprintf(stderr, "TMIR-YIELD w%d call %lld class %d work %lld node %lld made %lld refused %lld dup %lld new %lld"
+                         " left %lld gap %d interval %d misses %d\n",
+                 w.tid, w.ty_calls, cls, o.work, node_work, o.made, o.refused, o.dup, o.fresh, o.rows_left,
+                 o.finite_gap ? 1 : 0, w.ty.interval, w.ty.misses);
+  }
+}
+
+// Pool rows just added to the worker's LP, by a pool scan or as the cuts of the call itself: count the tableau ones.
+void Search::tmir_yield_rows(Worker& w, const std::vector<int>& ids, bool scan) {
+  if (w.ty_seen.size() < w.pool.size()) w.ty_seen.resize(w.pool.size(), 0);
+  for (int id : ids) {
+    const int cls = -2 - w.pool[id]->sepa;
+    if (cls != 0 && cls != 1) continue;
+    TmirYieldTally::Class& c = w.ty_tally.c[cls];
+    if (!scan) ++c.applied;
+    else if (w.ty_seen[id]) ++c.again;
+    else ++c.first;
+    w.ty_seen[id] = 1;
+    w.ty_dirty = true;
+  }
+}
+
+void Search::tmir_yield_flush(Worker& w) {
+  if (!w.ty_dirty) return;
+  w.ty_dirty = false;
+  w.ty_tally.mode = tm_yield_;
+  std::lock_guard<std::mutex> lk(ty_mu_);
+  ty_total_.add(w.ty_tally);
+  w.ty_tally = TmirYieldTally();
 }
 
 void Search::pool_publish(std::vector<Cut>& cuts, std::vector<int>* ids) {
@@ -5988,6 +6342,7 @@ void Search::pool_publish(std::vector<Cut>& cuts, std::vector<int>* ids) {
     ncp_used_.push_back(epoch);
     ncp_refs_.push_back(0);
     ncp_held_.emplace_back();
+    ncp_freed_.push_back(0);
   }
 }
 
@@ -6026,6 +6381,9 @@ void Search::pool_purge() {
 // row) holds the worker's own copy (T-0192). Without it, the warm start of that basis found no cut and started
 // cold, and in deterministic mode whether the copy was still there depended on the order in which two threads
 // stored and released bases within a round.
+// The count ncp_reheld_ must not depend on that order either (T-1063): a round of the deterministic search counts a
+// cut once if a basis is stored with it and the cut was not held when the round began. A copy freed and taken again
+// within the round is not counted, as the other order of the two threads never frees it.
 void Search::pool_hold(const PackedBasis& b, int delta, const std::vector<std::shared_ptr<const Cut>>* own) {
   std::lock_guard<std::mutex> lk(ncp_mu_);
   b.for_each_pool([&](int id, VarStatus) {
@@ -6033,11 +6391,12 @@ void Search::pool_hold(const PackedBasis& b, int delta, const std::vector<std::s
     if (delta > 0 && own && !ncp_[id] && !ncp_held_[id] && static_cast<size_t>(id) < own->size() && (*own)[id]) {
       ncp_held_[id] = (*own)[id];
       ncp_held_nnz_ += static_cast<long long>(ncp_held_[id]->idx.size());
-      ++ncp_reheld_;
+      if (ncp_round_ == 0 || ncp_freed_[id] != ncp_round_) ++ncp_reheld_;
     }
     if (ncp_refs_[id] == 0 && ncp_held_[id]) {
       ncp_held_nnz_ -= static_cast<long long>(ncp_held_[id]->idx.size());
       ncp_held_[id].reset();
+      ncp_freed_[id] = ncp_round_;
     }
   });
 }
@@ -6408,8 +6767,9 @@ int Search::pool_separate(Worker& w) {
   }
   std::sort(ids.begin(), ids.end());  // deterministic row order
   pool_add_rows(w, ids);
+  if (tm_yield_ > 0) tmir_yield_rows(w, ids, true);
   w.pool_used.insert(w.pool_used.end(), ids.begin(), ids.end());
-  ncp_added_ += static_cast<long long>(ids.size());
+  ncp_added_+= static_cast<long long>(ids.size());
   return static_cast<int>(ids.size());
 }
 
@@ -6424,6 +6784,10 @@ void Search::pool_age(Worker& w) {
       slack = ub - act > 1e-6 * std::max(1.0, std::abs(ub));
     }
     w.prow_age[k] = slack ? w.prow_age[k] + 1 : 0;
+    if (tm_yield_ > 0 && !slack && !w.prow_bind[k]) {
+      const int cls = -2 - w.pool[w.prow[k]]->sepa;
+      if (cls == 0 || cls == 1) ++w.ty_tally.c[cls].bound, w.ty_dirty = true;
+    }
     if (!slack) w.prow_bind[k] = 1;
   }
 }
@@ -6956,8 +7320,17 @@ void Search::learn_prop_conflict(Worker& w, const char* what) {
     }
   }
   std::vector<Conflict> out;
+  ConflictReplay replay;
+  const bool shorten = replay_ > 0 && (w.det ? replay_open_ : prop_conf_learned_.load() >= replay_open_at_);
   analyze_propagation_conflict(w.trail, w.prop->rows(), w.prop->row_lb(), w.prop->row_ub(), p_.is_int, w.glb, w.gub, conf_max_nnz_,
-                               max_clauses, out);
+                               max_clauses, out, false, nullptr, false, shorten ? &replay : nullptr);
+  if (replay.clauses > 0) {
+    work::add(replay.entries);
+    ConflictReplayTotals& t = conflict_replay_totals();
+    t.clauses += replay.clauses, t.shrunk += replay.shrunk;
+    std::lock_guard<std::mutex> lk(replay_mu_);
+    replay_sum_.add(replay);
+  }
   for (Conflict& c : out) {
     c.cutoff = std::min(c.cutoff, cutoff(w));  // global bounds may stem from reduced-cost fixing
     ++prop_conf_learned_, prop_conf_lits_ += static_cast<long long>(c.idx.size());
@@ -6975,6 +7348,8 @@ void Search::add_conflict(Worker& w, Conflict&& c, const char* what) {
     }
   }
   c.owner = w.tid;
+  c.sb_closed = w.sbp_child;
+  ++w.sbp_conflicts;
   ++conf_learned_;
   ++w.cg_learned;
   static const bool conf_weight = knob("MILP_CONF_WEIGHT", 0.0) > 0.0;
@@ -7470,6 +7845,12 @@ bool Search::propagate_node_impl(Worker& w, BoundTrail* trail) {
     w.conf_work += w.conf->last_work();
     w.clause_work += w.conf->last_clause_work();
     w.cg_uses += w.conf->last_hits();
+    if (sbp_) sbp_->pool_call(w.conf->last_hits(), w.conf->last_closed_hits(), !ok, !ok && w.conf->culprit()->sb_closed);
+    if (const long long uses = w.conf->last_replayed_hits(); uses > 0) {  // MILP_CONFLICT_REPLAY
+      replay_hits_ += uses;
+      conflict_replay_totals().used += uses;
+      if (!ok && w.conf->culprit()->replayed) ++replay_prunes_;
+    }
     work::add(w.conf->last_work() + w.conf->last_clause_work());
     if (w.conf->last_clause_hits() > 0 && !clause_hit) clause_hit = true, ++w.clause_hits;
     for (Index j : w.ctight) w.changed.push_back(j);
@@ -7506,7 +7887,8 @@ bool Search::propagate_node_impl(Worker& w, BoundTrail* trail) {
 }
 
 double Search::probe(Worker& w, Index j, double lb, double ub, double obj, const Basis& basis, bool* exact,
-                     bool bound, ProbePoint* pt, const std::vector<Index>* extra, double* child_bound) {
+                     bool bound, ProbePoint* pt, const std::vector<Index>* extra, double* child_bound,
+                     SbChildCount* left) {
   DualSimplex& lp = w.lp;
   w.ensure_state();
   const double old_lb = lp.col_lower(j), old_ub = lp.col_upper(j);
@@ -7532,6 +7914,19 @@ double Search::probe(Worker& w, Index j, double lb, double ub, double obj, const
   ++sb_probes_;
   double gain;
   if (child_bound) *child_bound = -kInf;
+  if (sb_proof_) {
+    w.sbp_probe = {};
+    w.sbp_probe.node = w.node_id;
+    w.sbp_probe.var = j;
+    w.sbp_probe.iters = lp.iterations() - it0;
+    w.sbp_probe.cutoff = opt.objective_cutoff;
+    w.sbp_probe.own_rows = w.local_rows > 0;
+    if (st == LpStatus::Infeasible) {
+      w.sbp_probe.kind = lp.farkas_within_tol() ? SbClose::Unsure : SbClose::Infeasible;
+    } else if (st == LpStatus::CutoffReached) {
+      w.sbp_probe.kind = DualSimplex::safe_bound_enabled() ? SbClose::Stopped : SbClose::Unsure;
+    }
+  }
   if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
     carry_decision(lp, st, kCarrySbBound, 0.0, opt.objective_cutoff, w.node_id, w.node_depth + 1);
     if (st == LpStatus::Infeasible && lp.farkas_within_tol()) DualSimplex::count_farkas_tol_child();
@@ -7541,14 +7936,21 @@ double Search::probe(Worker& w, Index j, double lb, double ub, double obj, const
     // An optimal probe at or above the cutoff prunes its child, and its gain may become a bound: both only as
     // far as the probe's safe bound confirms its objective.
     bool below = false;
-    if (st == LpStatus::Optimal && (bound || z >= cutoff(w))) z = lp_bound(lp, &below, -1);
+    const bool safe = st == LpStatus::Optimal && (bound || z >= cutoff(w));
+    if (safe) z = lp_bound(lp, &below, -1);
     gain = st == LpStatus::Optimal && z >= cutoff(w) ? kInf : std::max(z - obj, 0.0);
     if (child_bound && bound && st == LpStatus::Optimal && is_finite(gain)) *child_bound = z;
+    if (sb_proof_ && gain == kInf) {
+      // Without the safe bound (another thread lowered the cutoff to the objective just now) it is no proof.
+      w.sbp_probe.kind = safe && DualSimplex::safe_bound_enabled() ? SbClose::Bound : SbClose::Unsure;
+      w.sbp_probe.cutoff = std::min(z, opt.objective_cutoff);
+    }
     if (gain == kInf) carry_decision(lp, st, kCarrySbBound, z, cutoff(w), w.node_id, w.node_depth + 1);
     else if (carry_on_ && !debug_sol_.empty() && st == LpStatus::Optimal)
       carry_bound_check(lp, carry_charge(lp, st), z, "strong-branching child", w.node_id, w.node_depth + 1);
   } else {
     gain = 0.0;
+    w.probe_failed = true;
   }
   *exact = st == LpStatus::Optimal;
   if (pt) {
@@ -7560,6 +7962,22 @@ double Search::probe(Worker& w, Index j, double lb, double ub, double obj, const
       const double* x = lp.x();
       pt->x.resize(w.scored.size());
       for (size_t i = 0; i < w.scored.size(); ++i) pt->x[i] = x[w.scored[i].j];
+    }
+  }
+  if (left && SbChildTie::at_floor(gain, *exact) && w.fracs.size() <= SbChildTie::kMaxList) {
+    const double itol = params_.tol.integrality;
+    const auto fractional = [&](Index k) {
+      const double v = lp.var_value(k), f = v - std::floor(v);
+      return f > itol && f < 1.0 - itol;
+    };
+    left->left = 0;
+    for (const auto& c : w.fracs) left->left += fractional(c.first) ? 1 : 0;
+    sbct_cols_ += static_cast<long long>(w.fracs.size());
+    if ((sb_child_tie_ & kSbChildTieUse) != 0) {
+      work::add(static_cast<long long>(w.fracs.size()));
+    } else {
+      left->full = 0;  // count only, and not charged: the tree and its Work stay those of the switch off
+      for (Index k = 0; k < p_.num_cols(); ++k) left->full += p_.is_int[k] && fractional(k) ? 1 : 0;
     }
   }
   // Opt-in (MILP_SB_CONFLICT=1): dual proof of the pruned child (its bound change is not on the
@@ -7609,6 +8027,50 @@ double Search::probe(Worker& w, Index j, double lb, double ub, double obj, const
     for (size_t k = 0; k < extra->size(); ++k) lp.set_col_bounds((*extra)[k], w.probe_saved[k].first, w.probe_saved[k].second);
   }
   return gain;
+}
+
+Index Search::local_win(Worker& w, Index best, bool plain) {
+  SbLocalWin& lw = w.sb_lw;
+  if (lw.pairs() < SbLocalWin::kMinPairs) return best;
+  if (w.probe_failed) lw.interrupted();
+  size_t win = 0, unreliable = 0;
+  for (size_t i = 0; i < w.scored.size(); ++i) {
+    if (w.scored[i].j == best) win = i;
+    if (!w.scored[i].reliable) ++unreliable;
+  }
+  work::add(static_cast<long long>(w.scored.size() + 2 * lw.pairs()));
+  // The winner's prediction is the one the pass began with; its own probes moved only other columns' pseudocosts.
+  const auto& c = w.scored[win];
+  SbLocalWin::Choice ch = lw.choose(win, c.reliable, c.dn, c.up, unreliable);
+  if (ch.what != SbWin::Shut && ch.what != SbWin::Reliable) {
+    if (!plain || c.bonus != 0.0) ch = {SbWin::Rules, win};
+    else if (w.node_orbital || !orbs_.empty() || !lex_.empty()) ch = {SbWin::Symmetry, win};
+  }
+  ++sblw_[static_cast<int>(ch.what)];
+  ++sb_local_win_totals().what[static_cast<int>(ch.what)];
+  if (ch.what != SbWin::Changed) return best;
+  if (sb_calls_.load() > kSbLocalWinEarly) ++sblw_late_;
+  return (sb_local_win_ & kSbLocalWinUse) != 0 ? w.scored[ch.pos].j : best;
+}
+
+Index Search::child_tie(Worker& w, Index best, bool plain) {
+  SbChildTie& ct = w.sb_ct;
+  if (ct.ties() < 2) return best;
+  if (w.probe_failed) ct.interrupted();
+  const bool use = (sb_child_tie_ & kSbChildTieUse) != 0;
+  size_t win = 0;
+  while (win + 1 < w.scored.size() && w.scored[win].j != best) ++win;
+  if (use) work::add(static_cast<long long>(win + 2 * ct.ties()));
+  SbChildTie::Choice ch = ct.choose(win);
+  if (ch.what == SbTie::None) return best;
+  if (!plain || w.scored[win].bonus != 0.0 || w.scored[ch.pos].bonus != 0.0) ch = {SbTie::Rules, win};
+  else if (w.node_orbital || !orbs_.empty() || !lex_.empty()) ch = {SbTie::Symmetry, win};
+  ++sbct_[static_cast<int>(ch.what)];
+  ++sb_child_tie_totals().what[static_cast<int>(ch.what)];
+  if (ch.what != SbTie::Changed) return best;
+  if (ch.reversed) ++sbct_reversed_;
+  if (sb_calls_.load() > kSbLocalWinEarly) ++sbct_late_;
+  return use ? w.scored[ch.pos].j : best;
 }
 
 Index Search::select_branch(Worker& w, double obj, const Basis& basis) {
@@ -7770,6 +8232,12 @@ sbr_again:
     rz.reset(vals);
   }
   const double reuse_itol = params_.tol.integrality, reuse_gtol = params_.tol.primal_feas;
+  // MILP_SB_LOCAL_WIN: the main search's tree below the root only.
+  const bool local_win_on = sb_local_win_ > 0 && w.node_depth > 0 && opts_.sub_mip_heuristics;
+  if (local_win_on) w.sb_lw.clear(), w.probe_failed = false;
+  // MILP_SB_CHILD_TIE: there too.
+  const bool child_tie_on = sb_child_tie_ > 0 && w.node_depth > 0 && opts_.sub_mip_heuristics;
+  if (child_tie_on) w.sb_ct.clear(), w.probe_failed = false;
   for (const auto& c : w.scored) {
     const size_t pos = static_cast<size_t>(&c - w.scored.data());
     cand_dn = cand_up = -kInf;
@@ -7829,12 +8297,19 @@ sbr_again:
       // child's gain; another candidate's orbital down child may lie above its cap. That only moves a score or a
       // pseudocost (a cap never becomes a bound).
       ProbePoint* const pt = reuse & 1 ? &rpt : nullptr;
+      SbClosure closed;  // MILP_SB_PROOF: the closed side
+      SbChildCount left_dn, left_up;
       const ProbePair pp = probe_pair(pair_stop, n_dn, n_up, [&](int dir) {
         if (dir < 0 && dn_extra) ofix_probe_ += static_cast<long long>(dn_extra->size());
         const double g = dir < 0 ? probe(w, c.j, w.lp.col_lower(c.j), std::floor(v), obj, *bp, &ex_dn, sb_bounds, pt,
-                                         dn_extra, &z_dn)
+                                         dn_extra, &z_dn, child_tie_on ? &left_dn : nullptr)
                                  : probe(w, c.j, std::ceil(v), w.lp.col_upper(c.j), obj, *bp, &ex_up, sb_bounds, pt,
-                                         nullptr, &z_up);
+                                         nullptr, &z_up, child_tie_on ? &left_up : nullptr);
+        if (sb_proof_ && !is_finite(g)) {
+          closed = w.sbp_probe;
+          closed.dir = dir, closed.side = dir < 0 ? std::floor(v) : std::ceil(v);
+          closed.orbital = (dir < 0 && dn_extra) || !orbs_.empty() || !lex_.empty();
+        }
         if (pt) {
           // Rule (a): the point caps the candidates not reached yet; zero gains are observations.
           ++sbr_probes_;
@@ -7856,6 +8331,8 @@ sbr_again:
       if (pp.skipped != 0) ++sb_pair_skips_;
       probed = true;
       ++probes;
+      if (local_win_on) w.sb_lw.add(pos, dn, up, ex_dn && ex_up && is_finite(dn) && is_finite(up));
+      if (child_tie_on) w.sb_ct.add(pos, dn, up, ex_dn, ex_up, left_dn, left_up);
       if (!is_finite(dn) && !is_finite(up)) {
         w.restore_node_state();
         return -1;
@@ -7868,6 +8345,7 @@ sbr_again:
         if (orb_dn && sb_fix && !sb_bounds) ++ofix_probe_branch_;
         if (!sb_fix || sb_bounds || orb_dn) {
           best = c.j;  // one child is infeasible: the other is all that remains
+          if (sb_proof_) w.sbp_sel = closed;
           if (sb_bounds) w.sb_var = c.j, w.sb_dn = cand_dn, w.sb_up = cand_up, w.sb_zdn = z_dn, w.sb_zup = z_up;
           break;
         }
@@ -7916,6 +8394,12 @@ sbr_again:
       best_score = score, best = c.j;
       if (sb_bounds) w.sb_var = c.j, w.sb_dn = cand_dn, w.sb_up = cand_up, w.sb_zdn = z_dn, w.sb_zup = z_up;
     }
+  }
+  if (local_win_on || child_tie_on) {
+    const bool plain = rule.plain() && ps_scale == 0.0 && !used_aps && !used_flat && pl == 0 && reuse == 0 && !sb_fix &&
+                       sbr_pass == 0 && !sb_bounds && !pair_stop;
+    if (local_win_on) best = local_win(w, best, plain);
+    if (child_tie_on) best = child_tie(w, best, plain);
   }
   if (sb_fix_mode >= 2 && first_fixed >= 0 && sbr_pass < sb_fix_passes && !stop_.load()) {
     ++sbr_pass;
@@ -8748,6 +9232,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     long long iters = 0, dive_iters = 0;
     int kind = -1;  // kRh..., for the statistics
     double cap = -1.0;  // the task's wall-clock cap in seconds (opportunistic root dives; < 0: none)
+    bool left_running = false;  // MILP_BARRIER_DIVE_OVERLAP: its thread goes on and reports by itself
   };
   // MILP_ROOT_HEUR_RULE_BUDGET (rh_deadline_; kInf: none): a task's clock cap tl, at most what is left of the wait.
   auto wait_clip = [&](double tl) {
@@ -8766,7 +9251,28 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     return restart_check(root_work(w.lp), root_elapsed(), &ints, &fixed).outcome == RestartDecision::Restart;
   };
   std::shared_ptr<RensSide> rens_side;  // MILP_ROOT_RENS_ASYNC (set with the RENS task below; null: off)
+  // The wait for the last task of the first phase (T-1049; RootWait, statistics only): watch is set around its
+  // run_tasks call below.
+  bool watch = false;
+  struct TaskSpan {
+    double t0 = -1.0, t1 = -1.0;
+  };
+  std::shared_ptr<DiveSide> dive_side;  // MILP_BARRIER_DIVE_OVERLAP (set with the dives below; null: off)
+  // MILP_ROOT_REPAIR_CAP = f (default 1 since T-0583, the root-time bundle; 0: off, as before; T-0265):
+  // opportunistic mode, the fixed-integer re-solves that verify a
+  // capped task's point (verified_point's repair, 5 s each, up to five) end by the task's start + f x its cap, so
+  // that with f = 1 the task's cap holds for the task and its point together. dano3_5 (4 threads, 120 s): the
+  // fractional and the coefficient dive end in 1.1-1.5 s with a 5.7 s cap, then their points, integral only within
+  // the tolerance, take three re-solves at their 5 s limit each (1e-9, 1e-7 and the rows relaxed by 0.999e-6) and
+  // are refused; the root waited 15 s for each, about 8 s of its 24 s.
+  static const double root_repair_cap = knob("MILP_ROOT_REPAIR_CAP", 1.0);
   auto run_tasks = [&](const std::vector<Task>& tasks) {
+    std::vector<TaskSpan> span(watch && tasks.size() > 1 ? tasks.size() : 0);
+    std::atomic<size_t> ended{0};
+    if (dive_side) {
+      std::lock_guard<std::mutex> lk(dive_side->mu);
+      dive_side->left = static_cast<int>(tasks.size());
+    }
     if (rens_side) {
       std::lock_guard<std::mutex> lk(rens_side->mu);
       rens_side->left = static_cast<int>(tasks.size());
@@ -8778,14 +9284,6 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     // the slower dives and the pump: blp-ic98 4 s). Deterministic mode: in task order after the join.
     static const bool no_early = std::getenv("MILP_NO_EARLY_PUBLISH") != nullptr;
     const bool early = !w.det && !params_.deterministic && !no_early;
-    // MILP_ROOT_REPAIR_CAP = f (default 1 since T-0583, the root-time bundle; 0: off, as before; T-0265):
-    // opportunistic mode, the fixed-integer re-solves that verify a
-    // capped task's point (verified_point's repair, 5 s each, up to five) end by the task's start + f x its cap, so
-    // that with f = 1 the task's cap holds for the task and its point together. dano3_5 (4 threads, 120 s): the
-    // fractional and the coefficient dive end in 1.1-1.5 s with a 5.7 s cap, then their points, integral only within
-    // the tolerance, take three re-solves at their 5 s limit each (1e-9, 1e-7 and the rows relaxed by 0.999e-6) and
-    // are refused; the root waited 15 s for each, about 8 s of its 24 s.
-    static const double root_repair_cap = knob("MILP_ROOT_REPAIR_CAP", 1.0);
     // The thread's work stop (the deterministic root's, work_stopped, or a sub-MIP's caller's; T-0315): past it,
     // no tasks. Before it (task_budget: what is left), the tasks run in lanes: thread t runs tasks t, t + nt, ...
     // in order instead of the next free one, and its lane stops once the lane's work reaches its share of it (one
@@ -8825,7 +9323,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
         if (res[k].source == kGroupLnsSource) count_group_lns_point(win ? GroupLnsPoint::Accepted : GroupLnsPoint::Refused);
         res[k].x.clear();
       }
-      if (res[k].kind >= 0) {
+      if (res[k].kind >= 0 && !res[k].left_running) {
         std::lock_guard<std::mutex> lk(rh_mu_);
         RhAcct& a = rh_acct_[res[k].kind];
         ++a.runs, a.found += found, a.wins += win, a.secs += timer_.elapsed() - t_task;
@@ -8833,11 +9331,26 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     };
     // MILP_ROOT_RENS_ASYNC: a task's end (its point published) wakes the RENS task, which waits for the others.
     auto run_task = [&](size_t k) {
+      if (!span.empty()) span[k].t0 = timer_.elapsed();
       run_one(k);
+      if (!span.empty()) {
+        span[k].t1 = timer_.elapsed();
+        if (++ended == span.size() - 1) {  // one thread only: what the root has when one task is left
+          root_wait_.inc = incumbent_.load();
+          Index ints = 0, fixed = 0;
+          root_wait_.restart = restart_allowed() &&
+                               restart_check(root_work(w.lp), root_elapsed(), &ints, &fixed).outcome == RestartDecision::Restart;
+        }
+      }
       if (rens_side) {
         std::lock_guard<std::mutex> lk(rens_side->mu);
         --rens_side->left;
         rens_side->cv.notify_all();
+      }
+      if (dive_side) {
+        std::lock_guard<std::mutex> lk(dive_side->mu);
+        --dive_side->left;
+        dive_side->cv.notify_all();
       }
     };
     auto loop = [&](int t) {
@@ -8851,7 +9364,8 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
       }
     };
     std::vector<std::thread> pool;
-    int nt = std::min(nthr, static_cast<int>(tasks.size()));
+    // MILP_BARRIER_DIVE_OVERLAP: the dive left running has one of the threads (never on a single one).
+    int nt = std::min(dive_side_on_.load() ? std::max(1, nthr - 1) : nthr, static_cast<int>(tasks.size()));
     // Memory: each task works on its own copy of the root LP or of the problem (a sub-MIP). As many at a time
     // as fit in what the limit leaves (neos-3402454-bohle, 2.9M rows, 8 GB limit: 5.4 GB at the start of the
     // root heuristics, past 10 GB five seconds after four tasks started). The estimate, twice 16 bytes per
@@ -8884,6 +9398,28 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     }
     for (auto& th : pool) th.join();
     for (long long hw : helper_work) work::add(hw);
+    if (!span.empty()) {
+      size_t last = 0;
+      for (size_t k = 1; k < span.size(); ++k) {
+        if (span[k].t1 > span[last].t1) last = k;
+      }
+      double others = span[last].t0;
+      std::string line;
+      for (size_t k = 0; k < span.size(); ++k) {
+        if (k != last) others = std::max(others, span[k].t1);
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "%s%s %.2f-%.2f%s", k ? ", " : "", rh_name(res[k].kind), span[k].t0, span[k].t1,
+                      res[k].left_running ? " (left running)" : "");
+        line += buf;
+      }
+      root_wait_.alone0 = others, root_wait_.alone1 = span[last].t1;
+      root_wait_.kind = res[last].kind, root_wait_.threads = nt;
+      log_.log(2, "  root heuristics tasks on %d threads (start-end): %s\n", nt, line.c_str());
+      log_.log(2, "  root wait: %s alone for %.2fs (%.2f-%.2f, %d of %d threads idle), incumbent then: %s, restart due "
+               "then: %s, barrier root %.2fs\n", rh_name(root_wait_.kind), root_wait_.alone1 - root_wait_.alone0,
+               root_wait_.alone0, root_wait_.alone1, nt - 1, nt, is_finite(root_wait_.inc) ? "yes" : "no",
+               root_wait_.restart ? "yes" : "no", root_barrier_time_);
+    }
     int wins = early_wins.load();
     for (Result& r : res) {
       lp_iters_ += r.iters;
@@ -9131,6 +9667,37 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     }
   }
 
+  // MILP_LATTICE_EQ (T-1054; lattice_eq.hpp): the lattice step for systems of integer equality knapsacks, once per
+  // search, at a root without an incumbent. Alone and before the dives and the sub-MIPs, not beside them: it takes
+  // under a second where it has a point (ns1952667: 0.3 s), and with no objective that point ends the solve, while a
+  // deterministic root would first join every task (31 s at one thread). Its limits are work units in both modes, the
+  // clock (10 s, a tenth of the time left) only where capped() has one: a deterministic root gets the same point at
+  // any thread count. The point goes to try_incumbent as every task's.
+  if (lattice_eq_mode() > 0 && lattice_eq_.recognised && opts_.sub_mip_heuristics && !is_finite(incumbent(w)) &&
+      !solved_.load() && !lattice_eq_ran_.exchange(true)) {
+    std::vector<Task> step;
+    step.push_back([&](Result& r) {
+      r.kind = kRhLatticeEq;
+      LatticeEqLimits lim;
+      lim.time_limit = capped(std::min(10.0, 0.1 * remaining()));
+      lim.seed = params_.seed;
+      LatticeEqStats ls;
+      std::vector<double> sol;
+      const double t0 = timer_.elapsed();
+      const bool ok = lattice_eq_step(p_, lim, sol, &ls);
+      if (ok) r.x = std::move(sol), r.source = "lattice equations";
+      r.iters = ls.lp_iterations;
+      log_.log(1, "Lattice step on the equations: %s in %.2fs, %d attempts (%d reduced, %d without an integer point, %d "
+                  "points refused by the check), last %d columns and %d kernel vectors, %lld LP iterations, %lld swaps, "
+                  "%lld moves, least miss %g, work %.3g%s\n",
+               ok ? "a point" : "no point", timer_.elapsed() - t0, ls.attempts, ls.lattices, ls.no_integer, ls.refused, ls.kept,
+               ls.kernel, ls.lp_iterations, ls.swaps, ls.moves, ls.miss, static_cast<double>(ls.work),
+               ls.exhausted ? " (its limit)" : "");
+    });
+    run_tasks(step);
+    if (solved_.load() || gap_closed_at(root_bound_, incumbent(w))) return;
+  }
+
   // Phase 1: one dive per rule, each on its own copy of the root LP. Restarted roots from the second
   // restart on skip the dives, RENS and the root LNS unless the search before the restart improved the
   // incumbent (SearchOptions::root_heuristics).
@@ -9198,6 +9765,17 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     // (T-0952); without the vector-length dive decomp2, neos-950242 and drayage-25-23 lose their point. The search's
     // own thread count, not nthr: the heuristics beside the tree (MILP_ROOT_HEUR_RULE) have nthr = 1 at 4 threads.
     static const int root_dive_one = static_cast<int>(knob("MILP_ROOT_DIVE_ONE", 0));
+    // MILP_BARRIER_DIVE_OVERLAP (T-1049; default 0: off; DiveSide): the vector-length dive may go on beside the tree,
+    // once it has been the last task for a while. Without a work stop (the tasks then run in lanes) and only where the
+    // sub-MIPs run beside the dives (merge_phases), not after them. Read at each call, so tests can set it.
+    const bool overlap = knob("MILP_BARRIER_DIVE_OVERLAP", 0) > 0;
+    static const bool rens_async_on = knob("MILP_ROOT_RENS_ASYNC", 0) > 0;
+    if (overlap && !rens_async_on && rens_side_ok_ && part == 0 && merge_phases && barrier_equiv() &&
+        root_barrier_time_ > 0.0 && threads_ > 1 && nthr > 1 && !w.det && !clock_free() && opts_.sub_mip_heuristics &&
+        opts_.restarts_done == 0 && opts_.tree_restarts_done == 0 && rh_deadline_ == kInf && work::stop_left() < 0 &&
+        !dive_side_th_.joinable()) {
+      dive_side = std::make_shared<DiveSide>();
+    }
     const bool one_dive = opts_.sub_mip_heuristics && threads_ < root_dive_one;
     if (one_dive) {  // one line for each root where it acts (restarted roots too)
       log_.log(1, "Root dives: the vector-length dive alone at %d thread%s (MILP_ROOT_DIVE_ONE=%d)\n", threads_,
@@ -9232,7 +9810,27 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
         std::vector<double> sol;
         const double t0 = timer_.elapsed();
         DiveOutcome out;
-        const bool ok = dive(p_, lp, rule, rounding_, inc.empty() ? nullptr : &inc, lim, sol, &r.iters, prop.get(), &out);
+        bool ok = false;
+        if (dive_side && rule == DiveRule::VectorLength) {
+          // MILP_BARRIER_DIVE_OVERLAP: on its own thread, this task waiting for it as it would for its own dive.
+          DiveSide& js = *dive_side;
+          js.lp = std::make_unique<DualSimplex>(std::move(lp));
+          js.prop = std::move(prop);
+          js.inc = inc_p;
+          js.lim = lim;
+          if (root_repair_cap > 0.0) js.repair_end = t0 + root_repair_cap * lim.time_limit;
+          if (dive_side_run(dive_side, [&] {
+                Index ints = 0, fixed = 0;
+                return restart_allowed() &&
+                       restart_check(root_work(w.lp), root_elapsed(), &ints, &fixed).outcome == RestartDecision::Restart;
+              })) {
+            r.left_running = true;  // counted by the thread when it ends
+            return;
+          }
+          ok = js.ok, sol = std::move(js.sol), out = js.out, r.iters = js.iters;
+        } else {
+          ok = dive(p_, lp, rule, rounding_, inc.empty() ? nullptr : &inc, lim, sol, &r.iters, prop.get(), &out);
+        }
         r.dive_iters = r.iters;
         if (ok) r.x = std::move(sol), r.source = to_string(rule);
         log_.log(hlog, "  root %s: %s, %d steps, %lld iters (budget %lld), %.2fs (cap %.2fs)\n", to_string(rule),
@@ -9512,7 +10110,11 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
   }
   for (Task& t : dive_tasks) tasks.push_back(std::move(t));
   const double t_tasks = timer_.elapsed();
+  watch = rens_side_ok_ && log_.verbosity() >= 2 && !params_.deterministic && opts_.sub_mip_heuristics &&
+          opts_.restarts_done == 0 && opts_.tree_restarts_done == 0;
+  if (watch) root_wait_ = RootWait();
   run_tasks(tasks);
+  const bool watched = std::exchange(watch, false);
   rh_wall_tasks_ += timer_.elapsed() - t_tasks;
 
   // MILP_ROOT_LNS_FIRST (default 0: off; gozwei/popso#4 item 1): with an incumbent at the start of the root
@@ -9521,7 +10123,9 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
   // those improved the incumbent since. MILP_ROOT_LNS_FIRST=2: the rounds go on from the one before the dives.
   if (lns_first_ran && !(incumbent(w) < lns_first_inc)) return;
   if (part == 1) return;
+  if (watched) root_wait_.lns0 = timer_.elapsed();
   lns_phase(lns_carry.next > 0 ? &lns_carry : nullptr);
+  if (watched) root_wait_.lns1 = timer_.elapsed();
 }
 
 // The rows each orbitope's fixing uses at the node with this path and change (MILP_ORBITOPE_FULL): its packing rows
@@ -9672,6 +10276,7 @@ bool Search::orbitope_pass(Worker& w, bool trail_on, bool* lex_fail) {
 int Search::process_impl(Worker& w, Node& node, Node* children) {
   DualSimplex& lp = w.lp;
   w.node_sym = orb_fix_ ? node.sym.get() : nullptr;
+  w.node_orbital = node.sym != nullptr;
   if (w.lb.empty()) {
     w.glb = p_.col_lb;
     w.gub = p_.col_ub;
@@ -10112,7 +10717,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
                               (node.depth <= kNodeCutDepth ? 1 : std::max(kDeepEvery, 1));
       const bool fresh = round == 0 && (node.depth <= kNodeCutDepth || kDeepEvery > 0) &&
                          node_cuts_enabled_.load() && w.nodes % every == 0;
-      const bool tmir = fresh && tmir_turn(w);
+      const bool tmir = fresh && tmir_turn(w) && tmir_yield_turn(w);
       if (fresh) {
         ns1 = now_ns();
         added += separate_node(w, tmir);
@@ -10629,6 +11234,8 @@ carry_resolved:
       log_.log(2, "  node %lld: integral LP point %s (viol %.3g, int %.3g), branching without it\n", node.id,
                capped     ? "below the proven bound, its re-solve stopped at the work left"
                : moved    ? "attained only with integers off by their tolerance"
+               : refused && opts_.incumbent_check
+                   ? "feasible only with integers off by their tolerance or not before presolve, no repair"
                : refused  ? "feasible only with integers off by their tolerance, no repair"
                : feasible ? "worse than the LP bound once exactly feasible"
                           : "violates model",
@@ -10785,6 +11392,10 @@ carry_resolved:
         rens_side_ok_ = false;
         rh_deadline_ = kInf;
         if (rens_side_th_.joinable()) prompt_restart_check_ = true;  // as with the root heuristics beside the tree
+        if (dive_side_th_.joinable()) {  // MILP_BARRIER_DIVE_OVERLAP: the same, and the root's LP leaves the dive a thread
+          prompt_restart_check_ = true;
+          w.lp.set_weight_threads(std::max(1, threads_ - 1));
+        }
         rt_heur_ += timer_.elapsed() - th0;
         if (budget && (rh_tasks_left_.load() || rh_lns_left_) && !solved_.load()) {
           // What the wait left, beside the tree as by the rule's "beside the tree", from a copy of this root LP and
@@ -11037,6 +11648,21 @@ carry_resolved:
     lift(down, w.sb_dn, w.sb_zdn);
     lift(up, w.sb_up, w.sb_zup);
   }
+  int sbp_dir = 0;  // MILP_SB_PROOF: the side strong branching closed
+  if (sb_proof_ && w.sbp_sel.kind != SbClose::None && w.sbp_sel.var == j) {
+    SbClosure& s = w.sbp_sel;
+    sbp_dir = s.dir;
+    s.orbital = s.orbital || node.sym;
+    s.dropped = !keep_basis && !w.rcfix.empty();  // branch_segment left the node's fixings out of the path
+    if (sb_proof_ & kSbProofUse) {
+      const double z = sb_closure_bound(s, node.id, j, sbp_dir, sbp_dir < 0 ? std::floor(v) : std::ceil(v));
+      Node& c = sbp_dir < 0 ? down : up;
+      c.bound = std::max(c.bound, z);
+      SbProofTotals& all = sb_proof_totals();  // printed once per solve (solver.cpp)
+      ++(is_finite(z) ? all.given : all.refused);
+      if (!opts_.sub_mip_heuristics) ++(is_finite(z) ? all.given_sub : all.refused_sub);
+    }
+  }
   if (opts_.on_children) opts_.on_children(node.id, j, down.bound, up.bound);
   down.branch_dir = -1;
   down.branch_dist = f;
@@ -11097,6 +11723,17 @@ carry_resolved:
   } else {
     children[0] = std::move(down);
     children[1] = std::move(up);
+  }
+  // The plunge goes on with the open child: the drivers would drop a closed one there and take a node from the queue.
+  if ((sb_proof_ & kSbProofUse) && children[0].branch_dir == sbp_dir && children[0].bound >= cutoff(w) &&
+      children[1].bound < cutoff(w)) {
+    std::swap(children[0], children[1]);
+  }
+  if (sbp_ && sbp_dir != 0) {
+    const bool first = children[0].branch_dir == sbp_dir;
+    sbp_->made(children[first ? 0 : 1].id, w.sbp_sel, first);
+  } else if (sbp_) {
+    sbp_->plain();
   }
   count_outcome(8, node.depth);
   return 2;
@@ -11375,6 +12012,11 @@ bool Search::integral_point_closes(Worker& w, const std::vector<double>& sol, do
     if (feasible) *feasible = false;
     if (refused) *refused = in_only == 3;
     if (exact_refused) *exact_refused = in_only != 3 && t_exact_refused != exact0;
+    return false;
+  }
+  if (!closes_before_presolve(w, chk, chk_obj)) {  // MILP_INC_ORIG: as a point MILP_INT_SLACK refuses
+    if (feasible) *feasible = false;
+    if (refused) *refused = true;
     return false;
   }
   // MILP_INT_CLOSE_STRICT=0: feasible closes (the old rule).
@@ -11829,7 +12471,7 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
       double counted = kInf;
       double* const ask = fixed_lp_safe_ && linear ? &proven : count_only ? &counted : nullptr;
       double* const ask_refined = ask && !count_only && fixed_lp_point_ ? &refined : nullptr;
-      bool unproven = false;
+      bool unproven = false, unheld = false;
       auto proves = [&](double z) {
         if (count_only && !fixed_lp_proves(w, z, std::max(bound, counted))) ++g_contobj_leaves;
         if (!ask || count_only) return true;
@@ -11884,16 +12526,22 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
           const double z = p_.objective(t);
           return z <= p_.objective(pt) + 1e-6 * std::max(1.0, std::abs(z));
         };
+        // MILP_INC_ORIG: a point that the problem before presolve does not hold closes no leaf (unheld).
+        auto held = [&] {
+          const bool ok = closes_before_presolve(w, chk, chk_obj);
+          unheld = unheld || !ok;
+          return ok;
+        };
         if (s2 == LpStatus::Optimal && point_violation(pt) <= kFeasTol &&
-            (try_incumbent(w, pt, "LP") || verified_point(pt, chk, &chk_obj)) && proves(p_.objective(pt) - p_.offset) &&
-            attained()) {
+            (try_incumbent(w, pt, "LP") || (verified_point(pt, chk, &chk_obj) && held())) &&
+            proves(p_.objective(pt) - p_.offset) && attained()) {
           ++fixed_recovered_;
           return 0;
         }
         // After a refused point the LP stands on that point's cutoff: CutoffReached is confirmed by its Lagrangian
         // bound, an infeasibility proof contradicts the point.
         if (tol == params_.tol.primal_feas &&
-            ((s2 == LpStatus::Infeasible && !unproven) || s2 == LpStatus::CutoffReached)) {
+            ((s2 == LpStatus::Infeasible && !unproven && !unheld) || s2 == LpStatus::CutoffReached)) {
           if (unproven) ++g_fixed_safe_second;
           ++fixed_recovered_;
           return 0;
@@ -12964,8 +13612,33 @@ int Search::process(Worker& w, Node& node, Node* children) {
   const RepairStop repair_stop(w.cap_node ? w.det_stop_at : -1, false);  // ... and its repair LPs (t_repair_stop)
   w.tm_node0 = work::now();  // the node's work (statistics, T-0945)
   w.lp_no_bound = false;
+  SbClosure closure;  // MILP_SB_PROOF: the node is a child strong branching closed
+  SbChildRun run;
+  w.sbp_sel = {};
+  if (sbp_) {
+    w.sbp_child = node.id != 0 && sbp_->find(node.id, closure);
+    run.iters = -w.lp.iterations(), run.conflicts = -w.sbp_conflicts, run.pc_updates = -w.sbp_pc, run.ns = -now_ns();
+  }
   const int nc = process_impl(w, node, children);
+  if (sbp_) {
+    run.iters += w.lp.iterations(), run.conflicts += w.sbp_conflicts, run.pc_updates += w.sbp_pc, run.ns += now_ns();
+    run.work = work::now() - w.tm_node0;
+    if (node.id != 0) sbp_->node(run.iters, run.ns, run.conflicts, run.pc_updates);
+    if (w.sbp_child && nc != kRequeued) {
+      run.outcome = last_outcome_;
+      run.lp = last_outcome_ > 2;  // path, propagation and orbitope close it without its LP
+      run.cutoff = cutoff(w);
+      if (!sbp_->ended(node.id, closure, run) && sbp_->against() == 1) {
+        log_.log(0, "SBPROOF: node %lld (column %d %s) ended with outcome %d below the cutoff %.17g its probe closed it at "
+                 "(kind %d, now %.17g)\n", node.id, closure.var, closure.dir < 0 ? "down" : "up", run.outcome,
+                 closure.cutoff, static_cast<int>(closure.kind), run.cutoff);
+      }
+    }
+    w.sbp_child = false;
+  }
   tm_node_work_ += work::now() - w.tm_node0;
+  w.ty_nodes += work::now() - w.tm_node0;
+  if (tm_yield_ > 0) tmir_yield_flush(w);
   w.cap_node = false;
   w.phase(kPhTree);
   // Where the columns' bounds alone bound the objective there is no ray, and the search has that bound.
@@ -13300,7 +13973,7 @@ void Search::worker_loop(int tid) {
       if (gap_closed(lb)) {
         if (!debug_sol_.empty()) log_.log(0, "DEBUG-SOL: gap closed lb %.10g inc %.10g\n", lb, incumbent_.load());
         stop_ = true;
-      } else if (soft_grid_closes()) {
+      } else if (soft_grid_closes() || refusals_close(lb)) {
         stop_ = true;
       }
     } else if (opts_.soft_grid && opts_.soft_grid.use->often && soft_grid_closes()) {
@@ -13684,6 +14357,7 @@ void Search::run_deterministic() {
     // MILP_NODE_LP_CAP: the tasks' shares of the work left to the limit (rounded up: each at least 1).
     task_left = node_cap_ >= 0 && opts_.work_stop >= 0 ? (std::max(0LL, opts_.work_stop - work::now()) + V - 1) / V : -1;
     ++rounds;
+    ++ncp_round_;
     const Clock::time_point tp = Clock::now();
     serial += secs(ts, tp);
     {
@@ -13756,6 +14430,10 @@ void Search::run_deterministic() {
       w.found.clear();
       w.pushed.clear();
       if (carried[t]) pool_->set_worker_bound(t, carry[t].bound);
+    }
+    if (replay_ > 0 && !replay_open_ && prop_conf_learned_.load() >= replay_open_at_) {
+      replay_open_ = true;
+      replay_late_ = prop_conf_learned_.load() - replay_open_at_;
     }
     // Sub-MIP jobs: results that are due enter (in publication order), then the new jobs are
     // published (in worker order; beyond max_jobs pending ones they are dropped).
@@ -13858,7 +14536,7 @@ void Search::run_deterministic() {
       if (stop_reason_ == Status::Unknown) stop_reason_ = Status::TimeLimit;
       stop_ = true;
     }
-    if (gap_closed(pool_->lower_bound()) || soft_grid_closes()) stop_ = true;
+    if (gap_closed(pool_->lower_bound()) || soft_grid_closes() || refusals_close(pool_->lower_bound())) stop_ = true;
     check_tree_restart(true);
     poll_race();
     // ~round_nodes average nodes of work per thread per round, split over its virtual workers.
@@ -14146,6 +14824,7 @@ void Search::fj_start() {
     // neos-960392 these sub-MIPs, not the root heuristics, find the optimum.
     if (!fj_sync_ && std::getenv("MILP_NO_EARLY_LNS") == nullptr) {
       double fix = 0.7;
+      early_lns_on_ = true;
       for (unsigned seq = 0; !fj_stop_.load() && (!root_done_.load() || early_lns_open_.load()); ++seq) {
         const double rem = params_.time_limit - timer_.elapsed();
         std::vector<double> inc, sol;
@@ -14163,6 +14842,7 @@ void Search::fj_start() {
         if (ok && try_incumbent(sol, "mutation")) continue;
         fix = ss.exhausted ? std::max(0.2, fix - 0.1) : std::min(0.95, fix + 0.05);
       }
+      early_lns_on_ = false;
     }
     // Deterministic mode (MILP_DET_EARLY_LNS = effort budget, opt-in): the same mutation sub-MIPs from this
     // helper's own best point, on the helper's effort clock: a sub-MIP's LP work (DualSimplex::work(), about 1 ns
@@ -14396,6 +15076,7 @@ int Search::root_sep_threads() {
     std::lock_guard<std::mutex> lk(fj_mu_);
     threads -= fj_done_ ? 0 : 1;
   }
+  threads -= dive_side_on_.load() ? 1 : 0;  // MILP_BARRIER_DIVE_OVERLAP
   return std::max(1, threads);
 }
 
@@ -14620,19 +15301,128 @@ void Search::rens_side_join(bool stop) {
            timer_.elapsed() - t0);
 }
 
+bool Search::dive_side_run(const std::shared_ptr<DiveSide>& side, const std::function<bool()>& restart_due) {
+  // Both read at each call, so tests can set them.
+  const double min_alone = knob("MILP_BARRIER_DIVE_OVERLAP_MIN", 0.5);
+  // Testing: the dive starts only after this many seconds, or once it is told to end or the time limit is reached
+  // (MILP_DEBUG_DIVE_HOLD), so that a small model's dive is still there when the root restarts, the tree ends or the
+  // solve is stopped.
+  const double hold = knob("MILP_DEBUG_DIVE_HOLD", 0.0);
+  DiveSide& js = *side;
+  const double t0 = timer_.elapsed();
+  dive_side_ = side;
+  // May the task return without the dive? The restart test reads every column, so once per incumbent.
+  double tested = kInf;
+  bool due = false;
+  int tests = 0;
+  auto may_leave = [&] {
+    const double inc = incumbent_.load();
+    if (!is_finite(inc)) return false;
+    if (inc < tested) tested = inc, due = restart_due(), ++tests;
+    return !due;
+  };
+  const char* why = "it ended first";
+  bool released = false;
+  dive_side_th_ = std::thread(inherit_interrupt([this, job = side, t0, hold] {
+    work::Collect wc(&job->work);
+    LocalStopScope scope(&heur_stop_);  // its point's re-solves too: nothing here outlasts the search
+    const double held_to = std::min(t0 + hold, params_.time_limit);  // no dive outlasts the time limit either
+    while (hold > 0.0 && timer_.elapsed() < held_to && !interrupted()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::vector<double> pt;
+    DiveOutcome out;
+    long long iters = 0;
+    const std::vector<double>* inc = job->inc->empty() ? nullptr : job->inc.get();
+    const bool found = dive(p_, *job->lp, DiveRule::VectorLength, rounding_, inc, job->lim, pt, &iters, job->prop.get(), &out);
+    job->lp.reset();
+    job->prop.reset();
+    {
+      std::lock_guard<std::mutex> lk(job->mu);
+      if (!job->released) {
+        job->ok = found, job->sol = std::move(pt), job->out = out, job->iters = iters;
+        job->done = true;
+        job->cv.notify_all();
+        return;
+      }
+    }
+    // The task has returned: the point is offered here, as run_tasks' early publish would have.
+    const bool win = found && try_incumbent(pt, to_string(DiveRule::VectorLength), job->repair_end);
+    lp_iters_ += iters;
+    dive_iters_ += iters;
+    log_.log(2, "  root vector-length dive beside the tree: %s, %d steps, %lld iters, %.2fs, ended at %.2fs, %lld nodes\n",
+             win ? "improved" : found ? "found" : heur_stop_.load() ? "stopped" : out.limit_hit ? "failed at its limit" : "failed",
+             out.steps, iters, timer_.elapsed() - t0, timer_.elapsed(), nodes_.load());
+    {
+      std::lock_guard<std::mutex> lk(rh_mu_);
+      RhAcct& a = rh_acct_[kRhDive + static_cast<int>(DiveRule::VectorLength)];
+      ++a.runs, a.found += found, a.wins += win, a.secs += timer_.elapsed() - t0;
+    }
+    ++g_dive_overlap_ended;
+    if (heur_stop_.load()) ++g_dive_overlap_stopped;
+    dive_side_on_ = false;
+  }));
+  double alone0 = -1.0;
+  {
+    // The 20 ms wake-ups see incumbents found elsewhere (the FJ helper).
+    std::unique_lock<std::mutex> lk(js.mu);
+    while (!js.done) {
+      if (js.left <= 1) {
+        const double now = timer_.elapsed();
+        if (alone0 < 0.0) alone0 = now;
+        if (now - alone0 >= min_alone) {
+          if (may_leave()) {
+            js.released = released = true;
+            dive_side_on_ = true;
+            break;
+          }
+          why = is_finite(incumbent_.load()) ? "a root restart is due" : "no incumbent";
+        }
+      }
+      js.cv.wait_for(lk, std::chrono::milliseconds(20));
+    }
+  }
+  if (released) {
+    ++g_dive_overlap_left;
+    early_lns_open_ = true;  // the helper's early LNS goes on beside the dive, as it does during the wait
+    log_.log(2, "  root vector-length dive goes on beside the tree (alone for %.2fs, incumbent %.10g) after %.2fs of its"
+             " %.2fs, at %.2fs\n", timer_.elapsed() - alone0, p_.display_sense * (incumbent_.load() + p_.offset),
+             timer_.elapsed() - t0, js.lim.time_limit, timer_.elapsed());
+    return true;
+  }
+  dive_side_th_.join();
+  dive_side_add_work();
+  log_.log(2, "  root vector-length dive waited for: %s (alone for %.2fs, %d restart tests)\n", why,
+           alone0 < 0.0 ? 0.0 : timer_.elapsed() - alone0, tests);
+  return false;
+}
+
+void Search::dive_side_add_work() {
+  if (!dive_side_) return;
+  work::add(dive_side_->work);
+  dive_side_->work = 0;
+}
+
+void Search::dive_side_join(bool stop) {
+  if (!dive_side_th_.joinable()) return;
+  if (stop) heur_stop_ = true;
+  const double t0 = timer_.elapsed();
+  dive_side_th_.join();
+  dive_side_add_work();
+  early_lns_open_ = false;
+  log_.log(2, "  root vector-length dive beside the tree joined without a tree (%s), waited %.2fs\n",
+           stop ? "told to end" : "to its end", timer_.elapsed() - t0);
+}
+
 void Search::fj_finish() {
   clh_finish();  // no task outlives the search
   rens_side_join(true);  // MILP_ROOT_RENS_ASYNC: nor the root RENS left beside a tree that did not start
+  dive_side_join(true);  // MILP_BARRIER_DIVE_OVERLAP: nor the vector-length dive
   if (opts_.sub_mip_heuristics) {
-    static const char* const kNames[kRhKinds] = {"pump",           "RENS",             "LP sub-MIP",  "RINS",              "mutation",
-                                                 "FPR",            "fractional dive",  "coefficient dive", "guided dive", "vector-length dive",
-                                                 "lattice pair"};
     std::string line;
     for (int k = 0; k < kRhKinds; ++k) {
       const RhAcct& a = rh_acct_[k];
       if (a.runs == 0) continue;
       char buf[96];
-      std::snprintf(buf, sizeof buf, "%s%s %d (%d found, %d improved) %.2fs", line.empty() ? "" : ", ", kNames[k], a.runs, a.found,
+      std::snprintf(buf, sizeof buf, "%s%s %d (%d found, %d improved) %.2fs", line.empty() ? "" : ", ", rh_name(k), a.runs, a.found,
                     a.wins, a.secs);
       line += buf;
       rh_acct_[k] = RhAcct();
@@ -14666,7 +15456,13 @@ bool Search::use_barrier_root() const {
 
 bool Search::use_concurrent_root() const {
   if (params_.lp_method != LpMethod::Auto || params_.deterministic || threads_ < 2) return false;
-  if (!opts_.sub_mip_heuristics || opts_.restarts_done > 0 || opts_.tree_restarts_done > 0) return false;
+  // MILP_CONCURRENT_RESTART=1 (off): the first LP after a root restart too, by the same size rule and the same delay
+  // (T-1029). It starts from the slack basis like the first root's: s250r10, 1203981 nonzeros at first and won by the
+  // barrier in 34 s, came back from its restart with 878775 and took 325 s by the dual simplex alone. Not after a
+  // tree restart.
+  static const bool after_restart = knob("MILP_CONCURRENT_RESTART", 0) > 0;
+  if (!opts_.sub_mip_heuristics || opts_.tree_restarts_done > 0) return false;
+  if (opts_.restarts_done > 0 && !after_restart) return false;
   if (p_.num_rows() == 0) return false;
   const long long nnz = static_cast<long long>(p_.A.nnz());
   if (std::find(p_.is_int.begin(), p_.is_int.end(), 1) != p_.is_int.end()) {
@@ -14683,6 +15479,56 @@ bool Search::use_concurrent_root() const {
   // Small LPs take milliseconds with the simplex.
   static const long long min_nnz = static_cast<long long>(knob("MILP_CONCURRENT_NNZ", 10000));
   return nnz >= min_nnz;
+}
+
+// MILP_ROOT_ROW_SEED (default 0: off; T-1048), the first root LP of a MIP's main search: a tall sparse LP is given the
+// basis of a scratch LP that began with a part of its rows and got the violated ones in batches (lp/row_seed.hpp). Only
+// the basis comes from there: the root LP is solved from it like any other, and that solve gives the bound and the
+// status. Not a tall sparse LP, or the seeding gave up: lp is as it was.
+void Search::seed_root_rows(DualSimplex& lp, const std::atomic<bool>* stop, const std::function<bool(long long)>& checkpoint,
+                            long long checkpoint_every) {
+  if (!opts_.sub_mip_heuristics || opts_.restarts_done > 0 || opts_.tree_restarts_done > 0) return;
+  if (!(knob("MILP_ROOT_ROW_SEED", 0) > 0)) return;
+  if (p_.nonlinear() || lp.num_rows() != p_.num_rows() || lp.num_cols() != p_.num_cols() || lp.iterations() > 0) return;
+  // The scratch LP's cap, in DualSimplex::work() units per nonzero and row of the root LP (ns1760995 needs 430; whole
+  // root LPs by the dual simplex: opm2-z10-s4 15000, supportcase10 110000).
+  static const double work_factor = knob("MILP_ROOT_ROW_SEED_WORK", 2000);
+  RowSeedOptions so;
+  so.min_rows = static_cast<Index>(knob("MILP_ROOT_ROW_SEED_ROWS", so.min_rows));  // smaller ones for tests
+  so.tol = params_.tol;
+  so.seed = params_.seed;
+  so.stop = stop;
+  so.checkpoint = checkpoint;
+  so.checkpoint_every = checkpoint_every;
+  so.time_limit = params_.time_limit - timer_.elapsed();
+  so.work_limit = static_cast<long long>(work_factor * (static_cast<double>(p_.A.nnz()) + p_.num_rows()));
+  // Both LPs within 40% of the memory limit by their sizes (the same in every run), and nothing at all where the
+  // process holds that much already (opportunistic mode: the barrier beside this one has the same rule).
+  if (params_.mem_limit_mb > 0) {
+    so.memory_limit = static_cast<long long>(0.4 * static_cast<double>(params_.mem_limit_mb) * 1048576.0);
+    if (!params_.deterministic && resident_bytes() > so.memory_limit) return;
+  }
+  // The root LP's own column bounds (MILP_ORB_ROOT_FIX may have tightened some).
+  std::vector<double> lb(p_.col_lb.size()), ub(p_.col_ub.size());
+  for (Index j = 0; j < p_.num_cols(); ++j) lb[j] = lp.col_lower(j), ub[j] = lp.col_upper(j);
+  const RowSeed s = seed_rows(p_.A, p_.cost, lb, ub, p_.row_lb, p_.row_ub, so);
+  if (s.rounds == 0) {
+    log_.log(1, "Root row seed: no, %s (%d rows, %d cols; %d starting rows, %d violated at the box point; %.3fs)\n",
+             to_string(s.outcome), s.rows, s.cols, s.start_rows, s.violated_box, s.time);
+    return;
+  }
+  const bool use = !s.basis.empty();
+  if (use) {
+    lp.set_basis(s.basis);
+    root_lp_equiv_iters_ += s.iterations;  // for the budgets relative to the root LP's effort
+  }
+  log_.log(1, "Root row seed: %s%s, %s: %d of %d rows at the start (%d equalities, %d long, %d + %d violated, %d guards), %d omitted,"
+           " %d re-entered, %d violated at last; %lld of %lld nonzeros in the end; %d rounds, %lld iterations, work %.3g,"
+           " memory of both LPs about %lld MB, %.2fs (screen %.3fs)\n",
+           to_string(s.outcome), s.infeasible ? " (infeasible)" : "", use ? "basis taken" : "nothing taken", s.start_rows, s.rows,
+           s.equalities, s.long_rows, s.violated_zero, s.violated_box, s.guards, s.omitted, s.reentered, s.last_violated, s.final_nnz,
+           static_cast<long long>(p_.A.nnz()), s.rounds, s.iterations, static_cast<double>(s.work), s.memory >> 20, s.time,
+           s.screen_time);
 }
 
 void Search::concurrent_root(DualSimplex& lp) {
@@ -14714,6 +15560,12 @@ void Search::concurrent_root(DualSimplex& lp) {
     bo.stop = &stop;
     bo.time_limit = params_.time_limit - timer_.elapsed();
     bo.ipm.threads = std::max(1, threads_ - busy);
+    // After a root restart (MILP_CONCURRENT_RESTART) a barrier that stalls near the optimum is used too: s250r10's
+    // restarted LPs stalled at relative gaps of 3e-6 to 4e-4 in 4 of 14 races, the iterate was given up and the dual
+    // simplex went on alone (63 s, 138740 iterations, where the barrier had stopped after 10 s; 11 s with the iterate
+    // used). The crossover and the simplex behind it end the LP exactly, and the dual simplex runs on beside them
+    // until they have.
+    if (opts_.restarts_done > 0) bo.ipm.near_optimal = 1e-3;
     // Memory: gfd-schedulen180f7d50m30k18, neos-5104907-jarama and neos-5114902-kasavu (8 GB limit) went past 10 GB
     // with the barrier (2.2 / 7.8 / 7.3 GB without it), also with a factor budget checked after the symbolic
     // analysis (its structures and the frontal work are large too). Not started at all when the process holds
@@ -14728,6 +15580,7 @@ void Search::concurrent_root(DualSimplex& lp) {
     t_barrier = timer_.elapsed() - t0;
     if (bst == LpStatus::Optimal && bs.used) stop.store(true);
   }));
+  if (mip) seed_root_rows(lp, &stop, {}, 0);  // MILP_ROOT_ROW_SEED: the simplex's side of the race, its time counts
   LpOptions so;
   so.tol = params_.tol;
   so.time_limit = params_.time_limit - timer_.elapsed();
@@ -14748,7 +15601,7 @@ void Search::concurrent_root(DualSimplex& lp) {
   tb.join();
   if (!simplex_done && bst == LpStatus::Optimal && bs.used) {
     // The simplex had not finished after these iterations: a lower bound on its cost of the root LP.
-    root_lp_equiv_iters_ = lp.iterations() - it0;
+    root_lp_equiv_iters_ += lp.iterations() - it0;  // beside a seed's (MILP_ROOT_ROW_SEED)
     root_barrier_time_ = t_barrier;
     lp = blp;
     note_root_lp_bound(lp);  // before set_basis (barrier_basis_weights)
@@ -14784,6 +15637,8 @@ bool Search::folded_root(DualSimplex& lp) {
   }
   DualSimplex fl;
   fl.load(f.A, f.cost, f.col_lb, f.col_ub, f.row_lb, f.row_ub);
+  fl.set_lazy_ratio(lp.lazy_ratio());
+  fl.set_pivot_mask(lp.pivot_mask(), lp.pivot_mask_cap());
   fl.set_seed(params_.seed);
   LpOptions fo;
   fo.tol = params_.tol;
@@ -14890,7 +15745,7 @@ RestartDecision Search::restart_check(double root_work, double root_time, Index*
       // MILP_RESTART_TIGHT=1 (off): a general integer whose range the root at least halved counts like a fixed
       // one. Presolve's coefficient tightening works with the bounds: supportcase42's incumbent tightens all
       // 1026 integers by objective propagation and fixes none, so no restart came, and its root stayed at
-      // 7.344 where the private reference's (cut-free, with the same incumbent) is 7.50.
+      // 7.344; with the switch it is 7.747 after the restart (optimum 7.759).
       static const bool tight = knob("MILP_RESTART_TIGHT", 0) > 0;
       const double r0 = p_.col_ub[j] - p_.col_lb[j], r1 = gub_[j] - glb_[j];
       if (glb_[j] == gub_[j]) *newly_fixed += p_.col_lb[j] != p_.col_ub[j];
@@ -15073,6 +15928,11 @@ MipResult Search::run() {
     lattice_ = find_lattice_pairs(p_);
     log_lattice_pairs(log_, lattice_);
   }
+  // MILP_LATTICE_EQ (T-1054): whether the problem is a system of integer equality knapsacks; likewise.
+  if (lattice_eq_mode() > 0 && opts_.sub_mip_heuristics) {
+    lattice_eq_ = scan_lattice_eq(p_);
+    log_lattice_eq(log_, lattice_eq_);
+  }
   for (int s = 0; s < 3; ++s)
     for (int k = 0; k < 2; ++k) accept_exact0_[s][k] = g_accept_exact[s][k].load();
   accept_exact_nodes0_ = g_accept_exact_nodes.load();
@@ -15209,6 +16069,14 @@ MipResult Search::run() {
   root_lp_.set_safe_strict(!p_.bilinear.empty());  // the workers' LPs are copies
   root_lp_.set_integer_columns(p_.is_int);           // MILP_FARKAS_TOL leaves their bounds as they are
   root_lp_.set_objective_offset(p_.offset);
+  root_lp_.set_lazy_ratio(lazyratio::eligible(opts_.first_cols, opts_.first_nnz));  // MILP_LP_LAZY_HARRIS
+  // MILP_LP_PIVOT_MASK. The memory held now decides only which of two equal scatters makes a row. A sub-MIP's limit is an
+  // allowance of its own (check_resident), so the process's memory is not taken from it.
+  root_lp_.set_pivot_mask(pivotmask::eligible(opts_.first_rows, opts_.first_cols, opts_.first_nnz),
+                          DualSimplex::pivot_mask_mode() == 0
+                              ? pivotmask::kMaxBytes
+                              : pivotmask::memory_cap(mem_limit_bytes(), opts_.check_resident ? resident_bytes() : 0,
+                                                      threads_));
   set_closing_margin(root_lp_);
   // MILP_CARRY_WAIVE (T-0483, off): a carried cut tolerance D is not charged on an objective bound where it is at
   // most 1e-6 (=1) or 1e-6 max(1, |bound|) (=2); not under an integral objective, where 1e-6 at the cutoff is a
@@ -15361,9 +16229,11 @@ MipResult Search::run() {
     Node children[2];
     pool_->set_worker_bound(0, -kInf);
     const double t_rlp0 = timer_.elapsed();
+    bool lp_alone = false;  // the cut loop's first solve is the root LP's (not folded, no barrier, no race)
     if (folded_root(w.lp)) {
     } else if (use_barrier_root()) barrier_root(w.lp);
     else if (use_concurrent_root()) concurrent_root(w.lp);
+    else lp_alone = true;
     rt_lp_ += timer_.elapsed() - t_rlp0;
     if (opts_.root_cuts && p_.is_int.end() != std::find(p_.is_int.begin(), p_.is_int.end(), 1)) {
       std::vector<Cut> dropped;
@@ -15470,6 +16340,11 @@ MipResult Search::run() {
         }
         clh_stop_ = false;
       }
+      if (lp_alone) {
+        const double t_seed0 = timer_.elapsed();
+        seed_root_rows(w.lp, nullptr, lp_checkpoint, det_root_sync);  // MILP_ROOT_ROW_SEED; in a race: concurrent_root
+        rt_lp_ += timer_.elapsed() - t_seed0;
+      }
       const double t_loop0 = timer_.elapsed();
       // MILP_INC_BELOW_BOUND: the LPs solved to their ends, their bounds check the incumbent (below_bound_recheck).
       const CutLoopStats cs = root_cut_loop(p_, w.lp, params_, log_, timer_, below_on() ? kInf : inc0, &cut_data_,
@@ -15478,7 +16353,7 @@ MipResult Search::run() {
                                             opts_.root_cut_rounds, gap_fn,
                                             root_lp_race_iters_ + (barrier_equiv() ? root_lp_equiv_iters_ : 0),
                                             lp_checkpoint, det_root_sync, root_sep_threads(), fix_fn,
-                                            !no_time_shares(), obj_integral_, &debug_sol_);
+                                            !no_time_shares(), obj_integral_, &debug_sol_, first_root());
       clh_end();
       if (cs.initial_infeasible) note_root_infeasible(w.lp);
       rt_pre_lp_ = rt_lp_;
@@ -15593,6 +16468,10 @@ MipResult Search::run() {
                p_.display_sense * (rb + p_.offset), p_.display_sense * (root_cs_before_ + p_.offset),
                p_.display_sense * (root_bound_ + p_.offset), root_cs_rounds_, root_cs_cuts_,
                static_cast<int>(w.lp.num_rows() - p_.num_rows()), timer_.elapsed());
+      if (first_root() && root_metric_enabled()) {  // MILP_ROOT_METRIC (cut_loop.hpp)
+        log_.log(1, "ROOTMETRIC at=root-end bound=%.17g work=%lld iters=%lld\n", p_.display_sense * (rb + p_.offset),
+                 work::now(), w.lp.iterations());
+      }
       if (gmi_reagg_mode() != 0) {
         // MILP_GMI_REAGG (gomory.cpp): the root cut loops' GMI rows, those whose cut came from the recomputed row,
         // those given up, and the work of the tableau rows and of the recomputing pass.
@@ -15689,10 +16568,21 @@ MipResult Search::run() {
           rens_side_join(false);
           restart_check(res.root_lp_work, res.root_time, &ints, &newly_fixed);
         }
-        log_.log(1, "Restart %d: %d of %d integer variables (%.1f%%) fixed at the root\n", opts_.restarts_done + 1,
-                 newly_fixed, ints, 100.0 * static_cast<double>(newly_fixed) / static_cast<double>(ints));
-        fill_restart(res, false);
-        stop_ = true;  // skip the tree; the caller restarts
+        // MILP_BARRIER_DIVE_OVERLAP: the same for the vector-length dive (without the switch it ended before the LNS
+        // rounds, so the restart does not come later than it did). The search may stop during that wait (mkp_tiny_1: the
+        // helper thread's point met the root bound): then its verdict stands and nothing restarts.
+        bool stopped = false;
+        if (dive_side_th_.joinable()) {
+          dive_side_join(false);
+          restart_check(res.root_lp_work, res.root_time, &ints, &newly_fixed);
+          stopped = stop_.load();
+        }
+        if (!stopped) {
+          log_.log(1, "Restart %d: %d of %d integer variables (%.1f%%) fixed at the root\n", opts_.restarts_done + 1,
+                   newly_fixed, ints, 100.0 * static_cast<double>(newly_fixed) / static_cast<double>(ints));
+          fill_restart(res, false);
+          stop_ = true;  // skip the tree; the caller restarts
+        }
       }
     }
   }
@@ -15708,6 +16598,13 @@ MipResult Search::run() {
                 heap::enabled();
     if (!det && !memcount_ && opts_.check_resident) base_rss_ = std::max(0LL, resident_bytes() - tree_bytes());
     log_.log(1, "Branch-and-bound with %d threads%s\n", threads_, det ? " (deterministic)" : "");
+    if (root_wait_.alone1 >= 0.0) {
+      // Statistics (RootWait): the earliest start, had the tree not waited for the last task (the LNS rounds, the
+      // restart test and root strong branching as they were, from the time that task was alone).
+      const double now = timer_.elapsed();
+      log_.log(2, "  root wait: the tree starts at %.2fs (LNS rounds %.2fs), %.2fs without the wait\n", now,
+               root_wait_.lns1 >= 0.0 ? root_wait_.lns1 - root_wait_.lns0 : 0.0, now - (root_wait_.alone1 - root_wait_.alone0));
+    }
     // MILP_NODE_GRID = r (default 0: off): the queue's keys on a grid of r x max(1, |root bound|), so that nodes
     // whose bounds differ by round-off only are ties and the deeper one goes first (NodePool::grid_key).
     // MILP_NODE_INTGRID=1: with an objective of integer values the bound keys are the integers the bounds stand
@@ -15734,7 +16631,14 @@ MipResult Search::run() {
       // the others, then become tree workers too. MILP_ROOT_RENS_ASYNC: the root RENS left beside the tree (its
       // sub-MIP's thread) holds one thread the same way; the helper waits for it, then works on the tree.
       const bool rens_beside = !heur_w_ && rens_side_th_.joinable() && threads_ > 1;
-      const int H = heur_w_ ? heur_threads_ : rens_beside ? 1 : 0;
+      // MILP_BARRIER_DIVE_OVERLAP: so does the vector-length dive left running (never with heur_w_ or that RENS).
+      const bool dive_beside = !heur_w_ && dive_side_th_.joinable() && threads_ > 1;
+      // The helper thread's early LNS, which goes on while the dive does, counts as one of the threads too; where that
+      // leaves no tree worker (two threads), or it does not run, it ends here, as without the dive.
+      const bool lns_beside = dive_beside && threads_ > 2 && early_lns_on_.load();
+      if (dive_beside && !lns_beside) early_lns_open_ = false;
+      if (lns_beside) ++g_dive_overlap_lns;
+      const int H = heur_w_ ? heur_threads_ : lns_beside ? 2 : rens_beside || dive_beside ? 1 : 0;
       std::vector<std::thread> threads;
       tree_work_.assign(static_cast<size_t>(std::max(threads_, 1)), 0);
       tree_work0_ = work::now();
@@ -15743,9 +16647,14 @@ MipResult Search::run() {
       std::thread heur;
       if (H > 0) {
         if (rens_beside) log_.log(2, "  root RENS beside the tree on 1 of %d threads\n", threads_);
+        else if (dive_beside) log_.log(2, "  root vector-length dive%s beside the tree on %d of %d threads\n",
+                                       lns_beside ? " and early LNS" : "", H, threads_);
         else log_.log(2, "  root heuristics beside the tree on %d of %d threads\n", H, threads_);
-        heur = std::thread(inherit_interrupt([this, H, rens_beside] {
-          if (rens_beside) {
+        heur = std::thread(inherit_interrupt([this, H, rens_beside, dive_beside] {
+          if (dive_beside) {
+            dive_side_th_.join();
+            early_lns_open_ = false;
+          } else if (rens_beside) {
             rens_side_th_.join();
             log_.log(2, "  root RENS beside the tree done at %.2fs, %lld nodes\n", timer_.elapsed(), nodes_.load());
           } else {
@@ -15773,6 +16682,7 @@ MipResult Search::run() {
       if (heur.joinable()) {
         heur_stop_ = true;
         heur.join();
+        if (dive_beside) dive_side_add_work();
         res.root_lns_ran = root_lns_ran_;
         res.root_lns_improved = root_lns_improved_;
       }
@@ -15810,6 +16720,17 @@ MipResult Search::run() {
         log_.log(2, "  clauses: %.1f literals on average, %lld LP proofs not analysed (trail mismatch)\n",
                  static_cast<double>(prop_conf_lits_.load()) / static_cast<double>(prop_conf_learned_.load()),
                  trail_mismatch_.load());
+      }
+      if (replay_ > 0) {
+        const ConflictReplay& r = replay_sum_;  // the workers have ended
+        log_.log(1, "  shortened clauses (MILP_CONFLICT_REPLAY): %lld of %lld first clauses (%lld with a literal from a"
+                 " clause or an implication), %lld of %lld literals dropped, %lld with a smaller cutoff; %lld entries read;"
+                 " %lld uses, %lld nodes closed; %lld clauses before the opening round ended\n", r.shrunk, r.clauses,
+                 r.eligible, r.dropped, r.lits_in, r.scoped, r.entries, replay_hits_.load(), replay_prunes_.load(),
+                 replay_late_);
+        log_.log(1, "  literals kept: reason a row %lld, a linear conflict %lld, a decision %lld, other %lld; clauses at"
+                 " the limit %lld, refused by the check %lld\n", r.at_row, r.at_linear, r.at_decision, r.at_other, r.stops,
+                 r.rejected);
       }
       if (gr_calls_.load() > 0) {
         const long long n = std::max(1LL, gr_learned_.load());
@@ -15902,6 +16823,28 @@ MipResult Search::run() {
         log_.log(1, "Node time: %.2f thread-seconds:%s\n", 1e-9 * static_cast<double>(total), line.c_str());
       }
     }
+    if (sb_local_win_ > 0 && opts_.sub_mip_heuristics) {
+      const auto n = [&](SbWin k) { return sblw_[static_cast<int>(k)].load(); };
+      const long long held = n(SbWin::Kept) + n(SbWin::Changed);
+      const long long bypassed = n(SbWin::Numbers) + n(SbWin::Interrupted) + n(SbWin::Rules) + n(SbWin::Symmetry);
+      log_.log(1, "Strong branching's unprobed winners (MILP_SB_LOCAL_WIN=%d): gate open at %lld of %lld branchings; %lld "
+               "reliable, %lld bypassed (%lld numbers, %lld interrupted, %lld options, %lld symmetry), %lld held against the "
+               "measured pairs, %lld lost to one (%lld after the first %lld branchings)\n",
+               sb_local_win_, n(SbWin::Reliable) + bypassed + held, sb_calls_.load(), n(SbWin::Reliable), bypassed,
+               n(SbWin::Numbers), n(SbWin::Interrupted), n(SbWin::Rules), n(SbWin::Symmetry), held, n(SbWin::Changed),
+               sblw_late_.load(), kSbLocalWinEarly);
+    }
+    if (sb_child_tie_ > 0 && opts_.sub_mip_heuristics) {
+      const auto n = [&](SbTie k) { return sbct_[static_cast<int>(k)].load(); };
+      const long long bypassed = n(SbTie::Long) + n(SbTie::Interrupted) + n(SbTie::Rules) + n(SbTie::Symmetry);
+      log_.log(1, "Strong branching's zero-gain ties (MILP_SB_CHILD_TIE=%d): %lld of %lld branchings; %lld bypassed (%lld "
+               "long, %lld interrupted, %lld options, %lld symmetry), %lld even, %lld winners kept, %lld changed (%lld after "
+               "the first %lld branchings, %lld against the full counts); %lld columns read\n",
+               sb_child_tie_, bypassed + n(SbTie::Even) + n(SbTie::Kept) + n(SbTie::Changed), sb_calls_.load(), bypassed,
+               n(SbTie::Long), n(SbTie::Interrupted), n(SbTie::Rules), n(SbTie::Symmetry), n(SbTie::Even), n(SbTie::Kept),
+               n(SbTie::Changed), sbct_late_.load(), kSbLocalWinEarly, sbct_reversed_.load(), sbct_cols_.load());
+    }
+    if (sbp_) log_.log(1, "%s", sbp_->report(tm_node_work_.load(), lp_iters_.load()).c_str());
     if (sb_probes_.load() > 0) {
       // MILP_SB_PAIRSTOP adds the partner probes it skipped.
       char skips[64] = "";
@@ -16056,6 +16999,10 @@ MipResult Search::run() {
         log_.log(2, "Tableau separation work: %lld calls, %.4g (%.2f%% of the tree nodes' work %.4g), %lld rows skipped\n",
                  tm_calls_.load(), static_cast<double>(tm_work_.load()),
                  100.0 * static_cast<double>(tm_work_.load()) / nw, nw, tm_dense_rows_.load());
+      }
+      if (tm_yield_ > 0) {
+        std::lock_guard<std::mutex> lk(ty_mu_);
+        log_.log(2, "%s", tmir_yield_text(ty_total_, "this search").c_str());
       }
     }
     if (orb_fixed_.load() > 0 || orb_pruned_.load() > 0) {
@@ -16212,6 +17159,13 @@ MipResult Search::run() {
                "Points about to be refused checked before presolve (MILP_INT_SLACK_ORIG): %lld, %lld taken; %lld not "
                "checked (no better than the incumbent)\n",
                slack_orig_tried_.load(), slack_orig_taken_.load(), slack_orig_skipped_.load());
+    }
+    if (opts_.incumbent_check) {
+      log_.log(1, "Incumbents checked before presolve (MILP_INC_ORIG): %lld points, %lld refused\n",
+               inc_orig_asked_.load(), inc_orig_refused_.load());
+      if (const long long n = inc_orig_taken_.load(); n > 0) {
+        log_.log(1, "Repaired points taken in place of the checked ones (MILP_INC_ORIG_TAKE): %lld\n", n);
+      }
     }
     if (!p_.bilinear.empty()) {
       log_.log(1, "Products: %zu, %lld spatial branchings, %lld McCormick rows in %lld node rounds\n", p_.bilinear.size(),
@@ -16568,6 +17522,11 @@ MipResult Search::run() {
   res.pool_held_misses = ncp_held_miss_.load();
   res.tmir_calls = tm_calls_.load(), res.tmir_work = tm_work_.load(), res.tmir_node_work = tm_node_work_.load();
   res.tmir_dense_rows = tm_dense_rows_.load();
+  if (tm_yield_ > 0) {
+    std::lock_guard<std::mutex> lk(ty_mu_);
+    res.tmir_yield = ty_total_;
+    count_tmir_yield(ty_total_);
+  }
   const double inc = incumbent_.load();
   res.has_solution = is_finite(inc);
   // MILP_RESTART_IMPROVED_GAP (default 1; 0: beyond 1e-9 relative): an improvement counts only beyond the
@@ -16627,6 +17586,7 @@ MipResult Search::run() {
              objint_margin_ ? 0 : 1, objint_diff_.load(), objint_thr_.load(), objint_diff_mag_.load());
   }
   res.refused_root_ray = refused_root_ray_;
+  res.incumbent_refused = inc_orig_refused_.load() > 0;
   if (root_unbounded_) {
     res.band_ray = band_claim_;
     res.status = res.has_solution ? Status::Unbounded : Status::InfeasibleOrUnbounded;
@@ -16658,6 +17618,10 @@ MipResult Search::run() {
   } else if (band_stop_.load()) {
     // MILP_NODE_BAND_RAY: ended by its own rule with nodes open, whatever limit came at the same moment; the bound is
     // the tree's.
+    res.status = Status::NumericalError;
+    res.restart = false;
+  } else if (inc_orig_stop_.load() && !gap_closed(lb)) {
+    // MILP_INC_ORIG: the same, by refusals_close; an incumbent that closed the gap meanwhile is judged as ever.
     res.status = Status::NumericalError;
     res.restart = false;
   } else if (stop_reason_ == Status::TimeLimit || stop_reason_ == Status::NodeLimit || stop_reason_ == Status::MemoryLimit ||
@@ -16851,6 +17815,8 @@ NodeBandRayCounts node_band_ray_counts() {
           g_node_band_rays.load(),  g_node_band_stops.load(),  g_node_band_work.load()};
 }
 
+int sb_proof_mode() { return static_cast<int>(knob("MILP_SB_PROOF", 2)); }
+
 bool round_miss_enabled() { return knob("MILP_ROUND_MISS", 0) > 0; }
 
 RoundMissCounts round_miss_counts() {
@@ -16953,6 +17919,15 @@ int root_lns_first_mode() {
 
 bool root_lns_enabled() {
   return root_lns_skip_gap() != kRootSkipGap || root_rens_skip_gap() != kRootSkipGap || root_lns_first_mode() >= 2;
+}
+
+DiveOverlapCounts dive_overlap_counts() {
+  DiveOverlapCounts c;
+  c.left = g_dive_overlap_left.load();
+  c.ended = g_dive_overlap_ended.load();
+  c.stopped = g_dive_overlap_stopped.load();
+  c.lns = g_dive_overlap_lns.load();
+  return c;
 }
 
 RootLnsCounts root_lns_counts() {

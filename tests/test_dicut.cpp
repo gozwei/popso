@@ -33,6 +33,7 @@ struct Net {
     long long d;           // flow in less flow out: d, or at least d
     bool equation = true;
     double scale = 1.0;    // of the model's row; negative: the row is out less in
+    std::vector<double> copies{};  // the scales of further rows that say the same
   };
   struct Arc {
     int tail, head;        // -1: outside
@@ -41,6 +42,7 @@ struct Net {
     long long u = 0;       // x <= u y
     long long cap = -1;    // x <= cap (-1: none)
     double scale = 1.0;    // of the switch's row
+    long long least = 0;   // x >= least
   };
   std::vector<Node> node;
   std::vector<Arc> arc;
@@ -70,29 +72,41 @@ Model build(const Net& net, Columns* where = nullptr, std::mt19937* rng = nullpt
     if (c < static_cast<int>(arcs)) {
       const Net::Arc& a = net.arc[c];
       // A flow costs per unit of the oracle.
-      to[c] = static_cast<int>(b.add_col("x" + std::to_string(c), static_cast<double>(a.cost) / net.unit, 0,
-                                         a.cap < 0 ? kInf : static_cast<double>(a.cap) * net.unit, VarType::Continuous));
+      to[c] = static_cast<int>(b.add_col("x" + std::to_string(c), static_cast<double>(a.cost) / net.unit,
+                                         static_cast<double>(a.least) * net.unit, a.cap < 0 ? kInf : static_cast<double>(a.cap) * net.unit, VarType::Continuous));
     } else {
       const int y = c - static_cast<int>(arcs);
       to[c] = static_cast<int>(b.add_col("y" + std::to_string(y), static_cast<double>(net.open[y]), 0, 1, VarType::Binary));
     }
   }
-  std::vector<int> rows(net.node.size() + arcs + net.side.size());
+  std::vector<std::pair<int, double>> copies;  // node, scale
+  for (size_t v = 0; v < net.node.size(); ++v) {
+    for (const double s : net.node[v].copies) copies.emplace_back(static_cast<int>(v), s);
+  }
+  std::vector<int> rows(net.node.size() + arcs + net.side.size() + copies.size());
   std::iota(rows.begin(), rows.end(), 0);
   if (rng) std::shuffle(rows.begin(), rows.end(), *rng);
+  auto node_row = [&](const std::string& name, int r, double scale) {
+    const Net::Node& v = net.node[static_cast<size_t>(r)];
+    const double lo = static_cast<double>(v.d) * net.unit * scale, hi = v.equation ? lo : scale > 0 ? kInf : -kInf;
+    const Index i = b.add_row(name, std::min(lo, hi), std::max(lo, hi));
+    for (size_t a = 0; a < arcs; ++a) {
+      if (net.arc[a].head == r) b.add_coef(i, to[a], scale);
+      if (net.arc[a].tail == r) b.add_coef(i, to[a], -scale);
+    }
+  };
   for (const int r : rows) {
     size_t k = static_cast<size_t>(r);
     if (k < net.node.size()) {
-      const Net::Node& v = net.node[k];
-      const double lo = static_cast<double>(v.d) * net.unit * v.scale, hi = v.equation ? lo : v.scale > 0 ? kInf : -kInf;
-      const Index i = b.add_row("n" + std::to_string(k), std::min(lo, hi), std::max(lo, hi));
-      for (size_t a = 0; a < arcs; ++a) {
-        if (net.arc[a].head == r) b.add_coef(i, to[a], v.scale);
-        if (net.arc[a].tail == r) b.add_coef(i, to[a], -v.scale);
-      }
+      node_row("n" + std::to_string(k), r, net.node[k].scale);
       continue;
     }
     k -= net.node.size();
+    if (k >= arcs + net.side.size()) {
+      const size_t c = k - arcs - net.side.size();
+      node_row("c" + std::to_string(c), copies[c].first, copies[c].second);
+      continue;
+    }
     if (k < arcs) {
       const Net::Arc& a = net.arc[k];
       if (a.y < 0) continue;
@@ -128,9 +142,17 @@ long long least_flow(const Net& net, unsigned on, const std::vector<long long>& 
     adj[b].push_back(static_cast<int>(e.size())), e.push_back({a, 0, -c});
   };
   constexpr long long kMany = 1LL << 40;
-  long long need = 0, sum = 0;
+  long long need = 0, sum = 0, total = 0;
+  std::vector<long long> demand;
+  for (const Net::Node& v : net.node) demand.push_back(v.d);
+  for (size_t a = 0; a < net.arc.size(); ++a) {  // what an arc must carry flows already; the rest is above it
+    const Net::Arc& q = net.arc[a];
+    if (q.tail >= 0) demand[static_cast<size_t>(q.tail)] += q.least;
+    if (q.head >= 0) demand[static_cast<size_t>(q.head)] -= q.least;
+    total += q.least * cost[a];
+  }
   for (int v = 0; v < n; ++v) {
-    const long long d = net.node[v].d;
+    const long long d = demand[static_cast<size_t>(v)];
     sum += d;
     if (d > 0) edge(v, sink, d, 0), need += d;
     if (d < 0) edge(from, v, -d, 0);
@@ -142,9 +164,10 @@ long long least_flow(const Net& net, unsigned on, const std::vector<long long>& 
     const Net::Arc& q = net.arc[a];
     long long cap = q.cap < 0 ? kMany : q.cap;
     if (q.y >= 0) cap = std::min(cap, (on >> q.y) & 1 ? q.u : 0);
+    if (cap < q.least) return kNone;
+    cap -= q.least;
     if (cap > 0) edge(q.tail < 0 ? outside : q.tail, q.head < 0 ? outside : q.head, cap, cost[a]);
   }
-  long long total = 0;
   while (need > 0) {
     std::vector<long long> dist(adj.size(), kMany * 1024);
     std::vector<int> via(adj.size(), -1);
@@ -294,6 +317,29 @@ Net random_net(std::mt19937& rng, bool more = false) {
   return net;
 }
 
+// A net of random_net with what MILP_DICUT=2 reads: equations repeated with other factors, and columns with a lower bound
+// at one end outside (some from there, some with a switch, some on a node that is no equation) or between two nodes.
+Net random_wide_net(std::mt19937& rng) {
+  auto uni = [&](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<unsigned>(hi - lo + 1)); };
+  Net net = random_net(rng);
+  const double scales[] = {1.0, -1.0, 2.0, -3.0, 0.5};
+  for (Net::Node& v : net.node) {
+    for (int k = uni(0, 2); k > 0; --k) v.copies.push_back(scales[rng() % 5]);
+  }
+  const int n = static_cast<int>(net.node.size());
+  for (int k = uni(1, 3); k > 0; --k) {
+    const int v = uni(0, n - 1), kind = uni(0, 5);
+    const bool in = kind == 0, between = kind == 1;
+    const int a = net.add_arc(in ? -1 : v, in ? v : between ? (v + 1) % n : -1, uni(0, 4), 0, 0);
+    net.arc[a].least = uni(1, 6);
+    if (uni(0, 1)) net.arc[a].cap = net.arc[a].least + uni(0, 5);
+    if (uni(0, 3) == 0) net.arc[a].y = uni(0, static_cast<int>(net.open.size()) - 1), net.arc[a].u = net.arc[a].least + uni(0, 5);
+    // The supplies grow with it, often enough.
+    if (!in && !between && uni(0, 3)) net.node[0].d -= net.arc[a].least;
+  }
+  return net;
+}
+
 MipProblem problem(const Model& m) {
   MipProblem p;
   REQUIRE(MipProblem::from_model(m, &p));
@@ -315,13 +361,17 @@ SolverParams exact_params() {
 }
 
 // Every inequality the loop finds on the net, and those of points that no LP gives. Returns how many are wrong.
-int count_wrong(const Net& net, const Oracle& oracle, std::mt19937& rng, DicutBreak broken, int* checked) {
+// wide: with copies and lower bounds read; *read then grows by the lower bounds in the network.
+int count_wrong(const Net& net, const Oracle& oracle, std::mt19937& rng, DicutBreak broken, int* checked,
+                bool wide = false, int* read = nullptr) {
   Columns at;
   const MipProblem p = problem(build(net, &at, &rng));
   DicutLoopOptions opt = loop_options();
-  opt.separate.broken = broken;
+  opt.separate.broken = opt.detect.broken = broken;
+  opt.detect.copies = opt.detect.lower_bounds = wide;
   std::vector<DicutRow> rows = find_dicut_rows(p, opt).all;
   DicutNetwork found = detect_dicut_network(p, opt.detect);
+  if (read) *read += found.bounds;
   if (!found.empty()) {
     DicutSeparator separator(std::move(found), opt.separate);
     std::vector<double> x(static_cast<size_t>(p.num_cols()));
@@ -575,6 +625,152 @@ TEST(dicut_a_column_in_three_equations) {
     CHECK(found.empty() == !total);
     if (total) CHECK(found.num_nodes() == 5 && found.switched == 6);
   }
+}
+
+// MILP_DICUT=2 (T-1040). small_net with its demands as lower bounds of columns that leave the sinks, and every equation
+// twice or three times over: the cuts of the plain form, where each node has one row and the demands are in it.
+TEST(dicut_copies_and_lower_bounds_give_the_cuts_of_the_plain_form) {
+  Net plain = small_net();
+  for (int v = 1; v <= 4; ++v) plain.add_arc(v, -1, 0, 0, 0);
+  Net given = plain;
+  for (size_t v = 1; v <= 4; ++v) {
+    given.arc[5 + v].least = given.node[v].d, given.node[v].d = 0;
+    given.node[v].copies = {-2.0};
+  }
+  given.node[0].copies = {3.0, -0.5};
+  Columns at, at_given;
+  const MipProblem p = problem(build(plain, &at)), q = problem(build(given, &at_given));
+  REQUIRE(at.x == at_given.x && at.y == at_given.y);
+  CHECK(q.num_rows() == p.num_rows() + 6);
+  const DicutDetectOptions narrow;
+  DicutDetectOptions wide;
+  wide.copies = wide.lower_bounds = true;
+  CHECK(detect_dicut_network(q, narrow).empty());
+  // Each reading alone is not enough here: without the copies' one there is no network, without the bounds' no demand.
+  DicutDetectOptions one = wide;
+  one.copies = false;
+  CHECK(detect_dicut_network(q, one).empty());
+  one = wide, one.lower_bounds = false;
+  const DicutNetwork no_demand = detect_dicut_network(q, one);
+  CHECK(no_demand.copies == 6 && no_demand.bounds == 0 && no_demand.sinks.size() == 1u);  // the source, read backwards
+  // The same network, but for the rows' numbers.
+  const DicutNetwork a = detect_dicut_network(p, narrow), b = detect_dicut_network(q, wide);
+  REQUIRE(a.num_nodes() == b.num_nodes() && a.arcs.size() == b.arcs.size() && a.num_nodes() == 10);
+  CHECK(b.copies == 6 && b.bounds == 4 && a.copies == 0 && a.bounds == 0);
+  for (const DicutNetwork* net : {&a, &b}) CHECK(net->components.size() == 2u && net->components[0].sinks == 4);
+  // Read forwards the demands are the same; backwards the columns that leave come from outside, and stay as they are.
+  for (Index v = 0; v < 5; ++v) {
+    CHECK(a.node_row[v] == b.node_row[v] && a.demand[v] == b.demand[v]);
+    CHECK(b.demand[v + 5] == (v == 0 ? 10.0 : 0.0));
+  }
+  // The same cuts at the same points, in the forward direction.
+  DicutDetectOptions plain_one = narrow, wide_one = wide;
+  plain_one.both_ways = wide_one.both_ways = false;
+  DicutSeparator sa(detect_dicut_network(p, plain_one), {}), sb(detect_dicut_network(q, wide_one), {});
+  std::mt19937 rng(1040);
+  size_t cuts = 0;
+  for (int it = 0; it < 200; ++it) {
+    std::vector<double> x(static_cast<size_t>(p.num_cols()));
+    for (size_t j = 0; j < x.size(); ++j) x[j] = rng() % 3 ? static_cast<double>(rng() % 1000) / 1000.0 * (p.is_int[j] ? 1 : 9) : 0;
+    std::vector<DicutRow> ra, rb;
+    sa.separate(x.data(), ra), sb.separate(x.data(), rb);
+    auto rows = [](const std::vector<DicutRow>& from) {
+      std::set<std::pair<std::vector<std::pair<Index, double>>, double>> s;
+      for (const DicutRow& r : from) s.emplace(r.coef, r.rhs);
+      return s;
+    };
+    CHECK(rows(ra) == rows(rb));
+    cuts += ra.size();
+  }
+  CHECK(cuts > 200u);
+  // And the loop's bound, from the default detection and from the wide one.
+  DicutLoopOptions la = loop_options(), lb = loop_options();
+  lb.detect.copies = lb.detect.lower_bounds = true;
+  const DicutLoopResult x = find_dicut_rows(p, la), y = find_dicut_rows(q, lb);
+  CHECK(y.copies == 6 && y.bounds == 4 && x.bound_after > x.bound_before + 1.0);
+  CHECK_NEAR(x.bound_before, y.bound_before, 1e-6);
+  CHECK_NEAR(x.bound_after, y.bound_after, 1e-6);
+  std::printf("  dicut, plain form: %zu cuts at 200 points; bound %.6g -> %.6g, with copies and lower bounds -> %.6g\n", cuts,
+              x.bound_before, x.bound_after, y.bound_after);
+}
+
+TEST(dicut_copies_are_compared_entry_by_entry) {
+  // Rows that are no copies: one sign other, one column other, one entry more; and an inequality on the same flows.
+  const Net net = small_net();
+  Columns at;
+  const Model m = build(net, &at);
+  DicutDetectOptions wide;
+  wide.copies = true;
+  auto with_row = [&](std::vector<std::pair<int, double>> entries, double lo, double hi) {
+    const MipProblem p = problem(m);
+    ModelBuilder b;
+    for (Index j = 0; j < m.num_cols(); ++j) b.add_col(m.col_names[j], m.obj[j], m.col_lb[j], m.col_ub[j], m.col_type[j]);
+    for (Index i = 0; i < m.num_rows(); ++i) b.add_row(m.row_names[i], m.row_lb[i], m.row_ub[i]);
+    for (Index j = 0; j < m.num_cols(); ++j) {
+      for (Index k = p.A.begin(j); k < p.A.end(j); ++k) b.add_coef(p.A.index[k], j, p.A.value[k]);
+    }
+    const Index i = b.add_row("extra", lo, hi);
+    for (const auto& [a, v] : entries) b.add_coef(i, at.x[static_cast<size_t>(a)], v);
+    return detect_dicut_network(problem(b.build()), wide).copies;
+  };
+  // Node 1: in by arc 0, out by arcs 2 and 5, 2 units.
+  CHECK(with_row({{0, 1.0}, {2, -1.0}, {5, -1.0}}, 2.0, 2.0) == 1);
+  CHECK(with_row({{0, -4.0}, {2, 4.0}, {5, 4.0}}, -8.0, -8.0) == 1);
+  CHECK(with_row({{0, 1.0}, {2, -1.0}, {5, 1.0}}, 2.0, 2.0) == 0);
+  CHECK(with_row({{0, 1.0}, {2, -1.0}, {4, -1.0}}, 2.0, 2.0) == 0);
+  CHECK(with_row({{0, 1.0}, {2, -1.0}}, 2.0, 2.0) == 0);
+  CHECK(with_row({{0, 1.0}, {2, -1.0}, {5, -2.0}}, 2.0, 2.0) == 0);
+  CHECK(with_row({{0, 1.0}, {2, -1.0}, {5, -1.0}}, 2.0, kInf) == 0);
+}
+
+TEST(dicut_wide_random_cuts_hold_at_every_set_of_switches) {
+  std::mt19937 rng(1040);
+  int checked = 0, wrong = 0, bounds = 0, feasible = 0;
+  for (int it = 0; it < milp_test::sanitized_count(1000, 20); ++it) {
+    const Net net = random_wide_net(rng);
+    const Oracle oracle(net);
+    feasible += oracle.best != kNone;
+    wrong += count_wrong(net, oracle, rng, DicutBreak::None, &checked, true, &bounds);
+  }
+  std::printf("  dicut, copies and lower bounds: %d nets feasible, %d lower bounds read, %d cuts checked, %d wrong\n", feasible,
+              bounds, checked, wrong);
+  CHECK(wrong == 0 && checked > 0 && bounds > 0 && feasible > 0);
+}
+
+TEST(dicut_wide_broken_steps_give_wrong_cuts) {
+  for (const DicutBreak broken : {DicutBreak::Supply, DicutBreak::Bound}) {
+    std::mt19937 rng(1040);
+    int checked = 0, wrong = 0;
+    for (int it = 0; it < 100; ++it) {
+      const Net net = random_wide_net(rng);
+      wrong += count_wrong(net, Oracle(net), rng, broken, &checked, true);
+    }
+    std::printf("  dicut, copies and lower bounds, broken step %d: %d of %d cuts wrong\n", static_cast<int>(broken), wrong, checked);
+    CHECK(wrong > 0);
+  }
+}
+
+TEST(dicut_wide_random_networks_match_the_enumeration) {
+  std::mt19937 rng(4099);
+  const milp_test::ScopedEnv on("MILP_DICUT", "2");
+  const DicutCounts before = dicut_counts();
+  int solved = 0;
+  for (int it = 0; it < milp_test::sanitized_count(300, 10); ++it) {
+    const Net net = random_wide_net(rng);
+    const Oracle oracle(net);
+    const SolveResult r = solve(build(net, nullptr, &rng), exact_params());
+    if (oracle.best == kNone) {
+      CHECK(r.status == Status::Infeasible);
+      continue;
+    }
+    ++solved;
+    CHECK(r.status == Status::Optimal);
+    CHECK_NEAR(r.objective, static_cast<double>(oracle.best), 1e-6 * std::max(1.0, static_cast<double>(oracle.best)));
+  }
+  const DicutCounts c = dicut_counts();
+  std::printf("  dicut, copies and lower bounds: %d solved, %lld with a network, %lld with rows\n", solved,
+              c.networks - before.networks, c.with_rows - before.with_rows);
+  CHECK(solved > 0 && c.networks - before.networks > 0 && c.with_rows - before.with_rows > 0);
 }
 
 TEST(dicut_start_and_work_limit) {

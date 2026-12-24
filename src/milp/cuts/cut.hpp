@@ -24,7 +24,8 @@ struct Cut {
   double score = 0.0;
   double objpar = 0.0, intsupport = 0.0;  // set by the pool
   int pool_id = -1;         // cut loop bookkeeping: index in the pool of dropped cuts
-  int sepa = -1;            // cut loop bookkeeping: the separator that found it (this round)
+  int sepa = -1;            // cut loop bookkeeping: the separator that found it (this round); a node pool's tableau
+                            // cut with MILP_TMIR_YIELD: -2 - class of its call (TmirYieldTally; statistics)
   // MILP_CUT_ROWTOL=64 (counting only, T-0258): the relaxation d_c that MILP_CUT_ROWTOL=1 would subtract from
   // the side (a x <= rhs + tol is valid for the model with its inexact rows widened by kCutRowTol); not applied.
   // 0 for cuts from exact rows and without the switch.
@@ -34,6 +35,10 @@ struct Cut {
     double s = 0.0;
     for (size_t k = 0; k < idx.size(); ++k) s += val[k] * x[idx[k]];
     return s;
+  }
+  // The same entries as o with a side no tighter: nothing beside o.
+  bool repeats(const Cut& o) const {
+    return idx.size() == o.idx.size() && rhs >= o.rhs && idx == o.idx && val == o.val;
   }
 };
 
@@ -105,6 +110,9 @@ struct SepaContext {
   // when that is set (node separation with MILP_TMIR_DENSE, T-0945). -1: every row is taken.
   Index tableau_max_struct = -1;
   long long* tableau_dense_rows = nullptr;
+  // Set: the tableau c-MIR separator stores the rows it had to look at and did not, its work budget being used up
+  // (the statistics of MILP_TMIR_YIELD, T-1043).
+  long long* tableau_rows_left = nullptr;
   // Threads a separator may use (the caller's included; the main search's root cut loops only). The cuts must
   // not depend on it (c-MIR's start rows, MirSeparator::separate_ordered).
   int threads = 1;
@@ -112,6 +120,17 @@ struct SepaContext {
   // that builds on cut rows can tell their families (c-MIR, MILP_MIR_CUTROWS).
   const std::vector<Cut>* row_cuts = nullptr;
   Index row_cuts_first = 0;
+  // The cover separator lifts its covers a second time (MILP_COVER_SEQ, cover_seq.hpp).
+  bool cover_seq = false;
+  // The implied bound separator (MILP_IMP_CLIQUE, imp_clique.hpp): 2: it also combines implied bounds over packing rows;
+  // 1: it only keeps the rows they come from, for a later call; 0: neither.
+  int imp_clique = 0;
+  // The zero-half separator also rebuilds sums that its elimination discards for a slack it counted more than once
+  // (MILP_ZH_OVERLAP below; the root cut loop sets it, in rounds 2 to 4 of the main search's first root only).
+  bool zh_overlap = false;
+  // c-MIR (MILP_MIR_RETRY): the paths that ended at a continuous column without a row to eliminate it go on through
+  // another column after this call's paths. Set by the main search's first root cut loop only (CutLoopOptions::mir_retry).
+  bool mir_retry = false;
 };
 
 // A separator's counts for its cut loop's statistics (CutLoopStats::sepa), added up over its calls.
@@ -133,8 +152,14 @@ class Separator {
   // Work of the last separate() call in deterministic units (about the matrix entries it touched; 0: not
   // counted, a cheap separator).
   virtual long long work() const { return 0; }
+  // The part of work() that the cut loop's backoff and its stops leave out (MILP_MIR_RETRY's paths, MILP_COVER_SEQ's
+  // second lifting, MILP_IMP_CLIQUE's combinations).
+  virtual long long extra_work() const { return 0; }
   // Adds the separator's counts so far to `c` (default: none).
   virtual void add_counts(SepaCounts& c) const { (void)c; }
+  // MILP_MCF_YIELD_STOP (mcf.hpp): the cut loop tells the network separator, after each completed round that called it,
+  // how many of the round's new module cuts were selected and how many of those bind after the re-solve.
+  virtual void note_module_yield(long long selected, long long binding) { (void)selected, (void)binding; }
   // A root cut loop with SepaContext::threads > 1 runs the separators of a round as tasks on its threads (each
   // separator's cuts as if called alone; added to the pool in the separators' order). Separators that read
   // simplex tableau rows (DualSimplex::tableau_row: the LP's scratch vectors, and a refactorization if the
@@ -249,6 +274,76 @@ struct MirBetaCounts {
   long long tcuts = 0, tdecided = 0, tmade = 0, tuncovered = 0;
 };
 MirBetaCounts mir_beta_counts();
+// MILP_ZH_OVERLAP (zerohalf.cpp, where the reason is; off by default, =1 on; read once per process): the zero-half
+// separator also rebuilds the sums that its elimination discards for a slack it counted more than once, in exact integer
+// arithmetic from the model's rows. Only in rounds 2 to 4 of the first root cut loop of the main search, and only when
+// that loop's first round put a zero-half cut into its pool. The cuts are appended to the ordinary ones, with the
+// origin kZhOverlapOrigin. set_zh_overlap(mode): a test's override, 0 or 1, -1 the environment.
+bool zh_overlap_enabled();
+void set_zh_overlap(int mode);
+constexpr const char* kZhOverlapOrigin = "zhoverlap";
+bool zh_overlap_cut(const Cut& c);
+// A stop (interrupt, the search solved, a deadline) seen here drops the cuts of this kind that are being made: polled
+// before each is rebuilt and before a round's are added to the pool. set_zh_overlap_stop(k): a test's stop, seen from
+// the k-th poll on (0: the first; -1: none).
+bool zh_overlap_stopped();
+void set_zh_overlap_stop(long long k);
+// What it did (statistics of the whole process): root loops whose first round met the condition; calls; sums discarded
+// by the elimination, of them those with a side in both rows, of these those that are odd and light enough with each
+// slack counted once; cuts rebuilt; sums refused because their data is not exactly integral (inexact) or too large
+// (range), or because no violated rounding is left (parity); sums not looked at for the work limit (left), calls that a
+// stop ended (stopped); the work. In the cut loop: cuts the pool took (kept), of them those that repeat no other
+// candidate of the round (fresh), of these those selected, those binding after the round's re-solve, and those in the
+// LP and binding at the end of the loop. With no cut kept the search is the one without the switch, except for the
+// work counted. solve() prints what one solve added.
+struct ZhOverlapCounts {
+  long long loops = 0, calls = 0, discarded = 0, shared = 0, light = 0, rebuilt = 0;
+  long long inexact = 0, range = 0, parity = 0, left = 0, stopped = 0, work = 0;
+  long long kept = 0, fresh = 0, selected = 0, binding = 0, end_rows = 0, end_binding = 0;
+};
+ZhOverlapCounts zh_overlap_counts();
+void add_zh_overlap_counts(const ZhOverlapCounts& c);
+// MILP_MIR_RETRY (mir.cpp, off by default, =1 on; read once per process): an aggregation path of the c-MIR separator
+// ends when the continuous column farthest from its bounds has no tight row left to eliminate it. On, such a path that
+// gave no cut and has depth left goes on after the call's other paths: the blocked column stays in the aggregation (the
+// transformation takes it at a bound), the next two columns in the same order are tried instead, for at most two more
+// rows, up to the first cut (origin kMirRetryOrigin). Each cut's aggregation is summed again error-free, its rounding
+// goes into the base's side, or the cut is dropped (MirSeparator::cover_residuals). Rounds 2 to 4 of the main search's
+// first root cut loop, when c-MIR found a cut in round 1; work at most 5% of the call's paths.
+// set_mir_retry(mode): a test's override, 0 or 1, -1 the environment. set_mir_retry_stop(k), for tests: each call of
+// it meets a stop when it looks at the stop flags for the time k + 1 (-1: never); set_mir_retry_percent(p), for tests:
+// p% of the paths' work instead of 5 (-1).
+inline constexpr const char* kMirRetryOrigin = "mirretry";
+bool mir_retry_enabled();
+void set_mir_retry(int mode);
+void set_mir_retry_stop(long long looks);
+void set_mir_retry_percent(int percent);
+// What it did (statistics of the whole process). solve() prints what one solve added.
+struct MirRetryCounts {
+  long long calls = 0;         // separation calls that ran it
+  long long blocked = 0;       // paths that ended without a cut at a continuous column, with depth left
+  long long second = 0;        // of these, with another continuous column strictly inside its bounds
+  long long replayed = 0;      // of these, taken up again within the work budget
+  long long joins = 0;         // rows added
+  long long joins_long = 0;    // of these, through a column in three or more problem rows
+  long long cuts = 0;          // cuts made
+  long long cuts_long = 0;     // of these, with such a row
+  long long open = 0;          // cuts dropped: a residual on a column without the bound that covers it
+  long long weak = 0;          // cuts dropped: not violated enough with the residuals in the side
+  long long late = 0;          // cuts dropped: the budget or a stop came while they were made
+  long long budget_stops = 0;  // calls that the budget ended
+  long long work = 0;          // work, in the separators' units
+  long long path_work = 0;     // the work of those calls' own paths
+  // In the cut loop (CutPool, cut_loop.cpp): the cuts that the pool took, those that it held already (of them only by
+  // MILP_CANCEL_AGG's separator), selected, other cuts not selected because of them, binding after their round's LP, in
+  // the loop's last LP, binding there.
+  long long pooled = 0, repeats = 0, repeats_cagg = 0, selected = 0, displaced = 0;
+  long long binding = 0, kept = 0, kept_binding = 0;
+  MirRetryCounts& operator+=(const MirRetryCounts& o);
+  MirRetryCounts operator-(const MirRetryCounts& o) const;
+};
+MirRetryCounts mir_retry_counts();
+void add_mir_retry_counts(const MirRetryCounts& c);
 // MILP_MIR_SKIP_CHECK=1 (mir.cpp, T-0285): the c-MIR candidates skipped by the bound on the violation and verified in
 // full so far in this process (every separator and thread), for the tests.
 long long mir_skip_checked();
@@ -385,6 +480,19 @@ class CutPool {
   // Picks up to max_cuts cuts by score, skipping near-parallel ones. Clears the pool.
   std::vector<Cut> select();
   size_t size() const { return cuts_.size(); }
+  const std::vector<Cut>& cuts() const { return cuts_; }  // the candidates, as cleaned
+  void remove(const std::vector<char>& marked);  // the candidates whose flag is set (one per candidate)
+  // Leaves out the candidates for which `out` is true (diagnostics: what select() would pick without them).
+  void remove_if(const std::function<bool(const Cut&)>& out);
+  // Leaves out each candidate for which `extra` is true whose row another candidate has too (of equal extra ones the
+  // first stays): without a new row the pool is what it was. Returns how many; *visits: entries looked at.
+  size_t remove_repeats(const std::function<bool(const Cut&)>& extra, long long* visits);
+  // Takes out the cuts of `origin` that say no more than another cut held: the same columns, coefficients equal up to
+  // a factor (1e-9 relative) and a side no weaker. Of two such cuts of `origin` the first stays. Returns how many left;
+  // *of_other (optional): those equal to a cut of the origin `other` and to none of a third one. Adds its work to *work.
+  int drop_repeats(const char* origin, const char* other, int* of_other, long long* work);
+  // Takes out every cut of `origin`.
+  void drop_origin(const char* origin);
   // The last select(): candidates, rejected as too parallel, left over at the max_cuts limit.
   struct SelectStats {
     int candidates = 0, parallel = 0, over_limit = 0;

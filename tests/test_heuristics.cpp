@@ -1036,14 +1036,18 @@ const PresolveSwitch kPresolveSwitches[] = {
     {"MILP_COPY_DIFF_LAST", "1", [](const PresolveOptions& o) { return o.copy_diff_last; }, "override: off"},
     {"MILP_SUBST_ROUNDOFF", "0", [](const PresolveOptions& o) { return !o.subst_roundoff; }, "carried"},
     {"MILP_COST_CANCEL_ROUND", "1", [](const PresolveOptions& o) { return o.cost_cancel_round; }, "carried"},
+    {"MILP_COEF_TIGHT_ROUND", "0", [](const PresolveOptions& o) { return !o.coef_tight_round; }, "carried"},
+    {"MILP_EXACT_SIDE_RECORD", "1", [](const PresolveOptions& o) { return o.exact_side_record; }, "carried"},
     {"MILP_IMPLIED_MARGIN", "1", [](const PresolveOptions& o) { return o.implied_margin; }, "carried"},
     {"MILP_PARITY_FIX", "0", [](const PresolveOptions& o) { return !o.parity_fix; }, "override: off"},
     {"MILP_VI_AGG", "1", [](const PresolveOptions& o) { return o.vi_agg == 1; }, "carried"},
     {"MILP_VI_AGG", "2", [](const PresolveOptions& o) { return o.vi_agg == 2; }, "carried"},
+    {"MILP_VI_BINARY_EARLY", "1", [](const PresolveOptions& o) { return o.vi_binary_early; }, "override: off"},
     {"MILP_VI_PROP", "1", [](const PresolveOptions& o) { return o.vi_prop == 1; }, "carried"},
     {"MILP_VI_PROP", "2", [](const PresolveOptions& o) { return o.vi_prop == 2; }, "carried"},
     {"MILP_VI_PROP", "3", [](const PresolveOptions& o) { return o.vi_prop == 3; }, "carried"},
     {"MILP_MERGE_ITEMS", "0", [](const PresolveOptions& o) { return !o.merge_items; }, "override: off"},
+    {"MILP_PRODUCT_PARTITION", "1", [](const PresolveOptions& o) { return o.product_partition == 1; }, "override: off"},
     {"MILP_PRESOLVE_ON", "subst_bounded,probing_cliques",
      [](const PresolveOptions& o) { return o.substitution_bounded && o.probing_cliques; }, "carried"},
     {"MILP_PRESOLVE_OFF", "cost_cancel,forcing_price,subst_keep,implint_frac",
@@ -1071,8 +1075,11 @@ PresolveOptions nested_expected(const PresolveOptions& parent) {
   o.probing_batch = -1;
   o.agg_pivot = false;
   o.copy_diff_last = false;
+  o.exact_side_keep = false;
   o.parity_fix = false;
   o.merge_items = false;
+  o.vi_binary_early = false;
+  o.product_partition = 0;
   o.stop = nullptr;
   o.time_limit = kInf;
   o.obj_lower = -kInf, o.obj_upper = kInf;  // the parent's objective is not the sub-MIP's cutoff
@@ -1109,6 +1116,7 @@ TEST(presolve_options_from_env_defaults) {
   PresolveOptions before;  // submip.cpp's construction before T-0289
   before.probing_effort = 0.2;
   before.agg_pivot = false;
+  before.exact_side_keep = false;  // T-0926; acts only with exact_side_record
   before.parity_fix = false;
   before.merge_items = false;
   CHECK(sub_mip_presolve_options(PresolveOptions::from_env()) == before);

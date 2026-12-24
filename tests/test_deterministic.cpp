@@ -465,7 +465,8 @@ TEST(deterministic_memory_counted_heap) {
 // deterministic mode whether the copy was still there depended on the order of two threads within a round (T-0190:
 // glass4 at 2 threads, 873265 or 797217 nodes). A pool of 64 cuts turns over fast enough for gap_medium_1 to reach
 // the case within a few thousand nodes: without the fix these runs start 15 (1 thread) and 10 (2 threads) warm
-// starts cold.
+// starts cold. The count of cuts held again is the same in both runs too: it is taken per round, not per freed copy,
+// which depended on the threads' order while the search was the same (T-1063, failed once on Windows).
 TEST(deterministic_pool_held_cut) {
   Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/benchmarks/instances/gap_medium_1.mps");
   MipProblem p;
@@ -495,6 +496,83 @@ TEST(deterministic_pool_held_cut) {
     CHECK_EQ(a.nodes, b.nodes);
     CHECK_EQ(a.lp_iterations, b.lp_iterations);
     CHECK_EQ(a.pool_reheld, b.pool_reheld);
+  }
+}
+
+// MILP_TMIR_YIELD (T-1043, search/tmir_yield.hpp): 1 only counts, so the search is the one without the switch, to the
+// last unit of the separator's and the nodes' work; every cut made is in one of the four outcomes; 2 (the rule acts)
+// stays reproducible, and is the search without the switch too where the rule skips no call. The trees differ between
+// machines, so the cases are far from the edge: the node pool refused every tableau cut of mkp400's dense rows (400
+// entries; it takes cuts of up to 120), 56 calls at one thread for the streak of 30, and all calls of mkp_small_1 were
+// useful.
+TEST(deterministic_tmir_yield) {
+  const bool verbose = std::getenv("MILP_TEST_VERBOSE") != nullptr;
+  Logger log(0);
+  struct Case {
+    const char* name;
+    int threads;
+    long long nodes;
+    int skips;  // calls to skip: 1 there are, 0 there are none, -1 not asked for (more workers, fewer calls each)
+  };
+  for (const auto& [name, threads, nodes, skips] :
+       {Case{"mkp400", 1, 4000, 1}, Case{"mkp400", 2, 12000, -1}, Case{"mkp_small_1", 1, 1500, 0},
+        Case{"mkp_small_1", 2, 1500, 0}}) {
+    std::mt19937 rng(2024);
+    Model m = skips != 0 ? random_mkp(rng, 400, 5)
+                         : read_mps(std::string(MILP_SOURCE_DIR) + "/benchmarks/instances/" + name + ".mps");
+    MipProblem p;
+    CHECK(MipProblem::from_model(m, &p));
+    auto run = [&, threads = threads, nodes = nodes](const char* mode) {
+      milp_test::ScopedEnv env("MILP_TMIR_YIELD", mode);  // read per search
+      SolverParams sp;
+      sp.verbosity = 0;
+      sp.threads = threads;
+      sp.deterministic = true;
+      sp.seed = 1;
+      sp.node_limit = nodes;
+      Timer timer;
+      return branch_and_bound(p, sp, log, timer);
+    };
+    const MipResult off = run("0"), count = run("1"), a = run("2"), b = run("2");
+    const TmirYieldTally& t = count.tmir_yield;
+    if (verbose) {
+      std::printf("  %s, %d threads: off %lld nodes, %lld tableau calls\n%s  acting: %lld nodes\n%s", name, threads,
+                  off.nodes, off.tmir_calls, tmir_yield_text(t, "test").c_str(), a.nodes,
+                  tmir_yield_text(a.tmir_yield, "test").c_str());
+    }
+    CHECK(off.tmir_calls > 0);
+    CHECK_EQ(off.tmir_yield.c[0].calls, 0LL);
+    CHECK_EQ(count.nodes, off.nodes);
+    CHECK_EQ(count.lp_iterations, off.lp_iterations);
+    CHECK_EQ(count.tmir_calls, off.tmir_calls);
+    CHECK_EQ(count.tmir_work, off.tmir_work);
+    CHECK_EQ(count.tmir_node_work, off.tmir_node_work);
+    CHECK_EQ(count.bound, off.bound);
+    CHECK_EQ(t.c[0].calls + t.c[1].calls, off.tmir_calls);
+    if (skips >= 0) CHECK_EQ(t.c[1].calls > 0, skips > 0);  // the case is reached
+    if (skips != 0) CHECK_EQ(t.c[0].useful + t.c[1].useful, 0LL);
+    CHECK_EQ(a.tmir_yield.c[1].calls > 0, t.c[1].calls > 0);  // the same search up to the first call skipped
+    if (t.c[1].calls == 0) {
+      CHECK_EQ(a.nodes, off.nodes);
+      CHECK_EQ(a.lp_iterations, off.lp_iterations);
+      CHECK_EQ(a.tmir_calls, off.tmir_calls);
+      CHECK_EQ(a.tmir_work, off.tmir_work);
+      CHECK_EQ(a.tmir_node_work, off.tmir_node_work);
+      CHECK_EQ(a.bound, off.bound);
+    }
+    for (const TmirYieldTally::Class& c : t.c) {
+      CHECK_EQ(c.made, c.refused + c.dropped + c.dup + c.selected);
+      CHECK(c.dropped >= 0 && c.useful + c.empty <= c.calls);
+      // Two threads: the cuts are published at the round barrier, and only a pool scan adds them. The one-thread tree
+      // adds them at once.
+      if (threads > 1) CHECK_EQ(c.applied, 0LL);
+    }
+    CHECK_EQ(a.tmir_yield.c[0].calls, a.tmir_calls);
+    CHECK_EQ(a.tmir_yield.c[1].made, 0LL);
+    CHECK_EQ(a.nodes, b.nodes);
+    CHECK_EQ(a.lp_iterations, b.lp_iterations);
+    CHECK_EQ(a.tmir_work, b.tmir_work);
+    CHECK_EQ(a.tmir_yield.c[1].calls, b.tmir_yield.c[1].calls);
   }
 }
 

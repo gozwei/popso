@@ -214,6 +214,127 @@ double term(const ViMerge& g, int j) {
   return 0.0;
 }
 
+// The side of row i that merge g replaces: the row's lower one?
+bool replaces_lower(const Sys& s, const ViMerge& g, Index i) {
+  double ay = 0.0;
+  for (const auto& [j, v] : s.rows[i].a) {
+    if (j == g.col) ay = v;
+  }
+  return (ay > 0.0) == g.lower;
+}
+
+// Points of the LP relaxation, over the merge's columns alone, that meet the merged row and not a side that it replaces.
+long long missed_sides(const Sys& s, const ViMerge& g) {
+  Sys t;
+  std::map<int, int> at;
+  Sys::Row in = merged_row(g);
+  for (auto& [j, v] : in.a) j = at[j] = t.col(0.0, s.cols[j].lb, s.cols[j].ub, s.cols[j].integer);
+  std::vector<Sys::Row> old;
+  for (const Index i : g.rows) {
+    Sys::Row o1 = s.rows[i];
+    const bool lower = replaces_lower(s, g, i);
+    (lower ? o1.ub : o1.lb) = lower ? kInf : -kInf;  // the replaced side alone
+    for (auto& [j, v] : o1.a) j = at.at(j);
+    old.push_back(o1);
+  }
+  long long miss = 0;
+  grid(t, 0.5, s.cols[g.col].integer && s.cols[g.col].ub - s.cols[g.col].lb > 1.0 ? 0.25 : 0.5, 0.25,
+       [&](const std::vector<double>& x) {
+         if (!holds(in, x)) return;
+         for (const Sys::Row& o1 : old) miss += !holds(o1, x);
+       });
+  return miss;
+}
+
+// s with the merges made: the replaced sides gone, the merged rows added.
+Sys with_merges(const Sys& s, const std::vector<ViMerge>& merges) {
+  Sys t = s;
+  for (const ViMerge& g : merges) {
+    for (const Index i : g.rows) {
+      const bool lower = replaces_lower(s, g, i);
+      (lower ? t.rows[i].lb : t.rows[i].ub) = lower ? -kInf : kInf;
+    }
+    t.rows.push_back(merged_row(g));
+  }
+  return t;
+}
+
+// 4 to 6 binaries of which some conflict (one or two cliques over some of them each, now and then rows of two), and 1 or 2
+// targets y that they imply: rows t_j <= u with literals t_j and u of either value. Some rows are none of the admitted
+// kind: another coefficient, a side moved by half or all of it, a second side, an equation, a scale; and some y are no
+// binary: an integer up to 2 or, with `continuous`, a continuous column. One or two rows over all of them.
+Sys binary_system(Rng& r, bool continuous) {
+  Sys s;
+  const int n = r.pick(4, 6), k = r.pick(1, 2);
+  std::vector<char> up(n);
+  for (int j = 0; j < n; ++j) s.binary(r.pick(-4, 4)), up[j] = r.pick(0, 4) > 0;
+  const auto clique = [&](const std::vector<int>& of) {
+    Terms a;
+    double side = 1.0;
+    for (const int j : of) a.push_back({j, up[j] ? 1.0 : -1.0}), side -= up[j] ? 0.0 : 1.0;
+    if (a.size() > 1) s.row(-kInf, side, a);
+  };
+  const int cliques = r.pick(1, 2);
+  for (int q = 0; q < cliques; ++q) {
+    std::vector<int> of;
+    for (int j = 0; j < n; ++j) {
+      if (r.pick(0, 4)) of.push_back(j);
+    }
+    if (r.pick(0, 2)) {
+      clique(of);
+    } else {  // pair by pair, now and then with one missing
+      for (size_t u = 0; u < of.size(); ++u) {
+        for (size_t v = u + 1; v < of.size(); ++v) {
+          if (r.pick(0, 9)) clique({of[u], of[v]});
+        }
+      }
+    }
+  }
+  for (int t = 0; t < k; ++t) {
+    const int kind = r.pick(0, 9);
+    const int y = s.col(r.pick(-1, 6), 0.0, kind == 0 ? 2.0 : 1.0, !continuous || kind != 1);
+    const bool yup = r.pick(0, 3) > 0, sides = r.pick(0, 3) == 0;  // sides: half its rows have a second one
+    for (int j = 0; j < n; ++j) {
+      if (r.pick(0, 5) == 0) continue;
+      const bool t1 = r.pick(0, 11) ? up[j] != 0 : up[j] == 0;
+      // u - w t >= lo, u = y or 1 - y, t = x or 1 - x
+      double w = 1.0, lo = 0.0, hi = kInf;
+      switch (r.pick(0, 11)) {
+        case 0: w = 0.5; break;
+        case 1: w = 1.5; break;
+        case 2: lo = -0.5; break;
+        case 3: lo = -1.0; break;
+        case 4: hi = r.pick(0, 1); break;
+        default: hi = sides && r.pick(0, 1) ? 1.0 : kInf; break;
+      }
+      const double sc = r.sign() * r.pick(1, 3), moved = (yup ? 0.0 : 1.0) - (t1 ? 0.0 : w);
+      double rl = (lo - moved) * sc, ru = hi == kInf ? sc * kInf : (hi - moved) * sc;
+      if (sc < 0.0) std::swap(rl, ru);
+      s.row(rl, ru, {{y, yup ? sc : -sc}, {j, (t1 ? -w : w) * sc}});
+    }
+  }
+  const int m = r.pick(1, 2), all = static_cast<int>(s.cols.size());
+  for (int i = 0; i < m; ++i) {
+    Terms a;
+    double most = 0.0;
+    for (int j = 0; j < all; ++j) {
+      if (r.pick(0, 3) == 0) continue;
+      a.push_back({j, static_cast<double>(r.pick(1, 5))});
+      most += a.back().second;
+    }
+    if (a.size() > 1) s.row(std::floor(most * r.pick(1, 4) / 10.0), kInf, a);
+  }
+  return s;
+}
+
+// The options of the early step (T-1046) as the presolve sets them, but for what it knows of the model.
+ViAggOptions early_options() {
+  ViAggOptions o;
+  o.binary_targets = o.grow = true;
+  o.row_worth = 2400;
+  return o;
+}
+
 ViAggResult merges(const Sys& s, ViAggOptions o = {}) { return find_vi_merges(problem(s), o); }
 ViPropResult propagated(const Sys& s, ViPropOptions o = {}) { return vi_propagate(problem(s), o); }
 
@@ -380,30 +501,7 @@ TEST(vi_agg_enumeration) {
           CHECK(!bad);
           CHECK(g.gone >= 2);
           ++(targets ? binary : merged);
-          // Over the columns of the merge alone.
-          Sys t;
-          std::map<int, int> at;
-          for (const auto& [j, v] : row.a) at[j] = t.col(0.0, s.cols[j].lb, s.cols[j].ub, s.cols[j].integer);
-          Sys::Row in = row;
-          for (auto& [j, v] : in.a) j = at[j];
-          std::vector<Sys::Row> old;
-          for (const Index i : g.rows) {
-            Sys::Row o1 = s.rows[i];
-            double ay = 0.0;
-            for (auto& [j, v] : o1.a) {
-              if (j == g.col) ay = v;
-              j = at[j];
-            }
-            ((ay > 0.0) == g.lower ? o1.ub : o1.lb) = (ay > 0.0) == g.lower ? kInf : -kInf;  // the replaced side alone
-            old.push_back(o1);
-          }
-          long long miss = 0;
-          grid(t, 0.5, s.cols[g.col].integer && s.cols[g.col].ub - s.cols[g.col].lb > 1.0 ? 0.25 : 0.5, 0.25,
-               [&](const std::vector<double>& x) {
-                 if (!holds(in, x)) return;
-                 for (const Sys::Row& o1 : old) miss += !holds(o1, x);
-               });
-          CHECK_EQ(miss, 0);
+          CHECK_EQ(missed_sides(s, g), 0);
         }
       }
     }
@@ -413,6 +511,345 @@ TEST(vi_agg_enumeration) {
   CHECK(merged > 500 && binary > 50);
   CHECK_EQ(wrong[0], 0);
   CHECK(wrong[1] > 200);
+}
+
+// MILP_VI_BINARY_EARLY (T-1046): the priced scan of the rows of two binaries.
+TEST(vi_binary_early_by_hand) {
+  // x0, x1, x2 <= y (column n) with x0 + ... <= 1, for n literals.
+  const auto base = [](int n = 3, double clique = 1.0) {
+    Sys s;
+    Terms all;
+    for (int j = 0; j < n; ++j) s.binary(), all.push_back({j, 1.0});
+    s.binary();
+    s.row(-kInf, clique, all);
+    for (int j = 0; j < n; ++j) s.row(0.0, kInf, {{n, 1.0}, {j, -1.0}});
+    return s;
+  };
+  {  // 3 rows of two entries for one of four
+    const ViAggResult r = merges(base(), early_options());
+    REQUIRE(r.merges.size() == 1);
+    const ViMerge& g = r.merges[0];
+    CHECK(g.col == 3 && g.lower && g.scale == 1.0 && g.side == 0.0 && g.terms.size() == 3 && g.gone == 3);
+    CHECK(term(g, 0) == -1.0 && term(g, 1) == -1.0 && term(g, 2) == -1.0);
+    CHECK(r.best_rows == 2 && r.gone == 3 && r.entries == 2 && r.adding == 0 && r.unpaid == 0);
+    CHECK(!r.too_dear && !r.stopped && r.work > 0 && r.work <= 2 * 2400);
+  }
+  {  // what a row is worth: nothing scanned below a pass over the entries, and what the scan cost is paid back or dropped
+    ViAggOptions o = early_options();
+    o.row_worth = 1;
+    ViAggResult r = merges(base(), o);
+    CHECK(r.too_dear && r.merges.empty() && r.cliques == 0 && r.best_rows == 2 && r.gone == 0);
+    // The clique is missing x2: one row fewer where two were the best case.
+    Sys s = base();
+    s.rows[0].a.pop_back();
+    r = merges(s, early_options());
+    REQUIRE(r.merges.size() == 1);
+    CHECK(r.merges[0].terms.size() == 2 && r.gone == 2 && r.best_rows == 2 && r.entries == 1);
+    const long long scan = r.work;
+    o.row_worth = scan;
+    CHECK(merges(s, o).merges.size() == 1);
+    o.row_worth = scan - 1;
+    r = merges(s, o);
+    CHECK(r.merges.empty() && r.unpaid == 1 && r.gone == 0 && r.entries == 0 && r.replaced == 0 && r.work == scan);
+  }
+  {  // five rows of which three have another side that stays: the merged row has six entries, the two that go four
+    Sys s = base(5);
+    for (int i = 1; i <= 3; ++i) s.rows[i].ub = 0.5;
+    const ViAggResult r = merges(s, early_options());
+    CHECK(r.merges.empty() && r.adding == 1 && r.unpaid == 0 && r.entries == 0);
+    ViAggOptions o = early_options();
+    o.row_worth = 0;
+    CHECK(merges(s, o).merges.size() == 1);
+  }
+  {  // cliques that are not complete: two apart, then x0 - x1 - x2 where x0 and x2 may both be 1
+    // x_a and x_b conflict, in a row of three: a row of the two alone would be one of the rows that merge.
+    const auto pair = [](Sys& s, int a, int b) {
+      const int z = s.binary();
+      return s.row(-kInf, 1.0, {{a, 1.0}, {b, 1.0}, {z, 1.0}});
+    };
+    Sys s = base(4);
+    s.rows[0].ub = 4.0;
+    pair(s, 0, 1), pair(s, 2, 3);
+    ViAggResult r = merges(s, early_options());
+    CHECK(r.merges.size() == 2 && r.gone == 4 && r.largest == 2 && r.best_rows == 3);
+    s = base();
+    s.rows[0].ub = 3.0;
+    pair(s, 0, 1), pair(s, 1, 2);
+    r = merges(s, early_options());
+    REQUIRE(r.merges.size() == 1);
+    CHECK(r.merges[0].terms.size() == 2 && term(r.merges[0], 1) == -1.0);
+    // The third pair makes the clique, and breaking it (at most two of the row) takes it away.
+    const int edge = pair(s, 0, 2);
+    r = merges(s, early_options());
+    CHECK(r.merges.size() == 1 && r.largest == 3 && r.gone == 3);
+    s.rows[edge].ub = 2.0;
+    r = merges(s, early_options());
+    CHECK(r.merges.size() == 1 && r.largest == 2);
+    CHECK(merges(base(3, 2.0), early_options()).merges.empty());
+  }
+  {  // literals at 0: x0 <= y, 1 - x1 <= y and x0 <= x1;  then x0 + y <= 1, x1 + y <= 1 and x0 + x1 <= 1
+    Sys s;
+    s.binary(), s.binary(), s.binary();
+    s.row(-kInf, 0.0, {{0, 1.0}, {1, -1.0}});
+    s.row(0.0, kInf, {{2, 1.0}, {0, -1.0}});
+    s.row(1.0, kInf, {{2, 1.0}, {1, 1.0}});
+    ViAggResult r = merges(s, early_options());
+    REQUIRE(r.merges.size() == 1);
+    CHECK(r.gone == 2 && missed_sides(s, r.merges[0]) == 0);
+    s.rows = {{-kInf, 1.0, {{0, 1.0}, {1, 1.0}}}, {-kInf, 1.0, {{0, 1.0}, {2, 1.0}}}, {-kInf, 1.0, {{1, 1.0}, {2, 1.0}}}};
+    r = merges(s, early_options());
+    REQUIRE(r.merges.size() == 1);
+    const Sys::Row row = merged_row(r.merges[0]);
+    CHECK(holds(row, {1.0, 0.0, 0.0}) && holds(row, {0.0, 1.0, 0.0}) && holds(row, {0.0, 0.0, 1.0}));
+    CHECK(!holds(row, {0.5, 0.5, 0.5}));
+  }
+  {  // coefficients next to 1: x0 <= 1.001 y still says y = 1, y >= x0 - 1 says nothing, 2 x0 <= y says x0 = 0
+    Sys s = base();
+    s.rows[1].a = {{3, 1.001}, {0, -1.0}};
+    ViAggResult r = merges(s, early_options());
+    REQUIRE(r.merges.size() == 1);
+    CHECK(r.merges[0].gone == 3 && missed_sides(s, r.merges[0]) == 0);
+    s = base();
+    s.rows[1].lb = -1.0;
+    r = merges(s, early_options());
+    REQUIRE(r.merges.size() == 1);
+    CHECK(r.merges[0].gone == 2 && term(r.merges[0], 0) == 0.0);
+    s = base();
+    s.rows[1].a[1].second = -2.0;
+    r = merges(s, early_options());
+    REQUIRE(r.merges.size() == 1);
+    CHECK(term(r.merges[0], 0) == -2.0 && missed_sides(s, r.merges[0]) == 0);
+  }
+  {  // domains next to a binary's: nothing
+    const auto with = [&](auto&& change) {
+      MipProblem p = problem(base());
+      change(p);
+      return find_vi_merges(p, early_options()).merges.size();
+    };
+    CHECK_EQ(with([](MipProblem&) {}), 1u);
+    CHECK_EQ(with([](MipProblem& p) { p.col_ub[3] = 2.0; }), 0u);
+    CHECK_EQ(with([](MipProblem& p) { p.col_ub[3] = 1.0 - 1e-9; }), 0u);
+    CHECK_EQ(with([](MipProblem& p) { p.col_ub[3] = 1.0 + 1e-9; }), 0u);
+    CHECK_EQ(with([](MipProblem& p) { p.col_lb[3] = 1e-9; }), 0u);
+    CHECK_EQ(with([](MipProblem& p) { p.col_lb[3] = -1.0; }), 0u);
+    CHECK_EQ(with([](MipProblem& p) { p.is_int[3] = 0; }), 0u);
+    CHECK_EQ(with([](MipProblem& p) { p.is_int[0] = p.is_int[1] = 0; }), 0u);
+  }
+}
+
+// The scan's ceiling where it is hard to keep: every literal is in many long cliques, so that growing a merge would read
+// most of the table once for each member (12 times the limit here before the growth looked at it, 215 times on 10000
+// columns).
+TEST(vi_binary_early_scan_ceiling) {
+  const int n = 1000, sets = 200;
+  Rng rng(1);
+  Sys s;
+  for (int j = 0; j <= n; ++j) s.binary();
+  std::vector<std::vector<char>> has(sets, std::vector<char>(n, 0));
+  for (int q = 0; q < sets; ++q) {
+    Terms a;
+    for (int j = 0; j < n; ++j) {
+      if (rng.pick(0, 1)) a.push_back({j, 1.0}), has[q][j] = 1;
+    }
+    s.row(-kInf, 1.0, a);
+  }
+  for (int j = 0; j < n; ++j) s.row(0.0, kInf, {{n, 1.0}, {j, -1.0}});
+  const MipProblem p = problem(s);
+  ViAggOptions o = early_options();
+  {  // the ceiling by the rows: reached, kept, and by then no merge can be worth the scan
+    const ViAggResult r = find_vi_merges(p, o);
+    const long long limit = o.row_worth * r.best_rows;
+    std::printf("  ceiling by the rows %lld: work %lld, %d merges dropped\n", limit, r.work, r.unpaid);
+    CHECK(r.best_rows == n - 1 && r.stopped && r.work > limit && r.work <= limit + limit / 4);
+    CHECK(r.merges.empty() && r.unpaid > 0);
+  }
+  {  // a lower one of the caller's: kept too, and what was found so far stays, a clique although its growth was cut short
+    o.work_limit = 1000000;
+    const ViAggResult r = find_vi_merges(p, o);
+    std::printf("  ceiling of the caller's %lld: work %lld, %d merges\n", o.work_limit, r.work, static_cast<int>(r.merges.size()));
+    CHECK(r.stopped && r.work > o.work_limit && r.work <= o.work_limit + o.work_limit / 4);
+    REQUIRE(r.merges.size() == 1);
+    const auto& t = r.merges[0].terms;
+    CHECK(t.size() > static_cast<size_t>(n / 3) && r.unpaid == 0);
+    long long apart = 0;
+    for (size_t u = 0; u < t.size(); ++u) {
+      for (size_t v = u + 1; v < t.size(); ++v) {
+        bool both = false;
+        for (int q = 0; q < sets && !both; ++q) both = has[q][t[u].first] && has[q][t[v].first];
+        apart += !both;
+      }
+    }
+    CHECK_EQ(apart, 0);
+  }
+}
+
+// The merges of the priced scan on small systems, at any limit: the system with them made has the points of the system
+// without, each merged row says what the sides it replaces say in the LP relaxation too, and the counts are those of the
+// rows. The control: with the merged row too strong points are lost.
+TEST(vi_binary_early_enumeration) {
+  long long seen[5] = {}, points = 0, wrong[2] = {};
+  for (int it = 0; it < 4000; ++it) {
+    Rng rng(10460000u + static_cast<unsigned>(it));
+    const Sys s = binary_system(rng, true);
+    ViAggOptions o = early_options();
+    if (it % 4 == 1) o.work_limit = rng.pick(50, 400);
+    if (it % 4 == 2) o.row_worth = rng.pick(20, 300);
+    for (int broken = 0; broken < 2; ++broken) {
+      const milp_test::ScopedEnv env("MILP_DEBUG_VI", broken ? "1" : "0");
+      const ViAggResult r = merges(s, o);
+      if (!broken) seen[1] += r.too_dear, seen[2] += r.stopped, seen[3] += r.adding, seen[4] += r.unpaid;
+      if (r.merges.empty()) continue;
+      const Sys t = with_merges(s, r.merges);
+      long long lost = 0, added = 0;
+      grid(s, 1.0, 1.0, 0.5, [&](const std::vector<double>& x) {
+        const bool a = feasible(s, x), b = feasible(t, x);
+        lost += a && !b, added += b && !a, points += a;
+      });
+      wrong[broken] += lost > 0;
+      if (broken) continue;
+      CHECK_EQ(lost, 0);
+      CHECK_EQ(added, 0);
+      long long gone = 0, entries = 0;
+      std::vector<char> used(s.rows.size(), 0);
+      for (const ViMerge& g : r.merges) {
+        const Sys::Col& y = s.cols[g.col];
+        CHECK(y.integer && y.lb == 0.0 && y.ub == 1.0);
+        CHECK_EQ(missed_sides(s, g), 0);
+        long long away = 0;
+        for (const Index i : g.rows) {
+          CHECK(!used[i]);
+          used[i] = 1;
+          away += s.rows[i].lb == -kInf || s.rows[i].ub == kInf;
+        }
+        const long long fewer = 2 * away - static_cast<long long>(g.terms.size()) - 1;
+        CHECK(away >= 2 && away == g.gone && fewer >= 0);
+        gone += away, entries += fewer;
+      }
+      CHECK(gone == r.gone && entries == r.entries);
+      const long long net = gone - static_cast<long long>(r.merges.size());
+      CHECK(net <= r.best_rows && o.row_worth * net >= r.work);
+      seen[0] += static_cast<long long>(r.merges.size());
+    }
+  }
+  std::printf("  %lld merged rows, %lld points; no scan %lld, stopped %lld, more entries %lld, not paid %lld; systems wrong as "
+              "it is %lld, with the row too strong %lld\n", seen[0], points, seen[1], seen[2], seen[3], seen[4], wrong[0],
+              wrong[1]);
+  CHECK(seen[0] > 1000 && seen[1] > 20 && seen[2] > 20 && seen[3] > 20 && seen[4] > 20);
+  CHECK_EQ(wrong[0], 0);
+  CHECK(wrong[1] > 200);
+}
+
+// The presolve with the step and a random mix of others: the optimum stays, its point goes back to a point of the model,
+// and the step runs once at most, never beside MILP_VI_AGG=2.
+TEST(vi_binary_early_presolve) {
+  const Logger log(0);
+  long long solved = 0, ran = 0, merged = 0, wrong[2] = {};
+  for (int it = 0; it < 1500; ++it) {
+    Rng rng(10461000u + static_cast<unsigned>(it));
+    const Sys s = binary_system(rng, false);
+    double best = kInf;
+    grid(s, 1.0, 1.0, 1.0, [&](const std::vector<double>& x) {
+      if (feasible(s, x)) best = std::min(best, s.objective(x));
+    });
+    const MipProblem p = problem(s);
+    PresolveOptions o;
+    o.vi_binary_early = true;
+    o.vi_agg = it % 8 == 7 ? 2 : it % 2;
+    o.vi_prop = it % 5 == 0 ? 3 : 0;
+    o.clique_extension = rng.pick(0, 3) > 0;
+    o.probing = rng.pick(0, 1) == 1;
+    o.sparsify = rng.pick(0, 1) == 1;
+    o.group_prop = rng.pick(0, 1) == 1;
+    o.merge_items = rng.pick(0, 1) == 1;
+    // Without these most of the small systems are gone before the step.
+    o.dual_fixing = rng.pick(0, 2) == 0;
+    o.dominated_cols = rng.pick(0, 2) == 0;
+    for (int broken = 0; broken < 2; ++broken) {
+      const milp_test::ScopedEnv env("MILP_DEBUG_VI", broken ? "1" : "0");
+      const ViCounts c0 = Presolver::vi_total();
+      Presolver pre;
+      const PresolveStatus st = pre.run(p, o, log);
+      REQUIRE(st != PresolveStatus::Unbounded);
+      const ViCounts c1 = Presolver::vi_total();
+      double got = kInf;
+      if (st == PresolveStatus::Reduced) {
+        SearchOptions so;
+        so.check_resident = false;
+        Timer timer;
+        const MipResult r = branch_and_bound(pre.reduced(), quiet(), log, timer, so);
+        if (r.has_solution) {
+          const std::vector<double> x = pre.postsolve(r.x);
+          got = s.objective(x);
+          if (!broken) CHECK(p.max_violation(x) <= 1e-6);
+        }
+      }
+      const bool bad = best == kInf ? got != kInf : !(std::abs(got - best) <= 1e-6);
+      wrong[broken] += bad;
+      if (broken) continue;
+      CHECK(!bad);
+      const long long runs = c1.early_runs - c0.early_runs;
+      CHECK(runs <= (o.vi_agg == 2 ? 0 : 1));
+      ran += runs, merged += c1.early_merged - c0.early_merged, solved += best < kInf;
+    }
+  }
+  std::printf("  %lld with a point: %lld runs, %lld merged rows; wrong as it is %lld, with the row too strong %lld\n", solved,
+              ran, merged, wrong[0], wrong[1]);
+  CHECK(solved > 500 && ran > 200 && merged > 100);
+  CHECK_EQ(wrong[0], 0);
+  CHECK(wrong[1] > 20);
+}
+
+// The solver with the switch, alone and beside MILP_VI_AGG=1: the best point's objective, with one scan a solve. A sub-MIP's
+// presolve has none.
+TEST(vi_binary_early_solver) {
+  long long merged = 0, wrong = 0;
+  milp_test::ScopedEnv env;
+  env.set("MILP_VI_PROP", "0").set("MILP_SUBMIP_PRESOLVE_NNZ", nullptr).set("MILP_DEBUG_VI", "0");
+  for (int it = 0; it < 400; ++it) {
+    Rng rng(10462000u + static_cast<unsigned>(it));
+    const Sys s = binary_system(rng, false);
+    const Model m = s.model();
+    double best = kInf;
+    grid(s, 1.0, 1.0, 1.0, [&](const std::vector<double>& x) {
+      if (feasible(s, x)) best = std::min(best, s.objective(x));
+    });
+    const auto differs = [&](const char* agg, const char* early) {
+      milp_test::ScopedEnv on("MILP_VI_AGG", agg);
+      on.set("MILP_VI_BINARY_EARLY", early);
+      const SolveResult r = solve(m, quiet());
+      return r.status != (best == kInf ? Status::Infeasible : Status::Optimal) ||
+             (best < kInf && !(std::abs(r.objective - best) <= 1e-6));
+    };
+    const ViCounts c0 = Presolver::vi_total();
+    CHECK(!differs("1", "0"));
+    CHECK_EQ(Presolver::vi_total().early_runs, c0.early_runs);
+    for (const char* agg : {"0", "1"}) {
+      const ViCounts c1 = Presolver::vi_total();
+      CHECK(!differs(agg, "1"));
+      const ViCounts c2 = Presolver::vi_total();
+      CHECK(c2.early_runs <= c1.early_runs + 1);
+      merged += c2.early_merged - c1.early_merged;
+    }
+    {
+      const milp_test::ScopedEnv broken("MILP_DEBUG_VI", "1");
+      wrong += differs("0", "1");
+    }
+    if (it >= 10 || best == kInf) continue;
+    Sys big = s;
+    Terms pad;
+    for (int k = 0; k < 20000; ++k) pad.push_back({big.col(0.0, 0.0, 1.0, false), 1.0});
+    big.row(-kInf, 1e8, std::move(pad));
+    const MipProblem p = problem(big);
+    const milp_test::ScopedEnv on("MILP_VI_BINARY_EARLY", "1");
+    const ViCounts c3 = Presolver::vi_total();
+    std::vector<double> x;
+    REQUIRE(solve_sub_mip(p, p.col_lb, p.col_ub, best + 0.5, SubMipLimits{}, x));
+    CHECK_NEAR(p.objective(x), best, 1e-6);
+    CHECK_EQ(Presolver::vi_total().early_runs, c3.early_runs);
+  }
+  std::printf("  %lld merged rows; wrong with the row too strong %lld of 400\n", merged, wrong);
+  CHECK(merged > 20);
+  CHECK(wrong > 5);
 }
 
 TEST(vi_prop_by_hand) {
@@ -626,7 +1063,7 @@ TEST(vi_solver_on_and_off) {
     SolveResult off;
     {
       milp_test::ScopedEnv env("MILP_VI_AGG", "0");  // off also where the whole suite runs with a switch on
-      env.set("MILP_VI_PROP", "0");
+      env.set("MILP_VI_PROP", "0").set("MILP_VI_BINARY_EARLY", "0");
       off = solve(m, quiet());
     }
     if (!continuous) {

@@ -127,7 +127,7 @@ DicutLoopResult find_dicut_rows(const MipProblem& p, const DicutLoopOptions& opt
   DicutLoopResult r;
   const Timer timer;
   DicutNetwork net = detect_dicut_network(p, opt.detect);
-  r.detect_work = net.work;
+  r.detect_work = net.work, r.copies = net.copies, r.bounds = net.bounds;
   r.detect_seconds = r.seconds = timer.elapsed();
   work::add(net.work);
   if (net.empty()) return r;
@@ -137,6 +137,8 @@ DicutLoopResult find_dicut_rows(const MipProblem& p, const DicutLoopOptions& opt
   const long long network_bytes = static_cast<long long>(
       net.arcs.size() * (sizeof(DicutNetwork::Arc) + 2 * sizeof(Index)) +
       static_cast<size_t>(net.num_nodes()) * (sizeof(double) + 3 * sizeof(Index)));
+
+  const int max_rounds = r.copies + r.bounds > 0 ? std::max(opt.max_rounds, opt.max_rounds_read) : opt.max_rounds;
 
   DicutSeparator separator(std::move(net), opt.separate);
   DualSimplex lp;
@@ -181,7 +183,7 @@ DicutLoopResult find_dicut_rows(const MipProblem& p, const DicutLoopOptions& opt
                                                     bytes_of(found) + bytes_of(tight));
     if (opt.on_round) opt.on_round(r.rounds, bound, r.added, static_cast<int>(in_lp.size()));
     r.ended = "rounds";
-    if (r.rounds >= opt.max_rounds) break;
+    if (r.rounds >= max_rounds) break;
     r.ended = "limit";
     if ((opt.stop && opt.stop()) || work::stop_reached() || timer.elapsed() >= opt.time_limit) break;
     const size_t h = history.size();

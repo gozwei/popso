@@ -6,11 +6,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "milp/core/log.hpp"
 #include "milp/core/model.hpp"
+#include "milp/io/lp_reader.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/presolve/presolve.hpp"
 #include "milp/search/mip_problem.hpp"
@@ -318,6 +320,205 @@ TEST(subst_roundoff_real_difference) {
   CHECK(stored > 0);
   CHECK(right_on >= right_off);
   CHECK(right_on >= 22);
+}
+
+TEST(subst_roundoff_exact_side_record) {
+  // T-0926: MILP_EXACT_SIDE_RECORD keeps the exact rows' sides next to the coefficients' roundings, and a side whose
+  // record holds the rounding of a coefficient that is now stored at its exact value comes back in. Unfused (gcc on
+  // x86-64, clang with -ffp-contract=off), the first of the 41 moved the third row's upper side 0 -> 4.7e-6 (its record
+  // carried 45 times from the second row's) and stored z's coefficient at its exact -2^-44: the side goes back to
+  // 6.5e-20 and the optimum is d top. On p41 b11 q11 z's coefficient went as 1.8e-15 of round-off for the exact
+  // -5.7e-14: kept at that. Two at top 2^30 are then right in the presolved problem, and the point postsolved with the
+  // rounded coefficients misses e1 by 2.4e-6 only in exact arithmetic (by 0 in double sums): NUMERIC at the right value,
+  // OPTIMAL with MILP_HOLDS_EXACT=1, which postsolves them with the exact ones. Fused (arm64), all 41 are right with
+  // either value. The switch loses none that is right without it.
+  int right[3] = {0, 0, 0}, moved = 0;
+  for (const Lost41& c : kLost41) {
+    const double top = std::ldexp(1.0, c.top), d = std::ldexp(1.0, c.d);
+    const Model m = line_w(c.p, c.b, c.q, c.s, c.u, d, top);
+    bool ok[3] = {false, false, false};
+    SolveResult r[3];
+    for (const int arm : {0, 1, 2}) {  // off, on, on with MILP_HOLDS_EXACT=1
+      milp_test::ScopedEnv env("MILP_EXACT_SIDE_RECORD", arm > 0 ? "1" : "0");
+      env.set("MILP_HOLDS_EXACT", arm == 2 ? "1" : "0");
+      r[arm] = solve(m, quiet(1, true));
+      ok[arm] = r[arm].status == Status::Optimal && std::abs(-r[arm].objective - d * top) <= 2e-6;
+      right[arm] += ok[arm];
+    }
+    PresolveOptions o = substitution_only(true);
+    o.exact_side_record = true;
+    const PresolveStats st = presolve_stats(m, o);
+    moved += st.exact_side_back > 0;
+    if (!CHECK(ok[1] || !ok[0]) || !CHECK(ok[2])) {
+      std::printf("  p %d b %d q %d s %d u %d top 2^%d d 2^%d: with the switch %s %.10g (and MILP_HOLDS_EXACT=1 %s), "
+                  "exact %.10g (without: %s)\n", c.p, c.b, c.q, c.s, c.u, c.top, c.d, to_string(r[1].status),
+                  -r[1].objective, to_string(r[2].status), d * top, ok[0] ? "right" : "lost");
+    }
+  }
+  std::printf("  exact_side_record: of the review's 41, %d right with the switch (%d with MILP_HOLDS_EXACT=1 too), %d "
+              "without; %d sides back in (the substitutions alone)\n", right[1], right[2], right[0], moved);
+  CHECK(right[1] >= 39);
+  CHECK(right[2] == 41);
+  // Off: the record is not kept.
+  const Lost41& c = kLost41[0];
+  const PresolveStats st =
+      presolve_stats(line_w(c.p, c.b, c.q, c.s, c.u, std::ldexp(1.0, c.d), std::ldexp(1.0, c.top)), substitution_only(true));
+  CHECK(st.exact_side_cut == 0 && st.exact_side_back == 0 && st.exact_side_kept == 0);
+}
+
+TEST(subst_roundoff_exact_side_record_rounded_row) {
+  // T-0926: a coefficient is kept at its exact value only between rows whose every rounding is recorded. Here
+  // (unbounded_random_near_rays 8610114 #4487, without its empty column) x0 = -6 t, x1 = -t / 2 is a ray of cost -3 t.
+  // sparsify takes x3 out of r0 by r2 (a factor of -585.14, rounded, without a record of the coefficients), and the
+  // substitution of x0 from r2 leaves r0's x1, 0 in the exact rows, at 1.1e-16 beside the rounded one: kept as data, it
+  // bounded x1 and the model was answered 0.
+  ModelBuilder b;
+  const Index x0 = b.add_col("x0", 4.5, -kInf, kInf), x1 = b.add_col("x1", -48.0, -kInf, 0.0),
+              x2 = b.add_col("x2", 2.0, 0.0, 3.0), x3 = b.add_col("x3", 1.0, 0.0, 3.0), x4 = b.add_col("x4", 4.0, 0.0, 3.0);
+  const Index r0 = b.add_row("r0", 0.0, 128.0), r1 = b.add_row("r1", -32.0, kInf), r2 = b.add_row("r2", 0.0, 0.0);
+  b.add_coef(r0, x0, 224.0), b.add_coef(r0, x1, -2688.0), b.add_coef(r0, x2, -576.0), b.add_coef(r0, x3, -128.0);
+  b.add_coef(r0, x4, -320.0);
+  b.add_coef(r1, x0, 16.0), b.add_coef(r1, x1, -224.0), b.add_coef(r1, x3, -48.0);
+  b.add_coef(r2, x0, -0.046875), b.add_coef(r2, x1, 0.5625), b.add_coef(r2, x2, 0.03125), b.add_coef(r2, x3, -0.21875);
+  const Model m = b.build();
+  for (const char* arm : {"0", "1"}) {
+    milp_test::ScopedEnv env("MILP_EXACT_SIDE_RECORD", arm);
+    const SolveResult r = solve(m, quiet(1, true));
+    if (!CHECK(r.status == Status::Unbounded)) {
+      std::printf("  MILP_EXACT_SIDE_RECORD=%s: %s %.10g for an unbounded model\n", arm, to_string(r.status), r.objective);
+    }
+  }
+}
+
+TEST(subst_roundoff_exact_side_record_decimals) {
+  // T-0926's review: what an exact cancellation leaves of the input's decimals is not data. r1 is 0.3 times r0 in x, y
+  // and z of the first model as written; the doubles leave -3.5e-18 y and 7.9e-17 z of it, exactly, and y without an
+  // upper bound: kept, -3.5e-18 became the pivot that took y out, and the optimum 10 read 781.26 (OPTIMAL). E0101 was wrong
+  // with fused steps only (arm64), x86-E0207 with unfused ones only, the other two with both.
+  const struct { const char* name; double opt; const char* text; } cases[] = {
+      {"E1583", 10.0, R"(minimize
+ obj: 3 y + 4 z + 4 u + 1 v + 2 w
+subject to
+ r0: 1.1 x + 0.2 y + 3.4 z - 6 u = 46.2
+ r1: 0.33 x + 1.02 z + 9 u + 6 v + 0.06 y = 13.86
+ r2: 0.33 x + 0.06 y + 1.02 z + 3 v + 3 w = 28.86
+bounds
+ x free
+ u <= 5
+ v <= 5
+ w <= 50
+end
+)"},
+      {"E0101", 21.0, R"(minimize
+ obj: 2 y + 5 z + 3 u + 3 v + 3 w
+subject to
+ r0: 1.1 x + 2 y + 3.8 z + 8 u = 85.8
+ r1: 1.43 x + 4.94 z - 4 u + 2 v + 2.6 y = 121.54
+ r2: 1.21 x + 2.2 y + 4.18 z + 6 v + 9 w = 142.38
+bounds
+ x free
+ u <= 5
+ v <= 5
+ w <= 50
+ y <= 9
+end
+)"},
+      {"E1448", 10.0, R"(minimize
+ obj: 1 y + 4 z + 4 u + 1 v + 5 w
+subject to
+ r0: 0.7 x + 2.9 y + 8.8 z - 3 u = 209.5
+ r1: 2.31 x + 29.04 z - 1 u + 4 v + 9.57 y = 691.35
+ r2: 0.63 x + 2.61 y + 7.92 z + 6 v + 7 w = 202.55
+bounds
+ x free
+ u <= 5
+ v <= 5
+ w <= 50
+ y <= 9
+end
+)"},
+      {"x86-E0207", 30.0, R"(minimize
+ obj: 4 y + 2 z + 1 u + 5 v + 1 w
+subject to
+ r0: 2.6 x + 2.3 y + 7.5 z - 7 u = 25.3
+ r1: 8.58 x + 24.75 z + 2 u + 8 v + 7.59 y = 248.99
+ r2: 1.82 x + 1.61 y + 5.25 z + 6 v + 8 w <= 80.21
+bounds
+ x free
+ u <= 5
+ v <= 5
+ w <= 50
+end
+)"}};
+  for (const auto& c : cases) {
+    const Model m = read_lp_string(c.text);
+    for (const char* arm : {"0", "1"}) {
+      milp_test::ScopedEnv env("MILP_EXACT_SIDE_RECORD", arm);
+      const SolveResult r = solve(m, quiet(1, true));
+      if (!CHECK(r.status == Status::Optimal && std::abs(r.objective - c.opt) <= 1e-6 * c.opt)) {
+        std::printf("  %s, MILP_EXACT_SIDE_RECORD=%s: %s %.10g, exact %.10g\n", c.name, arm, to_string(r.status),
+                    r.objective, c.opt);
+      }
+    }
+  }
+}
+
+TEST(subst_roundoff_exact_side_record_decimal_rows) {
+  // The same at random (the review's gen4.py): three rows of decimals, the second and third multiples of the first in x, y
+  // and z, x free, y and z mostly without an upper bound, feasible by a planted point. The rule that kept the decimals'
+  // rounding answered about 1 in 1,000 of them wrong. The switch changes no answer here.
+  std::mt19937 rng(31926);
+  const auto draw = [&](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<unsigned>(hi - lo + 1)); };
+  constexpr int kModels = 4000;
+  const int k1[] = {3, 7, 11, 13, 17, 33}, k2[] = {3, 7, 9, 11, 19};
+  int differ = 0, optimal = 0;
+  for (int it = 0; it < kModels; ++it) {
+    // Every number is an integer over 100, so the quotient is the double nearest the decimal.
+    enum { kX, kY, kZ, kU, kV, kW, kCols };
+    long long a[3][kCols] = {};
+    const int x = draw(1, 30), y = draw(1, 30), z = draw(1, 99);
+    const int f1 = k1[draw(0, 5)], f2 = k2[draw(0, 4)];
+    a[0][kX] = 10 * x, a[0][kY] = 10 * y, a[0][kZ] = 10 * z, a[0][kU] = 100 * draw(-9, 9);
+    a[1][kX] = x * f1, a[1][kZ] = z * f1, a[1][kU] = 100 * draw(-9, 9), a[1][kV] = 100 * draw(1, 9);
+    a[1][kY] = draw(0, 1) != 0 ? y * f1 : 10 * draw(1, 9);
+    a[2][kX] = x * f2, a[2][kY] = y * f2, a[2][kZ] = z * f2, a[2][kV] = 100 * draw(-9, 9), a[2][kW] = 100 * draw(1, 9);
+    const long long point[kCols] = {draw(-20, 20), draw(0, 9), draw(0, 50), draw(0, 5), draw(0, 5), draw(0, 5)};
+    const bool y_bound = draw(0, 1) != 0, last_equation = draw(0, 1) != 0;
+    ModelBuilder b;
+    Index col[kCols] = {};
+    for (const int c : {kY, kZ, kU, kV, kW, kX}) {  // in the order of the objective, as the LP file has them
+      const double up = c == kU || c == kV ? 5.0 : c == kW ? 50.0 : c == kY && y_bound ? 9.0 : kInf;
+      col[c] = b.add_col(std::string(1, "xyzuvw"[c]), c == kX ? 0.0 : draw(1, 5), c == kX ? -kInf : 0.0, up);
+    }
+    for (int i = 0; i < 3; ++i) {
+      long long side = 0;
+      for (int c = 0; c < kCols; ++c) side += a[i][c] * point[c];
+      const double rhs = static_cast<double>(side) / 100.0;
+      const Index r = b.add_row("r" + std::to_string(i), i == 2 && !last_equation ? -kInf : rhs, rhs);
+      for (int c = 0; c < kCols; ++c) {
+        if (a[i][c] != 0) b.add_coef(r, col[c], static_cast<double>(a[i][c]) / 100.0);
+      }
+    }
+    const Model m = b.build();
+    SolveResult r[2];
+    for (const int arm : {0, 1}) {
+      milp_test::ScopedEnv env("MILP_EXACT_SIDE_RECORD", arm != 0 ? "1" : "0");
+      r[arm] = solve(m, quiet(1, true));
+    }
+    optimal += r[0].status == Status::Optimal;
+    const bool same = r[0].status == r[1].status &&
+                      (r[0].status != Status::Optimal ||
+                       std::abs(r[0].objective - r[1].objective) <= 2e-6 * std::max(1.0, std::abs(r[0].objective)));
+    differ += !same;
+    if (!same && differ <= 5) {
+      std::printf("  decimal rows #%d: %s %.10g without the switch, %s %.10g with it\n", it, to_string(r[0].status),
+                  r[0].objective, to_string(r[1].status), r[1].objective);
+    }
+  }
+  std::printf("  exact_side_record: %d models of decimal rows, %d optimal, %d answered otherwise with the switch\n", kModels,
+              optimal, differ);
+  CHECK(differ == 0);
+  CHECK(optimal >= kModels * 9 / 10);
 }
 
 TEST(subst_roundoff_exact_postsolve) {

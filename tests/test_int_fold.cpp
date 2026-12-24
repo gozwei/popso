@@ -723,4 +723,24 @@ TEST(int_fold_listener_and_start) {
   const SolveResult started = solve(m, params, off.x);
   CHECK(started.status == Status::Optimal);
   CHECK_NEAR(started.objective, off.objective, 1e-6);
+  // MILP_INC_ORIG=1 splits each incumbent to check it, with MILP_INC_ORIG_FOLD_LAZY=1 (T-1096, the default) the answer
+  // alone, and the work is that of MILP_INC_ORIG=0. (test_inc_orig.cpp has a model that the split point misses.)
+  const auto checked = [&](const char* check, const char* lazy, long long* splits) {
+    const milp_test::ScopedEnv inc("MILP_INC_ORIG", check), only("MILP_INC_ORIG_FOLD_LAZY", lazy);
+    const long long first = int_fold_counts().splits;
+    const SolveResult r = solve(m, params);
+    *splits = int_fold_counts().splits - first;
+    return r;
+  };
+  long long none_splits = 0, lazy_splits = 0, each_splits = 0;
+  const SolveResult none = checked("0", nullptr, &none_splits), lazy = checked("1", nullptr, &lazy_splits);
+  const SolveResult each = checked("1", "0", &each_splits);
+  for (const SolveResult* r : {&none, &lazy, &each}) {
+    CHECK(r->status == Status::Optimal);
+    CHECK_NEAR(r->objective, off.objective, 1e-6);
+    CHECK(r->stats.nodes == none.stats.nodes);
+  }
+  CHECK(lazy.stats.work == none.stats.work);
+  CHECK(each.stats.work > none.stats.work);
+  CHECK(lazy_splits == none_splits && each_splits > none_splits);
 }

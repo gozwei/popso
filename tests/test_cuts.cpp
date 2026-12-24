@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <random>
@@ -1219,6 +1220,90 @@ TEST(cuts_random_validity_multicommodity_network) {
   CHECK_EQ(ninvalid, 0);
 }
 
+namespace {
+
+// Line planning in small: a line runs at one of a few frequencies (a set-packing row over its binaries, at times an
+// equation), an edge needs a capacity from the lines over it (a covering row with integer coefficients; neighbouring
+// edges share most lines). Some models have a general integer or a continuous column in the edges' rows, and rows
+// with both sides finite.
+Model random_line_plan(std::mt19937& rng) {
+  ModelBuilder b;
+  const int nl = 3 + rng() % 2, nf = 2 + rng() % 2, ne = 3 + rng() % 4;
+  std::vector<std::vector<Index>> x(nl);
+  for (int l = 0; l < nl; ++l) {
+    const double base = 20.0 + static_cast<int>(rng() % 30);
+    const Index row = b.add_row("line" + std::to_string(l), rng() % 6 == 0 ? 1.0 : -kInf, 1.0);
+    for (int f = 0; f < nf; ++f) {
+      x[l].push_back(b.add_col("x" + std::to_string(l) + "_" + std::to_string(f), base * (0.5 + f) + static_cast<int>(rng() % 9),
+                               0.0, 1.0, VarType::Binary));
+      b.add_coef(row, x[l][f], 1.0);
+    }
+  }
+  Index extra = -1;
+  const unsigned kind = rng() % 4;
+  if (kind == 0) extra = b.add_col("y", 35.0, 0.0, 2.0, VarType::Integer);
+  if (kind == 1) extra = b.add_col("s", 9.0, 0.0, 10.0);
+  for (int e = 0; e < ne; ++e) {
+    std::vector<Index> idx;
+    std::vector<double> val;
+    double most = 0.0;
+    for (int l = 0; l < nl; ++l) {
+      if (rng() % 5 == 0) continue;
+      const double cap = 3.0 + static_cast<int>(rng() % 9);
+      for (int f = 0; f < nf; ++f) idx.push_back(x[l][f]), val.push_back(cap * (f + 1));
+      most += cap * nf;
+    }
+    if (idx.empty()) continue;
+    if (extra >= 0 && rng() % 2) idx.push_back(extra), val.push_back(kind == 0 ? 4.0 : 1.0);
+    const double need = std::floor(most * (0.3 + 0.05 * static_cast<int>(rng() % 8)));
+    const Index row = b.add_row("edge" + std::to_string(e), need, rng() % 5 == 0 ? need + 6.0 : kInf);
+    for (size_t k = 0; k < idx.size(); ++k) b.add_coef(row, idx[k], val[k]);
+  }
+  return b.build();
+}
+
+}  // namespace
+
+// MILP_MIR_LONG (T-0714): the pairs of tight covering rows chosen on the LP support. Every cut of the c-MIR loop holds
+// at every feasible point (with the separator's threads path in every third model), and over the models the loop's
+// bound with the step is above the one without, never above the optimum.
+TEST(cuts_mir_long_pairs_valid) {
+  milp_test::ScopedEnv env("MILP_MIR_LONG", nullptr);
+  env.set("MILP_MIR_LONG_LEN", "3");  // the models' rows are short: without these the step leaves them alone
+  env.set("MILP_MIR_LONG_ROW", "4");
+  std::mt19937 rng(714);
+  int ncuts = 0, ninvalid = 0, feasible = 0, higher = 0, lower = 0, above = 0;
+  double sum[2] = {0.0, 0.0};
+  for (int t = 0; t < iters(200); ++t) {
+    const MipProblem p = make_problem(random_line_plan(rng));
+    const double opt = enumerate_optimum(p);
+    if (opt == kInf) continue;
+    ++feasible;
+    env.set("MILP_MIR_PAR", t % 3 == 2 ? "1" : nullptr);
+    double bound[2];
+    for (int on = 0; on < 2; ++on) {
+      env.set("MILP_MIR_LONG", on ? nullptr : "0");  // on: the default
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      Logger log(0);
+      Timer timer;
+      bound[on] = cut_loop(p, lp, only(false, false, true), log, timer, kInf).bound_after + p.offset;
+      above += bound[on] > opt + 1e-6 * std::max(1.0, std::abs(opt));
+      sum[on] += bound[on];
+    }
+    higher += bound[1] > bound[0] + 1e-6, lower += bound[1] < bound[0] - 1e-6;
+    if (t % 4 == 0) check_cuts_valid(p, only(false, false, true), &ncuts, &ninvalid);  // with the step; an enumeration a cut
+  }
+  std::printf("  line plans: %d feasible, %d cuts checked, %d invalid; the bounds sum to %.2f without the step, %.2f with"
+              " it (%d higher, %d lower)\n", feasible, ncuts, ninvalid, sum[0], sum[1], higher, lower);
+  g_origin_count.clear();
+  CHECK(ncuts > milp_test::sanitized_count(300, 4));
+  CHECK_EQ(ninvalid, 0);
+  CHECK_EQ(above, 0);
+  CHECK(higher > lower);
+  CHECK(sum[1] > sum[0]);
+}
+
 // MILP_DEBUG_MIR_TERMS=1: every c-MIR transformation (paths, also in chunks on threads, tableau rows, network
 // cut-sets) is compared with the column-by-column version from before the per-call terms (transform_ref), and the
 // run aborts on the first difference: the kept terms must give the same transformation to the bit.
@@ -1772,6 +1857,143 @@ TEST(cuts_mcf_modules_same_optimum) {
   std::printf("  larger networks with modules: %d solved, %d cuts checked against optima, %d violated\n", solved, checked, bad);
   CHECK(solved >= milp_test::sanitized_count(12, 4));
   CHECK(checked > milp_test::sanitized_count(20, 4));
+  CHECK_EQ(bad, 0);
+}
+
+TEST(cuts_mcf_yield_rule) {
+  // MILP_MCF_YIELD_STOP's rule (McfYield): judged once, after kRounds rounds, by the share of the selected cuts that bind.
+  auto stopped = [](std::vector<std::pair<int, int>> rounds) {
+    McfYield y;
+    int stops = 0;
+    for (size_t k = 0; k < rounds.size(); ++k) {
+      stops += y.add(rounds[k].first, rounds[k].second);
+      CHECK_EQ(y.judged(), k + 1 >= static_cast<size_t>(McfYield::kRounds));
+      CHECK(y.judged() || !y.stopped());
+    }
+    CHECK_EQ(stops, y.stopped() ? 1 : 0);  // told once
+    return y.stopped();
+  };
+  CHECK(stopped({{0, 0}, {0, 0}, {0, 0}}));           // selects nothing
+  CHECK(stopped({{200, 0}, {131, 0}, {200, 0}}));     // selects, and nothing binds
+  CHECK(stopped({{40, 5}, {30, 5}, {30, 4}}));        // 14 of 100
+  CHECK(!stopped({{40, 5}, {30, 5}, {30, 5}}));       // 15 of 100
+  CHECK(!stopped({{0, 0}, {0, 0}, {1, 1}}));          // one late cut that binds
+  CHECK(!stopped({{75, 36}, {100, 25}, {71, 19}}));   // n5-3's first rounds
+  CHECK(!stopped({{75, 36}, {100, 25}, {71, 19}, {50, 0}, {50, 0}, {50, 0}, {200, 0}}));  // not judged again
+  CHECK(!stopped({{0, 0}, {0, 0}}));                  // too early
+}
+
+TEST(cuts_mcf_yield_stop_separator) {
+  // The network separator at one LP point: told that none of its module cuts is selected, it makes the same cuts for
+  // McfYield::kRounds calls and then none by modules, its other cut-sets unchanged and its work smaller; told that they
+  // bind, or told nothing (the switch off), it goes on.
+  std::mt19937 rng(1017);
+  set_mcf_modules(1);
+  auto same = [](const Cut& a, const Cut& b) {
+    return a.idx == b.idx && a.val == b.val && a.rhs == b.rhs && std::strcmp(a.origin, b.origin) == 0;
+  };
+  auto is_module = [](const Cut& c) { return std::strcmp(c.origin, "mcfmod") == 0; };
+  int points = 0, plain_cuts = 0;
+  for (int t = 0; t < iters(40); ++t) {
+    const ModuleNet N = random_modules(rng, t % 2 == 1, t % 3 == 0, false, true);
+    const MipProblem p = make_problem(N.m);
+    DualSimplex lp;
+    lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+    if (lp.solve(LpOptions{}) != LpStatus::Optimal) continue;
+    CutData data;
+    data.build(p);
+    const double* x = lp.x();
+    const std::vector<double> xs(x, x + p.num_cols() + lp.num_rows());
+    const SepaContext ctx{p, lp, xs.data(), p.num_rows(), data, 1};
+    std::vector<Cut> first;
+    make_mcf_separator()->separate(ctx, first);
+    const long long modules = std::count_if(first.begin(), first.end(), is_module);
+    if (modules == 0) continue;
+    ++points;
+    std::vector<Cut> plain;
+    std::copy_if(first.begin(), first.end(), std::back_inserter(plain), [&](const Cut& c) { return !is_module(c); });
+    plain_cuts += static_cast<int>(plain.size());
+    for (int told = 0; told < 3; ++told) {  // 0: nothing selected; 1: all selected and binding; 2: not told
+      const McfCounts c0 = mcf_counts();
+      std::unique_ptr<Separator> sep = make_mcf_separator();
+      long long full_work = 0;
+      for (int call = 0; call < McfYield::kRounds + 2; ++call) {
+        std::vector<Cut> cuts;
+        sep->separate(ctx, cuts);
+        const bool stopped = told == 0 && call >= McfYield::kRounds;
+        const std::vector<Cut>& want = stopped ? plain : first;
+        CHECK(cuts.size() == want.size() && std::equal(cuts.begin(), cuts.end(), want.begin(), same));
+        if (call == 0) full_work = sep->work();
+        CHECK(stopped ? sep->work() < full_work : sep->work() == full_work);
+        if (told < 2) sep->note_module_yield(told * modules, told * modules);
+      }
+      const McfCounts c1 = mcf_counts();
+      CHECK_EQ(c1.judged - c0.judged, told < 2 ? 1 : 0);
+      CHECK_EQ(c1.stops - c0.stops, told == 0 ? 1 : 0);
+    }
+  }
+  set_mcf_modules(-1);
+  std::printf("  module search's yield stop: %d LP points with module cuts, %d other cuts there\n", points, plain_cuts);
+  CHECK(points > 20);
+}
+
+TEST(cuts_mcf_yield_stop_cut_loop) {
+  // The cut loop feeds the rule: off, no loop is judged; on, a loop that is not stopped adds the cuts of the loop without
+  // the switch, a stopped one may add others, and each of them holds at the optimum. Also with the separators on two
+  // threads, where MILP_DEBUG_SEPA_PAR's second set of separators (told the same) aborts on any difference.
+  std::mt19937 rng(1018);
+  SolverParams params;
+  params.verbosity = 0;
+  params.threads = 1;
+  params.node_limit = 20000;
+  milp_test::ScopedEnv check("MILP_DEBUG_SEPA_PAR", "1");
+  set_mcf_modules(1);
+  int loops = 0, bad = 0;
+  long long judged = 0, stops = 0;
+  for (int t = 0; t < iters(40); ++t) {
+    const ModuleNet N = random_modules(rng, t % 2 == 1, t % 3 == 0, false, true);
+    const MipProblem p = make_problem(N.m);
+    const bool all = t % 4 == 3;
+    std::vector<Cut> cuts[3];  // off; on; on with two threads
+    McfCounts d[3];
+    for (int on = 0; on < 3; ++on) {
+      set_mcf_yield_stop(on > 0 ? 1 : 0);
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      CutLoopOptions opt = only(all, all, all, all, true);
+      opt.threads = on == 2 ? 2 : 1;
+      Logger log(0);
+      Timer timer;
+      const McfCounts c0 = mcf_counts();
+      cut_loop(p, lp, opt, log, timer, kInf, &cuts[on]);
+      const McfCounts c1 = mcf_counts();
+      d[on].judged = c1.judged - c0.judged, d[on].stops = c1.stops - c0.stops;
+    }
+    set_mcf_yield_stop(-1);
+    ++loops, judged += d[1].judged, stops += d[1].stops;
+    CHECK_EQ(d[0].judged, 0);
+    CHECK_EQ(d[0].stops, 0);
+    auto same = [](const std::vector<Cut>& a, const std::vector<Cut>& b) {
+      return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const Cut& c, const Cut& e) {
+        return c.idx == e.idx && c.val == e.val && c.rhs == e.rhs;
+      });
+    };
+    if (d[1].stops == 0) CHECK(same(cuts[0], cuts[1]));
+    CHECK(same(cuts[1], cuts[2]));
+    if (d[1].stops == 0) continue;
+    SolveResult r;
+    {
+      milp_test::ScopedEnv no_cuts("MILP_NO_CUTS", "1");
+      r = solve(N.m, params);
+    }
+    if (r.status != Status::Optimal) continue;
+    for (const Cut& c : cuts[1]) bad += c.activity(r.x.data()) - c.rhs > 1e-6 * std::max(1.0, std::abs(c.rhs));
+  }
+  set_mcf_modules(-1);
+  std::printf("  module search's yield stop: %d cut loops, %lld judged, %lld stopped, %d cuts violated\n", loops, judged, stops,
+              bad);
+  CHECK(judged > stops);
+  CHECK(stops > 0);
   CHECK_EQ(bad, 0);
 }
 

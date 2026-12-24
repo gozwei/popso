@@ -11,6 +11,7 @@
 #include "milp/heuristics/group_lns.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/search/mip_problem.hpp"
+#include "milp/search/tmir_yield.hpp"
 #include "milp/solver/soft_grid.hpp"
 #include "milp/solver/solver.hpp"
 
@@ -91,10 +92,12 @@ struct MipResult {
   long long mem_purged = 0;       // queued nodes purged at an improved cutoff (memory pressure)
   // Node cut pool (statistics): cuts deleted from the pool and no longer held that a stored basis held again from
   // the storing worker's LP, and warm starts that found no cut for a pool row of their basis (started cold; T-0192).
+  // Both are the same in every run of a deterministic search, whatever its threads' order within a round (T-1063).
   long long pool_reheld = 0, pool_held_misses = 0;
   // Node tableau c-MIR separation (statistics, T-0945): its calls and their work (the separator's count), the tree
   // nodes' work (all of it, the calls' included), and the tableau rows MILP_TMIR_DENSE skipped.
   long long tmir_calls = 0, tmir_work = 0, tmir_node_work = 0, tmir_dense_rows = 0;
+  TmirYieldTally tmir_yield;  // what became of those calls and their cuts (MILP_TMIR_YIELD > 0, T-1043; statistics)
   // Deterministic mode with the counted heap (SearchOptions::heap_base): the memory-limit stop came from the
   // resident-size safety net (not reproducible), not from the counted bytes.
   bool mem_resident_stop = false;
@@ -147,6 +150,7 @@ struct MipResult {
   bool soft_grid = false;
   double soft_grid_value = -kInf, soft_grid_lower = -kInf;
   bool refused_root_ray = false;  // the search ended at its root by SearchOptions::stop_refused_ray
+  bool incumbent_refused = false;  // SearchOptions::incumbent_check refused a point (MILP_INC_ORIG)
   bool band_ray = false;  // UNBOUNDED or INF_OR_UNBD by a ray that may gain less than the tolerance (MILP_NODE_BAND_RAY)
 };
 
@@ -160,8 +164,15 @@ struct SharedIncumbent {
 struct SearchOptions {
   double cutoff = kInf;            // only solutions with internal objective (incl. offset) below this matter
   // The problem has the numbers of the user's model: no column shifted, folded or scaled, no reformulation, and no presolve
-  // before this one (solver.cpp sets it for the first presolve only). PresolveOptions::copy_diff_last needs it.
+  // before this one (solver.cpp sets it for the first presolve only). PresolveOptions::copy_diff_last and
+  // exact_side_keep need it.
   bool as_given = false;
+  // The rows, columns and nonzeros of the solve's first presolved problem, the same after every restart (the size rules of
+  // MILP_LP_LAZY_HARRIS and MILP_LP_PIVOT_MASK): set once by solver.cpp; a sub-MIP is a solve of its own (submip.cpp).
+  // 0: no presolve.
+  Index first_rows = 0;
+  Index first_cols = 0;
+  long long first_nnz = 0;
   bool sub_mip_heuristics = true;  // RENS/RINS; disabled inside sub-MIPs to avoid recursion
   bool allow_restart = false;      // may return a root restart request (MipResult::restart)
   int restarts_done = 0;           // root restarts before this search (solver.cpp)
@@ -277,6 +288,18 @@ struct SearchOptions {
   // takes the point as with the switch off. Called from several threads at once; the same answer for the same
   // point. Copied into restarts and racing searches; sub-MIPs start from fresh options.
   std::function<double(const std::vector<double>& x)> refused_check;
+  // MILP_INC_ORIG (T-1021; on by default; solver.cpp sets it for the search of a presolved problem, postsolve.hpp's
+  // incumbent_check): asked for every point that would become the incumbent, in this problem's columns, with its
+  // objective (internal, incl. the offset): whether the problem before presolve holds it, as it is or repaired at that
+  // objective. A point it refuses is no incumbent and closes no node (integral_point_closes, unsolved_branch), and goes
+  // to MipResult::refused_x as the points MILP_INT_SLACK refuses do. Called from several threads at once; the same
+  // answer for the same point. Copied into restarts and racing searches; sub-MIPs start from fresh options, and their
+  // points are asked for when the main search is offered them. Empty: every point that this problem holds is taken.
+  // better (may be null): emptied, and with MILP_INC_ORIG_TAKE=1 set, next to a yes, to a point in this problem's columns
+  // with a lower objective that the problem before presolve holds, where the check has one. The search takes it in place
+  // of x if this problem holds it too (Search::take_repaired).
+  using IncumbentCheck = std::function<bool(const std::vector<double>& x, double objective, std::vector<double>* better)>;
+  IncumbentCheck incumbent_check;
   // MILP_ANSWER_RETRY (T-0765; solver.cpp sets it for the one solve after a refused answer): an incumbent holds every row
   // and bound within 1e-6 in exact arithmetic, its integers integral (holds_exactly, search/exact_repair.hpp). A point
   // that does not is repaired (exact_repair) or not taken, so that the tree does not close on it; one that does is taken
@@ -373,6 +396,15 @@ struct OrbitalFixingCounts {
   long long root = 0, closure = 0, node = 0, probe = 0, pruned = 0;
 };
 OrbitalFixingCounts orbital_fixing_counts();
+
+// MILP_BARRIER_DIVE_OVERLAP (T-1049): the root's vector-length dives that their task left running so far in this
+// process, for the tests: left (counted as the task returns), ended since, and of those the ones ended by the end of
+// their search (stopped); lns: trees started beside one with the helper thread's early LNS on a second thread. Off, or
+// where the switch does not act: all 0.
+struct DiveOverlapCounts {
+  long long left = 0, ended = 0, stopped = 0, lns = 0;
+};
+DiveOverlapCounts dive_overlap_counts();
 
 // MILP_ACCEPT_EXACT (T-0547): the points the incumbent acceptance's exact row miss and the rows' rounding allowance
 // (MILP_INT_SLACK's) judge differently so far in this process (every search and thread, counted as they happen;

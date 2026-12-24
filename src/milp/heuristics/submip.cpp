@@ -48,10 +48,16 @@ PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent) {
   // Last-bit copies are read by the decimals of the user's numbers; a sub-MIP's are what the presolve above left, and one
   // ulp between two of its rows is rounding (T-0860).
   o.copy_diff_last = false;
+  // The same of a cancelled coefficient that exact_side_record would keep (T-0926); its side records stay.
+  o.exact_side_keep = false;
   // A sub-MIP's rows are a presolve's output, not the model's own (parity_fix.hpp; T-0737).
   o.parity_fix = false;
   // Its items were merged by the top presolve, if they were worth it (merge_items.hpp; T-0962).
   o.merge_items = false;
+  // The same of the binary bounds that vi_binary_early merges (T-1046): one scan, in the top presolve.
+  o.vi_binary_early = false;
+  // The top presolve added the rows of its products, and the sub-MIP has them (product_partition.hpp; T-1050).
+  o.product_partition = 0;
   // The objective's range, the parent's stop and its time limit are its own: the caller sets the sub-MIP's.
   o.obj_lower = -kInf, o.obj_upper = kInf;
   o.stop = nullptr;
@@ -158,6 +164,9 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
     // (12 bytes per nonzero in every running sub-MIP) and copied back for the check of a postsolved point.
     const bool lend = p.A.nnz() >= 1000000;
     if (lend) q.A = SparseMatrix();
+    opts.first_rows = pre.reduced().num_rows();
+    opts.first_cols = pre.reduced().num_cols();
+    opts.first_nnz = pre.reduced().A.nnz();
     r = branch_and_bound(pre.reduced(), sp, log, timer, opts);
     if (lend && r.has_solution) q.A = p.A;
     if (r.has_solution) {

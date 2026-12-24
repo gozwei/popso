@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <random>
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include "milp/core/types.hpp"
 #include "milp/core/work.hpp"
 #include "milp/lp/lu.hpp"
+#include "milp/lp/pivot_mask.hpp"
 
 // Keeps a function out of its callers (the gnu attribute namespace is unknown to MSVC, which warns under /W4).
 #if defined(__GNUC__) || defined(__clang__)
@@ -551,6 +553,37 @@ class DualSimplex {
   static bool step_ftran_scale_enabled();
   // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
   static void set_step_ftran_scale(int mode);
+  // MILP_LP_LAZY_HARRIS (T-1071, off): the dual ratio test does not divide for a candidate whose exponents show it past
+  // the first Harris group, and makes up for it if bound flips pass that group (lazy_ratio.hpp). The same groups, flips,
+  // pivots and values to the last bit, and the same work() (count_iteration_work knows nothing of the divisions). Only in
+  // LPs marked by set_lazy_ratio: the search marks its own where the solve's first presolved problem has at least 1024
+  // columns of 8 entries on average (lazyratio::eligible); copies keep the mark, load() does too.
+  // MILP_DEBUG_LP_LAZY=1 counts (check_counts().lazy_*, one line in the log, with the switch off as well); =2 also runs
+  // the ordinary test beside it and aborts at the first record that differs.
+  static bool lazy_harris_enabled();
+  static int lazy_harris_debug();
+  // Tests: the switch and the debug level for the whole process, -1 returns to the environment.
+  static void set_lazy_harris(int mode, int debug = -1);
+  void set_lazy_ratio(bool on) { lazy_ratio_ = on; }
+  bool lazy_ratio() const { return lazy_ratio_; }
+  // MILP_LP_PIVOT_MASK (T-1074, off): the row-wise scatter of a pivot row that is read for the nonbasic columns only drops
+  // the basic ones by whole words of 64 columns (pivot_mask.hpp). The same list, values, pivots and work() to the last
+  // bit; the dense paths and the full tableau rows stay as they are. =1: in LPs marked by set_pivot_mask: the search marks
+  // its own where the solve's first presolved problem passes pivotmask::eligible (at least 512 rows, at most twice as many
+  // columns, 3 entries a column); copies keep the mark, load() does too. =2: in every LP (for tests). An LP whose masks
+  // would take more than max_bytes keeps the ordinary scatter.
+  // MILP_DEBUG_LP_PIVOT_MASK=1 counts (check_counts().mask, two lines in the log, with the switch off as well); =2 also
+  // runs the ordinary scatter beside it, aborts at the first difference, and leaves NaN in the basic columns' entries.
+  static int pivot_mask_mode();
+  static int pivot_mask_debug();
+  // Tests: the switch and the debug level for the whole process, -1 returns to the environment.
+  static void set_pivot_mask_mode(int mode, int debug = -1);
+  void set_pivot_mask(bool on, long long max_bytes = pivotmask::kMaxBytes) {
+    pivot_mask_ = on;
+    masks_.set_cap(max_bytes);
+  }
+  bool pivot_mask() const { return pivot_mask_; }
+  long long pivot_mask_cap() const { return masks_.cap(); }
   // MILP_LP_REFUSED_BOUND (T-0806, found by T-0781; =3 by default since T-0723): an optimal solve can keep a column whose
   // reduced cost still moves it toward an infinite side and that no ratio step measures ("open"): it stands at its nominal
   // step (MILP_LP_RATIO_DEGEN), its step is 0 or a row proves it too short, or nothing blocks it. The safe bound charges such a
@@ -1200,6 +1233,15 @@ class DualSimplex {
     // MILP_LP_STEP_FTRAN_SCALE (never counted without it): columns measured a second time, scaled; of those the ones
     // with a step only so (nothing blocked the column as it is), and the ones whose step got another length.
     long long step_cols = 0, step_found = 0, step_changed = 0;
+    // MILP_DEBUG_LP_LAZY (never counted without it): the dual loops' ratio tests, the pivot row's entries over the
+    // nonbasic columns and the candidates among them, which is the divisions of the ordinary test's first pass; the tests
+    // and candidates in the LPs that pass the size rule. With MILP_LP_LAZY_HARRIS: the tests that could put divisions off
+    // and their candidates (one look at the exponents each), the divisions put off; the tests of those whose first group
+    // flipped, the records read again for it and the divisions made then. First divisions with the switch:
+    // lazy_cands - lazy_put_off + lazy_settled.
+    long long lazy_tests = 0, lazy_row = 0, lazy_cands = 0, lazy_sized = 0, lazy_sized_cands = 0;
+    long long lazy_used = 0, lazy_used_cands = 0, lazy_put_off = 0, lazy_flips = 0, lazy_tail = 0, lazy_settled = 0;
+    pivotmask::Counts mask;  // MILP_DEBUG_LP_PIVOT_MASK (never counted without it)
     // MILP_LP_REFUSED_BOUND (never counted without it): optimal solves without a bound, their repair refused, and (=2)
     // with no repair refused; the safe bounds asked of them; =3: the solves with a column that only the refined duals show.
     long long open_refused = 0, open_unrepaired = 0, open_bounds = 0, open_unseen = 0;
@@ -1936,7 +1978,30 @@ class DualSimplex {
   // Parts of dual_loop's iteration, not inlined: in a function of their own the loops keep their pointers in
   // registers (T-0058).
   MILP_NOINLINE Index price_dse();
-  MILP_NOINLINE size_t ratio_candidates(double s, double dtol, double& theta0);
+  MILP_NOINLINE size_t ratio_candidates(double s, double dtol, double& theta0, size_t* left);
+  bool lazy_ratio_ = false;  // set_lazy_ratio
+  // MILP_LP_PIVOT_MASK: a simplex loop holds a MaskScope; outside of one every row is made by the ordinary paths.
+  struct MaskScope {
+    DualSimplex& lp;
+    const bool outer_use;
+    pivotmask::Counts* const outer_counts;
+    std::unique_ptr<pivotmask::Counts> counts;  // MILP_DEBUG_LP_PIVOT_MASK: this loop's
+    explicit MaskScope(DualSimplex& s);
+    ~MaskScope();
+    MaskScope(const MaskScope&) = delete;
+    MaskScope& operator=(const MaskScope&) = delete;
+  };
+  MILP_NOINLINE bool masked_pivot_row(const HVector& rho);
+  template <bool Count>
+  void masked_scatter(const HVector& rho);
+  MILP_NOINLINE void count_pivot_row(const HVector& rho);
+  MILP_NOINLINE void check_pivot_row(const HVector& rho);
+  bool pivot_mask_ = false;  // set_pivot_mask
+  bool mask_use_ = false;
+  pivotmask::Counts* mask_counts_ = nullptr;
+  pivotmask::RowMasks masks_;
+  enum class LazyCheck { Start, Group, Tail };
+  MILP_NOINLINE void check_lazy_ratio(LazyCheck stage, double s, double dtol, double theta0, size_t nc, size_t g_end);
   MILP_NOINLINE void fused_update(Index r, double xq, double theta_p, double alpha_rq, double wr, bool flat);
   LuFactor lu_;
   std::vector<double> rscale_;    // per row

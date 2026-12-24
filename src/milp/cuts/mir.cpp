@@ -342,6 +342,16 @@ bool mir_beta_exact_debug() {
   return on;
 }
 
+// MILP_MIR_RETRY (T-1068): the test override (-1: the environment), the counts.
+std::atomic<int> g_retry_override{-1};
+std::atomic<long long> g_retry_stop{-1};  // set_mir_retry_stop
+constexpr int kRetryPercent = 5;          // its work per call: this part of the paths'
+std::atomic<int> g_retry_percent{kRetryPercent};  // set_mir_retry_percent
+std::mutex g_retry_mu;
+MirRetryCounts g_retry_counts;
+constexpr int kRetryRows = 2;           // rows that a path taken up again may add
+constexpr int kRetryColumns = 3;        // columns looked at per row: at most two that have no row are passed over
+
 class MirSeparator : public Separator {
  public:
   explicit MirSeparator(bool tableau = false, bool flowcover = true, bool mcf = false, bool cagg = false)
@@ -349,6 +359,8 @@ class MirSeparator : public Separator {
   const char* name() const override { return cagg_ ? "cagg" : mcf_ ? "mcf" : tableau_ ? "tmir" : "mir"; }
   void separate(const SepaContext& ctx, std::vector<Cut>& out) override;
   long long work() const override { return work_count_; }
+  long long extra_work() const override { return retry_work_; }
+  void note_module_yield(long long selected, long long binding) override;
   bool uses_tableau() const override { return tableau_; }
   bool uses_threads() const override { return !tableau_ && !mcf_ && !cagg_; }
 
@@ -589,6 +601,65 @@ class MirSeparator : public Separator {
   // 3: -443.5 / 0.52 s, 10: -439.8 / 0.54 s.
   double pair_rel_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_REL"); return v ? std::atof(v) : 5.0; }();
   double pair_flat_rel_ = [] { const char* v = std::getenv("MILP_MIR_PAIRS_FLATREL"); return v ? std::atof(v) : 1.0; }();
+  // MILP_MIR_LONG = k (default 50; 0: off): pairs of tight covering rows, chosen on the LP point's support, at most k
+  // of them aggregated in full per call (separate_long). Only on a model with a row that the paths leave out for its
+  // length (MILP_MIR_LONG_ROW entries, default mir_row_len()); there each row of more than MILP_MIR_LONG_LEN entries
+  // starts pairs. MILP_MIR_LONG_WORK: a cap on the work per call in units of nnz(A).
+  void separate_long(std::vector<Cut>& out);
+  void long_setup();
+  int long_k_ = [] { const char* v = std::getenv("MILP_MIR_LONG"); return v ? std::atoi(v) : 50; }();
+  double long_work_ = [] { const char* v = std::getenv("MILP_MIR_LONG_WORK"); return v ? std::atof(v) : 100.0; }();
+  Index long_len_ = [] { const char* v = std::getenv("MILP_MIR_LONG_LEN"); return v ? static_cast<Index>(std::atoi(v)) : Index{20}; }();
+  Index long_row_ = [] { const char* v = std::getenv("MILP_MIR_LONG_ROW"); return v ? static_cast<Index>(std::atoi(v)) : mir_row_len(); }();
+  bool long_built_ = false, long_on_ = false;  // long_on_: the model has such a row
+  std::vector<char> long_pack_;                // per problem row: a set-packing row (no part of a pair)
+  std::vector<double> long_a_, long_z_;        // the pair in hand on the support: coefficients, distances to the bounds
+  double long_rate(double len);                // its best efficacy there (0: none), for a row of len entries
+  // MILP_MIR_RETRY (T-1068; SepaContext::mir_retry): the problem rows' paths that ended without a cut at a continuous
+  // column without a row to eliminate it, with depth left, are kept (keep_path) and taken up again after the call's
+  // other work (separate_retry). A path is its rows with their multipliers in path order and the column that each one
+  // eliminated (-1: the start row's), so the replay builds the same aggregation to the bit.
+  struct RetryStep {
+    Index row;
+    double mult;
+    Index col;
+  };
+  struct RetryPath {
+    size_t first, count;  // its steps
+    Index blocked;        // the column it ended at
+    int cap;              // the rows that may be added to the start row (path_cap_)
+  };
+  struct RetryLog {
+    std::vector<RetryStep> steps;
+    std::vector<RetryPath> paths;  // those with another column to try
+    long long blocked = 0;         // all such paths
+    long long work = 0;            // the scans for that column
+    void clear() { steps.clear(), paths.clear(), blocked = work = 0; }
+    // Puts o's paths behind these (o: empty afterwards).
+    void take(RetryLog& o) {
+      const size_t base = steps.size();
+      steps.insert(steps.end(), o.steps.begin(), o.steps.end());
+      for (RetryPath p : o.paths) p.first += base, paths.push_back(p);
+      blocked += o.blocked, work += o.work;
+      o.clear();
+    }
+  };
+  RetryLog retry_;                 // this call's (the sequential loop's paths, and the merged starts)
+  RetryLog* retry_log_ = nullptr;  // where the paths are kept (null: not kept)
+  std::vector<RetryStep> steps_;   // the current path (retry_log_ set)
+  long long retry_work_ = 0;       // the replay's work in work_count_ (extra_work)
+  void keep_path(Index blocked, int cap);
+  // Takes up this call's kept paths, in their order, on a helper's scratch state; path_work: the paths' work.
+  void separate_retry(long long path_work, std::vector<Cut>& out);
+  // The row that eliminates column j from the aggregation (the paths' choice; rbest -1: none) and its multiplier.
+  void retry_row(Index j, Index* rbest, double* mbest);
+  // The side b >= 0 with which sum agg_j x_j <= b holds for every point of the LP's rows and bounds: the rows in used_
+  // times their multipliers are summed again error-free, and what agg_ differs from that sum (the rounding of its
+  // terms, and what is left of the eliminated columns) is taken at the bound where it is largest. A column of the
+  // aggregation without that bound has its coefficient moved by ulps to the side that needs the other one (*moved);
+  // NaN when there is none (an eliminated column, a free one) or a product leaves the range of doubles.
+  double cover_residuals(bool* moved);
+  std::vector<ExactSum> rsum_;  // its sums, per column (zero between calls)
   // The elimination candidates of column j (tight_beg_ / tight_end_ / tight_k_); charge: its work now (else
   // tight_due_[j] is set: the first path that eliminates j pays it, see use_tight).
   void build_tight(Index j, bool charge = true);
@@ -627,6 +698,7 @@ class MirSeparator : public Separator {
     long long work = 0;        // the paths' work without the tight lists
     Mode1Count m1;             // the paths' mode-1 counts
     DepthCounts depth;         // the paths' depth counts (when counted)
+    RetryLog retry;            // the paths kept for separate_retry (when kept)
   };
   std::vector<OrderedStart> ordered_;
   // Tableau rows of fractional basic integers as base equations (HiGHS' tableau separator): the row
@@ -709,6 +781,8 @@ class MirSeparator : public Separator {
   bool net_built_ = false;
   std::unique_ptr<McfModuleSearch> mcf_search_;  // of net_
   std::vector<McfModuleSearch::Base> mcf_bases_;
+  McfYield mcf_yield_;       // MILP_MCF_YIELD_STOP: fed by note_module_yield alone
+  bool mcf_ran_ = false;     // the last call ran the module search
   double forced_delta_ = 0.0;  // > 0: collect_deltas gives this divisor alone
   std::vector<double> tab_;
   std::vector<Index> tnz_;
@@ -731,8 +805,8 @@ class MirSeparator : public Separator {
   // 551388). The
   // (l, S) inequalities of lot sizing are c-MIR cuts of a flow balance row plus the cut of the periods after
   // it (s_t + d y_t+1 >= d, eliminating the stock s_t), one period per round; from model rows alone the path
-  // over the balance rows gives s_t-1 + D y_t + D y_t+1 >= D only (b1c1s1: c-MIR alone 15313, the private
-  // reference's 20201, one of its aggregations worth four of ours).
+  // over the balance rows gives s_t-1 + D y_t + D y_t+1 >= D only (b1c1s1: c-MIR alone 15313, with
+  // the cut rows too 19955; optimum 24544.25).
   int cut_rows_ = [] { const char* v = std::getenv("MILP_MIR_CUTROWS"); return v ? std::atoi(v) : 0; }();
   Index mrows_ = 0;  // rows that may be aggregated: the problem's, or all LP rows (cut_rows_)
   std::vector<char> cut_cand_;  // per start row: bit 1 / 2: the path of the upper / lower side met a tight cut row
@@ -893,6 +967,7 @@ class MirSeparator : public Separator {
   std::vector<long long> chunk_work_;
   std::vector<Mode1Count> chunk_m1_;
   std::vector<DepthCounts> chunk_depth_;
+  std::vector<RetryLog> chunk_retry_;
 };
 
 int MirSeparator::depth_choose() const {
@@ -2723,7 +2798,7 @@ void MirSeparator::build_tight(Index j, bool charge) {
       // MILP_MIR_CUTROWS_FAM, bits for the families: 1 c-MIR, 2 flow cover, 4 covers and implied bounds, 8 all
       // the others and the rows of unknown family (default 15: all). b1c1s1: with the tableau cuts in the LP
       // they are the tight row with the largest dual and the lot sizing cuts are not built on (root bound 17852
-      // with all, 20044 with the rows of at most 10 entries; the private reference 19708).
+      // with all, 20044 with the rows of at most 10 entries; optimum 24544.25).
       static const Index cut_len = [] { const char* v = std::getenv("MILP_MIR_CUTROWS_LEN"); return v ? static_cast<Index>(std::atoi(v)) : Index{1 << 30}; }();
       static const int fam = [] { const char* v = std::getenv("MILP_MIR_CUTROWS_FAM"); return v ? std::atoi(v) : 15; }();
       if (rlen > cut_len) continue;
@@ -2889,7 +2964,8 @@ void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out, 
   DepthCounts* dc = with_cuts ? nullptr : depth_acc_;
   const int cap = with_cuts ? mir_max_aggr() : path_cap_;
   long long wmark = work_count_ - tight_work_, tmark = dc && depth_time_ ? now_ns() : 0;
-  size_t omark = out.size();
+  const size_t out0 = out.size();
+  size_t omark = out0;
   int nmir = 0, mmark = 0;
   auto count = [&](int k, bool tried) {
     if (!dc) return;
@@ -2904,6 +2980,8 @@ void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out, 
     }
     wmark += w, omark = out.size(), mmark = nmir;
   };
+  const bool keep = retry_log_ && !with_cuts;  // MILP_MIR_RETRY
+  if (keep) steps_.assign(1, {i0, sign, -1});
   add_row(i0, sign);
   int found = 0;
   int int_steps = 0;  // integer columns eliminated on this path
@@ -3018,8 +3096,10 @@ void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out, 
     }
     if (rbest < 0) {
       count(naggr + 1, false);
+      if (keep && out.size() == out0 && !is_int(jbest)) keep_path(jbest, cap);
       return;
     }
+    if (keep) steps_.push_back({rbest, mbest, jbest});
     add_row(rbest, mbest);
     zero_agg(jbest);  // exact elimination
     used_.push_back(rbest);
@@ -3027,6 +3107,190 @@ void MirSeparator::aggregate_path(Index i0, double sign, std::vector<Cut>& out, 
     has_cut_row = has_cut_row || rbest >= m0;
     if (repeat_on_) key += repeat_row(rbest, mbest) + ((repeat_mode_ & 8) != 0 ? 0 : repeat_col(jbest));
   }
+}
+
+void MirSeparator::keep_path(Index blocked, int cap) {
+  RetryLog& log = *retry_log_;
+  ++log.blocked;
+  log.work += static_cast<long long>(nz_.size());
+  const double* x = ctx_->x;
+  const bool other = std::any_of(nz_.begin(), nz_.end(), [&](Index j) {
+    return j < n_ && j != blocked && !is_int(j) && agg_[j] != 0.0 && std::min(x[j] - lower(j), upper(j) - x[j]) > 1e-6;
+  });
+  if (!other) return;
+  log.paths.push_back({log.steps.size(), steps_.size(), blocked, cap});
+  log.steps.insert(log.steps.end(), steps_.begin(), steps_.end());
+}
+
+void MirSeparator::retry_row(Index j, Index* rbest, double* mbest) {
+  const MirSeparator& o = *own_;
+  const bool prefer_int = ctx_->data.vub[j].empty() && ctx_->data.vlb[j].empty();
+  const double aj = agg_[j];
+  work_count_ += o.tight_end_[j] - o.tight_beg_[j];
+  *rbest = -1, *mbest = 0.0;
+  if (tight_choice(j, aj, prefer_int, rbest, mbest)) return;
+  *rbest = -1, *mbest = 0.0;
+  double sbest = kInf, dbest = -1.0;  // the walk in aggregate_path, over problem rows
+  for (Index k = o.tight_beg_[j]; k < o.tight_end_[j]; ++k) {
+    const TightRow& t = o.tight_[k];
+    if (row_used_[t.r] || t.r >= ctx_->num_problem_rows) continue;
+    const double mult = -aj / t.val;
+    double slack = t.dist * std::abs(mult);
+    if (slack > 1e-6) continue;
+    if (prefer_int && !t.has_int) slack += 1.0;
+    if (slack < sbest - 1e-12 || (slack <= sbest + 1e-12 && t.ds > dbest)) {
+      sbest = slack, *rbest = t.r, *mbest = mult, dbest = t.ds;
+    }
+  }
+}
+
+double MirSeparator::cover_residuals(bool* moved) {
+  *moved = false;
+  const SparseMatrix& R = ctx_->lp.scaled_row_matrix();  // entry * us: the model's coefficient, exactly
+  if (static_cast<Index>(rsum_.size()) != n_) rsum_.assign(n_, ExactSum{});
+  bool ok = true;
+  for (Index r : used_) {
+    const double mult = agg_[n_ + r], us = ctx_->lp.row_unscale(r);  // its logical's coefficient: a row is used once
+    for (Index k = R.begin(r); k < R.end(r); ++k) {
+      const double a = R.value[k] * us, t = std::abs(mult * a);
+      ok = ok && (a == 0.0 || (t > 1e-200 && t < 1e200));  // so that ExactSum::prod has the product's error exactly
+      rsum_[R.index[k]].prod(mult, a);
+    }
+    work_count_ += R.end(r) - R.begin(r);
+  }
+  double side = 0.0, mag = 0.0;
+  long long terms = 0;
+  for (Index j : nz_) {
+    if (j >= n_) continue;
+    const ExactSum s = rsum_[j];
+    rsum_[j] = ExactSum{};
+    if (!ok) continue;
+    // agg_[j] minus the exact sum lies in [dlo, dhi].
+    double dlo = 0.0, dhi = 0.0;
+    auto difference = [&] {
+      const double u = agg_[j] - s.h, v = u - s.l, e = s.err(v);
+      dlo = dhi = 0.0;
+      if (v != 0.0 || e != 0.0) dlo = std::nextafter(v - e, -kInf), dhi = std::nextafter(v + e, kInf);
+    };
+    difference();
+    const double lo = lower(j), up = upper(j);
+    for (int k = 0; k < 8 && agg_[j] != 0.0; ++k) {
+      if (dhi > 0.0 && !is_finite(up) && is_finite(lo)) {
+        agg_[j] = std::nextafter(agg_[j] - dhi, -kInf);
+      } else if (dlo < 0.0 && !is_finite(lo) && is_finite(up)) {
+        agg_[j] = std::nextafter(agg_[j] - dlo, kInf);
+      } else {
+        break;
+      }
+      *moved = true;
+      difference();
+    }
+    // The largest (agg_[j] - sum) x_j over the bounds: a positive difference needs the upper one, a negative one the
+    // lower one.
+    double t = -kInf;
+    if (dhi > 0.0) {
+      ok = ok && is_finite(up);
+      t = std::max({t, dhi * up, std::max(dlo, 0.0) * up});
+    }
+    if (dlo < 0.0) {
+      ok = ok && is_finite(lo);
+      t = std::max({t, dlo * lo, std::min(dhi, 0.0) * lo});
+    }
+    if (!ok || (dlo == 0.0 && dhi == 0.0)) continue;
+    t = std::nextafter(t, kInf);
+    side += t, mag += std::abs(t), ++terms;
+  }
+  work_count_ += static_cast<long long>(nz_.size());
+  if (!ok) return std::numeric_limits<double>::quiet_NaN();
+  const double b = side + static_cast<double>(terms + 2) * std::ldexp(mag, -52);  // at least the terms' exact sum
+  return b > 0.0 ? std::nextafter(b, kInf) : 0.0;
+}
+
+void MirSeparator::separate_retry(long long path_work, std::vector<Cut>& out) {
+  const double* x = ctx_->x;
+  const SparseMatrix& C = ctx_->lp.scaled_col_matrix();
+  const SparseMatrix& A = ctx_->p.A;
+  const long long budget = path_work * g_retry_percent.load(std::memory_order_relaxed) / 100;
+  MirRetryCounts c;
+  c.calls = 1, c.path_work = path_work, c.blocked = retry_.blocked;
+  c.second = static_cast<long long>(retry_.paths.size());
+  prepare_helpers(1);
+  MirSeparator& h = *helpers_[0];
+  h.work_count_ = retry_.work;
+  h.m1_ = {};
+  h.bexact_ = true;  // the transformation's rounding goes into the side too (beta_cover)
+  const long long stop_at = g_retry_stop.load(std::memory_order_relaxed);
+  long long looks = 0;
+  auto stopped = [&] { return (stop_at >= 0 && looks++ >= stop_at) || interrupted_or_expired(); };
+  auto over = [&] { return h.work_count_ >= budget || stopped(); };
+  for (const RetryPath& path : retry_.paths) {
+    if (over()) break;
+    ++c.replayed;
+    h.clear_agg();
+    for (Index r : h.used_) h.row_used_[r] = 0;
+    h.used_.clear();
+    auto add = [&](const RetryStep& s) {
+      h.add_row(s.row, s.mult);
+      if (s.col >= 0) h.zero_agg(s.col);
+      h.used_.push_back(s.row);
+      h.row_used_[s.row] = 1;
+    };
+    for (size_t k = 0; k < path.count; ++k) add(retry_.steps[path.first + k]);
+    bool long_join = false;
+    for (int added = 0; added < kRetryRows && static_cast<int>(path.count) - 1 + added < path.cap && !over(); ++added) {
+      // The columns that a path would eliminate first, second and third (at equal distances in the order of nz_).
+      Index col[kRetryColumns];
+      double dist[kRetryColumns];
+      int cols = 0;
+      for (Index j : h.nz_) {
+        if (j >= n_ || is_int(j) || h.agg_[j] == 0.0) continue;
+        const double d = std::min(x[j] - lower(j), upper(j) - x[j]);
+        if (!(d > 1e-6)) continue;
+        int at = cols;
+        while (at > 0 && d > dist[at - 1]) --at;
+        if (at == kRetryColumns) continue;
+        cols = std::min(cols + 1, kRetryColumns);
+        for (int k = cols - 1; k > at; --k) col[k] = col[k - 1], dist[k] = dist[k - 1];
+        col[at] = j, dist[at] = d;
+      }
+      h.work_count_ += static_cast<long long>(h.nz_.size());
+      RetryStep step{-1, 0.0, -1};
+      for (int k = 0; k < cols && step.row < 0; ++k) {
+        const Index j = col[k];
+        if (added == 0 && j == path.blocked) continue;  // the path found no row for it
+        if (tight_beg_[j] < 0) build_tight(j, false);
+        if (tight_due_[j]) tight_due_[j] = 0, h.work_count_ += C.end(j) - C.begin(j);
+        h.retry_row(j, &step.row, &step.mult);
+        step.col = j;
+      }
+      if (step.row < 0 || step.mult == 0.0 || !std::isfinite(step.mult)) break;
+      add(step);
+      ++c.joins;
+      if (A.end(step.col) - A.begin(step.col) >= 3) ++c.joins_long, long_join = true;
+      Cut cut;
+      if (!h.try_cut(0.0, &cut)) continue;
+      // The first cut ends the path, taken or not. It is taken with the aggregation's rounding in the side.
+      bool moved = false;
+      const bool in_time = !over();
+      const double b = in_time ? h.cover_residuals(&moved) : 0.0;
+      if (std::isnan(b)) {
+        ++c.open;
+      } else if (in_time && (b > 0.0 || moved) && !h.try_cut(b, &cut)) {
+        ++c.weak;
+      } else if (!in_time || over()) {
+        ++c.late;
+      } else {
+        cut.origin = kMirRetryOrigin;
+        out.push_back(std::move(cut));
+        ++c.cuts, c.cuts_long += long_join;
+      }
+      break;
+    }
+  }
+  c.budget_stops = h.work_count_ >= budget && !retry_.paths.empty();
+  retry_work_ = c.work = h.work_count_;
+  work_count_ += retry_work_;
+  add_mir_retry_counts(c);
 }
 
 // Two-row aggregations through an integer column (MILP_MIR_PAIRS, default off): the start row and one tight
@@ -3042,8 +3306,8 @@ void MirSeparator::aggregate_pairs(Index i0, double sign, std::vector<Cut>& out)
   pair_cols_.clear();
   // Modes (MILP_MIR_PAIRS): 1 general integers, 2 binaries too, 4 continuous columns only, 5 / 6 = 1 / 2 with the
   // continuous ones. Continuous: b1c1s1 (lot sizing with setup times), c-MIR alone by rows added to a start row,
-  // ours / the private reference: 0: 8677 / 8445, 1: 10928 / 18773, 12: 15313 / 20201. The paths add one row
-  // per step for one column; the reference's first step is worth 10000.
+  // root bound: 0: 8677, 1: 10928, 12: 15313 (optimum 24544.25). The paths add one row per step for one
+  // column; stronger bounds are known to be reachable with fewer rows.
   const bool ints = (pair_mode_ & 3) != 0, conts = (pair_mode_ & 4) != 0;
   for (Index j : nz_) {
     if (j >= n_ || agg_[j] == 0.0) continue;
@@ -3076,6 +3340,215 @@ void MirSeparator::aggregate_pairs(Index i0, double sign, std::vector<Cut>& out)
       if (try_cut(0.0, &cut)) out.push_back(std::move(cut)), ++pair_found_;
       if (static_cast<double>(work_count_) >= pair_budget_) return;
     }
+  }
+}
+
+// The set-packing rows (binaries with sum <= 1 or = 1, up to a common factor), and whether another row is long.
+void MirSeparator::long_setup() {
+  long_built_ = true, long_on_ = false;
+  const MipProblem& p = ctx_->p;
+  const SparseMatrix& R = ctx_->lp.scaled_row_matrix();
+  const Index m0 = ctx_->num_problem_rows;
+  long_pack_.assign(m0, 0);
+  for (Index i = 0; i < m0; ++i) {
+    const Index len = R.end(i) - R.begin(i);
+    if (len < 2) continue;
+    const double v = R.value[R.begin(i)];
+    bool pack = v != 0.0;
+    for (Index k = R.begin(i); k < R.end(i) && pack; ++k) {
+      const Index j = R.index[k];
+      pack = R.value[k] == v && p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0;
+    }
+    const double a = v * ctx_->lp.row_unscale(i);
+    long_pack_[i] = pack && (a > 0.0 ? p.row_ub[i] : p.row_lb[i]) == a;
+    long_on_ = long_on_ || (len > long_row_ && !long_pack_[i]);
+  }
+}
+
+// MILP_MIR_LONG (T-0714; 50 by default since T-1092): c-MIR cuts from two tight rows, no set-packing rows, the second
+// with the multiplier that eliminates a column strictly inside its bounds. Line planning (blp-ic98): the covering
+// rows of neighbouring edges share most of their lines, so little is left of two of them; the pairs with the tight
+// set-packing rows instead end below the root bound without the step. At the LP point only the columns off their
+// bounds (the support, 50 to 100 of a row's 500 to 5000 entries) decide a cut's violation, the slacks of tight rows
+// being 0: every distinct pair is rated there (long_rate), and the long_k_ best ones are aggregated in full, by the
+// separator's own add_row / try_cut, which alone make the cuts.
+double MirSeparator::long_rate(double len) {
+  const size_t n = long_a_.size();
+  double beta = 0.0, amax = 0.0;
+  for (size_t k = 0; k < n; ++k) beta += long_a_[k] * long_z_[k], amax = std::max(amax, std::abs(long_a_[k]));
+  double deltas[8];
+  int nd = 0;
+  for (size_t k = 0; k < n && nd < 8; ++k) {
+    const double d = std::abs(long_a_[k]);
+    if (d < 1e-6 * amax || d < 1e-9) continue;
+    bool dup = false;
+    for (int e = 0; e < nd; ++e) dup = dup || std::abs(deltas[e] - d) <= 1e-9 * d;
+    if (!dup) deltas[nd++] = d;
+  }
+  double best = 0.0, best_d = 0.0;
+  auto rate = [&](double d) {
+    const double bd = beta / d, fl = std::floor(bd), f0 = bd - fl;
+    if (std::abs(bd) > 1e8 || f0 < 1e-4 || f0 > 0.999) return;
+    const double s = 1.0 / (1.0 - f0);
+    double act = -fl, norm = 0.0;
+    for (size_t k = 0; k < n; ++k) {
+      const double q = long_a_[k] / d, fq = std::floor(q);
+      const double g = fq + std::max(0.0, q - fq - f0) * s;
+      act += g * long_z_[k], norm += g * g;
+    }
+    work_count_ += static_cast<long long>(n);
+    if (act <= 0.0 || norm <= 0.0) return;
+    // The norm over the whole row, as if the support were a sample of it.
+    const double e = act / std::sqrt(norm / static_cast<double>(n) * std::max(len, static_cast<double>(n)));
+    if (e > best) best = e, best_d = d;
+  };
+  for (int e = 0; e < nd; ++e) rate(deltas[e]);
+  if (const double d = best_d; d > 0.0) rate(d / 2.0), rate(d / 4.0), rate(d / 8.0);
+  return best;
+}
+
+void MirSeparator::separate_long(std::vector<Cut>& out) {
+  if (!long_built_) long_setup();
+  if (!long_on_) return;
+  const MipProblem& p = ctx_->p;
+  const DualSimplex& lp = ctx_->lp;
+  const SparseMatrix& R = lp.scaled_row_matrix();
+  const Index m0 = ctx_->num_problem_rows;
+  const long long w0 = work_count_;
+  const double nnz = static_cast<double>(std::max<size_t>(p.A.index.size(), 20000));
+  // The first half of the budget is the rating's, so that some of it is left for the cuts.
+  const double cap = long_work_ * ctx_->work_scale * nnz;
+  double budget = static_cast<double>(w0) + 0.5 * cap;
+  auto in_budget = [&] { return static_cast<double>(work_count_) < budget && !interrupted_or_expired(); };
+  // The support: per integer column off its closest bound the distance z (complemented there: a -> -a), as transform.
+  constexpr Index kAtBound = -1, kOpen = -2;  // kOpen: a row with such a column is left out
+  std::vector<Index> pos(n_, kAtBound);
+  std::vector<double> z;
+  std::vector<char> comp;
+  for (Index j = 0; j < n_; ++j) {
+    const double l = lower(j), u = upper(j), x = ctx_->x[j];
+    if (l == u) continue;
+    const bool c = !is_finite(l) || (is_finite(u) && u - x < x - l);
+    const double d = c ? u - x : x - l;
+    if (d <= 1e-6) continue;
+    if (!is_int(j) || !is_finite(d)) {
+      pos[j] = kOpen;
+      continue;
+    }
+    pos[j] = static_cast<Index>(z.size());
+    z.push_back(d), comp.push_back(c);
+  }
+  const Index nf = static_cast<Index>(z.size());
+  // The tight rows on the support, by row and by column.
+  struct Entry { Index at; double a; };  // at: the column's place (by row) or the row's (by column)
+  std::vector<Index> rows, beg{0};
+  std::vector<Entry> ent;
+  for (Index i = 0; i < m0; ++i) {
+    if (row_dist_[i] > kTightDist || R.end(i) - R.begin(i) < 2 || long_pack_[i]) continue;
+    const double us = lp.row_unscale(i);
+    bool ok = true;
+    for (Index k = R.begin(i); k < R.end(i) && ok; ++k) {
+      const Index f = pos[R.index[k]];
+      ok = f != kOpen;
+      if (f >= 0) ent.push_back({f, R.value[k] * us});
+    }
+    work_count_ += R.end(i) - R.begin(i);
+    if (!ok || static_cast<Index>(ent.size()) == beg.back()) {
+      ent.resize(beg.back());
+      continue;
+    }
+    rows.push_back(i), beg.push_back(static_cast<Index>(ent.size()));
+  }
+  const Index nr = static_cast<Index>(rows.size());
+  std::vector<Index> cbeg(nf + 1, 0), next;
+  std::vector<Entry> cent(ent.size());
+  for (const Entry& e : ent) ++cbeg[e.at + 1];
+  for (Index f = 0; f < nf; ++f) cbeg[f + 1] += cbeg[f];
+  next = cbeg;
+  for (Index t = 0; t < nr; ++t) {
+    for (Index k = beg[t]; k < beg[t + 1]; ++k) cent[next[ent[k].at]++] = {t, ent[k].a};
+  }
+  std::vector<Index> col_of(nf);
+  for (Index j = 0; j < n_; ++j) {
+    if (pos[j] >= 0) col_of[pos[j]] = j;
+  }
+  struct Cand { double rate; Index s, t, f; double ratio, sign; };
+  struct Pair { Index t; double ratio; Index f; };
+  std::vector<Cand> cand;
+  std::vector<Pair> pairs;
+  std::vector<double> as(nf, 0.0), ar(nf, 0.0);
+  long long nstart = 0, rated = 0;
+  for (Index s = 0; s < nr && in_budget(); ++s) {
+    const Index i0 = rows[s], len0 = R.end(i0) - R.begin(i0);
+    if (len0 <= long_len_) continue;
+    ++nstart;
+    pairs.clear();
+    for (Index k = beg[s]; k < beg[s + 1]; ++k) {
+      as[ent[k].at] = ent[k].a;
+      for (Index c = cbeg[ent[k].at]; c < cbeg[ent[k].at + 1]; ++c) {
+        if (cent[c].at != s) pairs.push_back({cent[c].at, ent[k].a / cent[c].a, ent[k].at});
+      }
+    }
+    std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) {
+      return a.t != b.t ? a.t < b.t : a.ratio != b.ratio ? a.ratio < b.ratio : a.f < b.f;
+    });
+    work_count_ += static_cast<long long>(pairs.size());
+    Index at = -1;  // the row in ar
+    for (size_t q = 0; q < pairs.size() && in_budget(); ++q) {
+      const Pair& pr = pairs[q];
+      if (q > 0 && pairs[q - 1].t == pr.t && std::abs(pairs[q - 1].ratio - pr.ratio) <= 1e-9 * std::abs(pr.ratio)) continue;
+      if (pr.t != at) {
+        if (at >= 0) for (Index k = beg[at]; k < beg[at + 1]; ++k) ar[ent[k].at] = 0.0;
+        at = pr.t;
+        for (Index k = beg[at]; k < beg[at + 1]; ++k) ar[ent[k].at] = ent[k].a;
+      }
+      const Index total = beg[s + 1] - beg[s] + beg[at + 1] - beg[at];
+      const double len = static_cast<double>(len0 + R.end(rows[at]) - R.begin(rows[at]));
+      for (const double sign : {1.0, -1.0}) {
+        if (!is_finite(sign > 0.0 ? p.row_ub[i0] : p.row_lb[i0])) continue;
+        long_a_.clear(), long_z_.clear();
+        auto put = [&](Index f, double a) {
+          if (f != pr.f && std::abs(a) > 1e-9) long_a_.push_back(comp[f] ? -a : a), long_z_.push_back(z[f]);
+        };
+        for (Index k = beg[s]; k < beg[s + 1]; ++k) put(ent[k].at, sign * (ent[k].a - pr.ratio * ar[ent[k].at]));
+        for (Index k = beg[at]; k < beg[at + 1]; ++k) {
+          if (as[ent[k].at] == 0.0) put(ent[k].at, -sign * pr.ratio * ent[k].a);
+        }
+        work_count_ += total;
+        ++rated;
+        if (long_a_.empty()) continue;
+        const double e = long_rate(len * static_cast<double>(long_a_.size()) / static_cast<double>(total));
+        if (e > 1e-4) cand.push_back({e, s, pr.t, pr.f, pr.ratio, sign});
+      }
+    }
+    if (at >= 0) for (Index k = beg[at]; k < beg[at + 1]; ++k) ar[ent[k].at] = 0.0;
+    for (Index k = beg[s]; k < beg[s + 1]; ++k) as[ent[k].at] = 0.0;
+  }
+  const long long wrate = work_count_ - w0;
+  const size_t violated = cand.size(), keep = std::min(cand.size(), static_cast<size_t>(long_k_));
+  std::partial_sort(cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(keep), cand.end(), [](const Cand& a, const Cand& b) {
+    return a.rate != b.rate ? a.rate > b.rate : a.s != b.s ? a.s < b.s : a.t != b.t ? a.t < b.t
+           : a.ratio != b.ratio ? a.ratio < b.ratio : a.sign < b.sign;
+  });
+  cand.resize(keep);
+  budget = static_cast<double>(w0) + cap;
+  long long tried = 0, found = 0;
+  for (const Cand& c : cand) {
+    if (!in_budget()) break;
+    clear_agg();
+    add_row(rows[c.s], c.sign);
+    add_row(rows[c.t], -c.sign * c.ratio);
+    zero_agg(col_of[c.f]);  // exact elimination
+    Cut cut;
+    ++tried;
+    if (try_cut(0.0, &cut)) out.push_back(std::move(cut)), ++found;
+  }
+  if (std::getenv("MILP_MIR_LONG_STATS")) {
+    std::fprintf(stderr,
+                 "MIR_LONG round %d: %lld start rows, support %d, %lld pairs rated, %zu violated, %lld tried, %lld cuts,"
+                 " work %lld + %lld of %.0f (paths %lld)\n",
+                 ctx_->round, nstart, static_cast<int>(nf), rated, violated, tried, found, wrate,
+                 work_count_ - w0 - wrate, cap, w0);
   }
 }
 
@@ -3203,8 +3676,12 @@ void MirSeparator::separate_tableau(std::vector<Cut>& out) {
   }
   const long long nnz = static_cast<long long>(p.A.index.size());
   const long long budget = static_cast<long long>(kWorkPerNnz * static_cast<double>(std::max<long long>(nnz, 20000)));
-  for (const auto& [score, jb] : cand) {
-    if (work_count_ >= budget) break;
+  for (size_t r = 0; r < cand.size(); ++r) {
+    const Index jb = cand[r].second;
+    if (work_count_ >= budget) {
+      if (ctx_->tableau_rows_left) *ctx_->tableau_rows_left = static_cast<long long>(cand.size() - r);
+      break;
+    }
     for (Index j : tnz_) tab_[j] = 0.0;
     tnz_.clear();
     if (!lp.tableau_row(jb, tab_, tnz_)) continue;
@@ -3452,7 +3929,17 @@ void MirSeparator::separate_mcf(std::vector<Cut>& out) {
     }
     for (Index k : comms) supply[k] = 0.0, comm_listed[k] = 0;
   }
-  if (mcf_search_) separate_mcf_modules(set_start, set_nodes, budget, out);
+  mcf_ran_ = mcf_search_ && !mcf_yield_.stopped();
+  if (mcf_ran_) separate_mcf_modules(set_start, set_nodes, budget, out);
+}
+
+void MirSeparator::note_module_yield(long long selected, long long binding) {
+  if (!mcf_ran_ || mcf_yield_.judged()) return;  // no network, or judged already
+  mcf_ran_ = false;
+  McfCounts c;
+  c.stops = mcf_yield_.add(selected, binding);
+  c.judged = mcf_yield_.judged();
+  if (c.judged > 0) count_mcf(c);
 }
 
 void MirSeparator::separate_mcf_modules(const std::vector<Index>& set_start, const std::vector<Index>& set_nodes,
@@ -3562,7 +4049,7 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   DualSimplex& lp = ctx.lp;
   ctx_ = &ctx;
   n_ = p.num_cols();
-  work_count_ = 0;
+  work_count_ = retry_work_ = 0;
   if (mcf_ && (ctx.round <= 0 || (net_built_ && net_.empty()))) return;  // no network: skip the setup below
   if (cagg_) {
     if (ctx.round <= 0) return;
@@ -3760,10 +4247,15 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   depth_acc_ = dy_on_ || depth_stats_level() > 0 ? &call_depth_ : nullptr;
   depth_time_ = depth_stats_level() > 0;
   tight_work_ = 0;
+  retry_.clear();
+  retry_log_ = ctx.mir_retry ? &retry_ : nullptr;
   if (par_ && ctx.round > 0 && !repeat_on_) {
     // Root cut loops only: node separation (round 0) stays sequential.
     separate_chunked(budget, max_starts, out);
+    const long long path_work = work_count_;
     depth_end_call(ctx.round, call_t0, work_count_ >= budget);
+    if (long_k_ > 0) separate_long(out);
+    if (ctx.mir_retry) separate_retry(path_work, out);
     clear_agg();
     mode1_update(work_count_, t_call);
     return;
@@ -3784,6 +4276,7 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     if (is_finite(lo_[n_ + i0])) aggregate_path(i0, 1.0, out);   // the logical is -a x in [-row_ub, -row_lb]
     if (is_finite(up_[n_ + i0])) aggregate_path(i0, -1.0, out);
   }
+  const long long path_work = work_count_;
   depth_end_call(ctx.round, call_t0, work_count_ >= budget);
   if (mr > m0) {
     // MILP_MIR_CUTROWS: the second sweep, see cut_rows_. Start rows in the same order, then (bit 2) the tight cut
@@ -3860,6 +4353,8 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
                    pair_found_, work_count_ - w0, pair_cap, w0);
     }
   }
+  if (long_k_ > 0 && ctx.round > 0) separate_long(out);
+  if (ctx.mir_retry) separate_retry(path_work, out);  // after all the others: their cuts and work as without it
 
   if (repeats_ > 0) g_repeats.fetch_add(repeats_, std::memory_order_relaxed);
   clear_agg();
@@ -3908,6 +4403,7 @@ void MirSeparator::prepare_helpers(int count) {
     h.skip_ = skip_, h.skip_check_ = skip_check_;
     h.knap_exit_ = knap_exit_, h.knap_exit_check_ = knap_exit_check_;
     h.depth_time_ = depth_time_, h.depth_acc_ = nullptr;
+    h.retry_log_ = nullptr;
     h.agg_.assign(agg_.size(), 0.0);
     h.mark_.assign(mark_.size(), 0);
     h.cancel_ = cancel_;
@@ -3961,6 +4457,8 @@ void MirSeparator::separate_ordered(size_t s0, size_t end, long long budget, std
       w.tight_log_ = &st.tight;
       if (depth_acc_) st.depth = DepthCounts{};
       w.depth_acc_ = depth_acc_ ? &st.depth : nullptr;
+      st.retry.clear();
+      w.retry_log_ = retry_log_ ? &st.retry : nullptr;
       w.set_path_cap(s0 + c);
       const long long w0 = w.work_count_;
       const Index i0 = starts_[s0 + c].second;
@@ -3973,6 +4471,7 @@ void MirSeparator::separate_ordered(size_t s0, size_t end, long long budget, std
     }
     w.tight_log_ = nullptr;
     w.depth_acc_ = nullptr;
+    w.retry_log_ = nullptr;
   };
   if (threads > 1) {
     pool_->run(threads, run);
@@ -3987,6 +4486,7 @@ void MirSeparator::separate_ordered(size_t s0, size_t end, long long budget, std
     work_count_ += st.work;
     m1_ += st.m1;
     if (depth_acc_) depth_acc_->add(st.depth);
+    if (retry_log_) retry_log_->take(st.retry);
     for (Index j : st.tight) {
       if (tight_due_[j]) pay_tight(j);
     }
@@ -4015,6 +4515,8 @@ void MirSeparator::separate_chunked(long long budget, Index max_starts, std::vec
   Mode1Count m1 = m1_;  // this separator's m1_ is scratch of task 0 below
   DepthCounts* const acc = depth_acc_;
   if (acc) chunk_depth_.resize(chunk);
+  RetryLog* const kept = retry_log_;
+  if (kept) chunk_retry_.resize(chunk);
   size_t s = 0;
   Index tried = 0;
   while (s < starts_.size() && tried < max_starts && work_count_ < budget && !interrupted_or_expired()) {
@@ -4032,6 +4534,8 @@ void MirSeparator::separate_chunked(long long budget, Index max_starts, std::vec
         w.m1_ = {};
         if (acc) chunk_depth_[c] = DepthCounts{};
         w.depth_acc_ = acc ? &chunk_depth_[c] : nullptr;
+        if (kept) chunk_retry_[c].clear();
+        w.retry_log_ = kept ? &chunk_retry_[c] : nullptr;
         w.set_path_cap(s + c);
         if (is_finite(lo_[n_ + i0])) w.aggregate_path(i0, 1.0, cuts);
         if (is_finite(up_[n_ + i0])) w.aggregate_path(i0, -1.0, cuts);
@@ -4044,8 +4548,8 @@ void MirSeparator::separate_chunked(long long budget, Index max_starts, std::vec
     } else {
       run(0);
     }
-    depth_acc_ = acc;  // worker 0 is this separator
-    for (int t = 0; t + 1 < threads; ++t) helpers_[t]->depth_acc_ = nullptr;
+    depth_acc_ = acc, retry_log_ = kept;  // worker 0 is this separator
+    for (int t = 0; t + 1 < threads; ++t) helpers_[t]->depth_acc_ = nullptr, helpers_[t]->retry_log_ = nullptr;
     work_count_ = w0;
     for (size_t c = 0; c < len; ++c) {
       for (Cut& cut : chunk_cuts_[c]) out.push_back(std::move(cut));
@@ -4053,6 +4557,7 @@ void MirSeparator::separate_chunked(long long budget, Index max_starts, std::vec
       work_count_ += chunk_work_[c];
       m1 += chunk_m1_[c];
       if (acc) acc->add(chunk_depth_[c]);
+      if (kept) kept->take(chunk_retry_[c]);
     }
     s += len;
     tried += static_cast<Index>(len);
@@ -4095,6 +4600,47 @@ MirBetaCounts mir_beta_counts() {
   c.tmade = g_beta_tmade.load(std::memory_order_relaxed);
   c.tuncovered = g_beta_tuncovered.load(std::memory_order_relaxed);
   return c;
+}
+
+bool mir_retry_enabled() {
+  static const bool env = [] {
+    const char* v = std::getenv("MILP_MIR_RETRY");
+    return v && *v && std::atoi(v) != 0;
+  }();
+  const int o = g_retry_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+void set_mir_retry(int mode) { g_retry_override.store(mode, std::memory_order_relaxed); }
+void set_mir_retry_stop(long long looks) { g_retry_stop.store(looks, std::memory_order_relaxed); }
+void set_mir_retry_percent(int percent) {
+  g_retry_percent.store(percent < 0 ? kRetryPercent : percent, std::memory_order_relaxed);
+}
+MirRetryCounts& MirRetryCounts::operator+=(const MirRetryCounts& o) {
+  calls += o.calls, blocked += o.blocked, second += o.second, replayed += o.replayed;
+  joins += o.joins, joins_long += o.joins_long, cuts += o.cuts, cuts_long += o.cuts_long;
+  open += o.open, weak += o.weak, late += o.late, budget_stops += o.budget_stops;
+  work += o.work, path_work += o.path_work;
+  pooled += o.pooled, repeats += o.repeats, repeats_cagg += o.repeats_cagg, selected += o.selected;
+  displaced += o.displaced, binding += o.binding, kept += o.kept, kept_binding += o.kept_binding;
+  return *this;
+}
+MirRetryCounts MirRetryCounts::operator-(const MirRetryCounts& o) const {
+  MirRetryCounts d = *this;
+  d.calls -= o.calls, d.blocked -= o.blocked, d.second -= o.second, d.replayed -= o.replayed;
+  d.joins -= o.joins, d.joins_long -= o.joins_long, d.cuts -= o.cuts, d.cuts_long -= o.cuts_long;
+  d.open -= o.open, d.weak -= o.weak, d.late -= o.late, d.budget_stops -= o.budget_stops;
+  d.work -= o.work, d.path_work -= o.path_work;
+  d.pooled -= o.pooled, d.repeats -= o.repeats, d.repeats_cagg -= o.repeats_cagg, d.selected -= o.selected;
+  d.displaced -= o.displaced, d.binding -= o.binding, d.kept -= o.kept, d.kept_binding -= o.kept_binding;
+  return d;
+}
+MirRetryCounts mir_retry_counts() {
+  std::lock_guard<std::mutex> lk(g_retry_mu);
+  return g_retry_counts;
+}
+void add_mir_retry_counts(const MirRetryCounts& c) {
+  std::lock_guard<std::mutex> lk(g_retry_mu);
+  g_retry_counts += c;
 }
 
 std::unique_ptr<Separator> make_mir_separator(bool flowcover) { return std::make_unique<MirSeparator>(false, flowcover); }

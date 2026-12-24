@@ -5,7 +5,10 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "milp/core/interrupt.hpp"
+#include "milp/core/work.hpp"
 #include "milp/heuristics/submip.hpp"
+#include "milp/solver/start_replan.hpp"
 
 namespace milp {
 
@@ -17,10 +20,66 @@ std::string format(const char* fmt, double a, double b = 0.0, double c = 0.0) {
   return buf;
 }
 
+// MILP_START_REPLAN: one sub-MIP on the neighbourhood of the plan's violated rows (start_replan.hpp), after the
+// completion `done` failed. `lim`: the completion's limits, begun at the timer's t0; the attempt has what is left of
+// them. Only a point that p holds comes out of it (out->x), no bound and no fixing.
+bool replan_start(const MipProblem& p, const std::vector<double>& start, SubMipLimits lim, const SubMipStats& done,
+                  const Timer& timer, double t0, long long work_stop, StartOutcome* out) {
+  constexpr double kTol = 1e-6;
+  const long long work0 = work::now();
+  const double begun = timer.elapsed();
+  const work::StopScope stop(work_stop);
+  ReplanHood h;
+  SubMipStats sub;
+  // Why no sub-MIP may start (null: it may). A completion that a limit ended may have a solution, and left no budget.
+  auto spent = [&]() -> const char* {
+    if (interrupted()) return "interrupted";
+    if (!done.exhausted || done.nodes >= lim.node_limit || work::stop_reached() ||
+        (lim.iteration_limit >= 0 && done.lp_iterations >= lim.iteration_limit) ||
+        !(timer.elapsed() - t0 < lim.time_limit)) {
+      return "the completion used up the start's limits";
+    }
+    return nullptr;
+  };
+  const char* why = spent();
+  if (!why) {
+    ReplanCaps caps;
+    caps.work = work::stop_left();
+    h = replan_hood(p, start, caps);
+    why = h.refused ? h.refused : spent();
+  }
+  if (!why) {
+    lim.node_limit -= done.nodes;
+    if (lim.iteration_limit >= 0) lim.iteration_limit -= done.lp_iterations;
+    lim.time_limit -= timer.elapsed() - t0;
+    lim.solution_limit = 1;  // a plan soon: the search improves it
+    lim.stats = &sub;
+    std::vector<double> sol;
+    if (!solve_sub_mip(p, h.lb, h.ub, kInf, lim, sol)) {
+      why = sub.exhausted ? "no feasible plan in the neighborhood" : "its sub-MIP ended at a limit";
+    } else if (!(p.max_violation(sol) <= kTol && p.max_violation_exact(sol, 0.0) <= kTol &&
+                 std::isfinite(p.objective(sol)))) {
+      why = "its point does not hold the model";
+    } else {
+      out->x = std::move(sol);
+    }
+  }
+  char buf[512];
+  std::snprintf(buf, sizeof buf,
+                "Start replan: %s; %d violated rows, %d values outside their bounds; %d levels, %d of %d integers free; "
+                "neighborhood work %lld; sub-MIPs %d, nodes %lld, LP iterations %lld; work %lld, %.3fs",
+                why ? why : "repaired", static_cast<int>(h.violated_rows), static_cast<int>(h.moved), h.levels,
+                static_cast<int>(h.free_ints), static_cast<int>(h.ints), h.work, static_cast<int>(sub.solves),
+                static_cast<long long>(sub.nodes), static_cast<long long>(sub.lp_iterations), work::now() - work0,
+                timer.elapsed() - begun);
+  out->replan = buf;
+  return !why;
+}
+
 }  // namespace
 
 StartOutcome prepare_start(const MipProblem& p, const std::vector<double>& start, const SolverParams& params,
-                           const Timer& timer, bool exact_rows) {
+                           const Timer& timer, bool exact_rows, bool replan, long long work_stop) {
   StartOutcome out;
   const Index n = p.num_cols();
   if (static_cast<Index>(start.size()) != n) {
@@ -67,7 +126,8 @@ StartOutcome prepare_start(const MipProblem& p, const std::vector<double>& start
   }
   SubMipLimits lim;
   lim.node_limit = 1000;
-  const double remaining = params.time_limit - timer.elapsed();
+  const double t0 = timer.elapsed();
+  const double remaining = params.time_limit - t0;
   lim.time_limit = std::max(0.0, std::min(5.0, 0.1 * remaining));
   lim.mem_limit_mb = static_cast<int>(std::clamp<long long>(params.mem_limit_mb, 1, 256));
   // Deterministic mode: an iteration budget makes the outcome independent of timing. The time limit is the run's
@@ -84,10 +144,18 @@ StartOutcome prepare_start(const MipProblem& p, const std::vector<double>& start
       lim.deterministic = true;
     }
   }
+  SubMipStats done;
+  lim.stats = &done;
   std::vector<double> sol;
   if (lim.time_limit > 0.0 && solve_sub_mip(p, lb, ub, kInf, lim, sol) && p.max_violation(sol) <= kTol) {
     out.x = std::move(sol);
     out.message = prefix + format("; completed with %.0f of %.0f integers fixed, objective %.10g", ints_given, ints,
+                                  p.display_sense * p.objective(out.x));
+    return out;
+  }
+  if (replan && given == n && replan_start(p, start, lim, done, timer, t0, work_stop, &out)) {
+    out.replanned = true;
+    out.message = prefix + format("; repaired by replanning its violated rows, objective %.10g (MILP_START_REPLAN)",
                                   p.display_sense * p.objective(out.x));
     return out;
   }

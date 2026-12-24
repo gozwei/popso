@@ -6,6 +6,7 @@ __pycache__/
 .DS_Store
 benchmarks/miplib/*
 !benchmarks/miplib/solu_corrections.txt
+!benchmarks/miplib/download.py
 benchmarks/qplib/
 benchmarks/cblib/
 benchmarks/starts/

@@ -2,10 +2,11 @@
 """Markdown tables and the cactus plot of a benchmark run against the HiGHS / SCIP reference times.
 
   python3 tools/bench_report.py RESULT.json [MORE_SEEDS.json ...] [--limit 120] [--svg docs/x.svg]
-                                [--title "..."] [--subtitle "..."]
+                                [--title "..."] [--subtitle "..."] [--versions v0.19.0,1.15.1,10.0]
 
 RESULT.json is a result file of benchmarks/run.py (it carries the reference times of its --reference file).
-The table and the plot use the first file; further files (other seeds) only enter the summary line."""
+The table and the plot use the first file; further files (other seeds) only enter the summary line.
+--versions: the versions of popso, HiGHS and SCIP, for the plot's legend."""
 import json, math, sys
 
 def arg(name, default=None):
@@ -62,7 +63,10 @@ if svg:
     fx = lambda t: X0 + (X1 - X0) * (math.log10(max(t, tmin)) - math.log10(tmin)) / (math.log10(lim) - math.log10(tmin))
     fy = lambda c: Y0 + (Y1 - Y0) * c / n
     title = arg("--title", "Benchmark")
-    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 400" width="720" height="400" role="img" '
+    versions = arg("--versions")
+    label = {k: f"{k} {v}" for k, v in zip(cols, versions.split(","), strict=True)} if versions else {k: k for k in cols}
+    W = 762 if versions else 720  # room for the longer labels
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} 400" width="{W}" height="400" role="img" '
            f'aria-label="{title}: instances solved versus time">',
            "<style>svg{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}.bg{fill:#fcfcfb}"
            ".t1{fill:#0b0b0b}.t2{fill:#52514e}.grid{stroke:#e4e3df}.axis{stroke:#a3a29c}.s-ours{stroke:#2a78d6}"
@@ -70,7 +74,7 @@ if svg:
            "@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.t1{fill:#f0efec}.t2{fill:#c3c2b7}.grid{stroke:#333331}"
            ".axis{stroke:#6b6a64}.s-ours{stroke:#3987e5}.f-ours{fill:#3987e5}.s-highs{stroke:#d95926}.f-highs{fill:#d95926}"
            ".s-scip{stroke:#199e70}.f-scip{fill:#199e70}}</style>",
-           '<rect class="bg" width="720" height="400" rx="8"/>',
+           f'<rect class="bg" width="{W}" height="400" rx="8"/>',
            f'<text class="t1" x="56" y="24" font-size="15" font-weight="600">{title}</text>',
            f'<text class="t2" x="56" y="42" font-size="12">{arg("--subtitle", "")}</text>']
     step = 10 if n <= 300 else 50
@@ -98,6 +102,6 @@ if svg:
         if b[0] - a[0] < 15: b[0] = a[0] + 15
     for y, k, cls, c in ends:
         out.append(f'<circle class="f-{cls}" cx="614.0" cy="{y:.1f}" r="4"/>')
-        out.append(f'<text class="t1" x="623.0" y="{y + 4:.1f}" font-size="12">{k} <tspan class="t2">{c}/{n}</tspan></text>')
+        out.append(f'<text class="t1" x="623.0" y="{y + 4:.1f}" font-size="12">{label[k]} <tspan class="t2">{c}/{n}</tspan></text>')
     out.append("</svg>")
     open(svg, "w").write("\n".join(out) + "\n")

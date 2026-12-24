@@ -2,7 +2,8 @@
 // MILP_DICUT (T-0974; on by default): the dicut inequalities (cuts/dicut.hpp) that bind at the end of a cutting loop on
 // the model as it is given, as rows of the problem that presolve reads. Presolve merges the nodes of a network (a node
 // with one open way out is substituted away), and the sets that the inequalities need are then no longer there: the loop
-// runs before it, on the LP relaxation of the model, with these inequalities only.
+// runs before it, on the LP relaxation of the model, with these inequalities only. MILP_DICUT=2 (T-1040, off): repeated
+// equations and the lower bounds of columns that end outside are read too (DicutLoopOptions::detect).
 
 #include <functional>
 #include <vector>
@@ -16,6 +17,9 @@ struct DicutLoopOptions {
   DicutDetectOptions detect;
   DicutOptions separate;
   int max_rounds = 60;
+  // Where copies or lower bounds were read (DicutNetwork::copies, bounds), so that every other model keeps its rounds.
+  // tavua's root bound with 60: 29.67, with 120: 32.40, up to the work limit (154): 32.79; the optimum is 33.38.
+  int max_rounds_read = 120;
   int max_rows_per_round = 1000;
   bool crash = true;            // the first LP from a basis of the problem without the switches' rows
   // Work units (core/work.hpp) of the loop, LPs included, so that it ends at the same point in every run; 0: no limit.
@@ -32,6 +36,7 @@ struct DicutLoopResult {
   std::vector<DicutRow> rows;  // those that bind in the last LP; none where they gain too little
   std::vector<DicutRow> all;   // every inequality found (keep_all), once per round
   Index components = 0, nodes = 0, arcs = 0, switched = 0, sinks = 0;
+  Index copies = 0, bounds = 0;  // DicutNetwork::copies, bounds
   long long detect_work = 0, separate_work = 0, first_lp_work = 0, lp_work = 0, lp_iterations = 0;
   DicutStats stats;
   int rounds = 0;

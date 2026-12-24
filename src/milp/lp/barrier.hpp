@@ -65,6 +65,10 @@ struct IpmOptions {
   // > 0: give up after the symbolic analysis (status NumericalError) when the chosen Newton system's factor
   // would have more nonzeros: a memory budget (a MIP root's concurrent barrier, see branch_and_bound.cpp).
   long long max_factor_nnz = 0;
+  // A method that breaks down or reaches the iteration limit still returns its best iterate as Optimal (approximate)
+  // when the largest of its relative measures (primal and dual infeasibility, gap) is at most this. For a caller
+  // whose crossover and simplex end the LP exactly, a wider value costs simplex iterations, not accuracy.
+  double near_optimal = 1e-6;
 };
 
 struct IpmResult {
@@ -83,8 +87,8 @@ struct IpmResult {
   long long factor_nnz = 0;
   Index dense_columns = 0;
   bool augmented = false;  // the augmented system was factored (else the normal equations)
-  // Optimal only to about 1e-6 (the method broke down before the requested accuracy; the
-  // crossover and simplex cleanup still give an exact basis).
+  // Optimal only to about 1e-6, or IpmOptions::near_optimal (the method broke down before the requested
+  // accuracy; the crossover and simplex cleanup still give an exact basis).
   bool approximate = false;
 };
 
