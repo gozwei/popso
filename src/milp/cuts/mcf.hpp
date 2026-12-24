@@ -57,13 +57,48 @@ extern int g_mcf_drop_long;
 bool mcf_modules_enabled();
 void set_mcf_modules(int mode);
 
+// MILP_MCF_YIELD_STOP (T-1017; off by default, 1: on): the module search stops for the rest of its cut loop when its
+// first rounds show no yield (McfYield). The network separator's other cut-sets go on. The yield is the share of the
+// selected cuts that bind after their round's re-solve, not the selection alone: in the first root loop of h80x6320d
+// the pool takes nearly every module cut (up to 200 of a round's 500 rows) and hardly one ever binds.
+// set_mcf_yield_stop: a test's override, 0 or 1, -1 the environment (read once per process).
+bool mcf_yield_stop_enabled();
+void set_mcf_yield_stop(int mode);
+
+// The yield of the module search in one cut loop. It is judged once, after kRounds completed rounds in which the search
+// ran: stopped if fewer than kMinBinding of the cuts selected in them were binding, or none was selected. (Measured
+// over all the separator's cuts, nearly all of them module cuts, seeds 1 to 3: at most 0.08 in the root loops of
+// h80x6320d that got so far, at least 0.27 in n5-3's.)
+class McfYield {
+ public:
+  static constexpr int kRounds = 3;
+  static constexpr double kMinBinding = 0.15;
+  // A completed round: its module cuts selected, and those of them that bind. True if this round stops the search.
+  bool add(long long selected, long long binding) {
+    if (rounds_ >= kRounds) return false;
+    selected_ += selected, binding_ += binding;
+    if (++rounds_ < kRounds) return false;
+    stopped_ = selected_ == 0 || static_cast<double>(binding_) < kMinBinding * static_cast<double>(selected_);
+    return stopped_;
+  }
+  bool judged() const { return rounds_ >= kRounds; }
+  bool stopped() const { return stopped_; }
+
+ private:
+  int rounds_ = 0;
+  long long selected_ = 0, binding_ = 0;
+  bool stopped_ = false;
+};
+
 // What the network separator met and did (statistics of the whole process, sub-MIPs included): the networks found, by
 // rule (one per cut loop that looks for one), and of MILP_MCF_MODULES the node sets tried, the cuts found by divisor
 // (a module's size, a capacity in place), those of them with a flow term, those in the LP at the end of their cut loop,
-// and the work. solve() prints what one solve added (verbosity 2, when a network was found).
+// the work, and the cut loops in which MILP_MCF_YIELD_STOP judged the search and stopped it. solve() prints what one
+// solve added (verbosity 2, when a network was found).
 struct McfCounts {
   long long nets1 = 0, nets2 = 0;
   long long sets = 0, cuts_module = 0, cuts_place = 0, cuts_flow = 0, lp_cuts = 0, work = 0;
+  long long judged = 0, stops = 0;
 };
 McfCounts mcf_counts();
 void count_mcf(const McfCounts& add);

@@ -465,7 +465,8 @@ TEST(deterministic_memory_counted_heap) {
 // deterministic mode whether the copy was still there depended on the order of two threads within a round (T-0190:
 // glass4 at 2 threads, 873265 or 797217 nodes). A pool of 64 cuts turns over fast enough for gap_medium_1 to reach
 // the case within a few thousand nodes: without the fix these runs start 15 (1 thread) and 10 (2 threads) warm
-// starts cold.
+// starts cold. The count of cuts held again is the same in both runs too: it is taken per round, not per freed copy,
+// which depended on the threads' order while the search was the same (T-1063, failed once on Windows).
 TEST(deterministic_pool_held_cut) {
   Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/benchmarks/instances/gap_medium_1.mps");
   MipProblem p;

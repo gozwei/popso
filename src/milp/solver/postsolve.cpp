@@ -195,6 +195,19 @@ double accept_exact_miss(const MipProblem& p, const std::vector<double>& x) {
   return p.max_violation_exact(x, ae == 1 ? 4.0 : 0.0);
 }
 
+// MILP_INC_ORIG (T-1087): whether x, whose double sums miss p by more than 1e-6, misses p by that in their rounding error
+// alone. Row terms of 1e13 to 5e13 put the double sums 1e-4 off (near_parallel 10650101 #939). The rows summed without
+// rounding error, at x as it is and with its integers rounded, and quadratic rows as checked_violation judges them. False
+// where the double sums hold: a refusal by another measure of checked_violation stands.
+bool misses_by_rounding_alone(const MipProblem& p, const std::vector<double>& x) {
+  if (p.max_violation(x) <= 1e-6) return false;
+  if (!(std::max(p.max_violation_exact(x, 0.0), p.max_row_miss(x, int_slack_k(), 1e-6)) <= 1e-6)) return false;
+  if (p.nonlinear() && quad_int_slack_enabled()) {
+    if (const QuadFold f(p); !f.empty()) return f.violation(x, 0.0, 1e-6) <= 1e-6;
+  }
+  return true;
+}
+
 // Whether kept (may be null) has a point, better than x (empty: none).
 bool better_kept(const MipProblem& p, const KeptPoint* kept, const std::vector<double>& x) {
   return kept && !kept->x.empty() && (x.empty() || kept->objective < p.objective(x));
@@ -456,29 +469,43 @@ std::function<double(const std::vector<double>&)> refused_check(const MipProblem
 
 bool inc_orig() {
   const char* v = std::getenv("MILP_INC_ORIG");
-  return v && std::atoi(v) != 0;  // off by default
+  return !v || !*v || std::atoi(v) != 0;  // on by default since T-1092
 }
 
-std::function<bool(const std::vector<double>&, double)> incumbent_check(
-    const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
-    std::function<bool(const std::vector<double>&, double)> outer, KeptPoint* held) {
+bool inc_orig_take() {
+  const char* v = std::getenv("MILP_INC_ORIG_TAKE");
+  return !v || !*v || std::atoi(v) != 0;  // on by default since T-1092
+}
+
+bool inc_orig_fold_lazy() {
+  const char* v = std::getenv("MILP_INC_ORIG_FOLD_LAZY");
+  return !v || !*v || std::atoi(v) != 0;  // on by default since T-1092
+}
+
+SearchOptions::IncumbentCheck incumbent_check(const MipProblem& p, const Presolver& pre, const SolverParams& params,
+                                              const Timer& timer, SearchOptions::IncumbentCheck outer, KeptPoint* held) {
   if (outer) {
-    return [&pre, outer = std::move(outer)](const std::vector<double>& x, double objective) {
-      return outer(pre.postsolve(x), objective);
+    return [&pre, outer = std::move(outer)](const std::vector<double>& x, double objective, std::vector<double>* better) {
+      if (better) better->clear();
+      return outer(pre.postsolve(x), objective, nullptr);
     };
   }
   struct Answer {
     double objective = kInf;  // the LPs' point's in p, kInf: no point of p
     long long work = 0;       // the LPs'
+    std::vector<double> y;    // MILP_INC_ORIG_TAKE: that point in the reduced problem's columns; empty: there is none
   };
   struct Cache {
     std::mutex mu;
     std::map<std::vector<double>, Answer> answers;
   };
   auto cache = std::make_shared<Cache>();
-  return [&p, &pre, &params, &timer, held, cache](const std::vector<double>& x_reduced, double objective) {
+  return [&p, &pre, &params, &timer, held, cache, take = inc_orig_take()](
+             const std::vector<double>& x_reduced, double objective, std::vector<double>* better) {
+    if (better) better->clear();
     const auto holds = [&](const std::vector<double>& x) {
-      return checked_violation(p, x, kHoldsPostsolved) <= 1e-6 || accept_exact_miss(p, x) <= 1e-6;
+      return checked_violation(p, x, kHoldsPostsolved) <= 1e-6 || accept_exact_miss(p, x) <= 1e-6 ||
+             misses_by_rounding_alone(p, x);
     };
     const auto keep = [&](const std::vector<double>& x) {  // x holds p: its objective
       const double obj = p.objective(x);
@@ -502,10 +529,13 @@ std::function<bool(const std::vector<double>&, double)> incumbent_check(
       if (holds(x)) exact_steps = keep(x);
       if (no_worse(exact_steps)) return true;
     }
-    const auto verdict = [&](double obj) {  // obj: of the LPs' point
-      if (no_worse(obj)) return true;
+    const auto verdict = [&](const Answer& a) {
+      if (no_worse(a.objective)) {
+        if (better && a.objective < objective - old_margin) *better = a.y;
+        return true;
+      }
       std::lock_guard<std::mutex> lk(held->mu);
-      held->refused_objective = std::min({held->refused_objective, obj, exact_steps});
+      held->refused_objective = std::min({held->refused_objective, a.objective, exact_steps});
       return false;
     };
     const MipProblem& q = pre.reduced();
@@ -520,7 +550,7 @@ std::function<bool(const std::vector<double>&, double)> incumbent_check(
       std::lock_guard<std::mutex> lk(cache->mu);
       if (const auto it = cache->answers.find(key); it != cache->answers.end()) {
         work::add(it->second.work);  // whichever thread asked first: the count does not depend on it
-        return verdict(it->second.objective);
+        return verdict(it->second);
       }
     }
     // Past the time limit or interrupted the LPs may end without a verdict. A last try while there is no point to answer
@@ -536,6 +566,11 @@ std::function<bool(const std::vector<double>&, double)> incumbent_check(
     if (polish_point(q, timer, params.time_limit, y, 1e-9)) {
       const std::vector<double> x = pre.postsolve(y);
       if (holds(x)) ans.objective = keep(x);
+      if (take && ans.objective < kInf) {
+        // Not a point whose postsolved one costs more than it does itself: the search would claim its own objective.
+        const double own = q.objective(y);
+        if (ans.objective <= own + 1e-6 * std::max(1.0, std::abs(own))) ans.y = std::move(y);
+      }
     }
     for (const double tol : {1e-9, 1e-6}) {  // as refused_check
       if (ans.objective < kInf) break;
@@ -545,9 +580,9 @@ std::function<bool(const std::vector<double>&, double)> incumbent_check(
     if (ans.objective == kInf && late()) return false;  // no verdict to keep
     ans.work = work::now() - before;
     std::lock_guard<std::mutex> lk(cache->mu);
-    if ((cache->answers.size() + 1) * (key.size() + 1) > (1u << 22)) cache->answers.clear();  // ~32 MB of keys
-    cache->answers.emplace(std::move(key), ans);
-    return verdict(ans.objective);
+    const size_t size = key.size() + (take ? static_cast<size_t>(q.num_cols()) : 0) + 1;
+    if ((cache->answers.size() + 1) * size > (1u << 22)) cache->answers.clear();  // ~32 MB of keys and points
+    return verdict(cache->answers.emplace(std::move(key), std::move(ans)).first->second);
   };
 }
 

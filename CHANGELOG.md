@@ -2,13 +2,147 @@
 
 ## Unreleased
 
-- **Known issue of v0.19.0, first seen in v0.17.2: a search that had a solution can end at the time limit without one.**
-  Of the 240 models of the MIPLIB 2017 benchmark set v0.19.0 does it on milo-v12-6-r2-40-1 (3 of 6 runs, 120 s, 4
-  threads). The simplified model that presolve makes held, within its tolerance, a point that the model itself does not.
-  That point replaced the true solution, the final check refused it, and no time was left to solve again.
-  `MILP_INC_ORIG=1` (new, off by default) checks each new solution against the model itself during the search: the false
-  point is refused when it is found, and the best solution that passed is the answer. What it costs in time on other
-  models is not measured.
+## v0.20.0 — 2026-12-24
+
+Eight internal switches have a new default. Two change the search on common kinds of model: popso keeps what strong
+branching proves, and it has stronger cuts for models with very long covering constraints. Two recognise a rare kind of
+model and solve it, or start it, with a method of its own: planning a fleet of equal vehicles, and a few equations over
+many integer variables. Four are corrections: one cures a wrong optimum, and three belong to a check that keeps a false
+solution from replacing a true one. Each is described below with the value that gives the old behaviour.
+
+**Speed: a gain on models of two rare forms, no change on the others.** On the 240 models of the MIPLIB 2017 benchmark
+set (seeds 1 to 3, 120 s, 4 threads, a gap of 1e-6, Linux x86-64 on an AMD EPYC 4465P) the time against v0.19.0 is
+0.962 [0.914, 0.998] (90% interval; shifted geometric means 31.1 s against 32.3 s). 336 of 720 runs are solved against
+331 (112 on each seed against 110, 111 and 110), none is answered wrong and none crashed. Three newly solved models
+carry all of that gain: neos-1456979 and neos-2746589-doon (`MILP_FLEET_AGG=1`) and ns1952667 (`MILP_LATTICE_EQ=1`).
+v0.19.0 solves none of them in 120 s; now each is solved on all three seeds, in 1 to 10 s. They are also the models that
+these two methods were developed on. On the other 237 the time is 1.003 [0.994, 1.011], with 327 runs solved against 331.
+
+In deterministic runs of the 240 models (three seeds, 2 threads, work limit 2e11, the default gap of 1e-4) 346 of 720
+runs are solved against 331 (115, 116 and 115 on the three seeds against 110, 112 and 109), and none is answered wrong.
+Solved on every seed only by the new version: blp-ic98, neos-1456979, neos-2746589-doon and ns1952667. No model is lost
+on every seed. Lost on one seed: supportcase26 and supportcase33 (seed 1; each is solved on another seed), gen-ip054
+(seed 2, the only seed on which v0.19.0 solves it) and neos-3216931-puriri (seed 3, below). On the 112 models solved by
+both, the work is the same within the noise, 1.017 [0.992, 1.044].
+
+On 4,820 quadratic models (from CBLIB, QPLIB and Maros-Meszaros, and models built for the test), run with a limit on the
+nodes, no answer is wrong, none is lost and five more are solved.
+
+**Slower models, and runs that are lost.** In the timed runs 21 of the 240 models are faster by a factor of more than
+1.10 and 19 are slower by more than that. neos-3381206-awhea is the one that is slower by more than that on every seed
+(1.51 times: 6.7 s to 10.1 s, the shifted geometric mean of its three seeds). The slowest others that take a second or
+more are 30n20b8 (1.64: 2.1 s to 3.5 s, most of it on one seed), mcsched (1.38: 56 s to 77 s), neos-960392 (1.35: 1.8 s
+to 2.4 s) and neos5 (1.26: 35 s to 44 s). Ten runs are gained: the nine of the three models above, and blp-ic98 on
+seed 1. Five are lost: brazil3 and mas74 on seed 2, net12 on seed 3, netdiversion and supportcase33 on seed 1. v0.19.0
+needed 87 to 118 s for them. brazil3 is not solved on any seed now, and v0.19.0 solves it on that one only; each of the
+other four is still solved on another seed. One run ends without a solution where v0.19.0 has one (neos-631710, seed 1,
+known issues). The other way round it is six, neos-2746589-doon and ns1952667 on every seed.
+
+**Three models can end without a solution where v0.19.0 has one**, each on one of the three deterministic seeds, at the
+limit on the work. In the same runs it is the other way round in eight: neos-2746589-doon and ns1952667 on every seed,
+milo-v12-6-r2-40-1 on two.
+- bab6 (seed 2; v0.19.0 has a solution of -274756.4843 there, and neither version has one on the other two seeds) and
+  neos-3216931-puriri (seed 3; v0.19.0 solves it there): `MILP_MIR_LONG=0` gives v0.19.0's result back. The additional
+  cuts lead the search another way.
+- rd-rplusc-21 (seed 3; v0.19.0 has a solution of 165923.1371): `MILP_COEF_TIGHT_ROUND=0` gives a solution back. That
+  switch cures a wrong answer (below), so it stays on.
+
+In the timed runs none of the three loses a solution. bab6 has none on any seed in either version. neos-3216931-puriri
+is solved on all three seeds by both, in 79, 73 and 118 s against 110, 81 and 118 s. rd-rplusc-21 is not solved by
+either, and its solution is better than v0.19.0's on every seed.
+
+**A fault of every release since v0.12.1 is cured:** a wrong optimum on constraints with one very large coefficient
+(`MILP_COEF_TIGHT_ROUND=1`, below).
+
+**Known issues:**
+- Presolve can answer a model wrongly that has numbers of 2^34 (1.7e10) and more beside numbers near 1: INFEASIBLE
+  although it has a solution, or OPTIMAL with a solution that is not the best one. Two of its steps, probing and the one
+  that uses "at most one of these" constraints, lose the small numbers in the rounding of the large ones. It is seen only
+  on small models built for the test, on fewer than 1 in 100 of them. `--no-presolve` gives the right answer on the cases
+  seen. This release has no cure for it.
+- neos-631710 can end at the time limit without a solution although the search has one, of 203. popso solves this model
+  with its interchangeable variables added up (`MILP_FOLD_INT`), and at the time limit it still has to split the
+  solution back into the 167,052 variables of the model. It allows itself 5% of the time limit for that (at least 2 s, at
+  most 10 s), so 6 s at a limit of 120 s, and here the split takes from 3 s to more than 6 s. With 4 threads and 120 s it
+  ended without a solution in 5 of 9 runs, v0.19.0 in 2 of 9; these are too few runs to tell the two versions apart.
+- flay04m, a CBLIB model with second-order cones, ends NUMERIC at a gap of 1e-6 (120 s, 1 thread, Linux x86-64): on three
+  seeds of three, on two of three in v0.19.0. The solution is valid, and the bound is 1.4 to 2.8 millionths away from
+  it. v0.9.0 solved it. sssd-strong-15-4, which v0.19.0 ends the same way on two of three seeds, is OPTIMAL on all three
+  now, though no change was made for it.
+- The other known issues stay as v0.19.0 and v0.18.0 list them. Of the 38,000 models built to break the solver 291 are
+  answered wrongly (293 in v0.19.0); no right answer became a wrong one, and 11 that had no answer have one.
+
+**All changes:**
+- **What strong branching proves is no longer proved a second time.** Before popso splits a subproblem in two it tries
+  the split on several variables, for a few simplex iterations each. Such a try can prove that one of the two sides
+  holds nothing better than the best solution known. popso used that proof only to choose the variable, and proved the
+  same again when it came to that side. Now it keeps the proof and drops the side at once. `MILP_SB_PROOF=2` is the
+  new default (new since v0.19.0; `0` gives the old behaviour). Measured with a development version after v0.19.0 on
+  the 102 models of the MIPLIB 2017 benchmark set that popso can solve in about this time (seeds 1 to 3, 120 s, 4
+  threads), the time is 0.983 [0.968, 0.999] (90% interval) of that without the change, and 293 of 306 runs are solved
+  instead of 291. On all 240 models in deterministic runs, counted in work instead of time, there is no saving (1.011
+  [0.994, 1.029]), with 334 of 720 runs solved instead of 331. This release's timed runs of the 240 models show no
+  gain from it either (Speed, above). The search takes another course on most models, so a single model can become
+  faster or slower.
+- **Stronger cuts for models with very long covering constraints, such as line planning.** There every connection has
+  to be served by some of hundreds or thousands of possible lines, and neighbouring connections have most of these
+  lines in common. popso left constraints with more than 500 entries out when it added constraints up to make rounding
+  cuts. Now it also combines pairs of them: it rates the pairs at the few variables that are not at a bound in the
+  relaxation, and takes the best 50. A model without such a constraint is solved as before. `MILP_MIR_LONG=50` is the
+  new default (new since v0.19.0; `0` gives the old behaviour). Measured with development versions after v0.19.0 at
+  120 s and 4 threads, three seeds each: on nine line-planning models 5 of 27 runs are solved instead of 3, in 0.976
+  [0.947, 1.000] (90% interval) of the time; on the 33 other models of the MIPLIB 2017 benchmark set whose first
+  relaxation it changes there is no gain in time (1.007 [0.986, 1.031]), with 30 of 99 runs solved instead of 32. In
+  this release's timed runs 4 of the 27 line-planning runs are solved and 3 with v0.19.0; the new one is blp-ic98.
+- **Faster: planning a fleet of equal vehicles.** Many routing and shift models give every vehicle its own copy of the
+  same trips. Equal vehicles can then change places in any plan, and a search proves everything again for each such
+  change. popso recognises such a fleet, adds its equal vehicles up into one flow, solves that much smaller model, and
+  splits the result into a route for each vehicle again. It is optimal where the routes meet every constraint of your
+  model and cost what the smaller model proves; otherwise the ordinary search goes on, with a bound that the smaller
+  model proved. `MILP_FLEET_AGG=1` is the new default (new since v0.19.0; `0` gives the old behaviour). Two models of
+  the MIPLIB 2017 benchmark set have this form. Without the change neither is solved in 120 s with 4 threads; now one is
+  solved in about 1 s and the other in 6 to 14 s, on all three seeds. 28 others, tried as a control, are searched as
+  before; looking for a fleet took at most 0.6% of the time on the two of them where it takes longest. A model with
+  numbers of a billion or more is not treated this way.
+- **Cured: a search that had a solution could end at the time limit without one (v0.17.2 to v0.19.0).** Of the 240
+  models of the MIPLIB 2017 benchmark set v0.19.0 does it on milo-v12-6-r2-40-1 (3 of 6 runs, 120 s, 4 threads). The
+  simplified model that presolve makes held, within its tolerance, a point that the model itself does not. That point
+  replaced the true solution, the final check refused it, and no time was left to solve again. Now popso checks each
+  new solution against the model itself during the search: the false point is refused when it is found, and the best
+  solution that passed is the answer. With the check that model ends with a valid solution in 9 of 9 runs. (On
+  neos-631710 it can still happen, for another reason: known issues.)
+  `MILP_INC_ORIG=1` is the new default (new since v0.19.0; `0` gives the old behaviour). The check costs little: on
+  102 models of that set the time is 1.008 [0.994, 1.023] (90% interval) of that without it, and on all 240, in
+  deterministic runs counted in work, 1.016 [1.001, 1.036]. A model with a million nonzeros or more can need more
+  memory during the search than with v0.19.0, because popso then keeps the model as it was given at hand for the
+  check. Where popso solves identical variables as one sum, it checks new solutions on the summed model and only the
+  answer on the model itself, since splitting every solution again took up to 3.2 times the work of a solve without
+  the check. This is `MILP_INC_ORIG_FOLD_LAZY=1`, also the default (`0` checks every solution on the model itself).
+  A solution that misses the model by a rounding error is repaired for the check, and the repaired one can be much
+  better. The search now goes on from that one. On two models with many repairs, three seeds each, the same work covers
+  0.96 of the nodes that it covers without the check; when the better solution was not used it covered 0.54. This is
+  `MILP_INC_ORIG_TAKE=1`, also the default (`0` uses the repair only for the check).
+- **Cured: a wrong optimum on constraints with one very large coefficient (up to v0.19.0).** Where a coefficient of
+  1e11 or more on a yes/no variable stands beside small ones, presolve shrinks it to the size the constraint needs.
+  The result could be rounded to slightly less than that. The variable alone then no longer met the constraint, and
+  popso gave a worse solution as `OPTIMAL`, without a warning: minimizing `5 y + 9 x` with
+  `137438953472 y + 4.04 x >= 4.05323929` and both variables 0 or 1, it answered 14 instead of 5. Now the result is
+  never below the size needed. `MILP_COEF_TIGHT_ROUND=1` is the new default (new since v0.19.0; `0` gives the old
+  behaviour). Of 24,000 small test models with one coefficient of 1e11 to 1e13, 2,280 were answered wrong without the
+  change and none with it. It changes the simplified model of 28 of the 240 models of the MIPLIB 2017 benchmark set,
+  in the last digits. In deterministic runs of these 28 the same 8 are solved with and without it, and no loss shows:
+  the work is 0.941 [0.808, 1.030] (90% interval) of that without the change. That is no gain either: it comes from one
+  model, on which other random seeds go both ways.
+- **A first solution for models made of a few equations over many integer variables.** Such a model asks how often to
+  take each of many items so that several totals come out exactly. Rounding a relaxed solution almost never meets all
+  totals at once, and popso could run to its time limit without any solution. Now it recognises the form, and where
+  the first relaxation gave no solution it looks for one with a method made for exact equations (lattice basis
+  reduction). `MILP_LATTICE_EQ=1` is the new default (new since v0.19.0; `0` gives the old behaviour). One model of the
+  MIPLIB 2017 benchmark set has this form. v0.19.0 finds no solution for it in 120 s; now it is solved within a few
+  seconds in 6 of 6 runs. The method proves nothing, and in small tests it found nothing where every variable was
+  yes/no and there were five equations or more. It is tried once and then gives up: on four larger models made for the
+  test, with up to 90 equations and 100,000 variables, it found nothing and took 0.1 to 2.4 s. Models of any other form
+  are solved as before.
 - **`MILP_START_REPLAN=1` (new, off by default) repairs a complete integer start that a small change of the data made
   infeasible.** Such a plan (a site lost some capacity, a machine is not available, a demand grew) was dropped when its
   decisions, all kept, no longer fitted. With the switch popso frees the decisions behind the violated constraints,

@@ -788,6 +788,8 @@ TEST(balance_split_planted_generator) {
 
 // The solves with the switch at 0 to 3 agree with every assignment's least cost; a start, no presolve, the point offered.
 TEST(balance_split_solves_match_the_oracle) {
+  // A few of these are fleets too (fleet_agg.hpp), and the solve of the added-up model would be a scan of its own.
+  const milp_test::ScopedEnv fleet("MILP_FLEET_AGG", "0");
   const char* it_env = std::getenv("MILP_FUZZ_ITERS");
   const char* seed_env = std::getenv("MILP_FUZZ_SEED");
   const int iters = it_env ? std::atoi(it_env) : 200;  // sanitizer builds too: the counts below need them, and it is cheap

@@ -112,10 +112,10 @@ std::function<double(const std::vector<double>&)> refused_check(const MipProblem
                                                                 std::function<double(const std::vector<double>&)> outer,
                                                                 KeptPoint* kept = nullptr);
 
-// MILP_INC_ORIG (T-1021; 0, the default: off; =1 on; read per call, so tests can set it): the search of a presolved
-// problem takes a new incumbent only if the problem before presolve holds it. A row of the reduced problem met within
-// 1e-6 can stand for a row of p missed by far more (sparsify's r + lambda e, |lambda| up to 1000, and its division by
-// 2^k >= 1 + |lambda|), and a point that uses the tolerance of hundreds of rows at once buys objective with it.
+// MILP_INC_ORIG (T-1021; on by default since T-1092, 0: off; read per call, so tests can set it): the search of a
+// presolved problem takes a new incumbent only if the problem before presolve holds it. A row of the reduced problem met
+// within 1e-6 can stand for a row of p missed by far more (sparsify's r + lambda e, |lambda| up to 1000, and its division
+// by 2^k >= 1 + |lambda|), and a point that uses the tolerance of hundreds of rows at once buys objective with it.
 // milo-v12-6-r2-40-1 (120 s, 4 threads): an LNS point at 326376.95 with 859 rows 9e-7 off each (the repair with the rows
 // relaxed, MILP_INT_SLACK) replaced the true 326481.14 and pruned the tree; postsolved it missed R1852 by 1.15e-4 (128
 // times 9e-7), no LP over the continuous columns repaired it, postsolve_result refused it, and the re-solve without
@@ -132,18 +132,42 @@ std::function<double(const std::vector<double>&)> refused_check(const MipProblem
 //   one beats by more than it claims (solve_presolved, held_beats_optimal).
 bool inc_orig();
 
+// MILP_INC_ORIG_TAKE (T-1097; on by default since T-1092, 0: off; needs MILP_INC_ORIG; read when a check is made, so
+// tests can set it): where incumbent_check's repair LP over the reduced problem (the point's integers fixed) finds a
+// point of p better than the one asked for, the search takes that point as its incumbent. With 0 the LP answers yes or
+// no and its point is only kept for the end (KeptPoint), and the search goes on asking for points that it could have
+// beaten: supportcase12 (deterministic, 2 threads, Work limit 2e11) had 129 repairs, one of them -7234.9 for a point at
+// -1522.0, at 83.8e9 Work; T-1094's trial of the rule 4.4e9. Six runs of it and irish-electricity there: nodes at the
+// limit 0.535 of those with MILP_INC_ORIG=0, with the rule 0.959. Under an integer fold whose points are split for the
+// check nothing is offered (the better point is in the unfolded columns); with MILP_INC_ORIG_FOLD_LAZY=1 the fold's
+// search has a check of its own against the folded problem, and takes that check's points as any other search does.
+bool inc_orig_take();
+
+// MILP_INC_ORIG_FOLD_LAZY (T-1096; on by default since T-1092, 0: off; read per call; needs MILP_INC_ORIG): the search
+// of an integer fold (MILP_FOLD_INT, solve_int_folded) checks its incumbents against the folded problem only. With 0
+// each one is first split back into the unfolded columns, an LP over the whole unfolded problem: 0.8e9 work a point on
+// neos-4722843-widden and 6.0e9 on neos-631710, where every point passed and the solves took 1.4 to 1.8 and 3.2 times the
+// work of MILP_INC_ORIG=0 (T-1094). With it the answer alone is split for the check, once, and postsolve_result makes it,
+// as with MILP_INC_ORIG=0: a point that the fold holds and whose split misses the problem before presolve is found out at
+// the end, not when it is offered. The splits for on_incumbent and refused_check stay.
+bool inc_orig_fold_lazy();
+
 // MILP_INC_ORIG=1: SearchOptions::incumbent_check for the search of pre.reduced(), p the problem pre presolved. outer
 // empty: true if the point postsolved holds p by postsolve_result's own test (at whatever objective it has there: the
-// answer it would be), or if a repair of postsolve_result's does at no more than the point's objective (1e-6 relative):
+// answer it would be), or by the rows' sums without rounding error where that test's plain double sums miss (T-1087:
+// terms of 1e13 put them 1e-4 off; postsolve_result, which goes by the plain sums, then answers the point kept in
+// *held), or if a repair of postsolve_result's does at no more than the point's objective (1e-6 relative):
 // the exact coefficients of the substituted columns, the continuous columns re-solved in pre.reduced(), and, where that
 // gives no point of p, re-solved in p. The LPs depend on the integers only and are kept per assignment, with their work,
 // which counts at every call (the same count whichever thread asks first); a point that holds p as it is costs a
 // postsolve and a pass over p's matrix. LPs that the time limit or an interrupt may have cut short give no verdict: false,
 // and not kept. The caller lifts the search's own stops. outer set (a restart): as refused_check. The best point of p
 // seen (outer empty) is left in *held. p, pre, params, timer and held must outlive the search.
-std::function<bool(const std::vector<double>&, double)> incumbent_check(
-    const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
-    std::function<bool(const std::vector<double>&, double)> outer, KeptPoint* held);
+// MILP_INC_ORIG_TAKE=1: *better is the point of the LP over pre.reduced() where its postsolved point holds p at an
+// objective below the one asked for by more than 1e-6 relative; a kept answer gives it too. Not with outer set, whose
+// better points are in the columns before the outer presolve.
+SearchOptions::IncumbentCheck incumbent_check(const MipProblem& p, const Presolver& pre, const SolverParams& params,
+                                              const Timer& timer, SearchOptions::IncumbentCheck outer, KeptPoint* held);
 
 // MILP_INC_ORIG=1, after postsolve_result took mr: a search stopped short of OPTIMAL and INFEASIBLE with no solution, or
 // one worse than a point of p it was refused (KeptPoint::refused_objective), answers *held (in p's columns; mr->bound

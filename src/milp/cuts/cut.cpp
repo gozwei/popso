@@ -8,8 +8,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <numeric>
+#include <tuple>
+#include <unordered_map>
 
 #include "milp/core/interrupt.hpp"
 #include "milp/search/propagation.hpp"
@@ -492,6 +495,87 @@ bool CutPool::add(Cut c, const double* x) {
   return true;
 }
 
+void CutPool::remove(const std::vector<char>& marked) {
+  size_t w = 0;
+  for (size_t k = 0; k < cuts_.size(); ++k) {
+    if (marked[k]) continue;
+    if (w != k) cuts_[w] = std::move(cuts_[k]);
+    ++w;
+  }
+  cuts_.resize(w);
+}
+
+void CutPool::drop_origin(const char* origin) {
+  std::erase_if(cuts_, [&](const Cut& c) { return std::strcmp(c.origin, origin) == 0; });
+}
+
+int CutPool::drop_repeats(const char* origin, const char* other, int* of_other, long long* work) {
+  if (of_other) *of_other = 0;
+  auto of = [](const Cut& c, const char* o) { return std::strcmp(c.origin, o) == 0; };
+  std::vector<size_t> mine;
+  for (size_t k = 0; k < cuts_.size(); ++k) {
+    if (of(cuts_[k], origin)) mine.push_back(k);
+  }
+  if (mine.empty()) return 0;
+  // Per support (the entries are sorted by column): its cuts of `origin`.
+  long long w = 0;
+  auto support = [&](const Cut& c) {
+    std::uint64_t h = 1469598103934665603ULL;
+    for (Index j : c.idx) h = (h ^ static_cast<std::uint64_t>(j)) * 1099511628211ULL;
+    w += static_cast<long long>(c.idx.size());
+    return h;
+  };
+  std::unordered_map<std::uint64_t, std::vector<size_t>> by_support;
+  for (size_t k : mine) by_support[support(cuts_[k])].push_back(k);
+  // Whether cut a says all that cut b says: both scaled by b's largest coefficient.
+  auto covers = [&](const Cut& a, const Cut& b) {
+    if (a.idx != b.idx) return false;
+    w += static_cast<long long>(b.idx.size());
+    size_t t = 0;
+    for (size_t k = 1; k < b.val.size(); ++k) {
+      if (std::abs(b.val[k]) > std::abs(b.val[t])) t = k;
+    }
+    const double f = b.val[t] / a.val[t], big = std::abs(b.val[t]);
+    if (!(f > 0.0) || !std::isfinite(f)) return false;
+    for (size_t k = 0; k < b.val.size(); ++k) {
+      if (std::abs(f * a.val[k] - b.val[k]) > 1e-9 * big) return false;
+    }
+    return f * a.rhs <= b.rhs + 1e-9 * std::max(big, std::abs(b.rhs));
+  };
+  std::vector<char> out(cuts_.size(), 0), by_third(cuts_.size(), 0);
+  for (size_t k = 0; k < cuts_.size(); ++k) {
+    if (of(cuts_[k], origin)) continue;
+    const auto it = by_support.find(support(cuts_[k]));
+    if (it == by_support.end()) continue;
+    for (size_t b : it->second) {
+      if (!covers(cuts_[k], cuts_[b])) continue;
+      out[b] = 1;
+      if (!other || !of(cuts_[k], other)) by_third[b] = 1;
+    }
+  }
+  for (auto& [h, list] : by_support) {
+    for (size_t a = 0; a < list.size(); ++a) {
+      for (size_t b = a + 1; b < list.size() && !out[list[a]]; ++b) {
+        if (!out[list[b]] && covers(cuts_[list[a]], cuts_[list[b]])) out[list[b]] = by_third[list[b]] = 1;
+      }
+    }
+  }
+  int dropped = 0;
+  size_t keep = 0;
+  for (size_t k = 0; k < cuts_.size(); ++k) {
+    if (out[k]) {
+      ++dropped;
+      if (of_other && !by_third[k]) ++*of_other;
+      continue;
+    }
+    if (keep != k) cuts_[keep] = std::move(cuts_[k]);
+    ++keep;
+  }
+  cuts_.resize(keep);
+  if (work) *work += w;
+  return dropped;
+}
+
 namespace {
 
 double norm2(const Cut& c) {
@@ -561,10 +645,47 @@ DenseDiag* dense_diag() {
 }
 
 bool tableau_cut(const Cut& c) {
-  return std::strcmp(c.origin, "gomory") == 0 || std::strcmp(c.origin, "tmir") == 0 || std::strcmp(c.origin, "zerohalf") == 0;
+  return std::strcmp(c.origin, "gomory") == 0 || std::strcmp(c.origin, "tmir") == 0 || std::strcmp(c.origin, "zerohalf") == 0 ||
+         zh_overlap_cut(c);
 }
 
 }  // namespace
+
+void CutPool::remove_if(const std::function<bool(const Cut&)>& out) {
+  cuts_.erase(std::remove_if(cuts_.begin(), cuts_.end(), out), cuts_.end());
+}
+
+size_t CutPool::remove_repeats(const std::function<bool(const Cut&)>& extra, long long* visits) {
+  // Cleaned cuts: sorted by column, without zeros. The candidates by length, side and first column.
+  using Key = std::tuple<size_t, double, Index>;
+  auto key = [](const Cut& c) { return Key(c.idx.size(), c.rhs, c.idx.empty() ? -1 : c.idx.front()); };
+  std::multimap<Key, size_t> rows;
+  for (size_t k = 0; k < cuts_.size(); ++k) {
+    if (!extra(cuts_[k])) rows.emplace(key(cuts_[k]), k);
+  }
+  *visits += static_cast<long long>(cuts_.size());
+  std::vector<char> gone(cuts_.size(), 0);
+  size_t removed = 0;
+  for (size_t k = 0; k < cuts_.size(); ++k) {
+    const Cut& c = cuts_[k];
+    if (!extra(c)) continue;
+    const auto same = rows.equal_range(key(c));
+    for (auto it = same.first; it != same.second && !gone[k]; ++it) {
+      *visits += static_cast<long long>(c.idx.size());
+      gone[k] = cuts_[it->second].idx == c.idx && cuts_[it->second].val == c.val;
+    }
+    if (gone[k]) ++removed;
+    else rows.emplace(key(c), k);
+  }
+  size_t w = 0;
+  for (size_t k = 0; k < cuts_.size(); ++k) {
+    if (gone[k]) continue;
+    if (w != k) cuts_[w] = std::move(cuts_[k]);
+    ++w;
+  }
+  cuts_.resize(w);
+  return removed;
+}
 
 std::vector<Cut> CutPool::select() {
   double good = -kInf;

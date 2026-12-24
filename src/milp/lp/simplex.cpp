@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <thread>
@@ -16,6 +17,7 @@
 #include "milp/core/interrupt.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/lp/exact_dot.hpp"
+#include "milp/lp/lazy_ratio.hpp"
 #include "milp/lp/lp_trace.hpp"
 
 namespace milp {
@@ -280,6 +282,40 @@ std::atomic<int> g_degen_override{-1};
 // MILP_LP_STEP_FTRAN_SCALE (CheckCounts::step_*) and its test override (-1: the environment).
 std::atomic<long long> g_step_cols{0}, g_step_found{0}, g_step_changed{0};
 std::atomic<int> g_step_override{-1};
+// MILP_LP_LAZY_HARRIS (CheckCounts::lazy_*) and its test overrides (-1: the environment).
+std::atomic<long long> g_lazy_tests{0}, g_lazy_row{0}, g_lazy_cands{0}, g_lazy_sized{0}, g_lazy_sized_cands{0};
+std::atomic<long long> g_lazy_used{0}, g_lazy_used_cands{0}, g_lazy_put_off{0};
+std::atomic<long long> g_lazy_flips{0}, g_lazy_tail{0}, g_lazy_settled{0};
+std::atomic<int> g_lazy_override{-1}, g_lazy_debug_override{-1};
+// One dual loop's counts, added to them at its end (nothing is shared between threads per iteration).
+struct LazyCounts {
+  bool on;     // MILP_DEBUG_LP_LAZY
+  bool sized;  // the LP passes the size rule
+  long long tests = 0, row = 0, cands = 0, used = 0, used_cands = 0, put_off = 0, flips = 0, tail = 0, divided = 0;
+  LazyCounts(bool count, bool size_rule) : on(count), sized(size_rule) {}
+  LazyCounts(const LazyCounts&) = delete;
+  LazyCounts& operator=(const LazyCounts&) = delete;
+  void test(Index row_entries, size_t candidates, bool taken, size_t left) {
+    const auto n = static_cast<long long>(candidates);
+    ++tests, row += row_entries, cands += n;
+    if (taken) ++used, used_cands += n, put_off += static_cast<long long>(left);
+  }
+  void settled(size_t scanned, size_t divisions) {
+    ++flips, tail += static_cast<long long>(scanned), divided += static_cast<long long>(divisions);
+  }
+  ~LazyCounts() {
+    if (!on || tests == 0) return;
+    const auto add = [](std::atomic<long long>& to, long long v) { to.fetch_add(v, std::memory_order_relaxed); };
+    add(g_lazy_tests, tests), add(g_lazy_row, row), add(g_lazy_cands, cands);
+    if (sized) add(g_lazy_sized, tests), add(g_lazy_sized_cands, cands);
+    add(g_lazy_used, used), add(g_lazy_used_cands, used_cands), add(g_lazy_put_off, put_off);
+    add(g_lazy_flips, flips), add(g_lazy_tail, tail), add(g_lazy_settled, divided);
+  }
+};
+// MILP_LP_PIVOT_MASK (CheckCounts::mask) and its test overrides (-1: the environment). Counted with the debug switch only.
+std::atomic<int> g_mask_override{-1}, g_mask_debug_override{-1};
+std::mutex g_mask_mutex;
+pivotmask::Counts g_mask_counts;  // under the mutex
 // MILP_LP_REFUSED_BOUND (CheckCounts::open_*) and its test override (-1: the environment).
 std::atomic<long long> g_open_refused{0}, g_open_unrepaired{0}, g_open_bounds{0}, g_open_unseen{0};
 std::atomic<int> g_open_override{-1};
@@ -547,6 +583,7 @@ void DualSimplex::load(const SparseMatrix& A, const std::vector<double>& cost, c
   // Geometric row scaling by powers of two (exact; makes badly scaled rows tractable). The rows are kept scaled
   // only: an unscaled entry is the scaled one times 1 / rscale_ (row_unscale), exactly.
   At_ = A.transpose();
+  masks_.clear();
   rscale_.assign(m_, 1.0);
   static const bool no_scale = std::getenv("MILP_NO_LP_SCALING") != nullptr;
   if (!no_scale) {
@@ -747,6 +784,7 @@ const double* DualSimplex::x() const {
 void DualSimplex::reset_basis() {
   const Index N = n_ + m_;
   rr_col_.clear();
+  masks_.basis_changed();
   status_.assign(N, VarStatus::AtLower);
   basic_.resize(m_);
   for (Index i = 0; i < m_; ++i) {
@@ -796,6 +834,7 @@ void DualSimplex::set_basis(const Basis& b) {
     old_w.clear();
   }
   rr_col_.clear();
+  masks_.basis_changed();
   status_ = b.status;
   Index p = 0;
   for (Index j = 0; j < N; ++j) {
@@ -840,6 +879,7 @@ void DualSimplex::restore_state(const State& s) {
     return;
   }
   rr_col_.clear();
+  masks_.basis_changed();
   status_ = s.status;
   basic_ = s.basic;
   dse_ = s.dse;
@@ -1095,7 +1135,7 @@ bool DualSimplex::refactor(bool renumber, bool keep_singular) {
              m_);
     return false;
   }
-  if (!replaced.empty()) values_ok_ = false, moves_.clear();
+  if (!replaced.empty()) values_ok_ = false, moves_.clear(), masks_.basis_changed();
   for (auto [p, row] : replaced) {
     const Index jold = basic_[p];
     status_[jold] = VarStatus::AtLower;
@@ -1185,7 +1225,10 @@ void DualSimplex::update_infeasible(Index p, double) { update_infeasible_at(p, x
 // relaxed ratio is >= the ratio (dtol >= 0 and rounding is monotone), so a ratio at or above theta0 cannot lower it
 // and its second division is skipped. A function of its own: inside dual_loop the loop's pointers lived on the
 // stack.
-size_t DualSimplex::ratio_candidates(double s, double dtol, double& theta0) {
+//
+// left (MILP_LP_LAZY_HARRIS, else nullptr): divisions may be put off (lazy_ratio.hpp); their number is added to *left,
+// and theta0 is the same. The records past the first group are then to be settled before anything reads their ratios.
+size_t DualSimplex::ratio_candidates(double s, double dtol, double& theta0, size_t* left) {
   const Index* anz = arow_nz_.data();
   const double* ar = arow_.data();
   const int8_t* mvv = move_.data();
@@ -1217,6 +1260,8 @@ size_t DualSimplex::ratio_candidates(double s, double dtol, double& theta0) {
       cd[t].ratio = ratio;
       if (ratio < th || all) th = std::min(th, std::max(dj_eff + dtol, 0.0) / aa);
     }
+  } else if (left && lazyratio::applies(dtol, nc)) {
+    th = lazyratio::first_pass(cd, nc, dtol, th, left);
   } else {
     for (size_t t = 0; t < nc; ++t) {
       const double aa = cd[t].abs_alpha;
@@ -1227,6 +1272,45 @@ size_t DualSimplex::ratio_candidates(double s, double dtol, double& theta0) {
   }
   theta0 = th;
   return nc;
+}
+
+// MILP_DEBUG_LP_LAZY=2: the ratio test with its divisions put off against the ordinary one, record by record, at the
+// three places where the two can part. Everything after them is a function of the records compared, so a run that ends
+// had the same groups, flips and entering columns in the same order.
+//   Start: the ordinary candidates and their bound, kept; called before ratio_candidates, which then runs again.
+//   Group: cands_ is partitioned, [0, g_end) is the first group. The ordinary records are partitioned the same way: the
+//          same columns in the same places, the group's records equal bit for bit, no record of it still marked.
+//   Tail:  the first group flipped and the rest is settled: every record equal bit for bit.
+void DualSimplex::check_lazy_ratio(LazyCheck stage, double s, double dtol, double theta0, size_t nc, size_t g_end) {
+  static thread_local std::vector<Candidate> ref;
+  static thread_local double ref_theta = 0.0;
+  static thread_local size_t ref_nc = 0;
+  if (stage == LazyCheck::Start) {
+    ref_theta = kInf;
+    ref_nc = ratio_candidates(s, dtol, ref_theta, nullptr);
+    ref.assign(cands_.begin(), cands_.begin() + static_cast<std::ptrdiff_t>(ref_nc));
+    return;
+  }
+  const auto differ = [&](const char* what, size_t t) {
+    std::fprintf(stderr, "MILP_DEBUG_LP_LAZY: %s differs at record %zu of %zu (first group %zu), iteration %lld, %d rows,"
+                 " %d columns\n", what, t, nc, g_end, total_iterations_, m_, n_);
+    std::fflush(stderr);
+    std::abort();
+  };
+  const auto same = [](double a, double b) { return std::bit_cast<uint64_t>(a) == std::bit_cast<uint64_t>(b); };
+  size_t exact = nc;  // records [0, exact) are compared with their ratios
+  if (stage == LazyCheck::Group) {
+    if (nc != ref_nc) differ("the number of candidates", ref_nc);
+    if (!same(theta0, ref_theta)) differ("the bound of the first group", 0);
+    const auto mid = std::partition(ref.begin(), ref.end(), [&](const Candidate& c) { return c.ratio <= ref_theta; });
+    if (static_cast<size_t>(mid - ref.begin()) != g_end) differ("the size of the first group", g_end);
+    exact = g_end;
+  }
+  for (size_t t = 0; t < nc; ++t) {
+    if (cands_[t].j != ref[t].j) differ("a column", t);
+    if (!same(cands_[t].abs_alpha, ref[t].abs_alpha)) differ("a pivot row entry", t);
+    if (t < exact && !same(cands_[t].ratio, ref[t].ratio)) differ("a ratio", t);
+  }
 }
 
 // Dual steepest edge pricing over the primal infeasible positions: the first position with the largest score
@@ -1875,6 +1959,7 @@ void DualSimplex::pivot_row(const HVector& rho, bool nonbasic_only) {
   if (arow_mark_.size() != arow_.size() || ++arow_gen_ == 0) {
     arow_mark_.assign(arow_.size(), 0);
     arow_gen_ = 1;
+    masks_.new_stamps();
   }
   const uint32_t gen = arow_gen_;
   uint32_t* mark = arow_mark_.data();
@@ -1887,6 +1972,8 @@ void DualSimplex::pivot_row(const HVector& rho, bool nonbasic_only) {
     Index row_work = 0;
     for (Index k = 0; k < rho.count; ++k) row_work += At_.end(rho.nz[k]) - At_.begin(rho.nz[k]);
     if (2 * row_work > A_.nnz() + n_) {
+      if (mask_counts_ != nullptr) [[unlikely]]
+        ++mask_counts_->dense, mask_counts_->dense_entries += row_work;
       if (A_.nnz() >= int64_t{kLaneLen} * n_) {
         // Long columns (square41: 182 entries on average): col_dots, then the same list as the loop below.
         col_dots(rho.dense.data());
@@ -1931,6 +2018,10 @@ void DualSimplex::pivot_row(const HVector& rho, bool nonbasic_only) {
         trace_pivot_row(A_.nnz() >= int64_t{kLaneLen} * n_ ? 0 : 1);  // the condition of the col_dots dispatch
       return;
     }
+    if (mask_use_ || mask_counts_ != nullptr) [[unlikely]] {
+      if (mask_counts_ != nullptr) count_pivot_row(rho);
+      if (mask_use_ && masked_pivot_row(rho)) return;
+    }
   }
   // nonbasic_only: basic columns are computed (the scatter does not know them apart cheaply enough to skip the
   // arithmetic) but not listed: a third to almost half of a row's entries in the tree's node LPs, which the
@@ -1972,6 +2063,168 @@ void DualSimplex::pivot_row(const HVector& rho, bool nonbasic_only) {
   rho_sq_ = sq;
   if (lptrace::on(2)) [[unlikely]]
     trace_pivot_row(2);
+}
+
+// MILP_LP_PIVOT_MASK: the scatter above for a row read for the nonbasic columns only, without the basic ones where a word
+// of 64 columns holds them (pivot_mask.hpp). Afterwards arow_ and arow_mark_ are undefined for basic columns: the ratio
+// tests and the updates read the listed columns and the entering one, all nonbasic. False: nothing done.
+bool DualSimplex::masked_pivot_row(const HVector& rho) {
+  const VarStatus* stat = status_.data();
+  if (!masks_.ready(m_, n_, At_.start.data(), At_.index.data(), [stat](Index j) { return stat[j] == VarStatus::Basic; })) {
+    if (mask_counts_ != nullptr) mask_counts_->over += masks_.over();
+    return false;
+  }
+  if (mask_counts_ != nullptr) [[unlikely]] {
+    masked_scatter<true>(rho);
+    ++mask_counts_->used;
+    if (pivot_mask_debug() >= 2) check_pivot_row(rho);
+  } else {
+    masked_scatter<false>(rho);
+  }
+  if (lptrace::on(2)) [[unlikely]]
+    trace_pivot_row(2);
+  return true;
+}
+
+template <bool Count>
+void DualSimplex::masked_scatter(const HVector& rho) {
+  const uint32_t gen = arow_gen_;
+  uint32_t* mark = arow_mark_.data();
+  Index* nz = arow_nz_.data();
+  double* ar = arow_.data();
+  const VarStatus* stat = status_.data();
+  const Index* idx = At_.index.data();
+  const double* val = At_.value.data();
+  Index cnt = 0, all = 0;
+  double sq = 0.0;
+  for (Index k = 0; k < rho.count; ++k) {
+    const Index i = rho.nz[k];
+    const double r = rho.dense[i];
+    if (r == 0.0) continue;
+    sq += r * r;
+    masks_.scatter<Count>(i, r, gen, idx, val, ar, mark, nz, cnt, all, Count ? &mask_counts_->done : nullptr);
+    ar[n_ + i] = r;
+    mark[n_ + i] = gen;
+    nz[cnt] = n_ + i;
+    cnt += stat[n_ + i] != VarStatus::Basic;
+    ++all;
+  }
+  arow_count_ = cnt;
+  arow_all_ = all;
+  rho_sq_ = sq;
+}
+
+// MILP_DEBUG_LP_PIVOT_MASK: the entries that the ordinary scatter of this row adds up, whichever scatter makes it.
+void DualSimplex::count_pivot_row(const HVector& rho) {
+  pivotmask::Counts::Rows row{1, 0, 0};
+  for (Index k = 0; k < rho.count; ++k) {
+    const Index i = rho.nz[k];
+    if (rho.dense[i] == 0.0) continue;
+    pivotmask::for_each_strip(At_.index.data(), At_.begin(i), At_.end(i), [&](Index b, Index e) {
+      long long basics = 0;
+      for (Index p = b; p < e; ++p) basics += status_[At_.index[p]] == VarStatus::Basic;
+      row.entries += e - b, row.basics += basics;
+      if (!pivot_mask_) return;
+      pivotmask::Counts::Length& of = mask_counts_->length[pivotmask::Counts::length_class(e - b)];
+      ++of.strips, of.entries += e - b, of.basics += basics, of.cleared += basics == e - b;
+    });
+  }
+  for (pivotmask::Counts::Rows* to : {&mask_counts_->scattered, &mask_counts_->sized}) {
+    if (to == &mask_counts_->sized && !pivot_mask_) break;
+    to->rows += row.rows, to->entries += row.entries, to->basics += row.basics;
+  }
+}
+
+// MILP_DEBUG_LP_PIVOT_MASK=2: the row by the ordinary scatter, against the one just made with masks. The entries of basic
+// columns become NaN, so a reader of one would show.
+void DualSimplex::check_pivot_row(const HVector& rho) {
+  thread_local std::vector<double> row;
+  thread_local std::vector<uint32_t> mark;
+  thread_local std::vector<Index> touched;
+  thread_local uint32_t gen = 0;
+  const size_t N = arow_.size();
+  if (mark.size() < N) mark.resize(N, 0), row.resize(N);
+  if (++gen == 0) std::fill(mark.begin(), mark.end(), 0u), gen = 1;
+  touched.clear();
+  double sq = 0.0;
+  for (Index k = 0; k < rho.count; ++k) {
+    const Index i = rho.nz[k];
+    const double r = rho.dense[i];
+    if (r == 0.0) continue;
+    sq += r * r;
+    for (Index p = At_.begin(i), e = At_.end(i); p < e; ++p) {
+      const Index j = At_.index[p];
+      const bool seen = mark[j] == gen;
+      if (!seen) touched.push_back(j);
+      mark[j] = gen;
+      const uint64_t keep = uint64_t{0} - static_cast<uint64_t>(seen);
+      row[j] = std::bit_cast<double>(std::bit_cast<uint64_t>(row[j]) & keep) + r * At_.value[p];
+    }
+    row[n_ + i] = r;
+    mark[n_ + i] = gen;
+    touched.push_back(n_ + i);
+  }
+  const auto bits = [](double v) { return std::bit_cast<uint64_t>(v); };
+  const auto fail = [&](const char* what, Index at, Index want, Index got) {
+    std::fprintf(stderr,
+                 "MILP_DEBUG_LP_PIVOT_MASK: %s differs at %d: %d by the ordinary scatter, %d with masks (m %d, n %d, rho %d, "
+                 "%d of %zu touched listed, generation %u)\n",
+                 what, static_cast<int>(at), static_cast<int>(want), static_cast<int>(got), static_cast<int>(m_),
+                 static_cast<int>(n_), static_cast<int>(rho.count), static_cast<int>(arow_count_), touched.size(),
+                 static_cast<unsigned>(arow_gen_));
+    std::abort();
+  };
+  Index cnt = 0;
+  for (const Index j : touched) {
+    const bool basic = status_[j] == VarStatus::Basic;
+    if (j < n_ && masks_.basic(j) != basic) fail("the basic bit", j, basic, !basic);
+    if (basic) {
+      if (j < n_) arow_[j] = std::numeric_limits<double>::quiet_NaN();
+      continue;
+    }
+    if (cnt >= arow_count_) fail("the length of the list", cnt, j, -1);
+    if (arow_nz_[cnt] != j) fail("the list", cnt, j, arow_nz_[cnt]);
+    if (bits(arow_[j]) != bits(row[j])) fail("the value of a column", j, 0, 0);
+    if (arow_mark_[j] != arow_gen_) fail("the mark of a column", j, 1, 0);
+    ++cnt;
+  }
+  if (cnt != arow_count_) fail("the length of the list", cnt, cnt, arow_count_);
+  if (static_cast<Index>(touched.size()) != arow_all_)
+    fail("the number of columns touched", 0, static_cast<Index>(touched.size()), arow_all_);
+  if (bits(sq) != bits(rho_sq_)) fail("the norm of rho", 0, 0, 0);
+  if (mask_counts_->used % 64 == 1) {  // the columns not touched too, now and then
+    for (Index j = 0; j < n_; ++j) {
+      const bool basic = status_[j] == VarStatus::Basic;
+      if (masks_.basic(j) != basic) fail("the basic bit", j, basic, !basic);
+      if (!basic && mark[j] != gen && arow_mark_[j] == arow_gen_) fail("the mark of a column", j, 0, 1);
+    }
+  }
+}
+
+DualSimplex::MaskScope::MaskScope(DualSimplex& s) : lp(s), outer_use(s.mask_use_), outer_counts(s.mask_counts_) {
+  const int mode = pivot_mask_mode();
+  lp.mask_use_ = mode >= 2 || (mode == 1 && lp.pivot_mask_);
+  lp.masks_.basis_changed();  // whatever set the basis since the last loop
+  if (pivot_mask_debug() > 0) {
+    counts = std::make_unique<pivotmask::Counts>();
+    counts->builds = -lp.masks_.builds();
+    counts->built_entries = -lp.masks_.entries_read();
+    counts->basis_reads = -lp.masks_.basis_reads();
+  }
+  lp.mask_counts_ = counts.get();
+}
+
+DualSimplex::MaskScope::~MaskScope() {
+  lp.mask_use_ = outer_use;
+  lp.mask_counts_ = outer_counts;
+  lp.masks_.basis_changed();
+  if (!counts) return;
+  counts->builds += lp.masks_.builds();
+  counts->built_entries += lp.masks_.entries_read();
+  counts->basis_reads += lp.masks_.basis_reads();
+  counts->bytes = lp.masks_.bytes();
+  const std::lock_guard<std::mutex> lock(g_mask_mutex);
+  g_mask_counts.add(*counts);
 }
 
 bool DualSimplex::limits_hit(const LpOptions& opt, LpStatus* st) const {
@@ -2645,6 +2898,21 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.open_unrepaired = g_open_unrepaired.load(std::memory_order_relaxed);
   c.open_bounds = g_open_bounds.load(std::memory_order_relaxed);
   c.open_unseen = g_open_unseen.load(std::memory_order_relaxed);
+  c.lazy_tests = g_lazy_tests.load(std::memory_order_relaxed);
+  c.lazy_row = g_lazy_row.load(std::memory_order_relaxed);
+  c.lazy_cands = g_lazy_cands.load(std::memory_order_relaxed);
+  c.lazy_sized = g_lazy_sized.load(std::memory_order_relaxed);
+  c.lazy_sized_cands = g_lazy_sized_cands.load(std::memory_order_relaxed);
+  c.lazy_used = g_lazy_used.load(std::memory_order_relaxed);
+  c.lazy_used_cands = g_lazy_used_cands.load(std::memory_order_relaxed);
+  c.lazy_put_off = g_lazy_put_off.load(std::memory_order_relaxed);
+  c.lazy_flips = g_lazy_flips.load(std::memory_order_relaxed);
+  c.lazy_tail = g_lazy_tail.load(std::memory_order_relaxed);
+  c.lazy_settled = g_lazy_settled.load(std::memory_order_relaxed);
+  {
+    const std::lock_guard<std::mutex> lock(g_mask_mutex);
+    c.mask = g_mask_counts;
+  }
   c.step_cols = g_step_cols.load(std::memory_order_relaxed);
   c.step_found = g_step_found.load(std::memory_order_relaxed);
   c.step_changed = g_step_changed.load(std::memory_order_relaxed);
@@ -4912,6 +5180,12 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
       cycle_exit_enabled() && (opt.iteration_limit < 0 || opt.iteration_limit == retry_cap_) && work_limit_ < 0;
   const long long cycle_from = total_iterations_ + kCycleWatchFrom;
   CycleWatch watch;
+  // MILP_LP_LAZY_HARRIS: divisions of the ratio test put off until bound flips need them, in this LP.
+  const bool lazy = lazy_ratio_ && !kHarrisSigned && lazy_harris_enabled();
+  const int lazy_debug = lazy_harris_debug();
+  const bool lazy_check = lazy && lazy_debug >= 2;
+  LazyCounts lazy_counts{lazy_debug > 0, lazy_ratio_};
+  const MaskScope mask_scope(*this);  // MILP_LP_PIVOT_MASK
   // LuFactor::eta_from_btran: the unit btran of the leaving row keeps its U stage for this loop's update only.
   struct DropKept {
     LuFactor& lu;
@@ -5056,7 +5330,12 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
     // Candidates and the Harris bound of the first group (see ratio_candidates).
     if (!move_ok) build_move(), move_ok = true;
     double theta0 = kInf;
-    size_t nc = ratio_candidates(s, dtol, theta0);
+    size_t put_off = 0;  // records whose ratio is not known yet (MILP_LP_LAZY_HARRIS)
+    if (lazy_check) [[unlikely]]
+      check_lazy_ratio(LazyCheck::Start, s, dtol, kInf, 0, 0);
+    size_t nc = ratio_candidates(s, dtol, theta0, lazy ? &put_off : nullptr);
+    if (lazy_counts.on) [[unlikely]]
+      lazy_counts.test(arow_count_, nc, lazy && lazyratio::applies(dtol, nc), put_off);
     if (nc == 0 && (phase1 || tiny_left_ <= 0)) return infeasible(phase1, s);
 
     // Process breakpoints group by group (Harris groups). The first group is
@@ -5090,6 +5369,8 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
         g_end = static_cast<size_t>(std::partition(cands_.begin() + k, cands_.begin() + nc,
                                                    [&](const Candidate& c) { return c.ratio <= theta_max; }) -
                                     cands_.begin());
+        if (lazy_check && k == 0) [[unlikely]]
+          check_lazy_ratio(LazyCheck::Group, s, dtol, theta0, nc, g_end);
         if (g_end == k) {
           numerical_trouble = true;  // NaN ratios: no candidate qualifies
           break;
@@ -5112,6 +5393,13 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
         k = g_end;
         flip_end = g_end;
         if (!heap_mode && k < nc) {
+          if (put_off > 0) {
+            const size_t settled = lazyratio::settle(cands_.data() + k, nc - k, move_.data(), d_.data());
+            if (lazy_counts.on) [[unlikely]]
+              lazy_counts.settled(nc - k, settled);
+          }
+          if (lazy_check) [[unlikely]]
+            check_lazy_ratio(LazyCheck::Tail, s, dtol, theta0, nc, k);
           for (size_t t = k; t < nc; ++t) numerical_trouble |= std::isnan(cands_[t].ratio);
           if (numerical_trouble) break;
           cand_heap_.assign(cands_.begin() + k, cands_.begin() + nc);
@@ -5350,6 +5638,7 @@ LpStatus DualSimplex::dual_loop(const LpOptions& opt, bool phase1) {
     basic_[r] = q;
     status_[q] = VarStatus::Basic;
     status_[jl] = (to_lower || wlb_[jl] == wub_[jl]) ? VarStatus::AtLower : VarStatus::AtUpper;
+    masks_.swap(q, jl);
     move_[q] = 0;
     move_[jl] = move_of(jl);
     if (!infeas_dirty_) {
@@ -5432,6 +5721,7 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt, const CleanupRules* rule
   // MILP_PRIMAL_CYCLE_EXIT (primal_cycle_exit_enabled): only where no iteration limit ends this call.
   const bool cycle_watch = opt.iteration_limit < 0 && primal_cycle_exit_enabled();
   CycleWatch watch;
+  const MaskScope mask_scope(*this);  // MILP_LP_PIVOT_MASK
   static const bool trace = std::getenv("MILP_LP_TRACE") != nullptr;
   for (;;) {
     LpStatus lim;
@@ -5683,6 +5973,7 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt, const CleanupRules* rule
     basic_[r] = q;
     status_[q] = VarStatus::Basic;
     status_[jl] = (leave_lower || wlb_[jl] == wub_[jl]) ? VarStatus::AtLower : VarStatus::AtUpper;
+    masks_.swap(q, jl);
     if (lptrace::on()) [[unlikely]]
       trace_iteration("p", r, q, jl, theta, theta_d, alpha_rq, 0);
     ++total_iterations_;
@@ -5731,6 +6022,7 @@ LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
   const double ptol = opt.tol.primal_feas;
   const double dtol = opt.tol.dual_feas;
   const Index N = n_ + m_;
+  const MaskScope mask_scope(*this);  // MILP_LP_PIVOT_MASK
   p2_w_.assign(N, 1.0);
   p2_ref_.resize(N);
   for (Index j = 0; j < N; ++j) p2_ref_[j] = status_[j] != VarStatus::Basic;
@@ -6132,6 +6424,7 @@ LpStatus DualSimplex::primal2_loop(const LpOptions& opt, int mode) {
     basic_[r] = q;
     status_[q] = VarStatus::Basic;
     status_[jl] = (leave_lower || wlb_[jl] == wub_[jl]) ? VarStatus::AtLower : VarStatus::AtUpper;
+    masks_.swap(q, jl);
     if (mode == 1 && p2_p1_[jl]) {
       // Phase 1: an infeasible variable has reached the bound it violated (the only one it has here) and is
       // an ordinary nonbasic variable from now on. Its cost goes, which changes its own reduced cost only.
@@ -6323,6 +6616,7 @@ Index DualSimplex::pivot_out_rows(const std::vector<Index>& rows) {
     ++entered;
   }
   if (entered > 0) {
+    masks_.basis_changed();
     values_ok_ = false;
     moves_.clear();
   }
@@ -6529,6 +6823,7 @@ void DualSimplex::remove_rows(const std::vector<Index>& rows) {
     rs.push_back(rscale_[i]);
   }
   At_ = std::move(At);
+  masks_.clear();
   if (!a_sorted_) {
     A_ = At_.transpose();
     a_sorted_ = true;
@@ -7491,6 +7786,40 @@ bool DualSimplex::step_ftran_scale_enabled() {
 }
 
 void DualSimplex::set_step_ftran_scale(int mode) { g_step_override.store(mode, std::memory_order_relaxed); }
+
+bool DualSimplex::lazy_harris_enabled() {
+  static const bool env = lp_knob("MILP_LP_LAZY_HARRIS", 0.0) != 0.0;  // T-1071
+  const int o = g_lazy_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+int DualSimplex::lazy_harris_debug() {
+  static const int env = static_cast<int>(lp_knob("MILP_DEBUG_LP_LAZY", 0.0));
+  const int o = g_lazy_debug_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o;
+}
+
+void DualSimplex::set_lazy_harris(int mode, int debug) {
+  g_lazy_override.store(mode, std::memory_order_relaxed);
+  g_lazy_debug_override.store(debug, std::memory_order_relaxed);
+}
+
+int DualSimplex::pivot_mask_mode() {
+  static const int env = static_cast<int>(lp_knob("MILP_LP_PIVOT_MASK", 0.0));  // T-1074
+  const int o = g_mask_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o;
+}
+
+int DualSimplex::pivot_mask_debug() {
+  static const int env = static_cast<int>(lp_knob("MILP_DEBUG_LP_PIVOT_MASK", 0.0));
+  const int o = g_mask_debug_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o;
+}
+
+void DualSimplex::set_pivot_mask_mode(int mode, int debug) {
+  g_mask_override.store(mode, std::memory_order_relaxed);
+  g_mask_debug_override.store(debug, std::memory_order_relaxed);
+}
 
 int DualSimplex::refused_bound_mode() {
   static const int env = static_cast<int>(lp_knob("MILP_LP_REFUSED_BOUND", 3.0));  // T-0806; =3 (T-0852) since T-0723

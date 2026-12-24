@@ -104,6 +104,7 @@ void vi_add(ViCounts& to, const ViCounts& c) {
 }
 std::atomic<long long> g_subst_roundoff{0};  // Presolver::subst_roundoff_total
 std::atomic<long long> g_cost_cancel_round{0};  // Presolver::cost_cancel_round_total
+std::atomic<long long> g_coef_tight_round{0};  // Presolver::coef_tight_round_total
 std::atomic<long long> g_exact_side_record{0};  // Presolver::exact_side_record_total
 
 // How far the number that the input's author meant may lie from the double v (subst_exact; T-0750): half an ulp where v
@@ -252,6 +253,7 @@ ViCounts Presolver::vi_total() {
 }
 long long Presolver::subst_roundoff_total() { return g_subst_roundoff.load(std::memory_order_relaxed); }
 long long Presolver::cost_cancel_round_total() { return g_cost_cancel_round.load(std::memory_order_relaxed); }
+long long Presolver::coef_tight_round_total() { return g_coef_tight_round.load(std::memory_order_relaxed); }
 long long Presolver::exact_side_record_total() { return g_exact_side_record.load(std::memory_order_relaxed); }
 
 // TwoSum of s, fl(a b) and a fused r is inexact where the sum cancels: r is then the product's rounding itself. So: the
@@ -1038,6 +1040,18 @@ class PresolveWork {
   double coef_step_err(double b, double a, double d, Index j) const {
     if (a > 0) return step_err(b, d, ub_[j], b - d * ub_[j], stats_.record_coef);
     return step_err(b, -d, lb_[j], b + d * lb_[j], stats_.record_coef);
+  }
+  // The step d of a coefficient tightening that takes |a| = absa down to `gap` (0 < gap < absa): the largest one with
+  // absa - d >= gap (coef_tight_round; off: absa - gap to the nearest, whose coefficient may be up to ulp(absa) / 2
+  // below the gap). The test is exact: a gap of absa / 2 or more makes absa - gap exact, a smaller one gives d >= absa / 2
+  // and with it an exact absa - d (Sterbenz). The nearest d is at most half an ulp too large, so one ulp less will do.
+  double coef_step(double absa, double gap) {
+    double d = absa - gap;
+    if (!opt_.coef_tight_round || absa - d >= gap) return d;
+    while (absa - d < gap) d = std::nextafter(d, 0.0);
+    ++stats_.coef_tight_round;
+    g_coef_tight_round.fetch_add(1, std::memory_order_relaxed);
+    return d;
   }
 
   // The tolerance of an infeasibility verdict on row i, in its units: feas_tol plus what the steps carried into it.
@@ -3227,7 +3241,7 @@ class PresolveWork {
         const double gap = maxact - b + safety;  // > 0, preserved by each step
         const double absa = std::abs(a);
         if (absa <= gap + 1e-3 * absa + 1e-9) continue;
-        const double d = absa - gap;
+        const double d = coef_step(absa, gap);
         eb += coef_step_err(b, a, d, j);
         if (a > 0) {
           b -= d * ub_[j];
@@ -3478,7 +3492,7 @@ class PresolveWork {
           const double gap = maxact - beta - b + safety;  // > 0, preserved by each step
           const double absa = std::abs(a);
           if (absa <= gap + 1e-3 * absa + 1e-9) continue;
-          const double dd = absa - gap;
+          const double dd = coef_step(absa, gap);
           eb += coef_step_err(b, a, dd, j);
           if (a > 0) {
             b -= dd * ub_[j];
@@ -3633,7 +3647,7 @@ class PresolveWork {
             const double gap = maxact - gain + safety - b;  // > 0, preserved by each step
             const double absa = std::abs(a);
             if (absa <= gap + 1e-3 * absa + 1e-9) continue;
-            const double dd = absa - gap;
+            const double dd = coef_step(absa, gap);
             eb += coef_step_err(b, a, dd, j);
             if (a > 0) {
               b -= dd * ub_[j];
@@ -3982,7 +3996,7 @@ class PresolveWork {
         const double gap = maxact - b + safety;  // > 0, preserved by each step
         const double absa = std::abs(a);
         if (absa <= gap + 1e-3 * absa + 1e-9) continue;
-        const double d = absa - gap;
+        const double d = coef_step(absa, gap);
         eb += coef_step_err(b, a, d, j);
         if (a > 0) {
           b -= d * ub_[j];
@@ -7984,6 +7998,7 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_VI_PROP")) o.vi_prop = std::clamp(std::atoi(e), 0, 3);
   if (const char* e = std::getenv("MILP_SUBST_ROUNDOFF")) o.subst_roundoff = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_COST_CANCEL_ROUND")) o.cost_cancel_round = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_COEF_TIGHT_ROUND")) o.coef_tight_round = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_EXACT_SIDE_RECORD")) o.exact_side_record = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_DOMCOL_RESUME")) o.dominated_resume = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_AGG_PIVOT")) {
@@ -8287,6 +8302,10 @@ PresolveStatus Presolver::run_steps(const MipProblem& in, const PresolveOptions&
   if (stats_.cost_round_cancelled + stats_.cost_round_kept > 0) {
     log.log(2, "Presolve costs: %lld cancelled by the rounding of their steps beyond the 1e-14 band, %lld kept within it "
             "(MILP_COST_CANCEL_ROUND)\n", stats_.cost_round_cancelled, stats_.cost_round_kept);
+  }
+  if (stats_.coef_tight_round > 0) {
+    log.log(2, "Presolve coefficients: %lld tightenings a last digit less, not below their gap (MILP_COEF_TIGHT_ROUND)\n",
+            stats_.coef_tight_round);
   }
   if (stats_.exact_side_cut + stats_.exact_side_back + stats_.exact_side_kept > 0) {
     log.log(2, "Presolve sides: %lld records cut to the exact rows' after a substitution, %lld sides moved back in, %lld "

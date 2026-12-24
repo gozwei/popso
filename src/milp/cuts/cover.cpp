@@ -8,10 +8,13 @@
 //   sum_{C} z_j + sum_{j not in C} h_j z_j <= |C| - 1,   h_j = max{h : A_h <= a_j}
 // is valid: a point with S in C and T outside C chosen and |S| + sum_T h_j >= |C|
 // weighs at least (A_|C| - A_K) + A_K > b' with K = sum_T h_j (A is superadditive).
+//
+// MILP_COVER_SEQ (cover_seq.hpp, off): the same covers lifted a second time, one item after the other, as further cuts.
 
 #include <algorithm>
 #include <cmath>
 
+#include "milp/cuts/cover_seq.hpp"
 #include "milp/cuts/cut.hpp"
 
 namespace milp {
@@ -22,6 +25,9 @@ class CoverSeparator : public Separator {
  public:
   const char* name() const override { return "cover"; }
   void separate(const SepaContext& ctx, std::vector<Cut>& out) override;
+  // 0 (a cheap separator, not counted) but for MILP_COVER_SEQ's part, all of it extra.
+  long long work() const override { return seq_ ? lifter_.work() : 0; }
+  long long extra_work() const override { return work(); }
 
  private:
   struct Item {
@@ -34,6 +40,9 @@ class CoverSeparator : public Separator {
   std::vector<Item> items_;
   bool rowtol_ = false;  // MILP_CUT_ROWTOL's cover part, read once per call
   bool carry_ = false;   // MILP_CUT_ROWTOL=64 (counting only), read once per call
+  bool seq_ = false;     // SepaContext::cover_seq of this call
+  CoverSeqLifter lifter_;
+  std::vector<CoverSeqLifter::Item> offer_;
 };
 
 bool is_binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; }
@@ -43,6 +52,8 @@ void CoverSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   const SparseMatrix& R = ctx.lp.scaled_row_matrix();  // the pattern only
   rowtol_ = (cut_row_tol() & kRowTolCover) != 0;
   carry_ = cut_row_carry();
+  seq_ = ctx.cover_seq;
+  if (seq_) lifter_.begin();
   for (Index i = 0; i < ctx.num_problem_rows; ++i) {
     // Need at least two binaries, one of them fractional.
     Index nbin = 0;
@@ -57,6 +68,7 @@ void CoverSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     if (is_finite(p.row_ub[i])) separate_side(ctx, i, 1.0, out);
     if (is_finite(p.row_lb[i])) separate_side(ctx, i, -1.0, out);
   }
+  if (seq_) lifter_.finish(out);  // after all the others: their order is the one without it
 }
 
 void CoverSeparator::separate_side(const SepaContext& ctx, Index row, double sign, std::vector<Cut>& out) {
@@ -73,6 +85,7 @@ void CoverSeparator::separate_side(const SepaContext& ctx, Index row, double sig
   // to the trivial sum of its coefficients otherwise.
   const double carry_t = carry_ && !cut_row_exact(p, ctx.lp, row) ? kCutRowTol : 0.0;
   items_.clear();
+  bool binaries_only = true;
   for (Index k = R.begin(row); k < R.end(row); ++k) {
     const Index j = R.index[k];
     const double a = sign * (R.value[k] * us);
@@ -86,6 +99,7 @@ void CoverSeparator::separate_side(const SepaContext& ctx, Index row, double sig
     } else {
       const double bound = a > 0 ? p.col_lb[j] : p.col_ub[j];
       if (!is_finite(bound)) return;
+      binaries_only = false;
       b -= a * bound;
     }
   }
@@ -133,6 +147,14 @@ void CoverSeparator::separate_side(const SepaContext& ctx, Index row, double sig
     size_t h = std::upper_bound(A.begin(), A.end(), a) - A.begin() - 1;
     coef[k] = static_cast<double>(h);
     lhs += coef[k] * items_[k].z;
+  }
+  if (seq_ && binaries_only && items_.size() <= kCoverSeqItems) {
+    offer_.clear();
+    for (size_t k = 0; k < items_.size(); ++k) {
+      const Item& it = items_[k];
+      offer_.push_back({it.j, it.comp ? -it.a : it.a, it.z, in[k] != 0, coef[k]});
+    }
+    lifter_.offer(offer_, sign > 0 ? p.row_ub[row] : -p.row_lb[row], cut_row_exact(p, ctx.lp, row));
   }
   if (lhs <= csize - 1.0 + 1e-6) return;
 

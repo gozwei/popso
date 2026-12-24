@@ -114,7 +114,8 @@ TEST(fuzz_case_ended_by_the_answer_check) {
 }
 
 // The limit reaches a solve of the judge's process: a market split that the search does not close in it (40 binaries in
-// 4 equations with coefficients below 100 and odd sides; every number is drawn by a fixed recurrence).
+// 4 equations with coefficients below 100 and odd sides; every number is drawn by a fixed recurrence). The inequality
+// keeps MILP_LATTICE_EQ away, on by default in the judge's process: it has a point of the equations alone in 0.01 s.
 TEST(fuzz_time_limit_reaches_the_judge) {
   ModelBuilder b;
   unsigned x = 12345;
@@ -127,9 +128,11 @@ TEST(fuzz_time_limit_reaches_the_judge) {
     const double side = std::floor(sum[i] / 2.0);
     row[i] = b.add_row("r" + std::to_string(i), side, side);
   }
+  const Index most = b.add_row("most", -kInf, 39.0);
   for (int j = 0; j < 40; ++j) {
     const Index c = b.add_col("x" + std::to_string(j), 0.0, 0.0, 1.0, VarType::Binary);
     for (int i = 0; i < 4; ++i) b.add_coef(row[i], c, a[i][j]);
+    b.add_coef(most, c, 1.0);
   }
   SolverParams p;
   p.verbosity = 0;

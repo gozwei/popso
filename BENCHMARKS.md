@@ -4,10 +4,13 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-23 for popso v0.19.0: the 240-instance MIPLIB table and plot are v0.19.0's, with HiGHS and SCIP
-measured in the same job at the same relative gap (1e-6). The 63-instance table and plot are v0.19.0's too, beside
-earlier runs of HiGHS and SCIP, and "popso over time" ends at v0.19.0. So are the hard-instance table and plot, beside
-earlier runs of HiGHS and SCIP. The section on quadratic constraints and cones is v0.19.0's, beside earlier runs of HiGHS
+_Last updated 2026-12-24 for popso v0.20.0. The tables and plots show v0.19.0; v0.20.0 was measured against v0.19.0 on the
+240 instances only ([release by release](#release-by-release-on-the-240-instances), at its end). The gain there comes
+from three newly solved models, and on the other 237 the two versions take the same time. The 240-instance MIPLIB table
+and plot are v0.19.0's, with HiGHS and SCIP measured in the same job at the same relative gap (1e-6). The 63-instance
+table and plot are v0.19.0's too, beside earlier runs of HiGHS and SCIP, and "popso over time" ends at v0.19.0. So are
+the hard-instance table and plot, beside earlier runs of HiGHS and SCIP, and so is the section on generated instances,
+likewise beside earlier runs. The section on quadratic constraints and cones is v0.19.0's, beside earlier runs of HiGHS
 and SCIP; its nonconvex subsection is v0.10.2's._
 
 ## Setup
@@ -631,6 +634,17 @@ deterministic runs of all 240 against v0.18.0 (one seed, 2 threads, work limit 2
 108 against 96, none lost, with no wrong answer. This comparison did not include the 63 instances of the first section,
 whose v0.19.0 run is described there.
 
+v0.20.0 (what strong branching proves is kept, stronger cuts for very long covering constraints, two rare kinds of model
+recognised, and four corrections), over seeds 1, 2 and 3 on the same Linux server, solved 112, 112 and 112 against
+v0.19.0's 110, 111 and 110 (336 of 720 runs against 331), shifted geometric mean 31.1 s against 32.3 s: 0.962 (90%
+interval 0.914-0.998), no wrong answer. Three newly solved models carry all of the gain: neos-1456979,
+neos-2746589-doon and ns1952667, solved on every seed in 1 to 10 s, and by v0.19.0 on none. Their two kinds of structure
+are the ones that v0.20.0 recognises, and these three are the models the two methods were developed on. On the other 237
+it is the same time (1.003, 90% interval 0.994-1.011), with 327 runs solved against 331. In deterministic runs of all 240
+(seeds 1, 2 and 3, 2 threads, work limit 2e11, the default gap of 1e-4) it solves 346 of 720 runs against 331, no model
+lost on every seed, with no wrong answer. The 63 instances of the first section, the hard, the generated and the quadratic
+instances were not timed again.
+
 ## Generated instances
 
 163 models from random families of increasing size
@@ -654,63 +668,75 @@ whose v0.19.0 run is described there.
 - hand-written LP/MIP edge cases (infeasible, unbounded, degenerate, empty rows, free
   variables, objective sense).
 
-All solvers use 1 thread. HiGHS cannot read the 8 models with SOS or indicator constraints and has
-no MIQP solver and no quadratic constraints; its counts are over the other 130 models. Three MIQPs have no proven reference
+This run: popso v0.19.0, HiGHS 1.15.1, SCIP 10.0, all with 1 thread and counted at 120 s; the HiGHS and SCIP times are from
+earlier runs on the same machine, some with a longer limit (an answer after 120 s counts as unsolved). HiGHS cannot read the 8 models with SOS or indicator constraints and has
+no MIQP solver and no quadratic constraints; its counts are over the other 130 models. Three MIQPs and two models with
+quadratic constraints (portqc_large_1, qcrand_large_1) have no proven reference
 optimum; popso's optimal answers there are consistent with the known bounds and count as solved.
 
 ![Generated instances: instances solved vs. time](docs/generated.svg)
 
 | solver | solved | shifted geomean (s) |
 |---|---|---|
-| popso | 161/163 | 0.8 |
-| HiGHS | 125/130 | 1.3 |
-| SCIP | 145/163 | 2.1 |
+| popso v0.19.0 | 161/163 | 0.6 |
+| HiGHS 1.15.1 | 125/130 | 1.3 |
+| SCIP 10.0 | 145/163 | 2.1 |
 
-popso leaves gap_hard_1 and qcrand_hard_1 unsolved (SCIP neither; HiGHS times out on gap_hard_1 and
-does not read qcrand_hard_1). The
-`sqtrack` models take 0.02-0.14 s each (the squares as a MILP with tangent rows), the quadratic-constraint
-families `portqc` and `qcrand` 0.0-1.0 s up to the large ones (SCIP: time limits on portqc_large,
-portqc_hard and qcrand_large).
+The popso numbers are one run with seed 0; none of its answers was wrong. popso v0.19.0 leaves gap_hard_1 and
+qcrand_hard_1 unsolved (SCIP 10.0 solves neither; HiGHS 1.15.1 times out on gap_hard_1 and does not read qcrand_hard_1).
+Two of the models that count as unsolved for HiGHS and SCIP, lpsanity_negative_ub_0 and lpsanity_mip_negative_ub_0, are
+no time limits, although the table below shows them as TL: MPS readers differ on what a negative upper bound without a
+lower bound means, and the reference answer, derived by hand, uses the reading that popso follows.
+
+With popso v0.19.0 the `sqtrack` models take 0.02-0.14 s each (the squares as a MILP with tangent rows), and the
+quadratic-constraint families `portqc` and `qcrand` at most 0.3 s up to the large ones and 4.1 s on portqc_hard_1 (SCIP
+10.0 reaches no proven optimum within the limit on portqc_large_1, portqc_hard_1 and qcrand_large_1). The `tsp` models take
+at most 2.4 s because popso, since v0.19.0, recognises the order constraints of their formulation and adds subtour cuts; with
+these cuts switched off, popso v0.19.0 needs 29 s for tsp_large_1 and 27 s for tsp_hard_1. Without the five `tsp` models the
+shifted geometric means are 0.6 s (popso v0.19.0), 1.2 s (HiGHS 1.15.1, on the models it reads) and 2.0 s (SCIP 10.0).
+
+popso's run shared the machine with other work, at low priority: the load average was between 6 and 15 on the 12 cores. Its
+times are therefore rather too long than too short.
 
 <details><summary>Per instance (seconds; TL = time limit; bold = fastest)</summary>
 
-| instance | popso | HiGHS | SCIP |
+| instance | popso v0.19.0 | HiGHS 1.15.1 | SCIP 10.0 |
 |---|---|---|---|
-| binpack_hard_1 | 10.6 | 26.8 | **3.1** |
+| binpack_hard_1 | 16.1 | 26.8 | **3.1** |
 | binpack_large_1 | **0.0** | 0.1 | 0.3 |
 | binpack_medium_1 | 0.0 | **0.0** | 0.0 |
 | binpack_small_1 | 0.0 | 0.0 | **0.0** |
 | binpack_tiny_1 | 0.0 | 0.0 | **0.0** |
-| cflp_hard_1 | 54.9 | **47.7** | TL |
-| cflp_large_1 | 33.9 | **25.7** | TL |
-| cflp_medium_1 | 6.9 | **6.0** | 8.3 |
-| cflp_small_1 | **0.2** | 0.8 | 0.6 |
+| cflp_hard_1 | 56.4 | **47.7** | TL |
+| cflp_large_1 | 44.6 | **25.7** | TL |
+| cflp_medium_1 | 6.1 | **6.0** | 8.3 |
+| cflp_small_1 | **0.1** | 0.8 | 0.6 |
 | cflp_tiny_1 | 0.0 | 0.0 | **0.0** |
-| cvrp_large_1 | **4.9** | 9.0 | 10.5 |
-| cvrp_medium_1 | 1.6 | **1.2** | 2.1 |
-| cvrp_small_1 | 0.1 | 0.1 | **0.1** |
+| cvrp_large_1 | **2.7** | 9.0 | 10.5 |
+| cvrp_medium_1 | **0.8** | 1.2 | 2.1 |
+| cvrp_small_1 | **0.1** | 0.1 | 0.1 |
 | cvrp_tiny_1 | 0.0 | 0.0 | **0.0** |
 | gap_hard_1 | TL | TL | TL |
 | gap_large_1 | **8.1** | 12.6 | 82.4 |
-| gap_medium_1 | **1.5** | 12.1 | 5.1 |
+| gap_medium_1 | **1.0** | 12.1 | 5.1 |
 | gap_small_1 | **0.1** | 0.6 | 0.4 |
 | gap_tiny_1 | 0.0 | 0.0 | **0.0** |
 | indsched_large_1 | 0.3 | - | **0.0** |
 | indsched_medium_1 | 0.0 | - | **0.0** |
-| indsched_small_1 | **0.0** | - | 0.0 |
+| indsched_small_1 | 0.0 | - | **0.0** |
 | indsched_tiny_1 | 0.0 | - | **0.0** |
-| jobshop_hard_1 | **5.3** | 17.2 | 37.1 |
-| jobshop_large_1 | **14.6** | 25.4 | 28.2 |
-| jobshop_medium_1 | 1.9 | **0.3** | 8.0 |
-| jobshop_small_1 | 0.1 | **0.0** | 0.5 |
+| jobshop_hard_1 | **4.8** | 17.2 | 37.1 |
+| jobshop_large_1 | **6.7** | 25.4 | 28.2 |
+| jobshop_medium_1 | 0.4 | **0.3** | 8.0 |
+| jobshop_small_1 | 0.2 | **0.0** | 0.5 |
 | jobshop_tiny_1 | 0.0 | 0.0 | **0.0** |
 | knapsack_large_1 | **0.0** | 0.1 | 0.3 |
 | knapsack_medium_1 | 0.0 | 0.0 | **0.0** |
 | knapsack_small_1 | 0.0 | 0.0 | **0.0** |
 | knapsack_tiny_1 | 0.0 | 0.0 | **0.0** |
-| lotsize_hard_1 | **45.3** | 92.7 | 82.1 |
-| lotsize_large_1 | **10.7** | 11.9 | 14.9 |
-| lotsize_medium_1 | **5.7** | 6.6 | 6.9 |
+| lotsize_hard_1 | **14.2** | 92.7 | 82.1 |
+| lotsize_large_1 | **5.2** | 11.9 | 14.9 |
+| lotsize_medium_1 | **2.4** | 6.6 | 6.9 |
 | lotsize_small_1 | **0.2** | 0.3 | 0.5 |
 | lotsize_tiny_1 | 0.0 | 0.0 | **0.0** |
 | lpsanity_beale_cycling_0 | 0.0 | **0.0** | 0.0 |
@@ -736,7 +762,7 @@ portqc_hard and qcrand_large).
 | lpsanity_mip_mixed_bounds_0 | 0.0 | 0.0 | **0.0** |
 | lpsanity_mip_negative_ub_0 | **0.0** | TL | TL |
 | lpsanity_mip_parity_infeasible_0 | 0.0 | 0.0 | **0.0** |
-| lpsanity_mip_unbounded_0 | **0.0** | 0.0 | 0.1 |
+| lpsanity_mip_unbounded_0 | 0.0 | **0.0** | 0.1 |
 | lpsanity_negative_lb_0 | 0.0 | **0.0** | 0.0 |
 | lpsanity_negative_ub_0 | **0.0** | TL | TL |
 | lpsanity_objoffset_0 | 0.0 | 0.0 | **0.0** |
@@ -752,67 +778,67 @@ portqc_hard and qcrand_large).
 | lsq_small_1 | 0.0 | **0.0** | 0.3 |
 | lsq_tiny_1 | 0.0 | **0.0** | 0.0 |
 | miqpport_hard_1 | **0.9** | - | TL |
-| miqpport_large_1 | **0.2** | - | 13.4 |
-| miqpport_medium_1 | **0.0** | - | 1.2 |
+| miqpport_large_1 | **0.3** | - | 13.4 |
+| miqpport_medium_1 | **0.1** | - | 1.2 |
 | miqpport_small_1 | **0.0** | - | 0.6 |
 | miqpport_tiny_1 | **0.0** | - | 0.1 |
-| miqprand_hard_1 | **2.5** | - | TL |
-| miqprand_large_1 | **0.3** | - | TL |
+| miqprand_hard_1 | **2.7** | - | TL |
+| miqprand_large_1 | **0.4** | - | TL |
 | miqprand_medium_1 | **0.0** | - | 35.6 |
 | miqprand_small_1 | **0.0** | - | TL |
 | miqprand_tiny_1 | **0.0** | - | 0.1 |
-| mkp_hard_1 | **5.7** | 43.9 | 22.6 |
-| mkp_large_1 | **1.0** | 4.5 | 3.1 |
-| mkp_medium_1 | **0.7** | 2.3 | 4.7 |
-| mkp_small_1 | **0.1** | 0.1 | 0.1 |
+| mkp_hard_1 | **4.9** | 43.9 | 22.6 |
+| mkp_large_1 | **0.8** | 4.5 | 3.1 |
+| mkp_medium_1 | **0.6** | 2.3 | 4.7 |
+| mkp_small_1 | **0.0** | 0.1 | 0.1 |
 | mkp_tiny_1 | 0.0 | 0.0 | **0.0** |
-| netdesign_hard_1 | **18.9** | 30.9 | 36.4 |
-| netdesign_large_1 | **0.6** | 5.4 | 4.1 |
-| netdesign_medium_1 | **0.3** | 0.4 | 1.2 |
+| netdesign_hard_1 | **8.8** | 30.9 | 36.4 |
+| netdesign_large_1 | **0.3** | 5.4 | 4.1 |
+| netdesign_medium_1 | **0.1** | 0.4 | 1.2 |
 | netdesign_small_1 | 0.0 | 0.0 | **0.0** |
 | netdesign_tiny_1 | 0.0 | 0.0 | **0.0** |
 | pigeon_large_1 | 0.0 | **0.0** | 0.2 |
 | pigeon_medium_1 | 0.0 | **0.0** | 0.1 |
 | pigeon_small_1 | 0.0 | **0.0** | 0.0 |
 | pigeon_tiny_1 | 0.0 | 0.0 | **0.0** |
-| portfolio_large_1 | 0.0 | **0.0** | 1.2 |
+| portfolio_large_1 | 0.1 | **0.0** | 1.2 |
 | portfolio_medium_1 | 0.1 | **0.0** | 7.9 |
 | portfolio_small_1 | 0.0 | **0.0** | 0.0 |
 | portfolio_tiny_1 | 0.0 | **0.0** | 0.0 |
-| portqc_hard_1 | **1.0** | - | TL |
+| portqc_hard_1 | **4.1** | - | TL |
 | portqc_large_1 | **0.1** | - | TL |
-| portqc_medium_1 | **0.0** | - | 1.0 |
+| portqc_medium_1 | **0.1** | - | 1.0 |
 | portqc_small_1 | **0.0** | - | 0.4 |
-| portqc_tiny_1 | **0.0** | - | 0.0 |
-| pwlnet_large_1 | **1.2** | - | 5.1 |
+| portqc_tiny_1 | 0.0 | - | **0.0** |
+| pwlnet_large_1 | **1.4** | - | 5.1 |
 | pwlnet_medium_1 | **0.1** | - | 0.2 |
 | pwlnet_small_1 | 0.0 | - | **0.0** |
 | pwlnet_tiny_1 | 0.0 | - | **0.0** |
 | qcrand_hard_1 | TL | - | TL |
-| qcrand_large_1 | **0.2** | - | TL |
+| qcrand_large_1 | **0.3** | - | TL |
 | qcrand_medium_1 | **0.0** | - | 0.4 |
 | qcrand_small_1 | **0.0** | - | 0.2 |
 | qcrand_tiny_1 | 0.0 | - | **0.0** |
-| randlp_large_1 | **19.3** | 39.9 | 65.1 |
-| randlp_medium_1 | 0.1 | **0.0** | 0.5 |
+| randlp_large_1 | **15.2** | 39.9 | 65.1 |
+| randlp_medium_1 | 0.0 | **0.0** | 0.5 |
 | randlp_small_1 | 0.0 | **0.0** | 0.0 |
-| randmilp_hard_1 | **62.5** | TL | 71.9 |
-| randmilp_large_1 | **9.9** | 25.3 | 21.2 |
-| randmilp_medium_1 | **0.1** | 0.2 | 0.2 |
+| randmilp_hard_1 | **52.4** | TL | 71.9 |
+| randmilp_large_1 | **8.4** | 25.3 | 21.2 |
+| randmilp_medium_1 | **0.2** | 0.2 | 0.2 |
 | randmilp_small_1 | 0.0 | 0.0 | **0.0** |
 | randmilp_tiny_1 | 0.0 | 0.0 | **0.0** |
-| semilot_large_1 | 5.1 | **1.3** | TL |
+| semilot_large_1 | 1.9 | **1.3** | TL |
 | semilot_medium_1 | 0.1 | 0.1 | **0.0** |
-| semilot_small_1 | 0.1 | 0.0 | **0.0** |
+| semilot_small_1 | 0.0 | 0.0 | **0.0** |
 | semilot_tiny_1 | 0.0 | 0.0 | **0.0** |
 | setcover_hard_1 | **0.5** | 2.7 | 3.8 |
-| setcover_large_1 | **0.8** | 2.4 | 4.2 |
-| setcover_medium_1 | **0.2** | 1.1 | 0.7 |
+| setcover_large_1 | **0.5** | 2.4 | 4.2 |
+| setcover_medium_1 | **0.1** | 1.1 | 0.7 |
 | setcover_small_1 | 0.0 | 0.0 | **0.0** |
 | setcover_tiny_1 | 0.0 | 0.0 | **0.0** |
-| setpack_hard_1 | **57.8** | TL | TL |
-| setpack_large_1 | **2.9** | 9.9 | 8.5 |
-| setpack_medium_1 | **0.2** | 1.1 | 1.0 |
+| setpack_hard_1 | **37.2** | TL | TL |
+| setpack_large_1 | **2.3** | 9.9 | 8.5 |
+| setpack_medium_1 | **0.1** | 1.1 | 1.0 |
 | setpack_small_1 | 0.0 | 0.0 | **0.0** |
 | setpack_tiny_1 | 0.0 | 0.0 | **0.0** |
 | sqtrack_hard_1 | **0.1** | - | 1.8 |
@@ -820,11 +846,11 @@ portqc_hard and qcrand_large).
 | sqtrack_medium_1 | **0.0** | - | 0.0 |
 | sqtrack_small_1 | **0.0** | - | 1.7 |
 | sqtrack_tiny_1 | **0.0** | - | 0.0 |
-| subsetsum_medium_1 | **1.2** | 3.6 | 3.9 |
+| subsetsum_medium_1 | **1.3** | 3.6 | 3.9 |
 | subsetsum_small_1 | **0.0** | 0.0 | 0.0 |
-| timeidx_hard_1 | 19.1 | **18.0** | 34.3 |
-| timeidx_large_1 | **7.4** | 11.9 | 27.0 |
-| timeidx_medium_1 | 0.6 | 1.1 | **0.3** |
+| timeidx_hard_1 | **11.0** | 18.0 | 34.3 |
+| timeidx_large_1 | **3.6** | 11.9 | 27.0 |
+| timeidx_medium_1 | 0.4 | 1.1 | **0.3** |
 | timeidx_small_1 | 0.1 | 0.0 | **0.0** |
 | timeidx_tiny_1 | 0.0 | 0.0 | **0.0** |
 | transinf_medium_1 | 0.0 | 0.0 | **0.0** |
@@ -832,10 +858,10 @@ portqc_hard and qcrand_large).
 | transport_large_1 | **0.1** | 0.4 | 2.7 |
 | transport_medium_1 | 0.0 | **0.0** | 0.0 |
 | transport_small_1 | 0.0 | **0.0** | 0.0 |
-| tsp_hard_1 | **61.0** | 106.1 | TL |
-| tsp_large_1 | 105.7 | **68.9** | 115.1 |
-| tsp_medium_1 | 4.6 | 6.3 | **3.7** |
-| tsp_small_1 | **0.3** | 0.4 | 0.3 |
+| tsp_hard_1 | **2.4** | 106.1 | TL |
+| tsp_large_1 | **0.1** | 68.9 | 115.1 |
+| tsp_medium_1 | **0.0** | 6.3 | 3.7 |
+| tsp_small_1 | **0.0** | 0.4 | 0.3 |
 | tsp_tiny_1 | 0.0 | 0.0 | **0.0** |
 | unbdmilp_medium_1 | 0.0 | **0.0** | 0.2 |
 | unbdmilp_small_1 | 0.0 | **0.0** | 0.0 |
@@ -1396,11 +1422,10 @@ settings. The unsolved runs in these rows are rocI-4-11 (v0.17.1 to v0.19.0), ne
 v0.19.0 solves 187 of its 189 runs over seeds 0, 1 and 2 (shifted geometric mean 2.8 s), against 189 (4.3 s) for v0.15.0;
 part of the gain comes from the recognised structures named [above](#miplib-2017-subset). The plot shows v0.5.0, v0.8.0, v0.17.0 and v0.19.0.
 
-## Commercial solvers
+## Other solvers
 
 This page compares popso with open-source solvers only, so that anyone can reproduce every
-number. Commercial MILP solvers are still clearly faster on MIPLIB; for independent
-comparisons that include commercial solvers see Hans Mittelmann's
+number. For independent comparisons that include commercial solvers see Hans Mittelmann's
 [benchmarks for optimization software](https://plato.asu.edu/bench.html).
 
 ## Reproduce

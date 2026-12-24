@@ -5,12 +5,16 @@
 // e.g. the disaggregated facility constraints x_ij <= u_ij y_i implied by a
 // capacity row sum_j x_ij <= cap_i y_i. Bounds on general integers implied
 // over several rows come from probing (CutData::probe).
+//
+// MILP_IMP_CLIQUE (imp_clique.hpp, off): the implied bounds of single rows on one column, combined over binaries of
+// which at most one is 1, as further cuts.
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 
 #include "milp/cuts/cut.hpp"
+#include "milp/cuts/imp_clique.hpp"
 
 namespace milp {
 
@@ -26,19 +30,26 @@ class ImpliedBoundSeparator : public Separator {
  public:
   const char* name() const override { return "implbd"; }
   void separate(const SepaContext& ctx, std::vector<Cut>& out) override;
-  long long work() const override { return work_; }
+  long long work() const override { return work_ + extra_work_; }
+  long long extra_work() const override { return extra_work_; }
 
  private:
   long long work_ = 0;  // implications checked by the last call
-  void build(const MipProblem& p);
+  void build(const MipProblem& p, bool keep_sides);
+  void separate_single(const SepaContext& ctx, std::vector<Cut>& out);
   bool built_ = false;
   bool vb_store_ = !std::getenv("MILP_NO_IMPLBD_VB");
   std::vector<Implication> imps_;
+  // MILP_IMP_CLIQUE (SepaContext::imp_clique at the first call): the row side of each implication (2 i: row i's upper
+  // side, 2 i + 1: its lower side), -1 for those on a binary; else empty.
+  std::vector<Index> imp_side_;
+  ImpCliqueCombiner combiner_;
+  long long extra_work_ = 0;  // the combiner's, in the last call
 };
 
 bool binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; }
 
-void ImpliedBoundSeparator::build(const MipProblem& p) {
+void ImpliedBoundSeparator::build(const MipProblem& p, bool keep_sides) {
   built_ = true;
   const SparseMatrix R = p.A.transpose();
   // Rows up to MILP_IMPLBD_ROWLEN entries (default 500). neos-848589 (uncapacitated facility location, rows
@@ -96,6 +107,7 @@ void ImpliedBoundSeparator::build(const MipProblem& p) {
             const double c0 = std::max(s0 / ax, lb), c1 = std::max(s1 / ax, lb);
             if (is_finite(c0) && is_finite(c1) && std::max(c0, c1) > lb + 1e-6) imps_.push_back({x, y, c0, c1, false});
           }
+          if (keep_sides) imp_side_.resize(imps_.size(), binary(p, x) ? -1 : 2 * i + (sign < 0));  // of the one added
           if (imps_.size() >= kMaxImplications) break;
         }
       }
@@ -104,7 +116,24 @@ void ImpliedBoundSeparator::build(const MipProblem& p) {
 }
 
 void ImpliedBoundSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
-  if (!built_) build(ctx.p);
+  if (!built_) build(ctx.p, ctx.imp_clique > 0);
+  separate_single(ctx, out);
+  extra_work_ = 0;
+  if (ctx.imp_clique < 2 || imp_side_.size() != imps_.size()) return;
+  combiner_.begin_call();
+  if (!combiner_.ready()) {
+    combiner_.begin(ctx);
+    for (size_t k = 0; k < imps_.size(); ++k) {
+      const Implication& im = imps_[k];
+      if (imp_side_[k] >= 0) combiner_.offer(ctx.p, im.x, im.y, im.v0, im.v1, im.upper, imp_side_[k]);
+    }
+    combiner_.close();
+  }
+  combiner_.separate(ctx, out);  // after all the others: their order is the one without it
+  extra_work_ = combiner_.work();
+}
+
+void ImpliedBoundSeparator::separate_single(const SepaContext& ctx, std::vector<Cut>& out) {
   const double* xv = ctx.x;
   auto check = [&](const auto& im) {
     const double bound = im.v0 + (im.v1 - im.v0) * xv[im.y];

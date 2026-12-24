@@ -541,10 +541,14 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   constraint in the subtree.
 - **Presolve:** singleton rows and columns, bound, coefficient and GCD tightening, parallel rows
   and columns, dual fixing and dual bound strengthening, dominated columns, aggregation and
-  substitution, probing, clique merging and clique extension, with full postsolve.
+  substitution, probing, clique merging and clique extension, with full postsolve. A
+  coefficient is never tightened, not even by rounding, below what its row needs. Each new
+  solution of the presolved model is checked against the original model during the search. Where
+  identical variables are solved as one sum, only the final answer is. A better solution that the
+  check finds while it repairs one takes its place.
 - **Cutting planes:**
   - Gomory mixed-integer cuts;
-  - c-MIR cuts on aggregated rows;
+  - c-MIR cuts on aggregated rows, and on pairs of very long covering rows;
   - lifted knapsack covers;
   - clique, implied-bound and zero-half cuts;
   - tableau cuts at tree nodes;
@@ -552,13 +556,15 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
 - **Primal heuristics:**
   - simple rounding, diving and local search;
   - the feasibility pump and feasibility jump;
-  - large-neighbourhood sub-MIPs: RINS, RENS and crossover.
+  - large-neighbourhood sub-MIPs: RINS, RENS and crossover;
+  - lattice basis reduction for a first solution of a few equations over many integer variables.
 - **Branch-and-bound:**
-  - reliability branching on pseudocosts with strong branching;
+  - reliability branching on pseudocosts with strong branching, whose proofs close subproblems at once;
   - node-level domain propagation and conflict analysis;
   - reduced-cost fixing and objective propagation with clique implications;
   - symmetry handling (orbital branching, orbitopes, symmetry-breaking reductions from a
     stabilizer chain);
+  - equal vehicles of a fleet, each with its own copy of the arcs, solved as one flow first;
   - root and in-tree restarts.
 - **Parallelism:** multithreaded tree search, either opportunistic or fully deterministic
   (`--deterministic` gives the same result on every run with the same thread count). A run that
@@ -581,7 +587,7 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   search); its node QP solver keeps a dense copy of the Hessian, so MIQPs with more than 3000
   columns fall back to the much slower barrier at every node. Dual values for continuous QPs come
   from the interior point (no basis); none for MIQPs. The incumbent callback is not called for
-  quadratic objectives. MIQP performance is far from the commercial solvers.
+  quadratic objectives.
 - **Quadratic constraints:** presolve, symmetry handling and restarts are off for these models;
   in deterministic mode the tangent cuts found at nodes are applied only between the rounds of the
   parallel search, so such models can be much slower there. Rows are judged to the absolute 1e-6

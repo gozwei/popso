@@ -1762,6 +1762,10 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   }();
   opt.product_partition = products_env >= 0 ? products_env
                           : ((it / 16) ^ (it / 64) ^ (it / 1024)) % 2 == 1 ? 1 + (it / 2) % 2 : 0;
+  // Coefficients tightened to no less than their gap (T-1089): MILP_COEF_TIGHT_ROUND=0 / 1 sets it in every case;
+  // else on where an odd number of bits 32, 512 and 2048 are set (about half the cases).
+  static const int ctround_env = [] { const char* v = std::getenv("MILP_COEF_TIGHT_ROUND"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.coef_tight_round = ctround_env >= 0 ? ctround_env != 0 : ((it / 32) ^ (it / 512) ^ (it / 2048)) % 2 == 1;
   return opt;
 }
 
@@ -1845,6 +1849,7 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_VI_PROP", [](PresolveOptions& o) { o.vi_prop = 3; }},  // 2 is 1 here: these presolves get no objective's range
     {"MILP_MERGE_ITEMS", [](PresolveOptions& o) { o.merge_items = false; }},  // the default before T-0993
     {"MILP_PRODUCT_PARTITION", [](PresolveOptions& o) { o.product_partition = 2; }},
+    {"MILP_COEF_TIGHT_ROUND", [](PresolveOptions& o) { o.coef_tight_round = false; }},  // the default before T-1092
 };
 constexpr int kNumSingleSwitches = static_cast<int>(std::size(kSingleSwitches));
 
@@ -1944,6 +1949,7 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_SUBST_EXACT", subst_exact),
     POPSO_NAMED_FIELD("MILP_SUBST_ROUNDOFF", subst_roundoff),
     POPSO_NAMED_FIELD("MILP_COST_CANCEL_ROUND", cost_cancel_round),
+    POPSO_NAMED_FIELD("MILP_COEF_TIGHT_ROUND", coef_tight_round),
     POPSO_NAMED_FIELD("MILP_EXACT_SIDE_RECORD", exact_side_record),
     POPSO_NAMED_FIELD("MILP_FIXED_VALUE_ERR", fixed_value_err),
     POPSO_NAMED_FIELD("MILP_COEF_ERR_RANGE", coef_err_range),

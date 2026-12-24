@@ -14,9 +14,9 @@ namespace milp {
 
 namespace {
 
-std::atomic<int> g_modules_override{-1};
+std::atomic<int> g_modules_override{-1}, g_yield_override{-1};
 std::atomic<long long> g_nets1{0}, g_nets2{0}, g_sets{0}, g_cuts_module{0}, g_cuts_place{0}, g_cuts_flow{0}, g_lp_cuts{0},
-    g_work{0};
+    g_work{0}, g_judged{0}, g_stops{0};
 
 constexpr double kSupplyTol = 1e-6;     // a commodity's net demand in a set below this does not count (as separate_mcf)
 constexpr double kMinScore = 1e-4;      // violated sets, relative to max(1, side)
@@ -44,6 +44,14 @@ bool mcf_modules_enabled() {
 
 void set_mcf_modules(int mode) { g_modules_override.store(mode, std::memory_order_relaxed); }
 
+bool mcf_yield_stop_enabled() {
+  static const bool env = [] { const char* v = std::getenv("MILP_MCF_YIELD_STOP"); return v && std::atoi(v) != 0; }();
+  const int o = g_yield_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void set_mcf_yield_stop(int mode) { g_yield_override.store(mode, std::memory_order_relaxed); }
+
 McfCounts mcf_counts() {
   McfCounts c;
   c.nets1 = g_nets1.load(std::memory_order_relaxed), c.nets2 = g_nets2.load(std::memory_order_relaxed);
@@ -51,6 +59,7 @@ McfCounts mcf_counts() {
   c.cuts_module = g_cuts_module.load(std::memory_order_relaxed), c.cuts_place = g_cuts_place.load(std::memory_order_relaxed);
   c.cuts_flow = g_cuts_flow.load(std::memory_order_relaxed), c.lp_cuts = g_lp_cuts.load(std::memory_order_relaxed);
   c.work = g_work.load(std::memory_order_relaxed);
+  c.judged = g_judged.load(std::memory_order_relaxed), c.stops = g_stops.load(std::memory_order_relaxed);
   return c;
 }
 
@@ -62,6 +71,7 @@ void count_mcf(const McfCounts& add) {
   g_cuts_flow.fetch_add(add.cuts_flow, std::memory_order_relaxed);
   g_lp_cuts.fetch_add(add.lp_cuts, std::memory_order_relaxed);
   g_work.fetch_add(add.work, std::memory_order_relaxed);
+  g_judged.fetch_add(add.judged, std::memory_order_relaxed), g_stops.fetch_add(add.stops, std::memory_order_relaxed);
 }
 
 McfModuleSearch::McfModuleSearch(const MipProblem& p, const McfNetwork& net) : net_(net), n_(p.num_cols()) {

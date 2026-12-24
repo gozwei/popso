@@ -1,7 +1,7 @@
 #pragma once
-// Strong branching's closed children (MILP_SB_PROOF, off; T-1044). A probe that ends infeasible or at the cutoff
-// proves that its child holds no point better than the cutoff. Without the switch that proof only selects the column:
-// the child is made like any other, and its node proves the same again (path, propagation or its LP).
+// Strong branching's closed children (MILP_SB_PROOF, T-1044; 2 by default since T-1092, 0 turns it off). A probe that
+// ends infeasible or at the cutoff proves that its child holds no point better than the cutoff. At 0 that proof only
+// selects the column: the child is made like any other, and its node proves the same again (path, propagation or its LP).
 // MILP_SB_PROOF=1 counts what that costs and what it teaches, and changes nothing: the closure of the selected column
 // is kept beside the tree under the child's node id, and the child is followed through its normal processing.
 //
@@ -78,11 +78,23 @@ struct SbChildRun {
 struct SbProofTotals {
   std::atomic<long long> made{0}, seen{0}, lp{0}, relaxed{0}, against{0};
   std::atomic<long long> given{0}, refused{0};  // MILP_SB_PROOF=2: closures that gave their child a bound, or did not
+  std::atomic<long long> given_sub{0}, refused_sub{0};  // those of them in sub-MIPs
 };
 inline SbProofTotals& sb_proof_totals() {
   static SbProofTotals t;
   return t;
 }
+
+// given and refused at one moment. solver.cpp prints their growth over a solve (process-wide: concurrent solves too).
+struct SbProofCounts {
+  long long given = 0, refused = 0, given_sub = 0, refused_sub = 0;
+};
+inline SbProofCounts sb_proof_counts() {
+  const SbProofTotals& t = sb_proof_totals();
+  return {t.given.load(), t.refused.load(), t.given_sub.load(), t.refused_sub.load()};
+}
+
+int sb_proof_mode();  // MILP_SB_PROOF now (branch_and_bound.cpp)
 
 // The counter of one search. Every call takes the lock: a measurement.
 class SbProofObs {

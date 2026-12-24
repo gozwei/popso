@@ -28,6 +28,7 @@ struct Conflict {
   double cutoff = kInf;  // objective cutoff it relies on (kInf: none)
   int owner = -1;        // worker that found it
   bool sb_closed = false;  // MILP_SB_PROOF: learned at a child strong branching had closed (a count)
+  bool replayed = false;   // MILP_CONFLICT_REPLAY: a clause shortened after the analysis (a count)
   bool is_clause() const { return !upper.empty(); }
   // Whether point x violates it (by more than tol in the linear case).
   bool violated_by(const std::vector<double>& x, double tol = 1e-6) const;
@@ -74,6 +75,8 @@ bool propagate_conflict(const Conflict& c, const std::vector<char>& is_int, std:
                         BoundTrail* trail = nullptr,
                         double idle_room = kInf);
 
+struct ConflictReplay;
+
 // Conflict analysis of a node proved infeasible by domain propagation (the
 // failure recorded in `trail`): walks the implication graph (reasons: rows of
 // `rows` with sides [row_lb, row_ub], and conflicts) backwards and appends to
@@ -84,12 +87,14 @@ bool propagate_conflict(const Conflict& c, const std::vector<char>& is_int, std:
 // max_lits literals are skipped (first_only: the analysis then ends instead of going on to the lower levels).
 // minimize: the first clause is minimized (literals implied by its other literals are dropped). stats (two
 // counters, or null): the entries read and the number of dropped literals are added to stats[0] and [1].
+// replay: the first clause appended is replaced by a shorter one where replay_clause (conflict_replay.hpp) gives one;
+// the other clauses and the number of clauses are the same without it.
 // Returns the number of clauses appended.
 int analyze_propagation_conflict(const BoundTrail& trail, const SparseMatrix& rows, const std::vector<double>& row_lb,
                                  const std::vector<double>& row_ub, const std::vector<char>& is_int,
                                  const std::vector<double>& glb, const std::vector<double>& gub, Index max_lits,
                                  int max_clauses, std::vector<Conflict>& out, bool first_only = false,
-                                 long long* stats = nullptr, bool minimize = false);
+                                 long long* stats = nullptr, bool minimize = false, ConflictReplay* replay = nullptr);
 
 // Per-worker pool of conflicts with column occurrence lists for propagation.
 // Bounded size: conflicts that have not propagated anything for the longest
@@ -119,6 +124,7 @@ class ConflictPool {
   long long last_clause_hits() const { return last_clause_hits_; }  // bounds implied / failures by clauses
   long long last_hits() const { return last_hits_; }  // conflicts (linear and clauses) that tightened or failed
   long long last_closed_hits() const { return last_closed_hits_; }  // of last_hits(), those with sb_closed
+  long long last_replayed_hits() const { return last_replayed_hits_; }  // of last_hits(), those with replayed
   const Conflict* culprit() const { return culprit_; }  // conflict that failed in the last propagate()
   int layout() const { return layout_; }
 
@@ -162,6 +168,7 @@ class ConflictPool {
   std::vector<Index> queue_;
   size_t capacity_ = 0, alive_ = 0;
   long long last_work_ = 0, last_clause_work_ = 0, last_clause_hits_ = 0, last_hits_ = 0, last_closed_hits_ = 0;
+  long long last_replayed_hits_ = 0;
   const Conflict* culprit_ = nullptr;
 };
 

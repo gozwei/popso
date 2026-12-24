@@ -15,6 +15,8 @@
 #include "milp/core/worker_pool.hpp"
 #include "milp/core/work.hpp"
 #include "milp/cuts/cancel_agg.hpp"
+#include "milp/cuts/cover_seq.hpp"
+#include "milp/cuts/imp_clique.hpp"
 #include "milp/cuts/mcf.hpp"
 #include "milp/cuts/order_cycle.hpp"
 #include "milp/cuts/row_hull.hpp"
@@ -281,6 +283,14 @@ RltStageCounts rlt_stage_counts() {
 
 bool rlt_stage_enabled() { return rlt_mode() == 3 || rlt_mode() == 4; }
 
+bool root_metric_enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("MILP_ROOT_METRIC");
+    return v && *v && *v != '0';
+  }();
+  return on;
+}
+
 CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverParams& params, const Logger& log,
                            const Timer& timer, double cutoff, CutData* data, bool sub_mip,
                            std::vector<Cut>* dropped, const std::function<void(const DualSimplex&)>& on_lp,
@@ -290,10 +300,13 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            int threads,
                            const std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)>&
                                fix_fn,
-                           bool time_share, bool obj_integral, const std::vector<double>* debug_point) {
+                           bool time_share, bool obj_integral, const std::vector<double>* debug_point,
+                           bool first_root) {
   if (cuts_disabled_by_env()) return CutLoopStats{};
   CutLoopOptions opt;
   opt.debug_point = debug_point;
+  opt.first_root = first_root;
+  opt.mir_retry = first_root && mir_retry_enabled();
   opt.threads = threads;
   opt.fix_fn = fix_fn;
   opt.on_lp = on_lp;
@@ -311,6 +324,8 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
   opt.zerohalf = !sub_mip;
   if (const char* v = std::getenv("MILP_MCF")) opt.mcf = *v != '0';
   opt.row_hull = row_hull_mode() == 2 || (row_hull_mode() == 1 && !sub_mip);
+  opt.cover_seq = first_root && !sub_mip && max_rounds < 0 && cover_seq_enabled();
+  opt.imp_clique = first_root && !sub_mip && max_rounds < 0 && imp_clique_enabled();
   opt.tol = params.tol;
   // Spend at most a fifth of the remaining time on cuts, not counting the initial LP solve
   // (needed anyway; on large models it can take most of that fifth).
@@ -447,6 +462,15 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   const long long iters0 = lp.iterations();
   const long long lp_work_initial = lp.work() - lp_work_start;
   if (opt.on_lp) opt.on_lp(lp);
+  auto metric = [&](const char* at, int round) {  // MILP_ROOT_METRIC
+    if (!opt.first_root || !root_metric_enabled()) return;
+    const double z = lp.objective();
+    const double safe = lp.factor_ready() ? lp.safe_bound(lp.row_duals(), opt.tol.dual_feas) : -kInf;
+    log.log(1, "ROOTMETRIC at=%s round=%d lp=%.17g safe=%.17g work=%lld iters=%lld rows=%d\n", at, round,
+            p.display_sense * (z + p.offset), p.display_sense * (safe + p.offset), work::now(), lp.iterations(),
+            static_cast<int>(lp.num_rows()));
+  };
+  metric("initial", 0);
   const double t_lp_end = timer.elapsed(), initial_lp_time = t_lp_end - t_lp0;
   stats.initial_lp_time = initial_lp_time;
   log.log(2, "  initial LP: %lld iterations, %.2fs (%d rows, %d cols)\n", iters0 - iters_start, initial_lp_time,
@@ -567,6 +591,25 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   };
   std::vector<std::unique_ptr<Separator>> seps = make_separators();
   if (seps.empty()) return stats;
+  // MILP_COVER_SEQ: on once the first completed round had a violated cut of the cover separator.
+  size_t cover_at = seps.size();
+  for (size_t s = 0; s < seps.size(); ++s) {
+    if (opt.cover_seq && std::strcmp(seps[s]->name(), "cover") == 0) cover_at = s;
+  }
+  // MILP_MCF_YIELD_STOP: the network separator, told its module cuts' yield after each round.
+  size_t yield_at = seps.size();
+  for (size_t s = 0; s < seps.size(); ++s) {
+    if (mcf_yield_stop_enabled() && mcf_modules_enabled() && std::strcmp(seps[s]->name(), "mcf") == 0) yield_at = s;
+  }
+  int cover_seq_state = opt.cover_seq ? 0 : -1;  // 0: no round completed yet, 1: on, -1: off
+  CoverSeqCounts seq_counts;
+  // MILP_IMP_CLIQUE: on once the first completed round had a violated cut of the implied bound separator.
+  size_t implbd_at = seps.size();
+  for (size_t s = 0; s < seps.size(); ++s) {
+    if (opt.imp_clique && std::strcmp(seps[s]->name(), "implbd") == 0) implbd_at = s;
+  }
+  int imp_clique_state = implbd_at < seps.size() ? 0 : -1;  // 0: no round completed yet, 1: on, -1: off
+  ImpCliqueCounts imp_counts;
   // MILP_DEBUG_SEPA_PAR=1 (a diagnostic, off; root cut loops with threads): every round is also separated by a
   // second set of the same separators, one after the other on this thread with one thread, after the round's
   // own separation; the run aborts on the first cut (or work count) that differs (check_separation). Read per
@@ -983,6 +1026,31 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   // MILP_CUT_PROFILE=1 (diagnostics, verbosity 2): per round and separator the separation time, its
   // candidates, those the pool kept, those selected and those binding after the re-solve.
   static const bool profile = [] { const char* v = std::getenv("MILP_CUT_PROFILE"); return v && *v && *v != '0'; }();
+  // The same in the main search's first root loop: the bounds that its LP proves, in full precision and in the
+  // model's own objective, after the initial LP, after each round and at the end. On a copy of the LP and off the
+  // work count, so that the loop is the one without it.
+  const bool profile_root = profile && opt.first_root && !stage && log.verbosity() >= 2;
+  auto profile_bound = [&](const char* where) {
+    if (!profile_root) return;
+    const long long at = work::now();
+    long long uncounted = 0;
+    work::Collect discard(&uncounted);
+    DualSimplex copy(lp);
+    const bool duals = copy.refresh_factor();
+    const double trusted = duals ? copy.safe_objective(opt.tol.dual_feas) : -kInf;
+    const double proved = duals ? copy.safe_bound(copy.row_duals(), opt.tol.dual_feas) : -kInf;
+    log.log(2, "  root bound %s: rounds %d proved %.17g trusted %.17g lp %.17g work %lld lp work %lld iterations %lld rows %d\n",
+            where, stats.rounds, p.display_sense * (proved + p.offset), p.display_sense * (trusted + p.offset),
+            p.display_sense * (lp.objective() + p.offset), at, lp.work(), lp.iterations(), static_cast<int>(lp.num_rows()));
+  };
+  profile_bound("initial");
+  // MILP_ZH_OVERLAP: in rounds 2 to 4, once the first finished round had put a zero-half cut into its pool.
+  const bool zho_loop = opt.first_root && !stage && zh_overlap_enabled();
+  bool zho_seen = false;
+  ZhOverlapCounts zho;  // the loop's part of the counts
+  auto is_zerohalf = [](const std::unique_ptr<Separator>& s) { return std::strcmp(s->name(), "zerohalf") == 0; };
+  const size_t zh_sepa = static_cast<size_t>(std::find_if(seps.begin(), seps.end(), is_zerohalf) - seps.begin());
+  std::unique_ptr<Separator> zho_plain;  // profile: the separator without the switch
   // Separator backoff (opt.backoff): on large models some separators run every round without a cut selected
   // (opm2-z10-s4: clique cuts, 2.4 s per round, none found; snp-02-004-104 and uccase12: c-MIR ~1 s per round
   // after round 3; proteindesign121hz512p9: Gomory cuts all too dense for the pool), over a third of the
@@ -990,6 +1058,12 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   std::vector<int> sepa_fails(seps.size(), 0), sepa_next(seps.size(), 1);
   const double matrix_pass = static_cast<double>(p.A.index.size()) + static_cast<double>(n + m0);
   double work_std = -1.0;  // loop_work after the first max_rounds rounds (cheap_sep_factor)
+  // MILP_MIR_RETRY (CutLoopOptions::mir_retry): whether a round was completed, and c-MIR found a cut in the first one;
+  // MILP_CANCEL_AGG's separator for the counts of MILP_ROOT_METRIC. A cut of it: its origin.
+  bool retry_seen = false, retry_on = false;
+  MirRetryCounts retried;  // the round's (its cut loop part)
+  std::unique_ptr<Separator> retry_other;
+  auto is_retry = [](const Cut& c) { return std::strcmp(c.origin, kMirRetryOrigin) == 0; };
   auto cheap = [&]() {
     if (opt.cheap_sep_factor > 0.0 && work_std > 0.0 && loop_work - work_std > opt.cheap_sep_factor * work_std) {
       return false;
@@ -1121,6 +1195,13 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     SepaContext ctx{p, lp, x, m0, data, round, popt.max_nnz};
     ctx.threads = opt.threads;
     ctx.row_cuts = &row_cuts, ctx.row_cuts_first = r0;
+    if (imp_clique_state >= 0) {
+      ctx.imp_clique = imp_clique_state == 1 && round >= kImpCliqueFirstRound && round <= kImpCliqueLastRound ? 2 : 1;
+    }
+    ctx.mir_retry = retry_on && round >= 2 && round <= 4;
+    if (opt.mir_retry) add_mir_retry_counts(retried);
+    retried = {};
+    ctx.cover_seq = cover_seq_state == 1 && round >= kCoverSeqFirstRound && round <= kCoverSeqLastRound;
     // On dual degenerate LPs (cuts mostly move the solution between alternative optima, many cheap
     // rounds are typical) separators skip their expensive variants (c-MIR paths through integer
     // columns): neos-3381206-awhea's flat rounds are capped by time, and once its bound moves the
@@ -1153,6 +1234,39 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     }
     double round_sep_time[16] = {0.0};
     bool called[16] = {false};
+    ctx.zh_overlap = zho_seen && round >= 2 && round <= 4;
+    const ZhOverlapCounts zho_before = ctx.zh_overlap && profile_root ? zh_overlap_counts() : ZhOverlapCounts{};
+    size_t zho_ordinary = 0;  // profile: the ordinary cuts of the zero-half call, and whether they are those
+    bool zho_same = true;     // without the switch
+    // MILP_ZH_OVERLAP: a zero-half call's cuts just before they go to the pool. A stop seen now drops its rebuilt
+    // sums, which are the last ones.
+    auto zho_admit = [&](std::vector<Cut>& v) {
+      const auto first = std::find_if(v.begin(), v.end(), zh_overlap_cut);
+      if (profile_root) {
+        long long uncounted = 0;
+        work::Collect discard(&uncounted);
+        SepaContext plain = ctx;
+        plain.zh_overlap = false, plain.threads = 1;
+        if (!zho_plain) zho_plain = make_zerohalf_separator();
+        std::vector<Cut> ref;
+        zho_plain->separate(plain, ref);
+        zho_ordinary = static_cast<size_t>(first - v.begin());
+        zho_same = ref.size() == zho_ordinary && std::equal(ref.begin(), ref.end(), v.begin(), [](const Cut& a, const Cut& b) {
+                     return a.idx == b.idx && a.val == b.val && a.rhs == b.rhs;
+                   });
+      }
+      if (first == v.end() || !zh_overlap_stopped()) return;
+      v.erase(first, v.end());
+      ++zho.stopped;
+    };
+    // A cut of separator s into the pool. MILP_MIR_RETRY's and MILP_IMP_CLIQUE's are not among those it found.
+    auto pool_add = [&](size_t s, Cut& c) {
+      const bool retry = is_retry(c), combined = is_imp_clique(c);
+      c.sepa = static_cast<int>(s);
+      const bool kept = pool.add(std::move(c), x);
+      if (retry) retried.pooled += kept;
+      else if (!combined) found[s] += kept;
+    };
     if (opt.threads <= 1) {
       for (size_t s = 0; s < seps.size(); ++s) {
         if (opt.backoff && round < sepa_next[s]) continue;
@@ -1170,15 +1284,14 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
         sep_time[s] += round_sep_time[s];
         stats.sep_time += round_sep_time[s];
         raw[s] = static_cast<int>(cand.size());
+        const long long own_work = seps[s]->work() - seps[s]->extra_work();
         if (!given) {
           work::add(seps[s]->work());
-          sep_units += seps[s]->work();
+          sep_units += own_work;
         }
-        if (opt.sepa_work) loop_work += static_cast<double>(seps[s]->work());
-        for (Cut& c : cand) {
-          c.sepa = static_cast<int>(s);
-          found[s] += pool.add(std::move(c), x);
-        }
+        if (opt.sepa_work) loop_work += static_cast<double>(own_work);
+        if (ctx.zh_overlap && s == zh_sepa) zho_admit(cand);
+        for (Cut& c : cand) pool_add(s, c);
       }
     } else {
       // The separators as tasks on the loop's threads (separate_round), then their cuts into the pool in the
@@ -1215,18 +1328,107 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       for (size_t s : sep_calls) {
         sep_time[s] += round_sep_time[s];
         raw[s] = static_cast<int>(sep_out[s].size());
+        const long long own_work = seps[s]->work() - seps[s]->extra_work();
         work::add(seps[s]->work());
-        sep_units += seps[s]->work();
-        if (opt.sepa_work) loop_work += static_cast<double>(seps[s]->work());
-        for (Cut& c : sep_out[s]) {
-          c.sepa = static_cast<int>(s);
-          found[s] += pool.add(std::move(c), x);
-        }
+        sep_units += own_work;
+        if (opt.sepa_work) loop_work += static_cast<double>(own_work);
+        if (ctx.zh_overlap && s == zh_sepa) zho_admit(sep_out[s]);
+        for (Cut& c : sep_out[s]) pool_add(s, c);
         sep_out[s].clear();
       }
     }
+    std::vector<Cut> without_retry;  // MILP_ROOT_METRIC: the selection without MILP_MIR_RETRY's cuts
+    if (retried.pooled > 0) {
+      long long w = 0;
+      if (opt.first_root && root_metric_enabled()) {
+        long long unused = 0;
+        work::Collect discard(&unused);
+        if (!retry_other) retry_other = make_cancel_agg_separator();
+        SepaContext other_ctx = ctx;
+        other_ctx.threads = 1, other_ctx.mir_retry = false;
+        std::vector<Cut> other;
+        retry_other->separate(other_ctx, other);
+        CutPool both = pool, without = pool;
+        for (Cut& c : other) both.add(std::move(c), x);
+        int of_other = 0;
+        both.drop_repeats(kMirRetryOrigin, "cagg", &of_other, &unused);
+        retried.repeats_cagg = of_other;
+        without.drop_origin(kMirRetryOrigin);
+        without_retry = without.select();
+      }
+      retried.repeats = pool.drop_repeats(kMirRetryOrigin, "cagg", nullptr, &w);
+      work::add(w);
+    }
+    auto zho_new = [](const Cut& c) { return c.pool_id < 0 && zh_overlap_cut(c); };  // not one of the dropped list
+    long long zho_kept = 0, zho_fresh = 0, zho_selected = 0, zho_displaced = 0;
+    std::vector<char> zho_row;  // per selected cut
+    if (ctx.zh_overlap) zho_kept = std::count_if(pool.cuts().begin(), pool.cuts().end(), zho_new);
+    if (zho_kept > 0) {
+      // Those that repeat another candidate leave: with no new row the round is the one without the switch.
+      long long visits = 0;
+      zho_fresh = zho_kept - static_cast<long long>(pool.remove_repeats(zho_new, &visits));
+      work::add(visits);
+      sep_units += visits;
+      if (opt.sepa_work) loop_work += static_cast<double>(visits);
+    }
+    // MILP_IMP_CLIQUE's cuts of this round: those that repeat another cut leave, so that the pool is the one without
+    // them where they say nothing new.
+    std::vector<uint64_t> imp_plain;  // statistics: the selection without them
+    if (ctx.imp_clique == 2 && called[implbd_at]) {
+      auto mine = [](const Cut& c) { return c.pool_id < 0 && is_imp_clique(c); };
+      const long long admitted = std::count_if(pool.cuts().begin(), pool.cuts().end(), mine);
+      if (admitted > 0) {
+        long long units = 0;
+        const std::vector<char> repeats = imp_clique_repeats(pool.cuts(), &units);
+        const long long left = std::count(repeats.begin(), repeats.end(), 1);
+        pool.remove(repeats);
+        work::add(units);
+        imp_counts.work += units, imp_counts.admitted += admitted, imp_counts.repeats += left;
+        if (left < admitted) {
+          CutPool plain = pool;
+          plain.remove_if(mine);
+          for (const Cut& c : plain.select()) imp_plain.push_back(cut_hash(c));
+        }
+      }
+    }
     const int pool_candidates = static_cast<int>(pool.size());
+    const bool seq_round = ctx.cover_seq && called[cover_at];
+    std::vector<uint64_t> seq_plain;  // statistics: the selection without MILP_COVER_SEQ's cuts
+    if (seq_round) {
+      ++seq_counts.rounds;
+      const long long before = seq_counts.admitted;
+      count_cover_seq_pool(pool.cuts(), seq_counts);
+      if (seq_counts.admitted > before) {
+        CutPool plain = pool;
+        plain.drop_origin(kCoverSeqOrigin);
+        for (const Cut& c : plain.select()) seq_plain.push_back(cut_hash(c));
+      }
+    }
+    std::vector<Cut> zho_without;  // profile: what the round selects without them
+    if (zho_fresh > 0 && profile_root) {
+      long long uncounted = 0;
+      work::Collect discard(&uncounted);
+      CutPool other = pool;
+      other.remove_if(zho_new);
+      zho_without = other.select();
+    }
     std::vector<Cut> cuts = pool.select();
+    if (!without_retry.empty()) {
+      // Also when none of them was selected: a cut in the pool changes the order among equal scores.
+      std::unordered_set<uint64_t> in;
+      for (const Cut& c : cuts) in.insert(cut_hash(c));
+      for (const Cut& c : without_retry) retried.displaced += !in.count(cut_hash(c));
+    }
+    if (!seq_plain.empty()) {  // likewise
+      std::unordered_set<uint64_t> with;
+      for (const Cut& c : cuts) with.insert(cut_hash(c));
+      for (uint64_t h : seq_plain) seq_counts.displaced += with.count(h) == 0;
+    }
+    if (!imp_plain.empty()) {  // likewise
+      std::unordered_set<uint64_t> with;
+      for (const Cut& c : cuts) with.insert(cut_hash(c));
+      for (uint64_t h : imp_plain) imp_counts.displaced += with.count(h) == 0;
+    }
     {
       Index rows = lp.num_rows() - m0;
       long long nnz = 0;
@@ -1248,15 +1450,40 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       tr_added += static_cast<long long>(cuts.size());
       tr_readded += tr_round_readd, tr_resep += tr_round_resep;
     }
+    if (ctx.zh_overlap) {
+      for (const Cut& c : cuts) zho_row.push_back(zho_new(c)), zho_selected += zho_row.back();
+      for (const Cut& c : zho_without) {
+        zho_displaced += std::none_of(cuts.begin(), cuts.end(), [&](const Cut& o) {
+          return o.rhs == c.rhs && o.idx == c.idx && o.val == c.val;
+        });
+      }
+      zho.kept += zho_kept, zho.fresh += zho_fresh, zho.selected += zho_selected;
+    }
     int sel[16] = {0};  // selected fresh cuts per separator
     std::vector<int> cut_sepa;  // profile
+    // The fresh cuts of MILP_MIR_RETRY, MILP_COVER_SEQ and MILP_IMP_CLIQUE among them (positions in cuts); not in sel:
+    // the backoff goes without them.
+    std::vector<Index> retry_rows, seq_rows, imp_rows;
+    std::vector<Index> yield_rows;  // MILP_MCF_YIELD_STOP: the fresh module cuts among them
+    const bool yield_round = yield_at < seps.size() && called[yield_at];
     for (const Cut& c : cuts) {
-      if (c.pool_id < 0 && c.sepa >= 0) ++sel[c.sepa];
+      if (yield_round && c.pool_id < 0 && std::strcmp(c.origin, "mcfmod") == 0) {
+        yield_rows.push_back(static_cast<Index>(&c - cuts.data()));
+      }
+      const bool retry = ctx.mir_retry && c.pool_id < 0 && is_retry(c);
+      const bool seq = seq_round && c.pool_id < 0 && is_cover_seq(c);
+      const bool combined = c.pool_id < 0 && is_imp_clique(c);
+      if (retry) retry_rows.push_back(static_cast<Index>(&c - cuts.data()));
+      if (seq) seq_rows.push_back(static_cast<Index>(&c - cuts.data()));
+      if (combined) imp_rows.push_back(static_cast<Index>(&c - cuts.data()));
+      if (!retry && !seq && !combined && c.pool_id < 0 && c.sepa >= 0) ++sel[c.sepa];
       if (profile) cut_sepa.push_back(c.pool_id < 0 ? c.sepa : -1);
     }
+    retried.selected = static_cast<long long>(retry_rows.size());
     for (size_t s = 0; s < seps.size(); ++s) {
       if (!called[s]) continue;
-      if (sel[s] > 0 || std::max(static_cast<double>(seps[s]->work()), matrix_pass) < opt.backoff_work) {
+      const long long own_work = seps[s]->work() - seps[s]->extra_work();
+      if (sel[s] > 0 || std::max(static_cast<double>(own_work), matrix_pass) < opt.backoff_work) {
         sepa_fails[s] = 0, sepa_next[s] = round + 1;
       } else {
         ++sepa_fails[s];
@@ -1413,8 +1640,54 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     stats.max_carry = std::max(stats.max_carry, round_max_carry);
     record(cuts);
     if (opt.on_lp) opt.on_lp(lp);
+    if (imp_clique_state == 0) {
+      imp_clique_state = found[implbd_at] > 0 ? 1 : -1;
+      imp_counts.loops += imp_clique_state == 1;
+    }
+    imp_counts.selected += static_cast<long long>(imp_rows.size());
+    for (Index k : imp_rows) imp_counts.binding += !lp.row_is_basic(first_new + k);
+    metric("round", round);
+    if (opt.mir_retry) {
+      if (!retry_seen) {  // the first completed round: whether c-MIR found a cut
+        retry_seen = true;
+        for (size_t s = 0; s < seps.size(); ++s) retry_on = retry_on || (found[s] > 0 && std::strcmp(seps[s]->name(), "mir") == 0);
+      }
+      for (Index k : retry_rows) retried.binding += !lp.row_is_basic(first_new + k);
+      if (ctx.mir_retry) {
+        log.log(2, "  c-MIR retry, round %d: %lld cuts in the pool, %lld repeats, %lld selected (%lld others left out), %lld "
+                "binding\n", round, retried.pooled, retried.repeats, retried.selected, retried.displaced, retried.binding);
+      }
+    }
+    if (cover_seq_state == 0) {  // the first completed round: whether the cover separator found a cut
+      cover_seq_state = cover_at < seps.size() && found[cover_at] > 0 ? 1 : -1;
+      seq_counts.loops += cover_seq_state == 1;
+    }
+    seq_counts.selected += static_cast<long long>(seq_rows.size());
+    for (Index k : seq_rows) seq_counts.binding += !lp.row_is_basic(first_new + k);
+    if (yield_round) {
+      long long binding = 0;
+      for (Index k : yield_rows) binding += !lp.row_is_basic(first_new + k);
+      seps[yield_at]->note_module_yield(static_cast<long long>(yield_rows.size()), binding);
+      if (!ref_seps.empty()) ref_seps[yield_at]->note_module_yield(static_cast<long long>(yield_rows.size()), binding);
+    }
     obj = lp.objective();
     stats.bound_after = obj;
+    if (zho_loop && history.size() == 1) zho_seen = zh_sepa < seps.size() && found[zh_sepa] > 0, zho.loops += zho_seen;
+    if (ctx.zh_overlap) {
+      long long binding = 0;
+      for (size_t k = 0; k < cuts.size(); ++k) binding += zho_row[k] && !lp.row_is_basic(first_new + static_cast<Index>(k));
+      zho.binding += binding;
+      if (profile_root) {
+        const ZhOverlapCounts c = zh_overlap_counts();
+        log.log(2, "  zero-half overlap round %d: discarded %lld shared %lld light %lld rebuilt %lld inexact %lld range %lld "
+                "parity %lld left %lld work %lld kept %lld fresh %lld selected %lld binding %lld displaced %lld ordinary %zu %s\n",
+                round, c.discarded - zho_before.discarded, c.shared - zho_before.shared, c.light - zho_before.light,
+                c.rebuilt - zho_before.rebuilt, c.inexact - zho_before.inexact, c.range - zho_before.range,
+                c.parity - zho_before.parity, c.left - zho_before.left, c.work - zho_before.work, zho_kept, zho_fresh,
+                zho_selected, binding, zho_displaced, zho_ordinary, zho_same ? "unchanged" : "CHANGED");
+      }
+    }
+    profile_bound("round");
     if (obj - history.back() > 1e-9 * std::max(1.0, std::abs(obj))) {
       plateau_work = 0.0;
     } else {
@@ -1679,11 +1952,47 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     for (const Cut& k : row_cuts) c.kept += std::strcmp(k.origin, "cagg") == 0;
     add_cancel_agg_counts(c);
   }
+  if (opt.mir_retry && lp.num_rows() == r0 + static_cast<Index>(row_cuts.size())) {  // likewise
+    for (size_t k = 0; k < row_cuts.size(); ++k) {
+      if (!is_retry(row_cuts[k])) continue;
+      ++retried.kept;
+      retried.kept_binding += !lp.row_is_basic(r0 + static_cast<Index>(k));
+    }
+  }
+  if (opt.mir_retry) add_mir_retry_counts(retried);
+  metric(cut_off ? "end-cut-off" : "end", stats.rounds);
   // MILP_ROW_HULL's rows in this LP (none when the loop's cuts have all left; an RLT stage kept below may drop some).
   if (opt.row_hull && !stage && lp.num_rows() == r0 + static_cast<Index>(row_cuts.size())) {
     count_row_hull_final(std::count_if(row_cuts.begin(), row_cuts.end(),
                                        [](const Cut& c) { return std::strcmp(c.origin, "rowhull") == 0; }));
   }
+  if (opt.cover_seq) {  // the rows of MILP_COVER_SEQ in this LP (none when the loop's cuts have all left)
+    if (lp.num_rows() == r0 + static_cast<Index>(row_cuts.size())) {
+      seq_counts.in_final_lp = std::count_if(row_cuts.begin(), row_cuts.end(), is_cover_seq);
+    }
+    add_cover_seq_counts(seq_counts);
+  }
+  if (opt.imp_clique) {  // MILP_IMP_CLIQUE's rows in this LP (likewise)
+    if (end_status == LpStatus::Optimal && lp.num_rows() == r0 + static_cast<Index>(row_cuts.size())) {
+      for (size_t k = 0; k < row_cuts.size(); ++k) {
+        if (!is_imp_clique(row_cuts[k])) continue;
+        ++imp_counts.in_final_lp;
+        imp_counts.final_binding += !lp.row_is_basic(r0 + static_cast<Index>(k));
+      }
+    }
+    add_imp_clique_counts(imp_counts);
+  }
+  if (zho_loop) {
+    if (lp.num_rows() == r0 + static_cast<Index>(row_cuts.size())) {  // else they have left
+      for (size_t k = 0; k < row_cuts.size(); ++k) {
+        if (!zh_overlap_cut(row_cuts[k])) continue;
+        ++zho.end_rows;
+        zho.end_binding += end_status == LpStatus::Optimal && !lp.row_is_basic(r0 + static_cast<Index>(k));
+      }
+    }
+    add_zh_overlap_counts(zho);
+  }
+  if (end_status == LpStatus::Optimal) profile_bound("end");
   // The RLT stage (CutLoopOptions::rlt_stage). The LP and everything the loop returns are as without it up to here and
   // stay so unless the stage is kept: it works on copies, calls none of the search's callbacks (on_lp records
   // global bounds, fix_fn fixes columns for good) and takes its work off this thread's count.
@@ -1739,6 +2048,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       CutLoopOptions so = opt;
       so.rlt_stage = false;
       so.order_cycle = order_cuts;
+      so.first_root = so.mir_retry = so.cover_seq = so.imp_clique = false;
       so.in_stage = &st;
       so.max_rounds = opt.rlt_rounds, so.max_rounds_cheap = 0;
       so.max_cuts_per_round = popt.max_cuts;

@@ -1,4 +1,4 @@
-// MILP_INC_ORIG (T-1021; off by default; solver/postsolve.hpp): the search of a presolved problem takes a new incumbent
+// MILP_INC_ORIG (T-1021; on by default; solver/postsolve.hpp): the search of a presolved problem takes a new incumbent
 // only if the problem before presolve holds it. The model is t1021_sparsify_row.lp: presolve's sparsify puts
 // (r - 65 e) / 128 in r's place, whose tolerance of 1e-6 is 1.28e-4 in the model, and z = 0 (objective 0) misses the
 // model by 1e-4; the optimum is z = 1. milo-v12-6-r2-40-1 loses its solution in the same way: the false incumbent
@@ -9,6 +9,9 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <map>
+#include <mutex>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,6 +20,7 @@
 #include "milp/core/model.hpp"
 #include "milp/io/lp_reader.hpp"
 #include "milp/io/mps_reader.hpp"
+#include "milp/presolve/int_fold.hpp"
 #include "milp/presolve/presolve.hpp"
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/mip_problem.hpp"
@@ -57,7 +61,7 @@ TEST(inc_orig_solve_keeps_its_solution) {
   char past[32];
   std::snprintf(past, sizeof past, "%g", limit + 0.05);
   for (int on = 0; on < 2; ++on) {
-    const milp_test::ScopedEnv env("MILP_INC_ORIG", on ? "1" : nullptr);
+    const milp_test::ScopedEnv env("MILP_INC_ORIG", on ? nullptr : "0");  // on: the default
     CHECK(inc_orig() == (on != 0));
     for (int threads = 1; threads <= 2; ++threads) {
       for (int det = 0; det < 2; ++det) {
@@ -141,6 +145,94 @@ TEST(inc_orig_search_without_a_point_ends) {
   }
 }
 
+// t1087_near_parallel939.mps (T-1087): the terms of r1 and r2 reach 5e13, and the check's plain double sums of them are
+// off by more than the tolerance of 1e-6 at points that hold every row exactly. The check refused them all: 2,000 nodes
+// at gap 0 and no solution. They are measured without rounding error, and the first one closes the search.
+TEST(inc_orig_point_refused_by_rounding_alone) {
+  const milp_test::ScopedEnv env("MILP_INC_ORIG", "1");
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t1087_near_parallel939.mps");
+  MipProblem p;
+  REQUIRE(MipProblem::from_model(m, &p));
+  for (int threads = 1; threads <= 2; ++threads) {
+    for (int det = 0; det < 2; ++det) {
+      SolverParams params = test_params(threads, det != 0, 60.0);
+      params.mip_rel_gap = params.mip_abs_gap = 0.0;
+      params.node_limit = 2000;
+      const SolveResult a = solve(m, params);
+      bool ok = CHECK(a.status == Status::Optimal) && CHECK(a.has_solution) &&
+                CHECK_NEAR(a.objective, -8.484088547, 1e-6) && CHECK(a.stats.nodes <= 100);
+      ok = ok && CHECK(p.max_violation_exact(a.x, 0.0) <= 1e-6);
+      if (!ok) {
+        std::printf("  %d threads, deterministic %d: %s, solution %d, %.12g, %lld nodes\n", threads, det,
+                    to_string(a.status), a.has_solution ? 1 : 0, a.objective, a.stats.nodes);
+      }
+    }
+  }
+}
+
+// MILP_INC_ORIG_FOLD_LAZY (T-1096), t1096_fold_sparsify_row.lp: the model above beside items that MILP_FOLD_INT folds. The
+// folded problem holds the point with z = 0 (objective 17), and split back it misses the model. The fold's search takes
+// it, and postsolve_result refuses the answer: the solve ends as with MILP_INC_ORIG=0, OPTIMAL at 18 from the re-solve
+// without presolve, or without a solution where the limit leaves no time for that; never with 17. With the switch at 0
+// the point is split and refused when it is offered.
+TEST(inc_orig_fold_lazy_split_point_misses_the_model) {
+  const milp_test::ScopedEnv steps("MILP_PRESOLVE_OFF", kStepsOff);
+  const milp_test::ScopedEnv items("MILP_MERGE_ITEMS", "0");  // it would take the items in presolve (T-0962)
+  const milp_test::ScopedEnv fold("MILP_FOLD_INT", "1");
+  const Model m = read_lp(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t1096_fold_sparsify_row.lp");
+  const double limit = milp_test::kSanitized ? 2.0 : 0.4;
+  char past[32];
+  std::snprintf(past, sizeof past, "%g", limit + 0.05);
+  struct Arm {
+    SolveResult full, cut;
+    long long folds = 0, splits = 0;  // of the full solve
+  };
+  const auto run = [&](const char* check, const char* lazy, int threads, bool det, const char* taken = "0") {
+    const milp_test::ScopedEnv inc("MILP_INC_ORIG", check), only("MILP_INC_ORIG_FOLD_LAZY", lazy);
+    const milp_test::ScopedEnv take("MILP_INC_ORIG_TAKE", taken);  // T-1097
+    Arm a;
+    const IntFoldCounts before = int_fold_counts();
+    a.full = solve(m, test_params(threads, det, 60.0));
+    const IntFoldCounts after = int_fold_counts();
+    a.folds = after.folds - before.folds, a.splits = after.splits - before.splits;
+    const milp_test::ScopedEnv wait("MILP_DEBUG_RESOLVE_WAIT", past);
+    a.cut = solve(m, test_params(threads, det, limit));
+    return a;
+  };
+  for (int threads = 1; threads <= 2; ++threads) {
+    for (int det = 0; det < 2; ++det) {
+      const Arm off = run("0", nullptr, threads, det != 0), lazy = run("1", nullptr, threads, det != 0);
+      const Arm each = run("1", "0", threads, det != 0);
+      const Arm lazy_take = run("1", nullptr, threads, det != 0, nullptr);  // all defaults
+      const Arm each_take = run("1", "0", threads, det != 0, nullptr);
+      bool ok = true;
+      for (const Arm* a : {&off, &lazy, &each, &lazy_take, &each_take}) {
+        ok = CHECK(a->full.status == Status::Optimal) && CHECK(a->full.has_solution) &&
+             CHECK_NEAR(a->full.objective, 18.0, 1e-6) && CHECK(m.violation(a->full.x).max() <= 1e-6) &&
+             CHECK(a->folds == 1) && ok;
+        if (a->cut.has_solution) ok = CHECK(m.violation(a->cut.x).max() <= 1e-6) && ok;
+      }
+      ok = CHECK(off.cut.status == Status::TimeLimit && !off.cut.has_solution) && ok;
+      ok = CHECK(lazy.cut.status == Status::TimeLimit && !lazy.cut.has_solution) && ok;
+      if (det) {
+        ok = CHECK(lazy.full.stats.work == off.full.stats.work && lazy.full.stats.nodes == off.full.stats.nodes) && ok;
+        ok = CHECK(lazy.splits == off.splits && each.splits > off.splits) && ok;
+      }
+      if (!ok) {
+        const std::pair<const char*, const Arm*> arms[] = {
+            {"off", &off}, {"lazy", &lazy}, {"each", &each}, {"lazy, take", &lazy_take}, {"each, take", &each_take}};
+        for (const auto& [name, a] : arms) {
+          std::printf("  %d threads, deterministic %d, %s: %s %.10g, work %lld, %lld nodes, %lld folds, %lld splits; "
+                      "past the limit %s, solution %d, %.10g\n", threads, det, name,
+                      to_string(a->full.status), a->full.objective, static_cast<long long>(a->full.stats.work),
+                      static_cast<long long>(a->full.stats.nodes), a->folds, a->splits, to_string(a->cut.status),
+                      a->cut.has_solution ? 1 : 0, a->cut.objective);
+        }
+      }
+    }
+  }
+}
+
 // The check itself on the presolved problem, and what the solver does with the point it keeps.
 TEST(inc_orig_check_reads_the_problem_before_presolve) {
   const Logger quiet(0);
@@ -179,7 +271,10 @@ TEST(inc_orig_check_reads_the_problem_before_presolve) {
   REQUIRE(p.max_violation(right) <= 1e-9);
 
   KeptPoint held;
-  const auto check = incumbent_check(p, pre, params, timer, {}, &held);
+  const auto asks = [](const SearchOptions::IncumbentCheck& c) {
+    return [c](const std::vector<double>& x, double objective) { return c(x, objective, nullptr); };
+  };
+  const auto check = asks(incumbent_check(p, pre, params, timer, {}, &held));
   for (int again = 0; again < 2; ++again) CHECK(!check(pre.crush(wrong), 0.0));  // the second from the cache
   CHECK(held.x.empty());
   CHECK(check(pre.crush(repairable), 1.0));  // y1 moves by 1e-4, the same objective
@@ -214,7 +309,7 @@ TEST(inc_orig_check_reads_the_problem_before_presolve) {
   // point to answer with they are not begun.
   {
     KeptPoint later;
-    const auto fresh = incumbent_check(p, pre, params, timer, {}, &later);
+    const auto fresh = asks(incumbent_check(p, pre, params, timer, {}, &later));
     const std::atomic<bool> stop{true};
     {
       const InterruptScope interrupt(&stop);
@@ -230,10 +325,11 @@ TEST(inc_orig_check_reads_the_problem_before_presolve) {
   // p itself a presolved problem: the point goes to the check of the problem before the first presolve, in p's columns.
   std::vector<double> seen;
   double seen_obj = 0.0;
-  const auto nested = incumbent_check(p, pre, params, timer, [&](const std::vector<double>& x, double obj) {
+  const auto outer = [&](const std::vector<double>& x, double obj, std::vector<double>*) {
     seen = x, seen_obj = obj;
     return obj > 2.0;
-  }, nullptr);
+  };
+  const auto nested = asks(incumbent_check(p, pre, params, timer, outer, nullptr));
   CHECK(!nested(pre.crush(right), 1.0));
   CHECK(nested(pre.crush(right), 3.0));
   CHECK(seen_obj == 3.0);
@@ -264,4 +360,289 @@ TEST(inc_orig_check_reads_the_problem_before_presolve) {
   mr = ended(Status::Infeasible, false);
   answer_held(p, quiet, held, &mr);
   CHECK(!mr.has_solution);
+}
+
+// MILP_INC_ORIG_TAKE (T-1097; on by default): the check's repair LP finds a better point than the one asked for, and
+// the search takes it as its incumbent.
+
+namespace {
+
+// sparsify_row_model with costs on x1 .. x5, presolved as in inc_orig_check_reads_the_problem_before_presolve. z costs -1:
+// at a cost of 1 the search moves the start to z = 0, where no point of p is, before it asks for it.
+struct RepairedModel {
+  MipProblem p;
+  Presolver pre;
+  std::vector<double> start;  // in the presolved problem: it holds it, misses p by 1e-4, and with z = 1 is repairable
+
+  explicit RepairedModel(const std::vector<double>& x_costs) {
+    Model m = sparsify_row_model();
+    const std::vector<double> at = {200.0, 200.0, 200.0, 50.0, 350.0};
+    std::vector<double> x(m.obj.size(), 0.0);
+    for (size_t j = 0; j < x.size(); ++j) {
+      const std::string& name = m.col_names[j];
+      const size_t k = static_cast<size_t>(name[name.size() - 1] - '1');
+      if (name[0] == 'x') m.obj[j] = x_costs[k], x[j] = at[k];
+      if (name == "z") m.obj[j] = -1.0;
+      if (name == "y1" || name == "z") x[j] = 1.0;
+    }
+    REQUIRE(MipProblem::from_model(m, &p));
+    PresolveOptions o;
+    o.bound_tightening = o.coef_tightening = o.parallel_rows = o.parallel_cols = o.dominated_cols = false;
+    o.dual_fixing = o.dual_aggregation = o.aggregation = o.substitution = o.probing = false;
+    REQUIRE(pre.run(p, o, Logger(0)) == PresolveStatus::Reduced);
+    REQUIRE(pre.stats().sparsify_scaled == 1);
+    start = pre.crush(x);
+    REQUIRE(pre.reduced().max_violation(start) <= 1e-6);
+    CHECK_NEAR(p.max_violation(x), 1e-4, 1e-9);
+  }
+};
+
+}  // namespace
+
+// The check's side: which point it offers, and when it offers none.
+TEST(inc_orig_take_check_offers_the_repaired_point) {
+  const RepairedModel r({0.01, 0.02, 0.01, 0.03, 0.02});
+  const MipProblem& p = r.p;
+  const MipProblem& q = r.pre.reduced();
+  const Timer timer;
+  const SolverParams params = test_params(1, false, 60.0);
+  const double asked = q.objective(r.start);
+  const std::vector<double> junk = {1.0, 2.0};
+  std::vector<double> better = junk;
+  {
+    const milp_test::ScopedEnv off("MILP_INC_ORIG_TAKE", "0");
+    CHECK(!inc_orig_take());
+    KeptPoint held;
+    const auto check = incumbent_check(p, r.pre, params, timer, {}, &held);
+    for (int again = 0; again < 2; ++again) {
+      better = junk;
+      CHECK(check(r.start, asked, &better));
+      CHECK(better.empty());
+    }
+    CHECK(held.objective < asked - 0.1);  // the LP's point was better all the same
+  }
+  const milp_test::ScopedEnv on("MILP_INC_ORIG_TAKE", nullptr);  // the default
+  CHECK(inc_orig_take());
+  KeptPoint held;
+  const auto check = incumbent_check(p, r.pre, params, timer, {}, &held);
+  CHECK(check(r.start, asked, nullptr));  // a caller that wants no point
+  std::vector<double> first;
+  for (int again = 0; again < 2; ++again) {  // from the kept answer
+    better = junk;
+    CHECK(check(r.start, asked, &better));
+    REQUIRE(static_cast<Index>(better.size()) == q.num_cols());
+    CHECK(q.max_violation(better) <= 1e-6);
+    const std::vector<double> x = r.pre.postsolve(better);
+    CHECK(p.max_violation(x) <= 1e-6);
+    CHECK_NEAR(p.objective(x), q.objective(better), 1e-9);
+    CHECK(q.objective(better) < asked - 0.1);
+    CHECK_NEAR(p.objective(x), held.objective, 1e-9);
+    if (again == 0) first = better;
+  }
+  CHECK(better == first);
+
+  // The offered point is asked for in its turn: it holds as it is, and there is nothing better.
+  better = junk;
+  CHECK(check(first, q.objective(first), &better));
+  CHECK(better.empty());
+  // Asked for at the objective that the LP reaches: a yes, but no better point.
+  better = junk;
+  CHECK(check(r.start, held.objective, &better));
+  CHECK(better.empty());
+  // Refused: at an objective below the LP's, and with z = 0, where no point of p is.
+  better = junk;
+  CHECK(!check(r.start, held.objective - 0.1, &better));
+  CHECK(better.empty());
+  std::vector<double> wrong = r.start;
+  for (Index j = 0; j < q.num_cols(); ++j) {
+    if (q.is_int[j]) wrong[static_cast<size_t>(j)] = 0.0;
+  }
+  better = junk;
+  CHECK(!check(wrong, asked, &better));
+  CHECK(better.empty());
+
+  // p itself a presolved problem: its caller's better point would be in other columns, and is not asked for.
+  bool null = false;
+  const auto nested = incumbent_check(p, r.pre, params, timer,
+                                      [&](const std::vector<double>&, double, std::vector<double>* b) {
+                                        null = b == nullptr;
+                                        return true;
+                                      }, nullptr);
+  better = junk;
+  CHECK(nested(r.start, asked, &better));
+  CHECK(better.empty() && null);
+}
+
+// The search's side, with a check of the test's own: which offered points replace the one asked for.
+// min x + 2 y + 3 z  s.t.  x + y + z = 10, integers in [0, 10], z >= 1: optimum 12. The start costs 30.
+TEST(inc_orig_take_search_takes_what_holds_and_is_better) {
+  MipProblem p;
+  {
+    ModelBuilder b;
+    const Index x = b.add_col("x", 1, 0, 10, VarType::Integer);
+    const Index y = b.add_col("y", 2, 0, 10, VarType::Integer);
+    const Index z = b.add_col("z", 3, 1, 10, VarType::Integer);
+    const Index r = b.add_row("r", 10, 10);
+    for (const Index j : {x, y, z}) b.add_coef(r, j, 1);
+    REQUIRE(MipProblem::from_model(b.build(), &p));
+  }
+  struct Case {
+    const char* name;
+    std::vector<double> offer;
+    bool yes;
+    double first;  // the first incumbent's objective
+  };
+  const std::vector<Case> cases = {
+      {"better", {5, 4, 1}, true, 16.0},       {"none", {}, true, 30.0},
+      {"other columns", {9, 1}, true, 30.0},   {"misses the row", {5, 4, 0.99}, true, 30.0},
+      {"fractional", {5.5, 3.5, 1}, true, 30.0}, {"no better", {0, 0, 10}, true, 30.0},
+      {"refused", {5, 4, 1}, false, 12.0},
+  };
+  const Logger quiet(0);
+  for (const Case& c : cases) {
+    for (int threads = 1; threads <= 2; ++threads) {
+      for (int det = 0; det < 2; ++det) {
+        SearchOptions opts;
+        opts.check_resident = opts.feasibility_jump = false;
+        opts.start = {0, 0, 10};
+        opts.incumbent_check = [&](const std::vector<double>& x, double, std::vector<double>* better) {
+          const bool start = x[2] > 9.5;
+          if (better && start) *better = c.offer;
+          return c.yes || !start;
+        };
+        std::vector<double> trace;
+        opts.on_trace = [&](double obj, const char*, double) { trace.push_back(obj); };
+        const Timer timer;
+        const MipResult a = branch_and_bound(p, test_params(threads, det != 0, 60.0), quiet, timer, opts);
+        bool ok = CHECK(a.status == Status::Optimal) && CHECK(a.has_solution) && CHECK_NEAR(a.objective, 12.0, 1e-9);
+        ok = CHECK(!trace.empty()) && CHECK_NEAR(trace.front(), c.first, 1e-9) && ok;
+        if (!ok) {
+          std::printf("  %s, %d threads, deterministic %d: %s %.10g, first incumbent %.10g\n", c.name, threads, det,
+                      to_string(a.status), a.objective, trace.empty() ? 0.0 : trace.front());
+        }
+      }
+    }
+  }
+}
+
+// The points a tree finds, deterministic and not: knapsacks without heuristics and cuts, and a check that offers the
+// optimum for every point above it but the first, which is the root's. The second makes the optimum the incumbent. A
+// deterministic worker takes it itself, before the round's merge: the point it found is not asked for again there.
+TEST(inc_orig_take_in_the_tree) {
+  const Logger quiet(0);
+  std::mt19937 rng(10971);
+  int offers[2] = {0, 0};  // opportunistic, deterministic
+  for (int k = 0; k < 10; ++k) {
+    MipProblem p;
+    ModelBuilder b;
+    const int n = 25;
+    for (int j = 0; j < n; ++j) {
+      const double cost = -static_cast<double>(20 + rng() % 40);
+      b.add_col("x" + std::to_string(j), cost, 0, 1, VarType::Integer);
+    }
+    for (int i = 0; i < 3; ++i) {
+      const Index r = b.add_row("r" + std::to_string(i), -kInf, 200);
+      for (Index j = 0; j < n; ++j) b.add_coef(r, j, static_cast<double>(10 + rng() % 40));
+    }
+    REQUIRE(MipProblem::from_model(b.build(), &p));
+    for (int threads = 1; threads <= 2; ++threads) {
+      for (int det = 0; det < 2; ++det) {
+        const SolverParams params = test_params(threads, det != 0, 60.0);
+        SearchOptions opts;
+        opts.check_resident = opts.feasibility_jump = opts.root_heuristics = opts.root_cuts = false;
+        opts.sub_mip_heuristics = false;
+        const Timer timer;
+        const MipResult plain = branch_and_bound(p, params, quiet, timer, opts);
+        REQUIRE(plain.status == Status::Optimal && plain.has_solution);
+        std::mutex mu;
+        std::vector<double> first;
+        std::map<std::vector<double>, int> asked;  // the later points above the optimum
+        opts.incumbent_check = [&](const std::vector<double>& x, double obj, std::vector<double>* better) {
+          if (obj > plain.objective + 1e-6) {
+            const std::lock_guard<std::mutex> lk(mu);
+            if (first.empty()) first = x;
+            if (x != first) ++asked[x];
+            if (x != first && better) *better = plain.x;
+          }
+          return true;
+        };
+        std::vector<double> trace;
+        opts.on_trace = [&](double obj, const char*, double) { trace.push_back(obj); };
+        const MipResult a = branch_and_bound(p, params, quiet, timer, opts);
+        bool ok = CHECK(a.status == Status::Optimal && a.has_solution) && CHECK_NEAR(a.objective, plain.objective, 1e-6);
+        ok = CHECK(trace.size() <= 2) && ok;
+        for (const auto& [x, times] : asked) ok = CHECK(times == 1) && ok;
+        offers[det] += static_cast<int>(asked.size());
+        if (!ok) {
+          std::printf("  knapsack %d, %d threads, deterministic %d: %s %.10g for %.10g, %zu incumbents, ", k, threads, det,
+                      to_string(a.status), a.objective, plain.objective, trace.size());
+          std::printf("%zu points asked for\n", asked.size());
+        }
+      }
+    }
+  }
+  if (!(CHECK(offers[0] >= 5) && CHECK(offers[1] >= 5))) std::printf("  %d and %d offers\n", offers[0], offers[1]);
+}
+
+// Every point that the search takes from the check holds the model before presolve within 1e-6, at the objective that the
+// search has for it; random costs. The whole solve gives the same optimum with the switch and without it.
+TEST(inc_orig_take_points_hold_the_model) {
+  const milp_test::ScopedEnv steps("MILP_PRESOLVE_OFF", kStepsOff);
+  const milp_test::ScopedEnv env("MILP_INC_ORIG", "1");
+  const Logger quiet(0);
+  std::mt19937 rng(1097);
+  for (int k = 0; k < (milp_test::kSanitized ? 4 : 20); ++k) {
+    std::vector<double> costs(5);
+    for (double& c : costs) c = 0.001 * static_cast<double>(rng() % 50);
+    costs[4] += 0.05;  // the start has more of x5 than it needs
+    const int threads = 1 + k % 2;
+    const bool det = k % 4 >= 2;
+    const milp_test::ScopedEnv take("MILP_INC_ORIG_TAKE", nullptr);  // the default
+    const RepairedModel r(costs);
+    const MipProblem& q = r.pre.reduced();
+    const SolverParams params = test_params(threads, det, 60.0);
+    const Timer timer;
+    KeptPoint held;
+    const auto check = incumbent_check(r.p, r.pre, params, timer, {}, &held);
+    std::mutex mu;
+    std::vector<double> offered, trace;  // objectives
+    bool hold = true;
+    SearchOptions opts;
+    opts.check_resident = opts.feasibility_jump = false;
+    opts.start = r.start;
+    opts.incumbent_check = [&](const std::vector<double>& x, double obj, std::vector<double>* better) {
+      const bool yes = check(x, obj, better);
+      if (yes && better && !better->empty()) {
+        const std::vector<double> full = r.pre.postsolve(*better);
+        const std::lock_guard<std::mutex> lk(mu);
+        offered.push_back(q.objective(*better));
+        hold = hold && r.p.max_violation(full) <= 1e-6 && offered.back() < obj &&
+               std::abs(r.p.objective(full) - offered.back()) <= 1e-9;
+      }
+      return yes;
+    };
+    opts.on_trace = [&](double obj, const char*, double) { trace.push_back(obj); };
+    const MipResult a = branch_and_bound(q, params, quiet, timer, opts);
+    bool ok = CHECK(a.status == Status::Optimal && a.has_solution) && CHECK(hold) && CHECK(!offered.empty()) &&
+              CHECK(!trace.empty()) && CHECK_NEAR(trace.front(), offered.front(), 1e-9);
+
+    Model m = sparsify_row_model();
+    for (size_t j = 0; j < m.obj.size(); ++j) {
+      if (m.col_names[j][0] == 'x') m.obj[j] = costs[static_cast<size_t>(m.col_names[j][1] - '1')];
+    }
+    const SolveResult with = solve(m, params);
+    SolveResult without;
+    {
+      const milp_test::ScopedEnv off("MILP_INC_ORIG_TAKE", "0");
+      without = solve(m, params);
+    }
+    ok = CHECK(with.status == Status::Optimal && without.status == Status::Optimal) &&
+         CHECK_NEAR(with.objective, without.objective, 1e-6 + 1e-4 * std::abs(without.objective)) &&
+         CHECK(m.violation(with.x).max() <= 1e-6) && ok;
+    if (!ok) {
+      std::printf("  costs %d, %d threads, deterministic %d: search %s %.10g, %zu offered; solve %s %.10g, without %.10g\n",
+                  k, threads, det ? 1 : 0, to_string(a.status), a.objective, offered.size(), to_string(with.status),
+                  with.objective, without.objective);
+    }
+  }
 }

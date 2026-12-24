@@ -684,8 +684,10 @@ TEST(lp_safe_exact_near_parallel2768) {
 // a thirtieth of it with them: refused, the nodes are branched on, and the solve finishes as at 2 (T-0523's prototype:
 // 67 nodes, v0.17.0's count). Without the switch, at 1, a short run has no solution. That arm runs with
 // MILP_LATTICE_PAIR=0: the lattice step (default since T-0590) finds the optimum at the root and the fault it shows
-// no longer appears.
+// no longer appears. The refused rays are in the solve again without presolve, which MILP_INC_ORIG=1 (default since
+// T-1092) spares: 0 here; the next test has the defaults.
 TEST(lp_safe_exact_ray_int_tol_near_parallel2768) {
+  const milp_test::ScopedEnv inc_orig("MILP_INC_ORIG", "0");
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0526_near_parallel2768.mps");
   SafeExact sw(1);
   const auto params = [](int threads, unsigned seed, long long nodes) {
@@ -725,6 +727,7 @@ TEST(lp_safe_exact_ray_int_tol_near_parallel2768) {
 }
 
 // T-0530: the defaults (MILP_LP_SAFE_EXACT=1 with MILP_RAY_INT_TOL=1) are that pair: #2768 finishes with nothing set.
+// Its refused rays are those of the solve again without presolve: none since MILP_INC_ORIG=1 (T-1092) spares it.
 TEST(lp_safe_exact_default_near_parallel2768) {
   if (std::getenv("MILP_LP_SAFE_EXACT") != nullptr || std::getenv("MILP_RAY_INT_TOL") != nullptr) return;
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0526_near_parallel2768.mps");
@@ -734,14 +737,17 @@ TEST(lp_safe_exact_default_near_parallel2768) {
   p.time_limit = 60.0;
   p.node_limit = 5000;
   p.mem_limit_mb = milp_test::kTestMemLimitMb;
-  const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
-  const SolveResult r = milp_test::solve_unchecked(m, p);
-  const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
-  std::printf("  nothing set: %s, objective %.10g, %lld nodes; %lld rays refused for the integers\n",
-              to_string(r.status), r.objective, static_cast<long long>(r.stats.nodes),
-              c1.ray_int_refused - c0.ray_int_refused);
-  CHECK(r.status == Status::Optimal);
-  CHECK_NEAR(r.objective, -2.683730859, 1e-6);
-  CHECK(r.stats.nodes < 2000);
-  CHECK(c1.ray_int_refused > c0.ray_int_refused);
+  for (const char* inc_orig : {static_cast<const char*>(nullptr), "0"}) {
+    const milp_test::ScopedEnv env("MILP_INC_ORIG", inc_orig);
+    const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+    const SolveResult r = milp_test::solve_unchecked(m, p);
+    const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+    std::printf("  MILP_INC_ORIG %s: %s, objective %.10g, %lld nodes; %lld rays refused for the integers\n",
+                inc_orig ? inc_orig : "not set", to_string(r.status), r.objective, static_cast<long long>(r.stats.nodes),
+                c1.ray_int_refused - c0.ray_int_refused);
+    CHECK(r.status == Status::Optimal);
+    CHECK_NEAR(r.objective, -2.683730859, 1e-6);
+    CHECK(r.stats.nodes < 2000);
+    CHECK(!inc_orig || c1.ray_int_refused > c0.ray_int_refused);
+  }
 }

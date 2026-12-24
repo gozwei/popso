@@ -164,6 +164,9 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
     // (12 bytes per nonzero in every running sub-MIP) and copied back for the check of a postsolved point.
     const bool lend = p.A.nnz() >= 1000000;
     if (lend) q.A = SparseMatrix();
+    opts.first_rows = pre.reduced().num_rows();
+    opts.first_cols = pre.reduced().num_cols();
+    opts.first_nnz = pre.reduced().A.nnz();
     r = branch_and_bound(pre.reduced(), sp, log, timer, opts);
     if (lend && r.has_solution) q.A = p.A;
     if (r.has_solution) {

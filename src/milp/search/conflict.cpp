@@ -10,6 +10,7 @@
 #include <queue>
 
 #include "milp/cuts/cut.hpp"
+#include "milp/search/conflict_replay.hpp"
 #include "milp/search/propagation.hpp"
 
 namespace milp {
@@ -596,7 +597,7 @@ bool ConflictPool::propagate_impl(const std::vector<char>& is_int, const std::ve
                                   const std::vector<double>& gub, std::vector<double>& lb, std::vector<double>& ub,
                                   const std::vector<Index>& seeds, std::vector<Index>& tightened, long long now,
                                   BoundTrail* trail) {
-  last_work_ = last_clause_work_ = last_clause_hits_ = last_hits_ = last_closed_hits_ = 0;
+  last_work_ = last_clause_work_ = last_clause_hits_ = last_hits_ = last_closed_hits_ = last_replayed_hits_ = 0;
   if (alive_ == 0 || (work_limit < 0 && clause_work_limit < 0)) return true;
   // Linear conflicts and clauses have separate work limits (clauses are cheap
   // to propagate with watched literals); work_limit < 0 disables the linear ones.
@@ -698,6 +699,7 @@ bool ConflictPool::propagate_impl(const std::vector<char>& is_int, const std::ve
     if (trail) trail->hold(e.c);
     ++last_hits_;
     last_closed_hits_ += e.c->sb_closed;
+    last_replayed_hits_ += e.c->replayed;
     if (!ok) {
       e.last_used = now;
       culprit_ = e.c.get();
@@ -1149,8 +1151,9 @@ int analyze_propagation_conflict(const BoundTrail& trail, const SparseMatrix& ro
                                  const std::vector<double>& row_ub, const std::vector<char>& is_int,
                                  const std::vector<double>& glb, const std::vector<double>& gub, Index max_lits,
                                  int max_clauses, std::vector<Conflict>& out, bool first_only, long long* stats,
-                                 bool minimize) {
+                                 bool minimize, ConflictReplay* replay) {
   if (!trail.usable()) return 0;
+  const size_t first = out.size();
   PropAnalyzer a(trail, rows, row_lb, row_ub, is_int, glb, gub);
   static const bool resolve_cont = [] {
     const char* v = std::getenv("MILP_CONF_RESOLVE_CONT");
@@ -1161,6 +1164,10 @@ int analyze_propagation_conflict(const BoundTrail& trail, const SparseMatrix& ro
   a.minimize_ = minimize;
   const int n = a.run(max_lits, max_clauses, out);
   if (stats) stats[0] += a.min_work_ + a.explain_work_, stats[1] += a.min_dropped_;
+  if (replay && n > 0) {
+    Conflict shorter;
+    if (replay_clause(trail, is_int, glb, gub, out[first], *replay, shorter)) out[first] = std::move(shorter);
+  }
   return n;
 }
 

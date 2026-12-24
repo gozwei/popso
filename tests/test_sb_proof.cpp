@@ -1,4 +1,4 @@
-// MILP_SB_PROOF (sb_proof.hpp, T-1044; off): the children strong branching has closed, followed through the tree.
+// MILP_SB_PROOF (sb_proof.hpp, T-1044; 2 by default): the children strong branching has closed, followed through the tree.
 // Counting (1) changes nothing: the answers of small integer models are the enumerated optima in both queue drivers, the
 // deterministic tree is the one without it, and no followed child ends against its probe. Handing the proof on (2) gives
 // the closed child the probe's cutoff as its bound: the answers stay the enumerated ones, also below a cutoff from
@@ -8,9 +8,16 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <random>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
@@ -34,11 +41,11 @@ struct Tiny {
   std::vector<std::vector<int>> a;
 };
 
-Tiny tiny(unsigned seed) {
+Tiny tiny(unsigned seed, int n = 9, int m = 4) {
   std::mt19937 rng(seed);
   const auto draw = [&](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<unsigned>(hi - lo + 1)); };
   Tiny t;
-  t.n = 9, t.m = 4;
+  t.n = n, t.m = m;
   for (int j = 0; j < t.n; ++j) t.c.push_back(-draw(5, 40)), t.u.push_back(draw(1, 2));
   for (int i = 0; i < t.m; ++i) {
     std::vector<int> row;
@@ -163,6 +170,62 @@ struct Mode {
 };
 const Mode kModes[] = {{1, true}, {4, true}, {1, false}, {4, false}};
 
+#ifdef _WIN32
+int fd_dup(int fd) { return _dup(fd); }
+int fd_dup2(int a, int b) { return _dup2(a, b); }
+int fd_close(int fd) { return _close(fd); }
+int fd_of(std::FILE* f) { return _fileno(f); }
+#else
+int fd_dup(int fd) { return dup(fd); }
+int fd_dup2(int a, int b) { return dup2(a, b); }
+int fd_close(int fd) { return close(fd); }
+int fd_of(std::FILE* f) { return fileno(f); }
+#endif
+
+// What f printed to stdout (the logger's lines).
+std::string stdout_of(const std::function<void()>& f) {
+  std::fflush(stdout);
+  std::FILE* file = std::tmpfile();
+  if (!file) return {};
+  const int saved = fd_dup(fd_of(stdout));
+  if (saved < 0 || fd_dup2(fd_of(file), fd_of(stdout)) < 0) {
+    if (saved >= 0) fd_close(saved);
+    std::fclose(file);
+    return {};
+  }
+  f();
+  std::fflush(stdout);
+  fd_dup2(saved, fd_of(stdout));
+  fd_close(saved);
+  std::string s;
+  std::rewind(file);
+  char buf[4096];
+  size_t k;
+  while ((k = std::fread(buf, 1, sizeof buf, file)) > 0) s.append(buf, k);
+  std::fclose(file);
+  return s;
+}
+
+// The solve's lines of MILP_SB_PROOF=2 in a log: how many, and the last one's numbers.
+struct ProofLine {
+  int lines = 0;
+  long long used = -1, used_main = -1, used_sub = -1, refused = -1, refused_main = -1, refused_sub = -1;
+};
+
+ProofLine proof_line(const std::string& out) {
+  const std::string head = "Strong branching's closed children (MILP_SB_PROOF; every search of the solve, sub-MIPs "
+                           "included): ";
+  ProofLine l;
+  for (size_t at = out.find(head); at != std::string::npos; at = out.find(head, at + 1)) {
+    ++l.lines;
+    CHECK_EQ(std::sscanf(out.c_str() + at + head.size(),
+                         "%lld got the probe's cutoff as their bound (main search %lld, sub-MIPs %lld), %lld did not "
+                         "(main search %lld, sub-MIPs %lld)",
+                         &l.used, &l.used_main, &l.used_sub, &l.refused, &l.refused_main, &l.refused_sub), 6);
+  }
+  return l;
+}
+
 struct NoOwner : bnb::BasisOwner {
   void basis_released(const bnb::PackedBasis&) override {}
 };
@@ -198,10 +261,10 @@ TEST(sb_proof_count_same_tree) {
   int differ = 0;
   for (unsigned k = 0; k < 20; ++k) {
     const Tiny t = tiny(2000 + k);
-    milp_test::ScopedEnv env("MILP_SB_PROOF", nullptr);
+    milp_test::ScopedEnv env("MILP_SB_PROOF", "0");
     const long long made0 = sb_proof_totals().made;
     const MipResult off = solve(t, 2, true);
-    CHECK_EQ(sb_proof_totals().made - made0, 0);  // off by default
+    CHECK_EQ(sb_proof_totals().made - made0, 0);
     env.set("MILP_SB_PROOF", "1");
     const MipResult on = solve(t, 2, true);
     differ += off.nodes != on.nodes || off.lp_iterations != on.lp_iterations || off.objective != on.objective ||
@@ -346,4 +409,58 @@ TEST(sb_proof_use_enumeration) {
     CHECK(sb_proof_totals().given > given0);  // the models reach the switch
     CHECK_EQ(sb_proof_totals().against - against0, 0);
   }
+}
+
+// The solve's line counts the sub-MIPs' closures: the main search stops after its first node, its root heuristics'
+// sub-MIPs use closures. The count is the solve's own: the same solve again prints the same numbers, and one without a
+// search zeros. Nothing is printed with the switch off or by a count alone; with nothing set it is on.
+TEST(sb_proof_solve_line) {
+  const auto run = [](const Tiny& t, long long node_limit) {
+    SolverParams p;
+    p.verbosity = 1;
+    p.threads = 1;
+    p.deterministic = true;
+    p.time_limit = 60.0;
+    p.node_limit = node_limit;
+    p.mem_limit_mb = milp_test::kTestMemLimitMb;
+    const Model m = read_lp_string(lp_text(t));
+    return proof_line(stdout_of([&] { solve(m, p); }));
+  };
+  milp_test::ScopedEnv env("MILP_SB_PROOF", "0");
+  CHECK_EQ(run(tiny(3000, 50, 12), 1).lines, 0);
+  env.set("MILP_SB_PROOF", "1");
+  CHECK_EQ(run(tiny(3000, 50, 12), 1).lines, 0);
+  env.set("MILP_SB_PROOF", nullptr);
+  int sub_only = 0;
+  long long in_tree = 0;
+  for (unsigned k = 0; k < 4; ++k) {
+    const Tiny t = tiny(3000 + k, 50, 12);
+    const SbProofCounts before = sb_proof_counts();
+    const ProofLine a = run(t, 1);
+    const SbProofCounts after = sb_proof_counts();
+    CHECK_EQ(a.lines, 1);
+    CHECK_EQ(a.used, a.used_main + a.used_sub);
+    CHECK_EQ(a.refused, a.refused_main + a.refused_sub);
+    CHECK_EQ(a.used, after.given - before.given);
+    CHECK_EQ(a.used_sub, after.given_sub - before.given_sub);
+    CHECK_EQ(a.refused, after.refused - before.refused);
+    CHECK_EQ(a.refused_sub, after.refused_sub - before.refused_sub);
+    sub_only += a.used_main == 0 && a.used_sub > 0;
+    const ProofLine b = run(t, 1);
+    CHECK_EQ(b.lines, 1);
+    CHECK_EQ(b.used_main, a.used_main);
+    CHECK_EQ(b.used_sub, a.used_sub);
+    CHECK_EQ(b.refused, a.refused);
+    const ProofLine whole = run(t, -1);  // with its tree the main search has its own
+    CHECK_EQ(whole.lines, 1);
+    in_tree += whole.used_main;
+  }
+  CHECK(sub_only > 0);
+  CHECK(in_tree > 0);
+  Tiny none = tiny(3000);  // no row cuts anything off: solved without a search
+  for (int& b : none.b) b = 10000;
+  const ProofLine z = run(none, -1);
+  CHECK_EQ(z.lines, 1);
+  CHECK_EQ(z.used, 0);
+  CHECK_EQ(z.refused, 0);
 }

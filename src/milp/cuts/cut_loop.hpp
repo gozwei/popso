@@ -85,6 +85,7 @@ bool rlt_stage_enabled();  // MILP_RLT=3 or 4
 // mode, where a share that binds on a slower machine changes the counts).
 // `obj_integral`: CutLoopOptions::obj_integral (the cheap rounds' gap stop, MILP_CHEAP_GAP; `cutoff_fn` is its cutoff).
 // `debug_point` (optional): CutLoopOptions::debug_point.
+// `first_root`: CutLoopOptions::first_root.
 CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverParams& params, const Logger& log,
                            const Timer& timer, double cutoff, CutData* data = nullptr, bool sub_mip = false,
                            std::vector<Cut>* dropped = nullptr,
@@ -97,7 +98,14 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            const std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)>&
                                fix_fn = {},
                            bool time_share = true, bool obj_integral = false,
-                           const std::vector<double>* debug_point = nullptr);
+                           const std::vector<double>* debug_point = nullptr, bool first_root = false);
+
+// MILP_ROOT_METRIC=1 (diagnostics, off; read once per process): "ROOTMETRIC" lines at verbosity 1 for the main search's
+// first root cut loop: after its initial LP, after each round and at its end (before the RLT stage) the LP's objective
+// and the safe bound of its duals, both as the user sees the objective and in full precision, with the work count, and
+// the work count at the end of the root node. With MILP_MIR_RETRY also which of its cuts MILP_CANCEL_AGG's separator
+// finds at the same point, and the cuts that the selection takes without them. The search is the one without it.
+bool root_metric_enabled();
 
 struct CutLoopOptions {
   int max_rounds = 30;
@@ -173,6 +181,14 @@ struct CutLoopOptions {
   bool gomory = true, cover = true, mir = true, clique = true, implied_bound = true, zerohalf = true;
   bool mcf = true;  // network cut-sets (MILP_MCF=0: off)
   bool row_hull = false;  // exact hulls of rows with few distinct coefficients (MILP_ROW_HULL, T-0976; row_hull.hpp)
+  // Covers lifted a second time in rounds 2 to 4, when round 1 found violated cuts of the cover separator
+  // (MILP_COVER_SEQ, cover_seq.hpp). The rounds, the separators' backoff and the selection keep their rules: the
+  // backoff does not count these cuts.
+  bool cover_seq = false;
+  // Implied bounds combined over packing rows in rounds 2 to 4, when the implied bound separator's cuts of the first
+  // completed round were violated (MILP_IMP_CLIQUE, imp_clique.hpp). The rounds, the separators' backoff and the
+  // selection keep their rules: the first two do not count these cuts or their work.
+  bool imp_clique = false;
   Tolerances tol;
   // Called with the LP after every optimal solve of the loop (the initial one and each round's):
   // the root search records reduced costs of all these LP optima for reduced-cost fixing.
@@ -259,6 +275,13 @@ struct CutLoopOptions {
   RltStage* in_stage = nullptr;
   // false: no cycle and subtour cuts even with MILP_ORDER_CYCLE (the RLT stage of a loop whose trial of them was in vain).
   bool order_cycle = true;
+  // The first root cut loop of the main search (no restart before it, no sub-MIP; not its RLT stage): what
+  // MILP_MIR_RETRY, MILP_ZH_OVERLAP (cut.hpp), MILP_IMP_CLIQUE and MILP_ROOT_METRIC look at, and where
+  // MILP_CUT_PROFILE=1 prints the bounds that the loop's LPs prove.
+  bool first_root = false;
+  // MILP_MIR_RETRY (cut.hpp): c-MIR's calls in rounds 2 to 4 take up blocked paths again when it found a cut in the
+  // first round that was completed. The rounds' stops and the separators' backoff go without that work and those cuts.
+  bool mir_retry = false;
   // Diagnostics (MILP_DEBUG_SOL): the known optimal point the cuts are checked against, as the search holds it
   // (canonicalized for its orbitopes; empty when the search dropped it). nullptr: read from the file. The search
   // passes its own: cuts derived from bounds that the orbitopes fixed (root strong branching's global fixings)

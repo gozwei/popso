@@ -732,6 +732,10 @@ def log_stats(log_path):
                     r"every presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0946 (as T-0552's line)
         rec["cost_cancel_round"] = int(ms[-1])
+    ms = re.findall(r"^Coefficient tightenings kept from rounding below their gap \(MILP_COEF_TIGHT_ROUND; every presolve "
+                    r"of the solve, sub-MIPs included\): (\d+)", text, re.M)
+    if ms:  # T-1089 (as T-0552's line)
+        rec["coef_tight_round"] = int(ms[-1])
     ms = re.findall(r"^Side records cut to the exact rows', sides moved back in and coefficients kept at their exact "
                     r"values \(MILP_EXACT_SIDE_RECORD; every presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0926 (as T-0552's line)
@@ -779,6 +783,12 @@ def log_stats(log_path):
                     r"the solve, sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0729 (as T-0552's line)
         rec["implied_margin"] = int(ms[-1])
+    ms = re.findall(r"^Strong branching's closed children \(MILP_SB_PROOF; every search of the solve, sub-MIPs included\): "
+                    r"(\d+) got the probe's cutoff as their bound \(main search \d+, sub-MIPs (\d+)\), (\d+) did not "
+                    r"\(main search \d+, sub-MIPs (\d+)\)", text, re.M)
+    if ms:  # T-1085 (verbosity 1 with MILP_SB_PROOF=2, one line per solve; given 0: the switch changed nothing)
+        for key, v in zip(("given", "given_sub", "refused", "refused_sub"), ms[-1]):
+            rec["sb_proof_" + key] = int(v)
     ms = re.findall(r"^Incumbents against a proven verdict \(main searches of the solve\): (\d+) searches, (\d+) with "
                     r"an incumbent beyond the proven bound, (\d+) beyond the tree's, (\d+) after an infeasible root LP "
                     r"\((\d+) within the tolerance only\); (\d+) of them OPTIMAL", text, re.M)
@@ -896,6 +906,15 @@ def log_stats(log_path):
     if ms:  # T-0900 (verbosity 1 while the switch is on, zeros included; the last line is the whole)
         for k, key in enumerate(("cuts", "relaxed", "made", "dropped")):
             rec["mir_beta_" + key] = int(ms[-1][k])
+    ms = re.findall(r"^Zero-half sums with a slack counted twice \(MILP_ZH_OVERLAP; rounds 2 to 4 of the first root cut "
+                    r"loop\): loops (\d+), calls (\d+); discarded (\d+), with a common side (\d+), light (\d+), rebuilt "
+                    r"(\d+); refused: inexact (\d+), range (\d+), parity (\d+); left (\d+), stopped (\d+), work (\d+); "
+                    r"kept (\d+), fresh (\d+), selected (\d+), binding (\d+); at the end rows (\d+), binding (\d+)", text, re.M)
+    if ms:  # T-1073 (as above)
+        for k, key in enumerate(("loops", "calls", "discarded", "shared", "light", "rebuilt", "inexact", "range", "parity",
+                                 "left", "stopped", "work", "kept", "fresh", "selected", "binding", "end_rows",
+                                 "end_binding")):
+            rec["zh_overlap_" + key] = int(ms[-1][k])
     ms = re.findall(r"^Row sums without their continuous columns \(MILP_CANCEL_AGG; every cut loop of the solve, sub-MIPs "
                     r"included\): (\d+) of (\d+) problems with one, (\d+) row sets, (\d+) source rows from (\d+) rows, "
                     r"(\d+) columns cancelled; (\d+) cuts, (\d+) in the last LPs; work (\d+) to detect, (\d+) to separate, "

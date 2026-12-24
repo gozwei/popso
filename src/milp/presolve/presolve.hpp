@@ -525,6 +525,13 @@ struct PresolveOptions {
   // bounds) are computed without a rounding margin, like those of integral rows: 0.25 + 0.75 gives 1, not
   // 0.9999999996, and the row stays a clique (ProbingOptions::lift_dyadic; MILP_LIFT_DYADIC=1 switches it on).
   bool lift_dyadic = false;
+  // A coefficient tightening never leaves a coefficient below the gap it computed: its step |a| - gap is taken an ulp
+  // smaller where rounding made it larger (PresolveWork::coef_step; T-1089; on by default since T-1092,
+  // MILP_COEF_TIGHT_ROUND=0 switches it off).
+  // Off: the new coefficient is the gap rounded to a multiple of ulp(|a|), up to half of one short, and the row's
+  // margin does not hold |a| where the column's bound is 0: 2^37 y + 4.04 x >= 4.05323929 over binaries became
+  // 4.0532379150390625 y + ..., 1.37e-6 short, and y = 1 alone no longer met it (min 5 y + 9 x: 14 for 5).
+  bool coef_tight_round = true;
   // Probing gives back the outward slack of the continuous bounds its propagation derived, where that is provably
   // valid: liftings round to an integer again on integral data, and continuous columns pinned up to that slack
   // give equivalences (ProbingOptions::exact_slack). Levels: 0 off, 1 both, 2 the equivalences only (the liftings
@@ -776,6 +783,7 @@ struct PresolveStats {
   // cost_cancel_round: costs that the switch cancelled where the 1e-14 band keeps them, and kept where it cancels them.
   // Counted only with the switch on.
   long long cost_round_cancelled = 0, cost_round_kept = 0;
+  long long coef_tight_round = 0;  // coefficient tightenings whose step coef_tight_round made an ulp smaller
   long long subst_kept = 0;    // coefficients they cancelled to within 1e-14 and kept (subst_keep)
   long long subst_capped = 0;  // ... to within 1e-9 and kept: dropping them relaxed the row too much (subst_drop_cap)
   // subst_exact: coefficients and costs stored otherwise than without the switch (kept where it drops them or relaxes
@@ -977,6 +985,9 @@ class Presolver {
   // cost_round_kept) in every presolve of the process so far, the sub-MIPs' included (T-0946). Counts only. Zero over a
   // solve: the switch changed nothing in it.
   static long long cost_cancel_round_total();
+  // Steps that coef_tight_round made smaller (PresolveStats::coef_tight_round) in every presolve of the process so far,
+  // the sub-MIPs' included (T-1089). Counts only. Zero over a solve: the switch changed nothing in it.
+  static long long coef_tight_round_total();
   // Rows' records that took the error of a continuous column's value (PresolveStats::fixed_value_err) in every presolve
   // of the process so far, the sub-MIPs' included (T-0756). Counts only. Zero over a solve: the switch changed nothing
   // in it.

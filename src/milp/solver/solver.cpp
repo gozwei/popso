@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -27,21 +28,25 @@
 #include "milp/core/timer.hpp"
 #include "milp/core/work.hpp"
 #include "milp/cuts/cancel_agg.hpp"
+#include "milp/cuts/cover_seq.hpp"
 #include "milp/cuts/cut.hpp"
 #include "milp/cuts/cut_frac.hpp"
 #include "milp/cuts/cut_loop.hpp"
+#include "milp/cuts/imp_clique.hpp"
 #include "milp/cuts/mcf.hpp"
 #include "milp/cuts/order_cycle.hpp"
 #include "milp/cuts/row_hull.hpp"
 #include "milp/heuristics/fpr.hpp"
 #include "milp/heuristics/group_lns.hpp"
 #include "milp/heuristics/lattice.hpp"
+#include "milp/heuristics/lattice_eq.hpp"
 #include "milp/heuristics/lmip.hpp"
 #include "milp/heuristics/pack_repair.hpp"
 #include "milp/heuristics/paired_patterns.hpp"
 #include "milp/heuristics/stage_beam.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/io/solution.hpp"
+#include "milp/lp/pivot_mask.hpp"
 #include "milp/lp/recession.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/presolve/dicut_rows.hpp"
@@ -61,6 +66,7 @@
 #include "milp/search/exact_repair.hpp"
 #include "milp/search/orbitope.hpp"
 #include "milp/search/quad_fold.hpp"
+#include "milp/search/sb_proof.hpp"
 #include "milp/search/sst.hpp"
 #include "milp/search/symmetry.hpp"
 #include "milp/search/mip_problem.hpp"
@@ -75,6 +81,7 @@
 #include "milp/solver/gap_check.hpp"
 #include "milp/solver/duals.hpp"
 #include "milp/solver/exact_cover.hpp"
+#include "milp/solver/fleet_agg.hpp"
 #include "milp/solver/itemset_enum.hpp"
 #include "milp/solver/obj_shift.hpp"
 #include "milp/solver/partition_max.hpp"
@@ -922,6 +929,10 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     return false;
   }
   const MipProblem& q = pre.reduced();
+  // SearchOptions::first_rows, first_cols, first_nnz: q's, unless a presolve before this one set them.
+  const Index first_rows = opts.first_cols > 0 ? opts.first_rows : q.num_rows();
+  const Index first_cols = opts.first_cols > 0 ? opts.first_cols : q.num_cols();
+  const long long first_nnz = opts.first_cols > 0 ? opts.first_nnz : q.A.nnz();
   loan.drop();  // p.A is not read again before give_back() (q_check below takes it back first)
   if (opts.sub_mip_heuristics && opts.restarts_done == 0 && opts.tree_restarts_done == 0 && !opts.sst_done &&
       local_search_bench(q)) {
@@ -949,9 +960,9 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   // polish_point's LP had no columns and its point was copied from address 0 (SIGSEGV; neos-848589, 4 threads, on
   // the server: a root heuristic's point refused once its repair deadline had passed), or, with no continuous
   // column, max_violation read past the matrix's arrays.
-  // MILP_INC_ORIG (T-1021, off): SearchOptions::incumbent_check in q's columns, and the best point of p it saw. It reads
+  // MILP_INC_ORIG (T-1021): SearchOptions::incumbent_check in q's columns, and the best point of p it saw. It reads
   // p's matrix at the first incumbent: a loan ends there.
-  std::function<bool(const std::vector<double>&, double)> q_inc;
+  SearchOptions::IncumbentCheck q_inc;
   KeptPoint held;
   if (inc_orig()) q_inc = incumbent_check(p, pre, params, timer, opts.incumbent_check, &held);
   if ((q_check || q_inc) && loan.out) {
@@ -971,9 +982,10 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
       };
     }
     if (q_inc) {
-      q_inc = [check = std::move(q_inc), take_back](const std::vector<double>& x, double objective) {
+      q_inc = [check = std::move(q_inc), take_back](const std::vector<double>& x, double objective,
+                                                    std::vector<double>* better) {
         take_back("an incumbent (MILP_INC_ORIG)");
-        return check(x, objective);
+        return check(x, objective, better);
       };
     }
   }
@@ -1004,6 +1016,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   } else {
     SearchOptions o = opts;
     o.as_given = false;  // q is this presolve's
+    o.first_rows = first_rows, o.first_cols = first_cols, o.first_nnz = first_nnz;
     if (opts.on_incumbent) {
       // Incumbents of q are reported in p's columns.
       o.on_incumbent = [&pre, outer = opts.on_incumbent](const std::vector<double>& x, double bound) {
@@ -1118,6 +1131,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     }
     SearchOptions o2 = opts;
     o2.as_given = false;
+    o2.first_rows = first_rows, o2.first_cols = first_cols, o2.first_nnz = first_nnz;
     o2.on_incumbent = q_hook;  // q2 has q's columns
     o2.refused_check = q_check;
     o2.incumbent_check = q_inc;
@@ -1384,10 +1398,19 @@ bool solve_int_folded(const MipProblem& q, const SolverParams& params, const Log
       return split(y, left(), x) ? outer(x) : kInf;
     };
   }
-  if (o.incumbent_check) {
-    f.incumbent_check = [&split, left, outer = o.incumbent_check](const std::vector<double>& y, double objective) {
+  if (o.incumbent_check && inc_orig_fold_lazy()) {
+    // The presolve of the fold makes its own check, against the folded problem; the answer is split below, and the caller
+    // checks it (postsolve_result).
+    f.incumbent_check = nullptr;
+    log.log(1, "Integer fold: incumbents are checked on the folded problem, only the answer is split "
+            "(MILP_INC_ORIG_FOLD_LAZY)\n");
+  } else if (o.incumbent_check) {
+    // MILP_INC_ORIG_TAKE: a better point is in the unfolded columns, and none is offered.
+    f.incumbent_check = [&split, left, outer = o.incumbent_check](const std::vector<double>& y, double objective,
+                                                                  std::vector<double>* better) {
+      if (better) better->clear();
       std::vector<double> x;
-      return split(y, left(), x) && outer(x, objective);
+      return split(y, left(), x) && outer(x, objective, nullptr);
     };
   }
   MipResult mr;
@@ -1522,6 +1545,8 @@ bool presolve_tool(const Model& model, const MipProblem& p, const ObjectiveShift
   // MILP_LATTICE_PAIR (T-0579): the near-parallel pairs the search would find in the reduced problem (its
   // "Lattice pairs" line; the count jobs read it).
   if (lattice_pair_mode() > 0) log_lattice_pairs(log, find_lattice_pairs(pre.reduced()));
+  // MILP_LATTICE_EQ (T-1054): whether the search would take the reduced problem for a system of equality knapsacks.
+  if (lattice_eq_mode() > 0) log_lattice_eq(log, scan_lattice_eq(pre.reduced()));
   if (only && std::string(only) == "symmetry") {
     const Symmetry sym = detect_symmetry(pre.reduced());
     long long support = 0;
@@ -6612,7 +6637,7 @@ SolveResult solve_model(const Model& model, const SolverParams& params, const st
                         IncumbentReporter* reporter, IncumbentTracer* tracer, bool top, ExactCoverRecord& record,
                         AssignEnumRecord& assign, BlockColorRecord& coloring, PartitionRecord& partition,
                         CutPackRecord& pack, CumulativeRecord& cumulative, ArgminRecord& argmin,
-                        ItemsetRecord& itemset) {
+                        ItemsetRecord& itemset, FleetRecord& fleet) {
   const Timer timer;
   const Logger log(params.verbosity);
   if (top && exact_cover_mode() > 0) {
@@ -6752,6 +6777,31 @@ SolveResult solve_model(const Model& model, const SolverParams& params, const st
       return solve_ordinary(attempt.raised ? *attempt.raised : model, rest, attempt.point, timer, log, reporter, tracer, top);
     }
   }
+  // MILP_FLEET_AGG (T-1052, fleet_agg.hpp): equal vehicles added up into one flow. Last, as its copies of a flow with places
+  // visited once are none of the classes above, and as it solves two models of its own: ordinary solves, which report nothing
+  // to the caller. Its bound goes to the ordinary solve's answer as the weight search's does.
+  if (top && fleet_agg_mode() > 0) {
+    const auto found = [&](const std::vector<double>& x, double objective) {
+      if (tracer) tracer->record(objective, "fleet aggregation", timer.elapsed());
+      if (reporter) reporter->report(x, -kInf);
+    };
+    const auto inner = [](const Model& m, const SolverParams& p) {
+      return solve_ordinary(m, p, {}, Timer(), Logger(p.verbosity), nullptr, nullptr, false);
+    };
+    FleetAttempt attempt = fleet_agg_solve(model, params, start, timer, log, inner, found, &fleet);
+    if (attempt.answer) return std::move(*attempt.answer);
+    if (fleet.fallbacks > 0) {
+      SolverParams rest = params;
+      rest.work_limit = attempt.work_limit;
+      SolveResult r = solve_ordinary(model, rest, attempt.point, timer, log, reporter, tracer, top);
+      if (attempt.bound && argmin_weights_tighten(model, params, *attempt.bound, r)) {
+        log.log(1, "Fleet aggregation: its bound %.12g is the better one: %s\n", *attempt.bound, to_string(r.status));
+      }
+      r.stats.nodes += attempt.nodes;
+      r.stats.lp_iterations += attempt.lp_iterations;
+      return r;
+    }
+  }
   return solve_ordinary(model, params, start, timer, log, reporter, tracer, top);
 }
 
@@ -6861,10 +6911,14 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const TmirDropvalCounts dropval0 = tmir_dropval_counts();     // MILP_TMIR_DROPVAL=2's (T-0763)
   const CutFracCounts frac0 = cut_frac_counts();                // MILP_CUT_FRAC_SAFE's (T-0758)
   const MirBetaCounts beta0 = mir_beta_counts();                // MILP_MIR_BETA_EXACT's (T-0900)
+  const ZhOverlapCounts zho0 = zh_overlap_counts();             // MILP_ZH_OVERLAP's (T-1073)
   const McfCounts mcf0 = mcf_counts();                          // the network separator's (T-0977)
+  const MirRetryCounts mir_retry0 = mir_retry_counts();         // MILP_MIR_RETRY's (T-1068)
   const CancelAggCounts cagg0 = cancel_agg_counts();            // MILP_CANCEL_AGG's (T-0978)
   const OrderCycleCounts order0 = order_cycle_counts();         // MILP_ORDER_CYCLE's (T-0975)
   const RowHullCounts hull0 = row_hull_counts();                // MILP_ROW_HULL's (T-0976)
+  const CoverSeqCounts cover_seq0 = cover_seq_counts();         // MILP_COVER_SEQ's (T-1070)
+  const ImpCliqueCounts imp_clique0 = imp_clique_counts();      // MILP_IMP_CLIQUE's (T-1075)
   // The interrupt flags of this solve: the caller's (never written here) and a local one, set when
   // the incumbent callback asks to stop (so the caller's flag stays clear for its next solve).
   std::atomic<bool> local_flag{false};
@@ -6913,6 +6967,7 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const long long subst_exact0 = Presolver::subst_exact_total();
   const long long subst_roundoff0 = Presolver::subst_roundoff_total();
   const long long cost_cancel_round0 = Presolver::cost_cancel_round_total();
+  const long long coef_tight_round0 = Presolver::coef_tight_round_total();
   const long long exact_side_record0 = Presolver::exact_side_record_total();
   const long long copy_diff0 = Presolver::copy_diff_total();
   const long long copy_diff_last0 = Presolver::copy_diff_last_total();
@@ -6937,6 +6992,7 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const RoundMissCounts round_miss0 = round_miss_counts();
   const ContObjCounts contobj0 = contobj_counts();
   const SbAbsCounts sb_abs0 = sb_abs_counts();
+  const SbProofCounts sb_proof0 = sb_proof_counts();
   const RootLnsCounts root_lns0 = root_lns_counts();
   const AnswerRetryCounts retry0 = answer_retry_counts();
   const PolishPoolCounts polish_pool0 = polish_pool_counts();
@@ -6955,9 +7011,10 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   CumulativeRecord cumulative;
   ArgminRecord argmin;
   ItemsetRecord itemset;
+  FleetRecord fleet;
   const Timer solve_timer;
   SolveResult r = solve_model(model, params, start, reporter ? &*reporter : nullptr, tracer ? &*tracer : nullptr,
-                              depth.top(), cover, assign, coloring, partition, cut_pack, cumulative, argmin, itemset);
+                              depth.top(), cover, assign, coloring, partition, cut_pack, cumulative, argmin, itemset, fleet);
   if (debug_answer) answer_debug(model, r, seen, *tracer);
   const bool retry = depth.top() && answer_retry();
   if (retry) {
@@ -6977,6 +7034,17 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  c.resolves - o.resolves, c.taken - o.taken, c.points - o.points,
                                  c.points_repaired - o.points_repaired, c.leaves - o.leaves, c.unproven - o.unproven,
                                  c.refuted - o.refuted);
+  }
+  // MILP_FLEET_AGG (T-1052): the attempt of the caller's solve, the only one that makes any (the solves inside it never
+  // do). Printed whenever the switch is on, zeros included (recogniser_level); tools/regress_report.md has the fields.
+  if (depth.top() && fleet_agg_mode() > 0) {
+    Logger(params.verbosity).log(recogniser_level("MILP_FLEET_AGG", fleet.recognized > 0),
+                                 "Detector MILP_FLEET_AGG=%d (whole solve): attempts %d, early_rejects %d, recognized"
+                                 " %d, constructed %d, budget_exhausted %d, accepted %d, fallbacks %d, scan_s %.7f,"
+                                 " action_s %.7f, work %lld, peak_scratch_bytes %lld\n", fleet_agg_mode(),
+                                 fleet.attempts, fleet.early_rejects, fleet.recognized, fleet.constructed,
+                                 fleet.budget_exhausted, fleet.accepted, fleet.fallbacks, fleet.scan_s,
+                                 fleet.action_s, fleet.work, fleet.peak_scratch_bytes);
   }
   // MILP_ITEMSET_ENUM (T-0963): the attempt of the caller's solve, the only one that makes any (the solves inside it never
   // do). Printed whenever the switch is on, zeros included (recogniser_level); tools/regress_report.md has the fields.
@@ -7485,6 +7553,11 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
     Logger(params.verbosity).log(1, "Costs cancelled or kept by their steps' rounding, not the 1e-14 band "
                                     "(MILP_COST_CANCEL_ROUND; every presolve of the solve, sub-MIPs included): %lld\n", n);
   }
+  // The same for coef_tight_round (T-1089): none, and the switch changed nothing in this solve.
+  if (const long long n = Presolver::coef_tight_round_total() - coef_tight_round0; n > 0) {
+    Logger(params.verbosity).log(1, "Coefficient tightenings kept from rounding below their gap (MILP_COEF_TIGHT_ROUND; "
+                                    "every presolve of the solve, sub-MIPs included): %lld\n", n);
+  }
   // The same for exact_side_record (T-0926): none, and the switch changed nothing in this solve.
   if (const long long n = Presolver::exact_side_record_total() - exact_side_record0; n > 0) {
     Logger(params.verbosity).log(1, "Side records cut to the exact rows', sides moved back in and coefficients kept at "
@@ -7669,6 +7742,49 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  "LP solves stopped at a cap of MILP_FARKAS_RETRY_CAP (every LP of the solve, sub-MIPs"
                                  " included): %lld Farkas retries, %lld primal loops after dual phase 1\n",
                                  retries, loops);
+  }
+  // MILP_DEBUG_LP_LAZY (T-1071): the dual ratio test's first divisions in every LP of this solve (process-wide as above),
+  // with MILP_LP_LAZY_HARRIS on or off. "of the size": in the LPs that the switch may act on.
+  if (DualSimplex::lazy_harris_debug() > 0) {
+    const DualSimplex::CheckCounts ck = DualSimplex::check_counts();
+    const long long cands = ck.lazy_cands - checks0.lazy_cands, left = ck.lazy_put_off - checks0.lazy_put_off;
+    const long long settled = ck.lazy_settled - checks0.lazy_settled;
+    Logger(params.verbosity).log(1,
+                                 "Ratio test divisions (MILP_DEBUG_LP_LAZY; every LP of the solve, sub-MIPs included;"
+                                 " MILP_LP_LAZY_HARRIS=%d): %lld tests, %lld row entries, %lld candidates; of the size"
+                                 " %lld tests, %lld candidates; exponents read in %lld tests for %lld candidates, %lld"
+                                 " divisions put off; %lld tests flipped their first group, %lld records read again, %lld"
+                                 " divided then; %lld divisions made\n",
+                                 DualSimplex::lazy_harris_enabled() ? 1 : 0, ck.lazy_tests - checks0.lazy_tests,
+                                 ck.lazy_row - checks0.lazy_row, cands, ck.lazy_sized - checks0.lazy_sized,
+                                 ck.lazy_sized_cands - checks0.lazy_sized_cands, ck.lazy_used - checks0.lazy_used,
+                                 ck.lazy_used_cands - checks0.lazy_used_cands, left, ck.lazy_flips - checks0.lazy_flips,
+                                 ck.lazy_tail - checks0.lazy_tail, settled, cands - left + settled);
+  }
+  // MILP_DEBUG_LP_PIVOT_MASK (T-1074): the structural entries of the simplex loops' pivot rows in every LP of this solve
+  // (process-wide as above), with MILP_LP_PIVOT_MASK on or off. "of the size": in the LPs that the switch may act on.
+  if (DualSimplex::pivot_mask_debug() > 0) {
+    pivotmask::Counts c = DualSimplex::check_counts().mask;
+    c.add(checks0.mask, -1);
+    const Logger out(params.verbosity);
+    out.log(1,
+            "Pivot row masks (MILP_DEBUG_LP_PIVOT_MASK; every LP of the solve, sub-MIPs included; MILP_LP_PIVOT_MASK=%d):"
+            " %lld rows scattered, %lld entries, %lld basic; %lld rows by columns, %lld entries; of the size %lld rows, %lld"
+            " entries, %lld basic; %lld rows with masks, %lld words, %lld without a nonbasic column, %lld entries dropped,"
+            " %lld added, %lld single; %lld updates made; %lld builds, %lld entries read, %lld bases read, %lld rows over"
+            " the memory cap, %lld bytes\n",
+            DualSimplex::pivot_mask_mode(), c.scattered.rows, c.scattered.entries, c.scattered.basics, c.dense,
+            c.dense_entries, c.sized.rows, c.sized.entries, c.sized.basics, c.used, c.done.words, c.done.cleared,
+            c.done.dropped, c.done.kept, c.done.singles, c.scattered.entries - c.done.dropped, c.builds, c.built_entries,
+            c.basis_reads, c.over, c.bytes);
+    char line[512];
+    int at = 0;
+    static const char* const kLength[] = {"1", "2", "3", "4-7", "8-15", "16-64"};
+    static_assert(std::size(kLength) == pivotmask::Counts::kLengths);
+    for (int k = 0; k < pivotmask::Counts::kLengths; ++k)
+      at += std::snprintf(line + at, sizeof line - static_cast<size_t>(at), "%s %s: %lld %lld %lld %lld", k ? ";" : "",
+                          kLength[k], c.length[k].strips, c.length[k].entries, c.length[k].basics, c.length[k].cleared);
+    out.log(1, "Pivot row strips of the size, by length (strips, entries, basic entries, strips all basic):%s\n", line);
   }
   // MILP_PRIMAL_CYCLE_EXIT: every LP of this solve, the sub-MIPs' and a restart's included (process-wide: concurrent
   // solves too; T-0666). Printed whenever the switch is on, at verbosity 2 when 0: the solve then took the path it
@@ -7874,6 +7990,18 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                    c.above - sb_abs0.above, root);
     }
   }
+  // MILP_SB_PROOF=2 (T-1044, T-1085): the closed children of every search of this solve, a restart's and the sub-MIPs'
+  // included (process-wide: concurrent solves too). Printed whenever the proofs are handed on, zeros included, in the
+  // caller's solve only. 0 used: the solve took the path it takes without the switch.
+  if ((sb_proof_mode() & kSbProofUse) && depth.top()) {
+    const SbProofCounts c = sb_proof_counts(), &o = sb_proof0;
+    const long long used = c.given - o.given, used_sub = c.given_sub - o.given_sub;
+    const long long refused = c.refused - o.refused, refused_sub = c.refused_sub - o.refused_sub;
+    Logger(params.verbosity).log(1, "Strong branching's closed children (MILP_SB_PROOF; every search of the solve, "
+                                    "sub-MIPs included): %lld got the probe's cutoff as their bound (main search %lld, "
+                                    "sub-MIPs %lld), %lld did not (main search %lld, sub-MIPs %lld)\n",
+                                 used, used - used_sub, used_sub, refused, refused - refused_sub, refused_sub);
+  }
   // MILP_ROOT_LNS_SKIP_GAP, MILP_ROOT_RENS_SKIP_GAP, MILP_ROOT_LNS_FIRST=2 (T-0950): where they changed the root
   // heuristics of this solve, every search's (a restart's and the sub-MIPs' included; process-wide: concurrent solves
   // too). Printed whenever one is on, zeros included (all zero: the solve took the path it takes without them); in the
@@ -7974,6 +8102,10 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  mc.sets - mcf0.sets, mc.cuts_module - mcf0.cuts_module, mc.cuts_place - mcf0.cuts_place,
                                  mc.cuts_flow - mcf0.cuts_flow, mc.lp_cuts - mcf0.lp_cuts,
                                  static_cast<double>(mc.work - mcf0.work));
+    if (mcf_yield_stop_enabled()) {
+      Logger(params.verbosity).log(2, "Module search's yield (MILP_MCF_YIELD_STOP): judged in %lld cut loops, stopped in %lld\n",
+                                   mc.judged - mcf0.judged, mc.stops - mcf0.stops);
+    }
   }
   // Likewise the c-MIR cuts whose beta MILP_MIR_BETA_EXACT checked, and the tmir cuts with their entries' rounding:
   // without any relaxed (for it) or dropped, the search is the one without the switch. At verbosity 1 while the switch
@@ -7994,6 +8126,22 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  bc.tcuts - beta0.tcuts, bc.tdecided - beta0.tdecided, bc.tmade - beta0.tmade,
                                  bc.tuncovered - beta0.tuncovered);
   }
+  // Likewise the zero-half sums that MILP_ZH_OVERLAP looked at again: with none fresh the search is the one without the
+  // switch, but for the work counted. At verbosity 1 while it is on, zeros included (as above).
+  if (zh_overlap_enabled()) {
+    const ZhOverlapCounts c = zh_overlap_counts();
+    Logger(params.verbosity).log(1, "Zero-half sums with a slack counted twice (MILP_ZH_OVERLAP; rounds 2 to 4 of the"
+                                    " first root cut loop): loops %lld, calls %lld; discarded %lld, with a common side"
+                                    " %lld, light %lld, rebuilt %lld; refused: inexact %lld, range %lld, parity %lld;"
+                                    " left %lld, stopped %lld, work %lld; kept %lld, fresh %lld, selected %lld, binding"
+                                    " %lld; at the end rows %lld, binding %lld\n",
+                                 c.loops - zho0.loops, c.calls - zho0.calls, c.discarded - zho0.discarded,
+                                 c.shared - zho0.shared, c.light - zho0.light, c.rebuilt - zho0.rebuilt,
+                                 c.inexact - zho0.inexact, c.range - zho0.range, c.parity - zho0.parity,
+                                 c.left - zho0.left, c.stopped - zho0.stopped, c.work - zho0.work, c.kept - zho0.kept,
+                                 c.fresh - zho0.fresh, c.selected - zho0.selected, c.binding - zho0.binding,
+                                 c.end_rows - zho0.end_rows, c.end_binding - zho0.end_binding);
+  }
   // Likewise the row sums of MILP_CANCEL_AGG: without a source row the search is the one without the switch. At
   // verbosity 1 while it is on, zeros included (benchmarks/run.py reads it; the last line is the whole).
   if (cancel_agg_enabled()) {
@@ -8006,6 +8154,22 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  c.sources - cagg0.sources, c.rows - cagg0.rows, c.cancelled - cagg0.cancelled,
                                  c.cuts - cagg0.cuts, c.kept - cagg0.kept, c.detect_work - cagg0.detect_work,
                                  c.sepa_work - cagg0.sepa_work, c.stopped - cagg0.stopped);
+  }
+  // The paths of MILP_MIR_RETRY: without a cut in the pool only the work differs from the search without the switch.
+  if (mir_retry_enabled()) {
+    const MirRetryCounts c = mir_retry_counts() - mir_retry0;
+    Logger(params.verbosity).log(1, "c-MIR paths taken up again (MILP_MIR_RETRY; the first root cut loop): %lld calls,"
+                                    " %lld paths blocked, %lld with a second column, %lld taken up, %lld rows joined"
+                                    " (%lld through columns in 3 or more rows); %lld cuts (%lld with such a row),"
+                                    " dropped %lld open, %lld weak, %lld late; work %lld of the paths' %lld, budget"
+                                    " reached %lld\n",
+                                 c.calls, c.blocked, c.second, c.replayed, c.joins, c.joins_long, c.cuts, c.cuts_long,
+                                 c.open, c.weak, c.late, c.work, c.path_work, c.budget_stops);
+    Logger(params.verbosity).log(1, "c-MIR paths taken up again, their cuts: %lld in the pool, %lld repeats (%lld of"
+                                    " MILP_CANCEL_AGG's separator only), %lld selected for %lld others, %lld binding;"
+                                    " %lld in the loop's last LP, %lld binding\n",
+                                 c.pooled, c.repeats, c.repeats_cagg, c.selected, c.displaced, c.binding, c.kept,
+                                 c.kept_binding);
   }
   // Likewise the cycle and subtour cuts of MILP_ORDER_CYCLE: with 0 cut loops the search is the one without the switch.
   if (const OrderCycleCounts oc = order_cycle_counts(); order_cycle_enabled() || oc.loops > order0.loops) {
@@ -8031,6 +8195,44 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  h.sides[4] - hull0.sides[4], h.sides[5] - hull0.sides[5], h.sides[6] - hull0.sides[6],
                                  h.patterns - hull0.patterns, h.points - hull0.points, h.lps - hull0.lps,
                                  h.cuts - hull0.cuts, h.final_cuts - hull0.final_cuts, h.work - hull0.work);
+  }
+  // Likewise the implied bounds that MILP_IMP_CLIQUE combines.
+  if (imp_clique_enabled()) {
+    const ImpCliqueCounts c = imp_clique_counts();
+    const ImpCliqueCounts& o = imp_clique0;
+    Logger(params.verbosity).log(1, "Implied bounds combined over packing rows (MILP_IMP_CLIQUE; the first root): %lld loops,"
+                                    " %lld calls; packing rows %lld, implied bounds %lld, visits %lld, groups %lld;"
+                                    " violated %lld (%lld beyond every single bound), refused %lld, weak %lld, made %lld;"
+                                    " admitted %lld, repeats %lld, selected %lld (displaced %lld), binding %lld, in the"
+                                    " final LP %lld, binding there %lld; budget %lld, stopped %lld, work %lld\n",
+                                 c.loops - o.loops, c.calls - o.calls, c.packings - o.packings, c.implied - o.implied,
+                                 c.visits - o.visits, c.groups - o.groups, c.violated - o.violated, c.beyond - o.beyond,
+                                 c.refused - o.refused, c.weak - o.weak, c.made - o.made, c.admitted - o.admitted,
+                                 c.repeats - o.repeats, c.selected - o.selected, c.displaced - o.displaced,
+                                 c.binding - o.binding, c.in_final_lp - o.in_final_lp,
+                                 c.final_binding - o.final_binding, c.budget - o.budget, c.stopped - o.stopped,
+                                 c.work - o.work);
+  }
+  // Likewise the covers that MILP_COVER_SEQ lifts a second time.
+  if (cover_seq_enabled()) {
+    const CoverSeqCounts c = cover_seq_counts();
+    const CoverSeqCounts& o = cover_seq0;
+    Logger(params.verbosity).log(1, "Covers lifted in sequence (MILP_COVER_SEQ; the first root): %lld loops, %lld rounds; row"
+                                    " sides %lld, exact %lld, with a cover %lld (%lld hopeless), lifted %lld;"
+                                    " coefficients above 0: %lld, above the prefix lifting's: %lld; cuts: no stronger %lld"
+                                    " (dominated and violated %lld), violated %lld, admitted %lld, unique %lld (equal to a cover cut %lld, clique %lld, row"
+                                    " hull %lld, aggregated cover %lld, other %lld, own %lld), selected %lld (displaced"
+                                    " %lld), binding %lld, in the final LP %lld; budget %lld, stopped %lld, transitions"
+                                    " %lld, work %lld\n",
+                                 c.loops - o.loops, c.rounds - o.rounds, c.sides - o.sides, c.exact - o.exact,
+                                 c.covers - o.covers, c.hopeless - o.hopeless, c.lifted - o.lifted, c.positive - o.positive,
+                                 c.raised - o.raised, c.weaker - o.weaker, c.weaker_violated - o.weaker_violated,
+                                 c.violated - o.violated, c.admitted - o.admitted,
+                                 c.unique - o.unique, c.same_cover - o.same_cover, c.same_clique - o.same_clique,
+                                 c.same_hull - o.same_hull, c.same_aggregated - o.same_aggregated,
+                                 c.same_other - o.same_other, c.same_self - o.same_self, c.selected - o.selected,
+                                 c.displaced - o.displaced, c.binding - o.binding, c.in_final_lp - o.in_final_lp,
+                                 c.budget - o.budget, c.stopped - o.stopped, c.transitions - o.transitions, c.work - o.work);
   }
   // Likewise the cuts that MILP_CUT_FRAC_SAFE built again: without any, the search is the one without the switch.
   {
