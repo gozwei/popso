@@ -1131,7 +1131,7 @@ IpmResult Ipm::run() {
       break;
     }
     if (timer_.elapsed() > opt_.time_limit || (opt_.stop && opt_.stop->load(std::memory_order_relaxed)) || interrupted_or_expired() ||
-        (opt_.count_work && work::stop_reached())) {
+        (opt_.count_work && work::stop_reached()) || (opt_.go_on && !opt_.go_on())) {
       status = IpmStatus::TimeLimit;
       break;
     }

@@ -239,6 +239,8 @@ std::atomic<long long> g_cleanups{0}, g_cleanup_iterations{0}, g_cleanup_run20{0
 std::atomic<long long> g_cleanup_all{0}, g_cleanup_all_iterations{0}, g_cleanup_big{0}, g_cleanup_big_iterations{0}, g_cleanup_capped{0};
 std::atomic<long long> g_unpert_returns{0}, g_unpert_iterations{0}, g_unpert_declined{0};
 std::atomic<long long> g_cleanup_root{0}, g_cleanup_root_iterations{0};  // MILP_LP_PRIMAL2_ROOT
+std::atomic<long long> g_root_pert{0};                                   // MILP_LP_PERT_NNZ_ROOT
+DualSimplex::RootPertRule g_root_pert_rule;                               // DualSimplex::set_root_pert_rule
 std::atomic<int> g_primal2_root_override{-1};                            // DualSimplex::set_primal2_root
 std::atomic<long long> g_solves{0}, g_cold_solves{0}, g_refactors{0}, g_row_adds{0}, g_row_removes{0};
 std::atomic<long long> g_weight_calls{0}, g_weight_ns{0}, g_weight_given{0};  // exact steepest-edge weights for all rows
@@ -323,6 +325,8 @@ struct LazyCounts {
 std::atomic<int> g_mask_override{-1}, g_mask_debug_override{-1};
 std::mutex g_mask_mutex;
 pivotmask::Counts g_mask_counts;  // under the mutex
+// MILP_LP_OPEN_LIST's test override (-1: the environment).
+std::atomic<int> g_open_list_override{-1};
 // MILP_LP_REFUSED_BOUND (CheckCounts::open_*) and its test override (-1: the environment).
 std::atomic<long long> g_open_refused{0}, g_open_unrepaired{0}, g_open_bounds{0}, g_open_unseen{0};
 std::atomic<int> g_open_override{-1};
@@ -1719,19 +1723,20 @@ void DualSimplex::perturb_costs(double mul) {
   // (compute_pert_scale): with a plain 1 the perturbation of columns with large entries sat at the dual
   // tolerance's level (csched008's cold root crawled at 171 for ~4900 iterations, 5415 vs HiGHS's 1458).
   const double base = 5e-7 * pert_scale_ * mul;
+  const double weight_div = kPertNnz > 0.0 ? kPertNnz : pert_weighted_ ? 1.0 : 0.0;
   pert_mul_ = mul;
   for (Index j = 0; j < n_; ++j) {
     const VarStatus st = status_[j];
     if (st == VarStatus::Basic || st == VarStatus::AtZero || lb_[j] == ub_[j]) continue;
     const double one = pert_col_.empty() ? 1.0 : pert_col_[j];
     double xi = (one + std::abs(cost_[j])) * base * (1.0 + perturb_rand_[j]);
-    if (kPertNnz > 0.0) {
+    if (weight_div > 0.0) {
       // Koberstein (2005, sec. 6.3.1): the perturbation grows with the column's nonzero count, so that dense
       // columns lose ties in the ratio test and the basis stays sparse. MILP_LP_PERT_NNZ = d (opt-in): his weights
-      // divided by d.
+      // divided by d, on every LP. MILP_LP_PERT_NNZ_ROOT: d = 1, where pert_weighted_ says so.
       static const double kW[11] = {0.01, 0.01, 0.1, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 40.0, 100.0};
       const Index len = A_.end(j) - A_.begin(j);
-      xi *= kW[std::min<Index>(len, 10)] / kPertNnz;
+      xi *= kW[std::min<Index>(len, 10)] / weight_div;
     }
     const double delta = st == VarStatus::AtLower ? xi : -xi;
     wcost_[j] = cost_[j] + delta;
@@ -2502,6 +2507,7 @@ LpStatus DualSimplex::solve(const LpOptions& opt) {
 }
 
 LpStatus DualSimplex::run_checked(const LpOptions& opt) {
+  open_list_.ok = false;  // MILP_LP_OPEN_LIST: of the solve before
   LpStatus st = run(opt);
   if (st == LpStatus::Infeasible && farkas_check_enabled()) st = verify_infeasible(opt);
   // MILP_CUT_ROWTOL=128: a cutoff stop that held only without the carry: the carried rows' sides go to b + d_c and
@@ -2558,6 +2564,26 @@ bool DualSimplex::primal2_root_enabled() {
   static const bool env = lp_knob("MILP_LP_PRIMAL2_ROOT", 0.0) != 0.0;  // off by default (T-1133); 1: on
   const int o = g_primal2_root_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o != 0;
+}
+
+bool DualSimplex::root_pert_enabled() {
+  static const bool env = lp_knob("MILP_LP_PERT_NNZ_ROOT", 0.0) != 0.0;  // off by default (T-1140); 1: on
+  return g_root_pert_rule.mode < 0 ? env : g_root_pert_rule.mode != 0;
+}
+
+DualSimplex::RootPertRule DualSimplex::set_root_pert_rule(const RootPertRule& rule) {
+  return std::exchange(g_root_pert_rule, rule);
+}
+
+bool DualSimplex::root_pert_shape(long long nnz, Index longest_row) {
+  return nnz >= g_root_pert_rule.min_nnz && longest_row <= g_root_pert_rule.max_row;
+}
+
+bool DualSimplex::root_pert_acts(const LpOptions& opt) const {
+  if (!opt.first_root || !root_pert_enabled()) return false;
+  Index longest = 0;
+  for (Index i = 0; i < m_; ++i) longest = std::max<Index>(longest, At_.end(i) - At_.begin(i));
+  return root_pert_shape(A_.nnz(), longest);
 }
 
 void DualSimplex::set_primal2_root(int mode) { g_primal2_root_override.store(mode, std::memory_order_relaxed); }
@@ -2835,6 +2861,7 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.unpert_returns = g_unpert_returns.load(std::memory_order_relaxed);
   c.unpert_iterations = g_unpert_iterations.load(std::memory_order_relaxed);
   c.unpert_declined = g_unpert_declined.load(std::memory_order_relaxed);
+  c.root_pert = g_root_pert.load(std::memory_order_relaxed);
   c.cleanup_root = g_cleanup_root.load(std::memory_order_relaxed);
   c.cleanup_root_iterations = g_cleanup_root_iterations.load(std::memory_order_relaxed);
   c.solves = g_solves.load(std::memory_order_relaxed);
@@ -3776,6 +3803,53 @@ bool DualSimplex::unbounded_verified(const LpOptions& opt) {
   return true;
 }
 
+namespace {
+// MILP_LP_OPEN_LIST=2.
+[[noreturn]] void open_list_differs(const char* loop, const char* what, long long at) {
+  std::fprintf(stderr, "MILP_LP_OPEN_LIST=2: %s: a difference in %s (%lld)\n", loop, what, at);
+  std::fflush(stderr);
+  std::abort();
+}
+bool same_bits(double a, double b) { return std::bit_cast<uint64_t>(a) == std::bit_cast<uint64_t>(b); }
+// A test as 0 or 1, for sums and products of tests that shall not branch.
+Index one_if(bool b) { return static_cast<Index>(b); }
+}  // namespace
+
+void DualSimplex::list_open() {
+  constexpr double most = std::numeric_limits<double>::max();
+  const Index vars = n_ + m_;
+  OpenList& open = open_list_;
+  if (static_cast<Index>(open.vars.size()) < vars + 1) open.vars.resize(vars + 1);
+  Index* const out = open.vars.data();
+  const VarStatus* const st = status_.data();
+  const double *const lb = lb_.data(), *const ub = ub_.data();
+  Index k = 0;
+  for (Index j = 0; j < vars; ++j) {
+    const Index boxed = one_if(std::abs(lb[j]) <= most) & one_if(std::abs(ub[j]) <= most);  // is_finite: no NaN either
+    out[k] = j;
+    k += (1 - boxed) & one_if(st[j] != VarStatus::Basic);
+  }
+  open.size = k;
+  open.ok = true;
+}
+
+DualSimplex::Visit DualSimplex::visit_open(Index first, Index last) {
+  const int mode = open_list_mode();
+  if (mode == 0) return {nullptr, first, last - first};
+  if (mode >= 2 && open_list_.ok) [[unlikely]] {
+    const std::vector<Index> held(open_list_.vars.begin(), open_list_.vars.begin() + open_list_.size);
+    list_open();
+    if (static_cast<Index>(held.size()) != open_list_.size || !std::equal(held.begin(), held.end(), open_list_.vars.begin()))
+      open_list_differs("a held list", "its variables", static_cast<long long>(held.size()));
+  }
+  if (!open_list_.ok) list_open();
+  const Index* a = open_list_.vars.data();
+  const Index* z = a + open_list_.size;
+  if (first > 0) a = std::lower_bound(a, z, first);
+  if (last < n_ + m_) z = std::lower_bound(a, z, last);
+  return {a, first, static_cast<Index>(z - a)};
+}
+
 LpStatus DualSimplex::open_ray_check(const LpOptions& opt, LpStatus st) {
   const LpStatus cs = open_column_check(opt, st);
   return cs == LpStatus::Unbounded || open_ray_mode() < 2 ? cs : open_row_check(opt, st);
@@ -3799,40 +3873,59 @@ LpStatus DualSimplex::open_column_check(const LpOptions& opt, LpStatus st) {
     Index q;
     double dir, sigma, score;
   };
-  Cand best[kOpenRayCands];
-  int nb = 0;
-  long long cands = 0;
-  for (Index q = 0; q < n_; ++q) {
-    if (status_[q] == VarStatus::Basic) continue;
-    const double dq = d_[q];
-    if (dq == 0.0 || !std::isfinite(dq)) continue;
-    const double dir = dq < 0.0 ? 1.0 : -1.0;  // the improving direction (minimization)
-    if (dir > 0.0 ? is_finite(ub_[q]) : is_finite(lb_[q])) continue;
-    const double tol = opt.tol.dual_feas * dftol_[q];
-    const double limit = 2.0 * std::abs(dq) / tol;
-    double colmax = 0.0;
-    bool small = true;
-    for (Index e = A_.begin(q); e < A_.end(q) && small; ++e) {
-      const double a = std::abs(A_.value[e]);
-      small = a < limit;
-      colmax = std::max(colmax, a);
+  struct Best {
+    Cand best[kOpenRayCands];
+    int nb = 0;
+    long long cands = 0;
+  };
+  const auto scan = [&](const Visit& vars) {
+    Best r;
+    auto& [best, nb, cands] = r;
+    for (Index v = 0; v < vars.count; ++v) {
+      const Index q = vars[v];
+      if (status_[q] == VarStatus::Basic) continue;
+      const double dq = d_[q];
+      if (dq == 0.0 || !std::isfinite(dq)) continue;
+      const double dir = dq < 0.0 ? 1.0 : -1.0;  // the improving direction (minimization)
+      if (dir > 0.0 ? is_finite(ub_[q]) : is_finite(lb_[q])) continue;
+      const double tol = opt.tol.dual_feas * dftol_[q];
+      const double limit = 2.0 * std::abs(dq) / tol;
+      double colmax = 0.0;
+      bool small = true;
+      for (Index e = A_.begin(q); e < A_.end(q) && small; ++e) {
+        const double a = std::abs(A_.value[e]);
+        small = a < limit;
+        colmax = std::max(colmax, a);
+      }
+      // An empty column is the pricing's own case; below 2^-1000 sigma would overflow.
+      if (!small || !(colmax >= 0x1p-1000)) continue;
+      int ex = 0;
+      std::frexp(colmax, &ex);  // colmax in [2^(ex - 1), 2^ex)
+      const double sigma = colmax < 1.0 ? std::ldexp(1.0, 1 - ex) : 1.0;
+      const double score = sigma * std::abs(dq);
+      if (!(score > tol)) continue;
+      ++cands;
+      if (nb < kOpenRayCands) {
+        best[nb++] = {q, dir, sigma, score};
+      } else if (score > best[nb - 1].score) {
+        best[nb - 1] = {q, dir, sigma, score};
+      } else {
+        continue;
+      }
+      for (int k = nb - 1; k > 0 && best[k].score > best[k - 1].score; --k) std::swap(best[k], best[k - 1]);
     }
-    // An empty column is the pricing's own case; below 2^-1000 sigma would overflow.
-    if (!small || !(colmax >= 0x1p-1000)) continue;
-    int ex = 0;
-    std::frexp(colmax, &ex);  // colmax in [2^(ex - 1), 2^ex)
-    const double sigma = colmax < 1.0 ? std::ldexp(1.0, 1 - ex) : 1.0;
-    const double score = sigma * std::abs(dq);
-    if (!(score > tol)) continue;
-    ++cands;
-    if (nb < kOpenRayCands) {
-      best[nb++] = {q, dir, sigma, score};
-    } else if (score > best[nb - 1].score) {
-      best[nb - 1] = {q, dir, sigma, score};
-    } else {
-      continue;
+    return r;
+  };
+  const Best found = scan(visit_open(0, n_));
+  const auto& [best, nb, cands] = found;
+  if (open_list_mode() >= 2) [[unlikely]] {
+    const Best all = scan({nullptr, 0, n_});
+    if (all.cands != cands || all.nb != nb) open_list_differs("open_column_check", "the number of candidates", all.cands);
+    for (int k = 0; k < nb; ++k) {
+      const Cand &a = all.best[k], &b = best[k];
+      if (a.q != b.q || a.dir != b.dir || !same_bits(a.sigma, b.sigma) || !same_bits(a.score, b.score))
+        open_list_differs("open_column_check", "a candidate", a.q);
     }
-    for (int k = nb - 1; k > 0 && best[k].score > best[k - 1].score; --k) std::swap(best[k], best[k - 1]);
   }
   if (cands == 0) return st;
   g_open_ray_solves.fetch_add(1, std::memory_order_relaxed);
@@ -3879,29 +3972,48 @@ LpStatus DualSimplex::open_row_check(const LpOptions& opt, LpStatus st) {
     }
     for (int k = nb - 1; k > 0 && best[k].score > best[k - 1].score; --k) std::swap(best[k], best[k - 1]);
   };
-  Cand rows[kOpenRowFtrans];
-  int nr = 0;
-  long long left = 0, scanned = 0;
-  for (Index i = 0; i < m_; ++i) {
-    const Index q = n_ + i;
-    if (status_[q] == VarStatus::Basic) continue;
-    const double dq = d_[q];
-    if (dq == 0.0 || !std::isfinite(dq)) continue;
-    const double dir = dq < 0.0 ? 1.0 : -1.0;  // the improving direction (minimization)
-    if (dir > 0.0 ? is_finite(ub_[q]) : is_finite(lb_[q])) continue;
-    double s = 0.0;
-    for (Index p = At_.begin(i); p < At_.end(i); ++p) {
-      const Index j = At_.index[p];
-      const double a = At_.value[p];
-      if (status_[j] != VarStatus::Basic || (a * dir < 0.0 ? is_finite(ub_[j]) : is_finite(lb_[j]))) continue;
-      s += std::abs(a);
+  struct Rows {
+    Cand rows[kOpenRowFtrans];
+    int nr = 0;
+    long long left = 0, scanned = 0;
+  };
+  const auto scan = [&](const Visit& vars) {
+    Rows r;
+    auto& [rows, nr, left, scanned] = r;
+    for (Index v = 0; v < vars.count; ++v) {
+      const Index q = vars[v], i = q - n_;
+      if (status_[q] == VarStatus::Basic) continue;
+      const double dq = d_[q];
+      if (dq == 0.0 || !std::isfinite(dq)) continue;
+      const double dir = dq < 0.0 ? 1.0 : -1.0;  // the improving direction (minimization)
+      if (dir > 0.0 ? is_finite(ub_[q]) : is_finite(lb_[q])) continue;
+      double s = 0.0;
+      for (Index p = At_.begin(i); p < At_.end(i); ++p) {
+        const Index j = At_.index[p];
+        const double a = At_.value[p];
+        if (status_[j] != VarStatus::Basic || (a * dir < 0.0 ? is_finite(ub_[j]) : is_finite(lb_[j]))) continue;
+        s += std::abs(a);
+      }
+      scanned += At_.end(i) - At_.begin(i);
+      const double score = 2.0 * s * std::abs(dq);
+      // Beyond 2^500 (no scaled row) the powers of two below might leave the range of a double.
+      if (!(score > opt.tol.dual_feas * dftol_[q]) || !(s < 0x1p500)) continue;
+      ++left;
+      insert(rows, nr, kOpenRowFtrans, {q, dir, s, score});
     }
-    scanned += At_.end(i) - At_.begin(i);
-    const double score = 2.0 * s * std::abs(dq);
-    // Beyond 2^500 (no scaled row) the powers of two below might leave the range of a double.
-    if (!(score > opt.tol.dual_feas * dftol_[q]) || !(s < 0x1p500)) continue;
-    ++left;
-    insert(rows, nr, kOpenRowFtrans, {q, dir, s, score});
+    return r;
+  };
+  const Rows found = scan(visit_open(n_, n_ + m_));
+  const auto& [rows, nr, left, scanned] = found;
+  if (open_list_mode() >= 2) [[unlikely]] {
+    const Rows all = scan({nullptr, n_, m_});
+    if (all.left != left || all.nr != nr || all.scanned != scanned)
+      open_list_differs("open_row_check", "the number of candidates", all.left);
+    for (int k = 0; k < nr; ++k) {
+      const Cand &a = all.rows[k], &b = rows[k];
+      if (a.q != b.q || a.dir != b.dir || !same_bits(a.s, b.s) || !same_bits(a.score, b.score))
+        open_list_differs("open_row_check", "a candidate", a.q);
+    }
   }
   if (scanned > 0) g_open_row_scanned.fetch_add(scanned, std::memory_order_relaxed);
   if (left == 0) return st;
@@ -4640,9 +4752,15 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
         }
       };
       std::vector<std::thread> pool;
-      for (int t = 1; t < nt; ++t) pool.emplace_back(work, false);
+      for (int t = 1; t < nt; ++t) {
+        pool.emplace_back([&work, heap_to = heap::thread_redirect()] {
+          heap::redirect_thread(heap_to);
+          work(false);
+        });
+      }
       work(true);
       for (std::thread& t : pool) t.join();
+      if (schedule_free_) lu_.forget_reach_forests();
       stopped = halt.load();
     } else {
       for (Index p = 0; p < m_; ++p) {
@@ -4719,6 +4837,8 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
   boost_at_ = -1;  // also for unperturbed solves: a cold solve that ended early leaves its boost pending
   stall_window_ = -1;
   pert_mul_ = 0.0;
+  pert_weighted_ = opt.perturb && root_pert_acts(opt);  // MILP_LP_PERT_NNZ_ROOT
+  if (pert_weighted_) g_root_pert.fetch_add(1, std::memory_order_relaxed);
   if (opt.perturb) {
     // A long cold solve (started from a slack basis, still running after max(m/2, 5000) iterations) gets a 100x
     // larger perturbation from then on. Long cold solves of dual degenerate LPs stall with the HiGHS
@@ -5894,6 +6014,8 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt, const CleanupRules* rule
       ++total_iterations_;
       count_iteration_work(0, alpha_.count);
       add_work(n_);
+      if (move_trace_) [[unlikely]]
+        trace_move(q, -1);
       zero_run = 0;
       continue;
     }
@@ -6002,6 +6124,8 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt, const CleanupRules* rule
     ++total_iterations_;
     count_iteration_work(alpha_.count, alpha_.count);
     add_work(n_);
+    if (move_trace_) [[unlikely]]
+      trace_move(q, jl);
   }
 }
 
@@ -6556,9 +6680,30 @@ LpStatus DualSimplex::primal_cold(const LpOptions& opt) {
   return st;
 }
 
+void DualSimplex::trace_move(Index entering, Index leaving) {
+  MoveTrace& t = *move_trace_;
+  const auto kind = [&](Index j) {
+    return j >= n_ ? MoveTrace::kLogical : move_is_int_[j] ? MoveTrace::kInteger : MoveTrace::kContinuous;
+  };
+  MoveTrace::Point& e = t.end;
+  if (leaving < 0) ++e.flips;
+  else ++e.pivots, ++e.swaps[kind(entering)][kind(leaving)];
+  e.work = work_ - move_work0_;
+  if (e.work > t.budget) return;
+  // The work only grows: the last move that comes here is the last one within the budget.
+  t.within = e;  // (without the point, which is taken at the end of the call)
+  t.within.x.assign(x_.begin(), x_.begin() + n_);
+}
+
 long long DualSimplex::degenerate_moves(const std::vector<char>& is_int, const LpOptions& opt, long long max_pivots,
-                                        long long max_work, const double* target) {
+                                        long long max_work, const double* target, MoveTrace* trace) {
+  if (trace) {
+    const long long budget = trace->budget;
+    *trace = MoveTrace{};
+    trace->budget = budget;
+  }
   if (m_ == 0) return 0;
+  const long long work0 = work_;
   const double dtol = opt.tol.dual_feas;
   // True costs and bounds, fresh values and duals (rows may have been removed since the solve).
   wcost_ = cost_;
@@ -6592,7 +6737,20 @@ long long DualSimplex::degenerate_moves(const std::vector<char>& is_int, const L
   primal_pos_ = 0;
   const long long saved_limit = work_limit_;
   if (max_work >= 0) work_limit_ = work_limit_ >= 0 ? std::min(work_limit_, work_ + max_work) : work_ + max_work;
+  if (trace) {
+    trace->setup = trace->within.work = trace->end.work = work_ - work0;
+    trace->within.x.assign(x_.begin(), x_.begin() + n_);
+    move_trace_ = trace, move_is_int_ = is_int.data(), move_work0_ = work0;
+  }
   primal_loop(o);
+  if (trace) {
+    move_trace_ = nullptr, move_is_int_ = nullptr;
+    trace->end.work = work_ - work0;
+    trace->end.x.assign(x_.begin(), x_.begin() + n_);
+    if (!cscale_.empty()) {
+      for (Index j = 0; j < n_; ++j) trace->within.x[j] *= cscale_[j], trace->end.x[j] *= cscale_[j];
+    }
+  }
   work_limit_ = saved_limit;
   primal_window_ = 0;
   const long long pivots = total_iterations_ - iter_start_;
@@ -6607,16 +6765,17 @@ long long DualSimplex::degenerate_moves(const std::vector<char>& is_int, const L
   return pivots;
 }
 
-Index DualSimplex::pivot_out_rows(const std::vector<Index>& rows) {
+Index DualSimplex::pivot_out_rows(const std::vector<Index>& rows, const std::function<bool()>& stop) {
+  if (stop && stop()) return 0;
   settle_factor();
   if (!has_factor_ && !refactor(false)) return 0;
-  Index entered = 0;
+  Index entered = 0, seen = 0;
   for (Index i : rows) {
     const Index q = n_ + i;
     if (i < 0 || i >= m_ || status_[q] == VarStatus::Basic) continue;
-    if (lu_.num_updates() >= 50 || lu_.wants_refactor()) {
-      if (!refactor(false)) break;
-    }
+    const bool renew = lu_.num_updates() >= 50 || lu_.wants_refactor();
+    if (stop && (renew || (++seen & 15) == 0) && stop()) break;
+    if (renew && !refactor(false)) break;
     column(q, alpha_);
     lu_.ftran(alpha_, dens_col_);
     Index r = -1;
@@ -7844,6 +8003,14 @@ void DualSimplex::set_pivot_mask_mode(int mode, int debug) {
   g_mask_debug_override.store(debug, std::memory_order_relaxed);
 }
 
+int DualSimplex::open_list_mode() {
+  static const int env = static_cast<int>(lp_knob("MILP_LP_OPEN_LIST", 1.0));  // T-1173
+  const int o = g_open_list_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o;
+}
+
+void DualSimplex::set_open_list(int mode) { g_open_list_override.store(mode, std::memory_order_relaxed); }
+
 int DualSimplex::refused_bound_mode() {
   static const int env = static_cast<int>(lp_knob("MILP_LP_REFUSED_BOUND", 3.0));  // T-0806; =3 (T-0852) since T-0723
   const int o = g_open_override.load(std::memory_order_relaxed);
@@ -7943,6 +8110,7 @@ void DualSimplex::measure_ratio_ranges(const LpOptions& opt, int degen) {
   rr_unblocked_ = 0;
   rr_open_ = 0;
   rr_unseen_ = 0;
+  open_list_.ok = false;  // the basis at hand gets its own
   const int refused = refused_bound_mode();
   if (!ratio_range_enabled() || !has_factor_ || lu_.dim() != m_) return;
   const double dtol = opt.tol.dual_feas, ptol = opt.tol.primal_feas;
@@ -7951,6 +8119,14 @@ void DualSimplex::measure_ratio_ranges(const LpOptions& opt, int degen) {
   // MILP_LP_RATIO_RANGE=2 (T-0568): the logicals after them, by the same tests (their cost is 0).
   cands_.clear();
   const Index nn = ratio_range_logicals() ? n_ + m_ : n_;
+  // MILP_LP_OPEN_LIST: what the loops below visit; =2: all variables as well, compared.
+  const Visit vars = visit_open(0, nn);
+  const bool compare = open_list_mode() >= 2;
+  const auto same_candidates = [](const std::vector<Candidate>& a, const std::vector<Candidate>& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const Candidate& p, const Candidate& q) {
+      return p.j == q.j && same_bits(p.ratio, q.ratio) && same_bits(p.abs_alpha, q.abs_alpha);
+    });
+  };
   long long lcands = 0;  // =2: the logicals among the candidates
   const double g = 0.1 * kRangeTol * std::max(1.0, std::abs(objective() + obj_offset_));
   // MILP_LP_DUAL_FLOOR_REL: the columns under the old floor whose step no row proves too short for the pricing (the rows
@@ -7958,28 +8134,44 @@ void DualSimplex::measure_ratio_ranges(const LpOptions& opt, int degen) {
   const bool floor_rel = dual_floor_enabled();
   long long low_scanned = 0;
   std::vector<Candidate> low;  // its abs_alpha: the old floor
-  for (Index j = 0; j < nn; ++j) {
-    const VarStatus vs = status_[j];
-    const double dj = d_[j];
-    if (vs == VarStatus::Basic || dj == 0.0) continue;
-    const bool up = dj < 0.0;
-    if ((vs == VarStatus::AtLower && !up) || (vs == VarStatus::AtUpper && up)) continue;
-    if (up ? is_finite(ub_[j]) : is_finite(lb_[j])) continue;
-    const double w = std::abs(dj);
-    if (w > 1e-6 * dtol * dftol_[j] && w > 1e-13 * (1.0 + std::abs(cost_[j]))) {
-      cands_.push_back({j, 0.0, w});
-      if (j >= n_) ++lcands;
-    } else if (floor_rel) [[unlikely]] {
-      // With MILP_LP_RATIO_DEGEN a step too short gets the nominal one below, so none is left out here and no row is read
-      // (T-0751); the loop over cands_ reads them, with its own cap of one pass.
-      if (degen == 0 && refused == 0 && low_scanned <= static_cast<long long>(A_.nnz()) &&
-          ratio_step_below(j, up, g / w, ptol, &low_scanned))
-        continue;
-      if (j < n_ ? implied_range_enabled() && is_finite(implied_side(j, up))
-                 : logical_range_enabled() && is_finite(logical_side(j - n_, up)))
-        continue;
-      low.push_back({j, 0.0, std::max(1e-6 * dtol * dftol_[j], 1e-13 * (1.0 + std::abs(cost_[j])))});
+  const auto collect = [&](const Visit& to_visit, std::vector<Candidate>& certain, std::vector<Candidate>& under,
+                           long long& logicals, long long& rows_read) {
+    for (Index v = 0; v < to_visit.count; ++v) {
+      const Index j = to_visit[v];
+      const VarStatus vs = status_[j];
+      const double dj = d_[j];
+      if (vs == VarStatus::Basic || dj == 0.0) continue;
+      const bool up = dj < 0.0;
+      if ((vs == VarStatus::AtLower && !up) || (vs == VarStatus::AtUpper && up)) continue;
+      if (up ? is_finite(ub_[j]) : is_finite(lb_[j])) continue;
+      const double w = std::abs(dj);
+      if (w > 1e-6 * dtol * dftol_[j] && w > 1e-13 * (1.0 + std::abs(cost_[j]))) {
+        certain.push_back({j, 0.0, w});
+        if (j >= n_) ++logicals;
+      } else if (floor_rel) [[unlikely]] {
+        // With MILP_LP_RATIO_DEGEN a step too short gets the nominal one below, so none is left out here and no row is read
+        // (T-0751); the loop over cands_ reads them, with its own cap of one pass.
+        if (degen == 0 && refused == 0 && rows_read <= static_cast<long long>(A_.nnz()) &&
+            ratio_step_below(j, up, g / w, ptol, &rows_read))
+          continue;
+        if (j < n_ ? implied_range_enabled() && is_finite(implied_side(j, up))
+                   : logical_range_enabled() && is_finite(logical_side(j - n_, up)))
+          continue;
+        under.push_back({j, 0.0, std::max(1e-6 * dtol * dftol_[j], 1e-13 * (1.0 + std::abs(cost_[j])))});
+      }
     }
+  };
+  collect(vars, cands_, low, lcands, low_scanned);
+  if (compare) [[unlikely]] {
+    std::vector<Candidate> all, all_low;
+    long long all_lcands = 0, all_scanned = 0;
+    const bool quiet = std::exchange(free_quiet_, true);  // implied_side counts once
+    collect({nullptr, 0, nn}, all, all_low, all_lcands, all_scanned);
+    free_quiet_ = quiet;
+    if (!same_candidates(all, cands_) || all_lcands != lcands)
+      open_list_differs("measure_ratio_ranges", "the candidates", static_cast<long long>(all.size()));
+    if (!same_candidates(all_low, low) || all_scanned != low_scanned)
+      open_list_differs("measure_ratio_ranges", "the columns under the old floor", static_cast<long long>(all_low.size()));
   }
   int measured = -1;  // measure_noise's answer, once asked
   const auto noise_known = [&] {
@@ -8006,8 +8198,6 @@ void DualSimplex::measure_ratio_ranges(const LpOptions& opt, int degen) {
   // charge is the computed reduced cost times the range, so nothing where that reads 0.
   std::vector<Candidate> unseen;
   if (refused >= 3) [[unlikely]] {
-    std::vector<char> seen(nn, 0);
-    for (const Candidate& c : cands_) seen[c.j] = 1;
     // Whether the refined duals could move j that way, by more than g if its range is finite: dy changes no reduced cost by
     // more than the dual tolerance. side: where j's range ends by its rows.
     const auto movable = [&](Index j, bool up, double w, double* side) {
@@ -8020,19 +8210,37 @@ void DualSimplex::measure_ratio_ranges(const LpOptions& opt, int degen) {
         *side = j < n_ ? implied_side(j, up) : logical_side(j - n_, up);
       return !is_finite(*side) || std::min(w, tol) * std::abs(*side - x_[j]) > g;
     };
-    // The noise is measured only if there is such a column (two btrans and two passes over the rows).
-    double side = kInf;
-    bool any = false;
-    for (Index j = 0; j < nn && !any; ++j)
-      any = status_[j] != VarStatus::Basic && !seen[j] && (movable(j, true, kInf, &side) || movable(j, false, kInf, &side));
-    for (Index j = 0; any && noise_known() && j < nn; ++j) {
-      const double r = noise_r_[j], w = std::abs(r);
-      if (status_[j] == VarStatus::Basic || seen[j] || !(w > noise_e_[j])) continue;
-      if (w * kFarStep * (j < n_ ? 1.0 : std::max(1.0, rscale_[j - n_])) <= g) continue;
-      const bool up = r < 0.0;
-      if (!movable(j, up, w, &side)) continue;
-      if (is_finite(side) && (up ? d_[j] <= 0.5 * r : d_[j] >= 0.5 * r)) continue;
-      unseen.push_back({j, r, w});
+    const auto find_unseen = [&](const Visit& to_visit, std::vector<Candidate>& into) {
+      std::vector<char> seen(to_visit.count, 0);  // by place in to_visit
+      for (const Candidate& c : cands_) seen[to_visit.place(c.j)] = 1;
+      // The noise is measured only if there is such a column (two btrans and two passes over the rows).
+      double side = kInf;
+      bool found_one = false;
+      for (Index v = 0; v < to_visit.count && !found_one; ++v) {
+        const Index j = to_visit[v];
+        found_one =
+            status_[j] != VarStatus::Basic && !seen[v] && (movable(j, true, kInf, &side) || movable(j, false, kInf, &side));
+      }
+      for (Index v = 0; found_one && noise_known() && v < to_visit.count; ++v) {
+        const Index j = to_visit[v];
+        const double r = noise_r_[j], w = std::abs(r);
+        if (status_[j] == VarStatus::Basic || seen[v] || !(w > noise_e_[j])) continue;
+        if (w * kFarStep * (j < n_ ? 1.0 : std::max(1.0, rscale_[j - n_])) <= g) continue;
+        const bool up = r < 0.0;
+        if (!movable(j, up, w, &side)) continue;
+        if (is_finite(side) && (up ? d_[j] <= 0.5 * r : d_[j] >= 0.5 * r)) continue;
+        into.push_back({j, r, w});
+      }
+      return found_one;
+    };
+    const bool any = find_unseen(vars, unseen);
+    if (compare) [[unlikely]] {
+      std::vector<Candidate> all;
+      const int asked = measured;
+      const bool quiet = std::exchange(free_quiet_, true);
+      const bool same = find_unseen({nullptr, 0, nn}, all) == any && same_candidates(all, unseen) && measured == asked;
+      free_quiet_ = quiet;
+      if (!same) open_list_differs("measure_ratio_ranges", "the unseen columns", static_cast<long long>(all.size()));
     }
     if (!unseen.empty()) add_work(2LL * A_.nnz() + n_ + m_);
   }
@@ -8699,8 +8907,37 @@ bool DualSimplex::long_range(Index j, double dtol, double tol, double range) con
 }
 
 double DualSimplex::range_gain(double dtol, double tol) const {
+  const Index vars = n_ + m_;
+  const int mode = open_list_mode();
+  if (mode == 0) return range_gain_over({nullptr, 0, vars}, dtol, tol);
+  // MILP_LP_OPEN_LIST: first the nonbasic variables with a reduced cost of the wrong sign (w > 0 below), without branches.
+  thread_local heap::scratch_vector<Index> wrong;  // past the counted heap (core/heap_count.hpp)
+  if (static_cast<Index>(wrong.size()) < vars + 1) wrong.resize(vars + 1);
+  Index* const out = wrong.data();
+  const VarStatus* const st = status_.data();
+  const double* const d = d_.data();
+  Index k = 0;
+  for (Index j = 0; j < vars; ++j) {
+    const VarStatus s = st[j];
+    out[k] = j;
+    const Index down = one_if(s != VarStatus::AtLower) & one_if(d[j] > 0.0);
+    const Index up = one_if(s != VarStatus::AtUpper) & one_if(d[j] < 0.0);
+    k += (down | up) & one_if(s != VarStatus::Basic);
+  }
+  const double g = range_gain_over({out, 0, k}, dtol, tol);
+  if (mode >= 2) [[unlikely]] {
+    const bool quiet = std::exchange(free_quiet_, true);  // implied_side counts once
+    const double all = range_gain_over({nullptr, 0, vars}, dtol, tol);
+    free_quiet_ = quiet;
+    if (!same_bits(all, g)) open_list_differs("range_gain", "the sum", k);
+  }
+  return g;
+}
+
+double DualSimplex::range_gain_over(const Visit& vars, double dtol, double tol) const {
   double g = 0.0;
-  for (Index j = 0; j < n_ + m_; ++j) {
+  for (Index v = 0; v < vars.count; ++v) {
+    const Index j = vars[v];
     const VarStatus vs = status_[j];
     if (vs == VarStatus::Basic || lb_[j] == ub_[j]) continue;
     const double dj = d_[j];
@@ -8915,6 +9152,7 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st, int degen,
     g_proof_resolves.fetch_add(1, std::memory_order_relaxed);
   }
   const DualSimplex keep(*this);
+  open_list_.ok = false;  // MILP_LP_OPEN_LIST: from here on the basis moves
   const long long it0 = total_iterations_;
   add_work(static_cast<long long>(A_.nnz()) + n_ + m_);  // the copy and the excess
   if (proof) {
@@ -9001,6 +9239,7 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st, int degen,
     g_ratio_rounds.fetch_add(1, std::memory_order_relaxed);
     if (lptrace::on()) [[unlikely]]
       lptrace::line("mark rd");
+    open_list_.ok = false;
     rs = primal_loop(copt);
   }
   const bool tiny_on = tiny_block_;

@@ -274,7 +274,7 @@ TEST(cholesky_packed_products_bitwise) {
 #if !defined(_MSC_VER)
   // Not on MSVC (T-0078): there a packed factorization of this test returned false (a factor entry not finite;
   // v0.14.0's public CI), a cause not found by reading the code and not reproduced elsewhere (no MSVC here).
-  // MILP_CHOL_PACK is off by default.
+  // There MILP_CHOL_PACK is off by default, elsewhere on.
   std::mt19937 rng(43);
   std::vector<SymMatrix> mats;
   mats.push_back(random_spd(rng, 601, 40, 0.3, 1.0));  // one dense supernode: panel products up to k 576

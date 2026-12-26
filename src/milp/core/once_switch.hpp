@@ -20,6 +20,15 @@ enum class OnceSwitch {
   TreeRestart,       // MILP_TREE_RESTART: the share of fixed integers, <= 0: off
   TreeRestartNodes,  // MILP_TREE_RESTART_NODES
   QpWork,            // MILP_QP_WORK: the QP and conic kernels count work (core/work.hpp), 1 when set to anything not 0
+  OaWorkLimit,       // MILP_OA_WORK_LIMIT: SolverParams::work_limit stops outer approximation also without MILP_QP_WORK
+                     // (qp/qp_work.hpp), 1 when unset or set to anything not 0
+  DetRootRace,       // MILP_DET_ROOT_RACE: the root race in deterministic mode (lp/work_race.hpp), 0: off, 1 (default): at
+                     // the default mode's sizes, more: at that many nonzeros or more (tests)
+  DetRootRaceDelay,  // MILP_DET_ROOT_RACE_DELAY: its barrier's delay in Work, < 0: MILP_CONCURRENT_DELAY x 1e9
+  RaceLuBound,       // MILP_RACE_LU_BOUND: the storage bound of the crossover's LU factorizations in the root race, as a
+                     // multiple of the bytes that the barrier's factor may take there (1: the same share), 0: off
+  PivotOutStop,      // MILP_PIVOT_OUT_STOP: pivoting a node's own rows out of the basis ends at the solve's limits
+                     // (Search::pivot_out), 1 when set to anything not 0
   Count
 };
 

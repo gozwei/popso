@@ -31,7 +31,8 @@
 // thread runs (and with them its count within a task) depends on the scheduling. Where the root hands work to
 // such a task, it gives the task a stop of its own relative to the task's start (a lane of root heuristic tasks, the
 // feasibility-jump helper's sub-MIPs, a sub-MIP's one-thread tree: stop_left). Without SearchOptions::work_stop
-// no stop is ever set, except by the solver around a quadratic model under MILP_QP_WORK (solve_ordinary).
+// no stop is ever set, except by the solver around a quadratic model with a work limit, unless both MILP_QP_WORK and
+// MILP_OA_WORK_LIMIT are off (solve_ordinary).
 
 #include <limits>
 

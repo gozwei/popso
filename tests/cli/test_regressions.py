@@ -4067,6 +4067,104 @@ class Regressions(unittest.TestCase):
                             self.assertEqual(answer(out)[0], "OPTIMAL")
                             self.assertAlmostEqual(answer(out)[1], 5.6, places=6)
 
+    def test_oa_honest_line(self):
+        """T-1142 (MILP_OA_HONEST, 1; tests/test_oa_honest.cpp has the store and the exact references): the line of the
+        points judged at the optimum of their integers is there where there were any, and never with the switch at 0. Not
+        set and 1: the same solve. The model's best selection misses its cone by 3e-7 and has no optimum at 1e-9: solved
+        for once, judged as with 0. Without the cone nothing is judged: no line (T-1182)."""
+        text = ("min\n obj: t + 0.1 x + 0.2 y + 3 z\nst\n u_: u - 3 x - 4 y - 3 z = 0\n v_: v - 4 x - 3 y - 4 z = 0\n"
+                " t_: t - 4.9999997 x - 4.9999997 y - 6 z = 0\n one: x + y + z = 1\n q: [ u^2 + v^2 - t^2 ] <= 0\n"
+                "bounds\n 0 <= u <= 10\n 0 <= v <= 10\n 0 <= t <= 10\nbinary\n x y z\nend\n")
+        of = r"(\d+) replaced, (\d+) assignments solved \((\d+) without an optimum\), (\d+) known, (\d+) node LPs with its tangents"
+        line = (r"(?m)^Points judged at the optimum of their integers \(MILP_OA_HONEST; every search of the solve\): "
+                rf"main search {of}; sub-MIPs {of}$")
+
+        def counts(out):
+            return re.findall(r"(?m)^(Work|Nodes|LP iterations): (\d+)", out)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "near_miss.lp")
+            with open(path, "w") as f:
+                f.write(text)
+            for threads in (1, 4):
+                with self.subTest(threads=threads):
+                    args = ["--threads", str(threads), "--deterministic", "--verbosity", "3"]
+                    off = run(path, args, {"MILP_OA_HONEST": "0"})
+                    self.assertNotIn("MILP_OA_HONEST", off)
+                    on = run(path, args, {})
+                    self.assertEqual(counts(run(path, args, {"MILP_OA_HONEST": "1"})), counts(on))
+                    found = [tuple(map(int, m)) for m in re.findall(line, on)]
+                    self.assertEqual(len(found), 1)
+                    replaced, solved, failed, known, nodes = found[0][:5]
+                    self.assertEqual((replaced, nodes), (0, 0))
+                    self.assertEqual(solved, failed)
+                    self.assertGreaterEqual(failed, 1)
+                    # T-1174: no optimum, so none with a proof, and no point at 1e-9 to prove.
+                    proofs = re.findall(r"(?m)^Proofs of those optima \(MILP_OA_HONEST\): main search (\d+) by the LP's own point, "
+                                        r"(\d+) by the conic method's, (\d+) after more tangents, (\d+) points without a proof; "
+                                        r"sub-MIPs \d+, \d+, \d+, \d+$", on)
+                    self.assertEqual(proofs, [("0", "0", "0", "0")])
+                    self.assertGreaterEqual(known, 1)
+                    self.assertIn("judged as it is (MILP_OA_HONEST)", on)
+                    for out in (off, on):
+                        status, objective = answer(out)
+                        self.assertEqual(status, "OPTIMAL")
+                        self.assertAlmostEqual(objective, 5.0999997, delta=1e-8)
+                with self.subTest(threads=threads, model="linear"):
+                    linear = os.path.join(tmp, "linear.lp")
+                    with open(linear, "w") as f:
+                        f.write("".join(row for row in text.splitlines(True) if not row.startswith(" q: ")))
+                    out = run(linear, args, {})
+                    self.assertNotIn("Points judged", out)
+                    self.assertNotIn("Proofs of those optima", out)
+                    self.assertNotIn("Leaves at a point", out)
+                    self.assertEqual(answer(out)[0], "OPTIMAL")
+                    self.assertAlmostEqual(answer(out)[1], 5.0999997, delta=1e-8)
+
+    def test_oa_leaf_proof_line(self):
+        """T-1175 (MILP_OA_LEAF_PROOF, on; tests/test_oa_leaf_proof.cpp has the two places and the fallback): the line of the
+        leaves at a point of the conic method is there where a leaf met one, and never with the switch at 0. The model's leaf
+        closed on such a point 5.8e-4 above its optimum. With MILP_OA_HONEST the point may be judged before that."""
+        text = ("min\n obj: 1.801 x0 - 1.501 x1 + 1.501 x2 + 3.002 x3 + 1.201 x4 + 3.002 x5 - 1.083 w1 - 0.806 w4 - 1.864 w5"
+                " + 0.607 w6 - 1.365 w7 + 0.799 w8 - 3.97e-10 y4 - 2.82e-09 y6\nst\n"
+                " kn0: 7 x0 + x1 + 2 x2 + 6 x3 + x4 + 9 x5 <= 14\n kn1: x0 + 3 x1 + x2 + 4 x3 + x4 + 6 x5 >= 6\n"
+                " tr1: 2 y4 + 2 y6 - 153900 x0 - 153900 x1 - 153900 x2 - 153900 x3 - 153900 x4 - 153900 x5 <= 866400\n"
+                " rad: t - 0.48 x0 - 0.56 x1 - 0.15 x2 - 0.37 x3 - 0.55 x4 - 0.75 x5 = 1.73\n"
+                " q: [ w1 ^ 2 + w4 ^ 2 + w5 ^ 2 + w6 ^ 2 + w7 ^ 2 + w8 ^ 2 - t ^ 2 ] <= 0\nbounds\n y4 <= 570000\n"
+                " y6 <= 570000\n w1 free\n w4 free\n w5 free\n w6 free\n w7 free\n w8 free\nbinary\n x0 x1 x2 x3 x4 x5\nend\n")
+        line = (r"(?m)^Leaves at a point of the conic method \(MILP_OA_LEAF_PROOF; every search of the solve\): main search asked "
+                r"for a proof (\d+) times, (\d+) closed at a proven optimum, (\d+) by the bound alone, (\d+) given up; "
+                r"sub-MIPs (\d+), \d+, \d+, \d+$")
+
+        def counts(out):
+            return re.findall(r"(?m)^(Work|Nodes|LP iterations): (\d+)", out)
+
+        lines = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "leaf.lp")
+            with open(path, "w") as f:
+                f.write(text)
+            for threads in (1, 4):
+                with self.subTest(threads=threads):
+                    args = ["--threads", str(threads), "--deterministic", "--gap", "1e-6", "--abs-gap", "1e-9"]
+                    self.assertNotIn("MILP_OA_LEAF_PROOF", run(path, args, {"MILP_OA_LEAF_PROOF": "0"}))
+                    on = run(path, args, {})
+                    self.assertEqual(counts(run(path, args, {"MILP_OA_LEAF_PROOF": "1"})), counts(on))
+                    for out in (on, run(path, args, {"MILP_OA_HONEST": "0"})):
+                        found = [tuple(map(int, m)) for m in re.findall(line, out)]
+                        self.assertEqual(len(found), out.count("MILP_OA_LEAF_PROOF; every search"))
+                        self.assertLessEqual(len(found), 1)
+                        for asked, optimum, bound, given_up, asked_sub in found:
+                            lines += 1
+                            self.assertGreaterEqual(asked + asked_sub, 1)
+                            self.assertGreaterEqual(asked, optimum + bound)
+                            self.assertEqual(given_up, 0)
+                        status, objective = answer(out)
+                        self.assertEqual(status, "OPTIMAL")
+                        self.assertAlmostEqual(objective, -7.55919394615, delta=1e-5)
+        # Which search meets such a point is the platform's; one of them does, as in the unit test.
+        self.assertGreaterEqual(lines, 1)
+
     def test_detector_line_of_group_lns(self):
         """T-0748 (MILP_GROUP_LNS, off; tests/test_group_lns.cpp has the scan and the step): the line of
         tools/regress_report.md is there whenever the switch is set, with counts that hold together, and the answer is

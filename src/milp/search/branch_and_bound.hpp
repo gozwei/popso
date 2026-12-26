@@ -10,6 +10,8 @@
 #include "milp/core/timer.hpp"
 #include "milp/heuristics/group_lns.hpp"
 #include "milp/lp/simplex.hpp"
+#include "milp/search/face_stats.hpp"
+#include "milp/search/localcut_stats.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/search/tmir_yield.hpp"
 #include "milp/solver/soft_grid.hpp"
@@ -112,6 +114,8 @@ struct MipResult {
   bool restart = false;
   bool tree_restart = false;  // the request comes from the tree (not the root)
   bool est_restart = false;   // ... from its size estimate (MILP_EST_RESTART)
+  FaceSampler::Counts face_samples{};  // MILP_FACE_STATS: the node samples so far (SearchOptions::face_samples too)
+  LocalCutSampler::Counts localcut_samples{};  // MILP_LOCALCUT_STATS: the samples so far, earlier searches' included
   std::vector<double> restart_lb, restart_ub;
   std::vector<Index> cut_start{0}, cut_index;
   std::vector<double> cut_value, cut_lb, cut_ub;
@@ -180,6 +184,8 @@ struct SearchOptions {
   int tree_restarts_done = 0;      // in-tree restarts before this search
   bool allow_est_restart = false;  // may stop the tree for a restart when its size estimate is huge (once per solve)
   int est_restarts_done = 0;       // of the in-tree restarts, the estimation-driven ones
+  FaceSampler::Counts face_samples{};  // MILP_FACE_STATS: the node samples of the searches before this one
+  LocalCutSampler::Counts localcut_samples{};  // MILP_LOCALCUT_STATS: the samples of the searches before this one
   // Root restart rule (solver.cpp sets it per search): at least this share of the integer columns, and
   // at least restart_min_cols of them, newly fixed globally at the root.
   double restart_frac = 0.1;
@@ -642,6 +648,50 @@ struct OaStallCounts {
   long long avoided = 0, avoided_sub = 0;
 };
 OaStallCounts oa_stall_counts();
+
+// MILP_PIVOT_OUT_STOP (T-1184; default 0: off): a node's own rows are pivoted out of the LP's basis only until a limit of
+// the solve. pivot_out_counts: so far in this process (restarts and sub-MIPs included; zero with the switch off), the
+// nodes that did it, the rows that left, and the nodes stopped at a limit.
+struct PivotOutCounts {
+  long long calls = 0, rows = 0, stops = 0;
+};
+PivotOutCounts pivot_out_counts();
+
+// MILP_OA_HONEST (T-1142; default 1; 0: off; read when a search starts): in a model whose quadratic rows are all cones, a
+// new incumbent and an integral point that would close its node are judged at the optimum of their fixed integers, not at
+// what a violation within the model check's 1e-6 is worth (fixed_optima.hpp). oa_honest_counts: so far in this process
+// (restarts included; zero with this switch and MILP_OA_LEAF_PROOF off), for the main searches and for the sub-MIPs: the
+// assignments solved for, those without a usable optimum (their points are judged as without the switch), the times an
+// assignment was known already, the points replaced, and the node LPs that got the tangents at such an optimum. An
+// optimum's value is proven
+// by the LP over the tangents (T-1174): conic, those whose point is the conic method's; rounds, those that took more
+// tangents than the first solve's (the rest: the LP's own point at once). unproven: of `failed`, those with a point
+// within the tolerance whose value has no proof.
+bool oa_honest_enabled();
+struct OaHonestCounts {
+  struct Of {
+    long long solves = 0, failed = 0, known = 0, replaced = 0, nodes = 0;
+    long long conic = 0, rounds = 0, unproven = 0;
+  };
+  Of main, sub;
+};
+OaHonestCounts oa_honest_counts();
+
+// MILP_OA_LEAF_PROOF (T-1175; default 1; 0: off; read when a search starts): in a model whose quadratic rows are all cones, a
+// leaf with every integer fixed does not close on a point of the conic method, which is known to hold and not to be the
+// optimum of these integers. It closes on their optimum with a proof of its value, or on what is proven for them alone
+// (fixed_optima.hpp); else it is given up at that bound. oa_leaf_proof_counts: so far in this process (restarts included;
+// zero with the switch off), for the main searches and for the sub-MIPs: the times such a point was to close a leaf (a leaf
+// left open comes back up to three times), those closed at a proven optimum, those closed because no point with these
+// integers is better than the cutoff, and the leaves given up. The solves count in oa_honest_counts too.
+bool oa_leaf_proof_enabled();
+struct OaLeafProofCounts {
+  struct Of {
+    long long asked = 0, optimum = 0, bound = 0, given_up = 0;
+  };
+  Of main, sub;
+};
+OaLeafProofCounts oa_leaf_proof_counts();
 
 // MILP_INT_ROW_SIDE (T-0386; default 0, off; read when a search starts): the search reads an integral row's side
 // with the row's tolerance. In a row whose columns are all integers and whose coefficients are all integral, every

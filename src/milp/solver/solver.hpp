@@ -43,8 +43,12 @@ struct SolverParams {
   long long node_limit = -1;  // -1 = unlimited
   // Deterministic mode only: stop (status IterationLimit) once the solve's work count (SolveStats::work) has
   // reached this, tested at the end of the root and at the search's round barriers; the time limit still applies.
-  // < 0: no limit. For MILPs (quadratic models apply it to each of their MILP solves, with MILP_QP_WORK=1 to all of
-  // the solve; several objectives to each stage).
+  // < 0: no limit. For MILPs (several objectives: to each stage). A model with a quadratic objective, quadratic
+  // constraints or cones sees it where it is solved as a linear MILP and in outer approximation, but the work of the QP
+  // and conic kernels is not counted (qp/qp_work.hpp): outer approximation stops late by their share, and the tree of a
+  // quadratic objective (qp/miqp.cpp) and a continuous QP or cone model do nearly all their work in them and may never
+  // reach the limit. MILP_QP_WORK=1 (off by default) counts them: only then does the limit hold for the whole solve.
+  // MILP_OA_WORK_LIMIT=0 (1 by default; T-1151): outer approximation does not see the limit, unless MILP_QP_WORK=1.
   double work_limit = -1.0;
   long long mem_limit_mb = 4096;  // approximate cap on search-tree memory
   unsigned seed = 0;

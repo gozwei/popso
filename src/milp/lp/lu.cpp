@@ -2,6 +2,7 @@
 #include "milp/core/heap_count.hpp"
 
 #include "milp/core/interrupt.hpp"
+#include "milp/core/memory.hpp"
 #include "milp/lp/lp_trace.hpp"
 
 #include <algorithm>
@@ -188,11 +189,17 @@ struct Kernel {
   heap::scratch_vector<Index> cbeg, clen, ccap;
   SlotIdx cidx;
   Index rwaste = 0, cwaste = 0;
+  Index row_packs = 0, col_packs = 0;  // compactions (statistics)
   // The kernel's rows and columns (ascending; the per-row and per-column fields are set for these only, a
   // pivoted one has capacity 0).
   heap::scratch_vector<Index> rows, cols;
   Index nrows = 0, ncols = 0;
 
+  // The slots of the row arrays once reserve_row(i, need) has moved row i (rcap[i] < need).
+  size_t row_slots_after(Index need) const {
+    const size_t now = ridx.size(), waste = static_cast<size_t>(rwaste);
+    return (rwaste > static_cast<Index>(now) / 2 ? now - waste : now) + static_cast<size_t>(need + need / 2 + 4);
+  }
   void reserve_row(Index i, Index need) {
     if (rcap[i] >= need) return;
     if (rwaste > static_cast<Index>(ridx.size()) / 2) compact_rows();
@@ -231,6 +238,7 @@ struct Kernel {
     ridx.swap(ni);
     rval.swap(nv);
     rwaste = 0;
+    ++row_packs;
   }
   void compact_cols() {
     SlotIdx ni;
@@ -244,6 +252,7 @@ struct Kernel {
     }
     cidx.swap(ni);
     cwaste = 0;
+    ++col_packs;
   }
   Index find_in_row(Index i, Index c) const {
     for (Index k = rbeg[i], e = rbeg[i] + rlen[i]; k < e; ++k)
@@ -300,7 +309,8 @@ FactorWork& factor_work() {
 
 Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::vector<Index>& index,
                           const std::vector<double>& value, std::vector<std::pair<Index, Index>>* replaced) {
-  aborted_ = false;
+  aborted_ = over_storage_ = false;
+  storage_peak_ = 0;
   ueta_pos_ = -1;
   const double t0 = lu_stats_enabled() ? now_seconds() : 0.0;
   m_ = m0_ = m;
@@ -556,6 +566,7 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
     // the row-wise copy plus 4 free places, each column's its rows ascending plus 4 (the arrays are sized to the
     // slots exactly; only the kernel's fields are set).
     K.rwaste = K.cwaste = 0;
+    K.row_packs = K.col_packs = 0;
     K.rows.resize(m + 1);
     K.cols.resize(m + 1);
     K.rbeg.resize(m);
@@ -838,8 +849,44 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
       const char* e = std::getenv("MILP_LU_DENSE_MIN");
       return e ? std::atof(e) : 50.0;
     }();
+    // MILP_LU_STATS=1: the kernel's storage each time its row slots have grown by a quarter (from 2^22 slots, 48 MB,
+    // on), and where a factorization is given up.
+    const bool stats = lu_stats_enabled();
+    size_t next_note = size_t{1} << 22;
+    auto note_storage = [&](const char* when, Index step) {
+      const double mb = 1.0 / 1048576.0;
+      std::fprintf(stderr,
+                   "[lu] storage %s: step %d of %d, %.1f s; kernel %d x %d, %d nonzeros; row slots %zu (%.0f MB, waste %d, "
+                   "room for %zu, %d compactions); column slots %zu (%.0f MB, waste %d, room for %zu, %d compactions); "
+                   "L %zu U %zu; resident %.0f MB\n",
+                   when, step, m, now_seconds() - t0, live_rows, live_cols, active_nnz, K.ridx.size(),
+                   12.0 * mb * static_cast<double>(K.ridx.size()), K.rwaste, K.ridx.capacity(), K.row_packs, K.cidx.size(),
+                   4.0 * mb * static_cast<double>(K.cidx.size()), K.cwaste, K.cidx.capacity(), K.col_packs, l_index_.size(),
+                   u_row_index_.size(), mb * static_cast<double>(resident_bytes()));
+    };
+    // storage_limit (lu.hpp): true where the storage passes it with the row arrays at `slots` slots. Asked before a row
+    // moves, and at every step for the columns, whose slots are a small part.
+    const bool bounded = storage_limit > 0;
+    auto over_limit = [&](size_t slots) {
+      const long long bytes = 20 * static_cast<long long>(slots) + 4 * static_cast<long long>(K.cidx.size()) +
+                              24 * static_cast<long long>(l_index_.size() + u_row_index_.size());
+      if (bytes > storage_limit) return over_storage_ = true;
+      storage_peak_ = std::max(storage_peak_, bytes);
+      return false;
+    };
     for (Index step = tri_steps; step < m; ++step) {
-      if (((step & 15) == 0 || active_nnz > 200000) && stop_now()) return abort_now();
+      if (stats && K.ridx.size() >= next_note) [[unlikely]] {
+        note_storage("grows", step);
+        next_note = K.ridx.size() + K.ridx.size() / 4;
+      }
+      if (bounded && over_limit(K.ridx.size())) {
+        if (stats) note_storage("at its bound", step);
+        return abort_now();
+      }
+      if (((step & 15) == 0 || active_nnz > 200000) && stop_now()) {
+        if (stats) note_storage("at the stop", step);
+        return abort_now();
+      }
       const double lr = live_rows, lc = live_cols;
       if (std::min(lr, lc) >= kDenseMin && std::max(lr, lc) <= 1500 && active_nnz >= 0.5 * lr * lc) {
         dense_kernel = live_cols;
@@ -955,6 +1002,7 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
         if (plen >= 256 && (++rows_done & 255) == 0 && stop_now()) {
           l_index_.resize(nlk);
           l_value_.resize(nlk);
+          if (stats) note_storage("at the stop", step);
           return abort_now();
         }
         Index ki = K.find_in_row(i, c);
@@ -973,6 +1021,12 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
           if (K.rlen[i] == 0) --live_rows;
           rbuck.move(i, K.rlen[i]);
           continue;
+        }
+        if (bounded && K.rcap[i] < K.rlen[i] + plen && over_limit(K.row_slots_after(K.rlen[i] + plen))) {
+          l_index_.resize(nlk);
+          l_value_.resize(nlk);
+          if (stats) note_storage("at its bound", step);
+          return abort_now();
         }
         K.reserve_row(i, K.rlen[i] + plen);
         Index len = K.rlen[i];
@@ -1487,6 +1541,12 @@ void LuFactor::drop_reach_forests() {
     F.spent = F.saved = F.cost = 0;
     F.kills = 0;
   }
+}
+
+void LuFactor::forget_reach_forests() {
+  rf_[0] = rf_[1] = ReachForest();
+  rf_owner_ = std::this_thread::get_id();
+  for (int& h : scratch().fail_hint) h = 0;
 }
 
 // The forest of reach()'s lower bound, for the graph as it is now (a triangular factor's: no cycles). Rows adopt

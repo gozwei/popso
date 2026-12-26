@@ -17,6 +17,7 @@
 // primal_first) and finishes with the dual simplex, so the result is an optimal basis.
 
 #include <atomic>
+#include <functional>
 #include <vector>
 
 #include "milp/core/log.hpp"
@@ -36,16 +37,25 @@ struct CrossoverStats {
   Index primal_infeasibilities = 0;  // basic variables outside their bounds at the end
   double max_primal_infeasibility = 0.0;
   double time = 0.0;
+  // With lu_storage_limit: a factorization would have passed it (the basis returned is empty), and the largest storage
+  // that they came to, in bytes.
+  bool lu_over_storage = false;
+  long long lu_storage_peak = 0;
 };
 
 // x: column values, y: row duals (d = c - A^T y), or empty for a primal point without duals (then
 // no dual push). Returns a basis for DualSimplex::set_basis.
 // stop: abandons the push once set (the basis returned is then valid but not pushed); so do an
 // interrupt and the thread's deadline (core/interrupt.hpp).
+// count_work: the crossover adds its work to this thread's count (core/work.hpp) and ends at the thread's work stop.
+// go_on: called every 64 pushes; false ends the crossover. Ended by either, the basis returned is empty.
+// lu_storage_limit: the bound of its LU factorizations (LuFactor::storage_limit); one that would pass it ends the
+// crossover with an empty basis too.
 Basis crossover(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
                 const std::vector<double>& col_ub, const std::vector<double>& row_lb, const std::vector<double>& row_ub,
                 const std::vector<double>& x, const std::vector<double>& y, CrossoverStats* stats = nullptr,
-                const std::atomic<bool>* stop = nullptr);
+                const std::atomic<bool>* stop = nullptr, bool count_work = false,
+                const std::function<bool()>& go_on = {}, long long lu_storage_limit = 0);
 
 struct BarrierOptions {
   IpmOptions ipm;
@@ -53,6 +63,15 @@ struct BarrierOptions {
   double time_limit = kInf;  // whole solve, seconds
   const Logger* log = nullptr;
   const std::atomic<bool>* stop = nullptr;  // abandons the solve (status TimeLimit) once set
+  // The interior point and the crossover count their work on this thread and end at its work stop, as the simplex does
+  // (core/work.hpp; lp/work_race.hpp). What the solve does then depends on no clock but the time limit's.
+  bool count_work = false;
+  // Polled on this thread by all three phases (an interior point iteration, 64 pushes, a simplex iteration); false
+  // abandons the solve (status TimeLimit). Not called again after that.
+  std::function<bool()> go_on;
+  // The bound of the crossover's LU factorizations, in bytes (LuFactor::storage_limit; 0: none). One that would pass it
+  // abandons the solve (status TimeLimit, stats->crossover.lu_over_storage).
+  long long lu_storage_limit = 0;
 };
 
 struct BarrierStats {
@@ -60,6 +79,7 @@ struct BarrierStats {
   CrossoverStats crossover;
   long long cleanup_iterations = 0;
   double total_time = 0.0;
+  long long ipm_work = 0, crossover_work = 0, cleanup_work = 0;  // BarrierOptions::count_work (else the clean-up's only)
   bool used = false;  // the basis of `lp` comes from the barrier (false: the caller should solve normally)
 };
 

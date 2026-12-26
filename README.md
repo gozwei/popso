@@ -167,11 +167,12 @@ x1 1
 | `--time-limit <sec>` | wall-clock time limit (default: none) |
 | `--threads <n>` | number of threads (0 = all cores, the default) |
 | `--gap <rel>` | relative optimality gap at which the search stops (default 1e-4); the answer's own gap can end slightly above it (see above). For a continuous quadratic model: the distance within which the bound must prove the solution |
-| `--deterministic` | reproducible parallel search (slower; the default is opportunistic) |
+| `--deterministic` | reproducible parallel search (slower; the default is opportunistic). Large root LPs are solved by both LP methods at the same time as in the default mode, but the solver's count of work decides which one wins, not the clock |
 | `--seed <n>` | random seed |
 | `--racing <k>` | run k differently seeded searches at the same time |
 | `--mem-limit <MB>` | approximate memory cap for the search tree (default 4096) |
 | `--node-limit <n>` | stop after n branch-and-bound nodes |
+| `--work-limit <w>` | with `--deterministic`: stop once the solve's work count (the `Work:` line, about 1 ns a unit) reaches w. Integer models with quadratic constraints or cones stop late, as the work of the interior-point method is not counted; models with a quadratic objective, and continuous ones with quadratic constraints or cones, may ignore the limit |
 | `--no-presolve` | disable presolve |
 | `--lp-method <m>` | LP algorithm for a pure LP and the MIP root LP: `auto` (default), `simplex` or `barrier` |
 | `--verbosity <0-3>` | 0 silent, 1 summary (default), 2 progress, 3 debug |
@@ -346,9 +347,13 @@ End
   planes) added at the start, in the root cut loop and at every node whose LP point violates them
   (at an integral point of a model with cones alone, until three rounds in a row leave it in place);
   every candidate solution is checked against the exact rows, and one that violates only them gets
-  its continuous part from the fixed-integer outer approximation. A convex quadratic objective
-  goes along as an epigraph row. So the MILP machinery (cuts, heuristics, parallel tree) applies;
-  presolve, symmetry handling and restarts are off for these models for now.
+  its continuous part from the fixed-integer outer approximation. In a model with cones alone, a
+  candidate that owes part of its value to the feasibility tolerance is replaced by the proven
+  optimum of its integer values, where the solver finds one, and a node with all integers fixed
+  does not close on a point of the interior-point method without such a proof (one exception: where
+  the solver finds that no point with these integer values holds the constraints within 1e-9). A
+  convex quadratic objective goes along as an epigraph row. So the MILP machinery (cuts, heuristics,
+  parallel tree) applies; presolve, symmetry handling and restarts are off for these models for now.
 - **Continuous** models are solved by a **conic interior-point method** (homogeneous self-dual,
   Nesterov-Todd scaling, as in ECOS) on the second-order cone form: each convex quadratic row
   becomes a rotated cone through a factor of its matrix. With integer variables its optimum gives
@@ -531,11 +536,13 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   heuristics. A continuous variable measured in such a small unit that all its coefficients are tiny beside the others
   is brought to an ordinary unit first (in linear models too). Sums of squares of integer variables are solved as a MILP with exact tangent rows.
 - **LP:** bounded dual simplex with hyper-sparse LU factorization, Forrest–Tomlin updates and
-  dual steepest-edge pricing, plus a primal simplex for cleanup. An interior-point (barrier)
+  dual steepest-edge pricing, plus a primal simplex for cleanup. Its check of the bounds after each
+  solve reads only the variables that can matter. An interior-point (barrier)
   method: Mehrotra predictor-corrector with Gondzio correctors, AMD ordering and a supernodal
-  sparse Cholesky factorization (normal equations or augmented system), and a crossover to an
+  sparse Cholesky factorization (normal equations or augmented system; its large dense blocks are
+  packed for the cache, except in MSVC builds), and a crossover to an
   optimal basis. Large pure LPs, and the root LPs of large MILPs, run both methods at the same time by
-  default.
+  default; with `--deterministic` too, where the count of work decides the winner, not the clock.
 - **Logical constraints:** semi-continuous and semi-integer variables, SOS1/SOS2 and
   indicator constraints, reformulated with binaries and big-M rows whose coefficients come
   from bound propagation; without finite bounds, branching on the binary enforces the

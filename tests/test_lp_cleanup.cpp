@@ -236,3 +236,66 @@ TEST(lp_primal2_root_marks_the_cut_loops_initial_solve_only) {
   CHECK(cut_rounds > 0);
   if (!other_cleanup()) CHECK(root[1][0] >= 5);
 }
+
+namespace {
+
+struct RootPertGuard {
+  explicit RootPertGuard(const DualSimplex::RootPertRule& r) : old(DualSimplex::set_root_pert_rule(r)) {}
+  ~RootPertGuard() { DualSimplex::set_root_pert_rule(old); }
+  DualSimplex::RootPertRule old;
+};
+
+struct PertTally {
+  int solved = 0;
+  long long acted = 0;
+  std::vector<double> obj;
+  std::vector<long long> iters;
+};
+
+PertTally run_pert(int mode, long long min_nnz, Index max_row, bool marked) {
+  const RootPertGuard guard({mode, min_nnz, max_row});
+  const long long c0 = DualSimplex::check_counts().root_pert;
+  PertTally t;
+  std::mt19937 rng(1140);
+  for (int k = 0; k < 60; ++k) {
+    const Lp lp = degenerate_lp(rng, 8 + rng() % 20, 30 + rng() % 120, k % 2 == 1);
+    DualSimplex s;
+    s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+    LpOptions o;
+    o.first_root = marked;
+    const bool ok = s.solve(o) == LpStatus::Optimal;
+    t.solved += ok;
+    t.obj.push_back(ok ? s.objective() : kInf);
+    t.iters.push_back(s.iterations());
+  }
+  t.acted = DualSimplex::check_counts().root_pert - c0;
+  return t;
+}
+
+}  // namespace
+
+// MILP_LP_PERT_NNZ_ROOT (T-1140): the weighted perturbation acts on a marked solve of a large LP with short rows, with
+// the switch only; elsewhere the solve is the one without it. The optimum is the same.
+TEST(lp_pert_nnz_root_acts_by_shape_and_mark) {
+  {
+    const RootPertGuard guard(DualSimplex::RootPertRule{});
+    CHECK(DualSimplex::root_pert_shape(350000, 1500));
+    CHECK(!DualSimplex::root_pert_shape(349999, 1500));
+    CHECK(!DualSimplex::root_pert_shape(350000, 1501));
+  }
+  const Index any = 1 << 30;
+  const PertTally off = run_pert(0, 0, any, true), on = run_pert(1, 0, any, true);
+  std::printf("  acted: off %lld, on %lld of 60\n", off.acted, on.acted);
+  CHECK(off.acted == 0);
+  CHECK(on.acted == 60);
+  CHECK(off.solved == 60);
+  CHECK(on.solved == 60);
+  for (size_t k = 0; k < off.obj.size(); ++k) CHECK_NEAR(on.obj[k], off.obj[k], 1e-6 * (1.0 + std::abs(off.obj[k])));
+  if (!std::getenv("MILP_LP_PERT_NNZ")) CHECK(on.iters != off.iters);  // the weights change paths
+  const PertTally unmarked = run_pert(1, 0, any, false), few = run_pert(1, 1000000, any, true), wide = run_pert(1, 0, 1, true);
+  for (const PertTally* t : {&unmarked, &few, &wide}) {
+    CHECK(t->acted == 0);
+    CHECK(t->obj == off.obj);
+    CHECK(t->iters == off.iters);
+  }
+}

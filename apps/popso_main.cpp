@@ -92,6 +92,12 @@ void print_usage(std::FILE* out) {
                "  --seed <n>            random seed (default 0)\n"
                "  --node-limit <n>      stop after n branch-and-bound nodes (default: none)\n"
                "  --deterministic       reproducible parallel search (slower; default: opportunistic)\n"
+               "  --work-limit <w>      with --deterministic: stop once the solve's work count (the \"Work:\" line, about\n"
+               "                        1 ns a unit) reaches w (default: none). Integer models with quadratic constraints or\n"
+               "                        cones stop late: the work of the interior-point method is not counted. Models with\n"
+               "                        a quadratic objective, and continuous ones with quadratic constraints or cones, may\n"
+               "                        ignore the limit. With the environment variable MILP_QP_WORK=1 that work is counted\n"
+               "                        and the limit holds for all of them\n"
                "  --racing <k>          run k differently seeded searches concurrently (default 1)\n"
                "  --profile <file>      after the solve (also LPs, QPs and stops at a limit), write a JSON profile:\n"
                "                        sizes, column types, row classes (MIPLIB 2017 classification), coefficient\n"
@@ -217,7 +223,7 @@ int main(int argc, char** argv) {
     } else if (!std::strcmp(a, "--node-limit")) {
       params.node_limit = parse_int_arg(a, value());
     } else if (!std::strcmp(a, "--work-limit")) {
-      // Development option (not in --help): with --deterministic, stop once the summary's "Work:" count has
+      // Development option: with --deterministic, stop once the summary's "Work:" count has
       // reached this (status ITERATION_LIMIT).
       params.work_limit = parse_double_arg(a, value());
       if (params.work_limit < 0.0) usage_error("work limit must be nonnegative");

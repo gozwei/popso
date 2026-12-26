@@ -35,6 +35,7 @@
 // dual infeasibility; callers confirm such outcomes with the simplex method.
 
 #include <atomic>
+#include <functional>
 #include <vector>
 
 #include "milp/core/log.hpp"
@@ -70,8 +71,10 @@ struct IpmOptions {
   // whose crossover and simplex end the LP exactly, a wider value costs simplex iterations, not accuracy.
   double near_optimal = 1e-6;
   // The method counts its work (core/work.hpp) and ends as at a time limit once the thread's work stop is reached
-  // (MILP_QP_WORK: solve_qp sets it; an LP's barrier counts nothing).
+  // (MILP_QP_WORK: solve_qp sets it; an LP's barrier counts nothing, except in a race by Work, lp/work_race.hpp).
   bool count_work = false;
+  // Called once per iteration, on the calling thread; false ends the method as at a time limit (lp/work_race.hpp).
+  std::function<bool()> go_on;
 };
 
 struct IpmResult {

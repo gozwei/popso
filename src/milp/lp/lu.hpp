@@ -40,6 +40,15 @@ class LuFactor {
   // crossover has no other way to end a factorization in progress).
   const std::atomic<bool>* stop = nullptr;
   bool aborted() const { return aborted_; }
+  // factorize() also gives up (aborted() and over_storage()) before the elimination's storage would pass this many bytes
+  // (0: no bound). Counted by the sizes of its arrays, not by the memory in use, so that the same basis ends the same
+  // way in every run: 20 bytes per slot of the kernel's row lists (an index and a value, the values twice, since the old
+  // and the new array are held together while it grows), 4 per slot of its column lists, 24 per entry of L and U. The
+  // dense phase's block (18 MB at most) is not in it.
+  long long storage_limit = 0;
+  bool over_storage() const { return over_storage_; }
+  // The largest storage, so counted, that the last factorization came to (0 without a bound or without a kernel).
+  long long storage_peak() const { return storage_peak_; }
 
   // In-place solves on dense vectors of size m.
   void ftran(std::vector<double>& v) const;
@@ -100,6 +109,9 @@ class LuFactor {
   // btran's dense U^T loops only on the steps that its input reaches (see btran_rows); false: the plain loops (tests).
   bool btran_reached_steps = true;
   long long reach_forest_decisions() const { return rf_[0].decided + rf_[1].decided; }  // tests
+  // The forests as before the first factorization, this thread their owner and without a failed search so far. Which
+  // of them were built can depend on the schedule: where the owner shares solves with other threads, only its own count.
+  void forget_reach_forests();
   static long long reached_steps_solves();  // tests: this thread's btran U^T solves through the step bitmap
   bool sink_rows_in_use() const { return snk_use_; }  // tests: the sink rows were built for this factorization
   // tests: dense U solves by the sink row sweep (0), the column copy (1), the column loop counting (2)
@@ -370,7 +382,8 @@ class LuFactor {
   std::vector<Index> eta_pos_, eta_start_{0}, eta_index_;
   std::vector<double> eta_pivot_, eta_value_;
   double factor_work_ = 0.0, eta_work_ = 0.0;
-  bool aborted_ = false;
+  bool aborted_ = false, over_storage_ = false;
+  long long storage_peak_ = 0;
 };
 
 }  // namespace milp

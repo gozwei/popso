@@ -20,9 +20,10 @@ double number(const char* name, double def) {
 
 double present(const char* name) { return std::getenv(name) != nullptr ? 1.0 : 0.0; }
 
-double enabled(const char* name) {
+double enabled(const char* name, bool by_default = false) {
   const char* v = std::getenv(name);
-  return v && *v && *v != '0' ? 1.0 : 0.0;
+  if (!v) return by_default ? 1.0 : 0.0;
+  return *v && *v != '0' ? 1.0 : 0.0;
 }
 
 double from_env(OnceSwitch s) {
@@ -39,6 +40,11 @@ double from_env(OnceSwitch s) {
     case OnceSwitch::TreeRestart: return number("MILP_TREE_RESTART", 0.1);
     case OnceSwitch::TreeRestartNodes: return number("MILP_TREE_RESTART_NODES", 5000);
     case OnceSwitch::QpWork: return enabled("MILP_QP_WORK");
+    case OnceSwitch::OaWorkLimit: return enabled("MILP_OA_WORK_LIMIT", true);
+    case OnceSwitch::DetRootRace: return number("MILP_DET_ROOT_RACE", 1);
+    case OnceSwitch::DetRootRaceDelay: return number("MILP_DET_ROOT_RACE_DELAY", -1);
+    case OnceSwitch::RaceLuBound: return number("MILP_RACE_LU_BOUND", 0);
+    case OnceSwitch::PivotOutStop: return enabled("MILP_PIVOT_OUT_STOP");
     case OnceSwitch::Count: break;
   }
   return 0.0;
