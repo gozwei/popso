@@ -4,9 +4,10 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-24 for popso v0.20.0. The tables and plots show v0.19.0; v0.20.0 was measured against v0.19.0 on the
-240 instances only ([release by release](#release-by-release-on-the-240-instances), at its end). The gain there comes
-from three newly solved models, and on the other 237 the two versions take the same time. The 240-instance MIPLIB table
+_Last updated 2026-12-25 for popso v0.21.0. The tables and plots show v0.19.0; the two releases since then were each
+measured against the one before on the 240 instances ([release by release](#release-by-release-on-the-240-instances), at
+its end), and v0.21.0 on 64 CBLIB models too. v0.20.0's gain over v0.19.0 there comes from three newly solved models, and
+on the other 237 the two take the same time; v0.21.0 takes the same time as v0.20.0. The 240-instance MIPLIB table
 and plot are v0.19.0's, with HiGHS and SCIP measured in the same job at the same relative gap (1e-6). The 63-instance
 table and plot are v0.19.0's too, beside earlier runs of HiGHS and SCIP, and "popso over time" ends at v0.19.0. So are
 the hard-instance table and plot, beside earlier runs of HiGHS and SCIP, and so is the section on generated instances,
@@ -644,6 +645,17 @@ it is the same time (1.003, 90% interval 0.994-1.011), with 327 runs solved agai
 (seeds 1, 2 and 3, 2 threads, work limit 2e11, the default gap of 1e-4) it solves 346 of 720 runs against 331, no model
 lost on every seed, with no wrong answer. The 63 instances of the first section, the hard, the generated and the quadratic
 instances were not timed again.
+
+v0.21.0 (a solution that v0.20.0 could lose at the time limit is kept, and less repeated work on models with
+second-order cones and integer variables), over seeds 1, 2 and 3 on the same Linux server, solved 112, 113 and 110
+against v0.20.0's 111, 113 and 112 (335 of 720 runs against 336), shifted geometric mean 30.9 s against 30.8 s: the same
+time (1.003, 90% interval 0.996-1.009), no wrong answer. Neither change was expected to make a difference on this set: in
+deterministic runs of all 240 (seeds 1, 2 and 3, 2 threads, work limit 2e11, the default gap of 1e-4) both versions solve
+the same 346 of 720 runs, with no wrong answer. On 64 CBLIB models on which the second change acts, timed in the same way
+at 4 threads, v0.21.0 takes 0.955 of v0.20.0's time (90% interval 0.911-0.991) and solves 130 of 192 runs against 131.
+The gain is on the 30 of them that the change was developed on (0.912, 0.835-0.976); on the 34 others there is none
+(0.995, 0.966-1.025). The 63 instances of the first section, the hard and the generated instances and the tables on
+quadratic models were not timed again.
 
 ## Generated instances
 

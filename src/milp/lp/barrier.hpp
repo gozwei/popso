@@ -69,6 +69,9 @@ struct IpmOptions {
   // when the largest of its relative measures (primal and dual infeasibility, gap) is at most this. For a caller
   // whose crossover and simplex end the LP exactly, a wider value costs simplex iterations, not accuracy.
   double near_optimal = 1e-6;
+  // The method counts its work (core/work.hpp) and ends as at a time limit once the thread's work stop is reached
+  // (MILP_QP_WORK: solve_qp sets it; an LP's barrier counts nothing).
+  bool count_work = false;
 };
 
 struct IpmResult {

@@ -19,6 +19,7 @@
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/solver.hpp"
+#include "scoped_switch.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -357,9 +358,9 @@ TEST(restart_fuzz_keeps_optimum) {
                     {"MILP_RESTART_FRAC2", "0.001"},
                     {"MILP_RESTART_MIN", "1"},
                     {"MILP_RESTART_MINRED", "0"},
-                    {"MILP_RESTART_WORK", "1e9"},
-                    {"MILP_TREE_RESTART", "0.001"},
-                    {"MILP_TREE_RESTART_NODES", "1e9"}});
+                    {"MILP_RESTART_WORK", "1e9"}});
+    milp_test::ScopedSwitch tree(OnceSwitch::TreeRestart, 0.001);
+    tree.set(OnceSwitch::TreeRestartNodes, 1e9);
     for (int mode = 0; mode < 2; ++mode) {
       const SolveResult r = solve_restart_model(m, mode == 0 ? 1 : 2, mode == 1, static_cast<unsigned>(it % 5));
       ++compared;
@@ -398,9 +399,9 @@ TEST(restart_discarded_presolved_answer_keeps_optimum) {
                     {"MILP_RESTART_FRAC2", "0.001"},
                     {"MILP_RESTART_MIN", "1"},
                     {"MILP_RESTART_MINRED", "0"},
-                    {"MILP_RESTART_WORK", "1e9"},
-                    {"MILP_TREE_RESTART", "0.001"},
-                    {"MILP_TREE_RESTART_NODES", "1e9"}});
+                    {"MILP_RESTART_WORK", "1e9"}});
+    milp_test::ScopedSwitch tree(OnceSwitch::TreeRestart, 0.001);
+    tree.set(OnceSwitch::TreeRestartNodes, 1e9);
     const SolveResult r = solve_restart_model(m, 1, true, 1);
     if (!CHECK(r.status == Status::Optimal) || !CHECK_NEAR(r.objective, ref.objective, 1e-6)) {
       ++wrong;

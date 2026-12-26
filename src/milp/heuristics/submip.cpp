@@ -65,6 +65,37 @@ PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent) {
   return o;
 }
 
+FixedInts fixed_ints(const MipProblem& p, const std::vector<double>& lb, const std::vector<double>& ub) {
+  FixedInts set;
+  for (Index j = 0; j < p.num_cols(); ++j) {
+    if (p.is_int[j] && lb[j] == ub[j]) set.emplace_back(j, lb[j]);
+  }
+  return set;
+}
+
+void RinsFixset::record(SubMipLimits& lim) {
+  if (!on_) return;
+  attempt_.clear(), kept_.clear();
+  lim.fixed_out = &attempt_;
+}
+
+void RinsFixset::finished(bool found, const SubMipStats& ss) {
+  if (on_ && found && ss.solves > 0 && ss.exhausted) kept_ = std::move(attempt_);
+  attempt_.clear();
+}
+
+bool RinsFixset::publish() {
+  published_ = std::move(kept_);
+  kept_.clear();
+  return !published_.empty();
+}
+
+void RinsFixset::check(SubMipLimits& lim, int round, FixedIntsCheck& c) const {
+  if (!on_ || round != 0 || published_.empty()) return;
+  c.set = &published_;
+  lim.fixed_check = &c;
+}
+
 bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std::vector<double>& ub, double cutoff,
                    const SubMipLimits& limits, std::vector<double>& sol) {
   const std::vector<double>* dbg = g_debug_point.load();
@@ -90,6 +121,15 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
     }
     if (limits.fingerprint) *limits.fingerprint = h;
     if (limits.skip && std::find(limits.skip->begin(), limits.skip->end(), h) != limits.skip->end()) return false;
+  }
+  if (limits.fixed_out || limits.fixed_check) {
+    FixedInts set = fixed_ints(p, lb, ub);
+    if (FixedIntsCheck* c = limits.fixed_check) {
+      c->compared = true;
+      c->matched = c->set && set == *c->set;
+      if (c->matched) return false;
+    }
+    if (limits.fixed_out) *limits.fixed_out = std::move(set);
   }
   MipProblem q = p;
   q.col_lb = lb;

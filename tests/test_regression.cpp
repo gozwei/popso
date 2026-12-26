@@ -18,6 +18,7 @@
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/solver.hpp"
+#include "scoped_switch.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -1879,7 +1880,7 @@ TEST(regression_t0821_integer_offsets_objective) {
 TEST(regression_t0333_objective_margin_constant) {
   const Model m = read_regression("t0333_bigm_offset1e12.mps");
   const double optimum = 999999900001.0;
-  milp_test::ScopedEnv lmip("MILP_LMIP", "0");
+  const milp_test::ScopedSwitch lmip(OnceSwitch::Lmip, 0.0);
   for (int on = 0; on < 2; ++on) {
     milp_test::ScopedEnv env("MILP_OBJ_MARGIN", on ? nullptr : "0");  // on: the default since T-0337
     for (int tight = 0; tight < 2; ++tight) {

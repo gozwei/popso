@@ -10,15 +10,20 @@
 #include <cmath>
 
 #include "milp/cuts/cut.hpp"
+#include "milp/qp/qp_work.hpp"
 
 namespace milp {
 
-int quad_oa_cuts(const MipProblem& p, const double* x, double tol, std::vector<Cut>& out, double settle) {
+namespace {
+
+// quad_oa_cuts; `work`: the units of the rows' checks and tangents are added to it (null: not counted).
+int oa_cuts(const MipProblem& p, const double* x, double tol, std::vector<Cut>& out, double settle, long long* work) {
   if (p.quad_rows.empty()) return 0;
   std::vector<double> grad(static_cast<size_t>(p.num_cols()), 0.0);
   std::vector<std::pair<Index, double>> g;
   int added = 0;
   for (const QuadRow& q : p.quad_rows) {
+    if (work) *work += q.violation_work();
     if (settle >= 0.0 && q.exact) {
       // Never below what an LP row of this size resolves: 1e-13 of |eta|.
       if (!(q.activity(x) - q.hi > std::max(settle, 1e-13 * q.magnitude(x)))) continue;
@@ -27,6 +32,7 @@ int quad_oa_cuts(const MipProblem& p, const double* x, double tol, std::vector<C
     }
     // The tangent of the row's convex function (QuadRow::linearize: of g for a cone row).
     double rhs = 0.0;
+    if (work) *work += q.tangent_work();
     if (!q.linearize(x, grad, g, rhs)) continue;
     Cut c;
     c.origin = "quad";
@@ -43,6 +49,15 @@ int quad_oa_cuts(const MipProblem& p, const double* x, double tol, std::vector<C
   return added;
 }
 
+}  // namespace
+
+int quad_oa_cuts(const MipProblem& p, const double* x, double tol, std::vector<Cut>& out, double settle) {
+  long long work = 0;
+  const int added = oa_cuts(p, x, tol, out, settle, qp_work_on() ? &work : nullptr);
+  add_qp_work(work);
+  return added;
+}
+
 namespace {
 
 class QuadOaSeparator : public Separator {
@@ -51,7 +66,7 @@ class QuadOaSeparator : public Separator {
   void separate(const SepaContext& ctx, std::vector<Cut>& out) override {
     work_ = 0;
     for (const QuadRow& q : ctx.p.quad_rows) work_ += static_cast<long long>(q.idx.size() + 2 * q.qc.size());
-    quad_oa_cuts(ctx.p, ctx.x, 1e-7, out);
+    oa_cuts(ctx.p, ctx.x, 1e-7, out, -1.0, nullptr);  // the caller charges work()
   }
   long long work() const override { return work_; }
 

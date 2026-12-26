@@ -86,6 +86,7 @@ bool rlt_stage_enabled();  // MILP_RLT=3 or 4
 // `obj_integral`: CutLoopOptions::obj_integral (the cheap rounds' gap stop, MILP_CHEAP_GAP; `cutoff_fn` is its cutoff).
 // `debug_point` (optional): CutLoopOptions::debug_point.
 // `first_root`: CutLoopOptions::first_root.
+// `obj_step`: CutLoopOptions::obj_step.
 CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverParams& params, const Logger& log,
                            const Timer& timer, double cutoff, CutData* data = nullptr, bool sub_mip = false,
                            std::vector<Cut>* dropped = nullptr,
@@ -98,7 +99,8 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            const std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)>&
                                fix_fn = {},
                            bool time_share = true, bool obj_integral = false,
-                           const std::vector<double>* debug_point = nullptr, bool first_root = false);
+                           const std::vector<double>* debug_point = nullptr, bool first_root = false,
+                           double obj_step = 1.0);
 
 // MILP_ROOT_METRIC=1 (diagnostics, off; read once per process): "ROOTMETRIC" lines at verbosity 1 for the main search's
 // first root cut loop: after its initial LP, after each round and at its end (before the RLT stage) the LP's objective
@@ -156,6 +158,7 @@ struct CutLoopOptions {
   int cheap_gap_rounds = 20;
   bool cheap_gap_step = true;
   bool obj_integral = false;  // c^T x (without the offset) is integral at every feasible point
+  double obj_step = 1.0;      // MILP_OBJ_STEP (search/obj_step.hpp): with obj_integral, a multiple of this instead
   std::function<double()> cheap_gap_cutoff_fn;  // the search's cutoff (objective without offset; +inf: none)
   int cheap_min_rounds = 10;
   int cheap_work = 20;

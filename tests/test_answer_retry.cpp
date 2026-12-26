@@ -26,6 +26,7 @@
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/answer_check.hpp"
 #include "milp/solver/solver.hpp"
+#include "scoped_switch.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -190,12 +191,10 @@ TEST(answer_retry_repair_edge) {
 namespace {
 
 // The gadget as it was before T-0771's defaults, for the scope: its y0 and y1 are tiny columns, and unscaled
-// (MILP_LP_COL_SCALE=0) the LP gives the point that the final check refuses. MILP_LMIP_EXACT=0 too: MILP_LMIP is read once
-// per process, so where another test has solved a MILP before, local MIP runs here whatever MILP_LMIP says, and with the
-// exact measure it finds the optimum itself.
+// (MILP_LP_COL_SCALE=0) the LP gives the point that the final check refuses. Local MIP is off beside it (MILP_LMIP): with
+// its exact measure it finds the optimum itself.
 struct GadgetRefused {
   const milp_test::ColScale unscaled{0};
-  const milp_test::ScopedEnv lmip_exact{"MILP_LMIP_EXACT", "0"};
 };
 
 }  // namespace
@@ -204,7 +203,7 @@ struct GadgetRefused {
 // without the defaults of T-0771 (GadgetRefused). With them it is the optimum with nothing refused, the switch on or off.
 TEST(answer_retry_gadget) {
   const Model m = read_lp_string(kGadget);
-  const milp_test::ScopedEnv lmip("MILP_LMIP", "0");
+  const milp_test::ScopedSwitch lmip(OnceSwitch::Lmip, 0.0);
   SolverParams p = params();
   p.presolve = false;
   {
@@ -485,7 +484,7 @@ TEST(answer_retry_unchanged_path) {
   // The gadget's first solve spends the node: its answer stays, refused.
   const GadgetRefused old;
   const Model g = read_lp_string(kGadget);
-  const milp_test::ScopedEnv lmip("MILP_LMIP", "0");
+  const milp_test::ScopedSwitch lmip(OnceSwitch::Lmip, 0.0);
   const long long nodes = run(g, p, "0").r.stats.nodes;
   REQUIRE(nodes > 0);
   p.node_limit = nodes;
@@ -499,7 +498,7 @@ TEST(answer_retry_unchanged_path) {
 TEST(answer_retry_at_limit_taken) {
   const GadgetRefused old;
   const Model g = read_lp_string(kGadget);
-  const milp_test::ScopedEnv lmip("MILP_LMIP", "0");
+  const milp_test::ScopedSwitch lmip(OnceSwitch::Lmip, 0.0);
   SolverParams p = params();
   p.presolve = false;
   const long long nodes = run(g, p, "0").r.stats.nodes;

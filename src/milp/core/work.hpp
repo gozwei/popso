@@ -5,6 +5,15 @@
 // presolve passes, the feasibility-jump helper's effort (its local searches and conflict search) and sub-MIPs, as
 // far as the deterministic search has synchronized with it).
 //
+// MILP_QP_WORK (OnceSwitch::QpWork, off; T-1130) adds the kernels of the quadratic routes, which otherwise count
+// nothing: the factorizations and solves of the QP barrier, the conic method and the QP checks (SparseCholesky::
+// count_work), the matrix products and vectors around them, the active-set method's operations, and the MIQP tree's
+// propagation and feasibility jump. With it these loops also poll stop_reached(), and SolverParams::work_limit stops
+// the quadratic routes in deterministic mode. They count what the algorithm does, not what the threads of a
+// factorization do: the same count for any number of threads. A factorization is counted as a whole when it starts, so
+// a stop comes at most one iteration late. The repair of the point found may go on past the stop, by kQpRepairWork at
+// most (StopGrace, qp/qp_work.hpp).
+//
 // Each thread keeps a running count (now()); counted code adds to it (add()). The work of a region is the
 // difference of the counts at its ends on one thread. Work a thread hands to other threads is collected:
 // each helper (or task) moves what it did into a counter of its own (Collect), and the thread that waits
@@ -22,7 +31,7 @@
 // thread runs (and with them its count within a task) depends on the scheduling. Where the root hands work to
 // such a task, it gives the task a stop of its own relative to the task's start (a lane of root heuristic tasks, the
 // feasibility-jump helper's sub-MIPs, a sub-MIP's one-thread tree: stop_left). Without SearchOptions::work_stop
-// no stop is ever set.
+// no stop is ever set, except by the solver around a quadratic model under MILP_QP_WORK (solve_ordinary).
 
 #include <limits>
 
@@ -56,6 +65,24 @@ class StopScope {
   ~StopScope() { detail::stop = saved_; }
   StopScope(const StopScope&) = delete;
   StopScope& operator=(const StopScope&) = delete;
+
+ private:
+  long long saved_;
+};
+
+// Moves a work stop of this thread that would leave less than `units` from here out to that, for the object's lifetime
+// (units <= 0, or no stop: nothing changes): what follows a stop and may not be left out, as a solve's time limit leaves
+// a second for the repair of its point.
+class StopGrace {
+ public:
+  explicit StopGrace(long long units) : saved_(detail::stop) {
+    if (units > 0 && saved_ != std::numeric_limits<long long>::max() && saved_ - detail::count < units) {
+      detail::stop = detail::count + units;
+    }
+  }
+  ~StopGrace() { detail::stop = saved_; }
+  StopGrace(const StopGrace&) = delete;
+  StopGrace& operator=(const StopGrace&) = delete;
 
  private:
   long long saved_;

@@ -5,19 +5,24 @@
 // whole solves with the switch on and off.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "milp/core/log.hpp"
 #include "milp/core/model.hpp"
+#include "milp/core/timer.hpp"
 #include "milp/core/work.hpp"
 #include "milp/presolve/int_fold.hpp"
 #include "milp/search/mip_problem.hpp"
+#include "milp/solver/fold_early.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
@@ -272,13 +277,14 @@ MipProblem copies(Rng& rng, bool continuous, bool large) {
 
 // Groups of equal items into bins with tight capacities: a cost per group and bin, a size per group. For whole solves whose
 // fold needs a search.
-MipProblem groups(Rng& rng) {
-  const Index kinds = draw(rng, 6, 9), bins = draw(rng, 3, 5);
+// `hard`: more of them, their sizes farther apart and almost no room left, for a search that a node limit ends.
+MipProblem groups(Rng& rng, bool hard = false) {
+  const Index kinds = hard ? 15 : draw(rng, 6, 9), bins = hard ? 7 : draw(rng, 3, 5);
   std::vector<Col> cols;
   std::vector<Row> rows, bin(static_cast<size_t>(bins), Row{-kInf, 0, {}});
   double total = 0.0;
   for (Index g = 0; g < kinds; ++g) {
-    const int items = draw(rng, 3, 6), size = draw(rng, 5, 25);
+    const int items = hard ? draw(rng, 4, 8) : draw(rng, 3, 6), size = draw(rng, 5, hard ? 97 : 25);
     std::vector<double> cost;
     for (Index b = 0; b < bins; ++b) cost.push_back(draw(rng, 10, 60));
     for (int i = 0; i < items; ++i) {
@@ -293,8 +299,45 @@ MipProblem groups(Rng& rng) {
     }
   }
   for (Row& r : bin) {
-    r.ub = std::ceil(1.04 * total / bins) + draw(rng, 0, 3);
+    r.ub = std::ceil((hard ? 1.003 : 1.04) * total / bins) + draw(rng, 0, 3);
     rows.push_back(r);
+  }
+  return problem(cols, rows);
+}
+
+// Ten groups of four equal items into three bins, with eight weighted sums over the groups' numbers that are to meet a target;
+// what they miss it by is the cost. Any assignment is a point, the relaxation costs 0, and with 15^10 assignments against
+// about 1000^8 values of the sums none does: open for as long as anyone waits.
+MipProblem split_targets(Rng& rng) {
+  const Index kinds = 10, items = 4, bins = 3, sums = 8;
+  std::vector<Col> cols;
+  std::vector<Row> rows, target(static_cast<size_t>(sums), Row{0, 0, {}});
+  std::vector<double> total(static_cast<size_t>(sums), 0.0);
+  for (Index g = 0; g < kinds; ++g) {
+    std::vector<double> weight;
+    for (Index k = 0; k < sums * bins; ++k) weight.push_back(draw(rng, 0, 99));
+    for (Index i = 0; i < items; ++i) {
+      Row one{1, 1, {}};
+      for (Index b = 0; b < bins; ++b) {
+        const Index j = static_cast<Index>(cols.size());
+        cols.push_back({0, 0, 1});
+        one.terms[j] = 1;
+        for (Index r = 0; r < sums; ++r) {
+          const double w = weight[static_cast<size_t>(r * bins + b)];
+          target[static_cast<size_t>(r)].terms[j] = w, total[static_cast<size_t>(r)] += w;
+        }
+      }
+      rows.push_back(one);
+    }
+  }
+  for (Index r = 0; r < sums; ++r) {
+    Row& row = target[static_cast<size_t>(r)];
+    row.lb = row.ub = std::floor(total[static_cast<size_t>(r)] / bins);
+    for (const double sign : {1.0, -1.0}) {
+      row.terms[static_cast<Index>(cols.size())] = sign;
+      cols.push_back({1, 0, 100000, false});
+    }
+    rows.push_back(row);
   }
   return problem(cols, rows);
 }
@@ -667,6 +710,190 @@ TEST(int_fold_discarded_answer) {
   std::printf("  %lld answers with a restart left to make, %d wrong\n", open, wrong);
   CHECK(wrong == 0);
   CHECK(open >= 20);
+}
+
+// MILP_FOLD_SPLIT_EARLY (T-1103): a limit ends the search on the fold, and the split of its answer does not end within its
+// allowance (MILP_DEBUG_FOLD_SPLIT; neos-631710 does it by its size). With the switch at 0 the solve has no solution and no
+// bound. With it the answer is the point split beside the search: the search's own, or an older one if there was no time for
+// that; and the bound is the search's, also when no point was split. In deterministic mode (T-1117) the point counts at a time
+// limit only, as the clock decides how far the thread gets: at a node limit there is the bound, and the solve is the one
+// without the switch. First with a node limit, then solves to their time limit. Level 1 is run as the default, not set.
+TEST(int_fold_split_early) {
+  const milp_test::ScopedEnv items("MILP_MERGE_ITEMS", "0");  // it would take these groups in presolve (T-0962)
+  struct Arm {
+    int threads;
+    bool det;
+    long long nodes;
+    double seconds;
+  };
+  const auto run = [](const MipProblem& q, const Arm& arm, const char* early, const char* debug,
+                      const std::vector<double>& start = {}, bool listen = false) {
+    const milp_test::ScopedEnv on("MILP_FOLD_INT", "1"), sw("MILP_FOLD_SPLIT_EARLY", early);
+    const milp_test::ScopedEnv fail("MILP_DEBUG_FOLD_SPLIT", debug);
+    SolverParams params;
+    params.time_limit = arm.seconds;
+    params.node_limit = arm.nodes;
+    params.mem_limit_mb = milp_test::kTestMemLimitMb;
+    params.verbosity = 0;
+    params.threads = arm.threads;
+    params.mip_rel_gap = 0.0;
+    params.deterministic = arm.det;
+    if (listen) params.on_incumbent = [](const std::vector<double>&, double, double) { return false; };
+    return start.empty() ? solve(model_of(q), params) : solve(model_of(q), params, start);
+  };
+  const auto print = [](const char* name, const SolveResult& r) {
+    std::printf("    %s: %s, solution %d, %.10g, bound %.10g, %lld nodes\n", name, to_string(r.status), r.has_solution ? 1 : 0,
+                r.objective, r.bound, static_cast<long long>(r.stats.nodes));
+  };
+  const auto holds = [](const MipProblem& q, const SolveResult& r) {
+    return r.has_solution && model_of(q).violation(r.x).max() <= 1e-6 && r.bound > -kInf && r.bound <= r.objective;
+  };
+  Rng rng(9892);
+  int stopped = 0, older = 0;
+  for (int t = 0; t < milp_test::sanitized_count(3, 2); ++t) {
+    const MipProblem q = groups(rng, true);
+    for (const Arm& arm : {Arm{1, true, 10, 60.0}, Arm{2, true, 10, 60.0}, Arm{1, false, 10, 60.0}, Arm{2, false, 10, 60.0}}) {
+      const SolveResult off = run(q, arm, "0", nullptr), on = run(q, arm, "2", nullptr);
+      bool ok = CHECK(on.has_solution == off.has_solution);
+      if (arm.det) {  // the thread changes no count
+        ok = CHECK(on.status == off.status && on.objective == off.objective && on.bound == off.bound) && ok;
+        ok = CHECK(on.stats.work == off.stats.work && on.stats.nodes == off.stats.nodes) && ok;
+      }
+      const SolveResult lost = run(q, arm, "0", "1"), kept = run(q, arm, "2", "1"), first = run(q, arm, "2", "2");
+      const SolveResult none = run(q, arm, "2", "3"), heard = run(q, arm, "2", "1", {}, true);
+      const SolveResult late = run(q, arm, nullptr, "1");
+      const SolveResult hangs = arm.det ? run(q, arm, "2", "4") : off;  // else it may be the answer's split that is waited for
+      const std::pair<const char*, const SolveResult*> all[] = {{"off", &off},     {"on", &on},     {"lost", &lost},
+                                                                {"kept", &kept},   {"first", &first}, {"none", &none},
+                                                                {"heard", &heard}, {"late", &late}, {"hangs", &hangs}};
+      // Two threads that share no rounds may solve a problem within the limit.
+      const bool limit = std::all_of(std::begin(all), std::end(all), [](const auto& a) { return a.second->status == Status::NodeLimit; });
+      if (limit && off.has_solution) {
+        ++stopped;
+        ok = CHECK(!lost.has_solution && !(lost.bound > -kInf)) && ok;
+        ok = CHECK(!none.has_solution && none.bound > -kInf) && ok;
+        // The thread's split of an older point does not end: the answer's own does.
+        ok = CHECK(holds(q, hangs)) && ok;
+        if (arm.det) {
+          ok = CHECK(hangs.objective == off.objective && hangs.stats.work == off.stats.work) && ok;
+          for (const SolveResult* r : {&kept, &first, &none, &heard, &late}) {
+            ok = CHECK(!r->has_solution && r->bound == off.bound) && ok;
+            ok = CHECK(r->stats.work == lost.stats.work && r->stats.nodes == lost.stats.nodes) && ok;
+          }
+        } else {
+          ok = CHECK(holds(q, kept) && holds(q, first) && holds(q, heard)) && ok;
+          older += first.objective > kept.objective;
+        }
+        if (first.has_solution) {
+          // From a start, which the thread splits as the first incumbent: a point no better than the start is an answer too.
+          const SolveResult begun = run(q, arm, "2", "2", first.x);
+          if (!CHECK(begun.status != Status::NodeLimit || (holds(q, begun) && begun.objective <= first.objective))) {
+            ok = false;
+            print("begun", begun);
+          }
+        }
+      }
+      if (!ok) {
+        std::printf("  problem %d, %d threads, deterministic %d:\n", t, arm.threads, arm.det ? 1 : 0);
+        for (const auto& [name, r] : all) print(name, *r);
+      }
+    }
+  }
+  std::printf("  %d solves stopped at the limit, %d answered with an older incumbent\n", stopped, older);
+  CHECK(stopped >= 4 && older >= 1);
+  // Level 1, from half of the time limit on; in both modes the limit makes the split point the answer.
+  const MipProblem open = split_targets(rng);
+  for (const bool det : {false, true}) {
+    const Arm timed{2, det, -1, milp_test::kSanitized ? 4.0 : 1.0};
+    const SolveResult lost = run(open, timed, "0", "1"), kept = run(open, timed, nullptr, "1");
+    bool ok = CHECK(lost.status == Status::TimeLimit && !lost.has_solution && !(lost.bound > -kInf));
+    ok = CHECK(kept.status == Status::TimeLimit && holds(open, kept)) && ok;
+    if (!ok) print("lost", lost), print("kept", kept);
+  }
+}
+
+// The end of the search (EarlySplit::finish, T-1117) while the thread splits an older point than the answer, which would take
+// longer than the allowance (MILP_DEBUG_FOLD_SPLIT=4): the allowance is the answer's, and the older point only the fall-back.
+TEST(int_fold_split_early_end) {
+  const MipProblem q = assignment(6, 3);
+  const Timer timer;
+  IntFoldStats stats;
+  const std::optional<IntFold> fold = IntFold::make(q, any_size(), &stats);
+  REQUIRE(fold.has_value());
+  const MipProblem& qf = fold->problem();
+  // The sums of the point with so many items in each bin; at most 2, 3 and 5 fit, at 1, 2 and 3 each.
+  const auto items_in = [&](const std::vector<int>& bins) {
+    std::vector<double> x(static_cast<size_t>(q.num_cols()), 0.0);
+    int item = 0;
+    for (int b = 0; b < 3; ++b) {
+      for (int k = 0; k < bins[static_cast<size_t>(b)]; ++k) x[static_cast<size_t>(3 * item++ + b)] = 1.0;
+    }
+    CHECK(q.max_violation(x) == 0.0);
+    return fold->sums(x);
+  };
+  const std::vector<double> answer = items_in({2, 3, 1}), older = items_in({1, 1, 4});
+  REQUIRE(qf.objective(answer) == 11.0 && qf.objective(older) == 15.0);
+  int calls = 0;
+  const EarlySplit::Split split = [&](const std::vector<double>& y, double limit, std::vector<double>& x) {
+    ++calls;
+    return fold->split(y, limit, x);
+  };
+  const EarlySplit::Split fails = [&](const std::vector<double>&, double, std::vector<double>&) { return ++calls, false; };
+  const auto wait_for = [&](const auto& done) {
+    for (const double t0 = timer.elapsed(); !done() && timer.elapsed() - t0 < 20.0;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return done();
+  };
+  for (const bool own_first : {false, true}) {
+    {  // An older split that does not end: the answer's point all the same, and well within the 30 s.
+      const milp_test::ScopedEnv hang("MILP_DEBUG_FOLD_SPLIT", "4");
+      EarlySplit early(*fold, timer, 0.0, 1e6);
+      early.offer(older);
+      REQUIRE(wait_for([&] { return early.splitting() == qf.objective(older); }));
+      early.offer(answer);
+      const double t0 = timer.elapsed();
+      calls = 0;
+      const EarlySplit::Held& held = early.finish(answer, 30.0, 30.0, own_first, split);
+      REQUIRE(calls == 1 && held.own && early.answers(answer) && held.value == qf.objective(answer));
+      CHECK(q.max_violation(held.point()) <= 1e-9 && fold->sums(held.point()) == answer);
+      CHECK(timer.elapsed() - t0 < 15.0);
+    }
+    {  // The answer's split fails too: the older one gets the fall-back's time and no more.
+      const milp_test::ScopedEnv hang("MILP_DEBUG_FOLD_SPLIT", "4");
+      EarlySplit early(*fold, timer, 0.0, 1e6);
+      early.offer(older);
+      REQUIRE(wait_for([&] { return early.splitting() == qf.objective(older); }));
+      const double t0 = timer.elapsed();
+      CHECK(early.finish(answer, 30.0, 0.2, own_first, fails).x.empty() && !early.answers(answer));
+      CHECK(timer.elapsed() - t0 >= 0.2 && timer.elapsed() - t0 < 15.0);
+    }
+    {  // An older point held: the answer replaces it; if its split fails the older point stays, and is not the answer.
+      const milp_test::ScopedEnv first("MILP_DEBUG_FOLD_SPLIT", "2");  // the thread takes no other point
+      for (const bool works : {true, false}) {
+        EarlySplit early(*fold, timer, 0.0, 1e6);
+        const std::vector<double> x = [&] {
+          std::vector<double> z;
+          CHECK(fold->split(older, 30.0, z));
+          return z;
+        }();
+        early.offer(older, &x);
+        calls = 0;
+        const EarlySplit::Held& held = early.finish(answer, 30.0, 30.0, own_first, works ? split : fails);
+        REQUIRE(calls == 1 && held.own == works && early.answers(answer) == works && !held.x.empty());
+        CHECK(held.value == qf.objective(works ? answer : older) && fold->sums(held.point()) == (works ? answer : older));
+      }
+    }
+    {  // The thread has the answer's point: no other split, but in deterministic mode, whose own point it is then.
+      EarlySplit early(*fold, timer, 0.0, 1e6);
+      std::vector<double> x;
+      CHECK(fold->split(answer, 30.0, x));
+      early.offer(answer, &x);
+      calls = 0;
+      const EarlySplit::Held& held = early.finish(answer, 30.0, 30.0, own_first, split);
+      CHECK(calls == (own_first ? 1 : 0) && held.own == own_first && early.answers(answer));
+    }
+  }
 }
 
 // A larger one, with a listener and a start: the points come in the model's columns.

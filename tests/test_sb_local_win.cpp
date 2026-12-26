@@ -353,6 +353,8 @@ TEST(sb_local_win_enumeration) {
       for (const long long limit : {-1LL, 0LL, 1LL, 9LL}) {
         Run how;
         how.threads = mode.threads, how.det = mode.det, how.node_limit = limit;
+        // To the end at gap 0: the default 1e-4 of an optimum of -36203 lets a search with several threads stop at -36201.
+        how.exact = limit < 0;
         const MipResult r = solve(t, how);
         bool ok = r.bound <= want + 1e-6 && (!r.has_solution || r.objective >= want - 1e-6);
         if (limit < 0) ok = ok && r.status == Status::Optimal && r.has_solution && std::abs(r.objective - want) <= 1e-6;

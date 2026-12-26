@@ -34,6 +34,8 @@ SolverParams quiet(int mode = 0) {  // 1 thread; 4 threads; 4 threads, determini
   p.verbosity = 0;
   p.threads = mode == 0 ? 1 : 4;
   p.deterministic = mode == 2;
+  // copy:2:1200's optimum is -221914: within the default gap the threads' order would choose the point.
+  if (mode == 1) p.mip_rel_gap = 0.0, p.mip_abs_gap = 0.0;
   p.time_limit = 20.0;
   p.mem_limit_mb = milp_test::kTestMemLimitMb;
   return p;

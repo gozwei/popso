@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "milp/lp/simplex.hpp"
@@ -36,6 +37,18 @@ struct SubMipStats {
   int dive_wins = 0, fp_runs = 0, fp_wins = 0;       // their new incumbents in the sub-MIPs; pumps run
   Index fixed = 0, ints = 0;  // integer variables fixed / total in the last sub-MIP
   int presolve_infeasible = 0;  // of solves: proven infeasible by the sub-MIP's presolve (statistics; tests)
+};
+
+// The integer columns a neighbourhood fixes, with their values: (j, lb[j]) where lb[j] == ub[j], by column (so two
+// sets compare whatever order fixed them; the values compare as numbers, -0.0 == 0.0). Columns fixed in p itself count.
+using FixedInts = std::vector<std::pair<Index, double>>;
+FixedInts fixed_ints(const MipProblem& p, const std::vector<double>& lb, const std::vector<double>& ub);
+
+// A sub-MIP that is not solved when it fixes exactly the integers of *set (SubMipLimits::fixed_check).
+struct FixedIntsCheck {
+  const FixedInts* set = nullptr;
+  bool compared = false;  // a sub-MIP reached the comparison
+  bool matched = false;   // it fixed the same integers at the same values: not solved
 };
 
 struct SubMipLimits {
@@ -73,8 +86,38 @@ struct SubMipLimits {
   // a cutoff that does not grow (an exhausted one holds no better point later either).
   std::uint64_t* fingerprint = nullptr;
   const std::vector<std::uint64_t>* skip = nullptr;
+  // MILP_RINS_FIXSET (RinsFixset): each sub-MIP's fixed integers, the last one's stay in *fixed_out; and a sub-MIP
+  // that fixes exactly fixed_check->set is not solved (a miss, no solve counted). Unlike the fingerprint's boxes, the
+  // free columns' bounds may differ: a miss by this check says nothing about the neighbourhood.
+  FixedInts* fixed_out = nullptr;
+  FixedIntsCheck* fixed_check = nullptr;
   const char* label = nullptr;  // diagnostics: the caller's name for the line of sub_mip_debug_point
   const std::vector<double>* debug_redcost = nullptr;  // diagnostics (rins): reduced costs at its LP point
+};
+
+// MILP_RINS_FIXSET=1 (T-1109; default 0: off): the root's first RINS (round 0 of the LNS rounds) is not solved when a
+// RENS that found a point and finished its last sub-MIP fixed exactly the same integers at the same values. RINS then
+// searches mostly what RENS has just searched (n5-3: 23 nodes for the point RENS had found).
+// A scheduling bet and nothing more: RENS holds the free general integers at floor/ceil, RINS does not, and a sub-MIP
+// ends at a gap of 1e-3, so the skipped RINS could still have found a point. No bound, infeasibility, fixing or
+// pruning may be derived from a match.
+// One object per call of the root heuristics, so nothing outlives the call. The RENS task calls record() and
+// finished(), publish() follows the join of its batch, and only then the LNS rounds read the set with check().
+class RinsFixset {
+ public:
+  explicit RinsFixset(bool on) : on_(on) {}
+  // Before rens(): lim records what each of its attempts fixes, the last attempt's staying.
+  void record(SubMipLimits& lim);
+  // After rens() with its result and statistics: keeps the last attempt's set if it found a point and finished.
+  void finished(bool found, const SubMipStats& ss);
+  // After the join of the batch RENS ran in. Returns whether there is a set to compare with.
+  bool publish();
+  // Before the rins() of an LNS round: lim skips it on a match (round 0 with a published set only).
+  void check(SubMipLimits& lim, int round, FixedIntsCheck& c) const;
+
+ private:
+  bool on_;
+  FixedInts attempt_, kept_, published_;
 };
 
 // Diagnostics (MILP_DEBUG_SOL): with a known optimal point of p set, every sub-MIP over p whose cutoff the point

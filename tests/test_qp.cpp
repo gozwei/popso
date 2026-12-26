@@ -2693,7 +2693,10 @@ TEST(quad_descent_on_quadratic_rows) {
     const SolveResult r = solve(m, quiet());
     CHECK(r.status == Status::Unbounded);
     REQUIRE(r.has_solution);
-    CHECK(m.violation(r.x).max() <= 1e-6);
+    // Summed exactly, within 1e-6 and 4 ulp of the row's largest term, as the solver takes a point: rows148's has terms of
+    // 6e10, whose ulp is 7.6e-6. Which point it is depends on the build's rounding (T-1014: vectorized sums do not fuse,
+    // UBSan's build does not vectorize): misses of 7e-10 to 6e-6, where the plain sum of Model::violation is off by an ulp.
+    CHECK(quad_point_miss(m, r.x).holds);
   };
   falls(rows148);
   // The curve model's LPs on tangents have a range repair refused. Since T-0723 (MILP_LP_REFUSED_BOUND=3) they give no

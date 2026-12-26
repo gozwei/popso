@@ -8,6 +8,7 @@
 #include "milp/core/interrupt.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/lp/cholesky.hpp"
+#include "milp/qp/qp_work.hpp"
 
 namespace milp {
 
@@ -372,11 +373,14 @@ struct Kkt {
     chol.interruptible = true;
     chol.dynamic_reg = 1e-8;
     chol.pivot_tol = 1e-13;
+    chol.count_work = qp_work_on();
+    if (chol.count_work) work::add(4 * static_cast<long long>(index.size()));  // the pattern and its values
     return chol.analyze(N, start, index, nullptr, &signs);
   }
 
   // The scaling (W = I when ident) and the regularization; then the factorization.
   bool factor(const Cone& K, bool ident) {
+    if (chol.count_work) work::add(static_cast<long long>(index.size()) + n + p + m);
     for (Index j = 0; j < n; ++j) value[diag[j]] = pdiag[j] + delta;
     for (Index i = 0; i < p; ++i) value[diag[n + i]] = -delta;
     for (Index i = 0; i < K.l; ++i) {
@@ -562,6 +566,10 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
           kkt.chol.factor_nnz(), kkt.chol.flops(), static_cast<int>(n + p + m + 2 * static_cast<Index>(std::count_if(
               kkt.ab.begin(), kkt.ab.end(), [](Index a) { return a >= 0; })) - kkt.N));
   const Index N = n + p + m;
+  // MILP_QP_WORK: a product with K0, and a pass over its vectors (about 1 ns an entry of x, y and z).
+  const long long entries = static_cast<long long>(A.nnz()) + G.nnz() + (hasP ? P.nnz() : 0);
+  constexpr long long kSolveWork = 12, kVectorWork = 60;
+  add_qp_work(6 * (opt.equilibration + 1) * (entries + N));
   // K0 u (the unregularized KKT matrix with the current scaling; ident: W = I).
   auto kkt_mul = [&](const std::vector<double>& u, std::vector<double>& out, bool ident) {
     out.assign(static_cast<size_t>(N), 0.0);
@@ -603,6 +611,7 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
     double e_best = kInf, ereg = kInf, ereg_best = kInf;
     int it = 0;
     for (;; ++it) {
+      add_qp_work(2 * entries + kSolveWork * N);  // a refinement step without the factor's solve, which counts itself
       kkt_mul(u, ku, ident);
       d.resize(static_cast<size_t>(N));
       double e = 0.0;
@@ -746,7 +755,8 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
       status = ConicStatus::IterationLimit;
       break;
     }
-    if (timer.elapsed() > opt.time_limit || interrupted_or_expired()) {
+    add_qp_work(2 * entries + kVectorWork * N);
+    if (timer.elapsed() > opt.time_limit || interrupted_or_expired() || qp_work_stopped()) {
       status = ConicStatus::TimeLimit;
       break;
     }

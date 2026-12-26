@@ -90,6 +90,11 @@ const bool kHarrisSigned = lp_knob("MILP_LP_HARRIS_SIGNED", 0.0) != 0.0;
 // 200 that primal_loop ends by itself (a hand-over at 50 changed its path, 93 -> 100 s at one thread).
 const int kPrimal2 = (int)lp_knob("MILP_LP_PRIMAL2", 0.0);
 const double kPrimal2Stall = lp_knob("MILP_LP_PRIMAL2_STALL", 200.0);
+// MILP_LP_PRIMAL2_ROOT=1 (DualSimplex::primal2_root_enabled, T-1133, off): as 1, but in the main search's first root
+// LP only (LpOptions::first_root). There primal_loop's clean-up stalled on 4 of 114 models, on rail01 and
+// neos-3656078-kumeu to its cap with more dual infeasibilities than it began with, after which the dual simplex
+// solves the LP almost anew (satellites3-25: 1e12 work at one seed, 1e9 to 3e9 at the others; T-1131). Not by a
+// hand-over as with 2: on neos-3656078-kumeu primal_loop has lost primal feasibility by then.
 // Rules of primal_loop in the clean-up only (DualSimplex::CleanupRules, T-0512), each off by default and
 // independent of MILP_LP_PRIMAL2 (with MILP_LP_PRIMAL2=1 primal_loop does not run there):
 // MILP_LP_PRIMAL2_TOTAL=k: hand over to primal2_loop after k zero steps of the clean-up in all. The run of
@@ -233,6 +238,8 @@ std::atomic<long long> g_cleanups{0}, g_cleanup_iterations{0}, g_cleanup_run20{0
 // the rounds after them (MILP_UNPERTURB_DUAL).
 std::atomic<long long> g_cleanup_all{0}, g_cleanup_all_iterations{0}, g_cleanup_big{0}, g_cleanup_big_iterations{0}, g_cleanup_capped{0};
 std::atomic<long long> g_unpert_returns{0}, g_unpert_iterations{0}, g_unpert_declined{0};
+std::atomic<long long> g_cleanup_root{0}, g_cleanup_root_iterations{0};  // MILP_LP_PRIMAL2_ROOT
+std::atomic<int> g_primal2_root_override{-1};                            // DualSimplex::set_primal2_root
 std::atomic<long long> g_solves{0}, g_cold_solves{0}, g_refactors{0}, g_row_adds{0}, g_row_removes{0};
 std::atomic<long long> g_weight_calls{0}, g_weight_ns{0}, g_weight_given{0};  // exact steepest-edge weights for all rows
 std::atomic<long long> g_border_rows{0}, g_border_fallbacks{0}, g_reduce_rows{0}, g_reduce_fallbacks{0};
@@ -2547,6 +2554,14 @@ DualSimplex::CleanupRules DualSimplex::set_cleanup_rules(const CleanupRules& rul
   return std::exchange(g_cleanup_rules, rules);
 }
 
+bool DualSimplex::primal2_root_enabled() {
+  static const bool env = lp_knob("MILP_LP_PRIMAL2_ROOT", 0.0) != 0.0;  // off by default (T-1133); 1: on
+  const int o = g_primal2_root_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void DualSimplex::set_primal2_root(int mode) { g_primal2_root_override.store(mode, std::memory_order_relaxed); }
+
 bool DualSimplex::farkas_tol_verify_enabled() {
   static const bool env = lp_knob("MILP_FARKAS_TOL_VERIFY", 0.0) != 0.0;  // off by default (T-0554); 1: on
   const int o = g_farkas_tol_verify_override.load(std::memory_order_relaxed);
@@ -2820,6 +2835,8 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.unpert_returns = g_unpert_returns.load(std::memory_order_relaxed);
   c.unpert_iterations = g_unpert_iterations.load(std::memory_order_relaxed);
   c.unpert_declined = g_unpert_declined.load(std::memory_order_relaxed);
+  c.cleanup_root = g_cleanup_root.load(std::memory_order_relaxed);
+  c.cleanup_root_iterations = g_cleanup_root_iterations.load(std::memory_order_relaxed);
   c.solves = g_solves.load(std::memory_order_relaxed);
   c.cold_solves = g_cold_solves.load(std::memory_order_relaxed);
   c.refactors = g_refactors.load(std::memory_order_relaxed);
@@ -4968,7 +4985,9 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
         // 57k pivots on 14232 rows, by the random virtual distances), so its cap is five times as far.
         // MILP_UNPERTURB_DUAL (with MILP_UNPERTURB_P2): a clean-up of many dual infeasibilities that no return
         // replaced runs primal2_loop.
-        const bool p2 = kPrimal2 == 1 || (kUnpertDual > 0 && kUnpertP2 && dinf >= kUnpertMin);
+        // MILP_LP_PRIMAL2_ROOT: every clean-up of the main search's first root LP does.
+        const bool p2_root = opt.first_root && primal2_root_enabled();
+        const bool p2 = kPrimal2 == 1 || p2_root || (kUnpertDual > 0 && kUnpertP2 && dinf >= kUnpertMin);
         const long long done = total_iterations_ - iter_start_;
         long long cap = done + 5000 + (p2 ? 10LL : 2LL) * m_;
         LpOptions copt = opt;
@@ -5011,6 +5030,10 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
         }
         g_cleanup_all.fetch_add(1, std::memory_order_relaxed);
         g_cleanup_all_iterations.fetch_add(total_iterations_ - it_p, std::memory_order_relaxed);
+        if (p2_root) {
+          g_cleanup_root.fetch_add(1, std::memory_order_relaxed);
+          g_cleanup_root_iterations.fetch_add(total_iterations_ - it_p, std::memory_order_relaxed);
+        }
         if (dinf >= kUnpertMin) {
           g_cleanup_big.fetch_add(1, std::memory_order_relaxed);
           g_cleanup_big_iterations.fetch_add(total_iterations_ - it_p, std::memory_order_relaxed);
