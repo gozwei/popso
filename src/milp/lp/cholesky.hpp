@@ -70,7 +70,7 @@ class SparseCholesky {
   int threads = 1;
   // Dense block products on k blocks with packed columns, the updates applied by the threads that computed them,
   // and the rows below a panel's diagonal block in groups of rows (the same factor bit for bit, faster on large
-  // supernodes): 1 on, 0 off, -1 the environment variable MILP_CHOL_PACK (T-0043; unset: off).
+  // supernodes): 1 on, 0 off, -1 the environment variable MILP_CHOL_PACK (T-0043; unset: on, with MSVC off).
   int pack = -1;
   // analyze() gives up (returns false, too_large() true) once the factor would have more
   // nonzeros than this (<= 0: no limit).

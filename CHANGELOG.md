@@ -2,6 +2,147 @@
 
 ## Unreleased
 
+## v0.22.0 — 2026-12-26
+
+Six internal switches have a new default. Three act on models with quadratic constraints or cones and integer variables:
+fewer NUMERIC answers, a cause of wrong OPTIMAL answers removed, and `--work-limit` now ends such solves. One lets
+`--deterministic` solve large root LPs with both LP methods, and two save time in the linear algebra. Each is described
+below with the value that gives the old behaviour.
+
+**Models with second-order cones and integer variables: faster, and none of the timed runs ends NUMERIC.** Timed on 64
+CBLIB models (seeds 1 to 3, 120 s, 4 threads, a gap of 1e-6, Linux x86-64 on an AMD EPYC 4465P), the time against
+v0.21.0 is 0.883 [0.815, 0.940] (90% interval), with 135 of 192 runs solved against 129; none is lost. On the 42 of them
+that take v0.21.0 a second or more it is 0.855 [0.767, 0.933], 69 runs against 63. The changes were developed on 30 of
+the 64, and the gain is larger there: 0.817 [0.708, 0.926]. On the 34 others it is 0.945 [0.906, 0.988]. v0.21.0 ends 4
+of the 192 runs NUMERIC, this version none. No answer is wrong.
+
+- Slower by a factor of more than 1.10 on every seed: classical_50_1 (14 s to 21 s).
+- The six gained runs: flay05m on all three seeds, flay04m on seed 3, flay05h on seed 1 and no7_ar3_1 on seed 2.
+
+**A work limit now ends models that ignored it.** On 4,820 quadratic models (from CBLIB, QPLIB and Maros-Meszaros, and
+models built for the test), one thread each, the CBLIB and QPLIB models with a limit on the nodes and on the work, no
+answer is wrong. One model built for the test ends OPTIMAL instead of NUMERIC. 186 models end at the work limit, against
+55 in v0.21.0. Among them are 14 for which v0.21.0 had a proof or a solution that is now missing. With
+`MILP_OA_WORK_LIMIT=0` it is there again for all 14.
+
+- For 12 of them v0.21.0 had it only because it went past the limit, by a factor of 1.3 to 9. Four now end without the
+  proof (QPLIB_3676, QPLIB_3690, uflquad-nopsc-30-300, uflquad-psc-30-300), one without the proof and without a solution
+  (QPLIB_8505), and seven that had a solution and no proof end without a solution (QPLIB_1451, QPLIB_3513, QPLIB_3620,
+  QPLIB_3621, QPLIB_3651, QPLIB_3725, QPLIB_3872).
+- uflquad-nopsc-30-200 and uflquad-psc-30-200 were proven within the limit of 2e10. The new treatment of candidate
+  solutions (`MILP_OA_HONEST=1`, below) takes 1.8 times the work there, so the limit comes first. By the clock it need
+  not be slower: in the timed runs above uflquad-nopsc-30-200 is solved on all three seeds in 0.753 of v0.21.0's time
+  (uflquad-psc-30-200 is not among those models).
+
+**Speed: no change on linear models.** On the 240 models of the MIPLIB 2017 benchmark set (seeds 1 to 3, 120 s,
+4 threads, a gap of 1e-6, the same machine) the time against v0.21.0 is 1.001 [0.991, 1.011] (90% interval; shifted
+geometric means 30.9 s against 30.8 s). 337 of 720 runs are solved against 339 (112, 112 and 113 on the three seeds
+against 113, 112 and 114), none is answered wrong and none crashed.
+
+Single timed runs differ, because a search with several threads does not repeat exactly. Four solved runs are lost
+(neos-3216931-puriri on seed 1, supportcase33 on seeds 1 and 3, tbfp-network on seed 2) and two are gained (mas74 on
+seed 2, netdiversion on seed 1). supportcase33 is not solved on any seed now, and v0.21.0 solves it on those two; in the
+timed runs for v0.21.0's release neither v0.21.0 nor v0.20.0 solved it on any seed. In deterministic runs both versions
+give the same result on these three models with a lost run, on all three seeds.
+
+**Deterministic runs: one more model solved.** On the same 240 models (`--deterministic`, seeds 1 to 3, 2 threads, a work
+limit of 2e11, the default gap of 1e-4) 349 of 720 runs are solved against 346, none is answered wrong and none is
+lost. triptim1 is new, on every seed. The work on the 118 models that both versions solve is 0.996 [0.990, 1.000] of
+v0.21.0's. On 67 models both LP methods were set to run on the first LP on at least one seed, and 46 of them take another
+path than in v0.21.0 on some seed: the 16 on which the interior-point method wins, and 30 others. Every other model gives
+the same result with the same work, except n3div36, which v0.21.0 did not finish on one seed before its time ran out.
+`MILP_DET_ROOT_RACE=0` gives the old behaviour.
+
+**Known issues:**
+- **QPLIB_8585 passes its time limit.** With a limit of 300 s it ended after 599 s (one thread), and v0.21.0 after 701 s
+  on another machine of the same kind. The time is spent in one loop at the root that looks neither at the clock nor at
+  the work. This release has no cure for it.
+- One deterministic run has no solution where v0.21.0 has one: s250r10 on seed 3. The interior-point method solves its
+  first LP there, and the search goes another way. On seeds 1 and 2 its solutions are better than v0.21.0's.
+- Presolve can answer a model wrongly that has numbers of 2^34 (1.7e10) and more beside numbers near 1, as v0.21.0 lists
+  it. It is seen only on small models built for the test, and `--no-presolve` gives the right answer on the cases seen.
+  Nothing has changed in this release.
+- Some CBLIB models with second-order cones and integer variables ended NUMERIC at a gap of 1e-6 in v0.21.0: flay04m,
+  flay05m, sssd-strong-15-4, sssd-strong-25-8 (missing from v0.21.0's list), sssd-strong-30-4, sssd-strong-30-8 and
+  sssd-weak-25-8. In this release's 192 timed runs no model does; flay04m, flay05m, sssd-strong-15-4 and
+  sssd-strong-30-4 are among them. The three others were run with development versions only: sssd-strong-25-8 ends
+  OPTIMAL on the seed where it was NUMERIC, sssd-weak-25-8 ends OPTIMAL on one seed of two, and its other run and both
+  runs of sssd-strong-30-8 were stopped by a work limit before the end. For sssd-strong-30-8 no cure is shown.
+- For the same reason an OPTIMAL value can be slightly too good on a model that is very sensitive to the tolerance. In
+  this release's timed runs turbine07_lowb, which v0.21.0 lists, ends within 1e-6 of the optimum of 0.8993113 on all
+  three seeds; v0.21.0 gave 0.8993081 on one.
+- The other known issues stay as v0.21.0, v0.20.0, v0.19.0 and v0.18.0 list them. Of the 38,000 models built to break the
+  solver 291 are answered wrongly, as many as in v0.21.0, and each of them ends exactly as there.
+
+**All changes:**
+- **Faster interior-point method on large LPs.** Its matrix factorization now copies the large dense blocks into an order
+  that suits the processor's cache, and each thread applies the updates that it has computed. The result is the same to
+  the last bit. `MILP_CHOL_PACK=1` is the new default (`0` gives the old behaviour). **In builds with MSVC (Windows) the
+  default stays `0`**, because a unit test of the new code failed there and the cause is not known. Measured with
+  development versions (4 threads, 120 s, three seeds) on the 8 large MIPLIB 2017 models of the test half whose root LP
+  the interior-point method ends: the root LP is ready after 0.839 of the time without the change. Most of that is two
+  models, triptim1 (0.58) and rail02 (0.66); without them it is 0.942. In this release's timed runs of whole solves
+  (above) neither gains: triptim1 takes 68 to 116 s, and v0.21.0 took 68 to 96 s; rail02 is not solved within 120 s by
+  either. The factorization needs no more memory, but a solve that gets further in the same time can. Models whose root
+  LP the dual simplex ends gain nothing.
+- **`--work-limit` stops integer models with quadratic constraints or cones too.** Such a model, solved by outer
+  approximation, ignored the limit without a word. Now the solve ends with the status ITERATION_LIMIT, as on a linear
+  model. `MILP_OA_WORK_LIMIT=1` is the new default (`0` gives the old behaviour). The stop can come late, because the work
+  of the interior-point method is not counted and the limit is tested between the rounds of the parallel search only. Of
+  6 runs with a limit of 2e10 (development version, 3 CBLIB models, two seeds) all stopped within 0.1% of it. In this
+  release's runs on quadratic models (above) the limit was passed by up to 38% (QPLIB_3879, which stopped at 6.88e9 with
+  a limit of 5e9). Models with a quadratic objective, and continuous models with quadratic constraints or cones, may
+  still ignore the limit; `MILP_QP_WORK=1` (off by default) makes it hold for all of them. Solves without
+  `--deterministic` are as before, and so are solves without `--work-limit`, with one rare exception: on a continuous
+  model with quadratic constraints or cones, a deterministic search that has to prove the interior-point method's answer
+  has a limit of its own, and the search's steps now see that limit when it runs out. `--help` now lists the option.
+- **`--deterministic` solves large root LPs with both LP methods, as the default mode does.** Until now it used the dual
+  simplex alone. Now, with two or more threads and `--lp-method auto`, the dual simplex and the interior-point method
+  start on the first LP of a pure LP with 10,000 nonzeros or more, or of a MILP with 200,000 or more, after presolve. The
+  solver's own count of work decides which one wins, not the clock, so a run still repeats exactly.
+  `MILP_DET_ROOT_RACE=1` is the new default (`0` gives the old behaviour). On such models a deterministic run can now take
+  another path than in v0.21.0, and the `Work:` line counts the winner's work. Measured with development versions
+  (4 threads, a work limit of 2e11) on the 36 MIPLIB 2017 models of the test half that are large enough: the
+  interior-point method wins 9, and the first LP is solved in 0.807 of the work (geometric mean; 0.871 without the best
+  model, neos-3988577-wolgan at 0.056). Where the dual simplex wins, the work of the first LP is as before, but the
+  search after it can take another path. No answer was wrong, no proof or solution was lost, and all repeated runs were
+  equal. What this release's runs show on all 240 models is above. The second method uses other threads and more memory.
+  A run can still end above its work limit: buildingenergy ends 38% above it, with this switch and without it.
+- **Less work after each LP solve.** After every LP that it solves to optimality, the dual simplex checks how far the
+  answer can be trusted. That check passed over all rows and columns several times to find the few variables with an
+  infinite bound; now it lists them once. The answers, the node counts and the `Work:` count are the same as before.
+  `MILP_LP_OPEN_LIST=1` is the new default (`0` gives the old behaviour). Measured with development versions in
+  deterministic runs with one thread on the test half of the MIPLIB 2017 benchmark set: all 126 compared runs took
+  the identical path, and this part of the check is 3.47 times faster. It is a small part of a solve: in this release's
+  timed runs whole solves of linear models take the same time as in v0.21.0 (above).
+- **Models with second-order cones and integer variables: more proofs, less work, fewer NUMERIC answers.** A candidate
+  solution may miss a cone by the feasibility tolerance of 1e-6, and its objective can then be a little better than its
+  integer values allow. The search closed on such values, and at the end could not confirm the optimum: the status was
+  NUMERIC. Now such a candidate is first replaced by the proven optimum of its integer values; where none is found, it
+  is judged as before. This acts on models whose quadratic rows are all cones. `MILP_OA_HONEST=1` is the new default
+  (`0` gives the old behaviour). Measured with a development version on the 79 CBLIB models of the test half (two seeds,
+  4 threads, deterministic, a gap of 1e-6 and a work limit of 2e10 that also counts the interior-point method): 80 of
+  158 runs end with a proven optimum instead of 73, none is lost, NUMERIC answers fall from 2 to 0, and the work on the
+  runs solved both ways is 0.476 of what it was (geometric mean; 0.510 without the best model). The largest increase of
+  a model is 15% (robust_50_3). This release's timed runs are above. In its one-thread runs, where the interior-point
+  method is not counted, the work on the 63 CBLIB models that both versions solve is 0.854 of v0.21.0's, and the largest
+  increase is by a factor of 1.98 (uflquad-psc-30-150). The `Work:` count can also rise although the solve does no more:
+  LP solves, which count, take the place of solves by the interior-point method, which do not. On the 17 QPLIB models
+  that both versions solve the count is 1.22 times v0.21.0's; with the interior-point method counted too
+  (`MILP_QP_WORK=1`) this default takes 0.93 of the work. On one of them, QPLIB_3677, the work itself is 1.95 times as
+  much. A `--work-limit` can therefore stop such a model earlier than in v0.21.0.
+- **Models with second-order cones and integer variables: a cause of wrong OPTIMAL answers is removed.** When all integer
+  variables of a node are fixed, the search could close the node on a point of the interior-point method. Such a point
+  holds the constraints, but it need not be the best one for these integer values. The answer could then be OPTIMAL with
+  a value that is not the optimum. Now the node closes only on what is proven for its integer values; without that proof
+  it stays open, and the solve ends with the status NUMERIC and a bound that is right. `MILP_OA_LEAF_PROOF=1` is the new
+  default (`0` gives the old behaviour). The fault was seen on small generated models only, whose optimum is known by
+  enumeration: of 448, 42 ended OPTIMAL with a wrong value, now none (development version). Of the 42, 29 now give the
+  right answer, and 13 end NUMERIC with the bound at the optimum. Every model that was right before still is. Of the 79
+  CBLIB models of the test half, 78 are solved exactly as before, and on the other one only the work differs. One gap is
+  left: where the solver finds that no point with these integer values holds the constraints within 1e-9, the node still
+  closes on the interior-point method's point.
+
 ## v0.21.0 — 2026-12-25
 
 Two internal switches have a new default. One cures a known issue of v0.20.0: a solution that the search had could be

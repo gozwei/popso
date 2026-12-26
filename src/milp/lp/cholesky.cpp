@@ -85,11 +85,17 @@ bool syrk_lower(const double* X, size_t ld, Index kw, Index nc, Index r0, Index 
 }
 
 // MILP_CHOL_PACK (T-0043): 1 factors through syrk_lower_packed, the updates applied by the threads that computed
-// them and panel_rows_below (the same factor bit for bit; off by default).
+// them and panel_rows_below (the same factor bit for bit). On by default (T-1182), but not with MSVC, where a packed
+// factorization of the unit test returned false (T-0078, not understood).
 int chol_pack_env() {
   static const int v = [] {
+#if defined(_MSC_VER)
+    constexpr int by_default = 0;
+#else
+    constexpr int by_default = 1;
+#endif
     const char* e = std::getenv("MILP_CHOL_PACK");
-    return e ? std::atoi(e) : 0;
+    return e ? std::atoi(e) : by_default;
   }();
   return v;
 }

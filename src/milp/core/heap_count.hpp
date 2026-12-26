@@ -61,4 +61,12 @@ class Redirect {
   std::atomic<long long>* prev_;
 };
 
+// This thread's counts go to *to from now until it has ended, with what its thread_local buffers free at its end (a
+// Redirect in the thread's function is gone by then, and some of those buffers grew past the count). *to must live until
+// the thread is joined. null: nothing changes. For a thread whose progress depends on the clock (lp/work_race.cpp).
+void redirect_thread(std::atomic<long long>* to);
+// The counter that this thread was given so (null: none): a helper thread it starts takes it over,
+// redirect_thread(thread_redirect() of the starting thread).
+std::atomic<long long>* thread_redirect();
+
 }  // namespace milp::heap

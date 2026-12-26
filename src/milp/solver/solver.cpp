@@ -1178,6 +1178,8 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     o2.restarts_done = opts.restarts_done + (mr.tree_restart ? 0 : 1);
     o2.tree_restarts_done = opts.tree_restarts_done + (mr.tree_restart ? 1 : 0);
     o2.est_restarts_done = opts.est_restarts_done + (mr.est_restart ? 1 : 0);
+    o2.face_samples = mr.face_samples;
+    o2.localcut_samples = mr.localcut_samples;
     o2.allow_restart = o2.restarts_done < rule.max_restarts;
     o2.allow_tree_restart =
         opts.allow_tree_restart && o2.tree_restarts_done - o2.est_restarts_done < rule.max_tree_restarts;
@@ -2401,7 +2403,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
   if (params.deterministic && params.work_limit >= 0.0) {
     opts.work_stop = work_start + static_cast<long long>(std::min(params.work_limit, 4e18));
   }
-  opts.work_stop = qp_search_stop(opts.work_stop);  // MILP_QP_WORK: a quadratic model solved as a MILP
+  opts.work_stop = qp_search_stop(opts.work_stop);  // a quadratic model solved as a MILP (qp_limit_on)
   // MILP_PACK_REPAIR: once per solve, without a user start. Before the presolve tool, so that MILP_PRESOLVE_ONLY
   // counts the models it knows. Shifted, folded or scaled, p is not the model; a packing model has nothing to shift or
   // to scale.
@@ -3963,7 +3965,8 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     if (params.deterministic) opts.work_stop = work::now() + static_cast<long long>(allowance);
     else params.time_limit = std::min(params.time_limit, timer.elapsed() + 1e-9 * allowance);
   }
-  opts.work_stop = qp_search_stop(opts.work_stop);  // MILP_QP_WORK: the caller's work limit, where it comes earlier
+  // MILP_QP_WORK or MILP_OA_WORK_LIMIT: the caller's work limit (solve_ordinary), where it comes earlier.
+  opts.work_stop = qp_search_stop(opts.work_stop);
   // (Held over the whole call: the final polish of the start is one more LP, which ran on QPLIB_2862 to the time limit.)
   MipResult mr = [&] {
     const work::StopScope scope(opts.work_stop);
@@ -4163,7 +4166,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     }
   }
   // MILP_QP_BOUND=3: the allowance above is used up (IterationLimit is opts.work_stop, set there, or the caller's work limit
-  // under MILP_QP_WORK, which stays the status; TimeLimit may be the caller's), or the search has no point where the conic
+  // (qp_limit_on), which stays the status; TimeLimit may be the caller's), or the search has no point where the conic
   // method's holds.
   const bool used_up = r.status == Status::IterationLimit ||
                        (r.status == Status::TimeLimit && timer.elapsed() < params_in.time_limit);
@@ -6551,9 +6554,10 @@ SolveResult solve_ordinary(const Model& model, const SolverParams& params, const
             dicut_mode());
   }
   if (model.has_quadratic_rows() || model.has_quadratic()) {
-    // MILP_QP_WORK: SolverParams::work_limit for all of the quadratic routes' code on this thread. Their searches take it
-    // from here (qp_search_stop), as do the solves that a route makes again.
-    const bool limited = qp_work_on() && params.deterministic && params.work_limit >= 0.0;
+    // MILP_QP_WORK (off) or MILP_OA_WORK_LIMIT (on): SolverParams::work_limit for all of the quadratic routes' code on
+    // this thread. Their searches take it from here (qp_search_stop), as do the solves that a route makes again. With
+    // neither, outer approximation does not see the limit.
+    const bool limited = qp_limit_on() && params.deterministic && params.work_limit >= 0.0;
     const work::StopScope scope(limited ? work::now() + static_cast<long long>(std::min(params.work_limit, 4e18)) : -1);
     return top ? solve_quadratic_checked(model, params, start, timer, log, tracer)
                : solve_quadratic_substituted(model, params, start, timer, log, tracer);
@@ -7101,6 +7105,9 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const IncDivePaceCounts dive_pace0 = inc_dive_pace_counts();
   const LpBackupCounts lp_backup0 = lp_backup_counts();
   const OaStallCounts oa_stall0 = oa_stall_counts();
+  const PivotOutCounts pivot_out0 = pivot_out_counts();
+  const OaHonestCounts oa_honest0 = oa_honest_counts();
+  const OaLeafProofCounts oa_leaf0 = oa_leaf_proof_counts();
   const AnswerRetryCounts retry0 = answer_retry_counts();
   const PolishPoolCounts polish_pool0 = polish_pool_counts();
   const PackRepairCounts pack0 = pack_repair_counts();
@@ -8166,6 +8173,51 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  c.exits - o.exits, c.avoided - o.avoided, c.repeats - o.repeats,
                                  c.exits_sub - o.exits_sub, c.avoided_sub - o.avoided_sub,
                                  c.repeats_sub - o.repeats_sub);
+  }
+  // MILP_PIVOT_OUT_STOP (T-1184): the nodes of this solve that pivoted rows of their own out of the basis, a restart's and
+  // the sub-MIPs' included (process-wide: concurrent solves too); only with the switch on, in the caller's solve only.
+  if (const PivotOutCounts c = pivot_out_counts(), &o = pivot_out0; depth.top() && c.calls > o.calls) {
+    Logger(params.verbosity).log(1, "Nodes' own rows pivoted out of the basis: %lld at %lld nodes, %lld of them stopped at a"
+                                    " limit (MILP_PIVOT_OUT_STOP; every search of the solve)\n",
+                                 c.rows - o.rows, c.calls - o.calls, c.stops - o.stops);
+  }
+  // MILP_OA_HONEST (T-1142): the integer assignments of this solve whose optimum judged a point, a restart's and the
+  // sub-MIPs' included (process-wide: concurrent solves too). Printed only when a count is not zero (T-1182; no line: the
+  // solve took the path it takes without the switch); in the caller's solve only.
+  const auto judged = [](const OaHonestCounts::Of& a, const OaHonestCounts::Of& b) {  // the other counts are of `solves`
+    return a.solves != b.solves || a.known != b.known || a.replaced != b.replaced || a.nodes != b.nodes;
+  };
+  if (const OaHonestCounts c = oa_honest_counts(), &o = oa_honest0;
+      oa_honest_enabled() && depth.top() && (judged(c.main, o.main) || judged(c.sub, o.sub))) {
+    Logger(params.verbosity).log(1, "Points judged at the optimum of their integers (MILP_OA_HONEST; every search of the "
+                                    "solve): main search %lld replaced, %lld assignments solved (%lld without an optimum), "
+                                    "%lld known, %lld node LPs with its tangents; sub-MIPs %lld replaced, %lld assignments "
+                                    "solved (%lld without an optimum), %lld known, %lld node LPs with its tangents\n",
+                                 c.main.replaced - o.main.replaced, c.main.solves - o.main.solves,
+                                 c.main.failed - o.main.failed, c.main.known - o.main.known, c.main.nodes - o.main.nodes,
+                                 c.sub.replaced - o.sub.replaced, c.sub.solves - o.sub.solves,
+                                 c.sub.failed - o.sub.failed, c.sub.known - o.sub.known, c.sub.nodes - o.sub.nodes);
+    // T-1174: how the optima came by the proof of their value, and the points that have none.
+    const auto at_once = [](const OaHonestCounts::Of& a, const OaHonestCounts::Of& b) {
+      return (a.solves - b.solves) - (a.failed - b.failed) - (a.conic - b.conic) - (a.rounds - b.rounds);
+    };
+    Logger(params.verbosity).log(1, "Proofs of those optima (MILP_OA_HONEST): main search %lld by the LP's own point, %lld by "
+                                    "the conic method's, %lld after more tangents, %lld points without a proof; sub-MIPs "
+                                    "%lld, %lld, %lld, %lld\n",
+                                 at_once(c.main, o.main), c.main.conic - o.main.conic, c.main.rounds - o.main.rounds,
+                                 c.main.unproven - o.main.unproven, at_once(c.sub, o.sub), c.sub.conic - o.sub.conic,
+                                 c.sub.rounds - o.sub.rounds, c.sub.unproven - o.sub.unproven);
+  }
+  // MILP_OA_LEAF_PROOF (T-1175): the leaves of this solve that were to close on a point of the conic method. Printed only
+  // when there was one (T-1182; every other count is of `asked`); in the caller's solve only.
+  if (const OaLeafProofCounts c = oa_leaf_proof_counts(), &o = oa_leaf0;
+      oa_leaf_proof_enabled() && depth.top() && (c.main.asked != o.main.asked || c.sub.asked != o.sub.asked)) {
+    Logger(params.verbosity).log(1, "Leaves at a point of the conic method (MILP_OA_LEAF_PROOF; every search of the solve): "
+                                    "main search asked for a proof %lld times, %lld closed at a proven optimum, %lld by the "
+                                    "bound alone, %lld given up; sub-MIPs %lld, %lld, %lld, %lld\n",
+                                 c.main.asked - o.main.asked, c.main.optimum - o.main.optimum, c.main.bound - o.main.bound,
+                                 c.main.given_up - o.main.given_up, c.sub.asked - o.sub.asked, c.sub.optimum - o.sub.optimum,
+                                 c.sub.bound - o.sub.bound, c.sub.given_up - o.sub.given_up);
   }
   // The final polishes of this solve that gave an earlier incumbent instead of the polished point (process-wide:
   // concurrent solves too; T-0804). Printed whenever the switch is on, at verbosity 2 when there was none (the solve then

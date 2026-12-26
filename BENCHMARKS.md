@@ -4,15 +4,16 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-25 for popso v0.21.0. The tables and plots show v0.19.0; the two releases since then were each
+_Last updated 2026-12-26 for popso v0.22.0. The tables and plots show v0.19.0; the three releases since then were each
 measured against the one before on the 240 instances ([release by release](#release-by-release-on-the-240-instances), at
-its end), and v0.21.0 on 64 CBLIB models too. v0.20.0's gain over v0.19.0 there comes from three newly solved models, and
-on the other 237 the two take the same time; v0.21.0 takes the same time as v0.20.0. The 240-instance MIPLIB table
-and plot are v0.19.0's, with HiGHS and SCIP measured in the same job at the same relative gap (1e-6). The 63-instance
-table and plot are v0.19.0's too, beside earlier runs of HiGHS and SCIP, and "popso over time" ends at v0.19.0. So are
-the hard-instance table and plot, beside earlier runs of HiGHS and SCIP, and so is the section on generated instances,
-likewise beside earlier runs. The section on quadratic constraints and cones is v0.19.0's, beside earlier runs of HiGHS
-and SCIP; its nonconvex subsection is v0.10.2's._
+its end), and v0.21.0 and v0.22.0 on 64 CBLIB models too. v0.20.0's gain over v0.19.0 there comes from three newly solved
+models, and on the other 237 the two take the same time; v0.21.0 takes the same time as v0.20.0, and v0.22.0 the same as
+v0.21.0. On the CBLIB models v0.22.0 is faster than v0.21.0. The 240-instance MIPLIB table and plot are v0.19.0's, with
+HiGHS and SCIP measured in the same job at the same relative gap (1e-6). The 63-instance table and plot are v0.19.0's
+too, beside earlier runs of HiGHS and SCIP, and "popso over time" ends at v0.19.0. So are the hard-instance table and
+plot, beside earlier runs of HiGHS and SCIP, and so is the section on generated instances, likewise beside earlier runs.
+The section on quadratic constraints and cones is v0.19.0's, beside earlier runs of HiGHS and SCIP; its nonconvex
+subsection is v0.10.2's._
 
 ## Setup
 
@@ -656,6 +657,17 @@ at 4 threads, v0.21.0 takes 0.955 of v0.20.0's time (90% interval 0.911-0.991) a
 The gain is on the 30 of them that the change was developed on (0.912, 0.835-0.976); on the 34 others there is none
 (0.995, 0.966-1.025). The 63 instances of the first section, the hard and the generated instances and the tables on
 quadratic models were not timed again.
+
+v0.22.0 (fewer NUMERIC answers and less work on models with second-order cones and integer variables, a work limit that
+ends such solves too, and both LP methods on large root LPs in deterministic runs), over seeds 1, 2 and 3 on the same
+Linux server, solved 112, 112 and 113 against v0.21.0's 113, 112 and 114 (337 of 720 runs against 339), shifted
+geometric mean 30.9 s against 30.8 s: the same time (1.001, 90% interval 0.991-1.011), no wrong answer. In deterministic
+runs of all 240 (seeds 1, 2 and 3, 2 threads, work limit 2e11, the default gap of 1e-4) it solves 349 of 720 runs against
+346, with no wrong answer and none lost; triptim1 is new, on all three seeds. On 64 CBLIB models, timed in the same way at
+4 threads, v0.22.0 takes 0.883 of v0.21.0's time (90% interval 0.815-0.940) and solves 135 of 192 runs against 129. On
+the 30 of them that the changes were developed on it is 0.817 (0.708-0.926), and on the 34 others 0.945 (0.906-0.988).
+The 63 instances of the first section, the hard and the generated instances and the tables on quadratic models were not
+timed again.
 
 ## Generated instances
 

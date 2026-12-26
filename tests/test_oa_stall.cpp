@@ -387,8 +387,10 @@ TEST(oa_stall_needs_cones_alone) {
 }
 
 // Continuous columns with a choice, where the rounds stall in the main search and in sub-MIPs. A proof can be withheld in
-// either mode for a point that uses the rows' tolerance; the value never is off.
+// either mode for a point that uses the rows' tolerance; the value never is off. MILP_OA_HONEST=0 here: with it (1 when
+// not set) the points are judged before a round stalls, all 12 models are proven, and there is no exit to count.
 TEST(oa_stall_rooms) {
+  const milp_test::ScopedEnv honest("MILP_OA_HONEST", "0");
   std::mt19937 rng(24);
   int proven[2] = {}, models = 0;
   OaStallCounts sum;

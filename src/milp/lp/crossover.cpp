@@ -8,6 +8,7 @@
 
 #include "milp/core/interrupt.hpp"
 #include "milp/core/timer.hpp"
+#include "milp/core/work.hpp"
 #include "milp/lp/lu.hpp"
 
 namespace milp {
@@ -38,7 +39,8 @@ enum Origin : signed char {
 const char* const kOriginName[kNumOrigins] = {"start", "replaced", "dual push 1", "push target", "push leave",
                                               "dual push 2"};
 
-// Thrown by Crossover::factorize when the LU factorization stopped at an interrupt or the deadline.
+// Thrown by Crossover::factorize when the LU factorization stopped at an interrupt, the deadline or its storage bound,
+// and by Crossover::poll at the caller's word or the work stop.
 struct CrossoverAborted {};
 
 class Crossover {
@@ -62,8 +64,29 @@ class Crossover {
   Basis run(const std::vector<double>& x, const std::vector<double>& y, CrossoverStats* st,
             const std::atomic<bool>* stop);
 
+  bool count_work = false;               // crossover()'s arguments
+  const std::function<bool()>* go_on = nullptr;
+  long long lu_storage_limit = 0;
+  long long lu_storage_peak = 0;  // of its factorizations (CrossoverStats)
+  bool lu_over_storage() const { return lu_.over_storage(); }
+
  private:
   const std::atomic<bool>* stop_ = nullptr;  // run()'s flag, for the LU factorizations
+  // The work of one solve with the basis factors whose result has c nonzeros: the entries of the factors and updates,
+  // or fewer where the result is short (as the simplex counts its solves, without a look at the entries passed).
+  void count_solve(Index c) const {
+    if (!count_work) return;
+    const long long f = static_cast<long long>(lu_.factor_nnz()) + lu_.eta_nnz();
+    work::add(std::min(f, 4 * (f / std::max<Index>(1, m_) + 1) * c) + c);
+  }
+  void count(long long w) const {
+    if (count_work) work::add(w);
+  }
+  // Every 64 pushes: true ends the push (stop flag, interrupt, deadline).
+  bool poll(const std::atomic<bool>* stop) const {
+    if ((count_work && work::stop_reached()) || (go_on != nullptr && *go_on && !(*go_on)())) throw CrossoverAborted{};
+    return stop_requested(stop);
+  }
   void column(Index k, HVector& v) const {
     v.clear();
     if (k < n_) {
@@ -145,8 +168,11 @@ Index Crossover::factorize() {
   std::vector<std::pair<Index, Index>> replaced;
   lu_.interruptible = true;
   lu_.stop = stop_;
+  lu_.storage_limit = lu_storage_limit;
   lu_.factorize(m_, start, index, value, &replaced);
+  lu_storage_peak = std::max(lu_storage_peak, lu_.storage_peak());
   if (lu_.aborted()) throw CrossoverAborted{};
+  count(4LL * static_cast<long long>(index.size()) + 8LL * lu_.factor_nnz());
   for (auto [p, row] : replaced) {
     const Index old = basic_[p];
     basic_[p] = n_ + row;
@@ -181,6 +207,8 @@ void Crossover::compute_basic_values() {
   }
   lu_.ftran(rhs);
   for (Index p = 0; p < m_; ++p) v_[basic_[p]] = rhs[p];
+  count_solve(m_);
+  count(A_.nnz());
 }
 
 Basis Crossover::run(const std::vector<double>& x, const std::vector<double>& y_in, CrossoverStats* st,
@@ -244,6 +272,7 @@ Basis Crossover::run(const std::vector<double>& x, const std::vector<double>& y_
   std::vector<Index> order(static_cast<size_t>(N));
   std::iota(order.begin(), order.end(), 0);
   std::stable_sort(order.begin(), order.end(), [&](Index a, Index b) { return score[a] > score[b]; });
+  count(2LL * A_.nnz() + 20LL * N);  // the reduced costs, the ranking and its sort
 
   status_.assign(static_cast<size_t>(N), VarStatus::AtLower);
   basic_.assign(order.begin(), order.begin() + m_);
@@ -308,7 +337,7 @@ Basis Crossover::run(const std::vector<double>& x, const std::vector<double>& y_
   };
   shift_basics();
   for (Index q : super) {
-    if ((pushes & 63) == 0 && stop_requested(stop)) break;
+    if ((pushes & 63) == 0 && poll(stop)) break;
     if (status_[q] != VarStatus::AtZero) continue;
     const double l = lo_[q], u = hi_[q];
     double target = 0.0;
@@ -328,6 +357,7 @@ Basis Crossover::run(const std::vector<double>& x, const std::vector<double>& y_
     ++pushes;
     column(q, col_);
     lu_.ftran(col_, dens);
+    count_solve(col_.count);
     dens = 0.9 * (dens < 0 ? 0.0 : dens) + 0.1 * static_cast<double>(col_.count) / std::max<Index>(1, m_);
     // Basic variable at position p changes by rate * t, rate = -dir * alpha_p. Pivots below
     // piv_tol (relative to the column's largest entry) are not used.
@@ -465,6 +495,7 @@ long long Crossover::dual_push(std::vector<double>& y, const std::atomic<bool>* 
     if ((at_lo && d[j] > 0.0) || (at_hi && d[j] < 0.0)) cand.emplace_back(-std::abs(d[j]), j);
   }
   std::sort(cand.begin(), cand.end());
+  count(A_.nnz() + 2LL * N);
   *candidates = static_cast<Index>(cand.size());
   long long tr_visited = 0, tr_noblock = 0, tr_rho = 0, tr_touched = 0, tr_bcnt = 0, tr_small = 0, tr_incons = 0;
   long long tr_refused = 0;  // pivots refused by MILP_XO_PIVCHECK
@@ -491,7 +522,7 @@ long long Crossover::dual_push(std::vector<double>& y, const std::atomic<bool>* 
   std::vector<char> mark(static_cast<size_t>(N), 0);
   long long pivots = 0, done = 0;
   for (const auto& c : cand) {
-    if ((++done & 63) == 0 && stop_requested(stop)) break;
+    if ((++done & 63) == 0 && poll(stop)) break;
     const Index j = c.second;
     const Index p = pos_of[j];
     if (p < 0 || basic_[p] != j || std::abs(d[j]) <= dtol) continue;
@@ -504,12 +535,15 @@ long long Crossover::dual_push(std::vector<double>& y, const std::atomic<bool>* 
     rho.nz[rho.count++] = p;
     Timer tr_timer;
     lu_.btran(rho);
+    count_solve(rho.count);
     if (trace_) tr_t[0] += tr_timer.elapsed(), tr_timer.reset();
     touched.clear();
+    long long row_entries = 0;
     for (Index e = 0; e < rho.count; ++e) {
       const Index i = rho.nz[e];
       const double r = rho.dense[i];
       if (r == 0.0) continue;
+      row_entries += At_.end(i) - At_.begin(i);
       for (Index t = At_.begin(i); t < At_.end(i); ++t) {
         const Index k = At_.index[t];
         if (!mark[k]) mark[k] = 1, touched.push_back(k);
@@ -519,6 +553,7 @@ long long Crossover::dual_push(std::vector<double>& y, const std::atomic<bool>* 
       if (!mark[k]) mark[k] = 1, touched.push_back(k);
       alpha[k] += r;
     }
+    count(2 * row_entries);
     if (trace_) tr_t[1] += tr_timer.elapsed(), tr_timer.reset();
     // Move d_j to zero: d_k(tau) = d_k - tau * s * alpha_k, s = sign(d_j), tau in [0, |d_j|].
     const double s = d[j] > 0.0 ? 1.0 : -1.0;
@@ -578,6 +613,7 @@ long long Crossover::dual_push(std::vector<double>& y, const std::atomic<bool>* 
         if (q < 0 || !pivcheck_) break;
         column(q, col_);
         lu_.ftran(col_);
+        count_solve(col_.count);
         double cmx = 0.0;
         for (Index e = 0; e < col_.count; ++e) cmx = std::max(cmx, std::abs(col_.dense[col_.nz[e]]));
         if (std::abs(col_.dense[p]) >= 1e-7 * cmx) {
@@ -608,6 +644,7 @@ long long Crossover::dual_push(std::vector<double>& y, const std::atomic<bool>* 
       if (!have_col) {
         column(q, col_);
         lu_.ftran(col_);
+        count_solve(col_.count);
       }
       if (trace_) {
         double cmx = 0.0;
@@ -778,16 +815,24 @@ void Crossover::trace_duals(const std::vector<double>& y) const {
 Basis crossover(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
                 const std::vector<double>& col_ub, const std::vector<double>& row_lb, const std::vector<double>& row_ub,
                 const std::vector<double>& x, const std::vector<double>& y, CrossoverStats* stats,
-                const std::atomic<bool>* stop) {
+                const std::atomic<bool>* stop, bool count_work, const std::function<bool()>& go_on,
+                long long lu_storage_limit) {
   Timer t;
   Crossover c(A, cost, col_lb, col_ub, row_lb, row_ub);
+  c.count_work = count_work;
+  c.go_on = &go_on;
+  c.lu_storage_limit = lu_storage_limit;
   Basis b;
   try {
     b = c.run(x, y, stats, stop);
   } catch (const CrossoverAborted&) {
-    b = Basis{};  // stopped inside a factorization: no usable basis (the caller sees the interrupt / deadline)
+    b = Basis{};  // stopped inside a factorization or by poll: no usable basis (the caller sees why)
   }
-  if (stats) stats->time = t.elapsed();
+  if (stats) {
+    stats->time = t.elapsed();
+    stats->lu_over_storage = c.lu_over_storage();
+    stats->lu_storage_peak = c.lu_storage_peak;
+  }
   return b;
 }
 
@@ -799,19 +844,33 @@ LpStatus barrier_solve(DualSimplex& lp, const SparseMatrix& A, const std::vector
   BarrierStats local;
   BarrierStats& s = stats ? *stats : local;
   s = BarrierStats{};
+  const long long w0 = work::now();
+  // Once the caller has said stop, every later poll says it too, without asking again.
+  bool halted = false;
+  std::function<bool()> go_on;
+  if (opt.go_on) {
+    go_on = [&opt, &halted] {
+      if (!halted && !opt.go_on()) halted = true;
+      return !halted;
+    };
+  }
   IpmOptions io = opt.ipm;
   io.log = opt.log;
   io.stop = opt.stop;
   io.time_limit = std::min(io.time_limit, opt.time_limit);
+  if (opt.count_work) io.count_work = true;
+  if (go_on) io.go_on = go_on;
   s.ipm = ipm_solve(A, cost, col_lb, col_ub, row_lb, row_ub, io);
   if (s.ipm.augmented && (s.ipm.status == IpmStatus::NumericalError || s.ipm.status == IpmStatus::IterationLimit) &&
-      timer.elapsed() < 0.5 * io.time_limit) {
+      (opt.count_work || timer.elapsed() < 0.5 * io.time_limit)) {
     // The augmented system is less robust than the normal equations: retry with those.
     if (opt.log) opt.log->log(1, "Barrier: retrying with the normal equations\n");
     io.kkt = 1;
     io.time_limit -= timer.elapsed();
     s.ipm = ipm_solve(A, cost, col_lb, col_ub, row_lb, row_ub, io);
   }
+  const long long w_ipm = work::now();
+  s.ipm_work = w_ipm - w0;
   if (s.ipm.status != IpmStatus::Optimal) {
     s.total_time = timer.elapsed();
     switch (s.ipm.status) {
@@ -826,7 +885,10 @@ LpStatus barrier_solve(DualSimplex& lp, const SparseMatrix& A, const std::vector
   // factorizations poll it. highschool1-aigio on the server: at the 300 s limit the crossover was inside one
   // factorization of the 49800-row basis, which saw neither the limit nor the stop flag (killed at 360 s).
   DeadlineScope crossover_deadline(opt.time_limit - timer.elapsed());
-  const Basis b = crossover(A, cost, col_lb, col_ub, row_lb, row_ub, s.ipm.x, s.ipm.y, &s.crossover, opt.stop);
+  const Basis b = crossover(A, cost, col_lb, col_ub, row_lb, row_ub, s.ipm.x, s.ipm.y, &s.crossover, opt.stop, opt.count_work,
+                            go_on, opt.lu_storage_limit);
+  const long long w_crossover = work::now();
+  s.crossover_work = w_crossover - w_ipm;
   if ((opt.stop && opt.stop->load()) || interrupted_or_expired() || b.empty() ||
       (is_finite(opt.time_limit) && timer.elapsed() >= opt.time_limit)) {
     s.total_time = timer.elapsed();
@@ -839,9 +901,14 @@ LpStatus barrier_solve(DualSimplex& lp, const SparseMatrix& A, const std::vector
   lo.primal_first = true;
   lo.stop = opt.stop;
   lo.time_limit = std::max(0.0, opt.time_limit - timer.elapsed());
+  if (go_on) {
+    lo.checkpoint = [&go_on](long long) { return go_on(); };
+    lo.checkpoint_every = 1;
+  }
   const long long it0 = lp.iterations();
   const LpStatus st = lp.solve(lo);
   s.cleanup_iterations = lp.iterations() - it0;
+  s.cleanup_work = work::now() - w_crossover;
   s.total_time = timer.elapsed();
   if (opt.log) {
     const CrossoverStats& c = s.crossover;

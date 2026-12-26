@@ -2,6 +2,7 @@
 // threads, and end at the thread's work stop; off, they count nothing and see no stop.
 
 #include <cmath>
+#include <cstdlib>
 #include <random>
 #include <string>
 #include <vector>
@@ -295,6 +296,53 @@ TEST(qp_work_limit_stops_the_routes) {
     CHECK(again.stats.work == cut.stats.work && again.has_solution == cut.has_solution);
     if (cut.has_solution) CHECK(c.model.violation(cut.x).max() <= 1e-6);
     if (cut.has_solution) CHECK(cut.bound <= full.objective + 1e-6 * std::max(1.0, std::abs(full.objective)));
+  }
+}
+
+TEST(oa_work_limit_stops_a_cone_model) {
+  // MILP_OA_WORK_LIMIT (T-1151): min t - c'x over a second-order cone ||(a_j x_j)|| <= t, two knapsack rows, integer x.
+  if (std::getenv("MILP_OA_WORK_LIMIT") == nullptr) CHECK(once_switch_on(OnceSwitch::OaWorkLimit));  // the default
+  const ScopedSwitch no_kernels(OnceSwitch::QpWork, 0.0);
+  const Index n = 14;
+  std::mt19937 rng(11);
+  const auto u = [&] { return static_cast<double>(rng()) / 4294967296.0; };
+  ModelBuilder b;
+  for (Index j = 0; j < n; ++j) b.add_col("x" + std::to_string(j), -1.0 - 2.0 * u(), 0.0, 5.0, VarType::Integer);
+  const Index t = b.add_col("t", 1.0, 0.0, 1000.0, VarType::Continuous);
+  for (Index i = 0; i < 2; ++i) {
+    const Index r = b.add_row("r" + std::to_string(i), -kInf, 20.0);
+    for (Index j = 0; j < n; ++j) b.add_coef(r, j, 0.2 + u());
+  }
+  const Index cone = b.add_row("cone", -kInf, 0.0);
+  Model m = b.build();
+  for (Index j = 0; j < n; ++j) m.add_qrow(cone, j, j, 1.0 + 8.0 * u());
+  m.add_qrow(cone, t, t, -1.0);
+
+  for (const int threads : {1, 4}) {
+    const SolveResult full = solve(m, deterministic(threads));
+    REQUIRE(full.status == Status::Optimal);
+    SolverParams p = deterministic(threads);
+    p.work_limit = static_cast<double>(full.stats.work / 3);
+    {
+      // Off, the limit is dropped: the whole solve, as without one.
+      const ScopedSwitch off(OnceSwitch::OaWorkLimit, 0.0);
+      const SolveResult r = solve(m, p);
+      CHECK(r.status == Status::Optimal && r.stats.work == full.stats.work && r.stats.nodes == full.stats.nodes);
+    }
+    const ScopedSwitch on(OnceSwitch::OaWorkLimit, 1.0);
+    // Without a limit the switch changes nothing.
+    const SolveResult free = solve(m, deterministic(threads));
+    CHECK(free.status == Status::Optimal && free.stats.work == full.stats.work && free.stats.nodes == full.stats.nodes);
+    const SolveResult cut = solve(m, p), again = solve(m, p);
+    if (cut.status != Status::IterationLimit) {
+      std::printf("  %d threads: status %s, work %lld of %lld (limit %.0f)\n", threads, to_string(cut.status),
+                  cut.stats.work, full.stats.work, p.work_limit);
+    }
+    CHECK(cut.status == Status::IterationLimit);
+    CHECK(cut.stats.work >= full.stats.work / 3 && cut.stats.work < full.stats.work);
+    CHECK(again.status == cut.status && again.stats.work == cut.stats.work && again.stats.nodes == cut.stats.nodes);
+    CHECK(cut.bound <= full.objective + 1e-6 * std::max(1.0, std::abs(full.objective)));
+    if (cut.has_solution) CHECK(cut.objective >= full.objective - 1e-3 * std::max(1.0, std::abs(full.objective)));
   }
 }
 

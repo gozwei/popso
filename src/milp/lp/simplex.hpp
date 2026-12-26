@@ -10,12 +10,14 @@
 // Designed for branch-and-bound: bounds can be changed and the solve warm
 // started from the previous (dual feasible) basis.
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "milp/core/sparse.hpp"
@@ -133,7 +135,9 @@ class DualSimplex {
   // Exchanges the nonbasic logicals of `rows` into the basis (each against the basic variable with
   // the largest pivot element), so that the rows can be removed with the basis kept. The basis may
   // become primal and dual infeasible; the next solve repairs it. Returns how many entered.
-  Index pivot_out_rows(const std::vector<Index>& rows);
+  // stop (optional): asked on entry, before each refactorization and at every 16th row; once true, the logicals of the
+  // rows left stay as they are (the basis is a valid one, and remove_rows of such a row drops it).
+  Index pivot_out_rows(const std::vector<Index>& rows, const std::function<bool()>& stop = nullptr);
   // After an optimal solve: primal simplex pivots inside the optimal face (only nonbasic variables with a zero
   // reduced cost enter, the others stay where they are) that move the binary-like integer columns (range 1)
   // towards the rounding of the current point: one projection step of a feasibility pump restricted to the
@@ -143,8 +147,23 @@ class DualSimplex {
   // target (optional, one value per structural): the point to move towards instead of the rounding of the
   // current one (a binary-like column is pushed to its lower bound where target is below the middle of its
   // range, else to its upper bound).
+  // trace (optional, statistics: MILP_FACE_STATS): what the call did; the moves are the same with and without it.
+  struct MoveTrace {
+    enum Kind { kLogical, kContinuous, kInteger };
+    struct Point {
+      long long work = 0;          // from the start of the call
+      long long pivots = 0;        // basis changes
+      long long flips = 0;         // an entering variable that went to its other bound
+      long long swaps[3][3] = {};  // the pivots by the Kind of the entering and of the leaving variable
+      std::vector<double> x;       // the structurals
+    };
+    long long budget = 0;  // set by the caller
+    long long setup = 0;   // the work before the first move (the refactorization)
+    Point within;          // the last point reached with work <= budget (setup > budget: no moves, the start point)
+    Point end;             // the call's last point
+  };
   long long degenerate_moves(const std::vector<char>& is_int, const LpOptions& opt, long long max_pivots,
-                             long long max_work = -1, const double* target = nullptr);
+                             long long max_work = -1, const double* target = nullptr, MoveTrace* trace = nullptr);
   bool row_is_basic(Index i) const { return status_[n_ + i] == VarStatus::Basic; }
   VarStatus status(Index j) const { return status_[j]; }
 
@@ -588,6 +607,15 @@ class DualSimplex {
   }
   bool pivot_mask() const { return pivot_mask_; }
   long long pivot_mask_cap() const { return masks_.cap(); }
+  // MILP_LP_OPEN_LIST (T-1173, found by T-1154; 1 by default, 0: off): what the check after every optimal solve reads. It passes
+  // over all rows and columns several times (measure_ratio_ranges, range_gain, MILP_LP_OPEN_RAY's two tests) for the few
+  // that can matter. With the switch one pass without branches lists the nonbasic variables with an infinite bound, and
+  // those loops read the list; range_gain picks the wrong-signed reduced costs the same way. Same candidates in the same
+  // order, so the same result bit for bit. =2 also runs the loops over all variables, compares and aborts at the first
+  // difference.
+  static int open_list_mode();
+  // Tests: 0 to 2 for the whole process, -1 returns to the environment.
+  static void set_open_list(int mode);
   // MILP_LP_REFUSED_BOUND (T-0806, found by T-0781; =3 by default since T-0723): an optimal solve can keep a column whose
   // reduced cost still moves it toward an infinite side and that no ratio step measures ("open"): it stands at its nominal
   // step (MILP_LP_RATIO_DEGEN), its step is 0 or a row proves it too short, or nothing blocks it. The safe bound charges such a
@@ -892,6 +920,22 @@ class DualSimplex {
   static bool primal2_root_enabled();
   // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
   static void set_primal2_root(int mode);
+  // MILP_LP_PERT_NNZ_ROOT (T-1140, off): the cost perturbation of a solve marked LpOptions::first_root is weighted by
+  // the columns' nonzero counts, with MILP_LP_PERT_NNZ's weights at divisor 1, when its LP is large and has short rows
+  // (check_counts: root_pert). The perturbation's boost (boost_perturbation) stays unweighted. Large degenerate root
+  // LPs need fewer iterations then (T-1135: first-LP work 0.51 on 10 models). In the default mode, with the barrier
+  // beside it and counted from the solve's start, the root LP of five of them ended 25 % earlier on two only
+  // (supportcase10, neos-3402454-bohle; T-1140). On other shapes the weights lose (supportcase22, rows of 2280: 2.6
+  // to 3.5 times the work).
+  struct RootPertRule {
+    int mode = -1;  // 0 / 1 override the environment, -1: the environment
+    long long min_nnz = 350000;
+    Index max_row = 1500;
+  };
+  static bool root_pert_enabled();
+  static bool root_pert_shape(long long nnz, Index longest_row);  // the rule's trigger
+  // Tests: another rule for the whole process (no solve may run meanwhile); returns the one it replaces.
+  static RootPertRule set_root_pert_rule(const RootPertRule& rule);
   // MILP_FARKAS_TOL_VERIFY (T-0554, off): with MILP_FARKAS_TOL=2, a re-solve whose widened LP ends Infeasible closes
   // the LP only if that LP's ray verifies (farkas_verified on the widened bounds); otherwise the solver is restored and
   // the solve ends NumericalError with an unverified proof (check_counts: farkas_tol_unverified). T-0553: search fuzz
@@ -1174,6 +1218,7 @@ class DualSimplex {
     long long unpert_returns = 0, unpert_iterations = 0, unpert_declined = 0;
     // The clean-ups that MILP_LP_PRIMAL2_ROOT gave to primal2_loop, and their pivots (counted in cleanup_all too).
     long long cleanup_root = 0, cleanup_root_iterations = 0;
+    long long root_pert = 0;  // solves whose perturbation MILP_LP_PERT_NNZ_ROOT weighted
     // All LPs of the process: solves, those that began without a factorization, refactorizations, row edits.
     long long solves = 0, cold_solves = 0, refactors = 0, row_adds = 0, row_removes = 0;
     // Recomputations of all steepest-edge weights (one solve per row, after a basis was set) and their time.
@@ -1457,6 +1502,11 @@ class DualSimplex {
     cap_at_ = at;
     cap_poll_ = poll;
   }
+  // What this LP holds does not depend on how the helper threads of its solves were scheduled (its results never do):
+  // the factor's bound forests, which count the solves of one thread, start again after solves shared with others.
+  // A race by Work sets it (lp/work_race.hpp); copies of the LP keep it.
+  void set_schedule_free() { schedule_free_ = true; }
+  void forget_reach_forests() { lu_.forget_reach_forests(); }
   // The last solve stopped at set_node_cap's count (its status is TimeLimit).
   bool capped() const { return capped_; }
   // Why the last solve returned NumericalError ("" otherwise).
@@ -1548,6 +1598,39 @@ class DualSimplex {
   LpStatus open_ray_check(const LpOptions& opt, LpStatus st);
   LpStatus open_column_check(const LpOptions& opt, LpStatus st);
   LpStatus open_row_check(const LpOptions& opt, LpStatus st);  // MILP_LP_OPEN_RAY=2 (T-0844)
+  // MILP_LP_OPEN_LIST: the nonbasic variables (structurals, then logicals) with a bound that is not finite, ascending.
+  // It holds while basis, statuses and bounds stand: dropped where a solve or a repair's clean-up starts, and a copy of the
+  // LP starts without one. A move takes the buffer: race_by_work frees the loser's arrays so, whose sizes depend on where
+  // it stopped, and the counted heap (core/heap_count.hpp) must not see that.
+  struct OpenList {
+    std::vector<Index> vars;  // the first `size`; as long as the LP has variables, and one
+    Index size = 0;
+    bool ok = false;
+    OpenList() = default;
+    OpenList(const OpenList&) noexcept {}
+    OpenList& operator=(const OpenList&) noexcept {
+      ok = false;
+      return *this;
+    }
+    OpenList(OpenList&& o) noexcept : vars(std::move(o.vars)) { o.ok = false; }
+    OpenList& operator=(OpenList&& o) noexcept {
+      vars = std::move(o.vars);
+      ok = o.ok = false;
+      return *this;
+    }
+  } open_list_;
+  void list_open();
+  // What a loop over the variables [first, last) visits: all of them, or the listed ones among them.
+  struct Visit {
+    const Index* list;  // nullptr: all
+    Index first, count;
+    Index operator[](Index k) const { return list != nullptr ? list[k] : first + k; }
+    Index place(Index j) const {  // of a visited variable: operator[] of it is j
+      return list != nullptr ? static_cast<Index>(std::lower_bound(list, list + count, j) - list) : j - first;
+    }
+  };
+  // By the switch (the list is made if there is none; =2: a held one is compared with a new one).
+  Visit visit_open(Index first, Index last);
   bool open_ray_point(const LpOptions& opt);  // the verdict's point: every basic variable within the primal tolerance
   // Candidate q in direction dir (+-1), its column scaled by sigma (a power of two): true if the ray is proven
   // (ray_ holds it); *margin: proven after a round with margins on the tight rows.
@@ -1797,6 +1880,7 @@ class DualSimplex {
   // Sum over the long nonbasic variables of the wrong-signed part of d_j times move_range(j): what the safe
   // bound's Lagrangian loses against the objective by them (the cheap test before safe_excess).
   double range_gain(double dtol, double tol) const;
+  double range_gain_over(const Visit& vars, double dtol, double tol) const;
   // Whether a variable with two finite bounds, not fixed, is long.
   bool has_long_box(double dtol, double tol) const;
   LpStatus fail(const char* why);    // NumericalError with fail_reason_ set
@@ -1869,6 +1953,8 @@ class DualSimplex {
   Index count_dual_infeasibilities(bool flip_boxed, bool unscaled);
   long long unscaled_from_ = -1;  // iteration at which only the unscaled test found dual infeasibilities (-1: none)
   void perturb_costs(double mul);
+  bool root_pert_acts(const LpOptions& opt) const;  // MILP_LP_PERT_NNZ_ROOT: switch, mark and shape
+  bool pert_weighted_ = false;                      // the current solve's answer
   void boost_perturbation(double extra);
   void perturb_rows(double b, bool add);  // nonbasic logicals by b (1 + rand) (MILP_LP_PERTURB_ROWS)
   long long boost_at_ = -1;  // cold solves: iteration at which the perturbation grows (-1: never)
@@ -2053,6 +2139,7 @@ class DualSimplex {
   long long work_limit_ = -1;  // set_work_limit()
   long long cap_at_ = -1;      // set_node_cap()
   bool cap_poll_ = false;      // set_node_cap()
+  bool schedule_free_ = false;  // set_schedule_free()
   mutable bool capped_ = false;  // capped(); reset by solve()
   // refactor() calls so far, and their count when limits_hit last read the clock under cap_poll_.
   long long refactors_ = 0;
@@ -2063,6 +2150,12 @@ class DualSimplex {
     work::add(w);
   }
   Index primal_window_ = 0, primal_pos_ = 0;  // primal_loop: partial pricing (degenerate_moves); 0: full scans
+  // degenerate_moves with a trace: set during its primal_loop only, so a copy never carries it. trace_move: a move of
+  // primal_loop, after its work was counted; leaving < 0: a bound flip.
+  MoveTrace* move_trace_ = nullptr;
+  const char* move_is_int_ = nullptr;
+  long long move_work0_ = 0;  // work_ at the start of the call
+  void trace_move(Index entering, Index leaving);
   // primal_loop: with primal_stall_ > 0 it returns IterationLimit and sets primal_stalled_ after that many
   // pivots in a row with a zero step (MILP_LP_PRIMAL2=2: the clean-up hands over to primal2_loop), and so after
   // CleanupRules::total zero steps of the call in all.

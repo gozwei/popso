@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "milp/core/heap_count.hpp"
 #include "milp/core/interrupt.hpp"
 
 namespace milp {
@@ -18,7 +19,12 @@ namespace milp {
 class WorkerPool {
  public:
   explicit WorkerPool(int threads) {
-    for (int t = 1; t < threads; ++t) workers_.emplace_back(inherit_interrupt([this] { loop(); }));
+    for (int t = 1; t < threads; ++t) {
+      workers_.emplace_back(inherit_interrupt([this, heap_to = heap::thread_redirect()] {
+        heap::redirect_thread(heap_to);
+        loop();
+      }));
+    }
   }
   ~WorkerPool() {
     {

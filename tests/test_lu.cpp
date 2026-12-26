@@ -1164,6 +1164,11 @@ TEST(lu_reach_forests_and_reached_steps_bit_identical) {
     };
     for (int op = 0; op < 40; ++op) {
       const Index m = static_cast<Index>(cols.size());
+      if (op == 20) {  // forgotten in the middle of the updates: the next searches build them again
+        decided += nw.reach_forest_decisions();
+        nw.forget_reach_forests();
+        CHECK_EQ(nw.reach_forest_decisions(), 0LL);
+      }
       for (int s = 0; s < 6; ++s) {
         HVector b1;
         if (s < 3) {
@@ -1712,4 +1717,55 @@ TEST(lu_ft_row_eta_from_btran_dense_block) {
   CHECK(bitmap > 200);
   CHECK(dead_dense > 100);
   if (!CHECK(worst_solve <= 1e-8)) std::fprintf(stderr, "  worst solve difference %.3g\n", worst_solve);
+}
+
+// storage_limit (T-1157): a bound that the elimination's storage stays under changes nothing, one byte less than it needs
+// gives the factorization up, and what it needs does not depend on the thread's buffers.
+TEST(lu_storage_limit) {
+  std::mt19937 rng(1157);
+  int with_kernel = 0;
+  long long largest = 0;
+  for (int t = 0; t < 40; ++t) {
+    const Index m = 100 + static_cast<Index>(rng() % 500);
+    std::vector<Col> cols = random_basis(rng, m, t % 3 != 0);
+    LuFactor ref, lu;
+    factorize(ref, cols);  // replaces the dependent columns
+    factorize(ref, cols);
+    CHECK(!ref.aborted() && ref.storage_peak() == 0);
+    lu.storage_limit = 1LL << 40;
+    factorize(lu, cols);
+    CHECK(!lu.aborted() && !lu.over_storage());
+    const long long need = lu.storage_peak();
+    if (need == 0) continue;  // no kernel: triangular
+    ++with_kernel;
+    largest = std::max(largest, need);
+    const HVector rhs = sparse_rhs(rng, m, 5);
+    const auto same_as_ref = [&](const LuFactor& f) {
+      HVector a = rhs, b = rhs;
+      ref.ftran(a);
+      f.ftran(b);
+      HVector c = rhs, d = rhs;
+      ref.btran(c);
+      f.btran(d);
+      return f.factor_nnz() == ref.factor_nnz() && a.dense == b.dense && c.dense == d.dense;
+    };
+    CHECK(same_as_ref(lu));
+    const auto at_the_bound = [&] {
+      LuFactor f;
+      f.storage_limit = need;
+      factorize(f, cols);
+      CHECK(!f.aborted() && f.storage_peak() == need && same_as_ref(f));
+      f.storage_limit = need - 1;
+      factorize(f, cols);
+      CHECK(f.aborted() && f.over_storage());
+      f.storage_limit = 0;  // the same object without a bound again
+      factorize(f, cols);
+      CHECK(!f.aborted() && !f.over_storage() && f.storage_peak() == 0 && same_as_ref(f));
+    };
+    at_the_bound();
+    std::thread(at_the_bound).join();  // buffers that start empty
+  }
+  std::fprintf(stderr, "  %d of 40 bases with a kernel, largest storage %lld bytes\n", with_kernel, largest);
+  CHECK(with_kernel >= 20);
+  CHECK(largest > 100000);
 }
