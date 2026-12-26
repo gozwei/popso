@@ -3672,6 +3672,60 @@ class Regressions(unittest.TestCase):
                               r"\(0 improved, 0 closed the gap\)$")
         self.assertEqual(events(out)[0], "RENS")
 
+    def test_rins_fixset_skips_first_rins(self):
+        """T-1109 (MILP_RINS_FIXSET=1, off; tests/test_heuristics.cpp has the rule itself): the first root RINS is not
+        solved where the finished RENS fixed the same integers. jobshop_medium_1, deterministic, one thread: up to the
+        first LNS round the solve is the one without the switch, and that round's mutation is the same sub-MIP (its
+        slot and seed do not move). Whether a seed has a match depends on the path, so on the compiler: one of three
+        must. Off, unset and 0: the same solve, no line."""
+        model = os.path.abspath(os.path.join(SOURCE, "benchmarks", "instances", "jobshop_medium_1.mps"))
+
+        def debug_run(seed, switches):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("MILP_")}
+            env.update(switches, MILP_SUBMIP_DEBUG="1")
+            r = subprocess.run([POPSO, model, "--time-limit", "60", "--mem-limit", "3000", "--threads", "1",
+                                "--deterministic", "--seed", str(seed), "--verbosity", "3"],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120, env=env)
+            self.assertEqual(answer(r.stdout), ("OPTIMAL", 611.0))
+            return r.stdout
+
+        def sub_mips(out):
+            """The sub-MIPs up to the end of the first LNS round, without their times."""
+            head = re.match(r"(?s).*?^  root LNS round 0:", out, re.M)
+            self.assertIsNotNone(head)
+            return re.findall(r"(?m)^(sub-MIP: fixed .*), [\d.]+s \(presolve", head.group(0))
+
+        def counts(out):
+            return re.findall(r"(?m)^(Work|Nodes|LP iterations): (\d+)", out)
+
+        skips = 0
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                off = debug_run(seed, {})
+                self.assertNotIn("MILP_RINS_FIXSET", off)
+                self.assertNotIn("root RINS skipped", off)
+                on = debug_run(seed, {"MILP_RINS_FIXSET": "1"})
+                line = re.search(r"(?m)^First root RINS against a finished RENS \(MILP_RINS_FIXSET; every search of the "
+                                 r"solve\): (\d+) candidates, (\d+) compared, (\d+) skipped$", on)
+                self.assertIsNotNone(line, on[-3000:])
+                candidates, compared, skipped = (int(g) for g in line.groups())
+                self.assertGreaterEqual(candidates, compared)
+                self.assertGreaterEqual(compared, skipped)
+                self.assertEqual(skipped, len(re.findall(r"(?m)^  root RINS skipped: ", on)))
+                skips += skipped
+                if skipped == 0:
+                    self.assertEqual(counts(on), counts(off))
+                elif "root RINS skipped" in on[:on.index("  root LNS round 0:")]:
+                    before, after = sub_mips(off), sub_mips(on)
+                    self.assertEqual(len(after), len(before) - 1)
+                    self.assertEqual(after, before[:-2] + before[-1:])  # RENS, (RINS,) mutation
+                if seed == 1:
+                    zero = debug_run(seed, {"MILP_RINS_FIXSET": "0"})
+                    self.assertNotIn("MILP_RINS_FIXSET", zero)
+                    self.assertEqual(counts(zero), counts(off))
+                    self.assertEqual(counts(debug_run(seed, {"MILP_RINS_FIXSET": "1"})), counts(on))
+        self.assertGreater(skips, 0)
+
     def test_detector_line_of_stage_beam(self):
         """T-0733 (MILP_STAGE_BEAM, 1 by default since T-0898; tests/test_stage_beam.cpp has the heuristic): the line of
         tools/regress_report.md is there whenever the switch is set, also where nothing was done, with counts that hold
@@ -3797,6 +3851,221 @@ class Regressions(unittest.TestCase):
         self.assertIn("fractional", dives)
         self.assertEqual(acted, [])
         self.assertEqual(answer(out)[0], "OPTIMAL")
+
+    def dive_pace(self, out, value):
+        """MILP_INC_DIVE_PACE=value in a -v3 log: (the kept dive of each root where it acted, the counts of the last
+        line: roots, credits, first tree sub-MIPs brought forward), the lines checked against each other."""
+        kept = re.findall(r"(?m)^Root dives: the (guided|vector-length) dive alone, the root has a point "
+                          r"\(MILP_INC_DIVE_PACE=%d\)$" % value, out)
+        line = re.findall(r"(?m)^One root dive where the root has a point \(MILP_INC_DIVE_PACE=%d; every search of the "
+                          r"solve\): (\d+) roots, (\d+) credits, (\d+) first tree sub-MIPs brought forward$" % value, out)
+        self.assertEqual(len(line), 1, out[-3000:])
+        roots, credits, early = (int(g) for g in line[0])
+        self.assertEqual(roots, len(kept))
+        self.assertLessEqual(credits, roots)
+        self.assertEqual(early, len(re.findall(r"(?m)^  first tree sub-MIP brought forward by the root dive's credit: ",
+                                               out)))
+        if value == 3 or credits == 0:
+            self.assertEqual((credits, early), (0, 0))
+        return kept, (roots, credits, early)
+
+    @staticmethod
+    def counts(out):
+        return re.findall(r"(?m)^(Status|Objective|Bound|Nodes|LP iterations|Work): (.*)$", out)
+
+    def test_inc_dive_pace(self):
+        """T-1121 (MILP_INC_DIVE_PACE, off; tests/test_root_dive_pace.cpp has the rules): a root that has a point as its
+        dives are set up runs one of them, the vector-length dive (1) or the guided one (2, 3), and says so once for each
+        root. Off, unset and 0: the same solve, no line. A solve repeats itself, and 2 is 3 where no first sub-MIP came
+        by the credit: it enters no count."""
+        path = os.path.join("..", "..", "..", "benchmarks", "instances", "cflp_medium_1.mps")
+        for threads in (1, 4):
+            args = ["--threads", str(threads), "--deterministic", "--node-limit", "300", "--verbosity", "3"]
+            off = run(path, args, {})
+            self.assertNotIn("MILP_INC_DIVE_PACE", off)
+            self.assertLess(1, len(set(self.root_dives(off)[0])))
+            zero = run(path, args, {"MILP_INC_DIVE_PACE": "0"})
+            self.assertNotIn("MILP_INC_DIVE_PACE", zero)
+            self.assertEqual(self.counts(zero), self.counts(off))
+            on = {}
+            for value in (1, 2, 3):
+                with self.subTest(threads=threads, value=value):
+                    on[value] = run(path, args, {"MILP_INC_DIVE_PACE": str(value)})
+                    kept, (roots, _, _) = self.dive_pace(on[value], value)
+                    self.assertGreater(roots, 0)
+                    self.assertEqual(set(kept), {"vector-length" if value == 1 else "guided"})
+                    self.assertEqual(self.root_dives(on[value])[0], kept)
+                    again = run(path, args, {"MILP_INC_DIVE_PACE": str(value)})
+                    self.assertEqual(self.counts(again), self.counts(on[value]))
+            if self.dive_pace(on[2], 2)[1][2] == 0:
+                self.assertEqual(self.counts(on[2]), self.counts(on[3]))
+
+    def test_inc_dive_pace_needs_a_point(self):
+        """T-1121: without a point at the root as its dives are set up (no feasibility jump, MILP_NO_FJ) all of them run
+        and the solve is the one without the switch; jobshop_medium_1's restarted root has the point that the first one
+        found, and only it runs one dive. Where the first root's heuristics run beside the tree (MILP_ROOT_HEUR_ASYNC=4)
+        the switch leaves them alone."""
+        def model(name):
+            return os.path.join("..", "..", "..", "benchmarks", "instances", name + ".mps")
+
+        args = ["--threads", "1", "--deterministic", "--node-limit", "100", "--verbosity", "3"]
+        off = run(model("cflp_medium_1"), args, {"MILP_NO_FJ": "1"})
+        for value in (1, 2, 3):
+            with self.subTest(value=value):
+                out = run(model("cflp_medium_1"), args, {"MILP_NO_FJ": "1", "MILP_INC_DIVE_PACE": str(value)})
+                self.assertEqual(self.dive_pace(out, value), ([], (0, 0, 0)))
+                self.assertEqual(self.counts(out), self.counts(off))
+                out = run(model("jobshop_medium_1"), args, {"MILP_NO_FJ": "1", "MILP_INC_DIVE_PACE": str(value)})
+                self.assertEqual(answer(out), ("OPTIMAL", 611.0))
+                kept, _ = self.dive_pace(out, value)
+                dives = self.root_dives(out)[0]
+                self.assertIn("fractional", dives)
+                self.assertEqual(len(kept), 1)
+                self.assertEqual(dives[-1:], kept)
+                self.assertEqual(dives.count("fractional"), 1)
+        out = run(model("cflp_medium_1"), ["--threads", "4", "--verbosity", "3"],
+                  {"MILP_INC_DIVE_PACE": "1", "MILP_ROOT_HEUR_ASYNC": "4"})
+        self.assertIn("  root heuristics beside the tree on 1 of 4 threads", out)
+        self.dive_pace(out, 1)
+        first = re.split(r"(?m)^Restart\b", out)[0]  # a restarted root's heuristics run before its tree again
+        self.assertNotIn("Root dives: ", first)
+        self.assertIn("fractional", self.root_dives(first)[0])
+        self.assertEqual(answer(out)[0], "OPTIMAL")
+
+    def test_inc_dive_pace_credit(self):
+        """T-1121: a kept dive that fails at its limit (5000 iterations here) counts three times in the interval test of
+        the tree's first sub-MIP, and in no later one. cflp_hard_1 has about 9000 of the 20000 iterations set here at node
+        10: with 1 and 2 the credit brings the first sub-MIP forward, with 3 there is none; with MILP_LNS_ITER_GAP=0 the
+        spacing is by nodes alone and the credit does nothing. One root: with the restarts on, x86 (not arm64) fixes just
+        enough columns for a second one, which starts without the first one's credit."""
+        path = os.path.join("..", "..", "..", "benchmarks", "instances", "cflp_hard_1.mps")
+        args = ["--threads", "1", "--deterministic", "--node-limit", "40", "--verbosity", "3"]
+        small = {"MILP_ROOT_DIVE_MIN": "1", "MILP_ROOT_DIVE_VL_MIN": "1", "MILP_ROOT_DIVE_REL": "0.01",
+                 "MILP_MAX_RESTARTS": "0", "MILP_TREE_RESTART": "0"}
+        for value, gap, counts in ((1, 20000, (1, 1, 1)), (2, 20000, (1, 1, 1)), (3, 20000, (1, 0, 0)),
+                                   (1, 0, (1, 1, 0))):
+            with self.subTest(value=value, gap=gap):
+                out = run(path, args, {**small, "MILP_LNS_ITER_GAP": str(gap), "MILP_INC_DIVE_PACE": str(value)})
+                self.assertRegex(out, r"(?m)^  root (guided|vector-length) diving: failed at its limit, ")
+                self.assertEqual(self.dive_pace(out, value)[1], counts)
+                credit = re.findall(r"(?m)credit: node (\d+), (\d+) iterations \+ (\d+) \(MILP_INC_DIVE_PACE\)$", out)
+                for node, iters, extra in credit:
+                    self.assertGreaterEqual(int(node), 10)
+                    self.assertLess(int(iters), gap)
+                    self.assertGreaterEqual(int(iters) + int(extra), gap)
+                    # Three times the dive's iterations, and the dive's own count in the search's once.
+                    dive = re.search(r"(?m)^  root [a-z-]+ diving: .*, (\d+) iters \(budget", out)
+                    self.assertEqual(int(extra), 3 * int(dive.group(1)))
+
+    def test_oa_lp_backup(self):
+        """T-1128 (MILP_OA_LP_BACKUP, off; tests/test_lp_backup.cpp has the rules and the enumerated optima): at a cone
+        root without a point (no feasibility jump, MILP_NO_FJ) the LP sub-MIP is held back until the other root heuristics
+        are joined. It does not run where one of them gave the incumbent, and runs once, after them, where their points
+        are lost or refused (MILP_DEBUG_LP_BACKUP=1, 2). Off, unset and 0: the same solve, no line. A linear model: the
+        same solve too, nothing held back. Every solve repeats itself."""
+        held = "Root LP sub-MIP held back"
+        total = (r"(?m)^LP sub-MIP held back at a cone root \(MILP_OA_LP_BACKUP; every search of the solve\): "
+                 r"(\d+) held back, (\d+) run after the others, (\d+) of them accepted, (\d+) without budget$")
+        model, bare = "t1128_selection.lp", {"MILP_NO_FJ": "1"}
+        for threads in (1, 4):
+            args = ["--threads", str(threads), "--deterministic", "--gap", "1e-9", "--verbosity", "3"]
+            off = run(model, args, bare)
+            self.assertNotIn("held back", off)
+            self.assertEqual(answer(off)[0], "OPTIMAL")
+            self.assertAlmostEqual(answer(off)[1], 6.900573946, places=6)
+            self.assertRegex(off, r"(?m)^  root LP sub-MIP: ")
+            zero = run(model, args, {**bare, "MILP_OA_LP_BACKUP": "0"})
+            self.assertNotIn("held back", zero)
+            self.assertEqual(self.counts(zero), self.counts(off))
+            for debug in (0, 1, 2):
+                with self.subTest(threads=threads, debug=debug):
+                    switches = {**bare, "MILP_OA_LP_BACKUP": "1", "MILP_DEBUG_LP_BACKUP": str(debug)}
+                    out = run(model, args, switches)
+                    self.assertEqual(answer(out)[0], "OPTIMAL")
+                    self.assertAlmostEqual(answer(out)[1], 6.900573946, places=6)
+                    self.assertEqual(self.counts(run(model, args, switches)), self.counts(out))
+                    behind = re.findall(r"(?m)^%s behind (\d+) other root heuristics \(MILP_OA_LP_BACKUP\)$" % held, out)
+                    self.assertEqual(len(behind), 1)
+                    ran = out.count(held + ": run, no other root heuristic gave an incumbent\n")
+                    won = out.count(held + ": its point is the incumbent\n")
+                    self.assertEqual(re.findall(total, out), [("1", str(ran), str(won), "0")])
+                    self.assertLessEqual(won, ran)
+                    self.assertEqual(len(re.findall(r"(?m)^  root LP sub-MIP: ", out)), ran)
+                    if debug == 0:
+                        self.assertEqual(ran, 0)
+                        continue
+                    self.assertEqual(ran, 1)
+                    # The others end, then it starts, alone, and ends.
+                    before, after = out.split(held + ": run, ")
+                    tasks = r"(?m)^  root heuristic task \d+ of (\d+) done, "
+                    self.assertEqual(re.findall(tasks, before), [behind[0]] * int(behind[0]))
+                    self.assertEqual(re.findall(tasks, after), ["1"])
+                    self.assertNotIn("  root LP sub-MIP: ", before)
+                    self.assertEqual("root heuristic's point broken (MILP_DEBUG_LP_BACKUP)" in before, debug == 2)
+        path = os.path.join("..", "..", "..", "benchmarks", "instances", "cflp_medium_1.mps")
+        args = ["--threads", "1", "--deterministic", "--node-limit", "100", "--verbosity", "3"]
+        off, on = (run(path, args, {**bare, "MILP_OA_LP_BACKUP": value}) for value in ("0", "1"))
+        self.assertNotIn(held, on)
+        self.assertEqual(re.findall(total, on), [("0", "0", "0", "0")])
+        self.assertEqual(self.counts(on), self.counts(off))
+
+    def test_oa_stall_conic_attempts(self):
+        """T-1124 (MILP_OA_STALL, 1; tests/test_oa_stall.cpp has the count and the exact references): the tangent rounds
+        at an integral point that stays, 3e-7 outside a cone and so within the LP's tolerance, end after three re-solves
+        in place, but not while a conic solve of the fixed integers may still run: MILP_OA_INT_NLP_MAX of them, one a
+        round from round MILP_OA_INT_NLP. Not set and 1: the same solve. 0: no line, and all 200 rounds. No line either
+        where the rule ended no rounds (T-1143): the points inside the cone, and no cone at all."""
+        text = ("min\n obj: t + 0.1 x + 0.2 y + 3 z\nst\n u_: u - 3 x - 4 y - 3 z = 0\n v_: v - 4 x - 3 y - 4 z = 0\n"
+                " t_: t - 4.9999997 x - 4.9999997 y - 6 z = 0\n one: x + y + z = 1\n q: [ u^2 + v^2 - t^2 ] <= 0\n"
+                "bounds\n 0 <= u <= 10\n 0 <= v <= 10\n 0 <= t <= 10\nbinary\n x y z\nend\n")
+        line = (r"(?m)^Tangent rounds ended at an integral point that stays \(MILP_OA_STALL; every search of the solve\): "
+                r"main search (\d+) nodes, at most (\d+) rounds avoided, (\d+) re-solves in place; "
+                r"sub-MIPs (\d+) nodes, at most (\d+) rounds avoided, (\d+) re-solves in place$")
+
+        def rounds(out):
+            return len(re.findall(r"(?m)^  node 0 OA round \d+ \(integral point\): \d+ cuts, 0 LP iterations, optimal", out))
+
+        def conic(out):
+            return len(re.findall(r"(?m)^  conic subproblem: ", out))
+
+        def counts(out):
+            return re.findall(r"(?m)^(Work|Nodes|LP iterations): (\d+)", out)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "near_miss.lp")
+            with open(path, "w") as f:
+                f.write(text)
+            for threads in (1, 4):
+                args = ["--threads", str(threads), "--deterministic", "--verbosity", "3"]
+                for conic_env, end, attempts in (({}, 6, 5), ({"MILP_OA_INT_NLP": "0"}, 3, 0),
+                                                 ({"MILP_OA_INT_NLP_MAX": "0"}, 3, 0), ({"MILP_OA_INT_NLP_MAX": "1"}, 3, 1),
+                                                 ({"MILP_OA_INT_NLP_MAX": "20"}, 21, 20), ({"MILP_OA_INT_NLP": "7"}, 12, 5)):
+                    with self.subTest(threads=threads, conic=conic_env):
+                        env = {"MILP_OA_DEBUG": "1", **conic_env}
+                        off = run(path, args, {**env, "MILP_OA_STALL": "0"})
+                        self.assertNotIn("MILP_OA_STALL", off)
+                        self.assertEqual((rounds(off), conic(off)), (200, attempts))
+                        on = run(path, args, env)
+                        self.assertEqual(counts(run(path, args, {**env, "MILP_OA_STALL": "1"})), counts(on))
+                        self.assertEqual((rounds(on), conic(on)), (end, attempts))
+                        self.assertIn(f"  node 0: tangent rounds end at round {end}, the integral point stays (MILP_OA_STALL)", on)
+                        self.assertEqual([tuple(map(int, m)) for m in re.findall(line, on)], [(1, 200 - end, end, 0, 0, 0)])
+                        for out in (off, on):
+                            status, objective = answer(out)
+                            self.assertEqual(status, "OPTIMAL")
+                            self.assertAlmostEqual(objective, 5.0999997, delta=1e-8)
+                inside = text.replace("4.9999997", "5.5")
+                linear = "".join(row for row in inside.splitlines(True) if not row.startswith(" q: "))
+                for name, other in (("inside", inside), ("linear", linear)):
+                    with self.subTest(threads=threads, model=name):
+                        idle = os.path.join(tmp, name + ".lp")
+                        with open(idle, "w") as f:
+                            f.write(other)
+                        for env in ({}, {"MILP_OA_STALL": "1"}):
+                            out = run(idle, args, env)
+                            self.assertNotIn("Tangent rounds ended", out)
+                            self.assertEqual(answer(out)[0], "OPTIMAL")
+                            self.assertAlmostEqual(answer(out)[1], 5.6, places=6)
 
     def test_detector_line_of_group_lns(self):
         """T-0748 (MILP_GROUP_LNS, off; tests/test_group_lns.cpp has the scan and the step): the line of
@@ -4043,6 +4312,51 @@ class Regressions(unittest.TestCase):
             self.assertEqual(after[5] + after[6], entries)
             self.assertEqual(after[7], 0)
             self.assertNotIn("Pivot row", run(model, args, {"MILP_LP_PIVOT_MASK": "1"}))
+
+    def test_fold_split_early_clock(self):
+        """T-1117 (MILP_FOLD_SPLIT_EARLY, 1; tests/test_int_fold.cpp): a deterministic solve whose answer on the integer
+        fold cannot be split (MILP_DEBUG_FOLD_SPLIT) is the solve without the switch, at any speed of the clock and whatever
+        the thread beside the search has split by then: with level 1 and this time limit nothing, with level 2 the answer
+        itself or, with the fault 2, the first incumbent."""
+        def groups(seed, kinds=10, bins=5):
+            rng = random.Random(seed)
+            draw = lambda lo, hi: lo + int(rng.random() * (hi - lo + 1))
+            cost, rows, fill, n, total = [], [], [[] for _ in range(bins)], 0, 0
+            for _ in range(kinds):
+                price, size = [draw(10, 60) for _ in range(bins)], draw(5, 60)
+                for _ in range(draw(3, 6)):
+                    rows.append(" + ".join(f"x{n + b}" for b in range(bins)) + " = 1")
+                    for b in range(bins):
+                        cost.append(f"{price[b]} x{n + b}")
+                        fill[b].append(f"{size} x{n + b}")
+                    n, total = n + bins, total + size
+            rows += [" + ".join(f) + f" <= {int(1.02 * total / bins) + 1}" for f in fill]
+            return "\n".join(["Minimize", " obj: " + " + ".join(cost), "Subject To",
+                              *(f" r{i}: {r}" for i, r in enumerate(rows)), "Binary",
+                              " " + " ".join(f"x{j}" for j in range(n)), "End", ""])
+
+        def path(out):
+            return [re.search(rf"(?m)^{key}: .*$", out).group(0) for key in ("Status", "Objective", "Bound", "Nodes", "Work")]
+
+        # MILP_MERGE_ITEMS would take these groups in presolve (T-0962).
+        args = ["--threads", "1", "--deterministic", "--time-limit", "1000000"]
+        held = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            for seed in (2, 5):
+                model = os.path.join(tmp, f"groups{seed}.lp")
+                pathlib.Path(model).write_text(groups(seed))
+                off = run(model, args, {"MILP_MERGE_ITEMS": "0", "MILP_FOLD_SPLIT_EARLY": "0", "MILP_DEBUG_FOLD_SPLIT": "1"})
+                self.assertIn("could not be split", off)
+                self.assertEqual(answer(off)[0], "OPTIMAL")
+                for level, fault, scale in itertools.product("12", "12", ("1", "50", "200")):
+                    with self.subTest(seed=seed, level=level, fault=fault, scale=scale):
+                        early = {} if level == "1" else {"MILP_FOLD_SPLIT_EARLY": level}  # not set: 1
+                        out = run(model, args, {"MILP_MERGE_ITEMS": "0", **early,
+                                                "MILP_DEBUG_FOLD_SPLIT": fault, "MILP_DEBUG_CLOCK_SCALE": scale})
+                        self.assertEqual(path(out), path(off))
+                        self.assertIn("Integer fold: its bound", out)
+                        held += "kept for the time limit" in out
+        self.assertGreater(held, 0)  # of 12 solves with level 2
 
 
 if __name__ == "__main__":

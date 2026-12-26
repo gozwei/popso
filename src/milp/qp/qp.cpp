@@ -12,6 +12,7 @@
 #include "milp/lp/simplex.hpp"
 #include "milp/qp/dd.hpp"
 #include "milp/qp/qp_active.hpp"
+#include "milp/qp/qp_work.hpp"
 #include "milp/qp/quad_ray.hpp"
 
 namespace milp {
@@ -135,6 +136,7 @@ ConvexityResult check_convexity(const SparseMatrix& Q, bool fine) {
   }
   // Duplicate (i, j) pairs cannot occur: Q is a CSC matrix without duplicates.
   SparseCholesky chol;
+  chol.count_work = qp_work_on();
   chol.pivot_tol = 0.0;
   if (!chol.analyze(nc, start, index)) {
     r.convex = false;
@@ -242,7 +244,9 @@ void polish_rows(const MipProblem& p, const std::vector<double>& lb, const std::
     if (!(dmax > 0.0)) return;
     for (Index a = 0; a < v; ++a) J.push_back(a), I.push_back(a), Vv.push_back(1e-12 * dmax);
     const SparseMatrix M = SparseMatrix::from_triplets(v, v, J, I, Vv);  // CSC, minor >= major: lower triangle
+    add_qp_work(10 * static_cast<long long>(Vv.size()) + 5LL * p.A.nnz());  // the triplets, and A's columns five times
     SparseCholesky chol;
+    chol.count_work = qp_work_on();
     if (!chol.analyze(v, M.start, M.index) || !chol.factorize(M.value)) return;
     std::vector<double> w = r;
     chol.solve(w);
@@ -467,6 +471,7 @@ struct DualGapTerms {
       if (quad[j] > 0.0) w[j] = Dd{x[j]};
     }
     const size_t n = p.cost.size();
+    add_qp_work(2 * kDdWork * p.Q.nnz());
     grad = widen(p.cost), size = p.cost;
     for (double& v : size) v = std::abs(v);
     std::vector<double> off(n), moved(n, 0.0);  // x - w and Q (x - w)
@@ -501,6 +506,7 @@ struct DualGapTerms {
   std::pair<double, double> reduced_cost(Index j, const std::vector<Dd>& y) const {
     Dd d = grad[j];
     double terms = size[j];
+    add_qp_work(kDdWork * (p.A.end(j) - p.A.begin(j) + 1));
     for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
       const Dd& v = y[p.A.index[k]];
       d.add_product(-p.A.value[k], v), terms += std::abs(p.A.value[k] * v.hi);
@@ -690,6 +696,7 @@ struct DualGapTerms {
       std::vector<int8_t> signs(static_cast<size_t>(order), 1);
       std::fill(signs.begin(), signs.begin() + nc, static_cast<int8_t>(-1));
       SparseCholesky chol;
+      chol.count_work = qp_work_on();
       chol.dynamic_reg = kShift;
       chol.nnz_limit = 20000000;
       if (!chol.analyze(order, start, index, nullptr, &signs) || !chol.factorize(value)) return false;
@@ -749,6 +756,7 @@ struct DualGapTerms {
         const Index j = cols[pass % 2 ? cols.size() - 1 - c : c];
         Dd d = base[j];
         double terms = sizes[j];
+        add_qp_work(kDdWork * (full.end(j) - full.begin(j) + 1));
         for (Index k = full.begin(j); k < full.end(j); ++k) {
           const Dd& v = at[full.index[k]];
           d.add_product(full.value[k], v), terms += std::abs(full.value[k] * v.hi);
@@ -829,6 +837,7 @@ PolishedPair polished_pair(const MipProblem& p, const std::vector<double>& x, st
   };
   auto state = [&](const std::vector<Dd>& w, const std::vector<Dd>& u) {
     State s;
+    add_qp_work(kDdWork * (static_cast<long long>(Q.nnz()) + 2LL * p.A.nnz() + 2LL * n + m));
     s.d.resize(static_cast<size_t>(n)), s.dsize = p.cost;
     for (double& v : s.dsize) v = std::abs(v);
     std::vector<Dd> act(static_cast<size_t>(m));
@@ -959,6 +968,7 @@ PolishedPair polished_pair(const MipProblem& p, const std::vector<double>& x, st
       std::vector<int8_t> signs(static_cast<size_t>(size), 1);
       std::fill(signs.begin() + free_cols, signs.end(), static_cast<int8_t>(-1));
       SparseCholesky chol;
+      chol.count_work = qp_work_on();
       chol.dynamic_reg = kShift;
       chol.nnz_limit = 20000000;
       if (!chol.analyze(size, start, index, nullptr, &signs) || !chol.factorize(value)) break;
@@ -1184,7 +1194,12 @@ QpSolution solve_qp(const MipProblem& p, const std::vector<double>& lb, const st
   IpmResult kept;
   bool have_kept = false;
   for (int attempt = 0; attempt < 2; ++attempt) {
+    if (qp_work_stopped()) {
+      sol.status = QpStatus::TimeLimit;
+      return sol;
+    }
     IpmOptions io;
+    io.count_work = qp_work_on();
     io.tol = opt.tol;
     io.max_iterations = opt.max_iterations;
     io.time_limit = remaining();

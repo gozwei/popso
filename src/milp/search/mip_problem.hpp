@@ -73,6 +73,9 @@ struct QuadRow {
   // form). False where there is none (zero gradient, the cone's apex, values that are not finite).
   bool linearize(const double* x, std::vector<double>& grad, std::vector<std::pair<Index, double>>& coef,
                  double& rhs) const;
+  // Work units (MILP_QP_WORK) of the row's violation at a point, and of its tangent there: by its terms.
+  long long violation_work() const;
+  long long tangent_work() const;
 };
 
 // A product kept exact by spatial branching (v0.10): w = x * y (x == y: a square). The LP holds McCormick rows of

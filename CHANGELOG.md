@@ -2,6 +2,105 @@
 
 ## Unreleased
 
+## v0.21.0 — 2026-12-25
+
+Two internal switches have a new default. One cures a known issue of v0.20.0: a solution that the search had could be
+missing at the time limit. The other saves repeated work on models with second-order cones and integer variables. Each is
+described below with the value that gives the old behaviour. Every other model is searched as by v0.20.0.
+
+**Speed: no change on linear models.** None was expected and none is measured. On the 240 models of the MIPLIB 2017
+benchmark set (seeds 1 to 3, 120 s, 4 threads, a gap of 1e-6, Linux x86-64 on an AMD EPYC 4465P) the time against
+v0.20.0 is 1.003 [0.996, 1.009] (90% interval; shifted geometric means 30.9 s against 30.8 s). 335 of 720 runs are
+solved against 336 (112, 113 and 110 on the three seeds against 111, 113 and 112), none is answered wrong and none
+crashed. In deterministic runs of the same models (three seeds, 2 threads, work limit 2e11, the default gap of 1e-4) both
+versions solve the same 346 of 720 runs, and none is answered wrong. There 238 of the 240 models give the same result
+with the same work on every seed. The other two, n3div36 and markshare2, were each stopped on one seed by the clock or by
+the memory limit, at another point of the same search. If a model that both versions search alike, and on which neither
+change acts, counts as equal in the timed runs, the ratio is 1.0000. It is 1.0001 [1.0000, 1.0003] if
+neos-4722843-widden counts as measured: its variables are added up as neos-631710's are (below), but it is solved
+before the change begins to act.
+
+Single timed runs differ all the same, because a search with several threads does not repeat exactly. Five runs are lost
+(blp-ic98 and brazil3 on seed 1, neos-3216931-puriri on seeds 2 and 3, tbfp-network on seed 3) and four are gained
+(neos-3216931-puriri, netdiversion and tbfp-network on seed 1, blp-ic98 on seed 2). brazil3 is not solved on any seed
+now, and v0.20.0 solves it on that one only. v0.20.0 differs from itself by as much: run twice on the same seeds, the
+second time loses four solved runs and gains four, and four runs end without a solution where the first time has one.
+
+**Two single runs end without a solution where v0.20.0 has one**, momentum1 on seed 3 and neos-4532248-waihi on seed 2,
+both at the time limit. It is the other way round in two, cmflsp50-24-8-8 on seed 1 and neos-631710 on seed 2. Neither
+new default can act on momentum1 or neos-4532248-waihi, and in deterministic runs both versions give the same result on
+them on all three seeds. Which solution a search with several threads has at the time limit depends on the timing of its
+threads. momentum1 is seen to vary in this way with v0.20.0 alone; for neos-4532248-waihi it is one run, and v0.20.0 has
+a solution in both of its runs on that seed.
+
+**Models with second-order cones and integer variables: faster on some, no gain on the models that were new to the
+change.** Timed on 64 CBLIB models on which the change acts (seeds 1 to 3, 120 s, 4 threads, a gap of 1e-6, the same
+machine), the time against v0.20.0 is 0.955 [0.911, 0.991], with 130 of 192 runs solved against 131. On the 45 of them
+that take v0.20.0 a second or more it is 0.940 [0.883, 0.988], 73 runs against 74. The change was developed on 30 of the
+64, and the gain is theirs: 0.912 [0.835, 0.976]. On the 34 others it is 0.995 [0.966, 1.025], which is no gain. One
+model, flay04m, carries almost half of it (without it 0.975 [0.951, 0.999] on the other 63): v0.20.0 ends it without a
+proof on one of its three seeds, and that counts as the full 120 s. No answer is wrong.
+
+- Slower by a factor of more than 1.10 on every seed: b1bigflowc (51 s to 70 s), sssd-strong-15-4 (2.1 s to 2.7 s),
+  sssd-weak-30-4 (1.0 s to 1.5 s) and sssd-weak-20-4 (0.2 s to 0.3 s). Counted in work instead of time, 16 to 60 seeds of
+  each do not show a loss from the change (1.05 [0.96, 1.15] over the four, a 95% interval), and on sssd-weak-20-4 it
+  acted in none of 120 runs; on b1bigflowc a loss of up to about 1.3 is not excluded. `MILP_OA_STALL=0` gives v0.20.0's
+  search back.
+- Two runs are lost, no7_ar3_1 on seed 2 and no7_ar5_1 on seed 1, which took v0.20.0 88 and 94 s. no7_ar5_1 is still
+  solved on the two other seeds; no7_ar3_1 is not solved on any seed now, and v0.20.0 solves it on that one only. One run
+  is gained: flay04m on seed 2.
+
+On 4,820 quadratic models (from CBLIB, QPLIB and Maros-Meszaros, and models built for the test), run with a limit on the
+nodes, no answer is wrong, none is lost and none is gained.
+
+**Known issues:**
+- Presolve can answer a model wrongly that has numbers of 2^34 (1.7e10) and more beside numbers near 1: INFEASIBLE
+  although it has a solution, or OPTIMAL with a solution that is not the best one. Two of its steps, probing and the one
+  that uses "at most one of these" constraints, lose the small numbers in the rounding of the large ones. It is seen only
+  on small models built for the test, on fewer than 1 in 100 of them. `--no-presolve` gives the right answer on the cases
+  seen. This release has no cure for it.
+- Some CBLIB models with second-order cones and integer variables end NUMERIC at a gap of 1e-6: flay04m,
+  sssd-strong-15-4, sssd-strong-30-4, sssd-strong-30-8 and sssd-weak-25-8 on some seeds, and flay05m on every seed tried
+  that got to the end of its search (in the timed runs v0.20.0 was still searching at the limit of 120 s). The solution
+  returned is valid within the tolerance of 1e-6, and the bound is 1.0 to 4.0 millionths away from it. The cause is
+  known: a point that misses a cone by less than the tolerance is taken as a solution, and it can be better than anything
+  its integers allow exactly; popso then does not find the proof for it. v0.20.0 does the same.
+- For the same reason an OPTIMAL value can be slightly too good on a model that is very sensitive to the tolerance.
+  turbine07_lowb ended at 0.8992907 on one seed, by a point within the tolerance of 1e-6, where the optimum is 0.8993113.
+  This too is as in v0.20.0.
+- The other known issues stay as v0.20.0, v0.19.0 and v0.18.0 list them, except neos-631710's, which is cured (below). Of
+  the 38,000 models built to break the solver 291 are answered wrongly, as many as in v0.20.0, and no family of them has
+  more or fewer than there.
+
+**All changes:**
+- **Known issue of v0.20.0 cured: neos-631710 could end at the time limit without a solution although the search had
+  one.** Where many integer variables of a model are interchangeable, popso solves it with those variables added up, and
+  the solution has to be split back into the single variables. It did that after the search only, in a short time beyond
+  the time limit, and if the split did not end in it, the solution and the bound were both lost. Now a thread beside the
+  search splits the best solution from half of the time limit on, so it is there at the end, and the bound is kept in
+  any case. `MILP_FOLD_SPLIT_EARLY=1` is the new default (new since v0.20.0; `0` gives the old behaviour, `2` begins
+  with the first solution). Measured with development versions on neos-631710 (4 threads, Linux x86-64): the solution
+  of 203 and the bound of 189 are there in 6 of 6 runs at 120 s and 4 of 4 at 60 s, before in 2 of 6 and 1 of 4, and
+  the runs end within 0.6 s of the limit, before up to 6.6 s after it. In this release's timed runs (120 s) it ends with
+  that solution on three seeds of three, v0.20.0 on two. A solve without a time limit, or one that ends in the first half
+  of it, is as before. With `--deterministic` the thread changes nothing but what is returned at a time limit, or after
+  an interrupt, when the split after the search fails. At limits well below 60 s the split of a model of this size
+  (167,052 variables) may still not be ready.
+- **Less repeated work on models with second-order cones and integer variables.** popso represents a cone by tangent
+  planes, and where the integers of a subproblem have their values and its point still misses a cone by a little, it adds
+  another tangent and solves again, up to 200 times. Often such a point stays exactly where it is, because it already
+  meets every new tangent within the tolerance of the LP. Now these rounds end after three in a row that change nothing.
+  The point is then checked as before, so nothing is taken as proven that was not proven before.
+  `MILP_OA_STALL=1` is the new default (new since v0.20.0; `0` gives the old behaviour). It acts only on models whose
+  quadratic constraints are all second-order cones. Measured with development versions in deterministic runs (4 threads,
+  a gap of 1e-6) on the CBLIB models that had no part in the development: it acts on 34 of 79, and on the 17 of them that
+  are solved the work is 0.885 of that without it (two seeds). With the work of the interior-point method counted too it
+  is 0.937, measured on 14 of the 17 at one seed only. Most of the gain is on models solved in less than a second (0.975
+  on the others). No answer is wrong and no solved model is lost. In this release's timed runs the saving does not show on
+  these 34 models (above). The search can take another course, so a single model can become slower, or end NUMERIC where
+  it was OPTIMAL (seen on flay04m, on 1 of 12 seeds). A solve in which the rule ended such rounds prints the line
+  "Tangent rounds ended at an integral point that stays".
+
 ## v0.20.0 — 2026-12-24
 
 Eight internal switches have a new default. Two change the search on common kinds of model: popso keeps what strong

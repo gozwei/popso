@@ -559,6 +559,8 @@ TEST(unbounded_random_near_rays) {
     params.verbosity = only >= 0 ? 2 : 0;
     params.deterministic = it % 2 == 1;
     params.threads = it / 2 % 2 == 1 ? 4 : 1;
+    // c.tol is under the default gap of a large optimum: in it the threads' order would choose the point.
+    if (params.threads > 1 && !params.deterministic) params.mip_rel_gap = 0.0, params.mip_abs_gap = 0.0;
     params.presolve = it / 4 % 2 == 1;
     params.seed = static_cast<unsigned>(it);
     params.time_limit = 30.0;

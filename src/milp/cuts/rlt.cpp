@@ -59,6 +59,7 @@
 #include <cstdlib>
 #include <unordered_map>
 
+#include "milp/core/once_switch.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/cuts/cut.hpp"
 #include "milp/lp/exact_dot.hpp"
@@ -463,8 +464,7 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
   }
   // Bounds implied by a binary: rows of two columns, the variable bounds of the cut data (two-column rows, longer
   // rows, probing) and the probing implications on general integers.
-  static const bool implied = [] { const char* v = std::getenv("MILP_RLT_IMPLIED"); return v && *v && *v != '0'; }();
-  if (implied) {
+  if (once_switch_on(OnceSwitch::RltImplied)) {
     // (Not under the cap: at most a few per row of two columns and per stored bound.)
     for (Index i = 0; i < m; ++i) {
       const Index b = R_.begin(i);
@@ -493,8 +493,7 @@ void RltSeparator::build(const MipProblem& p, const CutData& data) {
     }
   }
   // Exclusive literals of binaries: rows in which two literals cannot both be 1, and the conflicts of probing.
-  static const bool cliques = [] { const char* v = std::getenv("MILP_RLT_CLIQUES"); return v && *v && *v != '0'; }();
-  if (cliques) {
+  if (once_switch_on(OnceSwitch::RltCliques)) {
     constexpr Index kMaxCliqueRow = 24;
     const size_t cap = rels_.size() + kMaxRels / 2;
     for (Index i = 0; i < m && rels_.size() < cap; ++i) {

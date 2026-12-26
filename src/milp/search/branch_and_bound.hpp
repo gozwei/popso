@@ -597,6 +597,52 @@ struct RootLnsCounts {
 };
 RootLnsCounts root_lns_counts();
 
+// MILP_RINS_FIXSET (T-1109; default 0: off; read once per process): the root's first RINS is skipped when it would fix
+// exactly the integers of the RENS that has just finished with a point (RinsFixset in heuristics/submip.hpp).
+// rins_fixset_counts: so far in this process (every search, restarts included; zero with the switch off): calls of the
+// root heuristics whose RENS left a set (candidates), first RINS calls compared with one, and of those the skipped.
+bool rins_fixset_enabled();
+struct RinsFixsetCounts {
+  long long candidates = 0, compared = 0, skipped = 0;
+};
+RinsFixsetCounts rins_fixset_counts();
+
+// MILP_INC_DIVE_PACE (T-1121; default 0: off; 1 to 3; read once per process): one root dive instead of four where the
+// root has a point as its dives are set up, and with 1 and 2 a credit that keeps the tree's first sub-MIP from coming
+// later for it (root_dive_pace.hpp). inc_dive_pace_counts: so far in this process (every search, restarts included;
+// zero with the switch off): roots with one dive, dives that left a credit, and the first sub-MIPs (in deterministic
+// mode of each virtual worker) that started before the interval test would have let them without it.
+int inc_dive_pace();
+struct IncDivePaceCounts {
+  long long roots = 0, credits = 0, early = 0;
+};
+IncDivePaceCounts inc_dive_pace_counts();
+
+// MILP_OA_LP_BACKUP (T-1128; default 0: off; read at each root): at a root without an incumbent in a model whose
+// quadratic rows are all cones, the LP-guided sub-MIP waits for the other root heuristics and runs only if none of
+// their points was accepted (lp_backup.hpp). lp_backup_counts: so far in this process (every search; zero with the
+// switch off): sub-MIPs held back, those run after the others, those of them whose point was accepted, and those
+// dropped because the search was over or its time or work spent. held back - run - dropped: not needed.
+bool lp_backup_enabled();
+struct LpBackupCounts {
+  long long deferred = 0, rescues = 0, accepted = 0, no_budget = 0;
+};
+LpBackupCounts lp_backup_counts();
+
+// MILP_OA_STALL (T-1124; default 1; 0: off; read when a search starts): the tangent rounds at a node's integral point end
+// after three re-solves in a row that left the LP where it was (oa_stall.hpp). oa_stall_counts: so far in this process
+// (restarts included; zero with the switch off), for the main searches and apart from them the sub-MIPs' (_sub): the
+// re-solves that left an integral point in place, the nodes whose rounds ended for it, and the rounds that
+// MILP_OA_INT_ROUNDS still allowed there (the most that can have been avoided: without the switch the point may move or
+// the tangents run out before the limit).
+bool oa_stall_enabled();
+struct OaStallCounts {
+  long long repeats = 0, repeats_sub = 0;
+  long long exits = 0, exits_sub = 0;
+  long long avoided = 0, avoided_sub = 0;
+};
+OaStallCounts oa_stall_counts();
+
 // MILP_INT_ROW_SIDE (T-0386; default 0, off; read when a search starts): the search reads an integral row's side
 // with the row's tolerance. In a row whose columns are all integers and whose coefficients are all integral, every
 // integer point's activity is an integer, and the search accepts a point that meets the row within kIntRowSideTol

@@ -28,6 +28,7 @@
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/soft_grid.hpp"
 #include "milp/solver/solver.hpp"
+#include "scoped_switch.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -475,10 +476,12 @@ SoftGridCounts since(const SoftGridCounts& a) {
 // Without cuts and primal heuristics the small models need a tree.
 struct Plain {
   milp_test::ScopedEnv env;
+  milp_test::ScopedSwitch once;
   Plain() {
-    for (const char* k : {"MILP_NO_CUTS", "MILP_NO_NODECUTS", "MILP_NO_DIVE", "MILP_NO_FP", "MILP_NO_SUBMIP", "MILP_NO_FJ",
-                          "MILP_NO_ROOT_LNS", "MILP_NO_LOCALSEARCH"}) {
-      env.set(k, "1");
+    for (const char* k : {"MILP_NO_CUTS", "MILP_NO_FP"}) env.set(k, "1");
+    for (const OnceSwitch s : {OnceSwitch::NoNodeCuts, OnceSwitch::NoDive, OnceSwitch::NoSubMip, OnceSwitch::NoFj,
+                               OnceSwitch::NoRootLns, OnceSwitch::NoLocalSearch}) {
+      once.set(s, 1.0);
     }
   }
 };
@@ -757,7 +760,8 @@ TEST(soft_grid_solves_against_the_optimum) {
   long long nodes_off = 0, nodes_on = 0, fewer = 0, solves = 0;
   const int count = milp_test::sanitized_count(40, 8);
   for (int i = 0; i < count; ++i) {
-    for (const char* k : {"MILP_NO_CUTS", "MILP_NO_NODECUTS"}) env.set(k, i % 2 ? "1" : nullptr);
+    env.set("MILP_NO_CUTS", i % 2 ? "1" : nullptr);
+    const milp_test::ScopedSwitch node_cuts(OnceSwitch::NoNodeCuts, i % 2 ? 1.0 : 0.0);
     const double off = i % 3 == 0 ? 0.0 : i % 3 == 1 ? 1e-9 : 1e-5;
     const Soft s = placement(rng, shapes[static_cast<size_t>(i) % 4], off);
     for (const double gap : {1e-4, 1e-6, 1e-8, 0.0}) {
@@ -789,8 +793,7 @@ TEST(soft_grid_solves_against_the_optimum) {
 // The proof broken in whole searches, from a start that a wrong bound would call optimal: the next multiple of 1/10 for
 // step 1, the next of 1/100 for step 4, for step 3 a point of the optimum's own interval that the narrow E takes for its end. The exact judgement has to see
 // it, or it would not see a wrong certificate either; with the proof whole the same starts are improved to the optimum.
-// The search alone, its root without cuts and heuristics by its options: the switches for them are read once per process,
-// so in the whole test program another test may have fixed them.
+// The search alone, its root without cuts and heuristics by its options.
 TEST(soft_grid_broken_proofs_give_wrong_answers) {
   const auto search = [](const Soft& s, const std::vector<double>& start, int broken) {
     const char* reason = "";

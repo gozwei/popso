@@ -74,6 +74,10 @@ struct LpOptions {
   // MILP_LP_REFINE's refinement of the basic values at the final optimality verdict (refine_primal) for this solve,
   // also where the switch is off: the final polish's re-solve under MILP_FINAL_POLISH_REFINE (T-0174).
   bool refine = false;
+  // The main search's first root LP: with MILP_LP_PRIMAL2_ROOT the clean-up after the perturbation's removal is
+  // primal2_loop's. Set by the root cut loop's initial solve (CutLoopOptions::first_root) and by the simplex's side
+  // of the root race; not by sub-MIPs, restarted roots or the loop's re-solves.
+  bool first_root = false;
 };
 
 // MILP_CUT_ROWTOL's value (its parts: cuts/cut.hpp): 128, the lazy form, when the variable is unset or empty (since
@@ -883,6 +887,11 @@ class DualSimplex {
   };
   // Tests: other rules for the whole process (no solve may run meanwhile); returns the ones they replace.
   static CleanupRules set_cleanup_rules(const CleanupRules& rules);
+  // MILP_LP_PRIMAL2_ROOT (T-1133, off): the clean-up of a solve marked LpOptions::first_root runs primal2_loop from its
+  // first pivot, as every clean-up does with MILP_LP_PRIMAL2=1 (check_counts: cleanup_root).
+  static bool primal2_root_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_primal2_root(int mode);
   // MILP_FARKAS_TOL_VERIFY (T-0554, off): with MILP_FARKAS_TOL=2, a re-solve whose widened LP ends Infeasible closes
   // the LP only if that LP's ray verifies (farkas_verified on the widened bounds); otherwise the solver is restored and
   // the solve ends NumericalError with an unverified proof (check_counts: farkas_tol_unverified). T-0553: search fuzz
@@ -1163,6 +1172,8 @@ class DualSimplex {
     // followed them, and the returns declined (the flips would have left too many rows primal infeasible).
     long long cleanup_all = 0, cleanup_all_iterations = 0, cleanup_big = 0, cleanup_big_iterations = 0, cleanup_capped = 0;
     long long unpert_returns = 0, unpert_iterations = 0, unpert_declined = 0;
+    // The clean-ups that MILP_LP_PRIMAL2_ROOT gave to primal2_loop, and their pivots (counted in cleanup_all too).
+    long long cleanup_root = 0, cleanup_root_iterations = 0;
     // All LPs of the process: solves, those that began without a factorization, refactorizations, row edits.
     long long solves = 0, cold_solves = 0, refactors = 0, row_adds = 0, row_removes = 0;
     // Recomputations of all steepest-edge weights (one solve per row, after a basis was set) and their time.

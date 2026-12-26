@@ -43,8 +43,8 @@ struct SolverParams {
   long long node_limit = -1;  // -1 = unlimited
   // Deterministic mode only: stop (status IterationLimit) once the solve's work count (SolveStats::work) has
   // reached this, tested at the end of the root and at the search's round barriers; the time limit still applies.
-  // < 0: no limit. For MILPs (quadratic models apply it to each of their MILP solves, several objectives to each
-  // stage).
+  // < 0: no limit. For MILPs (quadratic models apply it to each of their MILP solves, with MILP_QP_WORK=1 to all of
+  // the solve; several objectives to each stage).
   double work_limit = -1.0;
   long long mem_limit_mb = 4096;  // approximate cap on search-tree memory
   unsigned seed = 0;

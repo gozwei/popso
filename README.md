@@ -343,7 +343,8 @@ End
   with `MILP_SPATIAL=0`.
 - Such models, continuous or mixed-integer, are solved by **outer approximation inside the MILP
   search**: the quadratic rows stay out of the LP and are represented by gradient cuts (tangent
-  planes) added at the start, in the root cut loop and at every node whose LP point violates them;
+  planes) added at the start, in the root cut loop and at every node whose LP point violates them
+  (at an integral point of a model with cones alone, until three rounds in a row leave it in place);
   every candidate solution is checked against the exact rows, and one that violates only them gets
   its continuous part from the fixed-integer outer approximation. A convex quadratic objective
   goes along as an epigraph row. So the MILP machinery (cuts, heuristics, parallel tree) applies;
@@ -544,8 +545,9 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   substitution, probing, clique merging and clique extension, with full postsolve. A
   coefficient is never tightened, not even by rounding, below what its row needs. Each new
   solution of the presolved model is checked against the original model during the search. Where
-  identical variables are solved as one sum, only the final answer is. A better solution that the
-  check finds while it repairs one takes its place.
+  identical variables are solved as one sum, only the final answer is; from half of the time limit
+  on, the best solution of the sums is split back into the variables while the search runs. A better
+  solution that the check finds while it repairs one takes its place.
 - **Cutting planes:**
   - Gomory mixed-integer cuts;
   - c-MIR cuts on aggregated rows, and on pairs of very long covering rows;

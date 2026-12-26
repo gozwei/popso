@@ -60,10 +60,12 @@
 #include "milp/qp/miqp.hpp"
 #include "milp/qp/qp.hpp"
 #include "milp/qp/qp_presolve.hpp"
+#include "milp/qp/qp_work.hpp"
 #include "milp/qp/quad_ray.hpp"
 #include "milp/search/band_ray.hpp"
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/exact_repair.hpp"
+#include "milp/search/obj_step.hpp"
 #include "milp/search/orbitope.hpp"
 #include "milp/search/quad_fold.hpp"
 #include "milp/search/sb_proof.hpp"
@@ -82,6 +84,7 @@
 #include "milp/solver/duals.hpp"
 #include "milp/solver/exact_cover.hpp"
 #include "milp/solver/fleet_agg.hpp"
+#include "milp/solver/fold_early.hpp"
 #include "milp/solver/itemset_enum.hpp"
 #include "milp/solver/obj_shift.hpp"
 #include "milp/solver/partition_max.hpp"
@@ -363,6 +366,34 @@ MipResult solve_without_presolve(const MipProblem& p, const SolverParams& params
   }
   if (mr.has_solution && mr.status != Status::Unbounded) mr.bound = std::min(mr.bound, mr.objective);
   return mr;
+}
+
+// MILP_FOLD_SPLIT_EARLY (solver/fold_early.hpp): mr is the search of q that followed a search of its fold (solve_int_folded's
+// result `first`). If it was stopped, or a limit left no room for it, what the fold's search has shown stands: its bound, and
+// where mr has no point the point split beside that search (also when q's start was as good, so that it was not used).
+// `late` (deterministic mode; else empty) is such a point that the search of q did not get, as it depends on the clock: it
+// counts only where the clock or an interrupt ended that search.
+void keep_fold_answer(const MipProblem& q, const MipResult& first, const heap::scratch_vector<double>& late, MipResult* mr) {
+  if (first.resolve_start.empty() && late.empty() && !(first.bound > -kInf)) return;
+  if (mr->status == Status::Optimal || mr->status == Status::Infeasible || mr->status == Status::Unbounded ||
+      mr->status == Status::InfeasibleOrUnbounded) {
+    return;
+  }
+  if (!mr->has_solution && !first.resolve_start.empty()) {
+    mr->has_solution = true;
+    mr->x = first.resolve_start;
+    mr->objective = q.objective(mr->x);
+  }
+  if (!late.empty() && (mr->status == Status::TimeLimit || mr->status == Status::Interrupted)) {
+    std::vector<double> x(late.begin(), late.end());
+    if (const double value = q.objective(x); !mr->has_solution || value < mr->objective) {
+      mr->has_solution = true;
+      mr->x = std::move(x);
+      mr->objective = value;
+    }
+  }
+  raise_bound(*mr, first.bound);
+  if (mr->has_solution) mr->bound = std::min(mr->bound, mr->objective);
 }
 
 // MILP_HOLDS_EXACT=2 (T-0673; off by default). `first` is a presolved solve whose answer, postsolved, only the rows'
@@ -879,7 +910,7 @@ std::optional<IntFold> fold_integers(const MipProblem& q, const Logger& log, con
 }
 
 bool solve_int_folded(const MipProblem& q, const SolverParams& params, const Logger& log, const Timer& timer,
-                      const SearchOptions& o, MipResult* out);
+                      const SearchOptions& o, MipResult* out, heap::scratch_vector<double>* late);
 
 // own_rows: p's rows and integer bounds are the user's model's, to the bit (rows_unchanged). MILP_PARITY_FIX needs them so;
 // the calls for a restart, for the symmetry-breaking rows and for the integer fold leave it false.
@@ -1075,13 +1106,15 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
       }
     }
     MipProblem qs;
-    if (solve_int_folded(q, params, log, timer, o, &mr)) {
+    heap::scratch_vector<double> late;  // keep_fold_answer; in the counted heap it would move deterministic mode's memory limit
+    if (solve_int_folded(q, params, log, timer, o, &mr, &late)) {
       // Solved as a presolved problem of its own, symmetry-breaking rows and restarts included; mr is q's.
     } else if (mr.discarded) {
       // The fold's answer could not be split: q is searched with what is left of the limits.
       o.sst_done = o.int_fold_done = true;
       const MipResult first = std::move(mr);
       mr = solve_without_presolve(q, params, log, timer, o, first, true);
+      keep_fold_answer(q, first, late, &mr);
     } else if (symmetry_rows(q, params, timer, log, opts, &qs)) {
       // Solved as a presolved problem of its own (presolve uses the fixings and new rows); its
       // restarts happen inside, and its columns are q's.
@@ -1347,10 +1380,10 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
 
 // MILP_FOLD_INT: solves q, a presolved problem, through its integer fold (presolve/int_fold.hpp), with the options o of
 // q's search. True: *out is q's result. False: q is to be searched without the fold; if a search was made whose answer
-// could not be split or was not finished, out->discarded is set, with its nodes and LP iterations. Only before the first
-// search of a solve.
+// could not be split or was not finished, out->discarded is set, with its nodes and LP iterations; *late: see
+// keep_fold_answer. Only before the first search of a solve.
 bool solve_int_folded(const MipProblem& q, const SolverParams& params, const Logger& log, const Timer& timer,
-                      const SearchOptions& o, MipResult* out) {
+                      const SearchOptions& o, MipResult* out, heap::scratch_vector<double>* late) {
   if (fold_int_mode() <= 0 || o.int_fold_done || o.sst_done || !o.sub_mip_heuristics || o.restarts_done > 0 ||
       o.tree_restarts_done > 0 || o.soft_grid) {
     return false;
@@ -1379,16 +1412,23 @@ bool solve_int_folded(const MipProblem& q, const SolverParams& params, const Log
     ++points, failures += !ok;
     return ok;
   };
-  if (o.on_incumbent) {
-    f.on_incumbent = [&split, left, outer = o.on_incumbent](const std::vector<double>& y, double bound) {
+  // What a split after the search gets at least: the time limit may be reached.
+  const double allowance = std::clamp(0.05 * params.time_limit, 2.0, 10.0);
+  std::optional<EarlySplit> early;  // MILP_FOLD_SPLIT_EARLY; without a time limit the split has all the time it needs
+  if (const int level = fold_split_early(); level > 0 && params.time_limit < 1e9) {
+    early.emplace(*fold, timer, level == 1 ? 0.5 * params.time_limit : 0.0, params.time_limit + allowance);
+  }
+  if (o.on_incumbent || early) {
+    f.on_incumbent = [&split, &early, left, outer = o.on_incumbent](const std::vector<double>& y, double bound) {
       std::vector<double> x;
-      bool ok;
-      {
+      bool ok = false;
+      if (outer) {
         // Not counted: the work count does not depend on whether somebody listens.
         long long uncounted = 0;
         work::Collect collect(&uncounted);
         ok = split(y, left(), x);
       }
+      if (early) early->offer(y, ok ? &x : nullptr);
       if (ok) outer(x, bound);
     };
   }
@@ -1447,12 +1487,34 @@ bool solve_int_folded(const MipProblem& q, const SolverParams& params, const Log
   // The points back in q's columns; also after an interrupt or at the time limit (the answer is there, a network LP away).
   const InterruptScope none(nullptr);
   const double t0 = timer.elapsed();
-  const double limit = std::max(params.time_limit - t0, std::clamp(0.05 * params.time_limit, 2.0, 10.0));
+  const double limit = std::max(params.time_limit - t0, allowance);
   const auto replace = [&](std::vector<double>& y) {
     std::vector<double> x;
     const bool ok = split(y, limit, x);
     y = ok ? std::move(x) : std::vector<double>();
     return ok;
+  };
+  // MILP_FOLD_SPLIT_EARLY: the answer y, from the split made beside the search or by one now, in `limit` seconds together.
+  // In deterministic mode by one now; `clock_free` is set if that failed with time left, so that the thread's point, which
+  // depends on the clock, may not decide what follows.
+  bool clock_free = false;
+  const auto split_answer = [&](std::vector<double>& y) {
+    const std::vector<double> answer = std::move(y);
+    y.clear();
+    const auto time_left = [&] { return params.deterministic && timer.elapsed() < params.time_limit; };
+    const EarlySplit::Held& held = early->finish(
+        answer, limit, time_left() ? 0.0 : allowance, params.deterministic,
+        [&split](const std::vector<double>& z, double seconds, std::vector<double>& x) {
+          return !fold_split_fails() && split(z, seconds, x);
+        });
+    clock_free = !held.own && time_left();
+    if (clock_free || !early->answers(answer)) return false;
+    if (!held.own) {
+      log.log(1, "Integer fold: the answer was split during the search (at %.1fs, in %.2fs; MILP_FOLD_SPLIT_EARLY)\n",
+              held.at, held.seconds);
+    }
+    y = held.point();
+    return true;
   };
   if (!mr.refused_x.empty() && !replace(mr.refused_x)) mr.refused_objective = kInf;
   if (!mr.polish_x.empty()) replace(mr.polish_x);
@@ -1461,13 +1523,31 @@ bool solve_int_folded(const MipProblem& q, const SolverParams& params, const Log
   mr.pc = PseudocostSnapshot{};
   if (mr.has_solution) {
     const double value = mr.objective;
-    if (!replace(mr.x)) {
+    if (!(early ? split_answer(mr.x) : !fold_split_fails() && replace(mr.x))) {
       log.log(1, "WARNING: the integer fold's answer %.10g could not be split (%.2fs; %lld of %lld points failed); solving "
               "without the fold (MILP_FOLD_INT)\n", q.display_sense * value, timer.elapsed() - t0, failures.load(),
               points.load());
       out->discarded = true;
       out->nodes = mr.nodes;
       out->lp_iterations = mr.lp_iterations;
+      if (early) {
+        // What the search has shown for q all the same: the best point split beside it, and its bound (a relaxation's).
+        // In deterministic mode with time left the search that follows is not told of the point (*late).
+        const EarlySplit::Held& held = early->held();
+        char point[64] = "no point was";
+        if (!held.x.empty()) {
+          std::snprintf(point, sizeof point, "the point %.10g was", q.display_sense * q.objective(held.point()));
+        }
+        if (clock_free) {
+          *late = held.x;
+        } else {
+          out->resolve_start = held.point();
+        }
+        if (mr.status != Status::Unbounded && mr.status != Status::InfeasibleOrUnbounded) out->bound = proven_bound(mr);
+        log.log(1, "Integer fold: its bound %.10g is kept; %s split during the search%s (MILP_FOLD_SPLIT_EARLY)\n",
+                q.display_sense * out->bound, point,
+                clock_free && !held.x.empty() ? ", kept for the time limit (deterministic mode)" : "");
+      }
       return false;
     }
     mr.objective = q.objective(mr.x);
@@ -1547,6 +1627,8 @@ bool presolve_tool(const Model& model, const MipProblem& p, const ObjectiveShift
   if (lattice_pair_mode() > 0) log_lattice_pairs(log, find_lattice_pairs(pre.reduced()));
   // MILP_LATTICE_EQ (T-1054): whether the search would take the reduced problem for a system of equality knapsacks.
   if (lattice_eq_mode() > 0) log_lattice_eq(log, scan_lattice_eq(pre.reduced()));
+  // MILP_OBJ_STEP (T-0510): the step the search would find in the reduced problem.
+  if (obj_step_mode() > 0) log_obj_step(log, find_obj_step(pre.reduced()));
   if (only && std::string(only) == "symmetry") {
     const Symmetry sym = detect_symmetry(pre.reduced());
     long long support = 0;
@@ -2151,6 +2233,7 @@ std::vector<double> fixed_integers_point(MipProblem p, const std::vector<double>
   }
   SolverParams one = params;
   one.time_limit = std::max(params.time_limit, timer.elapsed() + 1.0);  // the limit may be what ended the search
+  const QpRepairGrace grace;
   one.node_limit = -1;
   SearchOptions opts;
   opts.heap_base = heap_base;
@@ -2318,6 +2401,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
   if (params.deterministic && params.work_limit >= 0.0) {
     opts.work_stop = work_start + static_cast<long long>(std::min(params.work_limit, 4e18));
   }
+  opts.work_stop = qp_search_stop(opts.work_stop);  // MILP_QP_WORK: a quadratic model solved as a MILP
   // MILP_PACK_REPAIR: once per solve, without a user start. Before the presolve tool, so that MILP_PRESOLVE_ONLY
   // counts the models it knows. Shifted, folded or scaled, p is not the model; a packing model has nothing to shift or
   // to scale.
@@ -3879,6 +3963,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     if (params.deterministic) opts.work_stop = work::now() + static_cast<long long>(allowance);
     else params.time_limit = std::min(params.time_limit, timer.elapsed() + 1e-9 * allowance);
   }
+  opts.work_stop = qp_search_stop(opts.work_stop);  // MILP_QP_WORK: the caller's work limit, where it comes earlier
   // (Held over the whole call: the final polish of the start is one more LP, which ran on QPLIB_2862 to the time limit.)
   MipResult mr = [&] {
     const work::StopScope scope(opts.work_stop);
@@ -3917,7 +4002,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
       mr.has_solution = true;
       return true;
     }
-    if (limited) opts.work_stop = -1, params.time_limit = params_in.time_limit;
+    if (limited) opts.work_stop = qp_search_stop(-1), params.time_limit = params_in.time_limit;
     std::fill(p.cost.begin(), p.cost.end(), 0.0);
     opts.start.clear();
     opts.on_trace = nullptr;  // its objective, 0, is not the model's
@@ -4077,8 +4162,9 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
       if (gap < 0.0) r.bound = f;
     }
   }
-  // MILP_QP_BOUND=3: the allowance above is used up (IterationLimit is opts.work_stop, set there only; TimeLimit may be the
-  // caller's), or the search has no point where the conic method's holds.
+  // MILP_QP_BOUND=3: the allowance above is used up (IterationLimit is opts.work_stop, set there, or the caller's work limit
+  // under MILP_QP_WORK, which stays the status; TimeLimit may be the caller's), or the search has no point where the conic
+  // method's holds.
   const bool used_up = r.status == Status::IterationLimit ||
                        (r.status == Status::TimeLimit && timer.elapsed() < params_in.time_limit);
   const bool no_point = !r.has_solution && (r.status == Status::NumericalError || r.status == Status::Infeasible);
@@ -4089,10 +4175,14 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
       r.x = held;
       r.objective = model.objective_value(held);
     }
-    r.status = Status::NumericalError;
-    log.log(1, "WARNING: neither the duals nor the outer approximation prove the conic method's point (MILP_QP_BOUND): the "
-               "status is numerical trouble, objective %.10g, bound %.10g\n",
-            r.objective, r.bound);
+    if (qp_work_stopped()) {
+      r.status = Status::IterationLimit;
+    } else {
+      r.status = Status::NumericalError;
+      log.log(1, "WARNING: neither the duals nor the outer approximation prove the conic method's point (MILP_QP_BOUND): the "
+                 "status is numerical trouble, objective %.10g, bound %.10g\n",
+              r.objective, r.bound);
+    }
   }
   if (p.exact_epigraph()) {
     r.oa_exact = true;
@@ -4963,6 +5053,7 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
       }
       if (!within()) {
         r.status = timer.elapsed() >= params.time_limit                   ? Status::TimeLimit
+                   : qp_work_stopped()                                  ? Status::IterationLimit
                    : user >= 0 && user <= cap && r2.stats.nodes >= user ? Status::NodeLimit
                                                                         : Status::NumericalError;
       }
@@ -5222,7 +5313,7 @@ DefectAnswer qp_defect_branch(const Model& model, const MipProblem& p, const Sol
   };
   std::optional<Inside> inside;
   inside.emplace();
-  enum class End { Closed, Limit, Time, Stuck } end = End::Stuck;
+  enum class End { Closed, Limit, Time, Work, Stuck } end = End::Stuck;
   while (!open.empty()) {
     std::pop_heap(open.begin(), open.end(), later);
     Part at = std::move(open.back());
@@ -5233,11 +5324,11 @@ DefectAnswer qp_defect_branch(const Model& model, const MipProblem& p, const Sol
       end = End::Closed;
       break;
     }
-    const bool full = out.nodes + 2 > limit, late = !(timer.elapsed() < params.time_limit);
-    if (full || late) {
+    const bool full = out.nodes + 2 > limit, late = !(timer.elapsed() < params.time_limit), stopped = qp_work_stopped();
+    if (full || late || stopped) {
       open.push_back(std::move(at));
       std::push_heap(open.begin(), open.end(), later);
-      end = late ? End::Time : End::Limit;
+      end = stopped ? End::Work : late ? End::Time : End::Limit;
       break;
     }
     size_t k = cols.size();
@@ -5294,12 +5385,16 @@ DefectAnswer qp_defect_branch(const Model& model, const MipProblem& p, const Sol
   if (proven <= slack()) {
     out.status = Status::Optimal;
   } else {
-    out.status = end == End::Time ? Status::TimeLimit : end == End::Limit ? Status::NodeLimit : Status::NumericalError;
+    out.status = end == End::Time    ? Status::TimeLimit
+                 : end == End::Work  ? Status::IterationLimit
+                 : end == End::Limit ? Status::NodeLimit
+                                     : Status::NumericalError;
   }
   log.log(1, "QP: %lld parts: the bound %.10g proves the point %.10g to a gap of %.3g (relative %.3g), %s\n", out.nodes,
           sense * low, sense * best, proven, proven / std::max(1.0, std::abs(best)),
           out.status == Status::Optimal     ? "within the requested one"
           : out.status == Status::TimeLimit ? "more than requested at the time limit"
+          : out.status == Status::IterationLimit ? "more than requested at the work limit"
           : out.status == Status::NodeLimit ? (user ? "more than requested at the node limit"
                                                     : "more than requested after the parts allowed")
                                             : "more than requested: no part left to split, the status is numerical trouble");
@@ -5339,7 +5434,7 @@ SolveResult solve_quadratic(const Model& model, const SolverParams& params, cons
     if (verdict == QuadRay::None) return r;
     if (verdict == QuadRay::Unknown) {
       log.log(1, "The point %.10g is optimal only without such a direction: not proven\n", r.objective);
-      r.status = Status::NumericalError;
+      r.status = qp_work_stopped() ? Status::IterationLimit : Status::NumericalError;
       return r;
     }
     r.row_dual.clear(), r.reduced_cost.clear();
@@ -5502,7 +5597,7 @@ SolveResult quadratic_route(const Model& model, const SolverParams& params, cons
     // model that converges in 24 iterations after 17, in ordinary units too, where the barrier then solves it); a guard
     // against the cycles of its second-order correction. False (and qs as it was, but for the iterations) without a point.
     auto careful_conic = [&] {
-      if (!conic_ran || co.careful || !(params.time_limit - timer.elapsed() > 0.0)) return false;
+      if (!conic_ran || co.careful || !(params.time_limit - timer.elapsed() > 0.0) || qp_work_stopped()) return false;
       co.careful = true;
       co.time_limit = params.time_limit - timer.elapsed();
       const ConicResult again = solve_conic(cp, co);
@@ -5571,7 +5666,7 @@ SolveResult quadratic_route(const Model& model, const SolverParams& params, cons
       case QpStatus::Infeasible: r.status = Status::Infeasible; break;
       case QpStatus::Unbounded: r.status = Status::Unbounded; break;
       case QpStatus::InfeasibleOrUnbounded: r.status = Status::InfeasibleOrUnbounded; break;
-      case QpStatus::TimeLimit: r.status = Status::TimeLimit; break;
+      case QpStatus::TimeLimit: r.status = qp_work_stopped() ? Status::IterationLimit : Status::TimeLimit; break;
       case QpStatus::NumericalError: r.status = Status::NumericalError; break;
     }
     if (qs.status == QpStatus::Optimal) {
@@ -5638,7 +5733,7 @@ SolveResult quadratic_route(const Model& model, const SolverParams& params, cons
             return sense * a.objective - bound > std::max({params.mip_abs_gap, params.mip_rel_gap * f, 1e-9 * std::max(1.0, f)});
           };
           auto polish = [&](const Answer& b) {
-            if (!(open() || warned()) || !(params.time_limit - timer.elapsed() > 0.0)) return;
+            if (!(open() || warned()) || !(params.time_limit - timer.elapsed() > 0.0) || qp_work_stopped()) return;
             missing("the active set's equations");
             Answer c;
             c.x = b.x, c.y = b.y;
@@ -5661,6 +5756,7 @@ SolveResult quadratic_route(const Model& model, const SolverParams& params, cons
           second("the conic method again", careful_conic);
           second("the barrier as well", [&] {
             if (barrier_ran || sp->num_cols() == 0 || !(params.time_limit - timer.elapsed() > 0.0)) return false;
+            if (qp_work_stopped()) return false;
             const int iterations = qs.iterations;
             run_barrier();
             qs.iterations += iterations;
@@ -5673,7 +5769,7 @@ SolveResult quadratic_route(const Model& model, const SolverParams& params, cons
             log.log(1, "QP: the bound %.10g proves the point %.10g to a gap of %.3g (relative %.3g), %s\n", sense * bound,
                     a.objective, proven, proven / std::max(1.0, std::abs(a.objective)),
                     enough ? "within the requested one" : "more than requested: the status is numerical trouble");
-            if (!enough) r.status = Status::NumericalError;
+            if (!enough) r.status = qp_work_stopped() ? Status::IterationLimit : Status::NumericalError;
             // MILP_QP_DEFECT (see qp_defect_enabled): the gap of the increased diagonal closed by splitting its box.
             if (!enough && qp_defect_enabled() && t_qp_defect_depth == 0 && !shift.empty() && unlimited == 0 &&
                 model.objectives.empty()) {
@@ -5709,8 +5805,9 @@ SolveResult quadratic_route(const Model& model, const SolverParams& params, cons
             bound = -kInf;
             no_duals = true;
           } else if (ray.verdict == QuadRay::Unknown && r.status == Status::Optimal) {
-            log.log(1, "QP: not known whether the objective falls without end: the status is numerical trouble\n");
-            r.status = Status::NumericalError;
+            log.log(1, "QP: not known whether the objective falls without end: the status is %s\n",
+                    qp_work_stopped() ? "the work limit" : "numerical trouble");
+            r.status = qp_work_stopped() ? Status::IterationLimit : Status::NumericalError;
           }
         }
         // (One method's bound can be a rounding or a tolerance above the other's point.)
@@ -5810,6 +5907,7 @@ std::vector<double> exact_zeros_point(const Model& user, const Model& scaled, co
   }
   SolverParams one = params;
   one.time_limit = std::max(params.time_limit, timer.elapsed() + 1.0);  // the limit may be what ended the search
+  const QpRepairGrace grace;
   one.node_limit = -1;
   const SolveResult r = solve_plain(lp, {}, one, {}, timer, Logger(0), nullptr, nullptr, false, &scaled, true, false);
   if (!r.has_solution) return {};
@@ -6009,6 +6107,7 @@ SolveResult keep_scaled_answer(const Model& user, const Model& scaled, const Col
   if (!interrupted() && (user.has_logical() || user.num_integers() > 0)) {
     SolverParams one = params;
     one.time_limit = std::max(params.time_limit, timer.elapsed() + 1.0);  // the limit may be what ended the search
+    const QpRepairGrace grace;
     one.work_limit = -1.0;
     one.node_limit = -1;
     SolveResult f = solve_quadratic_model(with_choices_of(scaled, searched), one, {}, timer, Logger(0), nullptr);
@@ -6452,6 +6551,10 @@ SolveResult solve_ordinary(const Model& model, const SolverParams& params, const
             dicut_mode());
   }
   if (model.has_quadratic_rows() || model.has_quadratic()) {
+    // MILP_QP_WORK: SolverParams::work_limit for all of the quadratic routes' code on this thread. Their searches take it
+    // from here (qp_search_stop), as do the solves that a route makes again.
+    const bool limited = qp_work_on() && params.deterministic && params.work_limit >= 0.0;
+    const work::StopScope scope(limited ? work::now() + static_cast<long long>(std::min(params.work_limit, 4e18)) : -1);
     return top ? solve_quadratic_checked(model, params, start, timer, log, tracer)
                : solve_quadratic_substituted(model, params, start, timer, log, tracer);
   }
@@ -6994,6 +7097,10 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const SbAbsCounts sb_abs0 = sb_abs_counts();
   const SbProofCounts sb_proof0 = sb_proof_counts();
   const RootLnsCounts root_lns0 = root_lns_counts();
+  const RinsFixsetCounts rins_fixset0 = rins_fixset_counts();
+  const IncDivePaceCounts dive_pace0 = inc_dive_pace_counts();
+  const LpBackupCounts lp_backup0 = lp_backup_counts();
+  const OaStallCounts oa_stall0 = oa_stall_counts();
   const AnswerRetryCounts retry0 = answer_retry_counts();
   const PolishPoolCounts polish_pool0 = polish_pool_counts();
   const PackRepairCounts pack0 = pack_repair_counts();
@@ -8019,6 +8126,46 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  c.rens_inside_found - o.rens_inside_found, c.rens_outside - o.rens_outside,
                                  c.first_rounds - o.first_rounds, c.first_won - o.first_won,
                                  c.first_closed - o.first_closed);
+  }
+  // MILP_RINS_FIXSET (T-1109): the first RINS calls skipped in this solve, a restart's included (process-wide:
+  // concurrent solves too). Printed whenever the switch is on, zeros included (0 skipped: the solve took the path it
+  // takes without it); in the caller's solve only.
+  if (rins_fixset_enabled() && depth.top()) {
+    const RinsFixsetCounts c = rins_fixset_counts(), &o = rins_fixset0;
+    Logger(params.verbosity).log(1, "First root RINS against a finished RENS (MILP_RINS_FIXSET; every search of the "
+                                    "solve): %lld candidates, %lld compared, %lld skipped\n",
+                                 c.candidates - o.candidates, c.compared - o.compared, c.skipped - o.skipped);
+  }
+  // MILP_INC_DIVE_PACE (T-1121): the roots of this solve with one dive, a restart's included, and the credit's use
+  // (process-wide: concurrent solves too). Printed whenever the switch is on, zeros included (0 roots: the solve took
+  // the path it takes without it); in the caller's solve only.
+  if (inc_dive_pace() > 0 && depth.top()) {
+    const IncDivePaceCounts c = inc_dive_pace_counts(), &o = dive_pace0;
+    Logger(params.verbosity).log(1, "One root dive where the root has a point (MILP_INC_DIVE_PACE=%d; every search of "
+                                    "the solve): %lld roots, %lld credits, %lld first tree sub-MIPs brought forward\n",
+                                 inc_dive_pace(), c.roots - o.roots, c.credits - o.credits, c.early - o.early);
+  }
+  // MILP_OA_LP_BACKUP (T-1128): the LP-guided sub-MIPs of this solve that waited for the other root heuristics, and what
+  // became of them (process-wide: concurrent solves too). Printed whenever the switch is on, zeros included (0 held
+  // back: the solve took the path it takes without it); in the caller's solve only.
+  if (lp_backup_enabled() && depth.top()) {
+    const LpBackupCounts c = lp_backup_counts(), &o = lp_backup0;
+    Logger(params.verbosity).log(1, "LP sub-MIP held back at a cone root (MILP_OA_LP_BACKUP; every search of the solve): "
+                                    "%lld held back, %lld run after the others, %lld of them accepted, %lld without budget\n",
+                                 c.deferred - o.deferred, c.rescues - o.rescues, c.accepted - o.accepted,
+                                 c.no_budget - o.no_budget);
+  }
+  // MILP_OA_STALL (T-1124): the nodes of this solve whose tangent rounds ended at an integral point that stayed, a
+  // restart's and the sub-MIPs' included (process-wide: concurrent solves too). Printed only when there was one (T-1143;
+  // no line: the solve took the path it takes without the switch); in the caller's solve only.
+  if (const OaStallCounts c = oa_stall_counts(), &o = oa_stall0;
+      depth.top() && (c.exits > o.exits || c.exits_sub > o.exits_sub)) {
+    Logger(params.verbosity).log(1, "Tangent rounds ended at an integral point that stays (MILP_OA_STALL; every search of "
+                                    "the solve): main search %lld nodes, at most %lld rounds avoided, %lld re-solves in "
+                                    "place; sub-MIPs %lld nodes, at most %lld rounds avoided, %lld re-solves in place\n",
+                                 c.exits - o.exits, c.avoided - o.avoided, c.repeats - o.repeats,
+                                 c.exits_sub - o.exits_sub, c.avoided_sub - o.avoided_sub,
+                                 c.repeats_sub - o.repeats_sub);
   }
   // The final polishes of this solve that gave an earlier incumbent instead of the polished point (process-wide:
   // concurrent solves too; T-0804). Printed whenever the switch is on, at verbosity 2 when there was none (the solve then

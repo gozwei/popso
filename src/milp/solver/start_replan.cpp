@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <memory>
 
+#include "milp/core/once_switch.hpp"
 #include "milp/core/sparse.hpp"
 #include "milp/core/work.hpp"
 #include "milp/search/propagation.hpp"
@@ -58,7 +59,7 @@ class MoveSet {
 
 bool start_replan_enabled() {
   const char* v = std::getenv("MILP_START_REPLAN");
-  return v && std::atoi(v) != 0 && !std::getenv("MILP_NO_SUBMIP");  // off by default
+  return v && std::atoi(v) != 0 && !once_switch_on(OnceSwitch::NoSubMip);  // off by default
 }
 
 ReplanHood replan_hood(const MipProblem& p, const std::vector<double>& start, const ReplanCaps& caps) {

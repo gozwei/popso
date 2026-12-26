@@ -6,8 +6,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <vector>
 
+#include "milp/core/log.hpp"
+#include "milp/core/timer.hpp"
+#include "milp/cuts/cut_loop.hpp"
 #include "milp/lp/simplex.hpp"
+#include "milp/search/mip_problem.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -131,4 +136,103 @@ TEST(lp_cleanup_pivot_floor_and_ratio_keep_the_optimum) {
       }
     }
   }
+}
+
+namespace {
+
+struct Primal2RootGuard {
+  explicit Primal2RootGuard(int mode) { DualSimplex::set_primal2_root(mode); }
+  ~Primal2RootGuard() { DualSimplex::set_primal2_root(-1); }
+};
+
+struct RootTally {
+  int solved = 0;
+  long long all = 0, first_loop = 0, root = 0;  // clean-ups: all, primal_loop's, those counted as the first root LP's
+  std::vector<double> obj;
+};
+
+RootTally run_marked(int mode, bool marked) {
+  const Primal2RootGuard guard(mode);
+  const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+  RootTally t;
+  std::mt19937 rng(1133);
+  for (int k = 0; k < 120; ++k) {
+    const Lp lp = degenerate_lp(rng, 8 + rng() % 20, 30 + rng() % 120, k % 2 == 1);
+    DualSimplex s;
+    s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
+    LpOptions o;
+    o.first_root = marked;
+    const bool ok = s.solve(o) == LpStatus::Optimal;
+    t.solved += ok;
+    t.obj.push_back(ok ? s.objective() : kInf);
+  }
+  const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+  t.all = c1.cleanup_all - c0.cleanup_all;
+  t.first_loop = c1.cleanups - c0.cleanups;
+  t.root = c1.cleanup_root - c0.cleanup_root;
+  return t;
+}
+
+}  // namespace
+
+// MILP_LP_PRIMAL2_ROOT (T-1133): the clean-ups of a marked solve are primal2_loop's, with the switch only; those of an
+// unmarked one never. The optimum is the same.
+TEST(lp_primal2_root_takes_the_marked_solve_only) {
+  const RootTally off = run_marked(0, true), unmarked = run_marked(1, false), on = run_marked(1, true);
+  std::printf("  clean-ups (all / primal_loop / first root LP): off %lld / %lld / %lld, unmarked %lld / %lld / %lld, on %lld / %lld /"
+              " %lld\n", off.all, off.first_loop, off.root, unmarked.all, unmarked.first_loop, unmarked.root, on.all, on.first_loop,
+              on.root);
+  CHECK(off.root == 0);
+  CHECK(unmarked.root == 0);
+  CHECK(unmarked.all == off.all);
+  CHECK(unmarked.first_loop == off.first_loop);
+  CHECK(unmarked.obj == off.obj);
+  CHECK(on.first_loop == 0);
+  CHECK(on.root == on.all);
+  if (!other_cleanup()) {
+    CHECK(off.first_loop >= 10);
+    CHECK(on.root >= 10);
+  }
+  CHECK(off.solved == 120);
+  CHECK(on.solved == 120);
+  for (size_t k = 0; k < off.obj.size(); ++k) CHECK_NEAR(on.obj[k], off.obj[k], 1e-6 * (1.0 + std::abs(off.obj[k])));
+}
+
+// The root cut loop marks its initial solve when it is the main search's first (CutLoopOptions::first_root), and none
+// of its re-solves: with cut rounds the count is the one without.
+TEST(lp_primal2_root_marks_the_cut_loops_initial_solve_only) {
+  const Primal2RootGuard guard(1);
+  long long root[2][2] = {}, all[2][2] = {};
+  int cut_rounds = 0;
+  for (const bool first : {false, true}) {
+    for (const bool rounds : {false, true}) {
+      std::mt19937 rng(1133);
+      const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+      for (int k = 0; k < 120; ++k) {
+        const Lp lp = degenerate_lp(rng, 8 + rng() % 20, 30 + rng() % 120, k % 2 == 1);
+        MipProblem p;
+        p.A = lp.A, p.cost = lp.c, p.col_lb = lp.cl, p.col_ub = lp.cu, p.row_lb = lp.rl, p.row_ub = lp.ru;
+        p.is_int.assign(static_cast<size_t>(lp.n), 1);
+        DualSimplex s;
+        s.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+        CutLoopOptions o;
+        o.first_root = first;
+        o.max_rounds = rounds ? 5 : 0;
+        if (!rounds) o.max_rounds_cheap = 0;
+        const CutLoopStats st = cut_loop(p, s, o, Logger(0), Timer(), kInf);
+        if (first) cut_rounds += st.rounds;
+      }
+      const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+      root[first][rounds] = c1.cleanup_root - c0.cleanup_root;
+      all[first][rounds] = c1.cleanup_all - c0.cleanup_all;
+    }
+  }
+  std::printf("  first root: %lld of %lld clean-ups without cut rounds, %lld of %lld with %d; another loop: %lld and %lld\n",
+              root[1][0], all[1][0], root[1][1], all[1][1], cut_rounds, root[0][0], root[0][1]);
+  CHECK(root[0][0] == 0);
+  CHECK(root[0][1] == 0);
+  CHECK(root[1][0] == all[1][0]);
+  CHECK(root[1][1] == root[1][0]);
+  CHECK(cut_rounds > 0);
+  if (!other_cleanup()) CHECK(root[1][0] >= 5);
 }

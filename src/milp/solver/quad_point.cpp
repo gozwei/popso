@@ -12,6 +12,7 @@
 #include "milp/core/timer.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/qp/qp.hpp"
+#include "milp/qp/qp_work.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/gap_check.hpp"
 #include "milp/solver/solver.hpp"
@@ -235,6 +236,7 @@ QuadPointMiss quad_point_miss(const Model& model, const std::vector<double>& x) 
 
 bool bring_back_quad_point(const Model& model, std::vector<double>& x, double time_limit, QuadPointFix* fix) {
   const Timer timer;
+  const QpRepairGrace grace;
   const Index n = model.num_cols();
   QuadPointFix local;
   QuadPointFix& f = fix ? *fix : local;

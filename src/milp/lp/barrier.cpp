@@ -7,6 +7,7 @@
 
 #include "milp/core/interrupt.hpp"
 #include "milp/core/timer.hpp"
+#include "milp/core/work.hpp"
 #include "milp/lp/cholesky.hpp"
 
 namespace milp {
@@ -46,6 +47,7 @@ class NormalEquations {
  public:
   // The Woodbury work (sparse triangular solves, memory bound) counted against dense-kernel flops.
   static constexpr double kWoodburyWeight = 8.0;
+  bool count_work = false;  // IpmOptions::count_work, set before analyze()
   // nnz_limit: give up (return false) if the factor would be larger (<= 0: no limit).
   bool analyze(const SparseMatrix& A, const SparseMatrix& At, int threads, long long nnz_limit,
                const std::atomic<bool>* stop, const Logger* log) {
@@ -55,6 +57,7 @@ class NormalEquations {
     chol_.nnz_limit = nnz_limit;
     chol_.stop = stop;
     chol_.interruptible = true;
+    chol_.count_work = count_work;
     m_ = A.num_minor;
     n_ = A.num_major;
     dense_.assign(static_cast<size_t>(n_), 0);
@@ -90,6 +93,7 @@ class NormalEquations {
         if (!build_pattern()) return false;
         SparseCholesky full;
         full.stop = stop;
+        full.count_work = count_work;
         full.nnz_limit = nnz_limit > 0 ? std::min(nnz_limit, 4 * chol_.factor_nnz() + 1000000) : 4 * chol_.factor_nnz() + 1000000;
         const bool full_ok = full.analyze(m_, start_, index_);
         if (!full_ok && !full.too_large()) return false;
@@ -141,6 +145,12 @@ class NormalEquations {
   bool build_pattern() {
     const SparseMatrix& A = *A_;
     const SparseMatrix& At = *At_;
+    product_work_ = 0;
+    for (Index j = 0; j < n_; ++j) {
+      const long long len = dense_[j] ? 0 : A.end(j) - A.begin(j);
+      product_work_ += len * (len + 17) / 2;  // per entry of A its column's entries from its row on, and 8 for the row
+    }
+    if (count_work) work::add(product_work_);
     start_.assign(1, 0);
     index_.clear();
     std::vector<Index> mark(static_cast<size_t>(m_), -1);
@@ -172,6 +182,7 @@ class NormalEquations {
     rdelta_ = refine_delta;
     const SparseMatrix& A = *A_;
     const SparseMatrix& At = *At_;
+    if (count_work) work::add(product_work_ + static_cast<long long>(index_.size()));
     // Rows covered (almost) only by dense columns make M_s nearly singular and the Woodbury
     // update unstable; a tiny multiple of the dense part's diagonal is added to M_s (the
     // conjugate gradients on the true matrix remove the difference).
@@ -220,6 +231,11 @@ class NormalEquations {
     const SparseMatrix& A = *A_;
     const std::vector<double>& theta = *theta_;
     const size_t m = static_cast<size_t>(m_);
+    if (count_work) {  // the products of the dense columns with W and the LU; the solves count themselves
+      long long entries = 0;
+      for (Index j : dense_cols_) entries += A.end(j) - A.begin(j);
+      work::add(static_cast<long long>(k) * entries + static_cast<long long>(k * k * k / 3 + m * k));
+    }
     W_.assign(m * k, 0.0);
     for (size_t a = 0; a < k; ++a) {
       const Index j = dense_cols_[a];
@@ -265,6 +281,7 @@ class NormalEquations {
     if (!smw_ok_) return;
     const SparseMatrix& A = *A_;
     const size_t k = dense_cols_.size(), m = static_cast<size_t>(m_);
+    if (count_work) work::add(static_cast<long long>(k * m + k * k));
     std::vector<double> u(k);
     for (size_t a = 0; a < k; ++a) {
       const Index j = dense_cols_[a];
@@ -297,6 +314,7 @@ class NormalEquations {
   void multiply(const std::vector<double>& v, std::vector<double>& out) const {
     const SparseMatrix& A = *A_;
     const std::vector<double>& theta = *theta_;
+    if (count_work) work::add(2LL * A.nnz() + n_ + 10LL * m_);  // with the vectors of a conjugate gradient step
     out.assign(static_cast<size_t>(m_), 0.0);
     for (Index j = 0; j < n_; ++j) {
       double s = 0.0;
@@ -379,6 +397,7 @@ class NormalEquations {
   static constexpr double kDenseDiag = 1e-8;
   std::vector<size_t> piv_;
   bool smw_ok_ = false;
+  long long product_work_ = 0;  // the entries that A Theta A^T adds up
 };
 
 // The augmented (KKT) system K = [-(H + rho I)  A^T; A  delta I] factored directly as L S L^T
@@ -388,6 +407,7 @@ class NormalEquations {
 // the regularized matrix.
 class AugmentedSystem {
  public:
+  bool count_work = false;  // IpmOptions::count_work, set before analyze()
   // Q: the strictly lower part of the objective Hessian (CSC, n x n; null: none). Its diagonal
   // is part of the diagonal h given to factor().
   bool analyze(const SparseMatrix& A, const SparseMatrix* Q, int threads, const std::atomic<bool>* stop,
@@ -396,6 +416,7 @@ class AugmentedSystem {
     Q_ = Q && Q->nnz() > 0 ? Q : nullptr;
     chol_.stop = stop;
     chol_.interruptible = true;
+    chol_.count_work = count_work;
     n_ = A.num_major;
     m_ = A.num_minor;
     const Index N = n_ + m_;
@@ -471,6 +492,7 @@ class AugmentedSystem {
   void multiply(const std::vector<double>& x, std::vector<double>& out) const {
     const SparseMatrix& A = *A_;
     const std::vector<double>& h = *h_;
+    if (count_work) work::add(2LL * A.nnz() + (Q_ ? 2LL * Q_->nnz() : 0) + 4LL * (n_ + m_));  // with the residual's vectors
     out.assign(static_cast<size_t>(n_ + m_), 0.0);
     for (Index i = 0; i < m_; ++i) out[n_ + i] = rdelta_ * x[n_ + i];
     for (Index j = 0; j < n_; ++j) {
@@ -509,6 +531,7 @@ class AugmentedSystem {
 // is added to h, its off-diagonal part (if any) forces the augmented system.
 class KktSolver {
  public:
+  bool count_work = false;  // IpmOptions::count_work, set before analyze()
   // kkt: 0 choose, 1 normal equations, 2 augmented system. qdiag: the Hessian's diagonal (empty:
   // none); qoff: its strictly lower part (null or empty: diagonal Hessian).
   bool analyze(const SparseMatrix& A, const SparseMatrix& At, const std::vector<double>& qdiag, const SparseMatrix* qoff,
@@ -516,6 +539,7 @@ class KktSolver {
     A_ = &A;
     At_ = &At;
     qdiag_ = qdiag;
+    ne_.count_work = aug_.count_work = count_work;
     static const int env = [] {
       const char* v = std::getenv("MILP_BARRIER_KKT");  // testing: 1 normal equations, 2 augmented system
       return v ? std::atoi(v) : 0;
@@ -588,6 +612,7 @@ class KktSolver {
     if (augmented_) return aug_.solve(r1, r2, dx, dy);
     const SparseMatrix& A = *A_;
     const Index n = A.num_major;
+    if (count_work) work::add(2LL * A.nnz() + 2LL * n);
     rhs_ = r2;
     for (Index j = 0; j < n; ++j) {
       const double t = theta_[j] * r1[j];
@@ -994,6 +1019,12 @@ IpmResult Ipm::run() {
   }
   scale();
   At_ = A_.transpose();
+  // Units per entry of the matrices and per row and column (about 1 ns): the standard form with its scaling, and one
+  // iteration's vectors.
+  constexpr long long kSetupWork = 60, kVectorWork = 60;
+  const long long entries = static_cast<long long>(A_.nnz()) + (quadratic_ ? qoff_.nnz() : 0);
+  if (opt_.count_work) work::add(kSetupWork * (entries + n_ + m_));
+  kkt_.count_work = opt_.count_work;
   has_l_.assign(static_cast<size_t>(n_), 0);
   has_u_.assign(static_cast<size_t>(n_), 0);
   nbounds_ = 0;
@@ -1076,6 +1107,7 @@ IpmResult Ipm::run() {
   } best;
   for (;; ++iter) {
     residuals();
+    if (opt_.count_work) work::add(2 * entries + kVectorWork * (n_ + m_));
     const double xqx = quadratic_ ? dot(x_, qx_) : 0.0;
     double pobj = dot(c_, x_) + 0.5 * xqx, dobj = dot(b_, y_) - 0.5 * xqx;
     for (Index j = 0; j < n_; ++j) {
@@ -1098,7 +1130,8 @@ IpmResult Ipm::run() {
       status = IpmStatus::IterationLimit;
       break;
     }
-    if (timer_.elapsed() > opt_.time_limit || (opt_.stop && opt_.stop->load(std::memory_order_relaxed)) || interrupted_or_expired()) {
+    if (timer_.elapsed() > opt_.time_limit || (opt_.stop && opt_.stop->load(std::memory_order_relaxed)) || interrupted_or_expired() ||
+        (opt_.count_work && work::stop_reached())) {
       status = IpmStatus::TimeLimit;
       break;
     }

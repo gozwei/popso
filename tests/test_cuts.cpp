@@ -20,6 +20,7 @@
 #include "milp/lp/exact_dot.hpp"
 #include "milp/presolve/implied_int.hpp"
 #include "milp/solver/solver.hpp"
+#include "scoped_switch.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -2814,9 +2815,8 @@ Model random_product_model(std::mt19937& rng) {
 // must hold for every feasible point; checked at the LP optimum and at random points of the box (the point only
 // selects the estimators).
 TEST(cuts_rlt_valid) {
-  // Both read once, at the separator's first build (later RLT runs in this process keep them on).
-  milp_test::ScopedEnv env("MILP_RLT_CLIQUES", "1");
-  env.set("MILP_RLT_IMPLIED", "1");
+  milp_test::ScopedSwitch relations(OnceSwitch::RltCliques, 1.0);
+  relations.set(OnceSwitch::RltImplied, 1.0);
   std::mt19937 rng(20261124);
   std::uniform_real_distribution<double> U(0.0, 1.0);
   int ncuts = 0, ninvalid = 0, models = 0;
@@ -2862,9 +2862,8 @@ TEST(cuts_rlt_valid) {
 // exactly at a planted point, so each cleaned cut must too: no tolerance, the activity summed with error-free
 // transformations.
 TEST(cuts_rlt_shifted_rows_exact) {
-  // As in cuts_rlt_valid; read once per process, so a run that starts with another RLT test may have them off.
-  milp_test::ScopedEnv env("MILP_RLT_CLIQUES", "1");
-  env.set("MILP_RLT_IMPLIED", "1");
+  milp_test::ScopedSwitch relations(OnceSwitch::RltCliques, 1.0);  // as in cuts_rlt_valid
+  relations.set(OnceSwitch::RltImplied, 1.0);
   // rhs - a x, right to about 1e-30 of the terms.
   auto slack = [](const std::vector<std::pair<Index, double>>& t, const std::vector<double>& x, double rhs) {
     double hi = 0.0, lo = 0.0, sum = 0.0, r_hi, r_lo;

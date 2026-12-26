@@ -6,6 +6,7 @@
 
 #include "milp/core/exact_sum.hpp"
 #include "milp/qp/dd.hpp"
+#include "milp/qp/qp_work.hpp"
 
 namespace milp {
 
@@ -497,6 +498,21 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
   std::vector<Index> keep;
   Index nf = 0, nn = 0, w = 0, len = 0;
   long long flops = 0;
+  // MILP_QP_WORK: `flops` as work, and with it the start and the steps' passes over the rows and columns, which it leaves
+  // out (flop_budget is in its units): what has come up so far, and the rest whichever way the method returns.
+  struct Charge {
+    const long long& flops;
+    const long long pass;
+    const bool on;
+    long long charged = 0;
+    void operator()(long long more = 0) {
+      if (!on) return;
+      const long long w = flops / kActiveSetFlopsPerWork;
+      work::add(w - charged + more), charged = w;
+    }
+    ~Charge() { (*this)(); }
+  } charge{flops, kActiveSetPassWork * (n + m), qp_work_on()};
+  charge(kActiveSetStartWork + charge.pass);
   // Borders.
   using Border = qp_active_detail::Border;
   std::vector<Border> borders;
@@ -976,7 +992,8 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
   // (a few as borders, else all at once with a new factorization) until there are none.
   auto repair_signs = [&]() {
     for (int guard = 0;; ++guard) {
-      if (guard > n + m || flops > flop_budget) {
+      charge();
+      if (guard > n + m || flops > flop_budget || qp_work_stopped()) {
         res.reason = "start repair";
         res.flops = flops;
         return false;
@@ -1044,6 +1061,7 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
       for (Index i = 0; i < m; ++i) yw[i].add(dy[i]);
       SafeBound sb = safe_bound_dd(p_, shift_, xw, yw, lb, ub);
       flops += 4LL * n * n;
+      charge(kDdWork * (2LL * A.nnz() + 4LL * p_.Q.nnz() + n + m));
       ++res.sharpened;
       if (!(sb.bound > res.safe.bound)) return;
       res.safe = std::move(sb);
@@ -1058,6 +1076,12 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
   std::vector<double> z, dcol, drow, dout, dv;
   int prox_rounds = 0;
   while (true) {
+    charge(charge.pass);
+    if (qp_work_stopped()) {
+      res.reason = "work stop";
+      res.flops = flops;
+      return res;
+    }
     if (proof_ && res.iterations > max_iter && res.restarted == 0 && flops <= flop_budget && restart()) {
       max_iter += res.iterations;  // two constraints taking turns on a solution that holds neither
       continue;

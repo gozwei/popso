@@ -564,6 +564,8 @@ TEST(fixed_value_err_models) {
         p.verbosity = 0;
         p.threads = s & 1 ? 4 : 1;
         p.deterministic = s & 2;
+        // The default gap of 15727 is 1.6: which point in it ends the search depends on the threads.
+        if (s == 1) p.mip_rel_gap = 0.0, p.mip_abs_gap = 0.0;
         p.time_limit = 30.0;
         p.mem_limit_mb = milp_test::kTestMemLimitMb;
         const long long n0 = Presolver::fixed_value_err_total();

@@ -20,6 +20,7 @@
 #include "milp/cuts/mcf.hpp"
 #include "milp/cuts/order_cycle.hpp"
 #include "milp/cuts/row_hull.hpp"
+#include "milp/search/obj_step.hpp"
 
 namespace milp {
 
@@ -301,7 +302,7 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            const std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)>&
                                fix_fn,
                            bool time_share, bool obj_integral, const std::vector<double>* debug_point,
-                           bool first_root) {
+                           bool first_root, double obj_step) {
   if (cuts_disabled_by_env()) return CutLoopStats{};
   CutLoopOptions opt;
   opt.debug_point = debug_point;
@@ -373,6 +374,7 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
     opt.cheap_gap = cheap_gap;
     opt.cheap_gap_cutoff_fn = cutoff_fn;
     opt.obj_integral = obj_integral;
+    opt.obj_step = obj_step;
     if (const char* v = std::getenv("MILP_CHEAP_GAP_ROUNDS")) opt.cheap_gap_rounds = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("MILP_CHEAP_GAP_STEP")) opt.cheap_gap_step = *v != '0';
   }
@@ -446,6 +448,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   const double t_lp0 = timer.elapsed();
   lpo.checkpoint = opt.initial_checkpoint;
   lpo.checkpoint_every = opt.checkpoint_every;
+  lpo.first_root = opt.first_root;  // the initial solve only
   if (opt.time_share > 0.0 && is_finite(opt.total_time_limit)) {
     // The initial solve gets the whole remaining time; the share counts from its end.
     lpo.time_limit = std::max(0.0, opt.total_time_limit - timer.elapsed());
@@ -459,6 +462,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     return stats;
   }
   lpo.checkpoint = nullptr;
+  lpo.first_root = false;
   const long long iters0 = lp.iterations();
   const long long lp_work_initial = lp.work() - lp_work_start;
   if (opt.on_lp) opt.on_lp(lp);
@@ -1082,7 +1086,9 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     if (!(gap > 0.0) || gain >= opt.cheap_gap * gap) return false;
     // Integral objective: a bound past the next integer is a whole step for the pruning tests (awhea: 451.8 -> 452.07
     // with the optimum 453). Go on while the last rounds' gain would carry it there.
-    if (opt.cheap_gap_step && opt.obj_integral && std::ceil(obj - 1e-6) + 1e-6 - obj <= gain) return false;
+    // MILP_OBJ_STEP: the next multiple of the step (1 without the switch).
+    const double step = opt.obj_step, m = obj_step_margin(step);
+    if (opt.cheap_gap_step && opt.obj_integral && std::ceil((obj - m) / step) * step + m - obj <= gain) return false;
     log.log(2, "  cheap rounds: the last %d rounds gained %.4g of the gap %.4g to the cutoff (share %.3g < %.3g), no further round\n",
             opt.cheap_gap_rounds, gain, gap, gain / gap, opt.cheap_gap);
     return true;

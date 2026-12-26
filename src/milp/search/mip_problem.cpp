@@ -6,6 +6,7 @@
 
 #include "milp/core/exact_sum.hpp"
 #include "milp/lp/exact_dot.hpp"
+#include "milp/qp/qp_work.hpp"
 
 namespace milp {
 
@@ -84,6 +85,21 @@ void grad_collect(std::vector<double>& grad, std::vector<std::pair<Index, double
 }
 
 }  // namespace
+
+// The terms a row's sums run over; per term and evaluation about 0.5 ns (ExactSum: 1.1), a tangent's 1 (ExactSum: 2).
+static long long row_terms(const QuadRow& q) {
+  if (!q.cone) return static_cast<long long>(q.idx.size() + 2 * q.qc.size());
+  long long w = static_cast<long long>(q.cone_a.size() + q.cone_h.size());
+  for (const auto& a : q.cone_a) w += static_cast<long long>(a.size());
+  return w;
+}
+
+long long QuadRow::violation_work() const { return 1 + (exact ? row_terms(*this) : row_terms(*this) / 2); }
+
+long long QuadRow::tangent_work() const {
+  constexpr long long kTangentStart = 40;  // the lists of the tangent's columns
+  return kTangentStart + (exact || (exact_side && !cone) ? 2 : 1) * row_terms(*this);
+}
 
 void QuadRow::gradient(const double* x, std::vector<double>& grad, std::vector<std::pair<Index, double>>& out) const {
   out.clear();
@@ -305,6 +321,7 @@ double MipProblem::max_violation(const std::vector<double>& x, double* int_viol,
   // (A violation that is not a number counts as infinite: std::max would drop it.)
   for (const QuadRow& q : quad_rows) {
     const double v = q.violation(x.data());
+    if (qp_work_on()) work::add(q.violation_work());
     viol = v <= viol ? viol : std::isnan(v) ? kInf : v;
   }
   for (const Bilinear& b : bilinear) viol = std::max(viol, b.violation(x.data()));
@@ -346,6 +363,7 @@ double MipProblem::max_violation_resolved(const std::vector<double>& x, double k
   }
   for (const QuadRow& q : quad_rows) {
     const double v = q.violation(x.data());
+    if (qp_work_on()) work::add(q.violation_work());
     viol = v <= viol ? viol : std::isnan(v) ? kInf : v;
   }
   for (const Bilinear& b : bilinear) viol = std::max(viol, b.violation(x.data()));
@@ -403,6 +421,7 @@ double MipProblem::max_violation_exact(const std::vector<double>& x, double ulps
   }
   for (const QuadRow& q : quad_rows) {
     const double v = q.violation(x.data());
+    if (qp_work_on()) work::add(q.violation_work());
     viol = v <= viol ? viol : std::isnan(v) ? kInf : v;
   }
   for (const Bilinear& b : bilinear) viol = std::max(viol, b.violation(x.data()));

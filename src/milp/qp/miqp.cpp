@@ -11,6 +11,7 @@
 #include "milp/heuristics/fj.hpp"
 #include "milp/qp/qp.hpp"
 #include "milp/qp/qp_active.hpp"
+#include "milp/qp/qp_work.hpp"
 #include "milp/search/propagation.hpp"
 
 namespace milp {
@@ -114,9 +115,14 @@ class Miqp {
   void qp_dive(std::vector<double> lb, std::vector<double> ub, std::vector<double> x, WarmPtr warm, int max_solves,
                const char* what);
   double dive_secs_ = kInf;
+  double dive_clock() const {
+    return dive_by_work_ ? 1e-9 * static_cast<double>(work::now() - work0_) : timer_.elapsed();
+  }
   void run_fj(const std::vector<double>& xroot);  // xroot empty: feasibility only
   void simple_rounding(const std::vector<double>& x);
   bool limits_hit();
+  // The status of a search that a relaxation cut short (QpStatus::TimeLimit) ends with: the work stop's or the clock's.
+  static Status cut_short() { return qp_work_stopped() ? Status::IterationLimit : Status::TimeLimit; }
   double global_bound(double current) const;
   void log_line(double current_bound, bool force);
   double display(double v) const { return p_.display_sense * v; }
@@ -146,6 +152,9 @@ class Miqp {
   double settled_bound_ = kInf;  // MILP_MIQP_CHECK: smallest bound of a node settled by its accepted point: in the
                                  // reported bound, not in the status
   Status limit_status_ = Status::Unknown;
+  // MILP_QP_WORK, deterministic mode: dive_secs_ counts work (a unit is about 1 ns), so that no clock ends a dive.
+  const bool dive_by_work_ = params_.deterministic && qp_work_on();
+  const long long work0_ = work::now();
   double last_log_ = -1.0;
   long long open_bytes_ = 0;
   // MILP_MIQP_CHECK (qp_active.hpp). completion_infeasible_: the last try_point's completion is proven infeasible.
@@ -231,8 +240,9 @@ NodeQp Miqp::solve_node(const std::vector<double>& lb, const std::vector<double>
       r.ub = ub;
       return r;
     }
-    if (!fallback) {
+    if (!fallback || qp_work_stopped()) {
       NodeQp r;
+      if (fallback) r.status = QpStatus::TimeLimit;  // the work stop is no failure of the method: no barrier, no split
       r.lb = lb;
       r.ub = ub;
       return r;
@@ -272,7 +282,9 @@ int Miqp::rc_tighten(double bound, const std::vector<double>& d, const std::vect
 
 bool Miqp::propagate(std::vector<double>& lb, std::vector<double>& ub, const std::vector<Index>& seeds) {
   std::vector<Index> tightened;
-  return prop_.propagate(lb, ub, seeds, tightened);
+  const bool ok = prop_.propagate(lb, ub, seeds, tightened);
+  add_qp_work(prop_.last_work + 2LL * p_.num_cols());  // and the box's two copies
+  return ok;
 }
 
 bool Miqp::box_infeasible(const std::vector<double>& lb, const std::vector<double>& ub) {
@@ -284,6 +296,7 @@ bool Miqp::box_infeasible(const std::vector<double>& lb, const std::vector<doubl
   std::vector<Index> all(static_cast<size_t>(p_.num_cols())), tightened;
   for (Index j = 0; j < p_.num_cols(); ++j) all[j] = j;
   const bool empty = !box_prop_->propagate(l, u, all, tightened);
+  add_qp_work(box_prop_->last_work);
   if (empty) ++check_boxes_;
   return empty;
 }
@@ -362,7 +375,8 @@ void Miqp::qp_dive(std::vector<double> lb, std::vector<double> ub, std::vector<d
       s.log_.log(dt >= 1.0 ? 1 : 2, "MIQP: %s: %d relaxations, %.2fs\n", what, solves, dt);
     }
   } dive_log{*this, what, solves, t0};
-  while (solves < max_solves && !limits_hit() && timer_.elapsed() - t0 < dive_secs_) {
+  const double c0 = dive_by_work_ ? dive_clock() : t0;
+  while (solves < max_solves && !limits_hit() && dive_clock() - c0 < dive_secs_) {
     // Least fractional unfixed integer column; integral ones are fixed along with it.
     Index best = -1;
     double best_f = kInf;
@@ -429,16 +443,19 @@ void Miqp::run_fj(const std::vector<double>& xroot) {
   lim.time_limit = std::max(0.0, params_.deterministic && det_no_clock ? left : std::min(10.0, 0.1 * left));
   lim.seed = params_.seed;
   std::vector<std::vector<double>> found;
+  FjStats fr;
   feasibility_jump(lin, lim, [&](const std::vector<double>& x, double) {
     if (found.size() >= 4) found.erase(found.begin());
     found.push_back(x);
-  });
+  }, &fr);
+  add_qp_work(fr.effort);
   for (auto it = found.rbegin(); it != found.rend(); ++it) try_point(*it, "feasibility jump");
 }
 
 bool Miqp::limits_hit() {
   if (limit_status_ != Status::Unknown) return true;
-  if (timer_.elapsed() >= params_.time_limit || interrupted()) limit_status_ = Status::TimeLimit;
+  if (qp_work_stopped()) limit_status_ = Status::IterationLimit;
+  else if (timer_.elapsed() >= params_.time_limit || interrupted()) limit_status_ = Status::TimeLimit;
   else if (params_.node_limit >= 0 && nodes_ >= params_.node_limit) limit_status_ = Status::NodeLimit;
   else if (params_.mem_limit_mb > 0 && open_bytes_ > params_.mem_limit_mb * 1024LL * 1024LL) limit_status_ = Status::MemoryLimit;
   return limit_status_ != Status::Unknown;
@@ -526,7 +543,7 @@ MiqpResult Miqp::run() {
   }
   if (root.status == QpStatus::TimeLimit) {
     res.bound = -kInf;
-    return finish(Status::TimeLimit);
+    return finish(cut_short());
   }
   if (root.status != QpStatus::Optimal) {
     log_.log(1, "MIQP: the root relaxation failed (%s)\n", to_string(root.status));
@@ -574,7 +591,7 @@ MiqpResult Miqp::run() {
   if (!has_cont_) simple_rounding(root.x);
   if (has_cont_) try_point(root.x, "rounding", rootq.warm);
   if (!limits_hit()) run_fj(root.x);
-  dive_secs_ = std::max(2.0, 3.0 * timer_.elapsed());
+  dive_secs_ = std::max(2.0, 3.0 * dive_clock());
   if (!limits_hit()) qp_dive(rlb, rub, root.x, nullptr, std::min<int>(200, 2 * nint + 2), "root dive");
   if (is_finite(inc_obj_)) {
     log_.log(1, "MIQP: root heuristics: incumbent %.10g (%.2fs)\n", display(inc_obj_), timer_.elapsed());
@@ -661,7 +678,7 @@ MiqpResult Miqp::run() {
         continue;
       }
       if (cur_sol.status == QpStatus::TimeLimit) {
-        limit_status_ = Status::TimeLimit;
+        limit_status_ = cut_short();
         break;
       }
     } else if (infeasible) {
@@ -750,7 +767,7 @@ MiqpResult Miqp::run() {
       continue;
     }
     if (cur_sol.status == QpStatus::TimeLimit) {
-      limit_status_ = Status::TimeLimit;
+      limit_status_ = cut_short();
       break;
     }
     if (cur_sol.status != QpStatus::Optimal) {
@@ -925,6 +942,10 @@ MiqpResult Miqp::run() {
       // regularization loses. A relaxation integral within kIntTol can be far better than its rounded point: x <= 2e6 z
       // holds with z = 5e-7, which rounds to x = 0, while the optimum has z = 1 (T-0779).
       const bool accepted = try_point(x, "relaxation", warm);
+      if (!accepted && qp_work_stopped()) {  // its completion was cut short: the node stays open, its bound counts
+        limit_status_ = Status::IterationLimit;
+        break;
+      }
       if (accepted) {
         const bool pruned = node_bound >= cutoff();
         if (!check_ || pruned || inc_obj_ - node_bound <= 1e-7 * (1.0 + std::abs(inc_obj_))) {
@@ -956,6 +977,10 @@ MiqpResult Miqp::run() {
             // itself is solved once before its bound is given up.
             ++rule_again_;
             const NodeQp s = solve_node(lb, ub, warm);
+            if (s.status == QpStatus::TimeLimit && qp_work_stopped()) {
+              limit_status_ = Status::IterationLimit;
+              break;
+            }
             if (s.status == QpStatus::Infeasible) left = kInf;
             if (s.status == QpStatus::Optimal) {
               left = std::max(left, s.bound);

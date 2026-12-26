@@ -32,6 +32,8 @@ SolverParams quiet(int threads, bool deterministic) {
   p.verbosity = 0;
   p.threads = threads;
   p.deterministic = deterministic;
+  // The tests compare to 1e-6 of optima up to 2^46: within the default gap the threads' order would choose the point.
+  if (threads > 1 && !deterministic) p.mip_rel_gap = 0.0, p.mip_abs_gap = 0.0;
   p.time_limit = 30.0;
   p.mem_limit_mb = milp_test::kTestMemLimitMb;
   return p;

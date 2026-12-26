@@ -82,6 +82,19 @@ class SparseCholesky {
   // (core/interrupt.hpp: interrupted_or_expired). Only for callers
   // that treat a failed factorization as a stop (the barrier), not as a numerical verdict.
   bool interruptible = false;
+  // The calling thread's work count (core/work.hpp) rises by analyze_work(), factorize_work() and solve_work() with each
+  // call (MILP_QP_WORK: set by the QP and conic code; a barrier for an LP counts nothing). By the pattern alone, whatever
+  // the threads and whether the factorization is stopped part-way.
+  bool count_work = false;
+  // In units of about 1 ns on one thread, measured on factors of 55 to 3.1e6 nonzeros (T-1130): within a factor of 2 from
+  // 1e3 nonzeros on. The analysis is the ordering, the elimination tree and the structures; the factorization is its
+  // multiply-adds, in blocks and with vector instructions, and the scatter of its entries; the solve's two passes over the
+  // factor are bound by the memory.
+  long long analyze_work() const { return 12 * (static_cast<long long>(nnz_in_) + factor_nnz_); }
+  long long factorize_work() const {
+    return static_cast<long long>(flops_ / 12.0) + 3 * factor_nnz_ + 5 * static_cast<long long>(nnz_in_);
+  }
+  long long solve_work() const { return factor_nnz_ + factor_nnz_ / 5 + n_; }
   bool stop_requested() const {
     return (stop && stop->load(std::memory_order_relaxed)) || (interruptible && interrupted_or_expired());
   }

@@ -21,6 +21,7 @@
 #include "milp/solver/solver.hpp"
 #include "milp/solver/start.hpp"
 #include "milp/solver/start_replan.hpp"
+#include "scoped_switch.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -147,7 +148,7 @@ TEST(start_replan_is_off_by_default) {
   {
     const milp_test::ScopedEnv on("MILP_START_REPLAN", "1");
     CHECK(start_replan_enabled());
-    const milp_test::ScopedEnv none("MILP_NO_SUBMIP", "1");
+    const milp_test::ScopedSwitch none(OnceSwitch::NoSubMip, 1.0);
     CHECK(!start_replan_enabled());
   }
   const StartOutcome o = prepare(site_model(kSixJobs, {1, 3, 2}), plan_values(kOldPlan, 3), false);

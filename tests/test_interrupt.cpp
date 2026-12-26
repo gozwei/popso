@@ -218,7 +218,9 @@ TEST(interrupt_at_random_times_gives_valid_results) {
     Model m;
     if (!load(name, &m)) continue;
     const double sense = m.sense == ObjSense::Maximize ? -1.0 : 1.0;
+    // At gap 0, here and below: two solves at the default gap may end at points further apart than what is allowed.
     SolverParams ref_p = params2(false);
+    ref_p.mip_rel_gap = 0.0, ref_p.mip_abs_gap = 0.0;
     const SolveResult ref = solve(m, ref_p);
     if (ref.status != Status::Optimal) continue;
     const double tol = 1e-6 * (1.0 + std::abs(ref.objective));
@@ -227,6 +229,7 @@ TEST(interrupt_at_random_times_gives_valid_results) {
         std::atomic<bool> flag{false};
         SolverParams sp = params2(det != 0);
         sp.duals = 2;
+        sp.mip_rel_gap = 0.0, sp.mip_abs_gap = 0.0;
         sp.interrupt = &flag;
         std::thread setter([&] {
           std::this_thread::sleep_for(std::chrono::microseconds(d));

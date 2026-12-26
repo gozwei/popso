@@ -10,6 +10,7 @@
 #include "milp/core/exact_sum.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/lp/simplex.hpp"
+#include "milp/qp/qp_work.hpp"
 
 namespace milp {
 
@@ -66,10 +67,12 @@ struct Budget {
   const Timer* timer = nullptr;
   double limit = kInf;
   double ops = kConvexOps;
-  // False once either is spent (with n more).
+  // False once either is spent (with n more): the caller does nothing then, and no work is counted.
   bool take(double n) {
     ops -= n;
-    return ops >= 0.0 && !(timer != nullptr && timer->elapsed() > limit);
+    if (!(ops >= 0.0) || (timer != nullptr && timer->elapsed() > limit)) return false;
+    add_qp_work(static_cast<long long>(n));
+    return true;
   }
 };
 

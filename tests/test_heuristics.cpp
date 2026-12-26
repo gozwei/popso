@@ -448,6 +448,179 @@ TEST(rins_target_fixing) {
   CHECK(st.fixed == 18);  // 0.6 * 30: the 10 agreeing plus the 8 closest (columns 22..29)
 }
 
+// MILP_RINS_FIXSET (T-1109). Six general integers in [0, 10], x4 + x5 >= 8 and x0 + x1 + x2 + x3 >= need. The LP point
+// has x4 and x5 fractional: RENS fixes x0..x3 and holds x4 in {3, 4}, x5 in {4, 5}; RINS with an incumbent that
+// agrees on x0..x3 fixes the same four and leaves x4 and x5 in [0, 10].
+namespace {
+
+MipProblem fixset_model(double need) {
+  ModelBuilder b;
+  const double cost[6] = {1, 1, 1, 1, 1, 3};
+  for (int j = 0; j < 6; ++j) b.add_col("x" + std::to_string(j), cost[j], 0, 10, VarType::Integer);
+  const Index r = b.add_row("free", 8.0, kInf), s = b.add_row("fixed", need, kInf);
+  for (int j = 0; j < 6; ++j) b.add_coef(j < 4 ? s : r, j, 1.0);
+  return make_problem(b.build());
+}
+
+const std::vector<double> kFixsetLp = {1, 2, 3, 0, 3.5, 4.5};
+const std::vector<double> kFixsetInc = {1, 2, 3, 0, 6, 6};
+const std::vector<double> kFixsetCost = {4, 3, 2, 1, 0, 0};  // RENS's retries keep x0, then x1 fixed
+
+// The root heuristics' RENS task with the object.
+bool fixset_rens(RinsFixset& f, const MipProblem& p, double cutoff, std::vector<double>& sol) {
+  SubMipStats ss;
+  SubMipLimits lim;
+  lim.stats = &ss;
+  f.record(lim);
+  const bool ok = rens(p, kFixsetLp.data(), cutoff, lim, sol, &kFixsetCost);
+  f.finished(ok, ss);
+  return ok;
+}
+
+struct FixsetRins {
+  bool found = false;
+  SubMipStats ss;
+  FixedIntsCheck check;
+  std::vector<double> sol;
+};
+
+// The RINS task of LNS round `round`.
+FixsetRins fixset_rins(const RinsFixset& f, const MipProblem& p, const std::vector<double>& lp,
+                       const std::vector<double>& inc, int round) {
+  FixsetRins r;
+  SubMipLimits lim;
+  lim.stats = &r.ss;
+  lim.min_fixed_fraction = 0.0;
+  f.check(lim, round, r.check);
+  r.found = rins(p, lp.data(), inc, p.objective(inc), lim, r.sol);
+  return r;
+}
+
+}  // namespace
+
+TEST(rins_fixset_skips_the_same_integers) {
+  const MipProblem p = fixset_model(6);
+  RinsFixset f(true);
+  std::vector<double> sol;
+  REQUIRE(fixset_rens(f, p, kInf, sol));
+  CHECK(sol[4] == 4.0 && sol[5] == 4.0);  // the best with x4 in {3, 4}
+  // Nothing to compare with before the batch has joined.
+  FixsetRins r = fixset_rins(f, p, kFixsetLp, kFixsetInc, 0);
+  CHECK(r.found && r.ss.solves == 1 && !r.check.compared);
+  // The wider domains hold a better point: the skip is a bet, not a proof.
+  CHECK(r.sol[4] == 8.0 && r.sol[5] == 0.0);
+  REQUIRE(f.publish());
+  r = fixset_rins(f, p, kFixsetLp, kFixsetInc, 0);
+  CHECK(r.check.compared && r.check.matched);
+  CHECK(!r.found && r.sol.empty());
+  CHECK(r.ss.solves == 0 && r.ss.nodes == 0 && r.ss.lp_work == 0 && r.ss.lp_iterations == 0 && !r.ss.exhausted);
+  // A later round's RINS is not compared.
+  r = fixset_rins(f, p, kFixsetLp, kFixsetInc, 1);
+  CHECK(r.found && r.ss.solves == 1 && !r.check.compared);
+  // The mutation of the skipped round: the same slot (statistics of its own) and seed give the same sub-MIP.
+  SubMipStats ms[2];
+  std::vector<double> mx[2];
+  for (int k = 0; k < 2; ++k) {
+    if (k == 1) CHECK(fixset_rins(f, p, kFixsetLp, kFixsetInc, 0).check.matched);
+    SubMipLimits lim;
+    lim.stats = &ms[k];
+    REQUIRE(mutation(p, kFixsetInc, 0.7, 7919u + 15485863u + 1u, p.objective(kFixsetInc), lim, mx[k]));
+  }
+  CHECK(ms[1].solves == 1 && ms[0].fixed == ms[1].fixed && ms[0].nodes == ms[1].nodes && mx[0] == mx[1]);
+}
+
+TEST(rins_fixset_other_integers_are_solved) {
+  const MipProblem p = fixset_model(6);
+  RinsFixset f(true);
+  std::vector<double> sol;
+  REQUIRE(fixset_rens(f, p, kInf, sol));
+  REQUIRE(f.publish());
+  // Four integers fixed as well, x0 at another value.
+  std::vector<double> lp = kFixsetLp, inc = kFixsetInc;
+  lp[0] = inc[0] = 2.0;
+  FixsetRins r = fixset_rins(f, p, lp, inc, 0);
+  CHECK(r.check.compared && !r.check.matched && r.found && r.ss.solves == 1 && r.ss.fixed == 4);
+  // Four again: x4 for x3.
+  lp = kFixsetLp, inc = kFixsetInc;
+  inc[3] = 5.0, lp[4] = 6.0;
+  r = fixset_rins(f, p, lp, inc, 0);
+  CHECK(r.check.compared && !r.check.matched && r.ss.solves == 1 && r.ss.fixed == 4);
+  // Signed zeros are equal; the set is by column.
+  std::vector<double> lb = p.col_lb, ub = p.col_ub;
+  lb[3] = ub[3] = -0.0;
+  const FixedInts minus = fixed_ints(p, lb, ub);
+  lb[3] = ub[3] = 0.0;
+  CHECK(minus == fixed_ints(p, lb, ub));
+  CHECK(minus == FixedInts({{3, 0.0}}));
+}
+
+TEST(rins_fixset_keeps_the_last_attempt) {
+  // x0..x3 at the LP's values miss the row: the first attempt is infeasible, the retry with 70% of the four fixed
+  // (x0, x1) finds a point.
+  const MipProblem p = fixset_model(7);
+  RinsFixset f(true);
+  std::vector<double> sol;
+  REQUIRE(fixset_rens(f, p, kInf, sol));
+  REQUIRE(f.publish());
+  const std::vector<double> inc = {1, 2, 4, 1, 6, 6};
+  // An incumbent that agrees on x0..x2 as the first attempt did is another set, one that agrees on x0 and x1 the same.
+  std::vector<double> lp = {1, 2, 4, 0, 3.5, 4.5};
+  FixsetRins r = fixset_rins(f, p, lp, inc, 0);
+  CHECK(r.check.compared && !r.check.matched && r.ss.solves == 1);
+  r = fixset_rins(f, p, kFixsetLp, inc, 0);
+  CHECK(r.check.compared && r.check.matched && r.ss.solves == 0);
+}
+
+TEST(rins_fixset_needs_a_finished_rens_with_a_point) {
+  const MipProblem p = fixset_model(6);
+  std::vector<double> sol;
+  {
+    // A set kept by an earlier RENS does not survive one that finds nothing (cutoff below every point) ...
+    RinsFixset f(true);
+    REQUIRE(fixset_rens(f, p, kInf, sol));
+    CHECK(!fixset_rens(f, p, 0.0, sol));
+    CHECK(!f.publish());
+    CHECK(!fixset_rins(f, p, kFixsetLp, kFixsetInc, 0).check.compared);
+  }
+  {
+    // ... nor a batch without a RENS, nor another call of the root heuristics (an object of its own).
+    RinsFixset f(true), next(true);
+    REQUIRE(fixset_rens(f, p, kInf, sol));
+    CHECK(f.publish());
+    CHECK(!next.publish());
+    CHECK(!fixset_rins(next, p, kFixsetLp, kFixsetInc, 0).check.compared);
+    CHECK(!f.publish());
+    CHECK(!fixset_rins(f, p, kFixsetLp, kFixsetInc, 0).check.compared);
+  }
+  {
+    // Off: nothing is recorded or compared.
+    RinsFixset f(false);
+    SubMipLimits lim;
+    f.record(lim);
+    CHECK(!lim.fixed_out);
+    REQUIRE(fixset_rens(f, p, kInf, sol));
+    CHECK(!f.publish());
+  }
+  // A RENS that a limit ended keeps nothing, with a point or not.
+  int capped = 0;
+  for (unsigned seed = 1; seed <= 40 && capped == 0; ++seed) {
+    const MipProblem q = set_cover(seed, 80, 60);
+    std::vector<double> lp(q.num_cols(), 0.5);
+    for (Index j = 0; j < 20; ++j) lp[j] = 1.0;
+    SubMipStats ss;
+    SubMipLimits lim;
+    lim.solution_limit = 1;
+    lim.stats = &ss;
+    RinsFixset f(true);
+    f.record(lim);
+    const bool ok = rens(q, lp.data(), kInf, lim, sol);
+    f.finished(ok, ss);
+    CHECK(f.publish() == (ok && ss.exhausted));
+    capped += ok && !ss.exhausted;
+  }
+  CHECK(capped > 0);
+}
+
 TEST(crossover_fixes_agreeing_columns) {
   // Two feasible covers (all ones, and all ones but the first 8 columns where removable):
   // crossover fixes the columns where they agree and must return a feasible, better point.

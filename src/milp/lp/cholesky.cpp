@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "milp/core/work.hpp"
 #include "milp/core/worker_pool.hpp"
 #include "milp/lp/ordering.hpp"
 
@@ -411,6 +412,7 @@ bool SparseCholesky::analyze(Index n, const std::vector<Index>& start, const std
       }
       if (nnz_limit > 0 && total > nnz_limit) {
         too_large_ = true;
+        if (count_work) work::add(12 * (static_cast<long long>(nnz_in_) + total));  // analyze_work() so far
         return false;
       }
     }
@@ -543,10 +545,12 @@ bool SparseCholesky::analyze(Index n, const std::vector<Index>& start, const std
     psign_.assign(static_cast<size_t>(n), 1.0);
     for (Index k = 0; k < n; ++k) psign_[k] = (*signs)[perm_[k]] < 0 ? -1.0 : 1.0;
   }
+  if (count_work) work::add(analyze_work());
   return true;
 }
 
 bool SparseCholesky::factorize(const std::vector<double>& value) {
+  if (count_work) work::add(factorize_work());
   if (threads > 1 && (!pool_ || pool_->size() != threads) && flops_ > 1e7) pool_ = std::make_unique<WorkerPool>(threads);
   if (threads <= 1) pool_.reset();
   lx_.assign(sn_xstart_.back(), 0.0);
@@ -724,6 +728,7 @@ bool SparseCholesky::factor_supernode(Index J, std::vector<Index>& relmap, std::
 void SparseCholesky::solve(std::vector<double>& b) const { solve(b.data()); }
 
 void SparseCholesky::solve(double* b) const {
+  if (count_work) work::add(solve_work());
   std::vector<double> x(static_cast<size_t>(n_));
   for (Index k = 0; k < n_; ++k) x[k] = b[perm_[k]];
   const Index ns = num_supernodes();

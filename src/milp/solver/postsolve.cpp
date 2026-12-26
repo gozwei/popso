@@ -14,6 +14,7 @@
 #include "milp/core/interrupt.hpp"
 #include "milp/core/work.hpp"
 #include "milp/lp/simplex.hpp"
+#include "milp/qp/qp_work.hpp"
 #include "milp/search/quad_fold.hpp"
 
 namespace milp {
@@ -258,6 +259,7 @@ bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverPar
       viol = v2;
     }
   }
+  const QpRepairGrace grace;  // as repair_limit, for a work limit that ended the search
   if (!(viol <= 1e-6)) {
     // First in the reduced problem: the integers fixed, the continuous columns re-solved at a tight tolerance.
     // The postsolved point then misses the original rows by correspondingly less, and the LP is the small
@@ -372,6 +374,7 @@ bool refused_point_holds(const MipProblem& p, const Presolver& pre, const Solver
     if (fallback && holds_exact_level() >= 2) {
       const std::vector<double> x0 = pre.postsolve(mr.refused_x);
       const double limit = repair_limit(params, timer);
+      const QpRepairGrace grace;
       for (const double tol : {1e-9, 1e-6}) {  // as refused_check
         std::vector<double> x = x0;
         if (polish_point(p, timer, limit, x, tol, fallback) || !fallback->empty()) break;
