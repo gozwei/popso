@@ -56,6 +56,15 @@ struct ProbeImplication {
   bool upper;
 };
 
+// How CutData::probe ran (log, tests).
+struct ProbeRun {
+  size_t probes = 0;      // binaries that the loop came to within its limits
+  long long work = 0;     // matrix entries of those probed, one after the other
+  size_t on_threads = 0;  // binaries probed in batches on several threads, those past the end of the loop included
+  size_t beyond = 0;      // of these, past the end: probed for nothing
+  int threads = 1;        // the most threads of a batch
+};
+
 // Problem data derived once per cut loop and shared by the separators.
 struct CutData {
   std::vector<std::vector<VarBound>> vlb, vub;  // per column
@@ -88,7 +97,14 @@ struct CutData {
   void build(const MipProblem& p);
   // Probes binaries fractional in x first (x may be null), within `work_limit` matrix entries; stops early
   // (the results so far are valid) once `stop` returns true (checked every 64 probes, e.g. the time limit).
-  void probe(const MipProblem& p, const double* x, long long work_limit, const std::function<bool()>& stop = {});
+  // `free_threads` (MILP_CUT_PROBE_PAR; none: this thread alone): the threads that may probe now, this one included,
+  // asked again as the probing goes on. The results do not depend on it, bit for bit. Both are called on this thread.
+  ProbeRun probe(const MipProblem& p, const double* x, long long work_limit, const std::function<bool()>& stop = {},
+                 const std::function<int()>& free_threads = {});
+  // Matrix entries (some ns each): those probed on this thread before free_threads is asked, first and each time that it
+  // gives none (they also tell the work of a probe), and the least estimated work left that is worth starting threads
+  // for. Tests set both to 0.
+  long long probe_serial_work = 100000, probe_par_work = 1000000;
 };
 
 struct SepaContext {

@@ -44,7 +44,9 @@ double from_env(OnceSwitch s) {
     case OnceSwitch::DetRootRace: return number("MILP_DET_ROOT_RACE", 1);
     case OnceSwitch::DetRootRaceDelay: return number("MILP_DET_ROOT_RACE_DELAY", -1);
     case OnceSwitch::RaceLuBound: return number("MILP_RACE_LU_BOUND", 0);
-    case OnceSwitch::PivotOutStop: return enabled("MILP_PIVOT_OUT_STOP");
+    case OnceSwitch::PivotOutStop: return enabled("MILP_PIVOT_OUT_STOP", true);
+    case OnceSwitch::RangeRepairStop: return enabled("MILP_RANGE_REPAIR_STOP", true);
+    case OnceSwitch::CutProbePar: return number("MILP_CUT_PROBE_PAR", 1);
     case OnceSwitch::Count: break;
   }
   return 0.0;

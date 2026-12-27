@@ -172,7 +172,7 @@ Index Crossover::factorize() {
   lu_.factorize(m_, start, index, value, &replaced);
   lu_storage_peak = std::max(lu_storage_peak, lu_.storage_peak());
   if (lu_.aborted()) throw CrossoverAborted{};
-  count(4LL * static_cast<long long>(index.size()) + 8LL * lu_.factor_nnz());
+  count(DualSimplex::factor_charge(4LL * static_cast<long long>(index.size()) + 8LL * lu_.factor_nnz(), lu_));
   for (auto [p, row] : replaced) {
     const Index old = basic_[p];
     basic_[p] = n_ + row;

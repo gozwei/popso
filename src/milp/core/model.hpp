@@ -109,6 +109,9 @@ struct Model {
   std::vector<SosConstraint> sos;
   std::vector<IndicatorConstraint> indicators;
 
+  // Rows that the file listed as lazy constraints (MPS LAZYCONS); they are ordinary rows here. For the log only.
+  Index num_lazy_rows = 0;
+
   Index num_cols() const { return static_cast<Index>(obj.size()); }
   Index num_rows() const { return static_cast<Index>(row_lb.size()); }
   Index num_nonzeros() const { return A.nnz(); }

@@ -704,6 +704,11 @@ class DualSimplex {
   static bool repair_tiny_block_enabled();
   // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
   static void set_repair_tiny_block(int mode);
+  // MILP_RANGE_REPAIR_STOP (T-1200): a tiny pivot can leave a basis that is singular to the factorization, which puts a
+  // logical in place of a column; the clean-up then goes on from another basis than the one it priced, and can come
+  // back to the same tiny pivot until its cap of 1000 + 2 m pivots (neos-5018451-chiese: 34440 of the 34595
+  // factorizations of one clean-up). At this many such bases the clean-up ends and the repair is rejected.
+  static constexpr int kTinySingular = 10;
   // MILP_LP_IMPLIED_PROP (T-0166, off by default): where no single row bounds a column's infinite side (implied_side
   // infinite), the bound that the rows imply together: bound propagation over all rows from the columns' and rows'
   // bounds (prop_side), each step widened outward by a bound on its rounding errors, so valid for every point of the
@@ -1275,6 +1280,10 @@ class DualSimplex {
     // MILP_REPAIR_TINY_BLOCK: the clean-up's pivots on an entry at or below the floor that the rule let block, the
     // optimal repairs with at least one such pivot, and those of them accepted.
     long long tiny_blocks = 0, tiny_repairs = 0, tiny_repaired = 0;
+    // MILP_RANGE_REPAIR_STOP (T-1200): the factorizations after such a pivot that found the basis singular (counted
+    // without the switch too), the clean-ups it ended at kTinySingular of them, the factorizations with an index of a
+    // long kernel row, those charged what they did (kFactorOver), and that work above the usual.
+    long long tiny_singular = 0, tiny_ended = 0, row_index_refactors = 0, row_index_charged = 0, row_index_extra = 0;
     // MILP_LP_DUAL_FLOOR_REL (never counted without it): measures of a basis's noise (two btrans and two passes over
     // the rows each); the columns that entered in a repair's clean-up and that only the new floor prices, those that only
     // it lets into the ratio steps' measure, and those that only it charges in a safe bound; the repairs, and the further
@@ -1456,6 +1465,13 @@ class DualSimplex {
   // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
   static void set_lu_border(int mode);
   static CheckCounts check_counts();
+  // The Work of the factorization that lu has just made: `usual`, an estimate from the entries of the basis and the
+  // factor, or what it did where that is known (LuFactor::row_index_work: only with MILP_RANGE_REPAIR_STOP) and more
+  // than kFactorOver times as much. dano3_5's 2271 factorizations with an index did 0.8 to 2.3 times the estimate, and
+  // charging them would only move where its LPs' limits fall; neos-5018451-chiese's did 22 times it in the median and
+  // up to 106 (T-1200). Counts it (CheckCounts::row_index_*): once each.
+  static constexpr long long kFactorOver = 4;
+  static long long factor_charge(long long usual, const LuFactor& lu);
   // Threads for the recomputation of all steepest-edge weights on large bases (at least 20000 rows), used
   // when LpOptions::weight_threads asks for fewer. The result does not depend on the thread count. Copies
   // keep the setting.
@@ -1871,6 +1887,10 @@ class DualSimplex {
   // past its bound by more than its tolerance (repair_tiny_block_enabled). tiny_blocked_ counts those pivots.
   bool tiny_block_ = false;
   long long tiny_blocked_ = 0;
+  // Of a repair's clean-up: a tiny pivot since the last factorization, and the factorizations after one that found the
+  // basis singular. MILP_RANGE_REPAIR_STOP ends the clean-up at kTinySingular of them.
+  bool tiny_open_ = false;
+  int tiny_singular_ = 0;
   // A structural q entering in direction dir (> 0: up) whose side that way is infinite and its implied side
   // (implied_side) finite.
   bool implied_entering(Index q, double dir) const;
@@ -2161,6 +2181,7 @@ class DualSimplex {
   // CleanupRules::total zero steps of the call in all.
   long long primal_stall_ = 0, primal_zero_run_ = 0;  // primal_zero_run_: the longest such run since it was reset
   bool primal_stalled_ = false;
+  long long refactor_work() const;  // of the factorization just made (factor_charge)
   void count_iteration_work(Index rho_count, Index col_count);
   std::vector<double> farkas_;  // row of B^{-1} proving infeasibility of the last solve
   double farkas_sign_ = 1.0;    // see infeasible()

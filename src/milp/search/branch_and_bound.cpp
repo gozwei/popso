@@ -1313,6 +1313,9 @@ class Search : public BasisOwner {
   // Threads for the root cut loop's separation (SepaContext::threads): the search's, less the FJ / local-MIP
   // helper's while it runs (opportunistic mode; deterministic FJ waits for its next release then).
   int root_sep_threads();
+  // The threads free at this moment, the root's own included: root_sep_threads() less the cut loop's tasks that run
+  // (clh_slot_). For the cut probing, which comes right after they start (MILP_CUT_PROBE_PAR).
+  int root_free_threads();
   // Fix-propagate-repair (heuristics/fpr.hpp): the LP-free portfolio on the FJ thread before FJ,
   // and the LP-guided one among the root heuristics while there is no incumbent.
   bool fpr_run_lp_free(const std::function<void(const std::vector<double>&, const char*)>& publish, double deadline,
@@ -7329,11 +7332,11 @@ void Search::pool_evidence_result(Worker& w, bool needed, long long share) {
 }
 
 // Pivots the logicals of `rows` into the LP's basis, so that the rows can leave it (DualSimplex::pivot_out_rows).
-// MILP_PIVOT_OUT_STOP (off): not past a limit of the solve. Each node ends with this for its own rows, also the one whose
-// LP the time limit has just stopped: QPLIB_8585's root (T-1184) went on for another 400 s, a factorization every 50 rows,
-// for a basis that no LP used. The limits are the simplex's (DualSimplex::limits_hit): the clock, the thread's work stop,
-// an interrupt. A sub-MIP's own work budget is left out: what it charges to the main search would change, and with it
-// deterministic solves that end by themselves.
+// MILP_PIVOT_OUT_STOP (default; 0: off): not past a limit of the solve. Each node ends with this for its own rows, also
+// the one whose LP the time limit has just stopped: QPLIB_8585's root (T-1184) went on for another 400 s, a factorization
+// every 50 rows, for a basis that no LP used. The limits are the simplex's (DualSimplex::limits_hit): the clock, the
+// thread's work stop, an interrupt. A sub-MIP's own work budget is left out: what it charges to the main search would
+// change, and with it deterministic solves that end by themselves.
 void Search::pivot_out(Worker& w, const std::vector<Index>& rows) {
   if (!once_switch_on(OnceSwitch::PivotOutStop)) {
     w.lp.pivot_out_rows(rows);
@@ -10308,10 +10311,10 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
       log_.log(1, "Root dives: the vector-length dive alone at %d thread%s (MILP_ROOT_DIVE_ONE=%d)\n", threads_,
                threads_ == 1 ? "" : "s", root_dive_one);
     }
-    // MILP_INC_DIVE_PACE (T-1121; default 0: off; root_dive_pace.hpp): one dive where the root has a point already. The
-    // one synchronous call only (rens_side_ok_), without the modes that let part of the root heuristics run beside the
-    // tree or left them a clock; MILP_ROOT_DIVE_ONE comes first. Optional search effort only: no fixing, bound, pruning
-    // or acceptance of a point follows from a dive that did not run.
+    // MILP_INC_DIVE_PACE (T-1121; default 3, 0: off; root_dive_pace.hpp): one dive where the root has a point already.
+    // The one synchronous call only (rens_side_ok_), without the modes that let part of the root heuristics run beside
+    // the tree or left them a clock; MILP_ROOT_DIVE_ONE comes first. Optional search effort only: no fixing, bound,
+    // pruning or acceptance of a point follows from a dive that did not run.
     const int pace = inc_dive_pace();
     const bool pace_here = pace > 0 && !one_dive && rens_side_ok_ && part == 0 && rh_deadline_ == kInf &&
                            !rens_async_on && !dive_side;
@@ -15780,6 +15783,12 @@ int Search::root_sep_threads() {
   return std::max(1, threads);
 }
 
+int Search::root_free_threads() {
+  int threads = root_sep_threads();
+  for (const ClhSlot& slot : clh_slot_) threads -= slot.state.load() == 1 ? 1 : 0;
+  return std::max(1, threads);
+}
+
 void Search::clh_result(int kind, bool found, bool win, double secs) {
   std::lock_guard<std::mutex> lk(clh_mu_);
   ClhKind& k = clh_kind_[kind];
@@ -17146,7 +17155,8 @@ MipResult Search::run() {
                                             opts_.root_cut_rounds, gap_fn,
                                             root_lp_race_iters_ + (barrier_equiv() ? root_lp_equiv_iters_ : 0),
                                             lp_checkpoint, det_root_sync, root_sep_threads(), fix_fn,
-                                            !no_time_shares(), obj_integral_, &debug_sol_, first_root(), obj_step_);
+                                            !no_time_shares(), obj_integral_, &debug_sol_, first_root(), obj_step_,
+                                            [this] { return root_free_threads(); });
       clh_end();
       if (cs.initial_infeasible) note_root_infeasible(w.lp);
       rt_pre_lp_ = rt_lp_;
@@ -18183,6 +18193,15 @@ MipResult Search::run() {
                ck.proof_optimal - checks0_.proof_optimal,
                ck.range_iterations - checks0_.range_iterations + ck.proof_iterations - checks0_.proof_iterations, tiny);
     }
+    if (once_switch_on(OnceSwitch::RangeRepairStop)) {
+      log_.log(1,
+               "LP range repairs on singular bases (MILP_RANGE_REPAIR_STOP; every LP of the solve): %lld singular bases"
+               " after a tiny pivot, %lld clean-ups ended by them; %lld factorizations with an index of a long row,"
+               " %lld of them charged above the usual, work %lld\n",
+               ck.tiny_singular - checks0_.tiny_singular, ck.tiny_ended - checks0_.tiny_ended,
+               ck.row_index_refactors - checks0_.row_index_refactors, ck.row_index_charged - checks0_.row_index_charged,
+               ck.row_index_extra - checks0_.row_index_extra);
+    }
     // The wider form's (=2, T-0142; the default since T-0177) attempts: given up before the copy, not repeated,
     // rejected after the copy.
     const long long repeats = ck.range_repeats - checks0_.range_repeats + ck.proof_repeats - checks0_.proof_repeats;
@@ -18806,7 +18825,7 @@ PivotOutCounts pivot_out_counts() {
 }
 
 int inc_dive_pace() {
-  static const int v = std::clamp(static_cast<int>(knob("MILP_INC_DIVE_PACE", 0)), 0, 3);
+  static const int v = std::clamp(static_cast<int>(knob("MILP_INC_DIVE_PACE", 3)), 0, 3);
   return v;
 }
 

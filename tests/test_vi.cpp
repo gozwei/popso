@@ -1,5 +1,5 @@
-// MILP_VI_AGG and MILP_VI_PROP (T-0967; both off): variable bounds merged over cliques (presolve/vi_agg.hpp) and rows
-// propagated with variable implications (presolve/vi_prop.hpp). Small cases by hand, small generated models against every
+// MILP_VI_AGG and MILP_VI_PROP (T-0967; 1 since T-1210, and off): variable bounds merged over cliques (presolve/vi_agg.hpp)
+// and rows propagated with variable implications (presolve/vi_prop.hpp). Small cases by hand, small generated models against every
 // point they have, and the presolve and the solver around them with the switches on and off. The controls
 // (MILP_DEBUG_VI) make the merged row, or what an implication adds to a row, too strong: the same checks then fail.
 
@@ -850,6 +850,49 @@ TEST(vi_binary_early_solver) {
   std::printf("  %lld merged rows; wrong with the row too strong %lld of 400\n", merged, wrong);
   CHECK(merged > 20);
   CHECK(wrong > 5);
+}
+
+// MILP_PRESOLVE_OFF=all leaves the rows that the two steps merge as they are, whatever their own switches say; each has a
+// name of its own on that list (T-1213).
+TEST(vi_presolve_off) {
+  Sys s;
+  const int x0 = s.binary(-3.0), x1 = s.binary(-4.0), x2 = s.binary(-5.0);
+  const int y = s.col(1.0, 0.0, 10.0, false), b = s.binary(2.0);
+  s.row(-kInf, 1.0, {{x0, 1.0}, {x1, 1.0}, {x2, 1.0}});
+  s.row(0.0, kInf, {{y, 1.0}, {x0, -2.0}});
+  s.row(0.0, kInf, {{y, 1.0}, {x1, -3.0}});
+  s.row(0.0, kInf, {{y, 1.0}, {x2, -4.0}});
+  s.row(0.0, kInf, {{b, 1.0}, {x0, -1.0}});
+  s.row(0.0, kInf, {{b, 1.0}, {x1, -1.0}});
+  s.row(0.0, kInf, {{b, 1.0}, {x2, -1.0}});
+  const MipProblem p = problem(s);
+  struct Case {
+    const char* off;
+    const char* own;  // the value of the two switches
+    bool agg, early;
+  };
+  // Without the other reductions the small model still has its rows when the early step comes.
+  const std::string others = "dual,dual_agg,dominated,aggregation,substitution,sparsify";
+  const std::string no_agg = others + ",vi_agg", no_early = others + ",vi_binary_early";
+  const Case cases[] = {{others.c_str(), nullptr, true, true},    {no_agg.c_str(), nullptr, false, true},
+                        {no_early.c_str(), nullptr, true, false}, {"all", nullptr, false, false},
+                        {"all", "1", false, false}};
+  for (const Case& c : cases) {
+    milp_test::ScopedEnv env("MILP_PRESOLVE_OFF", c.off);
+    env.set("MILP_VI_AGG", c.own).set("MILP_VI_BINARY_EARLY", c.own).set("MILP_VI_PROP", nullptr);
+    env.set("MILP_DEBUG_VI", nullptr);
+    Presolver pre;
+    REQUIRE(pre.run(p, PresolveOptions::from_env(), Logger(0)) == PresolveStatus::Reduced);
+    const ViCounts& vi = pre.stats().vi;
+    if (!CHECK((vi.merged > 0) == c.agg && (vi.early_merged > 0) == c.early)) {
+      std::printf("  off %s: %lld merged, %lld early\n", c.off, vi.merged, vi.early_merged);
+    }
+    if (c.agg || c.early) {
+      CHECK(pre.reduced().num_rows() < p.num_rows());
+    } else {
+      CHECK(pre.reduced().num_rows() == p.num_rows() && pre.reduced().A.nnz() == p.A.nnz());
+    }
+  }
 }
 
 TEST(vi_prop_by_hand) {

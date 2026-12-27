@@ -20,7 +20,8 @@
 // single btrans write them; "mark rc" (level 1), DualSimplex::range_repair's check of an optimal solve against its
 // safe bound (a btran of the row duals and the Lagrangian, read only: its lines are muted, see Mute); "mark tb"
 // (level 1), the next pivot of the optimal range repair's clean-up is on an entry at or below the ratio test's floor
-// that MILP_REPAIR_TINY_BLOCK let block (the pivot itself is an event as any other); "mark tp" (level 1), the next
+// that MILP_REPAIR_TINY_BLOCK let block (the pivot itself is an event as any other); "mark rs" (level 1), that clean-up
+// ends here because such pivots kept giving singular bases (MILP_RANGE_REPAIR_STOP); "mark tp" (level 1), the next
 // dual pivot is on an entry under the dual ratio test's floor that MILP_FARKAS_STRICT let in (likewise); "mark fr"
 // (level 1), a Farkas ray that the check refused is evaluated once more error-free (MILP_FARKAS_RECHECK; read only);
 // "mark so" (level 1), safe_objective evaluates its safe bound error-free for MILP_SAFE_OFFSET_TOL (read only);
@@ -48,7 +49,8 @@
 // the first (MILP_LP_REFINE_STEPS, T-0846, on since T-0938; the step, "rf", is an event as any other); "mark ro"
 // (level 1), those steps did not settle, and the solve fails; "mark yb" (level 1), the recession cone tries a basis of
 // its own rows with tight lifted rows given back to them, in an LP of its own (MILP_LP_CONE_SWAP, T-0877, off; that
-// LP's lines, its "mark ry" too, are muted).
+// LP's lines, its "mark ry" too, are muted); "mark li" (level 1), the factorization that ends here searched a long
+// kernel row by an index (MILP_RANGE_REPAIR_STOP, T-1200, on since T-1210; its pivots are those without it).
 // Lines of a thread other than the first one that writes are tagged "T<k> " (runs meant for comparison use one
 // thread). The trace is buffered per thread and written at the end of every LP solve, when a buffer passes 1 MB
 // and when a thread ends.

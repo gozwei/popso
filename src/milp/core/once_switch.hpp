@@ -28,7 +28,13 @@ enum class OnceSwitch {
   RaceLuBound,       // MILP_RACE_LU_BOUND: the storage bound of the crossover's LU factorizations in the root race, as a
                      // multiple of the bytes that the barrier's factor may take there (1: the same share), 0: off
   PivotOutStop,      // MILP_PIVOT_OUT_STOP: pivoting a node's own rows out of the basis ends at the solve's limits
-                     // (Search::pivot_out), 1 when set to anything not 0
+                     // (Search::pivot_out), 1 when unset or set to anything not 0
+  RangeRepairStop,   // MILP_RANGE_REPAIR_STOP: the range repair's clean-up ends when its pivots on tiny entries keep
+                     // giving singular bases (DualSimplex::kTinySingular); the LU's pivot search finds the entries of
+                     // a long kernel row by an index, and such a factorization is charged what it did where that is far
+                     // above the usual (DualSimplex::factor_charge), 1 when unset or set to anything not 0
+  CutProbePar,       // MILP_CUT_PROBE_PAR: the root's cut probing on the free threads (cuts/cut_loop.cpp), 0: off, 1
+                     // (default): on, 2: and none of it once the incumbent closes the gap
   Count
 };
 

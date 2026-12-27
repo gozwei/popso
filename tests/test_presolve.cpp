@@ -1734,8 +1734,8 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
     return v ? std::atoi(v) != 0 : -1;
   }();
   opt.exact_side_record = xside_env >= 0 ? xside_env != 0 : ((it / 16) ^ (it / 64) ^ (it / 8192)) % 2 == 1;
-  // Variable bounds merged over cliques (T-0967, opt-in): MILP_VI_AGG=0 / 1 / 2 sets the level in every case; else on where
-  // an odd number of bits 2, 32 and 1024 are set, with binary targets too (2) where an odd number of 16, 256 and 8192 are.
+  // Variable bounds merged over cliques (T-0967; 1 since T-1210): MILP_VI_AGG=0 / 1 / 2 sets the level in every case; else on
+  // where an odd number of bits 2, 32 and 1024 are set, with binary targets too (2) for an odd number of 16, 256 and 8192.
   static const int viagg_env = [] { const char* v = std::getenv("MILP_VI_AGG"); return v ? std::clamp(std::atoi(v), 0, 2) : -1; }();
   const bool agg_on = ((it / 2) ^ (it / 32) ^ (it / 1024)) % 2 == 1, agg_two = ((it / 16) ^ (it / 256) ^ (it / 8192)) % 2 == 1;
   opt.vi_agg = viagg_env >= 0 ? viagg_env : agg_on ? (agg_two ? 2 : 1) : 0;
@@ -1744,8 +1744,8 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   static const int viprop_env = [] { const char* v = std::getenv("MILP_VI_PROP"); return v ? std::clamp(std::atoi(v), 0, 3) : -1; }();
   opt.vi_prop = viprop_env >= 0 ? viprop_env
                                 : 2 * (((it / 8) ^ (it / 512) ^ (it / 2048)) % 2) + ((it / 4) ^ (it / 128) ^ (it / 8192)) % 2;
-  // Binary targets merged once before probing (T-1046, opt-in; idle beside vi_agg = 2): MILP_VI_BINARY_EARLY=0 / 1 sets it
-  // in every case; else on where an odd number of bits 8, 64 and 1024 are set (about half the cases).
+  // Binary targets merged once before probing (T-1046, on since T-1210; idle beside vi_agg = 2): MILP_VI_BINARY_EARLY=0 / 1
+  // sets it in every case; else on where an odd number of bits 8, 64 and 1024 are set (about half the cases).
   static const int viearly_env = [] { const char* v = std::getenv("MILP_VI_BINARY_EARLY"); return v ? std::atoi(v) != 0 : -1; }();
   opt.vi_binary_early = viearly_env >= 0 ? viearly_env != 0 : ((it / 8) ^ (it / 64) ^ (it / 1024)) % 2 == 1;
   // Interchangeable items merged (T-0962, on since T-0993): MILP_MERGE_ITEMS=0 / 1 sets it in every case; else on where an odd
@@ -1842,9 +1842,9 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_EXACT_SIDE_RECORD", [](PresolveOptions& o) { o.exact_side_record = true; }},
     {"MILP_PARITY_FIX", [](PresolveOptions& o) { o.parity_fix = false; }},
     {"MILP_PROBE_EXACT_BOUNDS", [](PresolveOptions& o) { o.probe_exact_bounds = true; }},
-    {"MILP_VI_AGG", [](PresolveOptions& o) { o.vi_agg = 1; }},
+    {"MILP_VI_AGG", [](PresolveOptions& o) { o.vi_agg = 0; }},  // the default before T-1210
     {"MILP_VI_AGG", [](PresolveOptions& o) { o.vi_agg = 2; }},
-    {"MILP_VI_BINARY_EARLY", [](PresolveOptions& o) { o.vi_binary_early = true; }},
+    {"MILP_VI_BINARY_EARLY", [](PresolveOptions& o) { o.vi_binary_early = false; }},  // the default before T-1210
     {"MILP_VI_PROP", [](PresolveOptions& o) { o.vi_prop = 1; }},
     {"MILP_VI_PROP", [](PresolveOptions& o) { o.vi_prop = 3; }},  // 2 is 1 here: these presolves get no objective's range
     {"MILP_MERGE_ITEMS", [](PresolveOptions& o) { o.merge_items = false; }},  // the default before T-0993

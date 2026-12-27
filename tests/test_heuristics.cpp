@@ -1213,9 +1213,9 @@ const PresolveSwitch kPresolveSwitches[] = {
     {"MILP_EXACT_SIDE_RECORD", "1", [](const PresolveOptions& o) { return o.exact_side_record; }, "carried"},
     {"MILP_IMPLIED_MARGIN", "1", [](const PresolveOptions& o) { return o.implied_margin; }, "carried"},
     {"MILP_PARITY_FIX", "0", [](const PresolveOptions& o) { return !o.parity_fix; }, "override: off"},
-    {"MILP_VI_AGG", "1", [](const PresolveOptions& o) { return o.vi_agg == 1; }, "carried"},
+    {"MILP_VI_AGG", "0", [](const PresolveOptions& o) { return o.vi_agg == 0; }, "carried"},
     {"MILP_VI_AGG", "2", [](const PresolveOptions& o) { return o.vi_agg == 2; }, "carried"},
-    {"MILP_VI_BINARY_EARLY", "1", [](const PresolveOptions& o) { return o.vi_binary_early; }, "override: off"},
+    {"MILP_VI_BINARY_EARLY", "0", [](const PresolveOptions& o) { return !o.vi_binary_early; }, "override: off"},
     {"MILP_VI_PROP", "1", [](const PresolveOptions& o) { return o.vi_prop == 1; }, "carried"},
     {"MILP_VI_PROP", "2", [](const PresolveOptions& o) { return o.vi_prop == 2; }, "carried"},
     {"MILP_VI_PROP", "3", [](const PresolveOptions& o) { return o.vi_prop == 3; }, "carried"},
@@ -1230,7 +1230,8 @@ const PresolveSwitch kPresolveSwitches[] = {
      [](const PresolveOptions& o) {
        return !o.bound_tightening && !o.coef_tightening && !o.parallel_rows && !o.dominated_cols && !o.dual_fixing &&
               !o.aggregation && !o.substitution && !o.probing && !o.sparsify && !o.clique_merging && !o.implied_int &&
-              o.cost_cancel && o.forcing_price && o.subst_keep && o.implied_int_frac;
+              !o.group_prop && !o.int_divisors && !o.parity_fix && !o.merge_items && o.vi_agg == 0 &&
+              !o.vi_binary_early && o.cost_cancel && o.forcing_price && o.subst_keep && o.implied_int_frac;
      },
      "carried"},
 };
@@ -1280,8 +1281,9 @@ MipProblem presolve_infeasible_problem(int pad) {
 
 // With no switch set, from_env() is the default-constructed struct, field by field, and the nested presolve's
 // options are exactly those the sub-MIPs built before T-0289 (the defaults with a fifth of the probing effort and,
-// since T-0252, no threshold pivoting; since T-0898 and T-0993, whose defaults they are, without the parity equations and
-// without the item merge, which only the first presolve of the caller's model asks for): nothing else differs.
+// since T-0252, no threshold pivoting; since T-0898, T-0993 and T-1210, whose defaults they are, without the parity
+// equations, the item merge and the early merge of binary bounds, which only the first presolve of the caller's model asks
+// for): nothing else differs.
 TEST(presolve_options_from_env_defaults) {
   ScopedEnv env;
   clear_presolve_switches(env);
@@ -1292,6 +1294,7 @@ TEST(presolve_options_from_env_defaults) {
   before.exact_side_keep = false;  // T-0926; acts only with exact_side_record
   before.parity_fix = false;
   before.merge_items = false;
+  before.vi_binary_early = false;
   CHECK(sub_mip_presolve_options(PresolveOptions::from_env()) == before);
 }
 

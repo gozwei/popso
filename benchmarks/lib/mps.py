@@ -14,7 +14,10 @@ objective, other N rows are dropped), COLUMNS with integer MARKER blocks, RHS
 INDICATORS (" IF row col value": the row only has to hold when the column
 equals the value), quadratic objectives (QUADOBJ: one triangle, QMATRIX and
 QSECTION [objective name]: the whole matrix; objective c'x + 1/2 x'Qx),
-ENDATA.  Comment lines start with '*'.  Quadratic constraints (QCMATRIX,
+ENDATA, LAZYCONS (lines as in ROWS, no N rows; lazy constraints must hold,
+so they are ordinary rows).  Comment lines start with '*', and a field that
+starts with '$' after a data line's complete fields starts a comment (names
+may start with '$' too; see _strip_comment).  Quadratic constraints (QCMATRIX,
 QSECTION of another row) are rejected.
 
 Semantics (common MPS conventions, as in HiGHS/SCIP):
@@ -184,7 +187,7 @@ def read_mps(path) -> Model:
                     section = "OBJSENSE"
                     if len(toks) > 1:
                         _set_sense(m, toks[1])
-                elif head in ("ROWS", "COLUMNS", "RHS", "RANGES", "BOUNDS", "SOS", "INDICATORS"):
+                elif head in ("ROWS", "LAZYCONS", "COLUMNS", "RHS", "RANGES", "BOUNDS", "SOS", "INDICATORS"):
                     section = head
                 elif head == "ENDATA":
                     break
@@ -210,12 +213,16 @@ def read_mps(path) -> Model:
                     raise MPSError(f"line {lineno}: unknown section {head!r}")
                 continue
 
+            if any(t.startswith("$") for t in toks[2:]):
+                toks = _strip_comment(toks, section, m, obj_rows_extra)
             if section == "OBJSENSE":
                 _set_sense(m, toks[0])
             elif section == "OBJNAME":
                 m.obj_name = toks[0]
-            elif section == "ROWS":
+            elif section in ("ROWS", "LAZYCONS"):
                 t, name = toks[0].upper(), toks[1]
+                if t == "N" and section == "LAZYCONS":
+                    raise MPSError(f"line {lineno}: a lazy constraint cannot be a free (N) row")
                 if t == "N":
                     if not m.obj_name:
                         m.obj_name = name
@@ -445,6 +452,41 @@ def read_mps(path) -> Model:
         m.row_vals = [m.row_vals[i] for i in keep]
         m.row_index = {n: k for k, n in enumerate(m.row_names)}
     return m
+
+
+def _strip_comment(toks, section, m, obj_rows_extra):
+    """A data line cut at the '$' that starts a comment, by the rule of the solver's reader
+    (MpsParser::strip_comment): names may start with '$', so a field is a comment only where the line is complete
+    before it and the field is not a name that the line can be read with."""
+
+    def known_row(name):
+        return name in m.row_index or name == m.obj_name or name in obj_rows_extra
+
+    def starts_comment(k):
+        if section in ("COLUMNS", "RHS", "RANGES"):
+            if section == "COLUMNS" and toks[1] == "'MARKER'":
+                return k >= 3
+            if not _is_number(toks[k - 1]) or (section == "COLUMNS" and k == 2):
+                return False
+            # "<row> <value>" with a known row (and nothing but a comment after it) is an entry
+            entry = (k + 1 < len(toks) and known_row(toks[k]) and _is_number(toks[k + 1])
+                     and (k + 2 == len(toks) or toks[k + 2].startswith("$")))
+            return not entry
+        if section == "BOUNDS":
+            if toks[0].upper() in ("UP", "LO", "FX", "LI", "UI"):
+                return k >= 3 and _is_number(toks[k - 1])
+            # "<type> <column> $..." against "<type> <set> $column"
+            return k >= 3 or (toks[1] in m.col_index and toks[2] not in m.col_index)
+        if section == "SOS":
+            return k >= 3 or toks[1].upper() != "SOS"  # "S1 SOS $name"
+        if section in ("INDICATORS", "QCMATRIX", "QUADOBJ", "QMATRIX", "QSECTION"):
+            return k >= 3
+        return True  # ROWS, LAZYCONS: the name is the second field
+
+    for k in range(2, len(toks)):
+        if toks[k].startswith("$") and starts_comment(k):
+            return toks[:k]
+    return toks
 
 
 def _is_number(tok):

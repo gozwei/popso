@@ -164,7 +164,7 @@ x1 1
 | `--start <file>` | starting solution in the same `name value` format; may be partial (see below) |
 | `--duals <file>` | write row duals and reduced costs (`row <name> <value>` / `col <name> <value>` lines) of an LP or continuous QP; for a MILP the fixed-MIP duals (see [Dual values](#dual-values)) |
 | `--format <mps\|lp>` | input format (default: from the file extension) |
-| `--time-limit <sec>` | wall-clock time limit (default: none) |
+| `--time-limit <sec>` | wall-clock time limit (default: none). It is also checked while a finished subproblem's own rows leave the LP |
 | `--threads <n>` | number of threads (0 = all cores, the default) |
 | `--gap <rel>` | relative optimality gap at which the search stops (default 1e-4); the answer's own gap can end slightly above it (see above). For a continuous quadratic model: the distance within which the bound must prove the solution |
 | `--deterministic` | reproducible parallel search (slower; the default is opportunistic). Large root LPs are solved by both LP methods at the same time as in the default mode, but the solver's count of work decides which one wins, not the clock |
@@ -537,7 +537,8 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   is brought to an ordinary unit first (in linear models too). Sums of squares of integer variables are solved as a MILP with exact tangent rows.
 - **LP:** bounded dual simplex with hyper-sparse LU factorization, Forrest–Tomlin updates and
   dual steepest-edge pricing, plus a primal simplex for cleanup. Its check of the bounds after each
-  solve reads only the variables that can matter. An interior-point (barrier)
+  solve reads only the variables that can matter. A repair of a solution whose tiny pivots keep giving singular
+  bases is given up. An interior-point (barrier)
   method: Mehrotra predictor-corrector with Gondzio correctors, AMD ordering and a supernodal
   sparse Cholesky factorization (normal equations or augmented system; its large dense blocks are
   packed for the cache, except in MSVC builds), and a crossover to an
@@ -549,7 +550,8 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   constraint in the subtree.
 - **Presolve:** singleton rows and columns, bound, coefficient and GCD tightening, parallel rows
   and columns, dual fixing and dual bound strengthening, dominated columns, aggregation and
-  substitution, probing, clique merging and clique extension, with full postsolve. A
+  substitution, probing, clique merging and clique extension, implications of binaries that exclude each other merged
+  into one row before probing, and so the bounds that such binaries give another column, with full postsolve. A
   coefficient is never tightened, not even by rounding, below what its row needs. Each new
   solution of the presolved model is checked against the original model during the search. Where
   identical variables are solved as one sum, only the final answer is; from half of the time limit
@@ -559,11 +561,13 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   - Gomory mixed-integer cuts;
   - c-MIR cuts on aggregated rows, and on pairs of very long covering rows;
   - lifted knapsack covers;
-  - clique, implied-bound and zero-half cuts;
+  - clique, implied-bound and zero-half cuts; the probing that finds implied bounds and conflicts for them runs on the
+    threads that are free at the root;
   - tableau cuts at tree nodes;
   - a dynamic cut pool.
 - **Primal heuristics:**
-  - simple rounding, diving and local search;
+  - simple rounding, diving and local search; at a root that already has a solution, one dive guided by it in place of
+    four;
   - the feasibility pump and feasibility jump;
   - large-neighbourhood sub-MIPs: RINS, RENS and crossover;
   - lattice basis reduction for a first solution of a few equations over many integer variables.

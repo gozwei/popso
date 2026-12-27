@@ -347,15 +347,15 @@ struct PresolveOptions {
   // ten models this was made for, one is cured by this switch alone). Off: the row goes with its bound.
   bool singleton_int = false;
   // The variable bounds of one column over binaries of which at most one can be 1 become one row: y >= 3 x1, y >= 2 x2,
-  // x1 + x2 <= 1 give y >= 3 x1 + 2 x2 (presolve/vi_agg.hpp; MILP_VI_AGG switches it on; T-0967, after Chen et al.,
-  // arXiv:2607.04313). 1: for a column y that is no binary; 2: for a binary y too (x1 <= y, x1 + y <= 1). At the start
-  // and before the clique extension and probing. Off: the rows stay as they are.
-  int vi_agg = 0;
+  // x1 + x2 <= 1 give y >= 3 x1 + 2 x2 (presolve/vi_agg.hpp; T-0967, after Chen et al., arXiv:2607.04313). 1 (since
+  // T-1210): for a column y that is no binary; 2: for a binary y too (x1 <= y, x1 + y <= 1). At the start and before the
+  // clique extension and probing. 0 (MILP_VI_AGG=0): the rows stay as they are.
+  int vi_agg = 1;
   // The rows x1 <= y, x2 <= y (or x1 + y <= 1) of binaries of which at most one can be 1 become one row, once: after the
   // cheap reductions, before the first clique extension and probing, and only where the rows that go are worth more than
-  // the scan that finds them (MILP_VI_BINARY_EARLY=1 switches it on; T-1046). Not in a sub-MIP or a restart, and not
-  // beside vi_agg = 2, which merges such rows in every pass. Off: only vi_agg merges.
-  bool vi_binary_early = false;
+  // the scan that finds them (T-1046; on since T-1210, MILP_VI_BINARY_EARLY=0 switches it off). Not in a sub-MIP or a
+  // restart, and not beside vi_agg = 2, which merges such rows in every pass. Off: only vi_agg merges.
+  bool vi_binary_early = true;
   // Row propagation that takes a binary together with the columns it bounds (presolve/vi_prop.hpp; MILP_VI_PROP switches
   // it on; T-0967). 1: the rows; 2: also the objective, between obj_lower and obj_upper; 3: also pairs of literals, whose
   // conflicts go to probing, the clique extension and vi_agg. Only integer columns get bounds. Off: a row's least
@@ -697,8 +697,8 @@ struct PresolveOptions {
   double time_limit = kInf;
 
   // Defaults with switches from MILP_PRESOLVE_OFF, a comma-separated list of option names to disable
-  // (e.g. "probing,dominated"); "all" disables every reduction except the basic ones. With no MILP_* variable
-  // set it equals the default-constructed struct (test_heuristics.cpp, presolve_options_from_env_defaults). Every
+  // (e.g. "probing,dominated"); "all" disables every reduction except the basic ones, also one whose own switch
+  // asks for it (a reduction that becomes a default goes on that list: T-1213). With no MILP_* variable set it equals the default-constructed struct (test_heuristics.cpp, presolve_options_from_env_defaults). Every
   // presolve takes its options from here: the top level's (solver.cpp) and the nested ones through
   // sub_mip_presolve_options (heuristics/submip.hpp; T-0289).
   static PresolveOptions from_env();

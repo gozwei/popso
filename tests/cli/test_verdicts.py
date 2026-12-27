@@ -7,6 +7,7 @@ usage: python3 test_verdicts.py <source dir>
 import contextlib
 import io
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -151,6 +152,68 @@ class RoundedProducts(Judged):
     def test_reference_point(self):
         self.check(sol("OPTIMAL", 1.0, **self.point(1)), 0, "class ok, verdict right, why -", objective=1.0, bound=1.0)
         self.assertTrue(verdict.band_check(mps.read_mps(self.d / "toy.mps"), self.point(1))["ok"])
+
+
+class MpsForms(unittest.TestCase):
+    """benchmarks/lib/mps.py takes '$' comments and LAZYCONS as the solver's reader does (T-1207, T-1208; the lines
+    of tests/test_mps.cpp)."""
+
+    def read(self, text):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "m.mps"
+            path.write_text(text)
+            return mps.read_mps(path)
+
+    def rows(self, m):
+        return {n: (m.row_lo[i], m.row_hi[i], {m.col_names[j]: v for j, v in zip(m.row_cols[i], m.row_vals[i])})
+                for i, n in enumerate(m.row_names)}
+
+    def columns(self, m):
+        return {n: (m.obj[j], m.lb[j], m.ub[j], m.is_int[j]) for j, n in enumerate(m.col_names)}
+
+    def same(self, a, b):
+        self.assertEqual(self.rows(a), self.rows(b))
+        self.assertEqual(self.columns(a), self.columns(b))
+        self.assertEqual((a.quad, a.sos, a.indicators, a.obj_const), (b.quad, b.sos, b.indicators, b.obj_const))
+
+    def test_comments(self):
+        plain = ("NAME t\nROWS\n N obj\n E r1\n L r2\n G r3\nCOLUMNS\n x obj 1 r1 1\n x r2 2\n y r1 1\n y obj 0\n"
+                 " z r3 1\n w r3 1\nRHS\n RHS r1 4 r2 5\n RHS r3 1\nRANGES\n RNG r2 2\nBOUNDS\n UP BND x 4\n"
+                 " FR BND y\n LO BND z 1\n BV BND w\nENDATA\n")
+        noted = ("NAME t\nROWS\n N obj  $ the cost\n E  r1        $t5                  0\n L r2 $\n"
+                 " G r3 $ a b c d e f g h i j\nCOLUMNS\n x obj 1 r1 1 $ both\n x r2 2 $note\n y r1 1 $ r2 7\n"
+                 " y obj 0   $ empty column\n z r3 1 $ a b c d e f g h\n w r3 1 $r9 5\nRHS\n RHS r1 4 r2 5 $ c\n"
+                 " RHS r3 1 $ c d\nRANGES\n RNG r2 2 $ c\nBOUNDS\n UP BND x 4 $ c\n FR BND y $ c d e\n"
+                 " LO BND z 1 $c\n BV BND w $c\nENDATA\n")
+        self.same(self.read(plain), self.read(noted))
+        unnamed = ("RHS\n r1 4 $ c\n r2 5 r3 1 $c\nRANGES\n r2 2 $c\nBOUNDS\n UP x 4 $c\n FR y $c\n"
+                   " LO z 1 $ c\n BV w $ c d\nENDATA\n")
+        self.same(self.read(plain), self.read(plain[:plain.index("RHS\n")] + unnamed))
+
+    def test_comments_in_other_sections(self):
+        text = ("NAME t\nROWS\n N obj 2 1 0 0{0}\n L r\n L i\nCOLUMNS\n M 'MARKER' 'INTORG'{0}\n x r 1\n x i 1\n"
+                " y i 1\nRHS\n RHS r 1\nBOUNDS\n UP BND x 1\n UP BND y 1\nQUADOBJ\n x x 2{0}\nSOS\n"
+                " S1 SOS s 1{0}\n x 1{0}\n y 2\nINDICATORS\n IF i x 1{0}\nENDATA\n")
+        self.same(self.read(text.format("")), self.read(text.format(" $ c d")))
+
+    def test_dollar_names(self):
+        m = self.read("NAME t\nROWS\n N $obj\n L $r $ c\n G s\nCOLUMNS\n $x $obj 1 $r 2\n $x s 1 $ $r 5\n"
+                      " $y s 1 $r 3 $ c\n z s 1 $r 4\nRHS\n $RHS s 1 $r 8\nRANGES\n $RNG s 1 $r 2 $ c\n"
+                      "BOUNDS\n UP $B $x 4 $ c\n FR $B $y\n MI $B z $ c\nENDATA\n")
+        rows, columns = self.rows(m), self.columns(m)
+        self.assertEqual(rows["$r"], (6.0, 8.0, {"$x": 2.0, "$y": 3.0, "z": 4.0}))
+        self.assertEqual(columns["$x"], (1.0, 0.0, 4.0, False))
+        self.assertEqual(columns["$y"][1], -math.inf)
+        self.assertEqual(columns["z"][1], -math.inf)
+
+    def test_lazycons(self):
+        tail = "COLUMNS\n x obj 1 a 1\n x b 1 c 1\nRHS\n RHS a 2 b 3\nENDATA\n"
+        rows = self.read("NAME t\nROWS\n N obj\n L a\n L b\n G c\n" + tail)
+        lazy = self.read("NAME t\nROWS\n N obj\n L a\nLAZYCONS\n L b $ c\n G  c\n" + tail)
+        self.same(rows, lazy)
+        self.assertEqual(self.rows(lazy)["b"][1], 3.0)
+        with self.assertRaisesRegex(mps.MPSError, "lazy constraint cannot be"):
+            self.read("NAME t\nROWS\n N obj\nLAZYCONS\n N f\nENDATA\n")
 
 
 # min 2 x + 3 y + 100, s.t. x + y >= 4, x, y in [0, 1e9]: the optimum is 108. MAX: max -2 x - 3 y - 100, the optimum

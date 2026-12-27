@@ -1901,9 +1901,10 @@ class Regressions(unittest.TestCase):
                             self.assertNotIn(keys[other], stats)
 
     def test_vi_count_lines(self):
-        """T-0967 (MILP_VI_AGG and MILP_VI_PROP, both off): the solve-level lines that count what merged variable bounds and
-        the propagation with variable implications did over every presolve of the solve, per level, and
-        benchmarks/run.py's keys for them. The model's optimum is by enumeration. A line is there only with its switch."""
+        """T-0967 (MILP_VI_AGG, 1 by default since T-1210, and MILP_VI_PROP, off): the solve-level lines that count what
+        merged variable bounds and the propagation with variable implications did over every presolve of the solve, per
+        level, and benchmarks/run.py's keys for them. The model's optimum is by enumeration. A line is there only with its
+        switch: each alone is run with the two that are on by default (MILP_VI_BINARY_EARLY too, T-1210) at 0."""
         sys.path[:0] = [os.path.join(SOURCE, "benchmarks")]
         try:
             import run as bench
@@ -1912,14 +1913,16 @@ class Regressions(unittest.TestCase):
         agg = ("vi_agg_rows", "vi_agg_gone", "vi_agg_bin_rows", "vi_agg_bin_gone")
         prop = ("vi_prop_fixed", "vi_prop_bounds", "vi_prop_obj", "vi_prop_conflicts")
         early = ("vi_early_rows", "vi_early_gone", "vi_early_entries")  # T-1046, the same model's b0 and b1
+        off = {"MILP_VI_AGG": "0", "MILP_VI_BINARY_EARLY": "0"}
         for switches, keys, first, want in (
-                ({}, (), None, ()), ({"MILP_VI_AGG": "0", "MILP_VI_PROP": "0"}, (), None, ()),
-                ({"MILP_VI_AGG": "1"}, agg, "vi_agg_first", (5, 10, 0, 0)),
-                ({"MILP_VI_AGG": "2"}, agg, "vi_agg_first", (5, 10, 2, 2)),
-                ({"MILP_VI_BINARY_EARLY": "1"}, early, None, (2, 2, 2)),  # twice two rows of two entries for one of three
+                ({}, (*agg, *early), "vi_agg_first", (5, 10, 0, 0, 2, 2, 2)),
+                (off, (), None, ()), ({**off, "MILP_VI_PROP": "0"}, (), None, ()),
+                ({**off, "MILP_VI_AGG": "1"}, agg, "vi_agg_first", (5, 10, 0, 0)),
+                ({**off, "MILP_VI_AGG": "2"}, agg, "vi_agg_first", (5, 10, 2, 2)),
+                ({**off, "MILP_VI_BINARY_EARLY": "1"}, early, None, (2, 2, 2)),  # twice two rows of two entries for one of 3
                 ({"MILP_VI_BINARY_EARLY": "1", "MILP_VI_AGG": "2"}, agg, "vi_agg_first", (5, 10, 2, 2)),
-                ({"MILP_VI_PROP": "1"}, prop, "vi_prop_first", (3, 0, 0, 0)),
-                ({"MILP_VI_PROP": "3"}, prop, "vi_prop_first", (3, 0, 0, 4))):
+                ({**off, "MILP_VI_PROP": "1"}, prop, "vi_prop_first", (3, 0, 0, 0)),
+                ({**off, "MILP_VI_PROP": "3"}, prop, "vi_prop_first", (3, 0, 0, 4))):
             for mode in ([], ["--deterministic"]):
                 for threads in ("1", "4"):
                     with self.subTest(switches=switches, mode=mode, threads=threads):
@@ -1930,7 +1933,7 @@ class Regressions(unittest.TestCase):
                             log.write_text(out)
                             stats = bench.log_stats(log)
                         got = {k: v for k, v in stats.items() if k.startswith("vi_")}
-                        self.assertEqual(got, {**dict(zip(keys, want)), **({first: list(want)} if first else {})})
+                        self.assertEqual(got, {**dict(zip(keys, want)), **({first: list(want[:4])} if first else {})})
 
     def test_fixed_value_err_iint(self):
         """T-0756 (MILP_FIXED_VALUE_ERR, on by default since T-0830; the adversary's family iint, seed 6839, T-0683's
@@ -3645,7 +3648,7 @@ class Regressions(unittest.TestCase):
                     self.assertEqual(answer(out), ("OPTIMAL", 611.0))
                     seen = events(out)
                     dives = [e for e in seen if e.endswith("diving")]
-                    self.assertGreaterEqual(len(dives), 2, seen)
+                    self.assertGreaterEqual(len(dives), 1, seen)  # MILP_INC_DIVE_PACE=3 (T-1210) leaves one
                     # With the optimum as the start a round can only "improve" it by a rounding error.
                     self.assertIn(seen[0], ["LNS round 0: improved"] + ["LNS round 0: no"] * bool(given))
                     self.assertIn("RENS", seen[1:])
@@ -3818,18 +3821,19 @@ class Regressions(unittest.TestCase):
 
     def test_root_dive_one(self):
         """T-0986 (MILP_ROOT_DIVE_ONE=k, off): a solve with fewer than k threads runs the vector-length dive alone at the
-        root, and says so once for each root; with k threads or more it is the solve without the switch."""
+        root, and says so once for each root; with k threads or more it is the solve without the switch. Both without
+        MILP_INC_DIVE_PACE (3 by default since T-1210), which leaves this root one dive."""
         path = os.path.join("..", "..", "..", "benchmarks", "instances", "cflp_medium_1.mps")
         for threads in (1, 2, 4):
             args = ["--threads", str(threads), "--deterministic", "--node-limit", "300", "--verbosity", "3"]
-            off = run(path, args, {})
+            off = run(path, args, {"MILP_INC_DIVE_PACE": "0"})
             dives, acted = self.root_dives(off)
             self.assertIn("fractional", dives)
             self.assertIn("vector-length", dives)
             self.assertEqual(acted, [])
             for k in (0, 2, 3):
                 with self.subTest(threads=threads, k=k):
-                    out = run(path, args, {"MILP_ROOT_DIVE_ONE": str(k)})
+                    out = run(path, args, {"MILP_INC_DIVE_PACE": "0", "MILP_ROOT_DIVE_ONE": str(k)})
                     dives, acted = self.root_dives(out)
                     if threads < k:
                         self.assertEqual(set(dives), {"vector-length"})
@@ -3874,19 +3878,16 @@ class Regressions(unittest.TestCase):
         return re.findall(r"(?m)^(Status|Objective|Bound|Nodes|LP iterations|Work): (.*)$", out)
 
     def test_inc_dive_pace(self):
-        """T-1121 (MILP_INC_DIVE_PACE, off; tests/test_root_dive_pace.cpp has the rules): a root that has a point as its
-        dives are set up runs one of them, the vector-length dive (1) or the guided one (2, 3), and says so once for each
-        root. Off, unset and 0: the same solve, no line. A solve repeats itself, and 2 is 3 where no first sub-MIP came
-        by the credit: it enters no count."""
+        """T-1121 (MILP_INC_DIVE_PACE, 3 by default since T-1210; tests/test_root_dive_pace.cpp has the rules): a root that
+        has a point as its dives are set up runs one of them, the vector-length dive (1) or the guided one (2, 3), and
+        says so once for each root. 0: several dives, no line. Unset: 3. A solve repeats itself, and 2 is 3 where no
+        first sub-MIP came by the credit: it enters no count."""
         path = os.path.join("..", "..", "..", "benchmarks", "instances", "cflp_medium_1.mps")
         for threads in (1, 4):
             args = ["--threads", str(threads), "--deterministic", "--node-limit", "300", "--verbosity", "3"]
-            off = run(path, args, {})
+            off = run(path, args, {"MILP_INC_DIVE_PACE": "0"})
             self.assertNotIn("MILP_INC_DIVE_PACE", off)
             self.assertLess(1, len(set(self.root_dives(off)[0])))
-            zero = run(path, args, {"MILP_INC_DIVE_PACE": "0"})
-            self.assertNotIn("MILP_INC_DIVE_PACE", zero)
-            self.assertEqual(self.counts(zero), self.counts(off))
             on = {}
             for value in (1, 2, 3):
                 with self.subTest(threads=threads, value=value):
@@ -3897,6 +3898,9 @@ class Regressions(unittest.TestCase):
                     self.assertEqual(self.root_dives(on[value])[0], kept)
                     again = run(path, args, {"MILP_INC_DIVE_PACE": str(value)})
                     self.assertEqual(self.counts(again), self.counts(on[value]))
+            unset = run(path, args, {})
+            self.assertEqual(self.dive_pace(unset, 3), self.dive_pace(on[3], 3))
+            self.assertEqual(self.counts(unset), self.counts(on[3]))
             if self.dive_pace(on[2], 2)[1][2] == 0:
                 self.assertEqual(self.counts(on[2]), self.counts(on[3]))
 
@@ -3909,7 +3913,7 @@ class Regressions(unittest.TestCase):
             return os.path.join("..", "..", "..", "benchmarks", "instances", name + ".mps")
 
         args = ["--threads", "1", "--deterministic", "--node-limit", "100", "--verbosity", "3"]
-        off = run(model("cflp_medium_1"), args, {"MILP_NO_FJ": "1"})
+        off = run(model("cflp_medium_1"), args, {"MILP_NO_FJ": "1", "MILP_INC_DIVE_PACE": "0"})
         for value in (1, 2, 3):
             with self.subTest(value=value):
                 out = run(model("cflp_medium_1"), args, {"MILP_NO_FJ": "1", "MILP_INC_DIVE_PACE": str(value)})

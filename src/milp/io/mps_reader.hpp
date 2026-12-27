@@ -8,7 +8,15 @@
 // containing spaces are not supported. Gzipped files are not supported (no
 // zlib); decompress first.
 //
+// Comments: a line starting with '*'; and the rest of a data line from a field
+// that starts with '$' and follows the line's complete fields ("x c1 1 $ note",
+// " E r $ note"). Names may start with '$' too: where the line can be read with
+// the field as a known row or column, it is that name.
+//
 // Semantics (common conventions, as in CPLEX / HiGHS / SCIP):
+//  - LAZYCONS (between ROWS and COLUMNS, lines as in ROWS, no N rows): lazy
+//    constraints must hold, so they are read as ordinary rows
+//    (Model::num_lazy_rows counts them).
 //  - The first N row is the objective (or the one named by OBJNAME); other N
 //    rows are dropped together with their coefficients.
 //  - OBJSENSE MAX/MAXIMIZE/MIN/MINIMIZE, on the same line or the next line.
