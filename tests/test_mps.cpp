@@ -619,3 +619,75 @@ TEST(mps_quadratic_constraints) {
   }
   CHECK(error_contains("NAME t\nROWS\n N obj\n L c\nCOLUMNS\n x obj 1 c 1\nQCMATRIX\n x x 1\nENDATA\n", "QCMATRIX"));
 }
+
+// A field that starts with '$' after a line's complete fields starts a comment, however many words it has.
+TEST(mps_dollar_comments) {
+  const std::string plain =
+      "NAME t\nROWS\n N obj\n E r1\n L r2\n G r3\nCOLUMNS\n x obj 1 r1 1\n x r2 2\n y r1 1\n y obj 0\n z r3 1\n w r3 1\n"
+      "RHS\n RHS r1 4 r2 5\n RHS r3 1\nRANGES\n RNG r2 2\nBOUNDS\n UP BND x 4\n FR BND y\n LO BND z 1\n BV BND w\nENDATA\n";
+  const std::string commented =
+      "NAME t\nROWS\n N obj  $ the cost\n E  r1        $t5                  0\n L r2 $\n G r3 $ a b c d e f g h i j\n"
+      "COLUMNS\n x obj 1 r1 1 $ both\n x r2 2 $note\n y r1 1 $ r2 7\n y obj 0   $ empty column\n z r3 1 $ a b c d e f g h\n"
+      " w r3 1 $r9 5\nRHS\n RHS r1 4 r2 5 $ c\n RHS r3 1 $ c d\nRANGES\n RNG r2 2 $ c\n"
+      "BOUNDS\n UP BND x 4 $ c\n FR BND y $ c d e\n LO BND z 1 $c\n BV BND w $c\nENDATA\n";
+  std::vector<std::string> w;
+  const Model a = read_mps_string(plain, &w), b = read_mps_string(commented, &w);
+  CHECK(w.empty());
+  check_same_model(a, b);
+  CHECK_EQ(a.num_rows(), 3);
+  CHECK_EQ(a.num_cols(), 4);
+  // Without set names.
+  const Model c = read_mps_string(
+      "NAME t\nROWS\n N obj\n E r1\n L r2\n G r3\nCOLUMNS\n x obj 1 r1 1\n x r2 2\n y r1 1\n y obj 0\n z r3 1\n w r3 1\n"
+      "RHS\n r1 4 $ c\n r2 5 r3 1 $c\nRANGES\n r2 2 $c\nBOUNDS\n UP x 4 $c\n FR y $c\n LO z 1 $ c\n BV w $ c d\nENDATA\n", &w);
+  CHECK(w.empty());
+  check_same_model(a, c);
+  // The other sections.
+  const Model d = read_mps_string(
+      "NAME t\nROWS\n N obj 2 1 0 0 $ first\n L r\n L i\nCOLUMNS\n M 'MARKER' 'INTORG' $ a b c d e f g\n x r 1\n x i 1\n"
+      " y i 1\nRHS\n RHS r 1\nBOUNDS\n UP BND x 1\n UP BND y 1\nQUADOBJ\n x x 2 $ c\nSOS\n S1 SOS s 1 $ c\n x 1 $ c\n y 2\n"
+      "INDICATORS\n IF i x 1 $ c d e f g h\nENDATA\n");
+  CHECK_EQ(d.obj_priority, 2);
+  CHECK_EQ(d.num_rows(), 1);
+  CHECK_EQ(d.indicators.size(), 1u);
+  CHECK_EQ(d.q_val.size(), 1u);
+  REQUIRE(d.sos.size() == 1);
+  CHECK_EQ(d.sos[0].cols.size(), 2u);
+  // Not a comment: the line is not complete before the field.
+  CHECK(error_contains("NAME t\nROWS\n N obj\nCOLUMNS\n x $ c\nENDATA\n", ":5: unknown row '$'"));
+  CHECK(error_contains("NAME t\nROWS\n N obj\nCOLUMNS\n x obj $ c\nENDATA\n", ":5: COLUMNS: expected"));
+  CHECK(error_contains("NAME t\nROWS\n N obj\nCOLUMNS\n x obj 1\nBOUNDS\n UP BND x $ 4\nENDATA\n", ":7: BOUNDS: expected"));
+}
+
+// Names that start with '$' read as names, also where a comment could stand.
+TEST(mps_dollar_names) {
+  const Model m = read_mps_string(
+      "NAME t\nROWS\n N $obj\n L $r $ c\n G s\nCOLUMNS\n $x $obj 1 $r 2\n $x s 1 $ $r 5\n $y s 1 $r 3 $ c\n z s 1 $r 4\n"
+      "RHS\n $RHS s 1 $r 8\nRANGES\n $RNG s 1 $r 2 $ c\nBOUNDS\n UP $B $x 4 $ c\n FR $B $y\n MI $B z $ c\nENDATA\n");
+  CHECK_EQ(m.num_rows(), 2);
+  CHECK_EQ(m.num_cols(), 3);
+  CHECK_EQ(m.obj[0], 1.0);
+  CHECK_EQ(coef(m, "$r", "$x"), 2.0);
+  CHECK_EQ(coef(m, "$r", "$y"), 3.0);
+  CHECK_EQ(coef(m, "$r", "z"), 4.0);
+  CHECK_EQ(m.row_ub[row(m, "$r")], 8.0);
+  CHECK_EQ(m.row_lb[row(m, "$r")], 6.0);
+  CHECK_EQ(m.row_ub[row(m, "s")], 2.0);
+  CHECK_EQ(m.col_ub[col(m, "$x")], 4.0);
+  CHECK_EQ(m.col_lb[col(m, "$y")], -kInf);
+  CHECK_EQ(m.col_lb[col(m, "z")], -kInf);
+}
+
+// LAZYCONS: lines as in ROWS; the rows must hold, so they are ordinary rows.
+TEST(mps_lazycons) {
+  const std::string tail =
+      "COLUMNS\n x obj -1 a 1\n x b 1 c 2\nRHS\n RHS a 9 b 3\n RHS c 1\nBOUNDS\n UP BND x 10\nENDATA\n";
+  const Model rows = read_mps_string("NAME t\nROWS\n N obj\n L a\n L b\n G c\n" + tail);
+  const Model lazy = read_mps_string("NAME t\nROWS\n N obj\n L a\nLAZYCONS\n L b $ c\n G  c\n" + tail);
+  check_same_model(rows, lazy);
+  CHECK_EQ(rows.num_lazy_rows, 0);
+  CHECK_EQ(lazy.num_lazy_rows, 2);
+  CHECK_EQ(lazy.row_ub[row(lazy, "b")], 3.0);
+  CHECK(error_contains("NAME t\nROWS\n N obj\nLAZYCONS\n N f\nENDATA\n", ":5: LAZYCONS: a lazy constraint cannot be"));
+  CHECK(error_contains("NAME t\nROWS\n N obj\nUSERCUTS\n L f\nENDATA\n", "unsupported MPS section 'USERCUTS'"));
+}

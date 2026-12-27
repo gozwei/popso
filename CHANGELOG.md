@@ -2,6 +2,131 @@
 
 ## Unreleased
 
+## v0.23.0 — 2026-12-26
+
+Six internal switches have a new default. One starts the search sooner where the root has a solution, two merge rows in
+presolve, two end steps that could run on for minutes, and one spreads a step at the root over free threads. Each is
+described below with the value that gives the old behaviour. More MPS files can be read.
+
+**Speed on linear models: no change on average.** On the 240 models of the MIPLIB 2017 benchmark set (seeds 1 to 3,
+120 s, 4 threads, a gap of 1e-6, Linux x86-64 on an AMD EPYC 4465P) the time against v0.22.0 is 1.001 [0.989, 1.014]
+(90% interval; shifted geometric means 30.8 s for both). 341 of 720 runs are solved against 337 (114, 113 and 114 on the
+three seeds against 112, 112 and 113), none is answered wrong and none crashed. On the 179 models whose search differs
+from v0.22.0's in deterministic runs the time is 0.998 [0.984, 1.016].
+
+- Two solved runs are lost: comp07-2idx on seed 2, which v0.22.0 solves in 5.6 s, and tbfp-network on seed 3. Six are
+  gained: brazil3 and tbfp-network on seed 2, neos-631710 and net12 on seed 3, supportcase33 and triptim1 on seed 1.
+- neos-933966 takes about three times as long on every seed (33 to 41 s against 9 to 14 s); see the known issues.
+- Solutions at the end of a run are better than v0.22.0's in 107 of the 720 runs, worse in 104, and the same (to 1e-4,
+  or none in both) in the others. A run without a solution counts as worse than one with. Better on all three seeds:
+  leo1, map16715-04, neos-3024952-loue, neos-4763324-toguru, neos-4954672-berkel, ns1760995, sp97ar and uct-subprob.
+  Worse on all three: cmflsp50-24-8-8 (see below), co-100 (6.00, 5.96 and 3.86 million against 2.69, 2.68 and
+  3.81 million) and proteindesign121hz512p9 (by less than 0.5%).
+
+**Deterministic runs: as many models solved.** On the same 240 models (`--deterministic`, seeds 1 to 3, 2 threads, a
+work limit of 2e11, the default gap of 1e-4) 349 of 720 runs are solved, as in v0.22.0, and none is answered wrong. No
+model is lost or gained on all three seeds. The work on the 118 models that both versions solve is 0.971 [0.934, 1.010]
+of v0.22.0's (90% interval): the interval contains 1, so this does not prove a gain. decomp2 takes 1.6 times the work on
+every seed (about 2 s), pg 0.62 to 0.67.
+
+- Lost: blp-ic98 and comp07-2idx on seed 2, mushroom-best, neos-2746589-doon and ns1116954 on seed 1, neos-631710 on
+  seeds 1 and 2. Gained: gen-ip054, ns1116954 and radiationm40-10-02 on seed 2, gfd-schedulen180f7d50m30k18 and
+  neos-631710 on seed 3, savsched1 and supportcase33 on seed 1.
+
+**Three models have runs that end without a solution where v0.22.0 has one:**
+
+- academictimetablesmall: in the deterministic runs v0.22.0 ends with a solution on two of three seeds and v0.23.0 on
+  none. `MILP_VI_BINARY_EARLY=0` gives both back. In the timed runs v0.22.0 has one on seeds 1 and 3, and v0.23.0 on
+  seed 1 only, a worse one (1853 against 1455).
+- rd-rplusc-21: in the deterministic runs v0.23.0 has none on one seed of three, and `MILP_VI_AGG=0` gives it back. In
+  the timed runs each version has none on one seed.
+- cmflsp50-24-8-8, in the timed runs: the solution is about 5% worse than v0.22.0's on seeds 1 and 2, and on seed 3
+  there is none. This did not repeat. Three more runs with the same settings all end with a solution that is better than
+  v0.22.0's or within 1% of it, and so do three runs with all six switches at their old values. So no switch is found to
+  cause it; a search with several threads does not repeat exactly. In the deterministic runs both versions give the same
+  result.
+
+**Models with second-order cones and integer variables: no change in speed.** Timed on 64 CBLIB models (the same
+machine, seeds and limits), the time against v0.22.0 is 0.999 [0.989, 1.009] (90% interval), with 133 of 192 runs solved
+against 132. One solved run is lost (o7_ar2_1 on seed 1, which v0.22.0 proves after 116 of the 120 s) and two are gained
+(b1bigflowc on seed 2, classical_50_0 on seed 1). No answer is wrong, and no run ends NUMERIC with either version.
+
+**Quadratic models.** On 4,820 quadratic models (from CBLIB, QPLIB and Maros-Meszaros, and models built for the test),
+one thread each, no answer is wrong and none is lost. One model built for the test ends OPTIMAL instead of NUMERIC.
+
+**Known issues:**
+- neos-933966 is about three times slower. In the timed runs v0.22.0 proves it at the root, and v0.23.0 needs 209 to 552
+  nodes. With `MILP_INC_DIVE_PACE=0` v0.23.0 proves it at the root again, on all three seeds.
+- acc-tight5 can get much dearer: in deterministic runs with 4 threads it takes 199 times v0.22.0's work on seed 2, and
+  0.95 and 0.72 on seeds 1 and 3. The cause is `MILP_VI_BINARY_EARLY=1`.
+- The solver can use more memory than `--mem-limit` allows. In deterministic runs with a limit of 3000 MB
+  neos-5114902-kasavu reached 7.2 to 8.2 GB before it stopped with MEMORY_LIMIT. v0.22.0 reached 4.6 to 5.1 GB there and
+  ended at the work limit, with worse solutions (732, 736 and 728 against 681, 691 and 726). With `MILP_INC_DIVE_PACE=0`
+  v0.23.0 ends as v0.22.0 does (tried on seed 1). In the timed runs, with a limit of 8192 MB, both versions end with
+  MEMORY_LIMIT on all three seeds. Neither solves the model.
+- Presolve can answer a model wrongly that has numbers of 2^34 (1.7e10) and more beside numbers near 1, as v0.21.0 lists
+  it. Nothing has changed in this release.
+- The other known issues stay as v0.22.0, v0.21.0, v0.20.0, v0.19.0 and v0.18.0 list them, except QPLIB_8585, which now
+  stops at its time limit. Of the 38,000 models built to break the solver 291 are answered wrongly, as many as in
+  v0.22.0, and each of them ends exactly as there.
+
+**All changes:**
+- **QPLIB_8585 stops at its time limit.** The step that takes a finished subproblem's own rows out of the LP looked at
+  no limit, and on this model it went on for minutes after the time was up. It now ends at the time limit, the work
+  limit or an interrupt. With a limit of 300 s (one thread) v0.23.0 ends after 300.1 s; v0.21.0 took 701 s on such a
+  machine and v0.22.0 599 s. `MILP_PIVOT_OUT_STOP=1` is the new default (`0` gives the old behaviour). Measured with a
+  development version on the 176 QPLIB and CBLIB models that reach the step and end before their time limit: the same
+  answer, bound, nodes and LP iterations with and without it.
+- **Cut generation at the root uses free threads for its probing.** Before the first cuts the solver fixes binary
+  variables one after the other to see what follows from each. That now runs on the threads that have nothing to do at
+  that time. The result is the same to the last bit, whatever the number of threads. `MILP_CUT_PROBE_PAR=1` is the new
+  default (`0` gives the old behaviour). Measured with development versions on 14 MIPLIB 2017 models where this step
+  takes 0.05 s or more (4 threads, two seeds): it takes 0.58 to 0.65 of the time (median). It is a small part of most
+  solves, so a whole solve gains much less. In 20 of 20 deterministic pairs the nodes, LP iterations, work and answer
+  are equal.
+- **An LP repair that goes round in circles is given up.** When a finished LP turns out to be not quite optimal, popso
+  repairs it with a few more pivots. If those pivots are tiny they can lead back to the same place again and again: on
+  neos-5018451-chiese one such repair took 4,790 s of a root of 4,877 s, and neither the work limit nor the `Work:` line
+  saw it. The repair now ends after 10 such rounds, very long rows are searched by an index, and a factorization that
+  does far more than its size suggests is charged what it did. `MILP_RANGE_REPAIR_STOP=1` is the new default (`0` gives
+  the old behaviour). With it the cuts of that model take 16 to 30 s instead of 870 s and more; the model is still not
+  solved. **The `Work:` line can be higher on a few models, and a work limit can end them at another place.** Measured
+  with development versions on 130 models (deterministic, two threads, a work limit of 1e11): 121 give the same result
+  with the same work, and none of the nine others gets another objective.
+- **One dive instead of four at a root that already has a solution.** The solver used to run up to four diving
+  heuristics at the root whether it had a solution or not. Where it has one, it now runs only the dive that is guided by
+  that solution, and goes on to the search sooner. `MILP_INC_DIVE_PACE=3` is the new default (`0` gives the old
+  behaviour). Measured with a development version on 285 public MIPLIB models (deterministic, 4 threads, two seeds): on
+  the 128 that it changes and that both versions solve, the work is 0.928 of what it was [0.892, 0.966] (90% interval).
+  It is not a gain on every model: at the second seed 53 take less work and 10 take more, neos-953928 takes 2.5 to 4.7
+  times the work by this change alone (with the next change it takes much less than before), and over the two seeds
+  three runs no longer end within the work limit and two new ones do. The timed runs of v0.23.0 (above) show no gain in
+  speed.
+- **Presolve merges rows of yes/no variables that exclude each other earlier.** Rows such as `x1 <= y` and `x2 <= y`,
+  where at most one of `x1` and `x2` can be 1, become the one row `x1 + x2 <= y`, which is smaller and stronger. This
+  now happens once before probing, where the rows that go are worth the search for them. `MILP_VI_BINARY_EARLY=1` is the
+  new default (`0` gives the old behaviour). The gain is mostly on one model: neos-953928 takes 0.02 of the work (137
+  rows replace 10,503), and in v0.23.0, with all six new defaults, 0.017 to 0.019 of v0.22.0's on three seeds. Measured
+  with a development version on the 12 of 285 public MIPLIB models that it was seen to change (deterministic, 4 threads,
+  two seeds), the work is 0.71 of what it was, and 0.98 without neos-953928. Single runs can get much dearer: acc-tight5
+  takes 199 times the work at one of the two seeds. The timed runs of v0.23.0 (above) show no gain in speed.
+- **Presolve merges the bounds that such variables give an integer or continuous variable.** `y >= 3 x1` and
+  `y >= 2 x2`, where at most one of `x1` and `x2` can be 1, become `y >= 3 x1 + 2 x2`. `MILP_VI_AGG=1` is the new
+  default (`0` gives the old behaviour, `2` merges the rows of yes/no variables in every round too). Measured in the
+  same way on the 12 models that it was seen to change: the work is 0.86 of what it was, and 0.97 without the best
+  model, neos-4391920-timok, which takes 0.22 (in v0.23.0, with all six new defaults, 0.19 to 0.24 of v0.22.0's on three
+  seeds). At one of the two seeds l2p12 no longer ends within the work limit and cvrpsimple2i now does, and
+  drayage-25-32 takes 2.4 times the work. The timed runs of v0.23.0 (above) show no gain in speed.
+- **More MPS files are read.** A field that starts with `$` after the fields of a line now starts a comment, and the
+  `LAZYCONS` section is accepted: lazy constraints must hold, so they are read as ordinary rows, and the `Model` line
+  says how many there were. Names that start with `$` still work. Four MIPLIB models that were refused can now be read:
+  rvb-sub, neos-5044663-wairoa, diameterc-msts-v40a100d5i and diameterc-mstc-v20a190d5i.
+- The benchmark tools' MPS reader takes `$` comments and the `LAZYCONS` section, as popso's reader does.
+- **Fixed: `MILP_PRESOLVE_OFF=all` turns off every presolve reduction except the basic ones again.** Six that became
+  defaults over time were not on its list and stayed on. They now also have names of their own there: `vi_agg`,
+  `vi_binary_early`, `merge_items`, `parity_fix`, `group_prop` and `int_div`. Nothing changes where the variable is not
+  set.
+
 ## v0.22.0 — 2026-12-26
 
 Six internal switches have a new default. Three act on models with quadratic constraints or cones and integer variables:

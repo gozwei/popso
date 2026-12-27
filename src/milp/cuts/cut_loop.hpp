@@ -87,6 +87,7 @@ bool rlt_stage_enabled();  // MILP_RLT=3 or 4
 // `debug_point` (optional): CutLoopOptions::debug_point.
 // `first_root`: CutLoopOptions::first_root.
 // `obj_step`: CutLoopOptions::obj_step.
+// `probe_threads` (optional): CutLoopOptions::probe_threads, used with MILP_CUT_PROBE_PAR and not in a sub-MIP.
 CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverParams& params, const Logger& log,
                            const Timer& timer, double cutoff, CutData* data = nullptr, bool sub_mip = false,
                            std::vector<Cut>* dropped = nullptr,
@@ -100,7 +101,7 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                                fix_fn = {},
                            bool time_share = true, bool obj_integral = false,
                            const std::vector<double>* debug_point = nullptr, bool first_root = false,
-                           double obj_step = 1.0);
+                           double obj_step = 1.0, const std::function<int()>& probe_threads = {});
 
 // MILP_ROOT_METRIC=1 (diagnostics, off; read once per process): "ROOTMETRIC" lines at verbosity 1 for the main search's
 // first root cut loop: after its initial LP, after each round and at its end (before the RLT stage) the LP's objective
@@ -216,6 +217,11 @@ struct CutLoopOptions {
   // SepaContext::threads of the rounds. More than one: a round's separators run as tasks on that many threads and
   // c-MIR's start rows on all of them (cut_loop.cpp, separate_round); the cuts and their order do not depend on it.
   int threads = 1;
+  // The threads that are free for the cut probing, this one included, at the time of the call (CutData::probe; the
+  // probing gives the same data for any number). None: this thread alone. MILP_CUT_PROBE_PAR.
+  std::function<int()> probe_threads;
+  // No probing, or no more of it, once the incumbent closes the gap (gap_closed; the first round would not run then).
+  bool probe_gap_stop = false;
   // Degenerate moves (MILP_DEGEN_MOVES, default 0; root loops only, not sub-MIPs): on a dual degenerate LP,
   // primal pivots inside the optimal face towards the rounding of the LP point (DualSimplex::degenerate_moves)
   // after the initial solve (bit 1), after every round's re-solve (bit 2), or after the rounds only while the bound

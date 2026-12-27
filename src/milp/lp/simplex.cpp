@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "milp/core/interrupt.hpp"
+#include "milp/core/once_switch.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/lp/exact_dot.hpp"
 #include "milp/lp/lazy_ratio.hpp"
@@ -279,6 +280,9 @@ std::atomic<long long> g_ratio_logical_below{0};
 std::atomic<int> g_ratio_override{-1};
 // MILP_REPAIR_TINY_BLOCK (CheckCounts::tiny_*) and its test override (-1: the environment).
 std::atomic<long long> g_tiny_blocks{0}, g_tiny_repairs{0}, g_tiny_repaired{0};
+// MILP_RANGE_REPAIR_STOP (CheckCounts::tiny_singular, tiny_ended, row_index_*).
+std::atomic<long long> g_tiny_singular{0}, g_tiny_ended{0}, g_row_index_refactors{0}, g_row_index_charged{0};
+std::atomic<long long> g_row_index_extra{0};
 std::atomic<int> g_tiny_override{-1};
 // MILP_LP_DUAL_FLOOR_REL (CheckCounts::floor_*) and its test override (-1: the environment).
 std::atomic<long long> g_floor_measures{0}, g_floor_cols{0}, g_floor_steps{0}, g_floor_charges{0}, g_floor_repairs{0};
@@ -1142,8 +1146,7 @@ bool DualSimplex::refactor(bool renumber, bool keep_singular) {
   lu_.factorize(m_, start, index, value, &replaced);
   if (keep_singular && !replaced.empty()) {  // the factor is of another basis than this one
     has_factor_ = false;
-    add_work(kWorkRefactorBasis * static_cast<long long>(fac_index_.size()) + kWorkRefactorFactor * lu_.factor_nnz() +
-             m_);
+    add_work(refactor_work());
     return false;
   }
   if (!replaced.empty()) values_ok_ = false, moves_.clear(), masks_.basis_changed();
@@ -1180,9 +1183,24 @@ bool DualSimplex::refactor(bool renumber, bool keep_singular) {
     }
   }
   has_factor_ = true;
-  add_work(kWorkRefactorBasis * static_cast<long long>(fac_index_.size()) + kWorkRefactorFactor * lu_.factor_nnz() +
-           m_);
+  add_work(refactor_work());
   return replaced.empty();
+}
+
+long long DualSimplex::refactor_work() const {
+  return factor_charge(kWorkRefactorBasis * static_cast<long long>(fac_index_.size()) +
+                           kWorkRefactorFactor * lu_.factor_nnz() + m_,
+                       lu_);
+}
+
+long long DualSimplex::factor_charge(long long usual, const LuFactor& lu) {
+  const long long done = lu.row_index_work();
+  if (done == 0) [[likely]] return usual;
+  g_row_index_refactors.fetch_add(1, std::memory_order_relaxed);
+  if (done <= kFactorOver * usual) return usual;
+  g_row_index_charged.fetch_add(1, std::memory_order_relaxed);
+  g_row_index_extra.fetch_add(done - usual, std::memory_order_relaxed);
+  return done;
 }
 
 void DualSimplex::count_iteration_work(Index rho_count, Index col_count) {
@@ -2923,6 +2941,11 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.ratio_logical_fired = g_ratio_logical_fired.load(std::memory_order_relaxed);
   c.ratio_logical_below = g_ratio_logical_below.load(std::memory_order_relaxed);
   c.tiny_blocks = g_tiny_blocks.load(std::memory_order_relaxed);
+  c.tiny_singular = g_tiny_singular.load(std::memory_order_relaxed);
+  c.tiny_ended = g_tiny_ended.load(std::memory_order_relaxed);
+  c.row_index_refactors = g_row_index_refactors.load(std::memory_order_relaxed);
+  c.row_index_charged = g_row_index_charged.load(std::memory_order_relaxed);
+  c.row_index_extra = g_row_index_extra.load(std::memory_order_relaxed);
   c.tiny_repairs = g_tiny_repairs.load(std::memory_order_relaxed);
   c.tiny_repaired = g_tiny_repaired.load(std::memory_order_relaxed);
   c.floor_measures = g_floor_measures.load(std::memory_order_relaxed);
@@ -5880,7 +5903,17 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt, const CleanupRules* rule
       Index c0 = 0;
       double w0 = 0.0, s0 = 0.0;
       if (trace) primal_infeasibility(ptol, c0, w0, s0);
-      refactor();
+      const bool whole = refactor();
+      if (tiny_open_) [[unlikely]] {
+        tiny_open_ = false;
+        if (!whole) ++tiny_singular_, g_tiny_singular.fetch_add(1, std::memory_order_relaxed);
+        if (tiny_singular_ >= kTinySingular && once_switch_on(OnceSwitch::RangeRepairStop)) {
+          g_tiny_ended.fetch_add(1, std::memory_order_relaxed);
+          if (lptrace::on()) [[unlikely]]
+            lptrace::line("mark rs");
+          return fail("the range repair's tiny pivots end in singular bases");
+        }
+      }
       compute_primal();
       compute_duals();
       // From Bland's start on the rule is the same at every pivot, so what the loop does next is in the state.
@@ -6063,6 +6096,7 @@ LpStatus DualSimplex::primal_loop(const LpOptions& opt, const CleanupRules* rule
     if (tiny_r >= 0) {
       r = tiny_r, theta = tiny_theta, leave_lower = tiny_lower;
       ++tiny_blocked_;
+      tiny_open_ = true;
       g_tiny_blocks.fetch_add(1, std::memory_order_relaxed);
       if (lptrace::on()) [[unlikely]]
         lptrace::line("mark tb");
@@ -9203,6 +9237,8 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st, int degen,
   // MILP_REPAIR_TINY_BLOCK: optimal repairs only, their clean-up and its implied retries (tiny_block_).
   tiny_block_ = !proof && repair_tiny_block_enabled();
   tiny_blocked_ = 0;
+  tiny_open_ = false;
+  tiny_singular_ = 0;
   LpStatus rs = proof ? primal_cold(copt) : primal_loop(copt);
   implied_block_ = false;
   cold_weights_ = true;
@@ -9244,7 +9280,8 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st, int degen,
   }
   const bool tiny_on = tiny_block_;
   const long long tiny = tiny_blocked_;
-  tiny_block_ = false;
+  const int tiny_singular = tiny_singular_;
+  tiny_block_ = tiny_open_ = false;
   implied_q_ = -1;
   dftol_ = keep.dftol_;
   floor_old_.clear();
@@ -9307,8 +9344,10 @@ LpStatus DualSimplex::range_repair(const LpOptions& opt, LpStatus st, int degen,
     if (ok) g_ratio_logical_repaired.fetch_add(1, std::memory_order_relaxed);
   }
   if (trace) {
-    char tiny_note[64] = "";
-    if (tiny_on) std::snprintf(tiny_note, sizeof tiny_note, " (%lld tiny entries blocked)", tiny);
+    char tiny_note[96] = "";
+    if (tiny_on)
+      std::snprintf(tiny_note, sizeof tiny_note, " (%lld tiny entries blocked, %d singular bases after one)", tiny,
+                    tiny_singular);
     std::fprintf(stderr, "LPTRACE range repair (%s%s): %s after %lld it (%d implied retries)%s, objective %.12g -> %.12g, excess %.3g -> %.3g (tol %.3g), %s%s\n",
                  proof ? "unverified proof" : "optimal", degen_only ? ", nominal steps only" : "", to_string(rs), its,
                  implied_retries, tiny_note,

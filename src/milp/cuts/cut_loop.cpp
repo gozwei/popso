@@ -12,6 +12,7 @@
 #include <unordered_set>
 
 #include "milp/core/interrupt.hpp"
+#include "milp/core/once_switch.hpp"
 #include "milp/core/worker_pool.hpp"
 #include "milp/core/work.hpp"
 #include "milp/cuts/cancel_agg.hpp"
@@ -302,7 +303,7 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            const std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)>&
                                fix_fn,
                            bool time_share, bool obj_integral, const std::vector<double>* debug_point,
-                           bool first_root, double obj_step) {
+                           bool first_root, double obj_step, const std::function<int()>& probe_threads) {
   if (cuts_disabled_by_env()) return CutLoopStats{};
   CutLoopOptions opt;
   opt.debug_point = debug_point;
@@ -392,6 +393,12 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
     if (const char* c = std::getenv("MILP_SLOW_ROOT_CUT_REL")) opt.resolve_work_rel = std::atof(c);
   }
   if (!sub_mip) {
+    // MILP_CUT_PROBE_PAR (1 by default; T-1193): 1 the cut probing on the threads that are free, the same data; 2 also
+    // none of it once the incumbent closes the gap.
+    if (const double par = once_switch(OnceSwitch::CutProbePar); par >= 1.0) {
+      opt.probe_threads = probe_threads;
+      opt.probe_gap_stop = par >= 2.0;
+    }
     // Flat root loops (default; MILP_DEGEN_MOVES=0 MILP_FLAT_CUTS=0 switch them off): degenerate moves after the
     // rounds while the bound has not moved (bit 4), and the binding cuts of such a loop stay when the moves
     // at least halved the fractional count. Only on models with at least flat_frac of the free integer columns
@@ -633,14 +640,26 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
                            : env_work           ? std::atoll(env_work)
                                                 : std::clamp<long long>(2000 * nnz, 1000000LL, 500000000LL);
     const double t0 = timer.elapsed();
-    // At the time limit the probing stops (its work budget alone took up to 6.5 s on fiball at 1 thread: a
-    // 10 s limit overran by 10 s on a loaded machine).
-    data.probe(p, lp.x(), work, [&] { return timer.elapsed() > opt.total_time_limit; });
-    loop_work += static_cast<double>(work);  // its budget (counted by the time cap too)
-    log.log(2, "  cut probing: %zu implied bounds, %zu literal conflicts, %zu implied variable bounds, %.2fs\n",
-            data.probe_imps.size(), data.conflict_lit.size() / 2, data.num_implied_vbs, timer.elapsed() - t0);
-    if (data.num_huge_derived > 0) {
-      log.log(2, "  cut probing: %zu derived bound candidates beyond +-%g left out\n", data.num_huge_derived, CutData::kMaxDerived);
+    if (opt.probe_gap_stop && gap_closed_at(lp.objective())) {
+      log.log(2, "  gap closed by the incumbent, no cut probing\n");
+    } else {
+      // At the time limit the probing stops (its work budget alone took up to 6.5 s on fiball at 1 thread: a
+      // 10 s limit overran by 10 s on a loaded machine).
+      const ProbeRun run = data.probe(
+          p, lp.x(), work,
+          [&] { return timer.elapsed() > opt.total_time_limit || (opt.probe_gap_stop && gap_closed_at(lp.objective())); },
+          opt.probe_threads);
+      loop_work += static_cast<double>(work);  // its budget (counted by the time cap too)
+      log.log(2, "  cut probing: %zu implied bounds, %zu literal conflicts, %zu implied variable bounds, %.2fs\n",
+              data.probe_imps.size(), data.conflict_lit.size() / 2, data.num_implied_vbs, timer.elapsed() - t0);
+      log.log(run.on_threads > 0 ? 2 : 3,
+              "  cut probing: %zu binaries (%.3g entries), %zu of them on up to %d threads, %zu more past the end, %.4fs\n",
+              run.probes, static_cast<double>(run.work), run.on_threads - run.beyond, run.threads, run.beyond,
+              timer.elapsed() - t0);
+      if (data.num_huge_derived > 0) {
+        log.log(2, "  cut probing: %zu derived bound candidates beyond +-%g left out\n", data.num_huge_derived,
+                CutData::kMaxDerived);
+      }
     }
   }
 

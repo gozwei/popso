@@ -156,6 +156,10 @@ class LuFactor {
   // Refactoring pays off once the extra solve work caused by the updates
   // (accumulated since the last factorization) exceeds the factorization work.
   bool wants_refactor() const { return eta_work_ > factor_work_ || ft_unstable_; }
+  // MILP_RANGE_REPAIR_STOP: the work of the last factorization, its pivot search included, where a kernel row was
+  // long enough and asked often enough for an index (else 0). factor_nnz() says nothing about them:
+  // neos-5018451-chiese's kernels (T-1200) touch hundreds of times the entries that they leave in the factor.
+  long long row_index_work() const { return row_index_work_; }
   bool update_unstable() const { return ft_unstable_; }  // a Forrest-Tomlin update asked for the refactorization
 
   bool forrest_tomlin = true;  // false: product-form updates only
@@ -384,6 +388,7 @@ class LuFactor {
   double factor_work_ = 0.0, eta_work_ = 0.0;
   bool aborted_ = false, over_storage_ = false;
   long long storage_peak_ = 0;
+  long long row_index_work_ = 0;
 };
 
 }  // namespace milp

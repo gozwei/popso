@@ -8070,6 +8070,12 @@ PresolveOptions PresolveOptions::from_env() {
   if (off("sparsify_protect")) o.sparsify_protect = false;
   if (off("implint")) o.implied_int = false;
   if (off("implint_dual")) o.implied_int_dual = false;
+  if (off("group_prop")) o.group_prop = false;
+  if (off("int_div")) o.int_divisors = false;
+  if (off("parity_fix")) o.parity_fix = false;
+  if (off("merge_items")) o.merge_items = false;
+  if (off("vi_agg")) o.vi_agg = 0;
+  if (off("vi_binary_early")) o.vi_binary_early = false;
   if (s.find(",cost_cancel,") != std::string::npos) o.cost_cancel = false;  // a fix, not a reduction: not by "all"
   if (s.find(",forcing_price,") != std::string::npos) o.forcing_price = false;  // likewise
   if (s.find(",subst_keep,") != std::string::npos) o.subst_keep = false;    // a fix as well

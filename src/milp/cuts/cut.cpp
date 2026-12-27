@@ -4,17 +4,21 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 
 #include "milp/core/interrupt.hpp"
+#include "milp/core/worker_pool.hpp"
 #include "milp/search/propagation.hpp"
 
 namespace milp {
@@ -234,15 +238,112 @@ void CutData::build(const MipProblem& p) {
   }
 }
 
-void CutData::probe(const MipProblem& p, const double* x, long long work_limit, const std::function<bool()>& stop) {
+namespace {
+
+// CutData::probe on several threads: a batch ends once they hold this many conflicts and columns.
+constexpr long long kProbeBatchImplied = 1000000;
+
+// What fixing a binary to 0 / 1 gives for a column that is not binary: its bounds under each value, and which side of
+// them is tighter than the column's own.
+struct ProbedColumn {
+  Index j;
+  bool upper, lower;
+  double u0, u1, l0, l1;
+};
+
+// The two propagations of a binary from the global bounds (CutData::probe). Nothing goes from one binary to the next:
+// every prober gives the same results for y, whatever it did before.
+class CutProber {
+ public:
+  CutProber(const MipProblem& p, std::shared_ptr<const SparseMatrix> rows, bool vbs)
+      : p_(p), vbs_(vbs), prop_(p, std::move(rows)), lb_(p.col_lb), ub_(p.col_ub), seed_(1) {
+    const size_t n = static_cast<size_t>(p.num_cols());
+    prop_.work_limit = std::max<long long>(2 * static_cast<long long>(p.A.index.size()), 100000);  // per propagation
+    prop_.continuous = true;  // e.g. time windows: a chain of arcs implies other arcs through the times
+    prop_.robust = prop_robust_enabled();
+    for (Side& s : side_) s.l.resize(n), s.u.resize(n), s.st.assign(n, -1);
+  }
+
+  // Propagates y = 0 and y = 1; false when one of them is infeasible (y is fixed: left to presolve). Sets `work`.
+  bool run(Index y, long long& work) {
+    bool ok[2];
+    work = 0;
+    for (int v = 0; v < 2; ++v) {
+      Side& s = side_[v];
+      s.t.clear();
+      seed_[0] = y;
+      lb_[y] = ub_[y] = v;
+      ok[v] = prop_.propagate(lb_, ub_, seed_, s.t);
+      work += prop_.last_work + 1;
+      for (Index j : s.t) s.l[j] = lb_[j], s.u[j] = ub_[j], s.st[j] = y;
+      for (Index j : s.t) lb_[j] = p_.col_lb[j], ub_[j] = p_.col_ub[j];
+      lb_[y] = 0.0, ub_[y] = 1.0;
+    }
+    return ok[0] && ok[1];
+  }
+
+  // What the last run (of y) implies, in the order of the propagations: pair(q) for two literals in conflict (the
+  // smaller one in the upper half of q), column(c) for a column that is not binary.
+  template <class Pair, class Column>
+  void implied(Index y, Pair&& pair, Column&& column) const {
+    const Side &s0 = side_[0], &s1 = side_[1];
+    for (int side = 0; side < 2; ++side) {
+      for (Index j : side_[side].t) {
+        if (j == y || (side == 1 && s0.st[j] == y)) continue;  // each column once
+        const double lo = p_.col_lb[j], hi = p_.col_ub[j];
+        const double c0u = s0.st[j] == y ? s0.u[j] : hi, c1u = s1.st[j] == y ? s1.u[j] : hi;
+        const double c0l = s0.st[j] == y ? s0.l[j] : lo, c1l = s1.st[j] == y ? s1.l[j] : lo;
+        if (is_binary(p_, j)) {
+          // y = v implies x_j = w: literals (y = v) and (x_j = 1 - w) conflict.
+          for (int v = 0; v < 2; ++v) {
+            const double cu = v ? c1u : c0u, cl = v ? c1l : c0l;
+            if (cu > 0.5 && cl < 0.5) continue;
+            const uint64_t a = static_cast<uint64_t>(v ? 2 * y : 2 * y + 1);
+            const uint64_t b = static_cast<uint64_t>(cu < 0.5 ? 2 * j : 2 * j + 1);
+            pair(std::min(a, b) << 32 | std::max(a, b));
+          }
+          continue;
+        }
+        ProbedColumn c{j, false, false, c0u, c1u, c0l, c1l};
+        const bool up = is_finite(c0u) && is_finite(c1u), low = is_finite(c0l) && is_finite(c1l);
+        if (!p_.is_int[j]) {
+          if (!vbs_) continue;
+          c.upper = up && std::min(c0u, c1u) < hi - 1e-6 * (1.0 + std::abs(hi));
+          c.lower = low && std::max(c0l, c1l) > lo + 1e-6 * (1.0 + std::abs(lo));
+        } else {
+          c.upper = up && std::min(c0u, c1u) < hi - 1e-6;
+          c.lower = low && std::max(c0l, c1l) > lo + 1e-6;
+        }
+        if (c.upper || c.lower) column(c);
+      }
+    }
+  }
+
+ private:
+  struct Side {
+    std::vector<double> l, u;  // bounds after y = v, valid where st == y
+    std::vector<Index> st, t;  // t: the tightened columns, one entry for each tightening
+  };
+  const MipProblem& p_;
+  const bool vbs_;
+  DomainPropagator prop_;
+  std::vector<double> lb_, ub_;
+  std::vector<Index> seed_;
+  Side side_[2];
+};
+
+}  // namespace
+
+ProbeRun CutData::probe(const MipProblem& p, const double* x, long long work_limit, const std::function<bool()>& stop,
+                        const std::function<int()>& free_threads) {
   probed = true;
+  ProbeRun res;
   const Index n = p.num_cols();
-  auto binary = [&](Index j) { return p.is_int[j] && p.col_lb[j] == 0.0 && p.col_ub[j] == 1.0; };
   std::vector<Index> order;
   for (Index j = 0; j < n; ++j) {
-    if (binary(j)) order.push_back(j);
+    if (is_binary(p, j)) order.push_back(j);
   }
-  if (order.empty()) return;
+  if (order.empty()) return res;
   if (x) {
     // Fractional binaries first (most fractional first), then the others in index order.
     std::stable_sort(order.begin(), order.end(), [&](Index a, Index b) {
@@ -251,78 +352,138 @@ void CutData::probe(const MipProblem& p, const double* x, long long work_limit, 
     });
   }
   constexpr size_t kMaxImps = 500000, kMaxPairs = 4000000;
-  const long long nnz = static_cast<long long>(p.A.index.size());
   long long budget = work_limit;
-  DomainPropagator prop(p);
-  prop.work_limit = std::max<long long>(2 * nnz, 100000);  // per probe
-  prop.continuous = true;  // e.g. time windows: a chain of arcs implies other arcs through the times
-  prop.robust = prop_robust_enabled();
-  std::vector<double> lb = p.col_lb, ub = p.col_ub;
-  std::vector<double> l0(n), u0(n), l1(n), u1(n);  // bounds after y = 0 / 1, valid where st == y
-  std::vector<Index> st0(n, -1), st1(n, -1), t0, t1, seed(1);
+  const auto rows = std::make_shared<const SparseMatrix>(p.A.transpose());
   std::vector<uint64_t> pairs;
-  size_t probes = 0;
-  for (Index y : order) {
-    if (budget <= 0 || pairs.size() >= kMaxPairs) break;
+  // Asked before each binary of `order`; false: the probing ends here.
+  auto go_on = [&] {
+    if (budget <= 0 || pairs.size() >= kMaxPairs) return false;
     // The results so far are valid; an interrupted solve stops soon (cflp_hard_1: ~1.4 s of probing).
-    if ((++probes & 63) == 0 && (interrupted() || (stop && stop()))) break;
-    bool ok[2];
-    for (int v = 0; v < 2; ++v) {
-      std::vector<Index>& t = v ? t1 : t0;
-      t.clear();
-      seed[0] = y;
-      lb[y] = ub[y] = v;
-      ok[v] = prop.propagate(lb, ub, seed, t);
-      budget -= prop.last_work + 1;
-      std::vector<double>& l = v ? l1 : l0;
-      std::vector<double>& u = v ? u1 : u0;
-      std::vector<Index>& st = v ? st1 : st0;
-      for (Index j : t) l[j] = lb[j], u[j] = ub[j], st[j] = y;
-      for (Index j : t) lb[j] = p.col_lb[j], ub[j] = p.col_ub[j];
-      lb[y] = 0.0, ub[y] = 1.0;
+    return (++res.probes & 63) != 0 || !(interrupted() || (stop && stop()));
+  };
+  auto take_column = [&](Index y, const ProbedColumn& c) {
+    if (!p.is_int[c.j]) {
+      // Continuous: a variable bound for the c-MIR / flow cover bound substitution (the propagated
+      // bounds keep the propagator's feasibility slack, so they are valid but slightly weak).
+      if (c.upper) add_vb(c.j, VarBound{y, c.u1 - c.u0, c.u0}, true);
+      if (c.lower) add_vb(c.j, VarBound{y, c.l1 - c.l0, c.l0}, false);
+      return;
     }
-    if (!ok[0] || !ok[1]) continue;  // y is fixed (left to presolve)
-    for (int side = 0; side < 2; ++side) {
-      for (Index j : side ? t1 : t0) {
-        if (j == y || (side == 1 && st0[j] == y)) continue;  // each column once
-        const double lo = p.col_lb[j], hi = p.col_ub[j];
-        const double c0u = st0[j] == y ? u0[j] : hi, c1u = st1[j] == y ? u1[j] : hi;
-        const double c0l = st0[j] == y ? l0[j] : lo, c1l = st1[j] == y ? l1[j] : lo;
-        if (binary(j)) {
-          // y = v implies x_j = w: literals (y = v) and (x_j = 1 - w) conflict.
-          for (int v = 0; v < 2; ++v) {
-            const double cu = v ? c1u : c0u, cl = v ? c1l : c0l;
-            if (cu > 0.5 && cl < 0.5) continue;
-            const uint64_t a = static_cast<uint64_t>(v ? 2 * y : 2 * y + 1);
-            const uint64_t b = static_cast<uint64_t>(cu < 0.5 ? 2 * j : 2 * j + 1);
-            pairs.push_back(std::min(a, b) << 32 | std::max(a, b));
-          }
-          continue;
+    if (probe_imps.size() >= kMaxImps) return;
+    if (c.upper) {
+      if (derived_ok(c.u0, c.u1)) probe_imps.push_back({c.j, y, c.u0, c.u1, true});
+      else ++num_huge_derived;
+    }
+    if (c.lower) {
+      if (derived_ok(c.l0, c.l1)) probe_imps.push_back({c.j, y, c.l0, c.l1, false});
+      else ++num_huge_derived;
+    }
+  };
+
+  // One binary after the other on this thread or, while free_threads gives more than one, in batches on that many: the
+  // threads probe a batch's binaries, then this thread takes their results in the loop's order with the loop's tests.
+  // It so ends at the same binary with the same data. The threads take the binaries in order and stop once the
+  // finished ones use up the work or the pairs that are left: only the probes under way then (one a thread) and those
+  // finished ahead of their turn are for nothing. (MILP_PROP_ROBUST_DD's and MILP_PROP_INT_ABS's process-wide
+  // counts include them.)
+  struct Slot {
+    Slot(const MipProblem& prob, const std::shared_ptr<const SparseMatrix>& r, bool vbs) : prober(prob, r, vbs) {}
+    CutProber prober;
+    std::vector<uint64_t> pairs;  // its probes' in this batch, one after the other
+    std::vector<ProbedColumn> cols;
+  };
+  struct Probed {
+    size_t slot = 0;
+    bool ok = false;
+    long long work = 0;
+    size_t pair0 = 0, pair1 = 0, col0 = 0, col1 = 0;  // its part of the slot's lists
+  };
+  std::vector<std::unique_ptr<Slot>> slots(1);
+  slots[0] = std::make_unique<Slot>(p, rows, probe_vbs);
+  std::vector<Probed> batch;
+  std::unique_ptr<WorkerPool> pool;
+  size_t at = 0;                            // the next binary
+  long long ask_after = probe_serial_work;  // free_threads is asked (again) once this much work is done
+  auto threads_now = [&]() -> int {
+    // (Nothing left within the limits: the loop below ends by its own test. A batch would not probe anything.)
+    if (!free_threads || at == 0 || budget <= 0 || pairs.size() >= kMaxPairs) return 1;
+    const long long spent = work_limit - budget;
+    if (spent < ask_after) return 1;
+    const double each = static_cast<double>(spent) / static_cast<double>(at);
+    const double left = std::min(each * static_cast<double>(order.size() - at), static_cast<double>(budget));
+    const int t = left < static_cast<double>(probe_par_work) ? 1 : free_threads();
+    if (t <= 1) ask_after = spent + probe_serial_work;
+    return t;
+  };
+  for (bool more = true; more && at < order.size();) {
+    const int threads = threads_now();
+    if (threads <= 1) {
+      if (!go_on()) break;
+      const Index y = order[at++];
+      CutProber& prober = slots[0]->prober;
+      long long work = 0;
+      const bool ok = prober.run(y, work);
+      budget -= work;
+      if (ok) prober.implied(y, [&](uint64_t q) { pairs.push_back(q); }, [&](const ProbedColumn& c) { take_column(y, c); });
+      continue;
+    }
+    if (!pool || pool->size() < threads) {
+      pool.reset();
+      pool = std::make_unique<WorkerPool>(threads);
+      slots.resize(std::max(slots.size(), static_cast<size_t>(threads)));
+    }
+    // A thread's share: the binaries that the loop above probes between two looks at the clock.
+    const size_t m = std::min(order.size() - at, 64 * static_cast<size_t>(threads));
+    batch.assign(m, Probed{});
+    const long long work_left = budget;
+    const long long pairs_left = static_cast<long long>(kMaxPairs) - static_cast<long long>(pairs.size());
+    std::atomic<size_t> next{0};
+    std::atomic<long long> work_done{0}, pairs_done{0}, implied_done{0};
+    pool->run(threads, [&](int t) {
+      const size_t me = static_cast<size_t>(t);
+      if (!slots[me]) slots[me] = std::make_unique<Slot>(p, rows, probe_vbs);
+      Slot& s = *slots[me];
+      s.pairs.clear(), s.cols.clear();
+      // A binary taken is probed to its end, so the binaries probed are the first ones of the batch.
+      while (work_done.load(std::memory_order_relaxed) < work_left && pairs_done.load(std::memory_order_relaxed) < pairs_left &&
+             implied_done.load(std::memory_order_relaxed) < kProbeBatchImplied) {
+        const size_t k = next.fetch_add(1, std::memory_order_relaxed);
+        if (k >= m) break;
+        Probed r;
+        const Index y = order[at + k];
+        r.slot = me, r.pair0 = s.pairs.size(), r.col0 = s.cols.size();
+        r.ok = s.prober.run(y, r.work);
+        if (r.ok) {
+          s.prober.implied(y, [&](uint64_t q) { s.pairs.push_back(q); }, [&](const ProbedColumn& c) { s.cols.push_back(c); });
         }
-        if (!p.is_int[j]) {
-          // Continuous: a variable bound for the c-MIR / flow cover bound substitution (the propagated
-          // bounds keep the propagator's feasibility slack, so they are valid but slightly weak).
-          if (!probe_vbs) continue;
-          if (is_finite(c0u) && is_finite(c1u) && std::min(c0u, c1u) < hi - 1e-6 * (1.0 + std::abs(hi))) {
-            add_vb(j, VarBound{y, c1u - c0u, c0u}, true);
-          }
-          if (is_finite(c0l) && is_finite(c1l) && std::max(c0l, c1l) > lo + 1e-6 * (1.0 + std::abs(lo))) {
-            add_vb(j, VarBound{y, c1l - c0l, c0l}, false);
-          }
-          continue;
-        }
-        if (probe_imps.size() >= kMaxImps) continue;
-        if (is_finite(c0u) && is_finite(c1u) && std::min(c0u, c1u) < hi - 1e-6) {
-          if (derived_ok(c0u, c1u)) probe_imps.push_back({j, y, c0u, c1u, true});
-          else ++num_huge_derived;
-        }
-        if (is_finite(c0l) && is_finite(c1l) && std::max(c0l, c1l) > lo + 1e-6) {
-          if (derived_ok(c0l, c1l)) probe_imps.push_back({j, y, c0l, c1l, false});
-          else ++num_huge_derived;
-        }
+        r.pair1 = s.pairs.size(), r.col1 = s.cols.size();
+        batch[k] = r;
+        work_done.fetch_add(r.work, std::memory_order_relaxed);
+        pairs_done.fetch_add(static_cast<long long>(r.pair1 - r.pair0), std::memory_order_relaxed);
+        implied_done.fetch_add(static_cast<long long>(r.pair1 - r.pair0 + r.col1 - r.col0), std::memory_order_relaxed);
       }
+    });
+    const size_t done = std::min(next.load(), m);
+    res.threads = std::max(res.threads, threads);
+    res.on_threads += done;
+    for (size_t k = 0; k < done; ++k) {
+      if (!go_on()) {
+        more = false;
+        res.beyond = done - k;
+        break;
+      }
+      const Probed& r = batch[k];
+      const Slot& s = *slots[r.slot];
+      const Index y = order[at + k];
+      budget -= r.work;
+      pairs.insert(pairs.end(), s.pairs.begin() + static_cast<std::ptrdiff_t>(r.pair0),
+                   s.pairs.begin() + static_cast<std::ptrdiff_t>(r.pair1));
+      for (size_t c = r.col0; c < r.col1; ++c) take_column(y, s.cols[c]);
     }
+    at += done;
   }
+  pool.reset();
+  res.work = work_limit - budget;
   std::sort(pairs.begin(), pairs.end());
   pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
   conflict_start.assign(2 * static_cast<size_t>(n) + 1, 0);
@@ -335,6 +496,7 @@ void CutData::probe(const MipProblem& p, const double* x, long long work_limit, 
     conflict_lit[pos[a]++] = b;
     conflict_lit[pos[b]++] = a;
   }
+  return res;
 }
 
 int cut_row_tol() {

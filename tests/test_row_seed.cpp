@@ -339,7 +339,7 @@ TEST(row_seed_milp_same_answers) {
       for (int on = 0; on < 2; ++on) {
         const milp_test::ScopedEnv sw("MILP_ROOT_ROW_SEED", on ? "1" : nullptr);
         const milp_test::ScopedEnv small("MILP_ROOT_ROW_SEED_ROWS", "1");
-        const milp_test::ScopedEnv plain("MILP_PRESOLVE_OFF", "all");
+        const milp_test::ScopedEnv plain("MILP_PRESOLVE_OFF", "all");  // merged conflicts leave no tall root LP
         r[on] = solve(m, params);
       }
       CHECK(r[0].status == (infeasible ? Status::Infeasible : Status::Optimal));

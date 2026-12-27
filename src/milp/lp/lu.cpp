@@ -3,6 +3,7 @@
 
 #include "milp/core/interrupt.hpp"
 #include "milp/core/memory.hpp"
+#include "milp/core/once_switch.hpp"
 #include "milp/lp/lp_trace.hpp"
 
 #include <algorithm>
@@ -259,6 +260,84 @@ struct Kernel {
       if (ridx[k] == c) return k;
     return -1;
   }
+
+  // MILP_RANGE_REPAIR_STOP: find_in_row for the pivot search, which asks a row for many of its columns. A kernel row
+  // that holds nearly all columns is updated by nearly every pivot, which clears the reject marks of all its columns
+  // (creject): the next search asks for them again, a scan of that row each. neos-5018451-chiese's root (T-1200):
+  // 1.1e10 slots read in the factorization of a kernel of 20905 nonzeros, whose elimination touches 1.7e7.
+  // A row of kIndexMin entries or more whose scans since it last changed have read as many slots as it holds gets an
+  // index: the offset of each column's entry. An offset is a hint, tested against the row (a stale one costs a scan),
+  // so the answer is find_in_row's, whatever changed since. At most kIndexRows rows have one at a time.
+  static constexpr Index kIndexMin = 64;
+  static constexpr int kIndexRows = 8;
+  bool indexing = false;
+  heap::scratch_vector<signed char> ix_of;  // the row's index, -1: none
+  heap::scratch_vector<Index> ix_debt;      // the slots its scans read since it last changed
+  heap::scratch_vector<Index> ix_pos[kIndexRows];
+  Index ix_row[kIndexRows];
+  int ix_next = 0;
+  Index ix_built = 0;      // indexes built
+  long long ix_slots = 0;  // slots read by the scans and written by the indexes
+
+  void start_index(Index m, bool on) {
+    indexing = on;
+    ix_built = 0;
+    ix_slots = 0;
+    if (!on) return;
+    ix_of.assign(m, -1);
+    ix_debt.assign(m, 0);
+    std::fill_n(ix_row, kIndexRows, -1);
+    ix_next = 0;
+  }
+  Index find(Index i, Index c) {
+    if (!indexing || rlen[i] < kIndexMin) return find_in_row(i, c);
+    if (ix_of[i] < 0 && ix_debt[i] >= rlen[i]) build_index(i);
+    const Index b = rbeg[i];
+    if (ix_of[i] >= 0) {
+      Index& at = ix_pos[static_cast<size_t>(ix_of[i])][c];
+      if (at < rlen[i] && ridx[b + at] == c) return b + at;
+      const Index k = find_in_row(i, c);
+      ix_slots += k - b + 1;
+      at = k - b;
+      return k;
+    }
+    const Index k = find_in_row(i, c);
+    ix_slots += k - b + 1;
+    ix_debt[i] += k - b + 1;
+    return k;
+  }
+  void build_index(Index i) {
+    const int s = ix_next;
+    ix_next = (s + 1) % kIndexRows;
+    if (ix_row[s] >= 0) ix_of[ix_row[s]] = -1, ix_debt[ix_row[s]] = 0;
+    ix_row[s] = i;
+    ix_of[i] = static_cast<signed char>(s);
+    if (ix_pos[s].size() < ix_of.size()) ix_pos[s].resize(ix_of.size());
+    index_entries(i, 0);
+    ++ix_built;
+  }
+  // The offsets of row i's entries from offset `from` on.
+  void index_entries(Index i, Index from) {
+    Index* const pos = ix_pos[static_cast<size_t>(ix_of[i])].data();
+    const Index* const c = ridx.data() + rbeg[i];
+    for (Index k = from; k < rlen[i]; ++k) pos[c[k]] = k;
+    ix_slots += rlen[i] - from;
+  }
+  // Row i after a pivot: the entry at offset `moved` came from its end, those from offset `from` on are new.
+  void row_changed(Index i, Index moved, Index from) {
+    if (!indexing) return;
+    ix_debt[i] = 0;
+    if (ix_of[i] < 0) return;
+    if (moved < rlen[i]) ix_pos[static_cast<size_t>(ix_of[i])][ridx[rbeg[i] + moved]] = moved;
+    index_entries(i, from);
+  }
+  // Row i left the kernel: its index is free.
+  void row_left(Index i) {
+    if (!indexing || ix_of[i] < 0) return;
+    ix_row[static_cast<size_t>(ix_of[i])] = -1;
+    ix_next = ix_of[i];
+    ix_of[i] = -1;
+  }
   void remove_from_col(Index j, Index i) {
     Index* p = cidx.data() + cbeg[j];
     const Index n = clen[j];
@@ -311,6 +390,7 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
                           const std::vector<double>& value, std::vector<std::pair<Index, Index>>* replaced) {
   aborted_ = over_storage_ = false;
   storage_peak_ = 0;
+  row_index_work_ = 0;
   ueta_pos_ = -1;
   const double t0 = lu_stats_enabled() ? now_seconds() : 0.0;
   m_ = m0_ = m;
@@ -561,6 +641,8 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
   // ---- Markowitz kernel ----
   Kernel& K = W.K;
   Index kernel_dim = 0, kernel_nnz = 0, dense_kernel = 0;
+  long long looked = 0;        // entries that the pivot search asked for one by one
+  long long row_max_read = 0;  // entries of the rows that it read for their largest
   if (tri_steps < m) {
     // Rows and columns of the kernel, then their lists: each row's slot holds its active entries in the order of
     // the row-wise copy plus 4 free places, each column's its rows ascending plus 4 (the arrays are sized to the
@@ -668,6 +750,7 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
     // of the candidates rejected, the same ones at every pivot (17% of the LP time).
     auto& creject = W.creject;
     creject.assign(m, 0);
+    K.start_index(m, once_switch_on(OnceSwitch::RangeRepairStop));
 
     // Dense LU with partial pivoting (in place) for a remaining kernel that has
     // filled in. Empty rows/columns are left out (they end up replaced). A
@@ -910,8 +993,10 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
                 open = true;
                 continue;
               }
-              const Index kr = K.find_in_row(r, c);
+              const Index kr = K.find(r, c);
               const double v = std::abs(K.rval[kr]);
+              ++looked;
+              if (K.rmax[r] < 0.0) row_max_read += K.rlen[r];
               if (v <= pivot_tolerance || v < pivot_threshold * K.row_max(r)) continue;
               open = true;
               if (cost < best_cost || (cost == best_cost && v > best_abs)) {
@@ -924,6 +1009,7 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
         }
         if (best_r >= 0 && (searched >= kSearch || best_cost <= static_cast<double>(cnt - 1) * cnt)) break;
         for (Index r = rbuck.head(cnt); r >= 0; r = rbuck.next(r)) {
+          looked += cnt;
           const double thr = std::max(pivot_threshold * K.row_max(r), pivot_tolerance);
           for (Index k = K.rbeg[r], e = K.rbeg[r] + cnt; k < e; ++k) {
             const double v = std::abs(K.rval[k]);
@@ -978,6 +1064,7 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
       }
       urs[nst] = static_cast<Index>(u_row_index_.size());
       active_nnz -= K.rlen[r];
+      K.row_left(r);
       --live_rows;
       --live_cols;
       K.rlen[r] = 0;
@@ -1016,7 +1103,9 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
         lvk[nlk] = l;
         ++nlk;
         K.rmax[i] = -1.0;
+        const Index moved = ki - K.rbeg[i], old_len = K.rlen[i];
         if (plen == 0) {
+          K.row_changed(i, moved, old_len);
           for (Index k = K.rbeg[i], e = K.rbeg[i] + K.rlen[i]; k < e; ++k) crj[K.ridx[k]] = 0;  // the row's largest
           if (K.rlen[i] == 0) --live_rows;
           rbuck.move(i, K.rlen[i]);
@@ -1057,6 +1146,7 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
           K.cidx[K.cbeg[j] + K.clen[j]++] = i;
         }
         K.rlen[i] = len;
+        K.row_changed(i, moved, old_len);
         rbuck.move(i, len);
       }
       end_l();
@@ -1065,6 +1155,14 @@ Index LuFactor::factorize(Index m, const std::vector<Index>& start, const std::v
         cbuck.move(pj[t], K.clen[pj[t]]);
         if (K.clen[pj[t]] == 0) --live_cols;
       }
+    }
+    if (K.ix_built > 0) {
+      // A row read from end to end costs far less per entry than one asked for: one factorization of rail01's crossover
+      // reads 6.7e9 such entries in 1 s, where the solver's Work runs at 0.7 per ns (T-1200).
+      constexpr long long kReadsPerWork = 8;
+      row_index_work_ = static_cast<long long>(work) + looked + (row_max_read + K.ix_slots) / kReadsPerWork;
+      if (lptrace::on()) [[unlikely]]
+        lptrace::line("mark li");
     }
   }
 

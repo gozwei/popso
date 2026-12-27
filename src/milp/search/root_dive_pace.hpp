@@ -1,8 +1,8 @@
 #pragma once
-// MILP_INC_DIVE_PACE (T-1121; default 0: off): the root dives when the root already has a point as they are set up, and
-// the spacing of the tree's sub-MIPs after them (search/branch_and_bound.cpp, root_heuristics and run_sub_mips).
+// MILP_INC_DIVE_PACE (T-1121; default 3): the root dives when the root already has a point as they are set up, and the
+// spacing of the tree's sub-MIPs after them (search/branch_and_bound.cpp, root_heuristics and run_sub_mips).
 //
-// 1: the vector-length dive alone instead of four, with the credit below; 2: the guided dive alone (the one dive that
+// 0: off, as before T-1210; 1: the vector-length dive alone instead of four, with the credit below; 2: the guided dive alone (the one dive that
 // uses the point), with the credit; 3: as 2 without the credit.
 //
 // The credit: the tree's first sub-MIP waits for MILP_LNS_ITER_GAP LP iterations of the search, the root dives' among

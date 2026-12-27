@@ -613,11 +613,11 @@ struct RinsFixsetCounts {
 };
 RinsFixsetCounts rins_fixset_counts();
 
-// MILP_INC_DIVE_PACE (T-1121; default 0: off; 1 to 3; read once per process): one root dive instead of four where the
-// root has a point as its dives are set up, and with 1 and 2 a credit that keeps the tree's first sub-MIP from coming
-// later for it (root_dive_pace.hpp). inc_dive_pace_counts: so far in this process (every search, restarts included;
-// zero with the switch off): roots with one dive, dives that left a credit, and the first sub-MIPs (in deterministic
-// mode of each virtual worker) that started before the interval test would have let them without it.
+// MILP_INC_DIVE_PACE (T-1121; 0 to 3, default 3, 0: off; read once per process): one root dive instead of four where
+// the root has a point as its dives are set up, and with 1 and 2 a credit that keeps the tree's first sub-MIP from
+// coming later for it (root_dive_pace.hpp). inc_dive_pace_counts: so far in this process (every search, restarts
+// included; zero with the switch off): roots with one dive, dives that left a credit, and the first sub-MIPs (in
+// deterministic mode of each virtual worker) that started before the interval test would have let them without it.
 int inc_dive_pace();
 struct IncDivePaceCounts {
   long long roots = 0, credits = 0, early = 0;
@@ -649,8 +649,8 @@ struct OaStallCounts {
 };
 OaStallCounts oa_stall_counts();
 
-// MILP_PIVOT_OUT_STOP (T-1184; default 0: off): a node's own rows are pivoted out of the LP's basis only until a limit of
-// the solve. pivot_out_counts: so far in this process (restarts and sub-MIPs included; zero with the switch off), the
+// MILP_PIVOT_OUT_STOP (T-1184; default 1; 0: off): a node's own rows are pivoted out of the LP's basis only until a limit
+// of the solve. pivot_out_counts: so far in this process (restarts and sub-MIPs included; zero with the switch off), the
 // nodes that did it, the rows that left, and the nodes stopped at a limit.
 struct PivotOutCounts {
   long long calls = 0, rows = 0, stops = 0;

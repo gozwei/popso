@@ -279,9 +279,12 @@ int main(int argc, char** argv) {
   const double read_time = timer.elapsed();
   const bool quiet = params.verbosity <= 0;
   if (!quiet) {
-    std::printf("Model %s: %d rows, %d columns (%d integer), %d nonzeros, read in %.3fs\n",
+    std::string lazy;
+    if (model.num_lazy_rows > 0)
+      lazy = " (" + std::to_string(model.num_lazy_rows) + " from LAZYCONS, read as ordinary rows)";
+    std::printf("Model %s: %d rows, %d columns (%d integer), %d nonzeros, read in %.3fs%s\n",
                 model.name.empty() ? model_path.c_str() : model.name.c_str(), model.num_rows(), model.num_cols(),
-                model.num_integers(), model.num_nonzeros(), read_time);
+                model.num_integers(), model.num_nonzeros(), read_time, lazy.c_str());
   }
 
   if (!anon_path.empty()) {

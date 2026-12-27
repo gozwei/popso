@@ -11,6 +11,8 @@
 #include <map>
 #include <random>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "milp/core/model.hpp"
 #include "milp/core/work.hpp"
@@ -926,6 +928,170 @@ TEST(cuts_probing_implications_valid) {
   CHECK(pairs > 50);
   CHECK(imps > 10);
   CHECK_EQ(bad, 0);
+}
+
+namespace {
+
+// A model for the cut probing: binaries in packing, covering and implication rows, general integers and continuous
+// columns behind binaries (x <= u y), time chains, and rows that fix a binary when it is probed. Some upper bounds
+// are infinite or beyond CutData::kMaxDerived.
+Model random_probe_model(std::mt19937& rng) {
+  ModelBuilder b;
+  const int nb = 30 + static_cast<int>(rng() % 170), ni = 4 + static_cast<int>(rng() % 30), nc = 4 + static_cast<int>(rng() % 40);
+  std::vector<Index> bin, other;
+  std::vector<double> up;
+  for (int j = 0; j < nb; ++j) bin.push_back(b.add_col("b" + std::to_string(j), 1.0, 0, 1, VarType::Binary));
+  for (int j = 0; j < ni + nc; ++j) {
+    const unsigned k = rng() % 8;
+    up.push_back(k == 0 ? kInf : k == 1 ? 1e12 : 2.0 + static_cast<double>(rng() % 20));
+    other.push_back(b.add_col("x" + std::to_string(j), 1.0, 0.0, up.back(), j < ni ? VarType::Integer : VarType::Continuous));
+  }
+  auto pick = [&](const std::vector<Index>& from, size_t count) {
+    std::vector<Index> s;
+    while (s.size() < std::min(count, from.size())) {
+      const Index j = from[rng() % from.size()];
+      if (std::find(s.begin(), s.end(), j) == s.end()) s.push_back(j);
+    }
+    return s;
+  };
+  const int nr = nb / 2 + static_cast<int>(rng() % static_cast<unsigned>(nb));
+  for (int r = 0; r < nr; ++r) {
+    const std::string name = "r" + std::to_string(r);
+    const unsigned kind = rng() % 6;
+    if (kind == 0) {  // at most one, or exactly one
+      const Index i = b.add_row(name, rng() % 4 == 0 ? 1.0 : -kInf, 1.0);
+      for (Index j : pick(bin, 2 + rng() % 9)) b.add_coef(i, j, 1.0);
+    } else if (kind == 1) {  // y <= sum
+      const Index i = b.add_row(name, 0.0, kInf);
+      const std::vector<Index> s = pick(bin, 2 + rng() % 3);
+      for (size_t k = 0; k < s.size(); ++k) b.add_coef(i, s[k], k == 0 ? -1.0 : 1.0);
+    } else if (kind == 2) {  // columns behind a binary
+      const size_t at = rng() % other.size();
+      const Index i = b.add_row(name, -kInf, 0.0);
+      b.add_coef(i, bin[rng() % bin.size()], -(is_finite(up[at]) ? up[at] : 50.0));
+      b.add_coef(i, other[at], 1.0);
+      if (rng() % 2) b.add_coef(i, other[(at + 1) % other.size()], 1.0);
+    } else if (kind == 3) {  // time chain: x_a + d <= x_b + M (1 - y)
+      const std::vector<Index> s = pick(other, 2);
+      const double M = 5.0 + static_cast<double>(rng() % 20);
+      const Index i = b.add_row(name, -kInf, M - 1.0 - 0.25 * static_cast<double>(rng() % 9));
+      b.add_coef(i, s[0], 1.0), b.add_coef(i, s[1], -1.0), b.add_coef(i, bin[rng() % bin.size()], M);
+    } else if (kind == 4) {  // demand over columns and binaries
+      const Index i = b.add_row(name, 1.0 + static_cast<double>(rng() % 6), kInf);
+      for (Index j : pick(other, 1 + rng() % 3)) b.add_coef(i, j, 1.0);
+      for (Index j : pick(bin, 1 + rng() % 3)) b.add_coef(i, j, 0.5 + static_cast<double>(rng() % 5));
+    } else {  // knapsack; now and then an item that does not fit
+      const Index i = b.add_row(name, -kInf, 9.0);
+      for (Index j : pick(bin, 3 + rng() % 6)) b.add_coef(i, j, 1.0 + static_cast<double>(rng() % (rng() % 8 == 0 ? 12 : 7)));
+    }
+  }
+  b.model().sense = ObjSense::Minimize;
+  return b.build();
+}
+
+// All that the probing leaves, order and bits included.
+bool same_cut_data(const CutData& a, const CutData& b) {
+  auto same_vbs = [](const std::vector<std::vector<VarBound>>& u, const std::vector<std::vector<VarBound>>& v) {
+    return std::equal(u.begin(), u.end(), v.begin(), v.end(), [](const auto& s, const auto& t) {
+      return std::equal(s.begin(), s.end(), t.begin(), t.end(), [](const VarBound& p, const VarBound& q) {
+        return p.y == q.y && p.coef == q.coef && p.constant == q.constant;
+      });
+    });
+  };
+  return a.probed == b.probed && a.conflict_start == b.conflict_start && a.conflict_lit == b.conflict_lit &&
+         a.num_implied_vbs == b.num_implied_vbs && a.num_huge_derived == b.num_huge_derived && same_vbs(a.vlb, b.vlb) &&
+         same_vbs(a.vub, b.vub) &&
+         std::equal(a.probe_imps.begin(), a.probe_imps.end(), b.probe_imps.begin(), b.probe_imps.end(),
+                    [](const ProbeImplication& p, const ProbeImplication& q) {
+                      return p.x == q.x && p.y == q.y && p.v0 == q.v0 && p.v1 == q.v1 && p.upper == q.upper;
+                    });
+}
+
+}  // namespace
+
+// The probing on several threads (MILP_CUT_PROBE_PAR) leaves the same data as on one, bit for bit, whatever number of
+// threads is free from batch to batch: without a limit, with the work used up in the middle of a batch, and with a
+// stop at one of the looks at the clock.
+TEST(cuts_probing_on_threads_same_data) {
+  std::mt19937 rng(1193);
+  std::uniform_real_distribution<double> U(0.0, 1.0);
+  int bad = 0, in_batch = 0, stopped = 0;
+  size_t imps = 0, pairs = 0, vbs = 0, huge = 0, on_threads = 0;
+  for (int t = 0; t < iters(milp_test::sanitized_count(120, 2)); ++t) {
+    const MipProblem p = make_problem(random_probe_model(rng));
+    std::vector<double> x(static_cast<size_t>(p.num_cols()));
+    for (double& v : x) v = rng() % 2 ? U(rng) : 0.0;
+    CutData built;
+    built.build(p);
+    CutData all = built;
+    const ProbeRun whole = all.probe(p, x.data(), 1LL << 40);
+    imps += all.probe_imps.size(), pairs += all.conflict_lit.size() / 2, huge += all.num_huge_derived;
+    vbs += all.num_implied_vbs;
+    for (int k = 0; k < 6; ++k) {
+      const bool half = k == 1 || k == 2 || k == 4, clock = k >= 3 && k < 5;
+      const long long limit = half ? 1 + static_cast<long long>(U(rng) * static_cast<double>(whole.work)) : 1LL << 40;
+      const int stop_at = 1 + static_cast<int>(rng() % 3);
+      const int most = 2 + k % 3;
+      int looks = 0;
+      auto stop = [&] { return clock && ++looks == stop_at; };
+      CutData one = built, many = built;
+      many.probe_serial_work = 0, many.probe_par_work = 0;
+      const ProbeRun a = one.probe(p, k == 5 ? nullptr : x.data(), limit, stop);
+      const int looks_one = std::exchange(looks, 0);
+      const ProbeRun b = many.probe(p, k == 5 ? nullptr : x.data(), limit, stop,
+                                    [&] { return k % 2 ? most : 1 + static_cast<int>(rng() % static_cast<unsigned>(most)); });
+      bad += !same_cut_data(one, many) || a.probes != b.probes || a.work != b.work || looks != looks_one;
+      on_threads += b.on_threads;
+      in_batch += half && !(clock && looks == stop_at) && b.beyond > 0;
+      stopped += clock && looks == stop_at;
+      CHECK(a.on_threads == 0 && b.threads <= most && b.beyond <= b.on_threads);
+    }
+  }
+  std::printf("  %zu implied bounds, %zu conflicts, %zu variable bounds, %zu too large; %zu probes on threads, the work"
+              " used up inside a batch %d times, the clock %d times\n", imps, pairs, vbs, huge, on_threads, in_batch, stopped);
+  CHECK_EQ(bad, 0);
+  CHECK(imps > 0 && pairs > 0 && vbs > 0 && huge > 0 && on_threads > 0);
+  CHECK(in_batch > 0 && stopped > 0);
+}
+
+// The same at the cap on the conflicts (4 million), with the work limits that start the threads as in a solve.
+TEST(cuts_probing_on_threads_same_data_at_the_conflict_cap) {
+  ModelBuilder b;
+  const Index row = b.add_row("one", -kInf, 1.0);
+  for (int j = 0; j < 2100; ++j) b.add_coef(row, b.add_col("b" + std::to_string(j), -1.0, 0, 1, VarType::Binary), 1.0);
+  const MipProblem p = make_problem(b.build());
+  CutData one, many;
+  one.build(p), many.build(p);
+  const ProbeRun r1 = one.probe(p, nullptr, 1LL << 40), r4 = many.probe(p, nullptr, 1LL << 40, {}, [] { return 4; });
+  CHECK(same_cut_data(one, many));
+  CHECK(r1.probes == r4.probes && r1.work == r4.work);
+  CHECK(r1.probes < 2100);  // the cap came first
+  CHECK(r4.threads == 4 && r4.on_threads > 0);
+}
+
+// MILP_CUT_PROBE_PAR=2 (CutLoopOptions::probe_gap_stop): no probing where the incumbent closes the gap already.
+TEST(cuts_probing_not_at_a_closed_gap) {
+  std::mt19937 rng(1193);
+  int with_probing = 0;
+  for (int t = 0; t < 40; ++t) {
+    const MipProblem p = make_problem(random_probe_model(rng));
+    bool probed[4];
+    for (int k = 0; k < 4; ++k) {
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      CutLoopOptions o;
+      o.max_rounds = 0, o.max_rounds_cheap = 0;
+      o.probe_gap_stop = (k & 1) != 0;
+      o.gap_closed = [k](double) { return (k & 2) != 0; };
+      CutData d;
+      d.build(p);
+      cut_loop(p, lp, o, Logger(0), Timer(), kInf, nullptr, &d);
+      probed[k] = d.probed;
+    }
+    with_probing += probed[0];  // (none where the LP is infeasible or its point is integral)
+    CHECK(probed[1] == probed[0] && probed[2] == probed[0] && !probed[3]);
+  }
+  CHECK(with_probing > 0);
 }
 
 namespace {

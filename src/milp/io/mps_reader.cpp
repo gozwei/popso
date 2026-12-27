@@ -112,7 +112,7 @@ class NameTable {
   size_t size_ = 0;
 };
 
-enum class Section { None, Name, ObjSense, ObjName, Rows, Columns, Rhs, Ranges, Bounds, Sos, Indicators, Quad, End };
+enum class Section { None, Name, ObjSense, ObjName, Rows, LazyRows, Columns, Rhs, Ranges, Bounds, Sos, Indicators, Quad, End };
 
 constexpr Index kObjRow = -1;
 constexpr Index kDroppedRow = -2;
@@ -160,6 +160,7 @@ class MpsParser {
   }
 
   void process_line(const char* begin, const char* end);
+  void strip_comment();
   bool handle_header(string_view line);
   void parse_rows();
   void parse_columns();
@@ -234,6 +235,7 @@ class MpsParser {
   NameTable rows_;
   std::vector<string_view> row_names_;
   std::vector<RowInfo> row_info_;
+  Index num_lazy_rows_ = 0;  // rows of the LAZYCONS section
 
   NameTable cols_;
   std::vector<string_view> col_names_;
@@ -319,6 +321,7 @@ Model MpsParser::finish() {
   Model m;
   m.name = name_;
   m.sense = sense_;
+  m.num_lazy_rows = num_lazy_rows_;
   m.obj_offset = obj_offset_;
   if (!objectives_.empty() || obj_attr_) {
     // Entries of a column given twice for an objective are summed, as for the first objective.
@@ -425,20 +428,26 @@ void MpsParser::process_line(const char* begin, const char* end) {
   if (begin == end || *begin == '*') return;
   ntok_ = 0;
   int total = 0;
+  bool dollar = false;  // a field after the second starts with '$': perhaps a comment
   for (const char* p = begin; p < end;) {
     while (p < end && is_space(*p)) ++p;
     if (p == end) break;
     const char* s = p;
     while (p < end && !is_space(*p)) ++p;
-    if (total < kMaxTokens) tok_[total] = string_view(s, static_cast<size_t>(p - s));
+    if (total < kMaxTokens) {
+      tok_[total] = string_view(s, static_cast<size_t>(p - s));
+      if (*s == '$' && total >= 2) dollar = true;
+    }
     ++total;
   }
   if (total == 0) return;
-  if (total > kMaxTokens) error("too many fields on line");
+  if (total > kMaxTokens && !dollar) error("too many fields on line");
   ntok_ = total;
 
   const bool indented = is_space(*begin);
   if (!indented && handle_header(string_view(begin, static_cast<size_t>(end - begin)))) return;
+  if (dollar) strip_comment();
+  if (ntok_ > kMaxTokens) error("too many fields on line");
 
   switch (section_) {
     case Section::ObjSense:
@@ -447,7 +456,8 @@ void MpsParser::process_line(const char* begin, const char* end) {
     case Section::ObjName:
       obj_name_ = keep(tok_[0]);
       break;
-    case Section::Rows: parse_rows(); break;
+    case Section::Rows:
+    case Section::LazyRows: parse_rows(); break;
     case Section::Columns: parse_columns(); break;
     case Section::Rhs: parse_rhs(); break;
     case Section::Ranges: parse_ranges(); break;
@@ -456,6 +466,47 @@ void MpsParser::process_line(const char* begin, const char* end) {
     case Section::Indicators: parse_indicators(); break;
     case Section::Quad: parse_quadratic(); break;
     default: error("data line outside of a section");
+  }
+}
+
+// Cuts a data line at the '$' that starts a comment. Free MPS also allows names that start with '$', so a field is a
+// comment only where the line is complete before it and the field is not a name that the line can be read with.
+void MpsParser::strip_comment() {
+  auto is_number = [&](int k) {
+    double v;
+    return io_detail::parse_double(tok_[k], v);
+  };
+  const int n = std::min(ntok_, kMaxTokens);
+  auto starts_comment = [&](int k) {
+    switch (section_) {
+      case Section::Columns:
+      case Section::Rhs:
+      case Section::Ranges: {
+        if (section_ == Section::Columns && tok_[1] == "'MARKER'") return k >= 3;
+        // After a value: "<row> <value>" with a known row (and nothing but a comment after it) is an entry.
+        if (!is_number(k - 1) || (section_ == Section::Columns && k == 2)) return false;
+        const bool entry = k + 1 < n && rows_.find(tok_[k]) && is_number(k + 1) &&
+                           (k + 2 == ntok_ || (k + 2 < n && tok_[k + 2][0] == '$'));
+        return !entry;
+      }
+      case Section::Bounds: {
+        const string_view t = tok_[0];
+        const bool needs_value = iequals(t, "UP") || iequals(t, "LO") || iequals(t, "FX") || iequals(t, "LI") || iequals(t, "UI");
+        if (needs_value) return k >= 3 && is_number(k - 1);
+        // "<type> <column> $..." against "<type> <set> $column".
+        return k >= 3 || (cols_.find(tok_[1]) && !cols_.find(tok_[2]));
+      }
+      case Section::Sos: return k >= 3 || !iequals(tok_[1], "SOS");  // "S1 SOS $name"
+      case Section::Indicators:
+      case Section::Quad: return k >= 3;
+      default: return true;  // ROWS: the name is the second field
+    }
+  };
+  for (int k = 2; k < n; ++k) {
+    if (tok_[k][0] == '$' && starts_comment(k)) {
+      ntok_ = k;
+      return;
+    }
   }
 }
 
@@ -492,6 +543,7 @@ bool MpsParser::handle_header(string_view line) {
     Section sec;
   };
   static const DataSection kData[] = {{"ROWS", Section::Rows},
+                                      {"LAZYCONS", Section::LazyRows},
                                       {"COLUMNS", Section::Columns},
                                       {"RHS", Section::Rhs},
                                       {"RANGES", Section::Ranges},
@@ -499,8 +551,8 @@ bool MpsParser::handle_header(string_view line) {
                                       {"SOS", Section::Sos},
                                       {"INDICATORS", Section::Indicators}};
   const bool in_data = section_ == Section::ObjSense || section_ == Section::ObjName || section_ == Section::Rows ||
-                       section_ == Section::Columns || section_ == Section::Rhs || section_ == Section::Ranges ||
-                       section_ == Section::Bounds || section_ == Section::Sos || section_ == Section::Indicators ||
+                       section_ == Section::LazyRows || section_ == Section::Columns || section_ == Section::Rhs ||
+                       section_ == Section::Ranges || section_ == Section::Bounds || section_ == Section::Sos || section_ == Section::Indicators ||
                        section_ == Section::Quad;
   for (const auto& d : kData) {
     if (!iequals(kw, d.name)) continue;
@@ -545,7 +597,7 @@ bool MpsParser::handle_header(string_view line) {
     quad_name_ = "QCMATRIX";
     return true;
   }
-  static const char* const kUnsupported[] = {"LAZYCONS", "USERCUTS", "GENCONS", "PWLOBJ", "CSECTION", "BRANCH", "SETS"};
+  static const char* const kUnsupported[] = {"USERCUTS", "GENCONS", "PWLOBJ", "CSECTION", "BRANCH", "SETS"};
   for (const char* u : kUnsupported) {
     if (iequals(kw, u)) error("unsupported MPS section '" + std::string(kw) + "'");
   }
@@ -567,6 +619,9 @@ void MpsParser::parse_rows() {
   const string_view t = tok_[0];
   char type = t.size() == 1 ? t[0] : '?';
   if (type >= 'a' && type <= 'z') type = static_cast<char>(type - 'a' + 'A');
+  // LAZYCONS: rows that a solver may leave out until a point violates them. They must hold, so they are ordinary rows here.
+  const bool lazy = section_ == Section::LazyRows;
+  if (lazy && type == 'N') error("LAZYCONS: a lazy constraint cannot be a free (N) row");
   // An objective of a multi-objective model carries its priority, weight and tolerances on the row line.
   const bool attr = type == 'N' && ntok_ == 6;
   if (ntok_ != 2 && !attr) error("ROWS: expected '<type> <name>' (an N row may add '<priority> <weight> <abstol> <reltol>')");
@@ -607,6 +662,7 @@ void MpsParser::parse_rows() {
     RowInfo r;
     r.type = type;
     row_info_.push_back(r);
+    if (lazy) ++num_lazy_rows_;
   }
 }
 
