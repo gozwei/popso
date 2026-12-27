@@ -38,7 +38,7 @@ constexpr int sanitized_count(int n, int div) { return kSanitized ? (n / div > 0
 // The memory cap of the regression tests' solves (SolveParams::mem_limit_mb): a guard against a runaway search,
 // not what the tests check. The search tests it on the whole process's resident size, and a sanitizer build runs
 // every test in one process that grows to more than 2 GB (the public CI's linux-sanitizers job of v0.15.2: 1.8 to
-// 2.3 GB, eight tests stopped at MEMORY_LIMIT; T-0176). There the solver's default (4096 MB) applies instead.
+// 2.3 GB, eight tests stopped at MEMORY_LIMIT; T-0176). There it is 4096 MB instead.
 constexpr long long kTestMemLimitMb = kSanitized ? 4096 : 1024;
 
 struct TestCase {

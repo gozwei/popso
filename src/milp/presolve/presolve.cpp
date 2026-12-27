@@ -322,6 +322,12 @@ class PresolveWork {
     row_alive_.assign(m_, 1);
     col_alive_.assign(n_, 1);
     merged_.assign(n_, 0);
+    if (!opt_.keep_cols.empty()) {
+      keep_col_.assign(n_, 0);
+      for (Index j : opt_.keep_cols) {
+        if (j >= 0 && j < n_) keep_col_[j] = 1;
+      }
+    }
     row_size_.resize(m_);
     col_size_.resize(n_);
     for (Index i = 0; i < m_; ++i) row_size_[i] = static_cast<Index>(rows_[i].size());
@@ -6536,6 +6542,9 @@ class PresolveWork {
       double b = rlb_[i];
       if (!(std::abs(b) < kBig)) continue;
       live_row(i, r);
+      if (!keep_col_.empty() && std::any_of(r.begin(), r.end(), [&](const Entry& e) { return keep_col_[e.idx] != 0; })) {
+        continue;  // PresolveOptions::keep_cols
+      }
       double amax = 0.0, amin = kInf, minact = 0.0, maxact = 0.0;
       int nmin_inf = 0, nmax_inf = 0;
       bool all_int = true, any_single = false;
@@ -7949,6 +7958,7 @@ class PresolveWork {
   // Binaries stay until the first probing pass (no substitution): probing may fix them, e.g. y = sum x_k with
   // y = 0 infeasible gives sum x_k = 1, while y substituted out leaves only 0 <= sum x_k <= 1 (puriri).
   bool keep_binaries_ = false;
+  std::vector<char> keep_col_;  // PresolveOptions::keep_cols, one per column; empty: none
   // Substitutions that add nonzeros also wait for the first probing pass: they changed the rows probing works on
   // (neos-1445765: 18423 -> 16283 equivalences, presolved 955 x 1134 -> 1077 x 3465).
   bool defer_fill_ = false;
@@ -8159,6 +8169,7 @@ PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, 
     reduced_.A = SparseMatrix{};  // postsolve() reads its bounds only
     PresolveOptions next = opt;
     next.merge_items = false;
+    next.keep_cols.clear();  // the input's columns; a restart, which has some, merges nothing
     next.copy_diff_last = next.exact_side_keep = false;  // they read the input's own numbers; these are a presolve's
     next.parity_fix = false;                             // output, and so does this
     next.vi_binary_early = false;                        // one scan a solve

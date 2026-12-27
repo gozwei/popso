@@ -117,6 +117,10 @@ class ConflictPool {
                  std::vector<double>& lb, std::vector<double>& ub, const std::vector<Index>& seeds,
                  std::vector<Index>& tightened, long long now, BoundTrail* trail = nullptr);
   size_t size() const { return alive_; }
+  void set_capacity(size_t capacity) {  // from the next add() on
+    capacity_ = capacity;
+    if (shadow_) shadow_->capacity_ = capacity;
+  }
   long long work_limit = 0;         // linear conflicts: nonzeros touched per call (0 = 2e5, < 0: skip them)
   long long clause_work_limit = 0;  // clauses: literals touched per call (0 = 2e5, < 0: skip them)
   long long last_work() const { return last_work_; }

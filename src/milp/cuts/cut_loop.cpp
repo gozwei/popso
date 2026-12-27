@@ -303,7 +303,8 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            const std::function<Index(std::vector<double>&, std::vector<double>&, std::vector<Index>&)>&
                                fix_fn,
                            bool time_share, bool obj_integral, const std::vector<double>* debug_point,
-                           bool first_root, double obj_step, const std::function<int()>& probe_threads) {
+                           bool first_root, double obj_step, const std::function<int()>& probe_threads, const bool* quit,
+                           long long prior_work) {
   if (cuts_disabled_by_env()) return CutLoopStats{};
   CutLoopOptions opt;
   opt.debug_point = debug_point;
@@ -312,6 +313,8 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
   opt.threads = threads;
   opt.fix_fn = fix_fn;
   opt.on_lp = on_lp;
+  opt.quit = quit;
+  opt.prior_work = prior_work;
   opt.initial_checkpoint = lp_checkpoint;
   opt.checkpoint_every = checkpoint_every;
   opt.prior_iterations = prior_iterations;
@@ -471,8 +474,9 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   lpo.checkpoint = nullptr;
   lpo.first_root = false;
   const long long iters0 = lp.iterations();
-  const long long lp_work_initial = lp.work() - lp_work_start;
+  const long long lp_work_initial = lp.work() - lp_work_start + opt.prior_work;
   if (opt.on_lp) opt.on_lp(lp);
+  if (opt.quit && *opt.quit) return stats;
   auto metric = [&](const char* at, int round) {  // MILP_ROOT_METRIC
     if (!opt.first_root || !root_metric_enabled()) return;
     const double z = lp.objective();

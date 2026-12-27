@@ -1,5 +1,9 @@
 #include "milp/core/memory.hpp"
 
+#include <algorithm>
+#include <fstream>
+#include <string>
+
 #if defined(__APPLE__)
 // Recent macOS SDKs use C11 _Static_assert in the Mach headers, which g++ does not accept in C++.
 #if defined(__GNUC__) && !defined(__clang__) && !defined(_Static_assert)
@@ -8,6 +12,7 @@
 #endif
 #include <mach/mach.h>
 #include <malloc/malloc.h>
+#include <sys/sysctl.h>
 #ifdef POPSO_DEFINED_STATIC_ASSERT
 #undef _Static_assert
 #undef POPSO_DEFINED_STATIC_ASSERT
@@ -34,6 +39,72 @@
 #endif
 
 namespace milp {
+
+namespace {
+
+constexpr long long kMinDefaultMb = 4096;
+
+// Lowers *best (0: none yet) to the number in a control group's limit file. No file, or "max": no limit there.
+void take_limit(const std::string& file, long long* best) {
+  std::ifstream in(file);
+  long long v = 0;
+  if (in >> v && v > 0 && (*best == 0 || v < *best)) *best = v;
+}
+
+}  // namespace
+
+long long cgroup_memory_limit(const std::string& membership, const std::string& mount) {
+  std::ifstream in(membership);
+  long long best = 0;
+  std::string line;
+  while (std::getline(in, line)) {  // "0::/path" (version 2) or "5:memory:/path" (version 1, maybe "5:cpu,memory:/path")
+    const size_t a = line.find(':');
+    const size_t b = a == std::string::npos ? a : line.find(':', a + 1);
+    if (b == std::string::npos) continue;
+    const std::string controllers = "," + line.substr(a + 1, b - a - 1) + ",";
+    const bool v2 = controllers == ",,";
+    if (!v2 && controllers.find(",memory,") == std::string::npos) continue;
+    const std::string base = v2 ? mount : mount + "/memory";
+    const char* file = v2 ? "/memory.max" : "/memory.limit_in_bytes";
+    // Every ancestor's limit holds too. In a container the path can be the host's, which does not exist here: the
+    // walk then ends at the mount's root, the container's own group.
+    std::string group = line.substr(b + 1);
+    while (!group.empty()) {
+      if (group.back() != '/') take_limit(base + group + file, &best);
+      group.resize(group.rfind('/') == std::string::npos ? 0 : group.rfind('/'));
+    }
+    take_limit(base + file, &best);
+  }
+  return best;
+}
+
+long long physical_memory_mb() {
+#if defined(__APPLE__)
+  long long bytes = 0;
+  size_t size = sizeof(bytes);
+  if (sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) != 0) return 0;
+  return bytes >> 20;
+#elif defined(__linux__)
+  const long long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+  const long long machine = pages > 0 && page > 0 ? pages * page : 0;
+  const long long group = cgroup_memory_limit("/proc/self/cgroup", "/sys/fs/cgroup");
+  return (machine > 0 && group > 0 ? std::min(machine, group) : std::max(machine, group)) >> 20;
+#elif defined(_WIN32)
+  MEMORYSTATUSEX status;
+  status.dwLength = sizeof(status);
+  if (!GlobalMemoryStatusEx(&status)) return 0;
+  return static_cast<long long>(status.ullTotalPhys >> 20);
+#else
+  return 0;
+#endif
+}
+
+long long default_mem_limit_mb(long long physical_mb) { return std::max(kMinDefaultMb, physical_mb / 2); }
+
+long long default_mem_limit_mb() {
+  static const long long mb = default_mem_limit_mb(physical_memory_mb());
+  return mb;
+}
 
 long long resident_bytes() {
 #if defined(__APPLE__)

@@ -1,6 +1,89 @@
 # Changelog
 
-## Unreleased
+## v0.24.0 — 2026-12-27
+
+Two defaults change. popso may use half of the machine's memory instead of 4 GB, and pure integer models get a second way
+to be proved, which solves three benchmark models that v0.23.0 does not. Each is described below with the way back to the
+old behaviour.
+
+**Speed on linear models: three more models solved, no proven change on the others.** On the 240 models of the MIPLIB
+2017 benchmark set (seeds 1 to 3, 120 s, 4 threads, a gap of 1e-6, Linux x86-64 on an AMD EPYC 4465P) the time against
+v0.23.0 is 0.986 [0.965, 1.003] (90% interval; shifted geometric means 29.7 s and 30.1 s). 350 of 720 runs are solved
+against 345 (119, 115 and 116 on the three seeds against 118, 112 and 115), none is answered wrong and none crashed. The
+gain comes from bnatt400, bnatt500 and lectsched-5-obj; without them the time is 0.999 [0.988, 1.008], with 342 runs
+solved against 345.
+
+- In deterministic runs the second search runs on 57 of the 240 models. On these the time is 0.930 [0.853, 0.996]. On the
+  54 without the three it is 0.983 [0.947, 1.017]; ns1208400, which gains much, is one of the 54, and without it too the
+  time is 0.993 [0.960, 1.024]. On 165 models the second search cannot run, so both versions do the same search: the time
+  is 1.004 [0.995, 1.012] there, which shows the noise of the comparison. The other 18 end before it would start in the
+  deterministic runs.
+- Gained: bnatt400 and bnatt500 on all three seeds, lectsched-5-obj on seeds 1 and 3, neos-631710 on seed 1,
+  comp07-2idx, mas74 and supportcase40 on seed 2, and net12 on seed 3.
+- Lost: supportcase33 on seeds 1 and 3 (see below), neos-631710 on seed 2, tbfp-network on seed 3; and, on models where
+  the second search cannot run, graphdraw-domain and triptim1 on seed 1, neos-3216931-puriri on seed 2 and rocI-4-11 on
+  seed 3. triptim1 has no solution at the end of that run; v0.23.0 proves it after 91 s, and on seeds 2 and 3 both do.
+- A search with several threads does not repeat exactly: nexp-150-20-8-5, where the second search cannot run either, takes
+  44, 27 and 62 s on the three seeds against 28, 83 and 35 s.
+- Both versions ran with `--mem-limit 8192`, so the new default memory limit is not in these numbers.
+
+**Deterministic runs: 356 of 720 runs solved against 349.** On the same 240 models (`--deterministic`, seeds 1 to 3, 2
+threads, a work limit of 2e11, the default gap of 1e-4) none is answered wrong and no model is lost on all three seeds.
+On the 121 models that both versions solve the work is 1.009 [0.998, 1.020] of v0.23.0's (90% interval). 200 of the 240
+models have the same number of nodes on every seed.
+
+- Gained: bnatt400 and bnatt500 on all three seeds, lectsched-5-obj on seeds 1 and 3, comp07-2idx on seed 2. Lost:
+  radiationm40-10-02 on seed 2 and supportcase33 on seed 3.
+- The second search has a price. ns1208400 gains from it; on the 23 other models that it runs on and that both versions
+  solve the work is 1.064 [1.020, 1.116] of v0.23.0's.
+
+**Quadratic models.** On 4,820 quadratic models (from CBLIB, QPLIB and Maros-Meszaros, and models built for the test), one
+thread each, every model ends with the same status as in v0.23.0: no answer is wrong and none is lost. The second search
+starts on none of them. The models with cones were not timed again.
+
+**The default memory limit is now half of the machine's memory, at least 4096 MB.** It was 4096 MB on every machine.
+This is `--mem-limit`, and `mem_limit` in the C and Python interfaces; a limit you set yourself is taken as before. In a
+Linux container or batch job with a memory limit of its own, popso takes half of that limit where it is the smaller one.
+
+- On a machine with more than 8 GB, popso may now use more than 4 GB without being told to. To keep the old limit, set
+  `--mem-limit 4096`.
+- Large models gain the barrier method at the root, which popso does not start when it already holds 40% of the limit or
+  the factorization would be too large for it.
+- A deterministic run (`--deterministic`) that reaches the limit, or that rule for the barrier method, can now differ
+  between machines with different memory. Set `--mem-limit` where the run must be the same everywhere.
+- Reading `mem_limit` without setting it gives the limit in effect. `--verbosity 2` prints it at the start, and the line
+  "Memory limit reached" names it.
+
+**A second way to prove the result of a pure integer model.** Where every variable is an integer one after presolve,
+popso now runs a second search beside the branch-and-bound tree. It learns a clause from each dead end, as a SAT solver
+does. When it has shown that no solution exists, the solve ends as INFEASIBLE; when it has shown that none is better than
+the best one found, the solve ends as OPTIMAL. `MILP_CDS_PROVE=1` is the new default (`0` gives the old behaviour).
+
+- It helps where the tree's bound does not move. In the timed runs above bnatt400 is solved on all three seeds (9 to
+  12 s), bnatt500 on all three (43 to 68 s, infeasible) and lectsched-5-obj on two (85 and 113 s); v0.23.0 solves none of
+  these nine runs. In the deterministic runs the counts are the same. ns1208400 takes 4 to 7 s instead of 9 to 15 s.
+- Some models get slower, because it takes a part of the threads' time. supportcase33 is solved on none of the three
+  timed seeds, where v0.23.0 solves two (after 98 and 109 of the 120 s). In the deterministic runs neos-3381206-awhea
+  takes 1.25 to 1.83 times the work, though it is not slower in the timed ones. Two short timed runs are slower on two of
+  the three seeds, for a reason not looked for: nursesched-sprint02 (5.7, 6.4 and 6.8 s instead of 3.4, 6.6 and 3.8 s)
+  and neos859080 (0.2, 0.7 and 1.5 s instead of 4.8, 0.4 and 0.9 s).
+- neos-555343, which is not in the set, no longer ends within a work limit of 2e11 on any of three seeds in deterministic
+  runs of a development version; without the second search it took 0.6e11 to 1.3e11.
+- It runs only where its arithmetic is exact. A model with a continuous variable left after presolve, or with a row that
+  no multiple makes integral, is solved as before; with `--verbosity 2` a line of the log that starts with "Clause
+  learner as a prover" says why. It gives its memory back when the tree needs it.
+
+**Known issues:**
+- neos-933966 is still about three times slower than in v0.22.0: it takes 27 to 48 s here, and v0.22.0 took 9 to 14 s in
+  v0.23.0's measurement on the same machine. In v0.23.0 `MILP_INC_DIVE_PACE=0` proves it at the root again.
+- acc-tight5 can still get much dearer than in v0.22.0 on some seeds, as v0.23.0 lists it; the cause is its default
+  `MILP_VI_BINARY_EARLY=1`.
+- The solver can use more memory than `--mem-limit` allows. In the timed runs, with a limit of 8192 MB,
+  neos-5114902-kasavu ends with MEMORY_LIMIT on all three seeds in both versions. In the deterministic runs, with a limit
+  of 3000 MB, it does so too, as does neos-848589; neos-5049753-cuanza and savsched1 do on one seed. Each of these
+  deterministic runs ends exactly as in v0.23.0.
+- The other known issues stay as v0.23.0 and the releases before it list them. Of the 38,000 models built to break the
+  solver 291 are answered wrongly, as many as in v0.23.0, and each of them ends exactly as there.
 
 ## v0.23.0 — 2026-12-26
 

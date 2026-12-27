@@ -477,6 +477,7 @@ bool NodePool::pop(int w, const std::atomic<double>& cutoff, const std::atomic<b
   std::unique_lock<std::mutex> lk(mu_);
   for (;;) {
     if (stop.load()) return false;
+    if (count_waits_) wait_tick();
     if (count_ > 0 && min_bound() >= cutoff.load()) close_all();
     if (count_ > 0) {
       take(by_estimate, out);
@@ -488,8 +489,35 @@ bool NodePool::pop(int w, const std::atomic<double>& cutoff, const std::atomic<b
       cv_.notify_all();
       return false;
     }
+    ++waiting_;
     cv_.wait_for(lk, std::chrono::milliseconds(20));
+    if (count_waits_) wait_tick();
+    --waiting_;
   }
+}
+
+void NodePool::wait_tick() {
+  const long long t = std::chrono::duration_cast<std::chrono::nanoseconds>(clock_now().time_since_epoch()).count();
+  if (waiting_ > 0 && count_ == 0) {
+    const long long dt = (t - wait_t0_) * waiting_;
+    waits_.empty_ns += dt;
+    if (held_ > 0) waits_.held_ns += dt;
+    if (held_ > 0 && held_ >= active_) waits_.all_held_ns += dt;
+  }
+  wait_t0_ = t;
+}
+
+void NodePool::hold(bool on) {
+  if (!count_waits_) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  wait_tick();
+  held_ += on ? 1 : -1;
+  waits_.holds += on;
+}
+
+NodePool::WaitStats NodePool::wait_stats() {
+  std::lock_guard<std::mutex> lk(mu_);
+  return waits_;
 }
 
 bool NodePool::try_pop(double cutoff, Node* out, bool by_estimate) {
@@ -503,6 +531,7 @@ bool NodePool::try_pop(double cutoff, Node* out, bool by_estimate) {
 void NodePool::push(Node&& n) {
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (count_waits_) wait_tick();
     const uint32_t s = alloc_slot();
     QNode& q = slot(s);
     pack(std::move(n), q);
@@ -523,6 +552,7 @@ void NodePool::set_worker_bound(int w, double b) {
 
 void NodePool::done(int w) {
   std::lock_guard<std::mutex> lk(mu_);
+  if (count_waits_) wait_tick();
   --active_;
   wbound_[w] = kInf;
   if (active_ == 0 && count_ == 0) cv_.notify_all();
@@ -680,6 +710,7 @@ void NodePool::compact() {
 
 long long NodePool::purge(double cutoff) {
   std::lock_guard<std::mutex> lk(mu_);
+  if (count_waits_) wait_tick();
   long long removed = 0;
   for (uint32_t s = 0; s < nslots_; ++s) {
     QNode& q = slot(s);

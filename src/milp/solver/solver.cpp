@@ -68,6 +68,7 @@
 #include "milp/search/obj_step.hpp"
 #include "milp/search/orbitope.hpp"
 #include "milp/search/quad_fold.hpp"
+#include "milp/search/sum_cols.hpp"
 #include "milp/search/sb_proof.hpp"
 #include "milp/search/sst.hpp"
 #include "milp/search/symmetry.hpp"
@@ -222,6 +223,7 @@ MipResult search(const MipProblem& q, const SolverParams& params, const Logger& 
       SearchOptions ok = opts;
       ok.stop_flag = &stop;
       ok.shared = &shared;
+      ok.allow_sum_cols = false;  // each would leave the race for a problem of its own
       ok.feasibility_jump = opts.feasibility_jump && k == 0;
       if (k > 0) ok.candidate.clear(), ok.group_lns.clear();  // offered once; the others get it as a shared incumbent
       res[k] = branch_and_bound(q, pk, k == 0 ? log : lk, timer, ok);
@@ -250,6 +252,89 @@ MipResult search(const MipProblem& q, const SolverParams& params, const Logger& 
   }
   if (out.has_solution) out.bound = std::min(out.bound, out.objective);
   return out;
+}
+
+// MILP_SUM_COLS=2 (search/sum_cols.hpp): the hooks of a search of q (SearchOptions) for a search of the problem with
+// root's sums, whose points are q's with the sums' values behind them.
+void hooks_with_sums(const std::shared_ptr<const SumRoot>& root, SearchOptions& o) {
+  auto base = [root](const std::vector<double>& x) {
+    std::vector<double> y = x;
+    root->restrict(y);
+    return y;
+  };
+  if (o.on_incumbent) {
+    o.on_incumbent = [base, f = std::move(o.on_incumbent)](const std::vector<double>& x, double bound) { f(base(x), bound); };
+  }
+  if (o.refused_check) {
+    o.refused_check = [base, f = std::move(o.refused_check)](const std::vector<double>& x) { return f(base(x)); };
+  }
+  if (o.incumbent_check) {
+    o.incumbent_check = [base, root, f = std::move(o.incumbent_check)](const std::vector<double>& x, double objective,
+                                                                       std::vector<double>* better) {
+      const auto verdict = f(base(x), objective, better);
+      if (better) root->extend(*better);
+      return verdict;
+    };
+  }
+  if (o.soft_grid) {
+    o.soft_grid.check = [base, f = std::move(o.soft_grid.check)](const std::vector<double>& x) { return f(base(x)); };
+  }
+}
+
+// Then the search of that problem, `with`, after the search `first` of q with the options o ended for the sums. Its
+// result, in the columns of `with`, stands for both: the work, points and bound of the first are in it.
+MipResult search_with_sums(const MipProblem& with, MipResult first, const SolverParams& params, const Logger& log,
+                           const Timer& timer, SearchOptions o) {
+  const std::shared_ptr<const SumRoot> root = first.sum_root;
+  long long entries = 0;
+  for (const ColumnSum& s : root->sums) entries += static_cast<long long>(s.terms.size()) + 1;
+  log.log(1, "Sum columns: %zu sums of integer columns in the model, %lld entries added to %lld (MILP_SUM_COLS)\n",
+          root->sums.size(), entries, static_cast<long long>(root->base->A.nnz()));
+  SumColCounts counts;
+  counts.models = 1, counts.columns = static_cast<long long>(root->sums.size());
+  add_sum_col_counts(counts);
+  o.allow_sum_cols = false;
+  o.sum_root = root;
+  o.candidate.clear();  // offered to the first search
+  hooks_with_sums(root, o);
+  if (first.has_solution) root->extend(first.x);
+  if (!first.refused_x.empty()) root->extend(first.refused_x);
+  // The point to start from: the first search's incumbent, else the start it could not take. The cutoff is the better of
+  // the two objectives.
+  if (first.has_solution) {
+    o.start = first.x;
+    o.start_objective = std::min(first.objective, root->start_objective);
+  } else {
+    root->extend(o.start);
+  }
+  if (!o.debug_point.empty()) root->extend(o.debug_point);
+  MipResult mr = search(with, params, log, timer, o);
+  mr.nodes += first.nodes;
+  mr.lp_iterations += first.lp_iterations;
+  mr.incumbent_refused = mr.incumbent_refused || first.incumbent_refused;
+  if (first.refused_objective < mr.refused_objective) {
+    mr.refused_x = std::move(first.refused_x);
+    mr.refused_objective = first.refused_objective;
+  }
+  // A point the second search did not take as it is, or one it did not better: as after a restart.
+  if (first.has_solution && (!mr.has_solution || first.objective < mr.objective)) {
+    mr.has_solution = true;
+    mr.x = std::move(first.x);
+    mr.objective = first.objective;
+    mr.claimed = first.claimed;
+    mr.polish_refused = 0.0;
+    mr.polish_x.clear();
+    if (mr.status == Status::Infeasible) {
+      mr.status = Status::Optimal;
+      mr.bound = mr.objective;
+    }
+  }
+  if (mr.status != Status::Optimal && mr.status != Status::Infeasible && mr.status != Status::Unbounded &&
+      mr.status != Status::InfeasibleOrUnbounded && is_finite(first.bound)) {
+    raise_bound(mr, first.bound);
+  }
+  if (mr.has_solution) mr.bound = std::min(mr.bound, mr.objective);
+  return mr;
 }
 
 // The limit of which a solve that has used `nodes` nodes has nothing left, as its status; Unknown: none.
@@ -930,6 +1015,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   popt.vi_binary_early = popt.vi_binary_early && opts.restarts_done + opts.tree_restarts_done == 0 && !opts.sst_done;
   // They, and the integer fold's, have this one's product rows too.
   if (opts.restarts_done + opts.tree_restarts_done > 0 || opts.sst_done || opts.int_fold_done) popt.product_partition = 0;
+  popt.keep_cols = opts.sum_cols;  // a restart's: the sums that MILP_SUM_COLS=2 put in the model stay there
   popt.obj_upper = opts.presolve_cutoff;
   popt.obj_lower = std::min(opts.presolve_bound, opts.presolve_cutoff);
   const PresolveStatus ps = pre.run(p, popt, log);
@@ -1026,6 +1112,11 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   if (q_grid) {
     q_grid.check = [&pre, outer = opts.soft_grid.check](const std::vector<double>& x) { return outer(pre.postsolve(x)); };
   }
+  // The problem that is searched, and restarted: q, or with MILP_SUM_COLS=2 q and its sums (q_sums, from sum_root),
+  // whose points lose the sums again before postsolve. q_hook, q_check, q_inc, q_grid and q_start are for its points then.
+  const MipProblem* searched = &q;
+  MipProblem q_sums;
+  std::shared_ptr<const SumRoot> sum_root;
   std::vector<double> q_start;  // opts.start in q's columns
   double q_start_obj = kInf;    // its objective before the crush (SearchOptions::start_objective)
   if (q.num_cols() == 0) {
@@ -1089,6 +1180,18 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
       }
     }
     if (!o.pc_init.empty()) o.pc_init = o.pc_init.mapped(pre.col_map());
+    if (!opts.sum_cols.empty()) {  // MILP_SUM_COLS=2: a restart of a model with sums
+      SumColCounts counts;
+      counts.restarts = 1, counts.before = static_cast<long long>(opts.sum_cols.size());
+      for (size_t k = 0; k < pre.col_map().size(); ++k) {
+        if (!std::binary_search(opts.sum_cols.begin(), opts.sum_cols.end(), pre.col_map()[k])) continue;
+        ++counts.kept;
+        counts.with_pc += 2 * k + 1 < o.pc_init.cnt.size() && o.pc_init.cnt[2 * k] + o.pc_init.cnt[2 * k + 1] > 0;
+      }
+      add_sum_col_counts(counts);
+      log.log(2, "Sum columns: %lld of %lld left by the restart's presolve, %lld with pseudocosts\n", counts.kept,
+              counts.before, counts.with_pc);
+    }
     o.allow_restart = opts.allow_restart && opts.restarts_done < rule.max_restarts;
     o.restart_frac = opts.restarts_done == 0 ? rule.frac : rule.frac2;
     o.restart_min_cols = rule.min_cols;
@@ -1131,41 +1234,67 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
       }
     } else {
       o.sst_done = true;
+      o.allow_sum_cols = opts.restarts_done + opts.tree_restarts_done == 0;
       mr = search(q, params, log, timer, o);
+      if (mr.sum_root) {
+        sum_root = mr.sum_root;
+        q_sums = sum_root->problem();
+        searched = &q_sums;
+        mr = search_with_sums(q_sums, std::move(mr), params, log, timer, o);
+        SearchOptions hooks;
+        hooks.on_incumbent = std::move(q_hook), hooks.refused_check = std::move(q_check);
+        hooks.incumbent_check = std::move(q_inc), hooks.soft_grid = std::move(q_grid);
+        hooks_with_sums(sum_root, hooks);
+        q_hook = std::move(hooks.on_incumbent), q_check = std::move(hooks.refused_check);
+        q_inc = std::move(hooks.incumbent_check), q_grid = std::move(hooks.soft_grid);
+        sum_root->extend(q_start);
+      }
     }
   }
   if (mr.restart) {
     // Root restart: tightened bounds + root cuts, presolved again; the
     // incumbent found so far is the cutoff and the fallback answer.
     const double t_restart = timer.elapsed();
-    MipProblem q2 = q;
+    const MipProblem& qr = *searched;  // q, or q and its sums (MILP_SUM_COLS=2): the columns of mr and q_start
+    MipProblem q2 = qr;
     q2.col_lb = mr.restart_lb;
     q2.col_ub = mr.restart_ub;
     if (mr.has_solution) {
       // Keep the incumbent feasible (the fixings only matter for better points) so the
       // restarted search can start from it (RINS, guided dives, local branching).
-      for (Index j = 0; j < q.num_cols(); ++j) {
+      for (Index j = 0; j < qr.num_cols(); ++j) {
         q2.col_lb[j] = std::min(q2.col_lb[j], mr.x[j]);
         q2.col_ub[j] = std::max(q2.col_ub[j], mr.x[j]);
       }
     }
-    const Index m0 = q.num_rows(), extra = static_cast<Index>(mr.cut_lb.size());
+    const Index m0 = qr.num_rows(), extra = static_cast<Index>(mr.cut_lb.size());
     if (extra > 0) {
       std::vector<Index> J, I;
       std::vector<double> V;
-      for (Index j = 0; j < q.num_cols(); ++j)
-        for (Index k = q.A.begin(j); k < q.A.end(j); ++k) J.push_back(j), I.push_back(q.A.index[k]), V.push_back(q.A.value[k]);
+      for (Index j = 0; j < qr.num_cols(); ++j) {
+        for (Index k = qr.A.begin(j); k < qr.A.end(j); ++k) {
+          J.push_back(j), I.push_back(qr.A.index[k]), V.push_back(qr.A.value[k]);
+        }
+      }
       for (Index r = 0; r < extra; ++r)
         for (Index k = mr.cut_start[r]; k < mr.cut_start[r + 1]; ++k)
           J.push_back(mr.cut_index[k]), I.push_back(m0 + r), V.push_back(mr.cut_value[k]);
-      q2.A = SparseMatrix::from_triplets(q.num_cols(), m0 + extra, J, I, V);
+      q2.A = SparseMatrix::from_triplets(qr.num_cols(), m0 + extra, J, I, V);
       q2.row_lb.insert(q2.row_lb.end(), mr.cut_lb.begin(), mr.cut_lb.end());
       q2.row_ub.insert(q2.row_ub.end(), mr.cut_ub.begin(), mr.cut_ub.end());
     }
     SearchOptions o2 = opts;
     o2.as_given = false;
     o2.first_rows = first_rows, o2.first_cols = first_cols, o2.first_nnz = first_nnz;
-    o2.on_incumbent = q_hook;  // q2 has q's columns
+    o2.sum_cols.clear();
+    if (sum_root) {
+      for (Index j = q.num_cols(); j < qr.num_cols(); ++j) o2.sum_cols.push_back(j);
+    } else if (!opts.sum_cols.empty()) {  // of p, a restart's problem: those that this presolve left in q
+      for (Index j = 0; j < q.num_cols(); ++j) {
+        if (std::binary_search(opts.sum_cols.begin(), opts.sum_cols.end(), pre.col_map()[j])) o2.sum_cols.push_back(j);
+      }
+    }
+    o2.on_incumbent = q_hook;  // q2 has q's columns (those of qr)
     o2.refused_check = q_check;
     o2.incumbent_check = q_inc;
     o2.soft_grid = q_grid;
@@ -1209,7 +1338,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     // restarted root was pruned against it, and the incumbent 101344.27 came back as optimal; the optimum is
     // 101282.65).
     o2.start = mr.has_solution ? mr.x : q_start;
-    o2.start_objective = mr.has_solution ? q.objective(mr.x) : q_start_obj;
+    o2.start_objective = mr.has_solution ? qr.objective(mr.x) : q_start_obj;
     // vi_prop: the restart's presolve needs the points between the bound and the incumbent alone, both of this search or
     // of one before it (a start that no search accepted gives none).
     if (mr.has_solution) o2.presolve_cutoff = std::min(o2.presolve_cutoff, o2.start_objective);
@@ -1228,6 +1357,11 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
       // back OPTIMAL at the incumbent 101344.27; the optimum is 101282.65).
       o2.allow_restart = o2.allow_tree_restart = o2.allow_est_restart = false;
       mr2 = solve_without_presolve(q2, params, log, timer, o2, mr2, true);
+    }
+    if (!o2.sum_cols.empty() && mr.has_solution) {
+      SumColCounts counts;
+      counts.incumbents = 1, counts.incumbents_held = mr2.has_solution && mr2.objective <= mr.objective;
+      add_sum_col_counts(counts);
     }
     mr2.nodes += mr.nodes;
     mr2.lp_iterations += mr.lp_iterations;
@@ -1284,6 +1418,11 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     }
     mr2.incumbent_refused = mr2.incumbent_refused || mr.incumbent_refused;  // MILP_INC_ORIG
     mr = std::move(mr2);
+  }
+  if (sum_root) {  // back to q's columns
+    sum_root->restrict(mr.x);
+    sum_root->restrict(mr.refused_x);
+    sum_root->restrict(mr.polish_x);
   }
   loan.give_back();
   summary.singleton_out += mr.presolve.singleton_out;  // the presolves made inside this one
@@ -7000,6 +7139,8 @@ static void product_partition_report(const ProductPartitionCounts& c0, const Sol
 
 SolveResult solve(const Model& model, const SolverParams& params_in, const std::vector<double>& start) {
   const SolveDepth depth;
+  // Its default depends on the machine, so the log says what it was.
+  if (depth.top()) Logger(params_in.verbosity).log(2, "Memory limit: %lld MB\n", params_in.mem_limit_mb);
   const ParityFixCounts parity0 = parity_fix_counts();
   const MergeItemsCounts items0 = merge_items_counts();
   const ProductPartitionCounts products0 = product_partition_counts();

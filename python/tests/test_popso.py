@@ -168,6 +168,7 @@ class TestModel(unittest.TestCase):
         self.assertIs(m.params.deterministic, True)
         self.assertEqual(m.params.verbosity, 0)
         self.assertEqual(m.params.node_limit, -1)
+        self.assertGreaterEqual(m.params.mem_limit, 4096)  # the limit in effect, half of the machine's memory
         self.assertEqual(m.get_param("mip_gap"), 1e-6)
         self.assertIn("racing", repr(m.params))
 

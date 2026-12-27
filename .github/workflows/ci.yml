@@ -114,10 +114,11 @@ jobs:
     if: github.repository == 'gozwei/popso'
     # Four runners share the unit tests: with two, a job took 33 to 46 minutes on v0.17.9's 1,152 tests, and
     # v0.18.0 has 1,635 (T-0645, T-1011). Not several processes on one runner: tests with threads or time
-    # limits must not share cores.
+    # limits must not share cores. 90 minutes: the shard with the C API and CLI tests takes 36 to 58, and more than
+    # 60 on a slow runner (T-1211).
     name: linux-sanitizers (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
