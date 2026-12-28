@@ -15,13 +15,13 @@ problems. It is built with heavy use of AI coding agents. More problem classes a
 
 ![MIPLIB: instances solved vs. time](docs/miplib_core.svg)
 
-On a 63-instance [MIPLIB 2017](https://miplib.zib.de) subset popso v0.19.0 solves more
+On a 63-instance [MIPLIB 2017](https://miplib.zib.de) subset popso v0.24.0 solves more
 instances, and is faster overall, than the open-source solvers HiGHS and SCIP (2 minutes per
 instance; popso has been tuned on this set):
 
 | solver | solved | shifted geomean (s) |
 |---|---|---|
-| popso v0.19.0 | 62/63 | 2.9 |
+| popso v0.24.0 | 63/63 | 2.5 |
 | HiGHS 1.15.1 | 53/63 | 18.9 |
 | SCIP 10.0 | 50/63 | 21.3 |
 

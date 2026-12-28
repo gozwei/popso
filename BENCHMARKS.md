@@ -4,16 +4,16 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-27 for popso v0.24.0. The tables and plots show v0.19.0; the five releases since then were each
-measured against the one before on the 240 instances ([release by release](#release-by-release-on-the-240-instances), at
-its end), and v0.21.0, v0.22.0 and v0.23.0 on 64 CBLIB models too. v0.20.0's gain over v0.19.0 there comes from three
-newly solved models, and on the other 237 the two take the same time; v0.21.0, v0.22.0 and v0.23.0 each take the same
+_Last updated 2026-12-27 for popso v0.24.0. The first section (63 MIPLIB instances: table and plot) is v0.24.0's, beside
+earlier runs of HiGHS and SCIP, and "popso over time" goes up to v0.24.0. The tables and plots of the other sections
+still show v0.19.0; the five releases since then were each measured against the one before on the 240 instances
+([release by release](#release-by-release-on-the-240-instances), at its end), and v0.21.0,
+v0.22.0 and v0.23.0 on 64 CBLIB models too. v0.20.0's gain over v0.19.0 there comes from three newly solved models, and on the other 237 the two take the same time; v0.21.0, v0.22.0 and v0.23.0 each take the same
 time as the release before. v0.24.0 solves three models that v0.23.0 does not, and on the other 237 the two take the same
 time. On the CBLIB models v0.22.0 is faster than v0.21.0, and v0.23.0 takes the same time as v0.22.0; v0.24.0 was not
 timed on them. The 240-instance MIPLIB table and plot are v0.19.0's, with HiGHS and SCIP measured in the same job at the
-same relative gap (1e-6). The 63-instance table and plot are v0.19.0's too, beside earlier runs of HiGHS and SCIP, and
-"popso over time" ends at v0.19.0. So are the hard-instance table and plot, beside earlier runs of HiGHS and SCIP, and so
-is the section on generated instances, likewise beside earlier runs. The section on quadratic constraints and cones is
+same relative gap (1e-6). The hard-instance table and plot are v0.19.0's too, beside earlier runs of HiGHS and SCIP, and
+so is the section on generated instances, likewise beside earlier runs. The section on quadratic constraints and cones is
 v0.19.0's, beside earlier runs of HiGHS and SCIP; its nonconvex subsection is v0.10.2's._
 
 ## Setup
@@ -39,7 +39,7 @@ v0.19.0's, beside earlier runs of HiGHS and SCIP; its nonconvex subsection is v0
 
 ## MIPLIB 2017 subset
 
-This run: popso v0.19.0, HiGHS 1.15.1, SCIP 10.0. 63 instances from [MIPLIB 2017](https://miplib.zib.de), listed in
+This run: popso v0.24.0, HiGHS 1.15.1, SCIP 10.0. 63 instances from [MIPLIB 2017](https://miplib.zib.de), listed in
 [`benchmarks/sets/miplib_wide_core.txt`](benchmarks/sets/miplib_wide_core.txt). popso and
 HiGHS use 4 threads; SCIP's branch-and-bound is single-threaded.
 
@@ -54,88 +54,90 @@ set](#full-miplib-2017-benchmark-set-240-instances) is below.
 
 | solver | solved | shifted geomean (s) |
 |---|---|---|
-| popso v0.19.0 | 62/63 | 2.9 |
+| popso v0.24.0 | 63/63 | 2.5 |
 | HiGHS 1.15.1 | 53/63 | 18.9 |
 | SCIP 10.0 | 50/63 | 21.3 |
 
-popso v0.19.0 is fastest on 56 of the 63 instances (HiGHS 4, SCIP 3). The table and the plot are seed 0. Over seeds 0, 1
-and 2 popso solves 62 / 63 / 62 instances with a shifted geometric mean of 2.9 / 2.8 / 2.7 s; over all 189 runs 187 solved
-and 2.8 s (v0.8.0: 184 and 8.5 s). None of its answers was wrong. The two unsolved runs are rocI-4-11, at the time
-limit with seeds 0 and 2. With seed 1 popso solves it in 66 s, with an objective slightly better than the known optimum
-(-6020303 against -6020203): its solution meets the constraints within the tolerance of 1e-6, and the run counts as solved.
+popso v0.24.0 is fastest on 57 of the 63 instances (HiGHS 4, SCIP 2). The table and the plot are seed 0. popso solves all
+63 instances with each of the seeds 0, 1 and 2, with a shifted geometric mean of 2.5 / 2.7 / 2.5 s; over all 189 runs that
+is 2.6 s (v0.8.0: 184 solved and 8.5 s). None of its answers was wrong. The closest call is rocI-4-11, which takes 66, 50
+and 120 s on the three seeds: with seed 2 it ends 0.3 s before the time limit. With seeds 1 and 2 its objective is slightly
+better than the known optimum (-6020303 against -6020203): the solution meets the constraints within the tolerance of
+1e-6, and the runs count as solved.
 
-v0.18.0 and v0.19.0 recognise the structure of some models and solve them, or start them, with a method of their own
-([the list](#full-miplib-2017-benchmark-set-240-instances)). Six of these 63 are among them: app1-1, eil33-2,
-enlight_hard, neos-1171448, neos-911970 and qap10. On the other 57, popso v0.19.0 solves 56 with seed 0, shifted geometric
-mean 3.3 s (HiGHS 47 and 18.7 s, SCIP 44 and 23.4 s).
+Since v0.18.0 popso recognises the structure of some models and solves them, or starts them, with a method of their own
+([the list for v0.19.0](#full-miplib-2017-benchmark-set-240-instances)). Six of these 63 are among them: app1-1, eil33-2,
+enlight_hard, neos-1171448, neos-911970 and qap10; the kinds of model added after v0.19.0 do not occur among the 63. On
+the other 57, popso v0.24.0 solves all 57 with seed 0, shifted geometric mean 2.9 s (HiGHS 1.15.1: 47 and 18.7 s, SCIP
+10.0: 44 and 23.4 s).
 
 <details><summary>Per instance (seconds; TL = time limit; bold = fastest)</summary>
 
-| instance | popso v0.19.0 | HiGHS | SCIP |
+| instance | popso v0.24.0 | HiGHS 1.15.1 | SCIP 10.0 |
 |---|---|---|---|
-| 30n20b8 | **1.0** | TL | 116.6 |
-| CMS750_4 | **3.6** | TL | 77.0 |
-| air05 | **9.9** | 16.8 | 21.8 |
+| 30n20b8 | **0.8** | TL | 116.6 |
+| CMS750_4 | **3.9** | TL | 77.0 |
+| air05 | **8.7** | 16.8 | 21.8 |
 | app1-1 | **0.0** | 14.7 | 3.8 |
-| beasleyC3 | **0.8** | 12.3 | 9.1 |
-| binkar10_1 | **1.1** | 23.0 | 16.6 |
-| cbs-cta | **0.2** | 31.7 | 13.5 |
+| beasleyC3 | **0.7** | 12.3 | 9.1 |
+| binkar10_1 | **1.0** | 23.0 | 16.6 |
+| cbs-cta | **0.1** | 31.7 | 13.5 |
 | cod105 | **0.5** | 62.9 | 32.7 |
-| dano3_3 | **16.4** | 38.4 | 58.8 |
-| dano3_5 | **30.0** | TL | TL |
-| decomp2 | **0.2** | 2.1 | 1.0 |
+| dano3_3 | **14.2** | 38.4 | 58.8 |
+| dano3_5 | **29.4** | TL | TL |
+| decomp2 | **0.3** | 2.1 | 1.0 |
 | drayage-100-23 | **0.2** | 0.3 | 3.9 |
 | drayage-25-23 | **0.2** | 0.9 | 8.7 |
-| eil33-2 | **0.2** | 54.2 | 47.8 |
+| eil33-2 | **0.1** | 54.2 | 47.8 |
 | enlight_hard | 0.0 | 6.4 | **0.0** |
 | exp-1-500-5-5 | **0.1** | 2.5 | 1.3 |
 | fiball | **0.1** | 57.1 | TL |
-| h80x6320d | 9.9 | **8.5** | 71.9 |
+| h80x6320d | 9.5 | **8.5** | 71.9 |
 | irp | **2.0** | 13.8 | 10.8 |
-| mas76 | **5.8** | 59.2 | 34.9 |
-| mc11 | **0.5** | 22.9 | 9.6 |
-| mik-250-20-75-4 | **1.8** | 8.6 | 17.1 |
-| mzzv11 | **6.7** | 44.4 | TL |
+| mas76 | **4.4** | 59.2 | 34.9 |
+| mc11 | **0.4** | 22.9 | 9.6 |
+| mik-250-20-75-4 | **1.7** | 8.6 | 17.1 |
+| mzzv11 | **7.8** | 44.4 | TL |
 | mzzv42z | **1.9** | 26.1 | 69.3 |
-| n2seq36q | **16.3** | 50.7 | 78.2 |
-| n5-3 | **1.7** | 11.0 | 29.4 |
-| neos-1122047 | **0.9** | 2.9 | 1.8 |
-| neos-1171448 | **3.3** | 79.4 | 6.0 |
-| neos-1445765 | **12.2** | 43.3 | 20.0 |
-| neos-1582420 | **3.7** | 14.5 | 16.9 |
-| neos-2978193-inde | **12.2** | 21.5 | TL |
-| neos-3004026-krka | **0.5** | TL | 35.1 |
-| neos-3083819-nubu | **1.3** | 5.3 | 3.9 |
-| neos-3381206-awhea | 2.5 | **0.4** | 1.4 |
+| n2seq36q | **7.0** | 50.7 | 78.2 |
+| n5-3 | **2.0** | 11.0 | 29.4 |
+| neos-1122047 | **0.8** | 2.9 | 1.8 |
+| neos-1171448 | **2.4** | 79.4 | 6.0 |
+| neos-1445765 | **15.1** | 43.3 | 20.0 |
+| neos-1582420 | **2.9** | 14.5 | 16.9 |
+| neos-2978193-inde | **17.3** | 21.5 | TL |
+| neos-3004026-krka | **0.4** | TL | 35.1 |
+| neos-3083819-nubu | **1.2** | 5.3 | 3.9 |
+| neos-3381206-awhea | 1.4 | **0.4** | 1.4 |
 | neos-3627168-kasai | **6.0** | 48.7 | 74.4 |
-| neos-4738912-atrato | **40.4** | TL | TL |
-| neos-827175 | **1.6** | 2.0 | 2.8 |
-| neos-911970 | **2.2** | 4.8 | 6.1 |
-| neos-950242 | **1.8** | 19.0 | TL |
-| neos-960392 | **0.4** | 4.8 | TL |
-| neos17 | **1.1** | 4.7 | 3.5 |
-| neos5 | **39.9** | 45.4 | TL |
-| neos859080 | 0.4 | 0.7 | **0.3** |
-| ns1208400 | **6.9** | 37.7 | TL |
-| ns1830653 | **34.7** | TL | 72.0 |
-| nu25-pr12 | 8.8 | **1.9** | 2.1 |
+| neos-4738912-atrato | **20.7** | TL | TL |
+| neos-827175 | **1.4** | 2.0 | 2.8 |
+| neos-911970 | **1.6** | 4.8 | 6.1 |
+| neos-950242 | **1.0** | 19.0 | TL |
+| neos-960392 | **1.0** | 4.8 | TL |
+| neos17 | **0.8** | 4.7 | 3.5 |
+| neos5 | **24.8** | 45.4 | TL |
+| neos859080 | **0.2** | 0.7 | 0.3 |
+| ns1208400 | **4.9** | 37.7 | TL |
+| ns1830653 | **31.8** | TL | 72.0 |
+| nu25-pr12 | 2.2 | **1.9** | 2.1 |
 | p200x1188c | **0.0** | 0.3 | 2.4 |
-| pg | **1.1** | 3.0 | 11.9 |
-| pg5_34 | **1.7** | TL | TL |
-| piperout-08 | **0.9** | 10.4 | 7.7 |
-| piperout-27 | **1.5** | 15.5 | 6.4 |
-| pk1 | **5.8** | TL | 57.8 |
+| pg | **0.8** | 3.0 | 11.9 |
+| pg5_34 | **1.3** | TL | TL |
+| piperout-08 | **0.6** | 10.4 | 7.7 |
+| piperout-27 | **1.1** | 15.5 | 6.4 |
+| pk1 | **5.6** | TL | 57.8 |
 | qap10 | **0.0** | 35.5 | 68.3 |
-| rmatr100-p10 | **5.5** | 41.8 | 87.8 |
-| rocI-4-11 | TL | TL | **46.3** |
-| rococoC10-001000 | **34.1** | TL | TL |
-| roll3000 | **5.3** | 19.5 | 28.6 |
-| seymour1 | **7.6** | 79.0 | 33.7 |
-| sp150x300d | 0.1 | **0.0** | 0.2 |
-| swath1 | **0.5** | 8.8 | 8.6 |
-| swath3 | **2.0** | 60.4 | TL |
-| timtab1 | **3.8** | 35.1 | 27.9 |
-| unitcal_7 | **15.7** | 102.6 | TL |
+| rmatr100-p10 | **5.3** | 41.8 | 87.8 |
+| rocI-4-11 | 66.0 | TL | **46.3** |
+| rococoC10-001000 | **29.5** | TL | TL |
+| roll3000 | **4.7** | 19.5 | 28.6 |
+| seymour1 | **9.7** | 79.0 | 33.7 |
+| sp150x300d | 0.0 | **0.0** | 0.2 |
+| swath1 | **0.4** | 8.8 | 8.6 |
+| swath3 | **1.7** | 60.4 | TL |
+| timtab1 | **4.5** | 35.1 | 27.9 |
+| unitcal_7 | **10.1** | 102.6 | TL |
 
 </details>
 
@@ -634,8 +636,8 @@ Thirteen models are solved by the new version only (34 of their 39 runs); on the
 0.810-0.913), with 292 runs solved by each. That run measured the release candidate before five switches for continuous
 quadratic models went on; in deterministic runs the release searches all 240 models as that candidate did. In
 deterministic runs of all 240 against v0.18.0 (one seed, 2 threads, work limit 2e11, the default gap of 1e-4) it solves
-108 against 96, none lost, with no wrong answer. This comparison did not include the 63 instances of the first section,
-whose v0.19.0 run is described there.
+108 against 96, none lost, with no wrong answer. This comparison did not include the 63 instances of the first section;
+v0.19.0's run on them is in ["popso over time"](#popso-over-time).
 
 v0.20.0 (what strong branching proves is kept, stronger cuts for very long covering constraints, two rare kinds of model
 recognised, and four corrections), over seeds 1, 2 and 3 on the same Linux server, solved 112, 112 and 112 against
@@ -690,8 +692,9 @@ runs solved against 345. On the 57 models where the clause learner runs in the d
 (0.853-0.996), and on the 165 where it cannot run, so that both versions do the same search, 1.004 (0.995-1.012). Both
 versions ran with a memory limit of 8192 MB, so the new default limit is not part of this comparison. In deterministic
 runs of all 240 (seeds 1, 2 and 3, 2 threads, work limit 2e11, the default gap of 1e-4) v0.24.0 solves 356 of 720 runs
-against 349, with no wrong answer and no model lost on every seed. The 63 instances of the first section, the hard and
-the generated instances, the 64 CBLIB models and the tables on quadratic models were not timed again.
+against 349, with no wrong answer and no model lost on every seed. This comparison did not include the 63 instances of the
+first section, whose v0.24.0 run is described there. The hard and the generated instances, the 64 CBLIB models and the
+tables on quadratic models were not timed again.
 
 ## Generated instances
 
@@ -1436,6 +1439,7 @@ partly with other jobs running, so differences of a few percent are noise).
 | v0.17.6 | 61/63 | 4.6 |
 | v0.17.7 | 62/63 | 7.2 |
 | v0.19.0 | 62/63 | 2.9 |
+| v0.24.0 | 63/63 | 2.5 |
 
 v0.3.0 adds new features (barrier LP, logical constraints) rather than MILP speed, so its
 MIPLIB numbers match v0.2.1. v0.4.0 (new: QP / MIQP, better c-MIR aggregation, symmetry-breaking
@@ -1465,10 +1469,12 @@ session, over seeds 0, 1 and 2: both solved all 189 runs, and v0.15.0 took 6% le
 90% interval 3-9%); v0.14.0's row is from that session (4.5 s in its first one).
 The rows from v0.17.0 on come from separate sessions with different load on the machine, so small differences between them
 say nothing about the versions. A second run of v0.17.0 a day later solved 62 in 5.2 s, and v0.17.7's 7.2 s was probably
-measured on a busy machine. Versions between v0.15.0 and v0.19.0 without a row have no seed-0 run of the release at these
+measured on a busy machine. Versions between v0.15.0 and v0.24.0 without a row have no seed-0 run of the release at these
 settings. The unsolved runs in these rows are rocI-4-11 (v0.17.1 to v0.19.0), neos-911970 (v0.17.1 to v0.17.6) and swath3 (v0.17.1).
 v0.19.0 solves 187 of its 189 runs over seeds 0, 1 and 2 (shifted geometric mean 2.8 s), against 189 (4.3 s) for v0.15.0;
-part of the gain comes from the recognised structures named [above](#miplib-2017-subset). The plot shows v0.5.0, v0.8.0, v0.17.0 and v0.19.0.
+part of the gain comes from the recognised structures named [above](#miplib-2017-subset). v0.24.0 solves all 189 (2.6 s);
+its runs and v0.19.0's were made on different days, so the difference in time between the two is not a measured gain.
+The plot shows v0.8.0, v0.17.0, v0.19.0 and v0.24.0.
 
 ## Other solvers
 
