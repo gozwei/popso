@@ -47,8 +47,9 @@ jobs:
             cxx: ''
             werror: ON
             # Its runners differ by 1.6 times in speed: v0.18.0's build took 9 to 15 minutes and its unit tests 25
-            # to more than 31, so that 45 minutes ended two runs in which no test had failed (T-0988).
-            minutes: 90
+            # to more than 31, so that 45 minutes ended two runs in which no test had failed (T-0988). v0.24.0's public
+            # main took 75.6 of 90, its dev snapshot of the same tree 57.8, and the tests grow with every release (T-1262).
+            minutes: 120
             # cl.exe reads its options from the variable CL too. /MP: the files of one project side by side, which
             # --parallel does not do with the Visual Studio generator (it runs whole projects side by side).
             cl: /MP

@@ -1,7 +1,7 @@
-// MILP_LNS_BRANCH_FIRST (T-1214, off by default): in the default mode with several threads a tree sub-MIP runs after its
-// node's branching, both children in the queue, instead of before it. Whole solves of small knapsack models with a tree,
-// on against off: the same optimum, points that hold, such calls only with the switch, and none on one thread or in the
-// deterministic mode. The runs with several threads differ from call to call, so the test asks for the calls in the sum
+// MILP_LNS_BRANCH_FIRST (T-1214, the default since T-1246): in the default mode with several threads a tree sub-MIP runs
+// after its node's branching, both children in the queue, instead of before it. Whole solves of small knapsack models
+// with a tree, nothing set against 0: the same optimum, points that hold, no such call at 0, and none on one thread or
+// in the deterministic mode. The runs with several threads differ from call to call, so the test asks for the calls in the sum
 // of all of them.
 
 #include <cmath>
@@ -74,7 +74,7 @@ TEST(lns_branch_first_same_optimum) {
       const LnsBranchFirstCounts c1 = lns_branch_first_counts();
       CHECK(c1.calls == c0.calls && c1.queued == c0.queued && c1.ended == c0.ended);
     }
-    const milp_test::ScopedEnv env("MILP_LNS_BRANCH_FIRST", "1");
+    const milp_test::ScopedEnv env("MILP_LNS_BRANCH_FIRST", nullptr);  // the default: on
     {
       const LnsBranchFirstCounts c0 = lns_branch_first_counts();
       const SolveResult one = solve(m, params(1, false, 1)), det = solve(m, params(3, true, 1));

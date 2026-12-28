@@ -198,7 +198,8 @@ class Regressions(unittest.TestCase):
         first four models the tree starts beside it, on the last three the solve ends (or the root restarts) without a
         tree and waits for it. The optima are HiGHS 1.15's. Whether RENS outlasts the other heuristics is up to the
         clock, so one run may not leave it, but some run of the 42 does; each RENS left is ended and reported once. The
-        switch does nothing with one thread, in deterministic mode or when it is off."""
+        switch does nothing with one thread, in deterministic mode or when it is off (there with MILP_ROOT_TREE_EARLY=0,
+        whose default leaves the last heuristic beside the tree too)."""
         left = r"(?m)^\s*root RENS goes on beside the tree \("
         ended = r"(?m)^\s*root RENS beside the tree: (?:improved|found|failed),"
         releases = 0
@@ -217,11 +218,34 @@ class Regressions(unittest.TestCase):
                     releases += len(re.findall(left, out))
             for mode, switches in ((["--threads", "1"], {"MILP_ROOT_RENS_ASYNC": "1"}),
                                    (["--threads", "4", "--deterministic"], {"MILP_ROOT_RENS_ASYNC": "1"}),
-                                   (["--threads", "4"], {})):
+                                   (["--threads", "4"], {"MILP_ROOT_TREE_EARLY": "0"})):
                 with self.subTest(model=model, mode=mode, switches=switches):
                     out = run(model, ["--verbosity", "2", *mode], switches)
                     self.assertEqual(answer(out)[0], "OPTIMAL")
                     self.assertNotIn("beside the tree", out)
+        self.assertGreater(releases, 0)
+
+    def test_root_tree_early(self):
+        """T-1249 (MILP_ROOT_TREE_EARLY, 2 by default since T-1255; tests/test_tree_early.cpp has each end of the search):
+        the root that goes on without its last heuristic, with 1 and with nothing set, on test_root_rens_beside_tree's
+        models: the optima, and each task the root left is reported once. How often the root goes on is up to the clock,
+        but some run with nothing set does."""
+        left = r"(?m)^\s*root early tree: the root goes on beside the last heuristic, "
+        ended = r"(?m)^\s*root \S.* beside the tree: (?:improved|found|failed|stopped|left out), ended at "
+        releases = 0
+        for model, optimum in (("intclose3.mps", -1550.807143), ("t0159_near_integral8318.mps", -139.5964772),
+                               ("t0164_near_integral2327.mps", -61.20511961),
+                               ("t0366_sparsify11559_presolved.mps", -36.75), ("t0161_implint5104.mps", 10.0),
+                               ("t0446_sparsify505.mps", -13.59374999), ("t0570_structured5370.mps", 6.0)):
+            for threads, switches in (("2", {"MILP_ROOT_TREE_EARLY": "1"}), ("4", {})):
+                with self.subTest(model=model, threads=threads, switches=switches):
+                    out = run(model, ["--verbosity", "2", "--threads", threads], switches)
+                    status, objective = answer(out)
+                    self.assertEqual(status, "OPTIMAL")
+                    self.assertAlmostEqual(objective, optimum, delta=1e-6 * max(1.0, abs(optimum)))
+                    self.assertEqual(len(re.findall(ended, out)), len(re.findall(left, out)))
+                    if not switches:
+                        releases += len(re.findall(left, out))
         self.assertGreater(releases, 0)
 
     def test_tmir_dropval_case13644(self):
@@ -4267,10 +4291,11 @@ class Regressions(unittest.TestCase):
         (the thresholds lowered), the size rule and the delay set so that every root LP is raced: off, the first root
         alone; on, the restarted root too, but not the root after a restart inside the tree (seed 3 has one). Whether
         a run restarts depends on its timing, so each run is held against its own log and one of the three must
-        restart. Deterministic mode never races."""
+        restart. Deterministic mode never races. MILP_ROOT_TREE_EARLY=0: with its default (T-1255) the root goes on
+        beside RENS, whose point fixes the columns, and the restart is one inside the tree instead."""
         every = {"MILP_RESTART_FRAC": "0.001", "MILP_RESTART_FRAC2": "0.001", "MILP_RESTART_MIN": "1",
                  "MILP_RESTART_MINRED": "0", "MILP_RESTART_WORK": "1e9", "MILP_CONCURRENT_MIP_NNZ": "1",
-                 "MILP_CONCURRENT_DELAY": "0"}
+                 "MILP_CONCURRENT_DELAY": "0", "MILP_ROOT_TREE_EARLY": "0"}
 
         def knapsack(seed, n=120, m=3):
             rng = random.Random(seed)
@@ -4544,7 +4569,7 @@ class Regressions(unittest.TestCase):
         self.assertGreater(proofs["INFEASIBLE"], 0)
 
     def test_cds_prove_branch_first(self):
-        """T-1223 beside T-1214 (MILP_CDS_PROVE with MILP_LNS_BRANCH_FIRST, off by default): a worker that has left its
+        """T-1223 beside T-1214 (MILP_CDS_PROVE with MILP_LNS_BRANCH_FIRST, both defaults): a worker that has left its
         node runs the sub-MIP it owes and then the learner's piece, perhaps after the tree has ended, which stops the
         sub-MIP (MILP_LNS_END_STOP) or not. Knapsacks with a tree and such calls: the answers are those without them."""
         def knapsacks(seed, cols=40, rows=5):
@@ -4568,7 +4593,7 @@ class Regressions(unittest.TestCase):
                 for end_stop in ("1", "0"):
                     with self.subTest(seed=seed, end_stop=end_stop):
                         out = run(model, ["--threads", "4", "--gap", "0", "--verbosity", "2"],
-                                  {"MILP_CDS_PROVE": "1", "MILP_LNS_BRANCH_FIRST": "1", "MILP_LNS_END_STOP": end_stop})
+                                  {"MILP_LNS_END_STOP": end_stop})
                         self.assertEqual(answer(out), expected)
                         m = re.search(r"(?m)^Tree sub-MIP calls after their node's branching .*: (\d+), ", out)
                         calls += int(m.group(1)) if m else 0

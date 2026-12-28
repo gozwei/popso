@@ -15,6 +15,7 @@
 #include "milp/core/log.hpp"
 #include "milp/core/model.hpp"
 #include "milp/io/mps_reader.hpp"
+#include "milp/lp/simplex.hpp"
 #include "milp/presolve/presolve.hpp"
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/mip_problem.hpp"
@@ -378,6 +379,48 @@ TEST(restart_fuzz_keeps_optimum) {
   CHECK(restarted >= compared / 4);  // the restarts happen
 }
 
+// MILP_MAX_TREE_RESTARTS counts from the first in-tree restart on (T-1257: with 0 the first one still took place, the
+// limit was read only after a restart). In-tree restarts are made easy here and root restarts are off.
+TEST(restart_tree_limit_counts_the_first) {
+  milp_test::ScopedSwitch tree(OnceSwitch::TreeRestart, 0.001);
+  tree.set(OnceSwitch::TreeRestartNodes, 1e9);
+  int unset_restarted = 0, once = 0;
+  for (unsigned seed = 8; seed <= 12; ++seed) {
+    const Model m = restart_mkp(seed, 120, 3);
+    RestartEnv roots({{"MILP_MAX_RESTARTS", "0"}});
+    const SolveResult unset = solve_restart_model(m, 1, true, 1);
+    SolveResult none, one;
+    {
+      RestartEnv env({{"MILP_MAX_TREE_RESTARTS", "0"}});
+      none = solve_restart_model(m, 1, true, 1);
+    }
+    {
+      RestartEnv env({{"MILP_MAX_TREE_RESTARTS", "1"}});
+      one = solve_restart_model(m, 1, true, 1);
+    }
+    REQUIRE(none.status == Status::Optimal);
+    CHECK(unset.status == Status::Optimal);
+    CHECK(one.status == Status::Optimal);
+    CHECK_NEAR(one.objective, none.objective, 1e-6);
+    CHECK_EQ(none.stats.tree_restarts, 0);
+    CHECK_EQ(none.stats.restarts, 0);
+    CHECK(one.stats.tree_restarts <= 1);
+    // Unset is 1: the same search.
+    CHECK_EQ(unset.stats.tree_restarts, one.stats.tree_restarts);
+    CHECK_EQ(unset.stats.nodes, one.stats.nodes);
+    CHECK_EQ(unset.stats.lp_iterations, one.stats.lp_iterations);
+    unset_restarted += unset.stats.tree_restarts > 0;
+    once += one.stats.tree_restarts == 1;
+    if (std::getenv("MILP_TEST_VERBOSE")) {
+      std::printf("  mkp seed %u: in-tree restarts %d unset, %d with 0, %d with 1; nodes %lld / %lld / %lld\n", seed,
+                  unset.stats.tree_restarts, none.stats.tree_restarts, one.stats.tree_restarts, unset.stats.nodes,
+                  none.stats.nodes, one.stats.nodes);
+    }
+  }
+  CHECK(unset_restarted >= 1);  // the models do restart in the tree
+  CHECK(once >= 1);
+}
+
 // T-0994: a restarted problem whose presolved answer is discarded (forced here: MILP_DEBUG_DISCARD_RESTART) is solved
 // again without presolve. That search could ask for another restart, which nobody acts on, and its unfinished answer was
 // returned as OPTIMAL (drayage-25-23 with the discard forced: 101344.27 for 101282.65). The optimum of a solve without
@@ -412,6 +455,68 @@ TEST(restart_discarded_presolved_answer_keeps_optimum) {
   const long long discards = debug_restart_discards() - before;
   std::printf("  %lld presolved answers discarded, %d wrong\n", discards, wrong);
   CHECK(discards >= 10);  // the path is taken (25 of 28; without the correction cases 10 and 27 are wrong)
+}
+
+namespace {
+
+struct Primal2RestartGuard {
+  explicit Primal2RestartGuard(int mode) { DualSimplex::set_primal2_restart(mode); }
+  ~Primal2RestartGuard() { DualSimplex::set_primal2_restart(-1); }
+};
+
+}  // namespace
+
+// MILP_LP_PRIMAL2_RESTART (T-1251): the search marks the first LP of each restarted root (LpOptions::restart_root), after
+// root and in-tree restarts, and no other LP: none without a restart (the first root and the sub-MIPs run there too), at
+// most one a restart with them (presolve may leave no LP). The optimum is the same with the switch on.
+TEST(restart_primal2_restart_marks_restarted_roots) {
+  long long marked = 0;
+  int restarts = 0, in_tree = 0;
+  for (const unsigned seed : {3u, 5u, 8u}) {
+    const Model m = restart_mkp(seed, 120, 3);
+    const auto run = [&](int mode, int threads, long long& count) {
+      const Primal2RestartGuard guard(mode);
+      const long long c0 = DualSimplex::check_counts().restart_roots;
+      const SolveResult r = solve_restart_model(m, threads, true, 1);
+      count = DualSimplex::check_counts().restart_roots - c0;
+      return r;
+    };
+    SolveResult ref;
+    {
+      RestartEnv env({{"MILP_MAX_RESTARTS", "0"}});
+      const milp_test::ScopedSwitch no_tree(OnceSwitch::TreeRestart, 0.0);  // MILP_MAX_TREE_RESTARTS=0 leaves the first
+      long long count = 0;
+      ref = run(1, 1, count);
+      CHECK_EQ(ref.stats.restarts + ref.stats.tree_restarts, 0);
+      CHECK(count == 0);
+    }
+    REQUIRE(ref.status == Status::Optimal);
+    // Restarts at every root, and once more with those in the tree alone.
+    for (const bool tree_only : {false, true}) {
+      RestartEnv env({{"MILP_RESTART_FRAC", "0.001"},
+                      {"MILP_RESTART_FRAC2", "0.001"},
+                      {"MILP_RESTART_MIN", "1"},
+                      {"MILP_RESTART_MINRED", "0"},
+                      {"MILP_RESTART_WORK", "1e9"},
+                      {"MILP_MAX_RESTARTS", tree_only ? "0" : "4"}});
+      milp_test::ScopedSwitch tree(OnceSwitch::TreeRestart, 0.001);
+      tree.set(OnceSwitch::TreeRestartNodes, 1e9);
+      for (const int mode : {0, 1}) {
+        for (const int threads : {1, 2}) {
+          long long count = 0;
+          const SolveResult r = run(mode, threads, count);
+          CHECK(r.status == Status::Optimal);
+          CHECK_NEAR(r.objective, ref.objective, 1e-6);
+          const int made = r.stats.restarts + r.stats.tree_restarts;
+          CHECK(count <= made);
+          marked += count, restarts += made, in_tree += r.stats.tree_restarts;
+        }
+      }
+    }
+  }
+  std::printf("  %d restarts (%d in the tree), %lld restarted roots' first LPs marked\n", restarts, in_tree, marked);
+  CHECK(marked >= 6);
+  CHECK(in_tree >= 1);
 }
 
 // T-0614: scaled_vub 6020001 #6936 (T-0610; tests/data/regression/t0614_scaled_vub_case6936.mps, MIN, exact optimum 4).

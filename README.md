@@ -15,13 +15,13 @@ problems. It is built with heavy use of AI coding agents. More problem classes a
 
 ![MIPLIB: instances solved vs. time](docs/miplib_core.svg)
 
-On a 63-instance [MIPLIB 2017](https://miplib.zib.de) subset popso v0.19.0 solves more
+On a 63-instance [MIPLIB 2017](https://miplib.zib.de) subset popso v0.24.0 solves more
 instances, and is faster overall, than the open-source solvers HiGHS and SCIP (2 minutes per
 instance; popso has been tuned on this set):
 
 | solver | solved | shifted geomean (s) |
 |---|---|---|
-| popso v0.19.0 | 62/63 | 2.9 |
+| popso v0.24.0 | 63/63 | 2.5 |
 | HiGHS 1.15.1 | 53/63 | 18.9 |
 | SCIP 10.0 | 50/63 | 21.3 |
 
@@ -536,7 +536,8 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   heuristics. A continuous variable measured in such a small unit that all its coefficients are tiny beside the others
   is brought to an ordinary unit first (in linear models too). Sums of squares of integer variables are solved as a MILP with exact tangent rows.
 - **LP:** bounded dual simplex with hyper-sparse LU factorization, Forrest–Tomlin updates and
-  dual steepest-edge pricing, plus a primal simplex for cleanup. Its check of the bounds after each
+  dual steepest-edge pricing, plus a primal simplex for cleanup (after a restart, the first LP's cleanup
+  uses a second primal loop). Its check of the bounds after each
   solve reads only the variables that can matter. A repair of a solution whose tiny pivots keep giving singular
   bases is given up. An interior-point (barrier)
   method: Mehrotra predictor-corrector with Gondzio correctors, AMD ordering and a supernodal
@@ -582,7 +583,10 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   - equal vehicles of a fleet, each with its own copy of the arcs, solved as one flow first;
   - root and in-tree restarts.
 - **Parallelism:** multithreaded tree search, either opportunistic or fully deterministic
-  (`--deterministic` gives the same result on every run with the same thread count). A run that
+  (`--deterministic` gives the same result on every run with the same thread count). In the
+  opportunistic mode a thread branches its node before it starts a sub-MIP in the tree, so that the
+  other threads can work on that part of the tree meanwhile, and the tree starts beside the last
+  root heuristic instead of waiting for it. A run that
   stops at `--mem-limit` stops on the memory the solver counts itself, at deterministic points: the
   same on machines with the same system in most runs; a stop within a few MB of the limit can still
   differ between runs (about 2 MB of the count is not yet deterministic). Above 1.2 times the limit

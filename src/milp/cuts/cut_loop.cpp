@@ -304,11 +304,12 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                                fix_fn,
                            bool time_share, bool obj_integral, const std::vector<double>* debug_point,
                            bool first_root, double obj_step, const std::function<int()>& probe_threads, const bool* quit,
-                           long long prior_work) {
+                           long long prior_work, bool restart_root) {
   if (cuts_disabled_by_env()) return CutLoopStats{};
   CutLoopOptions opt;
   opt.debug_point = debug_point;
   opt.first_root = first_root;
+  opt.restart_root = restart_root;
   opt.mir_retry = first_root && mir_retry_enabled();
   opt.threads = threads;
   opt.fix_fn = fix_fn;
@@ -458,7 +459,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
   const double t_lp0 = timer.elapsed();
   lpo.checkpoint = opt.initial_checkpoint;
   lpo.checkpoint_every = opt.checkpoint_every;
-  lpo.first_root = opt.first_root;  // the initial solve only
+  lpo.first_root = opt.first_root, lpo.restart_root = opt.restart_root;  // the initial solve only
   if (opt.time_share > 0.0 && is_finite(opt.total_time_limit)) {
     // The initial solve gets the whole remaining time; the share counts from its end.
     lpo.time_limit = std::max(0.0, opt.total_time_limit - timer.elapsed());
@@ -472,7 +473,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     return stats;
   }
   lpo.checkpoint = nullptr;
-  lpo.first_root = false;
+  lpo.first_root = lpo.restart_root = false;
   const long long iters0 = lp.iterations();
   const long long lp_work_initial = lp.work() - lp_work_start + opt.prior_work;
   if (opt.on_lp) opt.on_lp(lp);
@@ -2077,7 +2078,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
       CutLoopOptions so = opt;
       so.rlt_stage = false;
       so.order_cycle = order_cuts;
-      so.first_root = so.mir_retry = so.cover_seq = so.imp_clique = false;
+      so.first_root = so.restart_root = so.mir_retry = so.cover_seq = so.imp_clique = false;
       so.in_stage = &st;
       so.max_rounds = opt.rlt_rounds, so.max_rounds_cheap = 0;
       so.max_cuts_per_round = popt.max_cuts;

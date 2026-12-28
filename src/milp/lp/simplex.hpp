@@ -80,6 +80,9 @@ struct LpOptions {
   // primal2_loop's. Set by the root cut loop's initial solve (CutLoopOptions::first_root) and by the simplex's side
   // of the root race; not by sub-MIPs, restarted roots or the loop's re-solves.
   bool first_root = false;
+  // The same for the first LP of a restarted root (after a root or an in-tree restart of the main search), with
+  // MILP_LP_PRIMAL2_RESTART. Set in the same two places (CutLoopOptions::restart_root); never with first_root.
+  bool restart_root = false;
 };
 
 // MILP_CUT_ROWTOL's value (its parts: cuts/cut.hpp): 128, the lazy form, when the variable is unset or empty (since
@@ -925,6 +928,11 @@ class DualSimplex {
   static bool primal2_root_enabled();
   // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
   static void set_primal2_root(int mode);
+  // MILP_LP_PRIMAL2_RESTART (T-1251, on by default): the same for a solve marked LpOptions::restart_root (check_counts:
+  // cleanup_restart). Neither switch acts on the other's solves.
+  static bool primal2_restart_enabled();
+  // Tests: 0 / 1 override the environment for the whole process, -1 returns to it.
+  static void set_primal2_restart(int mode);
   // MILP_LP_PERT_NNZ_ROOT (T-1140, off): the cost perturbation of a solve marked LpOptions::first_root is weighted by
   // the columns' nonzero counts, with MILP_LP_PERT_NNZ's weights at divisor 1, when its LP is large and has short rows
   // (check_counts: root_pert). The perturbation's boost (boost_perturbation) stays unweighted. Large degenerate root
@@ -1223,6 +1231,8 @@ class DualSimplex {
     long long unpert_returns = 0, unpert_iterations = 0, unpert_declined = 0;
     // The clean-ups that MILP_LP_PRIMAL2_ROOT gave to primal2_loop, and their pivots (counted in cleanup_all too).
     long long cleanup_root = 0, cleanup_root_iterations = 0;
+    long long cleanup_restart = 0, cleanup_restart_iterations = 0;  // the same of MILP_LP_PRIMAL2_RESTART
+    long long restart_roots = 0;  // solves marked LpOptions::restart_root, whatever the switch
     long long root_pert = 0;  // solves whose perturbation MILP_LP_PERT_NNZ_ROOT weighted
     // All LPs of the process: solves, those that began without a factorization, refactorizations, row edits.
     long long solves = 0, cold_solves = 0, refactors = 0, row_adds = 0, row_removes = 0;

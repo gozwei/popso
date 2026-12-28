@@ -145,14 +145,23 @@ struct Primal2RootGuard {
   ~Primal2RootGuard() { DualSimplex::set_primal2_root(-1); }
 };
 
+struct Primal2RestartGuard {
+  explicit Primal2RestartGuard(int mode) { DualSimplex::set_primal2_restart(mode); }
+  ~Primal2RestartGuard() { DualSimplex::set_primal2_restart(-1); }
+};
+
 struct RootTally {
   int solved = 0;
   long long all = 0, first_loop = 0, root = 0;  // clean-ups: all, primal_loop's, those counted as the first root LP's
+  long long restart = 0, restart_pivots = 0;    // those counted as a restarted root's first LP's, and their pivots
   std::vector<double> obj;
 };
 
-RootTally run_marked(int mode, bool marked) {
+// The LPs with MILP_LP_PRIMAL2_ROOT at `mode` and MILP_LP_PRIMAL2_RESTART at `restart_mode`, marked as the first root's
+// (`marked`) or as a restarted root's (`restart_marked`).
+RootTally run_marked(int mode, bool marked, int restart_mode = 0, bool restart_marked = false) {
   const Primal2RootGuard guard(mode);
+  const Primal2RestartGuard restart_guard(restart_mode);
   const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
   RootTally t;
   std::mt19937 rng(1133);
@@ -162,6 +171,7 @@ RootTally run_marked(int mode, bool marked) {
     s.load(lp.A, lp.c, lp.cl, lp.cu, lp.rl, lp.ru);
     LpOptions o;
     o.first_root = marked;
+    o.restart_root = restart_marked;
     const bool ok = s.solve(o) == LpStatus::Optimal;
     t.solved += ok;
     t.obj.push_back(ok ? s.objective() : kInf);
@@ -170,6 +180,8 @@ RootTally run_marked(int mode, bool marked) {
   t.all = c1.cleanup_all - c0.cleanup_all;
   t.first_loop = c1.cleanups - c0.cleanups;
   t.root = c1.cleanup_root - c0.cleanup_root;
+  t.restart = c1.cleanup_restart - c0.cleanup_restart;
+  t.restart_pivots = c1.cleanup_restart_iterations - c0.cleanup_restart_iterations;
   return t;
 }
 
@@ -235,6 +247,83 @@ TEST(lp_primal2_root_marks_the_cut_loops_initial_solve_only) {
   CHECK(root[1][1] == root[1][0]);
   CHECK(cut_rounds > 0);
   if (!other_cleanup()) CHECK(root[1][0] >= 5);
+}
+
+// MILP_LP_PRIMAL2_RESTART (T-1251): the same for a solve marked as a restarted root's. Neither switch acts on the other's
+// mark, and a marked solve without its switch is the unmarked one.
+TEST(lp_primal2_restart_takes_the_marked_solve_only) {
+  const RootTally plain = run_marked(0, false), off = run_marked(0, false, 0, true), unmarked = run_marked(0, false, 1);
+  const RootTally first = run_marked(0, true, 1), root_switch = run_marked(1, false, 0, true), on = run_marked(0, false, 1, true);
+  std::printf("  clean-ups (all / primal_loop / restarted root's): off %lld / %lld / %lld, on %lld / %lld / %lld (%lld pivots)\n",
+              off.all, off.first_loop, off.restart, on.all, on.first_loop, on.restart, on.restart_pivots);
+  for (const RootTally* t : {&off, &unmarked, &first, &root_switch}) {
+    CHECK(t->restart == 0);
+    CHECK(t->root == 0);
+    CHECK(t->all == plain.all);
+    CHECK(t->first_loop == plain.first_loop);
+    CHECK(t->obj == plain.obj);
+  }
+  CHECK(on.root == 0);
+  CHECK(on.first_loop == 0);
+  CHECK(on.restart == on.all);
+  if (!other_cleanup()) {
+    CHECK(off.first_loop >= 10);
+    CHECK(on.restart >= 10);
+    CHECK(on.restart_pivots > 0);
+  }
+  CHECK(plain.solved == 120);
+  CHECK(on.solved == 120);
+  for (size_t k = 0; k < plain.obj.size(); ++k) {
+    CHECK_NEAR(on.obj[k], plain.obj[k], 1e-6 * (1.0 + std::abs(plain.obj[k])));
+  }
+  // With nothing set the switch is on (T-1256).
+  if (std::getenv("MILP_LP_PRIMAL2_RESTART") == nullptr) {
+    const RootTally unset = run_marked(0, false, -1, true);
+    CHECK(unset.first_loop == 0);
+    CHECK(unset.restart == on.restart);
+    CHECK(unset.restart_pivots == on.restart_pivots);
+    CHECK(unset.obj == on.obj);
+  }
+}
+
+// A restarted root's cut loop (CutLoopOptions::restart_root) marks its initial solve and none of its re-solves.
+TEST(lp_primal2_restart_marks_the_cut_loops_initial_solve_only) {
+  const Primal2RootGuard root_guard(0);
+  const Primal2RestartGuard guard(1);
+  long long restart[2][2] = {}, all[2][2] = {};
+  int cut_rounds = 0;
+  for (const bool marked : {false, true}) {
+    for (const bool rounds : {false, true}) {
+      std::mt19937 rng(1133);
+      const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+      for (int k = 0; k < 120; ++k) {
+        const Lp lp = degenerate_lp(rng, 8 + rng() % 20, 30 + rng() % 120, k % 2 == 1);
+        MipProblem p;
+        p.A = lp.A, p.cost = lp.c, p.col_lb = lp.cl, p.col_ub = lp.cu, p.row_lb = lp.rl, p.row_ub = lp.ru;
+        p.is_int.assign(static_cast<size_t>(lp.n), 1);
+        DualSimplex s;
+        s.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+        CutLoopOptions o;
+        o.restart_root = marked;
+        o.max_rounds = rounds ? 5 : 0;
+        if (!rounds) o.max_rounds_cheap = 0;
+        const CutLoopStats st = cut_loop(p, s, o, Logger(0), Timer(), kInf);
+        if (marked) cut_rounds += st.rounds;
+      }
+      const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+      restart[marked][rounds] = c1.cleanup_restart - c0.cleanup_restart;
+      all[marked][rounds] = c1.cleanup_all - c0.cleanup_all;
+      CHECK(c1.cleanup_root == c0.cleanup_root);
+    }
+  }
+  std::printf("  restarted root: %lld of %lld clean-ups without cut rounds, %lld of %lld with %d; another loop: %lld and %lld\n",
+              restart[1][0], all[1][0], restart[1][1], all[1][1], cut_rounds, restart[0][0], restart[0][1]);
+  CHECK(restart[0][0] == 0);
+  CHECK(restart[0][1] == 0);
+  CHECK(restart[1][0] == all[1][0]);
+  CHECK(restart[1][1] == restart[1][0]);
+  CHECK(cut_rounds > 0);
+  if (!other_cleanup()) CHECK(restart[1][0] >= 5);
 }
 
 namespace {
