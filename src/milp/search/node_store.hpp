@@ -449,6 +449,17 @@ class NodePool {
   size_t size();
   size_t approx_size() const { return acount_.load(std::memory_order_relaxed); }  // without the lock
 
+  // Statistics (default mode, verbosity 2; T-1214): the thread time blocked in pop() while no node is open, and the
+  // part of it during which an active worker held its unbranched node in a sub-MIP (hold), or every active one did:
+  // then no other subtree could give a node either.
+  struct WaitStats {
+    long long empty_ns = 0, held_ns = 0, all_held_ns = 0;
+    long long holds = 0;
+  };
+  void count_waits() { count_waits_ = true; }  // before the workers start
+  void hold(bool on);                          // an active worker enters / leaves a sub-MIP with its node unbranched
+  WaitStats wait_stats();
+
   // Drain mode: pops take the deepest node (with every (k+1)-th pop by best bound), so the tree is
   // worked off depth first and the number of open nodes stops growing.
   // Heap keys rounded down to multiples of step (0: exact keys); unit: the bound keys rounded up to integers
@@ -670,6 +681,13 @@ class NodePool {
   std::atomic<bool> compacted_{false};
   long long compactions_ = 0, purged_ = 0;
   int active_ = 0;
+  // count_waits: the time since wait_t0_ goes to the state it ran in; called (under mu_) before each change of
+  // count_, active_, held_ or waiting_.
+  void wait_tick();
+  bool count_waits_ = false;
+  int waiting_ = 0, held_ = 0;  // workers blocked in pop(), workers inside hold
+  long long wait_t0_ = 0;
+  WaitStats waits_;
 };
 
 }  // namespace bnb

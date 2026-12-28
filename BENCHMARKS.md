@@ -4,15 +4,16 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-26 for popso v0.23.0. The tables and plots show v0.19.0; the four releases since then were each
+_Last updated 2026-12-27 for popso v0.24.0. The tables and plots show v0.19.0; the five releases since then were each
 measured against the one before on the 240 instances ([release by release](#release-by-release-on-the-240-instances), at
 its end), and v0.21.0, v0.22.0 and v0.23.0 on 64 CBLIB models too. v0.20.0's gain over v0.19.0 there comes from three
 newly solved models, and on the other 237 the two take the same time; v0.21.0, v0.22.0 and v0.23.0 each take the same
-time as the release before. On the CBLIB models v0.22.0 is faster than v0.21.0, and v0.23.0 takes the same time as
-v0.22.0. The 240-instance MIPLIB table and plot are v0.19.0's, with HiGHS and SCIP measured in the same job at the same
-relative gap (1e-6). The 63-instance table and plot are v0.19.0's too, beside earlier runs of HiGHS and SCIP, and "popso
-over time" ends at v0.19.0. So are the hard-instance table and plot, beside earlier runs of HiGHS and SCIP, and so is
-the section on generated instances, likewise beside earlier runs. The section on quadratic constraints and cones is
+time as the release before. v0.24.0 solves three models that v0.23.0 does not, and on the other 237 the two take the same
+time. On the CBLIB models v0.22.0 is faster than v0.21.0, and v0.23.0 takes the same time as v0.22.0; v0.24.0 was not
+timed on them. The 240-instance MIPLIB table and plot are v0.19.0's, with HiGHS and SCIP measured in the same job at the
+same relative gap (1e-6). The 63-instance table and plot are v0.19.0's too, beside earlier runs of HiGHS and SCIP, and
+"popso over time" ends at v0.19.0. So are the hard-instance table and plot, beside earlier runs of HiGHS and SCIP, and so
+is the section on generated instances, likewise beside earlier runs. The section on quadratic constraints and cones is
 v0.19.0's, beside earlier runs of HiGHS and SCIP; its nonconvex subsection is v0.10.2's._
 
 ## Setup
@@ -679,6 +680,18 @@ default gap of 1e-4) both versions solve 349 of 720 runs, with no wrong answer a
 CBLIB models, timed in the same way at 4 threads, v0.23.0 takes the same time as v0.22.0 (0.999, 90% interval
 0.989-1.009) and solves 133 of 192 runs against 132. The 63 instances of the first section, the hard and the generated
 instances and the tables on quadratic models were not timed again.
+
+v0.24.0 (a clause learner that proves pure integer models beside the tree, and a default memory limit of half the
+machine's memory), over seeds 1, 2 and 3 on the same Linux server, solved 119, 115 and 116 against v0.23.0's 118, 112 and
+115 (350 of 720 runs against 345), shifted geometric mean 29.7 s against 30.1 s: 0.986 (90% interval 0.965-1.003), no
+wrong answer. Three newly solved models carry the difference: bnatt400, bnatt500 and lectsched-5-obj, which v0.24.0
+solves on 8 of 9 runs and v0.23.0 on none. Without them it is the same time (0.999, 90% interval 0.988-1.008), with 342
+runs solved against 345. On the 57 models where the clause learner runs in the deterministic runs it is 0.930
+(0.853-0.996), and on the 165 where it cannot run, so that both versions do the same search, 1.004 (0.995-1.012). Both
+versions ran with a memory limit of 8192 MB, so the new default limit is not part of this comparison. In deterministic
+runs of all 240 (seeds 1, 2 and 3, 2 threads, work limit 2e11, the default gap of 1e-4) v0.24.0 solves 356 of 720 runs
+against 349, with no wrong answer and no model lost on every seed. The 63 instances of the first section, the hard and
+the generated instances, the 64 CBLIB models and the tables on quadratic models were not timed again.
 
 ## Generated instances
 

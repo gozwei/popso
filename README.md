@@ -170,7 +170,7 @@ x1 1
 | `--deterministic` | reproducible parallel search (slower; the default is opportunistic). Large root LPs are solved by both LP methods at the same time as in the default mode, but the solver's count of work decides which one wins, not the clock |
 | `--seed <n>` | random seed |
 | `--racing <k>` | run k differently seeded searches at the same time |
-| `--mem-limit <MB>` | approximate memory cap for the search tree (default 4096) |
+| `--mem-limit <MB>` | approximate memory cap for the search tree (default: half of the machine's memory, at least 4096; in a Linux container or batch job with a memory limit of its own, half of that limit) |
 | `--node-limit <n>` | stop after n branch-and-bound nodes |
 | `--work-limit <w>` | with `--deterministic`: stop once the solve's work count (the `Work:` line, about 1 ns a unit) reaches w. Integer models with quadratic constraints or cones stop late, as the work of the interior-point method is not counted; models with a quadratic objective, and continuous ones with quadratic constraints or cones, may ignore the limit |
 | `--no-presolve` | disable presolve |
@@ -574,6 +574,8 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
 - **Branch-and-bound:**
   - reliability branching on pseudocosts with strong branching, whose proofs close subproblems at once;
   - node-level domain propagation and conflict analysis;
+  - where every variable is an integer one after presolve, a search by learned clauses beside the tree, whose proof that
+    no solution, or no better one, exists ends the solve;
   - reduced-cost fixing and objective propagation with clique implications;
   - symmetry handling (orbital branching, orbitopes, symmetry-breaking reductions from a
     stabilizer chain);
@@ -585,6 +587,9 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   same on machines with the same system in most runs; a stop within a few MB of the limit can still
   differ between runs (about 2 MB of the count is not yet deterministic). Above 1.2 times the limit
   the resident size stops it, with the log line "Memory limit by resident size (not reproducible)".
+  The default limit depends on the machine's memory, and so does whether the barrier method may start on
+  a large root LP: a deterministic run that reaches either can differ between machines with different
+  memory. Set `--mem-limit` where the run must be the same everywhere.
 - **Robustness:** every result is checked against reference solvers. The search tree's
   memory use is bounded. A numerical failure in a node LP is recovered from instead of
   dropping that part of the tree.

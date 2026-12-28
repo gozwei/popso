@@ -157,7 +157,11 @@ static void test_errors_and_params(void) {
   CHECK_OK(popso_set_param(m, "seed", 7));
   CHECK_OK(popso_set_param(m, "deterministic", 1));
   CHECK_OK(popso_set_param(m, "node_limit", 1000));
+  CHECK_OK(popso_get_param(m, "mem_limit", &v));
+  CHECK(v >= 4096.0); /* the limit in effect: half of the machine's memory, at least 4096 MB */
   CHECK_OK(popso_set_param(m, "mem_limit", 512));
+  CHECK_OK(popso_get_param(m, "mem_limit", &v));
+  CHECK(v == 512.0);
   CHECK_OK(popso_set_param(m, "presolve", 0));
   CHECK(popso_set_param(m, "lp_method", 3) == POPSO_ERROR_INVALID_ARGUMENT);
   CHECK_OK(popso_get_param(m, "lp_method", &v));

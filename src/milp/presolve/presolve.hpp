@@ -51,6 +51,10 @@ struct PresolveOptions {
   long long dominated_resume_work = 0;
   bool aggregation = true;
   bool substitution = true;  // free column / column singleton substitution
+  // Columns of the input that a restart keeps (MILP_SUM_COLS=2: the sums of integer columns in the model; T-1227): an
+  // equation with one of them substitutes no column out. A sum is a column singleton without a cost, which that step
+  // would take out again at every restart. Every other step treats them as any column. Empty: none.
+  std::vector<Index> keep_cols;
   // Aggregations and substitutions keep the presolved model's magnitudes at the input's (PresolveWork::
   // keep_magnitude; MILP_PRESOLVE_OFF=magnitude): one that would put a side or an activity term beyond the
   // input's largest (or a floor) first shifts the kept columns to a bound, and is skipped if that is not enough.

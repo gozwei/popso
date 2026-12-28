@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "milp/core/memory.hpp"
 #include "milp/core/model.hpp"
 #include "milp/core/types.hpp"
 
@@ -50,7 +51,8 @@ struct SolverParams {
   // reach the limit. MILP_QP_WORK=1 (off by default) counts them: only then does the limit hold for the whole solve.
   // MILP_OA_WORK_LIMIT=0 (1 by default; T-1151): outer approximation does not see the limit, unless MILP_QP_WORK=1.
   double work_limit = -1.0;
-  long long mem_limit_mb = 4096;  // approximate cap on search-tree memory
+  // Approximate cap on search-tree memory. Default: half of the machine's memory, at least 4096 MB (core/memory.hpp).
+  long long mem_limit_mb = default_mem_limit_mb();
   unsigned seed = 0;
   int racing = 1;             // concurrent differently-seeded searches sharing incumbents (opportunistic mode)
   bool deterministic = false;  // reproducible parallel search (same seed + threads -> same result); slower

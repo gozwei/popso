@@ -288,7 +288,8 @@ POPSO_API int popso_find_var(popso_model* m, const char* name);
  *   seed           random seed (default 0)
  *   deterministic  1 = reproducible parallel search (default 0)
  *   verbosity      0 silent (default here), 1 summary, 2 progress, 3 debug
- *   mem_limit      approximate memory cap in MB (default 4096)
+ *   mem_limit      approximate memory cap in MB (default: half of the machine's
+ *                  memory, at least 4096)
  *   node_limit     branch-and-bound node limit, -1 = none (default)
  *   presolve       1 = on (default), 0 = off
  *   racing         number of concurrently racing searches (default 1)

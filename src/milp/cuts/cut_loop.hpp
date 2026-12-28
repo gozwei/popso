@@ -101,7 +101,8 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                                fix_fn = {},
                            bool time_share = true, bool obj_integral = false,
                            const std::vector<double>* debug_point = nullptr, bool first_root = false,
-                           double obj_step = 1.0, const std::function<int()>& probe_threads = {});
+                           double obj_step = 1.0, const std::function<int()>& probe_threads = {},
+                           const bool* quit = nullptr, long long prior_work = 0);
 
 // MILP_ROOT_METRIC=1 (diagnostics, off; read once per process): "ROOTMETRIC" lines at verbosity 1 for the main search's
 // first root cut loop: after its initial LP, after each round and at its end (before the RLT stage) the LP's objective
@@ -176,6 +177,7 @@ struct CutLoopOptions {
   // means (a barrier root: its warm initial solve takes ~0 iterations); counted as the initial solve's in the
   // budgets relative to it.
   long long prior_iterations = 0;
+  long long prior_work = 0;  // the same in DualSimplex::work(): of an LP whose basis the initial solve starts from
   // > 0 (MILP_SLOW_ROOT=1, on trial): a round's LP re-solve ends once it has used max(resolve_work_min,
   // resolve_work_rel x the larger of the LP's work before the first round and the initial solve's iterations x
   // (rows + columns), prior_iterations included) simplex work units (DualSimplex::work(), about 1 ns each); the round is then discarded like one that hit the time limit, and the loop ends.
@@ -197,6 +199,8 @@ struct CutLoopOptions {
   // Called with the LP after every optimal solve of the loop (the initial one and each round's):
   // the root search records reduced costs of all these LP optima for reduced-cost fixing.
   std::function<void(const DualSimplex&)> on_lp;
+  // Optional: read after on_lp's call for the initial solve; set, the loop ends there (MILP_SUM_COLS).
+  const bool* quit = nullptr;
   // Optional: LpOptions::checkpoint of the initial solve (every checkpoint_every iterations).
   std::function<bool(long long)> initial_checkpoint;
   long long checkpoint_every = 0;

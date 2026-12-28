@@ -28,17 +28,20 @@ jobs:
             os: ubuntu-latest
             cxx: g++
             werror: ON
-            minutes: 45
+            # v0.24.0's linux-gcc was cancelled at 45 minutes with no failed test: build 9.0, unit tests 32.5 (22.6 to
+            # 28.9 in v0.23.0's runs), then 3.7 into the C API and CLI step, which takes 4.6 to 6. linux-clang passed the
+            # same tree in 33, and v0.23.0 had already needed 43 (T-1244). These three jobs get the same limit.
+            minutes: 75
           - name: linux-clang
             os: ubuntu-latest
             cxx: clang++
             werror: ON
-            minutes: 45
+            minutes: 75
           - name: macos-clang
             os: macos-latest
             cxx: clang++
             werror: ON
-            minutes: 45
+            minutes: 75
           - name: windows-msvc
             os: windows-latest
             cxx: ''

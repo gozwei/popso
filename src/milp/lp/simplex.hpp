@@ -1505,6 +1505,12 @@ class DualSimplex {
   // the cost of dense cut rows and of hypersparse solves. A counter only: nothing in the solver's path
   // depends on it.
   long long work() const { return work_; }
+  // iterations() and work() go on from here: an LP that takes over from another one (MILP_SUM_COLS, SumRoot). Nothing
+  // goes on the thread's count.
+  void set_counts(long long iterations, long long work) {
+    total_iterations_ = iterations;
+    work_ = work;
+  }
   // Solves return TimeLimit once work() has reached this (-1: no limit): the deterministic stand-in for a
   // time limit (a sub-MIP's budget, SearchOptions::work_limit). Copies of the LP keep the count and the limit.
   void set_work_limit(long long limit) { work_limit_ = limit; }

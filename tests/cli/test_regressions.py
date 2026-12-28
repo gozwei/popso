@@ -4460,6 +4460,174 @@ class Regressions(unittest.TestCase):
                         held += "kept for the time limit" in out
         self.assertGreater(held, 0)  # of 12 solves with level 2
 
+    def test_cds_prove(self):
+        """T-1223 (MILP_CDS_PROVE, on by default): the clause learner's proof ends the solve with the status, the bound
+        and the gap of a closed search, and the point comes through postsolve (the solution file, two columns of which
+        presolve removes). Three equations over 20 binaries with rows in sevenths, which the learner searches as
+        integral relaxations; with a hidden point (OPTIMAL) or a side of half the sum (INFEASIBLE). The answers are
+        those of the search without it, in each mode. With one deterministic thread the learner's first piece is
+        done before the tree is; beside more threads whether it is depends on the model (deterministic) or on time. A
+        continuous column: refused, with a line at verbosity 2 that says so and none by default."""
+        def splits(seed, hidden, continuous=False, n=20):
+            g = random.Random(seed)
+            x = [f"x{j}" for j in range(n)]
+            cost = [g.randint(-5, 9) for _ in x]
+            point = [g.randint(0, 1) for _ in x]
+            text = ["minimize", " obj: " + " + ".join(f"{c} {v}" for c, v in zip(cost, x)) + " + 2 y + 3 z"
+                    + (" + 1.7 w" if continuous else ""), "subject to"]
+            for i in range(3):
+                a = [g.randint(0, 99) for _ in x]
+                side = sum(u * v for u, v in zip(a, point)) if hidden else sum(a) // 2
+                text.append(f" r{i}: " + " + ".join(f"{u / 7!r} {v}" for u, v in zip(a, x)) + f" = {side / 7!r}")
+            if continuous:
+                text += [" soft1: 2.5 x1 + 1.5 x2 + x3 + w >= 3.1", " soft2: x4 + 2.2 x5 + 1.3 x6 + w >= 2.9"]
+            text += [" twice: y + 2 x0 = 4", " fixed: z = 3", "bounds", " y <= 9", " z <= 9", "general", " y z",
+                     "binary", " " + " ".join(x), "end"]
+            return "\n".join(text) + "\n"
+
+        proofs = {"OPTIMAL": 0, "INFEASIBLE": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            model, sol = os.path.join(tmp, "split.lp"), os.path.join(tmp, "split.sol")
+            for hidden, seed in itertools.product((True, False), range(3)):
+                pathlib.Path(model).write_text(splits(seed, hidden))
+                off = run(model, ["--threads", "1", "--deterministic"], {"MILP_CDS_PROVE": "0"})
+                self.assertNotIn("Clause learner", off)
+                status, objective = answer(off)
+                self.assertEqual(status, "OPTIMAL" if hidden else "INFEASIBLE")
+                for args in (["--threads", "1", "--deterministic"], ["--threads", "4", "--deterministic"],
+                             ["--threads", "1"], ["--threads", "4"]):
+                    with self.subTest(hidden=hidden, seed=seed, args=args):
+                        pathlib.Path(sol).unlink(missing_ok=True)
+                        out = run(model, [*args, "--sol", sol], {})
+                        self.assertEqual(answer(out), (status, objective))
+                        self.assertRegex(out, r"(?m)^Clause learner: 3 rows relaxed to integral ones, ")
+                        proved = re.search(r"(?m)^Clause learner \(MILP_CDS_PROVE\): no point .*exists, "
+                                           r"(optimal|infeasible) \(", out)
+                        if proved:
+                            self.assertEqual(proved.group(1), status.lower())
+                            proofs[status] += len(args) == 3 and args[1] == "1"
+                        if hidden:
+                            self.assertRegex(out, rf"(?m)^Bound: {re.escape(f'{objective:g}')}$")
+                            self.assertRegex(out, r"(?m)^Gap: 0\.0000%$")
+                            values = dict(re.findall(r"(?m)^(\w+)\s+(\S+)", pathlib.Path(sol).read_text()))
+                            self.assertEqual(float(values["z"]), 3.0)
+                            self.assertEqual(float(values["y"]) + 2 * float(values.get("x0", 0)), 4.0)
+            # A deterministic tree without jobs beside it (MILP_DET_NO_JOBS) has no place for the pieces, and says so.
+            pathlib.Path(model).write_text(splits(0, True))
+            args = ["--threads", "4", "--deterministic"]
+            out = run(model, args, {"MILP_DET_NO_JOBS": "1"})
+            self.assertIn("Clause learner (MILP_CDS_PROVE): this tree runs no jobs beside it (MILP_DET_NO_JOBS), it ends", out)
+            self.assertRegex(out, r"(?m)^Clause learner: 0 pieces, ")
+            self.assertEqual(answer(out), answer(run(model, args, {"MILP_CDS_PROVE": "0", "MILP_DET_NO_JOBS": "1"})))
+            # Memory: from 55% of the limit (what the process held when the tree began; the tree's own answer to it starts
+            # at 60%, the stop is at 95%) the learner ends and the tree goes on. Limits a factor 1.3 apart meet that range.
+            pathlib.Path(model).write_text(splits(0, True))
+            status, objective = answer(run(model, ["--threads", "4"], {"MILP_CDS_PROVE": "0"}))
+            limit, ended = 2, 0
+            while limit < 4000:
+                out = run(model, ["--threads", "4", "--mem-limit", str(limit)], {})
+                gave_way = "Clause learner (MILP_CDS_PROVE): the memory is the tree's, it ends" in out
+                ended += gave_way
+                if answer(out)[0] != "MEMORY_LIMIT":
+                    self.assertEqual(answer(out), (status, objective))
+                    if not gave_way:
+                        break
+                limit = max(limit + 1, limit * 13 // 10)
+            self.assertGreater(ended, 0)
+            pathlib.Path(model).write_text(splits(0, True, continuous=True))
+            self.assertNotIn("Clause learner", run(model, ["--threads", "1", "--deterministic"], {}))
+            out = run(model, ["--threads", "1", "--deterministic", "--verbosity", "2"], {})
+            self.assertRegex(out, r"(?m)^Clause learner as a prover \(MILP_CDS_PROVE\): not used, 1 of \d+ columns are "
+                                  r"continuous$")
+            self.assertEqual(answer(out)[0], "OPTIMAL")
+        self.assertGreater(proofs["OPTIMAL"], 0)
+        self.assertGreater(proofs["INFEASIBLE"], 0)
+
+    def test_cds_prove_branch_first(self):
+        """T-1223 beside T-1214 (MILP_CDS_PROVE with MILP_LNS_BRANCH_FIRST, off by default): a worker that has left its
+        node runs the sub-MIP it owes and then the learner's piece, perhaps after the tree has ended, which stops the
+        sub-MIP (MILP_LNS_END_STOP) or not. Knapsacks with a tree and such calls: the answers are those without them."""
+        def knapsacks(seed, cols=40, rows=5):
+            g = random.Random(seed)
+            a = [[g.randint(10, 1000) for _ in range(cols)] for _ in range(rows)]
+            cost = [sum(r[j] for r in a) // rows + g.randint(0, 500) for j in range(cols)]
+
+            def line(c):
+                return " + ".join(f"{v} x{j}" for j, v in enumerate(c))
+            return "\n".join(["maximize", " obj: " + line(cost), "subject to",
+                              *(f" r{i}: {line(r)} <= {sum(r) // 2}" for i, r in enumerate(a)),
+                              "binary", " " + " ".join(f"x{j}" for j in range(cols)), "end"]) + "\n"
+
+        calls = pieces = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            model = os.path.join(tmp, "knapsacks.lp")
+            for seed in range(3):
+                pathlib.Path(model).write_text(knapsacks(seed))
+                expected = solve(model, ["--threads", "1", "--deterministic", "--gap", "0"], {"MILP_CDS_PROVE": "0"})
+                self.assertEqual(expected[0], "OPTIMAL")
+                for end_stop in ("1", "0"):
+                    with self.subTest(seed=seed, end_stop=end_stop):
+                        out = run(model, ["--threads", "4", "--gap", "0", "--verbosity", "2"],
+                                  {"MILP_CDS_PROVE": "1", "MILP_LNS_BRANCH_FIRST": "1", "MILP_LNS_END_STOP": end_stop})
+                        self.assertEqual(answer(out), expected)
+                        m = re.search(r"(?m)^Tree sub-MIP calls after their node's branching .*: (\d+), ", out)
+                        calls += int(m.group(1)) if m else 0
+                        m = re.search(r"(?m)^Clause learner: (\d+) pieces, ", out)
+                        pieces += int(m.group(1)) if m else 0
+        self.assertGreater(calls, 0)
+        self.assertGreater(pieces, 0)
+
+    def test_cds_prove_follow(self):
+        """T-1234 (MILP_CDS_PROVE_FOLLOW, off by default): in the deterministic tree, while the bound stands still, the
+        learner's piece goes on past its own points and may be as large as the last round pays for. Clauses of three
+        with a hidden point, costs 1 to 5 (the learner finds better points one by one): it does more work than without
+        the switch, two runs agree in all counts, and the answers are those of the search without the learner, also
+        where its proof comes after points of its own. With MILP_CDS_PROVE=0 the switch does nothing."""
+        def clauses(seed, n):
+            g = random.Random(seed)
+            point = [g.randint(0, 1) for _ in range(n)]
+            text = ["minimize", " obj: " + " + ".join(f"{g.randint(1, 5)} x{j}" for j in range(n)), "subject to"]
+            rows = 0
+            while rows < 21 * n // 5:
+                c = [(j, g.randint(0, 1)) for j in g.sample(range(n), 3)]
+                if any(point[j] == v for j, v in c):
+                    text.append(f" r{rows}: " + " ".join(("+ " if v else "- ") + f"x{j}" for j, v in c)
+                                + f" >= {1 - sum(1 - v for _, v in c)}")
+                    rows += 1
+            return "\n".join([*text, "binary", " " + " ".join(f"x{j}" for j in range(n)), "end"]) + "\n"
+
+        def counts(out):
+            learner = re.search(r"(?m)^Clause learner: (\d+) pieces, (\S+) work units in \S+ beside (\S+) of the tree, (\d+)", out)
+            return (re.findall(r"(?m)^(?:Status|Objective|Bound|Nodes|Work): .*$", out), learner and learner.groups(),
+                    re.findall(r"(?m)^DET   learner: .*$", out))
+
+        work, past, proofs = {"0": 0.0, "1": 0.0}, 0, 0
+        with tempfile.TemporaryDirectory() as tmp:
+            model = os.path.join(tmp, "clauses.lp")
+            for n, seed, limit in ((120, 1, []), (120, 4, []), (250, 2, ["--work-limit", "6000000000"])):
+                pathlib.Path(model).write_text(clauses(seed, n))
+                args = ["--threads", "4", "--deterministic", "--gap", "0", "--verbosity", "2", *limit]
+                plain = run(model, args, {"MILP_CDS_PROVE": "0"})
+                self.assertEqual(counts(run(model, args, {"MILP_CDS_PROVE": "0", "MILP_CDS_PROVE_FOLLOW": "1"})), counts(plain))
+                for follow in ("0", "1"):
+                    with self.subTest(n=n, seed=seed, follow=follow):
+                        env = {"MILP_CDS_PROVE_FOLLOW": follow}
+                        out = run(model, args, env)
+                        self.assertEqual("its pieces follow the rounds" in out, follow == "1")
+                        self.assertEqual(counts(run(model, args, env)), counts(out))
+                        if not limit:
+                            self.assertEqual(answer(plain)[0], "OPTIMAL")
+                            self.assertEqual(answer(out), answer(plain))
+                        work[follow] += float(counts(out)[1][1])
+                        own = int(re.search(r"(?m)^DET   learner: .*; points it went on past (\d+)$", out).group(1))
+                        if follow == "0":
+                            self.assertEqual(own, 0)
+                        past += own
+                        proofs += own > 0 and "Clause learner (MILP_CDS_PROVE): no point better" in out
+        self.assertGreater(work["1"], work["0"])
+        self.assertGreater(past, 0)
+        self.assertGreater(proofs, 0)
+
 
 if __name__ == "__main__":
     POPSO, SOURCE = sys.argv[1], sys.argv[2]

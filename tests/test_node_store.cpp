@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <random>
 #include <set>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -496,4 +498,57 @@ TEST(node_pool_drain_alternation) {
   }
   CHECK_EQ(bad, 0);
   CHECK_EQ(pool.drain_ratio(), 8);  // starts at 8, adapts after 1024 pops
+}
+
+// The waiting count (T-1214): a worker blocked with no open node, first beside a plain active worker, then beside
+// one that holds its node in a sub-MIP, then beside one of each; a pool that does not count stays at zero.
+TEST(node_pool_wait_stats) {
+  for (const bool counted : {true, false}) {
+    CountingOwner owner;
+    NodePool pool(3, &owner);
+    if (counted) pool.count_waits();
+    const std::atomic<double> cutoff{kInf};
+    const std::atomic<bool> stop{false};
+    auto node = [](long long id) {
+      Node nd;
+      nd.bound = 1.0, nd.depth = 1, nd.id = id;
+      return nd;
+    };
+    Node a, b, c;
+    pool.push(node(1));
+    pool.push(node(2));
+    CHECK(pool.pop(0, cutoff, stop, &a, false));
+    CHECK(pool.pop(1, cutoff, stop, &b, false));
+    bool got = false;
+    std::thread waiter([&] { got = pool.pop(2, cutoff, stop, &c, false); });
+    const auto nap = [] { std::this_thread::sleep_for(std::chrono::milliseconds(60)); };
+    do nap();
+    while (counted && pool.wait_stats().empty_ns == 0);  // the waiter is blocked
+    const NodePool::WaitStats s0 = pool.wait_stats();
+    pool.hold(true);  // one of the two active workers
+    nap();
+    pool.done(1);  // the other's subtree ends: every active worker holds
+    nap();
+    pool.hold(false);
+    const NodePool::WaitStats s1 = pool.wait_stats();
+    pool.push(node(3));
+    waiter.join();
+    CHECK(got);
+    const NodePool::WaitStats s2 = pool.wait_stats();
+    if (!counted) {
+      CHECK_EQ(s2.empty_ns + s2.held_ns + s2.all_held_ns + s2.holds, 0LL);
+      continue;
+    }
+    // Sleeps are lower bounds only (a loaded machine); the parts are nested whatever the times.
+    CHECK_EQ(s0.held_ns, 0LL);
+    CHECK_EQ(s1.holds, 1LL);
+    CHECK(s1.held_ns >= 100000000LL);
+    CHECK(s1.all_held_ns >= 50000000LL);
+    CHECK(s1.all_held_ns < s1.held_ns);
+    CHECK(s1.held_ns <= s1.empty_ns);
+    CHECK_EQ(s2.held_ns, s1.held_ns);
+    CHECK(s2.empty_ns >= s1.empty_ns);
+    pool.done(0);
+    pool.done(2);
+  }
 }

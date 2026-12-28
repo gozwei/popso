@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -20,6 +21,7 @@
 namespace milp {
 
 struct CandidateOrigin;  // heuristics/pack_repair.hpp
+struct SumRoot;          // search/sum_cols.hpp
 
 // Pseudocosts handed from a search to its restart (solver.cpp): per (column, direction) entry, key
 // 2 j + (dir > 0), the sum of the objective gains per unit and their count, and the same for the
@@ -155,6 +157,10 @@ struct MipResult {
   double soft_grid_value = -kInf, soft_grid_lower = -kInf;
   bool refused_root_ray = false;  // the search ended at its root by SearchOptions::stop_refused_ray
   bool incumbent_refused = false;  // SearchOptions::incumbent_check refused a point (MILP_INC_ORIG)
+  // MILP_SUM_COLS=2 (SearchOptions::allow_sum_cols): the search ended behind its first root LP because sums of integer
+  // columns won there: the problem with them is to be searched in its place, from here. Then status is Unknown, and x,
+  // objective, refused_x, bound and lp_iterations are what there was by then. Else null.
+  std::shared_ptr<const SumRoot> sum_root;
   bool band_ray = false;  // UNBOUNDED or INF_OR_UNBD by a ray that may gain less than the tolerance (MILP_NODE_BAND_RAY)
 };
 
@@ -235,6 +241,13 @@ struct SearchOptions {
   // spends a part of its allowance on it, once (Search::root_rens_group). For the first search of a solve only, as
   // `candidate`.
   GroupLnsPlan group_lns;
+  // MILP_SUM_COLS=2 (T-1227; search/sum_cols.hpp), all three set by solver.cpp only. allow_sum_cols: this search may end
+  // behind its first root LP with MipResult::sum_root. sum_root: this problem is SumRoot::problem() of such a search,
+  // which this one takes up from its root LP. sum_cols: the columns that are such sums, for the presolve of a restart
+  // (PresolveOptions::keep_cols).
+  bool allow_sum_cols = false;
+  std::shared_ptr<const SumRoot> sum_root;
+  std::vector<Index> sum_cols;
   bool no_zerohalf = false;  // root cut loop without zero-half cuts
   bool root_lns = true;  // root LNS rounds allowed (restart: only if they improved before it)
   std::atomic<long long>* progress = nullptr;  // LP iterations of this search are added here as it goes
@@ -623,6 +636,15 @@ struct IncDivePaceCounts {
   long long roots = 0, credits = 0, early = 0;
 };
 IncDivePaceCounts inc_dive_pace_counts();
+
+// MILP_LNS_BRANCH_FIRST (T-1214; default 0: off; read at each search): default mode with several threads, a tree
+// sub-MIP runs after its node's branching instead of before it (Search::run_sub_after). lns_branch_first_counts: so
+// far in this process (every search; zero with the switch off): such calls, nodes that queued both children first,
+// and trees that ended while such a sub-MIP ran and stopped it (MILP_LNS_END_STOP).
+struct LnsBranchFirstCounts {
+  long long calls = 0, queued = 0, ended = 0;
+};
+LnsBranchFirstCounts lns_branch_first_counts();
 
 // MILP_OA_LP_BACKUP (T-1128; default 0: off; read at each root): at a root without an incumbent in a model whose
 // quadratic rows are all cones, the LP-guided sub-MIP waits for the other root heuristics and runs only if none of

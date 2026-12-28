@@ -2,9 +2,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <random>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "milp/core/interrupt.hpp"
 #include "milp/core/timer.hpp"
@@ -17,6 +23,111 @@ namespace {
 
 constexpr double kFeasTol = 1e-6;
 constexpr double kMaxBound = 1e9;  // integer bounds beyond this: out of scope
+// The prover (CdsProver): the largest sum of a row's terms and side (half of 2^53: no sum, difference or product that
+// the search forms passes 2^53, where doubles stop holding every integer), and the literals its clauses may hold
+// together (about 25 bytes each).
+constexpr double kExactSum = 4503599627370496.0;  // 2^52
+constexpr double kProverLits = 2e6;
+// The most that a side of the prover's integral rows (and its costs) may move outward, in the row's new units. No proof
+// rests on it: a row that moved more would be too weak to be worth its place.
+constexpr double kMaxMove = 0.01;
+
+// How the prover makes a sum a x integral: k x with the integers k_j = round(mu a_j), for some mu > 0. For every
+// integral x with |x_j| <= reach_j
+//   |k x - mu a x| <= sum |k_j - mu a_j| reach_j.
+// move: that sum plus mu tol. So if a x <= hi + tol, then k x <= mu hi + move, and as k x is an integer
+//   k x <= floor(mu hi + move)   (side_of).
+// mu is a guess and may be any number: what it costs is in move.
+struct Multiple {
+  double mu = 1.0, move = kInf;
+};
+
+// `move` of mu, never too small: the differences come from an fma, one rounding each, and all terms are nonnegative, so
+// the computed sum misses the exact one by less than len + 4 roundings (each half an epsilon of it): len + 8 whole
+// epsilons are added.
+double move_of(const double* a, const double* reach, Index len, double mu, double tol) {
+  double s = 0.0;
+  for (Index k = 0; k < len; ++k) s += std::abs(std::fma(mu, a[k], -std::round(mu * a[k]))) * reach[k];
+  return (s + mu * tol) * (1.0 + (static_cast<double>(len) + 8.0) * std::numeric_limits<double>::epsilon());
+}
+
+// floor(mu v + move), never too small: the product's rounding error comes from an fma and is added; what is summed
+// beside the integer f is below 4, its roundings (below 2e-15 together) are covered by the 1e-12.
+double side_of(double mu, double v, double move) {
+  const double s = mu * v, f = std::floor(s);
+  return f + std::floor((s - f) + std::fma(mu, v, -s) + move + 1e-12);
+}
+
+// The multiple, among guesses, that moves the row least in the row's own units (move / mu), by at most kMaxMove in the
+// new ones; move > kMaxMove: none. The rows are what presolve leaves: divided ones with their rounding (coefficients
+// within 1e-15 of 0.25 and 1/3), and decimals.
+Multiple find_multiple(const double* a, const double* reach, Index len, double tol) {
+  Multiple best;
+  const auto offer = [&](double mu) {
+    if (!(mu > 0.0) || !std::isfinite(mu)) return;
+    const double move = move_of(a, reach, len, mu, tol);
+    // By a hundredth at least, so that of two that are as good the first, which is mostly the smaller, stays.
+    if (move <= kMaxMove && move / mu < 0.99 * (best.move / best.mu)) best = {mu, move};
+  };
+  offer(1.0);
+  double big = 0.0;
+  for (Index k = 0; k < len; ++k) big = std::max(big, std::abs(a[k]));
+  for (const double rel : {1e-6, 1e-8, 1e-10}) {
+    // The coefficients' greatest common divisor up to rel of the largest, after each one refined by the largest so
+    // far: Euclid's steps multiply the coefficients' errors (0.9 against 0.333 leaves 0.009 after seven).
+    const double eps = rel * big;
+    double g = 0.0, most = 0.0;
+    for (Index k = 0; k < len; ++k) {
+      const double v = std::abs(a[k]);
+      if (g > 0.0 && std::abs(v - g * std::round(v / g)) <= eps) continue;
+      for (double b = v; b > eps;) {
+        double r = std::fmod(g, b);
+        if (b - r <= eps) r = 0.0;
+        g = b, b = r;
+      }
+      most = std::max(most, v);
+      if (g > 0.0) g = most / std::round(most / g);
+    }
+    if (g == 0.0) continue;
+    offer(std::round(1.0 / g));
+    offer(1.0 / g);
+    offer(std::round(big / g) / big);
+  }
+  return best;
+}
+
+enum class RowMade { Integral, NoStep, TooLarge };
+
+// Makes the row lo <= a x <= hi integral, for the prover: every integral point within reach that the search could take
+// keeps the new row. An integral row stays as it is (used->move = 0): it has nothing to round. slack_k: the search's
+// MILP_INT_SLACK_K.
+RowMade integral_row(double* a, const double* reach, Index len, double& lo, double& hi, double slack_k, Multiple* used) {
+  const auto whole = [](double v) { return !is_finite(v) || v == std::floor(v); };
+  bool integral = whole(lo) && whole(hi);
+  double sum = 0.0;
+  for (Index k = 0; k < len; ++k) {
+    if (!is_finite(a[k])) return RowMade::NoStep;
+    integral = integral && whole(a[k]);
+    sum += std::abs(a[k]) * reach[k];
+  }
+  *used = {1.0, 0.0};
+  if (!integral) {
+    // What the search takes for feasible (MipProblem::max_violation_resolved).
+    const double tol =
+        std::max(kFeasTol, slack_k * (static_cast<double>(len) + 1.0) * std::numeric_limits<double>::epsilon() * sum);
+    *used = find_multiple(a, reach, len, tol);
+    if (!(used->move <= kMaxMove)) return RowMade::NoStep;
+    sum = 0.0;
+    for (Index k = 0; k < len; ++k) a[k] = std::round(used->mu * a[k]), sum += std::abs(a[k]) * reach[k];
+    if (is_finite(lo)) lo = -side_of(used->mu, -lo, used->move);
+    if (is_finite(hi)) hi = side_of(used->mu, hi, used->move);
+  }
+  // On the new row, each side by itself: nan and infinity (from a side near the largest double) fail too, where a maximum
+  // of the two would lose a nan.
+  const auto fits = [&](double side) { return sum + std::abs(side) <= kExactSum; };
+  const bool exact = fits(0.0) && (lo == -kInf || fits(lo)) && (hi == kInf || fits(hi));
+  return exact ? RowMade::Integral : RowMade::TooLarge;
+}
 
 // Luby sequence 1 1 2 1 1 2 4 ... (i >= 1).
 long long luby(long long i) {
@@ -32,10 +143,18 @@ long long luby(long long i) {
 
 class Cds {
  public:
-  Cds(const MipProblem& p, const CdsLimits& lim, CdsStats& st)
-      : p_(p), lim_(lim), st_(st), rows_(p.A.transpose()), pool_(p.num_cols(), std::max<size_t>(lim.max_clauses, 100)) {}
+  enum class End { Limit, Point, Empty, GaveUp };
 
-  bool run(std::vector<double>& sol) {
+  // exact: the rows, sides and bounds are integers whose sums doubles hold (CdsProver::make has checked it). Rows then
+  // imply bounds and fail without a tolerance, and `Empty` is a proof.
+  Cds(const MipProblem& p, const CdsLimits& lim, CdsStats& st, bool exact = false)
+      : p_(p), lim_(lim), st_(st), exact_(exact), rows_(p.A.transpose()),
+        pool_(p.num_cols(), std::max<size_t>(lim.max_clauses, 100)) {}
+
+  bool run(std::vector<double>& sol) { return start() && advance(sol) == End::Point; }
+
+  // Root propagation and the columns' order. False: the root propagation failed, no point exists.
+  bool start() {
     const Index n = p_.num_cols();
     lb_ = p_.col_lb, ub_ = p_.col_ub;
     tr_.init(n, static_cast<size_t>(1) << 40);
@@ -71,65 +190,85 @@ class Cds {
       phase_[j] = std::clamp(h, rlb_[j], rub_[j]);
       if (rlb_[j] < rub_[j]) heap_push(j);
     }
-    long long restart_no = 1, since_restart = 0;
-    long long until = luby(restart_no) * lim_.restart_unit;
+    until_ = luby(restart_no_) * lim_.restart_unit;
+    return true;
+  }
+
+  // The search, from where the last call left it, until a point, the end, or the limits (Limit: another call with a
+  // higher effort limit goes on as if it had not stopped). After a point, row_tightened() comes before the next call.
+  End advance(std::vector<double>& sol) {
     Timer timer;
+    const auto stopped = [&] {
+      if (lim_.progress) lim_.progress->store(st_.effort, std::memory_order_relaxed);
+      return timer.elapsed() >= lim_.time_limit || (lim_.stop && lim_.stop->load(std::memory_order_relaxed)) ||
+             (lim_.also_stop && lim_.also_stop->load(std::memory_order_relaxed)) || interrupted();
+    };
+    bool ok = !pending_ || propagate();
+    pending_ = false;
     for (long long step = 0;; ++step) {
-      if (st_.effort >= lim_.effort) return false;
-      if ((step & 63) == 0) {
-        if (timer.elapsed() >= lim_.time_limit || (lim_.stop && lim_.stop->load(std::memory_order_relaxed)) ||
-            interrupted()) {
-          return false;
+      while (!ok) {
+        ++st_.conflicts;
+        ++since_restart_;
+        if (tr_.level == 0) {
+          st_.infeasible = true;
+          return End::Empty;
         }
+        const long long long_before = st_.long_clauses;
+        if (!learn()) return st_.infeasible ? End::Empty : End::GaveUp;
+        const bool limit = st_.effort >= lim_.effort || (exact_ && (st_.conflicts & 15) == 0 && stopped());
+        // Also here: a run of clauses too long to keep can go back and forth between two decisions.
+        if ((exact_ || !limit) && st_.long_clauses > long_before && since_restart_ >= until_ && tr_.level > 0) restart();
+        if (limit) {
+          pending_ = true;  // the clause is learned but not propagated yet: the next call begins with that
+          return End::Limit;
+        }
+        ok = propagate();
       }
-      if (st_.check_failed) return false;
-      if (since_restart >= until && tr_.level > 0) {
-        backtrack(0);
-        commit_root();
-        ++st_.restarts;
-        since_restart = 0;
-        until = luby(++restart_no) * lim_.restart_unit;
-      }
+      if (st_.effort >= lim_.effort) return End::Limit;
+      if ((step & 63) == 0 && stopped()) return End::Limit;
+      if (st_.check_failed) return End::GaveUp;
+      if (since_restart_ >= until_ && tr_.level > 0) restart();
       const Index j = pick();
-      bool ok = true;
       if (j < 0) {
         // Every column is fixed: the point.
         if (p_.max_violation(lb_) <= kFeasTol) {
           sol = lb_;
-          return true;
+          return End::Point;
         }
         st_.effort += p_.A.nnz();
-        if (tr_.level == 0) return false;  // the root itself (propagation at its work limit): give up
-        tr_.fail = BoundTrail::kNone;      // no analysis: the decisions are the clause
+        if (tr_.level == 0) return End::GaveUp;  // the root itself (propagation at its work limit)
+        tr_.fail = BoundTrail::kNone;            // no analysis: the decisions are the clause
         ok = false;
       } else {
         decide(j);
         ok = propagate();
       }
-      while (!ok) {
-        ++st_.conflicts;
-        ++since_restart;
-        if (tr_.level == 0) {
-          st_.infeasible = true;
-          return false;
-        }
-        const long long long_before = st_.long_clauses;
-        if (!learn()) return false;
-        if (st_.effort >= lim_.effort) return false;
-        if (st_.long_clauses > long_before && since_restart >= until && tr_.level > 0) {
-          // Also here: a run of clauses too long to keep can go back and forth between two decisions.
-          backtrack(0);
-          commit_root();
-          ++st_.restarts;
-          since_restart = 0;
-          until = luby(++restart_no) * lim_.restart_unit;
-        }
-        ok = propagate();
-      }
     }
   }
 
+  // The side of row i was lowered (by the caller, in the problem): back to the root, where the row is looked at first.
+  // What was learned stays: it follows from the row as it was, so from the tighter one too.
+  void row_tightened(Index i) {
+    backtrack(0);
+    commit_root();
+    if (!rq_[i]) rq_[i] = 1, rqueue_.push_back(i);
+    pending_ = true;
+  }
+
  private:
+  void restart() {
+    backtrack(0);
+    commit_root();
+    ++st_.restarts;
+    since_restart_ = 0;
+    until_ = luby(++restart_no_) * lim_.restart_unit;
+    if (exact_ && st_.learned > 0) {
+      // The prover's clauses within its memory: fewer of them where they are long.
+      const double len = std::max(1.0, static_cast<double>(st_.lits) / static_cast<double>(st_.learned));
+      pool_.set_capacity(std::clamp<size_t>(static_cast<size_t>(kProverLits / len), 100, std::max<size_t>(lim_.max_clauses, 100)));
+    }
+  }
+
   // --- heap of unfixed columns by activity (max first) ---
   bool before(Index a, Index b) const { return act_[a] > act_[b] || (act_[a] == act_[b] && a < b); }
   void sift_up(int i) {
@@ -192,6 +331,7 @@ class Cds {
     ++tr_.level;
     st_.max_level = std::max(st_.max_level, tr_.level);
     lvl_start_.push_back(tr_.e.size());
+    lvl_held_.push_back(tr_.held.size());
     if (t <= l) change(j, true, l, BoundTrail::kDecision, -1);
     else change(j, false, t, BoundTrail::kDecision, -1);
     if (lb_[j] < ub_[j]) heap_push(j);
@@ -247,7 +387,7 @@ class Cds {
     const double rlo = p_.row_lb[i], rhi = p_.row_ub[i];
     {
       const double mn = minact_[i], mx = maxact_[i];
-      const double scale = 1.0 + std::max(std::abs(mn), std::abs(mx));
+      const double scale = exact_ ? 0.0 : 1.0 + std::max(std::abs(mn), std::abs(mx));
       if (mn > rhi + kFeasTol * scale) {
         tr_.fail_row_at(i, true);
         return false;
@@ -268,12 +408,26 @@ class Cds {
       const double rmin = a > 0 ? mn - a * l : mn - a * u, rmax = a > 0 ? mx - a * u : mx - a * l;
       const double slack = kFeasTol * (1.0 + std::abs(rmin) + std::abs(rmax));
       double nl = l, nu = u;
-      if (is_finite(rhi)) {
+      if (exact_) {
+        // Numerator and denominator are integers below 2^53: their quotient rounds to an integer only where it is one.
+        if (is_finite(rhi)) {
+          const double bound = (rhi - rmin) / a;
+          if (a > 0) nu = std::min(nu, std::floor(bound));
+          else nl = std::max(nl, std::ceil(bound));
+        }
+        if (is_finite(rlo)) {
+          const double bound = (rlo - rmax) / a;
+          if (a > 0) nl = std::max(nl, std::ceil(bound));
+          else nu = std::min(nu, std::floor(bound));
+        }
+        // Past the other bound by one is enough for the failure, and keeps the activities within the checked sums.
+        nl = std::min(nl, u + 1.0), nu = std::max(nu, l - 1.0);
+      } else if (is_finite(rhi)) {
         const double bound = (rhi - rmin) / a;
         if (a > 0) nu = std::min(nu, std::floor(bound + slack / a + 1e-9));
         else nl = std::max(nl, std::ceil(bound - slack / -a - 1e-9));
       }
-      if (is_finite(rlo)) {
+      if (!exact_ && is_finite(rlo)) {
         const double bound = (rlo - rmax) / a;
         if (a > 0) nl = std::max(nl, std::ceil(bound - slack / a - 1e-9));
         else nu = std::min(nu, std::floor(bound + slack / -a + 1e-9));
@@ -417,6 +571,7 @@ class Cds {
       ++tr_.level;
       st_.max_level = std::max(st_.max_level, tr_.level);
       lvl_start_.push_back(tr_.e.size());
+      lvl_held_.push_back(tr_.held.size());
       change(j, !up, v, BoundTrail::kDecision, -1);
       if (lb_[j] < ub_[j]) heap_push(j);
       return true;
@@ -470,7 +625,10 @@ class Cds {
       heap_push(j);
     }
     tr_.e.resize(keep);
+    // The clauses that only the undone entries refer to: the prover runs long enough for them to add up.
+    if (exact_) tr_.held.resize(lvl_held_[static_cast<size_t>(L)]);
     lvl_start_.resize(static_cast<size_t>(L));
+    lvl_held_.resize(static_cast<size_t>(L));
     tr_.level = L;
     tr_.overflow = false;
     if (L == 0 && lim_.check) check_root();
@@ -482,6 +640,7 @@ class Cds {
     tr_.clear();
     tr_.chrono = true;
     lvl_start_.clear();
+    lvl_held_.clear();
     recompute_activities();  // exact again (the running sums drift with fractional coefficients)
   }
 
@@ -512,6 +671,7 @@ class Cds {
   const MipProblem& p_;
   const CdsLimits& lim_;
   CdsStats& st_;
+  const bool exact_;
   SparseMatrix rows_;  // CSR
   std::vector<double> minact_, maxact_, span_;
   std::vector<char> rq_;
@@ -520,6 +680,9 @@ class Cds {
   BoundTrail tr_;
   std::vector<double> lb_, ub_, rlb_, rub_;  // current and root bounds
   std::vector<size_t> lvl_start_;            // trail position of the decision of level L (at L - 1)
+  std::vector<size_t> lvl_held_;             // and the size of tr_.held there
+  long long restart_no_ = 1, since_restart_ = 0, until_ = 0;  // Luby sequence, conflicts since the last restart
+  bool pending_ = false;  // advance() ended (or row_tightened() came) before the queued rows and clauses were looked at
   std::vector<double> act_, phase_;
   std::vector<Index> heap_;
   std::vector<int> pos_;
@@ -543,5 +706,183 @@ bool conflict_search(const MipProblem& p, const CdsLimits& limits, std::vector<d
   Cds s(p, limits, st);
   return s.run(sol);
 }
+
+struct CdsProver::Impl {
+  MipProblem p;  // the model and, as its last row, the objective in steps
+  CdsLimits lim;
+  CdsStats st;
+  std::unique_ptr<Cds> cds;
+  std::vector<double> units, x;  // the costs in steps; the last point
+  Multiple cost;                 // the units over the costs: move = 0 where they are exact
+  double total = 0.0;            // sum of |units_j| reach_j
+  Relaxed relaxed;
+  bool started = false;
+};
+
+CdsProver::CdsProver(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+CdsProver::~CdsProver() = default;
+
+std::unique_ptr<CdsProver> CdsProver::make(const MipProblem& p, const CdsLimits& limits, std::string* why) {
+  const Index n = p.num_cols(), m = p.num_rows();
+  char text[160];
+  const auto refuse = [&](const char* reason) -> std::unique_ptr<CdsProver> {
+    if (why) *why = reason;
+    return nullptr;
+  };
+  const auto integral = [](double v) { return v == std::floor(v); };  // false for nan
+  if (p.quadratic() || p.nonlinear() || !p.implications.empty()) return refuse("rows or terms that are not linear");
+  if (n == 0) return refuse("no columns");
+  Index cont = 0;
+  for (Index j = 0; j < n; ++j) cont += !p.is_int[j];
+  if (cont > 0) {
+    std::snprintf(text, sizeof(text), "%d of %d columns are continuous", cont, n);
+    return refuse(text);
+  }
+  std::vector<double> reach(static_cast<size_t>(n));  // max |x_j|, and one more for a failed bound past the other one
+  for (Index j = 0; j < n; ++j) {
+    const double l = p.col_lb[j], u = p.col_ub[j];
+    if (!(l >= -kMaxBound) || !(u <= kMaxBound)) return refuse("an integer column has no bound within 1e9");
+    if (!integral(l) || !integral(u)) return refuse("an integer column has a fractional bound");
+    reach[j] = std::max(std::abs(l), std::abs(u)) + 1.0;
+  }
+  // The rows, made integral, and no sum past 2^52.
+  Relaxed relaxed;
+  SparseMatrix rows = p.A.transpose();
+  std::vector<double> lo(p.row_lb), hi(p.row_ub), at;
+  const char* k_set = std::getenv("MILP_INT_SLACK_K");  // read per call, so tests can set it
+  const double slack_k = k_set ? std::atof(k_set) : 2.0;
+  for (Index i = 0; i < m; ++i) {
+    const Index b = rows.begin(i), len = rows.end(i) - b;
+    at.resize(static_cast<size_t>(len));
+    for (Index k = 0; k < len; ++k) at[k] = reach[rows.index[b + k]];
+    Multiple used;
+    const RowMade made = integral_row(rows.value.data() + b, at.data(), len, lo[i], hi[i], slack_k, &used);
+    if (made == RowMade::Integral) {
+      if (used.move == 0.0) continue;
+      ++relaxed.rows;
+      relaxed.multiple = std::max(relaxed.multiple, used.mu);
+      relaxed.move = std::max(relaxed.move, used.move);
+      relaxed.own_move = std::max(relaxed.own_move, used.move / used.mu);
+      continue;
+    }
+    if (made == RowMade::TooLarge) {
+      std::snprintf(text, sizeof(text), "row %d can pass 2^53", i);
+    } else {
+      Index worst = b;  // the coefficient farthest from an integer, for the log line
+      for (Index k = b; k < b + len; ++k) {
+        const auto off = [&](Index q) { return std::abs(rows.value[q] - std::round(rows.value[q])); };
+        if (off(k) > off(worst)) worst = k;
+      }
+      std::snprintf(text, sizeof(text), "row %d has the fractional coefficient %.10g and no step", i, rows.value[worst]);
+    }
+    return refuse(text);
+  }
+  // The objective: every cost an integral multiple of the step, their greatest common divisor (fmod is exact, and so
+  // is the quotient: an integer below 2^53). Costs without a common step get a tiny one, and sums far past 2^52.
+  double step = 0.0;
+  for (Index j = 0; j < n; ++j) {
+    double a = std::abs(p.cost[j]);
+    if (!std::isfinite(a)) return refuse("an infinite cost");
+    while (a != 0.0) {
+      const double r = std::fmod(step, a);
+      step = a;
+      a = r;
+    }
+  }
+  if (step == 0.0) step = 1.0;
+  auto im = std::make_unique<Impl>();
+  im->units = p.cost;
+  im->cost = {1.0 / step, 0.0};
+  for (Index j = 0; j < n; ++j) {
+    im->units[j] /= step;
+    im->total += std::abs(im->units[j]) * reach[j];
+  }
+  if (!(im->total <= kExactSum)) {
+    // Not exact (0.1 and 0.3 as doubles, or what presolve added up): relaxed as a row is, its side in cut().
+    im->cost = find_multiple(p.cost.data(), reach.data(), n, 0.0);
+    im->total = 0.0;
+    for (Index j = 0; j < n; ++j) {
+      im->units[j] = std::round(im->cost.mu * p.cost[j]);
+      im->total += std::abs(im->units[j]) * reach[j];
+    }
+    if (!(im->cost.move <= kMaxMove) || !(im->total <= kExactSum)) {
+      std::snprintf(text, sizeof(text), "the objective has no common step above %.3g of its costs", step);
+      return refuse(text);
+    }
+    step = 1.0 / im->cost.mu;
+    relaxed.cost_move = im->cost.move;
+  }
+  im->relaxed = relaxed;
+  im->p = p;
+  std::vector<Index> cols, at_row;
+  std::vector<double> vals;
+  const auto put = [&](Index j, Index i, double v) {
+    if (v != 0.0) cols.push_back(j), at_row.push_back(i), vals.push_back(v);
+  };
+  for (Index i = 0; i < m; ++i) {
+    for (Index k = rows.begin(i); k < rows.end(i); ++k) put(rows.index[k], i, rows.value[k]);
+  }
+  for (Index j = 0; j < n; ++j) put(j, m, im->units[j]);
+  im->p.A = SparseMatrix::from_triplets(n, m + 1, cols, at_row, vals);
+  im->p.row_lb = std::move(lo), im->p.row_ub = std::move(hi);
+  im->p.row_lb.push_back(-kInf);
+  im->p.row_ub.push_back(kInf);
+  im->lim = limits;
+  im->st.applicable = true;
+  std::unique_ptr<CdsProver> out(new CdsProver(std::move(im)));
+  out->step_ = step;
+  return out;
+}
+
+double CdsProver::units(const std::vector<double>& x) const {
+  double k = 0.0;
+  for (size_t j = 0; j < impl_->units.size(); ++j) k += impl_->units[j] * std::round(x[j]);
+  return k;
+}
+
+double CdsProver::below() const { return impl_->p.row_ub.back() + 1.0; }
+
+const CdsProver::Relaxed& CdsProver::relaxed() const { return impl_->relaxed; }
+
+void CdsProver::cut(const std::vector<double>& best, double threshold) {
+  const Impl& s = *impl_;
+  tighten(s.cost.move == 0.0 ? units(best) : side_of(s.cost.mu, threshold, s.cost.move) + 1.0);
+}
+
+void CdsProver::tighten(double k) {
+  Impl& s = *impl_;
+  k = std::clamp(k, -s.total, s.total + 2.0);  // no point has fewer units, or more: no larger sums than were checked
+  if (state_ == State::Empty || state_ == State::GaveUp || !(k - 1.0 < s.p.row_ub.back())) return;
+  s.p.row_ub.back() = k - 1.0;
+  if (s.started) s.cds->row_tightened(s.p.num_rows() - 1);
+  state_ = State::Open;
+}
+
+CdsProver::State CdsProver::advance(long long effort, const std::atomic<bool>* stop, std::atomic<long long>* progress,
+                                    const std::atomic<bool>* also_stop) {
+  Impl& s = *impl_;
+  if (state_ != State::Open) return state_;
+  s.lim.effort = s.st.effort + effort;
+  s.lim.stop = stop;
+  s.lim.also_stop = also_stop;
+  s.lim.progress = progress;
+  if (!s.started) {
+    s.started = true;
+    s.cds = std::make_unique<Cds>(s.p, s.lim, s.st, true);
+    if (!s.cds->start()) state_ = State::Empty;
+  }
+  switch (state_ == State::Empty ? Cds::End::Empty : s.cds->advance(s.x)) {
+    case Cds::End::Limit: break;
+    case Cds::End::Point: state_ = State::Point; break;
+    case Cds::End::Empty: state_ = State::Empty; break;
+    case Cds::End::GaveUp: state_ = State::GaveUp; break;
+  }
+  if (s.st.check_failed) state_ = State::GaveUp;
+  if (progress) progress->store(s.st.effort);
+  return state_;
+}
+
+const std::vector<double>& CdsProver::point() const { return impl_->x; }
+const CdsStats& CdsProver::stats() const { return impl_->st; }
 
 }  // namespace milp
