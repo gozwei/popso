@@ -425,6 +425,15 @@ struct DiveOverlapCounts {
 };
 DiveOverlapCounts dive_overlap_counts();
 
+// MILP_ROOT_TREE_EARLY (T-1249; 2 by default): the roots so far in this process that went on without their last
+// heuristics, for the tests: tasks (one task of the first phase was left), rounds (the LNS rounds); ended: their
+// heuristics' thread joined since, and of those the ones told to end where no tree started (stopped). Off, or where the
+// switch does not act: all 0.
+struct TreeEarlyCounts {
+  long long tasks = 0, rounds = 0, ended = 0, stopped = 0;
+};
+TreeEarlyCounts tree_early_counts();
+
 // MILP_ACCEPT_EXACT (T-0547): the points the incumbent acceptance's exact row miss and the rows' rounding allowance
 // (MILP_INT_SLACK's) judge differently so far in this process (every search and thread, counted as they happen;
 // nothing is counted with the switch off), by the point judged: x_in (the point as found), its rounded point, a
@@ -637,10 +646,10 @@ struct IncDivePaceCounts {
 };
 IncDivePaceCounts inc_dive_pace_counts();
 
-// MILP_LNS_BRANCH_FIRST (T-1214; default 0: off; read at each search): default mode with several threads, a tree
-// sub-MIP runs after its node's branching instead of before it (Search::run_sub_after). lns_branch_first_counts: so
-// far in this process (every search; zero with the switch off): such calls, nodes that queued both children first,
-// and trees that ended while such a sub-MIP ran and stopped it (MILP_LNS_END_STOP).
+// MILP_LNS_BRANCH_FIRST (T-1214; default 1 since T-1246, 0: off; read at each search): default mode with several
+// threads, a tree sub-MIP runs after its node's branching instead of before it (Search::run_sub_after).
+// lns_branch_first_counts: so far in this process (every search; zero with the switch off): such calls, nodes that
+// queued both children first, and trees that ended while such a sub-MIP ran and stopped it (MILP_LNS_END_STOP).
 struct LnsBranchFirstCounts {
   long long calls = 0, queued = 0, ended = 0;
 };

@@ -1,5 +1,114 @@
 # Changelog
 
+## v0.25.0 — 2026-12-28
+
+Three defaults change. Two of them let fewer threads wait, which saves time at 8 threads and a little at 4. The third
+keeps a restarted search from staying in one LP until the time limit, seen on sing44. Each is described below with the
+way back to the old behaviour.
+
+**Speed at 8 threads: 6% less time on 71 models.** The time against v0.24.0 is 0.937 [0.903, 0.970] (90% interval;
+shifted geometric means 15.5 s and 16.6 s). 117 of 142 runs are solved against 116 (trento1 on seed 2 is new, after 118
+of the 120 s), and none is answered wrong. The runs use seeds 1 and 2, 120 s, 8 threads and a gap of 1e-6, one run at a
+time, on Linux x86-64 (AMD EPYC 4465P, 12 cores). The 71 models are from the MIPLIB 2017 benchmark set and were chosen by
+v0.23.0's runs with 4 threads: the 56 that it solves on at least two of three seeds and that take it 5 s or more, and of
+those that it solves on no seed the 15 with the smallest gap.
+
+- The gain is on the 30 models where v0.23.0's root or its threads waited for a second or more in a run with 8 threads.
+  There the time is 0.855 [0.803, 0.910], with 54 of 60 runs solved by both versions. The two changes for threads were
+  tried on these models before the release. On the other 41 the time is 1.001 [0.970, 1.035], so no gain is shown there,
+  though a new default acts on 35 of them.
+- Short runs gain more than long ones. The seconds of all 142 runs together are 2.4% fewer (4961 against 5083, with an
+  unsolved run counted as 120 s).
+- Five models are faster by more than 1.4 times on both seeds: dano3_3, neos-1445765, ns1208400, rmatr100-p10 and
+  rococoC10-001000. None is slower by that much on both seeds. Single models can differ by about as much when the same
+  program runs twice. One is slower by more than 1.2 times on both: mcsched, with 23 and 24 s instead of 17 and 19 s.
+
+**Speed at 4 threads: 2% less time on 240 models, no more of them solved.** On the 240 models of the MIPLIB 2017
+benchmark set (seeds 1 to 3, 120 s, 4 threads, a gap of 1e-6, the same machine) the time against v0.24.0 is 0.980 [0.971,
+0.989] (90% interval; shifted geometric means 30.0 s and 30.6 s). Both versions solve 344 of 720 runs (113, 116 and 115
+on the three seeds against 113, 115 and 116), none is answered wrong and none crashed.
+
+- Most of the gain is on the 30 models where threads waited: the time is 0.898 [0.855, 0.945] there, with 75 of 90 runs
+  solved against 73. On the other 210 it is 0.993 [0.986, 0.999], with 269 of 630 against 271.
+- The seconds of all 720 runs together are 0.7% fewer (51189 against 51569, with an unsolved run counted as 120 s).
+- Gained: lectsched-5-obj, neos-3216931-puriri, neos-631710 and tbfp-network on seed 2, netdiversion on seed 1. Lost:
+  mas74 on seeds 2 and 3, glass4 and supportcase33 on seed 2, neos-3216931-puriri on seed 1. v0.25.0 solves mas74, glass4
+  and supportcase33 on no seed; v0.24.0 solves them on one or two, after 83 to 120 s of the 120 s.
+- Five runs lost and five gained is within chance: a search with several threads does not repeat exactly. v0.24.0 itself
+  solves 344 runs here and solved 350 in its own measurement on the same seeds. lectsched-5-obj is one of the
+  differences: v0.24.0 solved it there on two seeds and solves it here on none.
+- Three models are faster by more than 1.4 times on two of the three seeds: CMS750_4, dano3_3 and neos-1445765. None is
+  slower by that much on two. One is slower by more than 1.2 times on two: neos-1456979, with 1.4 to 1.6 s instead of 0.8
+  to 1.3 s.
+- Both versions ran with `--mem-limit 8192`.
+
+**Deterministic runs: 359 of 720 runs solved against 356.** On the same 240 models (`--deterministic`, seeds 1 to 3, 2
+threads, a work limit of 2e11, the default gap of 1e-4) none is answered wrong and no run that v0.24.0 solves is lost.
+mushroom-best and neos-662469 on seed 1 and gmu-35-50 on seed 2 are new. Of the three changes only the one for restarts
+acts in these runs. 223 of the 240 models have the same number of nodes on every seed, and each of the other 17 restarted
+where it differs. The three new runs come from another path after a restart, so no gain is claimed. On the 124 models that
+both versions solve the work is the same (1.0000 [0.9995, 1.0003], 90% interval).
+
+**Quadratic models.** On 4,820 quadratic models (from CBLIB, QPLIB and Maros-Meszaros, and models built for the test), one
+thread each, every model ends with the same status as in v0.24.0: no answer is wrong and none is lost. The models with
+cones were not timed again.
+
+**With several threads, fewer of them stand idle beside a sub-MIP.** In the default mode a thread that is about to search
+for a better solution in a sub-MIP now branches its node first and gives both halves to the other threads. Before, that
+part of the tree was closed to them until the sub-MIP ended, and on a small tree they had nothing else to do.
+`MILP_LNS_BRANCH_FIRST=1` is now the default (opt-in in v0.24.0); `0` gives the old behaviour.
+
+- Runs with one thread and deterministic runs (`--deterministic`) do not change.
+
+**With several threads, the tree no longer waits for the last root heuristic.** In the default mode the search used to
+wait at the root until every heuristic there had ended, often for a single one on one thread while the other threads
+stood idle. Now the tree starts beside that last one, where a solution is known and the root is not about to restart,
+and the root's rounds of sub-MIPs around the best solution run beside the tree too. `MILP_ROOT_TREE_EARLY=2` is now the
+default (v0.24.0 does not have this switch); `0` gives the old behaviour.
+
+- Runs with one thread and deterministic runs (`--deterministic`) do not change. The measurements above are of this change
+  and the one before it together.
+
+**After a restart, the first LP no longer runs to the time limit on sing44.** When the search restarts from its root, the
+clean-up that ends the first LP now uses the second of popso's two primal simplex loops. On sing44 the first one could
+take thousands of steps there without moving, until the time was over. `MILP_LP_PRIMAL2_RESTART=1` is now the default
+(v0.24.0 does not have this switch); `0` gives the old behaviour.
+
+- The gain is a smaller gap at the time limit. No further model is solved and no speed is claimed.
+- In the runs with 8 threads above, v0.24.0 does not finish that LP on seed 2 before the limit of 120 s. v0.25.0 finishes
+  it 33 s into the run and searches 567 nodes, and the gap at the end is 0.196% instead of 0.256%. On seed 1 v0.24.0 does
+  not restart and ends with a gap of 0.168%; v0.25.0 restarts and ends with 0.177%.
+- In the runs with 4 threads v0.24.0 restarts on seeds 2 and 3 and searches no node after that before the limit; its gaps
+  at the end are 0.256% and 0.253%. v0.25.0 restarts on seeds 1 and 2 and goes on searching. On seed 2 its gap is 0.228%,
+  on seed 1 it is 0.255% where v0.24.0, which does not restart there, has 0.242%, and on seed 3, without a restart, 0.249%.
+- On six other restarted roots, each compared from the same state of the LP with a development version just before
+  v0.24.0, the clean-up took at most 1.002 times the work.
+- Every run that restarts can take another path from there, also with one thread and with `--deterministic`.
+
+**Fixed: a root value and its reduced costs could be read by another thread while the root was processed a second time**,
+so that the two did not belong together and a variable could be fixed wrongly. No wrong answer from this is known. The
+runs above were made before this fix, which adds a lock, and before a smaller one that makes two statistics safe to read
+from another thread. Neither changes a step of the search.
+
+**Known issues:**
+- blp-ic98 is slower at 8 threads: 32 and 43 s instead of 26 and 38 s on the two seeds. At 4 threads it is faster on one
+  seed, slower on one and unsolved by both versions on the third.
+- n2seq36q is slower at 4 threads: 23.1, 23.2 and 54.7 s instead of 22.1, 22.5 and 23.7 s on the three seeds. At 8 threads
+  it is faster (9.5 and 13.2 s instead of 14.2 and 17.5 s).
+- For both, the three switches above, each at `0`, give v0.24.0's search back.
+- supportcase33 is solved on none of the three seeds at 4 threads. v0.24.0 solves it on one here and on none in its own
+  measurement; v0.23.0 solved it on two. `MILP_CDS_PROVE=0` turns off v0.24.0's second search, which takes a part of the
+  threads' time there.
+- neos-933966 is still about three times slower than in v0.22.0: it takes 23 to 48 s at 4 threads, and v0.22.0 took 9 to
+  14 s in v0.23.0's measurement on the same machine. In v0.23.0 `MILP_INC_DIVE_PACE=0` proves it at the root again.
+- acc-tight5 can still get much dearer than in v0.22.0 on some seeds, as v0.23.0 lists it; the cause is its default
+  `MILP_VI_BINARY_EARLY=1`.
+- The solver can use more memory than `--mem-limit` allows. In the runs with 4 threads, with a limit of 8192 MB,
+  neos-5114902-kasavu ends with MEMORY_LIMIT on all three seeds in both versions. In the deterministic runs, with a limit
+  of 3000 MB, it does so too, as does neos-848589; neos-5049753-cuanza and savsched1 do on one seed, as in v0.24.0.
+- The other known issues stay as v0.24.0 and the releases before it list them. Of the 38,000 models built to break the
+  solver 291 are answered wrongly, as many as in v0.24.0, and each of them ends exactly as there.
+
 ## v0.24.0 — 2026-12-27
 
 Two defaults change. popso may use half of the machine's memory instead of 4 GB, and pure integer models get a second way

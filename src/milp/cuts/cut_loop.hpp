@@ -88,6 +88,7 @@ bool rlt_stage_enabled();  // MILP_RLT=3 or 4
 // `first_root`: CutLoopOptions::first_root.
 // `obj_step`: CutLoopOptions::obj_step.
 // `probe_threads` (optional): CutLoopOptions::probe_threads, used with MILP_CUT_PROBE_PAR and not in a sub-MIP.
+// `restart_root`: CutLoopOptions::restart_root.
 CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverParams& params, const Logger& log,
                            const Timer& timer, double cutoff, CutData* data = nullptr, bool sub_mip = false,
                            std::vector<Cut>* dropped = nullptr,
@@ -102,7 +103,7 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            bool time_share = true, bool obj_integral = false,
                            const std::vector<double>* debug_point = nullptr, bool first_root = false,
                            double obj_step = 1.0, const std::function<int()>& probe_threads = {},
-                           const bool* quit = nullptr, long long prior_work = 0);
+                           const bool* quit = nullptr, long long prior_work = 0, bool restart_root = false);
 
 // MILP_ROOT_METRIC=1 (diagnostics, off; read once per process): "ROOTMETRIC" lines at verbosity 1 for the main search's
 // first root cut loop: after its initial LP, after each round and at its end (before the RLT stage) the LP's objective
@@ -292,6 +293,9 @@ struct CutLoopOptions {
   // MILP_MIR_RETRY, MILP_ZH_OVERLAP (cut.hpp), MILP_IMP_CLIQUE and MILP_ROOT_METRIC look at, and where
   // MILP_CUT_PROFILE=1 prints the bounds that the loop's LPs prove.
   bool first_root = false;
+  // The root cut loop of a restarted main search (not its RLT stage): its initial solve is marked
+  // LpOptions::restart_root (MILP_LP_PRIMAL2_RESTART). Never with first_root.
+  bool restart_root = false;
   // MILP_MIR_RETRY (cut.hpp): c-MIR's calls in rounds 2 to 4 take up blocked paths again when it found a cut in the
   // first round that was completed. The rounds' stops and the separators' backoff go without that work and those cuts.
   bool mir_retry = false;

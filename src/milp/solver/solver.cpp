@@ -898,7 +898,8 @@ bool symmetry_rows(const MipProblem& q, const SolverParams& params, const Timer&
 //    search before the restart improved the incumbent. (The first restart at 5%, as in the 2026-11-03
 //    design, cost time on quick roots: binkar10_1, neos-911970 and neos17, 8-9% fixed, restarted only
 //    at 5% and were 0.4-1.4 s slower in both seeds of the core A/B.)
-//  - In-tree restarts: at most MILP_MAX_TREE_RESTARTS (1) (rule in branch_and_bound.cpp).
+//  - In-tree restarts: at most MILP_MAX_TREE_RESTARTS (1) (rule in branch_and_bound.cpp), and one estimation-driven
+//    one apart from them (opt-in MILP_EST_RESTART=1); 0: none of either.
 //  - Opt-in MILP_RESTART_PC=1 / 2: restarted searches start from the pseudocosts of the search before
 //    (1: as history, counts capped; 2: as estimates only; see kRestartPcDefault). Off by default: on
 //    restarting core instances (deterministic, 2 threads) both modes needed ~15% more LP iterations.
@@ -2532,8 +2533,9 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
   MipResult mr;
   SearchOptions opts;
   opts.allow_restart = true;
-  opts.allow_tree_restart = true;
-  opts.allow_est_restart = true;
+  // MILP_MAX_TREE_RESTARTS=0: no in-tree restart, the estimation-driven one (MILP_EST_RESTART) included. After a restart
+  // solve_presolved reads the limit.
+  opts.allow_tree_restart = opts.allow_est_restart = RestartRule::from_env().max_tree_restarts > 0;
   opts.heap_base = heap_base;
   opts.fold_fixed = allow_fold;
   opts.as_given = own_solve && !shift.active() && !fold.active() && !units.active();

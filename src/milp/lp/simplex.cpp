@@ -96,6 +96,10 @@ const double kPrimal2Stall = lp_knob("MILP_LP_PRIMAL2_STALL", 200.0);
 // neos-3656078-kumeu to its cap with more dual infeasibilities than it began with, after which the dual simplex
 // solves the LP almost anew (satellites3-25: 1e12 work at one seed, 1e9 to 3e9 at the others; T-1131). Not by a
 // hand-over as with 2: on neos-3656078-kumeu primal_loop has lost primal feasibility by then.
+// MILP_LP_PRIMAL2_RESTART=1 (DualSimplex::primal2_restart_enabled, T-1251; the default since T-1256, 0: off): the same in
+// the first LP of a restarted root only (LpOptions::restart_root). sing44, seed 2 at 8 threads on x86: the restarted
+// root's dual simplex ends after 9 s with 315 dual infeasibilities left, and primal_loop's clean-up ran from there to the
+// 120 s limit (13786 pivots, 13135 of them zero steps, 6313 basic variables outside their bounds at the end; T-1250).
 // Rules of primal_loop in the clean-up only (DualSimplex::CleanupRules, T-0512), each off by default and
 // independent of MILP_LP_PRIMAL2 (with MILP_LP_PRIMAL2=1 primal_loop does not run there):
 // MILP_LP_PRIMAL2_TOTAL=k: hand over to primal2_loop after k zero steps of the clean-up in all. The run of
@@ -240,9 +244,12 @@ std::atomic<long long> g_cleanups{0}, g_cleanup_iterations{0}, g_cleanup_run20{0
 std::atomic<long long> g_cleanup_all{0}, g_cleanup_all_iterations{0}, g_cleanup_big{0}, g_cleanup_big_iterations{0}, g_cleanup_capped{0};
 std::atomic<long long> g_unpert_returns{0}, g_unpert_iterations{0}, g_unpert_declined{0};
 std::atomic<long long> g_cleanup_root{0}, g_cleanup_root_iterations{0};  // MILP_LP_PRIMAL2_ROOT
+std::atomic<long long> g_cleanup_restart{0}, g_cleanup_restart_iterations{0};  // MILP_LP_PRIMAL2_RESTART
+std::atomic<long long> g_restart_roots{0};                                     // LpOptions::restart_root
 std::atomic<long long> g_root_pert{0};                                   // MILP_LP_PERT_NNZ_ROOT
 DualSimplex::RootPertRule g_root_pert_rule;                               // DualSimplex::set_root_pert_rule
 std::atomic<int> g_primal2_root_override{-1};                            // DualSimplex::set_primal2_root
+std::atomic<int> g_primal2_restart_override{-1};                         // DualSimplex::set_primal2_restart
 std::atomic<long long> g_solves{0}, g_cold_solves{0}, g_refactors{0}, g_row_adds{0}, g_row_removes{0};
 std::atomic<long long> g_weight_calls{0}, g_weight_ns{0}, g_weight_given{0};  // exact steepest-edge weights for all rows
 std::atomic<long long> g_border_rows{0}, g_border_fallbacks{0}, g_reduce_rows{0}, g_reduce_fallbacks{0};
@@ -2521,6 +2528,13 @@ LpStatus DualSimplex::solve(const LpOptions& opt) {
                 static_cast<long long>(A_.nnz()), static_cast<long long>(lu_.factor_nnz()), total_iterations_ - iter_start_,
                 work_ - work0, t_timer.elapsed() - solve_start_);
   }
+  if (opt.restart_root) [[unlikely]] {
+    g_restart_roots.fetch_add(1, std::memory_order_relaxed);
+    static const bool trace = std::getenv("MILP_LP_TRACE") != nullptr;
+    if (trace)
+      std::fprintf(stderr, "LPTRACE restarted root's first LP: %s, %lld it, work %lld, %.2fs\n", to_string(st),
+                   total_iterations_ - iter_start_, work_ - work0, t_timer.elapsed() - solve_start_);
+  }
   return st;
 }
 
@@ -2584,6 +2598,12 @@ bool DualSimplex::primal2_root_enabled() {
   return o < 0 ? env : o != 0;
 }
 
+bool DualSimplex::primal2_restart_enabled() {
+  static const bool env = lp_knob("MILP_LP_PRIMAL2_RESTART", 1.0) != 0.0;  // on by default (T-1256); 0: off
+  const int o = g_primal2_restart_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
 bool DualSimplex::root_pert_enabled() {
   static const bool env = lp_knob("MILP_LP_PERT_NNZ_ROOT", 0.0) != 0.0;  // off by default (T-1140); 1: on
   return g_root_pert_rule.mode < 0 ? env : g_root_pert_rule.mode != 0;
@@ -2605,6 +2625,8 @@ bool DualSimplex::root_pert_acts(const LpOptions& opt) const {
 }
 
 void DualSimplex::set_primal2_root(int mode) { g_primal2_root_override.store(mode, std::memory_order_relaxed); }
+
+void DualSimplex::set_primal2_restart(int mode) { g_primal2_restart_override.store(mode, std::memory_order_relaxed); }
 
 bool DualSimplex::farkas_tol_verify_enabled() {
   static const bool env = lp_knob("MILP_FARKAS_TOL_VERIFY", 0.0) != 0.0;  // off by default (T-0554); 1: on
@@ -2882,6 +2904,9 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.root_pert = g_root_pert.load(std::memory_order_relaxed);
   c.cleanup_root = g_cleanup_root.load(std::memory_order_relaxed);
   c.cleanup_root_iterations = g_cleanup_root_iterations.load(std::memory_order_relaxed);
+  c.cleanup_restart = g_cleanup_restart.load(std::memory_order_relaxed);
+  c.cleanup_restart_iterations = g_cleanup_restart_iterations.load(std::memory_order_relaxed);
+  c.restart_roots = g_restart_roots.load(std::memory_order_relaxed);
   c.solves = g_solves.load(std::memory_order_relaxed);
   c.cold_solves = g_cold_solves.load(std::memory_order_relaxed);
   c.refactors = g_refactors.load(std::memory_order_relaxed);
@@ -5128,14 +5153,16 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
         // 57k pivots on 14232 rows, by the random virtual distances), so its cap is five times as far.
         // MILP_UNPERTURB_DUAL (with MILP_UNPERTURB_P2): a clean-up of many dual infeasibilities that no return
         // replaced runs primal2_loop.
-        // MILP_LP_PRIMAL2_ROOT: every clean-up of the main search's first root LP does.
+        // MILP_LP_PRIMAL2_ROOT: every clean-up of the main search's first root LP does; MILP_LP_PRIMAL2_RESTART: every
+        // one of a restarted root's first LP.
         const bool p2_root = opt.first_root && primal2_root_enabled();
-        const bool p2 = kPrimal2 == 1 || p2_root || (kUnpertDual > 0 && kUnpertP2 && dinf >= kUnpertMin);
+        const bool p2_restart = opt.restart_root && primal2_restart_enabled();
+        const bool p2 = kPrimal2 == 1 || p2_root || p2_restart || (kUnpertDual > 0 && kUnpertP2 && dinf >= kUnpertMin);
         const long long done = total_iterations_ - iter_start_;
         long long cap = done + 5000 + (p2 ? 10LL : 2LL) * m_;
         LpOptions copt = opt;
         copt.iteration_limit = opt.iteration_limit >= 0 ? std::min(opt.iteration_limit, cap) : cap;
-        const long long it_p = total_iterations_;
+        const long long it_p = total_iterations_, work_p = work_;
         if (trace) {
           double tobj = 0.0;
           for (Index j = 0; j < n_ + m_; ++j) tobj += cost_[j] * x_[j];
@@ -5177,6 +5204,10 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
           g_cleanup_root.fetch_add(1, std::memory_order_relaxed);
           g_cleanup_root_iterations.fetch_add(total_iterations_ - it_p, std::memory_order_relaxed);
         }
+        if (p2_restart) {
+          g_cleanup_restart.fetch_add(1, std::memory_order_relaxed);
+          g_cleanup_restart_iterations.fetch_add(total_iterations_ - it_p, std::memory_order_relaxed);
+        }
         if (dinf >= kUnpertMin) {
           g_cleanup_big.fetch_add(1, std::memory_order_relaxed);
           g_cleanup_big_iterations.fetch_add(total_iterations_ - it_p, std::memory_order_relaxed);
@@ -5186,8 +5217,9 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
         if (trace) {
           double tobj = 0.0;
           for (Index j = 0; j < n_ + m_; ++j) tobj += cost_[j] * x_[j];
-          std::fprintf(stderr, "LPTRACE round %d: primal cleanup %s %lld it (%lld zero steps), objective %.10g\n", round,
-                       to_string(st), total_iterations_ - it_p, dbg_pzero_, tobj);
+          std::fprintf(stderr, "LPTRACE round %d: primal cleanup %s %lld it (%lld zero steps), objective %.10g, work %lld%s\n",
+                       round, to_string(st), total_iterations_ - it_p, dbg_pzero_, tobj, work_ - work_p,
+                       opt.restart_root ? ", restarted root's first LP" : "");
           // Where the clean-up left the primal values: as updated, and recomputed from the nonbasic ones with a
           // fresh solve (the updated values are put back, so the path does not change).
           Index c0 = 0, c1 = 0;

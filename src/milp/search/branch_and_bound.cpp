@@ -144,6 +144,9 @@ std::atomic<long long> g_sb_abs_children{0}, g_sb_abs_moved{0}, g_sb_abs_differ{
 // dive_overlap_counts (branch_and_bound.hpp), MILP_BARRIER_DIVE_OVERLAP.
 std::atomic<long long> g_dive_overlap_left{0}, g_dive_overlap_ended{0}, g_dive_overlap_stopped{0}, g_dive_overlap_lns{0};
 
+// tree_early_counts (branch_and_bound.hpp), MILP_ROOT_TREE_EARLY.
+std::atomic<long long> g_tree_early_tasks{0}, g_tree_early_rounds{0}, g_tree_early_ended{0}, g_tree_early_stopped{0};
+
 // root_lns_counts (branch_and_bound.hpp), MILP_ROOT_LNS_SKIP_GAP, MILP_ROOT_RENS_SKIP_GAP, MILP_ROOT_LNS_FIRST.
 std::atomic<long long> g_rlns_inside{0}, g_rlns_inside_won{0}, g_rlns_outside{0};
 std::atomic<long long> g_rrens_inside{0}, g_rrens_inside_found{0}, g_rrens_outside{0};
@@ -236,6 +239,10 @@ double knob(const char* name, double def) {
   const char* v = std::getenv(name);
   return v ? std::atof(v) : def;
 }
+
+// MILP_CUTPROP (Search::prop_p_): on where it is set, whatever its value. Read at each root, so that the root's end and
+// early_tree_mode agree and tests can set it.
+bool cutprop_set() { return std::getenv("MILP_CUTPROP") != nullptr; }
 
 // MILP_DET_NO_CLOCK (default 1; 0: the clock caps as before): deterministic mode's decisions without the clock where
 // they still had it (T-0055): the one-thread tree (Search::det1_), the sub-MIPs' own heuristics
@@ -1276,19 +1283,21 @@ class Search : public BasisOwner {
   // MILP_ROOT_HEUR_RULE: the root heuristics beside the tree by a rule (0: before it); w the root worker, t_root
   // the root's time so far.
   int rule_heur_threads(const Worker& w, double t_root);
-  bool root_lns_ran_ = false, root_lns_improved_ = false;  // root LNS rounds (reported for restarts)
-  double t_start_ = 0.0;                                   // timer at the start of run()
+  // Root LNS rounds (reported for restarts). Atomic: with MILP_ROOT_TREE_EARLY=2 run() reads them while the left-over
+  // rounds write them (one writer at a time).
+  std::atomic<bool> root_lns_ran_{false}, root_lns_improved_{false};
+  double t_start_ = 0.0;     // timer at the start of run()
   double inc_start_ = kInf;  // objective (without offset) of the start point (MipResult::improved)
   void run_sub_mips(Worker& w);
   // The call's attempts and its statistics. lk: opportunistic mode's lns_mu_, held here and between the attempts.
   void run_sub_job(Worker& w, SubMipJob& job, std::unique_lock<std::mutex>& lk);
-  // MILP_LNS_BRANCH_FIRST=1 (default 0; T-1214): opportunistic mode with several threads. run_sub_mips decides and
-  // prepares the tree's sub-MIP as ever, but the worker first branches the node, queues both children and leaves the
+  // MILP_LNS_BRANCH_FIRST (default 1 since T-1246 for T-1236's timed runs; 0: the sub-MIP runs before the node's
+  // branching, as before; T-1214): opportunistic mode with several threads. run_sub_mips decides and prepares the tree's sub-MIP as ever, but the worker first branches the node, queues both children and leaves the
   // node, and runs the sub-MIP then (run_sub_after, from the node LP point kept in the job). Without it the node's
   // subtree is in no queue while the sub-MIP runs, and on a small tree the other workers wait for it: 83% of the
   // waiting of seymour1, istanbul-no-cutoff and CMS750_4 at 8 threads (count, seeds 1-3). The worker gives up its
   // plunge: the next node LP of both sides starts from a stored basis.
-  const bool lns_branch_first_ = knob("MILP_LNS_BRANCH_FIRST", 0) > 0;
+  const bool lns_branch_first_ = knob("MILP_LNS_BRANCH_FIRST", 1) > 0;
   std::atomic<long long> lbf_calls_{0}, lbf_queued_{0};  // such calls, and those whose node left two children
   void run_sub_after(Worker& w);
   int run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<std::mutex>* lk);
@@ -1485,6 +1494,43 @@ class Search : public BasisOwner {
   bool dive_side_run(const std::shared_ptr<DiveSide>& side, const std::function<bool()>& restart_due);
   void dive_side_join(bool stop);  // stop: tell the dive to end (heur_stop_) before the join
   void dive_side_add_work();       // after the join
+  // MILP_ROOT_TREE_EARLY (T-1249; default 2 since T-1255; 0: off): the root does not wait for its last heuristic. On the
+  // 23 yardstick models with a second or more of that wait (3 seeds, 120 s; T-1253) the time with 2 was 0.887 [0.809,
+  // 0.974] at 8 threads and 0.913 [0.858, 0.972] at 4, solved 62 of 69 (63 without) and 60 (60). The whole call of
+  // root_heuristics before the tree runs on a thread of its own (early_th_), from a copy of the root LP and point
+  // (heur_w_), on all threads, while the root waits for it. The root goes on (released) once one task of the first phase
+  // is left, whichever it is, if there is an incumbent and no root restart is due: that task has one thread, root strong
+  // branching and the tree the others. 1: only where no LNS rounds follow; 2: the LNS rounds run beside the tree too,
+  // after the task on its thread, or on MILP_ROOT_HEUR_SHARE of the threads where the first phase has ended before the
+  // tree starts. Between the root's release and the tree nothing but that one task runs beside the root: the rounds wait
+  // for the tree (go). A root restart waits for all of it, as without the switch; the end of the search stops it
+  // (heur_stop_). Main search, opportunistic mode, two threads or more, where the root heuristics run before the tree;
+  // not together with the other modes that leave a part of them beside it, nor with MILP_CUTPROP.
+  struct EarlyTree {
+    std::mutex mu;
+    std::condition_variable cv;
+    int mode = 0;           // MILP_ROOT_TREE_EARLY (0: this root's heuristics do not run on early_th_)
+    size_t left = 0;        // tasks of the first phase not ended yet
+    bool alone = false;     // one task of the first phase is left
+    bool rounds = false;    // the first phase is over, LNS rounds follow: early_th_ waits for go
+    bool done = false;      // root_heuristics has returned
+    bool released = false;  // the root went on without waiting for done
+    bool go = false;        // the rounds may start, on `threads` threads
+    bool cancel = false;    // with go: no rounds, the search is over
+    int threads = 0;
+    long long work = 0;     // the thread's work count (work::Collect), added after its join
+  };
+  EarlyTree early_;
+  std::thread early_th_;                    // joinable until the root, the tree's helper or early_tree_join joins it
+  bool early_call_ = false;                 // the next root_heuristics call is early_th_'s (read as it starts)
+  std::atomic<bool> early_task_on_{false};  // the released task runs: one thread less for the rest of the root
+  int early_tree_mode() const;
+  void early_tree_root(Worker& w, int mode);  // the root heuristics on early_th_, until they end or the root goes on
+  int early_tree_go();                        // at the tree's start: the threads that stay with the heuristics
+  void early_tree_join(bool stop);            // no tree starts; stop: tell them to end (heur_stop_) before the join
+  void early_tree_add_work();                 // after the join
+  bool root_lns_skips(double inc) const;      // the LNS rounds' skip near the root bound (MILP_ROOT_LNS_SKIP_GAP)
+  bool root_lns_follow(const DualSimplex& lp) const;  // LNS rounds follow the first phase, with the incumbent as it is
   // MILP_LATTICE_PAIR (T-0579; lattice.hpp): the pairs of p_, found once at the start of run() (main search only), and
   // the step's counts over this search's roots (the "Lattice step" line at the end).
   LatticePairs lattice_;
@@ -1549,7 +1595,8 @@ class Search : public BasisOwner {
   std::atomic<long long> lns_last_node_{0}, sub_iters_{0};
   std::atomic<long long> lns_last_iters_{0};  // search LP iterations at the last tree sub-MIP
   // MILP_INC_DIVE_PACE (root_dive_pace.hpp): the kept root dive's credit in the interval test of the first tree sub-MIP
-  // (in deterministic mode of each virtual worker's first). Written by that dive's task, before the tree starts; every
+  // (in deterministic mode of each virtual worker's first). Written by that dive's task, before the tree starts
+  // or, where that task is the one that the root did not wait for (MILP_ROOT_TREE_EARLY), beside it; every
   // restarted root is a Search of its own and starts from 0.
   std::atomic<long long> lns_credit_{0};
   LnsState lns_;  // opportunistic mode; guarded by lns_mu_
@@ -1669,6 +1716,11 @@ class Search : public BasisOwner {
     if (ck.cleanup_root > checks0_.cleanup_root) {  // MILP_LP_PRIMAL2_ROOT
       log_.log(2, "%s: %lld clean-ups of the first root LP by the second primal loop (%lld pivots)\n", what,
                ck.cleanup_root - checks0_.cleanup_root, ck.cleanup_root_iterations - checks0_.cleanup_root_iterations);
+    }
+    if (ck.cleanup_restart > checks0_.cleanup_restart) {  // MILP_LP_PRIMAL2_RESTART
+      log_.log(2, "%s: %lld clean-ups of a restarted root's first LP by the second primal loop (%lld pivots)\n", what,
+               ck.cleanup_restart - checks0_.cleanup_restart,
+               ck.cleanup_restart_iterations - checks0_.cleanup_restart_iterations);
     }
   }
   // Testing: every k-th node LP (by id, not the root) fails and cannot be recovered (MILP_DEBUG_LP_FAIL=k).
@@ -1946,6 +1998,11 @@ class Search : public BasisOwner {
   bool first_root() const {
     return opts_.sub_mip_heuristics && !opts_.no_zerohalf && opts_.restarts_done == 0 && opts_.tree_restarts_done == 0 &&
            opts_.est_restarts_done == 0;
+  }
+  // The root of the main search after a restart, a root or an in-tree one (CutLoopOptions::restart_root). Not by
+  // no_zerohalf as above: a restart from a quick root sets it.
+  bool restarted_root() const {
+    return opts_.sub_mip_heuristics && opts_.restarts_done + opts_.tree_restarts_done + opts_.est_restarts_done > 0;
   }
   bool below_on() const { return below_bound_ && below_ints_ && opts_.sub_mip_heuristics; }
   // The bound the search has proved (below_bound_resolve): the trivial bound and below_note_bound's (the root LP's
@@ -7524,9 +7581,10 @@ void Search::record_lurking(const DualSimplex& lp) {
 
 void Search::root_rc_fixing(double cutoff) {
   static const bool disabled = std::getenv("MILP_NO_RCFIX") != nullptr;
+  // root_z_ under the lock too: it belongs to root_d_ and root_at_, and the root's next pass replaces the three.
+  std::lock_guard<std::mutex> lk(gfix_mu_);
   const double slack = cutoff - root_z_;
   if (disabled || !(slack >= 0.0) || !is_finite(slack)) return;
-  std::lock_guard<std::mutex> lk(gfix_mu_);
   Index fixed = 0;
   const bool lurk = !lurk_lo_.empty();
   for (Index j = 0; j < p_.num_cols(); ++j) {
@@ -9984,7 +10042,8 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
   // Time this search spent until the end of the root LP with cuts (after a restart: of the
   // restarted root only).
   const double t_root = t_root_in >= 0.0 ? t_root_in : timer_.elapsed() - t_start_;
-  const int nthr = nthreads > 0 ? nthreads : threads_;
+  int nthr = nthreads > 0 ? nthreads : threads_;  // less for the LNS rounds beside the tree (MILP_ROOT_TREE_EARLY)
+  EarlyTree* const tree_early = early_call_ ? &early_ : nullptr;  // MILP_ROOT_TREE_EARLY: this call is early_th_'s
   // MILP_SUBHEUR_DEBUG: the root heuristic lines of the sub-MIPs too (their log is silent).
   static const bool sub_debug = std::getenv("MILP_SUBHEUR_DEBUG") != nullptr;
   const int hlog = sub_debug && !opts_.sub_mip_heuristics ? 0 : 3;
@@ -10169,6 +10228,24 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
   // The wait for the last task of the first phase (T-1049; RootWait, statistics only): watch is set around its
   // run_tasks call below.
   bool watch = false;
+  // MILP_ROOT_TREE_EARLY: likewise set around that call. MILP_DEBUG_TREE_EARLY_HOLD = s (testing): the last task in the
+  // order of the queue waits for the others with its result, and s seconds more or until it is told to end or the time
+  // limit is reached, so that a small model's task is still there at each end of the search. s < 0: the root goes on
+  // beside no task (early_tree_root), so that it is asked at the start of the LNS rounds.
+  bool early_batch = false;
+  const double early_hold = tree_early ? knob("MILP_DEBUG_TREE_EARLY_HOLD", 0.0) : 0.0;
+  auto early_debug_wait = [&] {
+    double end = -1.0;
+    while (timer_.elapsed() < params_.time_limit && !interrupted()) {
+      if (end < 0.0) {
+        std::lock_guard<std::mutex> lk(tree_early->mu);
+        if (tree_early->alone) end = timer_.elapsed() + early_hold;
+      } else if (timer_.elapsed() >= end) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
   struct TaskSpan {
     double t0 = -1.0, t1 = -1.0;
   };
@@ -10192,6 +10269,12 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
       std::lock_guard<std::mutex> lk(rens_side->mu);
       rens_side->left = static_cast<int>(tasks.size());
     }
+    if (early_batch) {
+      std::lock_guard<std::mutex> lk(tree_early->mu);
+      tree_early->left = tasks.size();
+      tree_early->alone = tree_early->left == 1;
+      tree_early->cv.notify_all();
+    }
     std::vector<Result> res(tasks.size());
     std::atomic<size_t> next{0};
     std::atomic<int> early_wins{0};
@@ -10214,18 +10297,20 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     if (work::stop_reached()) return 0;
     const long long task_budget = work::stop_left();
     int lanes = 1;  // nt, set below
-    auto run_one = [&](size_t k) {
-      if (restart_due()) return;
+    bool went_on = false;  // MILP_ROOT_TREE_EARLY: the root did not wait for the last task
+    auto run_one = [&](size_t k) -> const char* {  // what became of it, for the log
+      if (restart_due()) return "left out";
       if (timer_.elapsed() >= rh_deadline_) {  // MILP_ROOT_HEUR_RULE_BUDGET: past the wait, left for beside the tree
         rh_tasks_left_ = true;
         log_.log(2, "  root heuristic task %zu of %zu left for beside the tree (the wait's budget), %.2fs\n", k + 1,
                  tasks.size(), timer_.elapsed());
-        return;
+        return "left out";
       }
       log_.log(hlog, "  root heuristic task %zu of %zu starts, %.2fs, resident %lld MB\n", k + 1, tasks.size(), timer_.elapsed(),
                resident_bytes() >> 20);
       const double t_task = timer_.elapsed();
       tasks[k](res[k]);
+      if (early_batch && early_hold > 0.0 && k + 1 == tasks.size()) early_debug_wait();
       if (rh_deadline_ < kInf && res[k].kind >= 0) rh_started_.fetch_or(1u << res[k].kind);
       log_.log(hlog, "  root heuristic task %zu of %zu done, %.2fs, resident %lld MB\n", k + 1, tasks.size(), timer_.elapsed(),
                resident_bytes() >> 20);
@@ -10243,11 +10328,12 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
         RhAcct& a = rh_acct_[res[k].kind];
         ++a.runs, a.found += found, a.wins += win, a.secs += timer_.elapsed() - t_task;
       }
+      return win ? "improved" : found ? "found" : heur_stop_.load() ? "stopped" : "failed";
     };
     // MILP_ROOT_RENS_ASYNC: a task's end (its point published) wakes the RENS task, which waits for the others.
     auto run_task = [&](size_t k) {
       if (!span.empty()) span[k].t0 = timer_.elapsed();
-      run_one(k);
+      const char* const outcome = run_one(k);
       if (!span.empty()) {
         span[k].t1 = timer_.elapsed();
         if (++ended == span.size() - 1) {  // one thread only: what the root has when one task is left
@@ -10266,6 +10352,19 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
         std::lock_guard<std::mutex> lk(dive_side->mu);
         --dive_side->left;
         dive_side->cv.notify_all();
+      }
+      if (early_batch) {
+        bool last = false;
+        {
+          std::lock_guard<std::mutex> lk(tree_early->mu);
+          if (--tree_early->left == 1) tree_early->alone = true, tree_early->cv.notify_all();
+          if (tree_early->left == 0) tree_early->alone = false, last = true;
+        }
+        if (last && early_task_on_.exchange(false)) {
+          went_on = true;
+          log_.log(2, "  root %s beside the tree: %s, ended at %.2fs, %lld nodes\n", rh_name(res[k].kind), outcome,
+                   timer_.elapsed(), nodes_.load());
+        }
       }
     };
     auto loop = [&](int t) {
@@ -10330,10 +10429,13 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
       root_wait_.alone0 = others, root_wait_.alone1 = span[last].t1;
       root_wait_.kind = res[last].kind, root_wait_.threads = nt;
       log_.log(2, "  root heuristics tasks on %d threads (start-end): %s\n", nt, line.c_str());
-      log_.log(2, "  root wait: %s alone for %.2fs (%.2f-%.2f, %d of %d threads idle), incumbent then: %s, restart due "
-               "then: %s, barrier root %.2fs\n", rh_name(root_wait_.kind), root_wait_.alone1 - root_wait_.alone0,
-               root_wait_.alone0, root_wait_.alone1, nt - 1, nt, is_finite(root_wait_.inc) ? "yes" : "no",
-               root_wait_.restart ? "yes" : "no", root_barrier_time_);
+      // MILP_ROOT_TREE_EARLY: no thread was idle once the root went on (its own line says how long it waited).
+      if (!went_on) {
+        log_.log(2, "  root wait: %s alone for %.2fs (%.2f-%.2f, %d of %d threads idle), incumbent then: %s, restart due "
+                 "then: %s, barrier root %.2fs\n", rh_name(root_wait_.kind), root_wait_.alone1 - root_wait_.alone0,
+                 root_wait_.alone0, root_wait_.alone1, nt - 1, nt, is_finite(root_wait_.inc) ? "yes" : "no",
+                 root_wait_.restart ? "yes" : "no", root_barrier_time_);
+      }
     }
     int wins = early_wins.load();
     for (Result& r : res) {
@@ -10372,8 +10474,6 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
   // of its early incumbents this way): rounds of RINS plus mutation sub-MIPs (one per
   // thread), repeated while a round improves.
   const bool no_root_lns = once_switch_on(OnceSwitch::NoRootLns);
-  // MILP_ROOT_LNS_SKIP_GAP (root_lns_skip_gap, default kRootSkipGap): the rounds' skip near the root bound.
-  const double lns_skip_gap = root_lns_skip_gap();
   // MILP_ROOT_LNS_FIRST=2 (T-0950): the rounds' state from the round before the dives to the rounds after them, as if
   // the dives and the sub-MIPs ran between the first round and the next. next: the next round's index (0: no round
   // ran before the dives); stopped: that round failed where the rounds stop (after a restart).
@@ -10420,9 +10520,8 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
     const bool lns_clipped = !params_.deterministic && lns_end > rh_deadline_;
     if (lns_clipped) {
       // The rounds' own skip near the root bound (MILP_ROOT_LNS_SKIP_GAP), as below.
-      const double now_inc = incumbent(w), scale = std::max(1.0, std::abs(now_inc + p_.offset));
-      const bool would_run = is_finite(now_inc) && now_inc - root_bound_ > lns_skip_gap * scale &&
-                             (lns_skip_gap == kRootSkipGap || !gap_closed_at(root_bound_, now_inc));
+      const double now_inc = incumbent(w);
+      const bool would_run = is_finite(now_inc) && !root_lns_skips(now_inc);
       if (would_run && timer_.elapsed() >= rh_deadline_ - 0.01) {
         rh_lns_left_ = true;
         log_.log(2, "  root LNS rounds left for beside the tree (the wait's budget), %.2fs\n", timer_.elapsed());
@@ -10470,10 +10569,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
       // or the gap closed).
       const double now_inc = incumbent(w), scale = std::max(1.0, std::abs(now_inc + p_.offset));
       const bool within = now_inc - root_bound_ <= kRootSkipGap * scale;
-      const bool skip = lns_skip_gap == kRootSkipGap ? within
-                                                     : now_inc - root_bound_ <= lns_skip_gap * scale ||
-                                                           gap_closed_at(root_bound_, now_inc);
-      if (skip) {
+      if (root_lns_skips(now_inc)) {
         if (!within) ++g_rlns_outside;
         break;
       }
@@ -11094,7 +11190,9 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
   watch = rens_side_ok_ && log_.verbosity() >= 2 && !params_.deterministic && opts_.sub_mip_heuristics &&
           opts_.restarts_done == 0 && opts_.tree_restarts_done == 0;
   if (watch) root_wait_ = RootWait();
+  early_batch = tree_early != nullptr;
   run_tasks(tasks);
+  early_batch = false;
   if (rins_fixset.publish()) ++g_rfix_candidates;
   const bool watched = std::exchange(watch, false);
   if (!lp_backup.empty()) {  // MILP_OA_LP_BACKUP: the others are joined and their points taken or refused
@@ -11123,6 +11221,18 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
   // those improved the incumbent since. MILP_ROOT_LNS_FIRST=2: the rounds go on from the one before the dives.
   if (lns_first_ran && !(incumbent(w) < lns_first_inc)) return;
   if (part == 1) return;
+  if (tree_early) {
+    // MILP_ROOT_TREE_EARLY: once the root went on, the rounds wait for the tree. While it still waits, it is asked here
+    // whether it goes on without them (value 2).
+    std::unique_lock<std::mutex> lk(tree_early->mu);
+    if (tree_early->released || (tree_early->mode >= 2 && root_lns_follow(w.lp))) {
+      tree_early->rounds = root_lns_follow(w.lp);
+      tree_early->cv.notify_all();
+      tree_early->cv.wait(lk, [&] { return tree_early->go; });
+      if (tree_early->cancel) return;
+      nthr = tree_early->threads;
+    }
+  }
   if (watched) root_wait_.lns0 = timer_.elapsed();
   lns_phase(lns_carry.next > 0 ? &lns_carry : nullptr);
   if (watched) root_wait_.lns1 = timer_.elapsed();
@@ -12145,19 +12255,24 @@ carry_resolved:
     return 0;
   }
   if (node.id == 0) {
-    root_z_ = rc_bnd;
-    root_d_.assign(p_.num_cols(), 0.0);
-    root_at_.assign(p_.num_cols(), 0);
-    glb_ = w.glb;
-    gub_ = w.gub;
-    for (Index j = 0; j < p_.num_cols() && !rc_unsafe; ++j) {  // rc_unsafe: no reduced-cost fixing from this root
-      const VarStatus vs = lp.status(j);
-      root_d_[j] = vs == VarStatus::Basic ? 0.0 : lp.reduced_cost(j);
-      // Root reduced-cost fixing counts from the global bounds: only columns nonbasic at a global bound
-      // (root-local fixings, e.g. orbitopal, leave others at a tighter bound).
-      root_at_[j] = vs == VarStatus::AtLower && lp.col_lower(j) == p_.col_lb[j]   ? 1
-                    : vs == VarStatus::AtUpper && lp.col_upper(j) == p_.col_ub[j] ? 2
-                                                                                  : 0;
+    {
+      // One critical section: when the root is processed again (root_redo_), a helper's incumbent may be in
+      // root_rc_fixing, and this pass's bound with the last pass's reduced costs would fix too much.
+      std::lock_guard<std::mutex> lk(gfix_mu_);
+      root_z_ = rc_bnd;
+      root_d_.assign(p_.num_cols(), 0.0);
+      root_at_.assign(p_.num_cols(), 0);
+      glb_ = w.glb;
+      gub_ = w.gub;
+      for (Index j = 0; j < p_.num_cols() && !rc_unsafe; ++j) {  // rc_unsafe: no reduced-cost fixing from this root
+        const VarStatus vs = lp.status(j);
+        root_d_[j] = vs == VarStatus::Basic ? 0.0 : lp.reduced_cost(j);
+        // Root reduced-cost fixing counts from the global bounds: only columns nonbasic at a global bound
+        // (root-local fixings, e.g. orbitopal, leave others at a tighter bound).
+        root_at_[j] = vs == VarStatus::AtLower && lp.col_lower(j) == p_.col_lb[j]   ? 1
+                      : vs == VarStatus::AtUpper && lp.col_upper(j) == p_.col_ub[j] ? 2
+                                                                                    : 0;
+      }
     }
     root_rc_ready_ = true;
     // An incumbent known before the root (restart start, external cutoff) fixes globally too
@@ -12426,6 +12541,10 @@ carry_resolved:
         heur_t_root_ = timer_.elapsed() - t_start_;
         heur_threads_ = rh, heur_part_ = 0;
         early_lns_open_ = true;
+      } else if (const int mode = early_tree_mode(); mode > 0) {
+        const double th0 = timer_.elapsed();
+        early_tree_root(w, mode);  // MILP_ROOT_TREE_EARLY
+        rt_heur_ += timer_.elapsed() - th0;
       } else {
         const double th0 = timer_.elapsed();
         // MILP_ROOT_HEUR_RULE_BUDGET: the wait for a restart within reach ends at rule_wait_ seconds (0: none).
@@ -16358,6 +16477,7 @@ int Search::root_sep_threads() {
     threads -= fj_done_ ? 0 : 1;
   }
   threads -= dive_side_on_.load() ? 1 : 0;  // MILP_BARRIER_DIVE_OVERLAP
+  threads -= early_task_on_.load() ? 1 : 0;  // MILP_ROOT_TREE_EARLY
   return std::max(1, threads);
 }
 
@@ -16699,10 +16819,142 @@ void Search::dive_side_join(bool stop) {
            stop ? "told to end" : "to its end", timer_.elapsed() - t0);
 }
 
+int Search::early_tree_mode() const {
+  // Read at each root, so tests can set it.
+  const int mode = static_cast<int>(knob("MILP_ROOT_TREE_EARLY", 2));
+  if (mode <= 0 || threads_ < 2 || clock_free() || !opts_.sub_mip_heuristics || !opts_.root_heuristics) return 0;
+  // With a work stop the tasks run in lanes; the others are modes of their own that leave a part beside the tree.
+  if (work::stop_left() >= 0 || rule_wait_ > 0.0) return 0;
+  if (knob("MILP_ROOT_RENS_ASYNC", 0) > 0 || knob("MILP_BARRIER_DIVE_OVERLAP", 0) > 0) return 0;
+  // The root's end replaces prop_p_ while a task beside it may read prop_problem().
+  if (cutprop_set()) return 0;
+  return std::min(mode, 2);
+}
+
+bool Search::root_lns_skips(double inc) const {
+  const double g = root_lns_skip_gap(), gap = inc - root_bound_, scale = std::max(1.0, std::abs(inc + p_.offset));
+  return gap <= g * scale || (g != kRootSkipGap && gap_closed_at(root_bound_, inc));
+}
+
+bool Search::root_lns_follow(const DualSimplex& lp) const {
+  // The conditions of root_heuristics' lns_phase_body.
+  const long long iters = lp.iterations() + (barrier_equiv() ? root_lp_equiv_iters_ : 0);
+  if (once_switch_on(OnceSwitch::NoSubMip) || once_switch_on(OnceSwitch::NoRootLns) || !opts_.sub_mip_heuristics ||
+      !opts_.root_heuristics || !opts_.root_lns || iters < 2000)
+    return false;
+  const double inc = incumbent_.load();
+  return is_finite(inc) && !root_lns_skips(inc);
+}
+
+void Search::early_tree_root(Worker& w, int mode) {
+  heur_w_ = std::make_unique<Worker>();
+  heur_w_->lp = w.lp;
+  heur_w_->xnode = w.xnode;
+  const double t0 = timer_.elapsed(), t_root = t0 - t_start_;
+  early_.mode = mode;
+  early_call_ = rens_side_ok_ = true;  // the one call before the tree (MILP_INC_DIVE_PACE, MILP_OA_LP_BACKUP)
+  early_th_ = std::thread(inherit_interrupt([this, t_root] {
+    work::Collect wc(&early_.work);
+    LocalStopScope scope(&heur_stop_);  // its points' re-solves too: nothing here outlasts the search
+    root_heuristics(*heur_w_, 0, t_root);
+    std::lock_guard<std::mutex> lk(early_.mu);
+    early_.done = true;
+    early_.cv.notify_all();
+  }));
+  const bool beside_task = knob("MILP_DEBUG_TREE_EARLY_HOLD", 0.0) >= 0.0;  // testing, see root_heuristics
+  // May the root go on? The restart test reads every column, so once per incumbent.
+  double tested = kInf, alone = -1.0;
+  bool due = false, task = false;
+  const char* why = "it ended first";
+  {
+    // The 20 ms wake-ups see incumbents found elsewhere (the FJ helper).
+    std::unique_lock<std::mutex> lk(early_.mu);
+    while (!early_.done) {
+      const bool rounds = early_.rounds && !early_.go;
+      if ((early_.alone && beside_task) || rounds) {
+        if (alone < 0.0) alone = timer_.elapsed();
+        const double inc = incumbent_.load();
+        if (inc < tested) {
+          tested = inc;
+          Index ints = 0, fixed = 0;
+          due = restart_allowed() &&
+                restart_check(root_work(w.lp), root_elapsed(), &ints, &fixed).outcome == RestartDecision::Restart;
+        }
+        if (!is_finite(inc)) why = "no incumbent";
+        else if (due) why = "a root restart is due";
+        else if (mode < 2 && root_lns_follow(w.lp)) why = "LNS rounds follow";
+        else early_.released = true;
+        if (early_.released) {
+          task = early_.alone;
+          early_task_on_ = task;
+          break;
+        }
+        if (rounds) {
+          early_.threads = threads_;
+          early_.go = true;
+          early_.cv.notify_all();
+        }
+      }
+      early_.cv.wait_for(lk, std::chrono::milliseconds(20));
+    }
+  }
+  early_call_ = rens_side_ok_ = false;
+  const double now = timer_.elapsed(), waited = alone < 0.0 ? 0.0 : now - alone;
+  if (!early_.released) {
+    early_th_.join();
+    early_tree_add_work();
+    heur_w_.reset();
+    log_.log(2, "  root early tree: the root waited for its heuristics (%s), %.2fs from the last one's start alone, %.2fs "
+             "in all, at %.2fs\n", why, waited, now - t0, now);
+    return;
+  }
+  ++(task ? g_tree_early_tasks : g_tree_early_rounds);
+  prompt_restart_check_ = true;  // as with the root heuristics beside the tree
+  if (task) w.lp.set_weight_threads(std::max(1, threads_ - 1));
+  log_.log(2, "  root early tree: the root goes on beside %s, %.2fs from the last one's start alone, %.2fs in all, at "
+           "%.2fs, incumbent %.10g\n", task ? "the last heuristic" : "the LNS rounds", waited, now - t0, now,
+           p_.display_sense * (incumbent_.load() + p_.offset));
+}
+
+int Search::early_tree_go() {
+  std::lock_guard<std::mutex> lk(early_.mu);
+  const int share = static_cast<int>(std::lround(knob("MILP_ROOT_HEUR_SHARE", 0.25) * threads_));
+  early_.threads = early_.rounds ? std::clamp(share, 1, threads_ - 1) : 1;
+  early_.go = true;
+  early_.cv.notify_all();
+  return early_.threads;
+}
+
+void Search::early_tree_add_work() {
+  work::add(early_.work);
+  early_.work = 0;
+}
+
+void Search::early_tree_join(bool stop) {
+  if (!early_th_.joinable()) return;
+  if (stop) heur_stop_ = true;
+  const double t0 = timer_.elapsed();
+  {
+    std::lock_guard<std::mutex> lk(early_.mu);
+    early_.threads = threads_;  // the root waits, so the LNS rounds have all threads, as before
+    early_.cancel = stop;
+    early_.go = true;
+    early_.cv.notify_all();
+  }
+  early_th_.join();
+  early_tree_add_work();
+  heur_w_.reset();
+  ++g_tree_early_ended;
+  if (stop) ++g_tree_early_stopped;
+  log_.log(2, "  root early tree: the heuristics joined without a tree (%s), waited %.2fs\n",
+           stop ? "told to end" : "to their end", timer_.elapsed() - t0);
+}
+
 void Search::fj_finish() {
   clh_finish();  // no task outlives the search
   rens_side_join(true);  // MILP_ROOT_RENS_ASYNC: nor the root RENS left beside a tree that did not start
   dive_side_join(true);  // MILP_BARRIER_DIVE_OVERLAP: nor the vector-length dive
+  early_tree_join(true);  // MILP_ROOT_TREE_EARLY: nor the root heuristics the root did not wait for
   if (opts_.sub_mip_heuristics) {
     std::string line;
     for (int k = 0; k < kRhKinds; ++k) {
@@ -16878,6 +17130,7 @@ void Search::concurrent_root(DualSimplex& lp) {
   so.time_limit = params_.time_limit - timer_.elapsed();
   so.stop = &stop;
   so.first_root = mip && first_root();
+  so.restart_root = mip && restarted_root();
   const long long it0 = lp.iterations();
   const LpStatus sst = lp.solve(so);
   const double t_simplex = timer_.elapsed() - t0;
@@ -16953,6 +17206,7 @@ bool Search::race_root_by_work(DualSimplex& lp, long long sync_every) {
   ro.simplex.tol = params_.tol;
   ro.simplex.time_limit = params_.time_limit - t0;
   ro.simplex.first_root = mip && first_root();
+  ro.simplex.restart_root = mip && restarted_root();
   if (fj_sync_ && sync_every > 0) {
     ro.sync = [this, sync_every](long long) { return root_lp_sync(sync_every); };
     ro.sync_every = sync_every;
@@ -17749,7 +18003,7 @@ MipResult Search::run() {
                                             lp_checkpoint, det_root_sync, root_sep_threads(), fix_fn,
                                             !no_time_shares(), obj_integral_, &debug_sol_, first_root(), obj_step_,
                                             [this] { return root_free_threads(); }, &sum_quit_,
-                                            opts_.sum_root ? opts_.sum_root->lp_work : 0);
+                                            opts_.sum_root ? opts_.sum_root->lp_work : 0, restarted_root());
       clh_end();
       if (sum_quit_) return hand_on_sums(w.lp, t_rlp0, root_lp_race_iters_ + w.lp.iterations() - loop_iters0);
       if (cs.initial_infeasible) note_root_infeasible(w.lp);
@@ -17891,8 +18145,7 @@ MipResult Search::run() {
     if (root_lp_.carry_widened()) root_lp_.tighten_carried_rows();  // MILP_CUT_ROWTOL=128: tight in every node LP
     root_lp_.set_weight_threads(1);
     root_units_ = w.lp.work();
-    static const bool cutprop = std::getenv("MILP_CUTPROP") != nullptr;
-    if (cutprop && root_lp_.num_rows() > p_.num_rows()) {
+    if (cutprop_set() && root_lp_.num_rows() > p_.num_rows()) {
       auto pp = std::make_unique<MipProblem>(p_);
       SparseMatrix R = p_.A.transpose();
       const SparseMatrix& LR = root_lp_.scaled_row_matrix();
@@ -17974,6 +18227,14 @@ MipResult Search::run() {
           restart_check(res.root_lp_work, res.root_time, &ints, &newly_fixed);
           stopped = stop_.load();
         }
+        // MILP_ROOT_TREE_EARLY: the same for the last root heuristic and the LNS rounds after it.
+        if (early_th_.joinable()) {
+          early_tree_join(false);
+          res.root_lns_ran = root_lns_ran_;
+          res.root_lns_improved = root_lns_improved_;
+          restart_check(res.root_lp_work, res.root_time, &ints, &newly_fixed);
+          stopped = stop_.load() || solved_.load();
+        }
         if (!stopped) {
           log_.log(1, "Restart %d: %d of %d integer variables (%.1f%%) fixed at the root\n", opts_.restarts_done + 1,
                    newly_fixed, ints, 100.0 * static_cast<double>(newly_fixed) / static_cast<double>(ints));
@@ -17995,7 +18256,7 @@ MipResult Search::run() {
                 heap::enabled();
     if (!det && !memcount_ && opts_.check_resident) base_rss_ = std::max(0LL, resident_bytes() - tree_bytes());
     log_.log(1, "Branch-and-bound with %d threads%s\n", threads_, det ? " (deterministic)" : "");
-    if (root_wait_.alone1 >= 0.0) {
+    if (!early_.released && root_wait_.alone1 >= 0.0) {  // released: the heuristics' thread may still write it
       // Statistics (RootWait): the earliest start, had the tree not waited for the last task (the LNS rounds, the
       // restart test and root strong branching as they were, from the time that task was alone).
       const double now = timer_.elapsed();
@@ -18037,7 +18298,13 @@ MipResult Search::run() {
       const bool lns_beside = dive_beside && threads_ > 2 && early_lns_on_.load();
       if (dive_beside && !lns_beside) early_lns_open_ = false;
       if (lns_beside) ++g_dive_overlap_lns;
-      const int H = heur_w_ ? heur_threads_ : lns_beside ? 2 : rens_beside || dive_beside ? 1 : 0;
+      // MILP_ROOT_TREE_EARLY: so do the root heuristics the root did not wait for.
+      const bool early_beside = early_th_.joinable();
+      const int H = early_beside                 ? early_tree_go()
+                    : heur_w_                    ? heur_threads_
+                    : lns_beside                 ? 2
+                    : rens_beside || dive_beside ? 1
+                                                 : 0;
       std::vector<std::thread> threads;
       tree_work_.assign(static_cast<size_t>(std::max(threads_, 1)), 0);
       tree_left_.assign(static_cast<size_t>(std::max(threads_, 1)), -1.0);
@@ -18051,8 +18318,12 @@ MipResult Search::run() {
         else if (dive_beside) log_.log(2, "  root vector-length dive%s beside the tree on %d of %d threads\n",
                                        lns_beside ? " and early LNS" : "", H, threads_);
         else log_.log(2, "  root heuristics beside the tree on %d of %d threads\n", H, threads_);
-        heur = std::thread(inherit_interrupt([this, H, rens_beside, dive_beside] {
-          if (dive_beside) {
+        heur = std::thread(inherit_interrupt([this, H, rens_beside, dive_beside, early_beside] {
+          if (early_beside) {
+            early_th_.join();
+            log_.log(2, "  root early tree: the heuristics ended beside the tree at %.2fs, %lld nodes\n", timer_.elapsed(),
+                     nodes_.load());
+          } else if (dive_beside) {
             dive_side_th_.join();
             early_lns_open_ = false;
           } else if (rens_beside) {
@@ -18084,6 +18355,10 @@ MipResult Search::run() {
         heur_stop_ = true;
         heur.join();
         if (dive_beside) dive_side_add_work();
+        if (early_beside) {
+          early_tree_add_work();
+          ++g_tree_early_ended;
+        }
         res.root_lns_ran = root_lns_ran_;
         res.root_lns_improved = root_lns_improved_;
       }
@@ -18206,8 +18481,14 @@ MipResult Search::run() {
       log_.log(1, "Implications: %lld bounds applied at %lld nodes (%lld of them closed by propagation), %lld global "
                "bounds\n", impl_applied_.load(), impl_nodes_.load(), impl_pruned_.load(), impl_global_.load());
     }
-    if (ocl_calls_ > 0) {
-      log_.log(2, "  objective cliques: %lld calls, %lld columns fixed, %.3fs\n", ocl_calls_, ocl_fixed_, ocl_time_);
+    {
+      long long calls, fixed;
+      double secs;
+      {
+        std::lock_guard<std::mutex> lk(gfix_mu_);  // the FJ thread, joined in fj_finish, may still bring an incumbent
+        calls = ocl_calls_, fixed = ocl_fixed_, secs = ocl_time_;
+      }
+      if (calls > 0) log_.log(2, "  objective cliques: %lld calls, %lld columns fixed, %.3fs\n", calls, fixed, secs);
     }
     {
       static const char* const kPhaseNames[kPhases] = {"setup", "propagation", "LP setup", "LP", "cut rounds", "after LP",
@@ -18670,9 +18951,14 @@ MipResult Search::run() {
   if (prop_robust_enabled() && prop_robust_dd_enabled()) {  // also when the root closed the gap (the cut loop's
     // probing and implication probes recheck too), so a solve with no tree still reports its count
     const PropRobustDdStats dd = prop_robust_dd_stats();
+    long long rechecks = 0, tighter = 0;
+    {
+      std::lock_guard<std::mutex> lk(gfix_mu_);  // as for the objective cliques' counters above
+      if (gprop_) rechecks = gprop_->dd_rechecks, tighter = gprop_->dd_tighter;
+    }
     log_.log(1, "Robust propagation rechecks (MILP_PROP_ROBUST_DD): %lld, %lld tighter than the robust bound, %lld "
              "nonzeros read (every propagator of the process); the global propagator's: %lld, %lld tighter\n",
-             dd.rechecks, dd.tighter, dd.work, gprop_ ? gprop_->dd_rechecks : 0LL, gprop_ ? gprop_->dd_tighter : 0LL);
+             dd.rechecks, dd.tighter, dd.work, rechecks, tighter);
   }
   if (prop_int_abs_enabled()) {  // also when the root closed the gap, as above
     const PropIntAbsStats ia = prop_int_abs_stats();
@@ -19375,6 +19661,15 @@ DiveOverlapCounts dive_overlap_counts() {
   c.ended = g_dive_overlap_ended.load();
   c.stopped = g_dive_overlap_stopped.load();
   c.lns = g_dive_overlap_lns.load();
+  return c;
+}
+
+TreeEarlyCounts tree_early_counts() {
+  TreeEarlyCounts c;
+  c.tasks = g_tree_early_tasks.load();
+  c.rounds = g_tree_early_rounds.load();
+  c.ended = g_tree_early_ended.load();
+  c.stopped = g_tree_early_stopped.load();
   return c;
 }
 

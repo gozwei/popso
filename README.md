@@ -536,7 +536,8 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   heuristics. A continuous variable measured in such a small unit that all its coefficients are tiny beside the others
   is brought to an ordinary unit first (in linear models too). Sums of squares of integer variables are solved as a MILP with exact tangent rows.
 - **LP:** bounded dual simplex with hyper-sparse LU factorization, Forrest–Tomlin updates and
-  dual steepest-edge pricing, plus a primal simplex for cleanup. Its check of the bounds after each
+  dual steepest-edge pricing, plus a primal simplex for cleanup (after a restart, the first LP's cleanup
+  uses a second primal loop). Its check of the bounds after each
   solve reads only the variables that can matter. A repair of a solution whose tiny pivots keep giving singular
   bases is given up. An interior-point (barrier)
   method: Mehrotra predictor-corrector with Gondzio correctors, AMD ordering and a supernodal
@@ -582,7 +583,10 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   - equal vehicles of a fleet, each with its own copy of the arcs, solved as one flow first;
   - root and in-tree restarts.
 - **Parallelism:** multithreaded tree search, either opportunistic or fully deterministic
-  (`--deterministic` gives the same result on every run with the same thread count). A run that
+  (`--deterministic` gives the same result on every run with the same thread count). In the
+  opportunistic mode a thread branches its node before it starts a sub-MIP in the tree, so that the
+  other threads can work on that part of the tree meanwhile, and the tree starts beside the last
+  root heuristic instead of waiting for it. A run that
   stops at `--mem-limit` stops on the memory the solver counts itself, at deterministic points: the
   same on machines with the same system in most runs; a stop within a few MB of the limit can still
   differ between runs (about 2 MB of the count is not yet deterministic). Above 1.2 times the limit
