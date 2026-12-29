@@ -282,6 +282,8 @@ struct SearchOptions {
   bool sst_done = false;
   // MILP_FOLD_INT was already considered for this problem (solver.cpp solve_int_folded).
   bool int_fold_done = false;
+  // MILP_BLOCK_SPLIT: this problem is a block of a presolved one (solver/block_split.hpp), which is not split again.
+  bool block_split_done = false;
   // MILP_NUMERIC_RESOLVE=2 with MILP_LP_RAY_VERIFY (T-0736, the defaults; solver.cpp sets it to search a presolved problem):
   // a root whose Unbounded claim was refused and that the recovery could not solve ends the search (NUMERIC,
   // MipResult::refused_root_ray) instead of being branched without its LP: the problem is solved again without presolve,

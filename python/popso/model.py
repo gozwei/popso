@@ -938,9 +938,10 @@ class Model:
         (e.g. solve(time_limit=10, threads=2)).
 
         Ctrl-C (KeyboardInterrupt) during the solve stops it like interrupt(): solve() returns the
-        result with status "INTERRUPTED" and the best solution found so far. (Called from the main
-        thread, the native solve runs on a helper thread so that the main thread can receive the
-        signal.) An exception raised by the incumbent callback stops the solve and is re-raised here."""
+        result with status "INTERRUPTED" and the best solution found so far ("NUMERICAL_ERROR", as after
+        a limit, if the final check refuses that solution; see Result). (Called from the main thread,
+        the native solve runs on a helper thread so that the main thread can receive the signal.) An
+        exception raised by the incumbent callback stops the solve and is re-raised here."""
         for k, v in params.items():
             if k not in PARAMS:
                 raise TypeError("unknown parameter %r" % k)
@@ -998,8 +999,9 @@ class Model:
     def interrupt(self):
         """Asks a solve() running in another thread to stop soon (status "INTERRUPTED", with the best
         solution so far). With several objectives no later stage is solved; if none was left, the status
-        is the solve's own (such as "OPTIMAL"). Safe to call from any thread; no effect when no solve is
-        running."""
+        is the solve's own (such as "OPTIMAL"). If the final check refuses that solution, the status is
+        "NUMERICAL_ERROR", as after a limit, and the solution is still in the result. Safe to call from
+        any thread; no effect when no solve is running."""
         self._check(lib.popso_interrupt(self._h))
 
     def set_incumbent_callback(self, fn):
@@ -1014,7 +1016,8 @@ class Model:
         A true return value stops the solve; no further call is made then (with several objectives no
         later stage is solved), so the returned solution can differ from the last one reported. The
         status is "INTERRUPTED", or the solve's own (such as "OPTIMAL") if it was finished by then, as
-        on its final call. Calls come one at a time, possibly from solver threads; an exception stops
+        on its final call ("NUMERICAL_ERROR" if the final check refuses the solution, as with
+        interrupt()). Calls come one at a time, possibly from solver threads; an exception stops
         the solve and is re-raised by solve(). fn=None removes the callback. Not called for quadratic
         objectives."""
         if fn is None:

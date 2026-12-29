@@ -225,7 +225,10 @@ TEST(cuts_tmir_exact_near_parallel11540) {
 // it is not wrong: OPTIMAL at the optimum, or stopped with a bound at most the optimum. INFEASIBLE never passes.
 // The status is the search's: the returned point misses r5 by 4.3e-5 (a term of 4.7e13), and the answer check
 // (MILP_ANSWER_EXACT, on by default since T-0670) makes the OPTIMAL a NUMERIC.
+// MILP_BLOCK_SPLIT (on by default since T-1289) is held off: the presolved model falls into two blocks, and the first (5
+// columns, terms of 4.7e13) does not close as a model of its own; the test is about the cut in the search of the whole.
 TEST(cuts_tmir_exact_near_parallel436) {
+  const milp_test::ScopedEnv whole("MILP_BLOCK_SPLIT", "0");
 #if defined(__APPLE__) && defined(__aarch64__)
   constexpr bool pinned = true;
 #else

@@ -145,7 +145,8 @@ TEST(quad_answer_status) {
         answer_exact_report(m, params, r);
         CHECK_EQ(answer_exact_reports() - n0, 1LL);
         const bool changes = on && miss && (st == Status::Optimal || st == Status::TimeLimit || st == Status::NodeLimit ||
-                                            st == Status::MemoryLimit || st == Status::IterationLimit);
+                                            st == Status::MemoryLimit || st == Status::IterationLimit ||
+                                            st == Status::Interrupted);
         CHECK(r.status == (changes ? Status::NumericalError : st));
         CHECK(answer_exact_take_replaced().has_value() == changes);
         CHECK(r.has_solution && r.objective == 7.0);

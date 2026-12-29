@@ -70,7 +70,8 @@ struct SolverParams {
   // their duals in any case (they come with the barrier's solution). See solver/duals.hpp.
   int duals = 0;
   // Interrupt flag (core/interrupt.hpp): once set (from any thread or a signal handler), the solve
-  // stops soon with Status::Interrupted and the best solution found so far. Neither reset nor set by
+  // stops soon with Status::Interrupted and the best solution found so far (Status::NumericalError, as after a
+  // limit, if the final check refuses that solution: answer_check.hpp). Neither reset nor set by
   // solve() (a stop requested by on_incumbent uses an internal flag), so params can be reused.
   std::atomic<bool>* interrupt = nullptr;
   // Called for each new incumbent, in the model's columns: its objective and the current dual

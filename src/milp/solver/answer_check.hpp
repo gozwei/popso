@@ -10,8 +10,8 @@
 //   1: a warning when a row's or a column bound's exact miss is above 1e-6 (the worst row, its exact miss, its
 //      double sum's miss and its largest term at the point, and how many rows miss), and one line when rows have a
 //      term of 2^34 or more at the point but none misses. Status and answer unchanged.
-//   2: the same lines, and a status of OPTIMAL or a limit (time, node, memory, iteration) with that point becomes
-//      NUMERIC, the answer and the point still returned.
+//   2: the same lines, and a status of OPTIMAL, a limit (time, node, memory, iteration) or INTERRUPTED (since T-1280)
+//      with that point becomes NUMERIC, the answer and the point still returned.
 //   3 (T-0668): as 2, but only when a row the point misses has a term of 2^34 or more at it (or a bound it misses, its
 //      column's value that large); otherwise the status stays, as with 1. The warnings say how many of the missed rows
 //      and bounds have such a term. A miss without one is a point at the tolerance's edge in all that was seen (T-0665:

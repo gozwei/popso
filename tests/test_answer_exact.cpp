@@ -4,6 +4,7 @@
 // largest term; the solve's path is that of 0. The CLI regressions (tests/cli/test_regressions.py) run it on the known
 // wrong answers #5953 and #7051.
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -12,6 +13,7 @@
 
 #include "milp/core/model.hpp"
 #include "milp/io/lp_reader.hpp"
+#include "milp/io/mps_reader.hpp"
 #include "milp/solver/answer_check.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
@@ -116,8 +118,8 @@ TEST(answer_exact_measure) {
   CHECK_EQ(check_answer_exact(m, p).bounds_missed, 1);
 }
 
-// The report's status: 2, 3, 4 and unset make OPTIMAL and the limits NUMERIC where the point misses (here by a row of
-// large terms); 0 and 1 leave it; other statuses stay. The answer and the point are kept.
+// The report's status: 2, 3, 4 and unset make OPTIMAL, the limits and INTERRUPTED (T-1280) NUMERIC where the point misses
+// (here by a row of large terms); 0 and 1 leave it; other statuses stay. The answer and the point are kept.
 TEST(answer_exact_report_status) {
   const Model m = read_lp_string(kRows);
   SolverParams params;
@@ -145,7 +147,7 @@ TEST(answer_exact_report_status) {
         CHECK_EQ(answer_exact_reports() - n0, !v || v[0] != '0' ? 1LL : 0LL);
         const bool changes = miss && (!v || v[0] >= '2') &&
                              (st == Status::Optimal || st == Status::TimeLimit || st == Status::NodeLimit ||
-                              st == Status::MemoryLimit || st == Status::IterationLimit);
+                              st == Status::MemoryLimit || st == Status::IterationLimit || st == Status::Interrupted);
         CHECK(r.status == (changes ? Status::NumericalError : st));
         CHECK(r.has_solution);
         CHECK(r.x == (miss ? missed : met));
@@ -190,12 +192,12 @@ TEST(answer_exact_large_term_status) {
   };
   const auto check = [&](const std::vector<double>& p, bool two, bool three) {
     for (const Status st : {Status::Optimal, Status::TimeLimit, Status::NodeLimit, Status::MemoryLimit,
-                            Status::IterationLimit}) {
+                            Status::IterationLimit, Status::Interrupted}) {
       CHECK(status("1", p, st) == st);
       CHECK(status("2", p, st) == (two ? Status::NumericalError : st));
       CHECK(status("3", p, st) == (three ? Status::NumericalError : st));
     }
-    for (const Status st : {Status::Interrupted, Status::NumericalError, Status::Unbounded}) {
+    for (const Status st : {Status::NumericalError, Status::Unbounded}) {
       CHECK(status("3", p, st) == st);
     }
   };
@@ -375,6 +377,53 @@ TEST(answer_exact_top_solve_only) {
       CHECK_EQ(r.stats.work, want.stats.work);
     }
   }
+}
+
+// T-1280: a solve stopped by the caller whose point the check refuses ends NUMERIC, as at a node limit, with the point
+// kept. The model is T-1272's big-38013606 (one equality of binaries with coefficients near 1e11).
+TEST(answer_exact_interrupted_solve) {
+  SolverParams params;
+  params.verbosity = 0;
+  params.threads = 1;
+  params.deterministic = true;
+  params.time_limit = 60.0;
+  const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t1280_interrupt_refused.mps");
+  const auto stop_at_first = [](SolverParams p, std::atomic<bool>& flag) {
+    p.interrupt = &flag;
+    p.on_incumbent = [&flag](const std::vector<double>&, double, double) {
+      flag.store(true);
+      return false;
+    };
+    return p;
+  };
+  {
+    std::atomic<bool> flag{false};
+    answer_exact_take_replaced();
+    const SolveResult r = solve(m, stop_at_first(params, flag));
+    CHECK(flag.load());
+    CHECK(answer_exact_take_replaced() == Status::Interrupted);
+    CHECK(r.status == Status::NumericalError);
+    REQUIRE(r.has_solution);
+    CHECK(answer_refused(m, r.x));
+  }
+  {
+    SolverParams p = params;
+    p.node_limit = 1;
+    const SolveResult r = solve(m, p);
+    CHECK(r.status == Status::NumericalError);
+    REQUIRE(r.has_solution);
+    CHECK(answer_refused(m, r.x));
+  }
+  // A point that holds: INTERRUPTED, and the point.
+  const Model held = read_mps(std::string(MILP_SOURCE_DIR) + "/benchmarks/instances/cflp_medium_1.mps");
+  std::atomic<bool> flag{false};
+  const SolveResult r = solve(held, stop_at_first(params, flag));
+  CHECK(flag.load());
+  CHECK(r.status == Status::Interrupted);
+  CHECK(!answer_exact_take_replaced().has_value());
+  REQUIRE(r.has_solution);
+  CHECK(!answer_refused(held, r.x));
+  CHECK(answer_holds(held, r.x));
 }
 
 // MILP_ANSWER_EXACT_ROUND (T-0671; on by default since T-0675): the point is measured again with its integer columns

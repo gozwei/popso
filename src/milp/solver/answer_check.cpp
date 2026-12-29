@@ -153,7 +153,7 @@ bool refuses(int mode, const AnswerCheck& c, const AnswerCheck& w) {
   return mode == 2 ? missed : mode >= 3 && (missed_large || (mode >= 4 && missed_beyond));
 }
 
-// A status that claims the point: OPTIMAL or a limit becomes NUMERIC, any other stays.
+// A status that claims the point: OPTIMAL, a limit or INTERRUPTED (T-1280) becomes NUMERIC, any other stays.
 void refuse_point(SolveResult& r) {
   switch (r.status) {
     case Status::Optimal:
@@ -161,6 +161,7 @@ void refuse_point(SolveResult& r) {
     case Status::NodeLimit:
     case Status::MemoryLimit:
     case Status::IterationLimit:
+    case Status::Interrupted:
       t_replaced = r.status;
       r.status = Status::NumericalError;
       break;

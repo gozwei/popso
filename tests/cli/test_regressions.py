@@ -2256,7 +2256,9 @@ class Regressions(unittest.TestCase):
         Nodes and Work are those of =0. On arm64 each case is as listed; elsewhere the search may return another point,
         and the status has to agree with what the warning says of it. #3709 runs on arm64 only: on x86 its solve runs to the
         time limit, and a solve the clock stops does not repeat its Work. #5985 has its bad point with MILP_INC_ORIG=0 only:
-        with the default (since T-1092) the answer is a point at the same objective that misses nothing."""
+        with the default (since T-1092) the answer is a point at the same objective that misses nothing. #7051 has its
+        bad point with MILP_BLOCK_SPLIT=0 only: solved block by block (the default since T-1289) its point misses
+        nothing."""
         arm64 = platform.machine() in ("arm64", "aarch64")
         residue = ["--gap", "0", "--abs-gap", "1e-9", "--node-limit", "20000", "--no-presolve"]
         for model, args, large in (("t0660_near_parallel4381.mps", [], True),
@@ -2274,13 +2276,14 @@ class Regressions(unittest.TestCase):
                 continue
             with self.subTest(model=model):
                 base = ["--threads", "1", "--deterministic", *args]
-                plain = {"MILP_INC_ORIG": "0"} if "5985" in model else {}
+                plain = ({"MILP_INC_ORIG": "0"} if "5985" in model else
+                         {"MILP_BLOCK_SPLIT": "0"} if "7051" in model else {})
                 off, two, three, four = (run(model, base, {**plain, **env}) for env in (
                     {"MILP_ANSWER_EXACT": "0"}, {"MILP_ANSWER_EXACT": "2"}, {}, {"MILP_ANSWER_EXACT": "4"}))
                 if plain and arm64:
                     held = run(model, base, {})
                     self.assertEqual(answer(held)[0], "OPTIMAL")
-                    self.assertAlmostEqual(answer(held)[1], -1.76704286, delta=1e-7)
+                    self.assertAlmostEqual(answer(held)[1], -1.76704286 if "5985" in model else -4.1271439, delta=1e-7)
                     self.assertNotIn("WARNING", held)
                 for line in ("Objective", "Work", "Nodes"):
                     want = re.search(r"(?m)^%s: .*$" % line, off).group(0)
@@ -2442,9 +2445,10 @@ class Regressions(unittest.TestCase):
                     if arm64 and mode:  # the count depends on time without --deterministic (T-0842)
                         self.assertRegex(out, r"(?m)^Primal simplex cycles stopped \(MILP_PRIMAL_CYCLE_EXIT; .*\): "
                                               r"[1-9]\d*$")
-        out = run(model, ["--threads", "1", "--deterministic", "--work-limit", "2e8"], {"MILP_PRIMAL_CYCLE_EXIT": "0"})
+        out = run(model, ["--threads", "1", "--deterministic", "--work-limit", "2e8"],
+                  {"MILP_PRIMAL_CYCLE_EXIT": "0", "MILP_BLOCK_SPLIT": "0"})
         self.assertNotIn("MILP_PRIMAL_CYCLE_EXIT", out)
-        if arm64:  # the old behaviour: the LP cycles into the work limit
+        if arm64:  # the old behaviour: the LP cycles into the work limit (the block split would leave its point)
             self.assertEqual(answer(out), ("ITERATION_LIMIT", None))
 
     def test_gap_open_tight_row683(self):
@@ -3420,7 +3424,8 @@ class Regressions(unittest.TestCase):
         whose searches call the check (t0162_implint5104 has continuous columns, t0660_near_parallel4381 none); both
         crashed in every setting below. The check now takes the matrix back first: the run ends, says so, and gives
         the answer it gives without the loan. With MILP_INC_ORIG=1 (the default since T-1092) that switch's check of the
-        first incumbent takes the matrix back, unless a point is refused before there is one (t0660 on an FMA build)."""
+        first incumbent takes the matrix back, unless a point is refused before there is one (t0660 on an FMA build).
+        MILP_BLOCK_SPLIT=0: t0660's blocks (split by default since T-1289) are searched on models of their own."""
         refused = r"a refused point \(MILP_INT_SLACK_ORIG\)"
         whose = {None: rf"(an incumbent \(MILP_INC_ORIG\)|{refused})", "0": refused}
         for model, inc in itertools.product(("t0162_implint5104.mps", "t0660_near_parallel4381.mps"), whose):
@@ -3428,7 +3433,7 @@ class Regressions(unittest.TestCase):
                 for threads in ("1", "4"):
                     with self.subTest(model=model, inc_orig=inc, mode=mode, threads=threads):
                         args = ["--threads", threads, *mode]
-                        switch = {"MILP_INC_ORIG": inc} if inc else {}
+                        switch = {"MILP_BLOCK_SPLIT": "0", **({"MILP_INC_ORIG": inc} if inc else {})}
                         env = {k: v for k, v in os.environ.items() if not k.startswith("MILP_")}
                         env.update(switch, MILP_DEBUG_LOAN_NNZ="0")
                         r = subprocess.run([POPSO, os.path.join(SOURCE, "tests", "data", "regression", model),
@@ -3555,19 +3560,25 @@ class Regressions(unittest.TestCase):
         child's subtree is split without its LP until propagation closes it, 150 to 555 nodes in 90 runs: the runs
         with the switch have a node limit of 20000.) Every point of the search misses r12 (terms 5.5e13) by about
         1e-3 in exact arithmetic (T-0875), so the answer check may make the status NUMERIC: the search's own status is
-        checked (search_answer)."""
+        checked (search_answer). All this with MILP_BLOCK_SPLIT=0: split into its two blocks (the default since T-1289)
+        the model is solved in a few nodes without the switch, at one of the same two optima."""
         model = "t0890_near_parallel10687.mps"
         count = r"(?m)^Nodes branched on an integer within its tolerance whose rounding breaks a row \(MILP_ROUND_MISS; " \
                 r"every search of the solve, sub-MIPs included\): (\d+); node LPs solved again for such an integer " \
                 r"past its node bound: (\d+)$"
         for mode in ([], ["--deterministic"]):
             with self.subTest(switch="off", mode=mode):
-                out = run(model, ["--node-limit", "2000", "--threads", "1", *mode], {})
+                out = run(model, ["--node-limit", "2000", "--threads", "1", *mode], {"MILP_BLOCK_SPLIT": "0"})
                 self.assertEqual(search_answer(out)[0], "NODE_LIMIT")
                 self.assertNotIn("MILP_ROUND_MISS", out)
+            with self.subTest(switch="off, split", mode=mode):
+                status, objective = search_answer(run(model, ["--node-limit", "2000", "--threads", "1", *mode], {}))
+                self.assertEqual(status, "OPTIMAL")
+                self.assertLess(min(abs(objective + 7.74319510029), abs(objective + 8.28613882693)), 1e-6)
             for threads in ("1", "4"):
                 with self.subTest(switch="on", mode=mode, threads=threads):
-                    out = run(model, ["--node-limit", "20000", "--threads", threads, *mode], {"MILP_ROUND_MISS": "1"})
+                    out = run(model, ["--node-limit", "20000", "--threads", threads, *mode],
+                              {"MILP_ROUND_MISS": "1", "MILP_BLOCK_SPLIT": "0"})
                     status, objective = search_answer(out)
                     self.assertEqual(status, "OPTIMAL")
                     self.assertLess(min(abs(objective + 7.74319510029), abs(objective + 8.28613882693)), 1e-6)
