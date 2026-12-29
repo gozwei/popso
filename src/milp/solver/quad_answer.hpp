@@ -15,8 +15,9 @@
 //
 // A point that misses: one solve again without presolve if presolve took part and the answer was OPTIMAL, with what is
 // left of the limits (solver.cpp, solve_quadratic_checked); without one, or when that solve has no point that holds
-// either, the status OPTIMAL (or a limit) becomes NUMERIC, the point still returned. The route's own objective value is
-// compared with the point's too: 1e-6 relative, at least 1e-6, plus 4 ulp of the objective's largest term.
+// either, the status OPTIMAL (or a limit, or INTERRUPTED) becomes NUMERIC, the point still returned. The route's own
+// objective value is compared with the point's too: 1e-6 relative, at least 1e-6, plus 4 ulp of the objective's largest
+// term.
 //
 // MILP_ANSWER_RETRY_SAME (T-0936; off by default, 1 = on; read per call): no solve without presolve where the presolve
 // of the answer's route changed nothing (PresolveSummary::identity, the QP presolve's own record: the reduced problem

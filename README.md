@@ -114,7 +114,7 @@ Time: 0.003s
 `Status: NUMERIC` **with an objective** means that popso found a solution, but does not call it optimal because the
 numbers are too large for its arithmetic. At its end popso computes every constraint of the model at the solution
 without rounding error. If one with a term (coefficient times value) of about 1.7e10 or more is missed by more than
-the tolerance of 1e-6, the status is NUMERIC in place of OPTIMAL or of a limit, and a line
+the tolerance of 1e-6, the status is NUMERIC in place of OPTIMAL, of a limit or of INTERRUPTED, and a line
 `WARNING: the returned point misses ...` names the constraint, the miss and the term. The same is computed with the
 solution's integer variables rounded to the nearest integer (popso accepts them within a small tolerance of one); a miss
 that only this shows has the line `WARNING: with its integer columns rounded the returned point misses ...`. The
@@ -187,7 +187,8 @@ sub-MIP. If that fails, the start is ignored and the log says so.
 
 **Interrupting.** Ctrl-C (SIGINT) stops the solve within a fraction of a second; popso prints the
 usual summary with the status `INTERRUPTED` and the best solution found so far (and writes `--sol` /
-`--duals` files as usual). A second Ctrl-C ends the process at once.
+`--duals` files as usual). If the final check refuses that solution, the status is `NUMERIC`, as after a limit (see
+"`Status: NUMERIC` with an objective" above). A second Ctrl-C ends the process at once.
 
 **Models that cannot be shared.** `--write-anon anon.mps` writes a copy with generic names (`x1..`,
 `c1..`), rows and columns shuffled (`--anon-seed <n>`, default 1; `--anon-keep-order` keeps the order)
@@ -466,7 +467,8 @@ popso_solve(m);              /* another thread may call popso_interrupt(m) */
 `popso_interrupt` is a single atomic store (async-signal-safe); the solve stops within a fraction of a
 second with status `POPSO_STATUS_INTERRUPTED` and the best solution so far. With several objectives no
 later stage is solved; if none was left, the status is the solve's own (such as `POPSO_STATUS_OPTIMAL`).
-The request is cleared when `popso_solve` starts.
+If the final check refuses the solution, the status is `POPSO_STATUS_NUMERICAL_ERROR`, as after a limit, and
+the solution is still returned. The request is cleared when `popso_solve` starts.
 
 Callback calls are serialized and come at deterministic points with the `deterministic` parameter. The
 solution is in the model's variables (presolve and reformulations undone); during the search it is
@@ -476,7 +478,8 @@ worse than an earlier one (or equally good), because it has passed a final check
 nonzero stops the solve like `popso_interrupt`; after that there are no further calls (and with several
 objectives no later stage is solved), so the returned solution can differ from the last one reported. The
 status is `POPSO_STATUS_INTERRUPTED`, or the solve's own (such as `POPSO_STATUS_OPTIMAL`) if it was
-finished by then, as on its final call.
+finished by then, as on its final call; a solution that the final check refuses gives
+`POPSO_STATUS_NUMERICAL_ERROR` here too.
 
 ### Python
 
@@ -516,7 +519,9 @@ m.add_sos([x, y, z], weights=[1, 2, 3], type=popso.SOS1)          # at most one 
 Ctrl-C during `solve()` stops the solve cleanly: `solve()` returns the result with status
 `"INTERRUPTED"` and the best solution so far instead of raising `KeyboardInterrupt` (the native solve
 runs on a helper thread while the main thread waits). `m.interrupt()` does the same from another
-thread. An exception raised in the incumbent callback stops the solve and is re-raised by `solve()`.
+thread. If the final check refuses that solution, the status is `"NUMERICAL_ERROR"`, as after a limit, and
+the solution is still in the result. An exception raised in the incumbent callback stops the solve and is
+re-raised by `solve()`.
 
 Install it with pip; the package also puts the `popso` command on your PATH:
 
@@ -557,7 +562,8 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   solution of the presolved model is checked against the original model during the search. Where
   identical variables are solved as one sum, only the final answer is; from half of the time limit
   on, the best solution of the sums is split back into the variables while the search runs. A better
-  solution that the check finds while it repairs one takes its place.
+  solution that the check finds while it repairs one takes its place. A linear model that falls into
+  independent parts after presolve is solved part by part.
 - **Cutting planes:**
   - Gomory mixed-integer cuts;
   - c-MIR cuts on aggregated rows, and on pairs of very long covering rows;

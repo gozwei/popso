@@ -1976,6 +1976,8 @@ TEST(regression_t0386_integral_row_side_cover) {
   const milp_test::ScopedEnv exact_cuts("MILP_CUT_ROWTOL", "0");
   // So does MILP_SIDE_RECORD=3 (the default since T-0487; arm64 only): held off for the same reason.
   const milp_test::ScopedEnv fused_sides("MILP_SIDE_RECORD", "0");
+  // And so does MILP_BLOCK_SPLIT=1 (the default since T-1289), by another path to the optimum.
+  const milp_test::ScopedEnv whole("MILP_BLOCK_SPLIT", "0");
   struct Case {
     const char* file;
     bool presolve;

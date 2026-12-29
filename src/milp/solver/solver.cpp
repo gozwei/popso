@@ -78,6 +78,7 @@
 #include "milp/solver/argmin_weights.hpp"
 #include "milp/solver/assign_enum.hpp"
 #include "milp/solver/block_color.hpp"
+#include "milp/solver/block_split.hpp"
 #include "milp/solver/col_unit.hpp"
 #include "milp/solver/cumulative.hpp"
 #include "milp/solver/cut_pack.hpp"
@@ -998,6 +999,9 @@ std::optional<IntFold> fold_integers(const MipProblem& q, const Logger& log, con
 bool solve_int_folded(const MipProblem& q, const SolverParams& params, const Logger& log, const Timer& timer,
                       const SearchOptions& o, MipResult* out, heap::scratch_vector<double>* late);
 
+bool solve_by_blocks(const MipProblem& q, const SolverParams& params, const Logger& log, const Timer& timer,
+                     const SearchOptions& o, MipResult* out);
+
 // own_rows: p's rows and integer bounds are the user's model's, to the bit (rows_unchanged). MILP_PARITY_FIX needs them so;
 // the calls for a restart, for the symmetry-breaking rows and for the integer fold leave it false.
 bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
@@ -1016,6 +1020,8 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   popt.vi_binary_early = popt.vi_binary_early && opts.restarts_done + opts.tree_restarts_done == 0 && !opts.sst_done;
   // They, and the integer fold's, have this one's product rows too.
   if (opts.restarts_done + opts.tree_restarts_done > 0 || opts.sst_done || opts.int_fold_done) popt.product_partition = 0;
+  // The same holds for a block of a presolved problem (MILP_BLOCK_SPLIT).
+  if (opts.block_split_done) popt.merge_items = popt.vi_binary_early = false, popt.product_partition = 0;
   popt.keep_cols = opts.sum_cols;  // a restart's: the sums that MILP_SUM_COLS=2 put in the model stay there
   popt.obj_upper = opts.presolve_cutoff;
   popt.obj_lower = std::min(opts.presolve_bound, opts.presolve_cutoff);
@@ -1118,6 +1124,8 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   const MipProblem* searched = &q;
   MipProblem q_sums;
   std::shared_ptr<const SumRoot> sum_root;
+  MipResult blocks;                     // MILP_BLOCK_SPLIT: the solve by blocks, if it was given up (discarded)
+  std::optional<SolverParams> left;     // ... and the limits that it left
   std::vector<double> q_start;  // opts.start in q's columns
   double q_start_obj = kInf;    // its objective before the crush (SearchOptions::start_objective)
   if (q.num_cols() == 0) {
@@ -1211,15 +1219,35 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     }
     MipProblem qs;
     heap::scratch_vector<double> late;  // keep_fold_answer; in the counted heap it would move deterministic mode's memory limit
-    if (solve_int_folded(q, params, log, timer, o, &mr, &late)) {
+    const bool by_blocks = solve_by_blocks(q, params, log, timer, o, &mr);
+    if (!by_blocks && mr.discarded) {
+      // Given up: q is solved whole with what is left of the limits, from the blocks' joined point.
+      blocks = std::move(mr);
+      mr = MipResult();
+      if (params.node_limit >= 0) {
+        left = params;
+        left->node_limit = std::max(0LL, params.node_limit - blocks.nodes);
+      }
+      if (!blocks.resolve_start.empty()) {
+        const double value = q.objective(blocks.resolve_start);
+        if (o.start.empty() || value < o.start_objective) {
+          q_start = o.start = blocks.resolve_start;
+          q_start_obj = o.start_objective = value;
+        }
+      }
+    }
+    const SolverParams& params_q = left ? *left : params;
+    if (by_blocks) {
+      // Each block solved as a presolved problem of its own; mr is q's.
+    } else if (solve_int_folded(q, params_q, log, timer, o, &mr, &late)) {
       // Solved as a presolved problem of its own, symmetry-breaking rows and restarts included; mr is q's.
     } else if (mr.discarded) {
       // The fold's answer could not be split: q is searched with what is left of the limits.
       o.sst_done = o.int_fold_done = true;
       const MipResult first = std::move(mr);
-      mr = solve_without_presolve(q, params, log, timer, o, first, true);
+      mr = solve_without_presolve(q, params_q, log, timer, o, first, true);
       keep_fold_answer(q, first, late, &mr);
-    } else if (symmetry_rows(q, params, timer, log, opts, &qs)) {
+    } else if (symmetry_rows(q, params_q, timer, log, opts, &qs)) {
       // Solved as a presolved problem of its own (presolve uses the fixings and new rows); its
       // restarts happen inside, and its columns are q's.
       o.sst_done = true;
@@ -1228,20 +1256,20 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
                 qs.max_violation(o.debug_point));
         o.debug_point.clear();
       }
-      if (!solve_presolved(qs, params, log, timer, &mr, o)) {
+      if (!solve_presolved(qs, params_q, log, timer, &mr, o)) {
         o.candidate.clear();  // not again
         o.group_lns.clear();
-        mr = solve_without_presolve(qs, params, log, timer, o, mr, true);
+        mr = solve_without_presolve(qs, params_q, log, timer, o, mr, true);
       }
     } else {
       o.sst_done = true;
       o.allow_sum_cols = opts.restarts_done + opts.tree_restarts_done == 0;
-      mr = search(q, params, log, timer, o);
+      mr = search(q, params_q, log, timer, o);
       if (mr.sum_root) {
         sum_root = mr.sum_root;
         q_sums = sum_root->problem();
         searched = &q_sums;
-        mr = search_with_sums(q_sums, std::move(mr), params, log, timer, o);
+        mr = search_with_sums(q_sums, std::move(mr), params_q, log, timer, o);
         SearchOptions hooks;
         hooks.on_incumbent = std::move(q_hook), hooks.refused_check = std::move(q_check);
         hooks.incumbent_check = std::move(q_inc), hooks.soft_grid = std::move(q_grid);
@@ -1351,13 +1379,14 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     static const bool restart_zh = std::getenv("MILP_RESTART_ZEROHALF") != nullptr;
     o2.no_zerohalf = !restart_zh && mr.root_lp_work < 1e6;
     o2.root_lns = !mr.root_lns_ran || mr.root_lns_improved;
+    const SolverParams& params_q = left ? *left : params;
     MipResult mr2;
-    if (!solve_presolved(q2, params, log, timer, &mr2, o2)) {
+    if (!solve_presolved(q2, params_q, log, timer, &mr2, o2)) {
       // This search is the last one: nothing below acts on another restart request, and a search that ends with one is
       // unfinished whatever its status says (T-0994: drayage-25-23 with the presolved answer discarded by force came
       // back OPTIMAL at the incumbent 101344.27; the optimum is 101282.65).
       o2.allow_restart = o2.allow_tree_restart = o2.allow_est_restart = false;
-      mr2 = solve_without_presolve(q2, params, log, timer, o2, mr2, true);
+      mr2 = solve_without_presolve(q2, params_q, log, timer, o2, mr2, true);
     }
     if (!o2.sum_cols.empty() && mr.has_solution) {
       SumColCounts counts;
@@ -1424,6 +1453,19 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     sum_root->restrict(mr.x);
     sum_root->restrict(mr.refused_x);
     sum_root->restrict(mr.polish_x);
+  }
+  if (blocks.discarded) {
+    // What the blocks showed before the split was given up stands: the nodes, the bound at a limit, and the joined point,
+    // which was the start of the search of q (no better point: it is the answer).
+    mr.nodes += blocks.nodes;
+    mr.lp_iterations += blocks.lp_iterations;
+    if (mr.status == Status::Infeasible && !mr.has_solution && !blocks.resolve_start.empty()) {
+      mr.status = Status::Optimal;
+      mr.has_solution = true;
+      mr.x = blocks.resolve_start;
+      mr.objective = mr.bound = q.objective(mr.x);
+    }
+    keep_fold_answer(q, blocks, {}, &mr);
   }
   loan.give_back();
   summary.singleton_out += mr.presolve.singleton_out;  // the presolves made inside this one
@@ -1518,6 +1560,27 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   *out = std::move(mr);
   out->presolve = summary;
   return true;
+}
+
+// MILP_BLOCK_SPLIT: solves q, a presolved problem, by its independent blocks (solver/block_split.hpp; its solve_blocks says
+// what is returned), each as a presolved problem of its own: presolve, integer fold, symmetry rows and restarts are the
+// block's.
+bool solve_by_blocks(const MipProblem& q, const SolverParams& params, const Logger& log, const Timer& timer,
+                     const SearchOptions& o, MipResult* out) {
+  if (block_split_mode() <= 0) return false;
+  BlockSolver solver;
+  solver.solve = [&timer](const MipProblem& b, const SolverParams& bp, const Logger& blog, const SearchOptions& bo) {
+    MipResult mr;
+    if (solve_presolved(b, bp, blog, timer, &mr, bo)) return mr;
+    SearchOptions again = bo;
+    again.candidate.clear();  // not again
+    // The restarts of a block are made inside the call above; nobody makes one that this search asks for.
+    again.allow_restart = again.allow_tree_restart = again.allow_est_restart = false;
+    const MipResult first = std::move(mr);
+    return solve_without_presolve(b, bp, blog, timer, again, first, true);
+  };
+  solver.limit = [&](long long nodes) { return limit_reached(params, timer, o, nodes); };
+  return solve_blocks(q, params, log, timer, o, solver, out);
 }
 
 // MILP_FOLD_INT: solves q, a presolved problem, through its integer fold (presolve/int_fold.hpp), with the options o of
@@ -8619,7 +8682,8 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   }
   // MILP_ANSWER_EXACT (T-0665; 3 by default since T-0670): the returned point measured error-free against the model as
   // read, last, so that nothing after it changes the point, and after the interrupt's status (an interrupted solve
-  // stays INTERRUPTED). The caller's solve only, not the solves made inside it. Nothing at 0.
+  // stays INTERRUPTED if its point holds; a refused one is NUMERIC, as at a limit: T-1280). The caller's solve only, not
+  // the solves made inside it. Nothing at 0.
   if (depth.top()) {
     answer_exact_report(model, params, r);
     gap_report(model, params, r);  // after it: only an answer still called OPTIMAL claims the gap (T-0707)

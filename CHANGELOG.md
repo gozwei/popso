@@ -1,5 +1,108 @@
 # Changelog
 
+## v0.26.0 — 2026-12-29
+
+One default changes: a model that falls into independent parts is solved part by part. This solves three MIPLIB 2017
+models that v0.25.0 does not solve within the same limits, and a fourth much sooner. Few models have such parts, and the
+others are searched as before. An interrupted solve can also end with another status.
+
+**A model that falls into independent parts is solved part by part.** After presolve popso looks for groups of variables
+that share no constraint with each other. If at least two groups have integer variables and none has more than 90% of
+them, each group is solved as a model of its own, the smallest first, and not all of them in one search tree. The
+solutions are put together, and the answer is OPTIMAL only if the whole objective is within the gap asked for. The log
+has a line for the split and one for each group. `MILP_BLOCK_SPLIT=1` is now the default (v0.25.0 does not have this
+switch); `0` gives the old behaviour.
+
+- It was compared with v0.25.0 on 13 MIPLIB 2017 models that are split (4 threads, 300 s, seeds 1 to 3, a gap of 1e-6,
+  Linux x86-64 on an AMD EPYC 4465P, `--mem-limit 8192`, and 10000 for neos-4703857-ahuroa). No answer is wrong. These
+  are models that the change was found and built on.
+  - neos-3075395-nile (4 to 68 s), neos-4703857-ahuroa (8 to 9 s) and neos-5052403-cygnet (74 to 77 s) are solved on all
+    three seeds, and by v0.25.0 on none.
+  - nsa is solved on all three seeds in at most 1 s. v0.25.0 solves it on one, after 252 s.
+  - The other nine are solved by both versions on every seed. The longest of them, ghoulomb4-9-10i, takes 129 to 142 s
+    instead of 121 to 145 s.
+- Before the release the first four models were also solved in deterministic runs in which the old behaviour does not
+  solve them (4 threads, seeds 1 and 2, a work limit of 2e11, 900 s, 3 GB of memory, a gap of 1e-6; development versions
+  after v0.25.0). On two other models, ds and bts4-cta, the solution at the limit was worse there on one of the two
+  seeds.
+- Of the 240 models of the MIPLIB 2017 benchmark set it splits three: n5-3, neos-5052403-cygnet and neos-2746589-doon.
+  In the last one it is not the model itself that falls apart, but a smaller one that popso makes from it by adding up
+  equal vehicles, and solves on the way.
+- Each group first gets a share of a tenth of the time, work and node limits, so that one hard group does not keep the
+  others from their turn; the groups still open then share the rest. With `--deterministic` and no work limit the shares
+  start smaller and grow, because the work that fits into the time limit is only estimated.
+- If a group ends unbounded or `NUMERIC`, the whole model is solved as before, within what is left of the limits. Models
+  with quadratic terms are not split.
+
+**Speed at 4 threads: the same time on 240 models.** On the 240 models of the MIPLIB 2017 benchmark set (seeds 1 to 3,
+120 s, 4 threads, a gap of 1e-6, the same machine, `--mem-limit 8192`) the time against v0.25.0 is 0.991 [0.979, 1.002]
+(90% interval; shifted geometric means 28.0 s and 28.3 s). 355 of 720 runs are solved against 352 (121, 119 and 115 on
+the three seeds against 121, 117 and 114), none is answered wrong and none crashed. No speed is claimed, and the
+versions were not compared at 8 threads.
+
+- neos-5052403-cygnet is new on all three seeds, after 52 to 60 s. This is the split. n5-3 takes 2.2 to 2.7 s instead of
+  1.6 to 2.4 s.
+- On the 237 models that are not split the time is 0.994 [0.984, 1.004], and both versions solve 346 of 711 runs. Gained
+  there: blp-ic98 and neos-631710 on seed 2, tbfp-network on seed 3. Lost: roi2alpha3n4 on seed 1, tbfp-network on seed
+  2, tr12-30 on seed 3. This is within chance: a search with several threads does not repeat exactly. v0.25.0 itself
+  solves 352 runs here and solved 344 in its own measurement on the same seeds.
+
+**Deterministic runs: 362 of 720 runs solved against 359.** On the same 240 models (`--deterministic`, seeds 1 to 3, 2
+threads, a work limit of 2e11, the default gap of 1e-4) none is answered wrong and no run that v0.25.0 solves is lost.
+The three new runs are neos-5052403-cygnet on each seed. Only the three models that are split search another tree; two
+runs that stop at the work limit end one node earlier, because the look for groups counts as work. On the 126 models
+that both versions solve the work is the same (0.9994 [0.9981, 1.0002], 90% interval).
+
+**Quadratic models.** On 4,820 quadratic models (from CBLIB, QPLIB and Maros-Meszaros, and models built for the test),
+one thread each, every model ends with the same status as in v0.25.0: no answer is wrong and none is lost. The models
+with cones were not timed again.
+
+**Changed: an interrupted solve ends `NUMERIC` if its solution fails the final check.** At its end popso computes the
+model's constraints at the solution once more, without rounding error. A solution that this check refuses has long
+turned the statuses OPTIMAL and TIME_LIMIT (and the other limits) into `NUMERIC`, `NUMERICAL_ERROR` in the C and Python
+interfaces. After Ctrl-C, `popso_interrupt`, `Model.interrupt()` or a stop by the incumbent callback the status stayed
+`INTERRUPTED`, with only a warning in the log. Now it is `NUMERIC` there too, and the solution is still returned.
+
+- An interrupted solve whose solution passes the check, or that has none, is `INTERRUPTED` as before.
+- In a linear model the check refuses a solution only where a constraint with a term of about 1.7e10 or more is missed
+  by more than 1e-6 (or a bound of a variable with a value of that size), so linear models with ordinary numbers see no
+  change. In a model with quadratic terms it refuses every miss of more than 1e-6 that rounding does not explain.
+
+**Known issues:**
+- New with the split, and seen only on models built for tests, two of them side by side in one model.
+  `MILP_BLOCK_SPLIT=0` is the way back for each:
+  - A model with an objective constant of 4.6e10, beside an independent second model, is answered 0.035 above its
+    optimum at the default gap. With `--gap 1e-6` it is right.
+  - At a small node limit a model solved by parts can end without a solution where v0.25.0 has one. This was seen at a
+    limit of 40 nodes and not at 400.
+  - A model solved by parts can end `NUMERIC` or at the time limit where the undivided solve answers, when one of its
+    parts is numerically hard by itself. Of 3,000 such pairs of models this happened in 7, all with nearly parallel
+    constraints, and the opposite in 16.
+- Four models did worse than with v0.25.0 on one seed of the timed runs with 4 threads. None of them is split, and in
+  the deterministic runs both versions search the same number of nodes on each. This is within chance; it was not tested
+  again.
+  - roi2alpha3n4, tbfp-network and tr12-30 are not solved on one seed each, where v0.25.0 solved them after 88 to 114 s
+    of the 120 s. v0.26.0 solves tbfp-network and tr12-30 on the two other seeds (v0.25.0 tbfp-network on one of these),
+    and roi2alpha3n4 on none.
+  - momentum1 has no solution at the time limit on seed 1. v0.25.0 has one there, and does not solve the model either.
+- neos-3381206-awhea takes 9.5, 2.3 and 11.4 s at 4 threads on the three seeds instead of 4.9, 2.6 and 5.8 s. It is not
+  split, and in the deterministic runs both versions search the same number of nodes on it.
+- supportcase33 is solved at 4 threads on one of the three seeds, after 80 s (by v0.25.0 on the same one, after 104 s).
+  v0.23.0 solved it on two. `MILP_CDS_PROVE=0` turns off v0.24.0's second search, which takes a part of the threads'
+  time there.
+- neos-933966 is still slower than in v0.22.0: it takes 21 to 34 s at 4 threads, and v0.22.0 took 9 to 14 s in v0.23.0's
+  measurement on the same machine. In v0.23.0 `MILP_INC_DIVE_PACE=0` proves it at the root again.
+- acc-tight5 can still get much dearer than in v0.22.0 on some seeds, as v0.23.0 lists it; the cause is its default
+  `MILP_VI_BINARY_EARLY=1`.
+- blp-ic98 is slower at 8 threads than in v0.24.0, as v0.25.0 lists it. It was not measured there again. n2seq36q,
+  listed there for 4 threads, takes 15 to 26 s in these runs, and v0.25.0 23 to 30 s.
+- The solver can use more memory than `--mem-limit` allows. In the runs with 4 threads, with a limit of 8192 MB,
+  neos-5114902-kasavu ends with MEMORY_LIMIT on all three seeds in both versions. In the deterministic runs, with a
+  limit of 3000 MB, it does so too, as does neos-848589; neos-5049753-cuanza and savsched1 do on one seed, as in
+  v0.25.0.
+- The other known issues stay as v0.25.0 and the releases before it list them. Of the 38,000 models built to break the
+  solver 291 are answered wrongly, the same ones as in v0.25.0.
+
 ## v0.25.0 — 2026-12-28
 
 Three defaults change. Two of them let fewer threads wait, which saves time at 8 threads and a little at 4. The third

@@ -323,7 +323,9 @@ POPSO_API int popso_solve(popso_model* m);
 /* Asks a running popso_solve on m to stop soon (typically well within 0.1 s)
  * with status POPSO_STATUS_INTERRUPTED and the best solution found so far.
  * With several objectives no later stage is solved; if none was left, the
- * status is the solve's own (such as POPSO_STATUS_OPTIMAL).
+ * status is the solve's own (such as POPSO_STATUS_OPTIMAL). If the final check
+ * refuses that solution, the status is POPSO_STATUS_NUMERICAL_ERROR, as after a
+ * limit, and the solution is still returned.
  * Thread-safe and async-signal-safe (a single atomic store): call it from
  * another thread or from a signal handler. The request is cleared when
  * popso_solve starts, so a call while no solve runs has no effect on later
@@ -346,8 +348,10 @@ POPSO_API int popso_interrupt(popso_model* m);
  * several objectives no later stage is solved), so the returned solution can
  * differ from the last one reported. The status is POPSO_STATUS_INTERRUPTED,
  * or the solve's own (such as POPSO_STATUS_OPTIMAL) if it was finished by
- * then, as on its final call. The callback must not call popso functions on m
- * other than popso_interrupt. Not called for quadratic objectives. */
+ * then, as on its final call (POPSO_STATUS_NUMERICAL_ERROR if the final check
+ * refuses the solution, see popso_interrupt). The callback must not call popso
+ * functions on m other than popso_interrupt. Not called for quadratic
+ * objectives. */
 typedef int (*popso_incumbent_callback)(void* user_data, double objective, double bound, const double* x,
                                         int num_vars);
 /* Sets (or with cb == NULL removes) the incumbent callback. */
