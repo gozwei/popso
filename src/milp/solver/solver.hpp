@@ -245,4 +245,16 @@ struct BandRayCounts {
 };
 BandRayCounts band_ray_counts();
 
+// MILP_UNBD_CONFIRM (T-0983): the solves of this process whose answer UNBOUNDED or INF_OR_UNBD on a linear model was asked
+// for a ray in exact arithmetic (not those whose ray MILP_UNBD_ORIG or MILP_LP_BAND_RAY had proven so); of them those where
+// a single column is one, those whose own ray was confirmed (claimed), those whose recession cone was settled in exact
+// arithmetic and those that took the LP over it instead, the rays of these two, and the work; kept: those whose ray could
+// not be judged, for its size or for want of time, and which stayed as they were (T-1296). The other answers, asked - columns -
+// claimed - rays - kept, ended NUMERIC: refuted counts those where the exact cone has no ray, the rest had one refused.
+// For the log and the tests.
+struct UnboundedConfirmCounts {
+  long long asked = 0, columns = 0, claimed = 0, exact = 0, lps = 0, rays = 0, refuted = 0, work = 0, kept = 0;
+};
+UnboundedConfirmCounts unbounded_confirm_counts();
+
 }  // namespace milp

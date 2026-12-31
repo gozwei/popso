@@ -3,7 +3,8 @@
 // probe's gains against LPs solved from scratch, its work limit, the LP it reads left as it was; the search with the
 // switch at 1 is the search without it. At 2: which winners go into the model, the model with them, its LP's basis and its
 // points; a restart keeps the sums, their pseudocosts and the best solution; whole solves against the switch off, their
-// answers in the model's own columns.
+// answers in the model's own columns. At 3 (T-1300): the sums of rows with continuous columns only, the probe's flat limit,
+// and the same checks of the model, the restarts and the solves.
 
 #include <algorithm>
 #include <cmath>
@@ -117,7 +118,8 @@ Sys machines(std::mt19937& rng, Index count, Index periods) {
 }
 
 // A knapsack problem in `rows` dimensions with values close to the weights: a good solution fixes many columns at the root.
-Sys knapsacks(std::mt19937& rng, Index n, Index rows) {
+// mixed: each row may be exceeded, by a continuous column at a price, so that level 3 reads sums off it.
+Sys knapsacks(std::mt19937& rng, Index n, Index rows, bool mixed = false) {
   Sys s;
   for (Index j = 0; j < n; ++j) s.col(0.0);
   for (Index i = 0; i < rows; ++i) {
@@ -132,6 +134,7 @@ Sys knapsacks(std::mt19937& rng, Index n, Index rows) {
     s.row(-kInf, std::floor(0.4 * all), a);
   }
   for (Sys::Col& c : s.cols) c.cost = std::round(c.cost) - static_cast<double>(rng() % 41);
+  for (Index i = 0; mixed && i < rows; ++i) s.rows[static_cast<size_t>(i)].a.push_back({s.col(20.0, 0.0, 50.0, false), -1.0});
   return s;
 }
 
@@ -275,9 +278,33 @@ TEST(sum_cols_collect_by_source) {
   CHECK(collect_sums(p, none).sums.empty());
 
   milp_test::ScopedEnv env("MILP_SUM_COLS_SRC", nullptr);
+  env.set("MILP_SUM_COLS", nullptr);
   CHECK_EQ(sum_cols_sources(), 7);
   env.set("MILP_SUM_COLS_SRC", "3");
   CHECK_EQ(sum_cols_sources(), 3);
+
+  // Level 3: the rows with continuous columns only, unless MILP_SUM_COLS_SRC says otherwise.
+  auto by_env = [&] {
+    SumCollectOptions o;
+    o.sources = sum_cols_sources();
+    return collect_sums(p, o);
+  };
+  env.set("MILP_SUM_COLS_SRC", nullptr);
+  for (const char* level : {"1", "2"}) {
+    env.set("MILP_SUM_COLS", level);
+    CHECK_EQ(by_env().sums.size(), all.sums.size());
+  }
+  env.set("MILP_SUM_COLS", "3");
+  const SumCandidates three = by_env();
+  CHECK_EQ(three.sums.size(), size_t{2});
+  CHECK(find(three, ones(0, 10)) && find(three, ones(10, 20)));
+  for (const ColumnSum& t : three.sums) CHECK(t.source == SumSource::MixedRow);
+  env.set("MILP_SUM_COLS_SRC", "7");
+  CHECK_EQ(by_env().sums.size(), all.sums.size());
+  env.set("MILP_SUM_COLS_SRC", "2");
+  const SumCandidates two = by_env();
+  CHECK(!two.sums.empty());
+  for (const ColumnSum& t : two.sums) CHECK(t.source == SumSource::IntegerRow);
 }
 
 // A sum that a column is already, one that an equation fixes, the other half of an equation, a sum found twice, a bound or
@@ -486,6 +513,11 @@ TEST(sum_cols_probe_work_limit) {
   }
   CHECK_EQ(sum_probe_work_limit(0), static_cast<long long>(kSumProbeWorkMin));
   CHECK_EQ(sum_probe_work_limit(5000000000LL), 5000000000LL);
+  milp_test::ScopedEnv env("MILP_SUM_COLS", "2");
+  CHECK_EQ(sum_probe_work_limit(5000000000LL), 5000000000LL);
+  env.set("MILP_SUM_COLS", "3");
+  CHECK_EQ(sum_probe_work_limit(0), 100000000LL);
+  CHECK_EQ(sum_probe_work_limit(5000000000LL), 100000000LL);
 }
 
 // The switch at 1 counts only: the same nodes, iterations and answer, and more work by the probe.
@@ -541,15 +573,19 @@ TEST(sum_cols_select) {
 
 // The model with the sums: its points are the model's with the sums' values behind them, its LP is at its optimum in the
 // extended basis (no iteration), and that optimum is the LP's without them.
-TEST(sum_cols_model) {
+static void check_model(const char* level) {
+  milp_test::ScopedEnv env("MILP_SUM_COLS", level);
+  const bool mixed = sum_cols_mode() == 3;
+  SumCollectOptions collect;
+  collect.sources = sum_cols_sources();
   std::mt19937 rng(12275);
   for (int it = 0; it < 20; ++it) {
-    const Sys s = it % 2 == 0 ? machines(rng, 10, 3) : knapsacks(rng, 40, 3);
+    const Sys s = it % 2 == 0 ? machines(rng, 10, 3) : knapsacks(rng, 40, 3, mixed);
     const MipProblem p = s.problem();
     DualSimplex lp = solved_lp(p);
     SumRoot root;
     root.base = &p;
-    root.sums = collect_sums(p).sums;
+    root.sums = collect_sums(p, collect).sums;
     root.basis = lp.get_basis();
     REQUIRE(!root.sums.empty());
     const Index n = p.num_cols(), m = p.num_rows(), k = static_cast<Index>(root.sums.size());
@@ -591,6 +627,8 @@ TEST(sum_cols_model) {
     CHECK(none.empty());
   }
 }
+TEST(sum_cols_model) { check_model("2"); }
+TEST(sum_cols_model_level3) { check_model("3"); }
 
 // Presolve takes a sum out again by its equation, unless it is told to keep it (PresolveOptions::keep_cols): a restart's
 // presolve. The point it gives back is one of the model with the sums either way.
@@ -631,12 +669,12 @@ TEST(sum_cols_presolve_keeps) {
 
 // Restarts of a model with sums: the restarted model has them, with their pseudocosts, and its search ends with a solution
 // no worse than the best before; the optimum is that of the solve without sums.
-TEST(sum_cols_restart) {
+static void check_restart(const std::string& level) {
   std::mt19937 rng(12277);
   const SumColCounts c0 = sum_col_counts();
   int restarted = 0;
   for (int it = 0; it < 8; ++it) {
-    const Model m = (it < 5 ? knapsacks(rng, 60, 3) : machines(rng, 14, 4)).model();
+    const Model m = (it < 5 ? knapsacks(rng, 60, 3, level == "3") : machines(rng, 14, 4)).model();
     SolverParams p = quiet();
     p.mip_rel_gap = 0.0;
     p.threads = 1 + it % 2;
@@ -645,7 +683,7 @@ TEST(sum_cols_restart) {
     env.set("MILP_RESTART_FRAC", "0.001").set("MILP_RESTART_FRAC2", "0.001").set("MILP_RESTART_MIN", "1");
     env.set("MILP_RESTART_MINRED", "0").set("MILP_RESTART_WORK", "1e9").set("MILP_RESTART_PC", "1");
     const SolveResult off = solve(m, p);
-    env.set("MILP_SUM_COLS", "2");
+    env.set("MILP_SUM_COLS", level.c_str());
     const SumColCounts before = sum_col_counts();
     double best = kInf;
     int events = 0;
@@ -677,15 +715,17 @@ TEST(sum_cols_restart) {
   CHECK(c.kept - c0.kept > 0 && c.with_pc - c0.with_pc > 0);
   CHECK(c.incumbents > c0.incumbents && c.incumbents_held - c0.incumbents_held == c.incumbents - c0.incumbents);
 }
+TEST(sum_cols_restart) { check_restart("2"); }
+TEST(sum_cols_restart_level3) { check_restart("3"); }
 
-// Whole solves, the switch at 2 against off: the same status and objective, the answer a point of the model as given, in
+// Whole solves, the switch at 2 or 3 against off: the same status and objective, the answer a point of the model as given, in
 // its columns; with a start, which is not lost.
-TEST(sum_cols_solves) {
+static void check_solves(const std::string& level) {
   std::mt19937 rng(12278);
   const SumColCounts c0 = sum_col_counts();
   const int count = milp_test::sanitized_count(60, 6);
   for (int it = 0; it < count; ++it) {
-    Sys s = it % 3 == 0 ? knapsacks(rng, 25, 3) : machines(rng, 8 + static_cast<Index>(rng() % 5), 3);
+    Sys s = it % 3 == 0 ? knapsacks(rng, 25, 3, level == "3") : machines(rng, 8 + static_cast<Index>(rng() % 5), 3);
     if (it % 3 == 1) {
       for (Sys::Col& c : s.cols) c.ub = c.integer ? 1.0 + static_cast<double>(rng() % 3) : c.ub;
     }
@@ -701,7 +741,7 @@ TEST(sum_cols_solves) {
     p.deterministic = it % 4 < 2;
     milp_test::ScopedEnv env("MILP_SUM_COLS", nullptr);
     const SolveResult off = solve(m, p);
-    env.set("MILP_SUM_COLS", "2");
+    env.set("MILP_SUM_COLS", level.c_str());
     const SolveResult on = solve(m, p);
     CHECK(on.status == off.status && on.has_solution == off.has_solution);
     if (!off.has_solution || !on.has_solution) continue;
@@ -720,3 +760,5 @@ TEST(sum_cols_solves) {
   std::printf("  %lld searches with %lld sums in %d solves\n", c.models - c0.models, c.columns - c0.columns, 2 * count);
   CHECK(c.models - c0.models >= count / 2);
 }
+TEST(sum_cols_solves) { check_solves("2"); }
+TEST(sum_cols_solves_level3) { check_solves("3"); }

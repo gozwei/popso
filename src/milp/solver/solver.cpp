@@ -44,6 +44,7 @@
 #include "milp/heuristics/pack_repair.hpp"
 #include "milp/heuristics/paired_patterns.hpp"
 #include "milp/heuristics/stage_beam.hpp"
+#include "milp/heuristics/submip.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/io/solution.hpp"
 #include "milp/lp/pivot_mask.hpp"
@@ -156,6 +157,12 @@ struct BandRayTally {
   std::atomic<long long> checked{0}, columns{0}, exact{0}, lps{0}, rays{0}, unconfirmed{0}, work{0};
 };
 BandRayTally g_band_ray;
+
+// unbounded_confirm_counts (confirm_unbounded): UnboundedConfirmCounts' fields, process-wide.
+struct UnboundedConfirmTally {
+  std::atomic<long long> asked{0}, columns{0}, claimed{0}, exact{0}, lps{0}, rays{0}, refuted{0}, work{0}, kept{0};
+};
+UnboundedConfirmTally g_unbd_confirm;
 }  // namespace
 
 UnboundedOriginalCounts unbounded_original_counts() {
@@ -167,6 +174,12 @@ BandRayCounts band_ray_counts() {
   const BandRayTally& n = g_band_ray;
   return {n.checked.load(), n.columns.load(),     n.exact.load(), n.lps.load(),
           n.rays.load(),    n.unconfirmed.load(), n.work.load()};
+}
+
+UnboundedConfirmCounts unbounded_confirm_counts() {
+  const UnboundedConfirmTally& n = g_unbd_confirm;
+  return {n.asked.load(), n.columns.load(), n.claimed.load(), n.exact.load(),
+          n.lps.load(),   n.rays.load(),    n.refuted.load(), n.work.load(), n.kept.load()};
 }
 
 RestartKeepIncCounts restart_keep_inc_counts() { return {g_restart_worse.load(), g_restart_kept.load()}; }
@@ -721,6 +734,19 @@ bool unbounded_original_enabled() {
   return !(v && *v) || std::atoi(v) > 0;
 }
 
+// MILP_UNBD_CONFIRM (T-0983; on by default since T-1304, 0: off; read per solve): an answer UNBOUNDED (or INF_OR_UNBD) of a
+// linear problem needs a ray in exact arithmetic, whichever solve claims it; refused there, the answer is NUMERIC. A ray that
+// cannot be judged, for its size (lp/ray_refine.hpp takes some thousands of columns) or for want of time, leaves the answer
+// as it is without the switch, and the log says so (T-1296). Every proof in doubles takes a miss of up to 1e-22 of a row's
+// terms for 0 (DualSimplex::ray_refined), and where the columns are unbounded such a miss may be all that bounds the model
+// (tools/adversary, copy 7299 #608: 3.6e-25, the optimum -1.5e25). MILP_UNBD_ORIG judges the presolved search only: not a
+// solve without presolve, whether asked for, after a presolve that says 'unbounded or infeasible' or after a NUMERIC end.
+// With the switch the ray of its larger cone's LP is confirmed too.
+bool unbounded_confirm_enabled() {
+  const char* v = std::getenv("MILP_UNBD_CONFIRM");
+  return !v || !*v || std::atoi(v) > 0;
+}
+
 // A claim that rests on a ray of any gain (MipResult::band_ray) is judged as it was made: the LP over the larger cone
 // looks for a ray of any gain too, and exact arithmetic confirms it.
 MipResult judge_unbounded(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
@@ -728,7 +754,8 @@ MipResult judge_unbounded(const MipProblem& p, const SolverParams& params, const
   if (p.nonlinear() || p.quadratic() || !p.implications.empty()) return first;
   g_unbd_orig.claims.fetch_add(1);
   const double t0 = timer.elapsed();
-  const ModelCone own = model_cone(p, params, timer, first.band_ray);
+  const bool confirmed = first.band_ray || unbounded_confirm_enabled();  // the LP's ray, if there is one
+  const ModelCone own = model_cone(p, params, timer, confirmed, nullptr, unbounded_confirm_enabled());
   const RecessionResult& cone = own.cone;
   const bool exact = own.exact;
   if (exact) {
@@ -742,6 +769,12 @@ MipResult judge_unbounded(const MipProblem& p, const SolverParams& params, const
           cone.iterations, timer.elapsed() - t0);
   if (cone.verdict == RecessionResult::Verdict::Ray) {
     g_unbd_orig.rays.fetch_add(1);
+    first.ray_exact = exact || confirmed;
+    return first;
+  }
+  if (own.unsettled && !first.band_ray) {  // MILP_UNBD_CONFIRM: the LP's ray, which counts without the switch
+    g_unbd_orig.rays.fetch_add(1);
+    first.ray_unsettled = true;
     return first;
   }
   first.status = Status::NumericalError;
@@ -806,6 +839,67 @@ void judge_band_ray(const MipProblem& p, const SolverParams& params, const Logge
   log.log(1, "The solve would end NUMERIC with a point, and the model has an improving ray, %s: UNBOUNDED (MILP_LP_BAND_RAY; "
              "%.2fs)\n", found, timer.elapsed() - t0);
   mr.status = Status::Unbounded;
+  mr.ray_exact = true;
+  mr.bound = mr.root_bound = -kInf;
+}
+
+// MILP_UNBD_CONFIRM: mr is the answer in p's columns, which no later step judges. Asked are a single column, the solve's
+// own ray and the recession cone (judge_band_ray's questions but for the second). A refused answer keeps its point, and
+// nothing is proven of the bound. It is refused where the exact cone has no ray, or where a ray was refused and there is no
+// other that could not be judged.
+void confirm_unbounded(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer, MipResult& mr) {
+  if (mr.ray_exact || (mr.status != Status::Unbounded && mr.status != Status::InfeasibleOrUnbounded)) return;
+  if (p.nonlinear() || p.quadratic() || !p.implications.empty()) return;
+  g_unbd_confirm.asked.fetch_add(1);
+  if (single_column_ray(p) >= 0) {
+    g_unbd_confirm.columns.fetch_add(1);
+    return;
+  }
+  const double t0 = timer.elapsed();
+  // Keeps the answer: nothing exact speaks against it, and what would confirm it cannot be carried out.
+  const auto keep = [&](const char* why) {
+    g_unbd_confirm.kept.fetch_add(1);
+    log.log(1, "The solve ends %s; its ray is not confirmed in exact arithmetic: %s. The answer stays (MILP_UNBD_CONFIRM; %.2fs)\n",
+            to_string(mr.status), why, timer.elapsed() - t0);
+  };
+  const auto out_of_time = [&] { return interrupted() || timer.elapsed() >= params.time_limit; };
+  if (mr.ray_unsettled) return keep("too large");  // judge_unbounded has asked
+  if (out_of_time()) return keep("no time");
+  const DeadlineScope deadline(params.time_limit - t0);
+  bool refuted = false, unsettled = false;  // a ray that is none in exact arithmetic; one of which that cannot be told
+  // The solve's own ray first: over the columns it moves alone, so in a model of any size, and where the LP over a large
+  // cone sees none (a gain of 1e-9). Not one of p's columns, it is not confirmed, which costs a look and proves nothing.
+  if (mr.unbounded_ray.size() == static_cast<size_t>(p.num_cols())) {
+    const RecessionResult e = recession_ray_settle(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub, mr.unbounded_ray);
+    g_unbd_confirm.work.fetch_add(e.work);
+    if (e.verdict == RecessionResult::Verdict::Ray) {
+      g_unbd_confirm.claimed.fetch_add(1);
+      return;
+    }
+    (e.verdict == RecessionResult::Verdict::None ? refuted : unsettled) = true;
+    if (out_of_time() && unsettled) return keep("no time");
+  }
+  const ModelCone own = model_cone(p, params, timer, true, nullptr, true);
+  (own.exact ? g_unbd_confirm.exact : g_unbd_confirm.lps).fetch_add(1);
+  g_unbd_confirm.work.fetch_add(own.cone.work);
+  if (!own.exact) mr.lp_iterations += own.cone.iterations;
+  if (own.cone.verdict == RecessionResult::Verdict::Ray) {
+    g_unbd_confirm.rays.fetch_add(1);
+    return;
+  }
+  if (own.exact) {
+    g_unbd_confirm.refuted.fetch_add(1);
+  } else {
+    refuted = refuted || (own.unconfirmed && !own.unsettled);
+    if (unsettled || own.unsettled) return keep(out_of_time() ? "no time" : "too large");
+    if (!refuted) return keep(out_of_time() ? "no time" : "there is none at hand, and the cone is too large to be judged");
+  }
+  const char* why = own.exact         ? "the recession cone has none"
+                    : own.unconfirmed ? "the ray of the cone's LP is none"
+                                      : "the solve's ray is none, and the cone's LP has no other";
+  log.log(1, "The solve would end %s, and no ray of the model is proven in exact arithmetic (%s): NUMERIC (MILP_UNBD_CONFIRM; "
+             "%.2fs)\n", to_string(mr.status), why, timer.elapsed() - t0);
+  mr.status = Status::NumericalError;
   mr.bound = mr.root_bound = -kInf;
 }
 
@@ -1554,6 +1648,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     return false;
   }
   answer_held(p, log, held, &mr);  // MILP_INC_ORIG
+  mr.unbounded_ray.clear();  // in the presolved columns
   // MILP_INT_SLACK_ORIG=1, the problem before the first presolve: a point refused_check took has its integers
   // integral only within the tolerance; they are rounded here (the check found the rounded point holds).
   if (q_check && !opts.refused_check) round_postsolved(p, params, timer, log, &mr);
@@ -2239,7 +2334,7 @@ PairedPatternsReport run_paired_patterns(const MipProblem& p, const SolverParams
   return r;
 }
 
-// MILP_PEAK_LOAD (T-0738, off): the bound and the point of solver/peak_load.hpp on the model as read, within the limits of
+// MILP_PEAK_LOAD (T-0738): the bound and the point of solver/peak_load.hpp on the model as read, within the limits of
 // the solve, as run_pack_repair. point: whether a point is wanted (not beside a user's start). The bound goes into p's
 // height column here if it is above the one there, *given_lb.
 PeakLoadReport run_peak_load(MipProblem& p, const SolverParams& params, bool point, long long work_stop,
@@ -2271,7 +2366,7 @@ PeakLoadReport run_peak_load(MipProblem& p, const SolverParams& params, bool poi
   if (r.lp_ok) {
     log.log(1, "Peak load: LP relaxation %.10g, %lld iterations, work %lld, %.3g ms\n", r.lp_value, r.lp_iterations,
             r.lp_work, 1e3 * r.lp_seconds);
-  } else if (r.tried_bound || r.tried_point) {
+  } else if (r.tried_bound || r.tried_point || r.held_back) {
     log.log(1, "Peak load: no LP relaxation (%lld iterations, work %lld, %.3g ms)\n", r.lp_iterations, r.lp_work,
             1e3 * r.lp_seconds);
   }
@@ -2287,6 +2382,10 @@ PeakLoadReport run_peak_load(MipProblem& p, const SolverParams& params, bool poi
       log.log(1, "Peak load: the peak is at least %lld, the largest demand; %lld steps, %.3g ms%s\n", q.bound, q.steps,
               1e3 * r.proof_seconds, rest.c_str());
     }
+  }
+  if (r.held_back) {
+    log.log(1, "Peak load: %s; the model is left as it is\n",
+            r.tried_bound ? "not above the LP relaxation rounded up" : "no value to hold a bound against");
   }
   if (r.tried_point) {
     const PeakLoadPlacement& q = r.placed;
@@ -3019,6 +3118,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     }
   }
   if (!source && band_ray_enabled()) judge_band_ray(p, params, log, timer, mr);
+  if (unbounded_confirm_enabled()) confirm_unbounded(p, params, log, timer, mr);
   r.status = mr.status;
   r.has_solution = mr.has_solution;
   if (mr.has_solution) {
@@ -3439,6 +3539,15 @@ void log_nonconvex(const Logger& log, const std::string& msg) {
   else log.log(1, "ERROR: %s\n", msg.c_str());
 }
 
+// MILP_OA_SIDE_EXACT=1 (T-0973; 0 by default; read per call): the tangents of every quadratic row that is no cone have
+// their side summed without rounding error and rounded up (QuadRow::exact_side), as the objective's epigraph row has with
+// MILP_OA_EXACT. The side is g x - f(x) + the row's side, whose first two terms are about w x^2: far from 0 their plain
+// difference is off by more than a small row side, the tangents cut feasible points off, and the first LP was infeasible.
+bool oa_side_exact_enabled() {
+  const char* e = std::getenv("MILP_OA_SIDE_EXACT");
+  return e && std::atoi(e) > 0;
+}
+
 // The quadratic rows of `model` as the search's QuadRows (their linear parts, terms and sides; `quad` flags the
 // rows), each checked for convexity or recognized as a cone (detect_cone). False, with the reason, if one is neither.
 bool build_quad_rows(const Model& model, std::vector<char>& quad, std::vector<QuadRow>& rows, size_t& cones,
@@ -3451,10 +3560,12 @@ bool build_quad_rows(const Model& model, std::vector<char>& quad, std::vector<Qu
   }
   const SparseMatrix At = model.A.transpose();
   std::vector<Index> slot(static_cast<size_t>(m), -1);
+  const bool exact_side = oa_side_exact_enabled();
   for (Index i = 0; i < m; ++i) {
     if (!quad[i]) continue;
     slot[i] = static_cast<Index>(rows.size());
     QuadRow q;
+    q.exact_side = exact_side;
     q.lo = model.row_lb[i];
     q.hi = model.row_ub[i];
     for (Index k = At.begin(i); k < At.end(i); ++k) q.idx.push_back(At.index[k]), q.val.push_back(At.value[k]);
@@ -3643,6 +3754,19 @@ SpatialPointCounts spatial_point_counts() {
 bool oa_proof_enabled() {
   const char* e = std::getenv("MILP_OA_PROOF");
   return !e || std::atof(e) > 0.0;
+}
+
+// MILP_OA_START_HOLDS (T-1010; on by default since T-1304, 0: off; read per call): the outer approximation's INFEASIBLE
+// while its start holds on the model (every row and bound within 1e-6, summed exactly, the integers integral) is a
+// contradiction, not an answer. The search may refuse such a start (a tangent is off by more than its tolerance there) and
+// still takes its objective as the cutoff; a relaxation whose bound is above it within the dual tolerance then closes the
+// root with no point at all.
+// freem-r993-231: the start has -2.3e-10 for the optimum 0, the root LP over free columns 3.6e-4. The search runs once more
+// without the start. If that has no point as good as the start, within the requested gap, the start is the point: OPTIMAL
+// only where the second search's bound proves it, NUMERIC after an INFEASIBLE again or a bound above it.
+bool oa_start_holds_enabled() {
+  const char* e = std::getenv("MILP_OA_START_HOLDS");
+  return !e || !*e || std::atoi(e) > 0;
 }
 
 // MILP_QP_BOUND (T-0780; 3 by default since T-1016): what proves the bound of a continuous quadratic model. 0: nothing, the
@@ -4247,6 +4371,75 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     mr = std::move(any);
     return point;
   };
+  // MILP_QUAD_RAY_POINT=2: no point was found: do the model's own rows (without the tangents, integrality dropped) have
+  // none? The conic method without the objective says where to look, however it ends (on inf-r993-156 and -270 with a
+  // numerical error), and prove_infeasible proves it from there on the rows or leaves it open.
+  const auto proven_empty = [&] {
+    const char* conic = std::getenv("MILP_CONIC");
+    if (conic && *conic == '0') return false;
+    MipProblem q = p;
+    std::vector<Index> J, I;
+    std::vector<double> V;
+    for (Index j = 0; j < p.num_cols(); ++j) {
+      for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+        if (p.A.index[k] < own_rows) J.push_back(j), I.push_back(p.A.index[k]), V.push_back(p.A.value[k]);
+      }
+    }
+    q.A = SparseMatrix::from_triplets(p.num_cols(), own_rows, J, I, V);
+    q.row_lb.resize(static_cast<size_t>(own_rows)), q.row_ub.resize(static_cast<size_t>(own_rows));
+    std::fill(q.cost.begin(), q.cost.end(), 0.0);
+    ConicProblem cp;
+    ConicMap cmap;
+    if (!conic_relaxation(q, cp, nullptr, &cmap)) return false;
+    ConicOptions co;
+    co.log = &log;
+    co.time_limit = std::max(1.0, params_in.time_limit - timer.elapsed());
+    co.threads = params_in.threads > 0 ? params_in.threads : 1;
+    const ConicResult cr = solve_conic(cp, co);
+    if (cr.z.empty()) return false;
+    const InfeasProof proof =
+        prove_infeasible(q, cp, cmap, cr.z, std::max(1.0, params_in.time_limit - timer.elapsed()));
+    log.log(1, "Conic method without the objective (MILP_QUAD_RAY_POINT=2): %s, infeasibility %s\n", to_string(cr.status),
+            to_string(proof.verdict));
+    return proof.verdict == InfeasProof::Proven;
+  };
+  bool empty = false;  // it is proven
+  // MILP_OA_START_HOLDS (above). Not with `limited`: the conic point that holds is taken at the end there.
+  const auto start_refutes = [&] {
+    if (products || limited || mr.status != Status::Infeasible || opts.start.empty() || !oa_start_holds_enabled()) return;
+    std::vector<double> kept = opts.start;
+    for (Index j = 0; j < n; ++j) {
+      if (!p.is_int[j]) continue;
+      if (std::abs(kept[j] - std::round(kept[j])) > 1e-6) return;
+      kept[j] = std::round(kept[j]);
+    }
+    if (!near(kept)) return;
+    p.set_epigraph(kept);
+    const auto value = [&](const std::vector<double>& x) {
+      return sense * model.objective_value({x.begin(), x.begin() + n});
+    };
+    const double z = value(kept);
+    log.log(1, "The search closed as infeasible, but its start holds on the model (objective %.10g): the search again "
+               "without the start (MILP_OA_START_HOLDS)\n", sense * z);
+    opts.start.clear();
+    const long long nodes = mr.nodes, iterations = mr.lp_iterations;
+    mr = branch_and_bound(p, params, log, timer, opts);
+    mr.nodes += nodes, mr.lp_iterations += iterations;
+    if (mr.status == Status::Unbounded || mr.status == Status::InfeasibleOrUnbounded) return;  // MILP_QUAD_RAY's
+    const double allowed =
+        std::max({params.mip_abs_gap, params.mip_rel_gap * std::abs(z), 1e-9 * std::max(1.0, std::abs(z))});
+    if (mr.has_solution && value(mr.x) <= z + allowed) return;
+    // (A bound above the start's objective is refuted by it, so it says nothing.)
+    const bool refuted = mr.status == Status::Infeasible || mr.bound > z + allowed;
+    if (refuted) mr.bound = -kInf;
+    if (refuted && (mr.status == Status::Infeasible || mr.status == Status::Optimal)) mr.status = Status::NumericalError;
+    if (mr.status == Status::Optimal && z - mr.bound > allowed) mr.status = Status::NumericalError;
+    log.log(1, "  no point as good as the start: the start is the solution, %s\n", to_string(mr.status));
+    mr.x = std::move(kept);
+    mr.has_solution = true;
+    mr.bound = std::min(mr.bound, z);
+  };
+  start_refutes();
   for (int round = 0; !products && quad_ray_enabled() &&
                       (mr.status == Status::Unbounded || mr.status == Status::InfeasibleOrUnbounded);
        ++round) {
@@ -4257,13 +4450,21 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
               ray.curve ? "curve" : "direction");
       // MILP_QUAD_RAY_POINT (T-0868): the search has no point (its root's sub-MIP without the objective found none, or
       // was undecided): ask the search without the objective, as the late check below does.
-      if (mr.status == Status::InfeasibleOrUnbounded && point_on) {
+      // At 2 (T-1010) also where it has one that misses the rows: "feasible" there is relative to their terms.
+      const bool judged = quad_ray_point_level() > 1;
+      const bool far_out = judged && mr.status == Status::Unbounded && !(mr.has_solution && near(mr.x));
+      if (far_out && mr.has_solution) {
+        log.log(1, "The search's point misses a row by %.3g: UNBOUNDED needs one that holds (MILP_QUAD_RAY_POINT=2)\n",
+                quad_point_miss(model, {mr.x.begin(), mr.x.begin() + n}).miss);
+      }
+      if ((mr.status == Status::InfeasibleOrUnbounded && point_on) || far_out) {
         const bool point = any_point();
         log.log(1, "Search without the objective (MILP_QUAD_RAY_POINT): %s\n",
                 point ? "a feasible point, so UNBOUNDED" : "no feasible point is known");
-        mr.status = point ? Status::Unbounded : Status::InfeasibleOrUnbounded;
+        empty = !point && judged && proven_empty();
+        mr.status = point ? Status::Unbounded : empty ? Status::Infeasible : Status::InfeasibleOrUnbounded;
         mr.has_solution = point;
-        mr.bound = -kInf;
+        mr.bound = empty ? kInf : -kInf;
       }
       break;
     }
@@ -4298,6 +4499,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     const long long nodes = mr.nodes, iterations = mr.lp_iterations;
     mr = branch_and_bound(p, params, log, timer, opts);
     mr.nodes += nodes, mr.lp_iterations += iterations;
+    start_refutes();
   }
   // The conic method's claim was put aside above, and the first tangents bound the relaxation, so no round asked whether it
   // is true: along a curve with x of 1e7 and terms of 1e15 the search closed within tolerances on a point of the way down
@@ -4329,14 +4531,14 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
       mr.bound = -kInf;
     }
   }
-  if (r.infeasible_refused && (mr.status == Status::Infeasible ||
-                               (!quad_ray_enabled() && (mr.status == Status::Unbounded ||
-                                                        mr.status == Status::InfeasibleOrUnbounded)))) {
+  if (r.infeasible_refused && !empty &&
+      (mr.status == Status::Infeasible ||
+       (!quad_ray_enabled() && (mr.status == Status::Unbounded || mr.status == Status::InfeasibleOrUnbounded)))) {
     // MILP_CONIC_INFEAS: in place of the refused claim another one without a proof. An unbounded linear relaxation's ray need
     // not be the model's, whose tangents end somewhere (with MILP_QUAD_RAY it has a proof); an infeasible one has tangents
     // within tolerances, and was INFEASIBLE where a point had refuted the claim. Nor after a claim left open: the point that
     // was not found may be there (where there is none, planted models lost their answer at margins of 1e-6 of the data only).
-    // (After the MILP_QUAD_RAY block above: it never answers INFEASIBLE, so the last word on one is this.)
+    // (After the MILP_QUAD_RAY block above: it answers INFEASIBLE only with a proof (`empty`), so the last word is this.)
     log.log(1, "%s linear relaxation after a refused infeasibility claim (MILP_CONIC_INFEAS): not an answer\n",
             mr.status == Status::Infeasible ? "Infeasible" : "Unbounded");
     mr.status = Status::NumericalError;
@@ -7289,6 +7491,7 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const RecessionCounts cones0 = recession_counts();
   const UnboundedOriginalCounts unbd_orig0 = unbounded_original_counts();
   const BandRayCounts band_ray0 = band_ray_counts();
+  const UnboundedConfirmCounts unbd_confirm0 = unbounded_confirm_counts();
   const NodeBandRayCounts node_band0 = node_band_ray_counts();
   const ImpliedBoundsCounts implied0 = implied_bounds_counts();
   const CutLoopFreshCounts fresh0 = cutloop_fresh_counts();
@@ -7322,6 +7525,7 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const BalanceSplitCounts balance0 = balance_split_counts();
   const StageBeamCounts beam0 = stage_beam_counts();
   const GroupLnsCounts group0 = group_lns_counts();
+  const SubMipRepairCounts sub_repair0 = sub_mip_repair_counts();
   const DicutCounts dicut0 = dicut_counts();
   ExactCoverRecord cover;
   AssignEnumRecord assign;
@@ -7505,10 +7709,11 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  1e-9 * static_cast<double>(c.ns - o.ns),
                                  c.scan_work - o.scan_work + c.work - o.work, c.scratch_bytes - o.scratch_bytes);
   }
-  // MILP_PEAK_LOAD (T-0738): as for MILP_PACK_REPAIR.
+  // MILP_PEAK_LOAD (T-0738): as for MILP_PACK_REPAIR, at recogniser_level.
   if (peak_load_mode() > 0 && depth.top()) {
     const PeakLoadCounts c = peak_load_counts(), &o = peak0;
-    Logger(params.verbosity).log(1, "Peak load over the whole solve (MILP_PEAK_LOAD=%d): %lld models scanned, %lld "
+    const int level = recogniser_level("MILP_PEAK_LOAD", c.recognised > o.recognised);
+    Logger(params.verbosity).log(level, "Peak load over the whole solve (MILP_PEAK_LOAD=%d): %lld models scanned, %lld "
                                     "recognised (work %lld, %.3g ms); %lld bounds raised (%lld knapsack steps), %lld "
                                     "placements failed (%lld attempts, %lld rows looked at), %lld at a limit, %lld refused"
                                     " by the model (work %lld and %lld of the LP, %.3g ms); %lld points offered: %lld lost"
@@ -7523,7 +7728,7 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
     // the model's or a point; accepted: such a bound, or the point taken by the search.
     const long long scans = c.scans - o.scans, known = c.recognised - o.recognised, used = c.used - o.used;
     const long long accepted = std::min(used, std::max(c.bounds - o.bounds, c.accepted - o.accepted));
-    Logger(params.verbosity).log(1, "Detector MILP_PEAK_LOAD=%d (whole solve): attempts %lld, early_rejects %lld, "
+    Logger(params.verbosity).log(level, "Detector MILP_PEAK_LOAD=%d (whole solve): attempts %lld, early_rejects %lld, "
                                     "recognized %lld, constructed %lld, budget_exhausted %lld, accepted %lld, fallbacks "
                                     "%lld, scan_s %.9f, action_s %.9f, work %lld, peak_scratch_bytes %lld\n",
                                  peak_load_mode(), scans, scans - known, known, used, c.capped - o.capped, accepted,
@@ -7558,6 +7763,17 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  1e-9 * static_cast<double>(c.scan_ns - o.scan_ns),
                                  1e-9 * static_cast<double>(c.ns - o.ns), c.scan_work - o.scan_work + c.work - o.work,
                                  c.scratch_bytes - o.scratch_bytes);
+  }
+  // MILP_SUBMIP_REPAIR (T-1292): over every sub-MIP of the solve; without a point that was off as recogniser_level says.
+  if (sub_mip_repair_enabled() && depth.top()) {
+    const SubMipRepairCounts c = sub_mip_repair_counts(), &o = sub_repair0;
+    Logger(params.verbosity).log(recogniser_level("MILP_SUBMIP_REPAIR", c.off > o.off),
+                                 "Sub-MIP points more than 1e-6 off after their postsolve (MILP_SUBMIP_REPAIR): %lld, "
+                                    "%lld repaired in the reduced problem, %lld in the unreduced one, %lld dropped (%lld "
+                                    "after a limit, not tried); work %lld\n",
+                                 c.off - o.off, c.reduced - o.reduced, c.unreduced - o.unreduced,
+                                 (c.off - o.off) - (c.reduced - o.reduced) - (c.unreduced - o.unreduced),
+                                 c.late - o.late, c.work - o.work);
   }
   // MILP_GROUP_LNS (T-0748): as for MILP_STAGE_BEAM.
   if (group_lns_mode() > 0 && depth.top()) {
@@ -8235,6 +8451,21 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  " rays of the LP not confirmed exactly\n",
                                  checked, b.columns - band_ray0.columns, b.exact - band_ray0.exact, b.lps - band_ray0.lps,
                                  b.rays - band_ray0.rays, b.work - band_ray0.work, b.unconfirmed - band_ray0.unconfirmed);
+  }
+  // MILP_UNBD_CONFIRM (T-0983; process-wide as above): at verbosity 2 when no answer was asked for its ray.
+  if (unbounded_confirm_enabled()) {
+    const UnboundedConfirmCounts c = unbounded_confirm_counts();
+    const long long asked = c.asked - unbd_confirm0.asked, columns = c.columns - unbd_confirm0.columns;
+    const long long kept = c.kept - unbd_confirm0.kept;
+    const long long claimed = c.claimed - unbd_confirm0.claimed, rays = c.rays - unbd_confirm0.rays;
+    Logger(params.verbosity).log(asked > 0 ? 1 : 2,
+                                 "Unbounded answers asked for an exact ray (MILP_UNBD_CONFIRM): %lld, %lld with a single"
+                                 " column, %lld by the solve's own ray; %lld cones judged exactly, %lld by their LP, %lld"
+                                 " with a ray, work %lld; %lld ended numeric, %lld of them with an exact cone without a ray;"
+                                 " %lld kept without a proof\n",
+                                 asked, columns, claimed, c.exact - unbd_confirm0.exact, c.lps - unbd_confirm0.lps, rays,
+                                 c.work - unbd_confirm0.work, asked - columns - claimed - rays - kept,
+                                 c.refuted - unbd_confirm0.refuted, kept);
   }
   // MILP_NODE_BAND_RAY (T-0984; process-wide as above): the nodes are counted whatever the switch; at verbosity 2 when no
   // main search branched on one.

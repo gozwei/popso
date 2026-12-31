@@ -49,7 +49,13 @@ inline constexpr int kQuadRayRounds = 3;
 // NUMERIC), the bounds' point nearest 0 is. A point that then misses no row or bound by more than 1e-6, summed exactly
 // (quad_point_miss's miss; not the 4 ulp of the rows' largest terms, which far out hid an infeasible model's miss of 110)
 // makes the model UNBOUNDED, else the answer stays INF_OR_UNBD. The late check uses the same, under the switch.
-bool quad_ray_point_enabled();
+// 2 (T-1010): and where the search has a point (UNBOUNDED). It holds the rows relative to their terms only, and beside a
+// proven direction nothing else asks: the infeasible inf-r993-156 and -270 were UNBOUNDED at points that miss their
+// quadratic row by 6096 and 3.8e8 (terms of 2e10 and 1e15). A point that misses by more than 1e-6 counts as none, and the
+// search without the objective is asked as at 1. Without a point the conic method then solves the model's own rows without
+// the objective, and infeasibility proven on them from its multipliers (prove_infeasible) is INFEASIBLE; else INF_OR_UNBD.
+int quad_ray_point_level();     // MILP_QUAD_RAY_POINT: 0 (unset), 1 or 2 (a larger number too)
+bool quad_ray_point_enabled();  // not 0
 
 struct QuadRay {
   enum Verdict { None, Proven, Unknown };

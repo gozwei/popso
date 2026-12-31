@@ -2789,7 +2789,7 @@ TEST(quad_ray_point_of_a_proven_way_down) {
                      "Bounds\n x0 free\n -4008 <= x1\n x2 free\nEnd\n")};
   milp_test::ScopedEnv ray("MILP_QUAD_RAY", nullptr);
   for (const Model& m : models) {
-    for (const char* on : {static_cast<const char*>(nullptr), "1"}) {
+    for (const char* on : {static_cast<const char*>(nullptr), "1", "2"}) {
       milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", on);
       const SolveResult r = solve(m, quiet());
       if (!on) {
@@ -2807,10 +2807,73 @@ TEST(quad_ray_point_of_a_proven_way_down) {
   milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", "1");
   const Model empty = read_lp_string(
       "Minimize\n obj: x\nSubject To\n q: [ x ^2 ] - y <= 0\n e: [ z ^2 ] <= -1\nBounds\n x free\n y free\n z free\nEnd\n");
-  for (const Model& m : {empty, read_mps(dir + "t0868_inf_a1_166.mps")}) {
-    const Status s = solve(m, quiet()).status;
-    CHECK(s == Status::Infeasible || s == Status::InfeasibleOrUnbounded);
+  for (const char* on : {"1", "2"}) {
+    env.set("MILP_QUAD_RAY_POINT", on);
+    for (const Model& m : {empty, read_mps(dir + "t0868_inf_a1_166.mps")}) {
+      const Status s = solve(m, quiet()).status;
+      CHECK(s == Status::Infeasible || s == Status::InfeasibleOrUnbounded);
+    }
   }
+}
+
+TEST(quad_ray_point_is_judged) {
+  // T-1010, MILP_QUAD_RAY_POINT=2: infeasible models (exact certificates) with a proven way down that were UNBOUNDED at a
+  // point of the search that misses the quadratic row by 6.1e3, 3.8e8 and 1.6e7, within a tolerance relative to its terms.
+  // No point holds, and the multipliers of the conic method without the objective prove that there is none (the method
+  // itself ends in a numerical error on the first two).
+  const std::string dir = std::string(MILP_SOURCE_DIR) + "/tests/data/regression/";
+  int wrong_before = 0, proven = 0;
+  for (const char* on : {static_cast<const char*>(nullptr), "1", "2"}) {
+    milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", on);
+    for (const Model& m : {read_mps(dir + "t1010_inf_r993_156.mps"), read_mps(dir + "t1010_inf_r993_270.mps"),
+                           read_lp(dir + "t1010_inf_9561_76.lp")}) {
+      const SolveResult r = solve(m, quiet());
+      if (!on || on[0] == '1') {
+        wrong_before += r.status == Status::Unbounded;
+        continue;
+      }
+      CHECK(r.status == Status::Infeasible || r.status == Status::InfeasibleOrUnbounded);
+      CHECK(!r.has_solution);
+      proven += r.status == Status::Infeasible;
+    }
+  }
+  std::printf("  UNBOUNDED at 0 and 1, of 6: %d; proven infeasible at 2, of 3: %d\n", wrong_before, proven);
+  CHECK(proven > 0);
+  // Without the conic method nothing proves it: no answer, and not UNBOUNDED.
+  milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", "2");
+  env.set("MILP_CONIC", "0");
+  const Status s = solve(read_mps(dir + "t1010_inf_r993_156.mps"), quiet()).status;
+  CHECK(s != Status::Unbounded && s != Status::Optimal);
+}
+
+TEST(oa_start_that_holds_refutes_infeasible) {
+  // T-1010, MILP_OA_START_HOLDS (on by default since T-1304): the optimum is 0. The conic point rounded and polished holds
+  // with 2.3e-10; the search refused it as its start, kept its objective as the cutoff and closed the root (off by 3.6e-4
+  // on free columns) on it: INFEASIBLE. Now any answer has a point, and OPTIMAL only one that is right. (So on arm64.
+  // On x86-64 the search takes other points: NUMERIC with or without the switch, which has nothing to do there.)
+  const std::string dir = std::string(MILP_SOURCE_DIR) + "/tests/data/regression/";
+  const Model m = read_mps(dir + "t1010_freem_r993_231.mps");
+  bool fault = false;  // without the switch
+  for (const char* value : {"0", static_cast<const char*>(nullptr), "1"}) {
+    milp_test::ScopedEnv env("MILP_OA_START_HOLDS", value);
+    const SolveResult r = solve(m, quiet());
+    std::printf("  MILP_OA_START_HOLDS=%s: %s %.10g (bound %.10g)\n", value ? value : "", to_string(r.status),
+                r.has_solution ? r.objective : 0.0, r.bound);
+    if (value && *value == '0') {
+      fault = r.status == Status::Infeasible;
+      continue;
+    }
+    CHECK(r.status == Status::NumericalError || r.status == Status::Optimal);
+    REQUIRE(r.has_solution && r.x.size() == static_cast<size_t>(m.num_cols()));
+    CHECK(quad_point_miss(m, r.x).holds);
+    if (fault || r.status == Status::Optimal) CHECK_NEAR(r.objective, 0.0, 1e-3);
+    CHECK(r.bound >= r.objective - 1e-9);  // a maximum
+  }
+  // No start, no contradiction: an infeasible integer model stays so.
+  milp_test::ScopedEnv env("MILP_OA_START_HOLDS", nullptr);
+  const Model empty = read_lp_string("Minimize\n obj: x\nSubject To\n q: [ 4 x ^2 + 4 y ^2 ] - 4 x - 4 y <= -1.5\n"
+                                     "Bounds\n -9 <= x <= 9\n -9 <= y <= 9\nGeneral\n x y\nEnd\n");
+  CHECK(solve(empty, quiet()).status == Status::Infeasible);
 }
 
 TEST(oa_exact_refuses_an_open_gap) {

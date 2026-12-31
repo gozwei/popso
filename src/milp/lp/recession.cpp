@@ -12,6 +12,7 @@
 #include "milp/lp/exact_cone.hpp"
 #include "milp/lp/exact_dot.hpp"
 #include "milp/lp/lp_trace.hpp"
+#include "milp/lp/ray_refine.hpp"
 
 namespace milp {
 
@@ -458,14 +459,14 @@ RecessionResult recession_ray(const SparseMatrix& A, const std::vector<double>& 
 
 RecessionResult recession_ray_exact(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
                                     const std::vector<double>& col_ub, const std::vector<double>& row_lb,
-                                    const std::vector<double>& row_ub) {
+                                    const std::vector<double>& row_ub, bool limits) {
   constexpr long long kWork = 400'000'000;
   RecessionResult r;
   Cone c;
   const LpOptions none;  // the exact cone has its own limit, kWork
   Budget budget(none);
   if (!build(A, cost, col_lb, col_ub, row_lb, row_ub, c, budget)) return r;
-  const exact::ConeResult x = exact::cone_ray(c.A, c.cl, c.cu, c.rl, c.ru, kWork);
+  const exact::ConeResult x = exact::cone_ray(c.A, c.cl, c.cu, c.rl, c.ru, kWork, limits);
   r.rows = c.A.num_minor - 1, r.cols = c.A.num_major;
   r.iterations = x.pivots, r.work = x.work + budget.work();
   if (x.answer == exact::ConeAnswer::None) r.verdict = Verdict::None;
@@ -479,7 +480,7 @@ RecessionResult recession_ray_exact(const SparseMatrix& A, const std::vector<dou
 
 RecessionResult recession_ray_confirm(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
                                       const std::vector<double>& col_ub, const std::vector<double>& row_lb,
-                                      const std::vector<double>& row_ub, const std::vector<double>& ray) {
+                                      const std::vector<double>& row_ub, const std::vector<double>& ray, bool limits) {
   // The other columns stay at 0, so they are left out as boxed ones, and the rows that they alone are in as free ones.
   std::vector<double> cl(cost.size(), 0.0), cu(cost.size(), 0.0), rl(row_lb.size(), -kInf), ru(row_ub.size(), kInf);
   long long entries = 0;
@@ -489,8 +490,31 @@ RecessionResult recession_ray_confirm(const SparseMatrix& A, const std::vector<d
     for (Index k = A.begin(j); k < A.end(j); ++k) rl[A.index[k]] = row_lb[A.index[k]], ru[A.index[k]] = row_ub[A.index[k]];
     entries += A.end(j) - A.begin(j);
   }
-  RecessionResult r = recession_ray_exact(A, cost, cl, cu, rl, ru);
+  RecessionResult r = recession_ray_exact(A, cost, cl, cu, rl, ru, limits);
   r.work += A.num_major + A.num_minor + entries;
+  return r;
+}
+
+RecessionResult recession_ray_settle(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
+                                     const std::vector<double>& col_ub, const std::vector<double>& row_lb,
+                                     const std::vector<double>& row_ub, const std::vector<double>& ray) {
+  constexpr std::ptrdiff_t kFew = 32;           // columns that the exact cone settles at once
+  constexpr long long kWork = 2'000'000'000;  // a few seconds
+  long long work = 0;
+  if (static_cast<std::ptrdiff_t>(ray.size()) - std::count(ray.begin(), ray.end(), 0.0) > kFew) {
+    const RayRefinement f = refine_ray(A, cost, col_lb, col_ub, row_lb, row_ub, ray, kWork);
+    work = f.work;
+    if (f.proven) {
+      RecessionResult r;
+      r.verdict = Verdict::Ray;
+      r.ray = ray;
+      r.rounds = f.steps;
+      r.work = work;
+      return r;
+    }
+  }
+  RecessionResult r = recession_ray_confirm(A, cost, col_lb, col_ub, row_lb, row_ub, ray, true);
+  r.work += work;
   return r;
 }
 

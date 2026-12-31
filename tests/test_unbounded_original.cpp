@@ -44,6 +44,8 @@ SolverParams quiet(int mode = 0) {  // 1 thread; 4 threads; 4 threads, determini
 // With the defaults of the switches that the answer depends on, whatever the environment says.
 struct Judge {
   explicit Judge(const char* value) : env("MILP_UNBD_ORIG", value) {
+    // Off, the confirmation in exact arithmetic is off too: it refutes the same claims.
+    env.set("MILP_UNBD_CONFIRM", value && *value == '0' ? "0" : nullptr);
     env.set("MILP_NUMERIC_RESOLVE", nullptr);
     env.set("MILP_LP_RAY_CONE", nullptr);
     env.set("MILP_PRESOLVE_OFF", nullptr);

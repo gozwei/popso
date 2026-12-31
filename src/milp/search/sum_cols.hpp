@@ -1,6 +1,7 @@
 #pragma once
-// MILP_SUM_COLS (T-1227; 0: off, the default; 1: statistics only; 2: in the model): sums of integer columns, probed at
-// the root LP as strong branching probes columns.
+// MILP_SUM_COLS (T-1227; 0: off, the default; 1: statistics only; 2: in the model; 3: in the model, but only the sums (a)
+// below, probed for at most kSumProbeWorkMin whatever the root LP took, T-1300): sums of integer columns, probed at the
+// root LP as strong branching probes columns.
 //
 // Integer columns can stand in for each other without being interchangeable. A branch on one of them then moves the LP on
 // to the next one, while a branch on their sum ("at most 3 of these", "at least 4") cannot be dodged. A sum of integer
@@ -27,7 +28,7 @@
 // Only the caller's own limits (the solve's time limit, an interrupt, a work stop) can cut it short, and then it has no
 // winners (SumProbe::cut_short).
 //
-// In the model (MILP_SUM_COLS=2; T-1227). The search that has solved the root LP and probed ends there and hands the
+// In the model (MILP_SUM_COLS=2 and 3; T-1227). The search that has solved the root LP and probed ends there and hands the
 // winners back (MipResult::sum_root); solver.cpp makes the model with them (SumRoot::problem: an integer column s and
 // an equation sum - s = 0 each) and searches that one, from the same LP basis (SearchOptions::sum_root). The rest is
 // the search as it is: it may branch on s, and its cuts and its propagation see s as any integer column. Without a
@@ -48,9 +49,10 @@
 
 namespace milp {
 
-// MILP_SUM_COLS. Read on every call (tests set it).
+// MILP_SUM_COLS, 0 to 3 (above). Read on every call (tests set it).
 int sum_cols_mode();
-// MILP_SUM_COLS_SRC: the sources the sums are read off, a bit each (SumCollectOptions::sources; default 7, all three).
+// MILP_SUM_COLS_SRC: the sources the sums are read off, a bit each (SumCollectOptions::sources; default 7, all three, and
+// at level 3 1, the rows with continuous columns).
 int sum_cols_sources();
 
 enum class SumSource : signed char { MixedRow = 0, IntegerRow = 1, Cost = 2 };
@@ -129,7 +131,8 @@ struct SumProbe {
 // 1e6 (1 + |z|), z being the LP's objective.
 double sum_probe_score(double down, double up, double z);
 
-// The probe's work limit for a root LP that took root_work: as much again, at least kSumProbeWorkMin.
+// The probe's work limit for a root LP that took root_work: as much again, at least kSumProbeWorkMin; at level 3
+// kSumProbeWorkMin.
 inline constexpr double kSumProbeWorkMin = 1e8;
 long long sum_probe_work_limit(long long root_work);
 

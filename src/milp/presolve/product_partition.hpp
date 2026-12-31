@@ -1,7 +1,7 @@
 #pragma once
-// MILP_PRODUCT_PARTITION (T-1050; 0: off, the default; 1: the group rows; 2: the pair rows too): rows that hold at every
-// integral point of the model and that its LP misses, where a model has the products of one column with all members of an
-// exactly-one row.
+// MILP_PRODUCT_PARTITION (T-1050; 0: off, the default; 1: the group rows; 2: the pair rows too; 3: only the
+// equations of exact groups): rows that hold at every integral point of the model and that its LP misses, where a model has
+// the products of one column with all members of an exactly-one row.
 //
 // A partition is a row  sum_i z_i = 1  over binaries (any common coefficient equal to the side). A column y is linked to
 // the base x >= 0 by z where rows of the model prove
@@ -11,11 +11,13 @@
 // With all three, y is the product x z at every integral point. A group is a base and a partition with a link (low) for
 // EVERY member. Then:
 //   all three for every member   sum_i y_i  = x   (the member with z = 1 has y = x, the others are 0)
-//   (low) alone for some         sum_i y_i >= x   (the member with z = 1 has y >= x, the others are at least 0)
+//   (low) alone for some         sum_i y_i >= x   (the member with z = 1 has y >= x, the others are at least 0; not at 3)
 //   pair (level 2)               y + y' <= z      for exact products y = x z and y' = x' z, and a row  x + x' <= 1
 // No bound x <= 1 is asked for: the proofs do not use one, and neos-4300652-rahue has it only by its other rows.
 // The second form is what a model has that writes only the side of a product that its cost asks for, as
 // linearize_binary_products (solver.cpp) does.
+// Level 3 (T-1299) adds the first form only. The one-sided rows cost two quadratic models 1.4 times the Work (T-1050); the
+// equations alone end neos-4300652-rahue. A model without a (zero) row is left before its links are made.
 //
 // The rows are added and nothing is taken away: every row, bound, cost and integrality of the model stays, and with them
 // every other use of its columns. So the points of the model are the points of the result, and no postsolve is needed.
@@ -27,9 +29,11 @@
 // off what that allows beside the products.
 //   (low)   y = x - 1e-6 (M + 1) / c. Links are read only up to M / c = max_ratio and from c = min_coef on, so this is at
 //           most 2e-3 away.
-//   (zero)  y = 1e-6 (M + 1) / a at z = 1e-6. Neither M / a nor a has a limit here: with M / a = 1e6 a member that is not
-//           chosen may have y = 1, and the equation takes it away. No integral point is lost, but one within the
+//   (zero)  y = 1e-6 (M + 1) / a at z = 1e-6. Levels 1 and 2 have no limit on M / a or a: with M / a = 1e6 a member
+//           that is not chosen may have y = 1, and the equation takes it away. No integral point is lost, but one within the
 //           tolerance may have had a better objective: with and without the rows a solver may report different optima.
+//           Level 3 reads the side under the limits of the links (M / a <= max_ratio, a >= min_coef): at most 2e-3 away.
+//   (up)    y = x + 1e-6 / a from a row a y <= M x. Level 3 asks for a >= min_coef here too: at most 1e-3 away.
 //
 // solver.cpp asks for it in the first presolve of a solve (Presolver::run), before any reduction: a presolve substitutes
 // and merges products away.
@@ -42,8 +46,9 @@ namespace milp {
 
 struct ProductPartitionOptions {
   bool pairs = false;         // level 2
-  double min_coef = 1e-3;     // the smallest coefficient of a link or a partition
-  double max_ratio = 1e3;     // the largest M / c of a link
+  bool exact_only = false;    // level 3: the equations of exact groups only (pairs is then left off)
+  double min_coef = 1e-3;     // the smallest coefficient of a link or a partition; exact_only: and of (zero) and (up)
+  double max_ratio = 1e3;     // the largest M / c of a link; exact_only: and M / a of (zero)
   // Entries added: at most max(min_fill, max_fill * nnz); over it nothing is added, so that no order of the input decides
   // which groups get their row. The products' own rows have at least three entries a product, and it is in one group row
   // for each partition of its factors.
@@ -54,7 +59,7 @@ struct ProductPartitionOptions {
   long long pairs_factor = 4;
   // MILP_DEBUG_PRODUCT_PARTITION, for the control of the exact tests only (tests/test_product_partition.cpp): a step of
   // the proof left out. 1: an at-most-one row counts as a partition; 2: a group may be one member short; 3: every group
-  // gets the equation; 4: a pair needs no row x + x' <= 1, only one over both bases.
+  // gets the equation (exact_only: every group that is left); 4: a pair needs no row x + x' <= 1, only one over both bases.
   int broken = 0;
 };
 

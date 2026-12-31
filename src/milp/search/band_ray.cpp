@@ -4,11 +4,14 @@
 #include <cmath>
 #include <utility>
 
+#include "milp/core/interrupt.hpp"
+
 namespace milp {
 
 ModelCone model_cone(const MipProblem& p, const SolverParams& params, const Timer& timer, bool any_gain,
-                     const std::atomic<bool>* stop) {
-  ModelCone c{recession_ray_exact(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub)};
+                     const std::atomic<bool>* stop, bool settle) {
+  const DeadlineScope deadline(settle ? params.time_limit - timer.elapsed() : kInf);
+  ModelCone c{recession_ray_exact(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub, settle)};
   c.exact = c.cone.verdict != RecessionResult::Verdict::Undecided;
   if (c.exact) return c;
   const long long work = c.cone.work;
@@ -20,7 +23,9 @@ ModelCone model_cone(const MipProblem& p, const SolverParams& params, const Time
   c.cone = recession_ray(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub, lo, params.seed, any_gain);
   c.cone.work += work;
   if (any_gain && c.cone.verdict == RecessionResult::Verdict::Ray) {
-    RecessionResult e = recession_ray_confirm(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub, c.cone.ray);
+    RecessionResult e = settle ? recession_ray_settle(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub, c.cone.ray)
+                               : recession_ray_confirm(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub, c.cone.ray);
+    c.unsettled = settle && e.verdict == RecessionResult::Verdict::Undecided;
     c.cone.work += e.work;
     c.unconfirmed = e.verdict != RecessionResult::Verdict::Ray;
     if (c.unconfirmed) c.cone.verdict = RecessionResult::Verdict::Undecided;

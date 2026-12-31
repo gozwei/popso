@@ -244,9 +244,9 @@ struct PresolveOptions {
   // On by default since T-0993; MILP_MERGE_ITEMS=0 switches it off.
   bool merge_items = true;
   // Before anything else, rows that hold at every integral point are added where the input has the products of a column
-  // with every member of an exactly-one row: sum_i y_i = x (or >= x); at 2 also y + y' <= z for two exclusive columns
-  // (product_partition.hpp; T-1050). Nothing is taken away. solver.cpp asks for it in the first presolve of a
-  // solve only, and the sub-MIPs' presolves never do it. Off; MILP_PRODUCT_PARTITION=1 or 2 switches it on.
+  // with every member of an exactly-one row: sum_i y_i = x (or >= x); at 2 also y + y' <= z for two exclusive columns;
+  // at 3 only the equation, where every product is exact (product_partition.hpp; T-1050, T-1299). Nothing is taken
+  // away. solver.cpp asks for it in the first presolve of a solve only, and the sub-MIPs' presolves never do it. Off; MILP_PRODUCT_PARTITION=1 to 3 switches it on.
   int product_partition = 0;
   // Also substitute non-singleton continuous columns with a nonzero objective coefficient whose bounds the
   // equation does not imply (the bounds stay as the row's sides; MILP_PRESOLVE_ON=subst_bounded). Off: such a

@@ -266,6 +266,13 @@ int main(int argc, char** argv) {
                 " %lld with a ray, %lld not confirmed), work %lld\n",
                 c.checked, c.columns, c.exact, c.lps, c.rays, c.unconfirmed, c.work);
   }
+  // And how often an unbounded answer was asked for a ray in exact arithmetic (MILP_UNBD_CONFIRM, T-0983).
+  if (const milp::UnboundedConfirmCounts c = milp::unbounded_confirm_counts(); c.asked > 0) {
+    std::printf("unbounded answers asked for an exact ray: %lld (%lld a single column, %lld by the solve's own ray; %lld"
+                " cones judged exactly, %lld by their LP: %lld with a ray, %lld exact ones without; %lld kept without a proof), work"
+                " %lld\n",
+                c.asked, c.columns, c.claimed, c.exact, c.lps, c.rays, c.refuted, c.kept, c.work);
+  }
   // And the nodes branched on without a bound, whatever the switch (MILP_NODE_BAND_RAY, T-0984).
   if (const milp::NodeBandRayCounts c = milp::node_band_ray_counts(); c.nodes + c.sub_nodes > 0) {
     std::printf("nodes without a bound branched on: %lld (%lld by an LP that gave none), %lld in sub-MIPs (%lld searches"

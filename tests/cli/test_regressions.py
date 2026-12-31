@@ -2868,10 +2868,11 @@ class Regressions(unittest.TestCase):
                       "budget_exhausted 0, accepted 0, fallbacks 0, ", out)
 
     def test_peak_load_generated(self):
-        """T-0738 (MILP_PEAK_LOAD, off; tests/test_peak_load.cpp has the certificate and the placement): jobs of a window
-        and a demand each, the largest load of a row minimized. The optima are from a branch and bound over the jobs, without
-        an LP. The certificate's bound is the optimum in three models, well above the LP's, and stays below it in the fourth.
-        The lines of the switch are there in every mode, and the one of tools/regress_report.md holds together; off: no word.
+        """T-0738 (MILP_PEAK_LOAD, 4 by default since T-1304; tests/test_peak_load.cpp has the certificate and the
+        placement): jobs of a window and a demand each, the largest load of a row minimized. The optima are from a branch and
+        bound over the jobs, without an LP. The certificate's bound is the optimum in three models, well above the LP's, and
+        stays below it in the fourth. The lines of the switch are there in every mode and with nothing set, and the one of
+        tools/regress_report.md holds together; at 0 there is no word of it, nor with nothing set on a model of another kind.
         The report is a development tool that the public tree leaves out: there the test is skipped (T-0903)."""
         sys.path[:0] = [os.path.join(SOURCE, "tools")]
         try:
@@ -2913,13 +2914,14 @@ class Regressions(unittest.TestCase):
                 with open(path, "w") as f:
                     f.write(text)
                 for mode in (["--threads", "1", "--deterministic"], ["--threads", "2"]):
-                    off = run(path, mode, {})
+                    off = run(path, mode, {"MILP_PEAK_LOAD": "0"})
                     check(off, optimum)
                     self.assertNotIn("eak load", off)
                     self.assertNotIn("PEAK_LOAD", off)
-                    for value in ("1", "2", "3"):
+                    for value in ("1", "2", "3", "4", None):  # None: nothing set
                         with self.subTest(jobs=jobs, seed=seed, mode=mode, value=value):
-                            out = run(path, mode, {"MILP_PEAK_LOAD": value})
+                            out = run(path, mode, {"MILP_PEAK_LOAD": value} if value else {})
+                            value = value or "4"
                             check(out, optimum)
                             self.assertNotIn("WARNING", out)
                             counts = regress_report.detector_lines(out)["MILP_PEAK_LOAD"]
@@ -2932,13 +2934,14 @@ class Regressions(unittest.TestCase):
                                 self.assertLessEqual(int(proven.group(1)), optimum)
                                 if arm64:
                                     self.assertEqual(int(proven.group(1)), bound)
-                            if arm64 and value == "2" and bound == optimum:  # the point meets the bound
+                            if arm64 and value in ("2", "4") and bound == optimum:  # the point meets the bound
                                 self.assertRegex(out, r"(?m)^Nodes: 0$")
         # Not such a model: said so, and no more.
         out = run("t0734_presolved_bound.mps", [], {"MILP_PEAK_LOAD": "2"})
         self.assertIn("Detector MILP_PEAK_LOAD=2 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, "
                       "budget_exhausted 0, accepted 0, fallbacks 0, ", out)
         self.assertNotIn("Peak load: ", out)
+        self.assertNotIn("PEAK_LOAD", run("t0734_presolved_bound.mps", [], {}))
 
     def test_block_color_generated(self):
         """T-0744 (MILP_BLOCK_COLOR, 1 by default since T-0898, so it runs with nothing set too; with 0 there is no word of

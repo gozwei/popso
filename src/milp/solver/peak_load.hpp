@@ -1,19 +1,19 @@
 #pragma once
-// MILP_PEAK_LOAD (T-0738; 0, off by default: nothing is read or scanned): models that place every job once and pay for the
-// peak of the load.
+// MILP_PEAK_LOAD (T-0738; 4 by default since T-1304; 0, off: nothing is read or scanned): models that place every job once
+// and pay for the peak of the load.
 //
 //   min h,  sum_j x_ij = 1 for every job i,  sum_{(i,j) on row t} w_i x_ij - h <= 0 for every resource row t,  x binary.
 //
 // A placement j of job i lies on the rows S_ij and puts the job's demand w_i, a positive integer, on each of them.
 //
-// The bound (modes 1 and 2). mu_t >= 0 are integer weights of the resource rows, M their sum, q_i = min_j mu(S_ij), d a
+// The bound (modes 1, 2 and 4). mu_t >= 0 are integer weights of the resource rows, M their sum, q_i = min_j mu(S_ij), d a
 // positive integer, a_i = floor(w_i / d) and K(C) the largest sum of a_i over a set of jobs whose demands sum to C at most.
 // If some point has every load at most C, the jobs on a row have a profit of K(C) at most, and the weighted sum over the
 // rows gives sum_i a_i q_i <= M K(C). Where that fails, every point has a load above C, and the loads are integers: h >= C + 1.
 // Everything in it is an integer far from the end of 64 bits (the caps below), and the weights may be any: those used here
 // are rounded duals of the LP relaxation, hints that can only make the bound weaker, never wrong.
 //
-// The point (modes 2 and 3). For models whose placements are intervals of rows in the model's order: the jobs in a random
+// The point (modes 2, 3 and 4). For models whose placements are intervals of rows in the model's order: the jobs in a random
 // order that prefers large demands, each at its first place from the left or from the right where it fits under a height. A
 // point is a guess for the search (SearchOptions::candidate), and that none was found says nothing.
 
@@ -26,7 +26,9 @@
 
 namespace milp {
 
-// 1: the bound. 2: the bound and the point. 3: the point alone (for measurements). Read once per process.
+// 1: the bound. 2: the bound and the point. 3: the point alone (for measurements). 4: as 2 where the proven bound is above
+// the LP relaxation's value rounded up (peak_load_rounded_lp), else, and without an LP value, the model is left as it is:
+// no bound, no placement tried, no point (T-1295). Read once per process.
 int peak_load_mode();
 // Tests: mode >= 0 overrides the environment for the whole process; -1 goes back to it.
 void set_peak_load_mode(int mode);
@@ -115,6 +117,11 @@ struct PeakLoadPlacement {
 PeakLoadPlacement peak_load_place(const PeakLoadInstance& in, long long height, unsigned seed,
                                   const PeakLoadLimits& limits = {});
 
+// The least integer peak the LP relaxation's value allows, a value up to 1e-6 above an integer taken for that integer. What
+// mode 4 holds a proven bound against: only a bound above it says more than the LP. 0: a value beyond 1e15, of no use (a
+// peak is 1 at least).
+long long peak_load_rounded_lp(double lp_value);
+
 struct PeakLoadReport {
   bool recognised = false;
   const char* reason = nullptr;  // what does not fit (not recognised)
@@ -125,8 +132,9 @@ struct PeakLoadReport {
   double lp_value = 0.0;
   long long lp_iterations = 0;
   bool tried_bound = false, tried_point = false;
+  bool held_back = false;   // mode 4: the model is left as it is; proof has what was proven, if there was an LP value
   PeakLoadProof proof;
-  long long bound = 0;      // the proof's: h >= bound holds at every point of the model (0: none)
+  long long bound = 0;      // the proof's: h >= bound holds at every point of the model (0: none, or held back)
   PeakLoadPlacement placed; // without its choice
   bool invalid = false;     // the point failed the check against the model
   bool contradiction = false;  // the point holds the model and lies below the proof's bound: neither is returned
@@ -137,7 +145,7 @@ struct PeakLoadReport {
   long long scratch_bytes = 0;  // the tables, without the LP's
 };
 
-// All of it on p: the bound in modes 1 and 2, the point in modes 2 and 3 if `point`. A point is checked against every
+// All of it on p: the bound in modes 1, 2 and 4, the point in modes 2, 3 and 4 if `point`. A point is checked against every
 // bound and row of p in integers before it is returned. p is not changed. The LP's work goes on this thread's count by
 // itself; the caller adds scan_work and work.
 PeakLoadReport peak_load(const MipProblem& p, int mode, bool point, unsigned seed, long long work_stop,

@@ -205,7 +205,10 @@ void count_outcome(CandidateOutcome o) {
 const CandidateOrigin kPeakLoadOrigin{"Peak load", "peak load", count_outcome};
 
 int peak_load_mode() {
-  static const int mode = env_int("MILP_PEAK_LOAD");
+  static const int mode = [] {
+    const char* v = std::getenv("MILP_PEAK_LOAD");
+    return v && *v ? std::atoi(v) : 4;  // the default since T-1304
+  }();
   const int o = g_mode_override.load(std::memory_order_relaxed);
   return o >= 0 ? o : mode;
 }
@@ -431,6 +434,10 @@ PeakLoadPlacement peak_load_place(const PeakLoadInstance& in, long long height, 
   return r;
 }
 
+long long peak_load_rounded_lp(double lp_value) {
+  return std::abs(lp_value) < 1e15 ? static_cast<long long>(std::ceil(lp_value - 1e-6)) : 0;
+}
+
 PeakLoadReport peak_load(const MipProblem& p, int mode, bool point, unsigned seed, long long work_stop,
                          const PeakLoadLimits& limits) {
   PeakLoadReport r;
@@ -442,7 +449,7 @@ PeakLoadReport peak_load(const MipProblem& p, int mode, bool point, unsigned see
   r.recognised = true;
   r.jobs = in.jobs(), r.rows = in.rows, r.placements = static_cast<Index>(in.column.size()), r.height = in.height;
   r.total_demand = in.total_demand();
-  r.tried_bound = mode == 1 || mode == 2;
+  r.tried_bound = mode == 1 || mode == 2 || mode == 4;
   r.tried_point = point && mode >= 2;
   r.scratch_bytes = static_cast<long long>((in.row.size() + in.job_start.size() + in.column.size() +
                                             in.support_start.size() + in.support.size()) * sizeof(Index) +
@@ -480,9 +487,14 @@ PeakLoadReport peak_load(const MipProblem& p, int mode, bool point, unsigned see
     r.lp_seconds = timer.elapsed();
   }
   weights.emplace_back(static_cast<size_t>(in.rows), 1);
-  // The LP's value rounded up, a little below it taken for it: a first height and the knapsack's size only.
-  const double value = r.lp_ok && std::abs(r.lp_value) < 1e15 ? r.lp_value : 0.0;
-  const long long suggested = std::max(static_cast<long long>(std::ceil(value - 1e-6)), in.largest_demand());
+  // The LP's value rounded up: a first height, the knapsack's size and mode 4's guard.
+  const long long rounded = r.lp_ok ? peak_load_rounded_lp(r.lp_value) : 0;
+  const long long suggested = std::max(rounded, in.largest_demand());
+  if (mode == 4 && rounded <= 0) {  // nothing to hold a bound against
+    r.held_back = true;
+    r.tried_bound = r.tried_point = false;
+    return r;
+  }
 
   if (r.tried_bound) {
     const Timer timer;
@@ -493,6 +505,11 @@ PeakLoadReport peak_load(const MipProblem& p, int mode, bool point, unsigned see
     // The table, and the weights and q of each vector.
     r.scratch_bytes += 8 * (std::min({r.lp_ok ? 2 * suggested : r.total_demand, r.total_demand, limits.max_capacity}) + 1 +
                             static_cast<long long>(weights.size()) * (in.rows + in.jobs()));
+    if (mode == 4 && r.bound <= rounded) {
+      r.held_back = true;
+      r.bound = 0;
+      r.tried_point = false;
+    }
   }
   if (r.tried_point) {
     const Timer timer;

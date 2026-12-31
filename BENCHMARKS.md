@@ -4,16 +4,17 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-29 for popso v0.26.0. The first section (63 MIPLIB instances: table and plot) is v0.24.0's, beside
+_Last updated 2026-12-31 for popso v0.27.0. The first section (63 MIPLIB instances: table and plot) is v0.24.0's, beside
 earlier runs of HiGHS and SCIP, and "popso over time" goes up to v0.24.0. The tables and plots of the other sections
-still show v0.19.0; the seven releases since then were each measured against the one before on the 240 instances
+still show v0.19.0; the eight releases since then were each measured against the one before on the 240 instances
 ([release by release](#release-by-release-on-the-240-instances), at its end), v0.25.0 at 8 threads too on 71 of them, and v0.21.0,
 v0.22.0 and v0.23.0 on 64 CBLIB models too. v0.20.0's gain over v0.19.0 there comes from three newly solved models, and on the other 237 the two take the same time; v0.21.0, v0.22.0 and v0.23.0 each take the same
 time as the release before. v0.24.0 solves three models that v0.23.0 does not, and on the other 237 the two take the same
 time. v0.25.0 takes 2% less time than v0.24.0 at 4 threads and solves as many runs, and at 8 threads, on the 71, it takes
-6% less time. v0.26.0 takes the same time as v0.25.0 at 4 threads and solves 355 runs against 352; it was not timed at 8
-threads. On the CBLIB models v0.22.0 is faster than v0.21.0, and v0.23.0 takes the same time as v0.22.0; v0.24.0, v0.25.0
-and v0.26.0 were not timed on them. The 240-instance MIPLIB table and plot are v0.19.0's, with HiGHS and SCIP measured in the same job at the
+6% less time. v0.26.0 takes the same time as v0.25.0 at 4 threads and solves 355 runs against 352. v0.27.0 takes the same
+time as v0.26.0 at 4 threads and solves 345 runs against 346, with one model new and the others within chance. Neither of
+the two was timed at 8 threads. On the CBLIB models v0.22.0 is faster than v0.21.0, and v0.23.0 takes the same time as
+v0.22.0; the four releases after it were not timed on them. The 240-instance MIPLIB table and plot are v0.19.0's, with HiGHS and SCIP measured in the same job at the
 same relative gap (1e-6). The hard-instance table and plot are v0.19.0's too, beside earlier runs of HiGHS and SCIP, and
 so is the section on generated instances, likewise beside earlier runs. The section on quadratic constraints and cones is
 v0.19.0's, beside earlier runs of HiGHS and SCIP; its nonconvex subsection is v0.10.2's._
@@ -22,7 +23,12 @@ v0.19.0's, beside earlier runs of HiGHS and SCIP; its nonconvex subsection is v0
 
 - Machine: Apple M4 Pro (12 cores, 24 GB), macOS (the 240-instance run and the quadratic models:
   see their sections).
-- Versions: HiGHS 1.15.1 (highspy) and SCIP 10.0 (PySCIPOpt), with default settings.
+- Versions: HiGHS 1.15.1 (highspy) and SCIP 10.0 (PySCIPOpt), with default settings except for the time limit, the
+  memory limit, the gaps and the number of threads.
+- **HiGHS searched the tree with one worker in the three MIPLIB comparisons** (the 63, the 43 hard and the 240
+  instances). It ran with `threads=4` but without its option `parallel`, and HiGHS 1.15.1 then uses one worker for the
+  tree search; it uses more only with `parallel=on`. popso searched with 4 threads. The numbers stand as measured; a rerun
+  with `parallel=on` follows. The generated and the quadratic models ran with 1 thread and are not affected.
 - Time limit: 120 s per instance. Memory cap: 2–2.8 GB per solver process.
 - Scoring:
   - **Solved** means the solver proved optimality, infeasibility or unboundedness within the
@@ -42,8 +48,9 @@ v0.19.0's, beside earlier runs of HiGHS and SCIP; its nonconvex subsection is v0
 ## MIPLIB 2017 subset
 
 This run: popso v0.24.0, HiGHS 1.15.1, SCIP 10.0. 63 instances from [MIPLIB 2017](https://miplib.zib.de), listed in
-[`benchmarks/sets/miplib_wide_core.txt`](benchmarks/sets/miplib_wide_core.txt). popso and
-HiGHS use 4 threads; SCIP's branch-and-bound is single-threaded.
+[`benchmarks/sets/miplib_wide_core.txt`](benchmarks/sets/miplib_wide_core.txt). popso uses
+4 threads. HiGHS ran with `threads=4` but without `parallel`, so its tree search used one worker ([Setup](#setup));
+SCIP's branch-and-bound is single-threaded.
 
 **How the 63 instances were chosen.** They are a filtered subset of the official MIPLIB 2017
 *benchmark* set: instances classified "easy" (known optimum) with at most about 200k nonzeros,
@@ -57,7 +64,7 @@ set](#full-miplib-2017-benchmark-set-240-instances) is below.
 | solver | solved | shifted geomean (s) |
 |---|---|---|
 | popso v0.24.0 | 63/63 | 2.5 |
-| HiGHS 1.15.1 | 53/63 | 18.9 |
+| HiGHS 1.15.1 (one tree-search worker) | 53/63 | 18.9 |
 | SCIP 10.0 | 50/63 | 21.3 |
 
 popso v0.24.0 is fastest on 57 of the 63 instances (HiGHS 4, SCIP 2). The table and the plot are seed 0. popso solves all
@@ -149,7 +156,8 @@ This run: popso v0.19.0, HiGHS 1.15.1, SCIP 10.0. The 63 instances above were se
 (MIPLIB 2017 benchmark set, "easy", at most about 200k nonzeros). The remaining 43 are the ones that none of popso
 (the version of that time), HiGHS or SCIP solved within 120 s. They are listed in
 [`benchmarks/sets/miplib_hard.txt`](benchmarks/sets/miplib_hard.txt) and were run with a
-600 s limit, otherwise with the same settings as above. All have known optimal values, so every
+600 s limit, otherwise with the same settings as above: popso with 4 threads, HiGHS with `threads=4` but without
+`parallel`, so that its tree search used one worker, and SCIP with one thread. All have known optimal values, so every
 answer is checked.
 
 ![MIPLIB hard instances: instances solved vs. time](docs/miplib_hard.svg)
@@ -157,7 +165,7 @@ answer is checked.
 | solver | solved | shifted geomean (s) |
 |---|---|---|
 | popso v0.19.0 | 22/43 | 129.1 |
-| HiGHS 1.15.1 | 12/43 | 487.5 |
+| HiGHS 1.15.1 (one tree-search worker) | 12/43 | 487.5 |
 | SCIP 10.0 | 6/43 | 564.7 |
 
 The table and the plot are one run with seed 0. None of popso's answers was wrong. 18 of the 43 stay unsolved by all
@@ -247,8 +255,10 @@ values are MIPLIB's own (232 optimal, 7 infeasible, 1 best known), so every answ
 This run (popso v0.19.0, HiGHS 1.15.1, SCIP 10.0) used a second machine:
 
 - Machine: AMD EPYC 4465P (12 cores, 24 hardware threads, 62 GB), Linux.
-- Settings: 120 s per instance, 4 threads (SCIP's branch-and-bound is single-threaded), memory cap 8 GB per solver
-  process, relative gap 1e-6 for all three solvers. Scoring as above.
+- Settings: 120 s per instance, memory cap 8 GB per solver process, relative gap 1e-6 for all three solvers. Scoring as
+  above.
+- Threads: popso 4. HiGHS ran with `threads=4` but without `parallel`, so its tree search used one worker
+  ([Setup](#setup)). SCIP's branch-and-bound is single-threaded.
 - Load: all runs of the three solvers were made in one job, mixed with each other, six at a time, with nothing else on
   the machine. Every solver therefore ran beside about the same neighbours. A full machine slows every program, so these
   times compare with each other and not with times measured elsewhere. The HiGHS and SCIP results are in
@@ -263,7 +273,8 @@ This run (popso v0.19.0, HiGHS 1.15.1, SCIP 10.0) used a second machine:
 **popso has been developed on this set**, so the comparison favours it. In particular, v0.18.0 and v0.19.0 contain
 reductions that recognise the structure of 20 of these 240 models and solve them, or start them, with a method of their
 own; popso solves all 20 with every seed. Over the three seeds, popso's time relative to the other solvers is (ratio of shifted
-geometric means, 90% interval in brackets; below 1 means popso is faster):
+geometric means, 90% interval in brackets; below 1 means popso is faster; popso with 4 threads, HiGHS with one tree-search
+worker, SCIP with one thread):
 
 | models | popso / HiGHS | popso / SCIP |
 |---|---|---|
@@ -279,7 +290,7 @@ neos-1171737, neos-1354092, neos-3046615-murg, neos-911970, peg-solitaire-a3, qa
 | solver | solved | shifted geomean (s) |
 |---|---|---|
 | popso | 113/240 | 30.8 |
-| HiGHS | 71/240 | 71.0 |
+| HiGHS (one tree-search worker) | 71/240 | 71.0 |
 | SCIP | 58/240 | 74.6 |
 
 No solver solves 125 of the 240 instances within 2 minutes. popso is fastest on 102 instances (HiGHS 8, SCIP
@@ -545,8 +556,8 @@ differs from job to job, so compare the numbers within a pair, not across pairs 
 
 This page showed v0.15.0 until v0.19.0 replaced it. v0.15.0 solved 95, 98 and 96 instances over seeds 1, 2 and 3,
 shifted geometric means 46.1, 45.3 and 45.1 s, against v0.14.0's 100, 95 and 96 at 46.5, 46.2 and 46.2 s: 2% less time
-(90% interval 0.5-3%), no wrong answer. HiGHS (74 solved) and SCIP (65) stood beside it with a gap of 1e-9, measured
-at another time on a less loaded machine, so their numbers do not compare with the table above either.
+(90% interval 0.5-3%), no wrong answer. HiGHS (74 solved, also with one tree-search worker) and SCIP (65) stood beside it with a gap
+of 1e-9, measured at another time on a less loaded machine, so their numbers do not compare with the table above either.
 
 v0.15.1 and v0.15.2 fix wrong answers on models with very large numbers: v0.15.1 solved 106 against
 v0.15.0's 110 in one deterministic run (2% more time), and v0.15.2, over seeds 1, 2 and 3, took the time of
@@ -725,6 +736,17 @@ models, so this shows where it helps and not how often. In deterministic runs of
 work limit 2e11, the default gap of 1e-4) v0.26.0 solves 362 of 720 runs against 359, with no wrong answer and no run
 lost. The versions were not compared at 8 threads. The 63 instances of the first section, the hard and the generated
 instances, the 64 CBLIB models and the tables on quadratic models were not timed again.
+
+v0.27.0 (six small defaults, each of which acts on few models), over seeds 1, 2 and 3 on the same Linux server at 4
+threads, solved 115, 116 and 114 against v0.26.0's 113, 117 and 116 (345 of 720 runs against 346), shifted geometric mean
+29.2 s against 29.7 s: 0.985 (90% interval 0.948-1.008), no wrong answer. The difference in time is one model: bppc4-08 is
+solved on every seed in less than 1 s, and by v0.26.0 on none in 120 s. On the other 239 it is the same time (1.004,
+0.997-1.011), with 342 of 717 runs solved against 346; seven are lost there and three gained, which is within chance.
+v0.26.0 itself solves 346 runs here and solved 355 in its own measurement on the same seeds. In deterministic runs of all
+240 (seeds 1, 2 and 3, 2 threads, work limit 2e11, the default gap of 1e-4) v0.27.0 solves 365 of 720 runs against 362,
+with no wrong answer and no run lost; the three new ones are bppc4-08. That change was found and built on this model, so
+it shows where it helps and not how often. The versions were not compared at 8 threads. The 63 instances of the first
+section, the hard and the generated instances, the 64 CBLIB models and the tables on quadratic models were not timed again.
 
 ## Generated instances
 

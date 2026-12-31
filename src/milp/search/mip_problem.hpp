@@ -40,7 +40,9 @@ struct QuadRow {
   bool exact = false;
   // MILP_CONIC_SPARSE (T-0954; set by solve_oa_core where a row was factored on its nonzeros): the tangent's side is summed
   // without rounding error and rounded up. Plain sums at |x| = 2^30 miss by more than the 4 that a chain of 4,097 columns
-  // has as its side: tangents at the conic method's point cut off its feasible points.
+  // has as its side: tangents at the conic method's point cut off its feasible points. MILP_OA_SIDE_EXACT (T-0973, set by
+  // build_quad_rows): every quadratic row's; 110 columns around 2^20 are enough for the same fault. Not a cone row's, whose
+  // tangents are of its norm form.
   bool exact_side = false;
   double activity(const double* x) const;
   // Sum of the absolute values of the terms at x: the scale of the row's violation (separation and acceptance

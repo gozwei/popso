@@ -75,6 +75,11 @@ class Finder {
   void drop_present();
   void read_zero_sides();
   bool exact(size_t link);
+  bool list_sides();
+  // Whether column j has v in one of the two lists (zero_, up_).
+  static bool listed(const std::vector<Index>& start, const std::vector<Index>& list, Index j, Index v) {
+    return std::binary_search(list.begin() + start[j], list.begin() + start[j + 1], v);
+  }
   // Row i as  sum_j sign a_ij x_j <= side.  sign: 1 or -1.
   double side(Index i, int sign) const { return sign > 0 ? p_.row_ub[i] : -p_.row_lb[i]; }
   static Hash row_key(Hash sum, Index x, Kind kind) { return mix(sum ^ mix(column_hash(x) + static_cast<Hash>(kind))); }
@@ -99,6 +104,9 @@ class Finder {
   // sum_j a_j v_j <= M x_k with a_j > 0 and v_j >= 0, and M; -1 where the row has no such form.
   std::vector<Index> bound_col_;
   std::vector<double> bound_coef_;
+  // exact_only. By column y, sorted: the z of its (zero) rows and the x of its (up) rows of the first form, both within
+  // min_coef and max_ratio as the links are.
+  std::vector<Index> zero_start_, zero_, up_start_, up_;
   std::vector<Link> exact_links_;
   std::vector<ExactGroup> exact_groups_;
   std::vector<NewRow> rows_;
@@ -183,6 +191,8 @@ void Finder::find_links() {
           ++r_.scaled;
           continue;
         }
+        // y = x z needs a (zero) row of y; with one of x the row is the (up) side of x = y z.
+        if (opt_.exact_only && !listed(zero_start_, zero_, y, z) && !listed(zero_start_, zero_, x, z)) continue;
         links_.push_back({x, z, y});
       }
     }
@@ -249,8 +259,43 @@ void Finder::read_zero_sides() {
   r_.work += n + p_.num_rows() + p_.A.nnz();
 }
 
+// zero_ and up_. False: no column has a (zero) row, so no product is exact.
+bool Finder::list_sides() {
+  read_zero_sides();
+  const Index n = p_.num_cols();
+  zero_start_.assign(static_cast<size_t>(n) + 1, 0);
+  up_start_.assign(static_cast<size_t>(n) + 1, 0);
+  auto close = [](std::vector<Index>& list, Index from) {  // a column's part: sorted, each once
+    std::sort(list.begin() + from, list.end());
+    list.erase(std::unique(list.begin() + from, list.end()), list.end());
+    return static_cast<Index>(list.size());
+  };
+  for (Index j = 0; j < n; ++j) {
+    for (Index e = p_.A.begin(j); e < p_.A.end(j); ++e) {
+      for (const int sign : {1, -1}) {
+        const size_t s = 2 * static_cast<size_t>(p_.A.index[e]) + (sign < 0);
+        const double a = sign * p_.A.value[e];
+        if (bound_col_[s] < 0 || a < opt_.min_coef) continue;
+        if (bound_coef_[s] <= opt_.max_ratio * a) zero_.push_back(bound_col_[s]);
+        if (bound_coef_[s] <= a) up_.push_back(bound_col_[s]);
+      }
+    }
+    zero_start_[j + 1] = close(zero_, zero_start_[j]);
+    up_start_[j + 1] = close(up_, up_start_[j]);
+  }
+  held_ += bytes(zero_start_) + bytes(zero_) + bytes(up_start_) + bytes(up_);
+  note_scratch(0);
+  r_.work += n + p_.A.nnz();
+  return !zero_.empty();
+}
+
 // Whether the link's y is x z: (zero) and (up) beside its (low).
 bool Finder::exact(size_t link) {
+  if (opt_.exact_only) {
+    const Link& l = links_[link];
+    return listed(zero_start_, zero_, l.y, l.z) &&
+           (listed(up_start_, up_, l.y, l.x) || std::binary_search(links_.begin(), links_.end(), Link{l.y, l.z, l.x}));
+  }
   if (exact_state_.empty()) {
     exact_state_.assign(links_.size(), 0);
     held_ += bytes(exact_state_);
@@ -303,6 +348,7 @@ void Finder::find_groups() {
       all = all && found;
     }
     r_.exact += all;
+    if (opt_.exact_only && !all && opt_.broken != 3) continue;
     if (all && opt_.pairs) {
       exact_groups_.push_back({x, part, exact_links_.size(), chosen.size()});
       for (const size_t t : chosen) exact_links_.push_back(links_[t]);
@@ -457,6 +503,7 @@ std::vector<NewRow> Finder::run() {
     r_.reject = ProductPartitionResult::Reject::Rows;
     return {};
   }
+  if (opt_.exact_only && !list_sides()) return {};
   find_links();
   if (links_.empty() || !find_members()) return {};
   find_groups();

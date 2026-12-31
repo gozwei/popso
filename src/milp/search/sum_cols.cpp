@@ -19,7 +19,8 @@ int sum_cols_mode() {
 
 int sum_cols_sources() {
   const char* v = std::getenv("MILP_SUM_COLS_SRC");
-  return v && *v ? std::atoi(v) & 7 : 7;
+  if (v && *v) return std::atoi(v) & 7;
+  return sum_cols_mode() == 3 ? 1 : 7;
 }
 
 namespace {
@@ -298,7 +299,8 @@ long long sum_probe_work_limit(long long root_work) {
   // MILP_SUM_COLS_WORK: a factor on the limit (default 1), to measure what a wider or a narrower one gives.
   const char* v = std::getenv("MILP_SUM_COLS_WORK");
   const double factor = v && *v ? std::max(0.0, std::atof(v)) : 1.0;
-  return static_cast<long long>(std::min(factor * std::max(kSumProbeWorkMin, static_cast<double>(root_work)), 4e18));
+  const double root = sum_cols_mode() == 3 ? 0.0 : static_cast<double>(root_work);
+  return static_cast<long long>(std::min(factor * std::max(kSumProbeWorkMin, root), 4e18));
 }
 
 SumProbe probe_sums(const DualSimplex& root, const MipProblem& p, const std::vector<ColumnSum>& sums,

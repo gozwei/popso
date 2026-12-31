@@ -162,6 +162,10 @@ struct MipResult {
   // objective, refused_x, bound and lp_iterations are what there was by then. Else null.
   std::shared_ptr<const SumRoot> sum_root;
   bool band_ray = false;  // UNBOUNDED or INF_OR_UNBD by a ray that may gain less than the tolerance (MILP_NODE_BAND_RAY)
+  bool ray_exact = false;  // solver.cpp: ... by a ray of the model itself, in exact arithmetic (MILP_UNBD_CONFIRM)
+  bool ray_unsettled = false;  // solver.cpp: ... by a ray of the model that exact arithmetic could not judge for its size
+  // The ray such an answer rests on, as the LP has it (in doubles), in the columns of the problem searched; or empty.
+  std::vector<double> unbounded_ray;
 };
 
 // Incumbent shared between concurrent (racing) searches.
@@ -656,6 +660,15 @@ struct LnsBranchFirstCounts {
   long long calls = 0, queued = 0, ended = 0;
 };
 LnsBranchFirstCounts lns_branch_first_counts();
+
+// MILP_LNS_POOR=<share> (T-1294; default 0: off; read at each search): while the incumbent is far from the bound the
+// tree's sub-MIPs may use that share of the work, and a call goes on with further neighbourhoods (lns_poor.hpp).
+// lns_poor_counts: so far in this process (every search; zero with the switch off): such calls, and the further
+// neighbourhoods they tried.
+struct LnsPoorCounts {
+  long long calls = 0, more = 0;
+};
+LnsPoorCounts lns_poor_counts();
 
 // MILP_OA_LP_BACKUP (T-1128; default 0: off; read at each root): at a root without an incumbent in a model whose
 // quadratic rows are all cones, the LP-guided sub-MIP waits for the other root heuristics and runs only if none of

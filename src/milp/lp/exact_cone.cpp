@@ -7,6 +7,7 @@
 #include <limits>
 #include <utility>
 
+#include "milp/core/interrupt.hpp"
 #include "milp/core/types.hpp"
 
 namespace milp::exact {
@@ -136,7 +137,8 @@ double rounded(const Int& a, int& e) {
 }  // namespace
 
 ConeResult cone_ray(const SparseMatrix& A, const std::vector<double>& cl, const std::vector<double>& cu,
-                    const std::vector<double>& rl, const std::vector<double>& ru, long long max_work) {
+                    const std::vector<double>& rl, const std::vector<double>& ru, long long max_work,
+                    bool limits) {
   ConeResult r;
   const size_t n = static_cast<size_t>(A.num_major), m = static_cast<size_t>(A.num_minor) - 1;
   if (static_cast<long long>(m + 1) > max_work / 1024 / static_cast<long long>(std::max<size_t>(n, 1))) return r;
@@ -174,6 +176,7 @@ ConeResult cone_ray(const SparseMatrix& A, const std::vector<double>& cl, const 
     if (v < n) return !is_finite(s > 0 ? cu[v] : cl[v]);
     return !is_finite(s > 0 ? ru[v - n] : rl[v - n]);
   };
+  long long look = 0;  // the work at which the limits are looked at next
   for (;; ++r.pivots) {
     // Bland's rule: of the improving columns and of the rows that stop the entering one, each time the first variable.
     size_t in = n, out = m;
@@ -217,6 +220,10 @@ ConeResult cone_ray(const SparseMatrix& A, const std::vector<double>& cl, const 
         if (t[i][in].sign() != 0 && t[out][j].sign() != 0) a = difference(std::move(a), product(t[i][in], t[out][j], r.work));
         t[i][j] = quotient(std::move(a), den, r.work);
         ++r.work;
+        if (limits && r.work >= look) {  // some milliseconds
+          look = r.work + 1'000'000;
+          if (interrupted_or_expired()) return r;
+        }
       }
       if (r.work > max_work) return r;
     }

@@ -61,8 +61,8 @@
 // an answer of the solve without the scaling claims no better bound than the scaled search proved (T-0783). And a column
 // is only scaled if its box stays at least 1 wide, so that the tolerances on x' are small against what x can do.
 //
-// MILP_COL_UNIT_QUAD (T-0770; 1 by default since T-1016, 0: off; read per solve) does the same for models with a quadratic
-// objective or quadratic constraints, which MILP_COL_UNIT leaves alone, whole, at every value. The default needs that of
+// MILP_COL_UNIT_QUAD (T-0770; 2 by default since T-1304, 1 from T-1016 on, 0: off; read per solve) does the same for models
+// with a quadratic objective or quadratic constraints, which MILP_COL_UNIT leaves alone, whole. The default needs that of
 // MILP_QP_SUBST beside it (quad_subst.hpp, T-1013). Without that the convex QPLIB_8515, OPTIMAL at node 0 in 0.05 s with
 // the switch at 0, has no solution at the time limit, so T-1012 took back the default that T-0798 had made (it was in no
 // release). Its objective is convex only on the rows: 8001 columns have a cross term and no square. In their small unit the
@@ -97,6 +97,16 @@
 //   957 random models with SOS sets, indicators or semi-continuous columns), ends NUMERIC or has no point, the scaled answer
 //   stands as far as it is proven (T-0785): the choices of its point are kept, the rest is solved once more with exact
 //   zeros, and a point that holds in the user's units is returned with the scaled search's bound.
+//
+// MILP_COL_UNIT_QUAD=2 (T-1010; the default) changes one size in that rule. At 1 a product v x y counts as an entry
+// sqrt|v| of its row, as a square does. That is its size if x and y share a unit. If y is an ordinary column (an integer,
+// or one that its own entries call ordinary) and x is not, v x y is worth to x what a linear term v x is, and at 2 it
+// counts as |v| (where that is less). Example, x in units of 2^-21 beside an integer y: the objective's product 2^-21 x y
+// counted as 2^-10.5, above the threshold, so the objective was an ordinary row, x (2^-20.2 by its square) one of its
+// columns, and x stayed in its unit. There the convexity test (check_convexity), whose tolerances are relative to the
+// matrix's largest entry, takes the terms -2^-42 x^2 and -2^-19 x y of a nonconvex row for rounding errors beside 2 y^2,
+// though they are worth 25 and 100 at the bounds, and tangents of the "convex" row cut off the optimum (nonconvex fuzz
+// 555107-640: OPTIMAL -14.5456 for the maximum -14.5335). The test's tolerances stay as they are: QPLIB_8515 needs them.
 
 #include <vector>
 
@@ -109,7 +119,8 @@ namespace milp {
 // MILP_COL_UNIT: 0, 1, 2 or 3 (unset or a larger number too).
 int column_units_mode();
 bool column_units_enabled();  // not 0
-bool quadratic_units_enabled();  // MILP_COL_UNIT_QUAD: unset or not 0
+int quadratic_units_level();     // MILP_COL_UNIT_QUAD: 0, 1 (any other number too) or 2 (unset too)
+bool quadratic_units_enabled();  // not 0
 
 struct ColumnUnits {
   struct Col {

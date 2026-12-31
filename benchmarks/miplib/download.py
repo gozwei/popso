@@ -107,7 +107,8 @@ CANDIDATES = [
 # should solve most of them within a few minutes on 4 threads: every CANDIDATE
 # that HiGHS 1-thread solved or left with a small gap (< ~10%) at 120 s, plus
 # a diverse mix of harder candidates and of the 150k-200k nonzero instances.
-# Reference HiGHS/SCIP runs (120 s, 4 threads) are in reference/solutions.json.
+# Reference HiGHS/SCIP runs (120 s, --threads 4, but one tree-search worker in
+# HiGHS and one thread in SCIP) are in reference/solutions.json.
 WIDE_EXTRA = [
     "30n20b8", "50v-10", "app1-2", "blp-ic98", "bppc4-08", "chromaticindex512-7", "CMS750_4",
     "cost266-UUE", "csched007", "csched008", "dano3_5", "fhnw-binpack4-48", "gen-ip054", "germanrr",

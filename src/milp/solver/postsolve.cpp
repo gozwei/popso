@@ -86,7 +86,7 @@ HoldsExactCounts holds_exact_counts() {
 }
 
 bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, std::vector<double>& x,
-                  double primal_tol, std::vector<double>* refused) {
+                  double primal_tol, std::vector<double>* refused, const std::atomic<bool>* stop) {
   std::vector<double> lb = p.col_lb, ub = p.col_ub;
   bool any_cont = false;
   for (Index j = 0; j < p.num_cols(); ++j) {
@@ -108,6 +108,7 @@ bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, st
     opt.perturb = kPerturb;
     opt.tol.primal_feas = primal_tol;
     opt.time_limit = std::max(1.0, time_limit - timer.elapsed());
+    opt.stop = stop;
     if (lp.solve(opt) != LpStatus::Optimal) return false;
     y.assign(lp.x(), lp.x() + p.num_cols());
   } else {

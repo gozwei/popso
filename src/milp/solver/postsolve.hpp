@@ -1,6 +1,7 @@
 #pragma once
 // The search's answer on the presolved problem, mapped back to the original columns.
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <vector>
@@ -45,9 +46,10 @@ HoldsExactCounts holds_exact_counts();
 // Re-optimizes the continuous columns of x by an LP with the integer columns fixed at their rounded
 // values (unperturbed, primal feasibility tolerance primal_tol). Returns false, leaving x as it is, if
 // that LP fails or its point violates p by more than 1e-6. MILP_HOLDS_EXACT=2: a point refused by the exact miss
-// alone is given in *refused (if not null).
+// alone is given in *refused (if not null). stop (optional) ends the LP once set (false then).
 bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, std::vector<double>& x,
-                  double primal_tol = 1e-6, std::vector<double>* refused = nullptr);
+                  double primal_tol = 1e-6, std::vector<double>* refused = nullptr,
+                  const std::atomic<bool>* stop = nullptr);
 
 // MILP_HOLDS_EXACT=2: the best point of p that refused_check refused in a search by its exact miss alone. With the
 // switch off the search takes it; refused, it can leave the search with a worse incumbent, which postsolve refuses in
