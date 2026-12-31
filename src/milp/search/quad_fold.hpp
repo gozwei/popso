@@ -74,6 +74,7 @@ class QuadFold {
     Index nnz = 0;
   };
   Miss measure(const Row& r, const std::vector<double>& x) const;
+  double side_scale(const Row& r, const std::vector<double>& x) const;  // QuadRow::side_scale of the folded row, at most the row's own
   double quad_violation(const Row& r, const std::vector<double>& x) const;
   bool integer(Index j) const { return p_.is_int[static_cast<size_t>(j)] != 0; }
 

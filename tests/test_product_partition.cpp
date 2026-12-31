@@ -1,6 +1,6 @@
-// MILP_PRODUCT_PARTITION (T-1050; off by default): rows for the products of a column with every member of an exactly-one row
-// (presolve/product_partition.hpp). Small models point by point with and without the rows, each thing that must keep a
-// group out, a step of the proof left out, the limits, and the presolver and the solver around it.
+// MILP_PRODUCT_PARTITION (T-1050; 3 by default since T-1317): rows for the products of a column with every member of an
+// exactly-one row (presolve/product_partition.hpp). Small models point by point with and without the rows, each thing
+// that must keep a group out, a step of the proof left out, the limits, and the presolver and the solver around it.
 
 #include <algorithm>
 #include <cmath>
@@ -709,11 +709,11 @@ TEST(product_partition_solver) {
     CHECK_EQ(pre.stats().rows_before, p.num_rows());
     CHECK_EQ(pre.stats().nnz_before, p.A.nnz());
     if (st == PresolveStatus::Infeasible) CHECK(best == kInf);
-    for (const char* set : {"1", "2", "3", static_cast<const char*>(nullptr)}) {  // not set: off
-      const milp_test::ScopedEnv env("MILP_PRODUCT_PARTITION", set);
+    for (const std::string set : {"1", "2", "3", "0"}) {
+      const milp_test::ScopedEnv env("MILP_PRODUCT_PARTITION", set.c_str());
       const ProductPartitionCounts c0 = product_partition_counts();
       const SolveResult r = solve(m, quiet(), it % 2 ? at : Point{});
-      CHECK_EQ(product_partition_counts().attempts > c0.attempts, set != nullptr);
+      CHECK_EQ(product_partition_counts().attempts > c0.attempts, set != "0");
       if (best == kInf) {
         CHECK(r.status == Status::Infeasible);
         continue;
@@ -763,10 +763,10 @@ TEST(product_partition_quadratic) {
   CHECK(lower > 0);
 }
 
-// Off by default; on, one pass in a solve: not in a restart, not in a sub-MIP, none without a presolve. Incumbents reach
-// the callback in the model's own columns; a callback may stop the solve.
+// On by default (3); one pass in a solve: not in a restart, not in a sub-MIP, none without a presolve or at 0. Incumbents
+// reach the callback in the model's own columns; a callback may stop the solve.
 TEST(product_partition_once) {
-  CHECK_EQ(PresolveOptions{}.product_partition, 0);
+  CHECK_EQ(PresolveOptions{}.product_partition, 3);
   std::mt19937 rng(1050);
   auto pick = picker(rng);
   Sys s;
@@ -793,7 +793,8 @@ TEST(product_partition_once) {
     CHECK(static_cast<Index>(x.size()) == p.num_cols() && miss(p, x) <= 1e-6);
     return false;
   };
-  milp_test::ScopedEnv env("MILP_PRODUCT_PARTITION", nullptr);
+  milp_test::ScopedEnv env("MILP_PRODUCT_PARTITION", "0");
+  CHECK_EQ(PresolveOptions::from_env().product_partition, 0);
   const ProductPartitionCounts c0 = product_partition_counts();
   const SolveResult off = solve(m, q);
   CHECK_EQ(product_partition_counts().attempts, c0.attempts);
@@ -807,7 +808,7 @@ TEST(product_partition_once) {
   CHECK(seen > 0);
   REQUIRE(off.status == Status::Optimal && on.status == Status::Optimal);
   CHECK_NEAR(off.objective, on.objective, 1e-6);
-  env.set("MILP_PRODUCT_PARTITION", "3");
+  env.set("MILP_PRODUCT_PARTITION", nullptr);
   CHECK_EQ(PresolveOptions::from_env().product_partition, 3);
   const SolveResult three = solve(m, q);
   CHECK_EQ(product_partition_counts().equations - c.equations, 16);
@@ -859,8 +860,9 @@ TEST(product_partition_restart) {
     SolverParams q = quiet();
     q.threads = 2;
     q.deterministic = true;
+    milp_test::ScopedEnv env("MILP_PRODUCT_PARTITION", "0");
     const SolveResult off = solve(m, q);
-    milp_test::ScopedEnv env("MILP_PRODUCT_PARTITION", "2");
+    env.set("MILP_PRODUCT_PARTITION", "2");
     env.set("MILP_RESTART_FRAC", "0.001").set("MILP_RESTART_FRAC2", "0.001").set("MILP_RESTART_MIN", "1");
     env.set("MILP_RESTART_MINRED", "0").set("MILP_RESTART_WORK", "1e9");
     const ProductPartitionCounts c0 = product_partition_counts();

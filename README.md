@@ -353,7 +353,9 @@ End
   planes) added at the start, in the root cut loop and at every node whose LP point violates them
   (at an integral point of a model with cones alone, until three rounds in a row leave it in place);
   every candidate solution is checked against the exact rows, and one that violates only them gets
-  its continuous part from the fixed-integer outer approximation. In a model with cones alone, a
+  its continuous part from the fixed-integer outer approximation. The sides of the tangent planes are
+  summed without rounding error, so that a row such as `(x - y)^2 <= 1` keeps its feasible points where
+  the columns are around a billion. In a model with cones alone, a
   candidate that owes part of its value to the feasibility tolerance is replaced by the proven
   optimum of its integer values, where the solver finds one, and a node with all integers fixed
   does not close on a point of the interior-point method without such a proof (one exception: where
@@ -371,6 +373,10 @@ End
   QP above): over each quadratic row's tangent, or with the quadratic rows in the objective.
   Otherwise the outer approximation goes on from that point with a limited amount of work, and the
   answer is NUMERIC with that point where this proves nothing better.
+- The answer `UNBOUNDED` of a convex model with quadratic rows and without second-order cones comes with a point
+  that holds every constraint within 1e-6. Where the direction without end is proven but no such point is found in
+  time, the answer is `INF_OR_UNBD`. A model with second-order cones can end `UNBOUNDED` on the conic method's
+  certificate alone, without a point, also where it is infeasible.
 
 Conic models can also be read in the **CBF** format of CBLIB (`.cbf`, `.cbf.gz`, or `--format cbf`): cones
 F, L+, L-, L= and Q, QR on variables and on affine rows (a member that is not a single column gets its own
@@ -563,8 +569,9 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
 - **Presolve:** singleton rows and columns, bound, coefficient and GCD tightening, parallel rows
   and columns, dual fixing and dual bound strengthening, dominated columns, aggregation and
   substitution, probing, clique merging and clique extension, implications of binaries that exclude each other merged
-  into one row before probing, and so the bounds that such binaries give another column, with full postsolve. A
-  coefficient is never tightened, not even by rounding, below what its row needs. Each new
+  into one row before probing, and so the bounds that such binaries give another column; where a model has the products of
+  a variable with every member of an exactly-one constraint, the equation that their sum is the variable; all with full
+  postsolve. A coefficient is never tightened, not even by rounding, below what its row needs. Each new
   solution of the presolved model is checked against the original model during the search. Where
   identical variables are solved as one sum, only the final answer is; from half of the time limit
   on, the best solution of the sums is split back into the variables while the search runs. A better
@@ -589,6 +596,11 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   - lattice basis reduction for a first solution of a few equations over many integer variables.
 - **Branch-and-bound:**
   - reliability branching on pseudocosts with strong branching, whose proofs close subproblems at once;
+  - branching on sums of integer variables too, where a trial at the root LP finds one that beats every single variable;
+  - where a few integer variables leave a network once they have values, branching on these few first;
+  - the step between the values that the objective can take, also where its costs are fractions or its variables are
+    continuous ones that rows of integer variables hold: a subproblem less than one step better than the best solution
+    is dropped;
   - node-level domain propagation and conflict analysis;
   - where every variable is an integer one after presolve, a search by learned clauses beside the tree, whose proof that
     no solution, or no better one, exists ends the solve;

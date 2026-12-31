@@ -528,6 +528,8 @@ TEST(restart_primal2_restart_marks_restarted_roots) {
 // restores the old answer. Run as a user runs it (CLI defaults, gap 0) and as the fuzz ran it (1 thread,
 // deterministic, abs gap 1e-9, node limit 20000, the helpers' budgets).
 TEST(restart_keep_incumbent_scaled_vub6936) {
+  // MILP_OBJ_STEP (on by default since T-1317) closes the root, no restart
+  const milp_test::ScopedObjStep step_off(0);
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0614_scaled_vub_case6936.mps");
   struct Run {
     int threads;

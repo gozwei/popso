@@ -210,10 +210,11 @@ off; `lib/solu.py` applies it in `download.py`, `run.py`, `reference.py` and
 the tools, and the official value stays in `miplib_solu.json` as
 `solu_official`.  `python3 benchmarks/lib/solu.py NAME` prints the corrected
 value.  A correction changes the reference value only, never the checking.
-Today one entry: `binkar10_1` is 6742.200024 (HiGHS, SCIP and popso prove it);
+Today two entries. `binkar10_1` is 6742.200024 (HiGHS, SCIP and popso prove it);
 the official 6741.38 comes from a MIPLIB solution with integrality/bound
 violations of 8.2e-7, i.e. it exploits the 1e-6 tolerances (rounding it gives
-6742.2001).
+6742.2001). The best known value of `neos-4531126-vouga` is 525030.8846193; the
+official 13216.63 is not feasible with exact integers.
 
 ### Wide set (`sets/miplib_wide.txt`, 106 instances)
 

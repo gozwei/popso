@@ -246,8 +246,9 @@ struct PresolveOptions {
   // Before anything else, rows that hold at every integral point are added where the input has the products of a column
   // with every member of an exactly-one row: sum_i y_i = x (or >= x); at 2 also y + y' <= z for two exclusive columns;
   // at 3 only the equation, where every product is exact (product_partition.hpp; T-1050, T-1299). Nothing is taken
-  // away. solver.cpp asks for it in the first presolve of a solve only, and the sub-MIPs' presolves never do it. Off; MILP_PRODUCT_PARTITION=1 to 3 switches it on.
-  int product_partition = 0;
+  // away. solver.cpp asks for it in the first presolve of a solve only, and the sub-MIPs' presolves never do it. 3 by
+  // default since T-1317; MILP_PRODUCT_PARTITION=0 switches it off.
+  int product_partition = 3;
   // Also substitute non-singleton continuous columns with a nonzero objective coefficient whose bounds the
   // equation does not imply (the bounds stay as the row's sides; MILP_PRESOLVE_ON=subst_bounded). Off: such a
   // column keeps its bounds and variable bounds for the cut separators (tr12-30: the stock columns of the
@@ -497,6 +498,17 @@ struct PresolveOptions {
   bool keep_members = true;
   // Probing does not lift a row that the fixings of the same pass made redundant (MILP_LIFT_LIVE=0 switches it off).
   bool lift_live = true;
+  // The cap on a probing pass's liftings (new entries up to 10 % of the nonzeros) does not cut between equals where that
+  // breaks the problem's symmetry (off; MILP_LIFT_SYM=1 switches it on; lift_symmetry.hpp, T-1311): where the liftings
+  // under the cap would take the order of a symmetry group of 100 or more down by a factor of 10 or more, the cut moves
+  // back to where the liftings' score changes, and if the group is lost then too, the pass applies none. The top presolve
+  // and the restarts' only (sub_mip_presolve_options), and not where the solve handles no symmetry (--symmetry off,
+  // MILP_NO_SYMMETRY=1). lift_sym_time is the end of the solve's time limit, in seconds after the presolve's start; a
+  // pass's detections get the share lift_sym_share of what is left until then (the top-level solve: all of it in
+  // deterministic mode, else 3 %). Once they ran out of it, the cap stands for the rest of this presolve.
+  bool lift_sym = false;
+  double lift_sym_time = kInf;
+  double lift_sym_share = 1.0;
   // Probing does not lift a row whose max activity exceeds its side by no more than the row's tolerance and carried
   // rounding (row_tol: feas_tol plus the rounding the steps carried into the row), with lift_live on or off. Such a
   // row is redundant within its rounding, and a lift turns that rounding into a constraint: o1's fixing left
@@ -823,6 +835,7 @@ struct PresolveStats {
   long long probing_exact_bounds = 0;  // probe_exact_bounds: bounds returned without slack (ProbingResult::exact_bounds)
   long long probing_lifts = 0, probing_lift_fill = 0;  // lifted rows; of those, new entries
   long long probing_lift_carry = 0;  // lifts refused by lift_carry (the row redundant within its row_tol)
+  int lift_sym_passes = 0;           // lift_sym: passes that applied fewer liftings than the cap allows
   long long probing_conflicts = 0;                     // implications between binaries kept (literal pairs)
   int probing_passes = 0;
   long long sparsify_rows = 0, sparsify_removed = 0;  // row combinations; nonzeros removed by them (net)

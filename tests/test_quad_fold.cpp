@@ -130,6 +130,69 @@ TEST(quad_fold_fixes_the_integers_exactly) {
   CHECK(rounded == 0.0);
 }
 
+// MILP_OA_SIDE_EXACT: a folded row keeps the flags of its row. (x - y)^2 + 1e9 z <= 1e9 + 4 at z = 1 is (x - y)^2 <= 4. At
+// (2^30 + 4, 2^30) it is missed by 12, three times its side and nothing beside its terms of 2^62, and the tangent there
+// is x - y <= 2.5, whose side summed plainly is lost below those terms.
+TEST(quad_fold_keeps_the_exact_side) {
+  const double c = std::ldexp(1.0, 30);
+  ModelBuilder b;
+  const Index x = b.add_col("x", -1.0, -kInf, kInf), y = b.add_col("y", 0.0, -kInf, kInf);
+  const Index z = b.add_col("z", 0.0, 0.0, 1.0, VarType::Integer);
+  const Model m = b.build();
+  for (const bool on : {false, true}) {
+    MipProblem p, w;
+    REQUIRE(MipProblem::from_model(m, &p));
+    QuadRow q;
+    q.idx = {z}, q.val = {1e9};
+    q.qi = {x, x, y}, q.qj = {x, y, y}, q.qc = {1.0, -2.0, 1.0};
+    q.hi = 1e9 + 4.0;
+    q.exact_side = q.exact_miss = on;
+    p.quad_rows.push_back(q);
+    const QuadFold f(p);
+    REQUIRE(f.fold({-kInf, -kInf, 1.0}, {kInf, kInf, 1.0}, 0.0, w));
+    REQUIRE(w.quad_rows.size() == 1);
+    const QuadRow& r = w.quad_rows[0];
+    CHECK(r.hi == 4.0);
+    CHECK(r.exact_side == on);
+    CHECK(r.exact_miss == on);
+    const std::vector<double> at = {c + 4.0, c, 1.0};
+    CHECK_NEAR(r.violation(at.data()), on ? 3.0 : 0.0, 1e-9);
+    CHECK_NEAR(f.violation(at, 2.0, 1e-6), on ? 3.0 : 0.0, 1e-9);
+    std::vector<double> grad(3, 0.0);
+    std::vector<std::pair<Index, double>> g;
+    double rhs = 0.0;
+    REQUIRE(r.linearize(at.data(), grad, g, rhs));
+    std::sort(g.begin(), g.end());
+    REQUIRE(g.size() == 2 && g[0].first == x && g[0].second > 0.0 && g[1].second == -g[0].second);
+    if (on) CHECK_NEAR(rhs / g[0].second, 2.5, 1e-9);
+  }
+}
+
+// And its miss is measured against the smaller of the two sides. (x - z)^2 <= 4 at z = 2^20 is x^2 - 2^21 x <= 4 - 2^40: at
+// x = z + 4 the row is missed by 12, three times its side, and by 1e-11 of the folded one.
+TEST(quad_fold_exact_miss_by_the_smaller_side) {
+  const double c = std::ldexp(1.0, 20);
+  ModelBuilder b;
+  const Index x = b.add_col("x", -1.0, -kInf, kInf), z = b.add_col("z", 0.0, 0.0, 2.0 * c, VarType::Integer);
+  MipProblem p, w;
+  REQUIRE(MipProblem::from_model(b.build(), &p));
+  QuadRow q;
+  q.qi = {x, z, z}, q.qj = {x, x, z}, q.qc = {1.0, -2.0, 1.0};
+  q.hi = 4.0;
+  q.exact_side = q.exact_miss = true;
+  p.quad_rows.push_back(q);
+  const QuadFold f(p);
+  const std::vector<double> miss = {c + 4.0, c}, on = {c + 2.0, c};
+  CHECK_NEAR(p.quad_rows[0].violation(miss.data()), 3.0, 1e-9);
+  CHECK_NEAR(f.violation(miss, 2.0, 1e-6), 3.0, 1e-9);
+  CHECK(f.violation(on, 2.0, 1e-6) <= 0.0);
+  REQUIRE(f.fold({-kInf, c}, {kInf, c}, 0.0, w));
+  REQUIRE(w.quad_rows.size() == 1);
+  CHECK(w.quad_rows[0].hi == 4.0 - c * c);
+  CHECK_NEAR(w.quad_rows[0].violation(miss.data()), 3.0, 1e-9);
+  CHECK(w.quad_rows[0].violation(on.data()) <= 0.0);
+}
+
 TEST(quad_int_slack_answers) {
   struct Case {
     const char* text;

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "milp/core/once_switch.hpp"
+#include "milp/search/obj_step.hpp"
 #include "test_framework.hpp"
 
 namespace milp_test {
@@ -29,6 +30,15 @@ class ScopedSwitch {
 
  private:
   std::vector<std::pair<milp::OnceSwitch, std::optional<double>>> saved_;
+};
+
+// MILP_OBJ_STEP, read once a process too (search/obj_step.hpp), at a value for the time of the scope; no nesting.
+class ScopedObjStep {
+ public:
+  explicit ScopedObjStep(int mode) { milp::set_obj_step(mode); }
+  ScopedObjStep(const ScopedObjStep&) = delete;
+  ScopedObjStep& operator=(const ScopedObjStep&) = delete;
+  ~ScopedObjStep() { milp::set_obj_step(-1); }
 };
 
 }  // namespace milp_test

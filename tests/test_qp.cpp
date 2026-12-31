@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "milp/core/exact_sum.hpp"
+#include "milp/core/interrupt.hpp"
 #include "milp/core/model.hpp"
 #include "milp/cuts/cut.hpp"
 #include "milp/io/lp_reader.hpp"
@@ -2712,6 +2713,7 @@ TEST(quad_descent_on_quadratic_rows) {
   };
   {
     const RefusedBoundOff old;
+    const milp_test::ScopedEnv sides("MILP_OA_SIDE_EXACT", "0");  // (on by default since T-1317: NUMERIC, no point)
     falls(curve);
   }
   const SolveResult priced = solve(
@@ -2789,11 +2791,13 @@ TEST(quad_ray_point_of_a_proven_way_down) {
                      "Bounds\n x0 free\n -4008 <= x1\n x2 free\nEnd\n")};
   milp_test::ScopedEnv ray("MILP_QUAD_RAY", nullptr);
   for (const Model& m : models) {
-    for (const char* on : {static_cast<const char*>(nullptr), "1", "2"}) {
+    for (const char* on : {"0", "1", "2", static_cast<const char*>(nullptr)}) {  // 2 is the default since T-1317
       milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", on);
+      // With exact sides (the default since T-1317) a model has a point that holds without the switch.
+      if (on && on[0] == '0') env.set("MILP_OA_SIDE_EXACT", "0");
       const SolveResult r = solve(m, quiet());
-      if (!on) {
-        CHECK(r.status == Status::InfeasibleOrUnbounded);  // the default, as before
+      if (on && on[0] == '0') {
+        CHECK(r.status == Status::InfeasibleOrUnbounded);  // as before
         continue;
       }
       CHECK(r.status == Status::Unbounded);
@@ -2820,15 +2824,17 @@ TEST(quad_ray_point_is_judged) {
   // T-1010, MILP_QUAD_RAY_POINT=2: infeasible models (exact certificates) with a proven way down that were UNBOUNDED at a
   // point of the search that misses the quadratic row by 6.1e3, 3.8e8 and 1.6e7, within a tolerance relative to its terms.
   // No point holds, and the multipliers of the conic method without the objective prove that there is none (the method
-  // itself ends in a numerical error on the first two).
+  // itself ends in a numerical error on the first two). At 0 and 1 the fault shows without exact sides only
+  // (MILP_OA_SIDE_EXACT, on by default since T-1317).
   const std::string dir = std::string(MILP_SOURCE_DIR) + "/tests/data/regression/";
   int wrong_before = 0, proven = 0;
-  for (const char* on : {static_cast<const char*>(nullptr), "1", "2"}) {
+  for (const char* on : {"0", "1", "2"}) {
     milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", on);
+    if (on[0] != '2') env.set("MILP_OA_SIDE_EXACT", "0");
     for (const Model& m : {read_mps(dir + "t1010_inf_r993_156.mps"), read_mps(dir + "t1010_inf_r993_270.mps"),
                            read_lp(dir + "t1010_inf_9561_76.lp")}) {
       const SolveResult r = solve(m, quiet());
-      if (!on || on[0] == '1') {
+      if (on[0] != '2') {
         wrong_before += r.status == Status::Unbounded;
         continue;
       }
@@ -2846,16 +2852,103 @@ TEST(quad_ray_point_is_judged) {
   CHECK(s != Status::Unbounded && s != Status::Optimal);
 }
 
+TEST(quad_ray_point_keeps_a_right_unbounded) {
+  // T-1298: unbounded models that are feasible only just (planted: the least of the quadratic row's part over the linear row
+  // is its side). The search's point misses the row, and neither the search without the objective nor the bounds' point
+  // gives one that holds; at MILP_QUAD_RAY_POINT=2 the answer fell from UNBOUNDED to INF_OR_UNBD. Now the point that
+  // refutes infeasibility (it misses the row by 46 and 0.003) is moved to where the row is least, and holds there. The twins
+  // with a lower side stay infeasible. In the third the point where the row is least still misses by the rounding of its large
+  // values, and is settled by a column with a finer spacing.
+  const std::string dir = std::string(MILP_SOURCE_DIR) + "/tests/data/regression/";
+  for (const char* set : {"0", "2"}) {
+    const bool on = set[0] == '2';
+    milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", set);
+    for (const char* name : {"t1298_free_4.lp", "t1298_free_17.lp", "t1298_free_1298777_9.lp"}) {
+      const Model m = read_lp(dir + name);
+      const SolveResult r = solve(m, quiet());
+      CHECK(r.status == Status::Unbounded);
+      REQUIRE(r.has_solution && r.x.size() == static_cast<size_t>(m.num_cols()));
+      if (on) CHECK(quad_point_miss(m, r.x).miss <= 1e-6);
+    }
+    for (const char* name : {"t1298_inf_4.lp", "t1298_inf_17.lp"}) {
+      const Status s = solve(read_lp(dir + name), quiet()).status;
+      CHECK(s == Status::Infeasible || (!on && s == Status::InfeasibleOrUnbounded));
+    }
+  }
+}
+
+TEST(least_miss_point_is_integral) {
+  // T-1313: an integer column with fractional bounds. Rounded and then clamped, k = 0 became 0.3, and the disc then has
+  // points to spare: a point that is none. With k = 1 it is feasible at x = y = 1 only.
+  const auto disc = [](const std::string& bounds) {
+    return read_lp_string("Minimize\n obj: z\nSubject To\n q: k - 2 x - 2 y + [ x^2 + y^2 ] <= -1\nBounds\n x free\n y free\n"
+                          " z free\n" + bounds + "\nGeneral\n k\nEnd\n");
+  };
+  const auto column = [](const Model& m, const std::string& name) {
+    return static_cast<size_t>(std::find(m.col_names.begin(), m.col_names.end(), name) - m.col_names.begin());
+  };
+  const struct {
+    const char* bounds;
+    double from;
+    bool point;
+  } cases[] = {{" 0.3 <= k <= 2.6", 0.0, true}, {" -1.5 <= k <= 1.4", 7.0, true}, {" 0.3 <= k <= 0.8", 0.0, false}};
+  for (const auto& c : cases) {
+    const Model m = disc(c.bounds);
+    const size_t k = column(m, "k");
+    REQUIRE(k < m.col_names.size());
+    std::vector<double> x(static_cast<size_t>(m.num_cols()), 0.0);
+    x[k] = c.from;
+    const std::vector<double> given = x;
+    CHECK(least_miss_quad_point(m, x, 10.0) == c.point);
+    if (!c.point) {
+      CHECK(x == given);
+      continue;
+    }
+    CHECK(x[k] == 1.0);
+    CHECK(quad_point_miss(m, x).miss <= 1e-6);
+  }
+}
+
+TEST(qp_steps_stop_at_the_deadline) {
+  // T-1313: the active-set method and qp_polish poll the thread's deadline (least_miss_quad_point sets one); no time is
+  // measured here. Without a deadline the same calls have their answer.
+  const Model m = read_lp_string("Minimize\n obj: - 4 x - 4 y + [ 2 x^2 + 2 y^2 ] / 2\nSubject To\n r: x + y <= 2\nBounds\n"
+                                 " 0 <= x <= 9\n 0 <= y <= 9\nEnd\n");
+  MipProblem p;
+  REQUIRE(MipProblem::from_model(m, &p));
+  ActiveSetQp as(p, {});
+  const std::vector<double> zero(2, 0.0);
+  CHECK(as.solve(p.col_lb, p.col_ub, {}, zero, 1000000000LL).status == ActiveSetResult::Status::Optimal);
+  std::vector<double> x = {0.9, 0.9}, y = {-2.0};
+  CHECK(qp_polish(p, x, y).gap < 1e-9);
+  const Model late = read_lp(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t1298_free_17.lp");
+  std::vector<double> z(static_cast<size_t>(late.num_cols()), 0.0);
+  {
+    const DeadlineScope past(0.0);
+    const ActiveSetResult r = as.solve(p.col_lb, p.col_ub, {}, zero, 1000000000LL);
+    CHECK(r.status == ActiveSetResult::Status::Failed && std::string(r.reason) == "time limit");
+    std::vector<double> u = {0.9, 0.9}, v = {-2.0};
+    qp_polish(p, u, v);
+    CHECK(u[0] == 0.9 && u[1] == 0.9);
+    CHECK(!least_miss_quad_point(late, z, 10.0));
+  }
+  CHECK(deadline_left() == kInf);
+  CHECK(!least_miss_quad_point(late, z, 0.0));
+  CHECK(least_miss_quad_point(late, z, 10.0));
+}
+
 TEST(oa_start_that_holds_refutes_infeasible) {
   // T-1010, MILP_OA_START_HOLDS (on by default since T-1304): the optimum is 0. The conic point rounded and polished holds
   // with 2.3e-10; the search refused it as its start, kept its objective as the cutoff and closed the root (off by 3.6e-4
   // on free columns) on it: INFEASIBLE. Now any answer has a point, and OPTIMAL only one that is right. (So on arm64.
-  // On x86-64 the search takes other points: NUMERIC with or without the switch, which has nothing to do there.)
+  // On x86-64 the search takes other points: NUMERIC with or without the switch, which has nothing to do there.) The fault
+  // shows without exact sides only (MILP_OA_SIDE_EXACT, on by default since T-1317).
   const std::string dir = std::string(MILP_SOURCE_DIR) + "/tests/data/regression/";
   const Model m = read_mps(dir + "t1010_freem_r993_231.mps");
   bool fault = false;  // without the switch
   for (const char* value : {"0", static_cast<const char*>(nullptr), "1"}) {
     milp_test::ScopedEnv env("MILP_OA_START_HOLDS", value);
+    env.set("MILP_OA_SIDE_EXACT", "0");
     const SolveResult r = solve(m, quiet());
     std::printf("  MILP_OA_START_HOLDS=%s: %s %.10g (bound %.10g)\n", value ? value : "", to_string(r.status),
                 r.has_solution ? r.objective : 0.0, r.bound);

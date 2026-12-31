@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <utility>
 
 #include "milp/core/timer.hpp"
@@ -59,6 +60,13 @@ inline bool interrupted() {
 inline bool deadline_passed() {
   const auto d = detail::t_interrupt.deadline;
   return d != std::chrono::steady_clock::time_point::max() && clock_now() >= d;
+}
+
+// Seconds until the current deadline (negative once it has passed); infinity without one, and then the clock is not read.
+inline double deadline_left() {
+  const auto d = detail::t_interrupt.deadline;
+  if (d == std::chrono::steady_clock::time_point::max()) return std::numeric_limits<double>::infinity();
+  return std::chrono::duration<double>(d - clock_now()).count();
 }
 
 // interrupted() or deadline_passed(): for loops that poll interrupts at a fine grain (inside a

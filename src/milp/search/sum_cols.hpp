@@ -1,7 +1,7 @@
 #pragma once
-// MILP_SUM_COLS (T-1227; 0: off, the default; 1: statistics only; 2: in the model; 3: in the model, but only the sums (a)
-// below, probed for at most kSumProbeWorkMin whatever the root LP took, T-1300): sums of integer columns, probed at the
-// root LP as strong branching probes columns.
+// MILP_SUM_COLS (T-1227; 0: off; 1: statistics only; 2: in the model; 3, the default since T-1317: in the model, but only
+// the sums (a) below, probed for at most kSumProbeWorkMin whatever the root LP took, T-1300): sums of integer columns,
+// probed at the root LP as strong branching probes columns.
 //
 // Integer columns can stand in for each other without being interchangeable. A branch on one of them then moves the LP on
 // to the next one, while a branch on their sum ("at most 3 of these", "at least 4") cannot be dodged. A sum of integer
@@ -51,8 +51,8 @@ namespace milp {
 
 // MILP_SUM_COLS, 0 to 3 (above). Read on every call (tests set it).
 int sum_cols_mode();
-// MILP_SUM_COLS_SRC: the sources the sums are read off, a bit each (SumCollectOptions::sources; default 7, all three, and
-// at level 3 1, the rows with continuous columns).
+// MILP_SUM_COLS_SRC: the sources the sums are read off, a bit each (SumCollectOptions::sources; default 1, the rows with
+// continuous columns, and at the levels 1 and 2 7, all three).
 int sum_cols_sources();
 
 enum class SumSource : signed char { MixedRow = 0, IntegerRow = 1, Cost = 2 };

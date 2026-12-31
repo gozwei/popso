@@ -175,13 +175,27 @@ QuadFold::Miss QuadFold::measure(const Row& r, const std::vector<double>& x) con
   return out;
 }
 
+double QuadFold::side_scale(const Row& r, const std::vector<double>& x) const {
+  auto val = [&](Index j) { return std::round(x[static_cast<size_t>(j)]); };
+  ExactSum side(is_finite(r.hi) ? r.hi : r.lo);
+  for (const auto& [j, a] : r.lin) {
+    if (integer(j)) side.add_product(-a, val(j));
+  }
+  for (size_t k = 0; k < r.qc.size(); ++k) {
+    if (integer(r.qi[k]) && integer(r.qj[k])) side.add_product(-r.qc[k], val(r.qi[k]), val(r.qj[k]));
+  }
+  // Never more than the row itself allows: 5 x^2 - 10 x y + 6 y^2 ... <= 67684 with integers at 8190 has a folded side of
+  // 1.8e9, and a point that misses the row by 1826 was within 1e-6 of it.
+  return std::min(p_.quad_rows[static_cast<size_t>(r.source)].side_scale(), std::max(1.0, std::abs(side.value())));
+}
+
 double QuadFold::quad_violation(const Row& r, const std::vector<double>& x) const {
   const QuadRow& q = p_.quad_rows[static_cast<size_t>(r.source)];
   double v = -kInf;
   if (q.cone) v = worse(v, q.violation(x.data()));
   if (r.convex) {
     const Miss f = measure(r, x);
-    v = worse(v, f.miss / std::max(1.0, f.scale));
+    v = worse(v, f.miss / (q.exact_miss ? side_scale(r, x) : std::max(1.0, f.scale)));
   }
   return v;
 }
@@ -386,7 +400,8 @@ bool QuadFold::fold(const std::vector<double>& lb, const std::vector<double>& ub
     const Row& r = quads_[static_cast<size_t>(quad_of_[s])];
     Folding f(r.lo, r.hi);
     QuadRow w;
-    w.exact_side = q.exact_side;
+    w.exact_side = q.exact_side, w.exact_miss = q.exact_miss;
+    if (q.exact_miss) w.side_cap = q.side_scale();
     for (const auto& [j, a] : r.lin) {
       if (integer(j)) f.constant(a, at(j), 1.0);
       else f.term(j, a, 1.0);

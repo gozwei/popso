@@ -1,7 +1,7 @@
 #!/bin/bash
 # The gate's identity counts alone (deterministic node / LP iteration counts), for a quick check of a change
 # that must not alter the search:  python3 tools/bench_slot.py -- tools/identity.sh [build-dir]
-# Expected: cflp_medium_1 2022 / 168143, gap_medium_1 4943 / 128846, mas74 2017 / 20565.
+# Expected: cflp_medium_1 2022 / 168143, gap_medium_1 4943 / 128846, mas74 2042 / 22848.
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 for i in cflp_medium_1 gap_medium_1; do
