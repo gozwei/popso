@@ -13,6 +13,7 @@
 #include <exception>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -47,6 +48,8 @@ struct popso_model {
   std::atomic<bool> interrupt{false};  // popso_interrupt
   popso_incumbent_callback callback = nullptr;
   void* callback_data = nullptr;
+  milp::OfferedSolution offered;  // popso_offer_solution
+  std::mutex matrix_mu;           // for flush_matrix: popso_offer_solution may run beside popso_solve
   std::unordered_map<std::string, Index> name_index;  // lazily built by popso_find_var
   bool name_index_valid = false;
   std::string error;
@@ -65,14 +68,9 @@ struct ApiError {
 
 [[noreturn]] void fail(int code, std::string message) { throw ApiError{code, std::move(message)}; }
 
-// Runs f, translating exceptions into error codes and the handle's (or the thread's) last error.
+// Runs f, translating exceptions into error codes and err.
 template <class F>
-int guarded(popso_model* m, F&& f) {
-  std::string& err = m ? m->error : g_error;
-  if (!m) {
-    g_error = "null model handle";
-    return POPSO_ERROR_INVALID_ARGUMENT;
-  }
+int translated(std::string& err, F&& f) {
   try {
     f();
     err.clear();
@@ -90,6 +88,16 @@ int guarded(popso_model* m, F&& f) {
     err = "unknown error";
     return POPSO_ERROR_INTERNAL;
   }
+}
+
+// Into the handle's last error, or the thread's for a null handle.
+template <class F>
+int guarded(popso_model* m, F&& f) {
+  if (!m) {
+    g_error = "null model handle";
+    return POPSO_ERROR_INVALID_ARGUMENT;
+  }
+  return translated(m->error, std::forward<F>(f));
 }
 
 // Const queries record errors too (the error string is not part of the logical state).
@@ -148,11 +156,22 @@ int from_status(milp::Status s) {
   return POPSO_STATUS_UNKNOWN;
 }
 
-// The model changed: the result and the name index are stale.
-void touched(popso_model* m) {
+void drop_result(popso_model* m) {
   m->solved = false;
   m->result = milp::SolveResult{};
   m->name_index_valid = false;
+}
+
+void drop_offered(popso_model* m) {
+  std::lock_guard<std::mutex> lk(m->offered.mu);
+  m->offered.key = milp::kInf;
+  m->offered.x.clear();
+}
+
+// The model changed: the result, the name index and an offered solution are stale.
+void touched(popso_model* m) {
+  drop_result(m);
+  drop_offered(m);
 }
 
 void check_var(const popso_model* m, int j) {
@@ -940,8 +959,11 @@ int popso_clear_start(popso_model* m) {
 
 int popso_solve(popso_model* m) {
   return guarded(m, [&] {
-    touched(m);
-    flush_matrix(m);
+    drop_result(m);
+    {
+      std::lock_guard<std::mutex> lk(m->matrix_mu);
+      flush_matrix(m);
+    }
     m->model.validate();
     std::vector<double> start = m->start;
     if (!start.empty()) start.resize(m->model.num_cols(), kNaN);  // variables added after set_start
@@ -955,8 +977,10 @@ int popso_solve(popso_model* m) {
         return cb(data, objective, bound, x.data(), static_cast<int>(x.size())) != 0;
       };
     }
+    params.offered = &m->offered;
     m->result = milp::solve(m->model, params, start);
     m->solved = true;
+    drop_offered(m);
   });
 }
 
@@ -971,6 +995,35 @@ int popso_set_incumbent_callback(popso_model* m, popso_incumbent_callback cb, vo
   return guarded(m, [&] {
     m->callback = cb;
     m->callback_data = cb ? user_data : nullptr;
+  });
+}
+
+int popso_offer_solution(popso_model* m, const double* x, int num_vars) {
+  // Not the handle's error string: the solve's thread may be writing it.
+  return translated(g_error, [&] {
+    if (!m) fail(POPSO_ERROR_INVALID_ARGUMENT, "null model handle");
+    const milp::Model& model = m->model;
+    if (!x || num_vars != model.num_cols()) {
+      fail(POPSO_ERROR_INVALID_ARGUMENT, "offer_solution: needs one value per variable");
+    }
+    if (model.has_quadratic() || model.has_quadratic_rows() || model.has_logical() || !model.objectives.empty()) {
+      fail(POPSO_ERROR_INVALID_ARGUMENT, "offer_solution: only for linear models with one objective");
+    }
+    {
+      std::lock_guard<std::mutex> lk(m->matrix_mu);
+      flush_matrix(m);
+    }
+    std::vector<double> point(x, x + num_vars);
+    const double value = model.objective_value(point);
+    if (!std::isfinite(value) || model.violation(point).max() > 1e-6) {
+      fail(POPSO_ERROR_INVALID_ARGUMENT, "offer_solution: the solution violates the model");
+    }
+    const double key = model.sense == milp::ObjSense::Maximize ? -value : value;
+    std::lock_guard<std::mutex> lk(m->offered.mu);
+    if (key < m->offered.key) {
+      m->offered.x = std::move(point);
+      m->offered.key = key;
+    }
   });
 }
 

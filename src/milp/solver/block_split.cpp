@@ -335,6 +335,7 @@ SearchOptions BlockRun::block_options(size_t k, const MipProblem& b) const {
   o.debug_point.clear();
   if (static_cast<Index>(o_.debug_point.size()) == q_.num_cols()) o.debug_point = restricted(o_.debug_point, block);
   o.on_incumbent = nullptr;
+  o.take_offered = nullptr;
   o.on_trace = nullptr;
   if (!o_.on_incumbent && !o_.on_trace) return o;
   // A point of this block is one of the whole problem only with a point of every other block.

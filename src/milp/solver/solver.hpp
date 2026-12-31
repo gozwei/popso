@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,13 @@ const char* to_string(Status s);
 // large LPs where it was measured to win (see branch_and_bound.cpp, use_barrier_root).
 enum class LpMethod { Auto = 0, Simplex = 1, Barrier = 2 };
 const char* to_string(LpMethod m);
+
+// The best solution offered from outside a solve (popso_offer_solution), in the model's columns.
+struct OfferedSolution {
+  std::mutex mu;
+  std::atomic<double> key{kInf};  // its objective, for minimization; polled without mu
+  std::vector<double> x;
+};
 
 struct SolverParams {
   double time_limit = kInf;   // seconds
@@ -86,6 +94,8 @@ struct SolverParams {
   // then, as on the final call of a solved model (then its own, such as Status::Optimal). With several
   // objectives no later stage is solved either. Not for quadratic objectives.
   std::function<bool(const std::vector<double>& x, double objective, double bound)> on_incumbent;
+  // Read while the solve runs. Not in deterministic mode.
+  OfferedSolution* offered = nullptr;
   // Record SolveResult::incumbent_trace (popso --profile). It only notes what the search reports
   // (no postsolve, no callback), so a deterministic search is the same with and without it.
   bool trace_incumbents = false;

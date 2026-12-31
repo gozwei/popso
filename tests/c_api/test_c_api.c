@@ -320,6 +320,73 @@ static void test_control_and_fixed_duals(void) {
   popso_free(m);
 }
 
+/* Hands over a solution at the first incumbent. */
+struct offer_state {
+  popso_model* m;
+  const double* x;
+  int calls;
+  int code;
+};
+
+static int offer_at_first(void* data, double objective, double bound, const double* x, int num_vars) {
+  struct offer_state* s = (struct offer_state*)data;
+  (void)objective;
+  (void)bound;
+  (void)x;
+  if (s->calls++ == 0) s->code = popso_offer_solution(s->m, s->x, num_vars);
+  return 0;
+}
+
+static void test_offer_solution(void) {
+  const double best[3] = {2, 0, 1}, other[3] = {0, 0, 4}, broken[3] = {9, 9, 9};
+  const int pair[2] = {0, 1};
+  popso_model* m = build_small();
+  double obj, optimum;
+  CHECK(popso_offer_solution(NULL, best, 3) == POPSO_ERROR_INVALID_ARGUMENT);
+  CHECK(popso_offer_solution(m, best, 2) == POPSO_ERROR_INVALID_ARGUMENT);
+  CHECK(popso_offer_solution(m, broken, 3) == POPSO_ERROR_INVALID_ARGUMENT);
+  CHECK(strstr(popso_last_error(NULL), "violates the model") != NULL);
+  /* A change of the model drops an offer: x <= 1 leaves 12 at (0, 0, 4). */
+  CHECK_OK(popso_offer_solution(m, best, 3));
+  CHECK_OK(popso_set_var_bounds(m, 0, 0.0, 1.0));
+  CHECK_OK(popso_solve(m));
+  CHECK_OK(popso_get_objective(m, &obj));
+  CHECK_NEAR(obj, 12.0);
+  CHECK_OK(popso_offer_solution(m, other, 3));
+  CHECK_OK(popso_add_sos(m, POPSO_SOS1, 2, pair, NULL, NULL, NULL));
+  CHECK(popso_offer_solution(m, other, 3) == POPSO_ERROR_INVALID_ARGUMENT);
+  popso_free(m);
+
+  m = popso_create();
+  if (popso_read_mps(m, POPSO_SOURCE_DIR "/benchmarks/instances/cflp_medium_1.mps") == POPSO_OK) {
+    const int n = popso_num_vars(m);
+    double* x = (double*)malloc(sizeof(double) * (size_t)n);
+    struct cb_state st;
+    struct offer_state s;
+    CHECK_OK(popso_set_param(m, "threads", 2));
+    CHECK_OK(popso_solve(m));
+    CHECK_OK(popso_get_objective(m, &optimum));
+    CHECK_OK(popso_get_solution(m, x, n));
+    /* Before a solve: the search has it first. */
+    memset(&st, 0, sizeof st);
+    st.stop_after = 1;
+    CHECK_OK(popso_set_incumbent_callback(m, record_incumbent, &st));
+    CHECK_OK(popso_offer_solution(m, x, n));
+    CHECK_OK(popso_solve(m));
+    CHECK_NEAR(st.objectives[0], optimum);
+    /* During a solve that ends after the root. */
+    s.m = m, s.x = x, s.calls = 0, s.code = -1;
+    CHECK_OK(popso_set_incumbent_callback(m, offer_at_first, &s));
+    CHECK_OK(popso_set_param(m, "node_limit", 1));
+    CHECK_OK(popso_solve(m));
+    CHECK(s.code == POPSO_OK);
+    CHECK_OK(popso_get_objective(m, &obj));
+    CHECK_NEAR(obj, optimum);
+    free(x);
+  }
+  popso_free(m);
+}
+
 static void test_files_and_start(void) {
   const char* mps = POPSO_BINARY_DIR "/c_api_test_small.mps";
   const char* sol = POPSO_BINARY_DIR "/c_api_test_small.sol";
@@ -687,6 +754,7 @@ int main(void) {
   RUN(test_infeasible_and_lp);
   RUN(test_files_and_start);
   RUN(test_control_and_fixed_duals);
+  RUN(test_offer_solution);
   RUN(test_objectives);
   if (failures) {
     fprintf(stderr, "c_api: %d of %d checks failed\n", failures, checks);

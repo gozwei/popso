@@ -486,6 +486,9 @@ status is `POPSO_STATUS_INTERRUPTED`, or the solve's own (such as `POPSO_STATUS_
 finished by then, as on its final call; a solution that the final check refuses gives
 `POPSO_STATUS_NUMERICAL_ERROR` here too.
 
+A heuristic of your own can run beside the solve: `popso_offer_solution(m, x, n)`, called from its
+thread, hands popso a solution, which becomes the incumbent if it is better than the search's own.
+
 ### Python
 
 The Python package in [`python/`](python) uses `ctypes` to load the shared library. It needs no
@@ -513,6 +516,9 @@ print(r.duals, r.reduced_costs, r.fixed_mip_duals)
 # Following the incumbents; returning True stops the solve (status "INTERRUPTED" unless it was finished)
 m.set_incumbent_callback(lambda objective, bound, x: print(objective, bound))
 r = m.solve()
+
+# From another thread while solve() runs: a solution found by other means, one value per variable
+m.offer_solution(values)
 
 # Logical constraints
 b = m.add_var(vtype=popso.BINARY, name="b")

@@ -21,11 +21,12 @@
  *    read). Infinite bounds are given as +-POPSO_INFINITY or IEEE infinity
  *    (any |value| >= 1e30 counts as infinite); queries return IEEE infinity.
  *  - A handle may be used by one thread at a time; separate handles may be
- *    used from different threads concurrently. The exception is
+ *    used from different threads concurrently. The exceptions are
  *    popso_interrupt, which may be called from any thread (or a signal
- *    handler) while another thread solves. Note that the memory limit is
+ *    handler) while another thread solves, and popso_offer_solution, which
+ *    other threads may call while one solves. Note that the memory limit is
  *    also checked against the resident size of the whole process.
- *  - Changing the model discards the last result.
+ *  - Changing the model discards the last result and an offered solution.
  *  - The objective may have a quadratic part 1/2 x^T Q x (popso_set_q).
  *    Convex (Q positive semidefinite when minimizing, negative semidefinite
  *    when maximizing): continuous QPs are solved by the barrier method (no
@@ -350,12 +351,22 @@ POPSO_API int popso_interrupt(popso_model* m);
  * or the solve's own (such as POPSO_STATUS_OPTIMAL) if it was finished by
  * then, as on its final call (POPSO_STATUS_NUMERICAL_ERROR if the final check
  * refuses the solution, see popso_interrupt). The callback must not call popso
- * functions on m other than popso_interrupt. Not called for quadratic
- * objectives. */
+ * functions on m other than popso_interrupt and popso_offer_solution. Not
+ * called for quadratic objectives. */
 typedef int (*popso_incumbent_callback)(void* user_data, double objective, double bound, const double* x,
                                         int num_vars);
 /* Sets (or with cb == NULL removes) the incumbent callback. */
 POPSO_API int popso_set_incumbent_callback(popso_model* m, popso_incumbent_callback cb, void* user_data);
+
+/* Hands a solution found by other means (one value per variable) to the
+ * popso_solve that another thread runs on m, or to the next one. If it is
+ * better than the search's own, it becomes the incumbent; the solve returns
+ * nothing worse. No effect with the deterministic parameter.
+ * Returns POPSO_ERROR_INVALID_ARGUMENT, described by popso_last_error(NULL),
+ * if the solution violates the model by more than 1e-6 or the model has
+ * quadratic terms, several objectives, SOS or indicator constraints or
+ * semi-continuous variables. */
+POPSO_API int popso_offer_solution(popso_model* m, const double* x, int num_vars);
 
 POPSO_API int popso_get_status(const popso_model* m); /* POPSO_STATUS_*, NOT_SOLVED before a solve */
 POPSO_API int popso_has_solution(const popso_model* m); /* 1 if a feasible solution is known */

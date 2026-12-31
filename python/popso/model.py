@@ -1037,6 +1037,18 @@ class Model:
         self._check(lib.popso_set_incumbent_callback(self._h, cb, None))
         self._callback = cb
 
+    def offer_solution(self, values):
+        """Hands a solution found by other means (one value per variable) to the solve() that another
+        thread runs, or to the next one. If it is better than the search's own, it becomes the incumbent;
+        solve() returns nothing worse. No effect with deterministic=True.
+
+        Raises PopsoError if the solution violates the model by more than 1e-6 or the model has quadratic
+        terms, several objectives, SOS or indicator constraints or semi-continuous variables."""
+        val = [float(v) for v in values]
+        code = lib.popso_offer_solution(self._h, _darray(val), len(val))
+        if code != 0:
+            raise PopsoError(code, _dec(lib.popso_last_error(None)))
+
     def result(self):
         """The result of the last solve."""
         h = self._h

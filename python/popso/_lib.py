@@ -165,6 +165,7 @@ _PROTOTYPES = {
     "popso_get_basis": (_c_int, [_vp, _pi, _pi]),
     "popso_interrupt": (_c_int, [_vp]),
     "popso_set_incumbent_callback": (_c_int, [_vp, INCUMBENT_CALLBACK, _vp]),
+    "popso_offer_solution": (_c_int, [_vp, _pd, _c_int]),
 }
 
 for _name, (_res, _args) in _PROTOTYPES.items():

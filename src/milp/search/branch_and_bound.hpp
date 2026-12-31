@@ -298,6 +298,9 @@ struct SearchOptions {
   // the offset). Deterministic mode: at the deterministic merge points. Not passed to sub-MIPs. An incumbent dropped
   // for its re-solved point (MILP_INC_BELOW_BOUND) is followed by the point taken in its place, which can be worse.
   std::function<void(const std::vector<double>& x, double bound)> on_incumbent;
+  // SolverParams::offered in this problem's columns, if its key is below `key`, which it then replaces. A presolve
+  // reduction may have cut it off. Not passed to sub-MIPs.
+  std::function<bool(double& key, std::vector<double>& x)> take_offered;
   // Called for each incumbent the search accepts (under its incumbent lock, possibly from several
   // racing searches at once) with its objective in the user's sense (display_sense, offset
   // included), what found it and the timer's time: SolverParams::trace_incumbents. Copied with the

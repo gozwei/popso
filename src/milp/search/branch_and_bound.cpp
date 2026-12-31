@@ -2829,6 +2829,19 @@ class Search : public BasisOwner {
       }
       if (!x.empty()) try_incumbent(x, "racing");
     }
+    poll_offered();
+  }
+  // Each offered solution is tried once.
+  std::mutex offered_mu_;
+  double offered_key_ = kInf;
+  void poll_offered() {
+    if (!opts_.take_offered) return;
+    std::vector<double> x;
+    {
+      std::lock_guard<std::mutex> lk(offered_mu_);
+      if (!opts_.take_offered(offered_key_, x)) return;
+    }
+    try_incumbent(x, "offered");
   }
 
   const MipProblem& p_;
@@ -17820,6 +17833,7 @@ MipResult Search::run() {
                      : "is dropped, the search did not take it",
              fault ? fault : "");
   }
+  poll_offered();
   if (!opts_.pc_init.empty()) {
     // Restart: the pseudocosts of the search before, counts capped at the reliability threshold.
     // MILP_RESTART_PC=1: the carried entries are history (counts capped at MILP_RESTART_PC_CAP, default
@@ -18044,6 +18058,7 @@ MipResult Search::run() {
           root_progress_ = lp.iterations();
         }
         note_root_lp_bound(lp);  // optimal LPs only: a global bound
+        poll_offered();
         if (lurk) record_lurking(lp);
         if (clh_on_) clh_point(lp);
       };

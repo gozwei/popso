@@ -950,6 +950,18 @@ TEST(int_fold_listener_and_start) {
   const SolveResult started = solve(m, params, off.x);
   CHECK(started.status == Status::Optimal);
   CHECK_NEAR(started.objective, off.objective, 1e-6);
+  // A solution offered from outside goes the way of a start (not in deterministic mode).
+  OfferedSolution offered;
+  offered.key = off.objective, offered.x = off.x;
+  SolverParams beside = params;
+  beside.deterministic = false;
+  beside.trace_incumbents = true;
+  beside.offered = &offered;
+  const long long folds = int_fold_counts().folds;
+  const SolveResult given = solve(m, beside);
+  CHECK(int_fold_counts().folds == folds + 1);
+  REQUIRE(!given.incumbent_trace.empty());
+  CHECK_EQ(given.incumbent_trace.front().source, std::string("offered"));
   // MILP_INC_ORIG=1 splits each incumbent to check it, with MILP_INC_ORIG_FOLD_LAZY=1 (T-1096, the default) the answer
   // alone, and the work is that of MILP_INC_ORIG=0. (test_inc_orig.cpp has a model that the split point misses.)
   const auto checked = [&](const char* check, const char* lazy, long long* splits) {

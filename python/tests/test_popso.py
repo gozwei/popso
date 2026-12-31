@@ -586,6 +586,18 @@ class TestDualsAndControl(unittest.TestCase):
         m.solve(threads=2, deterministic=True, time_limit=20)
         self.assertEqual(calls, [])  # removed for the next solve
 
+    def test_offer_solution(self):
+        path = os.path.join(INSTANCES, "cflp_medium_1.mps")
+        if not os.path.exists(path):
+            self.skipTest("benchmark instances not available")
+        m = popso.read_mps(path)
+        best = m.solve(threads=2)
+        with self.assertRaisesRegex(popso.PopsoError, "violates the model"):
+            m.offer_solution([0.5] * m.num_vars)
+        m.set_incumbent_callback(lambda obj, bound, x: m.offer_solution(best.x))  # from a solver thread
+        r = m.solve(threads=2, node_limit=1)
+        self.assertAlmostEqual(r.objective, best.objective, delta=1e-6 * abs(best.objective))
+
     def test_gzip_input(self):
         import gzip
         path = os.path.join(INSTANCES, "knapsack_small_1.mps")

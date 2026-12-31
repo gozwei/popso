@@ -279,6 +279,7 @@ void hooks_with_sums(const std::shared_ptr<const SumRoot>& root, SearchOptions& 
   if (o.on_incumbent) {
     o.on_incumbent = [base, f = std::move(o.on_incumbent)](const std::vector<double>& x, double bound) { f(base(x), bound); };
   }
+  o.take_offered = nullptr;  // it gives points of q
   if (o.refused_check) {
     o.refused_check = [base, f = std::move(o.refused_check)](const std::vector<double>& x) { return f(base(x)); };
   }
@@ -1166,6 +1167,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   }
   MipResult mr;
   std::function<void(const std::vector<double>&, double)> q_hook;  // opts.on_incumbent in q's columns
+  std::function<bool(double&, std::vector<double>&)> q_offered;    // opts.take_offered likewise
   // MILP_INT_SLACK_ORIG (T-0161, the default since T-0253): SearchOptions::refused_check in q's columns; empty with
   // MILP_INT_SLACK_ORIG=0.
   std::function<double(const std::vector<double>&)> q_check;
@@ -1248,7 +1250,15 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
         outer(pre.postsolve(x), bound);
       };
     }
+    if (opts.take_offered) {
+      o.take_offered = [&pre, outer = opts.take_offered](double& key, std::vector<double>& x) {
+        if (!outer(key, x)) return false;
+        x = pre.crush(x);
+        return true;
+      };
+    }
     q_hook = o.on_incumbent;
+    q_offered = o.take_offered;
     o.refused_check = q_check;
     o.incumbent_check = q_inc;
     o.soft_grid = q_grid;
@@ -1370,6 +1380,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
         hooks_with_sums(sum_root, hooks);
         q_hook = std::move(hooks.on_incumbent), q_check = std::move(hooks.refused_check);
         q_inc = std::move(hooks.incumbent_check), q_grid = std::move(hooks.soft_grid);
+        q_offered = nullptr;
         sum_root->extend(q_start);
       }
     }
@@ -1418,6 +1429,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
       }
     }
     o2.on_incumbent = q_hook;  // q2 has q's columns (those of qr)
+    o2.take_offered = q_offered;
     o2.refused_check = q_check;
     o2.incumbent_check = q_inc;
     o2.soft_grid = q_grid;
@@ -1697,6 +1709,13 @@ bool solve_int_folded(const MipProblem& q, const SolverParams& params, const Log
   f.pc_init = PseudocostSnapshot{};
   f.group_lns.clear();  // q's columns; group_lns_bounds would write past the end of the fold's
   if (!f.start.empty()) f.start = fold->sums(f.start);  // with the objective it had (start_objective)
+  if (o.take_offered) {
+    f.take_offered = [&fold, outer = o.take_offered](double& key, std::vector<double>& x) {
+      if (!outer(key, x)) return false;
+      x = fold->sums(x);
+      return true;
+    };
+  }
   if (!f.candidate.empty()) f.candidate = fold->sums(f.candidate);
   if (!f.debug_point.empty()) {
     f.debug_point = fold->sums(f.debug_point);
@@ -2813,6 +2832,21 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
       reporter->report(y, bound);
     };
   }
+  if (params.offered && !params.deterministic) {
+    opts.take_offered = [offered = params.offered, &model, &shift, &units, &p](double& key, std::vector<double>& x) {
+      if (!(offered->key.load() < key)) return false;
+      {
+        std::lock_guard<std::mutex> lk(offered->mu);
+        key = offered->key;
+        x = offered->x;
+      }
+      // This model can be another one than the caller's (a sub-solve's, a changed copy).
+      if (static_cast<Index>(x.size()) != p.num_cols() || model.violation(x).max() > 1e-6) return false;
+      shift.to_shifted(x);
+      units.to_scaled(x, p);
+      return true;
+    };
+  }
   if (tracer) opts.on_trace = tracer->hook();
   // MILP_SOFT_GRID (T-0734): the searches of this problem get the model's certificate (soft_grid.hpp). A certified model
   // has no cost that a shift would move, no fixed column to fold and no tiny column to scale (a penalty's entry is -1); with
@@ -2895,6 +2929,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     SearchOptions plain;
     plain.start = start_x;
     plain.on_incumbent = opts.on_incumbent;
+    plain.take_offered = opts.take_offered;
     plain.on_trace = opts.on_trace;
     plain.work_stop = opts.work_stop;
     plain.heap_base = opts.heap_base;
@@ -2950,6 +2985,11 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     }
     for (const Index j : balance_fixed) p.col_lb[j] = 0.0;  // the duals are the model's
     for (const Index j : balance_zeroed) p.col_ub[j] = 1.0;
+  }
+  if (opts.take_offered) {
+    double key = kInf;
+    std::vector<double> x;
+    if (opts.take_offered(key, x) && (start_x.empty() || p.objective(x) < p.objective(start_x))) start_x = std::move(x);
   }
   if (!start_x.empty()) {
     // The start is feasible; the search may have lost it (presolve reductions can cut it off, and its
