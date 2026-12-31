@@ -50,6 +50,8 @@ double QuadRow::magnitude(const double* x) const {
   return s;
 }
 
+double QuadRow::side_scale() const { return std::min(side_cap, std::max(1.0, std::abs(is_finite(hi) ? hi : lo))); }
+
 double QuadRow::violation(const double* x) const {
   if (cone) {
     double r2 = cone_gamma;
@@ -62,6 +64,15 @@ double QuadRow::violation(const double* x) const {
     for (const auto& [j, h] : cone_h) hx += h * x[j];
     for (const double b : cone_b) scale = std::max(scale, std::abs(b));
     return (std::sqrt(r2) - hx) / scale;
+  }
+  if (exact_miss) {
+    const bool upper = is_finite(hi);
+    const double sign = upper ? 1.0 : -1.0;
+    ExactSum s(upper ? -hi : lo);
+    for (size_t k = 0; k < idx.size(); ++k) s.add_product(sign * val[k], x[idx[k]]);
+    add_quad(*this, x, sign, s);
+    const double v = s.value() / side_scale();
+    return std::isnan(v) ? kInf : v;
   }
   const double a = activity(x), scale = std::max(1.0, magnitude(x));
   return std::max((lo - a) / scale, (a - hi) / scale);
@@ -94,7 +105,7 @@ static long long row_terms(const QuadRow& q) {
   return w;
 }
 
-long long QuadRow::violation_work() const { return 1 + (exact ? row_terms(*this) : row_terms(*this) / 2); }
+long long QuadRow::violation_work() const { return 1 + (exact || (exact_miss && !cone) ? row_terms(*this) : row_terms(*this) / 2); }
 
 long long QuadRow::tangent_work() const {
   constexpr long long kTangentStart = 40;  // the lists of the tangent's columns

@@ -4,17 +4,18 @@ How the solver compares with the open-source solvers [HiGHS](https://highs.dev) 
 [SCIP](https://www.scipopt.org). Every answer is checked independently: the returned
 solution must be feasible, and its objective must match the known optimum.
 
-_Last updated 2026-12-31 for popso v0.27.0. The first section (63 MIPLIB instances: table and plot) is v0.24.0's, beside
+_Last updated 2026-12-31 for popso v0.28.0. The first section (63 MIPLIB instances: table and plot) is v0.24.0's, beside
 earlier runs of HiGHS and SCIP, and "popso over time" goes up to v0.24.0. The tables and plots of the other sections
-still show v0.19.0; the eight releases since then were each measured against the one before on the 240 instances
+still show v0.19.0; the nine releases since then were each measured against the one before on the 240 instances
 ([release by release](#release-by-release-on-the-240-instances), at its end), v0.25.0 at 8 threads too on 71 of them, and v0.21.0,
 v0.22.0 and v0.23.0 on 64 CBLIB models too. v0.20.0's gain over v0.19.0 there comes from three newly solved models, and on the other 237 the two take the same time; v0.21.0, v0.22.0 and v0.23.0 each take the same
 time as the release before. v0.24.0 solves three models that v0.23.0 does not, and on the other 237 the two take the same
 time. v0.25.0 takes 2% less time than v0.24.0 at 4 threads and solves as many runs, and at 8 threads, on the 71, it takes
 6% less time. v0.26.0 takes the same time as v0.25.0 at 4 threads and solves 355 runs against 352. v0.27.0 takes the same
-time as v0.26.0 at 4 threads and solves 345 runs against 346, with one model new and the others within chance. Neither of
-the two was timed at 8 threads. On the CBLIB models v0.22.0 is faster than v0.21.0, and v0.23.0 takes the same time as
-v0.22.0; the four releases after it were not timed on them. The 240-instance MIPLIB table and plot are v0.19.0's, with HiGHS and SCIP measured in the same job at the
+time as v0.26.0 at 4 threads and solves 345 runs against 346, with one model new and the others within chance. v0.28.0
+takes 3% less time than v0.27.0 at 4 threads and solves 360 runs against 348; all of the time saved is on six models, and
+on the other 234 the two take the same time. None of these three was timed at 8 threads. On the CBLIB models v0.22.0 is
+faster than v0.21.0, and v0.23.0 takes the same time as v0.22.0; the five releases after it were not timed on them. The 240-instance MIPLIB table and plot are v0.19.0's, with HiGHS and SCIP measured in the same job at the
 same relative gap (1e-6). The hard-instance table and plot are v0.19.0's too, beside earlier runs of HiGHS and SCIP, and
 so is the section on generated instances, likewise beside earlier runs. The section on quadratic constraints and cones is
 v0.19.0's, beside earlier runs of HiGHS and SCIP; its nonconvex subsection is v0.10.2's._
@@ -747,6 +748,18 @@ v0.26.0 itself solves 346 runs here and solved 355 in its own measurement on the
 with no wrong answer and no run lost; the three new ones are bppc4-08. That change was found and built on this model, so
 it shows where it helps and not how often. The versions were not compared at 8 threads. The 63 instances of the first
 section, the hard and the generated instances, the 64 CBLIB models and the tables on quadratic models were not timed again.
+
+v0.28.0 (six more small defaults, each of which acts on few models), over seeds 1, 2 and 3 on the same Linux server at 4
+threads, solved 120 on each seed against v0.27.0's 116, 114 and 118 (360 of 720 runs against 348), shifted geometric mean
+28.3 s against 29.2 s: 0.969 (90% interval 0.945-0.991), no wrong answer. All of the time saved is on six models: sct2 and
+neos-4300652-rahue, which v0.27.0 solves on no seed in 120 s and v0.28.0 on all three in 8 to 22 s, and mas74, mas76,
+mcsched and roll3000. On the other 234 it is the same time (0.999, 0.993-1.006), with 342 of 702 runs solved against 338;
+one is lost there and five gained, which is within chance. In deterministic runs of all 240 (seeds 1, 2 and 3, 2 threads,
+work limit 2e11, the default gap of 1e-4) v0.28.0 solves 371 of 720 runs against 365, with no wrong answer and no run lost;
+the six new ones are sct2 and neos-4300652-rahue. The changes were found and tried on models of this set, and the split into
+six and 234 models was made after the result was known, so this shows where they help and not how often: on models outside
+the set the gain can be smaller or none. The versions were not compared at 8 threads. The 63 instances of the first section,
+the hard and the generated instances, the 64 CBLIB models and the tables on quadratic models were not timed again.
 
 ## Generated instances
 

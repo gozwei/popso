@@ -131,6 +131,7 @@ TEST(quad_point_generated_models) {
         milp_test::ScopedEnv env;
         env.set("MILP_QC_POINT", on ? nullptr : "0").set("MILP_CONIC_COL_SIZE", c.col_size).set("MILP_QP_BOUND", "0");  // (unset: on)
         env.set("MILP_COL_UNIT_QUAD", "0").set("MILP_COL_UNIT", "0").set("MILP_ANSWER_EXACT_QUAD", on ? nullptr : "0");
+        env.set("MILP_OA_SIDE_EXACT", "0");  // (on by default since T-1317: #167's point then holds without the correction)
         const SolveResult r = solve(c.m, quiet(presolve));
         REQUIRE(r.has_solution);
         const QuadPointMiss miss = quad_point_miss(c.m, r.x);
@@ -172,6 +173,7 @@ TEST(quad_point_integer_model) {
   for (const bool on : {false, true}) {
     milp_test::ScopedEnv env("MILP_QC_POINT", on ? nullptr : "0");
     env.set("MILP_ANSWER_EXACT_QUAD", on ? nullptr : "0");
+    env.set("MILP_OA_SIDE_EXACT", "0");  // (on by default since T-1317: the search's point then holds)
     const SolveResult r = solve(m, quiet(true));
     REQUIRE(r.has_solution);
     const QuadPointMiss miss = quad_point_miss(m, r.x);
@@ -365,9 +367,11 @@ TEST(quad_point_side_cap) {
 
 // Infeasible: one row, a sum of two or three squares, whose side is below the least value over the row l (t0856's lowfeas.py,
 // seeds 6000838 and 6000233). OPTIMAL at points up to 1e10 out that break the row by 0.25 to 136 times 1 + |side|, the first
-// at default settings and the other two where no infeasibility claim is left open (MILP_CONIC_INFEAS=0).
+// at default settings and the other two where no infeasibility claim is left open (MILP_CONIC_INFEAS=0). NUMERIC by the cap
+// alone (MILP_OA_SIDE_EXACT=0, on by default since T-1317).
 TEST(quad_point_side_cap_infeasible) {
-  const milp_test::ScopedEnv cap("MILP_QC_SIDE_CAP", nullptr);
+  milp_test::ScopedEnv cap("MILP_QC_SIDE_CAP", nullptr);
+  cap.set("MILP_OA_SIDE_EXACT", "0");
   for (const char* file : {"t0956_sumsq20_g1e-6.lp", "t0956_sumsq20_g1e-3.lp", "t0956_sumsq150_g1e-3.lp"}) {
     const Model m = read_lp(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + file);
     for (const char* claims : {static_cast<const char*>(nullptr), "0"}) {

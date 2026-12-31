@@ -752,6 +752,8 @@ TEST(soft_grid_point_and_gap) {
 // differs by the scan), never more nodes with 2, and every answer against the exact optimum. MILP_FOLD_INT at 0: a model
 // with a certificate is not folded, so its scan would be in the work of the solve without the switch alone.
 TEST(soft_grid_solves_against_the_optimum) {
+  // MILP_OBJ_STEP (on by default since T-1317) closes these gaps itself
+  const milp_test::ScopedObjStep step_off(0);
   milp_test::ScopedEnv env;
   env.set("MILP_FOLD_INT", "0");
   Rng rng(7);
@@ -986,6 +988,8 @@ TEST(soft_grid_solves_side_by_side) {
 // a look at the model.
 TEST(soft_grid_default) {
   const Plain plain;
+  // MILP_OBJ_STEP (on by default since T-1317) closes these gaps itself
+  const milp_test::ScopedObjStep step_off(0);
   Rng rng(802);
   long long answers = 0;
   for (int i = 0; i < 12; ++i) {

@@ -37,6 +37,7 @@
 #include "milp/lp/simplex.hpp"
 #include "milp/solver/solver.hpp"
 #include "fuzz_limit.hpp"
+#include "scoped_switch.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -688,6 +689,8 @@ TEST(lp_safe_exact_near_parallel2768) {
 // T-1092) spares: 0 here; the next test has the defaults.
 TEST(lp_safe_exact_ray_int_tol_near_parallel2768) {
   const milp_test::ScopedEnv inc_orig("MILP_INC_ORIG", "0");
+  // MILP_OBJ_STEP (on by default since T-1317) ends the search before such a ray at 4 threads
+  const milp_test::ScopedObjStep step_off(0);
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0526_near_parallel2768.mps");
   SafeExact sw(1);
   const auto params = [](int threads, unsigned seed, long long nodes) {

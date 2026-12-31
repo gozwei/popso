@@ -28,6 +28,7 @@
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/solver.hpp"
 #include "fuzz_limit.hpp"
+#include "scoped_switch.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -288,6 +289,8 @@ TEST(cuts_gmi_reagg_near_parallel1365) {
       "RHS\n RHS r0 8069\n RHS r1 -4000075566.9998293\n RHS r2 4000075567\n"
       "BOUNDS\n UP BND s0 5\n LO BND s1 805\n UP BND s1 808\n UP BND s2 1\n LO BND s3 6445\n UP BND s3 6449\n"
       " LO BND p4 -104395615\n UP BND p4 5730\n LO BND q5 5730\n UP BND q5 104407075\n UP BND y6 7\nENDATA\n");
+  // MILP_OBJ_STEP (on by default since T-1317) closes the root before y6's row is asked
+  const milp_test::ScopedObjStep step_off(0);
   // The optimum's point s = (0, 808, 1, 6449), p4 = -100657568, q5 = 100669028, y6 = 3.
   const double optimum = -13.813516110182847;
   // The default (T-0576): 3 when the environment does not set the switch.

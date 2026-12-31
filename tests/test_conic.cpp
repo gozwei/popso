@@ -11,10 +11,12 @@
 #include <utility>
 #include <vector>
 
+#include "milp/conic/recentre.hpp"
 #include "milp/conic/relaxation.hpp"
 #include "milp/conic/socp.hpp"
 #include "milp/core/exact_sum.hpp"
 #include "milp/io/lp_reader.hpp"
+#include "milp/solver/quad_point.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
@@ -476,9 +478,10 @@ TEST(conic_sparse_far_chain) {
   CHECK(solve(read_lp_string(text + "End\n"), params).status != Status::Infeasible);
 }
 
-// MILP_OA_SIDE_EXACT (T-0973, off): the same fault on a narrow chain at default settings (t0954's tight-2-58). 209 columns
-// around 65,536, x_i = 65536 + i / 8 with x_0 fixed and the last at least its value: the one feasible point. The conic
-// method's point misses the row a little, its tangent's plain side cut the feasible point off: INFEASIBLE.
+// MILP_OA_SIDE_EXACT (T-0973; on by default since T-1317): without it the same fault on a narrow chain (t0954's
+// tight-2-58). 209 columns around 65,536, x_i = 65536 + i / 8 with x_0 fixed and the last at least its value: the one
+// feasible point. The conic method's point misses the row a little, its tangent's plain side cut the feasible point off:
+// INFEASIBLE.
 TEST(oa_side_exact_far_chain) {
   const int n = 209;
   const double c0 = 65536.0;
@@ -504,14 +507,254 @@ TEST(oa_side_exact_far_chain) {
   const Model m = read_lp_string(text + "End\n");
   SolverParams params;
   params.verbosity = 0, params.threads = 1, params.time_limit = 20.0, params.deterministic = true;
-  for (const char* on : {static_cast<const char*>(nullptr), "1"}) {
+  for (const char* on : {"0", "1", static_cast<const char*>(nullptr)}) {  // 1 is the default
     milp_test::ScopedEnv env("MILP_OA_SIDE_EXACT", on);
     const SolveResult r = solve(m, params);
     std::printf("  MILP_OA_SIDE_EXACT %s: %s\n", on ? on : "unset", to_string(r.status));
-    if (!on) continue;  // INFEASIBLE when this was written: the fault
+    if (on && on[0] == '0') continue;  // INFEASIBLE when this was written: the fault
     CHECK(r.status != Status::Infeasible);
     if (r.status == Status::Optimal) CHECK(std::abs(r.objective - planted) <= 1e-4 * std::abs(planted));
   }
+}
+
+// The other half of the switch (T-1302): with the exact tangents a point stays outside by what the row really misses, and
+// the miss must be measured as exactly. t0956's far-5-1-0-f-2^30-9563-151: every column at 2^30 gives 0 <= 1. The search
+// took a point that misses the row by thousands beside terms of 1e19 for a solution, and "nothing better" was INFEASIBLE.
+TEST(oa_side_exact_far_feasible) {
+  const Model m = read_lp_string(
+      "min\n obj: - 7 x0 - 8 x1 - 5 x2 + 5 x3 + 15 x4\nst\n q: [ 3 x0^2 - 6 x0 * x1 + 12 x1^2 - 18 x1 * x2 + 14 x2^2"
+      " - 10 x2 * x3 + 13 x3^2 - 16 x3 * x4 + 8 x4^2 ] <= 1.0\nbounds\n x0 = 1073741824\n x1 free\n x2 free\n x3 free\n"
+      " x4 free\nend\n");
+  SolverParams params;
+  params.verbosity = 0, params.threads = 1, params.time_limit = 20.0, params.deterministic = true;
+  milp_test::ScopedEnv env("MILP_OA_SIDE_EXACT", "1"), cap("MILP_QC_SIDE_CAP", "1");
+  const SolveResult r = solve(m, params);
+  std::printf("  %s %.9g\n", to_string(r.status), r.objective);
+  CHECK(r.status != Status::Infeasible);
+  CHECK(r.status != Status::InfeasibleOrUnbounded);
+  if (r.status == Status::Optimal) CHECK_NEAR(r.objective, -12.2253153, 1e-3);  // -sqrt(c' Q^-1 c) without x0
+}
+
+// t0956's far-15-100-1-f-2^31-9564-34: sum w_i (x_i - x_{i+1})^2 <= 100 with x_0 near 2^31, where the columns are 5e-7
+// apart. The relaxation around its own point is right and misses the row by 4e-6, 4e-8 of its side; judged by 1e-6 as it
+// is, the point was refused and the search ended without one. With the costs' sums C_i = c_0 + .. + c_i, all of them 0 in
+// the end, the optimum is -sqrt(100 sum C_i^2 / w_i).
+TEST(oa_side_exact_far_point_by_its_side) {
+  constexpr int kLinks = 14;
+  const int w[kLinks] = {9, 8, 5, 6, 1, 3, 3, 4, 4, 4, 5, 1, 8, 7};
+  const int c[kLinks + 1] = {2, 2, 5, -5, -7, 3, -6, -5, 9, -2, -3, -9, -7, 4, 19};
+  auto term = [](int v, const std::string& of) { return (v < 0 ? " - " : " + ") + std::to_string(std::abs(v)) + " " + of; };
+  std::string obj = " obj:", q = " q: [", free;
+  double part = 0.0, total = 0.0;
+  for (int i = 0; i <= kLinks; ++i) {
+    const std::string x = "x" + std::to_string(i);
+    obj += term(c[i], x);
+    q += term((i > 0 ? w[i - 1] : 0) + (i < kLinks ? w[i] : 0), x + "^2");
+    if (i > 0) free += " " + x + " free\n";
+    if (i == kLinks) break;
+    q += term(-2 * w[i], x + " * x" + std::to_string(i + 1));
+    part += c[i], total += part * part / w[i];
+  }
+  const Model m = read_lp_string("min\n" + obj + "\nst\n" + q + " ] <= 100\nbounds\n 2147483648 <= x0 <= 2147483649\n" +
+                                 free + "end\n");
+  SolverParams params;
+  params.verbosity = 0, params.threads = 1, params.time_limit = 20.0, params.deterministic = true;
+  milp_test::ScopedEnv env("MILP_OA_SIDE_EXACT", "1"), cap("MILP_QC_SIDE_CAP", "1");
+  const SolveResult r = solve(m, params);
+  std::printf("  %s %.9g, expected %.9g\n", to_string(r.status), r.objective, -std::sqrt(100.0 * total));
+  CHECK(r.status == Status::Optimal);
+  CHECK_NEAR(r.objective, -std::sqrt(100.0 * total), 1e-3);
+  REQUIRE(r.x.size() == kLinks + 1);
+  CHECK(quad_point_miss(m, r.x).miss <= 1e-6 * 100.0);
+}
+
+// The conic relaxation around a point of its own (conic/recentre.hpp): a chain of 65 columns, sum 64 (x_i - x_{i+1})^2 <=
+// side, x_0 = 2^27 and the last at least 2^27 + 1, has a point from side = 64 / 64 on. The shifted model is the same one
+// (its linear part exact, its side rounded outwards), short of that side it is proven infeasible, and beyond it a point
+// holds.
+TEST(recentred_conic_far_chain) {
+  constexpr Index n = 65;
+  const double c0 = std::ldexp(1.0, 27);
+  ModelBuilder b;
+  for (Index j = 0; j < n; ++j) {
+    b.add_col("x" + std::to_string(j), 0.0, j == 0 ? c0 : j + 1 == n ? c0 + 1.0 : c0 - 256.0, j == 0 ? c0 : c0 + 256.0);
+  }
+  b.add_coef(b.add_row("r", -kInf, c0 + 0.5), 1, 1.0);
+  const Model m = b.build();
+  for (const double side : {0.99, 1.0625}) {
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(m, &p));
+    QuadRow q;
+    for (Index j = 0; j < n; ++j) {
+      q.qi.push_back(j), q.qj.push_back(j), q.qc.push_back(j == 0 || j + 1 == n ? 64.0 : 128.0);
+      if (j > 0) q.qi.push_back(j), q.qj.push_back(j - 1), q.qc.push_back(-128.0);
+    }
+    q.hi = side, q.exact_side = q.exact_miss = true;
+    p.quad_rows.push_back(q);
+    std::vector<double> at(static_cast<size_t>(n));
+    for (size_t j = 0; j < at.size(); ++j) at[j] = c0 + 0.1 * static_cast<double>(j % 7);
+    Recentred r;
+    REQUIRE(recentre(p, at, r));
+    CHECK(r.exact);
+    // A point has the same miss in both, but for the side's rounding outwards.
+    std::vector<double> x(at.size()), y(at.size());
+    for (size_t j = 0; j < x.size(); ++j) x[j] = c0 + static_cast<double>(j * j % 11) / 8.0, y[j] = x[j] - r.centre[j];
+    const QuadRow &here = p.quad_rows[0], &moved = r.p.quad_rows[0];
+    const double miss = here.violation(x.data()) * here.side_scale(), there = moved.violation(y.data()) * moved.side_scale();
+    CHECK(miss > 600.0);
+    CHECK(there <= miss && miss - there < 1e-6);
+    ConicOptions co;
+    co.time_limit = 10.0;
+    const Logger log(0);
+    const auto measure = [&](const std::vector<double>& pt) { return p.max_violation(pt); };
+    const RecentredConic c = recentred_conic(p, at, co, measure, 1e-6, log);
+    std::printf("  side %g: %s, violation %.2e\n", side, c.infeasible ? "infeasible" : "a point", c.violation);
+    CHECK(c.infeasible == (side < 1.0));
+    if (side < 1.0) continue;
+    REQUIRE(c.x.size() == at.size());
+    CHECK(c.violation <= 1e-6);
+    CHECK(p.quad_rows[0].violation(c.x.data()) <= 1e-6);
+    CHECK(c.cr.status == ConicStatus::Optimal);  // the run that the point is of, for the caller's bound
+    CHECK(c.cr.x == c.x);
+  }
+  // Decimal coefficients: the new linear part is rounded, so nothing may be proven of the model. A cone is not moved.
+  MipProblem p;
+  REQUIRE(MipProblem::from_model(m, &p));
+  QuadRow q;
+  q.qi = {0, 1, 1}, q.qj = {0, 0, 1}, q.qc = {0.1, -0.2, 0.1};
+  q.hi = 1.0;
+  p.quad_rows.push_back(q);
+  std::vector<double> at(static_cast<size_t>(n), c0 + 1.0 / 3.0);
+  Recentred r;
+  REQUIRE(recentre(p, at, r));
+  CHECK(!r.exact);
+  p.quad_rows[0].cone = true;
+  CHECK(!recentre(p, at, r));
+}
+
+// Two chains of t0956-set on which the conic method stops, also around its own points. slack 956030203: nearly parallel
+// exact tangents ended the search's LP without a point, though it had been at the optimum with a miss of 4.5e-6 of the
+// side; that point is moved onto the row (MipResult::missed_x). low 956001127: x_14 is at least 246960 and x_0 = 0, so the
+// 14 squares sum to at least 246960^2 / 14 = 4356374400, above the side; the stopped run's multipliers prove it.
+TEST(oa_side_exact_conic_stops) {
+  SolverParams params;
+  params.verbosity = 0, params.threads = 1, params.time_limit = 20.0, params.deterministic = true;
+  milp_test::ScopedEnv env("MILP_OA_SIDE_EXACT", "1"), cap("MILP_QC_SIDE_CAP", "1");
+  const Model m = read_lp_string(
+      "min\n obj: x7\nst\n q: - 2898 x0 + 12754 x1 - 23986 x2 + 23454 x3 - 10908 x4 + 3584 x5 + 840 x6 - 2840 x7"
+      " + [ 9 x0^2 - 18 x0 * x1 + 17 x1^2 - 16 x1 * x2 + 17 x2^2 - 18 x2 * x3 + 18 x3^2 - 18 x3 * x4 + 11 x4^2"
+      " - 4 x4 * x5 + 7 x5^2 - 10 x5 * x6 + 7 x6^2 - 4 x6 * x7 + 2 x7^2 ] <= -2115319\nbounds\n x0 = -39\n"
+      " -19920 <= x1 <= 20080\n -18989 <= x2 <= 21011\n -19494 <= x3 <= 20506\n -18696 <= x4 <= 21304\n"
+      " -17832 <= x5 <= 22168\n -17128 <= x6 <= 22872\n 4842 <= x7 <= 24842\nend\n");
+  SolveResult r = solve(m, params);
+  std::printf("  %s %.9g\n", to_string(r.status), r.objective);
+  CHECK(r.status == Status::Optimal);
+  CHECK_NEAR(r.objective, 4842.0, 1e-3);
+  REQUIRE(r.x.size() == 8);
+  CHECK(quad_point_miss(m, r.x).miss <= 1e-6 * 2115319.0);
+
+  std::string text = "min\n obj: x14\nst\n q: [ x0^2", box = " x0 = 0\n";
+  for (int j = 1; j <= 14; ++j) {
+    const std::string x = "x" + std::to_string(j);
+    text += " - 2 x" + std::to_string(j - 1) + " * " + x + (j < 14 ? " + 2 " : " + ") + x + "^2";
+    const double lo = 17640.0 * j - 10010.0;
+    box += " " + format_g(j < 14 ? lo : 246960.0) + " <= " + x + " <= " + format_g(lo + 20020.0) + "\n";
+  }
+  r = solve(read_lp_string(text + " ] <= 4352018025\nbounds\n" + box + "end\n"), params);
+  std::printf("  %s\n", to_string(r.status));
+  CHECK(r.status == Status::Infeasible);
+}
+
+// t0956-set's infeas-60-1-1-I-9561-100, cut down to the 23 columns that show the fault: the form is a'x squared / 2 plus
+// 3/2 of b'x squared, and the model is infeasible. The search without objective took a point far out for a
+// solution, whose miss of the row is small beside its terms only, and the ray from there made the answer UNBOUNDED.
+TEST(oa_side_exact_infeasible_is_not_unbounded) {
+  constexpr int kN = 23;
+  const int a[kN] = {8, 12, -9, -12, -7, -1, 10, 10, -15, -11, 0, -9, 4, -8, -5, 13, -7, 0, -1, 4, -3, 0, 3};
+  const int b[kN] = {0, 4, -5, -4, 5, 3, 2, 2, -3, 1, 8, -5, -4, 0, 7, 1, 5, -8, -5, -4, -7, -8, 7};
+  const int lin[kN] = {-16, -48, 48, 48, -16, -16, -32, -32, 48, 16, -48, 48, 16, 16, -32, -32, -16, 48, 32, 16, 48,
+      48, -48};
+  const int row[kN] = {-106, -234, 213, 234, -1, -43, -170, -170, 255, 127, -150, 213, 22, 106, -65, -191, -1, 150,
+      107, 22, 171, 150, -171};
+  const double lo[kN] = {-kInf, -6, -kInf, -4, -kInf, -kInf, -kInf, -1, -kInf, -kInf, -6, -1, -kInf, -kInf, -kInf,
+      -2, -kInf, -kInf, -kInf, 1, -kInf, -kInf, -5};
+  const double hi[kN] = {kInf, kInf, kInf, 3, kInf, kInf, kInf, -1, kInf, kInf, -1, -1, -1, kInf, kInf, 3, kInf,
+      kInf, kInf, 1, -1, kInf, kInf};
+  auto term = [](double v, const std::string& of) { return (v < 0.0 ? " - " : " + ") + format_g(std::abs(v)) + " " + of; };
+  std::string q = " q:", l = " l:", box;
+  for (int i = 0; i < kN; ++i) {
+    const std::string x = "x" + std::to_string(i);
+    if (lin[i]) q += term(lin[i], x);
+    l += term(row[i], x);
+    const auto end = [](double v) { return is_finite(v) ? format_g(v) : std::string(v < 0.0 ? "-inf" : "inf"); };
+    box += " " + end(lo[i]) + " <= " + x + " <= " + end(hi[i]) + "\n";
+  }
+  q += " + [";
+  for (int i = 0; i < kN; ++i) {
+    for (int j = 0; j <= i; ++j) {
+      const double v = (i == j ? 0.5 : 1.0) * (a[i] * a[j] + 3 * b[i] * b[j]);
+      if (v != 0.0) q += term(v, "x" + std::to_string(i) + (i == j ? " ^ 2" : " * x" + std::to_string(j)));
+    }
+    q += "\n";
+  }
+  const Model m = read_lp_string("min\n obj: x0\nst\n" + q + " ] <= 2346\n" + l + " >= 1112\nbounds\n" + box + "end\n");
+  SolverParams params;
+  params.verbosity = 0, params.threads = 1, params.time_limit = 20.0, params.deterministic = true;
+  milp_test::ScopedEnv env("MILP_OA_SIDE_EXACT", "1"), cap("MILP_QC_SIDE_CAP", "1");
+  const SolveResult r = solve(m, params);
+  std::printf("  %s\n", to_string(r.status));
+  CHECK(r.status != Status::Unbounded);
+  CHECK(r.status != Status::Optimal);
+}
+
+// A start that misses a row by what is small beside its terms only bounds no search. The first model (T-1302's review; feasible
+// with room at 2^28 + (4, 1/4, 0, 0, -5, -47/8, 7, -1, -1)) is searched again from the conic rounding's point, 4.9e-4 of the
+// side outside: its objective -50.63617 as the cutoff pruned the optimum -50.636013, INFEASIBLE. In the second the start given
+// misses by 3, with the objective -2: the start repair keeps y = 0 and finds -1, and nothing better than -2 made that OPTIMAL.
+TEST(oa_side_exact_start_that_misses) {
+  SolverParams params;
+  params.verbosity = 0, params.threads = 1, params.time_limit = 20.0, params.deterministic = true;
+  milp_test::ScopedEnv env("MILP_OA_SIDE_EXACT", "1"), cap("MILP_QC_SIDE_CAP", "1");
+  const Model again = read_lp_string(
+      "min\n obj: - 7 x3 + 4 x5 + 2 x8 + 268435456\nst\n r0: 20 x4 - 26 x5 - 4 x6 + 10 x7 + [ 2 x0^2 - 4 x0 * x1 + 66 x1^2"
+      " - 128 x1 * x2 + 65 x2^2 - 2 x2 * x3 + 2 x3^2 - 2 x3 * x4 + 6 x4^2 - 10 x4 * x5 + 6 x5^2 - 2 x5 * x6 + 2 x6^2"
+      " - 2 x6 * x7 + 3 x7^2 - 4 x7 * x8 + 2 x8^2 ] <= 307\n r1: x0 - 3 x3 - x5 - 3 x1 <= -1610612726\n"
+      " r2: 2 x2 + 2 x5 - x4 - 3 x0 <= -18\nbounds\n x0 = 268435460\n x1 free\n x2 >= 268435456\n x3 free\n"
+      " x4 = 268435451\n 268435450 <= x5 <= 268435457\n 268435462 <= x6 <= 268436462\n x7 free\n x8 free\n"
+      "general\n x0 x2\nend\n");
+  SolveResult r = solve(again, params);
+  std::printf("  %s %.10g\n", to_string(r.status), r.objective);
+  CHECK(r.status != Status::Infeasible);
+  CHECK(r.status != Status::InfeasibleOrUnbounded);
+  if (r.status == Status::Optimal) CHECK_NEAR(r.objective, -50.636013, 1e-3);
+
+  const Model first = read_lp_string(
+      "min\n obj: x0 - x1 - 0.5 y\nst\n q: [ x0^2 - 2 x0 * x1 + x1^2 ] <= 1\n one: y + z = 1\nbounds\n"
+      " 268435200 <= x0 <= 268435712\n x1 = 268435456\nbinary\n y z\nend\n");
+  REQUIRE(first.num_cols() == 4 && first.col_names[2] == "y");
+  r = solve(first, params, {268435454.0, 268435456.0, 0.0, 1.0});
+  std::printf("  %s %.10g\n", to_string(r.status), r.objective);
+  CHECK(r.status == Status::Optimal);
+  CHECK_NEAR(r.objective, -1.5, 1e-3);
+}
+
+// Integers at 2^13 folded into the side of a row (MILP_QUAD_INT_SLACK) make it 1.8e9 where the row's is 67684: the search took
+// a point that misses the row by 1826, and the answer was that point moved onto the row, -108.26 with a bound of -169.21.
+TEST(oa_side_exact_folded_side) {
+  SolverParams params;
+  params.verbosity = 0, params.threads = 1, params.time_limit = 20.0, params.deterministic = true;
+  milp_test::ScopedEnv env("MILP_OA_SIDE_EXACT", "1"), cap("MILP_QC_SIDE_CAP", "1");
+  const Model m = read_lp_string(
+      "min\n obj: 3 x2 - 5 x3 + 2 x5 - 4 x7 - 2 x8 + 49152\nst\n r0: 4 x0 - 2 x3 + 19 x4 - 12 x5 - 16 x6 + 15 x8"
+      " + [ 5 x0^2 - 10 x0 * x1 + 6 x1^2 - 2 x1 * x2 + 3 x2^2 - 2 x2 * x3 - 2 x2 * x9 + 33 x3^2 - 64 x3 * x4 + 96 x4^2"
+      " - 128 x4 * x5 + 65 x5^2 - 2 x5 * x6 + 2 x6^2 - 2 x6 * x7 + 2 x7^2 - 2 x7 * x8 + 65 x8^2 - 128 x8 * x9 + 65 x9^2 ]"
+      " <= 67684\n r1: - 3 x7 <= -24557\n r2: 3 x4 <= 24571\n r3: 2 x9 + 3 x2 + 3 x6 <= 65532\nbounds\n x0 free\n x1 free\n"
+      " -inf <= x2 <= 9189\n x3 free\n -inf <= x4 <= 8191\n -inf <= x5 <= 8191\n -inf <= x6 <= 8204\n 8181 <= x7 <= 9186\n"
+      " 8181 <= x8 <= 9186\n x9 = 8184\ngeneral\n x0 x4 x6\nend\n");
+  const SolveResult r = solve(m, params);
+  std::printf("  %s %.10g\n", to_string(r.status), r.objective);
+  CHECK(r.status == Status::Optimal);
+  CHECK_NEAR(r.objective, -169.19827, 1e-2);
 }
 
 // The exact side of a short row whose columns stand far apart in the model: the tangent of (x - y)^2 <= 1/64 at

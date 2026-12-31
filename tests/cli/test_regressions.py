@@ -2479,11 +2479,12 @@ class Regressions(unittest.TestCase):
         """T-0734: the presolved search proves the optimum 0.15, its point misses the model by 8.2e-6, and the solve
         again without presolve ends on the certificate of MILP_SOFT_GRID=2 (the default since T-0802, so it runs with
         nothing set too) with the bound 0.149994. The answer, with the higher of the two bounds, was refused as
-        NUMERIC. With MILP_SB_PROOF=2 the second solve closes before it asks the certificate, and with MILP_INC_ORIG=1 the
-        first one refuses the point and there is no second (the defaults since T-1092): both 0 here."""
+        NUMERIC. With MILP_SB_PROOF=2 or MILP_OBJ_STEP=4 (the step 0.01) the second solve closes before it asks the
+        certificate, and with MILP_INC_ORIG=1 the first one refuses the point and there is no second (the defaults since
+        T-1092 and T-1317): all 0 here."""
         arm64 = platform.machine() in ("arm64", "aarch64")
         plain = {f"MILP_NO_{k}": "1" for k in ("CUTS", "NODECUTS", "DIVE", "FP", "SUBMIP", "FJ", "ROOT_LNS", "LOCALSEARCH")}
-        plain.update(MILP_SB_PROOF="0", MILP_INC_ORIG="0")
+        plain.update(MILP_SB_PROOF="0", MILP_INC_ORIG="0", MILP_OBJ_STEP="0")
         for mode in ("0", "2", None):
             with self.subTest(soft_grid=mode):
                 out = run("t0734_presolved_bound.mps", ["--threads", "1", "--deterministic", "--gap", "1e-4"],

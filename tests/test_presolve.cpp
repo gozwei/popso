@@ -26,6 +26,7 @@
 #include "milp/presolve/fixed_sides.hpp"
 #include "milp/presolve/group_prop.hpp"
 #include "milp/presolve/implied_int.hpp"
+#include "milp/presolve/lift_symmetry.hpp"
 #include "milp/presolve/merge_items.hpp"
 #include "milp/presolve/presolve.hpp"
 #include "milp/presolve/probing.hpp"
@@ -1766,6 +1767,11 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // else on where an odd number of bits 32, 512 and 2048 are set (about half the cases).
   static const int ctround_env = [] { const char* v = std::getenv("MILP_COEF_TIGHT_ROUND"); return v ? std::atoi(v) != 0 : -1; }();
   opt.coef_tight_round = ctround_env >= 0 ? ctround_env != 0 : ((it / 32) ^ (it / 512) ^ (it / 2048)) % 2 == 1;
+  // Probing's liftings against the symmetry (T-1311, opt-in): MILP_LIFT_SYM=0 / 1 sets it in every case; else on where an odd
+  // number of bits 2, 512 and 4096 are set (about half the cases). Few models here have a group of 100 or more: mostly
+  // the choice is what this covers; tests/test_lift_symmetry.cpp has the models where it acts.
+  static const int liftsym_env = [] { const char* v = std::getenv("MILP_LIFT_SYM"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.lift_sym = liftsym_env >= 0 ? liftsym_env != 0 : ((it / 2) ^ (it / 512) ^ (it / 4096)) % 2 == 1;
   return opt;
 }
 
@@ -1850,6 +1856,7 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_MERGE_ITEMS", [](PresolveOptions& o) { o.merge_items = false; }},  // the default before T-0993
     {"MILP_PRODUCT_PARTITION", [](PresolveOptions& o) { o.product_partition = 2; }},
     {"MILP_COEF_TIGHT_ROUND", [](PresolveOptions& o) { o.coef_tight_round = false; }},  // the default before T-1092
+    {"MILP_LIFT_SYM", [](PresolveOptions& o) { o.lift_sym = true; }},
 };
 constexpr int kNumSingleSwitches = static_cast<int>(std::size(kSingleSwitches));
 
@@ -1908,6 +1915,7 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_LIFT_LIVE", lift_live),
     POPSO_NAMED_FIELD("MILP_LIFT_DYADIC", lift_dyadic),
     POPSO_NAMED_FIELD("MILP_LIFT_CARRY", lift_carry),
+    POPSO_NAMED_FIELD("MILP_LIFT_SYM", lift_sym),
     POPSO_NAMED_FIELD("MILP_UNIT_ROWS", unit_rows),
     POPSO_NAMED_FIELD("MILP_DOMCOL_RESUME", dominated_resume),
     POPSO_NAMED_FIELD("dominated_resume_work", dominated_resume_work),
@@ -5859,6 +5867,26 @@ TEST(probing_lifting_keeps_feasible_points) {
       }
       if (!CHECK(row_ok)) std::fprintf(stderr, "  case %d: lifting of row %d by col %d cuts off a feasible point\n", it, l.row, l.col);
       if (mode == 0) ++lifts, fills += l.fill;
+    }
+    if (mode == 0 && !pr.lifts.empty()) {
+      // The problem with the first liftings of presolve's order, as MILP_LIFT_SYM may cut it (lift_symmetry.hpp): with
+      // any number of them no feasible point is lost, and the choice never goes past the cap.
+      const std::vector<size_t> order = lift_order(pr);
+      const LiftChoice choice = choose_lifts(p, pr, order, p.A.nnz() / 10);
+      CHECK(choice.take <= choice.under_cap && choice.under_cap <= order.size());
+      CHECK(choice.acts || choice.take == choice.under_cap);
+      bool all = true;
+      for (size_t count = 0; count <= order.size(); ++count) {
+        const MipProblem q = with_lifts(p, pr, order, count);
+        for (const auto& x : pts) {
+          std::vector<double> act(p.num_rows(), 0.0);
+          for (Index j = 0; j < p.num_cols(); ++j) {
+            for (Index k = q.A.begin(j); k < q.A.end(j); ++k) act[q.A.index[k]] += q.A.value[k] * x[j];
+          }
+          for (Index i = 0; i < p.num_rows(); ++i) all = all && act[i] >= q.row_lb[i] - 1e-9 && act[i] <= q.row_ub[i] + 1e-9;
+        }
+      }
+      if (!CHECK(all)) std::fprintf(stderr, "  case %d: a prefix of the liftings cuts off a feasible point\n", it);
     }
     if (mode == 0) conflicts += static_cast<long long>(pr.conflicts.size()), equivs += static_cast<long long>(pr.equiv.size());
     }

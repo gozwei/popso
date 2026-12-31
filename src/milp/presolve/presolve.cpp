@@ -7,6 +7,7 @@
 #include "milp/presolve/fixed_sides.hpp"
 #include "milp/presolve/group_prop.hpp"
 #include "milp/presolve/implied_int.hpp"
+#include "milp/presolve/lift_symmetry.hpp"
 #include "milp/presolve/merge_items.hpp"
 #include "milp/presolve/parity_fix.hpp"
 #include "milp/presolve/probing.hpp"
@@ -7362,7 +7363,7 @@ class PresolveWork {
     if (status_ != PresolveStatus::Reduced) return ch;
     // Liftings before the equivalences (they refer to the rows as probed; a substitution afterwards rewrites the
     // lifted rows like any other).
-    const long long lifted = apply_lifts(pr, q.A.nnz(), cols);
+    const long long lifted = apply_lifts(pr, q, cols);
     ch += lifted;
     *useful += lifted;
     // y = v0 + (v1 - v0) x; x may have been replaced by an equivalent binary: rep_of[c] = (column, negated).
@@ -7408,23 +7409,28 @@ class PresolveWork {
 
   // Applies the liftings of a probing pass (probing.hpp; at most one per row; rows of the probed problem are the
   // live rows in order). New entries are capped at 10% of the nonzeros per pass, best (largest delta / max |a|)
-  // first. Rows only: no postsolve.
-  long long apply_lifts(const ProbingResult& pr, long long nnz, const std::vector<Index>& cols) {
+  // first; with lift_sym fewer of them, the first `count` of the same order, where the cap would break the symmetry of
+  // the probed problem q (lift_symmetry.hpp). Rows only: no postsolve.
+  long long apply_lifts(const ProbingResult& pr, const MipProblem& q, const std::vector<Index>& cols) {
     if (pr.lifts.empty()) return 0;
     std::vector<Index> rows;
     for (Index i = 0; i < m_; ++i) {
       if (row_alive_[i]) rows.push_back(i);
     }
-    std::vector<size_t> order(pr.lifts.size());
-    for (size_t t = 0; t < order.size(); ++t) order[t] = t;
-    std::stable_sort(order.begin(), order.end(), [&](size_t u, size_t v) {
-      const ProbingResult::Lift &a = pr.lifts[u], &b = pr.lifts[v];
-      return a.fill != b.fill ? !a.fill : (a.fill && a.score > b.score);
-    });
-    long long fill_left = nnz / 10;
+    const std::vector<size_t> order = lift_order(pr);
+    long long fill_left = q.A.nnz() / 10;
+    size_t count = order.size();
+    LiftChoice choice;
+    if (opt_.lift_sym && !lift_sym_done_) {
+      choice = choose_lifts(q, pr, order, fill_left,
+                            opt_.lift_sym_share * (opt_.lift_sym_time - run_timer_.elapsed()));
+      work::add(choice.work);
+      lift_sym_done_ = choice.no_group || choice.clock_stop;
+      if (choice.acts) count = choice.take, ++stats_.lift_sym_passes;
+    }
     long long ch = 0;
-    for (size_t t : order) {
-      const ProbingResult::Lift& l = pr.lifts[t];
+    for (size_t k = 0; k < count; ++k) {
+      const ProbingResult::Lift& l = pr.lifts[order[k]];
       if (l.fill && fill_left <= 0) break;  // the new entries come last
       const Index i = rows[l.row], j = cols[l.col];
       if (!row_alive_[i] || !col_alive_[j]) continue;
@@ -7506,6 +7512,11 @@ class PresolveWork {
       if (l.fill && c != 0.0) --fill_left, ++stats_.probing_lift_fill;
       ++stats_.probing_lifts;
       ++ch;
+    }
+    if (choice.acts) {
+      log_.log(1, "Presolve probing pass %d: %zu liftings found, %zu under the cap would break the symmetry (group order "
+               "~1e%.1f -> ~1e%.1f); %lld applied (~1e%.1f; MILP_LIFT_SYM)\n", stats_.probing_passes, order.size(),
+               choice.under_cap, choice.order_before, choice.order_capped, ch, choice.order_taken);
     }
     return ch;
   }
@@ -7955,6 +7966,7 @@ class PresolveWork {
   bool domcol_stop_ = false;
   std::vector<double> nest_a_;  // nested_coef_tightening: the coefficients of the row at hand, by column
   bool probe_more_ = false;
+  bool lift_sym_done_ = false;  // lift_sym: no group to lose, or no time for it: the later passes do not look again
   // Binaries stay until the first probing pass (no substitution): probing may fix them, e.g. y = sum x_k with
   // y = 0 infeasible gives sum x_k = 1, while y substituted out leaves only 0 <= sum x_k <= 1 (puriri).
   bool keep_binaries_ = false;
@@ -7978,6 +7990,8 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_INT_DIV")) o.int_divisors = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_KEEP_MEMBERS")) o.keep_members = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_LIFT_LIVE")) o.lift_live = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_LIFT_SYM")) o.lift_sym = std::atoi(e) != 0;
+  if (std::getenv("MILP_NO_SYMMETRY") != nullptr) o.lift_sym = false;  // nothing uses the group that it keeps
   if (const char* e = std::getenv("MILP_LIFT_CARRY")) o.lift_carry = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PROBE_CARRY")) o.probe_carry = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PROBE_CARRY_ROUND")) o.probe_carry_round = std::atoi(e) != 0;
@@ -8042,7 +8056,7 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_IMPLIED_MARGIN")) o.implied_margin = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PARITY_FIX"); e && *e) o.parity_fix = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_MERGE_ITEMS")) o.merge_items = std::atoi(e) != 0;
-  if (const char* e = std::getenv("MILP_PRODUCT_PARTITION")) o.product_partition = std::clamp(std::atoi(e), 0, 3);
+  if (const char* e = std::getenv("MILP_PRODUCT_PARTITION"); e && *e) o.product_partition = std::clamp(std::atoi(e), 0, 3);
   if (const char* e = std::getenv("MILP_IMPLINT_ROWDIST")) o.implied_int_row_dist = std::atoi(e) != 0;
   if (const char* on = std::getenv("MILP_PRESOLVE_ON")) {
     if ((std::string(",") + on + ",").find(",subst_bounded,") != std::string::npos) o.substitution_bounded = true;
@@ -8084,6 +8098,7 @@ PresolveOptions PresolveOptions::from_env() {
   if (off("int_div")) o.int_divisors = false;
   if (off("parity_fix")) o.parity_fix = false;
   if (off("merge_items")) o.merge_items = false;
+  if (off("product_partition")) o.product_partition = 0;
   if (off("vi_agg")) o.vi_agg = 0;
   if (off("vi_binary_early")) o.vi_binary_early = false;
   if (s.find(",cost_cancel,") != std::string::npos) o.cost_cancel = false;  // a fix, not a reduction: not by "all"

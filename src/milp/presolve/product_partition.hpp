@@ -1,5 +1,5 @@
 #pragma once
-// MILP_PRODUCT_PARTITION (T-1050; 0: off, the default; 1: the group rows; 2: the pair rows too; 3: only the
+// MILP_PRODUCT_PARTITION (T-1050; 0: off; 1: the group rows; 2: the pair rows too; 3, the default since T-1317: only the
 // equations of exact groups): rows that hold at every integral point of the model and that its LP misses, where a model has
 // the products of one column with all members of an exactly-one row.
 //

@@ -1,10 +1,11 @@
-// MILP_SUM_COLS (T-1227; off): sums of integer columns, probed at the root LP (search/sum_cols.hpp). The collection from
-// each of its three sources, the bounds of a sum against every integer point of small models, what is not collected; the
-// probe's gains against LPs solved from scratch, its work limit, the LP it reads left as it was; the search with the
-// switch at 1 is the search without it. At 2: which winners go into the model, the model with them, its LP's basis and its
-// points; a restart keeps the sums, their pseudocosts and the best solution; whole solves against the switch off, their
-// answers in the model's own columns. At 3 (T-1300): the sums of rows with continuous columns only, the probe's flat limit,
-// and the same checks of the model, the restarts and the solves.
+// MILP_SUM_COLS (T-1227; 3 by default since T-1317): sums of integer columns, probed at the root LP
+// (search/sum_cols.hpp). The collection from each of its three sources, the bounds of a sum against every integer point
+// of small models, what is not collected; the probe's gains against LPs solved from scratch, its work limit, the LP it
+// reads left as it was; the search with the switch at 1 is the search without it. At 2: which winners go into the
+// model, the model with them, its LP's basis and its points; a restart keeps the sums, their pseudocosts and the best
+// solution; whole solves against the switch off, their answers in the model's own columns. At 3 (T-1300): the sums of
+// rows with continuous columns only, the probe's flat limit, and the same checks of the model, the restarts and the
+// solves.
 
 #include <algorithm>
 #include <cmath>
@@ -278,8 +279,10 @@ TEST(sum_cols_collect_by_source) {
   CHECK(collect_sums(p, none).sums.empty());
 
   milp_test::ScopedEnv env("MILP_SUM_COLS_SRC", nullptr);
-  env.set("MILP_SUM_COLS", nullptr);
+  env.set("MILP_SUM_COLS", "2");
   CHECK_EQ(sum_cols_sources(), 7);
+  env.set("MILP_SUM_COLS", nullptr);  // the default is 3
+  CHECK_EQ(sum_cols_sources(), 1);
   env.set("MILP_SUM_COLS_SRC", "3");
   CHECK_EQ(sum_cols_sources(), 3);
 
@@ -511,13 +514,17 @@ TEST(sum_cols_probe_work_limit) {
     const SumProbe r = probe_sums(lp, p, c.sums);
     CHECK(r.cut_short && !r.work_out && r.winners.empty());
   }
-  CHECK_EQ(sum_probe_work_limit(0), static_cast<long long>(kSumProbeWorkMin));
-  CHECK_EQ(sum_probe_work_limit(5000000000LL), 5000000000LL);
-  milp_test::ScopedEnv env("MILP_SUM_COLS", "2");
-  CHECK_EQ(sum_probe_work_limit(5000000000LL), 5000000000LL);
-  env.set("MILP_SUM_COLS", "3");
-  CHECK_EQ(sum_probe_work_limit(0), 100000000LL);
-  CHECK_EQ(sum_probe_work_limit(5000000000LL), 100000000LL);
+  milp_test::ScopedEnv env("MILP_SUM_COLS", "0");
+  for (const char* level : {"0", "2"}) {
+    env.set("MILP_SUM_COLS", level);
+    CHECK_EQ(sum_probe_work_limit(0), static_cast<long long>(kSumProbeWorkMin));
+    CHECK_EQ(sum_probe_work_limit(5000000000LL), 5000000000LL);
+  }
+  for (const char* level : {"3", static_cast<const char*>(nullptr)}) {  // 3 is the default
+    env.set("MILP_SUM_COLS", level);
+    CHECK_EQ(sum_probe_work_limit(0), 100000000LL);
+    CHECK_EQ(sum_probe_work_limit(5000000000LL), 100000000LL);
+  }
 }
 
 // The switch at 1 counts only: the same nodes, iterations and answer, and more work by the probe.
@@ -529,6 +536,8 @@ TEST(sum_cols_statistics_only) {
     p.deterministic = true;
     p.node_limit = 300;
     milp_test::ScopedEnv env("MILP_SUM_COLS", nullptr);
+    CHECK_EQ(sum_cols_mode(), 3);  // the default since T-1317
+    env.set("MILP_SUM_COLS", "0");
     CHECK_EQ(sum_cols_mode(), 0);
     const SolveResult off = solve(m, p);
     env.set("MILP_SUM_COLS", "1");
@@ -679,7 +688,7 @@ static void check_restart(const std::string& level) {
     p.mip_rel_gap = 0.0;
     p.threads = 1 + it % 2;
     p.deterministic = true;
-    milp_test::ScopedEnv env("MILP_SUM_COLS", nullptr);
+    milp_test::ScopedEnv env("MILP_SUM_COLS", "0");
     env.set("MILP_RESTART_FRAC", "0.001").set("MILP_RESTART_FRAC2", "0.001").set("MILP_RESTART_MIN", "1");
     env.set("MILP_RESTART_MINRED", "0").set("MILP_RESTART_WORK", "1e9").set("MILP_RESTART_PC", "1");
     const SolveResult off = solve(m, p);
@@ -739,7 +748,7 @@ static void check_solves(const std::string& level) {
     p.mip_rel_gap = 0.0;
     p.threads = 1 + it % 2;
     p.deterministic = it % 4 < 2;
-    milp_test::ScopedEnv env("MILP_SUM_COLS", nullptr);
+    milp_test::ScopedEnv env("MILP_SUM_COLS", "0");
     const SolveResult off = solve(m, p);
     env.set("MILP_SUM_COLS", level.c_str());
     const SolveResult on = solve(m, p);

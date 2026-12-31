@@ -129,6 +129,10 @@ struct MipResult {
   // In the searched problem's columns; solver.cpp checks it against the rows before presolve.
   std::vector<double> refused_x;
   double refused_objective = kInf;
+  // MILP_OA_SIDE_EXACT (T-1302; a problem with a QuadRow::exact_miss only): of the LP points with integral integers that
+  // the search refused because they miss the rows, the one that misses them least, and that miss (max_violation).
+  std::vector<double> missed_x;
+  double missed_violation = kInf;
   // solver.cpp, solve_presolved returning false after its search (the search's answer discarded, the problem to be
   // solved again without presolve): discarded is set, nodes and lp_iterations are that search's, and resolve_start is a
   // point of the problem solve_presolved was given, from that search, with its integers integral and its rows held
@@ -233,11 +237,11 @@ struct SearchOptions {
   // A restart's presolve (solver.cpp; PresolveOptions::obj_lower, obj_upper): the objective, with the offset, of the best
   // point that the searches before found, and their best bound.
   double presolve_cutoff = kInf, presolve_bound = -kInf;
-  // A point a constructor of the solver made for the problem (MILP_PACK_REPAIR, MILP_PEAK_LOAD), in this problem's columns,
-  // with the objective (incl. the offset) it had where it was made. Unlike `start` it is a guess: it is offered to the
-  // search once, after the start and before the root LP, if it still holds this problem exactly (candidate_fault) and
-  // keeps its objective. Otherwise it is dropped: no repair, no cutoff from its objective, nothing fixed or bounded by
-  // it. For the first search of a solve only: restarts, re-solves and sub-MIPs do not get it.
+  // A point a constructor of the solver made for the problem (MILP_PACK_REPAIR, MILP_PEAK_LOAD, MILP_PATTERN_BOUND, ...), in
+  // this problem's columns, with the objective (incl. the offset) it had where it was made. Unlike `start` it is a guess: it
+  // is offered to the search once, after the start and before the root LP, if it still holds this problem exactly
+  // (candidate_fault) and keeps its objective. Otherwise it is dropped: no repair, no cutoff from its objective, nothing
+  // fixed or bounded by it. For the first search of a solve only: restarts, re-solves and sub-MIPs do not get it.
   std::vector<double> candidate;
   double candidate_objective = kInf;
   const CandidateOrigin* candidate_origin = nullptr;  // who made it (null: MILP_PACK_REPAIR)
@@ -669,6 +673,15 @@ struct LnsPoorCounts {
   long long calls = 0, more = 0;
 };
 LnsPoorCounts lns_poor_counts();
+
+// MILP_BRANCH_NET (T-1310; on by default since T-1317, 0: off; read at each search): where a few integer columns, once
+// they have values, leave the other ones a network, those few are branched on first (branch_net.hpp).
+// branch_net_counts: so far in this process (zero with the switch off): main searches that used the order, restarts
+// included, and the branching choices that left out fractional columns of the network.
+struct BranchNetCounts {
+  long long searches = 0, choices = 0;
+};
+BranchNetCounts branch_net_counts();
 
 // MILP_OA_LP_BACKUP (T-1128; default 0: off; read at each root): at a root without an incumbent in a model whose
 // quadratic rows are all cones, the LP-guided sub-MIP waits for the other root heuristics and runs only if none of

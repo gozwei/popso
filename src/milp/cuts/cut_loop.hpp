@@ -160,7 +160,9 @@ struct CutLoopOptions {
   double cheap_gap = 0.0;
   int cheap_gap_rounds = 20;
   bool cheap_gap_step = true;
-  bool obj_integral = false;  // c^T x (without the offset) is integral at every feasible point
+  // The optimum's c^T x (without the offset) is integral. At every integer point only where the costed columns are integer:
+  // a continuous one that its rows hold takes such values at the optimal points.
+  bool obj_integral = false;
   double obj_step = 1.0;      // MILP_OBJ_STEP (search/obj_step.hpp): with obj_integral, a multiple of this instead
   std::function<double()> cheap_gap_cutoff_fn;  // the search's cutoff (objective without offset; +inf: none)
   int cheap_min_rounds = 10;

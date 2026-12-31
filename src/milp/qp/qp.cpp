@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "milp/core/interrupt.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/lp/barrier.hpp"
 #include "milp/lp/cholesky.hpp"
@@ -278,7 +279,8 @@ int lp_feasible(const MipProblem& p, const std::vector<double>& lb, const std::v
   const std::vector<double> zero(static_cast<size_t>(p.num_cols()), 0.0);
   lp.load(p.A, zero, lb, ub, p.row_lb, p.row_ub);
   LpOptions o;
-  o.time_limit = std::max(1.0, time_limit);
+  o.time_limit = std::min(std::max(1.0, time_limit), deadline_left());
+  if (!(o.time_limit > 0.0)) return -1;
   const LpStatus st = lp.solve(o);
   if (st == LpStatus::Optimal) return 1;
   if (st == LpStatus::Infeasible) return 0;
@@ -290,6 +292,7 @@ int lp_feasible(const MipProblem& p, const std::vector<double>& lb, const std::v
 // 1 yes, 0 no, -1 unknown.
 int has_descent_ray(const MipProblem& p, const SparseMatrix& Q, const std::vector<double>& lb,
                     const std::vector<double>& ub, double time_limit) {
+  if (deadline_passed()) return -1;
   if (quad_ray_enabled()) {  // MILP_QUAD_RAY: proven, or not a claim
     const QuadRay ray = quad_ray(p, p.num_rows(), &Q, lb, ub, {}, std::max(1.0, time_limit));
     return ray.verdict == QuadRay::Proven ? 1 : ray.verdict == QuadRay::None ? 0 : -1;
@@ -909,7 +912,7 @@ PolishedPair polished_pair(const MipProblem& p, const std::vector<double>& x, st
   }
   if (last_pair) col = last_pair->col, row = last_pair->row;
   std::vector<Index> pos(static_cast<size_t>(n + m));
-  for (int round = 0; round < 10; ++round) {
+  for (int round = 0; round < 10 && !deadline_passed(); ++round) {
     const std::vector<signed char> used_col = col, used_row = row;
     // The equations of the active set: d_j = 0 in the columns between their bounds (the others are at theirs), the active
     // rows at their sides (the others without a dual). Solved by corrections to (w, u) with the factor of the matrix
@@ -977,7 +980,7 @@ PolishedPair polished_pair(const MipProblem& p, const std::vector<double>& x, st
       std::vector<Dd> kept_w = w, kept_u = u;
       // The residuals relative to the largest size that their terms had: a dual whose value is 0 is all residual, always.
       std::vector<double> dsize(static_cast<size_t>(n), 0.0), asize(static_cast<size_t>(m), 0.0);
-      for (int step = 0; step < 30; ++step) {
+      for (int step = 0; step < 30 && !deadline_passed(); ++step) {
         s = state(w, u);
         for (Index j = 0; j < n; ++j) dsize[j] = std::max(dsize[j], s.dsize[j]);
         for (Index i = 0; i < m; ++i) asize[i] = std::max(asize[i], s.asize[i]);

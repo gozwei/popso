@@ -44,6 +44,15 @@ struct QuadRow {
   // build_quad_rows): every quadratic row's; 110 columns around 2^20 are enough for the same fault. Not a cone row's, whose
   // tangents are of its norm form.
   bool exact_side = false;
+  // MILP_OA_SIDE_EXACT (T-1302; beside exact_side, set by build_quad_rows): the violation is the row's miss, summed without
+  // rounding error, relative to side_scale() and not to the terms. Valid tangents leave a point that misses the row by 1e5
+  // outside, and relative to terms of 1e18 the search took it: as the cutoff of a model whose points are all worse
+  // (INFEASIBLE, with a point), and as the feasible point beside a ray (UNBOUNDED, without one). Not a cone row's.
+  bool exact_miss = false;
+  // Of a row whose integer columns were folded into its side (QuadFold::fold): the side_scale() of the row as it was, which
+  // the folded side, with the integers' squares in it, may exceed by orders of magnitude.
+  double side_cap = kInf;
+  double side_scale() const;  // max(1, |the row's finite side|), at most side_cap
   double activity(const double* x) const;
   // Sum of the absolute values of the terms at x: the scale of the row's violation (separation and acceptance
   // tolerances are relative to max(1, it)). The epigraph row: |eta| instead, the objective's scale (its violation is
@@ -55,7 +64,7 @@ struct QuadRow {
   // x^2 <= t^2 + 1e-9 at t = 0 allows |x| = 3e-5) relative to its constants only, max(1, |h0|, sqrt(gamma), |b|), as
   // a linear row is to its side (relative to the head h x + h0, a rotated cone x^2 <= u v written as
   // (u - v)^2 + 4 x^2 <= (u + v)^2 let x reach 1.5 at u = 0, v = 6575: CBLIB clay0304h 6% below its optimum); any
-  // other row by the distance beyond its side relative to max(1, magnitude).
+  // other row by the distance beyond its side relative to max(1, magnitude), or with exact_miss to side_scale().
   double violation(const double* x) const;
   // Gradient at x as (column, value) pairs, summed per column (`grad` is a dense scratch of num_cols zeros, left zero).
   void gradient(const double* x, std::vector<double>& grad, std::vector<std::pair<Index, double>>& out) const;

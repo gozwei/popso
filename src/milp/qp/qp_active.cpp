@@ -5,6 +5,7 @@
 #include <cstdlib>
 
 #include "milp/core/exact_sum.hpp"
+#include "milp/core/interrupt.hpp"
 #include "milp/qp/dd.hpp"
 #include "milp/qp/qp_work.hpp"
 
@@ -993,8 +994,9 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
   auto repair_signs = [&]() {
     for (int guard = 0;; ++guard) {
       charge();
-      if (guard > n + m || flops > flop_budget || qp_work_stopped()) {
-        res.reason = "start repair";
+      const bool late = deadline_passed();
+      if (late || guard > n + m || flops > flop_budget || qp_work_stopped()) {
+        res.reason = late ? "time limit" : "start repair";
         res.flops = flops;
         return false;
       }
@@ -1077,8 +1079,9 @@ ActiveSetResult ActiveSetQp::solve(const std::vector<double>& lb, const std::vec
   int prox_rounds = 0;
   while (true) {
     charge(charge.pass);
-    if (qp_work_stopped()) {
-      res.reason = "work stop";
+    const bool late = deadline_passed();
+    if (late || qp_work_stopped()) {
+      res.reason = late ? "time limit" : "work stop";
       res.flops = flops;
       return res;
     }

@@ -12,6 +12,7 @@
 #include "milp/core/timer.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/qp/qp.hpp"
+#include "milp/qp/qp_active.hpp"
 #include "milp/qp/qp_work.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/gap_check.hpp"
@@ -23,6 +24,10 @@ namespace {
 
 constexpr double kPointTol = 1e-6;
 constexpr int kMaxRounds = 12;
+// least_miss_quad_point's active-set method: the most columns it is asked for (it is dense), and its work.
+constexpr Index kDenseCols = 1000;
+constexpr long long kDenseFlops = 2'000'000'000;
+constexpr double kSettleFrom = 1e-3;  // a miss up to this may be the rounding of the point to doubles (settle)
 
 // Every row's activity at x, summed without rounding error, and its largest term; below and above: how far the activity
 // is below the row's lower side and above its upper one (row_lb - sum, sum - row_ub; positive: missed). With
@@ -276,10 +281,204 @@ bool bring_back(const Model& model, std::vector<double>& x, double time_limit, Q
   }
 }
 
+// The last bit of least_miss_quad_point: a point of the reals rounded to doubles misses rows by the spacing of its values
+// times their coefficients (6e4 and 2e6: 1e-5), however good it was. A column whose value has a fine spacing makes up for
+// all of them: the one, of those with the finest steps in the most missed row, that leaves the least miss is moved to where
+// that row is met, while that helps. True: every row and bound holds within 1e-6, summed exactly.
+bool settle(const Model& model, const std::vector<Index>& of, double time_limit, std::vector<double>& x) {
+  constexpr int kMoves = 8;
+  constexpr size_t kTried = 32;
+  const Timer timer;
+  for (int move = 0;; ++move) {
+    const Activities a = exact_activities(model, x);
+    const QuadPointMiss now = judge(model, x, a);
+    if (now.miss <= kPointTol) return true;
+    if (move == kMoves || now.row < 0) return false;
+    const Index i = now.row;
+    const double by = a.above[i] >= a.below[i] ? -a.above[i] : a.below[i];  // what the row's value has to change by
+    std::vector<double> slope(x.size(), 0.0);
+    for (const Index j : of) {
+      for (Index k = model.A.begin(j); k < model.A.end(j); ++k) {
+        if (model.A.index[k] == i) slope[j] += model.A.value[k];
+      }
+    }
+    for (size_t k = 0; k < model.qr_val.size(); ++k) {
+      if (model.qr_row[k] != i) continue;
+      slope[model.qr_i[k]] += model.qr_val[k] * x[model.qr_j[k]];
+      slope[model.qr_j[k]] += model.qr_val[k] * x[model.qr_i[k]];
+    }
+    std::vector<std::pair<double, Index>> fine;  // the change of the row by one step of the column's value
+    for (const Index j : of) {
+      const double v = std::abs(x[j]);
+      if (slope[j] != 0.0) fine.push_back({std::abs(slope[j]) * (std::nextafter(v, kInf) - v), j});
+    }
+    std::sort(fine.begin(), fine.end());
+    if (fine.size() > kTried) fine.resize(kTried);
+    double least = now.miss, to = 0.0;
+    Index best = -1;
+    for (const auto& [step, j] : fine) {
+      if (timer.elapsed() > time_limit) return false;
+      const double old = x[j], moved = std::clamp(old + by / slope[j], model.col_lb[j], model.col_ub[j]);
+      if (moved == old || !std::isfinite(moved)) continue;
+      x[j] = moved;
+      const double miss = judge(model, x, exact_activities(model, x)).miss;
+      x[j] = old;
+      if (miss < least) least = miss, best = j, to = moved;
+    }
+    if (best < 0) return false;
+    x[best] = to;
+  }
+}
+
 }  // namespace
 
 bool bring_back_quad_point(const Model& model, std::vector<double>& x, double time_limit, QuadPointFix* fix) {
   return bring_back(model, x, time_limit, fix, false);
+}
+
+bool least_miss_quad_point(const Model& model, std::vector<double>& x, double time_limit, QuadPointFix* fix) {
+  const Timer timer;
+  const DeadlineScope deadline(time_limit);  // seen inside the active-set method and qp_polish, which have no limit of their own
+  const QpRepairGrace grace;
+  const Index n = model.num_cols(), rows = model.num_rows();
+  QuadPointFix local;
+  QuadPointFix& f = fix ? *fix : local;
+  std::vector<double> y = x;
+  std::vector<Index> at(static_cast<size_t>(n), -1), of;  // the QP's columns: those that may move
+  for (Index j = 0; j < n; ++j) {
+    const bool whole = is_integral_type(model.col_type[j]);
+    if (whole) {  // (clamped to a bound of 0.3 it would be 0.3; a bound may be missed by the tolerance)
+      const double lo = std::ceil(model.col_lb[j] - kPointTol), hi = std::floor(model.col_ub[j] + kPointTol);
+      if (!(lo <= hi)) return false;
+      y[j] = std::clamp(std::round(y[j]), lo, hi);
+    } else {
+      y[j] = std::clamp(y[j], model.col_lb[j], model.col_ub[j]);
+    }
+    if (!whole &&model.col_lb[j] < model.col_ub[j]) at[j] = static_cast<Index>(of.size()), of.push_back(j);
+  }
+  const Index cols = static_cast<Index>(of.size());
+  std::vector<char> quadratic(static_cast<size_t>(rows), 0);
+  for (const Index i : model.qr_row) quadratic[i] = 1;
+  double least = kInf, near = 1e-6;
+  for (int stalled = 0;; ++f.rounds) {
+    const Activities a = exact_activities(model, y);
+    const double miss = judge(model, y, a).miss;
+    if (miss <= kPointTol) {
+      x = std::move(y);
+      return true;
+    }
+    if (miss <= kSettleFrom) {
+      std::vector<double> z = y;
+      if (settle(model, of, time_limit - timer.elapsed(), z)) {
+        x = std::move(z);
+        return true;
+      }
+    }
+    stalled = miss < 0.5 * least ? 0 : stalled + 1;
+    least = std::min(least, miss);
+    const double left = time_limit - timer.elapsed();
+    if (f.rounds == kMaxRounds || stalled > 3 || cols == 0 || !(left > 0.0) || interrupted()) return false;
+    // The quadratic row that is missed most; none: the first, whose value then only has to stay low.
+    Index r = -1;
+    for (Index i = 0; i < rows; ++i) {
+      if (quadratic[i] && (r < 0 || std::max(a.below[i], a.above[i]) > std::max(a.below[r], a.above[r]))) r = i;
+    }
+    if (r < 0) return false;
+    const double sign = a.above[r] >= a.below[r] ? 1.0 : -1.0;
+    // Gradients of the rows at y; the QP's columns are the movement in units of `unit`, about as far as the misses ask.
+    std::vector<Index> J, I, QJ, QI;
+    std::vector<double> V, QV, cost(static_cast<size_t>(cols), 0.0);
+    double curved = 0.0, steep = 0.0;
+    for (Index t = 0; t < cols; ++t) {
+      for (Index k = model.A.begin(of[t]); k < model.A.end(of[t]); ++k) {
+        const Index i = model.A.index[k];
+        if (i == r) cost[t] += sign * model.A.value[k];
+        else J.push_back(t), I.push_back(i), V.push_back(model.A.value[k]);
+        steep = std::max(steep, std::abs(model.A.value[k]));
+      }
+    }
+    for (size_t k = 0; k < model.qr_val.size(); ++k) {
+      const Index i = model.qr_i[k], j = model.qr_j[k], s = at[i], t = at[j];
+      const double v = model.qr_val[k];
+      if (model.qr_row[k] != r) {
+        if (s >= 0) J.push_back(s), I.push_back(model.qr_row[k]), V.push_back(v * y[j]);
+        if (t >= 0) J.push_back(t), I.push_back(model.qr_row[k]), V.push_back(v * y[i]);
+        continue;
+      }
+      if (s >= 0) cost[s] += sign * v * y[j];
+      if (t >= 0) cost[t] += sign * v * y[i];
+      if (s < 0 || t < 0) continue;
+      QJ.push_back(std::min(s, t)), QI.push_back(std::max(s, t)), QV.push_back(sign * v * (s == t ? 2.0 : 1.0));
+      curved = std::max(curved, std::abs(v));
+    }
+    if (!(curved > 0.0)) return false;
+    double unit = std::sqrt(miss / curved);
+    if (steep > 0.0) unit = std::max(unit, miss / steep);
+    if (!(unit > 0.0) || !std::isfinite(unit)) return false;
+    // Every row and the objective by the power of two that makes its largest entry about 1.
+    const auto down = [](double v) { return v > 0.0 && std::isfinite(v) ? std::ldexp(1.0, -std::ilogb(v)) : 1.0; };
+    std::vector<double> by(static_cast<size_t>(rows), 0.0);
+    for (size_t k = 0; k < V.size(); ++k) by[I[k]] = std::max(by[I[k]], std::abs(V[k]));
+    for (double& v : by) v = down(v);
+    for (size_t k = 0; k < V.size(); ++k) V[k] *= by[I[k]];
+    MipProblem q;
+    q.Q = SparseMatrix::from_triplets(cols, cols, QJ, QI, QV);
+    if (!check_convexity(q.Q).convex) return false;
+    q.A = SparseMatrix::from_triplets(cols, rows, J, I, V);
+    q.cost = std::move(cost);
+    double big = curved;
+    for (double& c : q.cost) c /= unit, big = std::max(big, std::abs(c));
+    const double scale = down(big);
+    for (double& c : q.cost) c *= scale;
+    for (double& v : QV) v *= scale;
+    curved *= scale;
+    q.is_int.assign(static_cast<size_t>(cols), 0);
+    q.row_lb.assign(static_cast<size_t>(rows), -kInf), q.row_ub.assign(static_cast<size_t>(rows), kInf);
+    // At first the other rows are met exactly, then (the doubles near the point may not do) within half the tolerance.
+    const double slack = f.rounds < 4 ? 0.0 : 0.5 * kPointTol;
+    for (Index i = 0; i < rows; ++i) {
+      if (i == r) continue;
+      if (is_finite(model.row_lb[i])) q.row_lb[i] = (a.below[i] - slack) / unit * by[i];
+      if (is_finite(model.row_ub[i])) q.row_ub[i] = (slack - a.above[i]) / unit * by[i];
+    }
+    for (const Index j : of) {
+      q.col_lb.push_back(is_finite(model.col_lb[j]) ? (model.col_lb[j] - y[j]) / unit : -kInf);
+      q.col_ub.push_back(is_finite(model.col_ub[j]) ? (model.col_ub[j] - y[j]) / unit : kInf);
+    }
+    // With a little of |d|^2: the row says nothing about some directions, and no movement is wanted there. It vanishes with
+    // d, so more of it, where neither method has an answer with less, costs rounds and not the point.
+    QpSolution s;
+    const size_t terms = QV.size();
+    for (;; near *= 1e3) {
+      QJ.resize(terms), QI.resize(terms), QV.resize(terms);
+      for (Index t = 0; t < cols; ++t) QJ.push_back(t), QI.push_back(t), QV.push_back(near * curved);
+      q.Q = SparseMatrix::from_triplets(cols, cols, QJ, QI, QV);
+      QpOptions opt;
+      opt.time_limit = time_limit - timer.elapsed();
+      if (!(opt.time_limit > 0.0)) return false;
+      // The active-set method first: it starts from no movement, and the barrier often has no answer for a movement that is
+      // small beside the room in the other rows.
+      if (cols <= kDenseCols) {
+        const std::vector<double> rest(static_cast<size_t>(cols), 0.0);
+        const ActiveSetResult found = ActiveSetQp(q, {}).solve(q.col_lb, q.col_ub, {}, rest, kDenseFlops);
+        f.pivots += found.iterations;
+        if (found.status == ActiveSetResult::Status::Optimal) {
+          s.x = found.x, s.y = found.y;
+          break;
+        }
+      }
+      s = solve_qp(q, q.col_lb, q.col_ub, opt);
+      f.pivots += s.iterations;
+      if (s.status == QpStatus::Optimal) break;
+      if (s.status == QpStatus::Infeasible || near > 1e-2) return false;
+    }
+    qp_polish(q, s.x, s.y);  // (the barrier's point is within 1e-8 of the data only)
+    for (Index t = 0; t < cols; ++t) {
+      const Index j = of[t];
+      if (!std::isfinite(s.x[t])) return false;
+      y[j] = std::clamp(y[j] + s.x[t] * unit, model.col_lb[j], model.col_ub[j]);
+    }
+  }
 }
 
 namespace {

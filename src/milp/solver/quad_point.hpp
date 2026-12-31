@@ -80,6 +80,16 @@ struct QuadPointFix {
 };
 bool bring_back_quad_point(const Model& model, std::vector<double>& x, double time_limit, QuadPointFix* fix = nullptr);
 
+// MILP_QUAD_RAY_POINT=2 (T-1298): the same for a model that is feasible only just, its quadratic rows convex towards their
+// finite side. Where a quadratic row's least value over the other rows is its side, its tangent at the points sought is
+// parallel to the others, and the steps above stall (misses of 0.003 to 6e3 after twelve rounds). Here each round moves x by
+// the QP that makes the most missed quadratic row least, its curvature kept, over the linear rows, the bounds and the other
+// quadratic rows' tangents, the integer columns staying at the integer inside their bounds next to their values (none: no
+// point). True, with x moved: no row or bound is missed by more than 1e-6, summed exactly (nothing allowed for the terms'
+// size), and the integer columns are integers; else x is as it was. time_limit is a deadline for all of it, the QPs' own
+// steps included (T-1313; also with --deterministic, as every time limit; the work counted is MILP_QP_WORK's).
+bool least_miss_quad_point(const Model& model, std::vector<double>& x, double time_limit, QuadPointFix* fix = nullptr);
+
 // The switch's whole effect on an answer r for model: nothing without the switch, a solution or a miss.
 // An answer after MILP_QUAD_RAY refused an UNBOUNDED claim (SolveResult::unbounded_refused, T-0857) is treated so
 // whatever the switch says: without it 77 of 450 such models were OPTIMAL below the optimum, by up to 1e13. OPTIMAL then

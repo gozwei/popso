@@ -14,7 +14,7 @@ namespace milp {
 
 int sum_cols_mode() {
   const char* v = std::getenv("MILP_SUM_COLS");
-  return v && *v ? std::atoi(v) : 0;
+  return v && *v ? std::atoi(v) : 3;  // on by default since T-1317
 }
 
 int sum_cols_sources() {

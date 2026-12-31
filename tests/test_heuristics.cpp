@@ -1160,6 +1160,7 @@ const PresolveSwitch kPresolveSwitches[] = {
     {"MILP_KEEP_MEMBERS", "0", [](const PresolveOptions& o) { return !o.keep_members; }, "carried"},
     {"MILP_LIFT_LIVE", "0", [](const PresolveOptions& o) { return !o.lift_live; }, "carried"},
     {"MILP_LIFT_CARRY", "0", [](const PresolveOptions& o) { return !o.lift_carry; }, "carried"},
+    {"MILP_LIFT_SYM", "1", [](const PresolveOptions& o) { return o.lift_sym; }, "override: off"},
     {"MILP_LIFT_DYADIC", "1", [](const PresolveOptions& o) { return o.lift_dyadic; }, "carried"},
     {"MILP_PROBE_EXACT_SLACK", "0", [](const PresolveOptions& o) { return o.probe_exact_slack == 0; }, "carried"},
     {"MILP_PROBE_EXACT_BOUNDS", "1", [](const PresolveOptions& o) { return o.probe_exact_bounds; }, "carried"},
@@ -1220,6 +1221,7 @@ const PresolveSwitch kPresolveSwitches[] = {
     {"MILP_VI_PROP", "2", [](const PresolveOptions& o) { return o.vi_prop == 2; }, "carried"},
     {"MILP_VI_PROP", "3", [](const PresolveOptions& o) { return o.vi_prop == 3; }, "carried"},
     {"MILP_MERGE_ITEMS", "0", [](const PresolveOptions& o) { return !o.merge_items; }, "override: off"},
+    {"MILP_PRODUCT_PARTITION", "0", [](const PresolveOptions& o) { return o.product_partition == 0; }, "override: off"},
     {"MILP_PRODUCT_PARTITION", "1", [](const PresolveOptions& o) { return o.product_partition == 1; }, "override: off"},
     {"MILP_PRESOLVE_ON", "subst_bounded,probing_cliques",
      [](const PresolveOptions& o) { return o.substitution_bounded && o.probing_cliques; }, "carried"},
@@ -1230,8 +1232,8 @@ const PresolveSwitch kPresolveSwitches[] = {
      [](const PresolveOptions& o) {
        return !o.bound_tightening && !o.coef_tightening && !o.parallel_rows && !o.dominated_cols && !o.dual_fixing &&
               !o.aggregation && !o.substitution && !o.probing && !o.sparsify && !o.clique_merging && !o.implied_int &&
-              !o.group_prop && !o.int_divisors && !o.parity_fix && !o.merge_items && o.vi_agg == 0 &&
-              !o.vi_binary_early && o.cost_cancel && o.forcing_price && o.subst_keep && o.implied_int_frac;
+              !o.group_prop && !o.int_divisors && !o.parity_fix && !o.merge_items && o.product_partition == 0 &&
+              o.vi_agg == 0 && !o.vi_binary_early && o.cost_cancel && o.forcing_price && o.subst_keep && o.implied_int_frac;
      },
      "carried"},
 };
@@ -1254,6 +1256,9 @@ PresolveOptions nested_expected(const PresolveOptions& parent) {
   o.merge_items = false;
   o.vi_binary_early = false;
   o.product_partition = 0;
+  o.lift_sym = false;
+  o.lift_sym_time = kInf;
+  o.lift_sym_share = 1.0;
   o.stop = nullptr;
   o.time_limit = kInf;
   o.obj_lower = -kInf, o.obj_upper = kInf;  // the parent's objective is not the sub-MIP's cutoff
@@ -1281,9 +1286,9 @@ MipProblem presolve_infeasible_problem(int pad) {
 
 // With no switch set, from_env() is the default-constructed struct, field by field, and the nested presolve's
 // options are exactly those the sub-MIPs built before T-0289 (the defaults with a fifth of the probing effort and,
-// since T-0252, no threshold pivoting; since T-0898, T-0993 and T-1210, whose defaults they are, without the parity
-// equations, the item merge and the early merge of binary bounds, which only the first presolve of the caller's model asks
-// for): nothing else differs.
+// since T-0252, no threshold pivoting; since T-0898, T-0993, T-1210 and T-1317, whose defaults they are, without the parity
+// equations, the item merge, the early merge of binary bounds and the rows of product partitions, which only the first
+// presolve of the caller's model asks for): nothing else differs.
 TEST(presolve_options_from_env_defaults) {
   ScopedEnv env;
   clear_presolve_switches(env);
@@ -1295,6 +1300,7 @@ TEST(presolve_options_from_env_defaults) {
   before.parity_fix = false;
   before.merge_items = false;
   before.vi_binary_early = false;
+  before.product_partition = 0;
   CHECK(sub_mip_presolve_options(PresolveOptions::from_env()) == before);
 }
 

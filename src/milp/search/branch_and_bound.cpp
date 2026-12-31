@@ -58,6 +58,7 @@
 #include "milp/lp/work_race.hpp"
 #include "milp/presolve/implied_int.hpp"
 #include "milp/search/band_ray.hpp"
+#include "milp/search/branch_net.hpp"
 #include "milp/search/branch_score.hpp"
 #include "milp/search/conflict.hpp"
 #include "milp/search/conflict_replay.hpp"
@@ -87,6 +88,7 @@
 #include "milp/search/sb_local_win.hpp"
 #include "milp/search/sb_proof.hpp"
 #include "milp/search/sum_cols.hpp"
+#include "milp/solver/recogniser_log.hpp"
 
 namespace milp {
 
@@ -160,6 +162,8 @@ std::atomic<long long> g_pace_roots{0}, g_pace_credits{0}, g_pace_early{0};
 std::atomic<long long> g_lbf_calls{0}, g_lbf_queued{0}, g_lbf_ended{0};
 // lns_poor_counts (branch_and_bound.hpp), MILP_LNS_POOR.
 std::atomic<long long> g_poor_calls{0}, g_poor_more{0};
+// branch_net_counts (branch_and_bound.hpp), MILP_BRANCH_NET.
+std::atomic<long long> g_net_searches{0}, g_net_choices{0};
 // lp_backup_counts (branch_and_bound.hpp), MILP_OA_LP_BACKUP.
 std::atomic<long long> g_lpb_deferred{0}, g_lpb_rescues{0}, g_lpb_accepted{0}, g_lpb_no_budget{0};
 // oa_stall_counts (branch_and_bound.hpp), MILP_OA_STALL: [1] the main searches, [0] the sub-MIPs'.
@@ -840,15 +844,30 @@ class Search : public BasisOwner {
     }
     // MILP_OBJ_STEP (T-0510; obj_step.hpp has the argument): the integral rule with the step s in the place of 1, also
     // where the costs are integers with a common divisor. Everything the rule touches is in units of obj_step_.
-    if (obj_step_mode() > 0) {
+    // =4 (T-1306; the default since T-1317): the main search and its restarts only; a sub-MIP goes by the integral rule.
+    if (const int mode = obj_step_mode(); mode > 0 && (mode < kObjStepRows || opts.sub_mip_heuristics)) {
       const ObjStep s = find_obj_step(p);
-      if (s.step > 0.0 && (!obj_integral_ || s.step > 1.0)) {
+      const bool acts = s.step > 0.0 && (!obj_integral_ || s.step > 1.0);
+      if (acts) {
         obj_integral_ = true;
         obj_step_ = s.step;
         obj_step_err_ = s.err;
+        obj_step_tight_ = mode >= kObjStepRows;
         ++obj_step_searches();
       }
       if (opts.sub_mip_heuristics && opts.restarts_done == 0) log_obj_step(log_, s);
+      if (mode >= kObjStepRows && s.step > 0.0) {
+        log_.log(recogniser_level("MILP_OBJ_STEP", acts), "Objective step in the search: %s (%.12g, restart %d)\n",
+                 acts ? "in use" : "the integral rule as before", s.step, opts.restarts_done);
+      }
+    }
+    // MILP_BRANCH_NET (T-1310, on by default since T-1317; branch_net.hpp has the argument): the main search and its
+    // restarts, linear models only.
+    if (branch_net_mode() > 0 && opts.sub_mip_heuristics && !p.nonlinear() && !p.quadratic() && p.implications.empty()) {
+      NetColumns nc = find_net_columns(p);
+      work::add(4 * static_cast<long long>(p.A.nnz()));
+      log_net_columns(log_, nc, opts.restarts_done + opts.tree_restarts_done);
+      if (nc.use()) net_ = std::move(nc.net), ++g_net_searches;
     }
     zero_obj_ = true;
     for (Index j = 0; j < p.num_cols() && zero_obj_; ++j) zero_obj_ = p.cost[j] == 0.0;
@@ -1207,6 +1226,7 @@ class Search : public BasisOwner {
     double sbr_obj = 0.0, sbr_bnd = 0.0;
     std::shared_ptr<const Basis> sbr_basis;
     std::vector<std::pair<Index, double>> sbr_fracs;
+    std::vector<std::pair<Index, double>> net_fracs;  // MILP_BRANCH_NET: net_first
     std::vector<Index> sbr_seeds;
     // MILP_SB_PROOF: what the last probe proved; the closed side of the node's selected column. With sbp_: whether the
     // node is such a child; the conflicts and pseudocost updates of this worker so far.
@@ -2222,6 +2242,8 @@ class Search : public BasisOwner {
   mutable std::mutex refused_mu_;
   mutable std::vector<double> refused_x_;
   mutable double refused_obj_ = kInf;
+  std::vector<double> missed_x_;  // MipResult::missed_x (refused_mu_ too)
+  double missed_viol_ = kInf;
   // Testing (T-0164): MILP_DEBUG_INT_SLACK=1 prints, for every point MILP_INT_SLACK refuses, one line per row its
   // rounded integers break (INTSLACK-ROW: the violation, sum |a x|, the row's largest |a| and norm, the integers'
   // offsets), and a line at the start of each search (INTSLACK-SEARCH), to stderr.
@@ -2654,7 +2676,7 @@ class Search : public BasisOwner {
     if (!obj_integral_) return -kInf;
     const double m = objint_margin(inc, scaled);
     if (!(m > 0.0)) return -kInf;
-    return (integral_value(inc / obj_step_, std::max(1e-4, m / obj_step_)) - 1.0) * obj_step_ + m;
+    return (integral_value(inc / obj_step_, std::max(obj_step_tight_ ? 0.0 : 1e-4, m / obj_step_)) - 1.0) * obj_step_ + m;
   }
   double objint_threshold(double inc) const { return objint_threshold(inc, objint_margin_); }
   // A finite lower bound lb rounded up to the integer it proves, at the margin of the scale s (the incumbent's value
@@ -2842,9 +2864,16 @@ class Search : public BasisOwner {
   Pseudocosts pc_;
   int threads_ = 1;
   bool obj_integral_ = false;
-  // MILP_OBJ_STEP (obj_step.hpp): obj_integral_ says that c^T x is a multiple of obj_step_ at every integer point, up to
-  // obj_step_err_. Without the switch 1 and 0: the integral rule, bit for bit.
+  // MILP_OBJ_STEP (obj_step.hpp): obj_integral_ says that c^T x is a multiple of obj_step_, up to obj_step_err_: at every
+  // integer point where the costed columns are integer, at the optimal points only where a costed continuous column is held
+  // by its rows (value 4; an implied integer without the switch too). Without the switch 1 and 0: the integral rule, bit
+  // for bit.
   double obj_step_ = 1.0, obj_step_err_ = 0.0;
+  // A step of value 4 (T-1306, T-1312). A value a little above a multiple may be a slack column's and not rounding, and the
+  // multiple itself a better point: a refused start of the objective 160 K + 0.008 is a cutoff that pruned the optimum
+  // 160 K. So such a value counts as the multiple within the rule's margin only, not within 1e-4 steps (objint_threshold).
+  // Also where all costed columns are integer: the cutoff may come from before a presolve that took the column out.
+  bool obj_step_tight_ = false;
   // objint_margin's scaled margin (T-0331; on, the default since T-0337); MILP_OBJINT_MARGIN=0: 1e-6
   const bool objint_margin_ = knob("MILP_OBJINT_MARGIN", 1) > 0;
   // prune_threshold's statistics: thresholds of an integral objective, those the other setting would move, and the
@@ -3341,8 +3370,8 @@ class Search : public BasisOwner {
   bool face_on() const { return face_stats_ && opts_.sub_mip_heuristics; }
   long long face_root_work_ = 0;
   // MILP_SUM_COLS (search/sum_cols.hpp; 0 off, 1 statistics, 2 the winners become columns, 3 as 2 with the sums of rows
-  // with continuous columns only and a flat limit on the probe): the main search's first root LP only, of a linear model
-  // without implications. The thread's Work count before that LP.
+  // with continuous columns only and a flat limit on the probe, the default since T-1317): the main search's first root
+  // LP only, of a linear model without implications. The thread's Work count before that LP.
   const int sum_cols_ = sum_cols_mode();
   bool sum_cols_on() const {
     return sum_cols_ > 0 && (sum_cols_ == 1 || opts_.allow_sum_cols) && !opts_.sum_root && opts_.sub_mip_heuristics &&
@@ -3398,6 +3427,22 @@ class Search : public BasisOwner {
   std::atomic<long long> sb_aps_nodes_{0};              // branchings scored with ancestral pseudocosts
   std::atomic<long long> sb_flat_nodes_{0};             // branchings scored without pseudocost gains (flat objective)
   std::atomic<long long> sb_calls_{0};  // branching decisions (select_branch calls)
+  // MILP_BRANCH_NET: 1 per column that is branched on last (empty: off, or the model has no such split), and the choices
+  // that left such columns out.
+  std::vector<char> net_;
+  std::atomic<long long> net_choices_{0};
+  // The candidates of a branching choice: w.fracs without those columns, or all of w.fracs where nothing else is
+  // fractional. The node's estimate (Worker::est_sum) is then a sum over fewer columns, too.
+  const std::vector<std::pair<Index, double>>& net_first(Worker& w) {
+    if (net_.empty()) return w.fracs;
+    w.net_fracs.clear();
+    for (const auto& c : w.fracs) {
+      if (!net_[static_cast<size_t>(c.first)]) w.net_fracs.push_back(c);
+    }
+    if (w.net_fracs.empty()) return w.fracs;
+    if (w.net_fracs.size() < w.fracs.size()) ++net_choices_, ++g_net_choices;
+    return w.net_fracs;
+  }
   // Solution hunting (MILP_HUNT, T-0294). The condition, tracked for the statistics also with the switch off (it
   // reads the global bound where the search reads it anyway and changes nothing): the global bound still stands at
   // its value at the tree start -- rounded up to the objective's integer step, or within the gap tolerance with
@@ -9121,7 +9166,7 @@ sbr_again:
   const BranchScoreRule rule = w.pc->score_rule(gap);
   bool used_aps = false;
   bool used_flat = false;
-  w.pc->scores(w.fracs, reliability, w.scored, &w.est_sum, &ps_scale, degen_factor, rule, &used_aps, &used_flat);
+  w.pc->scores(net_first(w), reliability, w.scored, &w.est_sum, &ps_scale, degen_factor, rule, &used_aps, &used_flat);
   if (used_aps) ++sb_aps_nodes_;
   if (used_flat) ++sb_flat_nodes_;
   static const int tie_rule = static_cast<int>(knob("MILP_TIE", 0));
@@ -9590,7 +9635,7 @@ int Search::root_strong_branching(Worker& w, double obj, const Basis& basis) {
   // pseudocost score.
   static const int kSkipRel = static_cast<int>(knob("MILP_RESTART_SB_REL", 0));
   const int skip_rel = kSkipRel > 0 && !opts_.pc_init.empty() ? kSkipRel : std::numeric_limits<int>::max();
-  w.pc->scores(w.fracs, skip_rel, w.scored, &est_sum, &ps_scale);
+  w.pc->scores(net_first(w), skip_rel, w.scored, &est_sum, &ps_scale);
   std::stable_sort(w.scored.begin(), w.scored.end(),
                    [](const Pseudocosts::Scored& a, const Pseudocosts::Scored& b) { return a.score > b.score; });
   int probes = 0, fixed = 0, no_improve = 0, inexact = 0, idle_run = 0;
@@ -12427,6 +12472,10 @@ carry_resolved:
                : feasible ? "worse than the LP bound once exactly feasible"
                           : "violates model",
                viol, iv);
+      if (!feasible && std::any_of(p_.quad_rows.begin(), p_.quad_rows.end(), [](const QuadRow& q) { return q.exact_miss; })) {
+        std::lock_guard<std::mutex> lk(refused_mu_);
+        if (viol < missed_viol_ || (viol == missed_viol_ && w.sol < missed_x_)) missed_viol_ = viol, missed_x_ = w.sol;
+      }
       if (refused) {
         // MILP_INT_SLACK: branched on the column whose rounding moves the most (both children exclude its value);
         // without one (the offsets lie outside the node's bounds), as an unsolvable node LP.
@@ -17746,13 +17795,25 @@ MipResult Search::run() {
   // nothing. quadint's prod:86413:79: the nonconvex fix-and-solve took x0 = 1 and x4 = -1e16 for 2 x4 (x0 - 1) = 0.01
   // (a miss of 0.01 relative to products of 2e16), the search refused the point, and its objective -1e16, kept as the
   // cutoff, pruned the optimum -11250.005: INFEASIBLE.
-  const bool start_false = fold_ && !opts_.start.empty() && !start_taken &&
-                           fold_->folded_miss(opts_.start, slack_k_, kFeasTol) > kFeasTol;
-  if (start_false) {
+  const bool start_folded = fold_ && !opts_.start.empty() && !start_taken &&
+                            fold_->folded_miss(opts_.start, slack_k_, kFeasTol) > kFeasTol;
+  if (start_folded) {
     ++fold_start_dropped_;
     log_.log(2, "  %s point refused by the quadratic and product rows with the integers folded in "
              "(MILP_QUAD_INT_SLACK): its objective %.10g bounds nothing\n", start_source, p_.display_sense * start_obj);
   }
+  // MILP_OA_SIDE_EXACT (T-1302): nor does that of a start that misses the model where its quadratic rows are measured by
+  // their exact miss, also when a point near it was taken in its place. A model moved out to 2^28: the conic rounding's
+  // point misses the row by 0.15, 4.9e-4 of its side (its terms are 9e18), and its objective -50.63617, kept as the cutoff
+  // of the exact tangents, pruned the optimum -50.63601: INFEASIBLE.
+  const bool exact_miss = std::any_of(p_.quad_rows.begin(), p_.quad_rows.end(), [](const QuadRow& q) { return q.exact_miss; });
+  const double start_miss = exact_miss && !opts_.start.empty() ? p_.max_violation(opts_.start) : 0.0;
+  const bool start_misses = start_miss > kFeasTol;
+  if (start_misses) {
+    log_.log(1, "Start solution: misses the model by %.3g, its quadratic rows summed exactly (MILP_OA_SIDE_EXACT): its "
+             "objective %.10g bounds nothing\n", start_miss, p_.display_sense * start_obj);
+  }
+  const bool start_false = start_folded || start_misses;
   // Start repair: presolve's dual reductions (dominated columns, dual bounds) can make the crushed image of a
   // feasible start infeasible here. Rather than keep only its objective as a cutoff, fix the start's integer
   // values except in the violated rows and complete it with a small sub-MIP, so that the start can still feed
@@ -17796,7 +17857,10 @@ MipResult Search::run() {
                nbad, fixed, ints, p_.display_sense * (incumbent_.load() + p_.offset));
     } else {
       log_.log(1, "Start solution: violates %d rows after presolve; repair failed, its objective %.10g %s\n", nbad,
-               p_.display_sense * start_obj, start_false ? "bounds nothing (MILP_QUAD_INT_SLACK)" : "bounds the search");
+               p_.display_sense * start_obj,
+               start_folded   ? "bounds nothing (MILP_QUAD_INT_SLACK)"
+               : start_misses ? "bounds nothing (MILP_OA_SIDE_EXACT)"
+                              : "bounds the search");
     }
     log_.log(2, "  start repair: %s, %d violated rows, %d of %d integers fixed, %.2fs\n", ok ? "found" : "failed", nbad,
              fixed, ints, timer_.elapsed() - t0);
@@ -18686,6 +18750,9 @@ MipResult Search::run() {
     }
     if (node_probe_stats_ && opts_.sub_mip_heuristics) node_probe_log();
     if (sbp_) log_.log(1, "%s", sbp_->report(tm_node_work_.load(), lp_iters_.load()).c_str());
+    if (!net_.empty()) {
+      log_.log(1, "Network branching: %lld choices left out fractional columns of the network\n", net_choices_.load());
+    }
     if (sb_probes_.load() > 0) {
       // MILP_SB_PAIRSTOP adds the partner probes it skipped.
       char skips[64] = "";
@@ -19409,6 +19476,7 @@ MipResult Search::run() {
     res.objective = inc + p_.offset;
   }
   if (!refused_x_.empty()) res.refused_x = refused_x_, res.refused_objective = refused_obj_;
+  if (!missed_x_.empty()) res.missed_x = missed_x_, res.missed_violation = missed_viol_;
   // The root LP bound holds for the whole problem, also when the search stopped before the root node's
   // children reached the pool (cut loop, root node LP or heuristics at the time limit: the trivial bound was
   // reported then, triptim1 -2.039 instead of 22.8681). Above the incumbent only through reductions against it:
@@ -19888,6 +19956,8 @@ LnsBranchFirstCounts lns_branch_first_counts() {
 }
 
 LnsPoorCounts lns_poor_counts() { return {g_poor_calls.load(), g_poor_more.load()}; }
+
+BranchNetCounts branch_net_counts() { return {g_net_searches.load(), g_net_choices.load()}; }
 
 bool lp_backup_enabled() { return knob("MILP_OA_LP_BACKUP", 0) > 0; }
 

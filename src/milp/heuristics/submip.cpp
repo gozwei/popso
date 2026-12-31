@@ -131,6 +131,10 @@ PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent) {
   o.vi_binary_early = false;
   // The top presolve added the rows of its products, and the sub-MIP has them (product_partition.hpp; T-1050).
   o.product_partition = 0;
+  // Symmetry detections for each sub-MIP would cost more than a small tree gains (lift_symmetry.hpp; T-1311).
+  o.lift_sym = false;
+  o.lift_sym_time = kInf;
+  o.lift_sym_share = 1.0;
   // The objective's range, the parent's stop and its time limit are its own: the caller sets the sub-MIP's.
   o.obj_lower = -kInf, o.obj_upper = kInf;
   o.stop = nullptr;

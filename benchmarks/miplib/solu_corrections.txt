@@ -8,3 +8,6 @@
 # or bounds by up to 8.2e-7 on 7 variables (inside a 1e-6 tolerance). With integrality
 # enforced at 1e-6, HiGHS 1.15, SCIP 10 and popso all prove 6742.200024.
 =opt= binkar10_1 6742.200024
+
+# Since 2026-12-30 (T-1315, T-1319). The official 13216.63396836053 opens vehicles at up to 6e-7 of an integer beside a coefficient of 1e7; rounded, it breaks 40 rows by up to 6. Every feasible point costs at least 338100.2; the library's solution 3 is exactly feasible.
+=best= neos-4531126-vouga 525030.8846193
