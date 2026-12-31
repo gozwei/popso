@@ -2,12 +2,12 @@
 """Check of an installed popso wheel: which copy of the command and of the library runs, and that the copies give
 the same answers (T-0557).
 
-    python tools/wheel_check.py [--copy auto|yes|no] [--identity MODEL[:NODES]] ...
+    python tools/wheel_check.py [--copy auto|yes|no] [--answers] [--identity MODEL[:NODES]] ...
 
 Run it with the Python of the environment the wheel is installed in, outside a source checkout's python/ (the
 package must be the installed one; it is imported in a child process started in an empty directory). The release
-workflow runs it on the Linux wheel (.github/workflows/release.yml); the Linux release check runs it before a tag.
-Standard library only.
+workflow runs it on the Linux wheels (.github/workflows/release.yml); the Linux release check runs it before a tag,
+on the x86-64 wheel. Standard library only.
 
 The x86-64 Linux wheel is built with POPSO_X86_V3 (pyproject.toml): beside popso it has the command's x86-64-v3
 copy, popso-x86-64-v3, and beside the library the library's, popso/glibc-hwcaps/x86-64-v3/libpopso.so. The v3 path
@@ -22,6 +22,8 @@ is the environment as it is, the baseline path MILP_X86_V3=0. Checked:
     (GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2), which stands in for a processor without x86-64-v3;
   - with qemu-x86_64 installed, `popso --version` on an emulated processor without x86-64-v3 (Nehalem): baseline;
 - a small MILP through Python and through the command on both paths: the right answer, the same counts;
+- with --answers, a small LP and a small convex QP in the same way: the known optimum, and Python's point (the wheel of
+  a platform without the copies, where the two paths are the same program; T-1377);
 - each --identity model solved by the command and through Python on both paths (2 threads, deterministic;
   MODEL:N stops after N nodes): the command's Status, Objective, Bound, Nodes, LP iterations and Work, and
   Python's status, objective, bound, nodes and LP iterations, equal on the two paths.
@@ -61,6 +63,31 @@ General
 End
 """
 
+# --answers: name, the model for the command, the model for Python, the optimum, the only optimal point.
+ANSWERS = (
+    ("LP", """Maximize
+ obj: 3 x + 5 y
+Subject To
+ c1: x <= 4
+ c2: 2 y <= 12
+ c3: 3 x + 2 y <= 18
+End
+""", """
+m.add_constr(x <= 4); m.add_constr(2 * y <= 12); m.add_constr(3 * x + 2 * y <= 18)
+m.set_objective(3 * x + 5 * y, sense=popso.MAXIMIZE)
+""", 36.0, (2.0, 6.0)),
+    # (x - 1)^2 + (y - 2)^2 without its constant 5: the point of x + y <= 2 nearest to (1, 2).
+    ("QP", """Minimize
+ obj: - 2 x - 4 y + [ 2 x ^ 2 + 2 y ^ 2 ] / 2
+Subject To
+ c1: x + y <= 2
+End
+""", """
+m.add_constr(x + y <= 2)
+m.set_objective(x ** 2 + y ** 2 - 2 * x - 4 * y)
+""", -4.5, (0.5, 1.5)),
+)
+
 # Child processes (Python): print one JSON line.
 PY_INFO = r"""
 import json, os, popso, popso._lib as L
@@ -75,6 +102,13 @@ m.set_objective(3 * x + 4 * y, sense=popso.MAXIMIZE)
 r = m.solve(threads=2, deterministic=True)
 print(json.dumps({"lib": L.path, "status": r.status, "objective": r.objective, "bound": r.bound,
                   "nodes": r.nodes, "lp_iterations": r.lp_iterations}))
+"""
+PY_ANSWER = r"""
+import json, popso
+m = popso.Model("t"); x = m.add_var(); y = m.add_var()
+%s
+r = m.solve(threads=2, deterministic=True, time_limit=60)
+print(json.dumps({"status": r.status, "objective": r.objective, "x": [r[x], r[y]]}))
 """
 PY_MODEL = r"""
 import json, sys, popso, popso._lib as L
@@ -159,6 +193,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--copy", choices=("auto", "yes", "no"), default="auto",
                     help="the x86-64-v3 copies are in the wheel: yes, no, or auto (exactly on x86-64 Linux)")
+    ap.add_argument("--answers", action="store_true",
+                    help="also a small LP and a small convex QP with known answers, by the command and through Python")
     ap.add_argument("--identity", action="append", default=[], metavar="MODEL[:NODES]",
                     help="a model the two paths solve with the same counts (repeatable)")
     a = ap.parse_args()
@@ -266,6 +302,31 @@ def main():
         if len(small) == 2:
             (cli_a, py_a), (cli_b, py_b) = small.values()
             c.ok("small MILP: the same counts on both paths", cli_a == cli_b and py_a == py_b)
+
+        # --answers: a small LP and a small QP on both paths, their objective within 1e-6 and Python's point within
+        # 1e-4 (the QP's objective is flat at its optimum: a point 1e-4 away costs 1e-8).
+        for tag, text, code, best, point in ANSWERS if a.answers else ():
+            with open(lp, "w") as f:
+                f.write(text)
+            for name, env in envs():
+                rc, out, err = run([popso, "--threads", "2", "--deterministic", "--time-limit", "60", lp], env, tmp)
+                got = cli_lines(out)
+                try:
+                    value = float(got.get("Objective", "nan"))
+                except ValueError:
+                    value = float("nan")
+                c.ok("%s: popso solves the small %s" % (name, tag),
+                     rc == 0 and got.get("Status") == "OPTIMAL" and abs(value - best) < 1e-6,
+                     " ".join("%s %s" % kv for kv in got.items()) or err.strip()[-300:])
+                try:
+                    r = py_json(PY_ANSWER % code, env, tmp)
+                except RuntimeError as e:
+                    c.ok("%s: python solves the small %s" % (name, tag), False, str(e))
+                    continue
+                c.ok("%s: python solves the small %s" % (name, tag),
+                     r["status"] == "OPTIMAL" and abs(r["objective"] - best) < 1e-6
+                     and all(abs(v - w) < 1e-4 for v, w in zip(r["x"], point)),
+                     "%s %s at %s" % (r["status"], r["objective"], r["x"]))
 
         # The identity models: the same counts on both paths, by the command and through Python.
         for spec in a.identity:
