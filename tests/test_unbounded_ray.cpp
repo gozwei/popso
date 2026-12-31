@@ -1039,6 +1039,7 @@ TEST(unbounded_ray_zero_sees_small_blockers) {
        {{1.249, 3.7, -3.6, -1000, I}, {0, -8, -8.4, -I, 1e6}, {-0.62449999993755, -1.849999999815, 1.79999999982, -1, I}},
        0.0, true}};
   const RayVerify verify(1);
+  const milp_test::ScopedEnv confirm("MILP_UNBD_CONFIRM", "0");  // on (the default) it refutes the off arm's claims
   for (const Reduced& r : models) {
     const Model m = model_of(r);
     // Without presolve: with it, the presolved model's verdict stands unless MILP_UNBD_ORIG asks for the model's own

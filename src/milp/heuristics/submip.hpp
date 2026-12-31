@@ -125,6 +125,25 @@ class RinsFixset {
 // it), what it fixed and how it ended. Returns the previous pointer (nullptr: off).
 const std::vector<double>* sub_mip_debug_point(const std::vector<double>* x);
 
+// MILP_SUBMIP_REPAIR (T-1292; 1 by default since T-1304, 0: off; read per call): a sub-MIP's point that misses its
+// problem by more than 1e-6 once it is postsolved is repaired before it is given up, as postsolve_result repairs the
+// main search's answer. First in the sub-MIP's reduced problem: the integers are fixed and the continuous columns solved
+// again at 1e-9 (polish_point), and the point is kept if its postsolved form then holds within 1e-6. (The search does so
+// for an integral node LP's point, not for a heuristic's, and a sub-MIP has no final polish.) If it does not, the same LP
+// in the sub-MIP's unreduced problem at 1e-6, for a miss that the postsolve itself makes. transportmoment lost the only
+// two points of its run (9.0e-6 and 7.4e-6 off) and ended without one. The LPs may take what is left of the sub-MIP's work
+// or time limit; there is none after a limit has ended the sub-MIP, and the caller's stop flag and the thread's work stop
+// end them at once. Nothing is accepted on the repair's word: the callers check the point as any other.
+bool sub_mip_repair_enabled();
+struct SubMipRepairCounts {
+  long long off = 0;        // points more than 1e-6 off after their postsolve, with the switch on
+  long long reduced = 0;    // of them, kept after the LP in the reduced problem
+  long long unreduced = 0;  // ... after the LP in the unreduced problem (the others are dropped)
+  long long late = 0;       // dropped without an LP: a limit had ended the sub-MIP
+  long long work = 0;       // of the LPs
+};
+SubMipRepairCounts sub_mip_repair_counts();  // process-wide; solve() prints the solve's with the switch on
+
 // Solves p restricted to column bounds [lb, ub]. Returns true if a solution
 // with internal objective (incl. offset) below `cutoff` was found.
 bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std::vector<double>& ub, double cutoff,

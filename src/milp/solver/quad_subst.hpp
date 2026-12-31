@@ -1,6 +1,6 @@
 #pragma once
 // MILP_QP_SUBST (T-1013; on by default since T-1016, 0: off; read per solve): a quadratic objective that is convex only on
-// the rows. MILP_COL_UNIT_QUAD=1, the default too, needs it.
+// the rows. MILP_COL_UNIT_QUAD, on by default too, needs it.
 //
 // A column u without a square that has a cross term v x u makes Q indefinite, however small v is: along x = t, u = -t^2 the
 // objective falls. It may be convex all the same for the points that count, if an equation defines u. QPLIB_8515 is such a

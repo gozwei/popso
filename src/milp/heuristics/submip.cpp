@@ -11,9 +11,11 @@
 #include "milp/core/interrupt.hpp"
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
+#include "milp/core/work.hpp"
 #include "milp/presolve/presolve.hpp"
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/propagation.hpp"
+#include "milp/solver/postsolve.hpp"
 
 namespace milp {
 
@@ -32,6 +34,77 @@ std::atomic<const std::vector<double>*> g_debug_point{nullptr};
 }
 
 const std::vector<double>* sub_mip_debug_point(const std::vector<double>* x) { return g_debug_point.exchange(x); }
+
+bool sub_mip_repair_enabled() {
+  const char* v = std::getenv("MILP_SUBMIP_REPAIR");
+  return !v || !*v || std::atof(v) > 0;  // on by default since T-1304
+}
+
+namespace {
+
+std::atomic<long long> g_repair_off{0}, g_repair_late{0}, g_repair_reduced{0}, g_repair_unreduced{0}, g_repair_work{0};
+
+// MILP_SUBMIP_REPAIR (submip.hpp). r: the search's result, without its point; reduced: that point of pre.reduced(); x:
+// its postsolved form, which misses q by viol. True with the repaired point of q in x. timer: since the sub-MIP's start.
+bool repair_postsolved(const MipProblem& q, const Presolver& pre, const SubMipLimits& limits, const Timer& timer,
+                       const MipResult& r, const std::vector<double>& reduced, double viol, std::vector<double>& x) {
+  ++g_repair_off;
+  const bool debug = std::getenv("MILP_SUBMIP_DEBUG") != nullptr;
+  const double t0 = timer.elapsed();
+  // The work limit of the two LPs together, in both modes: polish_point gives an LP at least a second of the clock.
+  // Without a work limit the time left stands for it (about 1 ns a unit); in a deterministic search, where the clock may
+  // decide nothing, the sub-MIP's own LP work does.
+  long long budget = 0;
+  if (limits.work_limit >= 0) budget = limits.work_limit - r.lp_work;
+  else if (limits.deterministic) budget = std::max(r.lp_work, 100000000LL);
+  else budget = static_cast<long long>(1e9 * std::min(limits.time_limit - t0, 1e6));
+  // A limit has ended the sub-MIP (its own, or the thread's work stop): no work after it.
+  if (budget <= 0 || r.status == Status::TimeLimit || r.status == Status::IterationLimit ||
+      r.status == Status::MemoryLimit || r.status == Status::Interrupted || work::stop_reached()) {
+    ++g_repair_late;
+    if (debug) std::fprintf(stderr, "sub-MIP: no repair after a limit (%s), %g off\n", to_string(r.status), viol);
+    return false;
+  }
+  const long long work0 = work::now();
+  const work::StopScope end(work0 + budget);
+  const char* step = "the reduced";
+  double after = kInf;  // no LP point
+  std::vector<double> y = reduced;
+  if (polish_point(pre.reduced(), timer, limits.time_limit, y, 1e-9, nullptr, limits.stop)) {
+    y = pre.postsolve(y);
+    after = q.max_violation(y);
+  }
+  bool ok = after <= 1e-6;
+  g_repair_reduced += ok;
+  if (!ok) {
+    // The miss may arise in the postsolve itself, which no tolerance of the reduced LP reaches (transportmoment's root:
+    // the reduced point 4e-10 off, its postsolved form 9.0e-6 off before and after the step above).
+    if (debug) std::fprintf(stderr, "sub-MIP: repair in the reduced problem failed, %g off after\n", after);
+    step = "the unreduced";
+    after = kInf;
+    y = x;
+    if (polish_point(q, timer, limits.time_limit, y, 1e-6, nullptr, limits.stop)) after = q.max_violation(y);
+    ok = after <= 1e-6;
+    g_repair_unreduced += ok;
+  }
+  if (ok) x = std::move(y);
+  const long long work = work::now() - work0;
+  g_repair_work += work;
+  if (debug) {
+    std::fprintf(stderr, "sub-MIP: repair in %s problem: %s, %g off before, %g after, work %lld of %lld, %.2fs\n", step,
+                 ok ? "kept" : "failed", viol, after, work, budget, timer.elapsed() - t0);
+  }
+  return ok;
+}
+
+}  // namespace
+
+SubMipRepairCounts sub_mip_repair_counts() {
+  SubMipRepairCounts c;
+  c.off = g_repair_off.load(), c.late = g_repair_late.load(), c.reduced = g_repair_reduced.load();
+  c.unreduced = g_repair_unreduced.load(), c.work = g_repair_work.load();
+  return c;
+}
 
 PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent) {
   PresolveOptions o = parent;
@@ -210,13 +283,18 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
     r = branch_and_bound(pre.reduced(), sp, log, timer, opts);
     if (lend && r.has_solution) q.A = p.A;
     if (r.has_solution) {
-      r.x = pre.postsolve(r.x);
-      if (q.max_violation(r.x) > 1e-6) {
+      const std::vector<double> reduced = std::move(r.x);
+      r.x = pre.postsolve(reduced);
+      const double viol = q.max_violation(r.x);
+      const long long work0 = work::now();
+      if (viol > 1e-6 &&
+          !(sub_mip_repair_enabled() && repair_postsolved(q, pre, limits, timer, r, reduced, viol, r.x))) {
         r.has_solution = false;  // postsolve inexact: drop it
         if (std::getenv("MILP_SUBMIP_DEBUG")) {
-          std::fprintf(stderr, "sub-MIP: postsolve violation %g\n", q.max_violation(r.x));
+          std::fprintf(stderr, "sub-MIP: postsolve violation %g\n", viol);
         }
       }
+      r.lp_work += work::now() - work0;  // the repair's LPs (0 without them)
       r.objective = q.objective(r.x);
     }
   } else {

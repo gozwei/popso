@@ -386,6 +386,7 @@ bool QuadFold::fold(const std::vector<double>& lb, const std::vector<double>& ub
     const Row& r = quads_[static_cast<size_t>(quad_of_[s])];
     Folding f(r.lo, r.hi);
     QuadRow w;
+    w.exact_side = q.exact_side;
     for (const auto& [j, a] : r.lin) {
       if (integer(j)) f.constant(a, at(j), 1.0);
       else f.term(j, a, 1.0);

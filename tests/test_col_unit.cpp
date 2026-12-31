@@ -1357,7 +1357,8 @@ TEST(conic_col_size_needs_bound) {
 
 // Small models with known optima through each quadratic route: the conic method, the MIQP search, quadratic constraints,
 // spatial branch-and-bound and the reformulation of a set. Every column in tiny units, or the first one only.
-TEST(col_unit_quad_answers) {
+// level: MILP_COL_UNIT_QUAD.
+static void check_quad_answers(const char* level) {
   struct {
     const char* name;
     Model m;
@@ -1371,7 +1372,7 @@ TEST(col_unit_quad_answers) {
       {"SOS1, all", nearest_sos(), {0, 1}, -9.0},       {"quality", quality(), {0}, -43.0},
       {"cost only", quality(), {2}, -43.0},             {"quality, all", quality(), {0, 1, 2, 3}, -43.0},
   };
-  const QuadEnv env(nullptr);
+  const QuadEnv env(level);
   for (const auto& c : cases) {
     for (const double e : {1.0, 0x1p-15, 0x1p-25, 0x1p-30, 0x1p-45}) {
       for (const bool maximize : {false, true}) {
@@ -1405,8 +1406,12 @@ TEST(col_unit_quad_answers) {
   }
 }
 
-// The rule's conditions for quadratic models.
-TEST(col_unit_quad_conditions) {
+TEST(col_unit_quad_answers) { check_quad_answers(nullptr); }
+TEST(col_unit_quad_2_answers) { check_quad_answers("2"); }
+
+// The rule's conditions for quadratic models, the same at both levels.
+static void check_quad_conditions(const char* level) {
+  const QuadEnv env(level);
   const std::vector<Index> both = {0, 1};
   const Logger none(0);
   Model out;
@@ -1500,6 +1505,46 @@ TEST(col_unit_quad_conditions) {
   m = in_units(quality(), {0, 2}, kE);
   m.col_ub[0] = 0.5 / kE, m.col_ub[2] = 0.5 / kE;
   CHECK(scaled_quadratic(m).empty());
+}
+
+TEST(col_unit_quad_conditions) { check_quad_conditions("1"); }
+TEST(col_unit_quad_2_conditions) { check_quad_conditions(nullptr); }
+
+// MILP_COL_UNIT_QUAD=2 (T-1010; the default since T-1304): a product of a tiny column and an ordinary one counts as an entry
+// of the tiny one, |v|.
+TEST(col_unit_quad_2_products) {
+  Model m = nearest(false);  // without the square of y, which makes the objective a row of ordinary size by itself
+  m.q_row.pop_back(), m.q_col.pop_back(), m.q_val.pop_back();
+  m.add_q(1, 0, 0.5);
+  const std::string file = std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t1010_nc_555107_640_tiny.mps";
+  const Model planted = read_mps(file);
+  const struct {
+    const char* value;
+    int level;
+  } arms[] = {{nullptr, 2}, {"", 2}, {"0", 0}, {"1", 1}, {"2", 2}, {"3", 1}};
+  for (const auto& arm : arms) {
+    const QuadEnv env(arm.value);
+    CHECK(quadratic_units_level() == arm.level && quadratic_units_enabled() == (arm.level != 0));
+    if (arm.level == 0) continue;
+    const bool two = arm.level == 2;
+    // x in units of 2^-16: the product is 2^-17 x y. As sqrt|v| it is above 2^-12 and keeps x in its unit.
+    CHECK(scaled_quadratic(in_units(m, {0}, 0x1p-16)) == (two ? "0" : ""));
+    // Both in tiny units: a product of two tiny columns is sized as a square at either level. Neither: nothing to scale.
+    CHECK(scaled_quadratic(in_units(m, {0, 1}, 0x1p-16)) == "01");
+    CHECK(scaled_quadratic(m).empty());
+    // Nonconvex fuzz 555107-640 with x0 in units of 2^-21 beside an integer: a maximum of -14.5334680 (by enumeration of the
+    // integer). In that unit its nonconvex row passes the convexity test, and tangents cut the optimum off.
+    CHECK(scaled_quadratic(planted) == (two ? "0" : ""));
+    if (!two) continue;
+    for (const bool presolve : {true, false}) {
+      const SolveResult r = solve(planted, quiet(presolve));
+      CHECK(r.status == Status::Optimal);
+      REQUIRE(r.has_solution);
+      CHECK_NEAR(r.objective, -14.533468, 2e-3);
+      CHECK(r.bound >= -14.533468 - 1e-4);
+      CHECK(planted.violation(r.x).max() <= 1e-6);
+    }
+  }
 }
 
 // The scaled model is the same one in units near the ordinary ones, bit for bit, and its points go back.

@@ -73,16 +73,25 @@ RecessionResult recession_ray(const SparseMatrix& A, const std::vector<double>& 
 // the model's data as doubles, and a ray counts however little it gains; Undecided: an entry is not a normal double, or
 // the cone takes more than a fixed amount of work (under a second; a dense tableau whose numbers grow with the pivots, so
 // cones of up to some tens of rows and columns are settled, larger ones if few pivots do). iterations: the pivots.
+// limits: Undecided also at the thread's deadline and at an interrupt (core/interrupt.hpp).
 RecessionResult recession_ray_exact(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
                                     const std::vector<double>& col_ub, const std::vector<double>& row_lb,
-                                    const std::vector<double>& row_ub);
+                                    const std::vector<double>& row_ub, bool limits = false);
 
 // A ray of recession_ray in exact arithmetic (T-0957): recession_ray_exact over the columns that it moves and the rows they
 // are in, alone, so a few columns are judged in a cone of any size. Ray: these columns have one, which is one of the whole
 // model (the exact one is returned). None and Undecided: this ray is not confirmed; they say nothing of the model.
 RecessionResult recession_ray_confirm(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
                                       const std::vector<double>& col_ub, const std::vector<double>& row_lb,
-                                      const std::vector<double>& row_ub, const std::vector<double>& ray);
+                                      const std::vector<double>& row_ub, const std::vector<double>& ray,
+                                      bool limits = false);
+
+// recession_ray_confirm for a ray of any length (T-1296): over many columns first by lp/ray_refine.hpp, whose cost grows
+// with their entries and not with their square, then as recession_ray_confirm. Within the limits. Ray: proven (`ray` is the
+// given one where the refinement proved it); None: the ray's columns have none, exactly; Undecided: neither.
+RecessionResult recession_ray_settle(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
+                                     const std::vector<double>& col_ub, const std::vector<double>& row_lb,
+                                     const std::vector<double>& row_ub, const std::vector<double>& ray);
 
 // The calls of recession_ray in this process so far (statistics): how they ended (the rest at a limit), the LPs solved,
 // their iterations and work; MILP_LP_CONE_SWAP: the bases with lifted rows given back that were tried, and those whose

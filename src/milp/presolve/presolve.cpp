@@ -8042,7 +8042,7 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_IMPLIED_MARGIN")) o.implied_margin = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PARITY_FIX"); e && *e) o.parity_fix = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_MERGE_ITEMS")) o.merge_items = std::atoi(e) != 0;
-  if (const char* e = std::getenv("MILP_PRODUCT_PARTITION")) o.product_partition = std::clamp(std::atoi(e), 0, 2);
+  if (const char* e = std::getenv("MILP_PRODUCT_PARTITION")) o.product_partition = std::clamp(std::atoi(e), 0, 3);
   if (const char* e = std::getenv("MILP_IMPLINT_ROWDIST")) o.implied_int_row_dist = std::atoi(e) != 0;
   if (const char* on = std::getenv("MILP_PRESOLVE_ON")) {
     if ((std::string(",") + on + ",").find(",subst_bounded,") != std::string::npos) o.substitution_bounded = true;
@@ -8119,7 +8119,8 @@ bool Presolver::add_products(const MipProblem& p, const PresolveOptions& opt, co
                              long long* rows) {
   if (opt.stop && opt.stop->load(std::memory_order_relaxed)) return false;
   ProductPartitionOptions po;
-  po.pairs = opt.product_partition >= 2;
+  po.pairs = opt.product_partition == 2;
+  po.exact_only = opt.product_partition == 3;
   po.broken = product_partition_broken();
   ProductPartitionResult r = product_partition(p, po);
   product_partition_count(r);

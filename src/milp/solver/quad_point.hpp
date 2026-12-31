@@ -54,6 +54,14 @@ bool quad_point_enabled();
 //    relative to the sides, up to 3.75e12), and NUMERIC since the check: with the switch, OPTIMAL at points that hold.
 bool quad_bring_back_enabled();
 
+// MILP_QC_SIDE_CAP (T-0956; on by default since T-1304, 0: off; read per call; for the point settle_quad_point below returns,
+// the outer approximation's and the nonconvex route's): the 4 ulp of a row's largest term that MILP_QC_POINT allows are
+// allowed only up to 1e-6 (1 + |side|), for linear rows too. Far out those ulps excuse any miss: an infeasible model with a
+// sum of two squares was OPTIMAL at a point 2.4e9 out that breaks the row by 1.2e4, a quarter of 1 + |side|. A point that
+// holds only by its terms' rounding is brought back onto the rows by the same rule; if none is found, OPTIMAL becomes NUMERIC.
+// It is the measure of T-0991 (see settle_quad_point), whether or not the conic method claimed the model infeasible.
+bool quad_side_cap_enabled();
+
 // The worst miss of a row (quadratic terms included) or a bound at x, the rows summed without rounding error. `holds`: no
 // miss is above 1e-6 and 4 ulp of the row's largest term at x, the same rule as for linear rows (answer_check.hpp, value 4):
 // a row with a term of 1e10 has no double point nearer than that.

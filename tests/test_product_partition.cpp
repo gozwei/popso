@@ -120,6 +120,11 @@ ProductPartitionOptions options(bool pairs = true, int broken = 0) {
   o.broken = broken;
   return o;
 }
+ProductPartitionOptions level3(int broken = 0) {
+  ProductPartitionOptions o = options(false, broken);
+  o.exact_only = true;
+  return o;
+}
 
 // The products y[b][i] of the bases x[b] with the members z[i] of a partition, each by its three rows.
 struct Block {
@@ -293,6 +298,12 @@ int lost(const MipProblem& p, const ProductPartitionResult& r, long long* points
   return n;
 }
 
+// Whether a and b are the same model in rows, sides and entries.
+bool same_rows(const MipProblem& a, const MipProblem& b) {
+  return a.row_lb == b.row_lb && a.row_ub == b.row_ub && a.A.start == b.A.start && a.A.index == b.A.index &&
+         a.A.value == b.A.value;
+}
+
 // The optimum of the LP relaxation.
 double relaxation(const MipProblem& p) {
   Sys s;
@@ -312,8 +323,8 @@ double relaxation(const MipProblem& p) {
 
 // No point is lost by any row, whatever one thing of the group is not so; and groups that are whole are found.
 TEST(product_partition_enumeration) {
-  long long points = 0, equations = 0, lower = 0, pairs = 0, present = 0, partial = 0;
-  int whole = 0, changed = 0;
+  long long points = 0, equations = 0, lower = 0, pairs = 0, present = 0, partial = 0, only = 0;
+  int whole = 0, changed = 0, all_exact = 0;
   const int count = cases(1500, 5);
   for (int it = 0; it < count; ++it) {
     std::mt19937 rng = random_case(10500000u, it);
@@ -323,6 +334,21 @@ TEST(product_partition_enumeration) {
     if (!change) CHECK(r.groups > 0);
     CHECK_EQ(r.added, r.equations + r.lower + r.pairs > 0);
     present += r.present, partial += r.partial;
+    // Level 3: level 1's equations and nothing else (no coefficient here is near a limit).
+    const ProductPartitionResult one = product_partition(p, options(false)), three = product_partition(p, level3());
+    CHECK_EQ(three.equations, one.equations);
+    CHECK_EQ(three.exact, one.exact);
+    CHECK_EQ(three.lower + three.pairs, 0);
+    CHECK_EQ(three.added, three.equations > 0);
+    only += three.equations;
+    if (three.added) {
+      CHECK(only_rows_added(p, three));
+      if (!CHECK_EQ(lost(p, three), 0)) std::fprintf(stderr, "  case %d at level 3\n", it);
+      if (one.exact == one.groups) {
+        ++all_exact;
+        CHECK(same_rows(one.problem, three.problem));
+      }
+    }
     if (!r.added) continue;
     ++(change ? changed : whole);
     equations += r.equations, lower += r.lower, pairs += r.pairs;
@@ -333,6 +359,8 @@ TEST(product_partition_enumeration) {
   std::printf("  rows added in %d whole and %d changed models: %lld equations, %lld inequalities, %lld pairs; %lld there "
               "already, %lld groups short of a member; %lld points\n",
               whole, changed, equations, lower, pairs, present, partial, points);
+  std::printf("  level 3: %lld equations; %d models with exact groups only\n", only, all_exact);
+  CHECK(only > count / 5 && all_exact > count / 20);
   CHECK(whole > count / 2);
   CHECK(changed > count / 20);
   CHECK(equations > count / 5 && lower > count / 5 && pairs > count / 20);
@@ -341,18 +369,19 @@ TEST(product_partition_enumeration) {
 
 // The enumeration sees a step of the proof left out (ProductPartitionOptions::broken).
 TEST(product_partition_broken_proof) {
-  for (int broken : {1, 2, 3, 4}) {
+  // (Step 4 is the pair rows', which level 3 has not.)
+  for (const auto& [level, broken] : {std::pair{2, 1}, {2, 2}, {2, 3}, {2, 4}, {3, 1}, {3, 2}, {3, 3}}) {
     int wrong = 0, added = 0;
     const int count = cases(900, 3);
     for (int it = 0; it < count; ++it) {
       std::mt19937 rng = random_case(10500000u, it);
       const MipProblem p = problem(random_block(rng, it % 3 == 2, it % 2 == 0));
-      const ProductPartitionResult r = product_partition(p, options(true, broken));
+      const ProductPartitionResult r = product_partition(p, level == 3 ? level3(broken) : options(true, broken));
       if (!r.added) continue;
       ++added;
       wrong += lost(p, r) > 0;
     }
-    std::printf("  broken %d: %d of %d models wrong\n", broken, wrong, added);
+    std::printf("  level %d, broken %d: %d of %d models wrong\n", level, broken, wrong, added);
     CHECK(wrong >= std::max(3, count / 300));
   }
 }
@@ -435,6 +464,10 @@ TEST(product_partition_shapes) {
         std::fprintf(stderr, "  %s (order %d): %lld %lld %lld\n", c.what, turn, r.equations, r.lower, r.pairs);
       }
       CHECK(!product_partition(p, options(false)).pairs);
+      const ProductPartitionResult three = product_partition(p, level3());
+      if (!(CHECK_EQ(three.equations, c.equations) && CHECK_EQ(three.lower + three.pairs, 0))) {
+        std::fprintf(stderr, "  %s (order %d) at level 3\n", c.what, turn);
+      }
     }
   }
 }
@@ -450,6 +483,62 @@ TEST(product_partition_scale) {
     CHECK_EQ(r.equations, found ? 1 : 0);
     CHECK_EQ(r.scaled > 0, !found);
   }
+}
+
+// Level 3 reads the (zero) side with M / a up to max_ratio and a from min_coef on, and the (up) side with a from min_coef
+// on; level 1 has no such limits. Each case at both orientations.
+TEST(product_partition_exact_scale) {
+  struct Case {
+    bool zero;      // the row a y <= big z, else a y <= big x
+    double a, big;
+    bool found;
+  };
+  for (const Case& c : {Case{true, 1.0, 1000.0, true}, {true, 1.0, 1001.0, false}, {true, 1e-2, 9.0, true},
+                        {true, 1e-2, 11.0, false}, {true, 1e-3, 1e-3, true}, {true, 9e-4, 9e-4, false},
+                        {true, 1e3, 1e6, true}, {false, 1e-3, 1e-3, true}, {false, 9e-4, 9e-4, false},
+                        {false, 1.0, 0.5, true}, {false, 1.0, 1.0 + 1e-9, false}}) {
+    for (const double f : {1.0, -1.0}) {
+      Sys s;
+      Block b = block(s, 1, 2);
+      const int i = c.zero ? b.zero[0][0] : b.up[0][0], by = c.zero ? b.z[0] : b.x[0];
+      s.rows[static_cast<size_t>(i)] = {-kInf, 0.0, {{b.y[0][0], c.a}, {by, -c.big}}};
+      s.scale(i, f);
+      const ProductPartitionResult three = product_partition(problem(s), level3());
+      const ProductPartitionResult one = product_partition(problem(s), options(false));
+      if (!CHECK_EQ(three.equations, c.found ? 1 : 0)) std::fprintf(stderr, "  %d %g %g %g\n", c.zero, c.a, c.big, f);
+      CHECK_EQ(three.lower + three.pairs, 0);
+      CHECK_EQ(one.equations, c.zero || c.big <= c.a ? 1 : 0);
+    }
+  }
+}
+
+// Level 3 on a model that writes one side of its products only: no row where level 1 has its inequality, and without any
+// (zero) row not even a link.
+TEST(product_partition_exact_one_sided) {
+  Sys s;
+  Block b = block(s, 2, 3);
+  s.drop(b.zero[0][1]), s.drop(b.up[0][1]);
+  const ProductPartitionResult one = product_partition(problem(s), options(false));
+  const ProductPartitionResult three = product_partition(problem(s), level3());
+  CHECK(one.equations == 1 && one.lower == 1);
+  CHECK(three.equations == 1 && three.lower == 0 && three.entries == 4);
+  for (int k = 0; k < 2; ++k) {
+    for (int i = 0; i < 3; ++i) s.drop(b.zero[k][i]);
+  }
+  for (int i = 0; i < 3; ++i) s.drop(b.up[0][i]), s.drop(b.up[1][i]);
+  const ProductPartitionResult low = product_partition(problem(s), options(false));
+  const ProductPartitionResult none = product_partition(problem(s), level3());
+  CHECK(low.links == 6 && low.lower == 2);
+  CHECK(!none.added && none.links == 0 && none.groups == 0 && !none.budget);
+  CHECK(none.work < low.work);
+  // (up) by links alone: y <= x where z = 1.
+  Sys t;
+  b = block(t, 1, 3);
+  for (int i = 0; i < 3; ++i) {
+    t.rows[static_cast<size_t>(b.up[0][i])] = {-kInf, 1.0, {{b.y[0][i], 1.0}, {b.x[0], -1.0}, {b.z[i], 1.0}}};
+  }
+  const ProductPartitionResult by_link = product_partition(problem(t), level3());
+  CHECK(by_link.equations == 1 && by_link.links == 6);
 }
 
 // A row that is there already is not added again: the group's equation, its inequality, both at another scale and
@@ -581,8 +670,8 @@ TEST(product_partition_applications) {
     const ProductPartitionResult r = product_partition(p, options());
     CHECK_EQ(r.equations, it % 2 == 0 ? 8 : 2);
     raised += relaxation(r.problem) > relaxation(p) + 1e-6;
-    double value[3];
-    for (int level = 0; level < 3; ++level) {
+    double value[4];
+    for (int level = 0; level < 4; ++level) {
       const milp_test::ScopedEnv env("MILP_PRODUCT_PARTITION", std::to_string(level).c_str());
       const SolveResult a = solve(m, quiet());
       REQUIRE(a.status == Status::Optimal || a.status == Status::Infeasible);
@@ -591,6 +680,7 @@ TEST(product_partition_applications) {
     }
     CHECK(value[0] == value[1] || std::abs(value[0] - value[1]) <= 1e-6);
     CHECK(value[0] == value[2] || std::abs(value[0] - value[2]) <= 1e-6);
+    CHECK(value[0] == value[3] || std::abs(value[0] - value[3]) <= 1e-6);
   }
   std::printf("  the LP's bound rose in %d of %d models\n", raised, count);
   CHECK(raised > count / 2);
@@ -619,7 +709,7 @@ TEST(product_partition_solver) {
     CHECK_EQ(pre.stats().rows_before, p.num_rows());
     CHECK_EQ(pre.stats().nnz_before, p.A.nnz());
     if (st == PresolveStatus::Infeasible) CHECK(best == kInf);
-    for (const char* set : {"1", "2", static_cast<const char*>(nullptr)}) {  // not set: off
+    for (const char* set : {"1", "2", "3", static_cast<const char*>(nullptr)}) {  // not set: off
       const milp_test::ScopedEnv env("MILP_PRODUCT_PARTITION", set);
       const ProductPartitionCounts c0 = product_partition_counts();
       const SolveResult r = solve(m, quiet(), it % 2 ? at : Point{});
@@ -717,6 +807,12 @@ TEST(product_partition_once) {
   CHECK(seen > 0);
   REQUIRE(off.status == Status::Optimal && on.status == Status::Optimal);
   CHECK_NEAR(off.objective, on.objective, 1e-6);
+  env.set("MILP_PRODUCT_PARTITION", "3");
+  CHECK_EQ(PresolveOptions::from_env().product_partition, 3);
+  const SolveResult three = solve(m, q);
+  CHECK_EQ(product_partition_counts().equations - c.equations, 16);
+  CHECK(three.status == Status::Optimal);
+  CHECK_NEAR(three.objective, off.objective, 1e-6);
   q.on_incumbent = [](const Point&, double, double) { return true; };  // stop
   const SolveResult stopped = solve(m, q);
   CHECK(stopped.status == Status::Interrupted || stopped.status == Status::Optimal);

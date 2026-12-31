@@ -22,8 +22,13 @@ instance; popso has been tuned on this set):
 | solver | solved | shifted geomean (s) |
 |---|---|---|
 | popso v0.24.0 | 63/63 | 2.5 |
-| HiGHS 1.15.1 | 53/63 | 18.9 |
+| HiGHS 1.15.1 (one tree-search worker) | 53/63 | 18.9 |
 | SCIP 10.0 | 50/63 | 21.3 |
+
+In this table and in the next two results popso searched with 4 threads, HiGHS with one worker and
+SCIP with one thread. HiGHS ran with `threads=4` but without its option `parallel`, and version
+1.15.1 then uses one worker for its tree search. The numbers stand as measured; a rerun with
+`parallel=on` follows.
 
 On 43 harder instances of the same collection, which no solver finished in 2 minutes when they were
 chosen, popso v0.19.0 solves 22 with a 10-minute limit, HiGHS 1.15.1 solves 12 and SCIP 10.0 solves
@@ -549,7 +554,8 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   sparse Cholesky factorization (normal equations or augmented system; its large dense blocks are
   packed for the cache, except in MSVC builds), and a crossover to an
   optimal basis. Large pure LPs, and the root LPs of large MILPs, run both methods at the same time by
-  default; with `--deterministic` too, where the count of work decides the winner, not the clock.
+  default; with `--deterministic` too, where the count of work decides the winner, not the clock. An answer
+  `UNBOUNDED` of a linear model is checked in exact arithmetic, and is `NUMERIC` if the check refutes it.
 - **Logical constraints:** semi-continuous and semi-integer variables, SOS1/SOS2 and
   indicator constraints, reformulated with binaries and big-M rows whose coefficients come
   from bound propagation; without finite bounds, branching on the binary enforces the
@@ -576,7 +582,10 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
   - simple rounding, diving and local search; at a root that already has a solution, one dive guided by it in place of
     four;
   - the feasibility pump and feasibility jump;
-  - large-neighbourhood sub-MIPs: RINS, RENS and crossover;
+  - large-neighbourhood sub-MIPs: RINS, RENS and crossover; a solution of theirs that misses a constraint slightly after
+    its presolve is undone is repaired, not dropped;
+  - where every job is placed once and the largest load is minimized, a proven bound on that load and a placement that
+    meets it, used where the bound says more than the LP relaxation;
   - lattice basis reduction for a first solution of a few equations over many integer variables.
 - **Branch-and-bound:**
   - reliability branching on pseudocosts with strong branching, whose proofs close subproblems at once;
@@ -656,7 +665,8 @@ constraints are not part of this check). What it does about a miss of more than 
   `WARNING: with its integer columns rounded the returned point misses ...` names the constraint or variable and the
   miss. So read the warnings, or set `MILP_ANSWER_EXACT=2` in the environment: then every such miss gives `NUMERIC`.
 - In a model with quadratic terms every miss gives `NUMERIC`, apart from what rounding explains at the size of the
-  constraint's largest term.
+  constraint's largest term. In the outer approximation and in the search for models that are not convex such a miss may
+  be at most 1e-6 times 1 plus the size of the constraint's side.
 
 In rare cases the gap ends above the requested one: the status stays `OPTIMAL`, with a line `WARNING: the gap reached
 is ...`. [Usage](#usage) has the details of both statuses.
@@ -685,7 +695,8 @@ classes where popso can still be wrong:
   up to 1e-12. Minimizing `-5 x0 + 3 x1 - x3`, plus three variables outside these rows, popso answers `OPTIMAL`
   with -260.57363 as both the objective and the bound, but the optimum is -260.57396: the bound is wrong. Such
   a wrong answer needs no large numbers, but it is rare: `OPTIMAL` with an objective worse than the best one. Far more
-  often popso answers `NUMERIC`. What to do: if the rows mean the same, write them alike or drop one; if their
+  often popso answers `NUMERIC`, also where such rows are all that bounds the model (up to v0.26.0 often `UNBOUNDED`).
+  What to do: if the rows mean the same, write them alike or drop one; if their
   difference matters, make it larger than 1e-9 relative. A second solve with `--no-presolve` can expose such an answer
   but gives no better one: on the few wrong ones we know it ended `NUMERIC`, or was wrong as well.
 - **An objective or a coefficient that is the small difference of huge terms.** Equations such as `x1 = 5 x0` link

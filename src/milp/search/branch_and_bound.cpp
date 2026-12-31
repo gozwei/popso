@@ -65,6 +65,7 @@
 #include "milp/search/face_stats.hpp"
 #include "milp/search/fixed_optima.hpp"
 #include "milp/search/lexred.hpp"
+#include "milp/search/lns_poor.hpp"
 #include "milp/search/localcut_stats.hpp"
 #include "milp/search/lp_backup.hpp"
 #include "milp/search/orbitope.hpp"
@@ -157,6 +158,8 @@ std::atomic<long long> g_rfix_candidates{0}, g_rfix_compared{0}, g_rfix_skipped{
 std::atomic<long long> g_pace_roots{0}, g_pace_credits{0}, g_pace_early{0};
 // lns_branch_first_counts (branch_and_bound.hpp), MILP_LNS_BRANCH_FIRST.
 std::atomic<long long> g_lbf_calls{0}, g_lbf_queued{0}, g_lbf_ended{0};
+// lns_poor_counts (branch_and_bound.hpp), MILP_LNS_POOR.
+std::atomic<long long> g_poor_calls{0}, g_poor_more{0};
 // lp_backup_counts (branch_and_bound.hpp), MILP_OA_LP_BACKUP.
 std::atomic<long long> g_lpb_deferred{0}, g_lpb_rescues{0}, g_lpb_accepted{0}, g_lpb_no_budget{0};
 // oa_stall_counts (branch_and_bound.hpp), MILP_OA_STALL: [1] the main searches, [0] the sub-MIPs'.
@@ -662,6 +665,7 @@ struct LnsState {
   long long last_node = 0;  // node count at the last call
   long long last_iters = 0;  // search LP iterations at the last call
   long long iters = 0;      // LP iterations used by sub-MIPs
+  long long work = 0;       // the tree sub-MIPs' work (core/work.hpp) so far (MILP_LNS_POOR)
   double calls[kLns] = {}, wins[kLns] = {};
   double recent_calls = 0.0, recent_wins = 0.0;  // exponentially decayed (factor 0.9 per call)
   double mut_fix = 0.7;  // mutation: fraction of the integers fixed
@@ -781,6 +785,20 @@ struct SubMipJob {
   double credit = 0.0;  // tree work done beside it (per thread doing tree work) since its publication
   double seconds = 0.0;  // statistics only
   long long work = 0;    // its work count (core/work.hpp), added to the search's when it enters
+  // MILP_LNS_POOR: decided with a poor incumbent, and the call goes on until it has used `allow` units of work (0: one
+  // neighbourhood, as without the switch). In deterministic mode such a job lists its sub-MIPs as they end: the job's
+  // progress and work then, and the points since the last one. The barrier takes a step once its progress is due
+  // (steps_in, work_in: the steps taken and their work), so that a long call's points do not wait for its end.
+  bool poor = false;
+  long long allow = 0;
+  struct Step {
+    long long progress = 0, work = 0;
+    std::vector<std::pair<std::vector<double>, const char*>> sols;
+  };
+  std::mutex steps_mu;
+  std::vector<Step> steps;
+  size_t steps_in = 0;
+  long long work_in = 0;
 };
 
 class Search : public BasisOwner {
@@ -1114,6 +1132,7 @@ class Search : public BasisOwner {
     TmirYield ty;
     bool ty_skip = false, ty_hit = false, ty_dirty = false;  // ty_hit: a call was useful so far
     long long ty_calls = 0, ty_nodes = 0, ty_tab = 0;
+    long long ty_subs = 0;  // of ty_nodes, the tree sub-MIPs that ran inside a node (MILP_LNS_POOR)
     std::vector<char> ty_seen;  // per pool id: a row of this worker's LP already (statistics)
     TmirYieldTally ty_tally;
     // Pool evidence: the node LP with the base rows only (problem and root cuts), see pool_evidence.
@@ -1301,6 +1320,14 @@ class Search : public BasisOwner {
   std::atomic<long long> lbf_calls_{0}, lbf_queued_{0};  // such calls, and those whose node left two children
   void run_sub_after(Worker& w);
   int run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<std::mutex>* lk);
+  // MILP_LNS_POOR=<share> (T-1294; 0, the default: off; read at each search): while the incumbent is poor the tree's
+  // sub-MIPs may use that share of the work, and a call goes on with further neighbourhoods (lns_poor.hpp).
+  // MILP_DEBUG_LNS_POOR_START: the tree's work from which on, for tests.
+  const double lns_poor_ = lns_poor_share(knob("MILP_LNS_POOR", 0.0));
+  const double lns_poor_start_ = knob("MILP_DEBUG_LNS_POOR_START", kLnsPoorStart);
+  std::atomic<long long> tm_node_subs_{0};  // of tm_node_work_, the tree sub-MIPs that ran inside a node
+  std::atomic<long long> poor_calls_{0}, poor_more_{0};  // calls with a poor incumbent, and their further neighbourhoods
+  void run_lns_more(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<std::mutex>* lk, long long from);
   bool async_jobs_ = false;  // deterministic mode: sub-MIPs run as jobs beside the tree search
   // Feasibility Jump on a side thread from the start of the solve. Opportunistic
   // mode publishes its solutions directly. Deterministic mode lets it pause
@@ -2404,6 +2431,9 @@ class Search : public BasisOwner {
   // MILP_LP_RAY_VERIFY) a node below a root without an LP bound, ends the search as unbounded. Returns the number of
   // children, -1 when the ray decides nothing here.
   int unbounded_lp(Worker& w, Node& node, Node* children);
+  // Keeps an unbounded LP's ray for MipResult::unbounded_ray, the last one kept; the search itself never reads it.
+  void keep_claimed_ray(const DualSimplex& lp);
+  std::vector<double> claimed_ray_;  // under stop_mu_
   // Node with an unbounded LP and all implications decided: unbounded if feasible (sub-MIP with zero objective).
   int unbounded_leaf(Worker& w, Node& node);
   // MILP_ROOT_UNBD_FEAS (T-0170): the root LP is unbounded and no feasible point is known yet: look for one (sub-MIP
@@ -3310,8 +3340,9 @@ class Search : public BasisOwner {
   const bool face_stats_ = knob("MILP_FACE_STATS", 0) > 0;
   bool face_on() const { return face_stats_ && opts_.sub_mip_heuristics; }
   long long face_root_work_ = 0;
-  // MILP_SUM_COLS (search/sum_cols.hpp; 0 off, 1 statistics, 2 the winners become columns): the main search's first root
-  // LP only, of a linear model without implications. The thread's Work count before that LP.
+  // MILP_SUM_COLS (search/sum_cols.hpp; 0 off, 1 statistics, 2 the winners become columns, 3 as 2 with the sums of rows
+  // with continuous columns only and a flat limit on the probe): the main search's first root LP only, of a linear model
+  // without implications. The thread's Work count before that LP.
   const int sum_cols_ = sum_cols_mode();
   bool sum_cols_on() const {
     return sum_cols_ > 0 && (sum_cols_ == 1 || opts_.allow_sum_cols) && !opts_.sum_root && opts_.sub_mip_heuristics &&
@@ -3319,7 +3350,7 @@ class Search : public BasisOwner {
            p_.implications.empty();
   }
   long long sum_cols_root_work_ = 0;
-  // =2: the winners (set by sum_cols_root) end this search behind that LP: the cut loop stops at sum_quit_ and run()
+  // >= 2: the winners (set by sum_cols_root) end this search behind that LP: the cut loop stops at sum_quit_ and run()
   // hands them on (hand_on_sums). sum_lp_end_: the timer when the LP was solved.
   std::shared_ptr<SumRoot> sum_request_;
   bool sum_quit_ = false;
@@ -11748,6 +11779,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     return 0;
   }
   if (st == LpStatus::Unbounded) {
+    keep_claimed_ray(lp);
     const int nc = unbounded_lp(w, node, children);
     if (nc >= 0) return nc;
   }
@@ -11759,6 +11791,7 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     const bool refused = st == LpStatus::NumericalError && lp.ray_refused();
     st = recover_lp(w, opt, node.id);
     recovery_tried = true;
+    if (st == LpStatus::Unbounded) keep_claimed_ray(lp);
     if (opts_.stop_refused_ray && node.id == 0 && st == LpStatus::NumericalError && (refused || lp.ray_refused()) &&
         DualSimplex::ray_verify_enabled()) {
       std::lock_guard<std::mutex> lk(stop_mu_);
@@ -13551,6 +13584,7 @@ int Search::unsolved_branch(Worker& w, Node& node, Node* children) {
   if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) return 0;
   // A ray proven over the model rows (T-0736); they leave out a nonlinear model's cuts, so there it says nothing.
   if (st == LpStatus::Unbounded && DualSimplex::ray_verify_enabled() && !p_.nonlinear()) {
+    keep_claimed_ray(fresh);
     const int nc = unbounded_lp(w, node, children);
     if (nc >= 0) return nc;
   }
@@ -14126,6 +14160,13 @@ int Search::unbounded_lp(Worker& w, Node& node, Node* children) {
   return -1;
 }
 
+void Search::keep_claimed_ray(const DualSimplex& lp) {
+  std::vector<double> d;
+  if (!lp.primal_ray(d)) return;
+  std::lock_guard<std::mutex> lk(stop_mu_);
+  claimed_ray_ = std::move(d);
+}
+
 int Search::unbounded_leaf(Worker& w, Node& node) {
   MipProblem q = p_;
   std::fill(q.cost.begin(), q.cost.end(), 0.0);
@@ -14308,7 +14349,10 @@ bool Search::root_cone_ray(Worker& w) {
   log_.log(1, "  node 0: no claimed ray of the root LP holds; LP over the recession cone (MILP_LP_RAY_CONE; %d rows, %d "
               "cols): %s (%d LPs, %lld iterations, %.2fs)\n",
            r.rows, r.cols, to_string(r.verdict), r.rounds, r.iterations, timer_.elapsed() - t0);
-  return r.verdict == RecessionResult::Verdict::Ray;
+  if (r.verdict != RecessionResult::Verdict::Ray) return false;
+  std::lock_guard<std::mutex> lk(stop_mu_);
+  claimed_ray_ = r.ray;
+  return true;
 }
 
 int Search::implication_branch(Worker& w, Node& node, Node* children, Index z, double bound) {
@@ -14381,7 +14425,16 @@ void Search::run_sub_mips(Worker& w) {
   const LnsSpacing spacing = lns_spacing(since, iters_since, std::max<long long>(kGap / gap_div, 2),
                                          std::max<long long>(kMinGap / gap_div, 2),
                                          kIterGap <= 0 ? -1 : kIterGap / gap_div, credit);
-  if (spacing == LnsSpacing::Wait) return;
+  // MILP_LNS_POOR (lns_poor.hpp; off): while the incumbent is poor, by work alone. Deterministic mode: this worker's part
+  // of the tree's work, and of the start.
+  bool poor = false;
+  double tree_work = 0.0;
+  if (lns_poor_ > 0.0) {
+    tree_work = static_cast<double>(w.det ? w.ty_nodes - w.ty_subs : tm_node_work_.load() - tm_node_subs_.load());
+    poor = lns_poor(incumbent(w) + p_.offset, (w.det ? det_lb_ : pool_->lower_bound()) + p_.offset,
+                    tree_work * (w.det ? det_workers_ : 1), lns_poor_start_);
+  }
+  if (!poor && spacing == LnsSpacing::Wait) return;
   const double used = static_cast<double>(w.det ? st.iters : sub_iters_.load());
   std::unique_lock<std::mutex> lk(lns_mu_, std::defer_lock);
   if (!w.det) {
@@ -14412,9 +14465,16 @@ void Search::run_sub_mips(Worker& w) {
       st.ref_bound = lb;
     }
   }
-  const double share = std::min(0.5, share_mult * (hunt ? hunt_share_mult : 1.0) * (1.0 + st.boost) *
+  double share = std::min(0.5, share_mult * (hunt ? hunt_share_mult : 1.0) * (1.0 + st.boost) *
                        (0.06 + 0.09 * std::min(1.0, 2.0 * (st.recent_wins + 0.5) / (st.recent_calls + 1.0))));
-  if (used > share * searched + kAllowance) return;
+  double poor_left = 0.0;
+  if (poor) {
+    poor_left = lns_poor_left(lns_poor_, tree_work, static_cast<double>(st.work));
+    if (poor_left <= 0.0) return;
+    share = std::max(share, lns_poor_);  // of the LP iterations: deterministic mode's limit for each sub-MIP (below)
+  } else if (used > share * searched + kAllowance) {
+    return;
+  }
   if (w.det) {
     w.lns.last_node = nodes;
     w.lns.last_iters = static_cast<long long>(searched);
@@ -14510,7 +14570,12 @@ void Search::run_sub_mips(Worker& w) {
   job->inc_now = inc_now;
   job->has_inc = has_inc;
   if (has_inc) incumbent_x(w, job->inc);
-  if (pick == kLnsRins || pick == kLnsRens) job->xnode = w.xnode, job->dnode = w.dnode;
+  if (pick == kLnsRins || pick == kLnsRens || poor) job->xnode = w.xnode, job->dnode = w.dnode;
+  if (poor) {
+    job->poor = true;
+    job->allow = std::max(1LL, static_cast<long long>(poor_left));
+    ++poor_calls_, ++g_poor_calls;
+  }
   job->pool = std::move(pool);
   std::copy(std::begin(avail), std::end(avail), std::begin(job->avail));
   // Deterministic mode: no wall-clock cap on the sub-MIPs (a binding cap would make the result timing
@@ -14540,8 +14605,10 @@ void Search::run_sub_job(Worker& w, SubMipJob& job, std::unique_lock<std::mutex>
   const bool end_stop = !w.det && lns_end_stop();
   LnsState& st = w.det ? w.lns : lns_;
   const auto t0 = clock_now();
+  const long long work0 = work::now();
   for (int k = 0;; ++k) {
     const int solved = run_lns(job, st, &w, w.det ? nullptr : &lk);
+    if (job.allow > 0) run_lns_more(job, st, &w, w.det ? nullptr : &lk, work0);
     if (end_stop && stop_.load()) {
       if (end_stopped_++ == 0) end_stopped_at_ = timer_.elapsed();
       break;
@@ -14557,8 +14624,47 @@ void Search::run_sub_job(Worker& w, SubMipJob& job, std::unique_lock<std::mutex>
     job.pick = next;
     if ((next == kLnsRins || next == kLnsRens) && job.xnode.empty()) job.xnode = w.xnode, job.dnode = w.dnode;
   }
+  const long long spent = work::now() - work0;
+  st.work += spent;  // opportunistic mode: lk is held
+  if (!w.sub_after) w.ty_subs += spent, tm_node_subs_ += spent;  // inside process(), which counts it as the node's
   w.t_sub += std::chrono::duration<double>(clock_now() - t0).count();  // statistics only
   ++w.sub_runs;
+}
+
+// MILP_LNS_POOR: a call's further neighbourhoods, each a RINS of the best point it knows and the same node LP point,
+// until it has used job.allow units of work since the count `from`. As in run_lns, w is null for a deterministic-mode
+// job; its sub-MIPs are listed one by one in job.steps, each before the next one raises the job's progress.
+void Search::run_lns_more(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<std::mutex>* lk, long long from) {
+  size_t listed = 0;
+  const auto step = [&] {
+    if (w) return;
+    std::lock_guard<std::mutex> sk(job.steps_mu);
+    job.steps.push_back({job.progress.load(), work::now() - from,
+                         {job.sols.begin() + static_cast<std::ptrdiff_t>(listed), job.sols.end()}});
+    listed = job.sols.size();
+  };
+  step();
+  // At most 500: a neighbourhood that is rejected (too few fixings) uses next to no work.
+  for (int k = 0; k < 500 && work::now() - from < job.allow; ++k) {
+    if (job.stop.load() || (!job.det && stop_.load()) || work::stop_reached() || interrupted() ||
+        timer_.elapsed() >= params_.time_limit) {
+      return;
+    }
+    if (w) {
+      const double now = incumbent(*w);
+      if (now < job.inc_now) job.inc_now = now, incumbent_x(*w, job.inc);
+    } else {
+      for (const auto& e : job.sols) {
+        const double obj = p_.objective(e.first) - p_.offset;
+        if (obj < job.inc_now) job.inc_now = obj, job.inc = e.first;
+      }
+    }
+    job.pick = kLnsRins;
+    ++st.rounds;
+    ++poor_more_, ++g_poor_more;
+    run_lns(job, st, w, lk);
+    step();
+  }
 }
 
 // The sub-MIP this worker owes (w.sub_job). Its node is branched and left: the worker is not active in the pool, so
@@ -14645,6 +14751,7 @@ int Search::run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<st
     switch (pick) {
       case kLnsRins:
         lim.label = "RINS";
+        if (job.poor) lim.min_fixed_fraction = std::min(lim.min_fixed_fraction, 0.5 * kLnsPoorFloor);
         if (job.dnode.size() == job.xnode.size()) lim.debug_redcost = &job.dnode;
         found = rins(p_, job.xnode.data(), inc, cut, lim, sol, rins_fix_used, rins_max_used,
                      params_.seed * 7919u + 7u * seq);
@@ -14782,7 +14889,8 @@ int Search::run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<st
         // A limit hit lets the cap grow back.
         static const bool no_rins_cap = std::getenv("MILP_NO_RINS_CAP") != nullptr;
         if (!no_rins_cap) {
-          if (ss.exhausted && rate > 0.6) st.rins_max = std::max(0.5, std::min(st.rins_max, rate) - 0.1);
+          const double floor = job.poor ? kLnsPoorFloor : 0.5;
+          if (ss.exhausted && rate > floor + 0.1) st.rins_max = std::max(floor, std::min(st.rins_max, rate) - 0.1);
           else if (!ss.exhausted) st.rins_max = std::min(1.0, st.rins_max + 0.05);
         }
       }
@@ -15544,7 +15652,9 @@ void Search::run_deterministic() {
     const Clock::time_point t0 = Clock::now();
     work::Collect wc(&job.work);  // added to the count when the job enters
     heap::Redirect hr(&job.heap);  // so is its counted heap (memcount_)
+    const long long from = work::now();
     run_lns(job, job.st, nullptr, nullptr);
+    if (job.allow > 0) run_lns_more(job, job.st, nullptr, nullptr, from);
     job.seconds = secs(t0, Clock::now());
   };
   std::vector<std::thread> threads;
@@ -15828,16 +15938,35 @@ void Search::run_deterministic() {
             jw_s[k] += secs(tj, Clock::now());
           }
         }
+        if (job->allow > 0) {
+          // MILP_LNS_POOR: a call of many sub-MIPs enters one by one, each once it is due, with its points and its work.
+          // The job has ended or its progress is above `due`, so every sub-MIP up to `due` is in the list.
+          std::vector<SubMipJob::Step> entering;
+          {
+            std::lock_guard<std::mutex> sk(job->steps_mu);
+            for (; job->steps_in < job->steps.size() && job->steps[job->steps_in].progress <= due; ++job->steps_in) {
+              entering.push_back(std::move(job->steps[job->steps_in]));
+            }
+          }
+          for (SubMipJob::Step& s : entering) {
+            work::add(s.work - job->work_in);
+            job->work_in = s.work;
+            for (auto& [x, src] : s.sols) try_incumbent(x, src);
+          }
+        }
         if (!enter) {
           keep.push_back(std::move(job));
           continue;
         }
         Worker& w = *ws[job->origin];
-        work::add(job->work);
+        work::add(job->work - job->work_in);
         det_jobs_heap_ += job->heap.load();
-        for (auto& [x, src] : job->sols) try_incumbent(x, src);
+        if (job->allow <= 0) {
+          for (auto& [x, src] : job->sols) try_incumbent(x, src);
+        }
         const bool may_start = w.lns.may_start;
         w.lns = job->st;  // the statistics and neighbourhood sizes the job adapted
+        w.lns.work += job->work;
         w.lns.may_start = may_start;
         w.lns.pending = false;
         ++w.sub_runs;
@@ -18614,6 +18743,10 @@ MipResult Search::run() {
       log_.log(2, "Tree sub-MIP calls after their node's branching (MILP_LNS_BRANCH_FIRST): %lld, %lld nodes with both "
                "children queued first\n", lbf_calls_.load(), lbf_queued_.load());
     }
+    if (poor_calls_.load() > 0) {
+      log_.log(2, "Tree sub-MIP calls with a poor incumbent (MILP_LNS_POOR): %lld, with %lld further neighbourhoods\n",
+               poor_calls_.load(), poor_more_.load());
+    }
     if (end_stopped_.load() > 0) {
       log_.log(2, "Tree sub-MIP calls stopped by the search's end (MILP_LNS_END_STOP): %lld, the first at %.2fs\n",
                end_stopped_.load(), end_stopped_at_);
@@ -19323,6 +19456,7 @@ MipResult Search::run() {
   res.incumbent_refused = inc_orig_refused_.load() > 0;
   if (root_unbounded_) {
     res.band_ray = band_claim_;
+    res.unbounded_ray = std::move(claimed_ray_);
     res.status = res.has_solution ? Status::Unbounded : Status::InfeasibleOrUnbounded;
     if (res.has_solution) final_polish(res, inc, -kInf);
     res.bound = -kInf;
@@ -19752,6 +19886,8 @@ IncDivePaceCounts inc_dive_pace_counts() {
 LnsBranchFirstCounts lns_branch_first_counts() {
   return {g_lbf_calls.load(), g_lbf_queued.load(), g_lbf_ended.load()};
 }
+
+LnsPoorCounts lns_poor_counts() { return {g_poor_calls.load(), g_poor_more.load()}; }
 
 bool lp_backup_enabled() { return knob("MILP_OA_LP_BACKUP", 0) > 0; }
 

@@ -1,4 +1,4 @@
-// MILP_PEAK_LOAD (T-0738; solver/peak_load.hpp; off by default): the bound on the peak of a load and the placement, against
+// MILP_PEAK_LOAD (T-0738; solver/peak_load.hpp; 4 by default): the bound on the peak of a load and the placement, against
 // every choice of placements on tiny models. The bound's two sides are computed here a second time, the knapsack by every
 // set of jobs. Then the proof broken on purpose as the control of those tests, what is read from a model, the limits, and
 // whole solves.
@@ -743,7 +743,89 @@ TEST(peak_load_limits) {
   CHECK(r.bound > 0);
 }
 
-// The solves with the switch at 0 to 3 agree with the least peak; a start, no presolve, several threads, restarts too.
+// Mode 4: mode 2 where the certificate is above the LP's value rounded up, else, and without an LP value, nothing.
+TEST(peak_load_guard_leaves_what_the_lp_says) {
+  CHECK_EQ(peak_load_rounded_lp(4.5), 5LL);
+  CHECK_EQ(peak_load_rounded_lp(5.0), 5LL);
+  CHECK_EQ(peak_load_rounded_lp(5.0 + 1e-7), 5LL);
+  CHECK_EQ(peak_load_rounded_lp(5.0 - 1e-7), 5LL);
+  CHECK_EQ(peak_load_rounded_lp(5.0 + 1e-5), 6LL);
+  CHECK_EQ(peak_load_rounded_lp(1e300), 0LL);
+  // Jobs that go on one of two rows each.
+  auto two_rows = [](const Weights& w) {
+    Peak q;
+    q.rows = 2, q.w = w;
+    for (int i = 0; i < q.jobs(); ++i) q.add(i, 0, 1), q.add(i, 1, 1);
+    return q;
+  };
+  auto same = [](const PeakLoadReport& a, const PeakLoadReport& b) {
+    return !b.held_back && a.bound == b.bound && a.x == b.x && a.objective == b.objective && a.work == b.work &&
+           a.placed.attempts == b.placed.attempts;
+  };
+  auto left_alone = [](const PeakLoadReport& r) {
+    return r.recognised && r.held_back && r.bound == 0 && r.x.empty() && !r.tried_point && r.placed.attempts == 0 &&
+           r.placed.visits == 0;
+  };
+  auto counted = [](const Model& m, int mode, SolveResult* r) {
+    ModeScope scope(mode);
+    const PeakLoadCounts c0 = peak_load_counts();
+    *r = solve(m, quiet());
+    CHECK(r->status == Status::Optimal);
+    return minus(peak_load_counts(), c0);
+  };
+  SolveResult off, on;
+  // Three of demand 3: the LP says 4.5, so 5, and two of them share a row: 6.
+  const Model above = two_rows({3, 3, 3}).model();
+  const MipProblem pa = problem(above);
+  const PeakLoadReport full = peak_load(pa, 2, true, 0, -1);
+  CHECK(full.lp_ok);
+  CHECK_NEAR(full.lp_value, 4.5, 1e-6);
+  CHECK_EQ(full.bound, 6LL);
+  CHECK_EQ(full.objective, 6.0);
+  CHECK(same(full, peak_load(pa, 4, true, 0, -1)));
+  const PeakLoadReport no_point = peak_load(pa, 4, false, 0, -1);  // beside a user's start
+  CHECK(no_point.bound == 6 && no_point.x.empty() && !no_point.held_back);
+  PeakLoadCounts c = counted(above, 4, &on);
+  CHECK(c.bounds == 1 && c.points == 1);
+  CHECK_EQ(on.objective, 6.0);
+  // Demands 3 and 2: the LP says 2.5, so 3, and so does the certificate. Mode 2 acts, mode 4 does not.
+  const Model equal = two_rows({3, 2}).model();
+  const MipProblem pe = problem(equal);
+  const PeakLoadReport two = peak_load(pe, 2, true, 0, -1);
+  CHECK(two.bound == 3 && !two.x.empty() && two.placed.attempts > 0);
+  const PeakLoadReport held = peak_load(pe, 4, true, 0, -1);
+  CHECK(left_alone(held));
+  CHECK_EQ(held.proof.bound, 3LL);
+  counted(equal, 0, &off);
+  c = counted(equal, 4, &on);
+  CHECK(c.scans == 1 && c.recognised == 1 && c.bounds == 0 && c.points == 0 && c.used == 0 && c.misses == 0);
+  CHECK_EQ(on.objective, off.objective);
+  CHECK_EQ(on.stats.nodes, off.stats.nodes);
+  CHECK_EQ(on.stats.lp_iterations, off.stats.lp_iterations);
+  // The LP relaxation stopped: the certificate would be above, and there is nothing to say so.
+  PeakLoadLimits lim;
+  lim.lp_work = 0;
+  const PeakLoadReport blind = peak_load(pa, 2, true, 0, -1, lim);
+  CHECK(!blind.lp_ok && blind.bound == 6);
+  const PeakLoadReport stopped = peak_load(pa, 4, true, 0, -1, lim);
+  CHECK(!stopped.lp_ok && left_alone(stopped));
+  CHECK_EQ(stopped.proof.steps, 0LL);
+  // Any models: one or the other, by the bound that mode 2 proves.
+  std::mt19937 rng(12950);
+  int acted = 0, left = 0;
+  for (int t = 0; t < milp_test::sanitized_count(300, 10); ++t) {
+    const MipProblem p = problem(random_peak(rng, t % 3).model());
+    const PeakLoadReport a = peak_load(p, 2, true, static_cast<unsigned>(t), -1);
+    const PeakLoadReport b = peak_load(p, 4, true, static_cast<unsigned>(t), -1);
+    REQUIRE(a.lp_ok && b.lp_ok);
+    const bool more = a.bound > peak_load_rounded_lp(a.lp_value);
+    ++(more ? acted : left);
+    CHECK(more ? same(a, b) : left_alone(b));
+  }
+  CHECK(acted > 0 && left > 0);
+}
+
+// The solves with the switch at 0 to 4 agree with the least peak; a start, no presolve, several threads, restarts too.
 TEST(peak_load_solves_match_the_oracle) {
   const char* it_env = std::getenv("MILP_FUZZ_ITERS");
   const char* seed_env = std::getenv("MILP_FUZZ_SEED");
@@ -754,7 +836,7 @@ TEST(peak_load_solves_match_the_oracle) {
     const Peak q = random_peak(rng, t % 3);
     const Model m = q.model();
     const double opt = static_cast<double>(q.optimum());
-    for (int mode = 0; mode <= 3; ++mode) {
+    for (int mode = 0; mode <= 4; ++mode) {
       ModeScope scope(mode);
       const PeakLoadCounts c0 = peak_load_counts();
       SolverParams sp = quiet();
@@ -764,8 +846,9 @@ TEST(peak_load_solves_match_the_oracle) {
       const PeakLoadCounts c = minus(peak_load_counts(), c0);
       CHECK_EQ(c.scans, mode > 0 ? 1LL : 0LL);
       CHECK_EQ(c.recognised, mode > 0 ? 1LL : 0LL);
-      CHECK(mode < 3 || c.bounds == 0);
+      CHECK(mode != 3 || c.bounds == 0);
       CHECK(mode > 1 || c.points == 0);
+      CHECK(mode != 4 || c.bounds > 0 || c.points == 0);  // held back: neither
       CHECK_EQ(c.invalid, 0LL);
       CHECK(r.status == Status::Optimal);
       REQUIRE(r.has_solution);
@@ -821,6 +904,15 @@ TEST(peak_load_broken_proofs_give_wrong_answers) {
   const SolveResult s = solve(q.model(), sp);
   CHECK(s.status == Status::Optimal);
   CHECK_EQ(s.objective, 6.0);
+}
+
+// With nothing set the mode is 4 (T-1304). The environment is read once per process, so this holds only where it is silent.
+TEST(peak_load_default) {
+  const char* v = std::getenv("MILP_PEAK_LOAD");
+  if (v && *v) return;
+  CHECK_EQ(peak_load_mode(), 4);
+  ModeScope scope(0);
+  CHECK_EQ(peak_load_mode(), 0);
 }
 
 // A corrupted point is refused by the model or lost in the searched problem, and the answer stays.

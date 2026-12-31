@@ -1363,3 +1363,94 @@ TEST(sub_mip_presolve_switch_arrives) {
     if (!CHECK(st.presolve_infeasible == (off ? 0 : 1))) std::printf("  off %d: %d\n", off, st.presolve_infeasible);
   }
 }
+
+namespace {
+
+// A sub-MIP whose point is lost by its postsolve. Presolve takes s = b - sum(u) out by the equation (row "g" implies
+// s >= 0), and the reduced row "g" may then be missed by the 5e-7 that the LP's tolerance of 1e-6 allows: s would be
+// -5e-7, postsolve gives it its bound 0, and row "t", tight and with 100 on s, is 5e-5 off.
+// The three u add up to 1.5 and b = 1.5 - 5e-7. What repairs the point:
+// - Reduced: each u is to be 0.5, or a dear column h of its own makes up for it, which the LP at 1e-9 uses for the 5e-7.
+// - Unreduced: their pairwise sums are at least 1. No point exists, which the reduced LP at 1e-9 sees; the unreduced LP
+//   at 1e-6 has one within its tolerance, row "e" 5e-7 off and s = 0.
+// - Nothing: as Unreduced, but b = 1.5 - 5e-6, which row "g" scaled by 0.1 still allows (5e-7 off), and the pairwise
+//   sums scaled by 10: s >= 0, "e" and the sums can take up 2.2e-6 of the 5e-6 at a tolerance of 1e-6.
+// The integer n is 1.3 in the LP and may be rounded up: the search re-solves an integral LP point at 1e-9 itself
+// (polish_integral_lp), but not the point of its rounding heuristic. Every number is far from the tolerance it is
+// compared with.
+enum class RepairedBy { Reduced, Unreduced, Nothing };
+MipProblem postsolve_loses(RepairedBy by) {
+  const bool repairable = by == RepairedBy::Reduced, never = by == RepairedBy::Nothing;
+  const double b0 = 1.5 - (never ? 5e-6 : 5e-7), gs = never ? 0.1 : 1.0, us = never ? 10.0 : 1.0;
+  ModelBuilder b;
+  const Index s = b.add_col("s", 0.0, 0, kInf), g = b.add_col("g", 5.0, 0, 1), t = b.add_col("t", -1.0, 0, 1000);
+  const Index y = b.add_col("y", 1.0, 0, 1, VarType::Binary), z = b.add_col("z", 1.5, 0, 1, VarType::Binary),
+              n = b.add_col("n", 0.01, 0, 10, VarType::Integer);
+  const Index e = b.add_row("e", b0, b0);
+  b.add_coef(e, s, 1.0);
+  Index u[3];
+  for (int k = 0; k < 3; ++k) {
+    u[k] = b.add_col("u" + std::to_string(k), 200.0 + k, 0, 1);
+    b.add_coef(e, u[k], 1.0);
+  }
+  for (int k = 0; k < 3; ++k) {
+    const Index r = b.add_row("need" + std::to_string(k), repairable ? 0.5 : us, kInf);
+    b.add_coef(r, u[k], us);
+    b.add_coef(r, repairable ? b.add_col("h" + std::to_string(k), 1000.0 + k, 0, 1) : u[(k + 1) % 3], us);
+  }
+  const Index rg = b.add_row("g", 0.0, kInf), rt = b.add_row("t", -kInf, 500.0), rc = b.add_row("cover", 1.0, kInf),
+              r2 = b.add_row("t2", -kInf, 900.0);
+  b.add_coef(rg, s, gs), b.add_coef(rg, g, -gs);
+  b.add_coef(rt, s, 100.0), b.add_coef(rt, t, 1.0);
+  b.add_coef(rc, g, 1.0), b.add_coef(rc, y, 1.0), b.add_coef(rc, z, 1.0);
+  const Index rn = b.add_row("n", 0.0, kInf);
+  b.add_coef(rn, n, 1.0), b.add_coef(rn, u[0], -2.6);
+  b.add_coef(r2, t, 1.0), b.add_coef(r2, g, 300.0), b.add_coef(r2, z, 300.0);
+  const Index pad = b.add_row("pad", -kInf, 1e9);  // so that solve_sub_mip presolves (as above)
+  for (int k = 0; k < 20000; ++k) b.add_coef(pad, b.add_col("w" + std::to_string(k), 0.0, 0, 1), 1.0);
+  return make_problem(b.build());
+}
+
+}  // namespace
+
+// MILP_SUBMIP_REPAIR (T-1292): a sub-MIP's point more than 1e-6 off after its postsolve is dropped with the switch off;
+// with it on, the default since T-1304, it is kept once the reduced problem's LP at 1e-9 or else the unreduced problem's at
+// 1e-6 has repaired it, and dropped if neither does.
+TEST(sub_mip_repairs_postsolved_point) {
+  for (const RepairedBy by : {RepairedBy::Reduced, RepairedBy::Unreduced, RepairedBy::Nothing}) {
+    const bool repairable = by != RepairedBy::Nothing;
+    const MipProblem p = postsolve_loses(by);
+    REQUIRE(p.A.nnz() >= 20000);
+    for (const bool deterministic : {false, true}) {
+      for (const char* on : {static_cast<const char*>(nullptr), "", "0", "1"}) {
+        ScopedEnv env;
+        clear_presolve_switches(env);
+        // The substitution alone: the other reductions would solve a problem this small.
+        env.set("MILP_PRESOLVE_OFF", "bounds,coef,parallel,parallel_cols,dominated,dual,dual_agg,aggregation,cliques,"
+                                     "cliqueext,probing,sparsify,implint,group_prop,int_div,vi_agg");
+        env.set("MILP_SUBMIP_REPAIR", on);
+        const bool repair = !(on && on[0] == '0');
+        const SubMipRepairCounts before = sub_mip_repair_counts();
+        SubMipStats st;
+        SubMipLimits lim;
+        lim.stats = &st;
+        lim.time_limit = 60.0;
+        lim.deterministic = deterministic;
+        std::vector<double> sol;
+        const bool found = solve_sub_mip(p, p.col_lb, p.col_ub, kInf, lim, sol);
+        const SubMipRepairCounts after = sub_mip_repair_counts();
+        CHECK(st.solves == 1 && st.presolve_infeasible == 0);
+        if (!CHECK(found == (repair && repairable))) {
+          std::printf("  case %d, deterministic %d, switch %s: found %d\n", static_cast<int>(by), deterministic,
+                      on ? on : "unset", found);
+        }
+        CHECK(after.off - before.off == (repair ? 1 : 0));  // the point was off: the test tests what it says
+        CHECK(after.late == before.late);
+        CHECK(after.reduced - before.reduced == (repair && by == RepairedBy::Reduced ? 1 : 0));
+        CHECK(after.unreduced - before.unreduced == (repair && by == RepairedBy::Unreduced ? 1 : 0));
+        CHECK((after.work > before.work) == repair);
+        if (found) CHECK(p.max_violation(sol) <= 1e-6);
+      }
+    }
+  }
+}

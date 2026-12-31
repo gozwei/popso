@@ -1753,15 +1753,15 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   // have such rows: there mostly the scan is covered.
   static const int items_env = [] { const char* v = std::getenv("MILP_MERGE_ITEMS"); return v ? std::atoi(v) != 0 : -1; }();
   opt.merge_items = items_env >= 0 ? items_env != 0 : ((it / 4) ^ (it / 32) ^ (it / 512)) % 2 == 1;
-  // Rows for complete groups of products (T-1050, opt-in): MILP_PRODUCT_PARTITION=0 to 2 sets the level in every case;
-  // else on where an odd number of bits 16, 64 and 1024 are set, half of them (bit 2) with the pair rows. Few models here
+  // Rows for complete groups of products (T-1050, opt-in): MILP_PRODUCT_PARTITION=0 to 3 sets the level in every case;
+  // else on where an odd number of bits 16, 64 and 1024 are set, at levels 1, 2 and 3 in turn (T-1299). Few models here
   // have products over exactly-one rows: mostly the scan is what this covers; tests/test_product_partition.cpp has them.
   static const int products_env = [] {
     const char* v = std::getenv("MILP_PRODUCT_PARTITION");
-    return v ? std::clamp(std::atoi(v), 0, 2) : -1;
+    return v ? std::clamp(std::atoi(v), 0, 3) : -1;
   }();
   opt.product_partition = products_env >= 0 ? products_env
-                          : ((it / 16) ^ (it / 64) ^ (it / 1024)) % 2 == 1 ? 1 + (it / 2) % 2 : 0;
+                          : ((it / 16) ^ (it / 64) ^ (it / 1024)) % 2 == 1 ? 1 + (it / 2) % 3 : 0;
   // Coefficients tightened to no less than their gap (T-1089): MILP_COEF_TIGHT_ROUND=0 / 1 sets it in every case;
   // else on where an odd number of bits 32, 512 and 2048 are set (about half the cases).
   static const int ctround_env = [] { const char* v = std::getenv("MILP_COEF_TIGHT_ROUND"); return v ? std::atoi(v) != 0 : -1; }();

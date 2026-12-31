@@ -1,0 +1,39 @@
+NAME          QP
+OBJSENSE
+    MAX
+ROWS
+ N  obj
+ L  r0
+ L  r1
+ L  r2
+COLUMNS
+    x0  obj  4.76837158203125e-07
+    x0  r1  -2.384185791015625e-07
+    MARKER  'MARKER'  'INTORG'
+    x1  obj  -5.0
+    x1  r0  1.0
+    x1  r1  1.0
+    x1  r2  -0.5
+    MARKER  'MARKER'  'INTEND'
+RHS
+    RHS  r0  -38.25
+    RHS  r1  4.75
+    RHS  r2  3.25
+BOUNDS
+ LO BND  x0  -10485760.0
+ UP BND  x0  -6291456.0
+ LO BND  x1  -5.0
+ UP BND  x1  0.0
+QUADOBJ
+    x0  x0  -6.821210263296962e-13
+    x0  x1  -4.76837158203125e-07
+QCMATRIX   r0
+    x0  x0  -2.2737367544323206e-13
+    x1  x0  -9.5367431640625e-07
+    x0  x1  -9.5367431640625e-07
+    x1  x1  2.0
+QCMATRIX   r1
+    x1  x0  4.76837158203125e-07
+    x0  x1  4.76837158203125e-07
+    x1  x1  -3.0
+ENDATA

@@ -476,6 +476,66 @@ TEST(conic_sparse_far_chain) {
   CHECK(solve(read_lp_string(text + "End\n"), params).status != Status::Infeasible);
 }
 
+// MILP_OA_SIDE_EXACT (T-0973, off): the same fault on a narrow chain at default settings (t0954's tight-2-58). 209 columns
+// around 65,536, x_i = 65536 + i / 8 with x_0 fixed and the last at least its value: the one feasible point. The conic
+// method's point misses the row a little, its tangent's plain side cut the feasible point off: INFEASIBLE.
+TEST(oa_side_exact_far_chain) {
+  const int n = 209;
+  const double c0 = 65536.0;
+  std::map<int, double> cost = {{20, 2},  {208, 3}, {13, -2}, {67, -1},  {64, 3},  {14, -3},  {79, -1}, {56, -2},
+                                {30, -2}, {196, 1}, {193, -1}, {181, 3}, {113, 2}, {203, -2}, {27, -1}};
+  std::string text = "Minimize\n obj:";
+  double planted = 0.0;
+  for (const auto& [j, v] : cost) {
+    text += (v < 0.0 ? " - " : " + ") + format_g(std::abs(v)) + " x" + std::to_string(j);
+    planted += v * (c0 + j / 8.0);
+  }
+  text += "\nSubject To\n c: [ ";
+  for (int j = 0; j < n; ++j) {
+    text += std::string(j ? "+ " : "") + (j == 0 || j + 1 == n ? "1" : "2") + " x" + std::to_string(j) + " ^ 2 ";
+    if (j) text += "- 2 x" + std::to_string(j - 1) + " * x" + std::to_string(j) + " ";
+    text += "\n ";
+  }
+  text += "] <= " + format_g((n - 1) / 64.0) + "\nBounds\n x0 = " + format_g(c0) + "\n";
+  for (int j = 1; j < n; ++j) {
+    const double x = c0 + j / 8.0;
+    text += " " + format_g(j + 1 < n ? x - 256.0 : x) + " <= x" + std::to_string(j) + " <= " + format_g(x + 256.0) + "\n";
+  }
+  const Model m = read_lp_string(text + "End\n");
+  SolverParams params;
+  params.verbosity = 0, params.threads = 1, params.time_limit = 20.0, params.deterministic = true;
+  for (const char* on : {static_cast<const char*>(nullptr), "1"}) {
+    milp_test::ScopedEnv env("MILP_OA_SIDE_EXACT", on);
+    const SolveResult r = solve(m, params);
+    std::printf("  MILP_OA_SIDE_EXACT %s: %s\n", on ? on : "unset", to_string(r.status));
+    if (!on) continue;  // INFEASIBLE when this was written: the fault
+    CHECK(r.status != Status::Infeasible);
+    if (r.status == Status::Optimal) CHECK(std::abs(r.objective - planted) <= 1e-4 * std::abs(planted));
+  }
+}
+
+// The exact side of a short row whose columns stand far apart in the model: the tangent of (x - y)^2 <= 1/64 at
+// (2^30 + 1/2, 2^30) is x - y <= 1/2 - 1/4 + 1/64, and the scratch is left zero.
+TEST(oa_side_exact_short_row) {
+  const Index i = 7, j = 99999;
+  std::vector<double> x(100000, 3.0), grad(x.size(), 0.0);
+  x[i] = std::ldexp(1.0, 30) + 0.5, x[j] = std::ldexp(1.0, 30);
+  QuadRow q;
+  q.qi = {i, j, j}, q.qj = {i, i, j}, q.qc = {1.0, -2.0, 1.0};
+  q.hi = 1.0 / 64.0;
+  q.exact_side = true;
+  std::vector<std::pair<Index, double>> g;
+  double rhs = 0.0;
+  for (int rep = 0; rep < 2; ++rep) {
+    REQUIRE(q.linearize(x.data(), grad, g, rhs));
+    std::sort(g.begin(), g.end());
+    REQUIRE(g.size() == 2);
+    CHECK(g[0] == std::make_pair(i, 1.0) && g[1] == std::make_pair(j, -1.0));
+    CHECK(rhs >= 0.265625 && rhs <= 0.265625 + 1e-9);
+    CHECK(std::all_of(grad.begin(), grad.end(), [](double v) { return v == 0.0; }));
+  }
+}
+
 // sum (x_i - x_{i+1})^2 <= r over 3,000 columns, x_0 = 0, the last at least 100, the rest free: possible from
 // r = 1e4 / 2999 on. conic_infeasible_proven has no proof on free columns; with MILP_CONIC_INFEAS (the default)
 // its proof is the one asked.

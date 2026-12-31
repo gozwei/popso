@@ -226,7 +226,8 @@ violations of 8.2e-7, i.e. it exploits the 1e-6 tolerances (rounding it gives
 The 48 above plus 58 more instances of the benchmark set (`WIDE_EXTRA` in
 `download.py`): all "easy", <= 200k nonzeros; every candidate that HiGHS left
 with a small gap (< ~10%) at 120 s single-threaded, a diverse mix of harder
-candidates and 8 instances with 150k-200k nonzeros.  HiGHS (4 threads) and
+candidates and 8 instances with 150k-200k nonzeros.  HiGHS (`threads=4`
+without `parallel`: HiGHS 1.15.1 then searches the tree with one worker) and
 SCIP (single-threaded; it has no parallel B&B) reference runs with 120 s are in
 `reference/solutions.json` (entries carry `ref_runs` with limits/threads;
 `meta.updates` lists the partial runs).  At 120 s only 62 of the 106 are
@@ -238,8 +239,8 @@ file, `ab.py --set` forwards it.  `--miplib` alone still runs the 48-subset
 (`sets.subset` in `miplib_solu.json`).  For MIPLIB instances `run.py` takes
 the reference status/objective from the official .solu value when it is
 proven (also when a reference solver timed out), and reference times from
-`solutions.json` (4 threads) in preference to the 1-thread selection-run
-times in `miplib_solu.json`; a reference solver whose optimum contradicts
+`solutions.json` (run with `--threads 4`; one tree-search worker in HiGHS, see
+above) in preference to the 1-thread selection-run times in `miplib_solu.json`; a reference solver whose optimum contradicts
 the .solu value counts as unsolved.
 
 ### Full benchmark set (`sets/miplib_benchmark.txt`, 240 instances)
@@ -299,7 +300,9 @@ neos-3402454-bohle 40 MB; uncompressed it would be several GB).
   `solutions.json` has a time-limit reference for a best-known instance, the
   better of its incumbent and the .solu value is used.
 * **References.** The 106 wide-set instances already have HiGHS/SCIP runs at
-  120 s / 4 threads; `reference.py --resume` skips every (instance, solver)
+  120 s / `--threads 4`.  `reference.py` passes that to HiGHS as `threads=4`
+  and does not set `parallel`, so the tree search of HiGHS 1.15.1 uses one
+  worker, in these runs and in the command above.  `reference.py --resume` skips every (instance, solver)
   pair whose entry has a `ref_runs` record with the same `--time-limit` and
   `--threads`, so the command above solves only the other 134 (x 2 solvers,
   <= 120 s each plus reading: up to ~9 h with `--jobs 1`, ~4.5 h with `--jobs
@@ -311,7 +314,8 @@ neos-3402454-bohle 40 MB; uncompressed it would be several GB).
   positional paths.  Both reference solvers read `.mps.gz`.
 * **The x86 reference run.** `reference/miplib_benchmark_x86.json` holds
   HiGHS and SCIP on all 240 instances from the second machine of
-  BENCHMARKS.md (Intel i7-7700K, Linux; 120 s, 4 threads, 8 GB), in the
+  BENCHMARKS.md (Intel i7-7700K, Linux; 120 s, `--threads 4`, so again
+  one tree-search worker in HiGHS and one thread in SCIP; 8 GB), in the
   format of `solutions.json`.  `run.py --reference FILE`,
   `readme_table.py --reference FILE` and `plot_profile.py --reference FILE`
   use it instead of `solutions.json`.

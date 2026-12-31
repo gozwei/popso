@@ -41,9 +41,11 @@ struct Products {
     Index i, j;
     double v;
     double most;  // the largest |coefficient| of the quadratic terms beside it, in the objective or in its row
+    Index row;    // of Columns::A
   };
   std::vector<Term> terms;  // i != j
   Index objective;          // the row of Columns::A with the objective's squares
+  bool by_partner = false;  // MILP_COL_UNIT_QUAD=2: the terms' sizes are not in Columns::size yet, choose() adds them
 };
 
 // What the rule reads of a problem or a model.
@@ -74,9 +76,9 @@ std::vector<ColumnUnits::Col> choose(const Columns& c, int mode, double& smalles
   const auto tiny_row = [&](Index i) { return tiny_rows && size[i] < limit; };
   const auto tiny_in = [&](Index q) { return std::abs(A.value[q]) < limit * size[A.index[q]]; };
 
-  std::vector<double> largest(static_cast<size_t>(n), 0.0);  // a candidate's largest entry; 0: not a candidate
-  for (Index j = 0; j < n; ++j) {
-    if (c.left[j]) continue;
+  // j's largest entry if j is a candidate, 0 if not.
+  const auto candidate = [&](Index j) {
+    if (c.left[j]) return 0.0;
     double most = 0.0;
     bool tiny = true;
     for (Index q = A.begin(j); tiny && q < A.end(j); ++q) {
@@ -85,8 +87,23 @@ std::vector<ColumnUnits::Col> choose(const Columns& c, int mode, double& smalles
       tiny = a >= kNormal && (tiny_in(q) || tiny_row(A.index[q]));
       most = std::max(most, a);
     }
-    if (tiny && most > 0.0 && most < 1.0) largest[j] = most;
+    return tiny && most > 0.0 && most < 1.0 ? most : 0.0;
+  };
+  if (c.products && c.products->by_partner) {
+    // MILP_COL_UNIT_QUAD=2: which columns are ordinary by their entries alone, then the products' sizes.
+    std::vector<char> ordinary(c.left);
+    for (Index j = 0; j < n; ++j) {
+      bool any = false;  // a column with a cost or products only is not known to be one
+      for (Index q = A.begin(j); q < A.end(j); ++q) any = any || A.value[q] != 0.0;
+      if (any && candidate(j) == 0.0) ordinary[j] = 1;
+    }
+    for (const Products::Term& t : c.products->terms) {
+      const double v = std::abs(t.v), root = std::sqrt(v);
+      size[t.row] = std::max(size[t.row], (ordinary[t.i] != 0) != (ordinary[t.j] != 0) ? std::min(v, root) : root);
+    }
   }
+  std::vector<double> largest(static_cast<size_t>(n), 0.0);  // a candidate's largest entry; 0: not a candidate
+  for (Index j = 0; j < n; ++j) largest[j] = candidate(j);
 
   // The candidates' units. One that has none (a narrow box, a number that would not stay exact) is not scaled, but it
   // is no ordinary column either: it does not keep the others of a tiny row from it.
@@ -242,7 +259,8 @@ std::vector<ColumnUnits::Col> choose(const Columns& c, int mode, double& smalles
 
 // The quadratic terms of m for choose(): the products into `out`, and each square v x_j^2 as the entry sqrt|v| of its row
 // (`objective` for the objective's), appended to the triplets. Triplets of one place are summed, so where x_j has a
-// linear term in that row too, the larger of the two sizes results. size: at least sqrt|v| for a row's products.
+// linear term in that row too, the larger of the two sizes results. size: at least sqrt|v| for a row's products (not with
+// out.by_partner).
 void read_products(const Model& m, Index objective, Products& out, std::vector<Index>& J, std::vector<Index>& I,
                    std::vector<double>& V, std::vector<double>& size) {
   struct Entry {
@@ -277,8 +295,8 @@ void read_products(const Model& m, Index objective, Products& out, std::vector<I
       const Entry& e = all[t];
       const double entry = std::sqrt(std::abs(e.v));
       if (e.i != e.j) {
-        if (e.v != 0.0) out.terms.push_back({e.i, e.j, e.v, most});
-        size[e.row] = std::max(size[e.row], entry);
+        if (e.v != 0.0) out.terms.push_back({e.i, e.j, e.v, most, e.row});
+        if (!out.by_partner) size[e.row] = std::max(size[e.row], entry);
       } else if (const double a = linear(e); entry > std::abs(a)) {
         J.push_back(e.i), I.push_back(e.row), V.push_back(std::copysign(entry - std::abs(a), a));
       }
@@ -304,10 +322,14 @@ int column_units_mode() {
 
 bool column_units_enabled() { return column_units_mode() != 0; }
 
-bool quadratic_units_enabled() {
+int quadratic_units_level() {
   const char* v = std::getenv("MILP_COL_UNIT_QUAD");
-  return !v || !*v || std::atoi(v) != 0;
+  if (!v || !*v) return 2;  // the default since T-1304
+  const int level = std::atoi(v);
+  return level == 0 ? 0 : level == 2 ? 2 : 1;
 }
+
+bool quadratic_units_enabled() { return quadratic_units_level() != 0; }
 
 ColumnUnitCounts column_unit_counts(bool quadratic) {
   const Counters& g = quadratic ? g_quadratic : g_linear;
@@ -417,6 +439,7 @@ ColumnUnits scale_model(const Model& m, Model* scaled, const Logger& log, int mo
   if (squares) {
     const Index row = static_cast<Index>(size.size());
     size.push_back(0.0);
+    products.by_partner = quadratic_units_level() > 1;
     read_products(m, row, products, J, I, V, size);
   }
   const SparseMatrix A = SparseMatrix::from_triplets(n, static_cast<Index>(size.size()), J, I, V);

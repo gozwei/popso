@@ -18,7 +18,7 @@
 
 namespace milp::exact {
 
-enum class ConeAnswer { Ray, None, GaveUp };  // GaveUp: max_work reached
+enum class ConeAnswer { Ray, None, GaveUp };  // GaveUp: max_work reached, or a limit
 
 struct ConeResult {
   ConeAnswer answer = ConeAnswer::GaveUp;
@@ -28,8 +28,10 @@ struct ConeResult {
 };
 
 // A: CSC (columns x rows), finite entries, the last row the cost. cl, cu, rl, ru: 0 or infinite (the cost row's are not
-// read). The tableau is dense: a cone of more than max_work / 1024 entries is given up at once.
+// read). The tableau is dense: a cone of more than max_work / 1024 entries is given up at once. limits: it also gives up at
+// the thread's deadline and at an interrupt (core/interrupt.hpp).
 ConeResult cone_ray(const SparseMatrix& A, const std::vector<double>& cl, const std::vector<double>& cu,
-                    const std::vector<double>& rl, const std::vector<double>& ru, long long max_work);
+                    const std::vector<double>& rl, const std::vector<double>& ru, long long max_work,
+                    bool limits = false);
 
 }  // namespace milp::exact

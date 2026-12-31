@@ -27,16 +27,17 @@ constexpr int kMaxRounds = 12;
 // Every row's activity at x, summed without rounding error, and its largest term; below and above: how far the activity
 // is below the row's lower side and above its upper one (row_lb - sum, sum - row_ub; positive: missed). With
 // MILP_QP_BRING_BACK a finite side is subtracted inside the exact sum; without it from the sum rounded to a double, as
-// before the switch, to the bit. exact: the switch, for `within` too.
+// before the switch, to the bit. exact: the switch, for `within` too. capped: MILP_QC_SIDE_CAP's rule, for `row_holds`.
 struct Activities {
   std::vector<double> largest, below, above;
-  bool exact = false;
+  bool exact = false, capped = false;
 };
 
-Activities exact_activities(const Model& m, const std::vector<double>& x) {
+Activities exact_activities(const Model& m, const std::vector<double>& x, bool capped = false) {
   const size_t rows = static_cast<size_t>(m.num_rows());
   std::vector<ExactSum> sum(rows, ExactSum(0.0));
   Activities a;
+  a.capped = capped;
   a.largest.assign(rows, 0.0);
   for (Index j = 0; j < m.num_cols(); ++j) {
     for (Index k = m.A.begin(j); k < m.A.end(j); ++k) {
@@ -81,16 +82,24 @@ bool within(double miss, double size, bool exact) {
   return miss <= kPointTol + 4.0 * std::numeric_limits<double>::epsilon() * std::abs(size);
 }
 
+// Row i holds: `within`, and capped by no more than 1e-6 (1 + |the side it misses|) either, whatever its terms' size.
+bool row_holds(const Model& m, const Activities& a, Index i) {
+  const double miss = std::max(a.below[i], a.above[i]);
+  if (!within(miss, a.largest[i], a.exact)) return false;
+  return !a.capped || miss <= kPointTol * (1.0 + std::abs(a.below[i] > a.above[i] ? m.row_lb[i] : m.row_ub[i]));
+}
+
 QuadPointMiss judge(const Model& m, const std::vector<double>& x, const Activities& a) {
   QuadPointMiss w;
-  const auto take = [&](double miss, double size, Index row) {
-    if (!within(miss, size, a.exact)) w.holds = false;
+  const auto take = [&](double miss, bool holds, Index row) {
+    if (!holds) w.holds = false;
     if (miss > w.miss) w.miss = miss, w.row = row;
   };
-  for (Index i = 0; i < m.num_rows(); ++i) {
-    take(std::max(a.below[i], a.above[i]), a.largest[i], i);
+  for (Index i = 0; i < m.num_rows(); ++i) take(std::max(a.below[i], a.above[i]), row_holds(m, a, i), i);
+  for (Index j = 0; j < m.num_cols(); ++j) {
+    const double miss = std::max(m.col_lb[j] - x[j], x[j] - m.col_ub[j]);
+    take(miss, within(miss, x[j], a.exact), -1);
   }
-  for (Index j = 0; j < m.num_cols(); ++j) take(std::max(m.col_lb[j] - x[j], x[j] - m.col_ub[j]), x[j], -1);
   return w;
 }
 
@@ -142,7 +151,7 @@ bool least_movement(const Model& m, const std::vector<char>& fixed, const Activi
   std::vector<char> holds(static_cast<size_t>(rows), 0);
   for (Index i = 0; i < rows; ++i) {
     const double miss = std::max(a.below[i], a.above[i]);
-    holds[i] = within(miss, a.largest[i], a.exact);
+    holds[i] = row_holds(m, a, i);
     if (!holds[i]) unit = std::max(unit, row_size[i] * miss);
   }
   if (!(unit > 0.0) || !std::isfinite(unit)) return false;
@@ -234,7 +243,15 @@ QuadPointMiss quad_point_miss(const Model& model, const std::vector<double>& x) 
   return judge(model, x, exact_activities(model, x));
 }
 
-bool bring_back_quad_point(const Model& model, std::vector<double>& x, double time_limit, QuadPointFix* fix) {
+bool quad_side_cap_enabled() {
+  const char* e = std::getenv("MILP_QC_SIDE_CAP");
+  return !e || !*e || std::strtol(e, nullptr, 10) > 0;  // on by default since T-1304
+}
+
+namespace {
+
+// bring_back_quad_point; capped: until every row holds by MILP_QC_SIDE_CAP's rule.
+bool bring_back(const Model& model, std::vector<double>& x, double time_limit, QuadPointFix* fix, bool capped) {
   const Timer timer;
   const QpRepairGrace grace;
   const Index n = model.num_cols();
@@ -248,7 +265,7 @@ bool bring_back_quad_point(const Model& model, std::vector<double>& x, double ti
     fixed[j] = is_integral_type(model.col_type[j]) || model.col_lb[j] == model.col_ub[j];
   }
   for (;; ++f.rounds) {
-    const Activities a = exact_activities(model, y);
+    const Activities a = exact_activities(model, y, capped);
     if (judge(model, y, a).holds) {
       x = std::move(y);
       return true;
@@ -257,6 +274,12 @@ bool bring_back_quad_point(const Model& model, std::vector<double>& x, double ti
     if (f.rounds == kMaxRounds || !(left > 0.0) || interrupted()) return false;
     if (!least_movement(model, fixed, a, left, y, f.pivots)) return false;
   }
+}
+
+}  // namespace
+
+bool bring_back_quad_point(const Model& model, std::vector<double>& x, double time_limit, QuadPointFix* fix) {
+  return bring_back(model, x, time_limit, fix, false);
 }
 
 namespace {
@@ -294,13 +317,19 @@ SideMiss worst_side_miss(const Model& m, const std::vector<double>& x) {
 
 void correct_point(const Model& model, const SolverParams& params, SolveResult& r, const Timer& timer,
                    const Logger& log) {
-  const QuadPointMiss before = quad_point_miss(model, r.x);
+  const bool capped = quad_side_cap_enabled();
+  const QuadPointMiss before = judge(model, r.x, exact_activities(model, r.x, capped));
   if (before.holds) return;
+  if (capped && quad_point_miss(model, r.x).holds) {
+    const SideMiss w = worst_side_miss(model, r.x);
+    log.log(1, "The point breaks %s by %.3g, %.3g of 1 + |side|, within the rounding of its terms only (MILP_QC_SIDE_CAP)\n",
+            name_of(model, w.row).c_str(), w.miss, w.relative);
+  }
   const std::string where = before.row < 0 ? "a bound" : name_of(model, before.row);
   std::vector<double> x = r.x;
   QuadPointFix fix;
   // The time limit may be what ended the search: a second then, for a few pivots.
-  const bool found = bring_back_quad_point(model, x, std::max(1.0, params.time_limit - timer.elapsed()), &fix);
+  const bool found = bring_back(model, x, std::max(1.0, params.time_limit - timer.elapsed()), &fix, capped);
   r.stats.lp_iterations += fix.pivots;
   if (!found) {
     log.log(1, "WARNING: the point misses %s by %.3g, and no point that holds was found next to it (MILP_QC_POINT; %d "

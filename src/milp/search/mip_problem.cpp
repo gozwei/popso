@@ -144,30 +144,40 @@ bool linearize_exact(const QuadRow& q, const double* x, std::vector<std::pair<In
 }
 
 // The tangent of a quadratic row at x (not an epigraph row, not a cone) in its direction, g z <= g x - (f(x) - side), the
-// sums as in linearize_exact; their own error, second order in the unit roundoff, is paid for.
-bool linearize_exact_side(const QuadRow& q, const double* x, std::vector<std::pair<Index, double>>& coef, double& rhs) {
+// sums as in linearize_exact; their own error, second order in the unit roundoff, is paid for. `grad` (as QuadRow::gradient
+// takes it) holds each column's place in the sums, so that a short row costs its own terms and not the model's columns.
+bool linearize_exact_side(const QuadRow& q, const double* x, std::vector<double>& grad,
+                          std::vector<std::pair<Index, double>>& coef, double& rhs) {
   coef.clear();
   const bool upper = is_finite(q.hi);
   const double sign = upper ? 1.0 : -1.0;
-  Index n = 0;
-  for (size_t k = 0; k < q.qc.size(); ++k) n = std::max({n, q.qi[k] + 1, q.qj[k] + 1});
-  for (const Index j : q.idx) n = std::max(n, j + 1);
-  std::vector<ExactSum> d(static_cast<size_t>(n), ExactSum(0.0));
+  std::vector<Index> cols;
+  std::vector<ExactSum> d;
+  auto sum = [&](Index j) -> ExactSum& {
+    if (grad[j] == 0.0) {
+      cols.push_back(j);
+      d.emplace_back(0.0);
+      grad[j] = static_cast<double>(cols.size());
+    }
+    return d[static_cast<size_t>(grad[j]) - 1];
+  };
   ExactSum side(upper ? q.hi : -q.lo);
   double size = std::abs(upper ? q.hi : q.lo);
   for (size_t k = 0; k < q.qc.size(); ++k) {
     const double xi = x[q.qi[k]], xj = x[q.qj[k]];
-    if (xj != 0.0) d[q.qi[k]].add_product(sign * q.qc[k], xj);
-    if (xi != 0.0) d[q.qj[k]].add_product(sign * q.qc[k], xi);
+    if (xj != 0.0) sum(q.qi[k]).add_product(sign * q.qc[k], xj);
+    if (xi != 0.0) sum(q.qj[k]).add_product(sign * q.qc[k], xi);
     size += std::abs(q.qc[k] * xi * xj);
   }
   for (size_t k = 0; k < q.idx.size(); ++k) {
-    d[q.idx[k]].add(sign * q.val[k]);
+    sum(q.idx[k]).add(sign * q.val[k]);
     side.add_product(-sign * q.val[k], x[q.idx[k]]);
     size += std::abs(q.val[k] * x[q.idx[k]]);
   }
-  for (Index j = 0; j < n; ++j) {
-    const double v = d[j].value();
+  for (size_t k = 0; k < cols.size(); ++k) {
+    const Index j = cols[k];
+    const double v = d[k].value();
+    grad[j] = 0.0;
     if (v == 0.0) continue;
     coef.emplace_back(j, v);
     side.add_product(v, x[j]);
@@ -186,7 +196,7 @@ bool linearize_exact_side(const QuadRow& q, const double* x, std::vector<std::pa
 bool QuadRow::linearize(const double* x, std::vector<double>& grad, std::vector<std::pair<Index, double>>& coef,
                         double& rhs) const {
   if (exact) return linearize_exact(*this, x, coef, rhs);
-  if (exact_side && !cone) return linearize_exact_side(*this, x, coef, rhs);
+  if (exact_side && !cone) return linearize_exact_side(*this, x, grad, coef, rhs);
   double gval = 0.0;  // the convex function's value at x, with the cut grad (z - x) <= -gval
   if (cone) {
     coef.clear();

@@ -17,10 +17,12 @@ bool quad_ray_enabled() {
   return !(e && *e == '0');
 }
 
-bool quad_ray_point_enabled() {
+int quad_ray_point_level() {
   const char* e = std::getenv("MILP_QUAD_RAY_POINT");
-  return e && std::atoi(e) > 0;
+  return e ? std::clamp(std::atoi(e), 0, 2) : 0;
 }
+
+bool quad_ray_point_enabled() { return quad_ray_point_level() > 0; }
 
 namespace {
 

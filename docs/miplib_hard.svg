@@ -2,7 +2,7 @@
 <style>svg{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}.bg{fill:#fcfcfb}.t1{fill:#0b0b0b}.t2{fill:#52514e}.grid{stroke:#e4e3df}.axis{stroke:#a3a29c}.s-ours{stroke:#2a78d6}.f-ours{fill:#2a78d6}.s-highs{stroke:#eb6834}.f-highs{fill:#eb6834}.s-scip{stroke:#1baf7a}.f-scip{fill:#1baf7a}@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.t1{fill:#f0efec}.t2{fill:#c3c2b7}.grid{stroke:#333331}.axis{stroke:#6b6a64}.s-ours{stroke:#3987e5}.f-ours{fill:#3987e5}.s-highs{stroke:#d95926}.f-highs{fill:#d95926}.s-scip{stroke:#199e70}.f-scip{fill:#199e70}}</style>
 <rect class="bg" width="762" height="400" rx="8"/>
 <text class="t1" x="56" y="24" font-size="15" font-weight="600">MIPLIB 2017 hard instances — 43 instances</text>
-<text class="t2" x="56" y="42" font-size="12">4 threads (SCIP: 1 thread), 600 s limit. Higher and further left is better.</text>
+<text class="t2" x="56" y="42" font-size="12">popso 4 threads, HiGHS 1 tree-search worker, SCIP 1 thread; 600 s limit. Higher and further left is better.</text>
 <line class="grid" x1="56" x2="602" y1="354.0" y2="354.0" stroke-width="1"/>
 <text class="t2" x="48" y="358.0" font-size="11" text-anchor="end">0</text>
 <line class="grid" x1="56" x2="602" y1="285.2" y2="285.2" stroke-width="1"/>

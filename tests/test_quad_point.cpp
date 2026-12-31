@@ -318,6 +318,70 @@ TEST(quad_point_none_near) {
   CHECK(solve(m, quiet(true)).status != Status::Optimal);
 }
 
+// MILP_QC_SIDE_CAP (T-0956; on by default since T-1304): far out, 4 ulp of a row's largest term excuse any miss. The switch
+// excuses them only up to 1e-6 (1 + |side|): the point is brought back so far, or the answer is not OPTIMAL.
+TEST(quad_point_side_cap) {
+  const milp_test::ScopedEnv point("MILP_QC_POINT", nullptr);
+  const struct {
+    const char* model;
+    std::vector<double> x;
+    double most;   // 1e-6 (1 + |side|) of the row missed
+    bool feasible;
+  } cases[] = {
+      // Terms of 2e16 (4 ulp: 16) at a point that misses the side 1 by 3; one within 1e-6 is next to it.
+      {"min\n 0 x\nst\n c: [ x^2 - 2 x * y + y^2 ] <= 1\nbounds\n x free\n y free\nend\n", {1e8 + 2.0, 1e8}, 2e-6, true},
+      // The same with x - y >= 2: no such point. Terms of 2e18 (4 ulp: 1024).
+      {"min\n 0 x\nst\n c: [ x^2 - 2 x * y + y^2 ] <= 1\n d: x - y >= 2\nbounds\n x free\n y free\nend\n",
+       {1e9 + 2.0, 1e9}, 2e-6, false},
+      // A linear row beside a quadratic one: terms of 1e12 (4 ulp: 4.9e-4), missed by 3.7e-4.
+      {"min\n 0 x\nst\n c: [ z^2 ] <= 4\n d: x + y <= 1\nbounds\n x free\n y free\n z free\nend\n",
+       {1e12, -999999999998.9996, 0.0}, 2e-6, true},
+  };
+  for (const auto& c : cases) {
+    const Model m = read_lp_string(c.model);
+    std::vector<double> x(static_cast<size_t>(m.num_cols()), 0.0);
+    const char* names[] = {"x", "y", "z"};
+    for (size_t j = 0; j < c.x.size(); ++j) x[static_cast<size_t>(column(m, names[j]))] = c.x[j];
+    for (const char* value : {static_cast<const char*>(nullptr), "", "0", "1"}) {
+      const milp_test::ScopedEnv env("MILP_QC_SIDE_CAP", value);
+      const bool on = !(value && *value == '0');
+      SolveResult r;
+      r.status = Status::Optimal, r.has_solution = true;
+      r.x = x, r.objective = r.bound = 0.0;
+      settle_quad_point(m, quiet(true), r, Timer(), Logger(0));
+      const QuadPointMiss miss = quad_point_miss(m, r.x);
+      CHECK(miss.holds);  // the rule without the switch
+      if (on && c.feasible) {
+        CHECK(r.status == Status::Optimal);
+        CHECK(miss.miss <= c.most);
+      } else {
+        CHECK(r.status == (on ? Status::NumericalError : Status::Optimal));
+        CHECK(r.x == x);
+        CHECK(miss.miss > 100.0 * c.most);
+      }
+    }
+  }
+}
+
+// Infeasible: one row, a sum of two or three squares, whose side is below the least value over the row l (t0856's lowfeas.py,
+// seeds 6000838 and 6000233). OPTIMAL at points up to 1e10 out that break the row by 0.25 to 136 times 1 + |side|, the first
+// at default settings and the other two where no infeasibility claim is left open (MILP_CONIC_INFEAS=0).
+TEST(quad_point_side_cap_infeasible) {
+  const milp_test::ScopedEnv cap("MILP_QC_SIDE_CAP", nullptr);
+  for (const char* file : {"t0956_sumsq20_g1e-6.lp", "t0956_sumsq20_g1e-3.lp", "t0956_sumsq150_g1e-3.lp"}) {
+    const Model m = read_lp(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/" + file);
+    for (const char* claims : {static_cast<const char*>(nullptr), "0"}) {
+      const milp_test::ScopedEnv env("MILP_CONIC_INFEAS", claims);
+      for (const bool presolve : {true, false}) {
+        const SolveResult r = solve(m, quiet(presolve));
+        std::printf("  %s%s, MILP_CONIC_INFEAS %s: %s\n", file, presolve ? "" : ", no presolve", claims ? claims : "default",
+                    to_string(r.status));
+        CHECK(r.status == Status::NumericalError || r.status == Status::Infeasible);
+      }
+    }
+  }
+}
+
 // Two models that are not convex (seed 555102 of T-0770's generator, #195 and #52), in ordinary units. The point of the spatial
 // search is checked at its end: #195's had been corrected inside one of the search's parts and missed a row by more than 1e-6
 // in the answer; #52's misses a convex row by 1.5e-6 and was not corrected at all (T-0798).
