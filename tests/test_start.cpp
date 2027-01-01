@@ -165,6 +165,7 @@ TEST(start_rejected_cutoff_from_its_own_objective) {
     opts.check_resident = false;
     opts.feasibility_jump = false;
     opts.start = {1.0, 0.0};  // violates the row; its objective here is 1
+    opts.start_checked = true;  // as solve_plain says of every start (MILP_START_CHECK)
     if (with_objective) opts.start_objective = 5.0;  // the incumbent's own objective
     Timer timer;
     const MipResult r = branch_and_bound(p, sp, log, timer, opts);

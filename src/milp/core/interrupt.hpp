@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "milp/core/timer.hpp"
+#include "milp/core/work.hpp"
 
 namespace milp {
 
@@ -163,16 +164,20 @@ class DeadlineScope {
   std::chrono::steady_clock::time_point saved_;
 };
 
-// Wraps a thread body so that it runs with the creating thread's interrupt flags and deadline:
+// Wraps a thread body so that it runs with the creating thread's interrupt flags and deadline, and counts the quadratic
+// kernels' work where that thread does (work::KernelScope):
 // std::thread t(inherit_interrupt([&] { ... }));
 template <class F>
 auto inherit_interrupt(F f) {
-  return [state = detail::t_interrupt, f = std::move(f)]() mutable {
+  return [state = detail::t_interrupt, kernels = work::kernels_counted(), f = std::move(f)]() mutable {
     const detail::ThreadHook hook = detail::thread_hook.load(std::memory_order_acquire);
     if (hook) hook(true);
     const detail::InterruptState saved = detail::t_interrupt;
     detail::t_interrupt = state;
-    f();
+    {
+      const work::KernelScope count(kernels);
+      f();
+    }
     detail::t_interrupt = saved;
     if (hook) hook(false);
   };

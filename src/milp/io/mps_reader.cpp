@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -270,6 +271,9 @@ class MpsParser {
 
   string_view rhs_set_, ranges_set_, bounds_set_;
   bool rhs_warned_ = false, ranges_warned_ = false, bounds_warned_ = false;
+  // MILP_MPS_BV_KEEP (on by default since T-1389): a BV line keeps the bounds of the column's lines before it, cut to
+  // [0, 1] (0: BV sets the bounds to [0, 1], whatever stood there). Read for every file.
+  bool bv_keep_ = [] { const char* v = std::getenv("MILP_MPS_BV_KEEP"); return !(v && *v) || std::atoi(v) != 0; }();
 };
 
 void MpsParser::feed(const char* data, size_t n) {
@@ -350,6 +354,8 @@ Model MpsParser::finish() {
   for (size_t j = 0; j < n; ++j) {
     if (type_[j] == VarType::Integer && !in_bounds_[j]) ub_[j] = 1.0;
     if (semi_[j]) type_[j] = is_integral_type(type_[j]) ? VarType::SemiInteger : VarType::SemiContinuous;
+    // BV, then UP 5: a general integer. The solver may take a Binary column as 0 or 1 without a look at its bounds.
+    if (bv_keep_ && type_[j] == VarType::Binary && (lb_[j] < 0.0 || ub_[j] > 1.0)) type_[j] = VarType::Integer;
   }
   m.col_lb = std::move(lb_);
   m.col_ub = std::move(ub_);
@@ -775,6 +781,7 @@ void MpsParser::parse_bounds() {
   }
   if (!accept_set(set, bounds_set_, bounds_warned_, "BOUNDS")) return;
   const Index j = col_index(col);
+  const bool again = in_bounds_[j] != 0;  // the column has a bound line already
   in_bounds_[j] = 1;
   const double v = kind == kNeedsValue ? to_inf(number(val)) : 0.0;
   if ((type[0] | 0x20) == 's') {
@@ -820,6 +827,14 @@ void MpsParser::parse_bounds() {
     case 'p': ub_[j] = kInf; break;
     case 'b':
       type_[j] = VarType::Binary;
+      if (bv_keep_ && again) {
+        // Both lines hold, as in the LP reader: after FX 0 the column is fixed at 0, after FX 3 it has no value.
+        set_lb(std::max(0.0, lb_[j]));
+        ub_[j] = std::min(1.0, ub_[j]);
+        warn("column '" + std::string(col) + "' has a bound line before BV; both hold" +
+             (lb_[j] > ub_[j] ? ", and they contradict each other" : ""));
+        break;
+      }
       set_lb(0.0);
       ub_[j] = 1.0;
       break;

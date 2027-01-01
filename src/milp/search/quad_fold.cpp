@@ -437,6 +437,7 @@ bool QuadFold::fold(const std::vector<double>& lb, const std::vector<double>& ub
       // A cone over the continuous columns still, the integers in its members' constants.
       w.cone = true;
       w.cone_gamma = q.cone_gamma;
+      w.cone_own_side = q.cone_own_side;
       auto split = [&](const std::vector<std::pair<Index, double>>& e, double c0, std::vector<std::pair<Index, double>>& rest) {
         ExactSum c(c0);
         for (const auto& [j, a] : e) {

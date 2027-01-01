@@ -47,6 +47,8 @@ double from_env(OnceSwitch s) {
     case OnceSwitch::PivotOutStop: return enabled("MILP_PIVOT_OUT_STOP", true);
     case OnceSwitch::RangeRepairStop: return enabled("MILP_RANGE_REPAIR_STOP", true);
     case OnceSwitch::CutProbePar: return number("MILP_CUT_PROBE_PAR", 1);
+    case OnceSwitch::CutOffKeep: return enabled("MILP_CUT_OFF_KEEP", true);
+    case OnceSwitch::QuadFixWork: return number("MILP_QUAD_FIX_WORK", 0);
     case OnceSwitch::Count: break;
   }
   return 0.0;

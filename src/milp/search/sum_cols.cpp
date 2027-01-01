@@ -1,5 +1,6 @@
 #include "milp/search/sum_cols.hpp"
 
+#include "milp/core/timer.hpp"
 #include "milp/core/work.hpp"
 
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <unordered_map>
 
@@ -14,13 +16,14 @@ namespace milp {
 
 int sum_cols_mode() {
   const char* v = std::getenv("MILP_SUM_COLS");
-  return v && *v ? std::atoi(v) : 3;  // on by default since T-1317
+  return v && *v ? std::atoi(v) : 4;  // 4 by default since T-1389, 3 since T-1317
 }
 
 int sum_cols_sources() {
   const char* v = std::getenv("MILP_SUM_COLS_SRC");
   if (v && *v) return std::atoi(v) & 7;
-  return sum_cols_mode() == 3 ? 1 : 7;
+  const int mode = sum_cols_mode();
+  return mode == 3 || mode == 4 ? 1 : 7;
 }
 
 namespace {
@@ -152,6 +155,19 @@ SumCandidates collect_sums(const MipProblem& p, const SumCollectOptions& opt) {
     res.stopped = true;
     return true;
   };
+
+  // The counts. Their columns' bounds say only how many values they have: those of the sum are its terms' own.
+  if (opt.defined) {
+    for (const ColumnSum& s : *opt.defined) {
+      if (full()) break;
+      if (!(s.ub - s.lb > 1.5) || s.terms.size() < static_cast<size_t>(std::max<Index>(0, opt.min_cols))) continue;
+      const bool whole = std::all_of(s.terms.begin(), s.terms.end(), [&](const std::pair<Index, double>& t) {
+        return t.first < n && p.is_int[t.first] && t.second == std::round(t.second);
+      });
+      if (whole) add(s.terms, SumSource::Defined, -1, nullptr, nullptr);
+    }
+    if (opt.sources == 0) return res;
+  }
 
   // (c) The costs.
   if (opt.sources & 4) {
@@ -299,7 +315,8 @@ long long sum_probe_work_limit(long long root_work) {
   // MILP_SUM_COLS_WORK: a factor on the limit (default 1), to measure what a wider or a narrower one gives.
   const char* v = std::getenv("MILP_SUM_COLS_WORK");
   const double factor = v && *v ? std::max(0.0, std::atof(v)) : 1.0;
-  const double root = sum_cols_mode() == 3 ? 0.0 : static_cast<double>(root_work);
+  const int mode = sum_cols_mode();
+  const double root = mode == 3 || mode == 4 ? 0.0 : static_cast<double>(root_work);
   return static_cast<long long>(std::min(factor * std::max(kSumProbeWorkMin, root), 4e18));
 }
 
@@ -362,12 +379,18 @@ SumProbe probe_sums(const DualSimplex& root, const MipProblem& p, const std::vec
   LpOptions child_opt;
   child_opt.tol = opt.tol;
   child_opt.iteration_limit = opt.iterations;
-  child_opt.time_limit = opt.time_limit;
+  const Timer timer;
 
   // One child, its bound set: the gain, kInf if it is infeasible. False: a limit other than the iterations' ended it.
+  // The time is what the children before it left: an LP counts from its own start, and a small one never looks.
   DualSimplex::State state;
   long long state_size = 0;
   auto child = [&](double* gain) {
+    child_opt.time_limit = opt.time_limit - timer.elapsed();
+    if (!(child_opt.time_limit > 0.0)) {
+      res.cut_short = true;
+      return false;
+    }
     lp.restore_state(state);
     charge(state_size);
     const LpStatus st = lp.solve(child_opt);
@@ -387,6 +410,7 @@ SumProbe probe_sums(const DualSimplex& root, const MipProblem& p, const std::vec
   };
 
   save();
+  const double least = 1e-8 * (1.0 + std::abs(z + p.offset));  // a gain above it raises the bound
   bool whole = true;
   for (const auto& [key, j] : cols) {
     const double lb = lp.col_lower(j), ub = lp.col_upper(j);
@@ -402,14 +426,16 @@ SumProbe probe_sums(const DualSimplex& root, const MipProblem& p, const std::vec
       ++res.fixed_cols;
       continue;
     }
+    if (std::min(g[0], g[1]) > least) ++res.both_cols;
     const double score = sum_probe_score(g[0], g[1], z);
     if (res.best_col < 0 || score > res.best_col_score) {
       res.best_col = j, res.best_col_score = score;
       res.best_down = g[0], res.best_up = g[1];
     }
+    if (opt.alone && res.both_cols > 0) break;  // no sum can win any more
   }
   res.work_cols = work::now() - begun;
-  if (!whole) return done();
+  if (!whole || (opt.alone && res.both_cols > 0)) return done();
 
   // The sums as free rows behind the LP's: a branch on a sum sets one side of its row.
   {
@@ -425,6 +451,7 @@ SumProbe probe_sums(const DualSimplex& root, const MipProblem& p, const std::vec
     charge(2 * static_cast<long long>(index.size()) + static_cast<long long>(p.A.nnz()));
     LpOptions again = child_opt;
     again.iteration_limit = -1;
+    again.time_limit = std::max(0.0, opt.time_limit - timer.elapsed());
     if (const LpStatus st = lp.solve(again); st != LpStatus::Optimal) {  // the same optimum: free rows
       if (st == LpStatus::TimeLimit && lp.work() >= lp.work_limit()) res.work_out = true;
       else res.cut_short = true;
@@ -432,7 +459,6 @@ SumProbe probe_sums(const DualSimplex& root, const MipProblem& p, const std::vec
     }
     save();
   }
-  const double least = 1e-8 * (1.0 + std::abs(z + p.offset));
   for (size_t r = 0; r < picked.size() && whole; ++r) {
     const Index s = picked[r].second, row = m + static_cast<Index>(r);
     const double v = sums[s].value(x.data());
@@ -536,17 +562,23 @@ void SumRoot::restrict(std::vector<double>& x) const {
 }
 
 namespace {
-std::atomic<long long> g_counts[8];  // SumColCounts, in its order
+// The members of SumColCounts, each with a count of the process at its place.
+constexpr long long SumColCounts::* kCounts[] = {
+    &SumColCounts::models,       &SumColCounts::columns,      &SumColCounts::restarts,       &SumColCounts::before,
+    &SumColCounts::kept,         &SumColCounts::with_pc,      &SumColCounts::incumbents,     &SumColCounts::incumbents_held,
+    &SumColCounts::record_reads, &SumColCounts::record_found, &SumColCounts::defined_won,    &SumColCounts::defined_models,
+    &SumColCounts::defined_columns};
+std::atomic<long long> g_counts[std::size(kCounts)];
 }  // namespace
 
 SumColCounts sum_col_counts() {
-  return {g_counts[0].load(), g_counts[1].load(), g_counts[2].load(), g_counts[3].load(),
-          g_counts[4].load(), g_counts[5].load(), g_counts[6].load(), g_counts[7].load()};
+  SumColCounts c;
+  for (size_t k = 0; k < std::size(kCounts); ++k) c.*kCounts[k] = g_counts[k].load();
+  return c;
 }
 
 void add_sum_col_counts(const SumColCounts& c) {
-  const long long v[8] = {c.models, c.columns, c.restarts, c.before, c.kept, c.with_pc, c.incumbents, c.incumbents_held};
-  for (size_t k = 0; k < 8; ++k) g_counts[k].fetch_add(v[k]);
+  for (size_t k = 0; k < std::size(kCounts); ++k) g_counts[k].fetch_add(c.*kCounts[k]);
 }
 
 }  // namespace milp

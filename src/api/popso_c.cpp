@@ -469,8 +469,15 @@ int popso_set_var_bounds(popso_model* m, int var, double lb, double ub) {
   return guarded(m, [&] {
     check_var(m, var);
     check_bounds(lb, ub, "set_var_bounds");
-    m->model.col_lb[var] = to_internal_bound(lb);
-    m->model.col_ub[var] = to_internal_bound(ub);
+    lb = to_internal_bound(lb);
+    ub = to_internal_bound(ub);
+    // As add_var and set_var_type do (popso.h, POPSO_BINARY). No value left (lb > ub): the solve says INFEASIBLE.
+    if (m->model.col_type[var] == milp::VarType::Binary && milp::Model::binary_bounds()) {
+      lb = std::max(lb, 0.0);
+      ub = std::min(ub, 1.0);
+    }
+    m->model.col_lb[var] = lb;
+    m->model.col_ub[var] = ub;
     touched(m);
   });
 }

@@ -35,6 +35,11 @@ enum class OnceSwitch {
                      // above the usual (DualSimplex::factor_charge), 1 when unset or set to anything not 0
   CutProbePar,       // MILP_CUT_PROBE_PAR: the root's cut probing on the free threads (cuts/cut_loop.cpp), 0: off, 1
                      // (default): on, 2: and none of it once the incumbent closes the gap
+  CutOffKeep,        // MILP_CUT_OFF_KEEP: a cut loop that ends on an infeasible or cut-off LP keeps its rows also when
+                     // the bound did not move (cuts/cut_loop.hpp), 1 when unset or set to anything not 0
+  QuadFixWork,       // MILP_QUAD_FIX_WORK: the nonconvex route's fix-and-solve heuristic (solve_spatial), 0 (default): off,
+                     // 1: the QP and conic kernels count their work in it, 2: and in deterministic mode its budget is
+                     // Work instead of time
   Count
 };
 

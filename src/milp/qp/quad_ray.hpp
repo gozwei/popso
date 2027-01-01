@@ -36,12 +36,13 @@ namespace milp {
 // (bounding_tangents) and is solved again, with the epigraph row exact as under MILP_OA_EXACT=1 (whatever that switch
 // says: without it 10 of the 13 turned from UNBOUNDED into a wrong OPTIMAL); still unbounded after kQuadRayRounds the
 // answer is NUMERIC. The continuous QP and the MIQP search's root ask quad_ray too, in place of an LP over |d| <= 1 judged
-// within tolerances. Not changed: models with products (spatial branching; not convex), and a continuous model with
-// second-order cone rows, where the conic method's certificate stays the answer.
+// within tolerances. Not changed: models with products (not convex; MILP_QUAD_RAY_PRODUCT), and a continuous model with
+// second-order cone rows, where the conic method's certificate stays the proof of the way down (MILP_QUAD_RAY_POINT=3, the
+// default, asks for a point beside it).
 bool quad_ray_enabled();
 inline constexpr int kQuadRayRounds = 3;
 
-// MILP_QUAD_RAY_POINT (2 by default since T-1317, 0: off; read per call).
+// MILP_QUAD_RAY_POINT (3 by default since T-1325, 2 since T-1317, 0: off; read per call).
 // 1 (T-0868): quad_ray proves the outer approximation's way down, and its search has no point (INF_OR_UNBD: the root's
 // sub-MIP without the objective found none, 5 of 841 planted unbounded models with large data). A search without the
 // objective then looks for one, as the late check of the conic method's claim does. Its point holds the rows only
@@ -58,7 +59,12 @@ inline constexpr int kQuadRayRounds = 3;
 // Without that proof the point nearest to it (the one that refutes it, else the search's) is moved to where the quadratic row
 // is least over the others (least_miss_quad_point), and one that holds within 1e-6 makes the model UNBOUNDED (T-1298: 6 of 11
 // unbounded models that are feasible only just lost the answer without this). Else INF_OR_UNBD.
-int quad_ray_point_level();     // MILP_QUAD_RAY_POINT: 0, 1 or 2 (unset, or a larger number)
+// 3 (T-1323): and a continuous model with second-order cone rows, where the conic method's certificate is the answer below
+// 3. It is a way down and says nothing of a point: min -x, x^2 <= y z beside w^2 + v^2 <= 1, w + v >= 1.5 is UNBOUNDED
+// there. The same steps as at 2 look for the point or prove that there is none, and between them the conic method's own
+// point without the objective is asked (least_miss_quad_point does not move along cones). The certificate stays the proof
+// of the way down: one that is false, on a model that is feasible and bounded, still ends UNBOUNDED.
+int quad_ray_point_level();     // MILP_QUAD_RAY_POINT: 0, 1, 2 or 3 (unset; a larger number too)
 bool quad_ray_point_enabled();  // not 0
 
 struct QuadRay {
@@ -68,6 +74,7 @@ struct QuadRay {
   bool curve = false;     // Proven: along a curve that starts in d, with higher powers of t in other directions
   // None: for each of p.quad_rows the point v of its tangent above (empty: the row is not needed, or a cone row).
   std::vector<std::vector<double>> at;
+  std::vector<double> from;  // product_ray without products, Proven: the point it starts in (empty: from any point)
 };
 
 // p's rows from `rows` on are left out (the tangents that solve_oa_core appended); lb / ub: the column bounds. Q: the
@@ -97,6 +104,46 @@ bool quad_descent_enabled();
 // bounded); quad_ray then gets the column bounds, not lo and hi (a curve's first direction need not keep to them).
 bool no_descent_by_signs(const MipProblem& p, const SparseMatrix& Q, std::vector<double>& lo, std::vector<double>& hi,
                          Index rows = -1);
+
+// MILP_QUAD_RAY_PRODUCT (T-1330; on by default since T-1389, 0: off; needs MILP_QUAD_RAY): the same for a model with
+// products (spatial branching) that has convex quadratic rows. Its search claims UNBOUNDED on a ray of its LP too, and with
+// cones switched by binaries (MILP_OA_CONE_IMPL) it asks for no more than a feasible point: min t - x + 7 b,
+// x^2 <= 100 t b, u v <= 1/2 was UNBOUNDED at its optimum of -18. (So it does without a binary where a factor's bounds are
+// closer than 1e-9 but not equal, T-1333.)
+// The claim stands only on a direction or curve that product_ray proves on the whole model, or that the search proved itself
+// (MipResult::exact_ray); else tangents bound the LP and the search runs again, as above.
+// 2 (T-1365): product_ray also asks for a direction in which both factors of a product move. min t - x + 7 b - z with
+// x^2 <= 100 t b and z <= u v, from a point with u = v = 0 or with a row u = v, falls no other way and ends NUMERIC at 1.
+// From each point all that is asked at 1 is asked first. Still lost: z = u v as an equality with z in a column of its own
+// (a direction moves z in a line, u v in a square), and most products that stand against each other in a row: the LP takes
+// each at up to far times its factors, so it knows no proportion that pays (z <= 3 u v - u^2 - v^2) and does not see squares
+// cancel (z <= u v - p q, u = v = p = q + 5).
+int quad_ray_product_level();     // 0, 1 or 2 (a larger number too)
+bool quad_ray_product_enabled();  // not 0
+
+// MILP_QUAD_RAY_SWITCHED (T-1356; on by default since T-1389, 0: off; needs MILP_QUAD_RAY): the same two parts for a model
+// without products that has second-order cone rows. There quad_ray is asked already, but it holds a cone by its straight
+// directions only: a curve down a cone that a binary switches on is Unknown, and the tangents then added at 1e9 took their
+// side as a value at that point, wrong by more than the row's small terms. min -x + b, x^2 <= t b, t >= 0 free of cost
+// beside a second such cone was OPTIMAL at -4e7. With the switch product_ray is asked where quad_ray has no proof, from
+// the search's points that hold within 1e-6 (its way down is theirs, at their binaries), and a cone's tangents take their
+// side from its own constants (QuadRow::cone_own_side). A switch of its own: MILP_QUAD_RAY_PRODUCT is for models that this
+// one never touches, and its higher values are about products.
+bool quad_ray_switched_enabled();
+
+// quad_ray for p with products. First without them, and with every cone sum c_k x_k^2 <= k u z whose z has bounds as the
+// plain row with z at its upper bound: a relaxation of p, so its None is p's too, and its tangents (`at`, on the cones) bound
+// p's LP whatever the binaries are. A way down there may not be p's. It is asked for again from each of the points (feasible
+// ones of p, or empty), with z at the point's value: along the direction found improving_ray recomputes every product from
+// its factors, and else quad_ray is asked where the products are linear, with the columns of all of them held, factors and
+// products, then with one factor of each at its value in x (w = x_i y). Last the same from the first point with its factors
+// moved to their bounds where it stays feasible. At level 2 each point is also asked for a direction in which both factors of
+// products move, one way each, w at most a multiple of either: w grows with the square of the step and pays for what is
+// linear, which improving_ray proves (the coefficients those from the point, the steps from where the square leads). Proven:
+// a point of p stays feasible along it, so p is UNBOUNDED. Without a point only a way down from any point of p is asked for
+// (the products held, the cones as they are): p is unbounded or infeasible. Unknown: none of these, or no time.
+// Without products (MILP_QUAD_RAY_SWITCHED) the first direction or curve found from a point is the proof.
+QuadRay product_ray(const MipProblem& p, Index rows, const std::vector<std::vector<double>>& points, double time_limit);
 
 // Appends to p's rows tangents of its quadratic rows (valid everywhere, whatever the points): at ray.at, or around `centre`
 // for a row without one, and at 10^(3 round) max(1, |v_j|) to both sides of it along each column j of the row's quadratic

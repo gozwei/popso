@@ -29,7 +29,12 @@
 //  - BOUNDS: UP, LO, FX, FR, MI (lb = -inf), PL (ub = +inf), BV (binary
 //    [0, 1]), LI/UI (integer + bound), SC (semi-continuous, semi-integer on
 //    an integer column; the value, if given, is the upper bound), SI
-//    (semi-integer). A semi column is x = 0 or lb <= x <= ub.
+//    (semi-integer). A semi column is x = 0 or lb <= x <= ub. A later line
+//    replaces the bounds it names. Not so BV (T-1329; the default since
+//    T-1389): the bounds before it (FX 0, then BV) stay, cut to [0, 1], with
+//    a warning (contradictory ones make the model infeasible), and a column
+//    that a line after BV takes out of [0, 1] (BV, then UP 5) is a general
+//    integer, not binary. With MILP_MPS_BV_KEEP=0 BV sets [0, 1] again.
 //  - SOS: set headers " S1 SOS <name> <priority>" (CPLEX) or " S1 <name>"
 //    (SCIP), then member lines "<column> <weight>" or "<column>:<weight>".
 //  - INDICATORS: " IF <row> <column> <value>"; the row becomes an indicator

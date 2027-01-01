@@ -196,3 +196,96 @@ TEST(quad_rows_mps_round_trip_solves_the_same) {
   REQUIRE(a.has_solution);
   CHECK(m.violation(a.x).max() <= 1e-6);
 }
+
+TEST(quad_rows_cone_up_to_a_constant) {
+  // MILP_CONE_REST: x^2 <= (t - S)^2 + H, written out, is a cone only for H <= 0. Without the switch an H of up to 1e-12 of the
+  // side S^2 + H is dropped, a whole 1 at S = 1e6 (T-1333's q15 and q17).
+  const auto whole = [](const std::string& side) {
+    return "max\n 3 x - 2 s\nst\n near: [ x^2 - t^2 ] + 2000000 t <= " + side + "\n link: t - s = 1000000\nbounds\n"
+           " 0 <= x <= 5\n 0 <= s <= 1\n 1000000 <= t <= 1000001\ngeneral\n x s t\nend\n";
+  };
+  const std::string real = "max\n x\nst\n near: [ x^2 - t^2 ] + 2000000 t <= 1000000000001\nbounds\n 0 <= x <= 5\n"
+                           " 1000000 <= t <= 1000000.5\nend\n";
+  // Controls, no cones with or without the switch: H = 2, and H = 0.0009 at S = 30000.
+  const std::string small = "max\n 1000 x\nst\n near: [ x^2 - t^2 ] + 60000 t <= 900000000.0009\nbounds\n 0 <= x <= 5\n"
+                            " 30000 <= t <= 30000.01\nend\n";
+  for (const char* on : {static_cast<const char*>(nullptr), "1"}) {
+    const milp_test::ScopedEnv rest("MILP_CONE_REST", on);
+    if (on) {
+      for (const bool det : {false, true}) {
+        const SolveResult a = solve_lp_text(whole("1000000000001"), det);
+        CHECK(a.status == Status::Optimal);
+        CHECK_NEAR(a.objective, 3.0, 1e-6);  // s = 0, x = 1
+        const SolveResult b = solve_lp_text(real, det);
+        CHECK(b.status == Status::Optimal);
+        CHECK_NEAR(b.objective, std::sqrt(1.25), 1e-3);  // doubles are 1.2e-4 apart at the side
+      }
+    }
+    const SolveResult c = solve_lp_text(whole("1000000000002"));
+    CHECK(c.status == Status::Optimal);
+    CHECK_NEAR(c.objective, 3.0, 1e-6);
+    const SolveResult d = solve_lp_text(small);
+    CHECK(d.status == Status::Optimal);
+    CHECK_NEAR(d.objective, 1000.0 * std::sqrt(0.001), 1e-2);
+  }
+}
+
+TEST(quad_rows_cancelling_shifts_are_no_cone) {
+  // MILP_CONE_REST only ever refuses more. (x - S)^2 <= (t - S)^2 + H has the side H: the squares, S^2 each, cancel, and their
+  // rounding (35 at S = 1e8, 0.0035 at 1e6) is above H. H is far above 1e-12 of the side: no cone with or without the switch.
+  const std::string whole = "max\n y\nst\n near: [ x^2 - t^2 ] - 200000000 x + 200000000 t <= 20\n lx: x - y = 100000000\n"
+                            " lt: t - s = 100000000\nbounds\n 0 <= y <= 5\n 0 <= s <= 0\n 100000000 <= x <= 100000005\n"
+                            " t = 100000000\ngeneral\n x y s t\nend\n";
+  const std::string real = "max\n 1000 y\nst\n near: [ x^2 - t^2 ] - 2000000 x + 2000000 t <= 0.001\n lx: x - y = 1000000\n"
+                           " lt: t - s = 1000000\nbounds\n 0 <= y <= 5\n 0 <= s <= 0.000001\n 1000000 <= x <= 1000005\n"
+                           " 1000000 <= t <= 1000001\nend\n";
+  for (const char* on : {static_cast<const char*>(nullptr), "1"}) {
+    const milp_test::ScopedEnv rest("MILP_CONE_REST", on);
+    const SolveResult a = solve_lp_text(whole);
+    CHECK(a.status == Status::Optimal);
+    CHECK_NEAR(a.objective, 4.0, 1e-6);  // y^2 <= 20
+    // The row's terms are 1e12 here and its rounding hides 1e-4 of the side: the status may be NUMERIC, the bound may not cut
+    // off the optimum, 1000 sqrt(0.001) = 31.62. Taken for a cone the row gives 0.001.
+    const SolveResult b = solve_lp_text(real);
+    CHECK(b.status != Status::Infeasible);
+    CHECK(b.bound >= 31.6);
+  }
+}
+
+TEST(quad_rows_shifted_cones_stay_cones) {
+  // MILP_CONE_REST: c (x - a)^2 <= d (t - s)^2 with t >= s, written out in doubles: the constant left over is the rounding of
+  // the sums, above 0 in some of the rows, and the row is a cone still. The columns have no upper bounds: a row that is not
+  // taken for a cone is not answered OPTIMAL with duals.
+  const milp_test::ScopedEnv rest("MILP_CONE_REST", "1");
+  int above = 0;
+  for (const double shift : {1e3, 1e5, 1e6}) {
+    for (int k = 0; k < 6; ++k) {
+      const double a = shift + 0.1 * k, s = shift + 0.7 / (k + 1), c = 0.3 + 0.1 * k, d = 1.1 + 0.3 * k;
+      const double side = d * s * s - c * a * a, bx = -2.0 * c * a, bt = 2.0 * d * s;
+      if (side + bx * bx / (4.0 * c) - bt * bt / (4.0 * d) > 0.0) ++above;
+      Model m;
+      m.col_names = {"x", "t"};
+      m.row_names = {"cone"};
+      m.obj = {0.0, 1.0};
+      m.col_lb = {a + 10.0, s + 1.0};  // above the apex, whose place bt / (2 d) is rounded too
+      m.col_ub = {kInf, kInf};
+      m.col_type = {VarType::Continuous, VarType::Continuous};
+      m.row_lb = {-kInf};
+      m.row_ub = {side};
+      m.A = SparseMatrix::from_triplets(2, 1, {0, 1}, {0, 0}, {bx, bt});
+      m.qr_row = {0, 0};
+      m.qr_i = {0, 1};
+      m.qr_j = {0, 1};
+      m.qr_val = {c, -d};
+      SolverParams p;
+      p.verbosity = 0;
+      p.threads = 1;
+      p.time_limit = 10.0;
+      const SolveResult r = solve(m, p);
+      CHECK(r.status == Status::Optimal);
+      CHECK(r.has_duals);
+      CHECK_NEAR(r.objective, s + 10.0 * std::sqrt(c / d), 1e-3);
+    }
+  }
+  CHECK(above > 0);
+}

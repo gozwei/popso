@@ -2791,7 +2791,7 @@ TEST(quad_ray_point_of_a_proven_way_down) {
                      "Bounds\n x0 free\n -4008 <= x1\n x2 free\nEnd\n")};
   milp_test::ScopedEnv ray("MILP_QUAD_RAY", nullptr);
   for (const Model& m : models) {
-    for (const char* on : {"0", "1", "2", static_cast<const char*>(nullptr)}) {  // 2 is the default since T-1317
+    for (const char* on : {"0", "1", "2", static_cast<const char*>(nullptr)}) {  // unset: 3 since T-1325
       milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", on);
       // With exact sides (the default since T-1317) a model has a point that holds without the switch.
       if (on && on[0] == '0') env.set("MILP_OA_SIDE_EXACT", "0");
@@ -2875,6 +2875,254 @@ TEST(quad_ray_point_keeps_a_right_unbounded) {
       CHECK(s == Status::Infeasible || (!on && s == Status::InfeasibleOrUnbounded));
     }
   }
+}
+
+TEST(quad_ray_point_of_a_cone) {
+  // T-1323: with a second-order cone the conic method's certificate of a way down was the answer: UNBOUNDED, also where the
+  // disc and s have no point in common (w + v is 1.414214 at most). With MILP_QUAD_RAY_POINT=3, the default since T-1325,
+  // UNBOUNDED needs a point.
+  const auto model = [](const std::string& rows) {
+    return read_lp_string("Minimize\n obj: - x\nSubject To\n" + rows + "Bounds\n x free\n w free\n v free\nEnd\n");
+  };
+  const std::string cone = " q: [ x ^2 - y * z ] <= 0\n", disc = " r: [ w ^2 + v ^2 ] <= 1\n";
+  const std::string norm = " q: [ x ^2 + u ^2 - t ^2 ] <= 0\n";  // t >= 0
+  const std::string flat = " q: [ x ^2 - 2 x * w + w ^2 ] <= 1\n";  // no cone, and no way down in the disc
+  const std::vector<Model> infeasible = {model(cone + disc + " s: w + v >= 1.5\n"), model(cone + disc + " s: w + v >= 1.4143\n"),
+                                         model(norm + disc + " s: w + v >= 1.5\n")};
+  const std::vector<Model> unbounded = {model(cone + disc + " s: w + v >= 1.4\n"), model(cone + disc + " s: w + v >= 1.4142\n"),
+                                        model(norm + disc + " s: w + v >= 1.4\n"), model(cone + " s: y - z >= -5\n w + v <= 1\n")};
+  int wrong_before = 0, proven = 0;
+  for (const char* on : {"0", "2", static_cast<const char*>(nullptr)}) {  // unset: 3
+    milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", on);
+    const bool judged = !on;
+    for (const Model& m : infeasible) {
+      const SolveResult r = solve(m, quiet());
+      if (!judged) {
+        wrong_before += r.status == Status::Unbounded;
+        continue;
+      }
+      CHECK(r.status == Status::Infeasible || r.status == Status::InfeasibleOrUnbounded);
+      CHECK(!r.has_solution);
+      proven += r.status == Status::Infeasible;
+    }
+    for (const Model& m : unbounded) {
+      const SolveResult r = solve(m, quiet());
+      CHECK(r.status == Status::Unbounded);
+      if (!judged) continue;
+      REQUIRE(r.has_solution && r.x.size() == static_cast<size_t>(m.num_cols()));
+      const QuadPointMiss w = quad_point_miss(m, r.x);
+      CHECK(w.holds && w.miss <= 1e-6);
+    }
+    CHECK(solve(model(flat + disc + " s: w + v >= 1.5\n"), quiet()).status == Status::Infeasible);
+  }
+  std::printf("  UNBOUNDED at 0 and 2, of 6: %d; proven infeasible at 3, of 3: %d\n", wrong_before, proven);
+  CHECK(proven > 0);
+  // A disc and a row with 1e-6 of the row's side in common: the tangents' LPs give no point, the conic method's holds.
+  std::string wide = " q0: [ 3 x ^2 - y * z ] <= 0\n d: [", far = "Bounds\n x free\n", side = " s:";
+  const int a[] = {-3, 2, -2, 3, -2, 2, 2, -3, 1, -2, 3, -1};  // the squares add up to 62
+  for (int i = 0; i < 12; ++i) {
+    const std::string w = "w" + std::to_string(i);
+    wide += (i ? " + " : " ") + w + " ^2", far += " " + w + " free\n";
+    side += (a[i] < 0 ? " - " : " + ") + std::to_string(std::abs(a[i])) + " " + w;
+  }
+  for (const char* least : {"78.74", "78.75"}) {  // 10 sqrt(62) = 78.7400787
+    const Model m = read_lp_string("Minimize\n obj: - x\nSubject To\n" + wide + " ] <= 100\n" + side + " >= " + least + "\n" +
+                                   far + "End\n");
+    milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", "3");
+    const SolveResult r = solve(m, quiet());
+    CHECK(r.has_solution == (least[4] == '4'));
+    if (r.has_solution) CHECK(r.status == Status::Unbounded && quad_point_miss(m, r.x).miss <= 1e-6);
+    else CHECK(r.status == Status::Infeasible || r.status == Status::InfeasibleOrUnbounded);
+  }
+  // Without the conic method there is no such claim, and the outer approximation makes none either.
+  milp_test::ScopedEnv env("MILP_QUAD_RAY_POINT", "3");
+  env.set("MILP_CONIC", "0");
+  for (const Model& m : infeasible) CHECK(solve(m, quiet()).status != Status::Unbounded);
+}
+
+TEST(quad_ray_beside_products) {
+  // T-1330: with a cone switched by a binary (x^2 <= k t b) the search ends UNBOUNDED at any feasible point once its LP over
+  // finitely many tangents is unbounded, and with a product in the model nothing checked it. MILP_QUAD_RAY_PRODUCT (on by
+  // default since T-1389) asks for a way down of the whole model, and else bounds the LP and searches again.
+  const auto model = [](const std::string& obj, const std::string& rows, const std::string& bounds, const std::string& bins) {
+    return read_lp_string("Minimize\n obj: " + obj + "\nSubject To\n" + rows + "Bounds\n x free\n t >= 0\n" + bounds +
+                          "Binaries\n" + bins + "\nEnd\n");
+  };
+  const auto lots = [](const std::string& y, const std::string& z) {  // k = 1: 1000 - 2800
+    return read_lp_string("Minimize\n obj: t - 2.8 x\nSubject To\n c: - t + [ 0.001 x ^2 ] <= 0\n p: [ y * z ] <= 20\n"
+                          " l: x - 1000 k = 0\nBounds\n " + y + "\n " + z + "\nGenerals\n k\nEnd\n");
+  };
+  const std::string cone = " c: [ x ^2 - 100 t * b ] <= 0\n", prod = " p: [ u * v ] <= 0.5\n";
+  const std::string box = " 0 <= u <= 1\n 0 <= v <= 1\n", trap = " 1 <= u <= 2\n y >= 0\n";
+  const struct {
+    Model m;
+    double best;
+  } bounded[] = {
+      {model("t - x + 7 b", cone + prod, box, " b"), -18},  // b = 1, x = 50, t = 25
+      {model("t - x + 30 b - u - v", cone + prod, box, " b"), -1.5},  // b = 0
+      {model("t - x + 7 b - y", cone + " p: [ u * y ] <= 2\n", trap, " b"), -20},  // y falls without end but for the product
+      // Tangents at 1e9 with their sides taken there asked t1 >= 199 at b1 = 0: the search closed at -2.
+      {model("- 2 x + t + 4.5 b - x1 + t1 + 3 b1 - y",
+             " c: [ x ^2 - 5 t * b ] <= 0\n d: [ x1 ^2 - 5 t1 * b1 ] <= 0\n p: [ u * y ] <= 2\n",
+             " x1 free\n t1 >= 0\n" + trap, " b b1"), -2.5},
+      // No binary (T-1333): bounds of a factor closer than 1e-9 are fixed for the split of a product and not for its rows.
+      {lots("0.3333333333 <= y <= 0.3333333334", "0.6666666666 <= z <= 0.6666666667"), -1800},
+      {lots("4.999999999 <= y <= 5.000000001", "1.9999999995 <= z <= 2.0000000005"), -1800},
+      {lots("y = 0.5", "z = 0.75"), -1800},  // right without the switch too, as the next
+      {lots("0.333333 <= y <= 0.333334", "0.666666 <= z <= 0.666667"), -1800}};
+  const Model unbounded[] = {
+      // Down x alone, where the cone's t is free of cost; along y = z + 5; y at u = 0; along z = u y at u > 0, where the
+      // search's point has u = 0.
+      model("- x + 7 b", cone + prod, box, " b"),
+      model("t - x + 7 b - y + 0.5 z", cone + prod + " l: y - z <= 5\n", box + " y >= 0\n z >= 0\n", " b"),
+      model("t - x + 7 b - y", cone + " p: [ u * y ] <= 2\n", " 0 <= u <= 2\n y >= 0\n", " b"),
+      model("t - x + 7 b - z", cone + " p: z + [ - 1 u * y ] <= 0\n", " 0 <= u <= 1\n y >= 0\n z >= 0\n", " b")};
+  int wrong_before = 0;
+  for (const char* on : {"0", "1", "2", static_cast<const char*>(nullptr)}) {
+    milp_test::ScopedEnv env("MILP_QUAD_RAY_PRODUCT", on);
+    for (const auto& [m, best] : bounded) {
+      const SolveResult r = solve(m, quiet());
+      if (on && on[0] == '0') {
+        wrong_before += r.status == Status::Unbounded;
+        continue;
+      }
+      CHECK(r.status == Status::Optimal);
+      CHECK_NEAR(r.objective, best, 1e-5 * std::abs(best));
+      REQUIRE(r.has_solution && r.x.size() == static_cast<size_t>(m.num_cols()));
+      CHECK(quad_point_miss(m, r.x).miss <= 1e-6);
+    }
+    for (const Model& m : unbounded) {
+      const SolveResult r = solve(m, quiet());
+      CHECK(r.status == Status::Unbounded);
+      CHECK(r.has_solution);
+    }
+  }
+  std::printf("  UNBOUNDED without the switch, of 6 with an optimum at fault: %d\n", wrong_before);
+}
+
+TEST(quad_ray_both_factors) {
+  // T-1365: z <= u v, down only where u and v both rise. The search's point has u = v = 0, so one factor alone gains nothing,
+  // and with u = v it cannot move. MILP_QUAD_RAY_PRODUCT=1 can end without an answer (NUMERIC), 2 finds the direction.
+  const auto model = [](const std::string& obj, const std::string& rows, const std::string& products = "- 1 u * v",
+                        const std::string& ends = "") {
+    return read_lp_string("Minimize\n obj: t - x + 7 b" + obj + "\nSubject To\n c: [ x ^2 - 100 t * b ] <= 0\n p: z + [ " +
+                          products + " ] <= 0\n" + rows + "Bounds\n x free\n t >= 0\n" + ends + "Binaries\n b\nEnd\n");
+  };
+  const std::string link = " l: u - v = 0\n";
+  // Free of each other, linked, and with factors that cost more than 1024 of z; with an integer factor (the direction scaled
+  // to integers is beyond 1e8), and beside a product w s with s at 1, where w moves only as u does.
+  const Model unbounded[] = {model(" - z", ""), model(" - z", link), model(" + 1000 u + 1000 v - z", link),
+                             model(" + 10 v - z", "", "- 1 u * v - 1 u * s", "Generals\n v\n"),
+                             model(" + 10 r - z", " l: u - r = 5\n m: w - 2 r = 0\n", "- 1 u ^2 - 3 s * w", " s = 1\n")};
+  // No such way where the factors move against each other, and where y >= u v costs what z gains and more.
+  const struct {
+    Model m;
+    double best;
+  } bounded[] = {{model(" - z", " l: u + v = 0\n"), -18}, {model(" + 2 y - z", link + " h: y + [ - 1 u * v ] >= 0\n"), -18}};
+  // Its squares cancel and leave z <= -0.01 u: only u = z = 0, best -18. Judged from a start far along the direction the 0.01
+  // was within the rounding of the squares, and the direction "proven" (T-1365's review). No answer is found; none is claimed.
+  const Model cancels = read_lp_string(
+      "Minimize\n obj: t - x + 7 b - z\nSubject To\n c: [ x ^2 - 100 t * b ] <= 0\n p: z + [ - 1 u * v + 1 p * q ] <= 0\n"
+      " o: y + [ - 1 g * h ] <= 0\n l: u - v = 0\n m: u - p = 0\n n: q - u = 0.01\n i: g - u = 0\n j: h - u = 0\n"
+      " s: z - 0.001 u <= 0\nBounds\n x free\n t >= 0\nBinaries\n b\nEnd\n");
+  for (const char* on : {"1", "2"}) {
+    milp_test::ScopedEnv env("MILP_QUAD_RAY_PRODUCT", on);
+    const SolveResult c = solve(cancels, quiet());
+    CHECK(c.status != Status::Unbounded && c.status != Status::InfeasibleOrUnbounded && c.status != Status::Infeasible);
+    if (c.status == Status::Optimal) CHECK_NEAR(c.objective, -18.0, 1e-4);
+    int proven = 0;
+    for (const Model& m : unbounded) {
+      const SolveResult r = solve(m, quiet());
+      proven += r.status == Status::Unbounded;
+      CHECK(r.status == Status::Unbounded || (on[0] == '1' && r.status == Status::NumericalError));
+      CHECK(r.has_solution);
+    }
+    std::printf("  UNBOUNDED at %s, of 5 whose factors must both rise: %d\n", on, proven);
+    for (const auto& [m, best] : bounded) {
+      const SolveResult r = solve(m, quiet());
+      CHECK(r.status == Status::Optimal);
+      CHECK_NEAR(r.objective, best, 1e-5 * std::abs(best));
+    }
+  }
+}
+
+TEST(quad_ray_switched_cones) {
+  // T-1356: two cones switched by binaries and no product. quad_ray holds a cone by its straight directions, so the curve
+  // x1 = -s, t1 = 2 s^2 at b1 = 1 was not proven, and the tangents added at 1e9 closed the search: OPTIMAL -4e7.
+  // MILP_QUAD_RAY_SWITCHED is on by default since T-1389.
+  const auto model = [](const std::string& obj, const std::string& rows, const std::string& bounds, const std::string& bins) {
+    return read_lp_string("Minimize\n obj: " + obj + "\nSubject To\n" + rows + "Bounds\n" + bounds + "Binaries\n " + bins +
+                          "\nEnd\n");
+  };
+  const std::string two = " r0: [ 4 x ^2 + y ^2 - t0 * b0 ] <= 0\n r1: [ 4 z ^2 - 2 t1 * b1 ] <= 0\n";
+  const std::string free = " x free\n y free\n z free\n t0 >= 0\n t1 >= 0\n";
+  const Model unbounded[] = {
+      model("- 0.75 x - 0.75 y + t0 + b0 + 0.5 z", two, free, "b0 b1"),  // the wrong one of 80
+      model("- x + 7 b", " c: [ x ^2 - 100 t * b ] <= 0\n", " x free\n t >= 0\n", "b")};
+  const struct {
+    Model m;
+    double best;
+  } bounded[] = {
+      {model("t - x + 7 b", " c: [ x ^2 - 100 t * b ] <= 0\n", " x free\n t >= 0\n", "b"), -18},  // b = 1, x = 50, t = 25
+      {model("t - x + 30 b", " c: [ x ^2 - 100 t * b ] <= 0\n", " x free\n t >= 0\n", "b"), 0},  // b = 0
+      // The way down of the first model above needs b1 = 1, which the row takes away; b0 = 0 is best.
+      {model("- 0.75 x - 0.75 y + t0 + b0 + 0.5 z", two + " l: b1 + k = 1\n", free + " 1 <= k <= 3\n", "b0 b1"), 0}};
+  // The switch z is continuous and 0 in every feasible point (k = 0, m = 1), but 9.4e-8 in the search's, which holds within
+  // 1e-6: that is not a cone switched on, and the model has the optimum 0.
+  const Model held = read_lp_string(
+      "Minimize\n obj: - x + 3 k\nSubject To\n c: [ x ^2 - 100 t * z ] <= 0\n a: z - k <= 0\n b: k + m = 1\nBounds\n x free\n"
+      " t >= 0\n 0 <= z <= 1\n m >= 1\nGenerals\n k m\nEnd\n");
+  for (const char* on : {"0", "1", static_cast<const char*>(nullptr)}) {
+    milp_test::ScopedEnv env("MILP_QUAD_RAY_SWITCHED", on);
+    CHECK(solve(held, quiet()).status != Status::Unbounded);
+    for (const Model& m : unbounded) {
+      const SolveResult r = solve(m, quiet());
+      if (on && on[0] == '0') {
+        std::printf("  without the switch: %s\n", to_string(r.status));
+        continue;
+      }
+      CHECK(r.status == Status::Unbounded);
+      REQUIRE(r.has_solution && r.x.size() == static_cast<size_t>(m.num_cols()));
+      CHECK(quad_point_miss(m, r.x).miss <= 1e-6);
+    }
+    for (const auto& [m, best] : bounded) {
+      const SolveResult r = solve(m, quiet());
+      if (on && on[0] == '0') continue;
+      CHECK(r.status == Status::Optimal);
+      CHECK_NEAR(r.objective, best, 1e-5 * std::max(1.0, std::abs(best)));
+    }
+  }
+}
+
+TEST(cone_tangent_far_out) {
+  // T-1330: x^2 <= 5 t b as |(2 x, 5 t - b)| <= 5 t + b, tangents at x of 1e3 to 1e10 on its boundary at b = 1. With the side
+  // from the cone's constants (cone_own_side; here 0) each holds at the cone's points near 0; as its value at the far point
+  // it does not.
+  QuadRow q;
+  q.cone = true;
+  q.cone_a = {{{0, 2.0}}, {{1, 5.0}, {2, -1.0}}};
+  q.cone_b = {0.0, 0.0};
+  q.cone_h = {{1, 5.0}, {2, 1.0}};
+  const std::vector<std::vector<double>> inside = {{0, 0, 0}, {0, 0, 1}, {0, 7, 0}, {5, 5, 1}, {-5, 5, 1}, {1, 0.2, 1}};
+  std::vector<double> grad(3, 0.0);
+  std::vector<std::pair<Index, double>> g;
+  double cut_off = 0.0;
+  for (const bool own : {false, true}) {
+    q.cone_own_side = own;
+    for (double far = 1e3; far <= 1.1e10; far *= 10) {
+      for (const double x : {far, -3.7 * far}) {
+        double rhs = 0.0;
+        REQUIRE(q.linearize(std::vector<double>{x, x * x / 5.0, 1.0}.data(), grad, g, rhs));
+        for (const std::vector<double>& z : inside) {
+          double lhs = 0.0;
+          for (const auto& [j, c] : g) lhs += c * z[static_cast<size_t>(j)];
+          if (own) CHECK(lhs <= rhs + 1e-13);
+          else cut_off = std::max(cut_off, lhs - rhs);
+        }
+      }
+    }
+  }
+  std::printf("  the side taken at the far point cuts points of the cone off by up to %.2g\n", cut_off);
 }
 
 TEST(least_miss_point_is_integral) {

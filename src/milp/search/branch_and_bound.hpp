@@ -22,6 +22,7 @@ namespace milp {
 
 struct CandidateOrigin;  // heuristics/pack_repair.hpp
 struct SumRoot;          // search/sum_cols.hpp
+struct ColumnSum;        // the same
 
 // Pseudocosts handed from a search to its restart (solver.cpp): per (column, direction) entry, key
 // 2 j + (dir > 0), the sum of the objective gains per unit and their count, and the same for the
@@ -98,6 +99,10 @@ struct MipResult {
   // the storing worker's LP, and warm starts that found no cut for a pool row of their basis (started cold; T-0192).
   // Both are the same in every run of a deterministic search, whatever its threads' order within a round (T-1063).
   long long pool_reheld = 0, pool_held_misses = 0;
+  // The root cut loop was flat and the tree went without its dropped cuts and the cut probing's data (MILP_FLAT_ROOT);
+  // conflicts and implied bounds of the cut probing that the tree had (statistics, T-1383).
+  bool flat_root = false;
+  long long probed_facts = 0;
   // Node tableau c-MIR separation (statistics, T-0945): its calls and their work (the separator's count), the tree
   // nodes' work (all of it, the calls' included), and the tableau rows MILP_TMIR_DENSE skipped.
   long long tmir_calls = 0, tmir_work = 0, tmir_node_work = 0, tmir_dense_rows = 0;
@@ -161,15 +166,32 @@ struct MipResult {
   double soft_grid_value = -kInf, soft_grid_lower = -kInf;
   bool refused_root_ray = false;  // the search ended at its root by SearchOptions::stop_refused_ray
   bool incumbent_refused = false;  // SearchOptions::incumbent_check refused a point (MILP_INC_ORIG)
-  // MILP_SUM_COLS=2 (SearchOptions::allow_sum_cols): the search ended behind its first root LP because sums of integer
-  // columns won there: the problem with them is to be searched in its place, from here. Then status is Unknown, and x,
-  // objective, refused_x, bound and lp_iterations are what there was by then. Else null.
+  // MILP_SUM_COLS=2 to 4 (SearchOptions::allow_sum_cols): the search ended behind its first root LP because sums of
+  // integer columns won there (4: or behind its cut loop, for the counts that won there again): the problem with them is
+  // to be searched in its place, from here. Then status is Unknown, and x, objective, refused_x, bound and lp_iterations
+  // are what there was by then. Else null.
   std::shared_ptr<const SumRoot> sum_root;
   bool band_ray = false;  // UNBOUNDED or INF_OR_UNBD by a ray that may gain less than the tolerance (MILP_NODE_BAND_RAY)
   bool ray_exact = false;  // solver.cpp: ... by a ray of the model itself, in exact arithmetic (MILP_UNBD_CONFIRM)
   bool ray_unsettled = false;  // solver.cpp: ... by a ray of the model that exact arithmetic could not judge for its size
+  bool exact_ray = false;  // UNBOUNDED by a ray that improving_ray proved on the problem itself, products included
+  // UNBOUNDED by the LP of a subproblem (every implication decided): its feasible point, where x may be another's; or empty.
+  std::vector<double> claim_x;
   // The ray such an answer rests on, as the LP has it (in doubles), in the columns of the problem searched; or empty.
   std::vector<double> unbounded_ray;
+  // MILP_LEVEL_CLIMB: the bound (incl. the offset) that empty objective levels have proved in this search or before it
+  // (-inf: none), for the search after a restart (SearchOptions::level_floor).
+  double level_floor = -kInf;
+};
+
+// MILP_LEVEL_CLIMB (T-1363): what a search asks SearchOptions::level_solve: a point of its problem, with the bounds and the
+// extra rows of the MipResult that goes with it (as a restart request's), whose objective lies below the cutoff.
+struct LevelRequest {
+  double cutoff = kInf;   // incl. the offset
+  long long work = 0;     // deterministic mode: at most this much work of the calling thread's count (core/work.hpp)
+  double seconds = kInf;  // else: at most this long
+  long long nodes = -1;   // what is left of the node limit (-1: none)
+  int threads = 1;
 };
 
 // Incumbent shared between concurrent (racing) searches.
@@ -182,8 +204,8 @@ struct SharedIncumbent {
 struct SearchOptions {
   double cutoff = kInf;            // only solutions with internal objective (incl. offset) below this matter
   // The problem has the numbers of the user's model: no column shifted, folded or scaled, no reformulation, and no presolve
-  // before this one (solver.cpp sets it for the first presolve only). PresolveOptions::copy_diff_last and
-  // exact_side_keep need it.
+  // before this one (solver.cpp sets it for the first presolve only). PresolveOptions::copy_diff_last, exact_side_keep
+  // and parity_infeas need it.
   bool as_given = false;
   // The rows, columns and nonzeros of the solve's first presolved problem, the same after every restart (the size rules of
   // MILP_LP_LAZY_HARRIS and MILP_LP_PIVOT_MASK): set once by solver.cpp; a sub-MIP is a solve of its own (submip.cpp).
@@ -234,6 +256,10 @@ struct SearchOptions {
   // cutoff below the optimum 6307996, and 6315970 came back as optimal).
   std::vector<double> start;
   double start_objective = kInf;
+  // MILP_START_CHECK: `start` is, or was before a crush, a point that a check of the caller's whole problem or a search of
+  // it accepted, so its objective may bound a search that refuses its image. Set by the linear route (solve_plain), all of
+  // whose starts passed prepare_start or a search. Left false, a refused start bounds nothing with the switch on.
+  bool start_checked = false;
   // A restart's presolve (solver.cpp; PresolveOptions::obj_lower, obj_upper): the objective, with the offset, of the best
   // point that the searches before found, and their best bound.
   double presolve_cutoff = kInf, presolve_bound = -kInf;
@@ -249,11 +275,14 @@ struct SearchOptions {
   // spends a part of its allowance on it, once (Search::root_rens_group). For the first search of a solve only, as
   // `candidate`.
   GroupLnsPlan group_lns;
-  // MILP_SUM_COLS=2 (T-1227; search/sum_cols.hpp), all three set by solver.cpp only. allow_sum_cols: this search may end
+  // MILP_SUM_COLS=2 to 4 (T-1227; search/sum_cols.hpp), all set by solver.cpp only. allow_sum_cols: this search may end
   // behind its first root LP with MipResult::sum_root. sum_root: this problem is SumRoot::problem() of such a search,
   // which this one takes up from its root LP. sum_cols: the columns that are such sums, for the presolve of a restart
-  // (PresolveOptions::keep_cols).
+  // (PresolveOptions::keep_cols). defined_sums (4; T-1352): the counts, the integer columns that this problem's presolve
+  // substituted out as sums of its integer columns, read when they are asked for; the seconds that may take, and the
+  // work goes on the calling thread's count.
   bool allow_sum_cols = false;
+  std::function<void(double seconds, std::vector<ColumnSum>* sums)> defined_sums;
   std::shared_ptr<const SumRoot> sum_root;
   std::vector<Index> sum_cols;
   bool no_zerohalf = false;  // root cut loop without zero-half cuts
@@ -336,6 +365,9 @@ struct SearchOptions {
   // bound: the LP's own value may be no point's. Linear models without implications only. Not copied into sub-MIPs,
   // whose points come back through the same test.
   bool answer_exact = false;
+  // MILP_OA_SIDE_EXACT=2 (T-1326; solver.cpp): a node's rounds of tangents end once an incumbent has met the trivial bound,
+  // and in deterministic mode the final polish's LPs stop at the work of its clock cap in default mode (1 ns a unit).
+  bool oa_bounded = false;
   // Tests (T-0684): called for each node branched on after its LP, as its two children are made, with the node's id,
   // the column and the bounds assigned to the down and the up child (internal, without the offset). Called from
   // several threads at once in a search with several. Not copied into sub-MIPs.
@@ -345,6 +377,16 @@ struct SearchOptions {
   // model that has none. Copied into restarts and racing searches; sub-MIPs start from fresh options. check is called
   // from several threads at once.
   SoftGridHook soft_grid;
+  // MILP_LEVEL_CLIMB (T-1363; Search::level_climb): the presolve and search of an objective level as a problem of its own.
+  // solver.cpp sets it for the main search of a presolved problem with the switch on; empty: no climb. Called by the
+  // search's thread (deterministic mode, at the end of a round) or by its first worker between two nodes. The answer is in
+  // this problem's columns: Infeasible (no such point), a point, or a status that says nothing (a limit; an answer that
+  // presolve or postsolve discarded). Not passed to sub-MIPs, racing searches or a level's own solve.
+  std::function<MipResult(const MipResult& at, const LevelRequest& ask)> level_solve;
+  // This search is such a level's solve, or part of one: its cutoff holds in its sub-MIPs from the start.
+  bool level = false;
+  // MipResult::level_floor of the search before a restart: this one's initial lower bound.
+  double level_floor = -kInf;
 };
 
 // Root restart rule (thresholds and budget in SearchOptions, set by solver.cpp's RestartRule): the
@@ -415,7 +457,10 @@ bool spatial_ray_check();
 // products and the epigraph columns (QuadRow::epigraph) their rows' values, whatever x0 and d hold there (the
 // factors must be other columns, the polynomials of degree 2 at most). Integer columns: x0 within 1e-6 of an integer
 // (rounded), d integral. False with implications or a quadratic objective (Q).
-bool improving_ray(const MipProblem& p, const std::vector<double>& x0, const std::vector<double>& d);
+// after (integral): the three points come that many steps later, a step apart at least, and their objectives fall below the
+// one at `after`: for a square that has to pass what is linear first. The coefficients stay those from x0: from a start far
+// out the linear ones' terms hold the square's, and a real one is lost in their rounding.
+bool improving_ray(const MipProblem& p, const std::vector<double>& x0, const std::vector<double>& d, double after = 0.0);
 
 // MILP_ORB_FIX (T-0273): the searches' orbital fixings so far in this process (every search and thread, added when
 // a search ends), for the tests: binaries fixed at the root (closure: those of them that root_rc_fixing fixed when
@@ -443,6 +488,17 @@ struct TreeEarlyCounts {
   long long tasks = 0, rounds = 0, ended = 0, stopped = 0;
 };
 TreeEarlyCounts tree_early_counts();
+
+// MILP_LEVEL_CLIMB (T-1363): the climbs so far in this process (every search), for the tests. due: roots at whose end a
+// climb was worth it; left: of those, given up when its time came (the tree had moved the bound itself, or the fixings no
+// longer sufficed); climbs; solves: levels solved as problems of their own. What came of the levels asked: empty (proved by
+// a solve, or by propagation alone), points (taken), refused (a point the search did not take), stopped (nothing learned),
+// overtaken (empty, but another worker's point at the level came first: not used); raised: how often the bound rose.
+struct LevelClimbCounts {
+  long long due = 0, left = 0, climbs = 0, solves = 0;
+  long long empty = 0, points = 0, refused = 0, stopped = 0, overtaken = 0, raised = 0;
+};
+LevelClimbCounts level_climb_counts();
 
 // MILP_ACCEPT_EXACT (T-0547): the points the incumbent acceptance's exact row miss and the rows' rounding allowance
 // (MILP_INT_SLACK's) judge differently so far in this process (every search and thread, counted as they happen;
@@ -571,6 +627,14 @@ ContradictCounts contradict_counts();
 // improving_ray proves from the incumbent answers UNBOUNDED with it (unbounded within the primal tolerance, as the
 // incumbent is feasible within it: the answer of the model relaxed by the tolerance), anything else NUMERIC with it.
 bool root_contradict_enabled();
+
+// MILP_START_CHECK (T-1357; on by default since T-1389, 0: off; read per call): the objective of a start that the search
+// refuses is a cutoff only for a start whose maker vouches for it (SearchOptions::start_checked). Without the switch it is
+// one for every start, also for a point that no check ever saw: on models with products or quadratic rows the user's start
+// as given, and the point of the spatial search's own fix-and-solve. Such a cutoff below the optimum prunes the whole
+// model: INFEASIBLE.
+// The user's start of a quadratic model is measured before the routes divide as well (solver/start.hpp).
+bool start_check_enabled();
 
 // MILP_POLISH_POOL (T-0804; on by default since T-0938, 0 switches it off; read when a search starts): where the final
 // polish takes its polished point, an earlier incumbent of the search that is better by more than the pruning margin and

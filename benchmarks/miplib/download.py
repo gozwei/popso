@@ -9,6 +9,8 @@
     .venv/bin/python benchmarks/miplib/download.py --benchmark   # full benchmark set (240),
                                                                  # kept as .mps.gz (~640 MB)
     .venv/bin/python benchmarks/miplib/download.py --benchmark pk1 neos5   # some of them
+    .venv/bin/python benchmarks/miplib/download.py --heldout     # the held-out set, kept as .mps.gz
+                                                                 # (rules: benchmarks/README.md)
     .venv/bin/python benchmarks/miplib/download.py --solu-only   # refresh json
     .venv/bin/python benchmarks/miplib/download.py --solu-only --benchmark  # + .gz sizes (HEAD)
 
@@ -20,6 +22,9 @@ no checksums: a download is accepted when its byte count matches the HTTP
 Content-Length and the size recorded in miplib_solu.json (`gz_bytes`, from a
 HEAD request) and the whole gzip stream decompresses with valid CRCs; existing
 files are skipped when their size matches (--verify: also re-check the CRC).
+The held-out set (sets/heldout.txt: models of MIPLIB 2010, 2003 and 3.0) comes
+from the addresses recorded in reference/heldout_solu.json and is accepted only
+with the size and the SHA-256 recorded there.
 The directory benchmarks/miplib/ is gitignored except for this script.
 
 Known optimal / best objective values come from the official .solu file and
@@ -31,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import shutil
 import sys
@@ -46,18 +52,26 @@ INSTANCE_URL = BASE + "/WebData/instances/{name}.mps.gz"
 SOLU_URL = BASE + "/downloads/miplib2017-v37.solu"
 BENCHMARK_LIST_URL = BASE + "/downloads/benchmark-v2.test"  # source of sets/miplib_benchmark.txt
 BENCHMARK_SET = BENCH / "sets" / "miplib_benchmark.txt"
+HELDOUT_SET = BENCH / "sets" / "heldout.txt"
+HELDOUT_JSON = BENCH / "reference" / "heldout_solu.json"  # status, objective, url, gz_bytes, sha256 of each model
 sys.path.insert(0, str(BENCH))
 from lib.solu import load_corrections, parse_solu  # noqa: E402  (corrections: miplib/solu_corrections.txt)
 
 
-def benchmark_names():
-    """The 240 instances of the official benchmark set (sets/miplib_benchmark.txt)."""
+def set_names(path: Path):
+    """The instance names of a set file (one path a line, # starts a comment)."""
     out = []
-    for ln in BENCHMARK_SET.read_text().splitlines():
+    for ln in path.read_text().splitlines():
         ln = ln.split("#", 1)[0].strip()
         if ln:
             out.append(Path(ln).name.removesuffix(".gz").removesuffix(".mps"))
     return out
+
+
+def benchmark_names():
+    """The 240 instances of the official benchmark set (sets/miplib_benchmark.txt)."""
+    return set_names(BENCHMARK_SET)
+
 
 # Chosen subset (48): MIPLIB 2017 *benchmark* set, status "easy", <= 150k
 # nonzeros, and solved to optimality (or infeasibility) by HiGHS 1.15
@@ -250,8 +264,11 @@ def main(argv=None):
     ap.add_argument("--benchmark", action="store_true",
                     help="the official benchmark set (240, sets/miplib_benchmark.txt), kept as .mps.gz; "
                          "with names: only those")
+    ap.add_argument("--heldout", action="store_true",
+                    help="the held-out set (sets/heldout.txt), kept as .mps.gz; with names: only those")
     ap.add_argument("--verify", action="store_true",
-                    help="--benchmark: also check the gzip CRC of files already present")
+                    help="--benchmark: also check the gzip CRC of files already present "
+                         "(--heldout always checks the SHA-256)")
     ap.add_argument("--out", default=str(HERE))
     ap.add_argument("--keep-gz", action="store_true")
     ap.add_argument("--force", action="store_true", help="re-download existing files")
@@ -259,6 +276,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     outdir = Path(args.out)
     outdir.mkdir(parents=True, exist_ok=True)
+    if args.heldout:
+        return main_heldout(args, outdir)
     if args.benchmark:
         return main_benchmark(args, outdir)
     default = CANDIDATES if args.candidates else (SUBSET + WIDE_EXTRA if args.wide else SUBSET)
@@ -283,6 +302,51 @@ def main(argv=None):
         update_solu(default, outdir)
         print(f"wrote {SOLU_JSON}")
     return 0
+
+
+def main_heldout(args, outdir: Path):
+    """--heldout: download (part of) the held-out set as .mps.gz, each file checked by size and SHA-256."""
+    full = set_names(HELDOUT_SET)
+    names = args.names or full
+    unknown = [n for n in names if n not in full]
+    if unknown:
+        print(f"not in the held-out set: {unknown}", file=sys.stderr)
+        return 1
+    if args.solu_only:
+        print("--solu-only does not apply to --heldout: reference/heldout_solu.json is part of the set",
+              file=sys.stderr)
+        return 1
+    recorded = json.loads(HELDOUT_JSON.read_text())["instances"]
+    print(f"{len(names)} instances, {sum(recorded[n]['gz_bytes'] for n in names) / 1e6:.0f} MB gzipped -> {outdir}",
+          flush=True)
+    failed = []
+    for i, n in enumerate(names, 1):
+        e, gz = recorded[n], outdir / f"{n}.mps.gz"
+        try:
+            st = "present"
+            if args.force or not gz.exists() or sha256(gz) != e["sha256"]:
+                st = "downloaded"
+                fetch(e["url"], gz)
+                got = (gz.stat().st_size, sha256(gz))
+                if got != (e["gz_bytes"], e["sha256"]):
+                    gz.unlink()
+                    raise RuntimeError(f"size or SHA-256 differs from {HELDOUT_JSON.name} (file changed on the server?)")
+            print(f"[{i}/{len(names)}] {n}: {st} ({e['gz_bytes'] / 1e6:.1f} MB)", flush=True)
+        except Exception as ex:  # noqa: BLE001
+            failed.append(n)
+            print(f"[{i}/{len(names)}] {n}: FAILED: {ex}", file=sys.stderr, flush=True)
+    if failed:
+        print(f"failed ({len(failed)}): {' '.join(failed)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def sha256(path: Path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while b := f.read(1 << 20):
+            h.update(b)
+    return h.hexdigest()
 
 
 def main_benchmark(args, outdir: Path):

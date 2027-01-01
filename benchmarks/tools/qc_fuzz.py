@@ -1,47 +1,36 @@
 #!/usr/bin/env python3
-"""Random small convex mixed-integer QCQPs and SOCPs (quadratic rows, LP format) solved by popso and SCIP; their
-statuses and objectives must agree (relative 1e-5 with --gap 1e-6 given to popso by default).
+"""Random small convex mixed-integer QCQPs and SOCPs (quadratic rows, LP format), alone and beside products, solved by
+popso and SCIP, every answer judged in exact fractions (quad_judge.py: what counts as wrong).
 
-    .venv/bin/python benchmarks/tools/qc_fuzz.py [--kind qcqp|soc] [--n 150] [--seed 1] [--popso build/popso]
-                                                [--popso-args "--deterministic"] [--out DIR]
+    .venv/bin/python benchmarks/tools/qc_fuzz.py [--kind qcqp,soc,above,...] [--n 150] [--seed 1] [--popso build/popso]
+                                                [--popso-args "--gap 1e-6"] [--arm "NAME=VALUE ..."]... [--tol 1e-5]
+                                                [--time-limit 60] [--out DIR] [--cases] [--records FILE]
 
-qcqp: 3-9 columns (continuous / integer / binary), 1-3 convex quadratic rows (sums of squares of integer linear
-forms), a convex quadratic objective in a quarter of the cases. soc: second-order cones written as quadratic rows
-(x'x - t^2 <= 0 with t >= 0, the same as t^2 - x'x >= 0, rotated x'x <= c u v), with shifts and constants, mixed with
-linear rows and integers. Where SCIP's optimum is lower, its point is verified with lib/mps.py on popso's MPS copy of
-the model: at a cone's apex SCIP's 1e-6 tolerance on the squared form lets a column reach about 1e-3, and such a point
-fails the norm-form check; those cases are reported but not counted. Exit status 1 on any counted mismatch.
+The default mix draws in turn from
+  qcqp      3-9 columns (continuous / integer / binary), 1-3 convex quadratic rows (sums of squares of integer linear
+            forms), a convex quadratic objective in a quarter of the cases
+  soc       second-order cones written as quadratic rows (x'x - t^2 <= 0 with t >= 0, the same as t^2 - x'x >= 0,
+            rotated x'x <= c u v), with shifts and constants, mixed with linear rows and integers
+  above, eqprod, switched, open
+            quad_families.py: a variable above a quadratic form, equations between products, cones switched by a binary
+            beside products, columns without bounds
+--kind qcqp and --kind soc give the models that a seed gave before the other kinds were there (T-1334). --arm, more than
+once, solves every model with each set of environment variables ("" for none). Exit status 1 on any wrong answer. At a
+cone's apex SCIP's 1e-6 tolerance on the squared form lets a column reach about 1e-3: such a point is no better one.
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import random
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
-BENCH = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(BENCH))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lib import localcap  # noqa: E402
-
-
-def term(c, a, b=None):
-    s = "+" if c >= 0 else "-"
-    c = abs(c)
-    if b is None:
-        return f" {s} {c:.6g} {a}"
-    if a == b:
-        return f" {s} {c:.6g} {a}^2"
-    return f" {s} {c:.6g} {a} * {b}"
-
-
-def bracket(t):
-    t = t.strip()
-    return " " + (t[2:] if t.startswith("+ ") else t)
+import quad_families  # noqa: E402
+import quad_judge  # noqa: E402
+from quad_families import bracket, term  # noqa: E402
 
 
 def gen_qcqp(rng, k):
@@ -151,66 +140,23 @@ def gen_soc(rng, k):
     return "\n".join(lines) + "\n"
 
 
-def popso_result(popso, args, path):
-    p = subprocess.run([popso, "--threads", "2", "--time-limit", "60"] + args + [path], capture_output=True, text=True)
-    st = [l.split(":", 1)[1].strip() for l in p.stdout.splitlines() if l.startswith("Status:")]
-    ob = [float(l.split(":", 1)[1]) for l in p.stdout.splitlines()
-          if l.startswith("Objective:") and l.split(":", 1)[1].strip() not in ("-", "")]
-    return (st[0] if st else "ERR " + (p.stderr.strip().splitlines() or ["?"])[-1]), (ob[0] if ob else None)
+def parse(argv):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    quad_judge.add_arguments(ap, ["qcqp", "soc", *quad_families.KINDS], n=150, tol=1e-5)
+    return ap.parse_args(argv)
 
 
-def scip_point_fails_norm_form(popso, path, m):
-    """True if SCIP's best point fails lib/mps.py verification (norm form for cone rows) on popso's MPS copy."""
-    from lib.mps import read_mps, verify
-
-    mps, amap = path + ".mps", path + ".map"
-    subprocess.run([popso, path, "--write-anon", mps, "--anon-keep-order", "--anon-map", amap], capture_output=True)
-    ren = dict(reversed(l.split()) for l in open(amap) if len(l.split()) == 2)
-    s = m.getBestSol()
-    vals = {ren[v.name]: m.getSolVal(s, v) for v in m.getVars() if v.name in ren}
-    return not verify(read_mps(mps), vals).feasible_rel  # SCIP's tolerance is relative to a row's side
+def kinds(args):
+    """{name: k -> (LP text, truth, variant)}; `qcqp` and `soc` are one stream each, to be drawn in order."""
+    def old(gen, name):
+        rng = random.Random(args.seed)
+        return lambda k: (gen(rng, k), quad_families.BOUNDED, name)
+    return {"qcqp": old(gen_qcqp, "qcqp"), "soc": old(gen_soc, "soc"), **quad_families.kinds("qc", args.seed)}
 
 
 def main(argv=None):
-    import pyscipopt
-
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--kind", choices=["qcqp", "soc"], default="qcqp")
-    ap.add_argument("--n", type=int, default=150)
-    ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--popso", default=str(BENCH.parent / "build" / "popso"))
-    ap.add_argument("--popso-args", default="--gap 1e-6")
-    ap.add_argument("--out", help="directory for the models (default: a temporary one)")
-    args = ap.parse_args(argv)
-    localcap.keep(2)  # (popso_result: 2 threads)
-    out = args.out or tempfile.mkdtemp(prefix="qc_fuzz_")
-    os.makedirs(out, exist_ok=True)
-    rng = random.Random(args.seed)
-    gen = gen_qcqp if args.kind == "qcqp" else gen_soc
-    bad = apex = 0
-    for k in range(args.n):
-        path = os.path.join(out, f"{args.kind}{k}.lp")
-        open(path, "w").write(gen(rng, k))
-        m = pyscipopt.Model()
-        m.hideOutput()
-        m.readProblem(path)
-        m.setParam("limits/time", 60)
-        m.optimize()
-        st = m.getStatus()
-        ref = m.getObjVal() if st == "optimal" else None
-        pst, pob = popso_result(args.popso, args.popso_args.split(), path)
-        ok = (st == "infeasible" and pst == "INFEASIBLE") or st == "timelimit" or (
-            ref is not None and pst == "OPTIMAL" and pob is not None and abs(pob - ref) <= 1e-5 * max(1, abs(ref)))
-        if ok:
-            continue
-        if ref is not None and pob is not None and pob > ref and scip_point_fails_norm_form(args.popso, path, m):
-            apex += 1
-            print(f"case {k}: SCIP {ref} below popso {pob}: SCIP's point fails the norm form (apex tolerance)")
-            continue
-        bad += 1
-        print(f"case {k}: SCIP {st} {ref}  popso {pst} {pob}  ({path})", flush=True)
-    print(f"{args.n} {args.kind} cases: {bad} mismatches, {apex} SCIP apex-tolerance cases")
-    return 1 if bad else 0
+    args = parse(argv)
+    return quad_judge.run(args, "qc", kinds(args))
 
 
 if __name__ == "__main__":

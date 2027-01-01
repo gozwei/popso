@@ -9,6 +9,7 @@
 #include "milp/core/exact_sum.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/lp/simplex.hpp"
+#include "milp/search/branch_and_bound.hpp"
 
 namespace milp {
 
@@ -19,10 +20,23 @@ bool quad_ray_enabled() {
 
 int quad_ray_point_level() {
   const char* e = std::getenv("MILP_QUAD_RAY_POINT");
-  return e && *e ? std::clamp(std::atoi(e), 0, 2) : 2;  // on by default since T-1317
+  return e && *e ? std::clamp(std::atoi(e), 0, 3) : 3;  // 3 by default since T-1325, 2 since T-1317
 }
 
 bool quad_ray_point_enabled() { return quad_ray_point_level() > 0; }
+
+int quad_ray_product_level() {
+  const char* e = std::getenv("MILP_QUAD_RAY_PRODUCT");
+  if (!quad_ray_enabled() || (e && *e == '0')) return 0;
+  return e && *e ? std::clamp(std::atoi(e), 1, 2) : 1;  // 1 by default since T-1389
+}
+
+bool quad_ray_product_enabled() { return quad_ray_product_level() > 0; }
+
+bool quad_ray_switched_enabled() {
+  const char* e = std::getenv("MILP_QUAD_RAY_SWITCHED");
+  return quad_ray_enabled() && !(e && *e == '0');  // on by default since T-1389
+}
 
 namespace {
 
@@ -274,6 +288,306 @@ QuadRay quad_ray(const MipProblem& p, Index rows, const SparseMatrix* Q, const s
   return r;
 }
 
+namespace {
+
+// d by the least multiple k / min |d_int| with k <= 12 that makes its integer columns integral (false: none does).
+bool integral_ray(const MipProblem& p, std::vector<double>& d) {
+  const Index n = p.num_cols();
+  double least = kInf;
+  for (Index j = 0; j < n; ++j) {
+    if (p.is_int[j] && d[j] != 0.0) least = std::min(least, std::abs(d[j]));
+  }
+  if (!is_finite(least)) return true;
+  for (int k = 1; k <= 12; ++k) {
+    const double s = k / least;
+    bool ok = true;
+    for (Index j = 0; j < n && ok; ++j) {
+      const double v = d[j] * s;
+      ok = !p.is_int[j] || std::abs(v - std::round(v)) <= 1e-9 * std::max(1.0, std::abs(v));
+    }
+    if (!ok) continue;
+    for (Index j = 0; j < n; ++j) d[j] = p.is_int[j] ? std::round(d[j] * s) : d[j] * s;
+    return true;
+  }
+  return false;
+}
+
+// A rotated cone sum_k c_k x_k^2 <= k u z + (linear part) with a column z of finite bounds, z >= 0, and u >= 0: with z at
+// x[z] a plain convex row. At its upper bound it holds wherever the cone does, at a point's value on the points that share it.
+struct Switched {
+  Index u = -1, z = -1;
+  double gain = 0.0;  // k x[z]
+};
+
+// Puts row there; z < 0 and the row unchanged where it is no such cone.
+Switched at_switch(const MipProblem& p, const std::vector<double>& x, QuadRow& row) {
+  Switched c;
+  if (!row.cone || !is_finite(row.hi) || is_finite(row.lo)) return c;
+  double k = 0.0;
+  for (size_t e = 0; e < row.qc.size(); ++e) {
+    if (row.qc[e] == 0.0) continue;
+    if (row.qi[e] == row.qj[e]) {
+      if (row.qc[e] < 0.0) return {};
+      continue;
+    }
+    if (c.u >= 0 || row.qc[e] > 0.0) return {};
+    c.u = row.qi[e], c.z = row.qj[e], k = -row.qc[e];
+  }
+  if (c.u < 0) return {};
+  const auto closed = [&](Index j) { return p.col_lb[j] >= 0.0 && is_finite(p.col_ub[j]); };
+  if (!closed(c.z)) std::swap(c.u, c.z);
+  if (!closed(c.z) || !(p.col_lb[c.u] >= 0.0)) return {};
+  c.gain = k * (p.is_int[c.z] ? std::round(x[c.z]) : x[c.z]);
+  for (size_t e = 0; e < row.qc.size(); ++e) {
+    if (row.qi[e] != row.qj[e]) row.qc[e] = 0.0;
+  }
+  row.idx.push_back(c.u), row.val.push_back(-c.gain);
+  row.cone = false;
+  return c;
+}
+
+// x with the products' factors at the bound farther from their value, one after another where the point stays feasible: at
+// a factor of 0 the other one moves nothing (cost -z, z <= u y is unbounded, but not along any direction from u = 0).
+std::vector<double> factors_moved(const MipProblem& p, std::vector<double> x) {
+  for (const Bilinear& b : p.bilinear) {
+    for (const Index j : {b.x, b.y}) {
+      const double to = std::abs(p.col_ub[j] - x[j]) > std::abs(x[j] - p.col_lb[j]) ? p.col_ub[j] : p.col_lb[j];
+      if (!is_finite(to) || to == x[j]) continue;
+      std::vector<double> y = x;
+      y[j] = to;
+      for (const Bilinear& c : p.bilinear) y[c.w] = y[c.x] * y[c.y];
+      if (p.max_violation(y) <= 1e-6) x = std::move(y);
+    }
+  }
+  return x;
+}
+
+// Above this many products factors_moved is not asked for (it checks the whole point twice for each).
+constexpr size_t kMovedProducts = 100;
+
+// Both factors of a product in motion (MILP_QUAD_RAY_PRODUCT=2): w = x y then moves with the square of the step, in the sign
+// of d_x d_y, and pays for anything linear. No LP says that, so its directions are asked for one way of every factor.
+// A factor's part in a direction is at least 1 / far of its product's: a small one costs the LP its accuracy, a large one the
+// directions whose factors cost more than far times what the product gains.
+constexpr double kBothFar[] = {1024.0, 1048576.0};
+
+// The sign of w's move per product: the one that no row, bound or cost of p stands against, else that in d, a direction of p
+// without the products.
+std::vector<int> product_signs(const MipProblem& p, const std::vector<Bilinear>& products, const std::vector<double>& d) {
+  std::vector<int> sign;
+  for (const Bilinear& b : products) {
+    bool up = is_finite(p.col_ub[b.w]) || p.cost[b.w] > 0.0, down = is_finite(p.col_lb[b.w]) || p.cost[b.w] < 0.0;
+    const auto side = [&](double v, double lo, double hi) {
+      if (v == 0.0) return;
+      up = up || is_finite(v > 0.0 ? hi : lo);
+      down = down || is_finite(v > 0.0 ? lo : hi);
+    };
+    for (Index k = p.A.begin(b.w); k < p.A.end(b.w); ++k) side(p.A.value[k], p.row_lb[p.A.index[k]], p.row_ub[p.A.index[k]]);
+    for (const QuadRow& q : p.quad_rows) {
+      for (size_t k = 0; k < q.idx.size(); ++k) {
+        if (q.idx[k] == b.w) side(q.val[k], q.lo, q.hi);
+      }
+    }
+    sign.push_back(up != down ? (down ? 1 : -1) : d[b.w] < 0.0 ? -1 : 1);
+  }
+  return sign;
+}
+
+// Adds to q's rows, for every product whose factors are open for its sign: |d_w| <= far |d_x|, |d_w| <= far |d_y| and
+// |d_x| + |d_y| <= far |d_w|, so that w moves exactly if both factors do; lb, ub: open one way for these factors, for one
+// open both ways that of `side` first. Every other product moves so too if its factors have got their ways from others (its w
+// then in their sign, whatever stands against it), else it is linear: a factor without a way is held at its value in x, of
+// two the one between finite bounds, which cannot move anyway.
+// False: no product has both factors open.
+bool both_factors(MipProblem& q, const std::vector<Bilinear>& products, const std::vector<double>& x, std::vector<int> sign,
+                  int side, double far, std::vector<double>& lb, std::vector<double>& ub) {
+  std::vector<int> way(static_cast<size_t>(q.num_cols()), 0);
+  const auto open = [&](Index j, int s) { return (way[j] == 0 || way[j] == s) && !is_finite(s > 0 ? ub[j] : lb[j]); };
+  std::vector<char> moves(products.size(), 0);
+  bool any = false;
+  for (size_t k = 0; k < products.size(); ++k) {
+    const Bilinear& b = products[k];
+    for (const int s : {side, -side}) {
+      const int t = sign[k] * s;
+      if (!open(b.x, s) || !open(b.y, t) || (b.x == b.y && s != t)) continue;
+      way[b.x] = s, way[b.y] = t;
+      moves[k] = 1, any = true;
+      break;
+    }
+  }
+  if (!any) return false;
+  for (size_t k = 0; k < products.size(); ++k) {
+    const int s = way[products[k].x] * way[products[k].y];
+    if (!moves[k] && s != 0) moves[k] = 1, sign[k] = s;
+  }
+  std::vector<Index> J, I;
+  std::vector<double> V;
+  for (Index j = 0; j < q.num_cols(); ++j) {
+    for (Index k = q.A.begin(j); k < q.A.end(j); ++k) J.push_back(j), I.push_back(q.A.index[k]), V.push_back(q.A.value[k]);
+  }
+  Index row = q.num_rows();
+  const auto entry = [&](Index col, double v) { J.push_back(col), I.push_back(row), V.push_back(v); };
+  const auto end_row = [&](double lo) { q.row_lb.push_back(lo), q.row_ub.push_back(0.0), ++row; };
+  for (size_t k = 0; k < products.size(); ++k) {
+    const Bilinear& b = products[k];
+    if (moves[k]) {
+      for (const Index j : {b.x, b.y}) {
+        (way[j] > 0 ? lb : ub)[j] = 0.0;  // finite: closed that way
+        entry(b.w, sign[k]), entry(j, -far * way[j]), end_row(-kInf);
+      }
+      for (const Index j : {b.x, b.y}) entry(j, way[j]);
+      entry(b.w, -far * sign[k]), end_row(-kInf);
+      continue;
+    }
+    const bool second = way[b.y] == 0 && (way[b.x] != 0 || (is_finite(lb[b.y]) && is_finite(ub[b.y])));
+    const Index held = second ? b.y : b.x, other = second ? b.x : b.y;
+    lb[held] = ub[held] = 0.0;
+    entry(b.w, 1.0);
+    if (held != other) entry(other, -(q.is_int[held] ? std::round(x[held]) : x[held]));
+    end_row(0.0);
+  }
+  q.A = SparseMatrix::from_triplets(q.num_cols(), row, J, I, V);
+  return true;
+}
+
+}  // namespace
+
+QuadRay product_ray(const MipProblem& p, Index rows, const std::vector<std::vector<double>>& points, double time_limit) {
+  const Timer timer;
+  const auto left = [&] { return time_limit - timer.elapsed(); };
+  if (!(left() > 0.0)) return {};
+  const Index n = p.num_cols();
+  // The model's own rows (the search's tangents follow from the quadratic ones), without the products.
+  std::vector<Index> J, I;
+  std::vector<double> V;
+  for (Index j = 0; j < n; ++j) {
+    for (Index k = p.A.begin(j); k < p.A.end(j); ++k) {
+      if (p.A.index[k] < rows) J.push_back(j), I.push_back(p.A.index[k]), V.push_back(p.A.value[k]);
+    }
+  }
+  MipProblem own = p;
+  own.A = SparseMatrix::from_triplets(n, rows, J, I, V);
+  own.row_lb.resize(static_cast<size_t>(rows)), own.row_ub.resize(static_cast<size_t>(rows));
+  own.bilinear.clear();
+
+  // No way down whatever the products are and the switches allow?
+  MipProblem q = own;
+  q.implications.clear();
+  std::vector<Switched> cones(p.quad_rows.size());
+  for (size_t s = 0; s < cones.size(); ++s) cones[s] = at_switch(p, p.col_ub, q.quad_rows[s]);
+  QuadRay wide = quad_ray(q, rows, nullptr, p.col_lb, p.col_ub, {}, left());
+  if (wide.verdict != QuadRay::Proven) {
+    // The cone's tangent that is the plain row's at v: where the cone touches, x = v, z at its bound, u = c v^2 / (k z).
+    for (size_t s = 0; s < cones.size() && !wide.at.empty(); ++s) {
+      if (cones[s].z < 0 || wide.at[s].empty()) continue;
+      if (!(cones[s].gain > 0.0)) {  // never on: around the centre
+        wide.at[s].clear();
+        continue;
+      }
+      const QuadRow& row = p.quad_rows[s];
+      double square = 0.0;
+      for (size_t k = 0; k < row.qc.size(); ++k) {
+        if (row.qi[k] == row.qj[k]) square += row.qc[k] * wide.at[s][row.qi[k]] * wide.at[s][row.qi[k]];
+      }
+      wide.at[s][cones[s].z] = p.col_ub[cones[s].z];
+      wide.at[s][cones[s].u] = square / cones[s].gain;
+    }
+    return wide;
+  }
+
+  // One: from a feasible point, with its switches. An implication says what its cone says (0 at z = 0), and quad_ray keeps
+  // to it, so improving_ray, which refuses implications, may do without.
+  MipProblem whole = own;
+  whole.bilinear = p.bilinear;
+  whole.implications.clear();
+  std::vector<double> lb, ub;
+  const auto ask = [&](Index m, const std::vector<double>& x) {
+    return left() > 0.0 ? quad_ray(q, m, nullptr, lb, ub, x, left()) : QuadRay{};
+  };
+  const auto hold_products = [&] {
+    for (const Bilinear& b : p.bilinear) {
+      for (const Index j : {b.x, b.y, b.w}) lb[j] = ub[j] = 0.0;  // finite bounds: no part in a direction
+    }
+  };
+  std::vector<std::vector<double>> from;
+  for (const std::vector<double>& x : points) {
+    if (static_cast<Index>(x.size()) == n) from.push_back(x);
+  }
+  const bool any = !from.empty();
+  const std::vector<int> signs =
+      quad_ray_product_level() > 1 ? product_signs(own, p.bilinear, wide.d) : std::vector<int>();
+  if (any && !p.bilinear.empty() && p.bilinear.size() <= kMovedProducts) from.push_back(factors_moved(p, from.front()));
+  for (const std::vector<double>& x : from) {
+    q = own;
+    std::vector<double> held = x;
+    if (p.bilinear.empty()) {
+      // The points hold within 1e-6 only: a continuous switch that close to its bound may be 0, and then its cone is off.
+      for (Index j = 0; j < n; ++j) {
+        if (!p.is_int[j] && x[j] - p.col_lb[j] <= 1e-6) held[j] = p.col_lb[j];
+      }
+    }
+    for (QuadRow& row : q.quad_rows) at_switch(p, held, row);
+    lb = p.col_lb, ub = p.col_ub;
+    QuadRay ray = ask(rows, x);
+    if (ray.verdict != QuadRay::Proven) continue;
+    if (p.bilinear.empty()) {
+      ray.from = x;
+      return ray;
+    }
+    if (!ray.curve) {
+      std::vector<double> d = ray.d;
+      if (integral_ray(p, d) && improving_ray(whole, x, d)) return ray;
+    }
+    // Where the products are linear: all their columns held, then one factor of each.
+    hold_products();
+    ray = ask(rows, x);
+    if (ray.verdict == QuadRay::Proven) return ray;
+    for (const bool first : {true, false}) {
+      lb = p.col_lb, ub = p.col_ub;
+      std::vector<Index> Jh = J, Ih = I;
+      std::vector<double> Vh = V;
+      Index m = rows;
+      for (const Bilinear& b : p.bilinear) {  // w = x_i y: the direction's part in w is x_i times that in y
+        const Index i = first ? b.x : b.y, j = first ? b.y : b.x;
+        lb[i] = ub[i] = 0.0;
+        const double at = p.is_int[i] ? std::round(x[i]) : x[i];
+        Jh.push_back(b.w), Ih.push_back(m), Vh.push_back(1.0);
+        if (at != 0.0 && j != i) Jh.push_back(j), Ih.push_back(m), Vh.push_back(-at);
+        ++m;
+      }
+      q.A = SparseMatrix::from_triplets(n, m, Jh, Ih, Vh);
+      q.row_lb.resize(static_cast<size_t>(m), 0.0), q.row_ub.resize(static_cast<size_t>(m), 0.0);
+      ray = ask(m, x);
+      if (ray.verdict == QuadRay::Proven) return ray;
+    }
+    if (signs.empty()) continue;
+    // Where both factors of a product move.
+    double low = 0.0;  // rows on w with the factors' bounds ask that much of far
+    for (const Bilinear& b : p.bilinear) low = std::max(low, std::ceil(std::abs(x[b.x]) + std::abs(x[b.y])));
+    for (const auto& [size, side] : {std::pair{kBothFar[0], 1}, {kBothFar[0], -1}, {kBothFar[1], 1}, {kBothFar[1], -1}}) {
+      const double far = size + low;
+      q = own;
+      for (QuadRow& row : q.quad_rows) at_switch(p, x, row);
+      lb = p.col_lb, ub = p.col_ub;
+      if (!both_factors(q, p.bilinear, x, signs, side, far, lb, ub)) break;
+      ray = ask(q.num_rows(), x);
+      if (ray.verdict != QuadRay::Proven || ray.curve || !integral_ray(p, ray.d)) continue;
+      // The square passes what it pays for, at most far |d_x| a step, after far / |d_y| steps: the proof's points start there.
+      double least = kInf;
+      for (const Bilinear& b : p.bilinear) {
+        if (ray.d[b.x] != 0.0 && ray.d[b.y] != 0.0) least = std::min({least, std::abs(ray.d[b.x]), std::abs(ray.d[b.y])});
+      }
+      if (improving_ray(whole, x, ray.d, std::ceil(far / std::min(least, 1.0)))) return ray;
+    }
+  }
+  if (any) return {};
+  // No point is known: a way down from whatever point there is, with the cones and the implications as they are.
+  q = own, lb = p.col_lb, ub = p.col_ub;
+  hold_products();
+  QuadRay ray = ask(rows, {});
+  return ray.verdict == QuadRay::Proven ? ray : QuadRay{};
+}
+
 bool quad_descent_enabled() {
   const char* e = std::getenv("MILP_QUAD_DESCENT");
   return e && *e && *e != '0';
@@ -362,6 +676,8 @@ int bounding_tangents(MipProblem& p, const QuadRay& ray, const std::vector<doubl
       if (!e.linearize(v.data(), grad, g, rhs)) return;
     } else {
       if (!q.linearize(v.data(), grad, g, rhs)) return;
+    }
+    if (q.epigraph < 0 && !(q.cone && q.cone_own_side)) {
       // The side is a sum of terms that cancel: what their rounding can have taken from it.
       double size = std::abs(q.cone_h0) + std::sqrt(q.cone_gamma) + (is_finite(q.hi) ? std::abs(q.hi) : 0.0) +
                     (is_finite(q.lo) ? std::abs(q.lo) : 0.0);

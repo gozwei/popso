@@ -691,6 +691,8 @@ TEST(lp_safe_exact_ray_int_tol_near_parallel2768) {
   const milp_test::ScopedEnv inc_orig("MILP_INC_ORIG", "0");
   // MILP_OBJ_STEP (on by default since T-1317) ends the search before such a ray at 4 threads
   const milp_test::ScopedObjStep step_off(0);
+  // so do the cuts that MILP_CUT_OFF_KEEP keeps (on since T-1389): the same optimum, and no such ray
+  const milp_test::ScopedSwitch keep_off(OnceSwitch::CutOffKeep, 0.0);
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0526_near_parallel2768.mps");
   SafeExact sw(1);
   const auto params = [](int threads, unsigned seed, long long nodes) {
@@ -730,7 +732,8 @@ TEST(lp_safe_exact_ray_int_tol_near_parallel2768) {
 }
 
 // T-0530: the defaults (MILP_LP_SAFE_EXACT=1 with MILP_RAY_INT_TOL=1) are that pair: #2768 finishes with nothing set.
-// Its refused rays are those of the solve again without presolve: none since MILP_INC_ORIG=1 (T-1092) spares it.
+// Its refused rays are those of the solve again without presolve: none since MILP_INC_ORIG=1 (T-1092) spares it, and none
+// there either with MILP_CUT_OFF_KEEP (on since T-1389), so that case runs without it.
 TEST(lp_safe_exact_default_near_parallel2768) {
   if (std::getenv("MILP_LP_SAFE_EXACT") != nullptr || std::getenv("MILP_RAY_INT_TOL") != nullptr) return;
   const Model m = read_mps(std::string(MILP_SOURCE_DIR) + "/tests/data/regression/t0526_near_parallel2768.mps");
@@ -742,6 +745,8 @@ TEST(lp_safe_exact_default_near_parallel2768) {
   p.mem_limit_mb = milp_test::kTestMemLimitMb;
   for (const char* inc_orig : {static_cast<const char*>(nullptr), "0"}) {
     const milp_test::ScopedEnv env("MILP_INC_ORIG", inc_orig);
+    milp_test::ScopedSwitch keep;
+    if (inc_orig) keep.set(OnceSwitch::CutOffKeep, 0.0);
     const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
     const SolveResult r = milp_test::solve_unchecked(m, p);
     const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();

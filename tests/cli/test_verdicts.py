@@ -1,6 +1,7 @@
 """Tests of the benchmark tools' verdicts (ctest "verdicts"): right, in band and WRONG (benchmarks/lib/verdict.py),
 for a .sol (run.py --judge, the path of every run), for a reference solver's stored result (load_references, the
-public table) and in the summaries of ab.py. Standard library only; no solver is run.
+public table) and in the summaries of ab.py; and whether tools/lp_resolve.py's solvers agree. Standard library only; no
+solver is run.
 
 usage: python3 test_verdicts.py <source dir>
 """
@@ -18,7 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 SOURCE = None
-run = mps = verdict = ab = None  # benchmarks/ modules, imported in main()
+run = mps = verdict = ab = lp_resolve = None  # benchmarks/ modules, imported in main()
 
 # max 1000 y - z, s.t. y <= x + 0 (row link), x <= 0 (row cap), 1e6 b - w <= 0 (row big), z >= 0; y in [0, 1] continuous,
 # b binary, w <= 0.5. The optimum is 0; rows relaxed by 1e-6 allow y = 2e-6 (objective 0.002).
@@ -214,6 +215,25 @@ class MpsForms(unittest.TestCase):
         self.assertEqual(self.rows(lazy)["b"][1], 3.0)
         with self.assertRaisesRegex(mps.MPSError, "lazy constraint cannot be"):
             self.read("NAME t\nROWS\n N obj\nLAZYCONS\n N f\nENDATA\n")
+
+    def test_two_bound_lines(self):
+        """The 13 cases of tests/test_mps.cpp (mps_two_bound_lines): the solver's reading (MILP_MPS_BV_KEEP)."""
+        for first, second, lb, ub in (
+                ("FX BND x 0", "BV BND x", 0, 0), ("UP BND x 0", "BV BND x", 0, 0), ("FX BND x 1", "BV BND x", 1, 1),
+                ("LO BND x 1", "BV BND x", 1, 1), ("FX BND x 3", "BV BND x", 3, 1), ("UP BND x -1", "BV BND x", 0, -1),
+                ("UP BND x 5", "BV BND x", 0, 1), ("BV BND x", "FX BND x 0", 0, 0), ("BV BND x", "UP BND x 0", 0, 0),
+                ("BV BND x", "UP BND x 5", 0, 5), ("UP BND x 3", "UP BND x 5", 0, 5), ("UP BND x 5", "UP BND x 3", 0, 3),
+                ("FX BND x 0", "UP BND x 4", 0, 4)):
+            with self.subTest(first=first, second=second):
+                m = self.read(f"NAME t\nROWS\n N obj\n L r\nCOLUMNS\n x obj 1 r 1\n y obj 1 r 1\nRHS\n RHS r 9\n"
+                              f"BOUNDS\n {first}\n {second}\nENDATA\n")
+                self.assertEqual(self.columns(m), {"x": (1.0, lb, ub, "BV" in first + second),
+                                                   "y": (1.0, 0.0, math.inf, False)})
+                # The judge takes the points within the bounds, and no point where the lines leave no value.
+                for x in (-1, 0, 1, 3):
+                    ok = lb <= x <= ub
+                    self.assertEqual(mps.verify(m, {"x": x, "y": 0}).feasible, ok, x)
+                    self.assertEqual(verdict.band_check(m, {"x": x, "y": 0})["ok"], ok, x)
 
 
 # min 2 x + 3 y + 100, s.t. x + y >= 4, x, y in [0, 1e9]: the optimum is 108. MAX: max -2 x - 3 y - 100, the optimum
@@ -930,14 +950,66 @@ class Summaries(unittest.TestCase):
             self.assertIn(f"INVALID 0  gap open 0  numeric point off {n}  shifted geomean", out.getvalue())
 
 
+class ResolveAgreement(unittest.TestCase):
+    """compare() of benchmarks/tools/lp_resolve.py (T-1347): after every change all runs of all solvers say optimal,
+    with one objective."""
+    LABELS = ["first", "capacities", "demand"]
+    PLACES = [(s, r, k) for s in ("python", "c", "highs") for r in range(2) for k in range(3)]
+
+    def compared(self, *changed):
+        """compare() of two runs of each solver, in which `changed` ((solver, run, solve), field, value) differ."""
+        results = {s: [{"size": [3, 4, 5], "version": "1.15.1" if s == "highs" else "0.27.0",
+                        "solves": [{"label": x, "status": "Optimal" if s == "highs" else "OPTIMAL", "objective": z}
+                                   for x, z in zip(self.LABELS, (100.0, -250.0, 0.0))]} for _ in range(2)]
+                   for s in ("python", "c", "highs")}
+        for (s, r, k), field, value in changed:
+            results[s][r]["solves"][k][field] = value
+        return lp_resolve.compare(results, self.LABELS)
+
+    def test_agree(self):
+        self.assertEqual(self.compared(), ([], 0.0))
+        faults, largest = self.compared((("c", 1, 1), "objective", -250.0 * (1 + 5e-8)))
+        self.assertEqual(faults, [])
+        self.assertAlmostEqual(largest, 5e-8, delta=1e-12)
+
+    def test_no_objective(self):
+        """Wherever it stands: max() and min() skip a NaN that is not the first value."""
+        for bad in (math.nan, math.inf, -math.inf):
+            for place in self.PLACES:
+                with self.subTest(bad=bad, place=place):
+                    faults, _ = self.compared((place, "objective", bad))
+                    self.assertEqual(len(faults), 1)
+                    self.assertIn(f"no finite objective: {lp_resolve.SOLVERS[place[0]]} {bad}", faults[0])
+            for solvers in (("python",), ("c",), ("highs",), ("python", "c", "highs")):
+                with self.subTest(bad=bad, solvers=solvers):
+                    faults, _ = self.compared(*((p, "objective", bad) for p in self.PLACES if p[0] in solvers))
+                    self.assertEqual(len(faults), 3)
+
+    def test_other_answer(self):
+        for place in self.PLACES:
+            for field, value, says in (("objective", 100.0 * (1 + 2e-7) if place[2] == 0 else 7.0, "objectives differ"),
+                                       ("status", "TIME_LIMIT", "says TIME_LIMIT")):
+                with self.subTest(place=place, field=field):
+                    faults, _ = self.compared((place, field, value))
+                    self.assertEqual(len(faults), 1)
+                    self.assertIn(says, faults[0])
+
+    def test_other_solves(self):
+        faults, largest = self.compared((("highs", 1, 2), "label", "capacities"))
+        self.assertEqual(faults, ["HiGHS has not solved what the others have"])
+        self.assertTrue(math.isnan(largest))
+
+
 def main():
-    global SOURCE, run, mps, verdict, ab
+    global SOURCE, run, mps, verdict, ab, lp_resolve
     SOURCE = os.path.abspath(sys.argv.pop(1))
     sys.path.insert(0, os.path.join(SOURCE, "benchmarks"))
     import ab as ab_
     import run as run_
     from lib import mps as mps_, verdict as verdict_
-    run, mps, verdict, ab = run_, mps_, verdict_, ab_
+    sys.path.append(os.path.join(SOURCE, "benchmarks", "tools"))
+    import lp_resolve as lp_resolve_
+    run, mps, verdict, ab, lp_resolve = run_, mps_, verdict_, ab_, lp_resolve_
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # gate_order.py; PYTHONSAFEPATH=1 leaves it out (T-0913)
     import gate_order
     unittest.main(**gate_order.options())

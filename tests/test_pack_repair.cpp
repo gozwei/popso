@@ -19,6 +19,7 @@
 #include "milp/heuristics/pack_repair.hpp"
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/mip_problem.hpp"
+#include "milp/solver/pattern_bound.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
@@ -621,7 +622,13 @@ TEST(pack_repair_solves_match_the_oracle) {
 // A corrupted point, whether refused against the model or lost in the searched problem, leaves the solve as without the
 // switch: no cutoff, no fixing. The corrupted points have fewer open bins than the optimum (a cutoff from their
 // objective would end the solve without a solution), or hold the model with another objective than claimed.
+// Without the pattern bound (on by default since T-1325): it makes its own point only where this one left none, so the
+// solve without the switch would hold that point and the solves with a point lost later would not.
 TEST(pack_repair_corrupted_points_change_nothing) {
+  struct NoPattern {
+    NoPattern() { set_pattern_bound_mode(0); }
+    ~NoPattern() { set_pattern_bound_mode(-1); }
+  } no_pattern;
   const Pack q = family(2, 14, 9, false);
   const Model m = q.model();
   SolveResult off;

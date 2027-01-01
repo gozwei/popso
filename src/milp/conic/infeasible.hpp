@@ -33,24 +33,36 @@ struct InfeasProof {
   };
   Verdict verdict = Open;
   std::vector<double> x;
-  int rounds = 0;  // LPs solved
+  int rounds = 0;      // LPs solved
+  bool spent = false;  // Open for want of work (ProofWork): with more it may be proven
 };
 const char* to_string(InfeasProof::Verdict v);
+
+// The most work a proof may take: `least`, or per_entry for each entry of p's rows where that is more (MILP_OA_SIDE_EXACT=2,
+// T-1326). A proof with such a bound keeps its memory to the rows' entries too, not to the square of a row's length; what it
+// has not proven by then is open. As constructed: no bound but the 200 LPs and the time limit.
+struct ProofWork {
+  double least = kInf, per_entry = 0.0;
+  bool bounded() const { return least < kInf; }
+};
+// The bound of every such proof but recentred_conic's first look, in units of about 3 ns: on rows of up to about 6,000
+// entries enough for the tangents of all 200 LPs. (Small models with dense rows took up to 192.)
+inline constexpr ProofWork kFullProof{2e8, 1000.0};
 
 // cp and map: p's conic form (conic_relaxation); z: the certificate's multipliers of cp's G rows. Products
 // (p.bilinear) are left out: the rest of p is a relaxation of p. feas_tol: the LP's primal tolerance. Proven at any of them
 // says that p has no point; a looser one leaves open what is that close to a point. The model's INFEASIBLE asks the LP's
 // own (1e-6). A node of the search only needs to have no point to be pruned and asks 1e-9: nc fuzz 85612-204's nodes of x1
 // within 1e-7 of sqrt(5.5) miss a lifted row by 1.1e-6, which the LP at 1e-6 took for a point (the claims open, every
-// node dropped, the result NUMERIC). With the switch off the claims are trusted.
+// node dropped, the result NUMERIC). With the switch off the claims are trusted. most: see ProofWork.
 InfeasProof prove_infeasible(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const std::vector<double>& z,
-                             double time_limit, double feas_tol = Tolerances{}.primal_feas);
+                             double time_limit, double feas_tol = Tolerances{}.primal_feas, const ProofWork& most = {});
 
 // A claim r where another switch asks for a proof (MILP_OA_PROOF, MILP_QUAD_INT_SLACK): conic_infeasible_proven at tol, or,
 // with MILP_CONIC_INFEAS, prove_infeasible at feas_tol. The first has no proof on free columns (sum (x_i - x_{i+1})^2 <= r,
 // x_0 = 0, the last at least 100), and nodes within its tolerance are left open (T-0993: with all three switches on, claims
-// that MILP_CONIC_INFEAS proves ended NUMERIC).
+// that MILP_CONIC_INFEAS proves ended NUMERIC). most: prove_infeasible's.
 bool conic_claim_proven(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const ConicResult& r, double tol,
-                        double time_limit, double feas_tol);
+                        double time_limit, double feas_tol, const ProofWork& most = {});
 
 }  // namespace milp

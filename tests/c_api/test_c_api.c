@@ -1,5 +1,9 @@
 /* Tests of the C API (include/popso.h), compiled as C99. */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200112L /* setenv */
+#endif
+
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -371,6 +375,43 @@ static void test_files_and_start(void) {
   remove(sol);
 }
 
+static void set_switch(const char* name, const char* value) { /* NULL: unset */
+#ifdef _WIN32
+  _putenv_s(name, value ? value : "");
+#else
+  if (value) setenv(name, value, 1);
+  else unsetenv(name);
+#endif
+}
+
+/* min x + y  s.t.  x y = 4,  1 <= x, y <= 4: 4 at (2, 2). The start (1, 1) misses the product; its objective 2 is no
+ * bound on the answer (MILP_START_CHECK, T-1357; on by default since T-1389), and a start that holds stays one. */
+static void test_start_that_misses(void) {
+  popso_model* m = popso_create();
+  const int vars[2] = {0, 1};
+  const double ones[2] = {1.0, 1.0};
+  const double twos[2] = {2.0, 2.0};
+  const double* starts[2];
+  double obj;
+  int k, row = -1;
+  starts[0] = ones;
+  starts[1] = twos;
+  CHECK_OK(popso_add_var(m, 1.0, 4.0, 1.0, POPSO_CONTINUOUS, "x", NULL));
+  CHECK_OK(popso_add_var(m, 1.0, 4.0, 1.0, POPSO_CONTINUOUS, "y", NULL));
+  CHECK_OK(popso_add_row(m, 0, NULL, NULL, 4.0, 4.0, "c", &row));
+  CHECK_OK(popso_add_qrow_terms(m, row, 1, &vars[0], &vars[1], &ones[0]));
+  CHECK_OK(popso_set_param(m, "threads", 1));
+  set_switch("MILP_START_CHECK", NULL);
+  for (k = 0; k < 2; ++k) {
+    CHECK_OK(popso_set_start(m, 2, vars, starts[k]));
+    CHECK_OK(popso_solve(m));
+    CHECK(popso_get_status(m) == POPSO_STATUS_OPTIMAL);
+    CHECK_OK(popso_get_objective(m, &obj));
+    CHECK(fabs(obj - 4.0) <= 4e-4);
+  }
+  popso_free(m);
+}
+
 /* Semi-continuous variables, SOS constraints and indicator constraints.
  * min x + 10 y + 3 b + 0.1 u + 0.2 v  s.t.  x + y >= 1, u + v >= 1 (u, v SOS1, the larger index preferred
  * by cost), x semi-continuous in {0} u [2, 5]; indicator b = 0 -> x <= 0 (x needs b = 1).
@@ -667,6 +708,79 @@ static void test_objectives(void) {
   popso_free(m);
 }
 
+/* min x^2 - 7 x - z, x + z <= 9, z binary, x of type vtype with the bounds 0..5 set after it was added. */
+static popso_model* build_square(int vtype) {
+  popso_model* m = popso_create();
+  const int cols[2] = {0, 1}, zero = 0;
+  const double ones[2] = {1.0, 1.0}, two = 2.0;
+  CHECK_OK(popso_add_var(m, 0.0, 1.0, -7.0, vtype, "x", NULL));
+  CHECK_OK(popso_add_var(m, 0.0, 1.0, -1.0, POPSO_BINARY, "z", NULL));
+  CHECK_OK(popso_add_row(m, 2, cols, ones, -POPSO_INFINITY, 9.0, "r", NULL));
+  CHECK_OK(popso_set_q(m, 1, &zero, &zero, &two));
+  CHECK_OK(popso_set_param(m, "threads", 1));
+  CHECK_OK(popso_set_var_bounds(m, 0, 0.0, 5.0));
+  return m;
+}
+
+/* MILP_BINARY_BOUNDS (on by default since T-1389): bounds set on a binary variable are cut to [0, 1]. */
+static void test_binary_bounds(void) {
+  popso_model* m;
+  double lb, ub, obj, x[2];
+  int vt;
+
+  /* Off: the bounds stay as given, and x^2 is taken as x: x = 5 (-11), the optimum of neither reading. */
+  set_switch("MILP_BINARY_BOUNDS", "0");
+  m = build_square(POPSO_BINARY);
+  CHECK_OK(popso_get_var(m, 0, &lb, &ub, NULL, &vt));
+  CHECK(lb == 0.0 && ub == 5.0 && vt == POPSO_BINARY);
+  CHECK_OK(popso_solve(m));
+  CHECK_OK(popso_get_objective(m, &obj));
+  CHECK_NEAR(obj, -11.0);
+  popso_free(m);
+
+  /* On, as with nothing set: x in 0..1, x = 1. */
+  set_switch("MILP_BINARY_BOUNDS", NULL);
+  m = build_square(POPSO_BINARY);
+  CHECK_OK(popso_get_var(m, 0, &lb, &ub, NULL, &vt));
+  CHECK(lb == 0.0 && ub == 1.0 && vt == POPSO_BINARY);
+  CHECK_OK(popso_solve(m));
+  CHECK(popso_get_status(m) == POPSO_STATUS_OPTIMAL);
+  CHECK_OK(popso_get_objective(m, &obj));
+  CHECK_NEAR(obj, -7.0);
+  CHECK_OK(popso_get_solution(m, x, 2));
+  CHECK_NEAR(x[0], 1.0);
+  /* Infinite bounds, and bounds inside [0, 1], which stay. */
+  CHECK_OK(popso_set_var_bounds(m, 0, -POPSO_INFINITY, POPSO_INFINITY));
+  CHECK_OK(popso_get_var(m, 0, &lb, &ub, NULL, NULL));
+  CHECK(lb == 0.0 && ub == 1.0);
+  CHECK_OK(popso_set_var_bounds(m, 0, 0.0, 0.0));
+  CHECK_OK(popso_get_var(m, 0, &lb, &ub, NULL, NULL));
+  CHECK(lb == 0.0 && ub == 0.0);
+  /* No value left: POPSO_OK, and the model is infeasible; other bounds make it feasible again. */
+  CHECK_OK(popso_set_var_bounds(m, 0, 2.0, 5.0));
+  CHECK_OK(popso_get_var(m, 0, &lb, &ub, NULL, NULL));
+  CHECK(lb == 2.0 && ub == 1.0);
+  CHECK_OK(popso_solve(m));
+  CHECK(popso_get_status(m) == POPSO_STATUS_INFEASIBLE);
+  CHECK_OK(popso_set_var_bounds(m, 0, -5.0, -1.0));
+  CHECK_OK(popso_solve(m));
+  CHECK(popso_get_status(m) == POPSO_STATUS_INFEASIBLE);
+  CHECK_OK(popso_set_var_bounds(m, 0, 0.0, 5.0));
+  CHECK_OK(popso_solve(m));
+  CHECK_OK(popso_get_objective(m, &obj));
+  CHECK_NEAR(obj, -7.0);
+  popso_free(m);
+
+  /* A general integer keeps 0..5: x = 3 or 4. */
+  m = build_square(POPSO_INTEGER);
+  CHECK_OK(popso_get_var(m, 0, &lb, &ub, NULL, NULL));
+  CHECK(lb == 0.0 && ub == 5.0);
+  CHECK_OK(popso_solve(m));
+  CHECK_OK(popso_get_objective(m, &obj));
+  CHECK_NEAR(obj, -13.0);
+  popso_free(m);
+}
+
 #define RUN(t)                     \
   do {                             \
     fprintf(stderr, "c_api: %s\n", #t); \
@@ -686,8 +800,10 @@ int main(void) {
   RUN(test_errors_and_params);
   RUN(test_infeasible_and_lp);
   RUN(test_files_and_start);
+  RUN(test_start_that_misses);
   RUN(test_control_and_fixed_duals);
   RUN(test_objectives);
+  RUN(test_binary_bounds);
   if (failures) {
     fprintf(stderr, "c_api: %d of %d checks failed\n", failures, checks);
     return 1;

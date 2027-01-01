@@ -189,6 +189,11 @@ Model::Violation Model::violation(const std::vector<double>& x) const {
   return v;
 }
 
+bool Model::binary_bounds() {
+  const char* v = std::getenv("MILP_BINARY_BOUNDS");
+  return !(v && *v) || std::atoi(v) != 0;  // on by default since T-1389
+}
+
 void Model::validate() const {
   const size_t n = obj.size(), m = row_lb.size();
   if (col_lb.size() != n || col_ub.size() != n || col_type.size() != n || col_names.size() != n)

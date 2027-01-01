@@ -17,6 +17,10 @@ namespace {
 constexpr int kRuns = 3;
 constexpr int kGridBits = 40;  // left for a coefficient: 13 bits of a double
 constexpr double kEps = std::numeric_limits<double>::epsilon();
+// The proof after a run that stopped, under MILP_OA_SIDE_EXACT=2 (T-1326). The first LP proves that a chain has no point
+// where it has none (24 of 129 to 8,193 columns, equal weights and not); small models with dense rows took up to 192 LPs. So
+// it is a short look, and the full one (kFullProof) comes only where no run finds a point.
+constexpr ProofWork kFirstLook{1e7, 250.0};
 
 // A plain sum of products that knows whether it lost anything.
 struct Plain {
@@ -123,10 +127,27 @@ bool recentre(const MipProblem& p, const std::vector<double>& at, Recentred& out
 }
 
 RecentredConic recentred_conic(const MipProblem& p, std::vector<double> at, ConicOptions co,
-                               const std::function<double(const std::vector<double>&)>& miss, double tol, const Logger& log) {
+                               const std::function<double(const std::vector<double>&)>& miss, double tol, const Logger& log,
+                               bool bounded) {
   RecentredConic out;
   const Timer timer;
   const double limit = co.time_limit;
+  const auto proven = [&](const MipProblem& q, const ConicProblem& cp, const ConicMap& map, const ConicResult& cr,
+                          const ProofWork& most) {
+    const InfeasProof proof = prove_infeasible(q, cp, map, cr.z, limit - timer.elapsed(), Tolerances{}.primal_feas, most);
+    out.infeasible = proof.verdict == InfeasProof::Proven;
+    log.log(1, "  conic method around its own point: %s, %s on the model's rows (%d LPs, MILP_OA_SIDE_EXACT)\n",
+            to_string(cr.status), to_string(proof.verdict), proof.rounds);
+    return proof;
+  };
+  // The bounded proof after the first run that ended for want of work: asked again, with more, if no run finds a point.
+  struct {
+    bool any = false;
+    MipProblem p;
+    ConicProblem cp;
+    ConicMap map;
+    ConicResult cr;
+  } open;
   for (int run = 0; run < kRuns; ++run) {
     Recentred r;
     ConicProblem cp;
@@ -137,11 +158,11 @@ RecentredConic recentred_conic(const MipProblem& p, std::vector<double> at, Coni
     const bool stopped = cr.status == ConicStatus::NumericalError || cr.status == ConicStatus::IterationLimit;
     // A run that stopped without a claim: its multipliers may still say where to look (once: up to 200 LPs).
     if (r.exact && (cr.status == ConicStatus::PrimalInfeasible || (stopped && run == 0 && !cr.z.empty()))) {
-      const InfeasProof proof = prove_infeasible(r.p, cp, map, cr.z, limit - timer.elapsed());
-      out.infeasible = proof.verdict == InfeasProof::Proven;
-      log.log(1, "  conic method around its own point: %s, %s on the model's rows (%d LPs, MILP_OA_SIDE_EXACT)\n",
-              to_string(cr.status), to_string(proof.verdict), proof.rounds);
+      const InfeasProof proof = proven(r.p, cp, map, cr, !bounded ? ProofWork{} : stopped ? kFirstLook : kFullProof);
       if (out.infeasible || !stopped) break;
+      if (bounded && proof.verdict == InfeasProof::Open && proof.spent) {
+        open.any = true, open.p = r.p, open.cp = cp, open.map = map, open.cr.status = cr.status, open.cr.z = cr.z;
+      }
     }
     if ((cr.status != ConicStatus::Optimal && !stopped) || cr.x.size() != at.size()) {
       log.log(1, "  conic method around its own point: %s (MILP_OA_SIDE_EXACT)\n", to_string(cr.status));
@@ -158,6 +179,7 @@ RecentredConic recentred_conic(const MipProblem& p, std::vector<double> at, Coni
     }
     if (v <= tol) break;
   }
+  if (open.any && !out.infeasible && (out.x.empty() || out.violation > tol)) proven(open.p, open.cp, open.map, open.cr, kFullProof);
   return out;
 }
 

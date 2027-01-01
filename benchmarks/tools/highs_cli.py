@@ -49,6 +49,8 @@ def main():
     if math.isfinite(a.time_limit):
         h.setOptionValue("time_limit", a.time_limit)
     h.setOptionValue("threads", a.threads)
+    if a.threads > 1:  # `threads` alone leaves HiGHS 1.15.1's tree search at one worker (lib/refsolvers.py)
+        h.setOptionValue("parallel", "on")
     h.setOptionValue("mip_rel_gap", 0.05 if bug == "suboptimal" else a.gap)
     if h.readModel(a.model) == highspy.HighsStatus.kError:
         print("cannot read model", file=sys.stderr)

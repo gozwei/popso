@@ -619,6 +619,14 @@ class DualSimplex {
   static int open_list_mode();
   // Tests: 0 to 2 for the whole process, -1 returns to the environment.
   static void set_open_list(int mode);
+  // MILP_LP_DUALS_BY_ROW (T-1382, found by T-1368; off): the reduced costs recomputed from scratch (compute_duals: after
+  // every refactorization, at cold starts) are formed over the rows with a nonzero dual, where those hold less than half
+  // of the matrix, instead of over all columns (reduced_costs.hpp). The same values, so the same pivots, work() and
+  // result. =2 also runs the loop over the columns, aborts at the first difference, and counts both forms' uses
+  // (check_counts().duals_by_row, duals_by_col).
+  static int duals_by_row_mode();
+  // Tests: 0 to 2 for the whole process, -1 returns to the environment.
+  static void set_duals_by_row(int mode);
   // MILP_LP_REFUSED_BOUND (T-0806, found by T-0781; =3 by default since T-0723): an optimal solve can keep a column whose
   // reduced cost still moves it toward an infinite side and that no ratio step measures ("open"): it stands at its nominal
   // step (MILP_LP_RATIO_DEGEN), its step is 0 or a row proves it too short, or nothing blocks it. The safe bound charges such a
@@ -1323,6 +1331,8 @@ class DualSimplex {
     // MILP_LP_IMPLIED_PROP: bound propagations run (one per state of the bounds and rows that needed one), their
     // rounds, and the finite bounds they gave where no single row bounds the column (implied_side's calls).
     long long prop_builds = 0, prop_rounds = 0, prop_bounds = 0;
+    // MILP_LP_DUALS_BY_ROW=2 (never counted below it): reduced costs recomputed over the rows, and over the columns.
+    long long duals_by_row = 0, duals_by_col = 0;
     // MILP_SAFE_HIDDEN: range repairs that fired only by the hidden charges (optimal solves), safe_objective calls
     // that gave an LP as below its objective for them.
     long long hidden_fired = 0, hidden_below = 0;
@@ -1976,6 +1986,7 @@ class DualSimplex {
   double tol(Index j) const { return ftol_[j]; }  // relative primal tolerance factor of variable j
   void compute_primal();
   bool compute_duals(bool check = false);  // check: basic reduced costs vanish (fresh-factor level)
+  std::vector<double> row_sc_, row_d_;     // its scratch: MILP_LP_DUALS_BY_ROW with check, and =2
   bool primal_residuals_small(double ptol);  // ptol: read on an LP with scaled columns only
   void note_move(Index j, double old_x);
   void rebuild_infeasible(double ptol);

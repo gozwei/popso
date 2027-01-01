@@ -31,19 +31,6 @@ uint64_t hash_value(double v) {
 
 constexpr long long kNoLimit = std::numeric_limits<long long>::max();
 
-// The automatic work limit for a graph of `size` vertices plus edges: min(60 size + 3e7, 4e8) units. MILP_SYM_WORK
-// (T-0275, unset: this limit) multiplies it by a factor below 1e6 or replaces it by a number from 1e6 up ("inf": no
-// limit). On the 240 set the limit stops 19 of the 85 detections with generators, after 0.03 to 2.3 s (T-0248).
-long long auto_work_limit(long long size) {
-  const long long base = std::min<long long>(60 * size + 30000000LL, 400000000LL);
-  const char* v = std::getenv("MILP_SYM_WORK");
-  if (v == nullptr || *v == '\0') return base;
-  const double x = std::atof(v);
-  if (!(x > 0.0)) return base;
-  const double w = x < 1e6 ? x * static_cast<double>(base) : x;
-  return w >= 9e18 ? kNoLimit : static_cast<long long>(w);
-}
-
 // Search nodes per candidate image before it is given up: MILP_SYM_TRY_NODES (T-0275, default 256; 0 or less: no cap).
 long long try_node_cap() {
   const char* v = std::getenv("MILP_SYM_TRY_NODES");
@@ -467,7 +454,7 @@ void Detector::run(Symmetry& out) {
 void Detector::search() {
   build();
   const long long size = static_cast<long long>(nv_) + astart_[nv_];
-  work_limit_ = o_.work_limit > 0 ? o_.work_limit : auto_work_limit(size);
+  work_limit_ = o_.work_limit > 0 ? o_.work_limit : symmetry_work_limit(size);
   node_cap_ = try_node_cap();
   refine();
   if (aborted_ || target() < 0) return;
@@ -514,6 +501,18 @@ void Detector::search() {
 }
 
 }  // namespace
+
+// MILP_SYM_WORK (T-0275, unset: the base limit) multiplies it by a factor below 1e6 or replaces it by a number from 1e6 up
+// ("inf": no limit). On the 240 set the limit stops 19 of the 85 detections with generators, after 0.03 to 2.3 s (T-0248).
+long long symmetry_work_limit(long long size) {
+  const long long base = std::min<long long>(60 * size + 30000000LL, 400000000LL);
+  const char* v = std::getenv("MILP_SYM_WORK");
+  if (v == nullptr || *v == '\0') return base;
+  const double x = std::atof(v);
+  if (!(x > 0.0)) return base;
+  const double w = x < 1e6 ? x * static_cast<double>(base) : x;
+  return w >= 9e18 ? kNoLimit : static_cast<long long>(w);
+}
 
 // Read per detection (one getenv), so that tests can set it.
 bool symmetry_local_default() {

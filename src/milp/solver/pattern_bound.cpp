@@ -462,7 +462,10 @@ const char* place(const MipProblem& p, const Form& f, const std::vector<std::vec
 const CandidateOrigin kPatternOrigin{"Pattern bound", "patterns", count_outcome};
 
 int pattern_bound_mode() {
-  static const int mode = [] { const char* v = std::getenv("MILP_PATTERN_BOUND"); return v ? std::atoi(v) : 0; }();
+  static const int mode = [] {
+    const char* v = std::getenv("MILP_PATTERN_BOUND");
+    return v && *v ? std::atoi(v) : 1;  // on by default since T-1325
+  }();
   const int o = g_mode.load(std::memory_order_relaxed);
   return o >= 0 ? o : mode;
 }

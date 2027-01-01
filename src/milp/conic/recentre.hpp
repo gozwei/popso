@@ -43,8 +43,11 @@ struct RecentredConic {
 };
 // At most three runs, each around the last one's point (also one where a numerical error stopped it), until a point's miss is
 // at most tol. miss: the caller's measure of a point in p's columns, by which it judges the result: a point within 1e-6 of
-// a side of 100 may be 1e-4 off, and one more run around it brings that to rounding. co.time_limit: for all.
+// a side of 100 may be 1e-4 off, and one more run around it brings that to rounding. co.time_limit: for all. bounded
+// (MILP_OA_SIDE_EXACT=2): the proofs asked for are (ProofWork); one that ends sooner for it is open, the runs go on as after
+// any open one, and it is asked for once more, with more work, where none of them found a point.
 RecentredConic recentred_conic(const MipProblem& p, std::vector<double> at, ConicOptions co,
-                               const std::function<double(const std::vector<double>&)>& miss, double tol, const Logger& log);
+                               const std::function<double(const std::vector<double>&)>& miss, double tol, const Logger& log,
+                               bool bounded = false);
 
 }  // namespace milp

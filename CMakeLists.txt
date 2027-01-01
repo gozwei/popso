@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(popso LANGUAGES CXX VERSION 0.28.0)
+project(popso LANGUAGES CXX VERSION 0.29.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -151,7 +151,8 @@ if(POPSO_BUILD_TESTS)
     add_test(NAME reference_options
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/cli/test_reference_options.py
                      ${CMAKE_SOURCE_DIR})
-    # benchmarks/tools/nc_fuzz.py's tolerance band (T-0882); the parts that need SCIP run only where pyscipopt imports.
+    # The judge of the random testers benchmarks/tools/nc_fuzz.py and qc_fuzz.py, and their model families (T-0882,
+    # T-1334); the parts that need SCIP run only where pyscipopt imports.
     add_test(NAME nc_fuzz_judge
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/cli/test_nc_fuzz_judge.py $<TARGET_FILE:popso>
                      ${CMAKE_SOURCE_DIR})

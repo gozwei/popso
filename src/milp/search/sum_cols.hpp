@@ -1,7 +1,8 @@
 #pragma once
-// MILP_SUM_COLS (T-1227; 0: off; 1: statistics only; 2: in the model; 3, the default since T-1317: in the model, but only
-// the sums (a) below, probed for at most kSumProbeWorkMin whatever the root LP took, T-1300): sums of integer columns,
-// probed at the root LP as strong branching probes columns.
+// MILP_SUM_COLS (T-1227; 0: off; 1: statistics only; 2: in the model; 3: in the model, but only the sums (a) below, probed
+// for at most kSumProbeWorkMin whatever the root LP took, T-1300; 4, the default since T-1389: as 3, and where no sum (a)
+// wins the integer columns that presolve substituted out, T-1352): sums of integer columns, probed at the root LP as
+// strong branching probes columns.
 //
 // Integer columns can stand in for each other without being interchangeable. A branch on one of them then moves the LP on
 // to the next one, while a branch on their sum ("at most 3 of these", "at least 4") cannot be dodged. A sum of integer
@@ -28,15 +29,30 @@
 // Only the caller's own limits (the solve's time limit, an interrupt, a work stop) can cut it short, and then it has no
 // winners (SumProbe::cut_short).
 //
-// In the model (MILP_SUM_COLS=2 and 3; T-1227). The search that has solved the root LP and probed ends there and hands the
+// The counts (MILP_SUM_COLS=4; T-1352, from T-1316's finds). A model may have integer columns that only count others,
+// n = sum x, which presolve substitutes out: the LP is smaller without them, and a branch on n is gone with them. They are
+// read back from presolve's record (Presolver::defined_integers): each integer column that is, over the columns left, a sum
+// of integer ones with whole coefficients, of at least min_cols terms and more than two values (what a branch on a binary's
+// sum says, branches on its terms say too). They are for models where single columns move nothing, so:
+//  - level 3 comes first; if a sum (a) wins, the record is not read;
+//  - at the first root LP they are probed as the sums (a) are, and none wins if a branch on one of the probed columns
+//    raises the bound on both sides (SumProbeOptions::alone). The root goes on with its cuts either way;
+//  - behind the cut loop the winners are probed once more, alone, on a copy of the LP that the cuts left. If a branch on
+//    at least one of them still raises the bound on both sides they all go into the model, else the cuts have done their
+//    work and the search stays as it is.
+// The presolved model is never changed by them, and their bounds are the terms', not the record's: a whole-number sum of
+// integer columns is an integer whatever the record says.
+//
+// In the model (MILP_SUM_COLS=2 to 4; T-1227). The search that has solved the root LP and probed ends there and hands the
 // winners back (MipResult::sum_root); solver.cpp makes the model with them (SumRoot::problem: an integer column s and
 // an equation sum - s = 0 each) and searches that one, from the same LP basis (SearchOptions::sum_root). The rest is
 // the search as it is: it may branch on s, and its cuts and its propagation see s as any integer column. Without a
 // winner the first search goes on. The sums are the last columns; solver.cpp gives a point their values
 // (SumRoot::extend) and takes them off again before postsolve. A restart presolves the model with them, keeps them
-// (PresolveOptions::keep_cols) and probes no more.
+// (PresolveOptions::keep_cols) and probes no more. With the counts the first search ends behind its cut loop; the second
+// one starts from the basis of its first root LP, as with the other sums, and makes its own cuts.
 // The probe is asked for by the root's cut loop, once the root LP is solved: no sums with MILP_NO_CUTS=1, nor in a solve
-// without presolve or raced by several searches.
+// without presolve or raced by several searches, nor in a sub-MIP.
 
 #include <array>
 #include <functional>
@@ -49,20 +65,20 @@
 
 namespace milp {
 
-// MILP_SUM_COLS, 0 to 3 (above). Read on every call (tests set it).
+// MILP_SUM_COLS, 0 to 4 (above). Read on every call (tests set it).
 int sum_cols_mode();
 // MILP_SUM_COLS_SRC: the sources the sums are read off, a bit each (SumCollectOptions::sources; default 1, the rows with
-// continuous columns, and at the levels 1 and 2 7, all three).
+// continuous columns, and at the levels 1 and 2 7, all three). Level 4's counts have no bit: they are the level.
 int sum_cols_sources();
 
-enum class SumSource : signed char { MixedRow = 0, IntegerRow = 1, Cost = 2 };
+enum class SumSource : signed char { MixedRow = 0, IntegerRow = 1, Cost = 2, Defined = 3 };
 
 // sum_k terms[k].second x[terms[k].first]: columns in increasing order, whole-number coefficients.
 struct ColumnSum {
   std::vector<std::pair<Index, double>> terms;
   double lb = 0.0, ub = 0.0;  // whole numbers, valid for every feasible point: from the columns' bounds and the row's sides
   SumSource source = SumSource::Cost;
-  Index row = -1;             // the row it was read off (-1: the costs)
+  Index row = -1;             // the row it was read off (-1: the costs, or presolve's record)
   double value(const double* x) const {
     double v = 0.0;
     for (const auto& [j, a] : terms) v += a * x[j];
@@ -72,17 +88,20 @@ struct ColumnSum {
 
 struct SumCollectOptions {
   int sources = 7;          // 1: rows with continuous columns (a), 2: rows of integer columns only (b), 4: the costs (c)
-  Index min_cols = 8;       // integer columns of a row, or columns with a cost, to read sums off it
+  Index min_cols = 8;       // integer columns of a row, or columns with a cost, to read sums off it; terms of a count
   int max_classes = 8;      // different coefficients or costs up to which each class gives a sum
   size_t max_sums = 600;    // the costs' sums first, then the rows' by decreasing length
   double max_bound = 1e8;   // a sum whose bounds reach this is left out
   long long max_terms = 0;  // a sum with more terms is left out (0: no limit)
   long long work_limit = 0; // entries touched (0: 2e7 + 20 nnz); the sums collected by then stand
+  // The counts, taken before all others, with the bounds their columns had. One with fewer than min_cols terms or, by those
+  // bounds, no more than two values is left out, and so is one over a column that is not integer in the model.
+  const std::vector<ColumnSum>* defined = nullptr;
 };
 
 struct SumCandidates {
   std::vector<ColumnSum> sums;
-  std::array<Index, 3> by_source{};  // SumSource
+  std::array<Index, 4> by_source{};  // SumSource
   Index repeated = 0;                // found twice, or tied to one that is there by an equation
   Index known = 0;                   // a column of the model, or a constant, by an equation
   Index wide = 0;                    // left out by max_bound or max_terms
@@ -102,6 +121,7 @@ struct SumProbeOptions {
   long long work_limit = 0;        // of all children together, in Work (0: sum_probe_work_limit of the root LP's work)
   Tolerances tol;
   double time_limit = kInf;        // the solve's, in seconds from here: no limit of the probe's own
+  bool alone = false;              // no sum wins where a branch on a probed column raises the bound on both sides
   // Called after each probed sum (tests, the log at verbosity 3): the sum, its gains, the probe's work so far.
   std::function<void(Index, double, double, long long)> trace;
 };
@@ -116,6 +136,7 @@ struct SumProbe {
   Index candidates = 0, fractional = 0;  // sums given; those of them the LP leaves fractional
   Index probed_cols = 0, probed = 0;     // both children solved, up to the iteration limit
   Index fixed_cols = 0;                  // columns with an infeasible child: no measure for the sums (strong branching fixes them)
+  Index both_cols = 0;                   // of the others, those whose children both raise the bound (alone: the first ends the probe)
   Index best_col = -1;
   double best_down = 0.0, best_up = 0.0, best_col_score = 0.0;
   double best_sum_score = 0.0;
@@ -131,8 +152,8 @@ struct SumProbe {
 // 1e6 (1 + |z|), z being the LP's objective.
 double sum_probe_score(double down, double up, double z);
 
-// The probe's work limit for a root LP that took root_work: as much again, at least kSumProbeWorkMin; at level 3
-// kSumProbeWorkMin.
+// The probe's work limit for a root LP that took root_work: as much again, at least kSumProbeWorkMin; at the levels 3 and
+// 4 kSumProbeWorkMin.
 inline constexpr double kSumProbeWorkMin = 1e8;
 long long sum_probe_work_limit(long long root_work);
 
@@ -170,13 +191,17 @@ struct SumRoot {
   void restrict(std::vector<double>& x) const;
 };
 
-// Process-wide, by solver.cpp, for tests: models searched with sums and how many sums; restarts of those searches, the
-// sums that were in the restarted model and those that its presolve left there, with the ones of them that brought
-// pseudocosts (MILP_RESTART_PC); restarts with a best solution, and those whose search ended with one no worse.
+// Process-wide, by solver.cpp and the search, for tests: models searched with sums and how many sums; restarts of those
+// searches, the sums that were in the restarted model and those that its presolve left there, with the ones of them that
+// brought pseudocosts (MILP_RESTART_PC); restarts with a best solution, and those whose search ended with one no worse.
+// Level 4: searches that read presolve's record, and the integer columns found there; those where some of them won at the
+// first root LP; those where they went into the model, of the models above, and how many of the columns above they are.
 struct SumColCounts {
   long long models = 0, columns = 0;
   long long restarts = 0, before = 0, kept = 0, with_pc = 0;
   long long incumbents = 0, incumbents_held = 0;
+  long long record_reads = 0, record_found = 0;
+  long long defined_won = 0, defined_models = 0, defined_columns = 0;
 };
 SumColCounts sum_col_counts();
 void add_sum_col_counts(const SumColCounts& c);

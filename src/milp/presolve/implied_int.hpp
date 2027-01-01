@@ -31,6 +31,24 @@ struct ImpliedIntStats {
 // the objective.) Read on every call.
 bool implied_int_off();
 
+// MILP_IMPLINT_QUAD (T-1328; on by default since T-1389, 0: off): the dual rules leave out the columns of
+// nonlinear_columns. Those rules say "x_j's rows leave an interval with integral ends", and read p.A for it. A quadratic
+// row is in p.quad_rows and a product in p.bilinear, with only the solver's own valid rows for them (tangents, McCormick
+// rows) in p.A:
+//   min z, z >= 0.1 u^2 + 0.15 v^2, u v <= 0.5, u + v >= 1.5: z's one row in p.A is the tangent at 0, z >= 0, so z was
+//   "integral", the search closed every node that could not improve by a whole unit, and 0.3375 was OPTIMAL for 0.1375;
+//   min x + y, x y = 2.5 (a product column in p.A, x and y in rows with integers): 3.5 for 3.1623;
+//   min x y, linear rows, no upper bounds: the product column's one McCormick row is w >= 0;
+//   min (a - b)^2 / 100, a and b sums of binaries, by the outer approximation (MILP_MIQP_OA=1, and at defaults the MIQP
+//   race with two threads or more): the objective is a quadratic row then, whose column has cost 1 and tangents only.
+// The other columns keep the rule: moving such a column onto an integer moves no quadratic row and no product. The primal
+// rule stays for all: an equation of p.A holds at every feasible point, whatever else the point has to satisfy. The
+// switch only takes flags away; without one a column is continuous, as it is in the model. Read on every call.
+bool implied_int_quad();
+// Per column, 1 where it stands in a quadratic row (its linear part too) or in a product, as the product or a factor.
+// Empty for a problem without either (MipProblem::nonlinear).
+std::vector<char> nonlinear_columns(const MipProblem& p);
+
 // What the detection did in this process, sub-MIPs and restarts included (statistics; solve() prints one solve's
 // share): the calls that found a column and the columns they found (one column counts once a call; before
 // mark_implied_integers drops any), and the cuts built with an implied integer column's integrality: Gomory cuts (a
@@ -46,7 +64,8 @@ void count_implied_int_mir();
 // Flags per column (1 = implied integer; integer columns are 0). Columns already flagged in
 // p.implied_int count as implied integers. bound_tol: a finite bound within this distance of an
 // integer counts as integral for the dual rule (the caller snaps it). The dual rule is skipped
-// when `dual` is false, for quadratic objectives and with logical implications.
+// when `dual` is false, for quadratic objectives and with logical implications, and, unless MILP_IMPLINT_QUAD=0 (above),
+// for the columns of quadratic rows and products.
 // one_sided (1: on, 0: off, -1: MILP_IMPLINT_ONESIDED, default off): the one-sided dual rule. x_j with cost >= 0
 // and an integral (or no) lower bound, such that every row side bounding it from below has only integer-like
 // other columns, integral a_k / a_j and an integral side / a_j: any feasible point can lower x_j to its bound or

@@ -1,6 +1,6 @@
 #pragma once
-// MILP_PATTERN_BOUND (T-1314; 0, the default: nothing is read or scanned): cutting stock and bin packing written with one
-// integer column per item and bin,
+// MILP_PATTERN_BOUND (T-1314; on by default since T-1325; 0: nothing is read or scanned): cutting stock and bin packing
+// written with one integer column per item and bin,
 //
 //   min f sum_k y_k,  sum_i s_ik x_ik <= C_k y_k for every bin k,  sum_k x_ik >= d_i (or = d_i) for every item i,
 //   x integer, 0 <= x_ik <= u_ik, y binary, and any other rows.
@@ -26,7 +26,7 @@
 
 namespace milp {
 
-// 0: off. 1: the bound and the point. Read once per process.
+// 0: off. 1 (the default): the bound and the point. Read once per process.
 int pattern_bound_mode();
 // Tests: mode >= 0 overrides the environment for the whole process; -1 goes back to it.
 void set_pattern_bound_mode(int mode);

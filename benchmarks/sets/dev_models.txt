@@ -1,0 +1,1857 @@
+# The development models: every public model popso's records name or a job ever ran (T-1335).
+#   date: 2026-12-31, main 05e15907. Records: the repository and its history (set files, CHANGELOG, BENCHMARKS,
+#   tests, comments), the project's task files, plan and reports, and the job queue's record of every run.
+# One name a line, then where it was first named: the day and the file, task or job. The last word is its use:
+#   named  a file, task or report names it (it was looked at, or stands in a set or a table)
+#   job    not named, but run in a task's own small job
+#   panel  only run in whole-collection counts, and one of the 285 models outside the benchmark set that popso
+#          solved in the count of 2026-12-25/26 (T-1162): switches were judged on those 285 (the "285 public
+#          MIPLIB models" of CHANGELOG.md), all of them are in this list
+#   count  only run in whole-collection counts, and not solved there
+# Names, not paths: this is not a set for run.py. The project's own generated and constructed models are not
+# listed. The rules of a held-out set are in benchmarks/README.md. A held-out model that had to be debugged is
+# added at the end with its date.
+
+# MIPLIB 2017 collection: 1019 of its 1065 (the other 46, each with over 2 million nonzeros, were never named or run)
+10teams  # 2026-12-25 job of T-1120; named
+22433  # 2026-12-25 job of T-1120; named
+23588  # 2026-12-25 job of T-1120; named
+2club200v15p5scn  # 2026-12-25 job of T-1120; count
+30_70_45_05_100  # 2026-12-21 report of T-0960; named
+30_70_45_095_100  # 2026-12-25 job of T-1120; named
+30_70_45_095_98  # 2026-12-25 job of T-1120; panel
+30n20b8  # 2026-10-30 benchmarks/miplib/download.py; named
+50v-10  # 2026-10-30 benchmarks/miplib/download.py; named
+8div-n59k10  # 2026-12-25 job of T-1120; count
+a1c1s1  # 2026-12-25 job of T-1120; named
+a2864-99blp  # 2026-12-25 task T-1198; named
+a2c1s1  # 2026-12-21 report of T-0960; named
+ab51-40-100  # 2026-12-25 job of T-1120; named
+ab67-40-100  # 2026-12-25 job of T-1120; named
+ab69-40-100  # 2026-12-25 job of T-1120; named
+ab71-20-100  # 2026-12-25 job of T-1120; named
+ab72-40-100  # 2026-12-25 job of T-1120; named
+academictimetablebig  # 2026-12-25 task T-1199; named
+academictimetablesmall  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+acc-tight2  # 2026-12-25 job of T-1120; named
+acc-tight4  # 2026-12-25 job of T-1120; named
+acc-tight5  # 2026-12-25 job of T-1120; named
+adult-max5features  # 2026-12-25 report of T-1163; named
+adult-regularized  # 2026-12-25 report of T-1163; named
+aflow30a  # 2026-12-21 report of T-0960; named
+aflow40b  # 2026-12-21 report of T-0960; named
+air03  # 2026-12-25 job of T-1120; panel
+air04  # 2026-12-21 report of T-0960; named
+air05  # 2026-10-30 benchmarks/miplib/download.py; named
+aligninq  # 2026-12-25 task T-1194; named
+allcolor10  # 2026-12-25 job of T-1120; named
+allcolor58  # 2026-12-25 job of T-1120; count
+amaze22012-03-15i  # 2026-12-25 task T-1120; named
+amaze22012-06-28i  # 2026-12-25 job of T-1120; named
+amaze22012-07-04i  # 2026-12-25 job of T-1120; named
+app1-1  # 2026-10-30 benchmarks/miplib/download.py; named
+app1-2  # 2026-11-01 benchmarks/miplib/download.py; named
+app2-1  # 2026-12-25 task T-1162; named
+app2-2  # 2026-12-21 task T-0960; named
+app3  # 2026-12-25 job of T-1120; job
+arki001  # 2026-12-25 job of T-1120; named
+assign1-10-4  # 2026-12-25 task T-1196; named
+assign1-5-8  # 2026-10-30 benchmarks/miplib/download.py; named
+atlanta-ip  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+atm20-100  # 2026-12-21 report of T-0960; named
+australia-abs-cta  # 2026-12-25 task T-1138; named
+b-ball  # 2026-12-25 job of T-1120; named
+b1c1s1  # 2026-10-30 benchmarks/miplib/download.py; named
+b2c1s1  # 2026-12-25 job of T-1120; named
+bab1  # 2026-12-25 job of T-1120; count
+bab2  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+bab5  # 2026-12-21 task T-0960; named
+bab6  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+bc  # 2026-12-25 job of T-1120; count
+bc1  # 2026-12-25 job of T-1120; job
+beasleyC1  # 2026-12-25 job of T-1120; named
+beasleyC2  # 2026-12-25 job of T-1120; named
+beasleyC3  # 2026-10-30 benchmarks/miplib/download.py; named
+beavma  # 2026-12-25 job of T-1120; panel
+berlin  # 2026-12-25 job of T-1120; panel
+berlin_5_8_0  # 2026-12-25 job of T-1120; count
+bg512142  # 2026-12-25 job of T-1120; count
+biella1  # 2026-12-25 job of T-1120; named
+bienst1  # 2026-12-25 job of T-1120; panel
+bienst2  # 2026-12-25 job of T-1120; panel
+binkar10_1  # 2026-10-30 benchmarks/README.md; named
+blend2  # 2026-12-25 job of T-1120; named
+bley_xl1  # 2026-12-25 job of T-1120; named
+bley_xs1  # 2026-12-25 job of T-1120; named
+bley_xs1noM  # 2026-12-25 job of T-1120; named
+bley_xs2  # 2026-12-25 job of T-1120; named
+blp-ar98  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+blp-ic97  # 2026-12-25 job of T-1120; count
+blp-ic98  # 2026-11-01 benchmarks/miplib/download.py; named
+blp-ir98  # 2026-12-25 job of T-1120; named
+bmocbd  # 2026-12-25 job of T-1120; panel
+bmocbd2  # 2026-12-25 job of T-1120; job
+bmocbd3  # 2026-12-25 task T-1162; named
+bmoipr2  # 2026-12-25 job of T-1120; named
+bnatt400  # 2026-10-30 benchmarks/miplib/download.py; named
+bnatt500  # 2026-10-30 benchmarks/miplib/download.py; named
+bppc4-08  # 2026-10-30 benchmarks/miplib/download.py; named
+bppc6-02  # 2026-12-25 job of T-1120; count
+bppc6-06  # 2026-12-25 job of T-1120; count
+bppc8-02  # 2026-12-25 job of T-1120; named
+bppc8-09  # 2026-12-25 job of T-1120; count
+brasil  # 2026-12-25 job of T-1120; named
+brazil3  # 2026-10-30 benchmarks/miplib/download.py; named
+breastcancer-regularized  # 2026-12-25 report of T-1163; named
+bts4-cta  # 2026-12-25 task T-1162; named
+buildingenergy  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+cap6000  # 2026-12-25 task T-1194; named
+cbs-cta  # 2026-10-30 benchmarks/miplib/download.py; named
+cdc7-4-3-2  # 2026-12-21 report of T-0960; named
+cdma  # 2026-12-25 job of T-1120; count
+chromaticindex1024-7  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+chromaticindex128-5  # 2026-12-25 job of T-1120; panel
+chromaticindex256-8  # 2026-12-25 job of T-1120; panel
+chromaticindex32-8  # 2026-12-25 job of T-1120; job
+chromaticindex512-7  # 2026-10-30 benchmarks/miplib/download.py; named
+ci-s4  # 2026-12-25 job of T-1120; named
+circ10-3  # 2026-12-25 job of T-1120; named
+cmflsp40-24-10-7  # 2026-12-25 job of T-1120; job
+cmflsp40-36-2-10  # 2026-12-25 job of T-1120; named
+cmflsp50-24-10-4  # 2026-12-25 job of T-1120; count
+cmflsp50-24-8-8  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+cmflsp60-36-2-6  # 2026-12-25 job of T-1120; count
+CMS750_4  # 2026-10-30 benchmarks/miplib/download.py; named
+co-100  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+cod105  # 2026-10-30 benchmarks/miplib/download.py; named
+comp07-2idx  # 2026-10-30 benchmarks/miplib/download.py; named
+comp08-2idx  # 2026-12-25 job of T-1120; named
+comp12-2idx  # 2026-12-25 job of T-1120; named
+comp16-3idx  # 2026-12-25 job of T-1120; named
+comp21-2idx  # 2026-10-30 benchmarks/miplib/download.py; named
+control20-5-10-5  # 2026-12-25 job of T-1120; named
+control30-3-2-3  # 2026-12-25 job of T-1120; count
+control30-5-10-4  # 2026-12-25 job of T-1120; named
+core2536-691  # 2026-12-25 job of T-1120; named
+core2586-950  # 2026-12-25 job of T-1120; named
+core4284-1064  # 2026-12-25 job of T-1120; count
+core4872-1529  # 2026-12-25 job of T-1120; count
+cost266-UUE  # 2026-10-30 benchmarks/miplib/download.py; named
+cryptanalysiskb128n5obj14  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+cryptanalysiskb128n5obj16  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+csched007  # 2026-10-30 benchmarks/miplib/download.py; named
+csched008  # 2026-10-30 benchmarks/miplib/download.py; named
+csched010  # 2026-12-25 job of T-1120; count
+cvrpa-n64k9vrpi  # 2026-12-25 job of T-1120; count
+cvrpb-n45k5vrpi  # 2026-12-25 job of T-1120; named
+cvrpp-n16k8vrpi  # 2026-12-25 job of T-1120; count
+cvrpsimple2i  # 2026-12-25 job of T-1120; named
+cvs08r139-94  # 2026-12-25 job of T-1120; count
+cvs16r106-72  # 2026-12-25 job of T-1120; count
+cvs16r128-89  # 2026-10-30 benchmarks/miplib/download.py; named
+cvs16r70-62  # 2026-12-25 job of T-1120; count
+cvs16r89-60  # 2026-12-25 job of T-1120; count
+d20200  # 2026-12-25 job of T-1120; count
+dale-cta  # 2026-12-25 task T-1138; named
+dano3_3  # 2026-10-30 benchmarks/miplib/download.py; named
+dano3_5  # 2026-10-30 benchmarks/miplib/download.py; named
+dano3mip  # 2026-12-25 job of T-1120; count
+danoint  # 2026-12-25 job of T-1120; count
+datt256  # 2026-12-25 task T-1120; named
+dc1c  # 2026-12-25 job of T-1120; count
+dc1l  # 2026-12-25 job of T-1120; job
+dcmulti  # 2026-12-25 job of T-1120; panel
+decomp1  # 2026-12-25 job of T-1120; panel
+decomp2  # 2026-10-30 benchmarks/miplib/download.py; named
+dell  # 2026-12-25 job of T-1120; panel
+dfn-bwin-DBE  # 2026-12-25 job of T-1120; named
+dg012142  # 2026-12-25 job of T-1120; job
+diameterc-mstc-v20a190d5i  # 2026-12-25 job of T-1120; named
+diameterc-msts-v40a100d5i  # 2026-12-25 task T-1162; named
+disctom  # 2026-12-25 job of T-1120; panel
+dlr1  # 2026-12-25 task T-1198; named
+dolom1  # 2026-12-25 job of T-1120; count
+drayage-100-12  # 2026-12-25 job of T-1120; named
+drayage-100-23  # 2026-10-30 benchmarks/miplib/download.py; named
+drayage-25-23  # 2026-10-30 benchmarks/miplib/download.py; named
+drayage-25-27  # 2026-12-25 task T-1120; named
+drayage-25-32  # 2026-12-25 job of T-1120; named
+ds  # 2026-12-25 job of T-1120; job
+dsbmip  # 2026-12-25 job of T-1120; panel
+dws008-01  # 2026-10-30 benchmarks/miplib/download.py; named
+dws008-03  # 2026-12-25 job of T-1120; named
+dws012-01  # 2026-12-25 job of T-1120; count
+dws012-02  # 2026-12-25 job of T-1120; count
+dws012-03  # 2026-12-25 job of T-1120; count
+eil33-2  # 2026-10-30 benchmarks/miplib/download.py; named
+eilA101-2  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+eilC76-2  # 2026-12-25 task T-1120; named
+ej  # 2026-12-21 report of T-0960; named
+elitserienhandball11i  # 2026-12-25 job of T-1120; job
+elitserienhandball13i  # 2026-12-25 job of T-1120; job
+elitserienhandball14i  # 2026-12-25 job of T-1120; job
+elitserienhandball3i  # 2026-12-25 job of T-1120; job
+enlight11  # 2026-12-25 job of T-1120; named
+enlight4  # 2026-12-25 job of T-1120; panel
+enlight8  # 2026-12-25 job of T-1120; panel
+enlight9  # 2026-12-25 job of T-1120; named
+enlight_hard  # 2026-10-30 benchmarks/miplib/download.py; named
+eva1aprime5x5opt  # 2026-12-25 job of T-1120; job
+eva1aprime6x6opt  # 2026-12-25 job of T-1120; count
+ex10  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+ex1010-pi  # 2026-12-25 job of T-1120; named
+ex9  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+exp-1-500-5-5  # 2026-10-30 benchmarks/miplib/download.py; named
+f2000  # 2026-12-25 job of T-1120; named
+f2gap201600  # 2026-12-25 job of T-1120; panel
+f2gap401600  # 2026-12-25 job of T-1120; panel
+f2gap40400  # 2026-12-25 job of T-1120; panel
+f2gap801600  # 2026-12-25 job of T-1120; panel
+fast0507  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+fastxgemm-n2r6s0t2  # 2026-10-30 benchmarks/miplib/download.py; named
+fastxgemm-n2r7s4t1  # 2026-12-25 job of T-1120; named
+fastxgemm-n3r21s3t6  # 2026-12-25 job of T-1120; count
+fastxgemm-n3r22s4t6  # 2026-12-25 job of T-1120; named
+fastxgemm-n3r23s5t6  # 2026-12-25 job of T-1120; named
+fhnw-binpack4-18  # 2026-12-25 job of T-1120; panel
+fhnw-binpack4-4  # 2026-10-30 benchmarks/miplib/download.py; named
+fhnw-binpack4-48  # 2026-10-30 benchmarks/miplib/download.py; named
+fhnw-binpack4-58  # 2026-12-25 job of T-1120; count
+fhnw-binpack4-77  # 2026-12-25 job of T-1120; named
+fhnw-binschedule0  # 2026-12-25 report of T-1197; named
+fhnw-binschedule1  # 2026-12-25 task T-1198; named
+fhnw-binschedule2  # 2026-12-25 job of T-1120; named
+fhnw-schedule-paira100  # 2026-12-25 job of T-1120; job
+fhnw-schedule-paira200  # 2026-12-25 job of T-1120; job
+fhnw-schedule-paira400  # 2026-12-25 job of T-1120; count
+fhnw-schedule-pairb200  # 2026-12-25 job of T-1120; named
+fhnw-schedule-pairb400  # 2026-12-25 job of T-1120; count
+fhnw-sq2  # 2026-12-25 report of T-1163; named
+fhnw-sq3  # 2026-12-25 report of T-1163; named
+fiball  # 2026-10-30 benchmarks/miplib/download.py; named
+fiber  # 2026-12-25 job of T-1120; panel
+fillomino7x7-0i  # 2026-12-25 job of T-1120; count
+fjspeasy01i  # 2026-12-25 job of T-1120; panel
+flugpl  # 2026-12-25 job of T-1120; panel
+flugplinf  # 2026-12-25 job of T-1120; named
+g200x740  # 2026-12-25 job of T-1120; panel
+g503inf  # 2026-12-25 job of T-1120; named
+gasprod1-1  # 2026-12-25 job of T-1120; named
+gasprod1-2  # 2026-12-25 task T-1138; named
+gasprod1-3  # 2026-12-25 task T-1162; named
+gasprod2-1  # 2026-12-25 job of T-1120; named
+gasprod2-2  # 2026-12-25 job of T-1120; named
+gen  # 2026-12-25 job of T-1120; job
+gen-ip002  # 2026-10-30 benchmarks/miplib/download.py; named
+gen-ip016  # 2026-12-25 job of T-1120; named
+gen-ip021  # 2026-12-25 job of T-1120; panel
+gen-ip036  # 2026-12-25 job of T-1120; named
+gen-ip054  # 2026-10-30 benchmarks/miplib/download.py; named
+genus-g31-8  # 2026-12-25 job of T-1120; count
+genus-g61-25  # 2026-12-25 task T-1196; named
+genus-sym-g31-8  # 2026-12-25 job of T-1120; job
+genus-sym-g62-2  # 2026-12-25 job of T-1120; count
+genus-sym-grafo5708-48  # 2026-12-25 job of T-1120; count
+ger50-17-ptp-pop-3t  # 2026-12-25 job of T-1120; count
+ger50-17-ptp-pop-6t  # 2026-12-25 job of T-1120; count
+ger50-17-trans-dfn-3t  # 2026-12-25 job of T-1120; job
+ger50-17-trans-pop-3t  # 2026-12-25 job of T-1120; count
+ger50_17_trans  # 2026-12-25 job of T-1120; count
+germanrr  # 2026-11-01 benchmarks/miplib/download.py; named
+germany50-UUM  # 2026-12-25 job of T-1120; named
+gfd-schedulen180f7d50m30k18  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+gfd-schedulen180f7d50m30k18-16i  # 2026-12-25 task T-1198; named
+gfd-schedulen25f5d20m10k3i  # 2026-12-25 job of T-1120; panel
+gfd-schedulen55f2d50m30k3i  # 2026-12-25 job of T-1120; named
+ghoulomb4-9-10i  # 2026-12-25 job of T-1120; named
+glass-sc  # 2026-10-30 benchmarks/miplib/download.py; named
+glass4  # 2026-10-30 benchmarks/miplib/download.py; named
+gmu-35-40  # 2026-10-30 benchmarks/miplib/download.py; named
+gmu-35-50  # 2026-10-30 benchmarks/miplib/download.py; named
+gmut-75-50  # 2026-12-25 job of T-1120; named
+gmut-76-40  # 2026-12-25 job of T-1120; named
+gmut-76-50  # 2026-12-25 job of T-1120; named
+gr4x6  # 2026-12-25 job of T-1120; panel
+graph20-20-1rand  # 2026-10-30 benchmarks/miplib/download.py; named
+graph20-80-1rand  # 2026-12-25 job of T-1120; job
+graph40-20-1rand  # 2026-12-25 job of T-1120; count
+graph40-40-1rand  # 2026-12-25 task T-1187; named
+graph40-80-1rand  # 2026-12-27 task T-1232; named
+graphdraw-domain  # 2026-10-30 benchmarks/miplib/download.py; named
+graphdraw-gemcutter  # 2026-12-25 job of T-1120; panel
+graphdraw-grafo2  # 2026-12-25 job of T-1120; count
+graphdraw-mainerd  # 2026-12-25 job of T-1120; named
+graphdraw-opmanager  # 2026-12-25 job of T-1120; named
+gsvm2rl11  # 2026-12-25 job of T-1120; count
+gsvm2rl12  # 2026-12-25 job of T-1120; job
+gsvm2rl3  # 2026-12-25 job of T-1120; named
+gsvm2rl5  # 2026-12-25 job of T-1120; job
+gsvm2rl9  # 2026-12-25 job of T-1120; count
+gt2  # 2026-12-25 job of T-1120; panel
+gus-sch  # 2026-12-25 job of T-1120; named
+h50x2450  # 2026-12-25 job of T-1120; job
+h80x6320  # 2026-12-25 job of T-1120; panel
+h80x6320d  # 2026-10-30 benchmarks/miplib/download.py; named
+hanoi5  # 2026-12-25 job of T-1120; named
+haprp  # 2026-12-25 job of T-1120; panel
+hawaiiv10-130  # 2026-12-21 report of T-0960; named
+hgms-det  # 2026-12-25 job of T-1120; named
+hgms30  # 2026-12-25 task T-1199; named
+hgms62  # 2026-12-25 job of T-1120; count
+highschool1-aigio  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+hypothyroid-k1  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+ic97_potential  # 2026-10-30 benchmarks/miplib/download.py; named
+ic97_tension  # 2026-12-25 job of T-1120; panel
+icir97_potential  # 2026-12-25 job of T-1120; count
+icir97_tension  # 2026-10-30 benchmarks/miplib/download.py; named
+iis-glass-cov  # 2026-12-25 job of T-1120; panel
+iis-hc-cov  # 2026-12-25 job of T-1120; count
+irish-electricity  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+irp  # 2026-10-30 benchmarks/miplib/download.py; named
+istanbul-no-cutoff  # 2026-10-30 benchmarks/miplib/download.py; named
+ivu06  # 2026-12-25 task T-1198; named
+ivu06-big  # 2026-12-21 report of T-0960; named
+k16x240b  # 2026-12-25 job of T-1120; named
+k1mushroom  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+k1mushroomi  # 2026-12-25 job of T-1120; count
+khb05250  # 2026-12-21 report of T-0960; named
+l2p12  # 2026-12-25 job of T-1120; named
+l2p1i  # 2026-12-25 job of T-1120; count
+l2p2i  # 2026-12-25 job of T-1120; named
+lectsched-1  # 2026-12-25 job of T-1120; panel
+lectsched-2  # 2026-12-25 job of T-1120; named
+lectsched-3  # 2026-12-25 job of T-1120; named
+lectsched-4-obj  # 2026-12-25 job of T-1120; named
+lectsched-5-obj  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+leo1  # 2026-10-30 benchmarks/miplib/download.py; named
+leo2  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+liu  # 2026-12-25 job of T-1120; count
+loopha13  # 2026-12-25 job of T-1120; count
+lotsize  # 2026-10-30 benchmarks/miplib/download.py; named
+lr1dr02vc05v8a-t360  # 2026-12-25 job of T-1120; named
+lr1dr04vc05v17a-t360  # 2026-12-25 job of T-1120; count
+lr1dr12vc10v70b-t360  # 2026-12-25 task T-1187; named
+lr2-22dr3-333vc4v17a-t60  # 2026-12-25 job of T-1120; count
+lrn  # 2026-12-25 job of T-1120; named
+mad  # 2026-10-30 benchmarks/miplib/download.py; named
+manna81  # 2026-12-21 report of T-0960; named
+map06  # 2026-12-21 report of T-0960; named
+map10  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+map14860-20  # 2026-12-25 job of T-1120; named
+map16715-04  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+map18  # 2026-12-25 job of T-1120; named
+mappingmesh3x3mpeg2i  # 2026-12-25 job of T-1120; named
+mario-t-hard5i  # 2026-12-25 job of T-1120; panel
+maritime-jg3d9  # 2026-12-25 job of T-1120; named
+markshare1  # 2026-12-25 job of T-1120; count
+markshare2  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+markshare_4_0  # 2026-10-30 benchmarks/miplib/download.py; named
+markshare_5_0  # 2026-12-25 job of T-1120; count
+mas74  # 2026-10-30 benchmarks/miplib/download.py; named
+mas76  # 2026-10-30 benchmarks/miplib/download.py; named
+maxgasflow  # 2026-12-25 job of T-1120; count
+mc11  # 2026-10-30 benchmarks/miplib/download.py; named
+mc7  # 2026-12-21 job of T-0883; named
+mc8  # 2026-12-25 job of T-1120; named
+mcsched  # 2026-10-30 benchmarks/miplib/download.py; named
+mik-250-20-75-1  # 2026-12-25 job of T-1120; named
+mik-250-20-75-2  # 2026-12-25 job of T-1120; panel
+mik-250-20-75-3  # 2026-12-25 job of T-1120; panel
+mik-250-20-75-4  # 2026-10-30 benchmarks/miplib/download.py; named
+mik-250-20-75-5  # 2026-12-25 job of T-1120; panel
+milo-v12-6-r1-58-1  # 2026-12-25 job of T-1120; count
+milo-v12-6-r1-75-1  # 2026-12-25 job of T-1120; count
+milo-v12-6-r2-40-1  # 2026-10-30 benchmarks/miplib/download.py; named
+milo-v13-4-3d-3-0  # 2026-12-25 job of T-1120; count
+milo-v13-4-3d-4-0  # 2026-12-25 job of T-1120; named
+mine-166-5  # 2026-12-25 job of T-1120; panel
+mine-90-10  # 2026-12-25 job of T-1120; named
+minutedispatchstrategy  # 2026-12-25 job of T-1120; count
+misc04inf  # 2026-12-25 job of T-1120; panel
+misc05inf  # 2026-12-25 job of T-1120; named
+misc07  # 2026-12-25 job of T-1120; named
+mitre  # 2026-12-25 job of T-1120; panel
+mkc  # 2026-12-25 report of T-1166; named
+mkc1  # 2026-12-25 job of T-1120; named
+mod008inf  # 2026-12-25 job of T-1120; panel
+mod010  # 2026-12-25 job of T-1120; panel
+mod011  # 2026-12-25 report of T-1166; named
+moj-mining  # 2026-12-25 task T-1187; named
+momentum1  # 2026-10-30 benchmarks/miplib/download.py; named
+momentum2  # 2026-12-25 job of T-1120; named
+momentum3  # 2026-12-25 job of T-1120; count
+mrcpspj30-15-5i  # 2026-12-25 job of T-1120; named
+mrcpspj30-17-10i  # 2026-12-25 job of T-1120; named
+mrcpspj30-53-3i  # 2026-12-25 job of T-1120; named
+msc98-ip  # 2026-12-25 job of T-1120; count
+mspsphard01i  # 2026-12-25 job of T-1120; named
+mspsphard03i  # 2026-12-25 job of T-1120; named
+mtest4ma  # 2026-12-25 job of T-1120; panel
+mushroom-best  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+mzzv11  # 2026-10-30 benchmarks/miplib/download.py; named
+mzzv42z  # 2026-11-01 benchmarks/miplib/download.py; named
+n13-3  # 2026-12-25 job of T-1120; named
+n2seq36f  # 2026-12-25 job of T-1120; panel
+n2seq36q  # 2026-11-01 PLAN.md; named
+n3700  # 2026-12-25 job of T-1120; count
+n3705  # 2026-12-25 job of T-1120; job
+n3707  # 2026-12-25 job of T-1120; count
+n3709  # 2026-12-25 job of T-1120; count
+n370b  # 2026-12-25 job of T-1120; count
+n3div36  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+n5-3  # 2026-10-30 benchmarks/miplib/download.py; named
+n6-3  # 2026-12-25 job of T-1120; named
+n7-3  # 2026-12-25 job of T-1120; named
+n9-3  # 2026-12-25 job of T-1120; job
+nag  # 2026-12-25 job of T-1120; count
+nb10tb  # 2026-12-25 job of T-1120; count
+neos-1061020  # 2026-12-25 job of T-1120; named
+neos-1067731  # 2026-12-21 report of T-0960; named
+neos-1112782  # 2026-12-25 job of T-1120; job
+neos-1112787  # 2026-12-25 job of T-1120; count
+neos-1122047  # 2026-11-01 benchmarks/miplib/download.py; named
+neos-1140050  # 2026-12-25 job of T-1120; named
+neos-1171448  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-1171737  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-1223462  # 2026-12-25 job of T-1120; named
+neos-1324574  # 2026-12-25 task T-1196; named
+neos-1330346  # 2026-12-25 job of T-1120; named
+neos-1337307  # 2026-12-25 job of T-1120; named
+neos-1354092  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-1367061  # 2026-12-25 job of T-1120; named
+neos-1396125  # 2026-12-25 task T-1196; named
+neos-1420546  # 2026-12-25 job of T-1120; count
+neos-1420790  # 2026-12-25 job of T-1120; count
+neos-1423785  # 2026-12-25 job of T-1120; named
+neos-1425699  # 2026-12-25 job of T-1120; named
+neos-1430701  # 2026-12-25 job of T-1120; named
+neos-1442119  # 2026-12-25 job of T-1120; named
+neos-1445532  # 2026-12-25 job of T-1120; panel
+neos-1445738  # 2026-12-25 job of T-1120; panel
+neos-1445743  # 2026-12-25 report of T-1194; named
+neos-1445765  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-1456979  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-1516309  # 2026-12-25 job of T-1120; named
+neos-1582420  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-1593097  # 2026-12-21 report of T-0960; named
+neos-1599274  # 2026-12-25 job of T-1120; named
+neos-1601936  # 2026-12-25 task T-1120; named
+neos-1603965  # 2026-12-25 task T-1162; named
+neos-1605061  # 2026-12-25 task T-1120; named
+neos-2075418-temuka  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-2294525-abba  # 2026-12-25 job of T-1120; named
+neos-2328163-agri  # 2026-12-25 job of T-1120; count
+neos-2624317-amur  # 2026-12-25 job of T-1120; named
+neos-2626858-aoos  # 2026-12-25 job of T-1120; named
+neos-2629914-sudost  # 2026-12-25 job of T-1120; count
+neos-2652786-brda  # 2026-12-25 job of T-1120; job
+neos-2656603-coxs  # 2026-12-25 job of T-1120; named
+neos-2657525-crna  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-2669500-cust  # 2026-12-25 job of T-1120; named
+neos-2746589-doon  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-2978193-inde  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-2978205-isar  # 2026-12-25 job of T-1120; count
+neos-2987202-jeir  # 2026-12-25 job of T-1120; count
+neos-2987310-joes  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-2991472-kalu  # 2026-12-25 report of T-1198; named
+neos-3004026-krka  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-3009394-lami  # 2026-12-25 task T-1196; named
+neos-3024952-loue  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-3025225-shelon  # 2026-12-25 report of T-1198; named
+neos-3045796-mogo  # 2026-12-25 job of T-1120; job
+neos-3046601-motu  # 2026-12-25 job of T-1120; panel
+neos-3046615-murg  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-3048764-nadi  # 2026-12-25 job of T-1120; panel
+neos-3065804-namu  # 2026-12-25 job of T-1120; named
+neos-3068746-nene  # 2026-12-25 job of T-1120; named
+neos-3072252-nete  # 2026-12-25 job of T-1120; named
+neos-3075395-nile  # 2026-12-25 job of T-1120; named
+neos-3083784-nive  # 2026-12-21 report of T-0960; named
+neos-3083819-nubu  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-3116779-oban  # 2026-12-25 job of T-1120; panel
+neos-3118745-obra  # 2026-12-25 job of T-1120; named
+neos-3135526-osun  # 2026-12-25 job of T-1120; named
+neos-3148108-pahi  # 2026-12-25 task T-1196; named
+neos-3209462-rhin  # 2026-12-25 task T-1162; named
+neos-3209519-ruhr  # 2026-12-25 job of T-1120; named
+neos-3211096-shag  # 2026-12-25 job of T-1120; count
+neos-3214367-sovi  # 2026-12-25 job of T-1120; named
+neos-3216931-puriri  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-3218348-suir  # 2026-12-25 job of T-1120; job
+neos-3226448-wkra  # 2026-12-25 job of T-1120; panel
+neos-3229051-yass  # 2026-12-25 report of T-1198; named
+neos-3237086-abava  # 2026-12-25 job of T-1120; count
+neos-3283608-agout  # 2026-12-25 job of T-1120; named
+neos-3352863-ancoa  # 2026-12-25 job of T-1120; job
+neos-3354841-apure  # 2026-12-21 report of T-0960; named
+neos-3355120-tarago  # 2026-12-25 job of T-1120; count
+neos-3355323-arnon  # 2026-12-25 job of T-1120; count
+neos-3372571-onahau  # 2026-12-25 job of T-1120; job
+neos-3373491-avoca  # 2026-12-25 job of T-1120; named
+neos-3381206-awhea  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-3402294-bobin  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-3402454-bohle  # 2026-11-03 benchmarks/README.md; named
+neos-3421095-cinca  # 2026-12-21 report of T-0960; named
+neos-3426085-ticino  # 2026-12-25 task T-1196; named
+neos-3426132-dieze  # 2026-12-25 job of T-1120; named
+neos-3437289-erdre  # 2026-12-25 job of T-1120; panel
+neos-3530903-gauja  # 2026-12-25 job of T-1120; named
+neos-3530905-gaula  # 2026-12-25 job of T-1120; named
+neos-3555904-turama  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-3572885-glina  # 2026-12-25 task T-1120; named
+neos-3581454-haast  # 2026-12-25 task T-1196; named
+neos-3592146-hawea  # 2026-12-25 job of T-1120; named
+neos-3594536-henty  # 2026-12-25 job of T-1120; named
+neos-3603137-hoteo  # 2026-12-25 job of T-1120; count
+neos-3610040-iskar  # 2026-12-25 job of T-1120; named
+neos-3610051-istra  # 2026-12-25 job of T-1120; named
+neos-3610173-itata  # 2026-12-25 job of T-1120; named
+neos-3611447-jijia  # 2026-12-25 job of T-1120; named
+neos-3611689-kaihu  # 2026-12-25 job of T-1120; panel
+neos-3615091-sutlej  # 2026-12-25 report of T-1120; named
+neos-3627168-kasai  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-3631363-vilnia  # 2026-12-25 job of T-1120; count
+neos-3636886-kereu  # 2026-12-25 job of T-1120; count
+neos-3654993-kolva  # 2026-12-25 job of T-1120; count
+neos-3656078-kumeu  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-3660371-kurow  # 2026-12-25 job of T-1120; named
+neos-3661949-lesse  # 2026-12-25 task T-1162; named
+neos-3665875-lesum  # 2026-12-25 job of T-1120; count
+neos-3672928-linge  # 2026-12-25 job of T-1120; count
+neos-3682128-sandon  # 2026-12-25 job of T-1120; count
+neos-3691541-lonja  # 2026-12-25 job of T-1120; named
+neos-3695882-vesdre  # 2026-12-25 job of T-1120; count
+neos-3696678-lyvia  # 2026-12-25 job of T-1120; named
+neos-3699044-maipo  # 2026-12-25 task T-1162; named
+neos-3699377-maori  # 2026-12-25 job of T-1120; panel
+neos-3703351-marne  # 2026-12-25 job of T-1120; named
+neos-3709489-menik  # 2026-12-25 job of T-1120; count
+neos-3734794-moppy  # 2026-12-25 task T-1196; named
+neos-3740487-motru  # 2026-12-25 report of T-1198; named
+neos-3754224-navua  # 2026-12-25 job of T-1120; named
+neos-3754480-nidda  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-3755335-nizao  # 2026-12-25 job of T-1120; named
+neos-3759587-noosa  # 2026-12-25 job of T-1120; panel
+neos-3761878-oglio  # 2026-12-25 job of T-1120; named
+neos-3762025-ognon  # 2026-12-25 job of T-1120; named
+neos-3988577-wolgan  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-4165869-wannon  # 2026-12-25 job of T-1120; count
+neos-4230265-orari  # 2026-12-25 job of T-1120; count
+neos-4232544-orira  # 2026-12-25 job of T-1120; count
+neos-4260495-otere  # 2026-12-25 job of T-1120; named
+neos-4264598-oueme  # 2026-12-25 job of T-1120; count
+neos-4290317-perth  # 2026-12-25 job of T-1120; count
+neos-4292145-piako  # 2026-12-25 job of T-1120; job
+neos-4295773-pissa  # 2026-12-25 job of T-1120; named
+neos-4300652-rahue  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-4306827-ravan  # 2026-12-25 job of T-1120; named
+neos-4321076-ruwer  # 2026-12-25 report of T-1197; named
+neos-4322846-ryton  # 2026-12-25 job of T-1120; named
+neos-4333464-siret  # 2026-12-25 job of T-1120; count
+neos-4333596-skien  # 2026-12-25 job of T-1120; panel
+neos-4335793-snake  # 2026-12-25 job of T-1120; job
+neos-4338804-snowy  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-4343293-stony  # 2026-12-25 job of T-1120; count
+neos-4355351-swalm  # 2026-12-25 job of T-1120; named
+neos-4358725-tagus  # 2026-12-25 job of T-1120; job
+neos-4359986-taipa  # 2026-12-25 job of T-1120; named
+neos-4360552-sangro  # 2026-12-25 job of T-1120; named
+neos-4382714-ruvuma  # 2026-12-25 job of T-1120; count
+neos-4387871-tavua  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-4391920-timok  # 2026-12-25 report of T-1187; named
+neos-4393408-tinui  # 2026-12-25 job of T-1120; named
+neos-4408804-prosna  # 2026-12-21 report of T-0960; named
+neos-4409277-trave  # 2026-12-25 job of T-1120; count
+neos-4413714-turia  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-4477313-unzha  # 2026-12-25 job of T-1120; count
+neos-4531126-vouga  # 2026-12-25 job of T-1120; named
+neos-4532248-waihi  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-4533806-waima  # 2026-12-25 job of T-1120; named
+neos-4535459-waipa  # 2026-12-25 report of T-1198; named
+neos-4545615-waita  # 2026-12-25 report of T-1198; named
+neos-4555749-wards  # 2026-12-25 job of T-1120; named
+neos-4647030-tutaki  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-4650160-yukon  # 2026-12-25 job of T-1120; job
+neos-4703857-ahuroa  # 2026-12-25 job of T-1120; named
+neos-4722843-widden  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-4724674-aorere  # 2026-12-25 job of T-1120; named
+neos-4736745-arroux  # 2026-12-25 job of T-1120; named
+neos-4738912-atrato  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-4754521-awarau  # 2026-12-25 job of T-1120; panel
+neos-4760493-puerua  # 2026-12-25 job of T-1120; job
+neos-4763324-toguru  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-4797081-pakoka  # 2026-12-25 job of T-1120; count
+neos-4805882-barwon  # 2026-12-25 job of T-1120; named
+neos-480878  # 2026-12-25 job of T-1120; named
+neos-4954274-beardy  # 2026-12-25 job of T-1120; count
+neos-4954340-beaury  # 2026-12-25 job of T-1120; count
+neos-4954357-bednja  # 2026-12-25 job of T-1120; count
+neos-4954672-berkel  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-4960896-besbre  # 2026-12-25 job of T-1120; count
+neos-4966126-blavet  # 2026-12-25 job of T-1120; count
+neos-4966258-blicks  # 2026-12-25 job of T-1120; job
+neos-4971100-bodrog  # 2026-12-25 job of T-1120; job
+neos-4972437-bojana  # 2026-12-25 job of T-1120; count
+neos-4972461-bolong  # 2026-12-25 job of T-1120; named
+neos-4976951-bunnoo  # 2026-12-25 job of T-1120; count
+neos-4984115-canche  # 2026-12-25 job of T-1120; named
+neos-498623  # 2026-12-25 job of T-1120; panel
+neos-5013590-toitoi  # 2026-12-25 job of T-1120; count
+neos-5018451-chiese  # 2026-12-25 src/milp/lp/lu.cpp; named
+neos-503737  # 2026-12-25 task T-1120; named
+neos-5041756-cobark  # 2026-12-25 job of T-1120; count
+neos-5041822-cockle  # 2026-12-25 job of T-1120; job
+neos-5044663-wairoa  # 2026-12-25 job of T-1120; named
+neos-5045105-creuse  # 2026-12-21 report of T-0960; named
+neos-5049753-cuanza  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-5051588-culgoa  # 2026-12-25 job of T-1120; named
+neos-5052403-cygnet  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-5075914-elvire  # 2026-12-25 job of T-1120; count
+neos-5076235-embley  # 2026-12-25 job of T-1120; count
+neos-5078479-escaut  # 2026-12-25 job of T-1120; named
+neos-5079731-flyers  # 2026-12-25 job of T-1120; named
+neos-5081619-ganges  # 2026-12-25 job of T-1120; count
+neos-5083528-gimone  # 2026-12-25 job of T-1120; job
+neos-5093327-huahum  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-5100895-inster  # 2026-12-25 job of T-1120; count
+neos-5102383-irwell  # 2026-12-25 job of T-1120; count
+neos-5104907-jarama  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-5107597-kakapo  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-5114902-kasavu  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-5115478-kaveri  # 2026-12-25 job of T-1120; count
+neos-5125849-lopori  # 2026-12-25 job of T-1120; count
+neos-5129192-manaia  # 2026-12-21 report of T-0960; named
+neos-5140963-mincio  # 2026-12-25 job of T-1120; panel
+neos-5149806-wieprz  # 2026-12-25 task T-1196; named
+neos-5151569-mologa  # 2026-12-25 job of T-1120; count
+neos-5157194-moruya  # 2026-12-25 report of T-1198; named
+neos-5178119-nalagi  # 2026-12-25 job of T-1120; count
+neos-5182409-nasivi  # 2026-12-25 job of T-1120; count
+neos-5188808-nattai  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-5189128-totara  # 2026-12-25 job of T-1120; count
+neos-5192052-neckar  # 2026-12-25 job of T-1120; panel
+neos-5193246-nerang  # 2026-12-25 job of T-1120; count
+neos-5195221-niemur  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-5196530-nuhaka  # 2026-12-25 job of T-1120; job
+neos-520729  # 2026-12-21 report of T-0960; named
+neos-5221106-oparau  # 2026-12-25 job of T-1120; count
+neos-5251015-ogosta  # 2026-12-25 job of T-1120; count
+neos-525149  # 2026-12-25 job of T-1120; panel
+neos-5260764-orauea  # 2026-12-25 job of T-1120; named
+neos-5261882-treska  # 2026-12-25 job of T-1120; count
+neos-5266653-tugela  # 2026-12-25 job of T-1120; count
+neos-5273874-yomtsa  # 2026-12-25 job of T-1120; named
+neos-555001  # 2026-12-25 job of T-1120; named
+neos-555343  # 2026-12-25 job of T-1120; named
+neos-555424  # 2026-12-25 task T-1196; named
+neos-555884  # 2026-12-25 task T-1196; named
+neos-565672  # 2026-12-21 report of T-0960; named
+neos-574665  # 2026-12-25 job of T-1120; named
+neos-578379  # 2026-12-25 job of T-1120; count
+neos-585192  # 2026-12-25 job of T-1120; named
+neos-585467  # 2026-12-25 job of T-1120; panel
+neos-595904  # 2026-12-25 job of T-1120; named
+neos-619167  # 2026-12-25 job of T-1120; named
+neos-631517  # 2026-12-25 job of T-1120; named
+neos-631710  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-633273  # 2026-12-25 report of T-1163; named
+neos-662469  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-686190  # 2026-12-25 job of T-1120; panel
+neos-691058  # 2026-12-21 report of T-0960; named
+neos-738098  # 2026-12-21 report of T-0960; named
+neos-780889  # 2026-12-25 job of T-1120; panel
+neos-787933  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-799711  # 2026-12-25 job of T-1120; named
+neos-799716  # 2026-12-25 job of T-1120; panel
+neos-807639  # 2026-12-25 job of T-1120; named
+neos-820879  # 2026-12-25 job of T-1120; panel
+neos-824661  # 2026-12-25 job of T-1120; named
+neos-826224  # 2026-12-25 task T-1196; named
+neos-826650  # 2026-12-25 job of T-1120; named
+neos-827015  # 2026-12-25 job of T-1120; named
+neos-827175  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-829552  # 2026-12-25 job of T-1120; named
+neos-831188  # 2026-12-25 job of T-1120; panel
+neos-848198  # 2026-12-25 job of T-1120; count
+neos-848589  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-850681  # 2026-12-25 job of T-1120; named
+neos-859770  # 2026-12-25 report of T-1194; named
+neos-860300  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-872648  # 2026-12-25 job of T-1120; named
+neos-873061  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-876808  # 2026-12-25 job of T-1120; named
+neos-885086  # 2026-12-25 task T-1196; named
+neos-885524  # 2026-12-25 job of T-1120; named
+neos-911970  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-913984  # 2026-12-25 job of T-1120; panel
+neos-914441  # 2026-12-25 job of T-1120; named
+neos-932721  # 2026-12-25 job of T-1120; panel
+neos-933562  # 2026-12-25 task T-1196; named
+neos-933638  # 2026-12-25 task T-1196; named
+neos-933966  # 2026-11-01 benchmarks/miplib/download.py; named
+neos-935234  # 2026-12-25 job of T-1120; named
+neos-935769  # 2026-12-25 job of T-1120; named
+neos-941313  # 2026-12-21 report of T-0960; named
+neos-948346  # 2026-12-21 report of T-0960; named
+neos-950242  # 2026-10-30 benchmarks/miplib/download.py; named
+neos-952987  # 2026-12-25 job of T-1120; count
+neos-953928  # 2026-12-25 task T-1196; named
+neos-954925  # 2026-12-21 report of T-0960; named
+neos-956971  # 2026-12-25 task T-1196; named
+neos-957143  # 2026-12-25 job of T-1120; count
+neos-957323  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos-960392  # 2026-11-01 PLAN.md; named
+neos-983171  # 2026-12-25 job of T-1120; count
+neos16  # 2026-12-21 task T-0960; named
+neos17  # 2026-10-30 benchmarks/miplib/download.py; named
+neos18  # 2026-12-25 job of T-1120; named
+neos2  # 2026-12-25 job of T-1120; named
+neos22  # 2026-12-25 job of T-1120; job
+neos4  # 2026-12-25 job of T-1120; named
+neos5  # 2026-10-30 benchmarks/miplib/download.py; named
+neos6  # 2026-12-21 report of T-0960; named
+neos8  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+neos859080  # 2026-10-30 benchmarks/README.md; named
+neos9  # 2026-12-25 job of T-1120; named
+net12  # 2026-10-30 benchmarks/miplib/download.py; named
+netdiversion  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+newdano  # 2026-12-25 job of T-1120; count
+nexp-150-20-1-5  # 2026-12-25 job of T-1120; panel
+nexp-150-20-8-5  # 2026-10-30 benchmarks/miplib/download.py; named
+nexp-50-20-1-1  # 2026-12-25 job of T-1120; panel
+nexp-50-20-4-2  # 2026-12-25 job of T-1120; panel
+nh97_potential  # 2026-12-25 job of T-1120; panel
+nh97_tension  # 2026-12-25 job of T-1120; panel
+nj1  # 2026-12-25 job of T-1120; count
+nj2  # 2026-12-25 job of T-1120; count
+nj3  # 2026-12-25 job of T-1120; count
+no-ip-64999  # 2026-12-25 job of T-1120; named
+no-ip-65059  # 2026-12-25 task T-1196; named
+noswot  # 2026-12-25 job of T-1120; named
+npmv07  # 2026-12-25 task T-1162; named
+ns1111636  # 2026-12-21 report of T-0960; named
+ns1116954  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+ns1208400  # 2026-10-30 benchmarks/miplib/download.py; named
+ns1430538  # 2026-12-25 job of T-1120; count
+ns1456591  # 2026-12-25 task T-1196; named
+ns1631475  # 2026-12-25 job of T-1120; named
+ns1644855  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+ns1679495  # 2026-12-25 report of T-1197; named
+ns1690781  # 2026-12-25 job of T-1120; count
+ns1760995  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+ns1828997  # 2026-12-25 job of T-1120; named
+ns1830653  # 2026-10-30 benchmarks/miplib/download.py; named
+ns1849932  # 2026-12-25 job of T-1120; named
+ns1856153  # 2026-12-25 job of T-1120; job
+ns1904248  # 2026-12-25 job of T-1120; count
+ns1905797  # 2026-12-25 job of T-1120; named
+ns1952667  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+ns2071214  # 2026-12-25 job of T-1120; count
+ns2122698  # 2026-12-25 job of T-1120; named
+ns2124243  # 2026-12-25 task T-1196; named
+ns4-pr6  # 2026-12-25 job of T-1120; panel
+ns930473  # 2026-12-25 job of T-1120; named
+nsa  # 2026-12-25 job of T-1120; named
+nsr8k  # 2026-12-25 job of T-1120; count
+nsrand-ipx  # 2026-12-25 job of T-1120; named
+nu120-pr12  # 2026-12-25 job of T-1120; named
+nu120-pr9  # 2026-12-25 job of T-1120; count
+nu25-pr12  # 2026-10-30 benchmarks/miplib/download.py; named
+nu4-pr9  # 2026-12-25 job of T-1120; named
+nursesched-medium-hint03  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+nursesched-medium04  # 2026-12-25 job of T-1120; named
+nursesched-sprint-hidden09  # 2026-12-25 job of T-1120; panel
+nursesched-sprint-late03  # 2026-12-25 job of T-1120; panel
+nursesched-sprint02  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+nw04  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+ofi  # 2026-12-25 job of T-1120; job
+ofi2  # 2026-12-25 report of T-1187; named
+oocsp-racks030e6cci  # 2026-12-25 job of T-1120; panel
+oocsp-racks030f7cci  # 2026-12-25 job of T-1120; named
+opm2-z10-s4  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+opm2-z12-s8  # 2026-12-25 report of T-1197; named
+opm2-z6-s1  # 2026-12-25 job of T-1120; panel
+opm2-z7-s8  # 2026-12-25 job of T-1120; named
+opm2-z8-s0  # 2026-12-25 job of T-1120; named
+opt1217  # 2026-12-25 job of T-1120; named
+osorio-cta  # 2026-12-25 job of T-1120; panel
+p0201  # 2026-12-25 job of T-1120; panel
+p200x1188c  # 2026-10-30 benchmarks/miplib/download.py; named
+p2m2p1m1p0n100  # 2026-12-25 job of T-1120; panel
+p500x2988  # 2026-12-25 job of T-1120; named
+p500x2988c  # 2026-12-25 job of T-1120; panel
+p500x2988d  # 2026-12-25 job of T-1120; panel
+pb-fit2d  # 2026-12-25 job of T-1120; named
+pb-gfrd-pnc  # 2026-12-25 job of T-1120; named
+pb-grow22  # 2026-12-25 job of T-1120; job
+pb-market-split8-70-4  # 2026-12-25 report of T-1163; named
+peg-solitaire-a3  # 2026-10-30 benchmarks/miplib/download.py; named
+pg  # 2026-10-30 benchmarks/miplib/download.py; named
+pg5_34  # 2026-10-30 benchmarks/miplib/download.py; named
+physiciansched3-3  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+physiciansched3-4  # 2026-12-25 job of T-1120; count
+physiciansched5-3  # 2026-12-25 job of T-1120; count
+physiciansched6-1  # 2026-12-25 job of T-1120; count
+physiciansched6-2  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+pigeon-08  # 2026-12-25 job of T-1120; named
+pigeon-10  # 2026-12-25 job of T-1120; named
+pigeon-13  # 2026-12-25 job of T-1120; named
+pigeon-16  # 2026-12-25 job of T-1120; named
+pigeon-20  # 2026-12-25 task T-1196; named
+piperout-03  # 2026-12-25 job of T-1120; named
+piperout-08  # 2026-10-30 benchmarks/miplib/download.py; named
+piperout-27  # 2026-10-30 benchmarks/miplib/download.py; named
+piperout-d20  # 2026-12-25 job of T-1120; named
+piperout-d27  # 2026-12-25 job of T-1120; panel
+pizza27i  # 2026-12-21 report of T-0960; named
+pizza78i  # 2026-12-25 report of T-1197; named
+pk1  # 2026-10-30 benchmarks/miplib/download.py; named
+polygonpack3-15  # 2026-12-25 job of T-1120; job
+polygonpack4-10  # 2026-12-25 job of T-1120; count
+polygonpack4-15  # 2026-12-25 job of T-1120; count
+polygonpack4-7  # 2026-12-25 job of T-1120; named
+polygonpack5-15  # 2026-12-25 job of T-1120; job
+ponderthis0517-inf  # 2026-12-25 job of T-1120; count
+probportfolio  # 2026-12-25 job of T-1120; count
+prod1  # 2026-12-25 job of T-1120; panel
+prod2  # 2026-12-19 tools/adversary/README.md; named
+proteindesign121hz512p19  # 2026-12-25 task T-1198; named
+proteindesign121hz512p9  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+proteindesign121pgb11p9  # 2026-12-25 report of T-1163; named
+proteindesign122trx11p8  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+pw-myciel4  # 2026-12-25 job of T-1120; named
+pythago7824  # 2026-12-25 job of T-1120; count
+pythago7825  # 2026-12-25 job of T-1120; count
+qap10  # 2026-10-30 benchmarks/miplib/download.py; named
+qiu  # 2026-12-25 task T-1196; named
+qnet1  # 2026-12-21 report of T-0960; named
+qnet1_o  # 2026-12-25 job of T-1120; panel
+queens-30  # 2026-12-25 job of T-1120; count
+r4l4-02-tree-bounds-50  # 2026-12-25 job of T-1120; count
+r50x360  # 2026-12-25 job of T-1120; named
+radiationm18-12-05  # 2026-10-30 benchmarks/miplib/download.py; named
+radiationm40-10-02  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+rail01  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+rail02  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+rail03  # 2026-12-25 task T-1120; named
+rail507  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+railway_8_1_0  # 2026-12-25 job of T-1120; panel
+ramos3  # 2026-12-25 job of T-1120; count
+ran12x21  # 2026-12-25 job of T-1120; panel
+ran13x13  # 2026-12-25 job of T-1120; job
+ran14x18-disj-8  # 2026-10-30 benchmarks/miplib/download.py; named
+rd-rplusc-21  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+reblock115  # 2026-10-30 benchmarks/miplib/download.py; named
+reblock166  # 2026-12-25 job of T-1120; named
+reblock354  # 2026-12-25 job of T-1120; count
+reblock420  # 2026-12-25 job of T-1120; named
+rentacar  # 2026-12-25 task T-1120; named
+rlp1  # 2026-12-25 job of T-1120; named
+rmatr100-p10  # 2026-10-30 benchmarks/miplib/download.py; named
+rmatr100-p5  # 2026-12-25 job of T-1120; panel
+rmatr200-p10  # 2026-12-25 job of T-1120; job
+rmatr200-p20  # 2026-12-25 job of T-1120; count
+rmatr200-p5  # 2026-10-30 benchmarks/miplib/download.py; named
+rmine11  # 2026-12-25 job of T-1120; job
+rmine13  # 2026-12-25 report of T-1197; named
+rmine15  # 2026-12-25 task T-1187; named
+rmine25  # 2026-12-25 task T-1198; named
+rocI-3-11  # 2026-12-25 job of T-1120; named
+rocI-4-11  # 2026-10-30 benchmarks/miplib/download.py; named
+rocII-10-11  # 2026-12-25 task T-1120; named
+rocII-5-11  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+rocII-8-11  # 2026-12-25 job of T-1120; job
+rococoB10-011000  # 2026-10-30 benchmarks/miplib/download.py; named
+rococoC10-001000  # 2026-10-30 benchmarks/miplib/download.py; named
+rococoC11-010100  # 2026-12-25 job of T-1120; count
+rococoC11-011100  # 2026-12-25 job of T-1120; count
+rococoC12-010001  # 2026-12-25 job of T-1120; named
+roi2alpha3n4  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+roi5alpha10n8  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+roll3000  # 2026-10-30 benchmarks/miplib/download.py; named
+rout  # 2026-11-24 src/milp/lp/lu.cpp; named
+rpp22falsei  # 2026-12-25 job of T-1120; named
+rvb-sub  # 2026-12-25 task T-1162; named
+s100  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+s1234  # 2026-12-25 job of T-1120; job
+s250r10  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+s55  # 2026-12-25 job of T-1120; job
+satellites2-25  # 2026-12-25 task T-1120; named
+satellites2-40  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+satellites2-60-fs  # 2026-10-30 benchmarks/miplib/download.py; named
+satellites3-25  # 2026-12-25 src/milp/lp/simplex.cpp; named
+satellites4-25  # 2026-12-25 task T-1120; named
+savsched1  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+scpj4scip  # 2026-12-25 job of T-1120; count
+scpk4  # 2026-12-25 job of T-1120; named
+scpl4  # 2026-12-25 report of T-1187; named
+scpm1  # 2026-12-25 task T-1198; named
+sct1  # 2026-12-25 job of T-1120; job
+sct2  # 2026-10-30 benchmarks/miplib/download.py; named
+sct31  # 2026-12-25 job of T-1120; count
+sct32  # 2026-12-25 job of T-1120; named
+sct5  # 2026-12-25 job of T-1120; named
+seqsolve1  # 2026-12-25 job of T-1120; count
+seqsolve2short4288  # 2026-12-25 job of T-1120; named
+seqsolve3short4288excess384  # 2026-12-25 job of T-1120; count
+set3-09  # 2026-12-25 job of T-1120; job
+set3-10  # 2026-12-25 job of T-1120; count
+set3-15  # 2026-12-25 job of T-1120; job
+set3-16  # 2026-12-25 job of T-1120; count
+set3-20  # 2026-12-25 job of T-1120; named
+seymour  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+seymour1  # 2026-10-30 benchmarks/miplib/download.py; named
+shiftreg1-4  # 2026-12-25 job of T-1120; count
+shiftreg2-7  # 2026-12-25 job of T-1120; count
+shiftreg5-1  # 2026-12-25 task T-1196; named
+shipsched  # 2026-12-25 job of T-1120; count
+shipschedule3shipsi  # 2026-12-25 job of T-1120; named
+shipschedule6shipsmixi  # 2026-12-25 job of T-1120; panel
+shipschedule8shipsmixuci  # 2026-12-25 job of T-1120; named
+shs1014  # 2026-12-25 job of T-1120; count
+shs1023  # 2026-12-25 job of T-1120; count
+shs1042  # 2026-12-25 task T-1187; named
+siena1  # 2026-12-25 job of T-1120; count
+sing11  # 2026-12-25 job of T-1120; job
+sing17  # 2026-12-25 job of T-1120; count
+sing326  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+sing44  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+sing5  # 2026-12-25 job of T-1120; named
+snip10x10-35r1budget17  # 2026-12-25 job of T-1120; job
+snp-02-004-104  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+snp-04-052-052  # 2026-12-25 job of T-1120; count
+snp-06-004-052  # 2026-12-25 report of T-1197; named
+snp-10-004-052  # 2026-12-25 report of T-1187; named
+snp-10-052-052  # 2026-12-25 job of T-1120; count
+sorrell3  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+sorrell4  # 2026-12-25 job of T-1120; named
+sorrell7  # 2026-12-25 job of T-1120; count
+sorrell8  # 2026-12-25 report of T-1163; named
+sp150x300d  # 2026-10-30 benchmarks/miplib/download.py; named
+sp97ar  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+sp97ic  # 2026-12-25 job of T-1120; count
+sp98ar  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+sp98ic  # 2026-12-25 job of T-1120; named
+sp98ir  # 2026-12-25 job of T-1120; named
+splice1k1  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+splice1k1i  # 2026-12-25 report of T-1197; named
+square23  # 2026-12-25 job of T-1120; named
+square41  # 2026-11-03 benchmarks/README.md; named
+square47  # 2026-11-03 benchmarks/README.md; named
+stein15inf  # 2026-12-25 task T-1196; named
+stein45inf  # 2026-12-25 job of T-1120; panel
+stein9inf  # 2026-12-25 job of T-1120; job
+stoch-vrpvrp-s5v2c8vrp-v2c8i  # 2026-12-25 job of T-1120; named
+stockholm  # 2026-12-25 job of T-1120; job
+stp3d  # 2026-12-25 task T-1199; named
+supportcase1  # 2026-12-25 task T-1162; named
+supportcase10  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+supportcase11  # 2026-12-25 task T-1198; named
+supportcase12  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+supportcase14  # 2026-12-25 job of T-1120; panel
+supportcase16  # 2026-12-25 job of T-1120; panel
+supportcase17  # 2026-12-25 job of T-1120; named
+supportcase18  # 2026-10-30 benchmarks/miplib/download.py; named
+supportcase19  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+supportcase2  # 2026-12-25 task T-1198; named
+supportcase20  # 2026-12-21 report of T-0960; named
+supportcase21i  # 2026-12-25 job of T-1120; named
+supportcase22  # 2026-11-03 benchmarks/README.md; named
+supportcase23  # 2026-12-25 job of T-1120; count
+supportcase25  # 2026-12-25 job of T-1120; named
+supportcase26  # 2026-10-30 benchmarks/miplib/download.py; named
+supportcase27i  # 2026-12-25 job of T-1120; named
+supportcase28i  # 2026-12-25 job of T-1120; named
+supportcase29  # 2026-12-25 job of T-1120; named
+supportcase3  # 2026-12-25 job of T-1120; panel
+supportcase30  # 2026-12-25 job of T-1120; count
+supportcase31  # 2026-12-25 job of T-1120; named
+supportcase33  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+supportcase34  # 2026-12-25 job of T-1120; named
+supportcase35  # 2026-12-25 job of T-1120; named
+supportcase37  # 2026-12-25 job of T-1120; named
+supportcase38  # 2026-12-25 task T-1198; named
+supportcase39  # 2026-12-25 job of T-1120; count
+supportcase4  # 2026-12-25 job of T-1120; panel
+supportcase40  # 2026-10-30 benchmarks/miplib/download.py; named
+supportcase41  # 2026-12-25 job of T-1120; count
+supportcase42  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+supportcase43  # 2026-12-25 job of T-1120; panel
+supportcase6  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+supportcase7  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+swath  # 2026-11-02 PLAN.md; named
+swath1  # 2026-10-30 benchmarks/miplib/download.py; named
+swath2  # 2026-12-25 job of T-1120; named
+swath3  # 2026-10-30 benchmarks/miplib/download.py; named
+t11nonreg  # 2026-12-25 task T-1198; named
+t1717  # 2026-12-25 job of T-1120; named
+t1722  # 2026-12-25 job of T-1120; count
+ta1-UUM  # 2026-12-25 job of T-1120; count
+ta2-UUE  # 2026-12-25 job of T-1120; named
+tanglegram4  # 2026-12-25 report of T-1163; named
+tanglegram6  # 2026-12-25 task T-1196; named
+tbfp-bigm  # 2026-12-25 job of T-1120; count
+tbfp-network  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+Test3  # 2026-12-25 job of T-1120; named
+thor50dday  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+timtab1  # 2026-10-30 benchmarks/miplib/download.py; named
+timtab1CUTS  # 2026-12-21 report of T-0960; named
+tokyometro  # 2026-12-25 job of T-1120; named
+toll-like  # 2026-12-25 job of T-1120; named
+tr12-30  # 2026-10-30 benchmarks/miplib/download.py; named
+traininstance2  # 2026-10-30 benchmarks/miplib/download.py; named
+traininstance6  # 2026-10-30 benchmarks/miplib/download.py; named
+transportmoment  # 2026-12-25 job of T-1120; named
+trento1  # 2026-10-30 benchmarks/miplib/download.py; named
+triptim1  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+triptim2  # 2026-12-25 job of T-1120; count
+triptim4  # 2026-12-25 task T-1199; named
+triptim7  # 2026-12-25 job of T-1120; count
+triptim8  # 2026-12-25 job of T-1120; count
+tw-myciel4  # 2026-12-25 job of T-1120; count
+uc720-7-4-4-8  # 2026-12-25 report of T-1198; named
+uccase10  # 2026-12-25 job of T-1120; count
+uccase12  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+uccase7  # 2026-12-25 job of T-1120; count
+uccase8  # 2026-12-25 job of T-1120; named
+uccase9  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+uct-subprob  # 2026-10-30 benchmarks/miplib/download.py; named
+umts  # 2026-12-25 job of T-1120; named
+unitcal_7  # 2026-10-30 benchmarks/miplib/download.py; named
+usAbbrv-8-25_70  # 2026-12-25 job of T-1120; job
+usafa  # 2026-12-25 task T-1198; named
+v150d30-2hopcds  # 2026-12-25 job of T-1120; count
+van  # 2026-12-25 job of T-1120; job
+var-smallemery-m6j6  # 2026-11-03 benchmarks/reference/miplib_solu.json; named
+vpphard  # 2026-12-25 report of T-1163; named
+vpphard2  # 2026-12-25 report of T-1163; named
+wachplan  # 2026-10-30 benchmarks/miplib/download.py; named
+wnq-n100-mw99-14  # 2026-12-25 job of T-1120; named
+woodlands09  # 2026-12-21 report of T-0960; named
+xmas10  # 2026-12-25 job of T-1120; count
+xmas10-2  # 2026-12-25 job of T-1120; count
+z26  # 2026-12-25 job of T-1120; job
+zeil  # 2026-12-25 job of T-1120; count
+
+# MIPLIB 3.0, 2003 and 2010, not in the 2017 collection: 17, named in a text, never run
+bnatt350  # 2026-12-27 report of T-1232
+egout  # 2026-12-21 report of T-0960
+l152lav  # 2026-12-21 report of T-0960
+macrophage  # 2026-12-21 report of T-0960
+mod008  # 2026-12-21 report of T-0960
+modglob  # 2026-12-21 report of T-0960
+neos-1440225  # 2026-12-27 report of T-1232
+neos-849702  # 2026-12-27 report of T-1232
+ns1685374  # 2026-12-27 report of T-1232
+ns894788  # 2026-12-27 report of T-1232
+p0548  # 2026-12-21 task T-0969
+p2756  # 2026-12-21 task T-0969
+pb-simp-nonunif  # 2026-12-27 task T-1232
+pp08a  # 2026-12-21 report of T-0960
+ran14x18  # 2026-11-03 PLAN.md
+set1ch  # 2026-12-21 report of T-0960
+vpm2  # 2026-12-21 report of T-0960
+
+# QPLIB: 451
+QPLIB_0018  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0031  # 2026-11-12 BENCHMARKS.md
+QPLIB_0032  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0067  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_0343  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0633  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_0678  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0681  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0682  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0684  # 2026-11-12 BENCHMARKS.md
+QPLIB_0685  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0686  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0687  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0688  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0689  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0690  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0696  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0698  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0752  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_0911  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_0975  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10001  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10002  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10003  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10004  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10005  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10006  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10007  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10008  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10009  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10010  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10011  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10012  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10013  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10014  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10015  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10016  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10017  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10018  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10019  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10020  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10021  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10022  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10023  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10024  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10025  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10026  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10027  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10028  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10029  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10030  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10031  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10032  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10033  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10034  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10035  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10036  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10037  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10038  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10039  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_10040  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10041  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10042  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10043  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10044  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10045  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10046  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10047  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10048  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10049  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10050  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10051  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10052  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10053  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10054  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10055  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10056  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10057  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10058  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10059  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10060  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10061  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10062  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10063  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10064  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10065  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10066  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10067  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10068  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10069  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_10070  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10071  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10072  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10073  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_10074  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_1055  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1143  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1157  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1353  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1423  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1437  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1451  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1493  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1507  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1535  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1619  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1661  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1675  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1703  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1745  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1773  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1886  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1913  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1922  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1931  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1940  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1967  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_1976  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2017  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2022  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2029  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2036  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2047  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2055  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2060  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2067  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2073  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2077  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2085  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2087  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2096  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2165  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2166  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2167  # 2026-11-12 BENCHMARKS.md
+QPLIB_2168  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2169  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2170  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2171  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2173  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2174  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2181  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2187  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2192  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2195  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2202  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2203  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2204  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2205  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2206  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2315  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2353  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2357  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2359  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2416  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2430  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2445  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2456  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_2468  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_2480  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2482  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_2483  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2492  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2505  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2512  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2519  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_2540  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2546  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2590  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2626  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_2635  # 2026-11-12 BENCHMARKS.md
+QPLIB_2650  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2658  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2676  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_2693  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2696  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2698  # 2026-11-12 BENCHMARKS.md
+QPLIB_2702  # 2026-11-12 BENCHMARKS.md
+QPLIB_2703  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2707  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2708  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2712  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2714  # 2026-11-12 BENCHMARKS.md
+QPLIB_2733  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2738  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2758  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2761  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2784  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_2819  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2823  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2834  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2862  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_2880  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2881  # 2026-11-12 BENCHMARKS.md
+QPLIB_2882  # 2026-11-12 BENCHMARKS.md
+QPLIB_2894  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2935  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2957  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_2958  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2967  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2981  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2987  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_2993  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3029  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3034  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3049  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3060  # 2026-11-12 BENCHMARKS.md
+QPLIB_3080  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3083  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3088  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3089  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3105  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3120  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3122  # 2026-11-12 BENCHMARKS.md
+QPLIB_3147  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3170  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3177  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3181  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3185  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3192  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3225  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3240  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3247  # 2026-11-12 BENCHMARKS.md
+QPLIB_3279  # 2026-11-12 BENCHMARKS.md
+QPLIB_3297  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3307  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3312  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3318  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3326  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3334  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3337  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3338  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3347  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3358  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3361  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3369  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3380  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3385  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3387  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3402  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3413  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3416  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3496  # 2026-11-12 BENCHMARKS.md
+QPLIB_3502  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3505  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3506  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3508  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3510  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3511  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3512  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3513  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3514  # 2026-11-12 BENCHMARKS.md
+QPLIB_3515  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3522  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3523  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3524  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3525  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3529  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3533  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3547  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3549  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3554  # 2026-11-12 BENCHMARKS.md
+QPLIB_3562  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3565  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3580  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3582  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3584  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3587  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3588  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3592  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3596  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3600  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3605  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3614  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3620  # 2026-11-12 BENCHMARKS.md
+QPLIB_3621  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3622  # 2026-11-12 BENCHMARKS.md
+QPLIB_3624  # 2026-11-12 BENCHMARKS.md
+QPLIB_3625  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3631  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3642  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3643  # 2026-11-12 BENCHMARKS.md
+QPLIB_3645  # 2026-11-12 BENCHMARKS.md
+QPLIB_3646  # 2026-11-12 BENCHMARKS.md
+QPLIB_3648  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3650  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3651  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3659  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3661  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3662  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3670  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3676  # 2026-11-12 BENCHMARKS.md
+QPLIB_3677  # 2026-11-12 BENCHMARKS.md
+QPLIB_3678  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3680  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3683  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3690  # 2026-11-12 BENCHMARKS.md
+QPLIB_3692  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3693  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3694  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3697  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3698  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3699  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3701  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3703  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3705  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3706  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3708  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3709  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3713  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3714  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3719  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3725  # 2026-11-12 BENCHMARKS.md
+QPLIB_3726  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3727  # 2026-11-12 BENCHMARKS.md
+QPLIB_3728  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3729  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3733  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3734  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3738  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3745  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3748  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3750  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3751  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3752  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3757  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3762  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3772  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3775  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3780  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3785  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3790  # 2026-11-12 BENCHMARKS.md
+QPLIB_3792  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3794  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3797  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3798  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3803  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3809  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3813  # 2026-11-12 BENCHMARKS.md
+QPLIB_3814  # 2026-11-12 BENCHMARKS.md
+QPLIB_3815  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3816  # 2026-11-12 BENCHMARKS.md
+QPLIB_3822  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3825  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3832  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3834  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3838  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3840  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3841  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3850  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3852  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3854  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3855  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3856  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3857  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3859  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3860  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3861  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3863  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3865  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3870  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3871  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3872  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3877  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3879  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_3883  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3913  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_3923  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3931  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_3980  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_4095  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_4270  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_4455  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_4722  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_4805  # 2026-11-12 BENCHMARKS.md
+QPLIB_5023  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_5442  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_5527  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_5543  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_5554  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_5573  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_5577  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_5721  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_5725  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_5755  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_5875  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_5881  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_5882  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_5909  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_5922  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_5924  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_5925  # 2026-12-10 job of T-0455
+QPLIB_5926  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_5927  # 2026-11-12 BENCHMARKS.md
+QPLIB_5935  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_5944  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_5962  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_5971  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_5980  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_6287  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_6310  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_6311  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_6324  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_6487  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_6597  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_6647  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_6757  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_6764  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_6799  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_6941  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_7127  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_7139  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_7144  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_7149  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_7154  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_7159  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_7164  # 2026-11-07 benchmarks/sets/qplib_binary.txt
+QPLIB_7579  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8009  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_8153  # 2026-11-12 BENCHMARKS.md
+QPLIB_8381  # 2026-11-12 BENCHMARKS.md
+QPLIB_8495  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8500  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8505  # 2026-11-12 PLAN.md
+QPLIB_8515  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8553  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_8559  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8567  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8585  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_8595  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_8602  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8605  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_8616  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8683  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_8685  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_8758  # 2026-11-12 PLAN.md
+QPLIB_8777  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_8784  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_8785  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8790  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8792  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8803  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_8810  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_8815  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_8845  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8906  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8938  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_8991  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_9002  # 2026-11-06 benchmarks/sets/qplib_convex.txt
+QPLIB_9004  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_9030  # 2026-11-12 benchmarks/sets/qplib_nonconvex.txt
+QPLIB_9048  # 2026-11-12 BENCHMARKS.md
+
+# CBLIB (mixed-integer second-order cones): 157
+achtziger_stolpe06-6.1flowc  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+achtziger_stolpe06-6.2flowc  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+achtziger_stolpe06-6.5bflowc  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+achtziger_stolpe06-6.5flowc  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+achtziger_stolpe07-5.1flowc  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+achtziger_stolpe07-5.2bflowc  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+achtziger_stolpe07-5.2flowc  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+achtziger_stolpe07-5.3flowc  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+b1bigflowc  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+classical_200_0  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+classical_200_1  # 2026-11-07 PLAN.md
+classical_50_0  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+classical_50_1  # 2026-11-07 PLAN.md
+classical_50_2  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+classical_50_3  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+classical_50_4  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+clay0203h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+clay0203m  # 2026-11-07 PLAN.md
+clay0204h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+clay0204m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+clay0205h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+clay0205m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+clay0303h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+clay0303m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+clay0304h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+clay0304m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+clay0305h  # 2026-11-07 PLAN.md
+clay0305m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+du-opt  # 2026-11-07 PLAN.md
+du-opt5  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+estein4_A  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+estein4_B  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+estein4_C  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+estein4_nr22  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+estein5_A  # 2026-11-07 PLAN.md
+estein5_B  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+estein5_C  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+estein5_nr1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+estein5_nr21  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+ex1223a  # 2026-11-07 PLAN.md
+fac3  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+flay02h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+flay02m  # 2026-11-07 PLAN.md
+flay03h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+flay03m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+flay04h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+flay04m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+flay05h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+flay05m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+flay06h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+flay06m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+gbd  # 2026-11-07 PLAN.md
+m3  # 2026-10-30 tests/test_model.cpp
+m6  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+m7  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+m7_ar25_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+m7_ar2_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+m7_ar3_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+m7_ar4_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+m7_ar5_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+netmod_dol2  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+netmod_kar1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+netmod_kar2  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+no7_ar25_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+no7_ar2_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+no7_ar3_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+no7_ar4_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+no7_ar5_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+nvs03  # 2026-11-07 PLAN.md
+o7  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+o7_2  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+o7_ar25_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+o7_ar2_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+o7_ar3_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+o7_ar4_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+o7_ar5_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+o8_ar4_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+o9_ar4_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+pp-n10-d10  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+pp-n10-d10000  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+pp-n100-d10  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+pp-n100-d10000  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+pp-n1000-d10  # 2026-11-07 PLAN.md
+pp-n1000-d10000  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+robust_100_0  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+robust_100_1  # 2026-11-07 PLAN.md
+robust_50_0  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+robust_50_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+robust_50_2  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+robust_50_3  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+robust_50_4  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+shortfall_100_0  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+shortfall_100_1  # 2026-11-07 PLAN.md
+shortfall_50_0  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+shortfall_50_1  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+shortfall_50_2  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+shortfall_50_3  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+shortfall_50_4  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay04h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay04m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay05h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay05m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay06h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay06m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay07h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay07m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay08h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay08m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay09h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay09m  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay10h  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+slay10m  # 2026-11-07 PLAN.md
+sssd-strong-15-4  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-strong-15-8  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-strong-20-4  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-strong-20-8  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-strong-25-4  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-strong-25-8  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-strong-30-4  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-strong-30-8  # 2026-11-07 PLAN.md
+sssd-weak-15-4  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-weak-15-8  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-weak-20-4  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-weak-20-8  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-weak-25-4  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-weak-25-8  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-weak-30-4  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+sssd-weak-30-8  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+tls12  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+tls2  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+tls4  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+tls5  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+tls6  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+tls7  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+turbine07  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+turbine07_aniso  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+turbine07_lowb  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+turbine07_lowb_aniso  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+turbine07GF  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+turbine54  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+turbine54GF  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-nopsc-10-100  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-nopsc-10-150  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-nopsc-20-100  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-nopsc-20-150  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-nopsc-30-100  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-nopsc-30-150  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-nopsc-30-200  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-nopsc-30-300  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-psc-10-100  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-psc-10-150  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-psc-20-100  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-psc-20-150  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-psc-30-100  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-psc-30-150  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-psc-30-200  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+uflquad-psc-30-300  # 2026-11-07 benchmarks/sets/cblib_misocp.txt
+
+# Maros-Meszaros: 138
+AUG2D  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+AUG2DC  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+AUG2DCQP  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+AUG2DQP  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+AUG3D  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+AUG3DC  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+AUG3DCQP  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+AUG3DQP  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+BOYD1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+BOYD2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CONT-050  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CONT-100  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CONT-101  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CONT-200  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CONT-201  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CONT-300  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CVXQP1_L  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CVXQP1_M  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CVXQP1_S  # 2026-11-02 tests/data/maros_meszaros/CVXQP1_S.mps
+CVXQP2_L  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CVXQP2_M  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CVXQP2_S  # 2026-11-02 tests/data/maros_meszaros/CVXQP2_S.mps
+CVXQP3_L  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CVXQP3_M  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+CVXQP3_S  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+DPKLO1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+DTOC3  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+DUAL1  # 2026-11-02 tests/data/maros_meszaros/DUAL1.mps
+DUAL2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+DUAL3  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+DUAL4  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+DUALC1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+DUALC2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+DUALC5  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+DUALC8  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+EXDATA  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+GENHS28  # 2026-11-02 tests/data/maros_meszaros/GENHS28.mps
+GOULDQP2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+GOULDQP3  # 2026-11-02 PLAN.md
+HS118  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+HS21  # 2026-11-02 tests/data/maros_meszaros/HS21.mps
+HS268  # 2026-11-02 PLAN.md
+HS35  # 2026-11-02 tests/data/maros_meszaros/HS35.mps
+HS35MOD  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+HS51  # 2026-11-02 tests/data/maros_meszaros/HS51.mps
+HS52  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+HS53  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+HS76  # 2026-11-02 tests/data/maros_meszaros/HS76.mps
+HUES-MOD  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+HUESTIS  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+KSIP  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LASER  # 2026-11-02 PLAN.md
+LISWET1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LISWET10  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LISWET11  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LISWET12  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LISWET2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LISWET3  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LISWET4  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LISWET5  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LISWET6  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LISWET7  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LISWET8  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LISWET9  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+LOTSCHD  # 2026-11-02 tests/data/maros_meszaros/LOTSCHD.mps
+MOSARQP1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+MOSARQP2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+POWELL20  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+PRIMAL1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+PRIMAL2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+PRIMAL3  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+PRIMAL4  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+PRIMALC1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+PRIMALC2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+PRIMALC5  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+PRIMALC8  # 2026-11-02 PLAN.md
+Q25FV47  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QADLITTL  # 2026-11-02 tests/data/maros_meszaros/QADLITTL.mps
+QAFIRO  # 2026-11-02 tests/data/maros_meszaros/QAFIRO.mps
+QBANDM  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QBEACONF  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QBORE3D  # 2026-11-02 PLAN.md
+QBRANDY  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QCAPRI  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QE226  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QETAMACR  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QFFFFF80  # 2026-11-02 PLAN.md
+QFORPLAN  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QGFRDXPN  # 2026-11-02 PLAN.md
+QGROW15  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QGROW22  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QGROW7  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QISRAEL  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QPCBLEND  # 2026-11-02 tests/data/maros_meszaros/QPCBLEND.mps
+QPCBOEI1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QPCBOEI2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QPCSTAIR  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QPILOTNO  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QPTEST  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QRECIPE  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSC205  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCAGR25  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCAGR7  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCFXM1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCFXM2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCFXM3  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCORPIO  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCRS8  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCSD1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCSD6  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCSD8  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCTAP1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCTAP2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSCTAP3  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSEBA  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSHARE1B  # 2026-11-02 PLAN.md
+QSHARE2B  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSHELL  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSHIP04L  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSHIP04S  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSHIP08L  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSHIP08S  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSHIP12L  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSHIP12S  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSIERRA  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSTAIR  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+QSTANDAT  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+S268  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+STADAT1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+STADAT2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+STADAT3  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+STCQP1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+STCQP2  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+TAME  # 2026-11-02 tests/data/maros_meszaros/TAME.mps
+UBH1  # 2026-11-02 benchmarks/tools/maros_meszaros.py
+VALUES  # 2026-11-02 CHANGELOG.md
+YAO  # 2026-11-02 CHANGELOG.md
+ZECEVIC2  # 2026-11-02 tests/data/maros_meszaros/ZECEVIC2.mps
+
+# MIP competition 2027 (MIPcc27), the infeasible public models: 50
+mipcc27-01  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-02  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-03  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-04  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-05  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-06  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-07  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-08  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-09  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-10  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-11  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-12  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-13  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-14  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-15  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-16  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-17  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-18  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-19  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-20  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-21  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-22  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-23  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-24  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-25  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-26  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-27  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-28  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-29  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-30  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-31  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-32  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-33  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-34  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-35  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-36  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-37  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-38  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-39  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-40  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-41  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-42  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-43  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-44  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-45  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-46  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-47  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-48  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-49  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt
+mipcc27-50  # 2026-12-30 benchmarks/sets/mipcc27_infeasible.txt

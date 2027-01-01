@@ -1,22 +1,26 @@
-// MILP_LIFT_SYM (T-1311; off by default): the cap on a probing pass's liftings does not cut between equals where that breaks
-// the problem's symmetry (presolve/lift_symmetry.hpp). Models of interchangeable blocks: where the cap falls inside a
-// run of equal liftings, where the liftings themselves lose the group, where main's path runs, and random ones point by
-// point.
+// MILP_LIFT_SYM (T-1311; 3 by default since T-1389): the cap on a probing pass's liftings does not cut between equals
+// where that breaks the problem's symmetry (presolve/lift_symmetry.hpp). Models of interchangeable blocks: where the cap
+// falls inside a run of equal liftings, where the liftings themselves lose the group, where main's path runs, and random
+// ones point by point.
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "milp/core/log.hpp"
 #include "milp/core/model.hpp"
+#include "milp/core/work.hpp"
 #include "milp/presolve/lift_symmetry.hpp"
 #include "milp/presolve/presolve.hpp"
 #include "milp/presolve/probing.hpp"
 #include "milp/search/mip_problem.hpp"
+#include "milp/search/orbitope.hpp"
+#include "milp/search/sst.hpp"
 #include "milp/search/symmetry.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
@@ -46,7 +50,7 @@ MipProblem problem(const Model& m) {
 }
 
 // One probing pass and nothing else that rewrites a row.
-PresolveOptions one_pass(bool lift_sym) {
+PresolveOptions one_pass(int lift_sym) {
   PresolveOptions o;
   o.bound_tightening = o.coef_tightening = o.parallel_rows = o.dual_fixing = o.aggregation = o.substitution = false;
   o.parallel_cols = o.dominated_cols = o.dual_aggregation = o.sparsify = o.group_prop = false;
@@ -94,7 +98,7 @@ struct Pass {
   MipProblem reduced;
   PresolveStats stats;
 };
-Pass presolved(const MipProblem& p, bool lift_sym) {
+Pass presolved(const MipProblem& p, int lift_sym) {
   Presolver pre;
   REQUIRE(pre.run(p, one_pass(lift_sym), Logger(0)) == PresolveStatus::Reduced);
   REQUIRE(pre.reduced().num_cols() == p.num_cols());  // so that the columns keep their numbers
@@ -145,9 +149,52 @@ MipProblem one_of_four(int blocks) {
   return problem(b.b.build());
 }
 
+// The model of p, to add columns and rows to.
+Builder again(const MipProblem& p) {
+  Builder b;
+  for (Index j = 0; j < p.num_cols(); ++j) b.col(p.cost[j], p.col_lb[j], p.col_ub[j], p.is_int[j] != 0);
+  for (const RowOf& r : rows_of(p)) b.row(r.lb, r.ub, r.a);
+  return b;
+}
+
+MipProblem without_objective(MipProblem p) {
+  std::fill(p.cost.begin(), p.cost.end(), 0.0);
+  return p;
+}
+
+// two_liftings with x = 1 leaving v at most 4 too: the two liftings of a block have one score.
+MipProblem alike(MipProblem p) {
+  for (double& v : p.A.value) v = v == 5.0 ? 6.0 : v;
+  return p;
+}
+
+// p with one row more: at most one of its binaries.
+MipProblem at_most_one(const MipProblem& p) {
+  Builder b = again(p);
+  Terms a;
+  for (Index j = 0; j < p.num_cols(); ++j) {
+    if (p.is_int[j]) a.push_back({j, 1.0});
+  }
+  b.row(-kInf, 1.0, a);
+  return problem(b.b.build());
+}
+
 bool same_as_with(const MipProblem& reduced, const MipProblem& p, const ProbingResult& pr, size_t count) {
   return rows_of(reduced) == rows_of(with_lifts(p, pr, lift_order(pr), count));
 }
+
+bool same_choice(const LiftChoice& a, const LiftChoice& b) {
+  return a.acts == b.acts && a.under_cap == b.under_cap && a.take == b.take && a.order_before == b.order_before &&
+         a.order_capped == b.order_capped && a.order_taken == b.order_taken;
+}
+
+// MILP_SYM_WORK for a work limit of w on p (below 1e6 it scales the automatic limit).
+std::string work_factor(const MipProblem& p, long long w) {
+  char factor[32];
+  std::snprintf(factor, sizeof factor, "%.17g", (static_cast<double>(w) + 0.5) / static_cast<double>(auto_limit(p)));
+  return factor;
+}
+long long size_of(const MipProblem& p) { return static_cast<long long>(p.num_cols()) + p.num_rows() + p.A.nnz(); }
 
 }  // namespace
 
@@ -240,11 +287,7 @@ TEST(lift_symmetry_elsewhere_the_cap_stands) {
 TEST(lift_symmetry_not_where_symmetry_is_off) {
   // With --symmetry off or MILP_NO_SYMMETRY=1 nothing uses the group: the solve is the one without the switch, to the last
   // unit of work (a detection is counted). With symmetry on it is not.
-  Builder b;
-  const MipProblem p = two_liftings(8);
-  for (Index j = 0; j < p.num_cols(); ++j) b.col(p.cost[j],p.col_lb[j], p.col_ub[j], p.is_int[j] != 0);
-  for (const RowOf& r : rows_of(p)) b.row(r.lb, r.ub, r.a);
-  const Model m = b.b.build();
+  const Model m = again(two_liftings(8)).b.build();
   auto run = [&](const char* lift_sym, bool symmetry) {
     const milp_test::ScopedEnv on("MILP_LIFT_SYM", lift_sym);
     SolverParams sp;
@@ -259,15 +302,274 @@ TEST(lift_symmetry_not_where_symmetry_is_off) {
     return r.stats.work;
   };
   CHECK_EQ(run("1", false), run("0", false));
+  CHECK_EQ(run("2", false), run("0", false));
+  CHECK_EQ(run("3", false), run("0", false));
   CHECK(run("1", true) != run("0", true));
+  CHECK(run("3", true) != run("0", true));
   {
     const milp_test::ScopedEnv none("MILP_NO_SYMMETRY", "1");
     CHECK_EQ(run("1", true), run("0", true));
-    const milp_test::ScopedEnv on("MILP_LIFT_SYM", "1");
-    CHECK(!PresolveOptions::from_env().lift_sym);
+    CHECK_EQ(run("2", true), run("0", true));
+    CHECK_EQ(run("3", true), run("0", true));
+    for (const char* value : {"1", "3"}) {
+      const milp_test::ScopedEnv on("MILP_LIFT_SYM", value);
+      CHECK_EQ(PresolveOptions::from_env().lift_sym, 0);
+    }
   }
-  const milp_test::ScopedEnv on("MILP_LIFT_SYM", "1");
-  CHECK(PresolveOptions::from_env().lift_sym);
+  for (const auto& [value, sym] :
+       {std::pair("0", 0), std::pair("1", 1), std::pair("2", 2), std::pair("3", 3), std::pair("4", 1)}) {
+    const milp_test::ScopedEnv on("MILP_LIFT_SYM", value);
+    CHECK_EQ(PresolveOptions::from_env().lift_sym, sym);
+  }
+  const milp_test::ScopedEnv unset("MILP_LIFT_SYM", nullptr);
+  CHECK_EQ(PresolveOptions::from_env().lift_sym, 3);
+}
+
+TEST(lift_symmetry_2_and_3_act_where_the_search_uses_the_group) {
+  // MILP_LIFT_SYM=2: only for more orbitope entries or, without an objective, more symmetry-breaking rows than under the cap.
+  // 3: the same.
+  struct Case {
+    const char* what;
+    MipProblem p;
+    size_t under_cap, take_1, take_2;
+  };
+  const Case cases[] = {
+      // Eight blocks and no objective: 8! gives rows on the continuous columns, 3! 5! fewer.
+      {"rows", without_objective(two_liftings(8)), 11, 8, 8},
+      // With the objective of these blocks there are none, and no packing row: the group is for orbital branching only.
+      {"neither", two_liftings(8), 11, 8, 11},
+      // All liftings alike: the cut moves back to none.
+      {"rows, no liftings", without_objective(alike(two_liftings(8))), 11, 0, 0},
+      // The binaries' group is what the liftings lose; the rows on the three blocks' continuous columns are the same.
+      {"as many rows", without_objective(one_of_four(3)), 3, 0, 3},
+      // At most one of the eight blocks: an orbitope of 8 entries, under the cap one of 4.
+      {"orbitope", at_most_one(two_liftings(8)), 12, 8, 8},
+  };
+  for (const Case& c : cases) {
+    const ProbingResult pr = probe(c.p);
+    const std::vector<size_t> order = lift_order(pr);
+    const LiftChoice one = choose_lifts(c.p, pr, order, c.p.A.nnz() / 10);
+    const LiftChoice two = choose_lifts(c.p, pr, order, c.p.A.nnz() / 10, kInf, 2);
+    const LiftChoice three = choose_lifts(c.p, pr, order, c.p.A.nnz() / 10, kInf, 3);
+    std::printf("  %s: %zu liftings, %zu under the cap, taken %zu (1) and %zu (2)\n", c.what, order.size(), one.under_cap,
+                one.take, two.take);
+    CHECK_EQ(one.under_cap, c.under_cap);
+    CHECK_EQ(two.under_cap, c.under_cap);
+    CHECK_EQ(one.take, c.take_1);
+    CHECK_EQ(two.take, c.take_2);
+    CHECK(one.acts && !one.no_use);
+    CHECK_EQ(two.acts, c.take_2 < c.under_cap);
+    CHECK(same_choice(two, three) && three.no_use == two.no_use && !three.too_large);
+    CHECK(three.no_use ? three.work < two.work : three.work > two.work);  // its first test instead of, or before, the others
+    const Pass off = presolved(c.p, 0);
+    CHECK(same_as_with(off.reduced, c.p, pr, c.under_cap));
+    for (int value : {2, 3}) {
+      const Pass on = presolved(c.p, value);
+      CHECK_EQ(on.stats.lift_sym_passes, two.acts ? 1 : 0);
+      CHECK(same_as_with(on.reduced, c.p, pr, c.take_2));
+    }
+  }
+}
+
+TEST(lift_symmetry_2_does_not_detect_for_nothing) {
+  // No row or class of columns that could give the search an orbitope or a symmetry-breaking row: no detection at all.
+  const MipProblem p = two_liftings(20);
+  const ProbingResult pr = probe(p);
+  const std::vector<size_t> order = lift_order(pr);
+  SymmetryOptions so;
+  so.time_limit = 1e9;
+  const long long one = detect_symmetry(p, so).work;
+  const LiftChoice none = choose_lifts(p, pr, order, p.A.nnz() / 10, kInf, 2);
+  CHECK(none.no_use && !none.acts && !none.no_group);
+  CHECK_EQ(none.take, none.under_cap);
+  CHECK_EQ(none.order_before, 0.0);
+  CHECK(none.work > 0);
+  std::printf("  the test %lld, a detection %lld\n", none.work, one);
+  CHECK(none.work < 20LL * (p.A.nnz() + p.num_cols() + p.num_rows()));
+
+  // At most one of `a` more binaries, all alike, and at most one of `c` others. Class sizes without a common divisor: no
+  // use. With one: of use, but the liftings under the cap leave them alike, so no detection in this pass either.
+  auto two_kinds = [&](int a, int c) {
+    Builder b = again(p);
+    Terms first, second;
+    for (int i = 0; i < a; ++i) first.push_back({b.col(-1.0, 0.0, 1.0, true), 1.0});
+    for (int i = 0; i < c; ++i) second.push_back({b.col(-2.0, 0.0, 1.0, true), 1.0});
+    b.row(-kInf, 1.0, first);
+    b.row(-kInf, 1.0, second);
+    return problem(b.b.build());
+  };
+  for (const auto& [size, no_use] : {std::pair(5, true), std::pair(6, false)}) {
+    const MipProblem r = two_kinds(4, size);
+    const ProbingResult lr = probe(r);
+    const std::vector<size_t> lo = lift_order(lr);
+    REQUIRE(!lo.empty());
+    long long work[4] = {};
+    for (int value : {2, 3}) {
+      const LiftChoice c = choose_lifts(r, lr, lo, r.A.nnz() / 10, kInf, value);
+      CHECK(c.under_cap > 0 && c.under_cap < lo.size());
+      CHECK(c.no_use == no_use && !c.acts && !c.too_large);
+      CHECK_EQ(c.take, c.under_cap);
+      CHECK_EQ(c.order_before, 0.0);
+      CHECK(c.work < 45LL * size_of(r));
+      work[value] = c.work;
+    }
+    // Value 3 sees the lack of a divisor in its first test, and else asks value 2's after it.
+    CHECK(no_use ? work[3] < work[2] / 2 : work[3] > work[2]);
+  }
+}
+
+TEST(lift_symmetry_3_asks_half_a_round_first) {
+  // Nothing of use: a few units an entry instead of value 2's fourteen and more.
+  const MipProblem p = two_liftings(20);
+  const ProbingResult pr = probe(p);
+  const std::vector<size_t> order = lift_order(pr);
+  const LiftChoice two = choose_lifts(p, pr, order, p.A.nnz() / 10, kInf, 2);
+  const LiftChoice three = choose_lifts(p, pr, order, p.A.nnz() / 10, kInf, 3);
+  std::printf("  the test %lld (2) and %lld (3)\n", two.work, three.work);
+  CHECK(three.no_use && !three.acts && three.take == three.under_cap && three.order_before == 0.0);
+  CHECK(three.work > 0 && three.work < two.work / 2 && three.work < 6 * size_of(p));
+
+  // Six binaries, at most one of them, three on rows of one kind and three on rows whose sides differ only one step further:
+  // half a round takes the six for alike, the full colours find two classes of three. Either way there is a divisor.
+  // With two and three of them the full colours find none, half a round 5: value 3 goes on, and ends where value 2 does.
+  for (const auto& [a, b, no_use] : {std::tuple(3, 3, false), std::tuple(2, 3, true)}) {
+    Builder m = again(p);
+    Terms one;
+    for (int i = 0; i < a + b; ++i) {
+      const Index u = m.col(-1.0, 0.0, 1.0, true), v = m.col(i < a ? -2.0 : -3.0, 0.0, 9.0);
+      m.row(-kInf, 12.0, {{u, 1.0}, {v, 1.0}});
+      one.push_back({u, 1.0});
+    }
+    m.row(-kInf, 1.0, one);
+    const MipProblem r = problem(m.b.build());
+    const ProbingResult lr = probe(r);
+    const std::vector<size_t> lo = lift_order(lr);
+    REQUIRE(!lo.empty());
+    const LiftChoice x = choose_lifts(r, lr, lo, r.A.nnz() / 10, kInf, 2), y = choose_lifts(r, lr, lo, r.A.nnz() / 10, kInf, 3);
+    CHECK_EQ(x.no_use, no_use);
+    CHECK_EQ(y.no_use, no_use);
+    CHECK(same_choice(x, y) && y.work > x.work);
+  }
+}
+
+TEST(lift_symmetry_3_does_not_detect_what_its_limit_cannot_pay) {
+  // At most one of the eight blocks: an orbitope of eight columns, seven generators at 3 an entry. With a work limit of that
+  // much value 3 does what value 2 does under the same limit; with one unit less there is no detection and the cap stands.
+  const MipProblem p = at_most_one(two_liftings(8));
+  const ProbingResult pr = probe(p);
+  const std::vector<size_t> order = lift_order(pr);
+  const long long pays = 7 * 3 * size_of(p);
+  for (const long long limit : {pays, pays - 1}) {
+    const milp_test::ScopedEnv env("MILP_SYM_WORK", work_factor(p, limit).c_str());
+    REQUIRE(detect_symmetry(p).work_limit == limit && symmetry_work_limit(size_of(p) + p.A.nnz()) == limit);
+    const LiftChoice two = choose_lifts(p, pr, order, p.A.nnz() / 10, kInf, 2);
+    const LiftChoice three = choose_lifts(p, pr, order, p.A.nnz() / 10, kInf, 3);
+    CHECK(two.order_before > 0.0 && !two.too_large);
+    CHECK_EQ(three.too_large, limit < pays);
+    CHECK(!three.no_use && !three.clock_stop);  // the next pass looks again
+    if (limit < pays) {
+      CHECK(!three.acts && three.take == three.under_cap && three.order_before == 0.0);
+      CHECK(three.work < 30 * size_of(p) && three.work < two.work);
+    } else {
+      CHECK(same_choice(two, three));
+    }
+  }
+
+  // Eight blocks, at most one of each four: a class of eight, but four in a row, so orbitopes of four columns at most.
+  {
+    const MipProblem blocks = two_liftings(8);
+    Builder b = again(blocks);
+    Terms half[2];
+    int k = 0;
+    for (Index j = 0; j < blocks.num_cols(); ++j) {
+      if (blocks.is_int[j]) half[k++ / 4].push_back({j, 1.0});
+    }
+    REQUIRE(k == 8);
+    for (const Terms& h : half) b.row(-kInf, 1.0, h);
+    const MipProblem r = problem(b.b.build());
+    const ProbingResult lr = probe(r);
+    const std::vector<size_t> lo = lift_order(lr);
+    const long long four = 3 * 3 * size_of(r);
+    for (const long long limit : {four, four - 1}) {
+      const milp_test::ScopedEnv env("MILP_SYM_WORK", work_factor(r, limit).c_str());
+      CHECK_EQ(choose_lifts(r, lr, lo, r.A.nnz() / 10, kInf, 3).too_large, limit < four);
+    }
+  }
+
+  // Without an objective part of a group can give breaking rows: value 3 detects at any limit, as value 2 does.
+  const MipProblem r = without_objective(p);
+  const ProbingResult lr = probe(r);
+  const std::vector<size_t> lo = lift_order(lr);
+  for (const long long limit : {1LL, pays / 2, pays - 1}) {
+    const milp_test::ScopedEnv env("MILP_SYM_WORK", work_factor(r, limit).c_str());
+    const LiftChoice two = choose_lifts(r, lr, lo, r.A.nnz() / 10, kInf, 2);
+    const LiftChoice three = choose_lifts(r, lr, lo, r.A.nnz() / 10, kInf, 3);
+    CHECK(!three.too_large && same_choice(two, three));
+  }
+}
+
+TEST(lift_symmetry_2_stops_after_a_detection_without_use) {
+  // The blocks on a ring of packing rows: all alike, two of them in every row, and the cap tells them apart. But they
+  // can only turn together: one detection, which finds no orbitope, and none for the problem under the cap.
+  const int blocks = 60;
+  const MipProblem p = two_liftings(blocks);
+  Builder b = again(p);
+  std::vector<Index> x;
+  for (Index j = 0; j < p.num_cols(); ++j) {
+    if (p.is_int[j]) x.push_back(j);
+  }
+  REQUIRE(x.size() == size_t(blocks));
+  for (int k = 0; k < blocks; ++k) b.row(-kInf, 1.0, {{x[k], 1.0}, {x[(k + 1) % blocks], 1.0}});
+  const MipProblem r = problem(b.b.build());
+  const ProbingResult pr = probe(r);
+  const std::vector<size_t> order = lift_order(pr);
+  SymmetryOptions so;
+  so.time_limit = 1e9;
+  const Symmetry g = detect_symmetry(r, so);
+  CHECK_NEAR(g.log10_order(), std::log10(2.0 * blocks), 1e-9);
+  for (int value : {2, 3}) {
+    const LiftChoice c = choose_lifts(r, pr, order, r.A.nnz() / 10, kInf, value);
+    CHECK(c.under_cap > 0 && c.under_cap < order.size());
+    CHECK(c.no_use && !c.acts && !c.too_large);
+    CHECK_EQ(c.take, c.under_cap);
+    CHECK_NEAR(c.order_before, g.log10_order(), 1e-9);
+    CHECK(c.work > g.work);
+    CHECK(c.work < g.work + 60 * size_of(r));
+  }
+}
+
+TEST(lift_symmetry_2_does_not_look_again_after_merged_items) {
+  // Three interchangeable rows of two binaries (merge_items.hpp) that rows without effect tell apart until the presolve has
+  // dropped those: it merges the three and runs again, and its probing finds the liftings that the cap left out. At 1 the
+  // second run detects again; at 2 and 3, where the first has found no use for the group, it does nothing. All of the rule's
+  // work is counted.
+  Builder b = again(two_liftings(8));
+  Terms load;
+  for (int i = 0; i < 3; ++i) {
+    const Index u = b.col(-1.0, 0.0, 1.0, true), w = b.col(-2.0, 0.0, 1.0, true);
+    b.row(-kInf, 1.0, {{u, 1.0}, {w, 1.0}});
+    b.row(-kInf, 50.0 + i, {{u, 1.0}, {w, 2.0}});
+    load.push_back({u, 2.0}), load.push_back({w, 3.0});
+  }
+  b.row(-kInf, 7.0, load);
+  const MipProblem p = problem(b.b.build());
+  long long work[4] = {}, first[4] = {};
+  for (int v = 0; v < 4; ++v) {
+    PresolveOptions o = one_pass(v);
+    o.merge_items = o.bound_tightening = true;  // the latter drops the rows without effect
+    Presolver pre;
+    const long long before = work::now();
+    REQUIRE(pre.run(p, o, Logger(0)) == PresolveStatus::Reduced);
+    work[v] = work::now() - before;
+    first[v] = pre.stats().lift_sym_work;
+    CHECK_EQ(pre.stats().merged_items, 3);
+    CHECK_EQ(pre.stats().lift_sym_looks, v > 0 ? 1 : 0);
+    CHECK_EQ(pre.stats().lift_sym_no_use, v >= 2);
+  }
+  CHECK(first[3] > 0 && first[2] > first[3]);
+  CHECK_EQ(work[2], work[0] + first[2]);
+  CHECK_EQ(work[3], work[0] + first[3]);
+  CHECK(work[1] > work[0] + first[1]);
 }
 
 TEST(lift_symmetry_not_on_a_detection_that_stopped) {
@@ -297,24 +599,88 @@ TEST(lift_symmetry_not_on_a_detection_that_stopped) {
   CHECK(seeming > 0);
 }
 
+TEST(lift_symmetry_a_stopped_detection_after_the_cut_moved_back) {
+  // Twelve blocks of a binary x and a column y in 30 rows of its own, at most one x at 1. The best liftings put x into 29 of
+  // those rows, in every block alike; those of the last row differ from block to block, and the cap falls after seven of the
+  // twelve. So under it five blocks stay alike, and the cut moves back to the first kind. A work limit that lets the
+  // detection for the five end stops the two for all twelve early, the one with the liftings first, whose problem is larger.
+  // There value 1 takes them (no loss is shown); values 2 and 3 only if the part of the group that was found shows more use
+  // than the five, else none; never what is under the cap. (The liftings are made up; nothing here solves the model.)
+  constexpr int kBlocks = 12, kAlike = 5, kRows = 30;
+  constexpr size_t kFirst = static_cast<size_t>(kBlocks) * (kRows - 1), kCap = kFirst + kBlocks - kAlike;
+  for (const bool objective : {true, false}) {
+    Builder b;
+    Terms one_x;
+    ProbingResult pr;
+    for (int k = 0; k < kBlocks; ++k) {
+      const Index x = b.col(objective ? -1.0 : 0.0, 0.0, 1.0, true), y = b.col(0.0, 0.0, 9.0);
+      b.row(-kInf, 100.0, {{x, 1.0}, {y, 1.0}});
+      for (int i = 0; i < kRows; ++i) {
+        const bool last = i == kRows - 1;
+        pr.lifts.push_back({b.b.model().num_rows(), x, last ? 1.0 + k : 1.0, true, true, true, last ? 2.0 : 3.0});
+        b.row(-kInf, 10.0 + i, {{y, 1.0}});
+      }
+      one_x.push_back({x, 1.0});
+    }
+    b.row(-kInf, 1.0, one_x);
+    const MipProblem p = problem(b.b.build());
+    const std::vector<size_t> order = lift_order(pr);
+    const MipProblem moved_back = with_lifts(p, pr, order, kFirst);
+    SymmetryOptions so;
+    so.time_limit = 1e9;
+    const long long full = detect_symmetry(moved_back, so).work;
+    int stopped = 0, none = 0;
+    for (long long w = 1; w <= full + 1; w += std::max(1LL, full / 400)) {
+      so.work_limit = w;
+      const bool stops = detect_symmetry(moved_back, so).aborted;
+      const milp_test::ScopedEnv limit("MILP_SYM_WORK", work_factor(p, w).c_str());
+      const LiftChoice one = choose_lifts(p, pr, order, kCap, kInf, 1), two = choose_lifts(p, pr, order, kCap, kInf, 2);
+      const LiftChoice three = choose_lifts(p, pr, order, kCap, kInf, 3);
+      CHECK_EQ(one.under_cap, kCap);
+      CHECK(!two.acts || one.acts);
+      CHECK_EQ(one.take, one.acts ? kFirst : kCap);
+      CHECK(two.acts ? two.take == kFirst || two.take == 0 : two.take == kCap);
+      if (two.take == 0) CHECK(stops && two.order_taken == two.order_before);
+      if (!three.too_large) CHECK(same_choice(two, three));
+      stopped += two.acts && stops, none += two.take == 0;
+    }
+    std::printf("  %s objective: the third detection stops at %d work limits where the rule acts, no lifting at %d of them\n",
+                objective ? "an" : "no", stopped, none);
+    CHECK(none > 0 && stopped > none);
+  }
+}
+
 TEST(lift_symmetry_stops_at_the_time_limit) {
-  // No time left: no detection, the cap stands. (With time it acts here: the first test.)
-  const MipProblem p = two_liftings(8);
+  // No time left: no detection, the cap stands. (With time it acts here: the first test, and "rows" above.)
+  const MipProblem p = without_objective(two_liftings(8));
   const ProbingResult pr = probe(p);
   const std::vector<size_t> order = lift_order(pr);
-  for (const double left : {0.0, -1.0, 1e-9}) {
-    const LiftChoice r = choose_lifts(p, pr, order, p.A.nnz() / 10, left);
-    CHECK(!r.acts);
-    CHECK_EQ(r.take, 11u);
-    if (left <= 0.0) CHECK_EQ(r.work, 0);
-    CHECK(r.clock_stop == (left > 0.0));
+  for (int value : {1, 2, 3}) {
+    for (const double left : {0.0, -1.0, 1e-9}) {
+      const LiftChoice r = choose_lifts(p, pr, order, p.A.nnz() / 10, left, value);
+      CHECK(!r.acts);
+      CHECK_EQ(r.take, 11u);
+      if (left <= 0.0) CHECK_EQ(r.work, 0);
+      CHECK(r.clock_stop == (left > 0.0));
+    }
+    // Any time between none and enough: the choice of a run without a limit, or a stop with the cap or fewer liftings.
+    const LiftChoice open = choose_lifts(p, pr, order, p.A.nnz() / 10, kInf, value);
+    CHECK(open.acts && !open.clock_stop);
+    for (double left = 1e-7; left < 1.0; left *= 1.3) {
+      const LiftChoice r = choose_lifts(p, pr, order, p.A.nnz() / 10, left, value);
+      CHECK(r.clock_stop || (same_choice(r, open) && r.work == open.work));
+      CHECK(r.acts ? r.take == 8 || r.take == 0 : r.take == 11);
+      CHECK(r.work <= open.work);
+    }
+    PresolveOptions o = one_pass(value);
+    o.lift_sym_time = 0.0;
+    Presolver pre;
+    REQUIRE(pre.run(p, o, Logger(0)) == PresolveStatus::Reduced);
+    CHECK_EQ(pre.stats().lift_sym_passes, 0);
+    CHECK_EQ(pre.stats().lift_sym_work, 0);
+    CHECK_EQ(pre.stats().probing_lifts, 11);
   }
-  PresolveOptions o = one_pass(true);
-  o.lift_sym_time = 0.0;
-  Presolver pre;
-  REQUIRE(pre.run(p, o, Logger(0)) == PresolveStatus::Reduced);
-  CHECK_EQ(pre.stats().lift_sym_passes, 0);
-  CHECK_EQ(pre.stats().probing_lifts, 11);
+  PresolveOptions o = one_pass(1);
   // A share of a limit: none of a long one is none; without a limit any share is enough.
   o.lift_sym_time = 1e9, o.lift_sym_share = 0.0;
   Presolver none;
@@ -324,6 +690,36 @@ TEST(lift_symmetry_stops_at_the_time_limit) {
   Presolver open;
   REQUIRE(open.run(p, o, Logger(0)) == PresolveStatus::Reduced);
   CHECK_EQ(open.stats().lift_sym_passes, 1);
+}
+
+TEST(lift_symmetry_the_use_of_a_group_obeys_the_time_limit) {
+  // What values 2 and 3 ask of a group (packing orbitopes, breaking rows) stops with the clock too: without time it finds
+  // nothing and says so, with enough of it the same to the last unit of work as without a limit.
+  const MipProblem p = without_objective(at_most_one(two_liftings(8)));
+  const Symmetry g = detect_symmetry(p);
+  std::vector<char> used;
+  long long open_work = 0, work = 0;
+  bool stop = false;
+  const std::vector<Orbitope> open = detect_packing_orbitopes(p, g, &used, false, &open_work, kInf, &stop);
+  CHECK(!stop && open.size() == 1);
+  const std::vector<Orbitope> same = detect_packing_orbitopes(p, g, &used, false, &work, 1e9, &stop);
+  CHECK(!stop && same.size() == 1 && same[0].rows == open[0].rows && same[0].cols == open[0].cols && work == open_work);
+  CHECK(detect_packing_orbitopes(p, g, &used, false, &work, -1.0, &stop).empty());
+  CHECK(stop);
+
+  const Symmetry h = detect_symmetry(without_objective(two_liftings(8)));
+  const MipProblem q = without_objective(two_liftings(8));
+  SstOptions so;
+  so.mode = 3;
+  used.assign(h.gens.size(), 0);
+  const SstResult all = sst_reductions(q, h, used, so);
+  CHECK(!all.rows.empty() && !all.clock_stop);
+  so.time_limit = 1e9;
+  const SstResult again = sst_reductions(q, h, used, so);
+  CHECK(again.rows.size() == all.rows.size() && again.work == all.work && !again.clock_stop);
+  so.time_limit = -1.0;
+  const SstResult none = sst_reductions(q, h, used, so);
+  CHECK(none.rows.empty() && none.clock_stop && none.budget);
 }
 
 TEST(lift_symmetry_random_blocks_point_by_point) {

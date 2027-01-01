@@ -195,6 +195,11 @@ POPSO_API int popso_add_sos(popso_model* m, int type, int nnz, const int* vars, 
 POPSO_API int popso_add_indicator(popso_model* m, int binvar, int binval, int nnz, const int* cols,
                                   const double* vals, double lb, double ub, const char* name, int* index);
 
+/* Bounds given for a POPSO_BINARY variable are cut to [0, 1] (use
+ * POPSO_INTEGER for a wider range); with the environment variable
+ * MILP_BINARY_BOUNDS=0 they are stored as given. Bounds that leave no value
+ * (lb > ub, also after the cut) are no error here: the function returns
+ * POPSO_OK and the model is infeasible. */
 POPSO_API int popso_set_var_bounds(popso_model* m, int var, double lb, double ub);
 POPSO_API int popso_set_var_type(popso_model* m, int var, int vtype);
 POPSO_API int popso_set_row_bounds(popso_model* m, int row, double lb, double ub);

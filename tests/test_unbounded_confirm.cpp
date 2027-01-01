@@ -352,13 +352,51 @@ TEST(unbounded_confirm_time_limit) {
   CHECK(exact(true).verdict == RecessionResult::Verdict::Undecided);
 }
 
-// A solve whose limit falls into the confirmation (or before it) never ends NUMERIC.
+// A solve that a limit ends never ends NUMERIC: before the root LP has a ray it ends with the limit's status, between the
+// ray and the first feasible point INF_OR_UNBD (a ray, no point), after the point, in the confirmation too, UNBOUNDED.
 TEST(unbounded_confirm_solve_limit) {
   const Confirm on("1");
+  SolverParams p;
+  p.verbosity = 0, p.threads = 1, p.deterministic = true, p.presolve = false;
+  p.time_limit = 1000.0;  // decides nothing here
+  p.mem_limit_mb = milp_test::kTestMemLimitMb;
+  for (const int n : {300, 1000}) {
+    const Model m = chain(n, 1.01);
+    const auto at_work = [&](double limit) {
+      SolverParams q = p;
+      q.work_limit = limit;
+      return solve(m, q);
+    };
+    // The least work limit at which the root LP ends with its ray, by bisection: no count of one machine stands here.
+    const SolveResult whole = solve(m, p);
+    CHECK(whole.status == Status::Unbounded && whole.has_solution);
+    long long before = 0, ray = whole.stats.work + 1;
+    CHECK(at_work(static_cast<double>(before)).status == Status::IterationLimit);
+    CHECK(at_work(static_cast<double>(ray)).status == Status::Unbounded);
+    while (ray - before > 1) {
+      const long long mid = before + (ray - before) / 2;
+      (at_work(static_cast<double>(mid)).status == Status::IterationLimit ? before : ray) = mid;
+    }
+    const UnboundedConfirmCounts c0 = unbounded_confirm_counts();
+    const SolveResult s = at_work(static_cast<double>(ray));
+    if (!CHECK(s.status == Status::InfeasibleOrUnbounded && !s.has_solution)) print("a ray, no point", false, s, since(c0));
+    // Stopped at the first point, so before the confirmation: the answer stays, unconfirmed.
+    SolverParams q = p;
+    q.on_incumbent = [](const std::vector<double>&, double, double) { return true; };
+    const UnboundedConfirmCounts c1 = unbounded_confirm_counts();
+    const SolveResult u = solve(m, q);
+    const UnboundedConfirmCounts c = since(c1);
+    if (!CHECK(u.status == Status::Unbounded && u.has_solution && c.asked == 1 && c.kept == 1 && c.claimed == 0))
+      print("stopped at the point", false, u, c);
+  }
+  // By the clock: which of the three it is depends on the machine, but for no time at all.
   const Model m = chain(5000, 1.01);
+  CHECK(run(m, false, 1, 0.0).status == Status::TimeLimit);
   for (const double limit : {0.02, 0.1, 0.3}) {
     const UnboundedConfirmCounts c0 = unbounded_confirm_counts();
     const SolveResult s = run(m, false, 1, limit);
-    if (!CHECK(s.status == Status::Unbounded || s.status == Status::TimeLimit)) print("a short limit", false, s, since(c0));
+    if (!CHECK(s.status == Status::TimeLimit || (s.status == Status::InfeasibleOrUnbounded && !s.has_solution) ||
+               (s.status == Status::Unbounded && s.has_solution)))
+      print("a short limit", false, s, since(c0));
   }
 }

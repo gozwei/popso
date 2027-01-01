@@ -4,6 +4,9 @@
 #include <cmath>
 #include <numeric>
 
+#include "milp/core/interrupt.hpp"
+#include "milp/core/timer.hpp"
+
 namespace milp {
 
 namespace {
@@ -49,10 +52,12 @@ uint64_t mix64(uint64_t x) {
 
 // Generators of a subgroup of the stabilizer of l in <gens>: the generators fixing l plus random
 // Schreier generators u_z^-1 s u_x (exact products of group elements, each fixing l). Works on
-// the support of the generators only. Deterministic for a given seed; adds the steps to work.
+// the support of the generators only. Deterministic for a given seed; adds the steps to work. Once
+// late() it takes no more elements.
+template <class Late>
 std::vector<std::vector<std::pair<Index, Index>>> stabilizer(const std::vector<std::vector<std::pair<Index, Index>>>& gens,
                                                              Index l, Index n, uint64_t seed, long long& work,
-                                                             int max_kept, int max_new) {
+                                                             int max_kept, int max_new, Late late) {
   std::vector<std::vector<std::pair<Index, Index>>> out;
   std::vector<int> tg;
   auto image = [&](int g, Index j) {
@@ -108,11 +113,12 @@ std::vector<std::vector<std::pair<Index, Index>>> stabilizer(const std::vector<s
     for (Index c = 0; c < s; ++c) u[c] = c;
     path.clear();
     for (; x != L; x = parent[x]) path.push_back(via[x]);
-    for (auto it = path.rbegin(); it != path.rend(); ++it) {
+    work += s;
+    for (auto it = path.rbegin(); it != path.rend() && !late(); ++it) {
       const std::vector<Index>& p = d[*it];
       for (Index c = 0; c < s; ++c) u[c] = p[u[c]];
+      work += s;
     }
-    work += static_cast<long long>(s) * (static_cast<long long>(path.size()) + 1);
   };
   uint64_t rng = mix64(seed);
   int added = 0;
@@ -124,6 +130,7 @@ std::vector<std::vector<std::pair<Index, Index>>> stabilizer(const std::vector<s
     const Index z = d[k][x];
     word(x, ux);
     word(z, uz);
+    if (late()) break;  // the words may be incomplete
     for (Index c = 0; c < s; ++c) uzinv[uz[c]] = c;
     std::vector<std::pair<Index, Index>> g;
     for (Index c = 0; c < s; ++c) {
@@ -157,7 +164,16 @@ class Sst {
   RowActivity act_;
   std::vector<char> in_orbit_, conf_;
   std::vector<Index> conf_list_;
-  long long work_ = 0;
+  long long work_ = 0, next_look_ = 0;
+  Timer timer_;
+  bool late_ = false;
+  bool late() {  // past the time limit or interrupted; looks once per 1e6 steps of work
+    if (!late_ && work_ >= next_look_ && is_finite(o_.time_limit)) {
+      next_look_ = work_ + 1000000;
+      late_ = timer_.elapsed() > o_.time_limit || interrupted();
+    }
+    return late_;
+  }
 };
 
 bool Sst::pair_conflict(Index r, double al, Index l, double af, Index f) const {
@@ -238,7 +254,7 @@ SstResult Sst::run(const Symmetry& sym, const std::vector<char>& skip_gen) {
     size_t best_size = 0;
     bool fixed_more = false;
     for (Index r = 0; r < n_; ++r) {
-      if (work_ > work_limit) break;  // scoring the orbits alone can take long (bab2: long rows, minutes)
+      if (work_ > work_limit || late()) break;  // scoring the orbits alone can take long (bab2: long rows, minutes)
       if (uf[r] != r || head[r] < 0) continue;
       // Symmetries map columns onto columns of the same type and bounds: the root stands for its orbit.
       if (o_.mode == 3 ? binary(r) : !p_.is_int[r]) continue;
@@ -278,7 +294,7 @@ SstResult Sst::run(const Symmetry& sym, const std::vector<char>& skip_gen) {
         best_size = members.size();
       }
     }
-    if (work_ > work_limit) {
+    if (work_ > work_limit || late()) {
       out.budget = true;
       break;
     }
@@ -308,14 +324,14 @@ SstResult Sst::run(const Symmetry& sym, const std::vector<char>& skip_gen) {
     conf_list_.clear();
     leader[l] = 1;
     ++out.leaders;
-    if (static_cast<long long>(out.rows.size()) > max_rows || work_ > work_limit) {
+    if (static_cast<long long>(out.rows.size()) > max_rows || work_ > work_limit || late()) {
       out.budget = true;
       break;
     }
     // H := (a subgroup of) the stabilizer of l in H.
     const uint64_t seed = o_.seed * 0x9e3779b97f4a7c15ULL + static_cast<uint64_t>(step) * 0xbf58476d1ce4e5b9ULL + 1;
-    H = stabilizer(H, l, n_, seed, work_, 64, 16);
-    if (work_ > work_limit) {
+    H = stabilizer(H, l, n_, seed, work_, 64, 16, [&] { return late(); });
+    if (work_ > work_limit || late()) {
       out.budget = true;
       break;
     }
@@ -329,6 +345,7 @@ SstResult Sst::run(const Symmetry& sym, const std::vector<char>& skip_gen) {
   // it), so an optimum still survives.
   if (!o_.rows) out.rows.clear();
   out.work = work_;
+  out.clock_stop = late_;
   return out;
 }
 

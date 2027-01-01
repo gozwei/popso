@@ -39,6 +39,27 @@ bool implied_int_off() {
   return v && std::atoi(v) != 0;
 }
 
+bool implied_int_quad() {
+  const char* v = std::getenv("MILP_IMPLINT_QUAD");
+  return !(v && *v) || std::atoi(v) != 0;  // on by default since T-1389
+}
+
+std::vector<char> nonlinear_columns(const MipProblem& p) {
+  if (!p.nonlinear()) return {};
+  std::vector<char> in(static_cast<size_t>(p.num_cols()), 0);
+  const auto mark = [&in](Index j) {
+    if (j >= 0) in[static_cast<size_t>(j)] = 1;
+  };
+  for (const QuadRow& q : p.quad_rows) {
+    for (const Index j : q.idx) mark(j);
+    for (const Index j : q.qi) mark(j);
+    for (const Index j : q.qj) mark(j);
+    mark(q.epigraph);
+  }
+  for (const Bilinear& b : p.bilinear) mark(b.w), mark(b.x), mark(b.y);
+  return in;
+}
+
 ImpliedIntCounts implied_int_counts() {
   constexpr auto r = std::memory_order_relaxed;
   return {g_calls.load(r), g_cols.load(r), g_gomory.load(r), g_mir.load(r)};
@@ -55,6 +76,8 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
   if (fracs) fracs->assign(static_cast<size_t>(n), kInf);
   if (n == 0 || implied_int_off()) return impl;
   dual = dual && !p.quadratic() && p.implications.empty();
+  // MILP_IMPLINT_QUAD: the columns whose rows are not all in p.A have no dual rule (empty: every column has it).
+  const std::vector<char> outside = dual && implied_int_quad() ? nonlinear_columns(p) : std::vector<char>{};
   const SparseMatrix R = p.A.transpose();  // CSR: row i's entries in R.begin(i) .. R.end(i)
   // intlike: integer, integrally fixed, or implied integer (found so far). dist: a bound on an intlike column's
   // distance from an integer where the rules put it (0 for integers; infinite for an input flag without one).
@@ -131,14 +154,15 @@ std::vector<char> detect_implied_integers(const MipProblem& p, bool dual, double
     work.pop_back();
     queued[j] = 0;
     if (intlike[j]) continue;
-    bool primal = false, dual_ok = dual && bound_ok(p.col_lb[j]) && bound_ok(p.col_ub[j]);
+    const bool by_rows = dual && (outside.empty() || !outside[static_cast<size_t>(j)]);
+    bool primal = false, dual_ok = by_rows && bound_ok(p.col_lb[j]) && bound_ok(p.col_ub[j]);
     // One-sided: x_j can move down (cost >= 0) to its lower bound or to the first row side that bounds it from
     // below, without worsening the objective and without leaving any row; if that bound is integral and every
     // such side has only integer-like other columns, integral ratios and an integral side / a_j, x_j ends on an
     // integer. The sides that bound it from above put no condition (they may hold other continuous columns).
     // Likewise upwards for cost <= 0. down / up: still possible; stop_*: something ends the move.
-    bool down = one && dual && p.cost[j] >= 0.0 && bound_ok(p.col_lb[j]);
-    bool up = one && dual && p.cost[j] <= 0.0 && bound_ok(p.col_ub[j]);
+    bool down = one && by_rows && p.cost[j] >= 0.0 && bound_ok(p.col_lb[j]);
+    bool up = one && by_rows && p.cost[j] <= 0.0 && bound_ok(p.col_ub[j]);
     bool stop_down = std::isfinite(p.col_lb[j]), stop_up = std::isfinite(p.col_ub[j]);
     // Distance bounds of the point each rule puts x_j at: an equation's (the closest), any side or bound
     // (dual), a side bounding it from below or its lower bound (down), likewise upwards.

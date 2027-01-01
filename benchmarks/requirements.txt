@@ -1,3 +1,6 @@
-highspy
-pyscipopt
-numpy
+# The versions of the published reference results (BENCHMARKS.md, reference/*.json: HiGHS 1.15.1, SCIP 10.0.2 in
+# PySCIPOpt 6.3.0). Another version gives other results: change a pin together with a new reference run.
+# numpy 2.5 needs Python 3.12 or newer.
+highspy==1.15.1
+pyscipopt==6.3.0
+numpy==2.5.4

@@ -1,0 +1,286 @@
+{
+ "source": "the libraries' own lists of optima, named in each entry's objective_source",
+ "date": "2026-12-31",
+ "instances": {
+  "bell3a": {
+   "status": "optimal",
+   "library": "MIPLIB 3.0",
+   "objective": 878430.32,
+   "objective_source": "https://miplib2010.zib.de/miplib3/miplib3_cat.txt",
+   "url": "https://miplib2010.zib.de/miplib3/miplib3/bell3a.mps.gz",
+   "gz_bytes": 3199,
+   "sha256": "46db23e722a94011bc07f39da5471148579f55be4127ee9b0f060375ce9eeb23"
+  },
+  "bell5": {
+   "status": "optimal",
+   "library": "MIPLIB 3.0",
+   "objective": 8966406.49,
+   "objective_source": "https://miplib2010.zib.de/miplib3/miplib3_cat.txt",
+   "url": "https://miplib2010.zib.de/miplib3/miplib3/bell5.mps.gz",
+   "gz_bytes": 2621,
+   "sha256": "2aab3da01019fdd5acbdeba604e01758a1fcd8fae666464322860cabe322e6a0"
+  },
+  "cov1075": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 20.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/cov1075.mps.gz",
+   "gz_bytes": 48951,
+   "sha256": "39970ae226c7164bc0c3558f9df10ba3ff02a3cbdf151f68384be1a592bd83b5"
+  },
+  "enigma": {
+   "status": "optimal",
+   "library": "MIPLIB 3.0",
+   "objective": 0.0,
+   "objective_source": "https://miplib2010.zib.de/miplib3/miplib3_cat.txt",
+   "url": "https://miplib2010.zib.de/miplib3/miplib3/enigma.mps.gz",
+   "gz_bytes": 1746,
+   "sha256": "eeae727af2ec40bf6cf330f254b91186c852fb63f0e13ffca1f232f69a10aa1c"
+  },
+  "fixnet6": {
+   "status": "optimal",
+   "library": "MIPLIB 2003",
+   "objective": 3983.0,
+   "objective_source": "https://miplib2010.zib.de/miplib3/miplib3_cat.txt",
+   "url": "https://miplib2010.zib.de/miplib2003/download/fixnet6.mps.gz",
+   "gz_bytes": 14642,
+   "sha256": "c3522eb9938c352bf3a8e0c9595cbe6ac0421122a2a21ef8fabff06990885d87"
+  },
+  "gesa2": {
+   "status": "optimal",
+   "library": "MIPLIB 2003",
+   "objective": 25779856.372,
+   "objective_source": "https://miplib2010.zib.de/miplib3/miplib3_cat.txt",
+   "url": "https://miplib2010.zib.de/miplib2003/download/gesa2.mps.gz",
+   "gz_bytes": 31732,
+   "sha256": "39fe2b96109e0d04cfda9ae8ccbfc84bde6e78ea0b8623dd84bf044e5c676529"
+  },
+  "gesa2-o": {
+   "status": "optimal",
+   "library": "MIPLIB 2003",
+   "objective": 25779856.372,
+   "objective_source": "https://miplib2010.zib.de/miplib3/miplib3_cat.txt",
+   "url": "https://miplib2010.zib.de/miplib2003/download/gesa2-o.mps.gz",
+   "gz_bytes": 24651,
+   "sha256": "d4e0b2095b2c999446fadca57f7f14525053c63601b52922915f4af81669af00"
+  },
+  "gesa3": {
+   "status": "optimal",
+   "library": "MIPLIB 3.0",
+   "objective": 27991042.648,
+   "objective_source": "https://miplib2010.zib.de/miplib3/miplib3_cat.txt",
+   "url": "https://miplib2010.zib.de/miplib3/miplib3/gesa3.mps.gz",
+   "gz_bytes": 30897,
+   "sha256": "e35894c06f42fef2e0000cfe3135757274129078145bf9bf24c15f15ba18539e"
+  },
+  "gesa3_o": {
+   "status": "optimal",
+   "library": "MIPLIB 3.0",
+   "objective": 27991042.648,
+   "objective_source": "https://miplib2010.zib.de/miplib3/miplib3_cat.txt",
+   "url": "https://miplib2010.zib.de/miplib3/miplib3/gesa3_o.mps.gz",
+   "gz_bytes": 24423,
+   "sha256": "a287f217b146764be47be9e2aea60a5935a50c852306d6885f6ee623a6323cad"
+  },
+  "go19": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 84.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/go19.mps.gz",
+   "gz_bytes": 11305,
+   "sha256": "5b4dfb7b885a6260271f9aaec5e54c509d72069ce8b057c945365b0332b85ae9"
+  },
+  "harp2": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": -73899798.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/harp2.mps.gz",
+   "gz_bytes": 55245,
+   "sha256": "dbe0a7d0868b6985f25b1f132b8a57af6296bffe0180edd90469874bfbe9c2d7"
+  },
+  "lseu": {
+   "status": "optimal",
+   "library": "MIPLIB 3.0",
+   "objective": 1120.0,
+   "objective_source": "https://miplib2010.zib.de/miplib3/miplib3_cat.txt",
+   "url": "https://miplib2010.zib.de/miplib3/miplib3/lseu.mps.gz",
+   "gz_bytes": 2214,
+   "sha256": "230eab07c9e1c7b6f4e827b0343b8aca3d3d1ad39da445b18562e22737a1e1b8"
+  },
+  "m100n500k4r1": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": -25.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/m100n500k4r1.mps.gz",
+   "gz_bytes": 11611,
+   "sha256": "9637f3f99b3535f9285d79c3f2c85b0d9b69fac4feda027900dc924c3c396875"
+  },
+  "neos-1109824": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 378.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/neos-1109824.mps.gz",
+   "gz_bytes": 477126,
+   "sha256": "98e4e36fd701c72f69d442af875e4e4947c5fc972a990537e2fc2e4a8ad2e5ad"
+  },
+  "neos-1224597": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": -428.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/neos-1224597.mps.gz",
+   "gz_bytes": 129128,
+   "sha256": "1207696c8c89ade2764f63b63d8766d2029446a5e53e48b8a943b6e96e6e5959"
+  },
+  "neos-1225589": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 1231065191.85,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/neos-1225589.mps.gz",
+   "gz_bytes": 20487,
+   "sha256": "df2260f3a9f7d3d838087cfa9049912abee2cd30a314bdfb19c92088dbbabb28"
+  },
+  "neos-1436709": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": -128.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/neos-1436709.mps.gz",
+   "gz_bytes": 33546,
+   "sha256": "b65ba04ec84f1bb64973a96fb7a5c50e7a3b51e742febfa46de359ce807a7a85"
+  },
+  "neos-1616732": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 159.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/neos-1616732.mps.gz",
+   "gz_bytes": 24659,
+   "sha256": "e8687a314a5db812dcd01bd8fbb970f5769b2307a5691380d482d1c6c668e508"
+  },
+  "neos-1620770": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 9.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/neos-1620770.mps.gz",
+   "gz_bytes": 121281,
+   "sha256": "eec7a3000fd4dfe0bc6570925d687eabe5df8f550f7ac2c2ad2f3217fefafeea"
+  },
+  "neos-506422": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 0.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/neos-506422.mps.gz",
+   "gz_bytes": 147682,
+   "sha256": "9343c2a90b543e35592742f1f845bca6c388145410c40c6d28ab2684c30ef559"
+  },
+  "neos-777800": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": -80.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/neos-777800.mps.gz",
+   "gz_bytes": 180234,
+   "sha256": "1a7cd7429d9ef1c294f8bd764fe2fd471f91495e09e4b7ac5a30e4699b347efc"
+  },
+  "neos-937511": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 3510.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/neos-937511.mps.gz",
+   "gz_bytes": 270138,
+   "sha256": "6894e5ffee7035c2b98cbee5483c65eed4b4069a09317f30ad2f390d700682af"
+  },
+  "neos-937815": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 2845.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/neos-937815.mps.gz",
+   "gz_bytes": 297303,
+   "sha256": "997f2281f95b0f4e43b1265ceb035d323245662e4f693eae76fde83b50e4e16b"
+  },
+  "neos-942830": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 16.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/neos-942830.mps.gz",
+   "gz_bytes": 53284,
+   "sha256": "282aa816f85a06387b6aa1eb314ce824490ec203ab8797ceb3bee0168bd0e11d"
+  },
+  "ns1606230": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 21.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/ns1606230.mps.gz",
+   "gz_bytes": 308646,
+   "sha256": "d645ce4a624392fbe4edcae40a95ba2faf3216566c28012387d8ac234e99767c"
+  },
+  "ns1688347": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 27.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/ns1688347.mps.gz",
+   "gz_bytes": 225137,
+   "sha256": "a7d54e922b07d724eddf4c4c83dcb2d5008443d6dfd059af3d1166a3f663bcba"
+  },
+  "ns1778858": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": -22635740.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/ns1778858.mps.gz",
+   "gz_bytes": 192022,
+   "sha256": "84c73e6a0933b0bda3aa1a29da2e163e09e9e08ffae12cb8e7dd47d73b0584c5"
+  },
+  "ns2081729": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 9.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/ns2081729.mps.gz",
+   "gz_bytes": 28371,
+   "sha256": "06d80e477812b9cf8ae9d499590fa8005167ed783e28e01b90fd173d1679d8cb"
+  },
+  "ns903616": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": 19.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/ns903616.mps.gz",
+   "gz_bytes": 567149,
+   "sha256": "299341285afdacb325cc85d8fcf5f74c0de0457078286b7229b596ed7e96d60b"
+  },
+  "protfold": {
+   "status": "optimal",
+   "library": "MIPLIB 2010",
+   "objective": -31.0,
+   "objective_source": "https://miplib2010.zib.de/download/miplib2010_all.solu",
+   "url": "https://miplib2010.zib.de/download/protfold.mps.gz",
+   "gz_bytes": 89160,
+   "sha256": "f3cfde6f8f6760a5323ee2b0d49bdd7935f8aff2c3e4139b91974efbb6985821"
+  },
+  "rgn": {
+   "status": "optimal",
+   "library": "MIPLIB 3.0",
+   "objective": 82.1999974,
+   "objective_source": "SCIP, check/testset/short.solu",
+   "note": "MIPLIB 3.0's catalogue prints 82.1999, cut after four decimals: more than 1e-6 below the optimum",
+   "url": "https://miplib2010.zib.de/miplib3/miplib3/rgn.mps.gz",
+   "gz_bytes": 2605,
+   "sha256": "87a378d85ccf61cee56b20978915e03226d457591f78438bef599a36e0fc23aa"
+  }
+ }
+}

@@ -30,7 +30,10 @@ Semantics (common MPS conventions, as in HiGHS/SCIP):
     SCIP keep lb = 0 instead (-> infeasible / read error); see
     generators/lp_sanity.py HAND_DERIVED_ONLY.
   * MI sets lb = -inf (ub unchanged); PL sets ub = +inf.
-  * BV: integer, bounds [0, 1].  LI/UI: integer + lower/upper bound.
+  * BV: integer, bounds [0, 1].  Bounds from lines before it stay, cut to
+    [0, 1] (FX 0, then BV: fixed at 0, as HiGHS and SCIP read it; FX 3, then
+    BV: no value, the model is infeasible).  In every other case a later line
+    replaces the bounds it names.  LI/UI: integer + lower/upper bound.
   * RANGES R on row with rhs b:  L: [b-|R|, b]; G: [b, b+|R|];
     E: R>0 -> [b, b+R], R<0 -> [b+R, b].
   * SC bound: semi-continuous (semi-integer on an integer column) with the
@@ -394,7 +397,8 @@ def read_mps(path) -> Model:
                     m.ub[j] = INF
                 elif t == "BV":
                     m.is_int[j] = True
-                    m.lb[j], m.ub[j] = 0.0, 1.0
+                    # the bounds of lines before it stay, cut to [0, 1] (none before: the default [0, +inf])
+                    m.lb[j], m.ub[j] = max(0.0, m.lb[j]), min(1.0, m.ub[j])
                     lb_set[j] = True
                 elif t == "LI":
                     m.is_int[j] = True

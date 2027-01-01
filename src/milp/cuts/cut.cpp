@@ -499,6 +499,13 @@ ProbeRun CutData::probe(const MipProblem& p, const double* x, long long work_lim
   return res;
 }
 
+void CutData::drop_probing(const MipProblem& p) {
+  std::vector<ProbeImplication>().swap(probe_imps);
+  std::vector<Index>().swap(conflict_start);
+  std::vector<Index>().swap(conflict_lit);
+  build(p);
+}
+
 int cut_row_tol() {
   // Read on every call (a test sets it between solves); the separators read it once per call or per build.
   const int k = cut_rowtol_env();

@@ -1,0 +1,50 @@
+# The held-out set: 31 public models that popso had never been run on when the set was fixed (T-1335).
+#   date: 2026-12-31, main 05e15907 (the newest release is v0.27.0)
+# FOR A RELEASE'S OWN READING ONLY. No task has one of these models as its target, no default is chosen on them, and
+# the set is not run for daily comparisons. A model that must be debugged moves to dev_models.txt with the date. All
+# the rules: benchmarks/README.md, "Development models and the held-out set".
+#
+# The rule by which it was chosen, before any run:
+#   1. a model of MIPLIB 2010 (21), 2003 (3) or 3.0 (7) that is not in MIPLIB 2017, with a published optimum and at most
+#      100,000 nonzeros (109 models). MIPLIB 2017 itself has none left: popso has run every model of it but the 46
+#      largest (dev_models.txt);
+#   2. no record of the project names it and no job ever ran it (15 out), and it is not a second copy of another (1 out);
+#   3. it has no near relative among the development models: none of the same family by name (41 out), no neos or ns
+#      model whose number is within 1,000 of one of theirs (18 out), no network of the family of dfn-bwin-DBE (3 out).
+#      The older libraries have no table of related models, so the names stand in for it.
+# What it is not: the models are older and smaller than today's, and not independent of each other (bell3a and bell5; the
+# four gesa models; neos-937511 and neos-937815). One or two models more or less solved say little.
+#
+# Download: .venv/bin/python benchmarks/miplib/download.py --heldout   (addresses, SHA-256, published optima:
+# benchmarks/reference/heldout_solu.json; run.py needs --miplib-solu with that file)
+benchmarks/miplib/bell3a.mps.gz
+benchmarks/miplib/bell5.mps.gz
+benchmarks/miplib/cov1075.mps.gz
+benchmarks/miplib/enigma.mps.gz
+benchmarks/miplib/fixnet6.mps.gz
+benchmarks/miplib/gesa2.mps.gz
+benchmarks/miplib/gesa2-o.mps.gz
+benchmarks/miplib/gesa3.mps.gz
+benchmarks/miplib/gesa3_o.mps.gz
+benchmarks/miplib/go19.mps.gz
+benchmarks/miplib/harp2.mps.gz
+benchmarks/miplib/lseu.mps.gz
+benchmarks/miplib/m100n500k4r1.mps.gz
+benchmarks/miplib/neos-1109824.mps.gz
+benchmarks/miplib/neos-1224597.mps.gz
+benchmarks/miplib/neos-1225589.mps.gz
+benchmarks/miplib/neos-1436709.mps.gz
+benchmarks/miplib/neos-1616732.mps.gz
+benchmarks/miplib/neos-1620770.mps.gz
+benchmarks/miplib/neos-506422.mps.gz
+benchmarks/miplib/neos-777800.mps.gz
+benchmarks/miplib/neos-937511.mps.gz
+benchmarks/miplib/neos-937815.mps.gz
+benchmarks/miplib/neos-942830.mps.gz
+benchmarks/miplib/ns1606230.mps.gz
+benchmarks/miplib/ns1688347.mps.gz
+benchmarks/miplib/ns1778858.mps.gz
+benchmarks/miplib/ns2081729.mps.gz
+benchmarks/miplib/ns903616.mps.gz
+benchmarks/miplib/protfold.mps.gz
+benchmarks/miplib/rgn.mps.gz
