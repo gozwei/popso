@@ -61,9 +61,13 @@ void orbitope_canonicalize(const Orbitope& o, std::vector<double>& x, const std:
 
 // Packing orbitopes among the generators of sym. used_gen[g] is set for every
 // generator of a component that became an orbitope. full: the binary rows that are
-// not packing rows too (Orbitope::extra), and components with such rows only.
+// not packing rows too (Orbitope::extra), and components with such rows only. work_done: the row
+// entries hashed are added to it. After time_limit seconds, or once the solve is interrupted, the
+// components not decided yet are left out and *clock_stop is set (infinite: no look at the clock).
 std::vector<Orbitope> detect_packing_orbitopes(const MipProblem& p, const Symmetry& sym,
-                                               std::vector<char>* used_gen, bool full = false);
+                                               std::vector<char>* used_gen, bool full = false,
+                                               long long* work_done = nullptr, double time_limit = kInf,
+                                               bool* clock_stop = nullptr);
 
 // Orbitopal fixing on local bounds [lb, ub]: appends each tightened column to
 // `tightened` (and its new bound to `fixed_one` as 1 if fixed to one, 0 if to

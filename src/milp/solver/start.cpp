@@ -4,10 +4,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 #include "milp/core/interrupt.hpp"
 #include "milp/core/work.hpp"
 #include "milp/heuristics/submip.hpp"
+#include "milp/solver/answer_check.hpp"
+#include "milp/solver/quad_answer.hpp"
 #include "milp/solver/start_replan.hpp"
 
 namespace milp {
@@ -160,6 +163,57 @@ StartOutcome prepare_start(const MipProblem& p, const std::vector<double>& start
     return out;
   }
   out.message = prefix + "; could not be completed to a feasible solution, ignored";
+  return out;
+}
+
+bool start_complete(const std::vector<double>& start) {
+  return std::all_of(start.begin(), start.end(), [](double v) { return std::isfinite(v); });
+}
+
+QuadStart check_quad_start(const Model& model, const std::vector<double>& start) {
+  QuadStart out;
+  out.x = start;
+  const Index n = model.num_cols();
+  if (start.empty() || static_cast<Index>(start.size()) != n ||
+      std::any_of(start.begin(), start.end(), [](double v) { return std::isnan(v); })) {
+    return out;
+  }
+  // What it misses, as text; empty: it holds.
+  const auto missed = [&](const std::vector<double>& x) {
+    constexpr double kTol = 1e-6;
+    std::string s = check_quad_answer_twice(model, x).text(model);
+    const double logical = model.has_logical() && start_complete(x) ? model.violation(x).logical : 0.0;
+    if (!(logical <= kTol)) s += (s.empty() ? "" : ", ") + format("a logical constraint by %.4g", logical);
+    return s;
+  };
+  const std::string miss = missed(start);
+  const std::string objective = format("%.10g", model.objective_value(start));
+  if (miss.empty()) {
+    out.verdict = QuadStart::Verdict::Holds;
+    out.message = "Start solution: feasible, objective " + objective;
+    return out;
+  }
+  const std::string prefix = "Start solution: infeasible, it misses " + miss + "; its objective " + objective + " bounds nothing";
+  RoundedPoint whole = round_integers(model, start);
+  if (whole.moved && missed(whole.x).empty()) {
+    out.verdict = QuadStart::Verdict::Rounded;
+    out.x = std::move(whole.x);
+    out.message = prefix + format("; with its integers rounded it holds, objective %.10g", model.objective_value(out.x));
+    return out;
+  }
+  Index kept = 0;
+  for (Index j = 0; j < n; ++j) {
+    if (is_integral_type(model.col_type[j]) && std::isfinite(start[j])) ++kept;
+    else out.x[j] = std::numeric_limits<double>::quiet_NaN();
+  }
+  if (kept == 0 || kept == n) {
+    out.verdict = QuadStart::Verdict::Dropped;
+    out.x.clear();
+    out.message = prefix + "; ignored";
+    return out;
+  }
+  out.verdict = QuadStart::Verdict::Integers;
+  out.message = prefix + format("; its integer values (%.0f) are kept as a partial start", kept);
   return out;
 }
 

@@ -2,7 +2,9 @@
 // Root cutting-plane loop: repeatedly solves the LP, separates violated
 // valid inequalities and appends them as rows to the LP.
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <functional>
 #include <vector>
 
@@ -29,9 +31,17 @@ struct CutLoopStats {
   double resolve_time = 0.0;
   double initial_lp_time = 0.0;  // the loop's first LP solve
   bool initial_infeasible = false;  // the first LP solve ended Infeasible (the loop then returns at once)
+  bool cut_off = false;  // a round's LP ended Infeasible or CutoffReached (bound_after is that of the round before)
   double sep_time = 0.0;         // all separators, wall-clock seconds
   long long global_fixed = 0;  // columns fixed by CutLoopOptions::fix_fn
   SepaCounts sepa;             // the separators' counts (Separator::add_counts)
+
+  // The loop left the LP as it was: none of its rows is in it (`rows_left`), the bound did not move, and no LP of the
+  // loop was infeasible or cut off (the cuts then prove something, whatever the bound says; MILP_FLAT_ROOT).
+  bool flat(Index rows_left) const {
+    return rows_left == 0 && !initial_infeasible && !cut_off &&
+           bound_after <= bound_before + 1e-9 * std::max(1.0, std::abs(bound_before));
+  }
 };
 
 // MILP_CUTLOOP_FRESH (T-0642; on by default since T-0647, 0: off): the loop's gap test and its reduced-cost fixing (MILP_CUTLOOP_RCFIX)
@@ -50,6 +60,17 @@ struct CutLoopFreshCounts {
   long long singular = 0;           // of tests and fixings, those whose basis was singular
 };
 CutLoopFreshCounts cutloop_fresh_counts();
+// MILP_CUT_OFF_KEEP (T-1338; on by default since T-1389, 0: off). Off, a loop drops its rows when they did not move the
+// bound, also when its last round left the LP infeasible (or cut off): the bound is that of the round before, and with a
+// zero objective it never moves. The rows that prove the node infeasible are then gone and the tree has to find the proof
+// again. On, they stay as long as the LP at the end of the loop is still infeasible or cut off with them.
+// Statistics of the whole process, sub-MIPs and restarts included, also with the switch off.
+struct CutOffKeepCounts {
+  long long loops = 0;  // loops that ended so with the bound unmoved: where 0, the solve is the same on and off
+  long long roots = 0;  // of them, those of a main search's root or restarted root
+  long long kept = 0;   // of the loops, those whose rows stayed (0 with the switch off)
+};
+CutOffKeepCounts cut_off_keep_counts();
 // The RLT stage (MILP_RLT=3 and 4, CutLoopOptions::rlt_stage) over the whole process, every cut loop that runs it (the
 // main search's roots and restarted roots; sub-MIPs never do): stages that asked the RLT separator, those kept, and the
 // seconds and work units of those undone. An undone stage leaves the loop as without it (T-0635), so where kept is 0

@@ -74,7 +74,8 @@ bool SquareTerms::init(const Model& m, int window) {
       Term term;
       term.col = j;
       term.half_q = 0.5 * q;
-      term.binary = t == VarType::Binary || (m.col_lb[j] >= 0.0 && m.col_ub[j] <= 1.0);
+      // x^2 = x holds by the bounds. MILP_BINARY_BOUNDS=0 also trusts the type Binary, whatever its bounds.
+      term.binary = (m.col_lb[j] >= 0.0 && m.col_ub[j] <= 1.0) || (t == VarType::Binary && !Model::binary_bounds());
       terms_.push_back(term);
     }
   }

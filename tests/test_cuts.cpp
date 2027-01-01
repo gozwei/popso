@@ -1046,6 +1046,11 @@ TEST(cuts_probing_on_threads_same_data) {
       stopped += clock && looks == stop_at;
       CHECK(a.on_threads == 0 && b.threads <= most && b.beyond <= b.on_threads);
     }
+    // Without the probing's data (MILP_FLAT_ROOT, T-1383): what build(p) alone gives, and not probed again.
+    all.drop_probing(p);
+    CHECK(all.probed);
+    all.probed = false;
+    CHECK(same_cut_data(all, built));
   }
   std::printf("  %zu implied bounds, %zu conflicts, %zu variable bounds, %zu too large; %zu probes on threads, the work"
               " used up inside a batch %d times, the clock %d times\n", imps, pairs, vbs, huge, on_threads, in_batch, stopped);

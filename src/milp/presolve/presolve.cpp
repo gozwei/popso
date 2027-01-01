@@ -10,6 +10,7 @@
 #include "milp/presolve/lift_symmetry.hpp"
 #include "milp/presolve/merge_items.hpp"
 #include "milp/presolve/parity_fix.hpp"
+#include "milp/presolve/parity_infeas.hpp"
 #include "milp/presolve/probing.hpp"
 #include "milp/presolve/vi_agg.hpp"
 #include "milp/presolve/vi_prop.hpp"
@@ -46,6 +47,8 @@ constexpr Index kMaxSparsifyRow = 50;     // longest equation added to other row
 constexpr double kMaxSparsifyScale = 1e3;  // largest |lambda| in r += lambda e
 constexpr double kMaxSparsifyRange = 1e6;  // a row's coefficient range may not grow beyond this
 constexpr double kDropTol = 1e-9;  // largest move of a row by a term left out (PresolveWork::dropped_term)
+constexpr double kMaxFreePivotRange = 1e6;  // free_cols: a row's largest coefficient over the pivot's
+constexpr double kLargeTerm = 0x1p34;  // half an ulp of such a term is above a row's 1e-6 (as in solver/answer_check.cpp)
 // Work count of a presolve round (core/work.hpp) per nonzero, row and column of the input: its steps pass over
 // the matrix several times.
 constexpr long long kPresolveRoundWork = 10;
@@ -105,6 +108,8 @@ void vi_add(ViCounts& to, const ViCounts& c) {
 }
 std::atomic<long long> g_subst_roundoff{0};  // Presolver::subst_roundoff_total
 std::atomic<long long> g_cost_cancel_round{0};  // Presolver::cost_cancel_round_total
+std::atomic<long long> g_free_pivots{0};  // Presolver::free_pivots_total
+std::atomic<long long> g_free_pairs{0};  // Presolver::free_pairs_total
 std::atomic<long long> g_coef_tight_round{0};  // Presolver::coef_tight_round_total
 std::atomic<long long> g_exact_side_record{0};  // Presolver::exact_side_record_total
 
@@ -254,6 +259,8 @@ ViCounts Presolver::vi_total() {
 }
 long long Presolver::subst_roundoff_total() { return g_subst_roundoff.load(std::memory_order_relaxed); }
 long long Presolver::cost_cancel_round_total() { return g_cost_cancel_round.load(std::memory_order_relaxed); }
+long long Presolver::free_pivots_total() { return g_free_pivots.load(std::memory_order_relaxed); }
+long long Presolver::free_pairs_total() { return g_free_pairs.load(std::memory_order_relaxed); }
 long long Presolver::coef_tight_round_total() { return g_coef_tight_round.load(std::memory_order_relaxed); }
 long long Presolver::exact_side_record_total() { return g_exact_side_record.load(std::memory_order_relaxed); }
 
@@ -376,7 +383,8 @@ class PresolveWork {
       cost_doubt_.resize(n_);
       for (Index j = 0; j < n_; ++j) cost_doubt_[j] = input_doubt(cost_[j]);
     }
-    if (opt_.cost_cancel_round && opt_.cost_cancel) {
+    free_pairs_ = (opt_.free_cols & 2) != 0 && opt_.parallel_cols && !opt_.cost_cancel_round;
+    if ((opt_.cost_cancel_round && opt_.cost_cancel) || free_pairs_) {
       cost_err_.resize(n_);
       for (Index j = 0; j < n_; ++j) cost_err_[j] = input_doubt(cost_[j]);
       coef_rounded_.assign(m_, 0);
@@ -702,6 +710,22 @@ class PresolveWork {
       const int steps = opt_.vi_agg > 0 || opt_.vi_prop > 0 || opt_.vi_binary_early ? 17 : 15;
       for (int k = 0; k < steps; ++k) line += " " + std::string(names[k]) + " " + std::to_string(step_time_[k]).substr(0, 5);
       log_.log(3, "%s\n", line.c_str());
+      log_.log(3, "Presolve substitutions: %lld aggregations, %lld substitutions, %lld entries touched, %lld rounding "
+               "records read; %lld rows indexed (MILP_SUBST_INDEX=%d)\n", stats_.aggregations, stats_.substitutions,
+               stats_.subst_touched, stats_.subst_records, stats_.subst_indexed, opt_.subst_index);
+    }
+    if (opt_.deadline) {
+      stats_.stopped = status_ == PresolveStatus::Reduced && halted();
+      if (stats_.stopped) {
+        log_.log(1, "Presolve stopped at the solve's limit in round %d, %s; %lld aggregations and %lld substitutions so far "
+                 "are kept (MILP_PRESOLVE_DEADLINE)\n", stats_.rounds,
+                 stats_.stopped_step == 1   ? "while aggregating doubleton equations"
+                 : stats_.stopped_step == 2 ? "while substituting equations"
+                 : stats_.rounds == 0       ? "before the first one"
+                                            : "between two steps",
+                 stats_.aggregations, stats_.substitutions);
+      }
+      log_.log(3, "Presolve aggregations and substitutions: work %lld (MILP_PRESOLVE_DEADLINE)\n", stats_.loop_work);
     }
     if (status_ == PresolveStatus::Reduced) column_pass();
     if (status_ == PresolveStatus::Reduced) row_pass(false);
@@ -713,10 +737,45 @@ class PresolveWork {
   }
 
  private:
-  // Sub-MIP presolves stop early (PresolveOptions::stop / time_limit), all of them on an interrupt.
+  // Sub-MIP presolves stop early (PresolveOptions::stop / time_limit), all of them on an interrupt and, with
+  // PresolveOptions::deadline, at the thread's deadline and work stop.
   bool halted() const {
     return interrupted() || (opt_.stop && opt_.stop->load(std::memory_order_relaxed)) ||
-           (opt_.time_limit < kInf && run_timer_.elapsed() > opt_.time_limit);
+           (opt_.time_limit < kInf && run_timer_.elapsed() > opt_.time_limit) ||
+           (opt_.deadline && (work::stop_reached() || deadline_passed()));
+  }
+
+  // PresolveOptions::deadline, for the loops of aggregate() (step 1) and substitute_equations() (step 2): true if the loop
+  // is to end here, before it has changed anything for its next equation. Each pass of these loops is one whole
+  // reduction: the bounds moved onto the kept columns, the column substituted in the objective and in every live row, its
+  // step on the postsolve stack, the equation removed or turned into an inequality. Between two passes the problem is a
+  // presolved one with its postsolve, the same that the loop leaves where the equations after this one do not qualify, and
+  // the next step or the final passes may follow. The clock is read once per equation that the loop looks at (about 30 ns,
+  // against 0.3 ms for a reduction on canche).
+  // The work of the loops comes to the thread's count only here, once it has reached the stop.
+  bool loop_halted(int step) {
+    if (!opt_.deadline) return false;
+    const long long left = work::stop_left();
+    if (left >= 0 && loop_work_ >= left) work::add(loop_work_), loop_work_ = 0;
+    if (!halted()) return false;
+    stats_.stopped_step = step;
+    return true;
+  }
+
+  // ... and the work of substitute(j, .., terms, ..), from the entries that it walks: for each live row of column j its
+  // list once for each term and for x_j in get_coef() and set_coef(), and once more in row_keeps_coef(), and the list of
+  // each term's column (set_coef()). The lists hold the dead entries until the next compact(). These are plain scans of
+  // arrays, 4 to 7 entries a ns on canche: a quarter of a unit each, so that the count comes before the clock.
+  void count_substitute(Index j, const std::vector<Entry>& terms) {
+    if (!opt_.deadline) return;
+    long long cols = 0, w = 0;
+    for (const Entry& t : terms) cols += static_cast<long long>(cols_[t.idx].size());
+    const long long walks = 3 * static_cast<long long>(terms.size()) + 2;
+    for (const Entry& x : cols_[j]) {
+      if (row_alive_[x.idx]) w += walks * static_cast<long long>(row_len(x.idx)) + cols;
+    }
+    loop_work_ += w / 4;
+    stats_.loop_work += w / 4;
   }
 
   // ---- structural helpers -------------------------------------------------
@@ -1450,11 +1509,42 @@ class PresolveWork {
     if (!xside_.empty()) xside_[i].ok = false, xdoubt_[i] = kInf;  // ... and its own exact sides (xside_substituted)
     auto& r = rows_[i];
     auto& c = cols_[j];
+    if (RowIndex* ix = row_index(i)) {
+      // subst_index: the same writes, the entry found by the index and an erased one left in the list for now.
+      const size_t s = index_find(*ix, j);
+      if (s == PosMap::kNone) {
+        if (v == 0.0) return;
+        ix->at.put(j, static_cast<Index>(r.size()));
+        r.push_back({j, v});
+        c.push_back({i, v});
+        stats_.subst_touched += 2;
+        ++row_size_[i];
+        ++col_size_[j];
+        return;
+      }
+      const auto cit = std::find_if(c.begin(), c.end(), [&](const Entry& e) { return e.idx == i; });
+      stats_.subst_touched += (cit - c.begin()) + 2;
+      if (v == 0.0) {
+        index_erase(*ix, s);
+        stats_.subst_touched += c.end() - cit - 1;
+        c.erase(cit);
+        --row_size_[i];
+        --col_size_[j];
+      } else {
+        r[static_cast<size_t>(ix->at.slot[s].second)].val = v;
+        cit->val = v;
+      }
+      return;
+    }
     auto rit = std::find_if(r.begin(), r.end(), [&](const Entry& e) { return e.idx == j; });
     auto cit = std::find_if(c.begin(), c.end(), [&](const Entry& e) { return e.idx == i; });
     const bool present = rit != r.end();
+    count_row_walk(i, (rit - r.begin()) + (present ? 1 : 0));
+    stats_.subst_touched += (cit - c.begin()) + (present ? 1 : 0);
     if (v == 0.0) {
       if (!present) return;
+      count_row_walk(i, r.end() - rit - 1);  // the entries that move up
+      stats_.subst_touched += c.end() - cit - 1;
       r.erase(rit);
       c.erase(cit);
       --row_size_[i];
@@ -1468,6 +1558,222 @@ class PresolveWork {
       ++row_size_[i];
       ++col_size_[j];
     }
+  }
+
+  // ---- positions of long rows (subst_index; T-1371) --------------------------
+  //
+  // substitute() asks row r for the coefficients of its terms and of x_j and for their roundings (cround_), writes them
+  // and erases x_j's, each a walk of the row's list. On neos-4984115-canche one row of 264,000 entries is in most of
+  // 131,000 such steps. In the loops of aggregate() and substitute_equations() a row whose walks have come to kIndexWalks
+  // times its length gets an index of its columns' positions. The list stays the row, its entries in the order that the
+  // walks and erasures give, which the later steps' sums, searches and ties follow: an entry is written in place and a new
+  // one goes to the end, as without the index. Only an erasure waits (the entries that move up would change every later
+  // position): the entry stays in its place, on a column that is dead once the substitution ends (subst_col_), so that
+  // whoever reads the row passes over it as over the entries of the other dead columns, and with the value NaN. At the
+  // end of the loop, or once they are half of the list, the waiting entries are taken out in one pass (index_settle):
+  // the list is then, entry for entry, the one without the switch. The records of the roundings are written as without
+  // the index at every step (one that goes has the last one put in its place), only found by it.
+  // Reads of a row's length take row_len(), which leaves the waiting entries out. No reader outside substitute() runs
+  // between an erasure and the death of subst_col_.
+  static constexpr size_t kIndexSlots = size_t{1} << 24;  // of all rows together, about (8 bytes each); then no more rows
+  static constexpr size_t kIndexLen = 256;                // shortest list that gets an index (1; 2: any)
+  static constexpr long long kIndexWalks = 32;            // ... and its walks before, about what the index costs
+  // Column -> position, open addressing.
+  struct PosMap {
+    static constexpr Index kFree = -1, kTaken = -2;  // slots never used, and of a column since erased
+    static constexpr size_t kNone = std::numeric_limits<size_t>::max();
+    std::vector<std::pair<Index, Index>> slot;  // (column, position); a power of two of them, at most 3/4 not free
+    unsigned shift = 0;                         // a column's first slot: the top bits of its product with 2^32 / phi
+    size_t used = 0;                            // slots that are not free
+    long long* seen = nullptr;                  // counts the slots looked at
+    size_t home(Index j) const { return static_cast<size_t>((static_cast<uint32_t>(j) * 2654435769U) >> shift); }
+    void reset(size_t columns, long long* count) {
+      unsigned bits = 4;
+      while ((size_t{1} << bits) < 2 * columns) ++bits;
+      slot.assign(size_t{1} << bits, {kFree, 0});
+      shift = 32 - bits;
+      used = 0;
+      seen = count;
+    }
+    // Column j's slot, kNone if it has none.
+    size_t find(Index j) const {
+      const size_t mask = slot.size() - 1;
+      for (size_t s = home(j);; s = (s + 1) & mask) {
+        ++*seen;
+        if (slot[s].first == j) return s;
+        if (slot[s].first == kFree) return kNone;
+      }
+    }
+    // A column that is not in it.
+    void put(Index j, Index at) {
+      if (4 * (used + 1) > 3 * slot.size()) {
+        std::vector<std::pair<Index, Index>> old;
+        for (const auto& x : slot) {
+          if (x.first >= 0) old.push_back(x);
+        }
+        *seen += static_cast<long long>(slot.size());
+        reset(old.size() + 1, seen);
+        for (const auto& x : old) put(x.first, x.second);
+      }
+      const size_t mask = slot.size() - 1;
+      size_t s = home(j);
+      while (slot[s].first != kFree) s = (s + 1) & mask, ++*seen;
+      slot[s] = {j, at};
+      ++used;
+    }
+  };
+  struct RowIndex {
+    Index row = -1;
+    PosMap at;                // the columns' positions in rows_[row]
+    PosMap rec;               // ... and in cround_[row]
+    std::vector<Index> gone;  // positions of the erased entries that wait
+  };
+  struct RowWalk {
+    long long walked = 0;  // entries of the row walked in this loop
+    int at = -1;           // its index in row_index_
+  };
+
+  RowIndex* row_index(Index i) const {
+    if (!index_open_) return nullptr;
+    const int at = row_walk_[i].at;
+    return at >= 0 ? &row_index_[static_cast<size_t>(at)] : nullptr;
+  }
+  // Entries in row i's list, without those that wait to be taken out.
+  size_t row_len(Index i) const {
+    const RowIndex* ix = row_index(i);
+    return rows_[i].size() - (ix ? ix->gone.size() : 0);
+  }
+  void count_row_walk(Index i, long long entries) {
+    stats_.subst_touched += entries;
+    if (!index_open_ || entries <= 0) return;
+    if (row_walk_[i].walked == 0) row_walked_.push_back(i);
+    row_walk_[i].walked += entries;
+  }
+
+  // The slot of column j's position in the row's list, PosMap::kNone if the row has no entry in it.
+  size_t index_find(const RowIndex& ix, Index j) const {
+    const size_t s = ix.at.find(j);
+    if (index_check_) index_verify(ix, j, s == PosMap::kNone ? -1 : ix.at.slot[s].second);
+    return s;
+  }
+  // Column j's entry, at slot s, is erased.
+  void index_erase(RowIndex& ix, size_t s) {
+    const Index at = ix.at.slot[s].second;
+    ix.at.slot[s].first = PosMap::kTaken;
+    rows_[ix.row][static_cast<size_t>(at)] = {subst_col_, std::numeric_limits<double>::quiet_NaN()};
+    ix.gone.push_back(at);
+  }
+
+  // The positions in row ix.row's list, in which no entry waits.
+  void index_fill(RowIndex& ix) {
+    const std::vector<Entry>& r = rows_[ix.row];
+    ix.at.reset(r.size() + 1, &stats_.subst_touched);
+    for (size_t t = 0; t < r.size(); ++t) ix.at.put(r[t].idx, static_cast<Index>(t));
+    stats_.subst_touched += static_cast<long long>(r.size());
+  }
+  // Takes the entries that wait out of row ix.row's list, the others keep their order.
+  void index_settle(RowIndex& ix) {
+    if (ix.gone.empty()) return;
+    std::sort(ix.gone.begin(), ix.gone.end());
+    std::vector<Entry>& r = rows_[ix.row];
+    const size_t first = static_cast<size_t>(ix.gone.front());
+    size_t to = first, g = 0;
+    for (size_t t = first; t < r.size(); ++t) {
+      if (g < ix.gone.size() && static_cast<size_t>(ix.gone[g]) == t) {
+        ++g;
+      } else {
+        r[to++] = r[t];
+      }
+    }
+    stats_.subst_touched += static_cast<long long>(r.size() - first);
+    r.resize(to);
+    ix.gone.clear();
+  }
+
+  // Before a substitution changes row i: an index for a row walked often enough, and the waiting entries taken out where
+  // they are half of the list.
+  void index_row(Index i) {
+    if (!index_open_) return;
+    RowWalk& w = row_walk_[i];
+    const size_t len = rows_[i].size();
+    if (w.at >= 0) {
+      RowIndex& ix = row_index_[static_cast<size_t>(w.at)];
+      if (2 * ix.gone.size() <= len) return;
+      index_settle(ix);
+      index_fill(ix);
+      return;
+    }
+    const bool all = opt_.subst_index == 2;
+    if (!all && (len < kIndexLen || w.walked < kIndexWalks * static_cast<long long>(len))) return;
+    const size_t records = cround_.empty() ? 0 : cround_[i].size();
+    if (index_slots_ + 4 * (len + records + 1) > kIndexSlots) return;
+    if (w.walked == 0) row_walked_.push_back(i);  // (count_row_walk() has not listed it)
+    w.at = static_cast<int>(row_index_.size());
+    row_index_.emplace_back();
+    RowIndex& ix = row_index_.back();
+    ix.row = i;
+    index_fill(ix);
+    ix.rec.reset(records + 1, &stats_.subst_records);
+    for (size_t t = 0; t < records; ++t) ix.rec.put(cround_[i][t].idx, static_cast<Index>(t));
+    stats_.subst_records += static_cast<long long>(records);
+    index_slots_ += ix.at.slot.size() + ix.rec.slot.size();
+    ++stats_.subst_indexed;
+  }
+
+  // Around the loops of aggregate() and substitute_equations().
+  void index_open() {
+    if (opt_.subst_index == 0) return;
+    if (row_walk_.empty()) row_walk_.resize(static_cast<size_t>(m_));
+    index_open_ = true;
+  }
+  void index_close() {
+    if (!index_open_) return;
+    index_open_ = false;
+    for (RowIndex& ix : row_index_) index_settle(ix);
+    row_index_.clear();
+    index_slots_ = 0;
+    for (const Index i : row_walked_) row_walk_[i] = RowWalk{};
+    row_walked_.clear();
+  }
+
+  // MILP_DEBUG_SUBST_INDEX=1: every answer of an index against a walk of the row's list, and the list against row_size_;
+  // the same for the records' (index_verify_record).
+  void index_verify(const RowIndex& ix, Index j, Index at) const {
+    Index found = -1, live = 0;
+    size_t waiting = 0;
+    const std::vector<Entry>& r = rows_[ix.row];
+    for (size_t t = 0; t < r.size(); ++t) {
+      if (std::isnan(r[t].val)) {
+        ++waiting;
+        continue;
+      }
+      if (r[t].idx == j && found < 0) found = static_cast<Index>(t);
+      if (col_alive_[r[t].idx]) ++live;
+    }
+    if (found != at || live != row_size_[ix.row] || waiting != ix.gone.size()) index_fault("list", ix.row, j, found, at);
+  }
+  void index_verify_record(const RowIndex& ix, Index j, Index at) const {
+    const std::vector<CoefRound>& c = cround_[ix.row];
+    const auto it = std::find_if(c.begin(), c.end(), [&](const CoefRound& e) { return e.idx == j; });
+    const Index found = it == c.end() ? -1 : static_cast<Index>(it - c.begin());
+    if (found != at) index_fault("records", ix.row, j, found, at);
+  }
+  [[noreturn]] static void index_fault(const char* what, Index i, Index j, Index found, Index at) {
+    std::fprintf(stderr, "MILP_DEBUG_SUBST_INDEX: row %d's %s, col %d: position %d, by the index %d\n", static_cast<int>(i),
+                 what, static_cast<int>(j), static_cast<int>(found), static_cast<int>(at));
+    std::abort();
+  }
+
+  // get_coef(i, j) for substitute(): by row i's index if it has one, its walk counted.
+  double coef_at(Index i, Index j) {
+    if (const RowIndex* ix = row_index(i)) {
+      const size_t s = index_find(*ix, j);
+      return s == PosMap::kNone ? 0.0 : rows_[i][static_cast<size_t>(ix->at.slot[s].second)].val;
+    }
+    const std::vector<Entry>& r = rows_[i];
+    const auto it = std::find_if(r.begin(), r.end(), [&](const Entry& e) { return e.idx == j; });
+    count_row_walk(i, (it - r.begin()) + (it != r.end() ? 1 : 0));
+    return it != r.end() ? it->val : 0.0;
   }
 
   // ---- rounding of substituted coefficients (subst_roundoff; T-0861) --------
@@ -1486,22 +1792,39 @@ class PresolveWork {
     Index idx;
     Rounding r;
   };
-  Rounding coef_round(Index i, Index j) const {
-    for (const CoefRound& e : cround_[i]) {
-      if (e.idx == j) return e.r;
+  // Its place in cround_[i], the list's length if it has none (by row i's index if it has one: subst_index).
+  size_t coef_round_at(Index i, Index j) const {
+    const auto& c = cround_[i];
+    if (const RowIndex* ix = row_index(i)) {
+      const size_t s = ix->rec.find(j);
+      if (index_check_) index_verify_record(*ix, j, s == PosMap::kNone ? -1 : ix->rec.slot[s].second);
+      return s == PosMap::kNone ? c.size() : static_cast<size_t>(ix->rec.slot[s].second);
     }
-    return {};
+    const auto it = std::find_if(c.begin(), c.end(), [&](const CoefRound& e) { return e.idx == j; });
+    stats_.subst_records += (it - c.begin()) + (it != c.end() ? 1 : 0);
+    return static_cast<size_t>(it - c.begin());
+  }
+  Rounding coef_round(Index i, Index j) const {
+    const size_t at = coef_round_at(i, j);
+    return at < cround_[i].size() ? cround_[i][at].r : Rounding{};
   }
   void coef_round_set(Index i, Index j, const Rounding& v) {
     auto& c = cround_[i];
     const bool none = v.off == 0.0 && v.err == 0.0;
-    const auto it = std::find_if(c.begin(), c.end(), [&](const CoefRound& e) { return e.idx == j; });
-    if (it == c.end()) {
-      if (!none) c.push_back({j, v});
+    const size_t at = coef_round_at(i, j);
+    RowIndex* ix = row_index(i);
+    if (at == c.size()) {
+      if (none) return;
+      if (ix) ix->rec.put(j, static_cast<Index>(at));
+      c.push_back({j, v});
     } else if (!none) {
-      it->r = v;
+      c[at].r = v;
     } else {
-      *it = c.back();
+      if (ix) {
+        ix->rec.slot[ix->rec.find(c.back().idx)].second = static_cast<Index>(at);
+        ix->rec.slot[ix->rec.find(j)].first = PosMap::kTaken;
+      }
+      c[at] = c.back();
       c.pop_back();
     }
   }
@@ -1841,6 +2164,7 @@ class PresolveWork {
     if (track_) rst_[i] |= kRowUntrusted;
     if (!coef_rounded_.empty()) coef_rounded_[i] = 1;
     if (!cround_.empty()) cround_[i].clear();
+    if (RowIndex* ix = row_index(i)) ix->rec.reset(1, &stats_.subst_records);
     if (!sround_.empty()) sround_[i] = SideRound{};
     if (!xside_.empty()) xside_[i].ok = false, xdoubt_[i] = kInf;
     fixed_restart(i);  // every write of a coefficient outside set_coef() comes here
@@ -5209,15 +5533,20 @@ class PresolveWork {
   // Whether row r, after x_j = (rhs - sum terms) / coef is substituted into it with f = a_rj / coef, keeps a
   // coefficient that is not cancelled to within 1e-9 of its terms: one the substitution leaves alone (a live entry
   // other than j and the terms), or a term's a_rk - f a_k beyond 1e-9 of the larger of the two (subst_drop_cap).
-  bool row_keeps_coef(Index r, Index j, double f, const std::vector<Entry>& terms) const {
+  bool row_keeps_coef(Index r, Index j, double f, const std::vector<Entry>& terms) {
     Index present = 0;  // terms already in the row
     for (const Entry& t : terms) {
-      const double cur = get_coef(r, t.idx);
+      const double cur = coef_at(r, t.idx);
       if (cur != 0.0) ++present;
       const double nv = cur - f * t.val;
       if (std::abs(nv) > 1e-9 * std::max(std::abs(cur), std::abs(f * t.val))) return true;
     }
     Index live = 0;  // the row's live entries other than j
+    if (const RowIndex* ix = row_index(r)) {
+      live = row_size_[r] - (index_find(*ix, j) != PosMap::kNone ? 1 : 0);
+      return live > present;
+    }
+    count_row_walk(r, static_cast<long long>(rows_[r].size()));
     for (const Entry& e : rows_[r]) {
       if (col_alive_[e.idx] && e.idx != j) ++live;
     }
@@ -5227,6 +5556,7 @@ class PresolveWork {
   // Substitutes x_j = (rhs - sum terms) / coef into the objective and every live row except `skip`, removes
   // column j and records the substitution for postsolve. The terms must be live columns other than j.
   void substitute(Index j, double rhs, double coef, const std::vector<Entry>& terms, Index skip) {
+    subst_col_ = j;
     if (skip >= 0) charges_retake(skip);
     offset_ += cost_[j] * rhs / coef;
     // agg_round_exact, subst_exact: a row stays trusted from a trusted equation (each rounding below goes into its
@@ -5238,7 +5568,7 @@ class PresolveWork {
     if (opt_.subst_exact) {
       for (const Entry& t : terms) tmax = std::max(tmax, std::abs(t.val / coef));
     }
-    // cost_cancel_round: a step has rounded the equation's coefficients, and nothing records by how much; without a row
+    // The costs' record: a step has rounded the equation's coefficients, and nothing records by how much; without a row
     // (probing's y = c0 + c1 x, c1 the difference of two probed values), any but integral coefficients.
     bool eq_rounded = false;
     if (!coef_rounded_.empty()) {
@@ -5267,7 +5597,14 @@ class PresolveWork {
       // band stays the floor where the equation's coefficients have been rounded (eq_rounded). The record after the
       // step: the bound, and what a cancellation drops on top.
       double cerr = 0.0;
-      if (!cost_err_.empty()) {
+      if (free_pairs_) {
+        // free_cols: the record is kept for parallel_cols() alone, and the band decides what cancels. An equation whose
+        // coefficients have been rounded by nobody knows how much leaves the cost's rounding unknown (infinite, and so in
+        // every step after it), but where x_j brings no cost and no error of one.
+        const bool unknown = eq_rounded && (cost_[j] != 0.0 || cost_err_[j] != 0.0);
+        cerr = unknown ? kInf : cost_step_err(j, t.idx, t.val, coef, cost_[t.idx], d, c);
+        if (std::isnan(cerr)) cerr = kInf;
+      } else if (!cost_err_.empty()) {
         cerr = cost_step_err(j, t.idx, t.val, coef, cost_[t.idx], d, c);
         cancels = std::abs(c) <= std::max(cerr * (1.0 + 0x1p-40), eq_rounded ? 1e-14 * cmax : 0.0);
         if (c != 0.0 && cancels != band) {
@@ -5335,7 +5672,7 @@ class PresolveWork {
     if (skip >= 0) {
       for (size_t t = 0; t < eterm.size(); ++t) eterm[t] = coef_round(skip, terms[t].idx);
     }
-    // cost_cancel_round: row r's new coefficients are the input's exact numbers only if neither row has been rounded,
+    // The costs' record: row r's new coefficients are the input's exact numbers only if neither row has been rounded,
     // none of the coefficients of the step is a rounded decimal (input_doubt) and the step rounds none of them; else the
     // row is marked (coef_rounded_), and a later step that eliminates by it keeps the 1e-14 band as the floor.
     const bool cround = !coef_rounded_.empty();
@@ -5346,8 +5683,8 @@ class PresolveWork {
     // rows that take it lose theirs.
     // xeq_stored: its coefficients alone.
     bool xeq_stored = !xside_.empty() && skip >= 0 && row_size_[skip] == static_cast<Index>(terms.size()) + 1 &&
-                      get_coef(skip, j) == coef;
-    for (size_t t = 0; xeq_stored && t < terms.size(); ++t) xeq_stored = get_coef(skip, terms[t].idx) == terms[t].val;
+                      coef_at(skip, j) == coef;
+    for (size_t t = 0; xeq_stored && t < terms.size(); ++t) xeq_stored = coef_at(skip, terms[t].idx) == terms[t].val;
     const bool xeq = xeq_stored && rlb_[skip] == rhs && rub_[skip] == rhs && xside_known(skip);
     const double es1 = xeq ? std::min(xside_[skip].lo1, xside_[skip].up1) : 0.0;
     const double es2 = xeq ? std::max(xside_[skip].lo2, xside_[skip].up2) : 0.0;
@@ -5360,6 +5697,7 @@ class PresolveWork {
     for (const Entry& x : colj) {
       const Index r = x.idx;
       const double f = x.val / coef;
+      index_row(r);
       bool r_crnd = cround && (eq_inexact || std::fma(-f, coef, x.val) != 0.0 || input_doubt(x.val) != 0.0);
       const Rounding ef = rounds ? quotient_round(x.val, coef_round(r, j), coef, ecoef, f) : Rounding{};
       // subst_roundoff: the sides before the step and their records, whether every coefficient of the row cancels
@@ -5452,7 +5790,7 @@ class PresolveWork {
       }
       for (const Entry& t : terms) {
         const Index k = t.idx;
-        const double cur = get_coef(r, k);
+        const double cur = coef_at(r, k);
         const double nv0 = cur - f * t.val;
         const double nres = step_err(cur, f, t.val, nv0, stats_.record_subst);  // cur - f a_k - nv0 (exact)
         double nv = nv0;
@@ -5939,7 +6277,7 @@ class PresolveWork {
     for (const Entry& e : r) col_len += e.idx != j ? static_cast<long long>(cols_[e.idx].size()) : 0;
     for (const Entry& x : cols_[j]) {
       if (!row_alive_[x.idx] || x.idx == i) continue;
-      if (static_cast<long long>(rows_[x.idx].size()) > col_len) {
+      if (static_cast<long long>(row_len(x.idx)) > col_len) {
         for (const Entry& e : r) {
           if (e.idx == j) continue;
           bool found = false;
@@ -6031,7 +6369,9 @@ class PresolveWork {
             const double aj = raw[static_cast<size_t>(off[j] + t)], ak = raw[static_cast<size_t>(off[k] + t)];
             exact = dropped_term(aj - s * ak, aj, j) <= kDropTol;
           }
-          if (!exact) continue;
+          double cost_diff = 0.0;
+          const bool by_free = !exact && free_pairs_ && free_pair_equal(j, k, s, lenk, &cost_diff);
+          if (!exact && !by_free) continue;
           // Bounds of y = x_k + s x_j.
           const double jl = s > 0 ? lb_[j] : ub_[j], ju = s > 0 ? ub_[j] : lb_[j];
           double yl = std::isfinite(lb_[k]) && std::isfinite(jl) ? lb_[k] + s * jl : -kInf;
@@ -6094,10 +6434,55 @@ class PresolveWork {
           }
           ++stats_.parallel_cols;
           ++ch;
+          if (by_free) {  // y keeps the cost c_k, which now may lie that much further from the one that was meant
+            cost_err_[k] += std::abs(cost_diff / s);
+            ++stats_.free_pairs;
+            g_free_pairs.fetch_add(1, std::memory_order_relaxed);
+          }
         }
       }
     }
     return ch;
+  }
+
+  // free_cols, the second rule (T-1369): columns j and k, A_j = s A_k within the tolerances of parallel_cols() with len
+  // entries each, are one free column although c_j - s c_k (*diff, to within its last digit) is more than those allow.
+  // Why the merge is exact: A_j = s A_k to the last bit, so with y = x_k + s x_j no row and no bound sees x_j on its own.
+  // It is left in the objective alone, with c_j - s c_k, and there are two cases only: that is 0, and the merged problem
+  // is the problem, or it is not, and every feasible model is unbounded along x_j = -t, x_k = s t. What decides between
+  // them are the costs that the input's author meant, which the stored ones only approximate: presolve's own steps and the
+  // decimals' last digit may have put cost_err_[j] + |s| cost_err_[k] between them (T-0946's record, every rounding at
+  // its exact size; the factor covers the rounding of its sums). A difference within that is no evidence of a ray, and
+  // the two are taken as equal; one beyond it is data and stays, as it does with an unknown rounding (infinite). It also
+  // stays while both costs are the input's own, however close they are: their author wrote two different numbers. (This
+  // rule is asked only where the test of parallel_cols() refuses, which takes any two costs within 4 ulp as equal, and
+  // behind its first test, which refuses a difference beyond 1e-12 of the cost whatever is recorded.)
+  // Where the stored doubles do have that ray, with a gain below their own rounding, the answer is OPTIMAL and not
+  // UNBOUNDED: by design. A row entry off by one bit is a row that blocks the ray (T-1303's wrong answers), so no
+  // tolerance there. The walk over the two columns' entries is the third over them, after the two of parallel_cols().
+  bool free_pair_equal(Index j, Index k, double s, Index len, double* diff) const {
+    const auto free = [&](Index c) { return !is_int_[c] && lb_[c] == -kInf && ub_[c] == kInf; };
+    if (!free(j) || !free(k)) return false;
+    *diff = std::fma(-s, cost_[k], cost_[j]);
+    const auto input = [&](Index c) { return cost_err_[c] == input_doubt(cost_[c]); };
+    const double known = cost_err_[j] + std::abs(s) * cost_err_[k];
+    const char* why = nullptr;
+    if (input(j) && input(k)) {
+      why = "the input's costs";
+    } else if (!(known < kInf)) {
+      why = "unknown rounding";
+    } else if (!(std::abs(*diff) <= known * (1.0 + 0x1p-40))) {
+      why = "more than rounding";
+    }
+    for (Index t = 0; t < len && why == nullptr; ++t) {
+      const double aj = par_raw_[static_cast<size_t>(par_off_[j] + t)], ak = par_raw_[static_cast<size_t>(par_off_[k] + t)];
+      if (std::fma(-s, ak, aj) != 0.0) why = "a row";
+    }
+    if (log_.verbosity() >= 4) {
+      log_.log(4, "  free pair: col %d = %g col %d, costs %.17g %.17g, difference %.3g, rounding %.3g: %s%s\n", j, s, k,
+               cost_[j], cost_[k], *diff, known, why ? "left, " : "merged", why ? why : "");
+    }
+    return why == nullptr;
   }
 
   bool binary(Index j) const { return is_int_[j] && lb_[j] == 0.0 && ub_[j] == 1.0; }
@@ -6258,8 +6643,10 @@ class PresolveWork {
   // of x_j onto x_k and drop the row. x_j is continuous, or both are integer with a_k / a_j and b / a_j integral.
   long long aggregate() {
     long long ch = 0;
+    index_open();
     for (Index i = 0; i < m_ && status_ == PresolveStatus::Reduced; ++i) {
       if (!row_alive_[i] || row_size_[i] != 2 || rlb_[i] != rub_[i]) continue;
+      if (loop_halted(1)) break;
       Entry e[2];
       int cnt = 0;
       for (const Entry& x : rows_[i]) {
@@ -6357,11 +6744,13 @@ class PresolveWork {
       val_ctx_clear();
       if (status_ != PresolveStatus::Reduced) break;
       if (log_.verbosity() >= 4) log_.log(4, "  aggregate col %d = (%.12g - %.12g col %d) / %.12g\n", j, b, ak, k, aj);
+      if (opt_.deadline) count_substitute(j, {{k, ak}});
       substitute(j, b, aj, {{k, ak}}, i);
       remove_row(i);
       ++stats_.aggregations;
       ++ch;
     }
+    index_close();
     return ch;
   }
 
@@ -6530,7 +6919,20 @@ class PresolveWork {
   // fixed-charge networks, which the c-MIR and flow cover separators aggregate through; beasleyC3 and mc11 went
   // from 15-17 s to the 120 s limit, p200x1188c 0.6 -> 5 s). Integer columns qualify only if the row keeps them
   // integral (integer columns, a_k / a_j and b / a_j integral).
+  // free_cols, the first rule (T-1369): a continuous column x_j without any bound may have a coefficient below 1e-2 of
+  // the row's largest, where an integer column has that one: x - y - k z = 0 with x free and k = 200,000. Why that is
+  // exact: x_j has no bound that could be lost, so the row goes and x_j is what the row says, for every value of the
+  // others; as with any substitution, all that can go wrong is rounding. The 1e-2 keeps the factors 1 / a_j from
+  // magnifying the error that the LP leaves in the other columns. An integer column has none, it is rounded to its
+  // integer, so the limit holds for the row's continuous columns alone. What the integer column's coefficient can still do
+  // is bring a term a_z z / a_j into x_j's other rows whose last digit is above what these rows may be missed by: hence
+  // the term stays below 2^34 (kLargeTerm), at the bounds that z has now, and none is infinite. (Without that, 108 of
+  // 36,000 constructed models lost their answer to the node limit; none was wrong.) The limit 1e6 on the coefficients
+  // themselves is a choice, the range that sparsify allows a row too (kMaxSparsifyRange). A column with a bound, its own or a
+  // derived one, is left as it is without the switch: such columns went into many rows of pg, 22433 and gasprod2-2, and
+  // the summed work was 1.26 times that without the rule.
   long long substitute_equations() {
+    const bool free_pivots = (opt_.free_cols & 1) != 0;
     long long ch = 0;
     std::vector<Entry> r, terms;
     if (row_act_.size() != static_cast<size_t>(m_)) row_act_.assign(m_, RowAct{});
@@ -6538,8 +6940,10 @@ class PresolveWork {
       row_act_.assign(m_, RowAct{});
       row_act_stamp_ = 0;
     }
+    index_open();
     for (Index i = 0; i < m_ && status_ == PresolveStatus::Reduced; ++i) {
       if (!row_alive_[i] || rlb_[i] != rub_[i] || row_size_[i] < 2) continue;
+      if (loop_halted(2)) break;
       double b = rlb_[i];
       if (!(std::abs(b) < kBig)) continue;
       live_row(i, r);
@@ -6549,10 +6953,15 @@ class PresolveWork {
       double amax = 0.0, amin = kInf, minact = 0.0, maxact = 0.0;
       int nmin_inf = 0, nmax_inf = 0;
       bool all_int = true, any_single = false;
+      double amax_cont = 0.0, int_term = 0.0;  // free_cols: the largest continuous coefficient, the largest integer term
       for (const Entry& e : r) {
         const Index j = e.idx;
         amax = std::max(amax, std::abs(e.val));
         amin = std::min(amin, std::abs(e.val));
+        if (free_pivots && !is_int_[j]) amax_cont = std::max(amax_cont, std::abs(e.val));
+        if (free_pivots && is_int_[j]) {
+          int_term = std::max(int_term, std::abs(e.val) * std::max(std::abs(lb_[j]), std::abs(ub_[j])));
+        }
         all_int = all_int && is_int_[j];
         any_single = any_single || col_size_[j] == 1;
         const double bl = e.val > 0 ? lb_[j] : ub_[j], bh = e.val > 0 ? ub_[j] : lb_[j];
@@ -6583,7 +6992,11 @@ class PresolveWork {
           // substituted into), except implied free singletons (checked below): their substitution only moves
           // their cost to the others and drops the row (blp-ic98's objective row: z with 1 vs 1973).
           const bool small = !is_int_[j] && std::abs(a) < 1e-2 * amax;
-          if (is_int_[j] ? !(int_ok && std::abs(a) == amin) : (small && !single)) continue;
+          // ... and except a column without bounds beside an integer column's large coefficient (free_cols, above).
+          const bool by_free = free_pivots && small && !single && lb_[j] == -kInf && ub_[j] == kInf &&
+                               std::abs(a) >= 1e-2 * amax_cont && std::abs(a) * kMaxFreePivotRange >= amax &&
+                               int_term < kLargeTerm * std::abs(a);
+          if (is_int_[j] ? !(int_ok && std::abs(a) == amin) : (small && !single && !by_free)) continue;
           if (!single && col_size_[j] > kMaxSubstCol) continue;
           if (static_cast<long long>(r.size() - 1) * (col_size_[j] - 1) > kMaxSubstFill) continue;
           if (!single && !pivot_ok(j, a, i)) {  // threshold pivoting (agg_pivot); a singleton has no other row
@@ -6641,6 +7054,10 @@ class PresolveWork {
       // Magnitudes: the other columns may be shifted to a bound (b is then the row's new side; the implied bounds
       // found above hold in either form), or the substitution skipped.
       if (!keep_magnitude(j, b, a, terms, i)) continue;
+      if (!is_int_[j] && std::abs(a) < 1e-2 * amax && col_size_[j] > 1) {  // only free_cols takes one of these
+        ++stats_.free_pivots;
+        g_free_pivots.fetch_add(1, std::memory_order_relaxed);
+      }
       // The side nearest the equation's exact side, which f times goes into x_j's other rows and postsolve reads
       // (side_exact; T-0385). An integer x_j keeps b / a integral.
       if (!is_int_[j]) exact_equation(i, b);
@@ -6653,6 +7070,7 @@ class PresolveWork {
       const double side_ub = std::isfinite(ub_[j]) && !best_hi ? b - a * ub_[j] : (a > 0 ? -kInf : kInf);
       const double side_lb = std::isfinite(lb_[j]) && !best_lo ? b - a * lb_[j] : (a > 0 ? kInf : -kInf);
       for (const Entry& x : cols_[j]) row_act_[x.idx].stamp = -1;  // the rows that change (row i among them)
+      count_substitute(j, terms);
       substitute(j, b, a, terms, i);
       carry_round(i, std::max(std::isfinite(side_lb) ? std::abs(side_lb) : 0.0, std::isfinite(side_ub) ? std::abs(side_ub) : 0.0));
       // The new sides' rounding (elb_ / eub_): that of b - a x_j (exact), and the equation's, its lower side's
@@ -6676,6 +7094,7 @@ class PresolveWork {
         debug_check(("the substitution of col " + std::to_string(j) + " from row " + std::to_string(i)).c_str());
       }
     }
+    index_close();
     return ch;
   }
 
@@ -7421,11 +7840,13 @@ class PresolveWork {
     long long fill_left = q.A.nnz() / 10;
     size_t count = order.size();
     LiftChoice choice;
-    if (opt_.lift_sym && !lift_sym_done_) {
+    if (opt_.lift_sym != 0 && !lift_sym_done_) {
       choice = choose_lifts(q, pr, order, fill_left,
-                            opt_.lift_sym_share * (opt_.lift_sym_time - run_timer_.elapsed()));
+                            opt_.lift_sym_share * (opt_.lift_sym_time - run_timer_.elapsed()), opt_.lift_sym);
       work::add(choice.work);
-      lift_sym_done_ = choice.no_group || choice.clock_stop;
+      lift_sym_done_ = choice.no_group || choice.no_use || choice.clock_stop;
+      stats_.lift_sym_no_use = choice.no_use;
+      ++stats_.lift_sym_looks, stats_.lift_sym_work += choice.work;
       if (choice.acts) count = choice.take, ++stats_.lift_sym_passes;
     }
     long long ch = 0;
@@ -7801,6 +8222,16 @@ class PresolveWork {
   const PresolveOptions& opt_;
   const Logger& log_;
   Timer run_timer_;  // from construction (run() follows at once): PresolveOptions::time_limit
+  long long loop_work_ = 0;  // count_substitute(): not in the thread's work count (PresolveOptions::deadline)
+  // subst_index (RowIndex): whether one of the two loops runs with it, each row's walks and index in this loop and the
+  // rows that have either; the indexes and their slots; the column that substitute() takes out.
+  bool index_open_ = false;
+  std::vector<RowWalk> row_walk_;
+  std::vector<Index> row_walked_;
+  mutable std::vector<RowIndex> row_index_;
+  size_t index_slots_ = 0;
+  Index subst_col_ = -1;
+  const bool index_check_ = [] { const char* e = std::getenv("MILP_DEBUG_SUBST_INDEX"); return e && std::atoi(e) != 0; }();
   Presolver& out_;
   PresolveStats& stats_;
   const MipProblem& in_;  // the model as given (forcing_slack: which bounds are its own)
@@ -7856,7 +8287,8 @@ class PresolveWork {
   // that a cost above four times its doubt has an error below 2^-22 of it.
   std::vector<double> row_doubt_, cost_doubt_;
   static constexpr double kRoundDoubt = 0x1p20;
-  // cost_cancel_round (T-0946; empty without it): how far each cost may lie from the one that the input's author meant,
+  // cost_cancel_round (T-0946) and free_cols' second rule (T-1369, free_pairs_, where an unknown rounding is infinite);
+  // empty without either: how far each cost may lie from the one that the input's author meant,
   // half an ulp where the input's cost is a rounded decimal (input_doubt) and every rounding of the steps that made it,
   // each exact and not inflated as in cost_doubt_ (cost_err_); and whether a step may have rounded a coefficient of a row
   // without recording by how much (coef_rounded_: every write of a coefficient but substitute()'s exact ones, which
@@ -7864,6 +8296,7 @@ class PresolveWork {
   std::vector<double> cost_err_;
   std::vector<char> coef_rounded_;
   bool coef_exact_write_ = false;
+  bool free_pairs_ = false;  // free_cols' second rule is on: the costs' record is kept for it alone
   std::vector<std::vector<CoefRound>> cround_;  // coef_round(), per row; empty unless subst_roundoff
   std::vector<SideRound> sround_;  // side_round(), per row; empty unless subst_roundoff
   std::vector<XSide> xside_;  // the exact rows' sides, per row; empty unless subst_roundoff and exact_side_record
@@ -7966,7 +8399,7 @@ class PresolveWork {
   bool domcol_stop_ = false;
   std::vector<double> nest_a_;  // nested_coef_tightening: the coefficients of the row at hand, by column
   bool probe_more_ = false;
-  bool lift_sym_done_ = false;  // lift_sym: no group to lose, or no time for it: the later passes do not look again
+  bool lift_sym_done_ = false;  // lift_sym: no group (2, 3: none of use) to lose, or no time: later passes do not look again
   // Binaries stay until the first probing pass (no substitution): probing may fix them, e.g. y = sum x_k with
   // y = 0 infeasible gives sum x_k = 1, while y substituted out leaves only 0 <= sum x_k <= 1 (puriri).
   bool keep_binaries_ = false;
@@ -7990,8 +8423,11 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_INT_DIV")) o.int_divisors = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_KEEP_MEMBERS")) o.keep_members = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_LIFT_LIVE")) o.lift_live = std::atoi(e) != 0;
-  if (const char* e = std::getenv("MILP_LIFT_SYM")) o.lift_sym = std::atoi(e) != 0;
-  if (std::getenv("MILP_NO_SYMMETRY") != nullptr) o.lift_sym = false;  // nothing uses the group that it keeps
+  if (const char* e = std::getenv("MILP_LIFT_SYM")) {
+    const int v = std::atoi(e);
+    o.lift_sym = v == 2 || v == 3 ? v : v != 0;
+  }
+  if (std::getenv("MILP_NO_SYMMETRY") != nullptr) o.lift_sym = 0;  // nothing uses the group that it keeps
   if (const char* e = std::getenv("MILP_LIFT_CARRY")) o.lift_carry = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PROBE_CARRY")) o.probe_carry = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PROBE_CARRY_ROUND")) o.probe_carry_round = std::atoi(e) != 0;
@@ -8022,6 +8458,7 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_VI_PROP")) o.vi_prop = std::clamp(std::atoi(e), 0, 3);
   if (const char* e = std::getenv("MILP_SUBST_ROUNDOFF")) o.subst_roundoff = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_COST_CANCEL_ROUND")) o.cost_cancel_round = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_FREE_COLS"); e && *e) o.free_cols = std::clamp(std::atoi(e), 0, 3);
   if (const char* e = std::getenv("MILP_COEF_TIGHT_ROUND")) o.coef_tight_round = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_EXACT_SIDE_RECORD")) o.exact_side_record = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_DOMCOL_RESUME")) o.dominated_resume = std::atoi(e) != 0;
@@ -8055,9 +8492,12 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_COEF_ERR_RANGE")) o.coef_err_range = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_IMPLIED_MARGIN")) o.implied_margin = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PARITY_FIX"); e && *e) o.parity_fix = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_PARITY_INFEAS"); e && *e) o.parity_infeas = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_MERGE_ITEMS")) o.merge_items = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PRODUCT_PARTITION"); e && *e) o.product_partition = std::clamp(std::atoi(e), 0, 3);
   if (const char* e = std::getenv("MILP_IMPLINT_ROWDIST")) o.implied_int_row_dist = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_PRESOLVE_DEADLINE")) o.deadline = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_SUBST_INDEX"); e && *e) o.subst_index = std::clamp(std::atoi(e), 0, 2);
   if (const char* on = std::getenv("MILP_PRESOLVE_ON")) {
     if ((std::string(",") + on + ",").find(",subst_bounded,") != std::string::npos) o.substitution_bounded = true;
     if ((std::string(",") + on + ",").find(",probing_cliques,") != std::string::npos) o.probing_cliques = true;
@@ -8097,8 +8537,10 @@ PresolveOptions PresolveOptions::from_env() {
   if (off("group_prop")) o.group_prop = false;
   if (off("int_div")) o.int_divisors = false;
   if (off("parity_fix")) o.parity_fix = false;
+  if (off("parity_infeas")) o.parity_infeas = false;
   if (off("merge_items")) o.merge_items = false;
   if (off("product_partition")) o.product_partition = 0;
+  if (off("free_cols")) o.free_cols = 0;
   if (off("vi_agg")) o.vi_agg = 0;
   if (off("vi_binary_early")) o.vi_binary_early = false;
   if (s.find(",cost_cancel,") != std::string::npos) o.cost_cancel = false;  // a fix, not a reduction: not by "all"
@@ -8149,7 +8591,42 @@ bool Presolver::add_products(const MipProblem& p, const PresolveOptions& opt, co
   return r.added;
 }
 
+// PresolveOptions::parity_infeas (parity_infeas.hpp; T-1337). True: p has no integer point.
+bool Presolver::parity_refuted(const MipProblem& p, const PresolveOptions& opt, const Logger& log) {
+  Timer timer;
+  ParityInfeasOptions po;
+  po.stop = [&] {  // PresolveWork::halted()
+    return interrupted() || (opt.stop && opt.stop->load(std::memory_order_relaxed)) ||
+           (opt.time_limit < kInf && timer.elapsed() > opt.time_limit) ||
+           (opt.deadline && (work::stop_reached() || deadline_passed()));
+  };
+  const ParityInfeasResult r = parity_infeas(p, po);
+  work::add(r.work);
+  const bool found = r.outcome == ParityInfeasResult::Outcome::Found;
+  if (found) {
+    reset(p);
+    stats_.parity_infeas_rows = static_cast<long long>(r.rows.size());
+    log.log(1, "Presolve parity: infeasible, %lld equations over integers add up to an even number equal to an odd one\n",
+            stats_.parity_infeas_rows);
+  }
+  log.log(1, "Presolve parity: %s (MILP_PARITY_INFEAS; %d equations with whole sides, %d classes of them eliminated, "
+          "work %lld)\n", parity_infeas_name(r.outcome), r.equations, r.classes, r.work);
+  return found;
+}
+
 PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, const Logger& log) {
+  if (opt.parity_infeas) {
+    // On the rows as given: the sum of two rows that merge_items makes of them can hide a contradiction, never add one.
+    Timer timer;
+    PresolveStatus st = PresolveStatus::Infeasible;
+    if (!parity_refuted(in, opt, log)) {
+      PresolveOptions next = opt;
+      next.parity_infeas = false;
+      st = run(in, next, log);
+    }
+    stats_.time = timer.elapsed();
+    return st;
+  }
   if (opt.product_partition > 0) {
     Timer timer;
     MipProblem with;
@@ -8163,9 +8640,7 @@ PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, 
     stats_.time = timer.elapsed();
     return st;
   }
-  merged_in_ = merged_out_ = ItemMerge{};
-  again_.clear();
-  full_map_.clear();
+  reset(in);
   if (!opt.merge_items) return run_steps(in, opt, log);
   Timer timer;
   long long items = 0, cols = 0;
@@ -8189,6 +8664,7 @@ PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, 
     next.copy_diff_last = next.exact_side_keep = false;  // they read the input's own numbers; these are a presolve's
     next.parity_fix = false;                             // output, and so does this
     next.vi_binary_early = false;                        // one scan a solve
+    if (stats_.lift_sym_no_use) next.lift_sym = 0;       // merging items takes symmetry away, it adds none
     again_.emplace_back();
     st = again_[0].run(merged, next, log);
     const PresolveStats& s = again_[0].stats();
@@ -8213,8 +8689,15 @@ PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, 
   return st;
 }
 
-PresolveStatus Presolver::run_steps(const MipProblem& in, const PresolveOptions& opt, const Logger& log) {
-  Timer timer;
+// The members as a presolve of `in` finds them.
+void Presolver::reset(const MipProblem& in) {
+  merged_in_ = merged_out_ = ItemMerge{};
+  again_.clear();
+  full_map_.clear();
+  reset_steps(in);
+}
+
+void Presolver::reset_steps(const MipProblem& in) {
   reduced_ = MipProblem{};
   stats_ = PresolveStats{};
   stack_.clear();
@@ -8225,6 +8708,11 @@ PresolveStatus Presolver::run_steps(const MipProblem& in, const PresolveOptions&
   stats_.rows_before = in.num_rows();
   stats_.cols_before = in.num_cols();
   stats_.nnz_before = in.A.nnz();
+}
+
+PresolveStatus Presolver::run_steps(const MipProblem& in, const PresolveOptions& opt, const Logger& log) {
+  Timer timer;
+  reset_steps(in);
   PresolveWork work(in, opt, log, *this);
   const PresolveStatus st = work.run();
   if (st == PresolveStatus::Infeasible && stats_.singleton_int > 0) {
@@ -8335,6 +8823,10 @@ PresolveStatus Presolver::run_steps(const MipProblem& in, const PresolveOptions&
   if (stats_.cost_round_cancelled + stats_.cost_round_kept > 0) {
     log.log(2, "Presolve costs: %lld cancelled by the rounding of their steps beyond the 1e-14 band, %lld kept within it "
             "(MILP_COST_CANCEL_ROUND)\n", stats_.cost_round_cancelled, stats_.cost_round_kept);
+  }
+  if (stats_.free_pivots + stats_.free_pairs > 0) {
+    log.log(2, "Presolve free columns: %lld substituted beside an integer column's large coefficient, %lld pairs merged with "
+            "costs equal but for rounding (MILP_FREE_COLS)\n", stats_.free_pivots, stats_.free_pairs);
   }
   if (stats_.coef_tight_round > 0) {
     log.log(2, "Presolve coefficients: %lld tightenings a last digit less, not below their gap (MILP_COEF_TIGHT_ROUND)\n",
@@ -8533,6 +9025,11 @@ PresolveStatus Presolver::run_steps(const MipProblem& in, const PresolveOptions&
             "entries), %lld conflicts, %d passes\n", stats_.probes, stats_.probing_fixed, stats_.probing_bounds,
             stats_.probing_equivs, stats_.probing_lifts, stats_.probing_lift_fill, stats_.probing_conflicts,
             stats_.probing_passes);
+    if (stats_.lift_sym_looks > 0) {
+      log.log(2, "Presolve probing: the liftings of %d passes held against the symmetry, %d cut shorter, work %lld%s "
+              "(MILP_LIFT_SYM=%d)\n", stats_.lift_sym_looks, stats_.lift_sym_passes, stats_.lift_sym_work,
+              stats_.lift_sym_no_use ? "; no use for it" : "", opt.lift_sym);
+    }
     if (opt.probe_exact_bounds && opt.probe_exact_slack != 0) {
       log.log(2, "Presolve probing exact bounds (MILP_PROBE_EXACT_BOUNDS): %lld continuous bounds returned without the "
               "propagation's slack\n", stats_.probing_exact_bounds);
@@ -8624,6 +9121,118 @@ std::vector<double> Presolver::crush(const std::vector<double>& x_orig) const {
   std::vector<double> out(col_map_.size());
   for (size_t k = 0; k < col_map_.size(); ++k) out[k] = x[col_map_[k]];
   return again_.empty() ? out : again_[0].crush(merged_out_.sum(out));
+}
+
+Presolver::DefinedIntegers Presolver::defined_integers(long long work_limit, double seconds) const {
+  // Items merged as read: the steps are the merged input's, whose columns the sums are over. Merged once more behind the
+  // presolve: the second pass has steps and reduced columns of its own.
+  if (!again_.empty()) return again_[0].defined_integers(work_limit, seconds);
+  DefinedIntegers res;
+  const Timer timer;
+  const long long begin = static_cast<long long>(orig_cols_) + static_cast<long long>(stack_.size());
+  if (begin > work_limit || !(seconds > 0.0) || interrupted_or_expired()) {
+    res.stopped = true;
+    return res;
+  }
+  res.work = begin;
+
+  // Each column as a sum of reduced columns. A step's terms are columns that stayed or that later steps took out, so the
+  // walk from the last step to the first has them ready. kept: the reduced column; expr: an entry of sums; bad: neither.
+  struct Sum {
+    double constant = 0.0;
+    std::vector<std::pair<Index, double>> terms;
+  };
+  constexpr size_t kMaxTerms = 20000;             // of one sum
+  constexpr long long kMaxStored = 5000000;       // of all sums together: 80 MB
+  constexpr long long kPoll = 100000;             // entries between two looks at the clock
+  const size_t n = static_cast<size_t>(orig_cols_), reduced_cols = col_map_.size();
+  std::vector<Index> kept(n, -1), expr(n, -1);
+  std::vector<char> bad(n, 0);
+  for (size_t k = 0; k < reduced_cols; ++k) kept[static_cast<size_t>(col_map_[k])] = static_cast<Index>(k);
+  std::vector<Sum> sums;
+  std::vector<std::pair<const Step*, size_t>> found;  // the step, its entry of sums
+  std::vector<double> acc(reduced_cols, 0.0);
+  std::vector<char> in(reduced_cols, 0);
+  std::vector<Index> touched;
+  long long stored = 0, poll = res.work + kPoll;
+  const auto put = [&](Index k, double a) {
+    if (!in[static_cast<size_t>(k)]) {
+      in[static_cast<size_t>(k)] = 1;
+      acc[static_cast<size_t>(k)] = 0.0;
+      touched.push_back(k);
+    }
+    acc[static_cast<size_t>(k)] += a;
+  };
+  const auto over = [&] { return res.work > work_limit || stored > kMaxStored; };
+  for (auto it = stack_.rbegin(); it != stack_.rend() && !over(); ++it) {
+    const size_t col = static_cast<size_t>(it->col);
+    if (it->other >= 0) {  // merged columns: only x[other] + coef x[col] is a column of the problem behind the step
+      bad[col] = bad[static_cast<size_t>(it->other)] = 1;
+      continue;
+    }
+    if (it->coef == 0.0) {
+      bad[col] = 1;
+      continue;
+    }
+    Sum s;
+    s.constant = it->rhs / it->coef;
+    bool ok = true;
+    for (const auto& [j, a] : it->terms) {
+      ++res.work;
+      const size_t from = static_cast<size_t>(j);
+      const double f = -a / it->coef;
+      if (bad[from]) {
+        ok = false;
+      } else if (expr[from] >= 0) {
+        const Sum& e = sums[static_cast<size_t>(expr[from])];
+        s.constant += f * e.constant;
+        for (const auto& [k, c] : e.terms) put(k, f * c);
+        res.work += static_cast<long long>(e.terms.size());
+      } else if (kept[from] >= 0) {
+        put(kept[from], f);
+      } else {
+        ok = false;
+      }
+      if (touched.size() > kMaxTerms || over()) ok = false;
+      if (res.work >= poll) {
+        poll = res.work + kPoll;
+        if (timer.elapsed() >= seconds || interrupted_or_expired()) {
+          res.stopped = true;
+          return res;
+        }
+      }
+      if (!ok) break;
+    }
+    std::sort(touched.begin(), touched.end());
+    bool whole = true;
+    for (Index k : touched) {
+      double& v = acc[static_cast<size_t>(k)];
+      const double r = std::round(v);
+      if (std::abs(v - r) <= 1e-9 * std::max(1.0, std::abs(r))) v = r;  // the quotients' rounding
+      if (v != 0.0) {
+        s.terms.push_back({k, v});
+        whole = whole && v == r && std::abs(r) < 1e6 && reduced_.is_int[static_cast<size_t>(k)];
+      }
+      in[static_cast<size_t>(k)] = 0;
+    }
+    res.work += 2 * static_cast<long long>(touched.size());
+    touched.clear();
+    bad[col] = !ok;
+    if (!ok) continue;
+    stored += static_cast<long long>(s.terms.size());
+    // Not a fixed column, nor one rescaled in place ({{col, -g}}).
+    const bool substituted = !it->terms.empty() && !(it->terms.size() == 1 && it->terms[0].first == it->col);
+    if (substituted && whole && orig_is_int_[col] && s.terms.size() >= 2) found.push_back({&*it, sums.size()});
+    expr[col] = static_cast<Index>(sums.size());
+    sums.push_back(std::move(s));
+  }
+  res.stopped = over();
+  res.found.reserve(found.size());
+  for (auto it = found.rbegin(); it != found.rend(); ++it) {
+    Sum& s = sums[it->second];
+    res.found.push_back({it->first->col, s.constant, it->first->lb, it->first->ub, std::move(s.terms)});
+  }
+  return res;
 }
 
 }  // namespace milp

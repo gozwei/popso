@@ -13,6 +13,10 @@ on:
         description: "Upload the wheels to PyPI"
         type: boolean
         default: false
+      arm_unit_tests:
+        description: "Also run the unit tests on Linux on ARM (no wheel waits for them)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,8 +31,21 @@ jobs:
       fail-fast: false
       matrix:
         # macos-latest (Apple silicon) builds both macOS wheels; the Intel one is cross-compiled (the Intel runner
-        # images were retired: macos-13 jobs never started).
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # images were retired: macos-13 jobs never started). Each Linux wheel is built on a runner of its own
+        # architecture, without emulation (T-1377).
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        # What tools/wheel_check.py checks on each Linux wheel.
+        include:
+          # The x86-64 wheel carries the x86-64-v3 copies of the command and of the library (pyproject.toml, T-0557):
+          # its test checks that they are there, that each path (as installed, and MILP_X86_V3=0) runs the copy it
+          # should on this runner's processor, and that both solve the small model and one of the gate's identity
+          # models with the same counts.
+          - os: ubuntu-latest
+            wheel_check: --copy yes --identity {project}/benchmarks/instances/cflp_medium_1.mps
+          # The aarch64 wheel has no copies: a small MILP, LP and QP with known answers, by the command and
+          # through Python.
+          - os: ubuntu-24.04-arm
+            wheel_check: --copy no --answers
     steps:
       - uses: actions/checkout@v4
       - uses: pypa/cibuildwheel@v2.23.3
@@ -36,9 +53,11 @@ jobs:
           # One py3-none-<platform> wheel per platform (ctypes, no CPython extension): build it once.
           CIBW_BUILD: cp312-*
           CIBW_SKIP: "*-musllinux_* *-win32 *_i686"
-          CIBW_ARCHS_LINUX: x86_64
+          # The runner's own architecture: x86_64, or aarch64 on the ARM runner.
+          CIBW_ARCHS_LINUX: native
           # manylinux_2_28 (glibc 2.28+, gcc 14): manylinux2014's gcc 10 has no std::bit_cast (v0.14.0's wheel failed).
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
           CIBW_ARCHS_MACOS: arm64 x86_64
           CIBW_TEST_SKIP: "*-macosx_x86_64"
           CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=11.0
@@ -48,18 +67,44 @@ jobs:
             y = m.add_var(); m.add_constr(x + 2 * y <= 14); m.add_constr(3 * x - y >= 0);
             m.set_objective(3 * x + 4 * y, sense=popso.MAXIMIZE); r = m.solve();
             assert r.status == 'OPTIMAL' and abs(r.objective - 38) < 1e-6, (r.status, r.objective)"
-          # The Linux wheel carries the x86-64-v3 copies of the command and of the library (pyproject.toml, T-0557):
-          # its test checks that they are there, that each path (as installed, and MILP_X86_V3=0) runs the copy it
-          # should on this runner's processor, and that both solve the small model and one of the gate's identity
-          # models with the same counts.
           CIBW_TEST_COMMAND_LINUX: >
             popso --version &&
-            python {project}/tools/wheel_check.py --copy yes
-            --identity {project}/benchmarks/instances/cflp_medium_1.mps
+            python {project}/tools/wheel_check.py ${{ matrix.wheel_check }}
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}
           path: wheelhouse/*.whl
+
+  arm-unit-tests:
+    # The unit tests on Linux on ARM, on request (a manual run with `arm_unit_tests`): the public CI has no such job.
+    # No wheel waits for them: gcc on aarch64 rounds like neither of the platforms the tests were written on, so a
+    # failed test here is read before it is called a fault (T-1377). gcc 14, as the wheel. Nothing is uploaded from
+    # here: `publish` takes every artifact of the run.
+    if: github.repository == 'gozwei/popso' && inputs.arm_unit_tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build
+        id: build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPOPSO_BUILD_TESTS=ON -DCMAKE_CXX_COMPILER=g++-14
+          cmake --build build --parallel 4
+          build/popso --version
+      # The steps of ci.yml's build jobs; each runs after a failed one too, so that one run shows every failure.
+      - name: Unit tests
+        run: build/popso_tests
+      - name: Tests (C API, CLI, Python bindings)
+        if: (success() || failure()) && steps.build.outcome == 'success'
+        run: ctest --test-dir build --output-on-failure -E '^unit$'
+      - name: End-to-end (tiny instances, answers verified)
+        if: (success() || failure()) && steps.build.outcome == 'success'
+        run: >
+          python benchmarks/run.py --solver build/popso --sizes tiny
+          -t 20 --threads 2 --mem-limit 1000 --no-save --strict
 
   sdist:
     if: github.repository == 'gozwei/popso'

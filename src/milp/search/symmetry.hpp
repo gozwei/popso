@@ -22,8 +22,12 @@ namespace milp {
 // MILP_SYM_LOCAL (default 0): local generators (SymmetryOptions::local).
 bool symmetry_local_default();
 
+// The automatic work limit of a detection (SymmetryOptions::work_limit = 0) on a problem of n columns, m rows and nnz entries:
+// size = n + m + 2 nnz (each entry is an edge at both of its ends).
+long long symmetry_work_limit(long long size);
+
 struct SymmetryOptions {
-  // Elementary steps (0 = automatic: min(60 (n + m + nnz) + 3e7, 4e8), times MILP_SYM_WORK when that is below
+  // Elementary steps (0 = automatic: min(60 (n + m + 2 nnz) + 3e7, 4e8), times MILP_SYM_WORK when that is below
   // 1e6, or MILP_SYM_WORK itself from 1e6 up; "inf": no limit). MILP_SYM_TRY_NODES (default 256; 0 or less: no
   // cap): search nodes per candidate image before it is given up. Both read per detection (T-0275).
   long long work_limit = 0;

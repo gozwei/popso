@@ -167,6 +167,11 @@ struct Model {
   // logical constraints (indices, sizes, SOS type, indicator value).
   void validate() const;
 
+  // MILP_BINARY_BOUNDS (T-1354; on by default since T-1389, 0: off; read per call): a Binary column is 0/1 by its bounds,
+  // not by its type alone. The C API cuts bounds set on one to [0, 1] (popso_set_var_bounds), and x^2 is replaced by x
+  // only where the bounds are within [0, 1] (solver/square_terms.cpp).
+  static bool binary_bounds();
+
   // Removes the rows with del[i] != 0 (row data and matrix entries).
   void remove_rows(const std::vector<char>& del);
 };

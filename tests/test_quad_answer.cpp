@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,6 +15,7 @@
 #include "milp/core/model.hpp"
 #include "milp/io/lp_reader.hpp"
 #include "milp/io/mps_reader.hpp"
+#include "milp/presolve/implied_int.hpp"
 #include "milp/qp/qp_presolve.hpp"
 #include "milp/search/mip_problem.hpp"
 #include "milp/solver/answer_check.hpp"
@@ -464,4 +467,195 @@ TEST(quad_answer_presolve_identity) {
     REQUIRE(pre.run(p, Logger(0)) == QpPresolveStatus::Reduced);
     CHECK(!pre.identity());
   }
+}
+
+// MILP_IMPLINT_QUAD (T-1328; presolve/implied_int.hpp): on by default since T-1389, read per call. The dual rule reads the
+// linear rows of a column; with the switch it leaves out the columns that a quadratic row or a product holds too.
+// Columns: 0 z, 1 u, 2 v, 3 t, 4 n (an integer), 5 e. Linear rows: z >= 0, u - n >= 0, v - n <= 2, t - n >= 1,
+// e - 2 n = 1 (the primal rule).
+TEST(quad_implied_int_columns) {
+  for (const auto& [v, want] : {std::pair<const char*, bool>{nullptr, true}, {"", true}, {"0", false}, {"1", true}}) {
+    const milp_test::ScopedEnv e("MILP_IMPLINT_QUAD", v);
+    CHECK_EQ(implied_int_quad(), want);
+  }
+  MipProblem p;
+  p.A = SparseMatrix::from_triplets(6, 5, {0, 1, 4, 2, 4, 3, 4, 5, 4}, {0, 1, 1, 2, 2, 3, 3, 4, 4},
+                                    {1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -2.0});
+  p.cost.assign(6, 1.0);
+  p.col_lb.assign(6, 0.0);
+  p.col_ub.assign(6, 5.0);
+  p.row_lb = {0.0, 0.0, -kInf, 1.0, 1.0};
+  p.row_ub = {kInf, kInf, 2.0, kInf, 1.0};
+  p.is_int = {0, 0, 0, 0, 1, 0};
+  using Flags = std::vector<char>;
+  const Flags all{1, 1, 1, 1, 0, 1};
+  const milp_test::ScopedEnv on("MILP_IMPLINT_QUAD", "1");
+  CHECK(nonlinear_columns(p).empty());
+  CHECK(detect_implied_integers(p) == all);  // a linear problem: as without the switch
+  MipProblem rows = p, products = p;
+  QuadRow q;  // -z + 0.1 u^2 + 0.15 v^2 + 0.5 e^2 <= 0
+  q.idx = {0}, q.val = {-1.0};
+  q.qi = {1, 2, 5}, q.qj = {1, 2, 5}, q.qc = {0.1, 0.15, 0.5};
+  q.hi = 0.0;
+  rows.quad_rows.push_back(q);
+  Bilinear b;  // z = u v
+  b.w = 0, b.x = 1, b.y = 2;
+  products.bilinear.push_back(b);
+  CHECK(nonlinear_columns(rows) == (Flags{1, 1, 1, 0, 0, 1}));
+  CHECK(nonlinear_columns(products) == (Flags{1, 1, 1, 0, 0, 0}));
+  // t keeps the dual rule and e, by its equation, the primal one.
+  for (const MipProblem* m : {&rows, &products}) {
+    CHECK(detect_implied_integers(*m) == (Flags{0, 0, 0, 1, 0, 1}));
+    CHECK(detect_implied_integers(*m, true, 1e-9, nullptr, 1) == (Flags{0, 0, 0, 1, 0, 1}));  // one-sided too
+    const milp_test::ScopedEnv off("MILP_IMPLINT_QUAD", "0");
+    CHECK(detect_implied_integers(*m) == all);
+  }
+}
+
+// The whole solve. row: z only in a quadratic row, its one linear row the solver's tangent z >= 0. obj: the same in the
+// objective, which is an epigraph row beside the product. linear: z in a linear row with an integer column too. product:
+// no quadratic row but a product. nonconvex: only an objective, its product column's one linear row w >= 0.
+TEST(quad_implied_int_solve) {
+  const std::string rest = " p: [ u * v ] <= 0.5\n s: u + v >= 1.5\nBounds\n u <= 3\n v <= 3\n";
+  const std::string row = " q: - z + [ 0.1 u ^2 + 0.15 v ^2 ] <= 0\n";
+  const struct {
+    const char* name;
+    std::string text;
+    double optimum;
+  } cases[] = {
+      {"row", "Minimize\n obj: z\nSubject To\n" + row + rest + "End\n", 0.1375},
+      {"obj", "Minimize\n obj: [ 0.2 u ^2 + 0.3 v ^2 ] / 2\nSubject To\n" + rest + "End\n", 0.1375},
+      {"linear", "Minimize\n obj: z\nSubject To\n l: z - y >= -1\n k: u + v + y >= 2.5\n" + row + rest +
+                     " y <= 1\nGenerals\n y\nEnd\n", 0.1375},
+      {"product", "Minimize\n obj: x + y\nSubject To\n e: [ x * y ] = 2.5\n a: x - n >= -3\n b: y - k >= -3\n"
+                  "Bounds\n n <= 5\n k <= 5\nGenerals\n n k\nEnd\n", 2.0 * std::sqrt(2.5)},
+      {"nonconvex", "Minimize\n obj: [ 4 a * d ] / 2\nSubject To\n s: a + b + c + d >= 1.25\n r1: a - d <= 0\n"
+                    " r2: 2 b - a <= 0.25\n r3: 2 b - c <= 0.25\n r4: 2 c - a <= 0.5\n r5: d - a <= 0.25\nEnd\n", 49.0 / 288.0},
+  };
+  for (const auto& c : cases) {
+    const Model m = read_lp_string(c.text);
+    SolveResult off;
+    {
+      const milp_test::ScopedEnv none("MILP_IMPLINT_QUAD", "0");
+      off = solve(m, quiet());
+    }
+    const milp_test::ScopedEnv e("MILP_IMPLINT_QUAD", "1");
+    const SolveResult on = solve(m, quiet());
+    std::printf("  %s: %.8g, without the switch %.8g\n", c.name, on.objective, off.objective);
+    CHECK(on.status == Status::Optimal);
+    CHECK_NEAR(on.objective, c.optimum, 1e-5);
+    CHECK(check_quad_answer(m, on.x).holds());
+  }
+}
+
+// Least squares over four integers in 0 .. 3 as one quadratic row, z >= |A x - b|^2, against all points. A is in halves and
+// b whole (A x = b at a point in halves), so the tangent at 0 is whole and the values are quarters. z >= 2 k - side with a
+// bonus of 2 or 3 per k holds the relaxation's z above the row: a tangent there would have fractions and stop the rule.
+TEST(quad_implied_int_enumeration) {
+  std::mt19937_64 rng(1328);
+  const auto draw = [&rng](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<uint64_t>(hi - lo + 1)); };
+  const milp_test::ScopedEnv e("MILP_IMPLINT_QUAD", "1");
+  const auto term = [](double c, const std::string& what) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), " %c %.10g ", c < 0.0 ? '-' : '+', std::abs(c));
+    return buf + what;
+  };
+  SolverParams params = quiet();
+  params.mip_rel_gap = 1e-5;  // at 1e-6 some end NUMERIC, switch or not: the point moved onto the row is 1e-6 worse
+  int wrong = 0;
+  for (int no = 0; no < 120; ++no) {
+    const int terms = draw(4, 7), side = draw(0, 8), bonus = draw(2, 3);
+    double at[4], a[7][4] = {}, b[7] = {}, constant = 0.0;
+    for (double& v : at) v = 0.5 * draw(1, 5);
+    for (int t = 0; t < terms; ++t) {
+      do {
+        b[t] = 0.0;
+        for (int i = 0; i < 4; ++i) a[t][i] = 0.5 * draw(-6, 6), b[t] += a[t][i] * at[i];
+      } while (b[t] != std::round(b[t]));
+      constant += b[t] * b[t];
+    }
+    std::string lin, quad;
+    for (int i = 0; i < 4; ++i) {
+      const std::string xi = "x" + std::to_string(i);
+      double l = 0.0;
+      for (int t = 0; t < terms; ++t) l -= 2.0 * a[t][i] * b[t];
+      lin += term(l, xi);
+      for (int j = 0; j <= i; ++j) {
+        double q = 0.0;
+        for (int t = 0; t < terms; ++t) q += (i == j ? 1.0 : 2.0) * a[t][i] * a[t][j];
+        if (q != 0.0) quad += i == j ? term(q, xi + " ^2") : term(q, xi + " * x" + std::to_string(j));
+      }
+    }
+    if (quad.empty()) continue;
+    double best = kInf;
+    for (int point = 0; point < 256; ++point) {
+      const int x[4] = {point % 4, point / 4 % 4, point / 16 % 4, point / 64};
+      double z = 0.0;
+      for (int t = 0; t < terms; ++t) {
+        const double r = a[t][0] * x[0] + a[t][1] * x[1] + a[t][2] * x[2] + a[t][3] * x[3] - b[t];
+        z += r * r;
+      }
+      for (int k = 0; k <= 4; ++k) best = std::min(best, std::max(z, 2.0 * k - side) - bonus * k);
+    }
+    const std::string text = "Minimize\n obj: z - " + std::to_string(bonus) + " k\nSubject To\n q: - z" + lin + " + [" + quad +
+                             "] <= " + term(-constant, "").substr(1) + "\n l: z - 2 k >= " + std::to_string(-side) +
+                             "\nBounds\n x0 <= 3\n x1 <= 3\n x2 <= 3\n x3 <= 3\n k <= 4\nGenerals\n x0 x1 x2 x3 k\nEnd\n";
+    const Model m = read_lp_string(text);
+    const double tol = 2e-5 * std::max(1.0, std::abs(best));
+    {
+      const milp_test::ScopedEnv off("MILP_IMPLINT_QUAD", "0");
+      const SolveResult r = solve(m, params);
+      if (r.status == Status::Optimal && r.objective > best + tol) ++wrong;
+    }
+    const SolveResult r = solve(m, params);
+    CHECK(r.status == Status::Optimal);
+    CHECK_NEAR(r.objective, best, tol);
+    CHECK(r.has_solution && check_quad_answer(m, r.x).holds());
+  }
+  std::printf("  without the switch %d of 120 are OPTIMAL above the optimum\n", wrong);
+}
+
+// A convex objective over linear rows, on the outer approximation (MILP_MIQP_OA=1; at defaults the MIQP race runs it when
+// there are two threads): there the objective is a quadratic row whose column has cost 1 and no linear row of its own. Two
+// loads of binaries, exactly `need` of them in the first, the squared difference divided by den, against all choices.
+TEST(quad_implied_int_convex_objective) {
+  std::mt19937_64 rng(13280);
+  const auto draw = [&rng](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<uint64_t>(hi - lo + 1)); };
+  const milp_test::ScopedEnv oa("MILP_MIQP_OA", "1");
+  const milp_test::ScopedEnv e("MILP_IMPLINT_QUAD", "1");
+  int wrong = 0;
+  for (int no = 0; no < 40; ++no) {
+    const int n = draw(6, 11), need = draw(2, n - 2), den = draw(0, 1) ? 100 : 1000;
+    std::vector<int> w(static_cast<size_t>(n));
+    int total = 0;
+    for (int& v : w) v = draw(1, 40), total += v;
+    double best = kInf;
+    for (int point = 0; point < (1 << n); ++point) {
+      int load = 0, count = 0;
+      for (int i = 0; i < n; ++i) {
+        if (point >> i & 1) load += w[static_cast<size_t>(i)], ++count;
+      }
+      if (count == need) best = std::min(best, static_cast<double>((2 * load - total) * (2 * load - total)) / den);
+    }
+    const std::string c = std::to_string(2.0 / den), c2 = std::to_string(4.0 / den), all = std::to_string(total);
+    std::string load, count, names;
+    for (int i = 0; i < n; ++i) {
+      const std::string xi = "x" + std::to_string(i);
+      load += " + " + std::to_string(w[static_cast<size_t>(i)]) + " " + xi;
+      count += " + " + xi;
+      names += " " + xi;
+    }
+    const Model m = read_lp_string("Minimize\n obj: [ " + c + " a ^2 - " + c2 + " a * b + " + c + " b ^2 ] / 2\nSubject To\n la:" +
+                                   load + " - a = 0\n lb: a + b = " + all + "\n c:" + count + " = " + std::to_string(need) +
+                                   "\nBounds\n a <= " + all + "\n b <= " + all + "\nBinaries\n" + names + "\nEnd\n");
+    {
+      const milp_test::ScopedEnv off("MILP_IMPLINT_QUAD", "0");
+      const SolveResult r = solve(m, quiet());
+      if (r.status == Status::Optimal && r.objective > best + 1e-4) ++wrong;
+    }
+    const SolveResult r = solve(m, quiet());
+    CHECK(r.status == Status::Optimal);
+    CHECK_NEAR(r.objective, best, 1e-5);
+  }
+  std::printf("  without the switch %d of 40 are OPTIMAL above the optimum\n", wrong);
 }

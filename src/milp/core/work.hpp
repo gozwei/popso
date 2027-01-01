@@ -12,7 +12,7 @@
 // the quadratic routes in deterministic mode. They count what the algorithm does, not what the threads of a
 // factorization do: the same count for any number of threads. A factorization is counted as a whole when it starts, so
 // a stop comes at most one iteration late. The repair of the point found may go on past the stop, by kQpRepairWork at
-// most (StopGrace, qp/qp_work.hpp).
+// most (StopGrace, qp/qp_work.hpp). A part of a solve can have them counted without the switch (KernelScope).
 //
 // Each thread keeps a running count (now()); counted code adds to it (add()). The work of a region is the
 // difference of the counts at its ends on one thread. Work a thread hands to other threads is collected:
@@ -41,6 +41,7 @@ namespace milp::work {
 namespace detail {
 inline thread_local long long count = 0;
 inline thread_local long long stop = std::numeric_limits<long long>::max();  // StopScope
+inline thread_local bool kernels = false;                                    // KernelScope
 }  // namespace detail
 
 inline void add(long long w) { detail::count += w; }
@@ -87,6 +88,22 @@ class StopGrace {
 
  private:
   long long saved_;
+};
+
+// The kernels of the quadratic routes count their work here also without MILP_QP_WORK (qp_work_on).
+inline bool kernels_counted() { return detail::kernels; }
+
+// Sets that (if `on`; an enclosing scope's is kept) for this thread and for the threads started from it
+// (inherit_interrupt), for the object's lifetime. All of them, since a task's count may not depend on the thread it runs on.
+class KernelScope {
+ public:
+  explicit KernelScope(bool on) : saved_(detail::kernels) { detail::kernels = saved_ || on; }
+  ~KernelScope() { detail::kernels = saved_; }
+  KernelScope(const KernelScope&) = delete;
+  KernelScope& operator=(const KernelScope&) = delete;
+
+ private:
+  bool saved_;
 };
 
 // Moves the work done on this thread during the object's lifetime into *dst (added there, taken off this

@@ -732,6 +732,10 @@ def log_stats(log_path):
                     r"every presolve of the solve, sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-0946 (as T-0552's line)
         rec["cost_cancel_round"] = int(ms[-1])
+    ms = re.findall(r"^Free columns substituted beside a large integer coefficient and pairs of them merged "
+                    r"\(MILP_FREE_COLS; every presolve of the solve, sub-MIPs included\): (\d+), (\d+)", text, re.M)
+    if ms:  # T-1369 (as T-0552's line)
+        rec["free_pivots"], rec["free_pairs"] = int(ms[-1][0]), int(ms[-1][1])
     ms = re.findall(r"^Coefficient tightenings kept from rounding below their gap \(MILP_COEF_TIGHT_ROUND; every presolve "
                     r"of the solve, sub-MIPs included\): (\d+)", text, re.M)
     if ms:  # T-1089 (as T-0552's line)

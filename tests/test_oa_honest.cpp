@@ -191,8 +191,10 @@ TEST(oa_honest_applies_to_cones_only) {
 }
 
 // Two rooms of 400 and 500: 120, from a start that misses its cones by 9e-7 and costs 8.1e-4 less, 7e-6 relative. Without
-// the switch it is the incumbent, the search closes on it, and the final polish cannot confirm OPTIMAL.
+// the switch it is the incumbent, the search closes on it, and the final polish cannot confirm OPTIMAL. With the
+// start check (MILP_START_CHECK, on since T-1389) the start's value bounds nothing and the solve does not end so: off here.
 TEST(oa_honest_incumbent_that_sells_the_tolerance) {
+  const milp_test::ScopedEnv start_check("MILP_START_CHECK", "0");
   const std::vector<int> area{400, 500};
   const Model m = rooms(area);
   double sold = 0.0;

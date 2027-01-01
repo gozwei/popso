@@ -50,9 +50,9 @@ pip install popso                    # the popso command and the Python API
 brew install gozwei/popso/popso      # the popso command, the C library and popso.h (macOS, Linux)
 ```
 
-The pip wheels cover Linux (x86_64), macOS 11+ (Apple silicon and Intel) and Windows (x86_64); on
-other platforms pip builds from source, which needs CMake and a C++20 compiler. The Homebrew formula
-builds the release from source.
+The pip wheels cover Linux (x86_64 and ARM, aarch64; glibc 2.28 or newer), macOS 11+ (Apple silicon
+and Intel) and Windows (x86_64); on other platforms pip builds from source, which needs CMake and a
+C++20 compiler. The Homebrew formula builds the release from source.
 
 The Linux x86_64 wheel carries a second copy of the `popso` command and of the library, compiled for
 x86-64-v3 (AVX2, BMI1/2, LZCNT, MOVBE: Intel processors since Haswell, AMD since Zen). On a processor
@@ -260,6 +260,19 @@ End
   that is less), each one a solve of the whole model, counted in the line `Nodes:`. If the parts are
   used up first, the status is NODE_LIMIT, with the best solution and the bound so far. If the
   better solution comes from such a part, there are no dual values.
+  **This holds for continuous models with linear constraints only.** With integer variables, and in every model with
+  quadratic constraints, a form that is convex only up to that 1e-6 (the objective, or a constraint) is not taken as
+  convex. What it lacks is separated from it, as a multiple of each variable's square. For binary and fixed variables
+  that costs nothing. Elsewhere a linear function takes the square's place where the difference is within the tolerances
+  (1e-7 of a constraint's side, half of the objective's gap), and the rest goes to spatial branch-and-bound (see below),
+  which can take much longer. OPTIMAL then means a gap of at most 1e-6 where the requested gap is less, as for a model
+  that is not convex. Spatial branch-and-bound does not take logical constraints (semi-continuous variables, SOS,
+  indicators): with them the status can be NONCONVEX or NUMERIC. A form that lacks less than 1e-10 of its diagonal
+  counts as convex.
+  With `MILP_NEAR_CONVEX=0` in the environment such a form is taken as convex, as in v0.27.0 and older versions. The
+  answer can then be wrong where the variables have a wide range, with a status that does not say so: minimizing
+  `(x^2 - 2.000001 x y + y^2) / 2` over integers from 0 to 10,000 gives OPTIMAL at -49.9 for an optimum of -50, and with
+  the constraint `x^2 - 2.000001 x y + y^2 <= -80` popso says INFEASIBLE although x = y = 8,945 holds it.
   An objective can also be convex only together with the equality constraints: it has products with
   variables that have no square of their own, and an equation defines each of these variables. popso
   puts the equations into the products, and where the objective is convex then, it counts as convex.
@@ -373,10 +386,11 @@ End
   QP above): over each quadratic row's tangent, or with the quadratic rows in the objective.
   Otherwise the outer approximation goes on from that point with a limited amount of work, and the
   answer is NUMERIC with that point where this proves nothing better.
-- The answer `UNBOUNDED` of a convex model with quadratic rows and without second-order cones comes with a point
-  that holds every constraint within 1e-6. Where the direction without end is proven but no such point is found in
-  time, the answer is `INF_OR_UNBD`. A model with second-order cones can end `UNBOUNDED` on the conic method's
-  certificate alone, without a point, also where it is infeasible.
+- The answer `UNBOUNDED` of a convex model with quadratic rows, second-order cones among them, comes with a point
+  that holds every constraint within 1e-6. Where no such point is found in time, the answer is `INF_OR_UNBD`. The
+  direction without end is proven for a model without second-order cones. With them it is the conic method's
+  certificate, which holds within tolerances only: should that be wrong on a model that is feasible and bounded, the
+  answer is still `UNBOUNDED`.
 
 Conic models can also be read in the **CBF** format of CBLIB (`.cbf`, `.cbf.gz`, or `--format cbf`): cones
 F, L+, L-, L= and Q, QR on variables and on affine rows (a member that is not a single column gets its own
@@ -537,7 +551,7 @@ re-raised by `solve()`.
 Install it with pip; the package also puts the `popso` command on your PATH:
 
 ```sh
-pip install popso          # wheels for Linux x86_64, macOS (Apple silicon and Intel), Windows
+pip install popso          # wheels for Linux, macOS and Windows (which ones: see Install above)
 pip install .              # from a source checkout: builds with CMake (3.20+, a C++20 compiler)
 ```
 
@@ -593,6 +607,8 @@ found in `build/`, or you can point `POPSO_LIBRARY` at it.
     its presolve is undone is repaired, not dropped;
   - where every job is placed once and the largest load is minimized, a proven bound on that load and a placement that
     meets it, used where the bound says more than the LP relaxation;
+  - where items are cut from or packed into bins of one cost, a proven bound on the number of bins from the whole
+    fillings that a bin can hold, and a solution made of such fillings;
   - lattice basis reduction for a first solution of a few equations over many integer variables.
 - **Branch-and-bound:**
   - reliability branching on pseudocosts with strong branching, whose proofs close subproblems at once;

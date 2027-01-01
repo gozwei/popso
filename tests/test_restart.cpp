@@ -380,8 +380,10 @@ TEST(restart_fuzz_keeps_optimum) {
 }
 
 // MILP_MAX_TREE_RESTARTS counts from the first in-tree restart on (T-1257: with 0 the first one still took place, the
-// limit was read only after a restart). In-tree restarts are made easy here and root restarts are off.
+// limit was read only after a restart). In-tree restarts are made easy here and root restarts are off. So are the level
+// problems (MILP_LEVEL_CLIMB, on since T-1389), with which no search here comes to restart in its tree.
 TEST(restart_tree_limit_counts_the_first) {
+  RestartEnv levels({{"MILP_LEVEL_CLIMB", "0"}});
   milp_test::ScopedSwitch tree(OnceSwitch::TreeRestart, 0.001);
   tree.set(OnceSwitch::TreeRestartNodes, 1e9);
   int unset_restarted = 0, once = 0;
@@ -468,8 +470,10 @@ struct Primal2RestartGuard {
 
 // MILP_LP_PRIMAL2_RESTART (T-1251): the search marks the first LP of each restarted root (LpOptions::restart_root), after
 // root and in-tree restarts, and no other LP: none without a restart (the first root and the sub-MIPs run there too), at
-// most one a restart with them (presolve may leave no LP). The optimum is the same with the switch on.
+// most one a restart with them (presolve may leave no LP). The optimum is the same with the switch on. Without the level
+// problems (MILP_LEVEL_CLIMB, on since T-1389): each is searched as after a restart, so its root's first LP is marked too.
 TEST(restart_primal2_restart_marks_restarted_roots) {
+  RestartEnv levels({{"MILP_LEVEL_CLIMB", "0"}});
   long long marked = 0;
   int restarts = 0, in_tree = 0;
   for (const unsigned seed : {3u, 5u, 8u}) {

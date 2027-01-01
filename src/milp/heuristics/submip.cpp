@@ -125,6 +125,7 @@ PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent) {
   o.exact_side_keep = false;
   // A sub-MIP's rows are a presolve's output, not the model's own (parity_fix.hpp; T-0737).
   o.parity_fix = false;
+  o.parity_infeas = false;  // nor its numbers (parity_infeas.hpp; T-1337)
   // Its items were merged by the top presolve, if they were worth it (merge_items.hpp; T-0962).
   o.merge_items = false;
   // The same of the binary bounds that vi_binary_early merges (T-1046): one scan, in the top presolve.
@@ -132,7 +133,7 @@ PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent) {
   // The top presolve added the rows of its products, and the sub-MIP has them (product_partition.hpp; T-1050).
   o.product_partition = 0;
   // Symmetry detections for each sub-MIP would cost more than a small tree gains (lift_symmetry.hpp; T-1311).
-  o.lift_sym = false;
+  o.lift_sym = 0;
   o.lift_sym_time = kInf;
   o.lift_sym_share = 1.0;
   // The objective's range, the parent's stop and its time limit are its own: the caller sets the sub-MIP's.

@@ -80,6 +80,13 @@ struct QuadRow {
   // The row's own constant is at least cone_gamma - cone_slack (its tolerance and the rounding of completed squares): what a
   // proof on the cone form has to allow for (conic/infeasible.cpp).
   double cone_slack = 0.0;
+  // MILP_QUAD_RAY_PRODUCT (T-1330) and MILP_QUAD_RAY_SWITCHED (T-1356; both set by solve_oa_core for its searches with
+  // tangents): the side of the cone's tangent from cone_b, cone_gamma and cone_h0, which it is made of: with (u, v) of
+  // length 1 along (cone_a x + cone_b, sqrt(cone_gamma)) at the point, sum_m u_m (cone_a[m] z + cone_b[m]) +
+  // v sqrt(cone_gamma) <= cone_h z + cone_h0 for every z of the cone. As the tangent's value at a point of 1e9 it is 0 with
+  // an error of 1e-7: beside a coefficient of 1e-9 (column t of x^2 <= t u far out) the row asked for t >= 199 where t = 0
+  // holds, and leaves closed on that.
+  bool cone_own_side = false;
   // A valid cut at x, sum coef x <= rhs: the tangent plane of the row's convex function (the row's own, or g of the cone
   // form). False where there is none (zero gradient, the cone's apex, values that are not finite).
   bool linearize(const double* x, std::vector<double>& grad, std::vector<std::pair<Index, double>>& coef,

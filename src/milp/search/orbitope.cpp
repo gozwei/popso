@@ -9,6 +9,9 @@
 #include <numeric>
 #include <unordered_map>
 
+#include "milp/core/interrupt.hpp"
+#include "milp/core/timer.hpp"
+
 namespace milp {
 
 namespace {
@@ -143,7 +146,8 @@ bool orbitope_full() {
 }
 
 std::vector<Orbitope> detect_packing_orbitopes(const MipProblem& p, const Symmetry& sym,
-                                               std::vector<char>* used_gen, bool full) {
+                                               std::vector<char>* used_gen, bool full, long long* work_done,
+                                               double time_limit, bool* clock_stop) {
   std::vector<Orbitope> out;
   const Index n = p.num_cols();
   if (used_gen) used_gen->assign(sym.gens.size(), 0);
@@ -183,9 +187,18 @@ std::vector<Orbitope> detect_packing_orbitopes(const MipProblem& p, const Symmet
     const char* v = std::getenv("MILP_ORBITOPE_WORK");
     return v ? std::atoll(v) : 400000000LL;
   }();
+  const Timer timer;
+  long long next_look = 0;
+  bool late = false;
+  auto look = [&] {
+    next_look = work + 1000000;
+    late = is_finite(time_limit) && (timer.elapsed() > time_limit || interrupted());
+    return late;
+  };
   for (Index root = 0; root < n; ++root) {
     const std::vector<Index>& cols = comp_cols[root];
     if (cols.empty()) continue;
+    if (late || look()) break;
     if (work > max_work) {
       if (dbg) std::fprintf(stderr, "ORB work limit: components left unchecked\n");
       break;
@@ -332,6 +345,10 @@ std::vector<Orbitope> detect_packing_orbitopes(const MipProblem& p, const Symmet
     std::vector<uint64_t> hid(n, 0), hsg(n, 0);
     std::vector<std::vector<std::pair<Index, Index>>> swaps;
     for (size_t b = 0; b + 1 < blocks.size() && ok; ++b) {
+      if (look()) {
+        ok = false;
+        break;
+      }
       mv.clear();
       for (size_t t : small_ids) {
         const Index u = blocks[b][t], v = blocks[b + 1][t];
@@ -342,6 +359,10 @@ std::vector<Orbitope> detect_packing_orbitopes(const MipProblem& p, const Symmet
       size_t left = big.size();
       bool lenient = false;
       while (left > 0 && ok) {
+        if (late) {
+          ok = false;
+          break;
+        }
         if (work > max_work) {
           if (dbg) std::fprintf(stderr, "ORB   swap %zu: work limit, %zu left\n", b, left);
           ok = false;
@@ -350,12 +371,12 @@ std::vector<Orbitope> detect_packing_orbitopes(const MipProblem& p, const Symmet
         std::unordered_multimap<uint64_t, Index> by_h;
         for (Index j : big) {
           if (!unres[j]) continue;
-          if (work > max_work) break;  // one pass alone can exceed the budget
+          if (work > max_work || (work >= next_look && look())) break;  // one pass alone can exceed the budget
           hid[j] = col_hash(j, false);
           hsg[j] = col_hash(j, true);
           by_h.emplace(hid[j], j);
         }
-        if (work > max_work) continue;
+        if (work > max_work || late) continue;
         size_t progress = 0;
         for (Index j : big) {
           if (!unres[j]) continue;
@@ -450,6 +471,8 @@ std::vector<Orbitope> detect_packing_orbitopes(const MipProblem& p, const Symmet
     }
     out.push_back(std::move(o));
   }
+  if (work_done) *work_done += work;
+  if (clock_stop && late) *clock_stop = true;
   return out;
 }
 

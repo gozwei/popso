@@ -26,6 +26,7 @@
 #include "milp/core/interrupt.hpp"
 #include "milp/core/memory.hpp"
 #include "milp/core/log.hpp"
+#include "milp/core/once_switch.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/core/work.hpp"
 #include "milp/cuts/cancel_agg.hpp"
@@ -88,9 +89,11 @@
 #include "milp/solver/gap_check.hpp"
 #include "milp/solver/duals.hpp"
 #include "milp/solver/exact_cover.hpp"
+#include "milp/solver/fix_solve.hpp"
 #include "milp/solver/fleet_agg.hpp"
 #include "milp/solver/fold_early.hpp"
 #include "milp/solver/itemset_enum.hpp"
+#include "milp/solver/near_convex.hpp"
 #include "milp/solver/obj_shift.hpp"
 #include "milp/solver/partition_max.hpp"
 #include "milp/solver/pattern_bound.hpp"
@@ -215,13 +218,20 @@ void raise_bound(MipResult& mr, double b) {
   if (mr.soft_grid && b > mr.soft_grid_lower) mr.soft_grid_lower = b;
 }
 
+// The number of searches that search() runs beside each other.
+int race_size(const SolverParams& params) {
+  if (params.deterministic) return 1;
+  const int threads = params.threads > 0 ? params.threads : static_cast<int>(std::thread::hardware_concurrency());
+  return std::max(1, std::min(params.racing, std::max(1, threads)));
+}
+
 // Branch-and-bound, optionally as a race of differently seeded searches that
 // share incumbents; the first search to finish stops the others.
 MipResult search(const MipProblem& q, const SolverParams& params, const Logger& log, const Timer& timer,
                  const SearchOptions& opts) {
   const int threads = params.threads > 0 ? params.threads : static_cast<int>(std::thread::hardware_concurrency());
-  const int K = std::min(params.racing, std::max(1, threads));
-  if (K <= 1 || params.deterministic) return branch_and_bound(q, params, log, timer, opts);
+  const int K = race_size(params);
+  if (K <= 1) return branch_and_bound(q, params, log, timer, opts);
   log.log(1, "Racing %d searches with %d threads each\n", K, std::max(1, threads / K));
   std::atomic<bool> stop{false};
   SharedIncumbent shared;
@@ -240,7 +250,7 @@ MipResult search(const MipProblem& q, const SolverParams& params, const Logger& 
       SearchOptions ok = opts;
       ok.stop_flag = &stop;
       ok.shared = &shared;
-      ok.allow_sum_cols = false;  // each would leave the race for a problem of its own
+      ok.allow_sum_cols = false, ok.defined_sums = {};  // each would leave the race for a problem of its own
       ok.feasibility_jump = opts.feasibility_jump && k == 0;
       if (k > 0) ok.candidate.clear(), ok.group_lns.clear();  // offered once; the others get it as a shared incumbent
       res[k] = branch_and_bound(q, pk, k == 0 ? log : lk, timer, ok);
@@ -298,6 +308,27 @@ void hooks_with_sums(const std::shared_ptr<const SumRoot>& root, SearchOptions& 
   }
 }
 
+// MILP_SUM_COLS=4 (search/sum_cols.hpp): SearchOptions::defined_sums of a search of q = pre.reduced(). At most
+// 2e7 + 20 nnz entries of pre's record, or what is left of the solve's work limit.
+std::function<void(double, std::vector<ColumnSum>*)> defined_sums_of(const Presolver& pre, const MipProblem& q, const Logger& log) {
+  return [&pre, &q, &log](double seconds, std::vector<ColumnSum>* sums) {
+    long long limit = 20000000LL + 20LL * static_cast<long long>(q.A.nnz());
+    if (const long long left = work::stop_left(); left >= 0) limit = std::min(limit, left);
+    Presolver::DefinedIntegers d = pre.defined_integers(limit, seconds);
+    work::add(d.work);
+    log.log(2, "SUMCOLS stage=record found=%zu work=%lld limit=%lld%s\n", d.found.size(), d.work, limit,
+            d.stopped ? " stopped" : "");
+    sums->reserve(d.found.size());
+    for (Presolver::DefinedInteger& f : d.found) {
+      ColumnSum s;
+      s.terms = std::move(f.terms);
+      s.lb = f.lb - f.constant, s.ub = f.ub - f.constant;
+      s.source = SumSource::Defined;
+      sums->push_back(std::move(s));
+    }
+  };
+}
+
 // Then the search of that problem, `with`, after the search `first` of q with the options o ended for the sums. Its
 // result, in the columns of `with`, stands for both: the work, points and bound of the first are in it.
 MipResult search_with_sums(const MipProblem& with, MipResult first, const SolverParams& params, const Logger& log,
@@ -309,8 +340,10 @@ MipResult search_with_sums(const MipProblem& with, MipResult first, const Solver
           root->sums.size(), entries, static_cast<long long>(root->base->A.nnz()));
   SumColCounts counts;
   counts.models = 1, counts.columns = static_cast<long long>(root->sums.size());
+  for (const ColumnSum& s : root->sums) counts.defined_columns += s.source == SumSource::Defined ? 1 : 0;
+  counts.defined_models = counts.defined_columns > 0 ? 1 : 0;
   add_sum_col_counts(counts);
-  o.allow_sum_cols = false;
+  o.allow_sum_cols = false, o.defined_sums = {};
   o.sum_root = root;
   o.candidate.clear();  // offered to the first search
   hooks_with_sums(root, o);
@@ -1099,17 +1132,107 @@ bool solve_int_folded(const MipProblem& q, const SolverParams& params, const Log
 bool solve_by_blocks(const MipProblem& q, const SolverParams& params, const Logger& log, const Timer& timer,
                      const SearchOptions& o, MipResult* out);
 
+bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
+                     MipResult* out, const SearchOptions& opts = {}, MatrixLoan loan = {}, bool own_rows = false);
+
+// q inside the bounds restart_lb, restart_ub of a search's result and with its cuts as rows, as the root restart in
+// solve_presolved builds its problem.
+MipProblem with_root_rows(const MipProblem& q, const MipResult& at) {
+  MipProblem ql = q;
+  ql.col_lb = at.restart_lb, ql.col_ub = at.restart_ub;
+  const Index m0 = q.num_rows(), extra = static_cast<Index>(at.cut_lb.size());
+  if (extra == 0) return ql;
+  std::vector<Index> J, I;
+  std::vector<double> V;
+  for (Index j = 0; j < q.num_cols(); ++j) {
+    for (Index k = q.A.begin(j); k < q.A.end(j); ++k) {
+      J.push_back(j), I.push_back(q.A.index[k]), V.push_back(q.A.value[k]);
+    }
+  }
+  for (Index r = 0; r < extra; ++r) {
+    for (Index k = at.cut_start[r]; k < at.cut_start[r + 1]; ++k) {
+      J.push_back(at.cut_index[k]), I.push_back(m0 + r), V.push_back(at.cut_value[k]);
+    }
+  }
+  ql.A = SparseMatrix::from_triplets(q.num_cols(), m0 + extra, J, I, V);
+  ql.row_lb.insert(ql.row_lb.end(), at.cut_lb.begin(), at.cut_lb.end());
+  ql.row_ub.insert(ql.row_ub.end(), at.cut_ub.begin(), at.cut_ub.end());
+  return ql;
+}
+
+// MILP_LEVEL_CLIMB: may the main search of a presolved problem ask objective levels (SearchOptions::level_solve)? Not in a
+// level's own solve and not in a race, whose searches would each ask the same ones. A level's solve is a restart, so
+// MILP_NO_RESTART stops it too. On by default since T-1389 (0: off). Read per call, for the tests.
+bool level_climb_on(const SolverParams& params, const SearchOptions& opts) {
+  const char* v = std::getenv("MILP_LEVEL_CLIMB");
+  return (!(v && *v) || std::atoi(v) > 0) && !opts.level && race_size(params) == 1 && std::getenv("MILP_NO_RESTART") == nullptr;
+}
+
+// MILP_LEVEL_CLIMB: SearchOptions::level_solve for the search of q with the options o, all in q's columns: presolve and a
+// search of the root's problem below the cutoff, restarts and all, which ends at its first point. The options are those of a
+// search after a root restart, without what speaks of the main search (its start, hooks for its points, raised bound).
+// q, params, log and timer must outlive the search.
+std::function<MipResult(const MipResult&, const LevelRequest&)> level_solver(const MipProblem& q, const SolverParams& params,
+                                                                             const Logger& log, const Timer& timer,
+                                                                             const RestartRule& rule, SearchOptions o) {
+  o.level_solve = {};
+  o.level = true;
+  o.level_floor = -kInf;
+  o.solution_limit = 1;
+  o.sst_done = o.int_fold_done = true;
+  o.allow_sum_cols = false, o.defined_sums = {};
+  o.start.clear(), o.start_objective = kInf;
+  o.candidate.clear(), o.group_lns.clear();
+  o.pc_init = {};
+  o.debug_point.clear();  // a level below the optimum cuts it off by design; Search::level_raise compares the two
+  o.on_incumbent = {}, o.on_trace = {}, o.soft_grid = {};  // the main search reports the point, if it takes it
+  o.feasibility_jump = false;
+  ++o.restarts_done;
+  o.allow_restart = o.restarts_done < rule.max_restarts;
+  o.allow_est_restart = false;
+  o.root_cut_rounds = -1;
+  o.root_heuristics = o.root_lns = true;
+  return [&q, &params, &log, &timer, rule, o = std::move(o)](const MipResult& at, const LevelRequest& ask) {
+    SearchOptions ol = o;
+    SolverParams pl = params;
+    pl.threads = ask.threads;
+    ol.cutoff = ask.cutoff;
+    ol.presolve_cutoff = std::min(ol.presolve_cutoff, ask.cutoff);
+    // The budget of its restarts' roots, from the main search's root (RestartRule).
+    ol.restart_work_left = rule.work * at.root_lp_work;
+    ol.restart_time_left =
+        rule.work * (is_finite(params.time_limit) ? std::max(at.root_time, 0.05 * params.time_limit) : at.root_time);
+    ol.restart_t0 = timer.elapsed();
+    // What it may cost lies within the search's own limits (Search::level_climb).
+    if (params.deterministic) {
+      ol.work_stop = work::now() + ask.work;
+    } else {
+      pl.time_limit = std::min(pl.time_limit, timer.elapsed() + ask.seconds);
+    }
+    if (ask.nodes >= 0) pl.node_limit = ask.nodes;
+    const MipProblem ql = with_root_rows(q, at);
+    MipResult ml;
+    if (!solve_presolved(ql, pl, log, timer, &ml, ol)) {
+      // Presolve gave up, or postsolve discarded the answer: neither a point of q nor a proof.
+      ml.has_solution = false;
+      ml.status = Status::Unknown;
+    }
+    return ml;
+  };
+}
+
 // own_rows: p's rows and integer bounds are the user's model's, to the bit (rows_unchanged). MILP_PARITY_FIX needs them so;
 // the calls for a restart, for the symmetry-breaking rows and for the integer fold leave it false.
 bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
-                     MipResult* out, const SearchOptions& opts = {}, MatrixLoan loan = {}, bool own_rows = false) {
+                     MipResult* out, const SearchOptions& opts, MatrixLoan loan, bool own_rows) {
   const long long work0 = work::now();  // MipResult::presolved_work, presolved_time
   const double time0 = timer.elapsed();
   const RestartRule rule = RestartRule::from_env();
   Presolver pre;
   PresolveOptions popt = PresolveOptions::from_env();
   popt.threads = params.threads > 0 ? params.threads : static_cast<int>(std::thread::hardware_concurrency());
-  if (!opts.as_given) popt.copy_diff_last = popt.exact_side_keep = false;  // they read the decimals of the user's numbers
+  // They read the decimals of the user's numbers, parity_infeas the numbers themselves.
+  if (!opts.as_given) popt.copy_diff_last = popt.exact_side_keep = popt.parity_infeas = false;
   popt.parity_fix = popt.parity_fix && own_rows;
   // The nested calls (a restart, the symmetry rows) presolve a problem whose items this one has merged.
   popt.merge_items = popt.merge_items && opts.restarts_done + opts.tree_restarts_done == 0 && !opts.sst_done;
@@ -1119,8 +1242,8 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   if (opts.restarts_done + opts.tree_restarts_done > 0 || opts.sst_done || opts.int_fold_done) popt.product_partition = 0;
   // The same holds for a block of a presolved problem (MILP_BLOCK_SPLIT).
   if (opts.block_split_done) popt.merge_items = popt.vi_binary_early = false, popt.product_partition = 0;
-  popt.lift_sym = popt.lift_sym && params.symmetry;  // --symmetry off: nothing uses the group that it keeps
-  if (popt.lift_sym) {
+  if (!params.symmetry) popt.lift_sym = 0;  // --symmetry off: nothing uses the group that it keeps
+  if (popt.lift_sym != 0) {
     popt.lift_sym_time = std::max(0.0, params.time_limit - time0);
     // A share that binds is timing dependent, as for symmetry_rows.
     popt.lift_sym_share = params.deterministic ? 1.0 : 0.03;
@@ -1128,7 +1251,19 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   popt.keep_cols = opts.sum_cols;  // a restart's: the sums that MILP_SUM_COLS=2 put in the model stay there
   popt.obj_upper = opts.presolve_cutoff;
   popt.obj_lower = std::min(opts.presolve_bound, opts.presolve_cutoff);
-  const PresolveStatus ps = pre.run(p, popt, log);
+  const PresolveStatus ps = [&] {
+    if (!popt.deadline) return pre.run(p, popt, log);
+    // MILP_PRESOLVE_DEADLINE: the solve's limits, for this presolve and those that it runs itself (absolute, so that a
+    // second one gets what the first has left). In deterministic mode by the work count only, so that where it stops is a
+    // function of the computation: at the solve's work limit, and at the time limit's worth of work, 1e9 units a second,
+    // from this presolve's start (not from the solve's: before a restart the count has the work of all the threads).
+    const DeadlineScope clock(params.deterministic ? kInf : params.time_limit - time0);
+    const work::StopScope limit(params.deterministic ? opts.work_stop : -1);
+    const work::StopScope seconds(params.deterministic && is_finite(params.time_limit)
+                                      ? work0 + static_cast<long long>(std::clamp(1e9 * params.time_limit, 0.0, 4e18))
+                                      : -1);
+    return pre.run(p, popt, log);
+  }();
   const PresolveStats& st = pre.stats();
   log.log(1, "Presolve: %d rows, %d cols, %d nnz -> %d rows, %d cols, %d nnz (%.2fs)\n", st.rows_before,
           st.cols_before, st.nnz_before, st.rows_after, st.cols_after, st.nnz_after, st.time);
@@ -1229,6 +1364,14 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
   std::shared_ptr<const SumRoot> sum_root;
   MipResult blocks;                     // MILP_BLOCK_SPLIT: the solve by blocks, if it was given up (discarded)
   std::optional<SolverParams> left;     // ... and the limits that it left
+  // opts.sum_cols, columns of p (a restart's problem): those that this presolve left, in q's columns.
+  const auto sums_left = [&] {
+    std::vector<Index> cols;
+    for (Index j = 0; j < q.num_cols() && !opts.sum_cols.empty(); ++j) {
+      if (std::binary_search(opts.sum_cols.begin(), opts.sum_cols.end(), pre.col_map()[j])) cols.push_back(j);
+    }
+    return cols;
+  };
   std::vector<double> q_start;  // opts.start in q's columns
   double q_start_obj = kInf;    // its objective before the crush (SearchOptions::start_objective)
   if (q.num_cols() == 0) {
@@ -1367,7 +1510,14 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     } else {
       o.sst_done = true;
       o.allow_sum_cols = opts.restarts_done + opts.tree_restarts_done == 0;
+      if (level_climb_on(params_q, opts)) {
+        SearchOptions ol = o;
+        ol.sum_cols = sums_left();
+        o.level_solve = level_solver(q, params_q, log, timer, rule, std::move(ol));
+      }
+      if (o.allow_sum_cols && sum_cols_mode() == 4) o.defined_sums = defined_sums_of(pre, q, log);
       mr = search(q, params_q, log, timer, o);
+      o.level_solve = {};  // q's: the search with sums below has other columns, and asks no levels
       if (mr.sum_root) {
         sum_root = mr.sum_root;
         q_sums = sum_root->problem();
@@ -1421,10 +1571,8 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     o2.sum_cols.clear();
     if (sum_root) {
       for (Index j = q.num_cols(); j < qr.num_cols(); ++j) o2.sum_cols.push_back(j);
-    } else if (!opts.sum_cols.empty()) {  // of p, a restart's problem: those that this presolve left in q
-      for (Index j = 0; j < q.num_cols(); ++j) {
-        if (std::binary_search(opts.sum_cols.begin(), opts.sum_cols.end(), pre.col_map()[j])) o2.sum_cols.push_back(j);
-      }
+    } else {
+      o2.sum_cols = sums_left();
     }
     o2.on_incumbent = q_hook;  // q2 has q's columns (those of qr)
     o2.refused_check = q_check;
@@ -1441,6 +1589,7 @@ bool solve_presolved(const MipProblem& p, const SolverParams& params, const Logg
     o2.est_restarts_done = opts.est_restarts_done + (mr.est_restart ? 1 : 0);
     o2.face_samples = mr.face_samples;
     o2.localcut_samples = mr.localcut_samples;
+    o2.level_floor = std::max(opts.level_floor, mr.level_floor);  // MILP_LEVEL_CLIMB: q2 has every point that matters of q
     o2.allow_restart = o2.restarts_done < rule.max_restarts;
     o2.allow_tree_restart =
         opts.allow_tree_restart && o2.tree_restarts_done - o2.est_restarts_done < rule.max_tree_restarts;
@@ -1916,7 +2065,7 @@ bool presolve_tool(const Model& model, const MipProblem& p, const ObjectiveShift
   if (!only && !dump && !check) return false;
   Presolver pre;
   PresolveOptions popt = PresolveOptions::from_env();
-  if (!as_given) popt.copy_diff_last = popt.exact_side_keep = false;  // as in solve_presolved
+  if (!as_given) popt.copy_diff_last = popt.exact_side_keep = popt.parity_infeas = false;  // as in solve_presolved
   popt.parity_fix = popt.parity_fix && own_rows;
   const PresolveStatus ps = pre.run(p, popt, log);
   const PresolveStats& st = pre.stats();
@@ -2737,6 +2886,9 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
   const bool own_rows = !shift.active() && !fold.active() && !units.active() && !source_units && rows_unchanged(model, p);
   MipResult mr;
   SearchOptions opts;
+  // The starts of this route's searches: the point that prepare_start checked on p, and after a restart, a re-solve or a
+  // solve by blocks the points that those searches took. Every copy of these options carries it.
+  opts.start_checked = true;
   opts.allow_restart = true;
   // MILP_MAX_TREE_RESTARTS=0: no in-tree restart, the estimation-driven one (MILP_EST_RESTART) included. After a restart
   // solve_presolved reads the limit.
@@ -2955,7 +3107,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
     StartOutcome so = prepare_start(p, given, params, timer, t_answer_exact, replan, opts.work_stop);
     if (!so.replan.empty()) log.log(1, "%s\n", so.replan.c_str());
     log.log(1, "%s\n", so.message.c_str());
-    start_x = std::move(so.x);
+    start_x = std::move(so.x);  // a point of p, or none (SearchOptions::start_checked)
     opts.start = start_x;
   }
   MatrixLoan loan;
@@ -2966,6 +3118,7 @@ SolveResult solve_plain(const Model& model, const std::vector<Implication>& impl
   auto plain_options = [&] {
     SearchOptions plain;
     plain.start = start_x;
+    plain.start_checked = true;
     plain.on_incumbent = opts.on_incumbent;
     plain.on_trace = opts.on_trace;
     plain.work_stop = opts.work_stop;
@@ -3267,6 +3420,16 @@ SolveResult solve_quadratic(const Model& model, const SolverParams& params, cons
 SolveResult quadratic_route(const Model& model, const SolverParams& params, const std::vector<double>& start,
                             const Timer& timer, const Logger& log, IncumbentTracer* tracer, bool squares = true);
 
+// MILP_CONE_REST=1 (T-1367, off): a row that is a second-order cone but for a constant H > 0 on its larger side is not
+// convex, and detect_cone takes it for the cone only where H is within 1e-12 of the row's side, as without the switch, and
+// also within the rounding of its own sums. The first alone lets a whole 1 pass at a side of 1e12: x^2 <= (t - 1e6)^2 + 1 was
+// solved as |x| <= t - 1e6, and a model in integers ended OPTIMAL 1 for 3. The second alone lets 20 pass at a side of 20 where
+// both squares are shifted by 1e8. A refused row goes to the spatial search, as every row that is not convex.
+bool cone_rest_enabled() {
+  const char* e = std::getenv("MILP_CONE_REST");
+  return e && std::atoi(e) > 0;
+}
+
 // Convex quadratic rows (and with them, or with MILP_MIQP_OA=1, a convex quadratic objective as the epigraph row
 // 1/2 x' Q x - eta <= 0): solved by outer approximation in the MILP search (MipProblem::quad_rows, gradient cuts in
 // cuts/quad_oa.cpp), without presolve, symmetry handling or restarts, none of which knows the quadratic rows.
@@ -3336,20 +3499,22 @@ bool detect_cone(QuadRow& q, const std::vector<double>& lb, const std::vector<do
   for (const auto& [j, c] : lin) {
     if (c != 0.0) return false;
   }
-  if (H > 1e-12 * std::max(1.0, std::abs(side))) return false;  // sum of squares <= (rhs)^2 + H, H > 0: not convex
+  // H is a difference of completed squares: its rounding (1e-4 where they are 1e12).
+  double squares = h0 * h0, rounding = 0.0;
+  for (const double s : b) squares += s * s;
+  if (squares > 0.0) {
+    rounding = 2.0 * static_cast<double>(b.size() + 3) * std::numeric_limits<double>::epsilon() * (std::abs(side) + squares);
+  }
+  // Sum of squares <= (rhs)^2 + H, H > 0: not convex. The switch only ever refuses more.
+  if (H > 1e-12 * std::max(1.0, std::abs(side)) || (cone_rest_enabled() && H > rounding)) return false;
   q.cone = true;
   q.cone_a = std::move(a);
   q.cone_b = std::move(b);
   q.cone_h = std::move(h);
   q.cone_h0 = h0;
-  // H is a difference of completed squares. Its rounding (1e-4 where they are 1e12) taken for gamma keeps every point 1e-2
-  // away from the apex: cone_slack is how much of gamma may be that rounding. MILP_CONIC_INFEAS's proof pays for it, and
-  // after a refused claim the method runs once with gamma lowered by it (lower_cone_constants); gamma itself is the row's.
-  double squares = h0 * h0, rounding = 0.0;
-  for (const double s : q.cone_b) squares += s * s;
-  if (squares > 0.0) {
-    rounding = 2.0 * static_cast<double>(q.cone_b.size() + 3) * std::numeric_limits<double>::epsilon() * (std::abs(side) + squares);
-  }
+  // The rounding taken for gamma keeps every point 1e-2 away from the apex: cone_slack is how much of gamma may be that
+  // rounding. MILP_CONIC_INFEAS's proof pays for it, and after a refused claim the method runs once with gamma lowered by it
+  // (lower_cone_constants); gamma itself is the row's.
   q.cone_gamma = std::max(0.0, -H);
   q.cone_slack = std::max(0.0, q.cone_gamma + H + rounding);
   return true;
@@ -3609,24 +3774,43 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
 // for the calling thread; the reason then goes to the debug log only).
 thread_local bool t_spatial_next = false;
 thread_local int t_spatial_fix_depth = 0;  // inside solve_spatial's fix-and-solve heuristic: no nesting
+// MILP_QUAD_FIX_WORK=2: that heuristic's budget in Work where a deterministic solve has no work limit. A constant, as the
+// time limit may not decide it: about a fifth of a minute.
+constexpr long long kFixSolveWork = 12'000'000'000;
+std::atomic<long long> g_fix_solve_runs{0}, g_fix_solve_work{0}, g_fix_solve_solves{0}, g_fix_solve_budget{0};  // FixSolveCounts
 thread_local int t_spatial_depth = 0;  // inside solve_spatial: the point is corrected at its end (MILP_QC_POINT), not in its parts
 void log_nonconvex(const Logger& log, const std::string& msg) {
   if (t_spatial_next) log.log(2, "Not convex: %s\n", msg.c_str());
   else log.log(1, "ERROR: %s\n", msg.c_str());
 }
 
-// MILP_OA_SIDE_EXACT (T-0973; on by default since T-1317, 0: off; read per call): the tangents of every quadratic row
-// that is no cone have their side summed without rounding error and rounded up (QuadRow::exact_side), as the
+// MILP_OA_SIDE_EXACT (T-0973; 2 by default since T-1389, 1 since T-1317, 0: off; read per call): the tangents of every
+// quadratic row that is no cone have their side summed without rounding error and rounded up (QuadRow::exact_side), as the
 // objective's epigraph row has with MILP_OA_EXACT. The side is g x - f(x) + the row's side, whose first two terms are
 // about w x^2: far from 0 their plain difference is off by more than a small row side, the tangents cut feasible points
 // off, and the first LP was infeasible. With them (T-1302) the search measures these rows by their exact miss relative
 // to the side (QuadRow::exact_miss), and the conic relaxation of a continuous model runs again around a point of its
 // own that misses a row, or where it stopped without one (recentred_conic). A search that ends without a point moves
 // the LP point nearest to the rows onto them (MipResult::missed_x, bring_back_quad_point).
-bool oa_side_exact_enabled() {
+// 2 (T-1326): the same, and every proof that a conic claim of infeasibility holds on the model's rows (of those runs, of
+// MILP_CONIC_INFEAS, MILP_OA_PROOF and MILP_QUAD_RAY_POINT, at the nodes and in sub-MIPs) has a bound on its work, and with
+// it on its memory, that grows with the rows' entries (ProofWork; at 1 a chain of 4,097 columns took 200 LPs and a matrix of
+// its columns squared: 3 s and 0.8 GB); the search's rounds of tangents end once it is solved, and its final polish has a
+// work limit in deterministic mode too (SearchOptions::oa_bounded). No answer of 2 is of another kind than 1's: INFEASIBLE
+// needs the same proof (one that ends sooner is open, as one that fails is), a point is judged by the same measure, and a
+// polish that stops leaves the point as it was accepted. 2 may come to an answer where 1 ran into the time limit, or where
+// 1's tests of convexity ran out of work (a bounded proof's take less: they keep to a row's entries).
+int oa_side_exact_level() {
   const char* e = std::getenv("MILP_OA_SIDE_EXACT");
-  return !e || !*e || std::atoi(e) > 0;
+  return !e || !*e ? 2 : std::atoi(e);
 }
+bool oa_side_exact_enabled() { return oa_side_exact_level() > 0; }
+ProofWork oa_side_exact_proof() { return oa_side_exact_level() > 1 ? kFullProof : ProofWork{}; }
+
+// What the outer approximation and the MIQP search take as convex. With MILP_NEAR_CONVEX=0 (near_convex.hpp) also a form
+// that is so only with a raised diagonal, whose tangents and node bounds are then not valid. Else such a form has been
+// rewritten before (solve_near_convex); one that a presolve's rounding brings back is refused here.
+bool taken_as_convex(const ConvexityResult& cv) { return cv.convex && !(cv.perturbed && near_convex_enabled()); }
 
 // The quadratic rows of `model` as the search's QuadRows (their linear parts, terms and sides; `quad` flags the
 // rows), each checked for convexity or recognized as a cone (detect_cone). False, with the reason, if one is neither.
@@ -3686,7 +3870,7 @@ bool build_quad_rows(const Model& model, std::vector<char>& quad, std::vector<Qu
       J.push_back(q.qj[k]), I.push_back(q.qi[k]), V.push_back(dir * (q.qi[k] == q.qj[k] ? 2.0 : 1.0) * q.qc[k]);
     }
     const ConvexityResult cv = check_convexity(SparseMatrix::from_triplets(n, n, J, I, V));
-    if (cv.convex) continue;
+    if (taken_as_convex(cv)) continue;
     if (!detect_cone(q, model.col_lb, model.col_ub)) {
       if (nonconvex("quadratic constraint not convex: " + cv.message)) continue;
       return false;
@@ -3908,7 +4092,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     SparseMatrix Q = model.q_lower();
     for (double& v : Q.value) v *= sense;
     const ConvexityResult cv = check_convexity(Q);
-    if (!cv.convex) return nonconvex(cv.message);
+    if (!taken_as_convex(cv)) return nonconvex(cv.message);
     const Index eta = p.num_cols();
     p.A.num_major += 1;
     p.A.start.push_back(p.A.start.back());
@@ -4023,6 +4207,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
   std::vector<double> relax_x, round_start;
   std::vector<double> held;  // the conic point of reduced accuracy that holds, where the search starts from it (below)
   double held_bound = -sense * kInf;  // what its duals prove, which is not enough
+  bool cone_claim = false;  // MILP_QUAD_RAY_POINT=3: the conic method claims a model with cones unbounded
   {
     bool any_int = false;
     for (Index j = 0; j < p.num_cols(); ++j) any_int = any_int || p.is_int[j];
@@ -4064,7 +4249,8 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
           // limits, its LPs and the operations of its convexity tests, are counts.)
           const double left_now = params_in.time_limit - timer.elapsed();
           const InfeasProof proof =
-              prove_infeasible(p, cp, cmap, cr.z, params_in.deterministic ? left_now : 0.5 * left_now);
+              prove_infeasible(p, cp, cmap, cr.z, params_in.deterministic ? left_now : 0.5 * left_now,
+                               Tolerances{}.primal_feas, oa_side_exact_proof());
           log.log(1, "  conic method: %s, %s on the model's rows (%d LPs, MILP_CONIC_INFEAS)\n", to_string(cr.status),
                   to_string(proof.verdict), proof.rounds);
           if (proof.verdict == InfeasProof::Proven) break;
@@ -4097,7 +4283,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
            (cr.status == ConicStatus::Optimal && conic_miss(cr.x) > 1e-6))) {
         if (cr.status == ConicStatus::Optimal) log.log(1, "  conic solution violates the model by %.2e\n", conic_miss(cr.x));
         co.time_limit = (params_in.deterministic ? 1.0 : 0.5) * (params_in.time_limit - timer.elapsed());
-        RecentredConic near = recentred_conic(p, cr.x, co, conic_miss, 1e-6, log);
+        RecentredConic near = recentred_conic(p, cr.x, co, conic_miss, 1e-6, log, oa_side_exact_level() > 1);
         if (near.infeasible) {
           r.status = Status::Infeasible;
           r.bound = sense * kInf;
@@ -4285,7 +4471,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
                    (oa_proof_enabled() ? any_int || !conic_infeas_enabled() : cmap.sparse && !conic_infeas_enabled()) &&
                    !conic_claim_proven(p, cp, cmap, cr, params_in.tol.primal_feas,
                                        (params_in.deterministic ? 1.0 : 0.5) * (params_in.time_limit - timer.elapsed()),
-                                       params_in.tol.primal_feas)) {
+                                       params_in.tol.primal_feas, oa_side_exact_proof())) {
           // (MILP_CONIC_INFEAS has proven the claim on a continuous model above, on free columns too, where
           // conic_infeasible_proven has no proof; with integers it is asked here.)
           log.log(1, "  the conic method's proof of infeasibility does not hold on the model's rows: outer approximation\n");
@@ -4298,6 +4484,11 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
           // MILP_QUAD_RAY: a certificate within tolerances and no feasible point; the linear relaxation's ray decides.
           r.unbounded_refused = true;
           log.log(1, "  conic method: %s, to be proven (MILP_QUAD_RAY)\n", to_string(cr.status));
+        } else if (cr.status == ConicStatus::DualInfeasible && cones > 0 && quad_ray_point_level() > 2) {
+          // MILP_QUAD_RAY_POINT=3 (T-1323): the certificate is a way down and says nothing of a point; one is looked for
+          // below, in place of the search.
+          cone_claim = true;
+          log.log(1, "  conic method: %s, UNBOUNDED only with a feasible point (MILP_QUAD_RAY_POINT=3)\n", to_string(cr.status));
         } else if (cr.status == ConicStatus::DualInfeasible) {
           r.status = Status::Unbounded;
           r.bound = -sense * kInf;
@@ -4376,6 +4567,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
   opts.allow_restart = false;
   opts.allow_tree_restart = false;
   opts.allow_est_restart = false;
+  opts.oa_bounded = oa_side_exact_level() > 1;
   if (tracer) opts.on_trace = tracer->hook();
   const std::vector<double>& st = start.empty() ? round_start : start;
   if (static_cast<Index>(st.size()) == n) {
@@ -4403,6 +4595,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
   opts.work_stop = qp_search_stop(opts.work_stop);
   // (Held over the whole call: the final polish of the start is one more LP, which ran on QPLIB_2862 to the time limit.)
   MipResult mr = [&] {
+    if (cone_claim) return MipResult{};  // the claim stands for the search's (unbounded_with_point below)
     const work::StopScope scope(opts.work_stop);
     return branch_and_bound(p, params, log, timer, opts);
   }();
@@ -4523,7 +4716,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
   // none? The conic method without the objective says where to look, however it ends (on inf-r993-156 and -270 with a
   // numerical error), and prove_infeasible proves it from there on the rows, leaves it open or refutes it by a point of
   // them. That one is kept (T-1298): where the model is unbounded the searches above may have no point that holds.
-  std::vector<double> refuting;
+  std::vector<double> refuting, conic_x;  // conic_x: the method's own point, wherever it ended
   const auto proven_empty = [&] {
     const char* conic = std::getenv("MILP_CONIC");
     if ((conic && *conic == '0') || !(point_time() > 0.0)) return false;
@@ -4547,9 +4740,10 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     co.threads = params_in.threads > 0 ? params_in.threads : 1;
     const ConicResult cr = solve_conic(cp, co);
     const double left = point_time();
+    conic_x = cr.x;
     if (cr.z.empty() || !(left > 0.0)) return false;
-    const InfeasProof proof = prove_infeasible(q, cp, cmap, cr.z, left);
-    log.log(1, "Conic method without the objective (MILP_QUAD_RAY_POINT=2): %s, infeasibility %s\n", to_string(cr.status),
+    const InfeasProof proof = prove_infeasible(q, cp, cmap, cr.z, left, Tolerances{}.primal_feas, oa_side_exact_proof());
+    log.log(1, "Conic method without the objective (MILP_QUAD_RAY_POINT): %s, infeasibility %s\n", to_string(cr.status),
             to_string(proof.verdict));
     refuting = proof.x;
     return proof.verdict == InfeasProof::Proven;
@@ -4561,7 +4755,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     const double left = point_time();
     if (!point_fix) return false;
     if (!(left > 0.0)) {
-      log.log(1, "No time is left to look for a point where the quadratic row is least (MILP_QUAD_RAY_POINT=2)\n");
+      log.log(1, "No time is left to look for a point where the quadratic row is least (MILP_QUAD_RAY_POINT)\n");
       return false;
     }
     std::vector<double> x = !refuting.empty() ? refuting : mr.x;
@@ -4572,7 +4766,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     QuadPointFix fix;
     const bool point = least_miss_quad_point(model, x, left, &fix) && near(x);
     mr.lp_iterations += fix.pivots;
-    log.log(1, "The %s misses a row by %.3g: %s where the quadratic row is least (MILP_QUAD_RAY_POINT=2; %d rounds, %lld "
+    log.log(1, "The %s misses a row by %.3g: %s where the quadratic row is least (MILP_QUAD_RAY_POINT; %d rounds, %lld "
                "iterations)\n",
             from, miss, point ? "a feasible point, so UNBOUNDED," : "no point within 1e-6", fix.rounds, fix.pivots);
     if (!point) return false;
@@ -4581,7 +4775,43 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     mr.x = std::move(x);
     return true;
   };
+  // MILP_QUAD_RAY_POINT=3, a cone's claim: least_point does not move along cones, but the conic method without the objective
+  // ends inside them where it can. Its point, brought back onto the rows if it misses one (a disc and a row that have 1e-6
+  // of the row's side in common: the tangents' LPs failed numerically and gave no point).
+  const auto conic_point = [&] {
+    const double left = point_time();
+    if (!point_fix || static_cast<Index>(conic_x.size()) < n || !(left > 0.0)) return false;
+    std::vector<double> x(conic_x.begin(), conic_x.begin() + n);
+    for (Index j = 0; j < n; ++j) {
+      if (!std::isfinite(x[j])) return false;
+      x[j] = std::clamp(x[j], model.col_lb[j], model.col_ub[j]);
+    }
+    const double miss = quad_point_miss(model, x).miss;
+    QuadPointFix fix;
+    const bool point = near(x) || (bring_back_quad_point(model, x, left, &fix) && near(x));
+    mr.lp_iterations += fix.pivots;
+    log.log(1, "The conic method's point misses a row by %.3g: %s (MILP_QUAD_RAY_POINT=3; %d rounds, %lld pivots)\n", miss,
+            point ? "a feasible point, so UNBOUNDED" : "no point within 1e-6 was found next to it", fix.rounds, fix.pivots);
+    if (!point) return false;
+    x.resize(static_cast<size_t>(p.num_cols()), 0.0);
+    p.set_epigraph(x);
+    mr.x = std::move(x);
+    return true;
+  };
   bool empty = false;  // it is proven
+  // A way down is known (quad_ray's direction, or with MILP_QUAD_RAY_POINT=3 the conic method's certificate): mr becomes
+  // UNBOUNDED with a feasible point only, INFEASIBLE with a proof only (from 2 on, `judged`), else INF_OR_UNBD.
+  const auto unbounded_with_point = [&](bool judged) {
+    bool point = any_point();
+    log.log(1, "Search without the objective (MILP_QUAD_RAY_POINT): %s\n",
+            point ? "a feasible point, so UNBOUNDED" : "no feasible point is known");
+    empty = !point && judged && proven_empty();
+    if (!point && !empty && cone_claim) point = conic_point();
+    if (!point && !empty && judged) point = least_point();
+    mr.status = point ? Status::Unbounded : empty ? Status::Infeasible : Status::InfeasibleOrUnbounded;
+    mr.has_solution = point;
+    mr.bound = empty ? kInf : -kInf;
+  };
   // MILP_OA_START_HOLDS (above). Not with `limited`: the conic point that holds is taken at the end there.
   const auto start_refutes = [&] {
     if (products || limited || mr.status != Status::Infeasible || opts.start.empty() || !oa_start_holds_enabled()) return;
@@ -4618,33 +4848,56 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     mr.bound = std::min(mr.bound, z);
   };
   start_refutes();
-  for (int round = 0; !products && quad_ray_enabled() &&
+  // (quad_ray is not asked about the claim: it cannot prove every way down a cone, and right answers would be lost.)
+  if (cone_claim) unbounded_with_point(true);
+  // MILP_QUAD_RAY_PRODUCT: a model with products too, unless the search has proven its ray on them itself. (Without a
+  // quadratic row its claim is right: there are no implications then, and a ray of the LP with every factor bounded lies in
+  // the linear rows.)
+  const bool product_rays = products && !p.quad_rows.empty() && quad_ray_product_enabled();
+  // MILP_QUAD_RAY_SWITCHED: product_ray without products too, where there are cones and quad_ray has no proof.
+  const bool cone_rays = !products && !cone_claim && quad_ray_switched_enabled() &&
+                         std::any_of(p.quad_rows.begin(), p.quad_rows.end(), [](const QuadRow& q) { return q.cone; });
+  const char* const ray_switch = products    ? "MILP_QUAD_RAY_PRODUCT"
+                                 : cone_rays ? "MILP_QUAD_RAY_SWITCHED"
+                                             : "MILP_QUAD_RAY";
+  for (int round = 0; (products ? product_rays && !mr.exact_ray : !cone_claim && quad_ray_enabled()) &&
                       (mr.status == Status::Unbounded || mr.status == Status::InfeasibleOrUnbounded);
        ++round) {
     const double left = params.time_limit - timer.elapsed();
-    const QuadRay ray = quad_ray(p, own_rows, nullptr, p.col_lb, p.col_ub, mr.x, std::max(1.0, left));
+    const work::StopScope scope(products || cone_rays ? opts.work_stop : -1);  // the proof's LPs and the search again
+    QuadRay ray = products ? product_ray(p, own_rows, {mr.claim_x, mr.has_solution ? mr.x : std::vector<double>()}, left)
+                           : quad_ray(p, own_rows, nullptr, p.col_lb, p.col_ub, mr.x, std::max(1.0, left));
+    if (cone_rays && ray.verdict != QuadRay::Proven) {
+      // A way down with the switches of a point is the model's only if that point holds; it then stands for the answer.
+      std::vector<std::vector<double>> hold;
+      for (const std::vector<double>* x : {&mr.claim_x, &mr.x}) {
+        if (near(*x)) hold.push_back(*x);
+      }
+      ray = product_ray(p, own_rows, hold, params.time_limit - timer.elapsed());
+      if (ray.verdict == QuadRay::Proven && !ray.from.empty()) {
+        if (!(mr.has_solution && near(mr.x))) {
+          mr.x = ray.from;
+          p.set_epigraph(mr.x);
+        }
+        mr.has_solution = true;
+        mr.status = Status::Unbounded;
+        mr.bound = -kInf;
+      }
+    }
     if (ray.verdict == QuadRay::Proven) {
-      log.log(1, "Unbounded: a %s of the model's own rows and quadratic terms (MILP_QUAD_RAY)\n",
-              ray.curve ? "curve" : "direction");
+      log.log(1, "Unbounded: a %s of the model's own rows and quadratic terms (%s)\n", ray.curve ? "curve" : "direction",
+              ray_switch);
+      if (products) break;  // (the steps to a point below know no products: the search's point stands, as without the switch)
       // MILP_QUAD_RAY_POINT (T-0868): the search has no point (its root's sub-MIP without the objective found none, or
       // was undecided): ask the search without the objective, as the late check below does.
       // At 2 (T-1010) also where it has one that misses the rows: "feasible" there is relative to their terms.
       const bool judged = quad_ray_point_level() > 1;
       const bool far_out = judged && mr.status == Status::Unbounded && !(mr.has_solution && near(mr.x));
       if (far_out && mr.has_solution) {
-        log.log(1, "The search's point misses a row by %.3g: UNBOUNDED needs one that holds (MILP_QUAD_RAY_POINT=2)\n",
+        log.log(1, "The search's point misses a row by %.3g: UNBOUNDED needs one that holds (MILP_QUAD_RAY_POINT)\n",
                 quad_point_miss(model, {mr.x.begin(), mr.x.begin() + n}).miss);
       }
-      if ((mr.status == Status::InfeasibleOrUnbounded && point_on) || far_out) {
-        bool point = any_point();
-        log.log(1, "Search without the objective (MILP_QUAD_RAY_POINT): %s\n",
-                point ? "a feasible point, so UNBOUNDED" : "no feasible point is known");
-        empty = !point && judged && proven_empty();
-        if (!point && !empty && judged) point = least_point();
-        mr.status = point ? Status::Unbounded : empty ? Status::Infeasible : Status::InfeasibleOrUnbounded;
-        mr.has_solution = point;
-        mr.bound = empty ? kInf : -kInf;
-      }
+      if ((mr.status == Status::InfeasibleOrUnbounded && point_on) || far_out) unbounded_with_point(judged);
       break;
     }
     const char* what = ray.verdict == QuadRay::None ? "no direction or curve of the model falls without end"
@@ -4652,7 +4905,7 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
     if (round == kQuadRayRounds || !(left > 0.0)) {
       mr.status = left > 0.0 ? Status::NumericalError : Status::TimeLimit;
       mr.bound = -kInf;
-      log.log(1, "Unbounded linear relaxation, %s (MILP_QUAD_RAY): not an answer\n", what);
+      log.log(1, "Unbounded linear relaxation, %s (%s): not an answer\n", what, ray_switch);
       break;
     }
     std::vector<double> centre = mr.x;
@@ -4660,8 +4913,10 @@ SolveResult solve_oa_core(const Model& model, const SolverParams& params_in, con
       centre.assign(static_cast<size_t>(p.num_cols()), 0.0);
       for (Index j = 0; j < p.num_cols(); ++j) centre[j] = std::clamp(0.0, p.col_lb[j], p.col_ub[j]);
     }
+    // Here and in the search: the tangents are far out.
+    for (QuadRow& q : p.quad_rows) q.cone_own_side = products || cone_rays;
     const int added = bounding_tangents(p, ray, centre, round);
-    log.log(1, "Unbounded linear relaxation, %s (MILP_QUAD_RAY): %d tangents to bound it, the search again\n", what, added);
+    log.log(1, "Unbounded linear relaxation, %s (%s): %d tangents to bound it, the search again\n", what, ray_switch, added);
     // Tangents this far out have terms that cancel, and within tolerances the search would close on them (OPTIMAL with 4e13
     // for 1e-5): from here the epigraph row is exact and an open gap is no answer, as with MILP_OA_EXACT=1.
     for (QuadRow& q : p.quad_rows) q.exact = q.exact || q.epigraph >= 0;
@@ -4872,6 +5127,45 @@ size_t quad_row_bounds(const Model& model, std::vector<double>& lo, std::vector<
   return found;
 }
 
+// Bounds of the columns `open` from the convex part of the model (its linear and convex quadratic rows, integers
+// relaxed; `bad`: the rows that are not of it), by minimizing and maximizing the column there where lo or hi is infinite.
+// A circle x^2 + y^2 <= 4 bounds x and y, and no linear row says so. At most 200 columns and a tenth of the time limit.
+// Returns the number of bounds found.
+size_t convex_part_bounds(const Model& model, const std::vector<char>& bad, const std::vector<Index>& open,
+                          const SolverParams& params, const Timer& timer, std::vector<double>& lo, std::vector<double>& hi) {
+  size_t found = 0;
+  if (open.empty() || open.size() > 200) return found;
+  Model R = model;
+  R.q_row.clear(), R.q_col.clear(), R.q_val.clear();
+  R.remove_rows(bad);
+  R.compact_qrows();
+  for (VarType& t : R.col_type) t = VarType::Continuous;
+  R.col_lb = lo, R.col_ub = hi;
+  R.sense = ObjSense::Minimize;
+  R.obj_offset = 0.0;
+  SolverParams rp = params;
+  rp.verbosity = 0;
+  rp.threads = 1;
+  const double budget = timer.elapsed() + 0.1 * std::max(0.0, params.time_limit - timer.elapsed());
+  for (const Index j : open) {
+    for (const double dir : {1.0, -1.0}) {
+      if (dir > 0 ? is_finite(lo[j]) : is_finite(hi[j])) continue;
+      if (timer.elapsed() >= budget) break;
+      std::fill(R.obj.begin(), R.obj.end(), 0.0);
+      R.obj[j] = dir;
+      rp.time_limit = budget - timer.elapsed();
+      const SolveResult rr = solve(R, rp);
+      if (rr.status != Status::Optimal || !std::isfinite(rr.bound)) continue;
+      // The dual bound, widened by the solve's tolerance.
+      const double b = rr.bound - 1e-6 * std::max(1.0, std::abs(rr.bound));
+      if (dir > 0) lo[j] = b; else hi[j] = -b;
+      R.col_lb[j] = lo[j], R.col_ub[j] = hi[j];
+      ++found;
+    }
+  }
+  return found;
+}
+
 // Nonconvex quadratic models (v0.10; MILP_SPATIAL=0: off, the model is then reported NONCONVEX as before): spatial
 // branch-and-bound. Every product x_i x_j of a quadratic row that is not convex, and of the objective if that is not
 // convex, becomes a column w with McCormick rows over the factors' bounds (a square: its secant and three tangents);
@@ -4898,7 +5192,7 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
     if (model.has_quadratic()) {
       SparseMatrix Q = model.q_lower();
       for (double& v : Q.value) v *= sense;
-      obj_bad = !check_convexity(Q).convex;
+      obj_bad = !taken_as_convex(check_convexity(Q));
     }
   }
   if (!obj_bad && std::find(bad.begin(), bad.end(), 1) == bad.end()) {
@@ -5031,9 +5325,7 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
     const size_t found = quad_row_bounds(model, lo, hi);
     if (found > 0) log.log(1, "  %zu bounds from the quadratic rows' square terms\n", found);
   }
-  // A factor still without a finite bound: the bound from the convex part of the model (its linear and convex
-  // quadratic rows, integers relaxed), by minimizing and maximizing the column there. A circle x^2 + y^2 <= 4
-  // bounds x and y, and no linear row says so. At most 200 columns and a tenth of the time limit.
+  // A factor still without a finite bound: the bound from the convex part of the model.
   {
     std::vector<char> factor(static_cast<size_t>(n), 0);
     for (size_t k = 0; k < model.qr_val.size(); ++k) {
@@ -5048,38 +5340,8 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
     for (Index j = 0; j < n; ++j) {
       if (factor[j] && (!is_finite(lo[j]) || !is_finite(hi[j]))) open.push_back(j);
     }
-    if (!open.empty() && open.size() <= 200) {
-      Model R = model;
-      R.q_row.clear(), R.q_col.clear(), R.q_val.clear();
-      R.remove_rows(bad);
-      R.compact_qrows();
-      for (VarType& t : R.col_type) t = VarType::Continuous;
-      R.col_lb = lo, R.col_ub = hi;
-      R.sense = ObjSense::Minimize;
-      R.obj_offset = 0.0;
-      SolverParams rp = params;
-      rp.verbosity = 0;
-      rp.threads = 1;
-      const double budget = timer.elapsed() + 0.1 * std::max(0.0, params.time_limit - timer.elapsed());
-      size_t found = 0;
-      for (const Index j : open) {
-        for (const double dir : {1.0, -1.0}) {
-          if (dir > 0 ? is_finite(lo[j]) : is_finite(hi[j])) continue;
-          if (timer.elapsed() >= budget) break;
-          std::fill(R.obj.begin(), R.obj.end(), 0.0);
-          R.obj[j] = dir;
-          rp.time_limit = budget - timer.elapsed();
-          const SolveResult rr = solve(R, rp);
-          if (rr.status != Status::Optimal || !std::isfinite(rr.bound)) continue;
-          // The dual bound, widened by the solve's tolerance.
-          const double b = rr.bound - 1e-6 * std::max(1.0, std::abs(rr.bound));
-          if (dir > 0) lo[j] = b; else hi[j] = -b;
-          R.col_lb[j] = lo[j], R.col_ub[j] = hi[j];
-          ++found;
-        }
-      }
-      if (found > 0) log.log(1, "  %zu bounds of unbounded factors from the convex part of the model\n", found);
-    }
+    const size_t found = convex_part_bounds(model, bad, open, params, timer, lo, hi);
+    if (found > 0) log.log(1, "  %zu bounds of unbounded factors from the convex part of the model\n", found);
   }
   quad_row_bounds(model, lo, hi);
   // With the bounds found, every nonconvex product may have a binary factor and a bounded other one: then the
@@ -5341,20 +5603,47 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
   // the usual routes solve; its solution is a solution of the model. From there the cover changes (the columns
   // fixed before are freed first) and the solve repeats while the objective improves. The first point is the
   // optimum of the lifted model's continuous relaxation. A fifth of the time at most.
+  // MILP_QUAD_FIX_WORK (off; T-1353). 1: the conic and QP kernels count their work in these solves, which they otherwise
+  // do with MILP_QP_WORK only: most of the time where MILP_OA_SIDE_EXACT=1 solves the conic relaxation again around its
+  // own point (QPLIB_10035: 60 s at a work limit of 2e10, that is 20 s). 2: and in deterministic mode the budget is Work,
+  // not time, so that the run does not depend on the clock: a fifth of what is left of the work limit, without one
+  // kFixSolveWork. The solves have the shares of it that they have of the time, and all of the time that is left.
   std::vector<double> found;
+  // MILP_START_CHECK: a partial start (also what is left of one that failed) is none here, where nothing completes it.
+  const bool given = static_cast<Index>(start.size()) == n && !(start_check_enabled() && !start_complete(start));
   static const bool kFix = [] { const char* e = std::getenv("MILP_SPATIAL_FIX"); return !(e && e[0] == '0'); }();
-  if (kFix && t_spatial_fix_depth == 0 && static_cast<Index>(start.size()) != n) {
+  if (kFix && t_spatial_fix_depth == 0 && !given) {
     ++t_spatial_fix_depth;
     const double t0 = timer.elapsed();
     const double budget = t0 + 0.2 * std::max(0.0, params.time_limit - t0);
+    const int fix_work = static_cast<int>(once_switch(OnceSwitch::QuadFixWork));
+    const work::KernelScope kernels(fix_work >= 1);
+    const bool by_work = fix_work >= 2 && params.deterministic;
+    const long long w0 = work::now(), w_left = work::stop_left();
+    const long long work_budget = w_left >= 0 ? w_left / 5 : kFixSolveWork;
+    auto in_budget = [&] {
+      if (by_work) return work::now() - w0 < work_budget && timer.elapsed() < params.time_limit;
+      return timer.elapsed() < budget;
+    };
     SolverParams hp = params;
     hp.verbosity = 0;
+    // by_work: a solve with at most this share of the budget, and of what is left of it. The thread's stop beside the
+    // parameter, which a linear model's LP does not read.
+    auto solve_by_work = [&](const Model& sub, double share) {
+      const long long left = std::max(0LL, work_budget - (work::now() - w0));
+      const long long own = std::min(static_cast<long long>(share * static_cast<double>(work_budget)), left);
+      hp.work_limit = static_cast<double>(own);
+      hp.time_limit = std::max(0.0, params.time_limit - timer.elapsed());
+      const work::StopScope stop(work::now() + own);
+      return solve(sub, hp);
+    };
     std::vector<double> point;
+    long long solves = 1;
     {
       Model R = L;
       for (VarType& t : R.col_type) t = VarType::Continuous;
       hp.time_limit = 0.25 * (budget - t0);
-      const SolveResult rr = solve(R, hp);
+      const SolveResult rr = by_work ? solve_by_work(R, 0.25) : solve(R, hp);
       if (rr.has_solution) point.assign(rr.x.begin(), rr.x.begin() + n);
     }
     if (point.empty()) {
@@ -5431,10 +5720,12 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
         F.A = SparseMatrix::from_triplets(col, m, J, I, V);
       }
       hp.time_limit = std::max(0.0, std::min(0.2 * (budget - t0), budget - timer.elapsed()));
-      SolveResult fr = solve(F, hp);
+      SolveResult fr = by_work ? solve_by_work(F, 0.2) : solve(F, hp);
+      ++solves;
       if (std::getenv("MILP_SPATIAL_DEBUG")) {
-        std::fprintf(stderr, "fix-and-solve%s: status %d, solution %d, objective %g, %.2fs\n", elastic ? " (elastic)" : "",
-                     static_cast<int>(fr.status), static_cast<int>(fr.has_solution), fr.objective, timer.elapsed() - t0);
+        std::fprintf(stderr, "fix-and-solve%s: status %d, solution %d, objective %g, %.2fs, work %lld\n",
+                     elastic ? " (elastic)" : "", static_cast<int>(fr.status), static_cast<int>(fr.has_solution),
+                     fr.objective, timer.elapsed() - t0, work::now() - w0);
       }
       if (!fr.has_solution || static_cast<Index>(fr.x.size()) < n) return false;
       slack = elastic ? fr.objective : 0.0;
@@ -5449,7 +5740,7 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
     // bounds and from a random point.
     std::mt19937_64 rng(20261112);
     const std::vector<double> first = point;
-    for (int attempt = 0; attempt < 4 && found.empty() && timer.elapsed() < budget; ++attempt) {
+    for (int attempt = 0; attempt < 4 && found.empty() && in_budget(); ++attempt) {
     all_rows = attempt >= 1;
     if (attempt <= 1) point = first;
     for (Index j = 0; attempt >= 2 && j < n; ++j) {
@@ -5460,7 +5751,7 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
     std::fill(cover.begin(), cover.end(), 0);
     double slack = kInf, last_slack = kInf;
     int stalls = 0;
-    for (int it = 0; it < 40 && timer.elapsed() < budget; ++it) {
+    for (int it = 0; it < 40 && in_budget(); ++it) {
       const bool feasible_before = !found.empty();
       if (it == 0 || slack <= 1e-7 || feasible_before) {
         // The model itself over the free columns (the first round; from a point without slack; improvement rounds).
@@ -5495,6 +5786,13 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
     } else {
       log.log(2, "  fix-and-solve: no solution, %.1fs\n", timer.elapsed() - t0);
     }
+    if (fix_work >= 1) {
+      const long long w = work::now() - w0;
+      if (by_work) log.log(2, "  fix-and-solve: work %lld of a budget of %lld (MILP_QUAD_FIX_WORK=2)\n", w, work_budget);
+      else log.log(2, "  fix-and-solve: work %lld (MILP_QUAD_FIX_WORK=%d)\n", w, fix_work);
+      ++g_fix_solve_runs, g_fix_solve_work += w, g_fix_solve_solves += solves;
+      g_fix_solve_budget = by_work ? work_budget : 0;
+    }
   }
   // Bounds of the factors from the relaxation (MILP_SPATIAL_OBBT=1; off by default: no gain on QPLIB's nonconvex
   // set, 23 proven with and without, times equal or a little longer): each factor minimized and maximized over
@@ -5513,7 +5811,9 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
     for (Index j = 0; j < n; ++j) {
       if (factor[j] && lo[j] < hi[j]) cols.push_back(j);
     }
-    const std::vector<double>& ref = found.empty() && static_cast<Index>(start.size()) == n ? start : found;
+    // MILP_START_CHECK: a point of its own that misses the model limits nothing here either.
+    const bool own = !found.empty() && (!start_check_enabled() || check_quad_answer_twice(model, found).holds());
+    const std::vector<double> ref = own ? found : found.empty() && given ? start : std::vector<double>{};
     const bool linear_obj = L.q_val.empty();
     size_t tightened = 0;
     int passes = 0;
@@ -5578,7 +5878,7 @@ std::optional<SolveResult> solve_spatial(const Model& model, const SolverParams&
     }
   }
   std::vector<double> st;
-  if (static_cast<Index>(start.size()) == n || !found.empty()) {
+  if (given || !found.empty()) {
     st = found.empty() ? start : found;
     for (const Bilinear& b : terms) st.push_back(st[b.x] * st[b.y]);
   }
@@ -6112,7 +6412,7 @@ SolveResult quadratic_route(const Model& model, const SolverParams& params, cons
   // Convexity of the problem solved (cross terms with fixed columns are linear terms).
   const int bound_level = qp_bound_level();
   const ConvexityResult cv = check_convexity(sp->Q, bound_level > 1 && model.num_integers() == 0);
-  if (!cv.convex) {
+  if (!cv.convex || (model.num_integers() > 0 && !taken_as_convex(cv))) {
     std::string msg = cv.message;
     if (model.sense == ObjSense::Maximize) msg += " (maximization needs a concave objective)";
     log_nonconvex(log, msg);
@@ -6579,9 +6879,9 @@ SolveResult solve_logical(const Model& user, const SolverParams& params, const s
   return r;
 }
 
-// A model with a quadratic objective or quadratic constraints, in the units it has.
-SolveResult solve_quadratic_model(const Model& model, const SolverParams& params, const std::vector<double>& start,
-                                  const Timer& timer, const Logger& log, IncumbentTracer* tracer) {
+// A model with a quadratic objective or quadratic constraints, by the route that its convexity asks for.
+SolveResult solve_quadratic_routes(const Model& model, const SolverParams& params, const std::vector<double>& start,
+                                   const Timer& timer, const Logger& log, IncumbentTracer* tracer) {
   // Quadratic constraints: outer approximation in the MILP search (solve_oa). A model these routes find not convex
   // goes on to spatial branch-and-bound (solve_spatial).
   if (!model.has_logical()) {
@@ -6623,6 +6923,130 @@ SolveResult solve_quadratic_model(const Model& model, const SolverParams& params
     r.objective = model.objective_value(r.x);
   }
   return r;
+}
+
+// MILP_NEAR_CONVEX (near_convex.hpp): a model with forms that are convex only with a raised diagonal, solved as `near`
+// rewrites it. The new model is a relaxation, so its bound and its INFEASIBLE are the model's. Its point is one of the
+// model but for what the chords cost in a row (kNearRowTol of the side), and its objective is computed again from the
+// model's own terms. The chords of the objective are paid by its gap, half of it, the search having the other half; where
+// that leaves the gap open, a second solve splits the objective, and the better bound and point of the two are the answer's.
+// Such an objective is known no better than its defect, and the gap is the nonconvex route's, no less than 1e-6 absolute
+// (gap_ruled): QPLIB_10062 has the optimum 0, and 1e-10 below that was not proven in 700 nodes that began at -7e-8.
+constexpr double kNearRowTol = 1e-7;
+constexpr double kNearAbsGap = 1e-6;
+SolveResult solve_near_convex(const Model& model, NearConvex& near, const SolverParams& params,
+                              const std::vector<double>& start, const Timer& timer, const Logger& log,
+                              IncumbentTracer* tracer) {
+  const long long work_start = work::now();
+  const double sense = model.sense == ObjSense::Maximize ? -1.0 : 1.0;
+  std::vector<double> lo = model.col_lb, hi = model.col_ub;
+  if (const std::vector<Index> wide = near.wide(model); !wide.empty() && !model.has_logical()) {
+    std::vector<char> quad, bad;
+    std::vector<QuadRow> rows;
+    size_t cones = 0;
+    std::string why;
+    build_quad_rows(model, quad, rows, cones, why, &bad);
+    {
+      Model lin = model;
+      lin.q_row.clear(), lin.q_col.clear(), lin.q_val.clear();
+      lin.qr_row.clear(), lin.qr_i.clear(), lin.qr_j.clear(), lin.qr_val.clear();
+      lin.remove_rows(quad);
+      implied_bounds(lin, lo, hi);
+    }
+    quad_row_bounds(model, lo, hi);
+    std::vector<Index> open;
+    for (const Index j : wide) {
+      if (!is_finite(lo[j]) || !is_finite(hi[j])) open.push_back(j);
+    }
+    if (convex_part_bounds(model, bad, open, params, timer, lo, hi) > 0) quad_row_bounds(model, lo, hi);
+  }
+  SolverParams asked = params;  // the gap that an answer is held to here
+  if (near.objective()) asked.mip_abs_gap = std::max(asked.mip_abs_gap, kNearAbsGap);
+  const auto open_gap = [&](SolveResult a) {
+    a.gap_ruled = false;  // its measure allows the relative gap of 1 at any smaller objective
+    return gap_left_open(model, asked, a);
+  };
+  SolveResult r, first;
+  first.bound = -sense * kInf;
+  long long nodes = 0, iterations = 0;
+  std::vector<double> from = start;
+  for (bool chords = true;; chords = false) {
+    const Model changed = near.rewrite(model, lo, hi, kNearRowTol, chords ? 0.5 * std::max(params.mip_rel_gap, 1e-6) : 0.0);
+    near.log_summary(log);
+    if (near.split() > 0 && model.has_logical()) {
+      log.log(1, "ERROR: a quadratic form that is convex only with a raised diagonal, on columns whose bounds do not pay "
+                 "for the raise, beside logical constraints: not convex, and spatial branch-and-bound does not take "
+                 "logical constraints\n");
+      r = first;  // a point and a bound with a gap between them, if the chords were tried
+      r.status = chords ? Status::NonConvex : Status::NumericalError;
+      break;
+    }
+    SolverParams left = params;  // the limits less what is used (the time is the timer's)
+    if (left.work_limit >= 0.0) left.work_limit = std::max(0.0, left.work_limit - static_cast<double>(work::now() - work_start));
+    if (left.node_limit >= 0) left.node_limit = std::max(0LL, left.node_limit - nodes);
+    left.mip_abs_gap = asked.mip_abs_gap;
+    if (near.objective_charge() > 0.0) left.mip_rel_gap *= 0.5, left.mip_abs_gap *= 0.5;
+    r = solve_quadratic_routes(changed, left, near.extend(from), timer, log, tracer);
+    // A route that ends without a bound (NONCONVEX with MILP_SPATIAL=0) leaves -inf for either sense. For a maximization
+    // that is a bound better than any, and the lines below would put it on the point: a gap of 0 that nothing proves.
+    if (r.status != Status::Infeasible && r.bound == sense * kInf) r.bound = -sense * kInf;
+    if (near.objective()) r.gap_ruled = true;
+    nodes += r.stats.nodes, iterations += r.stats.lp_iterations;
+    if (r.has_solution) {
+      r.x.resize(static_cast<size_t>(model.num_cols()));
+      r.objective = model.objective_value(r.x);
+      if (sense * (r.bound - r.objective) > 0.0) r.bound = r.objective;
+      if (t_spatial_depth == 0) settle_quad_point(model, params, r, timer, log);
+    }
+    if (r.has_duals) {
+      r.row_dual.resize(static_cast<size_t>(model.num_rows()));
+      r.reduced_cost.resize(static_cast<size_t>(model.num_cols()));
+    }
+    if (!chords) {
+      // Both bounds are the model's, and so are both points: no solution contradicts the first one.
+      if (r.status == Status::Infeasible && first.has_solution) r.status = Status::NumericalError, r.bound = first.bound;
+      if (first.has_solution && (!r.has_solution || sense * (r.objective - first.objective) > 0.0)) {
+        r.has_solution = true;
+        r.x = first.x;
+        r.objective = first.objective;
+      }
+      if (sense * (first.bound - r.bound) > 0.0) r.bound = first.bound;
+      if (r.has_solution && sense * (r.bound - r.objective) > 0.0) r.bound = r.objective;
+      if (gap_left_open(model, params, r)) r.status = Status::NumericalError;
+      break;
+    }
+    // A tree that did not settle a node (NUMERIC) is one more reason: the form with its chords is all but flat along the
+    // direction of its defect, and the split one is not solved by the same quadratic programs.
+    if (!(near.objective_charge() > 0.0) || !(open_gap(r) || r.status == Status::NumericalError)) break;
+    log.log(1, "With chords for the objective's squares the answer is %s (objective %.10g, bound %.10g), which leaves the gap "
+               "open: the objective is split (MILP_NEAR_CONVEX)\n",
+            to_string(r.status), r.has_solution ? r.objective : sense * kInf, r.bound);
+    if (r.has_solution) from = r.x;
+    first = r;
+  }
+  r.stats.nodes = nodes;
+  r.stats.lp_iterations = iterations;
+  r.stats.presolve.identity = false;  // the model solved is not the one given (MILP_ANSWER_RETRY_SAME)
+  r.stats.time = timer.elapsed();
+  return r;
+}
+
+// A model with a quadratic objective or quadratic constraints, in the units it has.
+SolveResult solve_quadratic_model(const Model& model, const SolverParams& params, const std::vector<double>& start,
+                                  const Timer& timer, const Logger& log, IncumbentTracer* tracer) {
+  if (near_convex_enabled()) {
+    long long work = 0;
+    std::optional<NearConvex> near;
+    {
+      const work::Collect tests(&work);  // a model whose forms are convex as they are is solved as without the switch
+      near.emplace(model);
+    }
+    if (near->active()) {
+      work::add(work);
+      return solve_near_convex(model, *near, params, start, timer, log, tracer);
+    }
+  }
+  return solve_quadratic_routes(model, params, start, timer, log, tracer);
 }
 
 // m with the choices that its point x makes: the integers at their rounded values, a semi-continuous column at 0 or within
@@ -7144,8 +7568,16 @@ SolveResult solve_ordinary(const Model& model, const SolverParams& params, const
     // neither, outer approximation does not see the limit.
     const bool limited = qp_limit_on() && params.deterministic && params.work_limit >= 0.0;
     const work::StopScope scope(limited ? work::now() + static_cast<long long>(std::min(params.work_limit, 4e18)) : -1);
-    return top ? solve_quadratic_checked(model, params, start, timer, log, tracer)
-               : solve_quadratic_substituted(model, params, start, timer, log, tracer);
+    // MILP_START_CHECK (start.hpp): the start measured on the whole model, here for every route below.
+    QuadStart checked;
+    const bool check = start_check_enabled();
+    if (check) {
+      checked = check_quad_start(model, start);
+      if (!checked.message.empty()) log.log(1, "%s (MILP_START_CHECK)\n", checked.message.c_str());
+    }
+    const std::vector<double>& from = check ? checked.x : start;
+    return top ? solve_quadratic_checked(model, params, from, timer, log, tracer)
+               : solve_quadratic_substituted(model, params, from, timer, log, tracer);
   }
   if (!model.has_logical()) {
     // MILP_SOFT_GRID (T-0734): in the caller's own solve only, not in one that a solve makes itself.
@@ -7499,6 +7931,10 @@ SolveResult solve_model(const Model& model, const SolverParams& params, const st
 
 }  // namespace
 
+FixSolveCounts fix_solve_counts() {
+  return {g_fix_solve_runs.load(), g_fix_solve_work.load(), g_fix_solve_solves.load(), g_fix_solve_budget.load()};
+}
+
 namespace {
 
 // Nesting of solve() on this thread: 1 in the caller's solve, more in the solves it makes itself (the stages of
@@ -7661,6 +8097,8 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const long long subst_exact0 = Presolver::subst_exact_total();
   const long long subst_roundoff0 = Presolver::subst_roundoff_total();
   const long long cost_cancel_round0 = Presolver::cost_cancel_round_total();
+  const long long free_pivots0 = Presolver::free_pivots_total();
+  const long long free_pairs0 = Presolver::free_pairs_total();
   const long long coef_tight_round0 = Presolver::coef_tight_round_total();
   const long long exact_side_record0 = Presolver::exact_side_record_total();
   const long long copy_diff0 = Presolver::copy_diff_total();
@@ -7675,6 +8113,7 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
   const ImpliedBoundsCounts implied0 = implied_bounds_counts();
   const CutLoopFreshCounts fresh0 = cutloop_fresh_counts();
   const RltStageCounts rlt0 = rlt_stage_counts();
+  const CutOffKeepCounts cut_off0 = cut_off_keep_counts();
   const ContradictCounts contra0 = contradict_counts();
   const HoldsExactCounts holds0 = holds_exact_counts();
   const LocalMipExactCounts lmip_exact0 = lmip_exact_counts();
@@ -8268,6 +8707,12 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
     Logger(params.verbosity).log(1, "Costs cancelled or kept by their steps' rounding, not the 1e-14 band "
                                     "(MILP_COST_CANCEL_ROUND; every presolve of the solve, sub-MIPs included): %lld\n", n);
   }
+  // The same for free_cols (T-1369): none, and the switch changed nothing in this solve.
+  if (const long long n = Presolver::free_pivots_total() - free_pivots0, k = Presolver::free_pairs_total() - free_pairs0;
+      n + k > 0) {
+    Logger(params.verbosity).log(1, "Free columns substituted beside a large integer coefficient and pairs of them merged "
+                                    "(MILP_FREE_COLS; every presolve of the solve, sub-MIPs included): %lld, %lld\n", n, k);
+  }
   // The same for coef_tight_round (T-1089): none, and the switch changed nothing in this solve.
   if (const long long n = Presolver::coef_tight_round_total() - coef_tight_round0; n > 0) {
     Logger(params.verbosity).log(1, "Coefficient tightenings kept from rounding below their gap (MILP_COEF_TIGHT_ROUND; "
@@ -8687,6 +9132,17 @@ SolveResult solve(const Model& model, const SolverParams& params_in, const std::
                                  " sub-MIPs included): %lld gap tests refreshed, %lld of them closed the gap; %lld"
                                  " reduced-cost fixings refreshed; %lld singular bases\n",
                                  tests, c.closed - fresh0.closed, fixings, c.singular - fresh0.singular);
+  }
+  // MILP_CUT_OFF_KEEP: every cut loop of this solve, a restart's and the sub-MIPs' included (process-wide: concurrent
+  // solves too; T-1338). Printed where a loop ended so, at verbosity 2 with the switch off; without the line the solve
+  // is the same on and off.
+  if (const CutOffKeepCounts c = cut_off_keep_counts(); c.loops > cut_off0.loops) {
+    const bool on = once_switch_on(OnceSwitch::CutOffKeep);
+    Logger(params.verbosity).log(on ? 1 : 2,
+                                 "Cut loops that ended on an infeasible LP with the bound unmoved (MILP_CUT_OFF_KEEP=%d;"
+                                 " every cut loop of the solve, sub-MIPs included): %lld, %lld of them at a root of the"
+                                 " main search; %lld kept their rows\n",
+                                 on ? 1 : 0, c.loops - cut_off0.loops, c.roots - cut_off0.roots, c.kept - cut_off0.kept);
   }
   // MILP_RLT=3 and 4 (T-0635, T-0657, T-0680): every RLT stage of this solve, a restarted root's included (process-wide:
   // concurrent solves too). Printed whenever the stage is on, zeros included; where kept is 0 the solve took the path it

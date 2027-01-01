@@ -132,6 +132,16 @@ struct PresolveOptions {
   // -2^45 + (2^45 + 0.4) - 0.6 as -0.203125, some 25 ulps of the terms against the band's 45, and it went: -20 against
   // the optimum -25 (prod2:1:23 of the adversary; 222 of its 501 lost of 20,000).
   bool cost_cancel_round = false;
+  // Free continuous columns that two limits keep in the model (MILP_FREE_COLS=k: bit 1 is the first rule, bit 2 the
+  // second; 3, both, is the default since T-1389, 0: off; T-1369). 1: the substitution of equations takes a continuous
+  // column without any bound although an integer column of the row has a coefficient more than 100 times as large
+  // (substitute_equations; not without `substitution`). 2: two free continuous columns that are the same in every row to
+  // the last bit are merged although their costs differ, where that is within the rounding recorded for the two costs,
+  // the record of cost_cancel_round, which it then keeps (parallel_cols; not without `parallel_cols`). Not with
+  // cost_cancel_round, which decides by that record what cancels: there an unknown rounding has to stay finite, here it
+  // has to stop the merge. Off: neos-4984115-canche keeps thousands of free columns behind x - y - 200000 z = 0, and pairs
+  // of them whose costs differ in the 15th digit: a ray of the LP that no row sees, so that every bound is minus infinity.
+  int free_cols = 3;
   // A coefficient that an aggregation or substitution cancels to within 1e-14 of its terms becomes 0 only if the
   // term it leaves out is round-off or at most 1e-9 (its column's range times it); else it stays (PresolveWork::
   // substitute; T-0138). MILP_PRESOLVE_OFF=subst_keep zeroes it at any range, as before ("all" leaves it on).
@@ -237,6 +247,11 @@ struct PresolveOptions {
   // sides and bounds as exact: solver.cpp asks for it in the first presolve of an unchanged model only, and the sub-MIPs'
   // presolves never do it. On since T-0898; MILP_PARITY_FIX=0 switches it off.
   bool parity_fix = true;
+  // Before anything else, the input's equations over integers with whole coefficients are searched for some that add up to
+  // an even number equal to an odd one: then the model is infeasible (parity_infeas.hpp; T-1337). It reads the input's
+  // numbers as exact: solver.cpp asks for it in the first presolve of the user's own model only (SearchOptions::as_given),
+  // and the sub-MIPs' presolves never do it. Off; MILP_PARITY_INFEAS=1 switches it on.
+  bool parity_infeas = false;
   // Interchangeable items (rows with the entries +-1 over integers whose columns match one to one) are merged into one
   // row over their sums, on the input and once more on the presolved problem, which is then presolved again;
   // postsolve() splits the sums (merge_items.hpp; T-0962). Exact on any input; solver.cpp asks for it in the first
@@ -499,14 +514,17 @@ struct PresolveOptions {
   // Probing does not lift a row that the fixings of the same pass made redundant (MILP_LIFT_LIVE=0 switches it off).
   bool lift_live = true;
   // The cap on a probing pass's liftings (new entries up to 10 % of the nonzeros) does not cut between equals where that
-  // breaks the problem's symmetry (off; MILP_LIFT_SYM=1 switches it on; lift_symmetry.hpp, T-1311): where the liftings
-  // under the cap would take the order of a symmetry group of 100 or more down by a factor of 10 or more, the cut moves
-  // back to where the liftings' score changes, and if the group is lost then too, the pass applies none. The top presolve
-  // and the restarts' only (sub_mip_presolve_options), and not where the solve handles no symmetry (--symmetry off,
-  // MILP_NO_SYMMETRY=1). lift_sym_time is the end of the solve's time limit, in seconds after the presolve's start; a
-  // pass's detections get the share lift_sym_share of what is left until then (the top-level solve: all of it in
-  // deterministic mode, else 3 %). Once they ran out of it, the cap stands for the rest of this presolve.
-  bool lift_sym = false;
+  // breaks the problem's symmetry (MILP_LIFT_SYM; 3 by default since T-1389, 0: off; lift_symmetry.hpp, T-1311). 1: where
+  // the liftings under the cap would take the order of a symmetry group of 100 or more down by a factor of 10 or more,
+  // the cut moves back to where the liftings' score changes, and if the group is lost then too, the pass applies none. The
+  // top presolve and the restarts' only (sub_mip_presolve_options), and not where the solve handles no symmetry
+  // (--symmetry off, MILP_NO_SYMMETRY=1). lift_sym_time is the end of the solve's time limit, in seconds after the
+  // presolve's start; a pass's detections get the share lift_sym_share of what is left until then (the top-level solve:
+  // all of it in deterministic mode, else 3 %). Once they ran out of it, the cap stands for the rest of this presolve.
+  // 2: only where the group kept gives the search more packing orbitopes, or (no objective) more symmetry-breaking rows,
+  // than the one under the cap, and no detection where a problem cannot have either (T-1321). 3: as 2, with a cheaper test
+  // first and no detection that would stop at its work limit (T-1322).
+  int lift_sym = 3;
   double lift_sym_time = kInf;
   double lift_sym_share = 1.0;
   // Probing does not lift a row whose max activity exceeds its side by no more than the row's tolerance and carried
@@ -708,9 +726,26 @@ struct PresolveOptions {
   int probing_batch = -1;
   int threads = 1;
   // Optional (sub-MIPs): no further round or step once *stop is set or time_limit seconds have passed since the
-  // start; the reductions so far are kept. The top-level presolve sets neither (work limits only).
+  // start; the reductions so far are kept. The top-level presolve sets neither (work limits only; deadline, below).
   const std::atomic<bool>* stop = nullptr;
   double time_limit = kInf;
+  // Presolve obeys the solve's limits (T-1327; on by default since T-1389, MILP_PRESOLVE_DEADLINE=0: off). It stops, as
+  // for the two above, once the calling thread's deadline has passed (DeadlineScope) or its work stop is reached
+  // (work::StopScope); the top-level solve sets one of them around its presolves: the time limit, or in deterministic mode
+  // a work count (the work limit, and the time limit at 1e9 units a second; solve_presolved). And the aggregation of
+  // doubleton equations and the substitution of equations look before each reduction, not only the rounds between their
+  // steps: on neos-4984115-canche 131,000 of these reductions walk rows and columns that have grown long, and a solve with
+  // a time limit of 5 s ended after 38 s. A solve whose presolves end before the limit is the one without the switch, its
+  // work count too: what these two steps walk is counted (PresolveWork::loop_work_) but goes into the solve's count only
+  // where it stopped them.
+  bool deadline = true;
+  // How substitute() finds a row's entries (MILP_SUBST_INDEX; T-1371). 0: by walking its list for each. 1, the default
+  // since T-1389: in the two loops above, a row of 256 entries or more that has been walked 32 times over gets an index of
+  // its columns' positions, and the entries that a substitution takes out of it leave its list in one pass, at the loop's
+  // end or once they are half of it (PresolveWork::RowIndex). 2: every row, at once (for the tests). The same
+  // substitutions in the same order with the same arithmetic, and each row's entries stay in the order that 0 gives: the
+  // same presolved model.
+  int subst_index = 1;
 
   // Defaults with switches from MILP_PRESOLVE_OFF, a comma-separated list of option names to disable
   // (e.g. "probing,dominated"); "all" disables every reduction except the basic ones, also one whose own switch
@@ -791,6 +826,17 @@ struct PresolveStats {
   // presolve is the one with dominated_carry alone.
   long long dominated_carry_round = 0;
   long long dominated_carry_round_int = 0;
+  // deadline: the step that a limit stopped before one of its reductions (1: the aggregation of doubleton equations, 2: the
+  // substitution of equations; 0: none, the limit was seen between two steps or not at all); what the two walked, in units
+  // of the work count (core/work.hpp), and whether the presolve ended at the limit.
+  int stopped_step = 0;
+  bool stopped = false;
+  long long loop_work = 0;
+  // The entries of rows and columns that substitute() and set_coef() compared, counted or moved (with subst_index, also
+  // the slots of the indexes that they looked at, and what making the indexes and taking the waiting entries out touched),
+  // and the rounding records (subst_roundoff) that they walked. Statistics: nothing reads them. Rows given an index.
+  long long subst_touched = 0, subst_records = 0;
+  long long subst_indexed = 0;
   long long aggregations = 0;
   long long dual_aggregations = 0;  // binaries substituted by their variable upper bound
   long long substitutions = 0;
@@ -799,6 +845,9 @@ struct PresolveStats {
   // cost_cancel_round: costs that the switch cancelled where the 1e-14 band keeps them, and kept where it cancels them.
   // Counted only with the switch on.
   long long cost_round_cancelled = 0, cost_round_kept = 0;
+  // free_cols: columns substituted (among substitutions) and pairs merged (among parallel_cols) that the limits without
+  // the switch refuse.
+  long long free_pivots = 0, free_pairs = 0;
   long long coef_tight_round = 0;  // coefficient tightenings whose step coef_tight_round made an ulp smaller
   long long subst_kept = 0;    // coefficients they cancelled to within 1e-14 and kept (subst_keep)
   long long subst_capped = 0;  // ... to within 1e-9 and kept: dropping them relaxed the row too much (subst_drop_cap)
@@ -825,6 +874,7 @@ struct PresolveStats {
   // implied_margin: implied bounds that the switch changed (an integer refused, the bound a gain with or without it).
   long long implied_margin = 0;
   long long parity_fixed = 0;  // parity_fix: binaries fixed
+  long long parity_infeas_rows = 0;  // parity_infeas: equations of the contradiction that ended the presolve
   long long merged_items = 0, merged_cols = 0;  // merge_items: items in the merged classes; columns saved (both places)
   long long product_rows = 0;                   // product_partition: rows added
   long long carry_skipped = 0;  // continuous implied bounds not applied: the row's carry reaches the old bound (carry_gain)
@@ -836,6 +886,9 @@ struct PresolveStats {
   long long probing_lifts = 0, probing_lift_fill = 0;  // lifted rows; of those, new entries
   long long probing_lift_carry = 0;  // lifts refused by lift_carry (the row redundant within its row_tol)
   int lift_sym_passes = 0;           // lift_sym: passes that applied fewer liftings than the cap allows
+  int lift_sym_looks = 0;            // lift_sym: passes whose liftings it looked at; their LiftChoice::work
+  long long lift_sym_work = 0;
+  bool lift_sym_no_use = false;      // lift_sym = 2 or 3: the search has no use for the group (LiftChoice::no_use)
   long long probing_conflicts = 0;                     // implications between binaries kept (literal pairs)
   int probing_passes = 0;
   long long sparsify_rows = 0, sparsify_removed = 0;  // row combinations; nonzeros removed by them (net)
@@ -914,6 +967,23 @@ class Presolver {
   // Maps a point of the original column space to reduced() (inverse of postsolve on the kept
   // columns). The result need not be feasible: dual reductions may have cut the point off.
   std::vector<double> crush(const std::vector<double>& x) const;
+
+  // The integer columns that presolve substituted out and that are, over the columns of reduced(), a constant and a sum
+  // of at least two integer columns with whole coefficients (MILP_SUM_COLS=4, search/sum_cols.hpp).
+  struct DefinedInteger {
+    Index col = -1;                                // in the column space before the steps (merge_items: of the last pass)
+    double constant = 0.0;
+    double lb = -kInf, ub = kInf;                  // the column's own bounds when it was substituted
+    std::vector<std::pair<Index, double>> terms;  // by column of reduced(), increasing
+  };
+  struct DefinedIntegers {
+    std::vector<DefinedInteger> found;  // in the order of the substitutions
+    long long work = 0;                 // entries touched, not yet on the thread's count: the caller adds it
+    bool stopped = false;               // a limit ended the walk
+  };
+  // A walk over the steps, the last one first: at most work_limit entries and seconds of time. The columns found by the
+  // work limit stand; the time limit or an interrupt leaves none.
+  DefinedIntegers defined_integers(long long work_limit, double seconds = kInf) const;
 
   const PresolveStats& stats() const { return stats_; }
   // Bounds loosened by agg_round (PresolveStats::agg_round) in every presolve of the process so far: the top one, a
@@ -1002,6 +1072,11 @@ class Presolver {
   // cost_round_kept) in every presolve of the process so far, the sub-MIPs' included (T-0946). Counts only. Zero over a
   // solve: the switch changed nothing in it.
   static long long cost_cancel_round_total();
+  // Columns substituted and pairs merged by free_cols alone (PresolveStats::free_pivots, free_pairs) in every presolve of
+  // the process so far, the sub-MIPs' included (T-1369). Counts only. Both zero over a solve: the switch changed nothing
+  // in it.
+  static long long free_pivots_total();
+  static long long free_pairs_total();
   // Steps that coef_tight_round made smaller (PresolveStats::coef_tight_round) in every presolve of the process so far,
   // the sub-MIPs' included (T-1089). Counts only. Zero over a solve: the switch changed nothing in it.
   static long long coef_tight_round_total();
@@ -1040,7 +1115,10 @@ class Presolver {
     // coefficients are coef + coef_low and terms[t].second + low[t]. low is empty where all are 0 or not known.
     double coef_low = 0.0;
     std::vector<double> low = {};
+    friend bool operator==(const Step&, const Step&) = default;
   };
+  // The steps, in the order in which presolve made them (of the last presolve, where merge_items ran one on its result).
+  const std::vector<Step>& steps() const { return again_.empty() ? stack_ : again_[0].steps(); }
   // Whether a substitution step has such digits (postsolve(x, true) differs from postsolve(x) only then).
   bool has_exact_steps() const { return exact_steps_ || (!again_.empty() && again_[0].has_exact_steps()); }
 
@@ -1049,6 +1127,9 @@ class Presolver {
   // The presolve proper. run() is this one, unless merge_items merges: on the input (merged_in_: the members below are
   // then those of the merged input's presolve), or on its reduced problem (again_: the presolve of that one, merged).
   PresolveStatus run_steps(const MipProblem& in, const PresolveOptions& opt, const Logger& log);
+  void reset(const MipProblem& in);
+  void reset_steps(const MipProblem& in);
+  bool parity_refuted(const MipProblem& p, const PresolveOptions& opt, const Logger& log);
   bool merge(const MipProblem& p, MergePlace where, const PresolveOptions& opt, const Logger& log, MipProblem* merged);
   bool add_products(const MipProblem& p, const PresolveOptions& opt, const Logger& log, MipProblem* out, long long* rows);
   ItemMerge merged_in_;

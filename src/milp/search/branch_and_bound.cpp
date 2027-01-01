@@ -150,6 +150,10 @@ std::atomic<long long> g_dive_overlap_left{0}, g_dive_overlap_ended{0}, g_dive_o
 // tree_early_counts (branch_and_bound.hpp), MILP_ROOT_TREE_EARLY.
 std::atomic<long long> g_tree_early_tasks{0}, g_tree_early_rounds{0}, g_tree_early_ended{0}, g_tree_early_stopped{0};
 
+// level_climb_counts (branch_and_bound.hpp), MILP_LEVEL_CLIMB.
+std::atomic<long long> g_level_due{0}, g_level_left{0}, g_level_climbs{0}, g_level_solves{0}, g_level_empty{0},
+    g_level_points{0}, g_level_refused{0}, g_level_stopped{0}, g_level_overtaken{0}, g_level_raised{0};
+
 // root_lns_counts (branch_and_bound.hpp), MILP_ROOT_LNS_SKIP_GAP, MILP_ROOT_RENS_SKIP_GAP, MILP_ROOT_LNS_FIRST.
 std::atomic<long long> g_rlns_inside{0}, g_rlns_inside_won{0}, g_rlns_outside{0};
 std::atomic<long long> g_rrens_inside{0}, g_rrens_inside_found{0}, g_rrens_outside{0};
@@ -842,6 +846,15 @@ class Search : public BasisOwner {
       obj_integral_ = false;
       log_.log(2, "Objective not taken as integral: costs times implied integers' distance reach %.3g\n", obj_dist);
     }
+    if (obj_integral_ && !cont_costs.empty() && p.nonlinear()) {
+      // MILP_IMPLINT_QUAD (implied_int.hpp): at 0 the detection above read these columns' linear rows only.
+      const std::vector<char> outside = nonlinear_columns(p);
+      const auto in = std::count_if(cont_costs.begin(), cont_costs.end(), [&](Index j) { return outside[j] != 0; });
+      log_.log(recogniser_level("MILP_IMPLINT_QUAD", false),
+               "Objective taken as integral through %zu implied integer columns, %lld of them in quadratic rows or "
+               "products (MILP_IMPLINT_QUAD=%d)\n",
+               cont_costs.size(), static_cast<long long>(in), implied_int_quad() ? 1 : 0);
+    }
     // MILP_OBJ_STEP (T-0510; obj_step.hpp has the argument): the integral rule with the step s in the place of 1, also
     // where the costs are integers with a common divisor. Everything the rule touches is in units of obj_step_.
     // =4 (T-1306; the default since T-1317): the main search and its restarts only; a sub-MIP goes by the integral rule.
@@ -902,6 +915,11 @@ class Search : public BasisOwner {
         if (c != 0.0) b += c > 0.0 ? c * p.col_lb[j] : c * p.col_ub[j];
       }
       trivial_lb_ = b;
+    }
+    // MILP_LEVEL_CLIMB: what empty levels have proved before this restart.
+    if (opts.level_floor > -kInf) {
+      trivial_lb_ = std::max(trivial_lb_.load(), opts.level_floor - p.offset);
+      level_raised_ = true;
     }
     // MILP_INC_FINITE: whether a column's open bound leaves the objective unbounded below (whatever
     // MILP_TRIVIAL_BOUND says).
@@ -1981,6 +1999,12 @@ class Search : public BasisOwner {
   // leaf: T-0831's models with rows x + 1e9 z <= 1e9, where the conic method calls feasible assignments infeasible
   // (INFEASIBLE for an optimum of -1.183).
   const bool oa_proof_ = knob("MILP_OA_PROOF", 1) > 0;
+  // MILP_OA_SIDE_EXACT=2 (T-1326; the default since T-1389, as in solver.cpp, oa_side_exact_level): the most work a proof of
+  // a conic claim may take, here and in every sub-MIP. An empty value is the default there, so here too (knob: 0).
+  const ProofWork proof_work_ = [] {
+    const char* e = std::getenv("MILP_OA_SIDE_EXACT");
+    return !e || !*e || std::atoi(e) > 1 ? kFullProof : ProofWork{};
+  }();
   // MILP_OA_STALL is on and this problem's rows allow it (oa_stall.hpp; set by the constructor).
   bool oa_stall_ = false;
   // MILP_OA_HONEST is on, this problem's rows allow it (fixed_optima.hpp; set by the constructor) and the answer need not
@@ -2055,7 +2079,7 @@ class Search : public BasisOwner {
   // The bound the search has proved (below_bound_resolve): the trivial bound and below_note_bound's (the root LP's
   // safe bound, the root bound, and the tree's bound once its workers ended; set under inc_mu_, only rises).
   std::atomic<double> below_lb_{-kInf};
-  double below_proven() const { return std::max(trivial_lb_, below_lb_.load()); }
+  double below_proven() const { return std::max(trivial_lb_.load(), below_lb_.load()); }
   void below_note_bound(double b, bool free = false);
   bool below_reduced_ = false;  // the root LP's column bounds were once tighter than the problem's (note_root_lp_bound)
   // below_bound_recheck: incumbents dropped (replaced by their re-solved point).
@@ -2456,6 +2480,7 @@ class Search : public BasisOwner {
   // Keeps an unbounded LP's ray for MipResult::unbounded_ray, the last one kept; the search itself never reads it.
   void keep_claimed_ray(const DualSimplex& lp);
   std::vector<double> claimed_ray_;  // under stop_mu_
+  std::vector<double> claim_x_;      // the same: MipResult::claim_x
   // Node with an unbounded LP and all implications decided: unbounded if feasible (sub-MIP with zero objective).
   int unbounded_leaf(Worker& w, Node& node);
   // MILP_ROOT_UNBD_FEAS (T-0170): the root LP is unbounded and no feasible point is known yet: look for one (sub-MIP
@@ -3045,6 +3070,62 @@ class Search : public BasisOwner {
   std::vector<Index> ocl_new_;  // columns root_rc_fixing fixed by it since the root's last check (ocl_root_redo)
   int ocl_redos_ = 0;
   bool ocl_root_redo(Worker& w);
+  // MILP_LEVEL_CLIMB (T-1363; SearchOptions::level_solve): destructive lower bounds. The objective takes whole values only
+  // (multiples of obj_step_) and the tree's bound still stands at the value where the root left it. The search then asks as a
+  // problem of its own whether there is a point at that value or below: the root's problem, with its cuts as rows, the
+  // columns that such a cutoff fixes fixed, and the cutoff given to presolve and to the search. No point: the next value is a
+  // proven lower bound, and its level is asked next. A point: an incumbent, and the optimum if every value below it has been
+  // ruled out. Why: a cutoff one step above the bound fixes far more than the incumbent's, and presolve and the root's cuts
+  // then work on the smaller problem, which the tree's nodes never do (mrcpspj30-53-3i: 35/30 after 200e9 units of work
+  // without, 34 proved after 50e9 with).
+  // A climb runs up the values until its budget is used; the tree has always cost at least as much as all climbs together.
+  // What makes an empty level a proof: the bounds a level is asked with are a copy of the global ones, taken while the
+  // incumbent lay above the level, and those keep every point better than the incumbent, or one optimal point where
+  // symmetry or dominance chose; what is fixed on top of them holds for every point below the level's cutoff; the root's
+  // cuts hold for every point better than the incumbent they were made with; the cutoff lies half a step from every value;
+  // and an answer that presolve or postsolve discarded is no answer (solver.cpp, level_solver).
+  struct Level {
+    double value = kInf;           // without the offset, as every bound in the search; points at it or below are asked for
+    Index ints = 0, fixed = 0;     // integer columns, and those the level's cutoff and the global bounds fix (restart_check)
+    bool empty = false;            // the propagation alone finds no point
+  };
+  struct LevelDue {
+    double value = kInf;           // the bound's level at the root's end
+    MipResult at;                  // the root's cuts, as a restart takes them along
+    long long work1 = 0;           // the search's work count and the clock at the root's end
+    double time1 = 0.0;
+    // In units of work (deterministic mode) or seconds: what the climbs have cost, how much the tree must have cost before
+    // the next one, and what that one may cost.
+    double spent = 0.0, wait = 0.0, budget = 0.0;
+    double jump = 1.0;             // values asked at once by the next climb's first solve
+  };
+  // Set at the root's end (level_search), then only worker 0's or, in the deterministic tree, the round end's. Null: no
+  // climb is due any more.
+  std::unique_ptr<LevelDue> level_due_;
+  bool level_raised_ = false;  // an empty level has raised trivial_lb_, here or before a restart (same threads as level_due_)
+  // An empty level has raised the bound and more climbs may come: no tree restart (it would throw away a tree that the
+  // raised bound has shortened, and ask presolve for what the climbs already do).
+  std::atomic<bool> level_hold_{false};
+  std::atomic<bool> level_climbing_{false};  // worker 0 is climbing beside other tree threads (opportunistic mode)
+  long long level_work0_ = 0;  // the search thread's work count at the start of run()
+  std::atomic<long long> level_nodes_{0}, level_iters_{0};  // the levels' solves: in the result and under the node limit
+  // The best objective known: the incumbent's, or the caller's cutoff.
+  double level_best() const { return std::min(incumbent_.load(), external_cutoff_); }
+  bool root_level(double bound, Level& v, std::vector<double>& lb, std::vector<double>& ub);
+  bool level_fires(const Level& v) const;
+  void level_search(const MipResult& res);
+  bool level_ready(long long now) const;
+  bool level_check(long long now, int threads);
+  bool level_climb(LevelDue& due, Level& v, std::vector<double>& lb, std::vector<double>& ub, long long now, int threads);
+  enum class LevelEnd { Point, Refused, Empty, Stopped };
+  LevelEnd level_solve(LevelDue& due, const Level& v, std::vector<double>& lb, std::vector<double>& ub, double left,
+                       int threads);
+  bool level_raise(double value);
+  void level_limits(long long now);
+  std::string level_cost(double c) const;
+  // The cutoff of a sub-MIP (with the offset) at the incumbent inc. In a level's solve also the level's: a point above it is
+  // of no use there, and the sub-MIPs of a search without an incumbent looked for any.
+  double sub_cutoff(double inc) const { return (opts_.level ? std::min(inc, external_cutoff_) : inc) + p_.offset; }
   void record_lurking(const DualSimplex& lp);
   void dbg_global(const char* what);  // debug: report global bounds excluding the debug point
   // In-tree restart: once enough integer columns are fixed globally during the tree (root
@@ -3152,6 +3233,18 @@ class Search : public BasisOwner {
   LpStatus pool_strip(Worker& w, const LpOptions& opt);
   void pivot_out(Worker& w, const std::vector<Index>& rows);
   CutData cut_data_;
+  // MILP_FLAT_ROOT (T-1383; default 0, off; 1 on; read per search): when the root cut loop was flat
+  // (CutLoopStats::flat) and the problem has no objective, the tree gets neither the loop's dropped cuts nor what the cut probing found; the
+  // loop itself has used both. At a node the probing's conflicts fill the places of the selected cuts with clique cuts,
+  // and its variable bounds make the c-MIR cuts worse; either alone kept the assignment models mipcc27-01, -02 and -03
+  // from being proved infeasible (T-1339). The main search and its restarts only: a sub-MIP looks for points, and
+  // one of a model with an objective can have lost it to its fixings.
+  // The cuts of the loop after root strong branching (MILP_ROOT_SB_CUTS) are published as before.
+  const bool flat_root_ = knob("MILP_FLAT_ROOT", 0) > 0;
+  bool flat_root_acted_ = false;
+  bool flat_root_acts(const CutLoopStats& cs, Index rows_left) const {
+    return flat_root_ && opts_.sub_mip_heuristics && zero_obj_ && !p_.quadratic() && cs.flat(rows_left);
+  }
   void apply_global_cuts(Worker& w);
   int separate_node(Worker& w, bool tmir = false);
 
@@ -3370,8 +3463,9 @@ class Search : public BasisOwner {
   bool face_on() const { return face_stats_ && opts_.sub_mip_heuristics; }
   long long face_root_work_ = 0;
   // MILP_SUM_COLS (search/sum_cols.hpp; 0 off, 1 statistics, 2 the winners become columns, 3 as 2 with the sums of rows
-  // with continuous columns only and a flat limit on the probe, the default since T-1317): the main search's first root
-  // LP only, of a linear model without implications. The thread's Work count before that LP.
+  // with continuous columns only and a flat limit on the probe, 4, the default since T-1389, as 3 and then the counts that
+  // presolve substituted out, below): the main search's first root LP only, of a linear model without implications. The
+  // thread's Work count before that LP.
   const int sum_cols_ = sum_cols_mode();
   bool sum_cols_on() const {
     return sum_cols_ > 0 && (sum_cols_ == 1 || opts_.allow_sum_cols) && !opts_.sum_root && opts_.sub_mip_heuristics &&
@@ -3384,6 +3478,23 @@ class Search : public BasisOwner {
   std::shared_ptr<SumRoot> sum_request_;
   bool sum_quit_ = false;
   double sum_lp_end_ = 0.0;
+  // 4 (T-1352): where level 3 takes no sum, the counts (SearchOptions::defined_sums) are probed at the same LP
+  // (sum_cols_counts) and what wins there again behind the cut loop (sum_cols_behind_cuts), whose end is then this
+  // search's. sum_start_: the first probe's winners and that first LP, which the search with them starts from.
+  // sum_col_moves_: level 3's probe found a column whose branch raises the bound on both sides, so no count can win.
+  struct SumStart {
+    std::vector<ColumnSum> sums;
+    Basis basis;
+    long long lp_iterations = 0, lp_work = 0, helper_syncs = 0;
+  };
+  std::unique_ptr<SumStart> sum_start_;
+  bool sum_col_moves_ = false;
+  bool sum_counts_on() const { return sum_cols_ == 4 && opts_.defined_sums && sum_cols_on(); }
+  void sum_cols_counts(const DualSimplex& lp);
+  void sum_cols_behind_cuts(const DualSimplex& lp);
+  SumProbeOptions sum_probe_options(const std::vector<ColumnSum>& sums, double z) const;
+  void log_sum_stage(const char* stage, const DualSimplex& lp, const SumProbe& r, const std::vector<ColumnSum>& taken,
+                     long long limit) const;
   MipResult hand_on_sums(const DualSimplex& lp, double t_lp0, long long race_iterations);
   // The search of the problem with the sums (SearchOptions::sum_root): the helper thread's local searches work on the
   // problem without them, whose equations they would only trip over, and its points get the sums' values.
@@ -3694,7 +3805,8 @@ class Search : public BasisOwner {
   // the search's initial global dual bound. An incumbent that meets it (gap test) solves the problem:
   // trivial_solved ends the search, and its status is Optimal whatever stopped it meanwhile (an LP that
   // returned at the interrupt, a time limit). MILP_TRIVIAL_BOUND=0: off (-inf).
-  double trivial_lb_ = -kInf;
+  // MILP_LEVEL_CLIMB raises it in the tree, under inc_mu_ and only upwards, while the other threads read it.
+  std::atomic<double> trivial_lb_{-kInf};
   bool zero_obj_ = false;  // every cost is zero (a feasibility problem): node LP bounds never move
   std::atomic<bool> solved_{false};
   // The search's interrupt flag (core/interrupt.hpp, SearchStopScope), opportunistic mode only:
@@ -3953,7 +4065,8 @@ LpStatus Search::solve_fixed_ints(const std::vector<double>& x_int, const std::v
         }
       } else if (cr.status == ConicStatus::PrimalInfeasible &&
                  (conic_infeas_enabled()
-                      ? prove_infeasible(q, cp, cmap, cr.z, co.time_limit - (timer_.elapsed() - conic_start), 1e-9)
+                      ? prove_infeasible(q, cp, cmap, cr.z, co.time_limit - (timer_.elapsed() - conic_start), 1e-9,
+                                         proof_work_)
                                 .verdict == InfeasProof::Proven
                       : !cmap.sparse || conic_infeasible_proven(q, cp, cmap, cr, primal_tol))) {
         // (MILP_CONIC_INFEAS: a claim that q's rows do not prove leaves the subproblem as its tangents left it. At 1e-9:
@@ -4069,7 +4182,7 @@ LpStatus Search::solve_fixed_folded(const std::vector<double>& lb, const std::ve
         }
       } else if (cr.status == ConicStatus::PrimalInfeasible) {
         if (conic_claim_proven(q, cp, map, cr, primal_tol + rounded, co.time_limit - (timer_.elapsed() - conic_start),
-                               1e-9 + rounded))
+                               1e-9 + rounded, proof_work_))
           return LpStatus::Infeasible;
         ++oa_unproven_;
       }
@@ -4162,7 +4275,8 @@ LpStatus Search::solve_fixed_conic_proven(const std::vector<double>& lb, const s
   }
   if (cr.status == ConicStatus::PrimalInfeasible) {
     // (At 1e-9, as solve_fixed_ints asks it: a pruned node needs no point, not none within the tolerance.)
-    if (conic_claim_proven(q, cp, map, cr, tol + rounded, time_limit - (timer_.elapsed() - conic_start), 1e-9 + rounded))
+    if (conic_claim_proven(q, cp, map, cr, tol + rounded, time_limit - (timer_.elapsed() - conic_start), 1e-9 + rounded,
+                           proof_work_))
       return LpStatus::Infeasible;
     ++oa_unproven_;
   }
@@ -4799,6 +4913,13 @@ double Search::final_polish(MipResult& res, double inc, double lb, double* worth
     const double share = std::min(work_share, 1.0) * std::min(std::max(0.0, params_.work_limit), 4e18);
     polish_stop = std::max(opts_.work_stop, work::now() + static_cast<long long>(share));
   }
+  // MILP_OA_SIDE_EXACT=2: the default mode's cap, in work. T-1326's chain of 8,193 columns, continuous: the polish solves the
+  // whole problem again, and ran for 9 s, to the time limit.
+  const bool oa_stop = opts_.oa_bounded && params_.deterministic;
+  if (oa_stop) {
+    const long long at = work::now() + static_cast<long long>(1e9 * cap);
+    polish_stop = polish_stop < 0 ? at : std::min(polish_stop, at);
+  }
   const RepairStop polish_work_stop(polish_stop, false);
   const long long capped0 = t_repair_capped;
   std::vector<double> y, yd;
@@ -4823,8 +4944,8 @@ double Search::final_polish(MipResult& res, double inc, double lb, double* worth
   if (st != LpStatus::Optimal) {
     if (polish_stop >= 0 && t_repair_capped != capped0) {
       ++g_cap_polish;
-      log_.log(2, "  final polish: stopped at its work allowance (MILP_FINAL_POLISH_WORK), the solution is kept"
-               " (violation %.3g)\n", v0);
+      log_.log(2, "  final polish: stopped at its work allowance (%s), the solution is kept (violation %.3g)\n",
+               oa_stop ? "MILP_OA_SIDE_EXACT=2" : "MILP_FINAL_POLISH_WORK", v0);
     }
     return inc;
   }
@@ -6133,7 +6254,7 @@ bool Search::try_incumbent(const std::vector<double>& x_in, const char* source, 
     }
     plb = std::min(plb, refused_lp_bound_.load());  // nodes closed by a refused point (MILP_INC_FINITE)
     const double rb = root_bound_.load();
-    const double lb = std::max(is_finite(plb) ? std::max(plb, rb) : rb, trivial_lb_);
+    const double lb = std::max(is_finite(plb) ? std::max(plb, rb) : rb, trivial_lb_.load());
     opts_.on_incumbent(reported, std::min(lb, obj) + p_.offset);
     if (lns_end_stop()) end_gap_check();
     return true;
@@ -6444,7 +6565,7 @@ bool Search::accept_incumbent(std::vector<double>& x, double obj, const char* so
 
 void Search::trivial_solved(double obj, bool root) {
   if (solved_.exchange(true)) return;
-  const double bound = root ? root_bound_.load() : trivial_lb_;
+  const double bound = root ? root_bound_.load() : trivial_lb_.load();
   log_.log(1, "Incumbent %.10g meets the %s %.10g: optimal (%.2fs)\n", p_.display_sense * (obj + p_.offset),
            root ? "root LP bound" : "trivial objective bound", p_.display_sense * (bound + p_.offset), timer_.elapsed());
   stop_ = true;
@@ -6530,7 +6651,7 @@ void Search::maybe_log(bool force, double now) {
   std::lock_guard<std::mutex> lk(log_mu_);
   if (!force && t - last_log_.load(std::memory_order_relaxed) < 2.0) return;
   last_log_ = t;
-  double lb = std::max(std::min(pool_->lower_bound(), incumbent_.load()), trivial_lb_);
+  double lb = std::max(std::min(pool_->lower_bound(), incumbent_.load()), trivial_lb_.load());
   lb = objint_ceil(lb, incumbent_.load());
   const double inc = incumbent_.load();
   const double gap = is_finite(inc) ? std::abs(inc - lb) / std::max(std::abs(inc + p_.offset), 1e-10) * 100.0 : kInf;
@@ -7818,6 +7939,298 @@ Index Search::obj_clique_fix(double cutoff, std::vector<double>& lb, std::vector
   return k;
 }
 
+// The level of a lower bound: the least value the objective can take there. lb and ub: the global bounds with what the
+// cutoff one step above that value (an incumbent's there) fixes as well, by the root LP's reduced costs, objective
+// propagation and the objective cliques, as root_rc_fixing does it; nothing of the search changes. false: no level (a
+// problem or a value for which the integral rule or those fixings do not apply).
+bool Search::root_level(double bound, Level& v, std::vector<double>& lb, std::vector<double>& ub) {
+  v = Level();
+  if (!obj_integral_ || !is_finite(bound) || !root_rc_ready_.load() || p_.nonlinear() || p_.quadratic()) return false;
+  if (!(objint_margin(bound) > 0.0)) return false;
+  v.value = objint_ceil(bound, bound);
+  if (!(objint_margin(v.value + obj_step_) > 0.0)) return false;
+  const double cutoff = prune_threshold(v.value + obj_step_, objint_margin_);
+  std::lock_guard<std::mutex> lk(gfix_mu_);
+  const Index n = p_.num_cols();
+  if (glb_.size() != static_cast<size_t>(n) || !is_finite(root_z_)) return false;
+  lb = glb_, ub = gub_;
+  std::vector<Index> cols;  // whose bounds were tightened
+  static const bool no_rc = std::getenv("MILP_NO_RCFIX") != nullptr;
+  const double slack = cutoff - root_z_;
+  const bool lurk = !lurk_lo_.empty();
+  for (Index j = 0; j < n && !no_rc && slack >= 0.0; ++j) {
+    if (!p_.is_int[j]) continue;
+    const double l0 = lb[j], u0 = ub[j], d = root_d_[j];
+    if (lurk && cutoff < lurk_lo_[j] && ub[j] > p_.col_lb[j] && lb[j] <= p_.col_lb[j]) {
+      ub[j] = p_.col_lb[j];
+    } else if (lurk && cutoff < lurk_up_[j] && lb[j] < p_.col_ub[j] && ub[j] >= p_.col_ub[j]) {
+      lb[j] = p_.col_ub[j];
+    } else if (root_at_[j] == 1 && d > 1e-7) {
+      const double nu = p_.col_lb[j] + std::floor(slack / d + 1e-9);
+      if (nu < ub[j] - 0.5) ub[j] = std::max(nu, lb[j]);
+    } else if (root_at_[j] == 2 && d < -1e-7) {
+      const double nl = p_.col_ub[j] - std::floor(slack / -d + 1e-9);
+      if (nl > lb[j] + 0.5) lb[j] = std::min(nl, ub[j]);
+    }
+    if (lb[j] != l0 || ub[j] != u0) cols.push_back(j);
+  }
+  const auto take = [&](const std::vector<double>& l, const std::vector<double>& u, const std::vector<Index>& changed) {
+    for (Index j : changed) {
+      if (!p_.is_int[j] || (l[j] <= lb[j] && u[j] >= ub[j])) continue;
+      lb[j] = std::max(lb[j], l[j]);
+      ub[j] = std::max(lb[j], std::min(ub[j], u[j]));
+      cols.push_back(j);
+    }
+  };
+  // A propagator of its own: gprop_ keeps the incumbent's cutoff.
+  static const bool objprop = knob("MILP_GLOBAL_OBJPROP", 1) > 0 && std::getenv("MILP_NO_OBJPROP") == nullptr;
+  DomainPropagator prop(prop_problem(), prop_rows());
+  prop.enable_objective();
+  prop.continuous = true;
+  prop.robust = prop_robust_enabled();
+  prop.work_limit = 2 * static_cast<long long>(p_.A.nnz()) + 10000;
+  prop.set_objective_cutoff(cutoff);
+  const auto pass = [&](const std::vector<Index>& from) {
+    std::vector<double> l = lb, u = ub;
+    std::vector<Index> changed;
+    if (!prop.propagate(l, u, from, changed)) return false;
+    take(l, u, changed);
+    return true;
+  };
+  for (Index j = 0; j < n; ++j) v.ints += p_.is_int[j] != 0;
+  std::vector<Index> costs;
+  for (Index j = 0; j < n; ++j) {
+    if (p_.cost[j] != 0.0) costs.push_back(j);
+  }
+  if (objprop && !costs.empty() && !pass(costs)) return v.empty = true;
+  {
+    std::vector<double> l = lb, u = ub;
+    std::vector<Index> changed;
+    if (obj_clique_fix(cutoff, l, u, changed) > 0) take(l, u, changed);
+  }
+  // What the level is worth is counted before the rows spread the fixings, as the root restart counts.
+  for (Index j = 0; j < n; ++j) v.fixed += p_.is_int[j] && lb[j] == ub[j] && p_.col_lb[j] != p_.col_ub[j];
+  std::sort(cols.begin(), cols.end());
+  cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+  const std::vector<Index> from = std::move(cols);
+  cols.clear();
+  if (objprop && !from.empty() && !pass(from)) v.empty = true;
+  return true;
+}
+
+// Is the level worth a solve? The root restart's rule (root_restart_decision), asked with the level's cutoff. Once a level
+// was empty the share is not asked again: a restart's presolve has then taken out the columns that the cutoff fixes, and in
+// the same search the climbs' budget rules.
+bool Search::level_fires(const Level& v) const {
+  if (v.empty || level_raised_) return true;
+  return v.fixed >= std::max<Index>(opts_.restart_min_cols, static_cast<Index>(std::floor(opts_.restart_frac * v.ints)));
+}
+
+std::string Search::level_cost(double c) const {
+  char s[40];
+  std::snprintf(s, sizeof s, params_.deterministic ? "%.4g work" : "%.1fs", c);
+  return s;
+}
+
+// The root's end: is a climb worth it, and when is the first one due? Not at once: a run that ends before the tree has cost
+// two roots keeps its tree to the node.
+void Search::level_search(const MipResult& res) {
+  if (!opts_.level_solve || !obj_integral_ || below_demoted_.load() > 0) return;
+  const double b = std::max({pool_->lower_bound(), root_bound_.load(), trivial_lb_.load()});
+  Level v;
+  std::vector<double> lb, ub;
+  if (gap_closed(b) || !root_level(b, v, lb, ub) || !level_fires(v)) return;
+  auto due = std::make_unique<LevelDue>();
+  due->value = v.value;
+  due->work1 = work::now(), due->time1 = timer_.elapsed();
+  const double root = params_.deterministic ? static_cast<double>(due->work1 - level_work0_) : due->time1 - t_start_;
+  if (!(root > 0.0)) return;
+  // MILP_LEVEL_DELAY, MILP_LEVEL_WORK (in roots; for the tests): when the first climb is due, and its budget.
+  due->wait = knob("MILP_LEVEL_DELAY", 2.0) * root, due->budget = knob("MILP_LEVEL_WORK", 3.0) * root;
+  fill_restart(due->at, false);  // its bounds are replaced by the level's (level_solve)
+  due->at.pc = {}, due->at.debug_point.clear();
+  due->at.root_lp_work = res.root_lp_work, due->at.root_time = res.root_time;
+  ++g_level_due;
+  log_.log(1, "Level climb: due once the tree has cost %s (the root %s); %d of %d integer variables (%.1f%%) fixed with "
+           "the bound's level %.10g as cutoff\n", level_cost(due->wait).c_str(), level_cost(root).c_str(), v.fixed, v.ints,
+           100.0 * v.fixed / std::max<Index>(1, v.ints), p_.display_sense * (v.value + p_.offset));
+  level_due_ = std::move(due);
+  level_hold_ = level_raised_;
+}
+
+// In the tree, by worker 0 between two nodes or at a round's end. now: the search's work count.
+bool Search::level_ready(long long now) const {
+  if (!level_due_ || stop_.load()) return false;
+  const double cost =
+      params_.deterministic ? static_cast<double>(now - level_due_->work1) : timer_.elapsed() - level_due_->time1;
+  return cost - level_due_->spent >= level_due_->wait;  // cost: the tree's and the climbs'
+}
+
+// Returns true if a climb was made. The next one is due once the tree has cost as much as all climbs so far and that one's
+// budget, twice this one's, together.
+bool Search::level_check(long long now, int threads) {
+  std::unique_ptr<LevelDue> due = std::move(level_due_);
+  const double b = std::max(pool_->lower_bound(), trivial_lb_.load());
+  Level v;
+  std::vector<double> lb, ub;
+  bool more = false;
+  const bool closed = gap_closed(b);  // the search is about to end
+  if (!closed) {
+    // Until a level was empty, only where the bound still stands at the root's level: a tree that moves it by itself is
+    // better left alone.
+    if (below_demoted_.load() > 0 || !root_level(b, v, lb, ub) || (!level_raised_ && v.value != due->value) ||
+        !level_fires(v)) {
+      ++g_level_left;
+      log_.log(1, "Level climb: none, the tree has moved the bound off the root's level\n");
+    } else {
+      ++g_level_climbs;
+      const long long w0 = work::now();
+      const double t0 = timer_.elapsed();
+      more = level_climb(*due, v, lb, ub, now, threads);
+      due->spent += params_.deterministic ? static_cast<double>(work::now() - w0) : timer_.elapsed() - t0;
+      due->budget *= 2.0;
+      due->wait = due->spent + due->budget;
+      if (more && !stop_.load()) {
+        log_.log(1, "Level climb: the climbs have cost %s, the next is due once the tree has cost %s\n",
+                 level_cost(due->spent).c_str(), level_cost(due->wait).c_str());
+        level_due_ = std::move(due);
+        return true;
+      }
+    }
+  }
+  level_hold_ = false;
+  return !closed;
+}
+
+// Asks the levels from v on, the least value not ruled out yet (lb and ub: root_level's bounds for it), while the budget
+// lasts. A level that cost at most a quarter of what was left has the next solve ask twice as many values at once (all of
+// them are ruled out together); after a point or a stop it asks half as many. Never the best known point's own value: it
+// would be asked in vain. Returns false when no level is left to ask.
+bool Search::level_climb(LevelDue& due, Level& v, std::vector<double>& lb, std::vector<double>& ub, long long now, int threads) {
+  const bool det = params_.deterministic;
+  const long long w0 = work::now();
+  const double t0 = timer_.elapsed();
+  const auto spent = [&] { return det ? static_cast<double>(work::now() - w0) : timer_.elapsed() - t0; };
+  double most = due.budget;
+  if (det && opts_.work_stop >= 0) most = std::min(most, static_cast<double>(opts_.work_stop - now));
+  // The most the objective can be: a level there asks for any point at all.
+  double most_obj = 0.0;
+  for (Index j = 0; j < p_.num_cols() && most_obj < kInf; ++j) {
+    const double c = p_.cost[j];
+    if (c != 0.0) most_obj += c > 0.0 ? c * p_.col_ub[j] : c * p_.col_lb[j];
+  }
+  const double half = 0.5 * obj_step_;
+  double floor = v.value;  // the least value not ruled out
+  const auto pick = [&] {
+    const double top = std::min(level_best() - obj_step_, most_obj);
+    if (floor > top + half) return false;
+    return root_level(std::min(floor + (due.jump - 1.0) * obj_step_, top), v, lb, ub) && level_best() > v.value + half;
+  };
+  if (due.jump > 1.0 && !pick()) return false;
+  for (;;) {
+    const double at = spent(), left = most - at;
+    if (stop_.load() || !(left > 0.0)) return true;
+    if (params_.node_limit >= 0 && nodes_.load() + level_nodes_.load() >= params_.node_limit) return true;
+    const LevelEnd end = v.empty ? LevelEnd::Empty : level_solve(due, v, lb, ub, left, threads);
+    const double jump = std::round((v.value - floor) / obj_step_) + 1.0;  // the values asked
+    if (end == LevelEnd::Empty) {
+      ++g_level_empty;
+      if (!level_raise(v.value) || stop_.load()) return false;
+      floor = v.value + obj_step_;
+      due.jump = spent() - at <= 0.25 * left ? std::min(2.0 * jump, 0x1p40) : jump;
+    } else {
+      due.jump = std::max(1.0, std::floor(0.5 * jump));
+      if (end != LevelEnd::Point) return true;
+    }
+    if (!pick()) return false;
+  }
+}
+
+// One level as a problem of its own, with at most left (work or seconds) for it.
+Search::LevelEnd Search::level_solve(LevelDue& due, const Level& v, std::vector<double>& lb, std::vector<double>& ub,
+                                     double left, int threads) {
+  const long long w0 = work::now();
+  const double t0 = timer_.elapsed();
+  due.at.restart_lb = std::move(lb), due.at.restart_ub = std::move(ub);
+  LevelRequest ask;
+  ask.cutoff = v.value + 0.5 * obj_step_ + p_.offset;  // half a step from the level and from the next value
+  if (params_.deterministic) ask.work = static_cast<long long>(left);
+  else ask.seconds = left;
+  if (params_.node_limit >= 0) ask.nodes = std::max(0LL, params_.node_limit - nodes_.load() - level_nodes_.load());
+  ask.threads = threads;
+  log_.log(1, "Level climb: a point of objective %.10g or better? %d of %d integer variables (%.1f%%) fixed, at most %s\n",
+           p_.display_sense * (v.value + p_.offset), v.fixed, v.ints, 100.0 * v.fixed / std::max<Index>(1, v.ints),
+           level_cost(left).c_str());
+  MipResult r;
+  {
+    LocalStopScope scope(&stop_);  // the other workers may end the search meanwhile
+    r = opts_.level_solve(due.at, ask);
+  }
+  ++g_level_solves;
+  level_nodes_ += r.nodes, level_iters_ += r.lp_iterations;
+  // Presolve can solve the problem outright, and then gives its optimum whatever the cutoff: above it the level is empty,
+  // and the point may still be better than the incumbent.
+  const bool point = r.has_solution && p_.objective(r.x) < ask.cutoff;
+  const bool took = r.has_solution && try_incumbent(r.x, "level climb");
+  // Proven: no point below the cutoff, or the optimum and its bound lie above it. Anything else says nothing.
+  const bool empty = !point && (r.status == Status::Infeasible ||
+                                (r.has_solution && r.status == Status::Optimal && r.bound > ask.cutoff));
+  log_.log(1, "Level climb: %s%s (%lld nodes, %s)\n",
+           point ? (took ? "a point" : "a point, refused") : empty ? "no point" : "stopped, nothing learned",
+           !point && took ? ", but a better point above the level" : "", r.nodes,
+           level_cost(params_.deterministic ? static_cast<double>(work::now() - w0) : timer_.elapsed() - t0).c_str());
+  if (point) {
+    ++(took ? g_level_points : g_level_refused);
+    return level_best() > v.value + 0.5 * obj_step_ ? LevelEnd::Refused : LevelEnd::Point;
+  }
+  if (!empty) ++g_level_stopped;
+  return empty ? LevelEnd::Empty : LevelEnd::Stopped;
+}
+
+// The level of value and every one below it are empty: the next value is a lower bound of the problem. Not where a point at
+// the level is known by now (another worker's, found meanwhile): it contradicts the proof, which is then not used, and
+// nothing more is asked. false: so it was.
+bool Search::level_raise(double value) {
+  std::lock_guard<std::mutex> lk(inc_mu_);  // accept_incumbent compares with trivial_lb_ under it
+  if (!(level_best() > value + 0.5 * obj_step_)) {
+    ++g_level_overtaken;
+    log_.log(1, "Level climb: a point at the level is known by now, its proof is not used\n");
+    return false;
+  }
+  if (!debug_sol_.empty() && p_.objective(debug_sol_) - p_.offset < value + 0.5 * obj_step_) {
+    log_.log(0, "DEBUG-SOL: the level %.10g is empty by the climb, the optimum %.10g is not above it\n",
+             p_.display_sense * (value + p_.offset), p_.display_sense * p_.objective(debug_sol_));
+  }
+  level_raised_ = true, level_hold_ = true;
+  if (value + obj_step_ > trivial_lb_.load()) {
+    trivial_lb_ = value + obj_step_;
+    ++g_level_raised;
+    log_.log(1, "Level climb: the bound is %.10g now\n", p_.display_sense * (value + obj_step_ + p_.offset));
+  }
+  if (gap_closed(trivial_lb_.load())) trivial_solved(incumbent_.load());
+  return true;
+}
+
+// After a climb: the tree's own checks came before it.
+void Search::level_limits(long long now) {
+  if (stop_.load()) return;
+  if (gap_closed(std::max(pool_->lower_bound(), trivial_lb_.load()))) {
+    stop_ = true;
+    return;
+  }
+  if (params_.node_limit >= 0 && nodes_.load() + level_nodes_.load() >= params_.node_limit) {
+    std::lock_guard<std::mutex> lk(stop_mu_);
+    if (stop_reason_ == Status::Unknown) stop_reason_ = Status::NodeLimit;
+    stop_ = true;
+  }
+  work_stop_check(now);
+  if (timer_.elapsed() > params_.time_limit) {
+    std::lock_guard<std::mutex> lk(stop_mu_);
+    if (stop_reason_ == Status::Unknown) stop_reason_ = Status::TimeLimit;
+    stop_ = true;
+  }
+}
+
 // Objective-clique fixings since the root LP that cut off its solution (the incumbent arrived after the root cut
 // loop: deterministic mode syncs the FJ / local MIP points there, or a root heuristic found it): the root is
 // processed again with the global bounds (propagation, LP, a few cut rounds; as after root strong branching
@@ -8987,6 +9400,22 @@ void Search::face_root(const DualSimplex& lp) {
            static_cast<int>(lp.num_rows()), static_cast<int>(lp.num_cols()), s.line(cands, itol).c_str());
 }
 
+// The probe's options but for its limits in work and columns: the solve's tolerances and time, and a log line per sum.
+SumProbeOptions Search::sum_probe_options(const std::vector<ColumnSum>& sums, double z) const {
+  SumProbeOptions o;
+  o.tol = params_.tol;
+  o.time_limit = params_.time_limit - timer_.elapsed();
+  if (log_.verbosity() >= 3) {
+    o.trace = [this, &sums, z](Index s, double down, double up, long long spent) {
+      const ColumnSum& t = sums[static_cast<size_t>(s)];
+      log_.log(3, "SUMCOLS sum=%d source=%d row=%d terms=%zu lb=%.12g ub=%.12g down=%.6g up=%.6g score=%.6g work=%lld\n",
+               static_cast<int>(s), static_cast<int>(t.source), static_cast<int>(t.row), t.terms.size(), t.lb, t.ub, down, up,
+               sum_probe_score(down, up, z), spent);
+    };
+  }
+  return o;
+}
+
 // MILP_SUM_COLS: candidate sums of integer columns, probed on a copy of the root LP before the cut loop's first round.
 void Search::sum_cols_root(const DualSimplex& lp) {
   if (lp.num_rows() != p_.num_rows()) return;
@@ -8996,19 +9425,10 @@ void Search::sum_cols_root(const DualSimplex& lp) {
   collect.sources = sum_cols_sources();
   const SumCandidates c = collect_sums(p_, collect);
   work::add(c.work);
-  SumProbeOptions o;
-  o.tol = params_.tol;
-  o.time_limit = params_.time_limit - timer_.elapsed();
+  SumProbeOptions o = sum_probe_options(c.sums, lp.objective());
   o.work_limit = sum_probe_work_limit(root_work);
-  if (log_.verbosity() >= 3) {
-    o.trace = [&](Index s, double down, double up, long long spent) {
-      const ColumnSum& t = c.sums[s];
-      log_.log(3, "SUMCOLS sum=%d source=%d row=%d terms=%zu lb=%.12g ub=%.12g down=%.6g up=%.6g score=%.6g work=%lld\n",
-               static_cast<int>(s), static_cast<int>(t.source), static_cast<int>(t.row), t.terms.size(), t.lb, t.ub, down, up,
-               sum_probe_score(down, up, lp.objective()), spent);
-    };
-  }
   const SumProbe r = probe_sums(lp, p_, c.sums, o);
+  sum_col_moves_ = r.both_cols > 0;
   long long entries = 0;
   for (const SumWinner& s : r.winners) entries += static_cast<long long>(c.sums[s.sum].terms.size()) + 1;
   log_.log(2,
@@ -9031,17 +9451,101 @@ void Search::sum_cols_root(const DualSimplex& lp) {
   sum_quit_ = true;
 }
 
-// The result of a search that ends behind its first root LP for the sums that won there (MILP_SUM_COLS=2): what the
-// search of the problem with them takes up. t_lp0: the timer before that LP; race_iterations: MipResult::sum_root's.
+void Search::log_sum_stage(const char* stage, const DualSimplex& lp, const SumProbe& r, const std::vector<ColumnSum>& taken,
+                           long long limit) const {
+  long long terms = 0;
+  for (const ColumnSum& s : taken) terms += static_cast<long long>(s.terms.size());
+  log_.log(2,
+           "SUMCOLS stage=%s candidates=%d fractional=%d columns=%d both_sides=%d probed=%d winners=%zu terms=%lld "
+           "lp=%.12g rows=%d iters=%lld work=%lld limit=%lld%s%s\n",
+           stage, static_cast<int>(r.candidates), static_cast<int>(r.fractional), static_cast<int>(r.probed_cols),
+           static_cast<int>(r.both_cols), static_cast<int>(r.probed), taken.size(), terms,
+           p_.display_sense * (lp.objective() + p_.offset), static_cast<int>(lp.num_rows()), r.iterations, r.work, limit,
+           r.work_out ? " work_limit" : "", r.cut_short ? " cut_short" : "");
+}
+
+// MILP_SUM_COLS=4, the first root LP, where level 3 took no sum: the counts, probed as its sums were. They win only if no
+// branch on a probed column raises the bound on both sides; the root goes on with its cuts in any case.
+void Search::sum_cols_counts(const DualSimplex& lp) {
+  if (sum_col_moves_ || lp.num_rows() != p_.num_rows() || solved_.load() || work::stop_reached()) return;
+  const double left = params_.time_limit - timer_.elapsed();
+  if (!(left > 0.0)) return;
+  std::vector<ColumnSum> defined;
+  opts_.defined_sums(left, &defined);
+  SumColCounts counts;
+  counts.record_reads = 1, counts.record_found = static_cast<long long>(defined.size());
+  if (!defined.empty()) {
+    SumCollectOptions collect;
+    collect.sources = 0;
+    collect.defined = &defined;
+    const SumCandidates c = collect_sums(p_, collect);
+    work::add(c.work);
+    if (!c.sums.empty()) {
+      SumProbeOptions o = sum_probe_options(c.sums, lp.objective());
+      o.work_limit = sum_probe_work_limit(0);
+      o.alone = true;
+      const SumProbe r = probe_sums(lp, p_, c.sums, o);
+      std::vector<ColumnSum> taken = select_sums(p_, c.sums, r, sum_fill_limit(static_cast<long long>(p_.A.nnz())));
+      log_sum_stage("counts", lp, r, taken, o.work_limit);
+      if (!taken.empty() && !solved_.load()) {
+        sum_start_ = std::make_unique<SumStart>();
+        sum_start_->sums = std::move(taken);
+        sum_start_->basis = lp.get_basis();
+        sum_start_->lp_iterations = lp.iterations(), sum_start_->lp_work = lp.work();
+        sum_start_->helper_syncs = root_fj_syncs_;
+        counts.defined_won = 1;
+      }
+    }
+  }
+  add_sum_col_counts(counts);
+}
+
+// MILP_SUM_COLS=4, behind the cut loop: the counts that won before it, probed once more on the LP that the cuts left. If a
+// branch on one of them still raises the bound on both sides, all of them go into the model and this search ends;
+// otherwise the cuts have done what they were for, and it goes on as if they had never been probed. lp may have lost rows
+// since its last solve, and its factor with them: a copy takes it up, so that the root is the same either way.
+void Search::sum_cols_behind_cuts(const DualSimplex& lp) {
+  if (solved_.load() || stop_.load() || work::stop_reached() || gap_closed(lp.objective())) return;
+  const long long limit = sum_probe_work_limit(0);
+  LpOptions lo;
+  lo.tol = params_.tol;
+  lo.time_limit = params_.time_limit - timer_.elapsed();
+  if (!(lo.time_limit > 0.0)) return;
+  const long long begun = work::now();
+  DualSimplex again = lp;
+  work::add(2 * static_cast<long long>(p_.A.nnz()) + lp.num_cols() + lp.num_rows());
+  again.set_weight_threads(1);
+  again.set_node_cap(-1, false);
+  again.set_work_limit(again.work() + limit);
+  if (again.solve(lo) != LpStatus::Optimal) return;
+  SumProbeOptions o = sum_probe_options(sum_start_->sums, again.objective());
+  o.work_limit = limit - (work::now() - begun);
+  if (o.work_limit <= 0) return;
+  o.max_cols = 0;
+  const SumProbe r = probe_sums(again, p_, sum_start_->sums, o);
+  const std::vector<ColumnSum> taken =
+      select_sums(p_, sum_start_->sums, r, sum_fill_limit(static_cast<long long>(p_.A.nnz())));
+  log_sum_stage("cuts", again, r, taken, limit);
+  if (taken.empty() || solved_.load()) return;
+  auto root = std::make_shared<SumRoot>();
+  root->sums = std::move(sum_start_->sums);
+  root->base = &p_;
+  sum_request_ = std::move(root);
+  sum_quit_ = true;
+}
+
+// The result of a search that ends behind its first root LP for the sums that won there (MILP_SUM_COLS=2), or behind its
+// cut loop for the counts (sum_start_): what the search of the problem with them takes up, from that first LP. t_lp0: the
+// timer before that LP; race_iterations: MipResult::sum_root's.
 MipResult Search::hand_on_sums(const DualSimplex& lp, double t_lp0, long long race_iterations) {
   fj_finish();
   MipResult res;
-  sum_request_->basis = lp.get_basis();
-  sum_request_->lp_iterations = lp.iterations();
-  sum_request_->lp_work = lp.work();
+  sum_request_->basis = sum_start_ ? std::move(sum_start_->basis) : lp.get_basis();
+  sum_request_->lp_iterations = sum_start_ ? sum_start_->lp_iterations : lp.iterations();
+  sum_request_->lp_work = sum_start_ ? sum_start_->lp_work : lp.work();
   sum_request_->race_iterations = race_iterations;
   sum_request_->equiv_iterations = root_lp_equiv_iters_;
-  sum_request_->helper_syncs = root_fj_syncs_;
+  sum_request_->helper_syncs = sum_start_ ? sum_start_->helper_syncs : root_fj_syncs_;
   sum_request_->t_start = t_start_;
   sum_request_->lp_time = sum_lp_end_ - t_lp0;
   if (is_finite(external_cutoff_)) sum_request_->start_objective = external_cutoff_ + p_.offset;
@@ -9054,7 +9558,9 @@ MipResult Search::hand_on_sums(const DualSimplex& lp, double t_lp0, long long ra
   if (res.has_solution) res.x = inc_x_, res.objective = inc + p_.offset;
   if (!refused_x_.empty()) res.refused_x = refused_x_, res.refused_objective = refused_obj_;
   res.incumbent_refused = inc_orig_refused_.load() > 0;
-  const double lb = std::max(trivial_lb_, root_lp_lb_);
+  double lb = std::max(trivial_lb_.load(), root_lp_lb_);
+  // Behind the cut loop, whose fixings are against the cutoff: no point below both this and the start's objective.
+  if (sum_start_) lb = std::max(trivial_lb_.load(), std::min(lb, external_cutoff_));
   res.bound = res.root_bound = (res.has_solution ? std::min(lb, inc) : lb) + p_.offset;
   return res;
 }
@@ -9819,7 +10325,7 @@ void Search::run_dives(Worker& w) {
 
 void Search::hunt_start() {
   std::lock_guard<std::mutex> lk(hunt_mu_);
-  const double lb = std::max(pool_->lower_bound(), trivial_lb_);
+  const double lb = std::max(pool_->lower_bound(), trivial_lb_.load());
   hunt_state_ = 0;
   hunt_on_ = false;
   hunt_nodes0_ = nodes_.load();
@@ -10266,7 +10772,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
       sl.stats = &ss;
       std::vector<double> sol;
       const double t1 = timer_.elapsed();
-      const bool ok = rens(p_, best_x.data(), incumbent(w) + p_.offset, sl, sol);
+      const bool ok = rens(p_, best_x.data(), sub_cutoff(incumbent(w)), sl, sol);
       if (ok) try_incumbent(w, sol, "face pump + RENS");
       log_.log(2, "  root face pump + RENS: %s, %lld nodes, %lld iters, %.2fs\n", ok ? "found" : "failed", ss.nodes,
                ss.lp_iterations, timer_.elapsed() - t1);
@@ -10994,7 +11500,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
         sl.work_limit = params_.deterministic ? det_secs(10.0) : -1;
         sl.time_limit = capped(std::min(10.0, 0.1 * remaining()));
         const double t1 = timer_.elapsed();
-        const bool ok3 = rens(p_, closest.data(), kInf, sl, sol);
+        const bool ok3 = rens(p_, closest.data(), sub_cutoff(kInf), sl, sol);
         if (ok3) r.x = std::move(sol), r.source = "feasibility pump + RENS";
         log_.log(3, "  root FP + RENS: %s, %.2fs\n", ok3 ? "found" : "failed", timer_.elapsed() - t1);
       }
@@ -11046,7 +11552,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
   // MILP_ROOT_HEUR_RULE_BUDGET: the wait has an incumbent, so of the tasks here it runs RENS only (and the dives);
   // beside the tree after it, RENS only if it did not start in the wait.
   if (!no_submip && opts_.sub_mip_heuristics && opts_.root_heuristics && !rens_skip && rh_runs(kRhRens)) {
-    const double below = incumbent(w) + p_.offset;
+    const double below = sub_cutoff(incumbent(w));
     if (rens_inside) ++g_rrens_inside;
     // Only FP reads the root LP concurrently.
     tasks.push_back([&, below, rens_inside, d = hlp.reduced_costs()](Result& r) {
@@ -11185,7 +11691,7 @@ void Search::root_heuristics(Worker& w, int nthreads, double t_root_in, int part
   static const bool lp_rens_on = std::getenv("MILP_NO_LP_RENS") == nullptr;
   std::vector<Task> lp_backup;  // MILP_OA_LP_BACKUP: the LP sub-MIP held back until the tasks below are joined
   if (lp_rens_on &&!no_submip && opts_.sub_mip_heuristics && !is_finite(incumbent(w))) {
-    const double cut = incumbent(w) + p_.offset;
+    const double cut = sub_cutoff(incumbent(w));
     // MILP_LP_RENS_REL = r (default 1; 0: the old caps): a budget relative to the root's own cost instead of
     // the 2 s / 2x floors (the root waits for this task; enlight_hard: 1.06 s after a 0.3 s root where every
     // other task failed in 0.01 s): at most max(0.5 s, r x the root's time), deterministic max(5e7, 3 r x
@@ -12038,6 +12544,12 @@ int Search::process_impl(Worker& w, Node& node, Node* children) {
     bool honest_known = false;
     const double primal_feas0 = opt.tol.primal_feas;
     for (int round = 0;; ++round) {
+      if (opts_.oa_bounded && solved_.load()) {
+        // The search ends OPTIMAL whatever these rounds find (run). T-1326's chain of 8,193 columns, whose exact tangents do
+        // not settle: solved after 1 s, and in these rounds until the time limit of 10 s.
+        count_outcome(9, node.depth);
+        return 0;
+      }
       bool integral = true;
       const double* lx = lp.x();  // copies the whole point: once, not per column
       for (Index j = 0; j < p_.num_cols() && integral; ++j) {
@@ -14230,6 +14742,10 @@ int Search::unbounded_leaf(Worker& w, Node& node) {
   std::vector<double> sol;
   if (solve_sub_mip(q, w.lb, w.ub, kInf, lim, sol) && p_.max_violation(sol) <= kFeasTol) {
     log_.log(2, "  node %lld: unbounded LP with a feasible point: the problem is unbounded\n", node.id);
+    {
+      std::lock_guard<std::mutex> lk(stop_mu_);
+      claim_x_ = sol;
+    }
     try_incumbent(w, sol, "unbounded");
     root_unbounded_ = true;
     stop_ = true;
@@ -14791,7 +15307,7 @@ int Search::run_lns(SubMipJob& job, LnsState& st, Worker* w, std::unique_lock<st
     std::vector<double> inc = job.inc;
     if (w && !w->det && job.has_inc) incumbent_x(*w, inc);  // the incumbent may have improved meanwhile
     else if (!chain.empty()) inc = chain;
-    const double cut = job.inc_now + p_.offset;
+    const double cut = sub_cutoff(job.inc_now);
     // Objective the call starts from: the cutoff (proximity search: its centre).
     double c_old = job.inc_now;
     bool prox_min = false;  // proximity search asked for its smallest improvement step
@@ -15279,6 +15795,8 @@ void Search::worker_loop(int tid) {
         // No open node and none in work: the tree has ended, and with it a sub-MIP whose worker has left its node
         // (MILP_LNS_BRANCH_FIRST; without it such a worker is active, and pop returns so only once stop_ is set).
         if (end_subs_.load() > 0 && !stop_.exchange(true)) ++g_lbf_ended;
+        // The same for worker 0's climb (MILP_LEVEL_CLIMB), which holds no node either.
+        if (level_climbing_.load()) stop_ = true;
         break;
       }
       have = true;
@@ -15333,7 +15851,7 @@ void Search::worker_loop(int tid) {
       prover_beside(work::now() - prover_seen);
       prover_seen = work::now();
     }
-    if (params_.node_limit >= 0 && nodes_.load() >= params_.node_limit) {
+    if (params_.node_limit >= 0 && nodes_.load() + level_nodes_.load() >= params_.node_limit) {
       std::lock_guard<std::mutex> lk(stop_mu_);
       if (stop_reason_ == Status::Unknown) stop_reason_ = Status::NodeLimit;
       stop_ = true;
@@ -15377,6 +15895,20 @@ void Search::worker_loop(int tid) {
     }
     report_progress();
     poll_race();
+    // MILP_LEVEL_CLIMB: a climb is due. Beside other tree threads this one gives its node back first: they would wait for it
+    // at the end of the tree. (level_climbing_ comes before that: it tells them to end the climb with the tree.)
+    if (tid == 0 && level_ready(tree_work0_ + work::now() - work0)) {
+      level_climbing_ = threads_ > 1;
+      if (have && threads_ > 1) {
+        pool_->push(std::move(cur));
+        have = false;
+        plunge_depth = 0;
+        pool_->done(tid);
+      }
+      const bool climbed = level_check(tree_work0_ + work::now() - work0, 1);
+      level_climbing_ = false;
+      if (climbed) level_limits(tree_work0_ + work::now() - work0);
+    }
     // Deterministic mode on one thread (det1_): as the deterministic tree, not limited to a share of the time limit.
     if (tid == 0 && (++restart_poll & 127) == 0) check_tree_restart(det1_);
     else if (prompt_restart_check_ && restart_check_due_.load(std::memory_order_relaxed) && restart_check_due_.exchange(false)) {
@@ -16084,7 +16616,7 @@ void Search::run_deterministic() {
     if (det_lb_ < kInf && !gap_closed(det_lb_)) band_ray_judge();  // a search that this round finished keeps its answer
     hunt_update(det_lb_, timer_.elapsed());
     fj_iters_mark_ = lp_iters_.load();
-    if (params_.node_limit >= 0 && nodes_.load() >= params_.node_limit) {
+    if (params_.node_limit >= 0 && nodes_.load() + level_nodes_.load() >= params_.node_limit) {
       if (stop_reason_ == Status::Unknown) stop_reason_ = Status::NodeLimit;
       stop_ = true;
     }
@@ -16105,6 +16637,8 @@ void Search::run_deterministic() {
     }
     if (gap_closed(pool_->lower_bound()) || soft_grid_closes() || refusals_close(pool_->lower_bound())) stop_ = true;
     check_tree_restart(true);
+    // MILP_LEVEL_CLIMB: every thread of the search waits here, so the level's solve has them all.
+    if (level_ready(work::now()) && level_check(work::now(), T)) level_limits(work::now());
     poll_race();
     // ~round_nodes average nodes of work per thread per round, split over its virtual workers.
     round_budget = std::clamp<long long>(static_cast<long long>(round_nodes * T / V * tree_node_cost()), 200 * T / V,
@@ -17581,6 +18115,7 @@ Index Search::count_global_fixed() {
 }
 
 void Search::check_tree_restart(bool det) {
+  if (level_hold_.load()) return;  // MILP_LEVEL_CLIMB: behind a bound that an empty level raised
   std::lock_guard<std::mutex> lk(tree_restart_mu_);
   const double frac = once_switch(OnceSwitch::TreeRestart);  // <= 0: off
   // Opt-in MILP_EST_RESTART=1 (A/B against off: 1.021x, 125 -> 121 of 136; mas74 restarted at 9-15k nodes
@@ -17734,6 +18269,7 @@ void Search::fill_restart(MipResult& res, bool with_pool) {
 MipResult Search::run() {
   MipResult res;
   t_start_ = opts_.sum_root ? opts_.sum_root->t_start : timer_.elapsed();
+  level_work0_ = work::now();
   checks0_ = DualSimplex::check_counts();
   cap0_ = node_lp_cap_counts();
   gmi0_ = gmi_reagg_process_counts();
@@ -17813,7 +18349,12 @@ MipResult Search::run() {
     log_.log(1, "Start solution: misses the model by %.3g, its quadratic rows summed exactly (MILP_OA_SIDE_EXACT): its "
              "objective %.10g bounds nothing\n", start_miss, p_.display_sense * start_obj);
   }
-  const bool start_false = start_folded || start_misses;
+  // MILP_START_CHECK (T-1357): nor does that of any other start this search refuses, or takes a worse point in place of,
+  // unless a check of the whole model stands behind it (SearchOptions::start_checked: the linear route's starts). min x + y
+  // with x y = 4 and x, y in [1, 4]: the start (1, 1) misses the product by 3, and its objective 2 pruned the optimum 4.
+  const bool start_unchecked = !opts_.start.empty() && !opts_.start_checked && start_check_enabled() &&
+                               (!start_taken || incumbent_.load() > start_obj - p_.offset);
+  const bool start_false = start_folded || start_misses || start_unchecked;
   // Start repair: presolve's dual reductions (dominated columns, dual bounds) can make the crushed image of a
   // feasible start infeasible here. Rather than keep only its objective as a cutoff, fix the start's integer
   // values except in the violated rows and complete it with a small sub-MIP, so that the start can still feed
@@ -17858,9 +18399,10 @@ MipResult Search::run() {
     } else {
       log_.log(1, "Start solution: violates %d rows after presolve; repair failed, its objective %.10g %s\n", nbad,
                p_.display_sense * start_obj,
-               start_folded   ? "bounds nothing (MILP_QUAD_INT_SLACK)"
-               : start_misses ? "bounds nothing (MILP_OA_SIDE_EXACT)"
-                              : "bounds the search");
+               start_folded      ? "bounds nothing (MILP_QUAD_INT_SLACK)"
+               : start_misses    ? "bounds nothing (MILP_OA_SIDE_EXACT)"
+               : start_unchecked ? "bounds nothing (MILP_START_CHECK)"
+                                 : "bounds the search");
     }
     log_.log(2, "  start repair: %s, %d violated rows, %d of %d integers fixed, %.2fs\n", ok ? "found" : "failed", nbad,
              fixed, ints, timer_.elapsed() - t0);
@@ -18094,6 +18636,7 @@ MipResult Search::run() {
           note_root_lp_bound(lp);
           return;
         }
+        if (sum_counts_on() && root_lp0_iters_ < 0) sum_cols_counts(lp);
         if (face_on() && root_lp0_iters_ < 0) face_root(lp);
         if (root_lp0_iters_ < 0) root_lp0_iters_ = lp.iterations();
         // Sub-MIP job progress after every LP of the cut loop, not only at the root's end: the deterministic
@@ -18198,7 +18741,11 @@ MipResult Search::run() {
                                             [this] { return root_free_threads(); }, &sum_quit_,
                                             opts_.sum_root ? opts_.sum_root->lp_work : 0, restarted_root());
       clh_end();
-      if (sum_quit_) return hand_on_sums(w.lp, t_rlp0, root_lp_race_iters_ + w.lp.iterations() - loop_iters0);
+      if (sum_start_ && !cs.initial_infeasible) sum_cols_behind_cuts(w.lp);
+      if (sum_quit_) {
+        const long long lp0 = sum_start_ ? sum_start_->lp_iterations : w.lp.iterations();
+        return hand_on_sums(w.lp, t_rlp0, root_lp_race_iters_ + lp0 - loop_iters0);
+      }
       if (cs.initial_infeasible) note_root_infeasible(w.lp);
       rt_pre_lp_ = rt_lp_;
       rt_loop_ += timer_.elapsed() - t_loop0, rt_lp_ += cs.initial_lp_time, rt_sep_ += cs.sep_time, rt_resolve_ += cs.resolve_time;
@@ -18226,11 +18773,28 @@ MipResult Search::run() {
       }
       // Root LP and cut loop work (not in lp_iters_) for sub-MIP job progress.
       if (opts_.progress) opts_.progress->fetch_add(w.lp.iterations() - root_progress_);
+      const bool flat_root = flat_root_acts(cs, w.lp.num_rows() - p_.num_rows());
       if (use_pool_) {
         const long long nnz = static_cast<long long>(p_.A.index.size());
         ncp_max_ = static_cast<size_t>(knob("MILP_POOL_MAX", 20000));
         ncp_max_nnz_ = static_cast<long long>(knob("MILP_POOL_NNZ_MULT", 1.0) * static_cast<double>(std::clamp<long long>(10 * nnz, 200000, 4000000)));
-        pool_publish(dropped, nullptr);
+        if (!flat_root) pool_publish(dropped, nullptr);
+      }
+      if (flat_root) {
+        auto count_vbs = [&] {
+          size_t k = 0;
+          for (const auto& v : cut_data_.vlb) k += v.size();
+          for (const auto& v : cut_data_.vub) k += v.size();
+          return k;
+        };
+        const size_t conflicts = cut_data_.conflict_lit.size() / 2, imps = cut_data_.probe_imps.size();
+        const size_t vbs = count_vbs();
+        cut_data_.drop_probing(p_);
+        const size_t vbs_rows = count_vbs();
+        flat_root_acted_ = true;
+        log_.log(1, "Flat root cut loop, no objective: the tree goes without its %zu dropped cuts and the cut probing's "
+                 "%zu conflicts, %zu implied bounds and %zu of %zu variable bounds (MILP_FLAT_ROOT)\n",
+                 dropped.size(), conflicts, imps, vbs - std::min(vbs, vbs_rows), vbs);
       }
       // The root LP before cuts and before the objective-clique fixings (ROOTSTAT lp=).
       root_cs_before_ = cs.rounds > 0 || cs.global_fixed > 0 ? cs.bound_before : w.lp.objective();
@@ -18361,7 +18925,7 @@ MipResult Search::run() {
     root_rows_to_pool(children, nc);
     res.root_lp_work = root_work(w.lp);
     res.root_time = root_elapsed();
-    res.root_bound = std::max(root_bound_.load(), trivial_lb_) + p_.offset;
+    res.root_bound = std::max(root_bound_.load(), trivial_lb_.load()) + p_.offset;
     res.root_lns_ran = root_lns_ran_;
     res.root_lns_improved = root_lns_improved_;
     for (int k = 0; k < nc; ++k) pool_->push(std::move(children[k]));
@@ -18437,6 +19001,7 @@ MipResult Search::run() {
       }
     }
   }
+  if (!stop_.load() && !solved_.load() && pool_->size() > 0) level_search(res);  // MILP_LEVEL_CLIMB
   if (!stop_.load()) tree_fixed0_ = count_global_fixed();
 
   if (!stop_.load() && pool_->size() > 0) {
@@ -19439,8 +20004,9 @@ MipResult Search::run() {
   for (size_t k = 0; k < res.localcut_samples.size(); ++k) {
     res.localcut_samples[k] = opts_.localcut_samples[k] + localcut_taken_[k].load();
   }
-  res.nodes = nodes_.load();
-  res.lp_iterations = lp_iters_.load();
+  res.nodes = nodes_.load() + level_nodes_.load();
+  res.lp_iterations = lp_iters_.load() + level_iters_.load();
+  if (level_raised_) res.level_floor = trivial_lb_ + p_.offset;
   res.lp_work = root_units_ + lp_units_.load();
   res.dive_iterations = dive_iters_.load();
   res.fp_iterations = fp_iters_.load();
@@ -19454,6 +20020,8 @@ MipResult Search::run() {
   res.mem_purged = mem_purged_;
   res.pool_reheld = ncp_reheld_.load();
   res.pool_held_misses = ncp_held_miss_.load();
+  res.flat_root = flat_root_acted_;
+  res.probed_facts = static_cast<long long>(cut_data_.conflict_lit.size() / 2 + cut_data_.probe_imps.size());
   res.tmir_calls = tm_calls_.load(), res.tmir_work = tm_work_.load(), res.tmir_node_work = tm_node_work_.load();
   res.tmir_dense_rows = tm_dense_rows_.load();
   if (tm_yield_ > 0) {
@@ -19482,7 +20050,8 @@ MipResult Search::run() {
   // reported then, triptim1 -2.039 instead of 22.8681). Above the incumbent only through reductions against it:
   // capped by the incumbent below.
   static const bool root_floor = knob("MILP_ROOT_BOUND_FLOOR", 1) > 0;  // 0: the trivial bound only (as before)
-  const double floor_lb = root_floor ? std::max({trivial_lb_, root_lp_lb_, root_bound_.load()}) : trivial_lb_;
+  const double trivial_lb = trivial_lb_.load();
+  const double floor_lb = root_floor ? std::max({trivial_lb, root_lp_lb_, root_bound_.load()}) : trivial_lb;
   double lb = std::max(std::min(pool_->lower_bound(), inc), floor_lb);
   // An incumbent that met the root LP (or trivial) bound within the gap tolerances ended the search: the nodes it
   // closed never reached the pool, so the bound is the root's, not the incumbent (QCQP fuzz case: -19.17998 reported
@@ -19492,7 +20061,7 @@ MipResult Search::run() {
   // trivial bound -8.500045776; in default mode only in the runs where the stop did not reach the root LP first).
   // Asked here, not noted at the stop: the root LP's thread can see the incumbent, and stop at its own bound, before
   // accept_incumbent has compared it with the trivial one.
-  if (solved_.load()) lb = std::min(lb, gap_closed_at(trivial_lb_, inc) ? trivial_lb_ : floor_lb);
+  if (solved_.load()) lb = std::min(lb, gap_closed_at(trivial_lb, inc) ? trivial_lb : floor_lb);
   // Here, not with the tree's statistics: a search that ends at the root refuses points too.
   if (inc_refused_.load() > 0) {
     log_.log(1, "Incumbents refused beyond %.0e or not finite (MILP_INC_FINITE): %lld, %lld of them node LP points\n",
@@ -19524,6 +20093,8 @@ MipResult Search::run() {
   res.incumbent_refused = inc_orig_refused_.load() > 0;
   if (root_unbounded_) {
     res.band_ray = band_claim_;
+    res.exact_ray = ray_found_;
+    res.claim_x = std::move(claim_x_);
     res.unbounded_ray = std::move(claimed_ray_);
     res.status = res.has_solution ? Status::Unbounded : Status::InfeasibleOrUnbounded;
     if (res.has_solution) final_polish(res, inc, -kInf);
@@ -19597,6 +20168,7 @@ MipResult Search::run() {
     if (c == 1) {
       ++g_contra_unbounded;
       res.status = Status::Unbounded;
+      res.exact_ray = ray_found_;
       final_polish(res, inc, -kInf);
       res.bound = -kInf;
       count_contradictions(res, inc);
@@ -19816,6 +20388,8 @@ bool root_contradict_enabled() {
 
 bool polish_pool_enabled() { return knob("MILP_POLISH_POOL", 1) > 0; }
 
+bool start_check_enabled() { return knob("MILP_START_CHECK", 1) > 0; }
+
 PolishPoolCounts polish_pool_counts() {
   PolishPoolCounts c;
   c.answers = g_polish_pool_answers.load();
@@ -19863,6 +20437,21 @@ DiveOverlapCounts dive_overlap_counts() {
   c.ended = g_dive_overlap_ended.load();
   c.stopped = g_dive_overlap_stopped.load();
   c.lns = g_dive_overlap_lns.load();
+  return c;
+}
+
+LevelClimbCounts level_climb_counts() {
+  LevelClimbCounts c;
+  c.due = g_level_due.load();
+  c.left = g_level_left.load();
+  c.climbs = g_level_climbs.load();
+  c.solves = g_level_solves.load();
+  c.empty = g_level_empty.load();
+  c.points = g_level_points.load();
+  c.refused = g_level_refused.load();
+  c.stopped = g_level_stopped.load();
+  c.overtaken = g_level_overtaken.load();
+  c.raised = g_level_raised.load();
   return c;
 }
 
@@ -20039,7 +20628,7 @@ double epigraph_value(const QuadRow& q, std::vector<double>& y) {
 
 }  // namespace
 
-bool improving_ray(const MipProblem& p, const std::vector<double>& x0, const std::vector<double>& d) {
+bool improving_ray(const MipProblem& p, const std::vector<double>& x0, const std::vector<double>& d, double after) {
   const Index n = p.num_cols();
   if (static_cast<Index>(x0.size()) != n || static_cast<Index>(d.size()) != n || !p.implications.empty() ||
       p.quadratic()) {
@@ -20130,11 +20719,9 @@ bool improving_ray(const MipProblem& p, const std::vector<double>& x0, const std
   // The points themselves at three steps along the ray: feasible by the search's own check (rows within their
   // rounding, MILP_INT_SLACK=2's), their objectives falling below the start's.
   std::vector<double> y(static_cast<size_t>(n), 0.0);
-  double last = p.objective(x0);
-  for (const double s : {1e4, 1e8, 1e12}) {
-    const double t = std::max(1.0, std::round(s / dmax));
+  const auto step_to = [&](double at) {
     for (Index j = 0; j < n; ++j) {
-      if (kind[j] == 0) y[j] = v[j].a + t * v[j].b;
+      if (kind[j] == 0) y[j] = v[j].a + at * v[j].b;
     }
     for (const Bilinear& b : p.bilinear) {
       const double fx = b.x_int ? std::round(y[b.x]) : y[b.x], fy = b.y_int ? std::round(y[b.y]) : y[b.y];
@@ -20143,6 +20730,14 @@ bool improving_ray(const MipProblem& p, const std::vector<double>& x0, const std
     for (const QuadRow& q : p.quad_rows) {
       if (q.epigraph >= 0) y[q.epigraph] = epigraph_value(q, y);
     }
+  };
+  if (after > 0.0) step_to(after);
+  double last = p.objective(after > 0.0 ? y : x0);
+  double t = 0.0;
+  for (const double s : {1e4, 1e8, 1e12}) {
+    // From `after` a step apart at least: a direction scaled to integers can be beyond 1e8, and two points then the same.
+    t = std::max(after > 0.0 ? t + 1.0 : 1.0, std::round(s / dmax));
+    step_to(after + t);
     if (!(p.max_violation_resolved(y, 2.0, kRayTol) <= kRayTol)) return false;
     const double obj = p.objective(y);
     if (!std::isfinite(obj) || !(obj < last)) return false;

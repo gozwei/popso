@@ -15,9 +15,12 @@
 #include <vector>
 
 #include "exact_optimum.hpp"
+#include "free_cols_models.hpp"
 #include "fuzz_limit.hpp"
 #include "judge_process.hpp"
 #include "milp/core/heap_count.hpp"
+#include "milp/core/interrupt.hpp"
+#include "milp/core/work.hpp"
 #include "milp/cuts/cut.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/lp/exact_dot.hpp"
@@ -1359,6 +1362,10 @@ void print_coverage(const char* name, bool limits = true) {
     std::printf("  %s magnitudes: %lld reductions beyond the line, %lld columns shifted, %lld reductions skipped\n",
                 name, g_stats.mag_cross, g_stats.mag_shifts, g_stats.mag_skips);
   }
+  if (g_stats.free_pivots + g_stats.free_pairs > 0) {  // free_cols acted
+    std::printf("  %s free columns: %lld substituted beside a large integer coefficient, %lld pairs merged\n", name,
+                g_stats.free_pivots, g_stats.free_pairs);
+  }
   if (g_numeric > 0) std::printf("  %s: %d cases skipped (numerical trouble)\n", name, g_numeric);
   if (g_tolerance > 0) std::printf("  %s: %d cases with a tolerance-level objective difference\n", name, g_tolerance);
   if (DualSimplex::farkas_tol_mode() != 0) {
@@ -1763,15 +1770,37 @@ PresolveOptions fuzz_options(int it, int sparsify, const PresolveOptions* base) 
   }();
   opt.product_partition = products_env >= 0 ? products_env
                           : ((it / 16) ^ (it / 64) ^ (it / 1024)) % 2 == 1 ? 1 + (it / 2) % 3 : 0;
+  // Equations over integers that contradict each other modulo two (T-1337, opt-in): MILP_PARITY_INFEAS=0 / 1 sets it in
+  // every case; else on where an odd number of bits 8, 16 and 256 are set (about half the cases). Few models here have
+  // some: tests/test_parity_infeas.cpp has them.
+  static const int refute_env = [] { const char* v = std::getenv("MILP_PARITY_INFEAS"); return v ? std::atoi(v) != 0 : -1; }();
+  opt.parity_infeas = refute_env >= 0 ? refute_env != 0 : ((it / 8) ^ (it / 16) ^ (it / 256)) % 2 == 1;
   // Coefficients tightened to no less than their gap (T-1089): MILP_COEF_TIGHT_ROUND=0 / 1 sets it in every case;
   // else on where an odd number of bits 32, 512 and 2048 are set (about half the cases).
   static const int ctround_env = [] { const char* v = std::getenv("MILP_COEF_TIGHT_ROUND"); return v ? std::atoi(v) != 0 : -1; }();
   opt.coef_tight_round = ctround_env >= 0 ? ctround_env != 0 : ((it / 32) ^ (it / 512) ^ (it / 2048)) % 2 == 1;
-  // Probing's liftings against the symmetry (T-1311, opt-in): MILP_LIFT_SYM=0 / 1 sets it in every case; else on where an odd
-  // number of bits 2, 512 and 4096 are set (about half the cases). Few models here have a group of 100 or more: mostly
-  // the choice is what this covers; tests/test_lift_symmetry.cpp has the models where it acts.
-  static const int liftsym_env = [] { const char* v = std::getenv("MILP_LIFT_SYM"); return v ? std::atoi(v) != 0 : -1; }();
-  opt.lift_sym = liftsym_env >= 0 ? liftsym_env != 0 : ((it / 2) ^ (it / 512) ^ (it / 4096)) % 2 == 1;
+  // Probing's liftings against the symmetry (T-1311): MILP_LIFT_SYM=0 to 3 sets it in every case; else on where an odd
+  // number of bits 2, 512 and 4096 are set (about half the cases), at 2 (T-1321) with bit 8; 3 (T-1322; the default since
+  // T-1389) only by the variable and in the cases at the defaults. Few models here have a group of 100 or more: mostly the
+  // choice is what this covers; tests/test_lift_symmetry.cpp has the models where it acts.
+  static const int liftsym_env = [] {
+    const char* e = std::getenv("MILP_LIFT_SYM");
+    const int v = e ? std::atoi(e) : -1;
+    return !e || v == 2 || v == 3 ? v : v != 0;  // as PresolveOptions::from_env reads it
+  }();
+  opt.lift_sym = liftsym_env >= 0 ? liftsym_env : ((it / 2) ^ (it / 512) ^ (it / 4096)) % 2 == 1 ? 1 + (it / 8) % 2 : 0;
+  // Free continuous columns (T-1369; the default 3 since T-1389): MILP_FREE_COLS=0 to 3 sets it in every case; else on
+  // where an odd number of bits 32, 256 and 8192 are set (about half the cases): both rules in half of these, each alone
+  // in a quarter. Rule 1 needs an equation with free columns and an integer of a large coefficient:
+  // random_free_column_model has them.
+  static const int freecols_env = [] {
+    const char* v = std::getenv("MILP_FREE_COLS");
+    return v && *v ? std::clamp(std::atoi(v), 0, 3) : -1;
+  }();
+  opt.free_cols = freecols_env >= 0                                    ? freecols_env
+                  : ((it / 32) ^ (it / 256) ^ (it / 8192)) % 2 == 0 ? 0
+                  : it / 2 % 2 == 1                                 ? 3
+                                                                    : 1 + it / 4 % 2;
   return opt;
 }
 
@@ -1847,6 +1876,7 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_COST_CANCEL_ROUND", [](PresolveOptions& o) { o.cost_cancel_round = true; }},
     {"MILP_EXACT_SIDE_RECORD", [](PresolveOptions& o) { o.exact_side_record = true; }},
     {"MILP_PARITY_FIX", [](PresolveOptions& o) { o.parity_fix = false; }},
+    {"MILP_PARITY_INFEAS", [](PresolveOptions& o) { o.parity_infeas = true; }},
     {"MILP_PROBE_EXACT_BOUNDS", [](PresolveOptions& o) { o.probe_exact_bounds = true; }},
     {"MILP_VI_AGG", [](PresolveOptions& o) { o.vi_agg = 0; }},  // the default before T-1210
     {"MILP_VI_AGG", [](PresolveOptions& o) { o.vi_agg = 2; }},
@@ -1856,7 +1886,9 @@ const SingleSwitch kSingleSwitches[] = {
     {"MILP_MERGE_ITEMS", [](PresolveOptions& o) { o.merge_items = false; }},  // the default before T-0993
     {"MILP_PRODUCT_PARTITION", [](PresolveOptions& o) { o.product_partition = 2; }},
     {"MILP_COEF_TIGHT_ROUND", [](PresolveOptions& o) { o.coef_tight_round = false; }},  // the default before T-1092
-    {"MILP_LIFT_SYM", [](PresolveOptions& o) { o.lift_sym = true; }},
+    {"MILP_LIFT_SYM", [](PresolveOptions& o) { o.lift_sym = 1; }},
+    {"MILP_LIFT_SYM", [](PresolveOptions& o) { o.lift_sym = 2; }},
+    {"MILP_FREE_COLS", [](PresolveOptions& o) { o.free_cols = 0; }},  // the default before T-1389
 };
 constexpr int kNumSingleSwitches = static_cast<int>(std::size(kSingleSwitches));
 
@@ -1957,12 +1989,14 @@ const NamedField kNamedFields[] = {
     POPSO_NAMED_FIELD("MILP_SUBST_EXACT", subst_exact),
     POPSO_NAMED_FIELD("MILP_SUBST_ROUNDOFF", subst_roundoff),
     POPSO_NAMED_FIELD("MILP_COST_CANCEL_ROUND", cost_cancel_round),
+    POPSO_NAMED_FIELD("MILP_FREE_COLS", free_cols),
     POPSO_NAMED_FIELD("MILP_COEF_TIGHT_ROUND", coef_tight_round),
     POPSO_NAMED_FIELD("MILP_EXACT_SIDE_RECORD", exact_side_record),
     POPSO_NAMED_FIELD("MILP_FIXED_VALUE_ERR", fixed_value_err),
     POPSO_NAMED_FIELD("MILP_COEF_ERR_RANGE", coef_err_range),
     POPSO_NAMED_FIELD("MILP_IMPLIED_MARGIN", implied_margin),
     POPSO_NAMED_FIELD("MILP_PARITY_FIX", parity_fix),
+    POPSO_NAMED_FIELD("MILP_PARITY_INFEAS", parity_infeas),
     POPSO_NAMED_FIELD("MILP_MERGE_ITEMS", merge_items),
     POPSO_NAMED_FIELD("MILP_PRODUCT_PARTITION", product_partition),
     POPSO_NAMED_FIELD("MILP_SIDE_RECORD", side_record),
@@ -2071,6 +2105,8 @@ SolveResult presolved_solve(const Model& m, const PresolveOptions& opt, const So
   g_stats.mag_cross += pre.stats().mag_cross;
   g_stats.mag_shifts += pre.stats().mag_shifts;
   g_stats.mag_skips += pre.stats().mag_skips;
+  g_stats.free_pivots += pre.stats().free_pivots;
+  g_stats.free_pairs += pre.stats().free_pairs;
   if (ps == PresolveStatus::Infeasible) {
     b.status = Status::Infeasible;
   } else if (ps == PresolveStatus::Unbounded) {
@@ -5331,7 +5367,138 @@ MipProblem random_group_model(std::mt19937& rng) {
   return b.build();
 }
 
+// Integer columns of [0, 2]: four doubleton equations, three longer ones (each with a column that can go), and
+// inequalities over all of them. Every substitution is one between integer points: whichever of them a presolve makes,
+// its feasible points are those of the model.
+MipProblem stoppable_model() {
+  Builder b;
+  std::vector<Index> x;
+  for (const double c : {3, -2, 4, -5, 1, 2, -3, 1, -1, 2, -4}) x.push_back(b.col(c, 0.0, 2.0, true));
+  b.row(2.0, 2.0, {{x[4], 1.0}, {x[0], 1.0}});
+  b.row(0.0, 0.0, {{x[5], 1.0}, {x[1], -1.0}});
+  b.row(2.0, 2.0, {{x[6], 1.0}, {x[2], 1.0}});
+  b.row(0.0, 0.0, {{x[7], 1.0}, {x[3], -1.0}});
+  b.row(3.0, 3.0, {{x[8], 1.0}, {x[0], 1.0}, {x[1], 1.0}});
+  b.row(2.0, 2.0, {{x[9], 1.0}, {x[2], 1.0}, {x[3], 1.0}});
+  b.row(4.0, 4.0, {{x[10], 1.0}, {x[4], 1.0}, {x[1], 1.0}, {x[3], 1.0}});
+  b.row(-kInf, 9.0, {{x[4], 2.0}, {x[5], 3.0}, {x[6], 1.0}, {x[7], 2.0}, {x[0], 1.0}});
+  b.row(2.0, kInf, {{x[8], 1.0}, {x[6], 1.0}, {x[10], 1.0}, {x[5], -1.0}});
+  b.row(-kInf, 5.0, {{x[9], 2.0}, {x[7], 1.0}, {x[4], 1.0}, {x[2], 1.0}});
+  return b.build();
+}
+
+// The feasible points of pre's problem, back in the columns of p (the model), sorted; each has p's objective.
+std::vector<std::vector<double>> restored_points(const MipProblem& p, const Presolver& pre) {
+  std::vector<std::vector<double>> out;
+  for (const std::vector<double>& y : enumerate_feasible(pre.reduced())) {
+    out.push_back(pre.postsolve(y));
+    CHECK_NEAR(p.objective(out.back()), pre.reduced().objective(y), 1e-9);
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
 }  // namespace
+
+// MILP_PRESOLVE_DEADLINE (T-1327; on by default since T-1389): a presolve that a limit stops inside its loops over the
+// equations.
+TEST(presolve_deadline_stops_between_reductions) {
+  const MipProblem p = stoppable_model();
+  std::vector<std::vector<double>> pts = enumerate_feasible(p);
+  std::sort(pts.begin(), pts.end());
+  REQUIRE(pts.size() > 5);
+  PresolveOptions off = only_subst();
+  off.aggregation = true;
+  off.deadline = false;
+  PresolveOptions on = off;
+  on.deadline = true;
+
+  // Without a limit the switch changes nothing, the work count included.
+  Presolver a, b;
+  long long w = work::now();
+  REQUIRE(a.run(p, off, kQuiet) == PresolveStatus::Reduced);
+  const long long work_off = work::now() - w;
+  w = work::now();
+  REQUIRE(b.run(p, on, kQuiet) == PresolveStatus::Reduced);
+  CHECK_EQ(work::now() - w, work_off);
+  const long long aggs = a.stats().aggregations, subs = a.stats().substitutions;
+  CHECK(aggs >= 2);
+  CHECK(subs >= 2);
+  CHECK_EQ(b.stats().aggregations, aggs);
+  CHECK_EQ(b.stats().substitutions, subs);
+  CHECK(b.reduced().row_lb == a.reduced().row_lb && b.reduced().row_ub == a.reduced().row_ub);
+  CHECK(b.reduced().A.value == a.reduced().A.value && b.reduced().cost == a.reduced().cost);
+  CHECK(!b.stats().stopped);
+  CHECK_EQ(b.stats().stopped_step, 0);
+  CHECK_EQ(a.stats().loop_work, 0);
+  CHECK(b.stats().loop_work > 0);
+  CHECK(restored_points(p, a) == pts);
+
+  // A work stop at every count of the run: whichever reductions are made, the points and their objectives are the model's.
+  std::set<long long> in_aggregate, in_substitute;  // the reductions made by the runs stopped in each loop
+  bool ended = false;
+  for (long long n = 0; n <= work_off + b.stats().loop_work + 1; ++n) {
+    const work::StopScope stop(work::now() + n);
+    Presolver pre;
+    REQUIRE(pre.run(p, on, kQuiet) == PresolveStatus::Reduced);
+    const PresolveStats& st = pre.stats();
+    CHECK(restored_points(p, pre) == pts);
+    CHECK(st.stopped || (st.aggregations == aggs && st.substitutions == subs));
+    CHECK(st.stopped_step == 0 || st.stopped);
+    if (st.stopped_step == 1) in_aggregate.insert(st.aggregations + st.substitutions);
+    if (st.stopped_step == 2) in_substitute.insert(st.aggregations + st.substitutions);
+    ended = ended || !st.stopped;
+  }
+  CHECK(ended);
+  CHECK(in_aggregate.size() >= 2 && *in_aggregate.rbegin() < aggs + subs);
+  CHECK(in_substitute.size() >= 2 && *in_substitute.rbegin() < aggs + subs);
+
+  // The clock: a deadline that has passed stops it before the first round; without the switch nobody looks.
+  const DeadlineScope past(0.0);
+  Presolver c, d;
+  REQUIRE(c.run(p, on, kQuiet) == PresolveStatus::Reduced);
+  CHECK(c.stats().stopped);
+  CHECK_EQ(c.stats().aggregations + c.stats().substitutions, 0);
+  CHECK(restored_points(p, c) == pts);
+  REQUIRE(d.run(p, off, kQuiet) == PresolveStatus::Reduced);
+  CHECK_EQ(d.stats().aggregations, aggs);
+  CHECK_EQ(d.stats().substitutions, subs);
+}
+
+// The solver sets the limits: in deterministic mode counts of work, the work limit and the time limit's worth. Both are
+// 100000 units here, reached after a little more than half of the 400 substitutions.
+TEST(presolve_deadline_deterministic_by_work) {
+  // x_k + x_(k+1) = 1 for 400 k, and one long row over all of them for the substitutions to walk.
+  Builder b;
+  std::vector<std::pair<Index, double>> all;
+  for (int k = 0; k <= 400; ++k) all.push_back({b.col(k % 7 - 3.0, 0.0, 1.0, true), 1.0 + k % 5});
+  for (int k = 0; k < 400; ++k) b.row(1.0, 1.0, {{all[k].first, 1.0}, {all[k + 1].first, 1.0}});
+  b.row(-kInf, 700.0, all);
+  const Model m = b.b.build();
+  const auto rows = [&m](const char* on, double time_limit, double work_limit) {
+    milp_test::ScopedEnv env("MILP_PRESOLVE_DEADLINE", on);
+    SolverParams params;
+    params.verbosity = 0;
+    params.threads = 1;
+    params.deterministic = true;
+    params.time_limit = time_limit;
+    params.work_limit = work_limit;
+    const PresolveSummary s = solve(m, params).stats.presolve;
+    CHECK(s.ran);
+    CHECK_EQ(s.rows_before, 401);
+    return s.rows;
+  };
+  const Index full = rows("0", 1e4, -1.0);
+  CHECK_EQ(rows("1", 1e4, -1.0), full);
+  CHECK_EQ(rows("0", 1e4, 1e5), full);
+  const Index at_work = rows("1", 1e4, 1e5);
+  CHECK(at_work > full && at_work < 401);
+  CHECK_EQ(rows("1", 1e4, 1e5), at_work);
+  CHECK_EQ(rows(nullptr, 1e4, 1e5), at_work);  // the default since T-1389
+  const Index at_time = rows("1", 1e-4, -1.0);
+  CHECK(at_time > full && at_time < 401);
+  CHECK_EQ(rows("1", 1e-4, -1.0), at_time);
+}
 
 TEST(group_prop_keeps_feasible_points) {
   // One-of group propagation and shaving on enumerable models: every feasible point lies within the derived
@@ -5872,9 +6039,11 @@ TEST(probing_lifting_keeps_feasible_points) {
       // The problem with the first liftings of presolve's order, as MILP_LIFT_SYM may cut it (lift_symmetry.hpp): with
       // any number of them no feasible point is lost, and the choice never goes past the cap.
       const std::vector<size_t> order = lift_order(pr);
-      const LiftChoice choice = choose_lifts(p, pr, order, p.A.nnz() / 10);
-      CHECK(choice.take <= choice.under_cap && choice.under_cap <= order.size());
-      CHECK(choice.acts || choice.take == choice.under_cap);
+      for (const int value : {1, 2, 3}) {
+        const LiftChoice choice = choose_lifts(p, pr, order, p.A.nnz() / 10, kInf, value);
+        CHECK(choice.take <= choice.under_cap && choice.under_cap <= order.size());
+        CHECK(choice.acts || choice.take == choice.under_cap);
+      }
       bool all = true;
       for (size_t count = 0; count <= order.size(); ++count) {
         const MipProblem q = with_lifts(p, pr, order, count);
@@ -6145,6 +6314,119 @@ TEST(presolve_random_substitution_milps_match_no_presolve) {
   CHECK(subst > iters / 10);
   CHECK(by_rows > iters / 40);
   CHECK(grew > iters / 100);
+}
+
+namespace {
+
+// Two presolves that gave the same problem, entry for entry and to the bit, by the same steps.
+bool same_presolve(const Presolver& a, const Presolver& b) {
+  const MipProblem &p = a.reduced(), &q = b.reduced();
+  return p.A.num_major == q.A.num_major && p.A.num_minor == q.A.num_minor && p.A.start == q.A.start &&
+         p.A.index == q.A.index && p.A.value == q.A.value && p.row_lb == q.row_lb && p.row_ub == q.row_ub &&
+         p.col_lb == q.col_lb && p.col_ub == q.col_ub && p.cost == q.cost && p.is_int == q.is_int && p.offset == q.offset &&
+         a.col_map() == b.col_map() && a.steps() == b.steps() && a.stats().rounds == b.stats().rounds &&
+         a.stats().aggregations == b.stats().aggregations && a.stats().substitutions == b.stats().substitutions;
+}
+
+// Two long rows over the columns of 300 doubleton equations and 300 equations of three columns, each with decimals (the
+// coefficients that the substitutions make are rounded: subst_roundoff's records). Of an equation's columns the long rows
+// hold the one that goes, and of the others some (written in place, or cancelled) and some not (new entries).
+MipProblem long_row_model() {
+  Builder b;
+  std::vector<std::pair<Index, double>> all, half;
+  const auto add = [&](Index j, double a, int k) {
+    all.push_back({j, a});
+    if (k % 2 == 0) half.push_back({j, a + 0.1});
+  };
+  std::vector<Index> kept;
+  for (int k = 0; k < 300; ++k) {
+    const Index u = b.col(0.1 * (k % 7), 0.0, 3.0, false), v = b.col(1.0 - 0.3 * (k % 5), 0.0, 2.0 + k % 3, false);
+    b.row(1.3, 1.3, {{u, 1.0}, {v, 0.7}});
+    add(u, 1.1 + 0.1 * (k % 11), k);
+    if (k % 3 == 0) add(v, 0.2 + 0.1 * (k % 4), k);
+    if (k % 3 == 1) add(v, 0.7 * (1.1 + 0.1 * (k % 11)), k);  // cancels
+    kept.push_back(v);
+  }
+  for (int k = 0; k < 300; ++k) {
+    const Index p = b.col(0.2 * (k % 3), -kInf, kInf, false), q = b.col(0.5, 0.0, 1.0, k % 4 == 0);
+    const Index r = b.col(-0.7, 0.0, 1.5, false);
+    b.row(0.9, 0.9, {{p, 1.0}, {q, 0.3}, {r, 0.6}});
+    add(p, 0.9 + 0.1 * (k % 13), k);
+    if (k % 2 == 0) add(q, 0.4, k / 2);
+    if (k % 5 == 0) add(r, 0.6 * (0.9 + 0.1 * (k % 13)), k);  // cancels
+    kept.push_back(q);
+    kept.push_back(r);
+  }
+  b.row(-kInf, 700.0, all);
+  b.row(100.0, kInf, half);
+  for (size_t k = 0; k + 5 < kept.size(); k += 3) {
+    b.row(-kInf, 2.9, {{kept[k], 1.0}, {kept[k + 2], 0.9}, {kept[k + 5], 1.7}});
+  }
+  return b.build();
+}
+
+}  // namespace
+
+// MILP_SUBST_INDEX (T-1371): the presolved model with the index of the long rows' positions is the one without it.
+TEST(presolve_subst_index_long_row) {
+  const milp_test::ScopedEnv check("MILP_DEBUG_SUBST_INDEX", "1");
+  const MipProblem p = long_row_model();
+  PresolveOptions alone = only_subst();
+  alone.aggregation = true;
+  for (PresolveOptions o : {alone, PresolveOptions{}}) {
+    o.subst_index = 0;
+    Presolver off;
+    REQUIRE(off.run(p, o, kQuiet) == PresolveStatus::Reduced);
+    CHECK(off.stats().aggregations >= 300);
+    CHECK(off.stats().substitutions >= 300);
+    CHECK(off.stats().subst_records > 0);
+    CHECK_EQ(off.stats().subst_indexed, 0);
+    for (const int level : {1, 2}) {
+      o.subst_index = level;
+      Presolver on;
+      REQUIRE(on.run(p, o, kQuiet) == PresolveStatus::Reduced);
+      CHECK_EQ(on.steps().size(), off.steps().size());
+      CHECK(same_presolve(off, on));
+      CHECK(on.stats().subst_indexed >= 2);
+      CHECK(on.stats().subst_touched < off.stats().subst_touched / 5);
+      CHECK(on.stats().subst_records < off.stats().subst_records);
+    }
+    std::printf("  long row: %d columns left, %d steps, %lld entries touched without the index\n",
+                static_cast<int>(off.reduced().A.num_major), static_cast<int>(off.steps().size()),
+                off.stats().subst_touched);
+  }
+}
+
+// ... and with every row indexed (level 2), over random models and the option mix, the work of the loops too.
+TEST(presolve_subst_index_random) {
+  const milp_test::ScopedEnv check("MILP_DEBUG_SUBST_INDEX", "1");
+  std::mt19937 rng(fuzz_seed(137100u));
+  const int iters = fuzz_iters(6000);
+  PresolveOptions plain;  // more substitutions, as in presolve_random_substitution_milps_match_no_presolve
+  plain.bound_tightening = false;
+  plain.probing = false;
+  long long reduced = 0, indexed = 0, steps = 0;
+  for (int it = 0; it < iters; ++it) {
+    const Model m = it % 3 == 0 ? random_structured_model(rng) : random_subst_model(rng, it % 3 == 1);
+    MipProblem p;
+    if (!MipProblem::from_model(m, &p)) continue;
+    PresolveOptions o = fuzz_case_options(it, -1, it % 2 == 1 ? &plain : nullptr);
+    o.deadline = true;  // (count_substitute() counts)
+    o.subst_index = 0;
+    Presolver off, on;
+    const PresolveStatus s = off.run(p, o, kQuiet);
+    o.subst_index = 2;
+    const bool same = on.run(p, o, kQuiet) == s && (s != PresolveStatus::Reduced || same_presolve(off, on)) &&
+                      on.stats().loop_work == off.stats().loop_work;
+    if (!CHECK(same)) std::fprintf(stderr, "  case %d: MILP_SUBST_INDEX=2 gives another presolve\n", it);
+    reduced += s == PresolveStatus::Reduced;
+    indexed += on.stats().subst_indexed;
+    steps += on.stats().aggregations + on.stats().substitutions;
+  }
+  std::printf("  subst index: %lld of %d reduced, %lld rows indexed, %lld substitutions\n", reduced, iters, indexed, steps);
+  CHECK(reduced > iters / 4);
+  CHECK(indexed > iters / 4);
+  CHECK(steps > iters / 4);
 }
 
 // Facility covering models: binary facilities y_i, binary assignments x_ij with x_ij <= y_i (aggregated
@@ -8700,6 +8982,18 @@ Model random_near_parallel_model(std::mt19937& rng) {
   return b.build();
 }
 
+// Free columns in equations with an integer column of a large coefficient, neos-4984115-canche's shape (T-1369's family;
+// free_cols_models.hpp): the units p x - q y - K z = r with x and y free, on their own or in a chain, K from 150 to 3e6.
+// For the option's first rule. Its second needs two free columns whose costs balance but for rounding, and the scaling
+// rounds every cost: such a pair makes most scaled models unbounded by 1e-16 of a cost, with the option and without it, and
+// the solves that judge call some of them UNBOUNDED and some optimal (41 of 54 failing cases in 400; the other 13
+// came from directions of cost 0, hence margin). tests/test_free_cols.cpp enumerates models with the pair, not scaled.
+Model random_free_column_model(std::mt19937& rng) {
+  milp_test::Draw draw(rng);
+  const bool chain = draw.in(0, 1) == 1;
+  return milp_test::random_free_col_units(rng, chain, false, true).model();
+}
+
 // MILP_FUZZ_DEFAULT_MODE=1: the scaled tests solve in the default (opportunistic) mode, as before T-0128.
 bool fuzz_default_mode() {
   static const bool on = [] { const char* v = std::getenv("MILP_FUZZ_DEFAULT_MODE"); return v && std::atoi(v) != 0; }();
@@ -10717,6 +11011,30 @@ TEST(presolve_random_scaled_near_parallel_milps_match_no_presolve) {
   // are skipped either way, after a solve of ~1-4 s each. Seed 1230017, 300 cases (head of T-0123 / main 9ca9dd3):
   // at 20000 nodes 176 / 179 cases compared, 0 / 72 failed, 300 s a run; at 2000 175 / 177, 0 / 71, 12 s.
   run_scaled("near_parallel", 1230017u, [](std::mt19937& g) { return random_near_parallel_model(g); }, false, 2000);
+}
+
+TEST(presolve_random_scaled_free_columns_milps_match_no_presolve) {
+  run_scaled("free_columns", 13690001u, [](std::mt19937& g) { return random_free_column_model(g); });
+}
+
+// What the family above is for: free_cols' first rule acts on at least half of its cases, scaled as the long fuzz scales
+// them (MILP_FREE_COLS, T-1369).
+TEST(presolve_free_columns_family_acts) {
+  std::mt19937 rng(13690001u);
+  const int cases = milp_test::sanitized_count(400, 40);
+  int pivots = 0;
+  for (int it = 0; it < cases; ++it) {
+    const ScaledModel s = scale_model(random_free_column_model(rng), rng);
+    MipProblem p;
+    REQUIRE(MipProblem::from_model(s.m, &p));
+    PresolveOptions opt;
+    opt.free_cols = 3;
+    Presolver pre;
+    pre.run(p, opt, Logger(0));
+    pivots += pre.stats().free_pivots > 0;
+  }
+  std::printf("  %d scaled cases: columns substituted in %d\n", cases, pivots);
+  CHECK(pivots >= cases / 2);
 }
 
 TEST(presolve_int_slack_orig_takes_the_optimum_the_presolved_rows_lost) {

@@ -224,6 +224,18 @@ bool QuadRow::linearize(const double* x, std::vector<double>& grad, std::vector<
     for (size_t m = 0; m < cone_a.size(); ++m) {
       for (const auto& [j, a] : cone_a[m]) grad_add(grad, coef, j, a * y[m] / r);
     }
+    if (cone_own_side) {
+      for (const auto& [j, h] : cone_h) grad_add(grad, coef, j, -h);
+      grad_collect(grad, coef);
+      rhs = cone_h0 - cone_gamma / r;
+      double size = std::abs(cone_h0) + cone_gamma / r;
+      for (size_t m = 0; m < cone_b.size(); ++m) {
+        const double t = cone_b[m] * (y[m] / r);
+        rhs -= t, size += std::abs(t);
+      }
+      rhs += 4.0 * static_cast<double>(cone_b.size() + 2) * std::numeric_limits<double>::epsilon() * size;
+      return !coef.empty() && std::isfinite(rhs);
+    }
     double hx = cone_h0;
     for (const auto& [j, h] : cone_h) {
       grad_add(grad, coef, j, -h);

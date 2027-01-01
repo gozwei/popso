@@ -228,24 +228,32 @@ class Regressions(unittest.TestCase):
     def test_root_tree_early(self):
         """T-1249 (MILP_ROOT_TREE_EARLY, 2 by default since T-1255; tests/test_tree_early.cpp has each end of the search):
         the root that goes on without its last heuristic, with 1 and with nothing set, on test_root_rens_beside_tree's
-        models: the optima, and each task the root left is reported once. How often the root goes on is up to the clock,
-        but some run with nothing set does."""
+        models: the optima, and each task the root left is reported once. How often the root goes on is up to the clock:
+        on a loaded machine the last task can end before the root's thread wakes up, in all of the runs (T-1376). So that
+        the root goes on by default is asserted on the runs with MILP_DEBUG_TREE_EARLY_HOLD, which keeps the last task
+        there for 5 s more or until the search ends; MILP_RESTART_MIN rules out a root restart, for which the root would
+        wait. The same runs with MILP_ROOT_TREE_EARLY=0 leave nothing beside the tree."""
         left = r"(?m)^\s*root early tree: the root goes on beside the last heuristic, "
         ended = r"(?m)^\s*root \S.* beside the tree: (?:improved|found|failed|stopped|left out), ended at "
+        held = {"MILP_DEBUG_TREE_EARLY_HOLD": "5", "MILP_RESTART_MIN": "1000"}
+        off = {**held, "MILP_ROOT_TREE_EARLY": "0"}
         releases = 0
         for model, optimum in (("intclose3.mps", -1550.807143), ("t0159_near_integral8318.mps", -139.5964772),
                                ("t0164_near_integral2327.mps", -61.20511961),
                                ("t0366_sparsify11559_presolved.mps", -36.75), ("t0161_implint5104.mps", 10.0),
                                ("t0446_sparsify505.mps", -13.59374999), ("t0570_structured5370.mps", 6.0)):
-            for threads, switches in (("2", {"MILP_ROOT_TREE_EARLY": "1"}), ("4", {})):
+            for threads, switches in (("2", {"MILP_ROOT_TREE_EARLY": "1"}), ("4", {}), ("4", held), ("4", off)):
                 with self.subTest(model=model, threads=threads, switches=switches):
                     out = run(model, ["--verbosity", "2", "--threads", threads], switches)
                     status, objective = answer(out)
                     self.assertEqual(status, "OPTIMAL")
                     self.assertAlmostEqual(objective, optimum, delta=1e-6 * max(1.0, abs(optimum)))
                     self.assertEqual(len(re.findall(ended, out)), len(re.findall(left, out)))
-                    if not switches:
+                    if switches is held:
                         releases += len(re.findall(left, out))
+                    elif switches is off:
+                        self.assertNotIn("root early tree", out)
+                        self.assertNotIn("beside the tree", out)
         self.assertGreater(releases, 0)
 
     def test_tmir_dropval_case13644(self):
@@ -1853,6 +1861,41 @@ class Regressions(unittest.TestCase):
                                 log.write_text(out)
                                 self.assertEqual(bench.log_stats(log).get("cost_cancel_round"), int(m.group(1)))
 
+    def test_free_cols(self):
+        """T-1369 (MILP_FREE_COLS, 3 since T-1389): two free columns f and g with the same rows whose costs agree in the
+        decimals (-99.9 + 100.2 and 0.3) and differ by 2.8e-15 in the doubles, a ray of the stored model, and an equation
+        x - y - 1000 z = 0 with x and y free. No OPTIMAL at 0 or with bit 1 alone; with bit 2 the optimum 5.55
+        (0.3 and 5.25), with the line that counts both rules (benchmarks/run.py reads it as free_pivots and free_pairs).
+        Without presolve neither rule acts, whatever the switch; the LP's tolerance decides the answer there."""
+        sys.path[:0] = [os.path.join(SOURCE, "benchmarks")]
+        try:
+            import run as bench
+        finally:
+            del sys.path[:1]
+        for value, pivots, pairs in ((None, 1, 1), ("0", 0, 0), ("1", 1, 0), ("2", 0, 1), ("3", 1, 1)):
+            switches = {} if value is None else {"MILP_FREE_COLS": value}
+            for mode in ([], ["--deterministic"], ["--no-presolve"]):
+                for threads in ("1", "4"):
+                    with self.subTest(switches=switches, mode=mode, threads=threads):
+                        out = run("t1369_free_cols.mps", ["--threads", threads, *mode], switches)
+                        status, objective = answer(out)
+                        off = mode == ["--no-presolve"]
+                        if off:
+                            pass
+                        elif pairs:
+                            self.assertEqual(status, "OPTIMAL")
+                            self.assertAlmostEqual(objective, 5.55, delta=1e-6)
+                        else:
+                            self.assertNotEqual(status, "OPTIMAL")
+                        if off or not pivots + pairs:
+                            self.assertNotIn("MILP_FREE_COLS", out)
+                            continue
+                        with tempfile.TemporaryDirectory() as tmp:
+                            log = pathlib.Path(tmp) / "log"
+                            log.write_text(out)
+                            stats = bench.log_stats(log)
+                        self.assertEqual((stats.get("free_pivots"), stats.get("free_pairs")), (pivots, pairs))
+
     def test_coef_tight_round_cover(self):
         """T-1089 (MILP_COEF_TIGHT_ROUND, on since T-1092; T-1086's witness, two binaries): with 0 y's coefficient 2^37 is
         tightened to 1.37e-6 less than the gap: OPTIMAL 14 for 5. By default 5, the row written as >= or negated as <=,
@@ -2255,10 +2298,10 @@ class Regressions(unittest.TestCase):
         (T-0682) gives =3's status on all of them: the five misses are within 1e-6 plus 4 ulp of that term. Objective,
         Nodes and Work are those of =0. On arm64 each case is as listed; elsewhere the search may return another point,
         and the status has to agree with what the warning says of it. #3709 runs on arm64 only: on x86 its solve runs to the
-        time limit, and a solve the clock stops does not repeat its Work. #5985 has its bad point with MILP_INC_ORIG=0 only:
-        with the default (since T-1092) the answer is a point at the same objective that misses nothing. #7051 has its
-        bad point with MILP_BLOCK_SPLIT=0 only: solved block by block (the default since T-1289) its point misses
-        nothing."""
+        time limit, and a solve the clock stops does not repeat its Work. #5985 has its bad point with MILP_INC_ORIG=0 and
+        MILP_CUT_OFF_KEEP=0 only: with either default (since T-1092, since T-1389) the answer is a point at the same
+        objective that misses nothing. #7051 has its bad point with MILP_BLOCK_SPLIT=0 only: solved block by block (the
+        default since T-1289) its point misses nothing."""
         arm64 = platform.machine() in ("arm64", "aarch64")
         residue = ["--gap", "0", "--abs-gap", "1e-9", "--node-limit", "20000", "--no-presolve"]
         for model, args, large in (("t0660_near_parallel4381.mps", [], True),
@@ -2276,7 +2319,7 @@ class Regressions(unittest.TestCase):
                 continue
             with self.subTest(model=model):
                 base = ["--threads", "1", "--deterministic", *args]
-                plain = ({"MILP_INC_ORIG": "0"} if "5985" in model else
+                plain = ({"MILP_INC_ORIG": "0", "MILP_CUT_OFF_KEEP": "0"} if "5985" in model else
                          {"MILP_BLOCK_SPLIT": "0"} if "7051" in model else {})
                 off, two, three, four = (run(model, base, {**plain, **env}) for env in (
                     {"MILP_ANSWER_EXACT": "0"}, {"MILP_ANSWER_EXACT": "2"}, {}, {"MILP_ANSWER_EXACT": "4"}))
@@ -3565,7 +3608,10 @@ class Regressions(unittest.TestCase):
         with the switch have a node limit of 20000.) Every point of the search misses r12 (terms 5.5e13) by about
         1e-3 in exact arithmetic (T-0875), so the answer check may make the status NUMERIC: the search's own status is
         checked (search_answer). All this with MILP_BLOCK_SPLIT=0: split into its two blocks (the default since T-1289)
-        the model is solved in a few nodes without the switch, at one of the same two optima."""
+        the model is solved in a few nodes without the switch, at one of the same two optima. With MILP_CUT_OFF_KEEP=1
+        (the default since T-1389) the sub-MIPs of the split solve keep six sets of cuts and the search takes another path:
+        --deterministic it ends in about 10 nodes, in the default mode at 1 thread it has the band optimum's bound at once
+        and needs about 550,000 nodes (15 s) to the point, t3 at 1 - 9.66e-10 again. So "off, split" runs without it."""
         model = "t0890_near_parallel10687.mps"
         count = r"(?m)^Nodes branched on an integer within its tolerance whose rounding breaks a row \(MILP_ROUND_MISS; " \
                 r"every search of the solve, sub-MIPs included\): (\d+); node LPs solved again for such an integer " \
@@ -3576,8 +3622,13 @@ class Regressions(unittest.TestCase):
                 self.assertEqual(search_answer(out)[0], "NODE_LIMIT")
                 self.assertNotIn("MILP_ROUND_MISS", out)
             with self.subTest(switch="off, split", mode=mode):
-                status, objective = search_answer(run(model, ["--node-limit", "2000", "--threads", "1", *mode], {}))
+                status, objective = search_answer(run(model, ["--node-limit", "2000", "--threads", "1", *mode],
+                                                      {"MILP_CUT_OFF_KEEP": "0"}))
                 self.assertEqual(status, "OPTIMAL")
+                self.assertLess(min(abs(objective + 7.74319510029), abs(objective + 8.28613882693)), 1e-6)
+            with self.subTest(switch="off, split, cuts kept", mode=mode):
+                status, objective = search_answer(run(model, ["--node-limit", "2000", "--threads", "1", *mode], {}))
+                self.assertIn(status, ("OPTIMAL",) if mode else ("OPTIMAL", "NODE_LIMIT"))
                 self.assertLess(min(abs(objective + 7.74319510029), abs(objective + 8.28613882693)), 1e-6)
             for threads in ("1", "4"):
                 with self.subTest(switch="on", mode=mode, threads=threads):
@@ -4398,9 +4449,11 @@ class Regressions(unittest.TestCase):
                         self.assertGreater(after[4], 0)
                         self.assertLess(after[5], candidates)
             self.assertNotIn("Ratio test divisions", run(model, args, {"MILP_LP_LAZY_HARRIS": "1"}))
-            # Without sub-MIPs every LP is the search's own: all of them have the size, those after the restart too.
+            # Without sub-MIPs and level solves every LP is the search's own: all of them have the size, those after the
+            # restart too.
             restart = {"MILP_RESTART_FRAC": "0.001", "MILP_RESTART_FRAC2": "0.001", "MILP_RESTART_MIN": "1",
-                       "MILP_RESTART_MINRED": "0", "MILP_RESTART_WORK": "1e9", "MILP_NO_SUBMIP": "1"}
+                       "MILP_RESTART_MINRED": "0", "MILP_RESTART_WORK": "1e9", "MILP_NO_SUBMIP": "1",
+                       "MILP_LEVEL_CLIMB": "0"}
             out = run(model, args, {**restart, "MILP_DEBUG_LP_LAZY": "2", "MILP_LP_LAZY_HARRIS": "1"})
             cols = [int(c) for c in re.findall(r"(?m)^Presolve: .* -> \d+ rows, (\d+) cols, ", out)]
             self.assertGreaterEqual(cols[0], 1024)
@@ -4667,6 +4720,49 @@ class Regressions(unittest.TestCase):
         self.assertGreater(work["1"], work["0"])
         self.assertGreater(past, 0)
         self.assertGreater(proofs, 0)
+
+    def test_level_climb_switched_off(self):
+        """T-1363 (MILP_LEVEL_CLIMB, on since T-1389; tests/test_level_climb.cpp): the machinery that a level's solve needs
+        switches the climbs off with it. The fewest of the 27 points of AG(3, 3) that meet all its 117 lines: 18, the
+        LP's bound 9. A climb with the switch at 1 and not set; none at 0, without presolve, without restarts
+        (MILP_NO_RESTART is read once a process, so it is tested here) and in a race. With --symmetry off a level's
+        solve, whose log is the solve's, has no symmetry handling either. Where the tree moves the bound off the root's
+        level before the first poll nothing is asked: 2 to 4 of 40 seeds with one thread, another set on another
+        platform. So the next seed then."""
+        points = list(itertools.product(range(3), repeat=3))
+        lines = {tuple(sorted((points.index(a), points.index(b),
+                               points.index(tuple(-(x + y) % 3 for x, y in zip(a, b))))))
+                 for a, b in itertools.combinations(points, 2)}
+        text = ["minimize", " obj: " + " + ".join(f"x{j}" for j in range(27)), "subject to"]
+        text += [f" r{i}: " + " + ".join(f"x{j}" for j in line) + " >= 1" for i, line in enumerate(sorted(lines))]
+        text += ["binary", " " + " ".join(f"x{j}" for j in range(27)), "end"]
+        early = {"MILP_LEVEL_DELAY": "0", "MILP_RESTART_FRAC": "0", "MILP_RESTART_MIN": "0", "MILP_MAX_RESTARTS": "0"}
+        on = {**early, "MILP_LEVEL_CLIMB": "1"}
+        cases = (("on", [], on, True), ("no symmetry", ["--symmetry", "off"], on, True),
+                 ("not set", [], early, True), ("0", [], {**early, "MILP_LEVEL_CLIMB": "0"}, False),
+                 ("no presolve", ["--no-presolve"], on, False), ("no restart", [], {**on, "MILP_NO_RESTART": "1"}, False),
+                 ("race", ["--racing", "2"], on, False))
+        self.assertEqual(len(lines), 117)
+        with tempfile.TemporaryDirectory() as tmp:
+            model = os.path.join(tmp, "lines.lp")
+            pathlib.Path(model).write_text("\n".join(text) + "\n")
+            for name, args, switches, climbs in cases:
+                for mode in (["--deterministic"], []):
+                    if name == "race" and mode:
+                        continue
+                    with self.subTest(case=name, mode=mode):
+                        threads = "2" if name == "race" else "1"
+                        for seed in range(1, 11 if climbs else 2):
+                            out = run(model, ["--threads", threads, "--seed", str(seed), "--gap", "0", *mode, *args],
+                                      switches)
+                            self.assertEqual(answer(out), ("OPTIMAL", 18.0))
+                            self.assertEqual("Level climb" in out, climbs)
+                            asked = "Level climb: a point of objective" in out
+                            if asked:
+                                break
+                        self.assertEqual(asked, climbs)
+                        if name in ("on", "no symmetry"):
+                            self.assertEqual(re.search(r"(?m)^\s*Symmetry: \d+ generators", out) is not None, name == "on")
 
 
 if __name__ == "__main__":

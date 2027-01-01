@@ -17,6 +17,7 @@
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/solver/solver.hpp"
 #include "col_scale.hpp"
+#include "scoped_switch.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -524,7 +525,9 @@ TEST(node_band_ray_finite_tree) {
 // Beside the rounded copy, x continuous, a climb with an end: a - z must lie strictly between 0 and 1, a and z integer and at
 // most U, which only two rows together say (no bound propagation sees it). The search splits them step by step to U, every
 // LP in the band. Past 100 splits of one column the LP has no point far beyond, so the search goes on to INFEASIBLE.
+// With MILP_CUT_OFF_KEEP (on since T-1389) the root's cuts that prove it infeasible stay and there is no climb: off here.
 TEST(node_band_ray_climb) {
+  const milp_test::ScopedSwitch keep_off(OnceSwitch::CutOffKeep, 0.0);
   for (const double u : {50.0, 150.0, 400.0, 2000.0}) {
     ModelBuilder b = rounded_copy();
     const Index a = b.add_col("a", 0.0, 0.0, kInf, VarType::Integer), z = b.add_col("z", 0.0, -kInf, kInf, VarType::Integer);

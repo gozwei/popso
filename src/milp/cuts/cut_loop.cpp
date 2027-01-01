@@ -35,6 +35,8 @@ std::atomic<int> g_fresh_override{-1};
 std::atomic<long long> g_rlt_tried{0}, g_rlt_kept{0}, g_rlt_extended{0}, g_rlt_in_vain{0};
 std::atomic<long long> g_rlt_undone_us{0}, g_rlt_undone_work{0};
 std::atomic<double> g_rlt_undone_share{0.0};
+// MILP_CUT_OFF_KEEP (CutOffKeepCounts).
+std::atomic<long long> g_cut_off_loops{0}, g_cut_off_roots{0}, g_cut_off_kept{0};
 
 bool cuts_disabled_by_env() {
 #ifdef _MSC_VER
@@ -280,6 +282,14 @@ RltStageCounts rlt_stage_counts() {
   c.undone_seconds = 1e-6 * static_cast<double>(g_rlt_undone_us.load(std::memory_order_relaxed));
   c.undone_work = g_rlt_undone_work.load(std::memory_order_relaxed);
   c.undone_share = g_rlt_undone_share.load(std::memory_order_relaxed);
+  return c;
+}
+
+CutOffKeepCounts cut_off_keep_counts() {
+  CutOffKeepCounts c;
+  c.loops = g_cut_off_loops.load(std::memory_order_relaxed);
+  c.roots = g_cut_off_roots.load(std::memory_order_relaxed);
+  c.kept = g_cut_off_kept.load(std::memory_order_relaxed);
   return c;
 }
 
@@ -1587,7 +1597,8 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     // the round, and valid cuts keep every exactly feasible integer point, so a round that leaves the LP empty
     // but for points within the tolerance either cut off every such point or holds cuts separated from rows that
     // integer points meet only within the tolerance (T-0157). The round then ends the loop as with the switch off
-    // (Infeasible below; a loop that never moved the bound drops its cuts at the end). Rescued, its cuts stayed
+    // (Infeasible below; a loop that never moved the bound drops its cuts at the end, with MILP_CUT_OFF_KEEP only if the
+    // LP is no longer infeasible with them there). Rescued, its cuts stayed
     // and cut off the optimum: search fuzz conflict 1350002 #3626 (MILP_LMIP=0), -9 for -10.
     lpo.farkas_tol_resolve = false;
     if (stage && stage->probe) {  // c^T x of a dual simplex basis is the dual's objective: a bound already
@@ -1631,7 +1642,8 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     if (st == LpStatus::Infeasible || st == LpStatus::CutoffReached) {
       lp_optimal = false;
       cut_off = true;
-      // Valid cuts: the node is infeasible / cut off; keep the rows, B&B re-detects it.
+      // Valid cuts: the node is infeasible / cut off; keep the rows, B&B re-detects it. Where the bound has not moved
+      // before this round the end of the loop drops them all the same, unless MILP_CUT_OFF_KEEP is on.
       stats.cuts_added += static_cast<int>(cuts.size());
       stats.cuts_carried += round_carried;
       stats.max_carry = std::max(stats.max_carry, round_max_carry);
@@ -1962,8 +1974,9 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     }
   }
   // Cuts that did not move the bound only make node LPs larger: drop them all.
-  if (!keep_flat && stats.rounds > 0 && lp.num_rows() > first_removable &&
-      stats.bound_after - stats.bound_before - fix_gain <= 1e-6 * std::max(1.0, std::abs(stats.bound_before))) {
+  const bool flat_rows_go = !keep_flat && stats.rounds > 0 && lp.num_rows() > first_removable &&
+      stats.bound_after - stats.bound_before - fix_gain <= 1e-6 * std::max(1.0, std::abs(stats.bound_before));
+  auto drop_flat_rows = [&] {
     std::vector<Index> rows;
     for (Index i = first_removable; i < lp.num_rows(); ++i) rows.push_back(i);
     lp.remove_rows(rows);
@@ -1972,11 +1985,29 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     // LP took 36 s by barrier, and that dual simplex the remaining 245 s of a 300 s run).
     if (first_removable == r0) lp.set_basis(basis0);
     log.log(2, "  cuts did not improve the bound; removed\n");
+  };
+  // MILP_CUT_OFF_KEEP: a loop that ended on an infeasible or cut-off LP keeps the rows that made it so.
+  const bool flat_cut_off = flat_rows_go && cut_off;
+  const bool keep_cut_off = flat_cut_off && once_switch_on(OnceSwitch::CutOffKeep);
+  if (flat_cut_off) {
+    g_cut_off_loops.fetch_add(1, std::memory_order_relaxed);
+    if (opt.first_root || opt.restart_root) g_cut_off_roots.fetch_add(1, std::memory_order_relaxed);
   }
+  if (flat_rows_go && !keep_cut_off) drop_flat_rows();
   // Removing basic rows keeps the basis optimal; re-solve cheaply so that the
   // LP state is consistent for the caller.
   LpStatus end_status = LpStatus::Optimal;
   if (stats.rounds > 0 || !rc_saved.empty()) end_status = solve();
+  if (keep_cut_off) {
+    if (end_status == LpStatus::Infeasible || end_status == LpStatus::CutoffReached) {
+      g_cut_off_kept.fetch_add(1, std::memory_order_relaxed);
+      log.log(2, "  cuts did not improve the bound, but the LP is %s with them: %d cut rows kept\n",
+              to_string(end_status), static_cast<int>(lp.num_rows() - first_removable));
+    } else {  // the bounds restored above, a rescue within tolerance (farkas_tol_resolve) or a limit: no proof, as off
+      drop_flat_rows();
+      end_status = solve();
+    }
+  }
   if (cancel_agg_enabled() && lp.num_rows() == r0 + static_cast<Index>(row_cuts.size())) {  // else they have left
     CancelAggCounts c;
     for (const Cut& k : row_cuts) c.kept += std::strcmp(k.origin, "cagg") == 0;
@@ -2169,6 +2200,7 @@ CutLoopStats cut_loop(const MipProblem& p, DualSimplex& lp, const CutLoopOptions
     *dropped_out = std::move(dropped);
   }
   for (const auto& s : seps) s->add_counts(stats.sepa);
+  stats.cut_off = cut_off;
   return stats;
 }
 

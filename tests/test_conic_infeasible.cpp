@@ -546,8 +546,15 @@ TEST(conic_infeas_no_proof_at_the_least_of_a_chain) {
       }
       std::fill(z.begin(), z.begin() + cp.l, 0.0);
       z[static_cast<size_t>(cp.l)] = z[static_cast<size_t>(cp.l) + 1] = l;
-      CHECK(prove_infeasible(p, cp, map, z, 10.0).verdict != InfeasProof::Proven);
-      proven += prove_infeasible(lower, cp, map, z, 10.0).verdict == InfeasProof::Proven;
+      const InfeasProof has = prove_infeasible(p, cp, map, z, 10.0), none = prove_infeasible(lower, cp, map, z, 10.0);
+      CHECK(has.verdict != InfeasProof::Proven);
+      proven += none.verdict == InfeasProof::Proven;
+      // With a bound on its work a proof keeps a row's matrix by its entries (T-1326). A bound out of reach: the same proof.
+      const ProofWork far{1e15, 0.0};
+      const InfeasProof has2 = prove_infeasible(p, cp, map, z, 10.0, Tolerances{}.primal_feas, far);
+      const InfeasProof none2 = prove_infeasible(lower, cp, map, z, 10.0, Tolerances{}.primal_feas, far);
+      CHECK(has2.verdict == has.verdict && has2.rounds == has.rounds && has2.x == has.x);
+      CHECK(none2.verdict == none.verdict && none2.rounds == none.rounds && none2.x == none.x);
     }
   }
   CHECK(proven > 4 * count);  // (of 6 count; 759 of 900 with a count of 150)

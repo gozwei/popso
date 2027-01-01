@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "milp/io/mps_reader.hpp"
+#include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -343,6 +344,175 @@ TEST(mps_bv_with_value_and_no_set) {
   Model m = read_mps_string("NAME t\nROWS\n N obj\nCOLUMNS\n x obj 1\n y obj 1\nBOUNDS\n BV x 1\n BV BND y 1\nENDATA\n");
   CHECK(m.col_type[0] == VarType::Binary);
   CHECK(m.col_type[1] == VarType::Binary);
+}
+
+// Two bound lines for one column. The bounds before a BV line stay, cut to [0, 1] (MILP_MPS_BV_KEEP; 0: BV replaces them).
+// `others`: what HiGHS 1.15.1 and SCIP 10.0 read where it is not popso's reading with the switch on, which is meant:
+//  - BV last, HiGHS: it keeps the first line and drops BV. popso holds both lines, so the column stays 0 or 1.
+//  - BV last with no value left, SCIP: it refuses the file. popso answers INFEASIBLE, as for crossed bounds elsewhere.
+//  - BV first or no BV, HiGHS: it keeps the first line. The switch does not act: in popso the later line replaces the
+//    bounds it names, as in SCIP.
+TEST(mps_two_bound_lines) {
+  struct Case {
+    const char *first, *second;
+    double off_lb, off_ub;
+    VarType off_type;
+    double on_lb, on_ub;
+    VarType on_type;
+    const char* others;  // for the reader, and for the message of a failure
+  };
+  constexpr VarType C = VarType::Continuous, B = VarType::Binary, I = VarType::Integer;
+  const Case cases[] = {
+      {"FX BND x 0", "BV BND x", 0, 1, B, 0, 0, B, ""},
+      {"UP BND x 0", "BV BND x", 0, 1, B, 0, 0, B, ""},
+      {"FX BND x 1", "BV BND x", 0, 1, B, 1, 1, B, ""},
+      {"LO BND x 1", "BV BND x", 0, 1, B, 1, 1, B, "HiGHS [1, inf)"},
+      {"FX BND x 3", "BV BND x", 0, 1, B, 3, 1, B, "HiGHS 3, SCIP an error"},
+      {"UP BND x -1", "BV BND x", 0, 1, B, 0, -1, B, "SCIP an error"},
+      {"UP BND x 5", "BV BND x", 0, 1, B, 0, 1, B, "HiGHS [0, 5]"},
+      {"BV BND x", "FX BND x 0", 0, 0, B, 0, 0, B, "HiGHS [0, 1]"},
+      {"BV BND x", "UP BND x 0", 0, 0, B, 0, 0, B, "HiGHS [0, 1]"},
+      {"BV BND x", "UP BND x 5", 0, 5, B, 0, 5, I, "HiGHS [0, 1]"},
+      {"UP BND x 3", "UP BND x 5", 0, 5, C, 0, 5, C, "HiGHS [0, 3]"},
+      {"UP BND x 5", "UP BND x 3", 0, 3, C, 0, 3, C, "HiGHS [0, 5]"},
+      {"FX BND x 0", "UP BND x 4", 0, 4, C, 0, 4, C, "HiGHS 0"},
+  };
+  for (const Case& c : cases) {
+    const std::string text = "NAME t\nROWS\n N obj\n L r\nCOLUMNS\n x obj 1 r 1\n y obj 1 r 1\nRHS\n RHS r 9\nBOUNDS\n " +
+                             std::string(c.first) + "\n " + c.second + "\nENDATA\n";
+    const bool bv = std::string(c.second) == "BV BND x";
+    for (const char* keep : {static_cast<const char*>(nullptr), "0", "1"}) {
+      const milp_test::ScopedEnv env("MILP_MPS_BV_KEEP", keep);
+      const bool on = !(keep && *keep == '0');  // unset: on
+      std::vector<std::string> w;
+      const Model m = read_mps_string(text, &w);
+      const double lb = on ? c.on_lb : c.off_lb, ub = on ? c.on_ub : c.off_ub;
+      const VarType type = on ? c.on_type : c.off_type;
+      if (m.col_lb[0] != lb || m.col_ub[0] != ub || m.col_type[0] != type) {
+        std::fprintf(stderr, "  %s, %s, keep %s: [%g, %g] type %d, expected [%g, %g] type %d (others: %s)\n", c.first,
+                     c.second, keep ? keep : "unset", m.col_lb[0], m.col_ub[0], static_cast<int>(m.col_type[0]), lb, ub,
+                     static_cast<int>(type), *c.others ? c.others : "the same");
+      }
+      CHECK_EQ(m.col_lb[0], lb);
+      CHECK_EQ(m.col_ub[0], ub);
+      CHECK_EQ(m.col_ub[1], kInf);  // the other column is left alone
+      CHECK(m.col_type[0] == type);
+      CHECK(m.col_type[1] == C);
+      // The warning comes with the rule only, and says where the lines leave no value.
+      size_t both = 0, none = 0;
+      for (const std::string& s : w) {
+        both += s.find("'x' has a bound line before BV; both hold") != std::string::npos;
+        none += s.find("contradict each other") != std::string::npos;
+      }
+      CHECK_EQ(both, on && bv ? 1u : 0u);
+      CHECK_EQ(none, on && bv && lb > ub ? 1u : 0u);
+      // Contradictory bounds are an answer, not an error; the others have the optimum x = lb, y = 0.
+      for (const bool presolve : {true, false}) {
+        SolverParams p;
+        p.verbosity = 0;
+        p.threads = 1;
+        p.presolve = presolve;
+        const SolveResult s = solve(m, p);
+        if (lb > ub) {
+          CHECK(s.status == Status::Infeasible);
+        } else {
+          CHECK(s.status == Status::Optimal);
+          CHECK_NEAR(s.objective, lb, 1e-9);
+        }
+      }
+    }
+  }
+}
+
+// The other side of the same rule: a line after BV that takes the column out of 0..1 makes it a general integer, for the
+// solver may take a Binary column as 0 or 1 without a look at its bounds.
+TEST(mps_bv_then_wider_bounds) {
+  const char* text =
+      "NAME t\nROWS\n N obj\nCOLUMNS\n up obj 1\n fx obj 1\n neg obj 1\n none obj 1\n fr obj 1\n mi obj 1\n"
+      " pl obj 1\n lo obj 1\n half obj 1\n semi obj 1\n M1 'MARKER' 'INTORG'\n mark obj 1\n M2 'MARKER' 'INTEND'\nBOUNDS\n"
+      " BV BND up\n UP BND up 5\n BV BND fx\n FX BND fx 3\n BV BND neg\n FX BND neg -2\n BV BND none\n"
+      " UP BND none -1\n BV BND fr\n FR BND fr\n BV BND mi\n MI BND mi\n BV BND pl\n PL BND pl\n BV BND lo\n LO BND lo 1\n BV BND half\n UP BND half 0.5\n"
+      " BV BND semi\n SC BND semi 5\n BV BND mark\n UP BND mark 5\nENDATA\n";
+  struct Want {
+    const char* name;
+    double lb, ub;
+    VarType on;
+  };
+  const Want want[] = {{"up", 0, 5, VarType::Integer},       {"fx", 3, 3, VarType::Integer},
+                       {"neg", -2, -2, VarType::Integer},    {"none", 0, -1, VarType::Binary},
+                       {"fr", -kInf, kInf, VarType::Integer}, {"mi", -kInf, 1, VarType::Integer},
+                       {"pl", 0, kInf, VarType::Integer},    {"lo", 1, 1, VarType::Binary},
+                       {"half", 0, 0.5, VarType::Binary},    {"semi", 0, 5, VarType::SemiInteger},
+                       {"mark", 0, 5, VarType::Integer}};
+  for (const char* keep : {static_cast<const char*>(nullptr), "0", "1"}) {
+    const milp_test::ScopedEnv env("MILP_MPS_BV_KEEP", keep);
+    const bool on = !(keep && *keep == '0');  // unset: on
+    std::vector<std::string> w;
+    const Model m = read_mps_string(text, &w);
+    for (const Want& x : want) {
+      const Index j = col(m, x.name);
+      const VarType type = on || x.on == VarType::SemiInteger ? x.on : VarType::Binary;
+      if (m.col_lb[j] != x.lb || m.col_ub[j] != x.ub || m.col_type[j] != type) {
+        std::fprintf(stderr, "  %s, keep %s: [%g, %g] type %d\n", x.name, keep ? keep : "unset", m.col_lb[j], m.col_ub[j],
+                     static_cast<int>(m.col_type[j]));
+      }
+      CHECK_EQ(m.col_lb[j], x.lb);
+      CHECK_EQ(m.col_ub[j], x.ub);
+      CHECK(m.col_type[j] == type);
+    }
+  }
+
+  // min x^2 - 6 x - z, x + z <= 9, x in 0..5: x = 3, z = 1. With the switch off the square of a Binary x is taken as x
+  // itself, and the answer is -6.
+  auto square = [](const std::string& x_bounds) {
+    return "NAME t\nROWS\n N obj\n L r\nCOLUMNS\n x obj -6 r 1\n z obj -1 r 1\nRHS\n RHS r 9\nBOUNDS\n" + x_bounds +
+           " BV BND z\nQUADOBJ\n x x 2\nENDATA\n";
+  };
+  const milp_test::ScopedEnv env("MILP_MPS_BV_KEEP", "1");
+  for (const char* x_bounds : {" BV BND x\n UP BND x 5\n", " LI BND x 0\n UI BND x 5\n"}) {
+    const Model m = read_mps_string(square(x_bounds));
+    for (const bool presolve : {true, false}) {
+      SolverParams p;
+      p.verbosity = 0;
+      p.threads = 1;
+      p.presolve = presolve;
+      const SolveResult s = solve(m, p);
+      CHECK(s.status == Status::Optimal);
+      CHECK_NEAR(s.objective, -10.0, 1e-6);
+      CHECK_EQ(s.x.size(), 2u);
+      if (s.x.size() == 2) CHECK_NEAR(s.x[0], 3.0, 1e-6);
+    }
+  }
+}
+
+// The rule of MILP_MPS_BV_KEEP beside the reader's others: a column's only line, a BV line twice, lines of a set that
+// is not used, an integer column of a MARKER block, a semi-continuous one, a fraction.
+TEST(mps_bv_keep_other_lines) {
+  const milp_test::ScopedEnv env("MILP_MPS_BV_KEEP", "1");
+  std::vector<std::string> w;
+  const Model m = read_mps_string(
+      "NAME t\nROWS\n N obj\nCOLUMNS\n one obj 1\n twice obj 1\n set obj 1\n free obj 1\n"
+      " M1 'MARKER' 'INTORG'\n mark obj 1\n mark0 obj 1\n M2 'MARKER' 'INTEND'\n semi obj 1\n frac obj 1\n"
+      "BOUNDS\n BV BND one\n BV BND twice\n BV BND twice\n FX OTHER set 0\n BV BND set\n FR BND free\n BV BND free\n"
+      " BV BND mark\n UI BND mark0 0\n BV BND mark0\n SC BND semi 5\n BV BND semi\n UP BND frac 0.5\n BV BND frac\nENDATA\n",
+      &w);
+  auto is = [&](const char* c, double lo, double hi) {
+    const Index j = col(m, c);
+    if (m.col_lb[j] != lo || m.col_ub[j] != hi) std::fprintf(stderr, "  %s: [%g, %g]\n", c, m.col_lb[j], m.col_ub[j]);
+    return m.col_lb[j] == lo && m.col_ub[j] == hi;
+  };
+  CHECK(is("one", 0, 1));
+  CHECK(is("twice", 0, 1));
+  CHECK(is("set", 0, 1));  // the FX line is of another set: ignored
+  CHECK(is("free", 0, 1));
+  CHECK(is("mark", 0, 1));
+  CHECK(is("mark0", 0, 0));
+  CHECK(is("semi", 0, 1));
+  CHECK(m.col_type[col(m, "semi")] == VarType::SemiInteger);
+  CHECK(is("frac", 0, 0.5));
+  size_t both = 0;
+  for (const std::string& s : w) both += s.find("both hold") != std::string::npos;
+  CHECK_EQ(both, 5u);  // twice, free, mark0, semi, frac
 }
 
 TEST(mps_negative_upper_bound) {

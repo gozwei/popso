@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <random>
@@ -540,6 +541,24 @@ TEST(pattern_bound_solve_enumerated) {
   CHECK_EQ(wrong, 0);
 }
 
+// On by default (T-1325): a solve with nothing set has the reader's line, one with the switch at 0 has none.
+TEST(pattern_bound_is_the_default) {
+  if (const char* set = std::getenv("MILP_PATTERN_BOUND"); set && *set) return;
+  CHECK_EQ(pattern_bound_mode(), 1);
+  Cut c;
+  c.s = {6}, c.d = {6}, c.u = {6}, c.capacity = 10, c.bins = 8;
+  for (const int mode : {-1, 0}) {
+    SolverParams params = small_solve(0);
+    params.verbosity = 1;
+    set_pattern_bound_mode(mode);
+    SolveResult s;
+    const std::string log = stdout_of([&] { s = solve(model_of(c), params); });
+    set_pattern_bound_mode(-1);
+    CHECK(is_answer(s, 6.0));
+    CHECK_EQ(log.find("Pattern bound") != std::string::npos, mode == -1);
+  }
+}
+
 // The row stands in the reported bound where a limit ends the solve before the root LP.
 TEST(pattern_bound_at_a_limit) {
   Cut c;  // 6 pieces of 6 in bins of 10: one in each, where the LP relaxation has 3.6 bins
@@ -553,8 +572,11 @@ TEST(pattern_bound_at_a_limit) {
     SolverParams params = small_solve(0);
     params.presolve = presolve;
     params.deterministic = true;
-    params.work_limit = static_cast<double>(r.steps) + 1.0;
+    // With presolve two other readers work before this one, so its limit is larger; presolve then stops at it
+    // (MILP_PRESOLVE_DEADLINE, on since T-1389) and does not solve the model itself.
+    params.work_limit = static_cast<double>(r.steps) + (presolve ? 1000.0 : 1.0);
     const SolveResult s = solve_with_switch(m, params);
+    CHECK(!presolve || s.status == Status::IterationLimit);
     CHECK(s.bound >= 6.0 - 1e-9 && s.bound <= 6.0 + 1e-9);
     CHECK(!s.has_solution || std::abs(s.objective - 6.0) < 1e-9);
   }

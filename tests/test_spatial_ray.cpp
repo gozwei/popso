@@ -190,6 +190,29 @@ TEST(spatial_ray_function_square) {
   };
   CHECK(improving_ray(problem("- w + y <= 5"), {1.0, 1.0}, {1.0, 0.0}));
   CHECK(!improving_ray(problem("w - 1000 y <= 5"), {1.0, 1.0}, {1.0, 0.0}));
+  // `after` (T-1365): 1e6 y - w falls below its start only beyond y = 1e6, and a row the square leaves is left from there too.
+  MipProblem p = problem("- w + y <= 5");
+  p.cost[0] = 1e6;
+  CHECK(!improving_ray(p, {1.0, 1.0}, {1.0, 0.0}));
+  CHECK(improving_ray(p, {1.0, 1.0}, {1.0, 0.0}, 1048576.0));
+  CHECK(improving_ray(p, {1.0, 1.0}, {1e9, 0.0}, 1024.0));  // a direction that long: the three points still differ
+  CHECK(!improving_ray(problem("w - 1000 y <= 5"), {1.0, 1.0}, {1.0, 0.0}, 1048576.0));
+}
+
+// Two squares that cancel: v - w = y (z - y) = 1e-6 y with z = y + 1e-6 leaves the row at y = 5e6. That coefficient counts from
+// x0; among the squares' terms at `after` it would be rounding (T-1365's review).
+TEST(spatial_ray_function_cancel) {
+  MipProblem p = linear_mip("Minimize\n obj: 0 y + 0 z - w + 0 v\nSubject To\n r: v - w <= 5\nBounds\n y >= 0\n z >= 0\n"
+                            " w free\n v free\nEnd\n");
+  for (const Index y : {0, 1}) {
+    Bilinear b;
+    b.w = 2 + y, b.x = 0, b.y = y;
+    p.bilinear.push_back(b);
+  }
+  for (const double after : {0.0, 1024.0, 1048576.0, 1e9}) {
+    CHECK(!improving_ray(p, {0.0, 1e-6, 0.0, 0.0}, {1.0, 1.0, 0.0, 0.0}, after));
+    CHECK(improving_ray(p, {0.0, 0.0, 0.0, 0.0}, {1.0, 1.0, 0.0, 0.0}, after));  // v = w
+  }
 }
 
 // An epigraph column (a convex quadratic objective): min -x + eta, eta >= y^2 (columns x, y, eta).

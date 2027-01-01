@@ -47,6 +47,14 @@ constexpr double kLiftShares[] = {1e-8, 1e-6, 1e-4, 1e-2};
 // second. Each test also stops at the proof's time limit. (Without either a row of 2,000 columns took 2.3 s a test, T-0856's
 // review: a dense factorization whose last pivot is 0.)
 constexpr double kConvexOps = 1e9;
+// A bounded proof (ProofWork; MILP_OA_SIDE_EXACT=2, T-1326) takes its work once for the convexity tests (never above
+// kConvexOps) and once for its LPs and the tangents they are given. Without a bound a chain of 4,097 columns that has a point
+// took 200 LPs, the last with 600 tangents as long as the row: 3 s and 800 MB. A tangent counts this much per entry of its row
+// (its sums without rounding error).
+constexpr double kTangentWork = 50.0;
+// ... and a row's matrix is written out up to this many values (18 MB): the lower triangle of 2,080 columns, the longest row
+// with cross terms that the conic form takes without MILP_CONIC_SPARSE, so that none is too long there.
+constexpr size_t kBoundedCells = 2'200'000;
 // A tangent's slope on a free column at most this share of its largest slope is the rounding of the certificate's point.
 // The LP's ratio test passes such an entry by (1e-9), and a ray that holds it proves nothing: its reduced cost there has a
 // certain sign and no bound to meet (DualSimplex::lagrangian_safe). Such columns are taken out of the row (eliminate), and
@@ -76,38 +84,61 @@ struct Budget {
   }
 };
 
-// x'(S + diag(lift))x >= 0 for every x, proven (S symmetric, k x k, row-major). Scaled by powers of two to a diagonal near 1
-// and less a shift that outweighs the rounding of its own factorization, the matrix has a Cholesky factor (Rump 2006: a
+// A symmetric k x k matrix S by rows. Whole: every entry. Else (bounded, prove_infeasible) its entries in a list, and of row i
+// what lies between its first entry and the diagonal: an elimination in this order fills nothing outside that, so both tests
+// below do the same arithmetic on it as on the whole matrix. A row whose list is short and whose rows are long all the same (a
+// column that comes first and meets all others) may have only the list (too_long): `dominant` needs no more.
+struct Quad {
+  struct Entry {
+    size_t i, j;  // j <= i
+    double v;
+  };
+  size_t k = 0;
+  bool whole = true;
+  std::vector<double> v;
+  std::vector<Entry> entries;       // not whole: sorted by i, then j; each pair once
+  std::vector<size_t> first, base;  // not whole: row i's first column, and its place in v (one place a row at least: base >= first)
+
+  double* row(size_t i) { return v.data() + (whole ? i * k : base[i] - first[i]); }  // row(i)[j]: entry (i, j), start(i) <= j <= i
+  const double* row(size_t i) const { return v.data() + (whole ? i * k : base[i] - first[i]); }
+  size_t start(size_t i) const { return whole ? 0 : first[i]; }
+  bool too_long() const { return !whole && v.empty() && k > 0; }
+};
+
+// x'(S + diag(lift))x >= 0 for every x, proven. Scaled by powers of two to a diagonal near 1 and less a shift that outweighs
+// the rounding of its own factorization, the matrix has a Cholesky factor (Rump 2006: a
 // shift of about (k + 1) eps / 2 times the trace is enough; this one is eight times that). A matrix that is only just
 // semidefinite, as a sum of fewer squares than columns is, does not pass without a lift. Left of a row's first entry its
 // factor is 0 as well (no fill outside the profile), so those terms are skipped: they are exact zeros, and a chain's row of
 // any length takes a few operations a column.
-bool proven_convex(std::vector<double> S, const std::vector<double>& lift, Budget& budget) {
+bool proven_convex(Quad S, const std::vector<double>& lift, Budget& budget) {
   const size_t k = lift.size();
+  if (S.too_long()) return false;
   std::vector<double> scale(k);
   std::vector<size_t> first(k);
   double trace = 0.0;
   for (size_t i = 0; i < k; ++i) {
-    const double d = S[i * k + i] + lift[i];
+    double* row = S.row(i);
+    const double d = row[i] + lift[i];
     if (!(d > 0.0) || !std::isfinite(d)) return false;
     scale[i] = std::ldexp(1.0, -std::ilogb(d) / 2);
-    S[i * k + i] = d * scale[i] * scale[i];
-    trace += S[i * k + i];
+    row[i] = d * scale[i] * scale[i];
+    trace += row[i];
     first[i] = i;
-    for (size_t j = 0; j < i; ++j) {
-      if (S[i * k + j] != 0.0) {
+    for (size_t j = S.start(i); j < i; ++j) {
+      if (row[j] != 0.0) {
         first[i] = j;
         break;
       }
     }
   }
-  if (!budget.take(0.5 * static_cast<double>(k) * static_cast<double>(k))) return false;
+  if (!budget.take(S.whole ? 0.5 * static_cast<double>(k) * static_cast<double>(k) : static_cast<double>(S.v.size()))) return false;
   const double shift = 4.0 * static_cast<double>(k + 3) * kEps * trace;
   for (size_t i = 0; i < k; ++i) {
-    double* row = &S[i * k];
+    double* row = S.row(i);
     double ops = static_cast<double>(i - first[i]);
     for (size_t j = first[i]; j < i; ++j) {
-      const double* other = &S[j * k];
+      const double* other = S.row(j);
       double s = row[j] * scale[i] * scale[j];
       const size_t t0 = std::max(first[i], first[j]);
       for (size_t t = t0; t < j; ++t) s -= row[t] * other[t];
@@ -146,15 +177,32 @@ bool exact_sign(const std::vector<double>& v, std::vector<double>& parts, int& s
 // x'Sx >= 0 for every x because each diagonal entry is at least the sum of its row's other entries' sizes (Gershgorin),
 // compared without rounding. A weighted chain sum w_i (x_i - x_i+1)^2 is such a matrix, of any length and weights, where
 // the minors of the exact elimination outgrow the doubles (T-0856's review: k = 20, weights 1 to 9).
-bool dominant(const std::vector<double>& S, size_t k, Budget& budget) {
-  if (!budget.take(static_cast<double>(k) * static_cast<double>(k))) return false;
+bool dominant(const Quad& S, Budget& budget) {
+  const size_t k = S.k;
   std::vector<double> terms, parts;
-  for (size_t i = 0; i < k; ++i) {
-    terms.assign(1, S[i * k + i]);
-    for (size_t j = 0; j < k; ++j) {
-      if (j != i && S[i * k + j] != 0.0) terms.push_back(-std::abs(S[i * k + j]));
+  int sign = 0;
+  if (!S.whole) {  // from the entries: each off the diagonal is in two rows
+    if (!budget.take(static_cast<double>(k + 2 * S.entries.size()))) return false;
+    std::vector<std::vector<double>> row(k, std::vector<double>(1, 0.0));
+    for (const Quad::Entry& e : S.entries) {
+      if (e.i == e.j) {
+        row[e.i][0] = e.v;
+      } else if (e.v != 0.0) {
+        row[e.i].push_back(-std::abs(e.v)), row[e.j].push_back(-std::abs(e.v));
+      }
     }
-    int sign = 0;
+    for (const std::vector<double>& t : row) {
+      if (!exact_sign(t, parts, sign) || sign < 0) return false;
+    }
+    return true;
+  }
+  if (!budget.take(static_cast<double>(k) * static_cast<double>(k))) return false;
+  for (size_t i = 0; i < k; ++i) {
+    const double* row = S.row(i);
+    terms.assign(1, row[i]);
+    for (size_t j = 0; j < k; ++j) {
+      if (j != i && row[j] != 0.0) terms.push_back(-std::abs(row[j]));
+    }
     if (!exact_sign(terms, parts, sign) || sign < 0) return false;
   }
   return true;
@@ -177,27 +225,37 @@ bool exact_minor(double a, double b, double c, double d, double& out) {
 // proven_convex cannot see: a sum of fewer squares than columns, such as (x + 2 y)^2, with coefficients of few digits.
 // False: not convex, an entry that is no double, or the budget spent. A sum of r squares takes about r k^2 / 2 steps (the
 // minors of a larger order are 0, and a zero pivot's column is only looked at), so a rank-1 row of thousands of columns passes.
-bool exactly_convex(std::vector<double> S, size_t k, Budget& budget) {
+bool exactly_convex(Quad S, Budget& budget) {
+  const size_t k = S.k;
+  if (S.too_long()) return false;
+  const auto in_column = [&](size_t i, size_t t) { return t < S.start(i) ? 0.0 : S.row(i)[t]; };
   double last = 1.0;
   for (size_t t = 0; t < k; ++t) {
-    const double pivot = S[t * k + t];
+    const double pivot = S.row(t)[t];
     if (!(pivot >= 0.0)) return false;
     const double rest = static_cast<double>(k - t - 1);
     if (pivot == 0.0) {  // semidefinite only if the column has nothing left in it
       if (!budget.take(rest)) return false;
       for (size_t i = t + 1; i < k; ++i) {
-        if (S[i * k + t] != 0.0) return false;
+        if (in_column(i, t) != 0.0) return false;
       }
       continue;
     }
-    if (!budget.take(4.0 * rest * (rest + 1.0))) return false;
+    double ops = 4.0 * rest * (rest + 1.0);
+    if (!S.whole) {
+      ops = rest;
+      for (size_t i = t + 1; i < k; ++i) ops += 8.0 * static_cast<double>(i + 1 - std::max(t + 1, S.start(i)));
+    }
+    if (!budget.take(ops)) return false;
     for (size_t i = t + 1; i < k; ++i) {
-      for (size_t j = t + 1; j <= i; ++j) {
+      double* row = S.row(i);
+      const double under = in_column(i, t);
+      for (size_t j = std::max(t + 1, S.start(i)); j <= i; ++j) {
         double v = 0.0;
-        if (!exact_minor(pivot, S[i * k + j], S[i * k + t], S[j * k + t], v)) return false;
+        if (!exact_minor(pivot, row[j], under, in_column(j, t), v)) return false;
         const double w = v / last;
         if (v != 0.0 && (!(std::abs(v) > 0x1p-800) || std::fma(w, last, -v) != 0.0)) return false;
-        S[i * k + j] = w;
+        row[j] = w;
       }
     }
     last = pivot;
@@ -207,8 +265,14 @@ bool exactly_convex(std::vector<double> S, size_t k, Budget& budget) {
 
 class Prover {
  public:
-  Prover(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const std::vector<double>& z)
-      : p_(p), cp_(cp), map_(map), z_(z) {}
+  Prover(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const std::vector<double>& z, const ProofWork& most)
+      : p_(p), cp_(cp), map_(map), z_(z), bounded_(most.bounded()) {
+    if (!bounded_) return;
+    double entries = static_cast<double>(p.num_cols()) + static_cast<double>(p.A.nnz());
+    for (const QuadRow& q : p.quad_rows) entries += static_cast<double>(q.idx.size() + q.qc.size());
+    most_ = std::max(most.least, most.per_entry * entries);
+    budget_.ops = std::min(kConvexOps, most_);
+  }
 
   InfeasProof run(double time_limit, double feas_tol) {
     InfeasProof out;
@@ -238,7 +302,8 @@ class Prover {
       const Index cols = static_cast<Index>(lb_.size()), rows = static_cast<Index>(ru.size());
       lp.load(SparseMatrix::from_triplets(cols, rows, J, I, V), std::vector<double>(lb_.size(), 0.0), lb_, ub_, rl, ru);
     }
-    while (out.rounds < kRounds) {
+    while (out.rounds < kRounds && !spent(static_cast<double>(lp.work()))) {
+      if (bounded_) lp.set_node_cap(static_cast<long long>(most_ - tangents_), false);
       LpOptions o;
       o.tol.primal_feas = feas_tol;
       o.time_limit = time_limit - timer.elapsed();
@@ -256,7 +321,10 @@ class Prover {
         out.verdict = InfeasProof::Proven;
         return out;
       }
-      if (st != LpStatus::Optimal) return out;
+      if (st != LpStatus::Optimal) {
+        out.spent = lp.capped();
+        return out;
+      }
       const std::vector<double> x = lp.col_values();
       std::vector<double> point(x.begin(), x.begin() + p_.num_cols());
       if (satisfied(point)) {
@@ -266,9 +334,13 @@ class Prover {
       }
       clear_rows();
       for (const Row& r : rows_) cut_at(r, x);
-      if (rhs_.empty()) return out;
+      if (rhs_.empty()) {
+        out.spent = budget_.ops < 0.0 || spent(0.0);
+        return out;
+      }
       lp.add_rows(static_cast<Index>(rhs_.size()), start_, index_, value_, lhs_, rhs_);
     }
+    out.spent = out.rounds < kRounds;
     return out;
   }
 
@@ -297,6 +369,9 @@ class Prover {
   };
 
   bool fixed(Index j) const { return p_.col_lb[j] == p_.col_ub[j]; }
+
+  // A bounded proof has nothing left, with `more` units beside its tangents'.
+  bool spent(double more) const { return bounded_ && (tangents_ + more >= most_ || timer_.elapsed() > budget_.limit); }
 
   void clear_rows() {
     start_.assign(1, 0);
@@ -350,22 +425,61 @@ class Prover {
     return up(std::max(std::abs(p_.col_lb[j] - v), std::abs(p_.col_ub[j] - v)));
   }
 
-  // S (sign times the row's quadratic part, symmetric, row-major) over the sorted columns cols; false where a term in several
-  // parts sums to no double.
-  bool matrix(const Row& r, const std::vector<Index>& cols, std::vector<double>& S) const {
+  // S (sign times the row's quadratic part, symmetric) over the sorted columns cols; false where a term in several parts sums
+  // to no double.
+  bool matrix(const Row& r, const std::vector<Index>& cols, Quad& S) const {
     const QuadRow& q = *r.q;
-    const size_t k = cols.size();
-    S.assign(k * k, 0.0);
+    const size_t k = S.k = cols.size();
+    S.whole = !bounded_;
+    if (bounded_) return listed(r, cols, S);
+    S.v.assign(k * k, 0.0);
     for (size_t t = 0; t < q.qc.size(); ++t) {
       const auto a = std::lower_bound(cols.begin(), cols.end(), q.qi[t]), b = std::lower_bound(cols.begin(), cols.end(), q.qj[t]);
       if (a == cols.end() || *a != q.qi[t] || b == cols.end() || *b != q.qj[t]) continue;
       const size_t i = static_cast<size_t>(a - cols.begin()), j = static_cast<size_t>(b - cols.begin());
       const double c = r.sign * q.qc[t] * (i == j ? 1.0 : 0.5);
-      ExactSum s(S[i * k + j]);
+      ExactSum s(S.v[i * k + j]);
       s.add(c);
       if (s.value_error() != 0.0) return false;
-      S[i * k + j] = S[j * k + i] = s.value();
+      S.v[i * k + j] = S.v[j * k + i] = s.value();
     }
+    return true;
+  }
+
+  // ... as the list of its entries (their parts added in the same order), and its rows written out where they are short enough.
+  bool listed(const Row& r, const std::vector<Index>& cols, Quad& S) const {
+    const QuadRow& q = *r.q;
+    std::vector<Quad::Entry>& list = S.entries;
+    S.v.clear(), list.clear();
+    for (size_t t = 0; t < q.qc.size(); ++t) {
+      const auto a = std::lower_bound(cols.begin(), cols.end(), q.qi[t]), b = std::lower_bound(cols.begin(), cols.end(), q.qj[t]);
+      if (a == cols.end() || *a != q.qi[t] || b == cols.end() || *b != q.qj[t]) continue;
+      const size_t i = static_cast<size_t>(a - cols.begin()), j = static_cast<size_t>(b - cols.begin());
+      list.push_back({std::max(i, j), std::min(i, j), r.sign * q.qc[t] * (i == j ? 1.0 : 0.5)});
+    }
+    std::stable_sort(list.begin(), list.end(),
+                     [](const Quad::Entry& a, const Quad::Entry& b) { return a.i != b.i ? a.i < b.i : a.j < b.j; });
+    size_t n = 0;
+    for (size_t t = 0; t < list.size(); ++t) {
+      const Quad::Entry e = list[t];
+      if (n == 0 || list[n - 1].i != e.i || list[n - 1].j != e.j) {
+        list[n++] = e;
+        continue;
+      }
+      ExactSum s(list[n - 1].v);
+      s.add(e.v);
+      if (s.value_error() != 0.0) return false;
+      list[n - 1].v = s.value();
+    }
+    list.resize(n);
+    S.first.resize(S.k), S.base.resize(S.k);
+    for (size_t i = 0; i < S.k; ++i) S.first[i] = i;
+    for (const Quad::Entry& e : list) S.first[e.i] = std::min(S.first[e.i], e.j);
+    size_t cells = 0;
+    for (size_t i = 0; i < S.k; ++i) S.base[i] = cells, cells += i + 1 - S.first[i];
+    if (cells > kBoundedCells) return true;  // (too_long)
+    S.v.assign(cells, 0.0);
+    for (const Quad::Entry& e : list) S.row(e.i)[e.j] = e.v;
     return true;
   }
 
@@ -384,10 +498,10 @@ class Prover {
     for (size_t i = 0; i < k; ++i) {
       if (!fixed(r.cols[i])) live.push_back(i), cols.push_back(r.cols[i]);
     }
-    std::vector<double> S;
+    Quad S;
     if (!matrix(r, r.cols, S)) return false;
     std::vector<double> lift(k, 0.0);
-    if (dominant(S, k, budget_) || proven_convex(S, lift, budget_) || exactly_convex(S, k, budget_)) return true;
+    if (dominant(S, budget_) || proven_convex(S, lift, budget_) || exactly_convex(S, budget_)) return true;
     const size_t m = live.size();
     if (m < k) {
       r.pin = true;
@@ -397,7 +511,7 @@ class Prover {
       if (m == 0) return true;
       if (!matrix(r, cols, S)) return false;
       lift.assign(m, 0.0);
-      if (dominant(S, m, budget_) || proven_convex(S, lift, budget_) || exactly_convex(S, m, budget_)) return true;
+      if (dominant(S, budget_) || proven_convex(S, lift, budget_) || exactly_convex(S, budget_)) return true;
     }
     std::vector<double> far(m);
     size_t bounded = 0;
@@ -422,11 +536,11 @@ class Prover {
     if (r.floors.size() >= kFloorSets) return 0.0;
     double& mu = r.floors[N];
     mu = 0.0;
-    std::vector<double> S;
-    if (!matrix(r, N, S)) return mu;
+    Quad S;
+    if (!matrix(r, N, S) || S.too_long()) return mu;
     const size_t k = N.size();
     double least = kInf;
-    for (size_t i = 0; i < k; ++i) least = std::min(least, S[i * k + i]);
+    for (size_t i = 0; i < k; ++i) least = std::min(least, S.row(i)[i]);
     if (!(least > 0.0) || !std::isfinite(least)) return mu;
     // least 2^-t for the least t that passes, by halves (t = 0 does not: S less its least diagonal entry has a zero there).
     const auto passes = [&](int t) { return proven_convex(S, std::vector<double>(k, -std::ldexp(least, -t)), budget_); };
@@ -539,6 +653,12 @@ class Prover {
   // slopes on free columns stay in it (eliminate): the LP's ray may take it instead of the one at the point, and prove nothing.
   void tangent(const Row& r, std::vector<double> pt, bool extra = false) {
     const QuadRow& q = *r.q;
+    if (bounded_) {
+      if (spent(extra ? 0.5 * most_ : 0.0)) return;  // (those around the certificate's point leave the LPs half)
+      const double work = kTangentWork * static_cast<double>(q.idx.size() + q.qc.size());
+      tangents_ += work;
+      add_qp_work(static_cast<long long>(work));
+    }
     for (size_t i = 0; r.pin && i < r.cols.size(); ++i) {
       if (fixed(r.cols[i])) pt[i] = p_.col_lb[r.cols[i]];
     }
@@ -762,6 +882,8 @@ class Prover {
   const ConicProblem& cp_;
   const ConicMap& map_;
   const std::vector<double>& z_;
+  bool bounded_ = false;
+  double most_ = kInf, tangents_ = 0.0;  // bounded: the work of the LPs and the tangents at most, and the tangents' so far
   Timer timer_;
   Budget budget_;
   std::vector<Row> rows_;
@@ -774,15 +896,15 @@ class Prover {
 }  // namespace
 
 InfeasProof prove_infeasible(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const std::vector<double>& z,
-                             double time_limit, double feas_tol) {
-  return Prover(p, cp, map, z).run(time_limit, feas_tol);
+                             double time_limit, double feas_tol, const ProofWork& most) {
+  return Prover(p, cp, map, z, most).run(time_limit, feas_tol);
 }
 
 bool conic_claim_proven(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const ConicResult& r, double tol,
-                        double time_limit, double feas_tol) {
+                        double time_limit, double feas_tol, const ProofWork& most) {
   if (conic_infeasible_proven(p, cp, map, r, tol)) return true;
   return conic_infeas_enabled() && time_limit > 0.0 &&
-         prove_infeasible(p, cp, map, r.z, time_limit, feas_tol).verdict == InfeasProof::Proven;
+         prove_infeasible(p, cp, map, r.z, time_limit, feas_tol, most).verdict == InfeasProof::Proven;
 }
 
 }  // namespace milp

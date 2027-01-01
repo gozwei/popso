@@ -101,6 +101,9 @@ struct CutData {
   // asked again as the probing goes on. The results do not depend on it, bit for bit. Both are called on this thread.
   ProbeRun probe(const MipProblem& p, const double* x, long long work_limit, const std::function<bool()>& stop = {},
                  const std::function<int()>& free_threads = {});
+  // Back to what build(p) alone gives: no conflicts, no implied bounds, variable bounds from the rows only. `probed`
+  // stays, so that no later cut loop probes again.
+  void drop_probing(const MipProblem& p);
   // Matrix entries (some ns each): those probed on this thread before free_threads is asked, first and each time that it
   // gives none (they also tell the work of a probe), and the least estimated work left that is worth starting threads
   // for. Tests set both to 0.

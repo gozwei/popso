@@ -37,6 +37,7 @@ struct SstOptions {
   int max_leaders = 5000;
   bool rows = true;          // keep the rows (false: only the fixings they imply)
   uint64_t seed = 0;
+  double time_limit = kInf;  // seconds (infinite: no look at the clock)
 };
 
 struct SstResult {
@@ -45,6 +46,7 @@ struct SstResult {
   int leaders = 0;
   long long work = 0;
   bool budget = false;  // stopped by a limit
+  bool clock_stop = false;  // by the time limit or an interrupt (budget is set too)
   bool empty() const { return rows.empty() && fixed_zero.empty(); }
 };
 

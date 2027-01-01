@@ -20,6 +20,7 @@
 #include "milp/lp/exact_dot.hpp"
 #include "milp/lp/lazy_ratio.hpp"
 #include "milp/lp/lp_trace.hpp"
+#include "milp/lp/reduced_costs.hpp"
 
 namespace milp {
 
@@ -39,15 +40,12 @@ const char* to_string(LpStatus s) {
 namespace {
 thread_local Timer t_timer;
 
-// c ? a : b by a bit mask, and c ? +0.0 : x: selects the compiler keeps without a branch (a plain select whose one
-// side is the value already stored, or zero, was compiled into a branch on c, which is unpredictable where these
-// are used: whether a variable is basic). The result is one of the operands, bit for bit.
+// c ? a : b by a bit mask (as redcost::zero_if): a select the compiler keeps without a branch (a plain select whose one
+// side is the value already stored was compiled into a branch on c, which is unpredictable where this is used: whether
+// a variable is basic). The result is one of the operands, bit for bit.
 inline double pick(bool c, double a, double b) {
   const uint64_t m = uint64_t{0} - static_cast<uint64_t>(c);
   return std::bit_cast<double>((std::bit_cast<uint64_t>(a) & m) | (std::bit_cast<uint64_t>(b) & ~m));
-}
-inline double zero_if(bool c, double x) {
-  return std::bit_cast<double>(std::bit_cast<uint64_t>(x) & (static_cast<uint64_t>(c) - 1));
 }
 
 // LP parameter override from the environment (tuning experiments; defaults unchanged).
@@ -338,6 +336,9 @@ std::mutex g_mask_mutex;
 pivotmask::Counts g_mask_counts;  // under the mutex
 // MILP_LP_OPEN_LIST's test override (-1: the environment).
 std::atomic<int> g_open_list_override{-1};
+// MILP_LP_DUALS_BY_ROW (CheckCounts::duals_by_*, counted at =2 only) and its test override (-1: the environment).
+std::atomic<long long> g_duals_by_row{0}, g_duals_by_col{0};
+std::atomic<int> g_duals_by_row_override{-1};
 // MILP_LP_REFUSED_BOUND (CheckCounts::open_*) and its test override (-1: the environment).
 std::atomic<long long> g_open_refused{0}, g_open_unrepaired{0}, g_open_bounds{0}, g_open_unseen{0};
 std::atomic<int> g_open_override{-1};
@@ -1502,6 +1503,16 @@ void DualSimplex::compute_primal() {
   std::fill(rhs.begin(), rhs.end(), 0.0);
 }
 
+namespace {
+// MILP_LP_DUALS_BY_ROW=2. Column -1: the verdicts of `check` differ.
+[[noreturn]] void duals_by_row_differ(Index j, double by_rows, double by_columns) {
+  std::fprintf(stderr, "MILP_LP_DUALS_BY_ROW=2: a difference at column %lld: %a by rows, %a by columns\n",
+               static_cast<long long>(j), by_rows, by_columns);
+  std::fflush(stderr);
+  std::abort();
+}
+}  // namespace
+
 bool DualSimplex::compute_duals(bool check) {
   rho_.clear();
   std::vector<double>& y = rho_.dense;
@@ -1509,53 +1520,48 @@ bool DualSimplex::compute_duals(bool check) {
   lu_.btran(y);
   // With `check`, basic reduced costs must vanish to a fresh-factor level.
   //
-  // Without a branch on the status (whether a column is basic is unpredictable, and the mispredictions were most of
-  // this pass; T-0066): every column's sum is formed, and a basic one's d_j is set to zero by a bit select (a plain
-  // select of a computed value or zero was compiled back into the branch). Without `check` a basic column's sum is
-  // not needed, with it only the basic ones need the magnitude sum sc. Each d_j is the same chain of subtractions
-  // in the same order as before; the product stays a statement of its own, so it is not fused into the subtraction.
-  bool ok = true;
-  const Index* ai = A_.index.data();
-  const double* av = A_.value.data();
-  const Index* cs = A_.start.data();
+  // The structurals over the columns, or with MILP_LP_DUALS_BY_ROW over the rows with y_i != 0 where these hold less
+  // than half of the matrix: the same values (reduced_costs.hpp).
   const double* yv = y.data();
   const VarStatus* sv = status_.data();
   const double* wv = wcost_.data();
   double* dv = d_.data();
-  if (!check) {
-    for (Index j = 0; j < n_; ++j) {
-      double dj = wv[j];
-      for (Index p = cs[j], pe = cs[j + 1]; p < pe; ++p) {
-        const double t = av[p] * yv[ai[p]];
-        dj -= t;
-      }
-      dv[j] = zero_if(sv[j] == VarStatus::Basic, dj);
+  const redcost::Input in{A_, At_, yv, wv, sv};
+  const int mode = duals_by_row_mode();
+  bool ok = true;
+  if (mode != 0 && redcost::by_rows_applies(in, a_sorted_)) {
+    if (check) row_sc_.resize(n_);
+    ok = redcost::by_rows(in, check, dv, row_sc_.data());
+    if (lptrace::on()) [[unlikely]]
+      lptrace::line("mark dr");
+    if (mode >= 2) [[unlikely]] {
+      row_d_.resize(n_);
+      if (redcost::by_columns(in, check, row_d_.data()) != ok) duals_by_row_differ(-1, 0.0, 0.0);
+      for (Index j = 0; j < n_; ++j)
+        if (!redcost::same_value(dv[j], row_d_[j])) duals_by_row_differ(j, dv[j], row_d_[j]);
+      g_duals_by_row.fetch_add(1, std::memory_order_relaxed);
     }
+  } else {
+    ok = redcost::by_columns(in, check, dv);
+    if (mode >= 2) [[unlikely]]
+      g_duals_by_col.fetch_add(1, std::memory_order_relaxed);
+  }
+  // The logicals.
+  if (!check) {
     for (Index i = 0; i < m_; ++i) {
       const Index j = n_ + i;
-      dv[j] = zero_if(sv[j] == VarStatus::Basic, wv[j] - yv[i]);
+      dv[j] = redcost::zero_if(sv[j] == VarStatus::Basic, wv[j] - yv[i]);
     }
   } else {
     bool bad = false;
-    for (Index j = 0; j < n_; ++j) {
-      double dj = wv[j], sc = std::abs(dj);
-      for (Index p = cs[j], pe = cs[j + 1]; p < pe; ++p) {
-        const double t = av[p] * yv[ai[p]];
-        dj -= t;
-        sc += std::abs(t);
-      }
-      const bool basic = sv[j] == VarStatus::Basic;
-      bad |= basic & !(std::abs(dj) <= 1e-9 * (1.0 + sc));
-      dv[j] = zero_if(basic, dj);
-    }
     for (Index i = 0; i < m_; ++i) {
       const Index j = n_ + i;
       const bool basic = sv[j] == VarStatus::Basic;
       const double dj = wv[j] - yv[i];
       bad |= basic & !(std::abs(dj) <= 1e-9 * (1.0 + std::abs(wv[j]) + std::abs(yv[i])));
-      dv[j] = zero_if(basic, dj);
+      dv[j] = redcost::zero_if(basic, dj);
     }
-    ok = !bad;
+    ok = ok && !bad;
   }
   std::fill(y.begin(), y.end(), 0.0);
   return ok;
@@ -3008,6 +3014,8 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.step_cols = g_step_cols.load(std::memory_order_relaxed);
   c.step_found = g_step_found.load(std::memory_order_relaxed);
   c.step_changed = g_step_changed.load(std::memory_order_relaxed);
+  c.duals_by_row = g_duals_by_row.load(std::memory_order_relaxed);
+  c.duals_by_col = g_duals_by_col.load(std::memory_order_relaxed);
   c.prop_builds = g_prop_builds.load(std::memory_order_relaxed);
   c.prop_rounds = g_prop_rounds.load(std::memory_order_relaxed);
   c.prop_bounds = g_prop_bounds.load(std::memory_order_relaxed);
@@ -8076,6 +8084,14 @@ int DualSimplex::open_list_mode() {
 }
 
 void DualSimplex::set_open_list(int mode) { g_open_list_override.store(mode, std::memory_order_relaxed); }
+
+int DualSimplex::duals_by_row_mode() {
+  static const int env = static_cast<int>(lp_knob("MILP_LP_DUALS_BY_ROW", 0.0));  // T-1382
+  const int o = g_duals_by_row_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o;
+}
+
+void DualSimplex::set_duals_by_row(int mode) { g_duals_by_row_override.store(mode, std::memory_order_relaxed); }
 
 int DualSimplex::refused_bound_mode() {
   static const int env = static_cast<int>(lp_knob("MILP_LP_REFUSED_BOUND", 3.0));  // T-0806; =3 (T-0852) since T-0723

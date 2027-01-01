@@ -293,6 +293,41 @@ class TestQuadratic(unittest.TestCase):
         with self.assertRaises(TypeError):
             x * y * x  # noqa: B018 (degree 3)
 
+    def test_bounds_set_on_a_binary(self):
+        """They are cut to 0..1. min x^2 - 7x - z, x + z <= 9: -7 with x cut, -13 with an integer x in 0..5. With
+        MILP_BINARY_BOUNDS=0 they stay, x^2 is taken as x and the answer is -11."""
+
+        def solve(vtype, ub=5, lb=0):
+            m = popso.Model()
+            x = m.add_var(vtype=vtype, name="x")
+            z = m.add_var(vtype=popso.BINARY, name="z")
+            m.add_constr(x + z <= 9)
+            m.set_objective(x * x - 7 * x - z)
+            x.ub = ub
+            x.lb = lb
+            return x, m.solve(threads=1)
+
+        def restore(old=os.environ.get("MILP_BINARY_BOUNDS")):
+            os.environ.pop("MILP_BINARY_BOUNDS", None)
+            if old is not None:
+                os.environ["MILP_BINARY_BOUNDS"] = old
+
+        self.addCleanup(restore)
+        os.environ["MILP_BINARY_BOUNDS"] = "0"
+        x, r = solve(popso.BINARY)
+        self.assertEqual((x.lb, x.ub), (0.0, 5.0))
+        self.assertAlmostEqual(r.objective, -11.0, places=5)
+        os.environ.pop("MILP_BINARY_BOUNDS", None)
+        x, r = solve(popso.BINARY, lb=-3)
+        self.assertEqual((x.lb, x.ub, x.vtype), (0.0, 1.0, popso.BINARY))
+        self.assertEqual(r.status, "OPTIMAL")
+        self.assertAlmostEqual(r.objective, -7.0, places=5)
+        self.assertAlmostEqual(r[x], 1.0, places=6)
+        self.assertEqual(solve(popso.BINARY, lb=2)[1].status, "INFEASIBLE")
+        x, r = solve(popso.INTEGER)
+        self.assertEqual((x.lb, x.ub), (0.0, 5.0))
+        self.assertAlmostEqual(r.objective, -13.0, places=5)
+
     def test_quadratic_constraints(self):
         m = popso.Model()
         x = m.add_var(lb=-10, ub=10, name="x")

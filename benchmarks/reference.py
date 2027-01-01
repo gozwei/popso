@@ -11,7 +11,7 @@ Python MPS reader (lib/mps.py), and writes benchmarks/reference/solutions.json.
     .venv/bin/python benchmarks/reference.py 'benchmarks/instances/tsp_*' --update
     .venv/bin/python benchmarks/reference.py --recompute          # no solving
     .venv/bin/python benchmarks/reference.py --set miplib_benchmark --resume \
-        --time-limit 120 --threads 4 --jobs 1                     # resumable overnight run
+        --time-limit 120 --threads 4 --jobs 1 --out x.json        # resumable overnight run
     .venv/bin/python benchmarks/reference.py --set miplib_benchmark --rel-gap 1e-6 \
         --out benchmarks/reference/x_gap1e-6.json                  # at popso's relative gap
     .venv/bin/python benchmarks/reference.py --merge part1.json part2.json ... --out all.json
@@ -29,8 +29,15 @@ the worker where enforced, SCIP limits/memory, and an RSS watchdog in the
 parent that kills the process (status "memlimit").
 The machine is shared: keep --jobs <= 3.
 
+Each result holds the solve's processor time (cpu_time) beside its wall time, and the thread options
+the solver reports after it (thread_options). At its end a run (and --merge) prints how many cores each
+solver used on the models that ran into the time limit, and warns when that is about one although
+--threads asked for more. SCIP's search has one thread whatever --threads says.
+
 The output file is rewritten (atomically) after every finished instance, so an
-interrupted run keeps all finished instances; --resume continues it.
+interrupted run keeps all finished instances; --resume continues it. It takes a stored result as done
+only when the same version of the solver made it with the same options; any other is solved again and
+replaced in --out.
 """
 
 from __future__ import annotations
@@ -365,7 +372,8 @@ def versions():
         pass
     try:
         import pyscipopt
-        v["scip"] = str(pyscipopt.Model().version())
+        from lib.refsolvers import scip_version
+        v["scip"] = scip_version(pyscipopt.Model())
         v["pyscipopt"] = pyscipopt.__version__
     except Exception:  # noqa: BLE001
         pass
@@ -418,25 +426,90 @@ def build_parser():
                          "(as run.py --set); repeatable, combined with the positional arguments")
     ap.add_argument("--resume", action="store_true",
                     help="implies --update: skip (instance, solver) pairs whose result in --out comes "
-                         "from a run with the same --time-limit, --threads and gaps (see the entry's "
-                         "ref_runs); continues an interrupted run. The file is saved after every "
-                         "instance")
+                         "from a run of the same solver version with the same --time-limit, --threads, "
+                         "gaps and solver options (see the entry's ref_runs; a record that does not say "
+                         "them does not count); continues an interrupted run. The others are solved "
+                         "again and replaced in --out. The file is saved after every instance")
     ap.add_argument("--worker", nargs=2, metavar=("SOLVER", "PATH"), help=argparse.SUPPRESS)
     ap.add_argument("--stats-worker", metavar="PATH", help=argparse.SUPPRESS)
     return ap
 
 
 def solver_settings(solvers, time_limit, threads, mem_mb, rel_gap, abs_gap):
-    """{solver: the options its solves set} (lib/refsolvers.py's settings)."""
+    """{solver: the options its solves set} (lib/refsolvers.py's settings, and the one option that SCIP gets on
+    models with a quadratic part only)."""
     from lib import refsolvers
-    return {s: refsolvers.settings(s, time_limit, threads, mem_mb, rel_gap, abs_gap) for s in solvers}
+    out = {s: refsolvers.settings(s, time_limit, threads, mem_mb, rel_gap, abs_gap) for s in solvers}
+    if "scip" in out:
+        out["scip"]["numerics/feastol (quadratic models)"] = refsolvers.scip_quadratic_feastol()
+    return out
 
 
-def run_done(run, time_limit, threads, rel_gap, abs_gap):
-    """True if a ref_runs record is of a run with these options (records from before the gap options
-    ran at 1e-9)."""
-    return (run.get("time_limit") == time_limit and run.get("threads") == threads
-            and run.get("rel_gap", 1e-9) == rel_gap and run.get("abs_gap", 1e-9) == abs_gap)
+def run_done(run, solver, now):
+    """True if the ref_runs record `run` is of the same version of `solver` with the same options as `now`, the
+    record of this run. A record that does not say the version or the options (every one from before T-1332)
+    is not: HiGHS's old results are of a search with one worker, whatever their `threads` says (T-1331)."""
+    version, options = now["versions"].get(solver), now["settings"].get(solver)
+    return (version is not None and run.get("versions", {}).get(solver) == version
+            and options is not None and run.get("settings", {}).get(solver) == options
+            and all(run.get(k) == now[k] for k in ("time_limit", "threads", "rel_gap", "abs_gap")))
+
+
+def done_solvers(entry, now):
+    """The solvers whose result in an instance's entry comes from a run like `now` (--resume skips them). A
+    result is of the last record that names its solver: a later run replaces the earlier result."""
+    last = {s: r for r in entry.get("ref_runs", []) for s in r.get("solvers", [])}
+    return {s for s, r in last.items() if s in entry.get("solvers", {}) and run_done(r, s, now)}
+
+
+# Below this mean a solver "used about one core". HiGHS 1.15.1 with one tree-search worker used 0.98 to 1.42 cores on
+# four models, for some of its work outside the tree runs on other threads (T-1331, T-1332). A single model can be below
+# it with a parallel search too: rococoC10-001000 used 1.2 with parallel=on.
+ABOUT_ONE_CORE = 1.5
+
+
+def cores_used(results):
+    """(the cores used by each solve that ran into the time limit, the number of such solves without a
+    processor time: killed, or stored before T-1332)."""
+    at_limit = [r for r in results if r.get("status") == TIMELIMIT]
+    cores = [r["cpu_time"] / r["time"] for r in at_limit if r.get("cpu_time") is not None and r.get("time")]
+    return cores, len(at_limit) - len(cores)
+
+
+def cores_report(entries, solvers, threads):
+    """What the solvers made of `threads`, from the instances' entries: (lines, warnings). Only the models at the
+    time limit count: a short solve is mostly presolve and the root, which use about one core anyway."""
+    from lib.refsolvers import SINGLE_THREADED
+
+    lines, warnings = [], []
+    for s in solvers:
+        results = [e["solvers"][s] for e in entries if s in e.get("solvers", {})]
+        cores, unknown = cores_used(results)
+        without = f"; {unknown} more without a processor time" if unknown else ""
+        if not cores:
+            if threads > 1 and results:
+                lines.append(f"cores used by {s}: not known, no model with a processor time ran into the time "
+                             f"limit{without}")
+            continue
+        mean = sum(cores) / len(cores)
+        said = sorted({", ".join(f"{k}={v}" for k, v in r["thread_options"].items())
+                       for r in results if r.get("thread_options")})
+        lines.append(f"cores used by {s} on the {len(cores)} model(s) at the time limit: mean {mean:.2f} "
+                     f"({min(cores):.2f} to {max(cores):.2f}), --threads {threads}{without}"
+                     + (f"; it reports {' / '.join(said)}" if said else "")
+                     + ("; its search has one thread" if s in SINGLE_THREADED else ""))
+        if threads > 1 and mean < ABOUT_ONE_CORE and s not in SINGLE_THREADED:
+            warnings.append(f"warning: {s} used about one core (mean {mean:.2f}) although {threads} threads were asked "
+                            f"for: check its thread options before these count as results at {threads} threads")
+    return lines, warnings
+
+
+def print_cores(entries, solvers, threads):
+    lines, warnings = cores_report(entries, solvers, threads)
+    for line in lines:
+        print(line, flush=True)
+    for line in warnings:
+        print(line, file=sys.stderr, flush=True)
 
 
 MERGE_KEYS = ("time_limit", "threads", "mem_limit_mb", "rel_gap", "abs_gap", "versions")
@@ -502,6 +575,8 @@ def merge(out_path, parts, note=None):
     bad = {n: e for n, e in instances.items() if not e["agree"]}
     print(f"merged {len(metas)} file(s) into {out_path}: {len(instances)} instances; status counts: "
           + ", ".join(f"{k}={v}" for k, v in sorted(_count(e["status"] for e in instances.values()).items())))
+    print_cores(instances.values(), sorted({s for e in instances.values() for s in e["solvers"]}),
+                m0.get("threads") or 1)
     if bad:
         print(f"\n!!! {len(bad)} instance(s) with solver disagreement / verification problems:")
         for n, e in sorted(bad.items()):
@@ -562,37 +637,36 @@ def main(argv=None):
     if update and out_path.exists():
         data = json.loads(out_path.read_text())
 
-    def done_solvers(n):
-        """Solvers whose result for n in --out comes from a run with this time limit, thread
-        count and gaps (--resume skips them)."""
-        e = data["instances"].get(n)
-        if not e:
-            return set()
-        out = set()
-        for r in e.get("ref_runs", []):
-            if run_done(r, args.time_limit, args.threads, args.rel_gap, args.abs_gap):
-                out |= set(r.get("solvers", [])) & set(e.get("solvers", {}))
-        return out
-
-    todo = {inst_name(f): (f, [s for s in solvers if not (args.resume and s in done_solvers(inst_name(f)))])
-            for f in files}
-    if args.resume:
-        skipped = [n for n, (_, ss) in todo.items() if not ss]
-        todo = {n: v for n, v in todo.items() if v[1]}
-        print(f"--resume: {len(skipped)} of {len(files)} instance(s) already done in {out_path} "
-              f"(time limit {args.time_limit:g}, threads {args.threads}, gaps {args.rel_gap:g} / "
-              f"{args.abs_gap:g}), {len(todo)} to run", flush=True)
-    tasks = [(n, s, f) for n, (f, ss) in todo.items() for s in ss]
     run_info = {"date": dt.date.today().isoformat(), "time_limit": args.time_limit,
                 "threads": args.threads, "jobs": args.jobs, "mem_limit_mb": args.mem_limit,
                 "rel_gap": args.rel_gap, "abs_gap": args.abs_gap}
     settings = solver_settings(solvers, args.time_limit, args.threads, args.mem_limit, args.rel_gap,
                                args.abs_gap)
+    vers = versions()
+    now = {**run_info, "settings": settings, "versions": vers}
+
+    def missing_solvers(n):
+        done = done_solvers(data["instances"].get(n, {}), now) if args.resume else set()
+        return [s for s in solvers if s not in done]
+
+    todo = {inst_name(f): (f, missing_solvers(inst_name(f))) for f in files}
+    if args.resume:
+        skipped = [n for n, (_, ss) in todo.items() if not ss]
+        todo = {n: v for n, v in todo.items() if v[1]}
+        print(f"--resume: {len(skipped)} of {len(files)} instance(s) already done in {out_path} "
+              f"(time limit {args.time_limit:g}, threads {args.threads}, gaps {args.rel_gap:g} / "
+              f"{args.abs_gap:g}, " + ", ".join(f"{s} {vers.get(s)}" for s in solvers)
+              + f"), {len(todo)} to run", flush=True)
+        again = sum(s in data["instances"].get(n, {}).get("solvers", {}) for n, (_, ss) in todo.items() for s in ss)
+        if again:
+            print(f"--resume: {again} stored result(s) are of another solver version or other options, or do not say "
+                  f"which: solved again and replaced in {out_path}", flush=True)
+    tasks = [(n, s, f) for n, (f, ss) in todo.items() for s in ss]
     if update and data.get("meta", {}).get("generated"):
         # keep the meta of the full run; partial runs are recorded per entry (ref_runs)
         data["meta"].setdefault("updates", []).append(
             {**run_info, "solvers": solvers, "instances": len(todo), "settings": settings,
-             "versions": versions(), **({"resume": True} if args.resume else {})})
+             "versions": vers, **({"resume": True} if args.resume else {})})
     else:
         data["meta"] = {
             "generated": dt.datetime.now().isoformat(timespec="seconds"),
@@ -603,7 +677,7 @@ def main(argv=None):
             "rel_gap": args.rel_gap,
             "abs_gap": args.abs_gap,
             "settings": settings,
-            "versions": versions(),
+            "versions": vers,
         }
 
     def save():
@@ -648,7 +722,9 @@ def main(argv=None):
         }
         if update or old:
             runs = list((old or {}).get("ref_runs", []))
-            runs.append({**run_info, "solvers": [s_ for s_ in ss if s_ in results[n]]})
+            ran = [s_ for s_ in ss if s_ in results[n]]
+            runs.append({**run_info, "solvers": ran, "settings": {s_: settings[s_] for s_ in ran},
+                         "versions": {s_: vers.get(s_) for s_ in ran}})
             entry["ref_runs"] = runs
         data["instances"][n] = entry
         save()
@@ -693,6 +769,8 @@ def main(argv=None):
     print(f"status counts: " + ", ".join(
         f"{k}={v}" for k, v in sorted(_count(e['status'] for n, e in data['instances'].items()
                                              if n in names).items())))
+    # with --resume the models solved before count too: done_solvers took them as runs like this one
+    print_cores([data["instances"][n] for n in dict.fromkeys(inst_name(f) for f in files)], solvers, args.threads)
     if bad:
         print(f"\n!!! {len(bad)} instance(s) with solver disagreement / verification problems:")
         for n, e in bad.items():
