@@ -112,10 +112,17 @@ using Verdict = QuadStart::Verdict;
 }  // namespace
 
 TEST(start_check_a_start_that_misses_bounds_nothing) {
-  for (const auto& [v, want] : {std::pair<const char*, bool>{nullptr, true}, {"", false}, {"0", false}, {"1", true}}) {
+  for (const auto& [v, want] : {std::pair<const char*, bool>{nullptr, true}, {"0", false}, {"1", true}}) {
     const milp_test::ScopedEnv e("MILP_START_CHECK", v);
     CHECK_EQ(start_check_enabled(), want);
   }
+#ifndef _WIN32
+  {
+    // An empty value means 0. Windows has no empty variable: _putenv_s(name, "") removes it, and the default (1) holds.
+    const milp_test::ScopedEnv e("MILP_START_CHECK", "");
+    CHECK(!start_check_enabled());
+  }
+#endif
   int wrong = 0;  // without the switch
   for (Case& c : cases()) {
     const Model m = read_lp_string(c.lp);
