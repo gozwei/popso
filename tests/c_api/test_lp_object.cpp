@@ -847,14 +847,15 @@ LP_TEST(changes_keep_the_order_of_the_rows_and_refuse_without_a_trace) {
   CHECK_NEAR(optimum(), 3.0, 1e-9);
 
   const double nan = std::numeric_limits<double>::quiet_NaN();
-  const int rows[2] = {1, 4}, twice[2] = {2, 2}, zero = 0, five = 5;
+  const int rows[2] = {1, 4}, good[2] = {1, 2}, twice[2] = {2, 2}, zero = 0, five = 5;
   const double lb[2] = {50.0, 50.0}, lb_nan[2] = {50.0, nan};
   const int starts[3] = {0, 1, 2}, back[3] = {0, 1, 0}, cols[2] = {0, 1};
   const double vals[2] = {1.0, 1.0}, bad_vals[2] = {1.0, kInfinity};
   const int none_basic[4] = {1, 1, 1, 1}, wrong[4] = {0, 0, 0, 7};
   CHECK(popso_lp_set_row_bounds(lp.get(), 2, rows, lb, nullptr) == POPSO_ERROR_INVALID_ARGUMENT);
   CHECK(error_says(lp.get(), "row index 4"));
-  CHECK(popso_lp_set_row_bounds(lp.get(), 2, gone + 1, lb_nan, nullptr) == POPSO_ERROR_INVALID_ARGUMENT);
+  CHECK(popso_lp_set_row_bounds(lp.get(), 2, good, lb_nan, nullptr) == POPSO_ERROR_INVALID_ARGUMENT);
+  CHECK(error_says(lp.get(), "NaN bound"));
   CHECK(popso_lp_set_var_bounds(lp.get(), 2, cols, lb, nullptr) == POPSO_ERROR_INVALID_ARGUMENT);
   CHECK(popso_lp_set_var_bounds(lp.get(), 1, &zero, nullptr, &nan) == POPSO_ERROR_INVALID_ARGUMENT);
   CHECK(popso_lp_set_var_bounds(lp.get(), -1, &zero, nullptr, nullptr) == POPSO_ERROR_INVALID_ARGUMENT);

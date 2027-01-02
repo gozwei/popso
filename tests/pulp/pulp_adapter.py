@@ -202,8 +202,9 @@ class PulpSolverTest(unittest.TestCase):
 
     def test_threads(self):
         for threads in (1, 2):
-            log = self.log(self.hard()[0], maxNodes=5, threads=threads)[1]
-            self.assertEqual("Branch-and-bound with 2 threads" in log, threads == 2)
+            # The line with the number of threads is not in the default log, --verbosity 2 prints it.
+            log = self.log(self.hard()[0], maxNodes=5, threads=threads, options=["--verbosity", "2"])[1]
+            self.assertIn("\nBranch-and-bound with %d threads\n" % threads, log)
 
     def test_warm_start(self):
         for warm in (False, True):

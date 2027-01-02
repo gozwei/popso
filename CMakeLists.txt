@@ -32,6 +32,11 @@ else()
     list(APPEND MILP_WARNINGS -Werror)
   endif()
 endif()
+if(WIN32)
+  # For every target here and in src/api, whatever it links: a test that does not link milp_lib (popso_tests_lp_object)
+  # gets nothing from its definitions below, and with /WX cl refuses std::getenv in the tests' own headers (C4996).
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+endif()
 
 file(GLOB_RECURSE MILP_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/milp/*.cpp)
 add_library(milp_lib STATIC ${MILP_SOURCES})
