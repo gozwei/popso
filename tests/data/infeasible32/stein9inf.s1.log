@@ -1,0 +1,197 @@
+Model stein9inf: 14 rows, 9 columns (9 integer), 54 nonzeros, read in 0.000s
+Memory limit: 3000 MB
+Exact cover (MILP_EXACT_COVER=1): not tried: a row that is not an equation with side 1; 1 rows, columns and entries looked at in 0.2 us
+Assignment enumeration (MILP_ASSIGN_ENUM=1): not tried: not the numbers of columns, rows and entries of a fully linked assignment of 3 to 10; 0 rows, columns and entries looked at in 0.0 us
+Block coloring (MILP_BLOCK_COLOR=1): not tried: not a column of each color for each object; 9 rows, columns and entries looked at in 0.3 us
+Partition enumeration (MILP_PARTITION_MAX=1): not tried: not the numbers of columns, rows and entries of 4 to 32 items in bins with their loads; 0 rows, columns and entries looked at in 0.8 us
+Cut packing (MILP_CUT_PACK=1): not tried: not the numbers of rows and entries of 2 to 64 slots of a graph of 2 to 63 edges; 0 rows, columns and entries looked at in 0.1 us
+Cumulative schedule (MILP_CUMULATIVE=1): not tried: two columns with a cost; 2 rows, columns and entries looked at in 0.1 us
+Weight search (MILP_ARGMIN_WEIGHTS=2): not tried: not the numbers of columns, rows and entries of groups of values over 2 to 8 weights; 0 rows, columns and entries looked at in 0.1 us
+Itemset enumeration (MILP_ITEMSET_ENUM=2): not tried: fewer than 100 binaries with a cost; 9 columns, rows and entries looked at in 0.2 us
+Fleet aggregation (MILP_FLEET_AGG=1): not tried: no nodes (equations with side 0); 14 rows, columns and entries looked at in 2.2 us
+Soft grid (MILP_SOFT_GRID=2): no certificate: a cost on an integer column; 1 columns, rows and entries looked at in 0.1 us
+Pack repair: not a packing model (a row's sides); scan work 1, 0.00025 ms
+Paired patterns: not repeated blocks under common ceilings (a column that is neither a quantity nor an activation); scan work 1, 0.000417 ms
+Stage beam: not a transition model (a side row's side); scan work 23, 0.00025 ms
+Peak load: not a peak-load model (a row's sides); scan work 1, 4.1e-05 ms
+Balance split: not items in bins under category quotas (too few choices or counts); scan work 77, 0.000625 ms
+Schedule rows (MILP_SCHED_PRED=2): 0 rows, 0 nonzeros for 0 of 0 sets of jobs (0 jobs); 0 disjunctions, 0 equations, 0 repeated; scan work 14, 1.3 us
+Dicut rows (MILP_DICUT=1): no network (scan work 77, 0.000 ms)
+Pattern bound (MILP_PATTERN_BOUND): not a model of bins: a bin without a capacity row (9 columns of one cost; 0.00229 ms)
+Presolve early binary bounds: 13 rows and 45 entries, 0 rows of two binaries, 0 column sides with two or more, at best 0 rows fewer; no scan, 0 cliques: 0 rows merged into 0, 0 rows and 0 entries fewer, the largest of 0; 0 merges would add entries, 0 not worth the scan; work 58
+Presolve implied integers: 0 columns (new: 0 primal, 0 dual rule); objective integral
+Presolve details: 2 rounds, 0 fixed cols, 1 removed rows, 0 bound changes, 0 coef changes, 1 parallel rows, 0 parallel cols, 0 dominated cols, 0 dual bounds, 0 aggregations, 0 substitutions, 0 dual aggregations
+Presolve substitutions: 0 implied free by other rows, 0 kept rows grew
+Presolve sparsify: 0 rows combined, 0 nonzeros removed, 1 runs, 0 equations skipped for variable-bound columns (summed over the runs)
+Presolve sparsify: 0 combined rows divided (MILP_SPARSIFY_TOL; summed over the runs)
+Presolve sparsify: 0 combinations not made, the new row only round-off; 0 made with every coefficient kept in e's columns cancelled to within 1e-9 (MILP_SPARSIFY_PARALLEL; summed over the runs)
+Presolve cliques: 0 rows extended, 0 dominated rows, 0 fixed
+Presolve one-of groups: 0 members fixed, 0 bounds, 0 shaving steps, 0 runs
+Presolve fixed columns: 0 rows moved to their exact sides, 0 by more than 1e-9 of them; 0 with the carried rounding replaced, 0 with their columns fixed early (MILP_FIXED_SIDE_EXACT)
+Presolve fixed columns: 0 rows changed for the least coefficient of their unfixed columns (MILP_FIXED_SIDE_EXACT=2)
+Presolve side records: 0 substituted sides stored nearest the exact side (MILP_SIDE_NEAREST)
+Presolve probing: 9 probes, 0 fixed, 0 bounds, 0 equivalences, 0 lifted rows (0 new entries), 0 conflicts, 1 passes
+Presolve: 14 rows, 9 cols, 54 nnz -> 13 rows, 9 cols, 45 nnz (0.00s)
+Integer fold: none, too few columns in classes that can be split; 1 classes of integer columns, 1 tested, 0 passed (0 columns) (work 4215, 0.00s) (MILP_FOLD_INT)
+Objective step (MILP_OBJ_STEP): none, integral costs of integer columns (9 costed columns, 0 continuous; tried 0, error 0)
+Network branching (MILP_BRANCH_NET): not used; 9 integer columns, 0 of them (0 with a cost) a network in 0 rows once the other 9 (9 with a cost) have values; 0 of these for their signs only; restart 0
+Lattice pairs: 0 rows, 0 pairs (MILP_LATTICE_PAIR; 0 equation rows of integers scanned, 0 entries, 0 coefficient pairs tested, 0.000s)
+Lattice equations (MILP_LATTICE_EQ=1): not a system of integer equality knapsacks (the number of columns); 4.2e-05 ms
+  trivial objective bound 0
+Symmetry: 5 generators moving 9 columns, group order ~1e2.6, 0.00s
+SUMCOLS candidates=0 cost=0 mixed=0 integer=0 repeated=0 known=0 wide=0 fractional=0 columns=0 probed=0 winners=0 best_column=0 best_sum=0 entries=0 rows=13 cols=9 nnz=45 iters=0 work=130 work_collect=121 work_columns=0 limit=100000000 root_lp_work=1439
+  initial LP: 9 iterations, 0.00s (13 rows, 9 cols)
+  slow root: LP work so far 1.44e+03 (initial solve 198), re-solve cap 5e+09
+  conflict search: failed (no point exists), 33 decisions, 33 conflicts (3.6 literals), 0 restarts, effort 17887, 0.00s
+  cut probing: 0 implied bounds, 0 literal conflicts, 0 implied variable bounds, 0.00s
+  initial LP is dual degenerate
+  cut round 1: re-solve work 2.69e+03 (cap 5e+09)
+  degenerate moves after the round: 8 -> 8 fractional integer columns, 0 pivots, 0.00s (last pass undone, no further moves)
+  cut round  1: bound 4, added 4 (found gomory 6 cover 0 mir 0 mcf 0 cagg 0 rowhull 0 clique 0 implbd 0 zerohalf 4), 1 cut rows, 5 LP iters (0.00s), degenerate, 0.00s
+  cut round 2: re-solve work 5.21e+03 (cap 5e+09)
+  cut round  2: bound 4, added 5 (found gomory 8 cover 0 mir 0 mcf 0 cagg 0 rowhull 0 clique 0 implbd 0 zerohalf 2), 1 cut rows, 8 LP iters (0.00s), degenerate, 0.00s
+  cut round 3: re-solve work 2.06e+03 (cap 5e+09)
+  cut round  3: bound 4, added 3 (found gomory 6 cover 0 mir 0 mcf 0 cagg 0 rowhull 0 clique 0 implbd 0 zerohalf 2), 3 cut rows, 3 LP iters (0.00s), 0.00s
+  cut round 4: re-solve work 6.8e+03 (cap 5e+09)
+  cut round  4: bound 4, added 8 (found gomory 9 cover 0 mir 0 mcf 0 cagg 0 rowhull 0 clique 0 implbd 0 zerohalf 6), 2 cut rows, 7 LP iters (0.00s), 0.00s
+  cut round 5: re-solve work 3.72e+03 (cap 5e+09)
+  cut round  5: bound 4, added 10 (found gomory 8 cover 0 mir 0 mcf 0 cagg 0 rowhull 0 clique 0 implbd 0 zerohalf 7), 9 cut rows, 3 LP iters (0.00s), 0.00s
+  separation time: gomory 0.00s cover 0.00s mir 0.00s mcf 0.00s cagg 0.00s rowhull 0.00s clique 0.00s implbd 0.00s zerohalf 0.00s; LP re-solves 0.00s
+  cut rows by separator: gomory 5 zerohalf 4
+  cuts did not improve the bound; removed
+Cuts: 5 rounds, 30 cuts, bound 4 -> 4
+Root LP: objective 4, 35 iterations, 0.01s
+  slow root: a child at the limit costs about 7.16e+04 work units
+  root strong branching pass 1: 6 probes, 36 LP iterations (limit 100 per child, 0 children at the limit), 0 fixings, bound 4
+Root strong branching: 1 passes, 6 probes, 36 LP iterations, 0 fixings, bound 4
+ROOTSTAT bound=4 lp=4 nodelp=4 rounds=5 cuts=30 rows=0 time=0.007
+GMIREAGG mode=3 rows=37 replaced=0 skipped=0 rowwork=2325 extrawork=1505
+Root time: 0.01s: first LP 0.00, cut separation 0.00, cut re-solves 0.00, rest of the cut loops 0.00, heuristics 0.00, strong branching 0.00, symmetry 0.00, other 0.00
+Unperturbation at the root: 0 clean-ups (0 pivots), 0 began with many dual infeasibilities (0 pivots), 0 reached their cap; 0 returns to the dual simplex (0 dual iterations after them), 0 declined
+  root restart: 0 of 9 integer variables fixed at the root (10 needed)
+Branch-and-bound with 4 threads (deterministic)
+  node LP cap 5e+09 work units (MILP_NODE_LP_CAP)
+Clause learner as a prover (MILP_CDS_PROVE): 9 integer columns, 13 rows, objective step 1
+Clause learner: 1 rows relaxed to integral ones, multiplied by up to 1, sides moved outward by at most 1e-06 of a unit (1e-06 in the row's own); objective exact (0)
+DET 8 tasks, rounds 1 nodes/round 5.0  parallel 0.00s busy 27% idle 73% (empty tasks 14)  serial 0.00s (FJ wait 0.00s, job wait 0.00s)  jobs 0 (0.00s) dropped 0 discarded 0  memory-capped rounds 0
+DET   job waits: 0 entered 0.00s, 0 finished above their due point 0.00s, 0 still running 0.00s
+DET   learner: 1 barriers; pieces ended by a point or its answer 0, at the piece's cap 0, at the allowance 0; barriers with its piece not due 0, no allowance 0, no place 0; points it went on past 0
+DET   worker 0: 1 nodes, busy 0.00s (dives 0.00s, sub-MIPs 0.00s), 71 LP iters
+DET   worker 1: 3 nodes, busy 0.00s (dives 0.00s, sub-MIPs 0.00s), 132 LP iters
+DET   worker 2: 0 nodes, busy 0.00s (dives 0.00s, sub-MIPs 0.00s), 71 LP iters
+DET   worker 3: 0 nodes, busy 0.00s (dives 0.00s, sub-MIPs 0.00s), 71 LP iters
+DET   worker 4: 0 nodes, busy 0.00s (dives 0.00s, sub-MIPs 0.00s), 71 LP iters
+DET   worker 5: 0 nodes, busy 0.00s (dives 0.00s, sub-MIPs 0.00s), 71 LP iters
+DET   worker 6: 0 nodes, busy 0.00s (dives 0.00s, sub-MIPs 0.00s), 71 LP iters
+DET   worker 7: 0 nodes, busy 0.00s (dives 0.00s, sub-MIPs 0.00s), 71 LP iters
+Clause learner: 0 pieces, 0 work units in 0.00s beside 4.024e+04 of the tree, 0 conflicts (0.0 literals), 0 restarts, 0 MB held, no answer
+         5 nodes        0 open  bound            inf  best            inf  gap     inf%      0.0s
+  memory: resident 11 MB (at tree start 0), tree 0 MB (state 0, allocated 0 MB) = queue 0 (allocated 0) + bases 0 + paths 0 + held cuts 0; open 0 (depth 0, 0 B per node: queue 0, bases 0, paths 0): 0 with a basis (0 sparse, 0.0 pool rows), 0 with groups (0 MB); drain k 8; pool 30 cuts / 218 nnz; conflict log 2; 0 integers fixed globally
+  memory: counted heap 0 MB (sub-MIP jobs entered 0 MB), resident 11 MB
+Tree weight 1 from 3 leaves (0 open), 5 nodes; last size estimate inf nodes
+Conflicts: 2 learned (2 from propagation), 0 nodes pruned by conflict propagation
+  clauses: 4.5 literals on average, 0 LP proofs not analysed (trail mismatch)
+  cut-based conflicts: 2 calls, 0 learned (0 UIP, 0 partial), 0.0 nonzeros, 0.00 steps/call, 0 reduced (0 MIR), 0.00 s; failures: start 0, no step 2, clause 0, reduction 0, cont. decision 0, limit 0, numerics 0, final 0
+Cut pool: 30 cuts (0 deleted), 1 node rounds re-added 4 cuts, 0 rows aged out; rounds at every 1-th node, 0 strips
+  cut pool: 30 live cuts, 30 distinct coefficient vectors (0 duplicates mapped to live cuts); 1 node rounds without a bound change, 0 pool rows removed without ever binding
+  cut pool holds: 0 deleted cuts held from a worker's LP, 0 warm starts without a held cut (cold)
+Memory: tree peak 0.0 MB (of 3000.0 MB), 0 drain phases (0 left, bound +0 in them), 0 stored bases dropped, 0 cut-off nodes purged, 0 queue compactions
+Node time: 0.00 thread-seconds: setup 3.5%, propagation 7.3%, LP setup 1.9%, LP 4.8%, cut rounds 43.0%, after LP 1.0%, dives 0.1%, sub-MIPs 0.2%, branching 33.1%, children 4.2%, tree 0.8%, waiting 0.0%
+Strong branching: 28 probes, 84 LP iterations (27.3% of all)
+Hunt condition: bound 4 (integral); standing after 200 nodes -, after 1000 -; moved never
+Node outcomes: propagation 2 (depth 1.5) branched 2 (depth 0.5) strong branching 1 (depth 2.0)
+Node c-MIR paths: 2 runs, 0 with a selected cut, 0 paused
+Pool rows in node LPs: 2.0 on average, 7.8 nonzeros each
+Node LP iterations: 7 first solves (2 of them at 1 plunge starts, 1 in plunges), 6 cut rounds
+Node cut time: first LP solves 0.00 s (15 rows on average), cut-round LP solves 0.00 s, separation 0.00 s in 2 calls (cover 0.00, c-MIR 0.00, clique 0.00, implied bound 0.00, tableau 0.00), pool scans 0.00 s
+Tableau separation work: 2 calls, 2450 (1.30% of the tree nodes' work 1.892e+05), 0 rows skipped
+Safe dual bounds: 21 LPs checked, 0 below the LP objective, 0.000 s
+LP solves (all LPs of the process): 133, 62 of them without a factorization, 80 refactorizations, 24 row additions, 7 row removals
+Steepest-edge weights recomputed for all rows: 30 times, 0.00 thread-seconds; given with a node's basis: 1 times
+Steepest-edge weights of single basic logicals (added rows, pool rows at jumps): 71 solves; pool rows at jumps: 0 given with the node's basis, 0 kept from the LP before, 0 left to a solve (MILP_POOLROW_W)
+Farkas proofs: 24 infeasible LPs checked, 0 failed, 0 passed after a refactorization; 0.000 s verifying, 0.000 s solving again
+Unperturbation: 0 clean-ups (0 pivots), 0 began with many dual infeasibilities (0 pivots), 0 reached their cap; 0 returns to the dual simplex (0 dual iterations after them), 0 declined
+Node LP caps (MILP_NODE_LP_CAP, sub-MIPs included): capped 0 (0 at the relative cap, 0 at the work left), requeued 0, branched without LP 0; repair LPs stopped at the work left 0
+Incumbents checked before presolve (MILP_INC_ORIG): 0 points, 0 refused
+Symmetry: 2 orbital branchings fixed 15 variables, 2 stabilizers
+Points whose rounded point holds within the rows' rounding error (MILP_INT_SLACK_MARGIN; the searches of the process since this one started, sub-MIPs too): 0, 0 of them replaced by it, their integers' offsets having bought objective
+Open-column rays (MILP_LP_OPEN_RAY): 0 optimal LPs with a candidate, 0 candidates, 0 tested, 0 rays accepted (0 after a margin), 0 refused; 0 node LPs below the root unbounded
+Farkas within tolerance: 24 infeasible LPs examined, 0 proved nothing within the primal tolerance, 0 nodes closed on them, 0 strong-branching children; 0 re-solved, 0 optimal, 0 pivots, 0 widened by the model's tolerance (0 optimal), 0 within it only; 0.000 s, 0.000 s of it copying and restoring the solver
+Farkas rays at free columns (MILP_FARKAS_FREE_TOL): 0 rays refused that the old rules prove, 0 within the primal tolerance that the old rules prove beyond it; in 0 LPs, 0 of them infeasible all the same
+Lattice step: 0 calls, 0 found, 0 sub-MIPs, 0 nodes (MILP_LATTICE_PAIR; 0 pairs)
+GMIREAGG all: mode=3 rows=149 replaced=0 skipped=0 rowwork=8023 extrawork=4891
+LP range repairs on singular bases (MILP_RANGE_REPAIR_STOP; every LP of the solve): 0 singular bases after a tiny pivot, 0 clean-ups ended by them; 0 factorizations with an index of a long row, 0 of them charged above the usual, work 0
+LP implied row sides (MILP_LP_LOGICAL_RANGE): 12 safe bounds and Farkas checks with 48 row terms at an implied side
+LP values refined (MILP_LP_REFINE): 0 of 109 optimal verdicts, 0 of them then infeasible
+Cut row tolerance carried, lazy (MILP_CUT_ROWTOL=128): node re-solves=0 closed=0 iterations=0; LP widenings at cutoff stops=0 rays=0, rows widened=0, iterations after them=0
+Root heuristics by kind: pump 1 (0 found, 0 improved) 0.00s, RENS 1 (0 found, 0 improved) 0.00s, LP sub-MIP 1 (0 found, 0 improved) 0.00s, fractional dive 1 (0 found, 0 improved) 0.00s, coefficient dive 1 (0 found, 0 improved) 0.00s, vector-length dive 1 (0 found, 0 improved) 0.00s; wall 0.00s first phase, 0.00s LNS rounds
+  LMIP: 0 solutions, 37696 steps, 0 lifts, min violated 1, effort 1500383, 0.01s
+Detector MILP_FLEET_AGG=1 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.0000022, action_s 0.0000000, work 14, peak_scratch_bytes 0
+Detector MILP_ITEMSET_ENUM=2 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.0000002, action_s 0.0000000, work 9, peak_scratch_bytes 0
+Detector MILP_ARGMIN_WEIGHTS=2 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.0000001, action_s 0.0000000, work 0, peak_scratch_bytes 0
+Detector MILP_CUMULATIVE=1 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.0000001, action_s 0.0000000, work 2, peak_scratch_bytes 0
+Detector MILP_CUT_PACK=1 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.0000001, action_s 0.0000000, work 0, peak_scratch_bytes 0
+Detector MILP_BLOCK_COLOR=1 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.0000003, action_s 0.0000000, work 9, peak_scratch_bytes 0
+Detector MILP_ASSIGN_ENUM=1 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.0000000, action_s 0.0000000, work 0, peak_scratch_bytes 0
+Detector MILP_PARTITION_MAX=1 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.0000008, action_s 0.0000000, work 0, peak_scratch_bytes 0
+Detector MILP_EXACT_COVER=1 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.0000002, action_s 0.0000080, work 1, peak_scratch_bytes 0
+Pack repair over the whole solve (MILP_PACK_REPAIR=2): 1 models scanned, 0 recognised (work 1, 0.00025 ms); 0 repacked, 0 at the search limit, 0 matchings failed, 0 points refused by the model (work 0, 0 ms); 0 points offered: 0 lost in presolve, 0 not taken, 0 taken
+Detector MILP_PACK_REPAIR=2 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.000000250, action_s 0.000000000, work 1, peak_scratch_bytes 0
+Paired patterns over the whole solve (MILP_PAIRED_PATTERNS=1): 1 models scanned, 0 recognised (work 1, 0.000417 ms), 0 refused by a deficit; 0 pattern searches, 0 masters, 0 without a point, 0 at a limit, 0 points refused by the model (work 0, 0 ms); 0 points offered: 0 lost in presolve, 0 not taken, 0 taken
+Detector MILP_PAIRED_PATTERNS=1 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.000000417, action_s 0.000000000, work 1, peak_scratch_bytes 0
+Peak load over the whole solve (MILP_PEAK_LOAD=4): 1 models scanned, 0 recognised (work 1, 4.1e-05 ms); 0 bounds raised (0 knapsack steps), 0 placements failed (0 attempts, 0 rows looked at), 0 at a limit, 0 refused by the model (work 0 and 0 of the LP, 0 ms); 0 points offered: 0 lost in presolve, 0 not taken, 0 taken
+Detector MILP_PEAK_LOAD=4 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.000000041, action_s 0.000000000, work 1, peak_scratch_bytes 0
+Balance split over the whole solve (MILP_BALANCE_SPLIT=3): 1 models scanned, 1 refused at once, 0 recognised (work 77, 0.000625 ms); 0 indicators fixed to 1 (0 proven ones already 1) in 0 models; 0 constructions: 0 without a point, 0 at a limit, 0 refused by the model (work 0, 0 ms); 0 points offered: 0 lost in presolve, 0 not taken, 0 taken
+Detector MILP_BALANCE_SPLIT=3 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.000000625, action_s 0.000000000, work 77, peak_scratch_bytes 0
+Sub-MIP points more than 1e-6 off after their postsolve (MILP_SUBMIP_REPAIR): 0, 0 repaired in the reduced problem, 0 in the unreduced one, 0 dropped (0 after a limit, not tried); work 0
+Stage beam over the whole solve (MILP_STAGE_BEAM=1): 1 models scanned, 0 recognised (work 23, 0.00025 ms); 0 states expanded, 0 found, 0 left out, 0 pairs, 0 searches at a limit, 0 sequences, 0 refused by the side rows (work 0, 0 ms); 0 points offered: 0 lost in presolve, 0 not taken, 0 taken
+Detector MILP_STAGE_BEAM=1 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.000000250, action_s 0.000000000, work 23, peak_scratch_bytes 0
+Dicut rows over the whole solve (MILP_DICUT=1): 1 models scanned, 0 with a network (0 networks, 0 nodes, 0 arcs with a switch, 0 sinks); 0 rounds, 0 flows, 0 sets tested, 0 cuts found, 0 rows added; work: scan 77, separation 0, LP 0
+Detector MILP_DICUT=1 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.000000375, action_s 0.000000000, work 77, peak_scratch_bytes 0
+Local MIP points refused by the rows' exact miss (MILP_LMIP_EXACT; every local MIP of the solve): 0 that the plain sum takes, in 0 runs
+Continuous columns brought to ordinary units (MILP_COL_UNIT; every problem of the solve): 0 columns in 0 problems, 0 solved again without
+Continuous columns of quadratic models brought to ordinary units (MILP_COL_UNIT_QUAD; every problem of the solve): 0 columns in 0 problems, 0 solved again without
+Quadratic presolve by the rows' own tolerance (MILP_QP_PRESOLVE_ROWS; every problem of the solve): 0 decisions changed in 0 problems, 0 left unreduced
+Nodes with every integer fixed judged by their LP's safe bound (MILP_FIXED_LP_SAFE; every search of the solve, sub-MIPs included): 0, 0 closed by a later LP than the first, 0 given up
+Such nodes closed only by MILP_FIXED_LP_POINT (every search of the solve, sub-MIPs included): 0 by the refined duals, 0 by the point's error-free objective
+Repaired points of nodes with every integer fixed judged by their LP's safe bound (MILP_FIXED_LP_SAFE=2; every search of the solve, sub-MIPs included): 0, 0 not closed on
+Closing margin of a continuous objective (MILP_SAFE_CONTOBJ; every search of the solve, sub-MIPs included): narrower than the old trust 0 times; 0 range repairs fired by it; 0 safe bounds below their objective by it (0 within the rounding); 0 integral points not closed, 0 domain splits; 0 leaves closed without a proof; 0 repairs ended Unbounded and tried again by the old pricing, 0 of them repaired; 0 rays proven before a repair fired by it
+Detector MILP_PARITY_FIX=1 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.0000001, action_s 0.0000000, work 14, peak_scratch_bytes 0
+Parity equations (MILP_PARITY_FIX): 0 over 0 binaries, 0 binaries fixed; components: 0 fixed, 0 underdetermined, 0 over the size limit, 0 over the work limit, 0 rank deficient, 0 inconsistent, 0 refused
+Detector MILP_MERGE_ITEMS=1 (whole solve): attempts 2, early_rejects 0, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 2, scan_s 0.0000046, action_s 0.0000000, work 841, peak_scratch_bytes 527
+Interchangeable items (MILP_MERGE_ITEMS): as read 0 classes, 0 items, integers 0 -> 0; presolved 0 classes, 0 items, integers 0 -> 0
+Detector MILP_PRODUCT_PARTITION=3 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, scan_s 0.0000003, action_s 0.0000000, work 14, peak_scratch_bytes 0
+Product groups (MILP_PRODUCT_PARTITION): 0 complete, 0 of them exact, 0 refused with members missing, 0 link rows refused by their scale; rows added: 0 equations, 0 inequalities, 0 pairs (0 entries), 0 there already
+LP values refined again (MILP_LP_REFINE_STEPS=4; every LP of the solve, sub-MIPs included): 0 of 0 refined verdicts took a second step, 0 a third, 0 steps after the first; 0 not settled; 0 verdicts whose first step raises the objective, not taken
+Farkas free-column rules over the whole solve (MILP_FARKAS_FREE_TOL; every LP of the solve, sub-MIPs included): 0 LP spans took an implied side widened by the rows' tolerance, 0 ray columns certain by the rule alone
+LP solves stopped at a cap of MILP_FARKAS_RETRY_CAP (every LP of the solve, sub-MIPs included): 0 Farkas retries, 0 primal loops after dual phase 1
+Primal simplex cycles stopped (MILP_PRIMAL_CYCLE_EXIT; every LP of the solve, sub-MIPs included): 0
+LP columns tiny in every row, scaled (MILP_LP_COL_SCALE; every LP of the solve, sub-MIPs included): 0 columns in 0 LPs, 0 solves, 0 of the columns integer
+Row rays (MILP_LP_OPEN_RAY=2; every LP of the solve, sub-MIPs included): 0 optimal LPs with a candidate, 0 rows, 0 measured, 0 tested, 0 rays accepted (0 after a margin), 0 refused; 0 node LPs below the root unbounded; 191 nonzeros read, work 0
+Unbounded claims judged on the model's data (MILP_LP_RAY_VERIFY; every LP of the solve, sub-MIPs included): 0 claims, 0 proven, 0 refined, 0 held by a single column, 0 refused (0 at the point); 0 solved again unscaled (0 optimal, 0 infeasible, 0 unbounded, 0 numeric), 0 given up
+Recession cones after a refused ray at the root (MILP_LP_RAY_CONE): 0 (0 with a ray, 0 without, 0 undecided), 0 LPs, 0 iterations, work 0
+Unbounded answers judged on the model before presolve (MILP_UNBD_ORIG): 0, 0 with a ray, 0 without (0 unbounded again without presolve, 0 ended numeric); 0 judged exactly
+Numeric answers with a point asked for a ray (MILP_LP_BAND_RAY): 0, 0 with a single column; 0 cones judged exactly, 0 by their LP, 0 with a ray, work 0; 0 rays of the LP not confirmed exactly
+Unbounded answers asked for an exact ray (MILP_UNBD_CONFIRM): 0, 0 with a single column, 0 by the solve's own ray; 0 cones judged exactly, 0 by their LP, 0 with a ray, work 0; 0 ended numeric, 0 of them with an exact cone without a ray; 0 kept without a proof
+Nodes without a bound branched on (MILP_NODE_BAND_RAY=1): 0 (0 by an LP that gave none), 0 in sub-MIPs; 0 searches asked for a ray, 0 with one, 0 ended numeric; work 0
+Implied bounds of the rows (MILP_IMPLIED_HUGE=0): 0 terms above 1e15, 0 residuals rounded off their exact value
+Cut loop bounds on a stale factor (MILP_CUTLOOP_FRESH; every cut loop of the solve, sub-MIPs included): 0 gap tests refreshed, 0 of them closed the gap; 0 reduced-cost fixings refreshed; 0 singular bases
+Strong-branching child bounds (MILP_SB_ABS_BOUND=1; every search of the solve, sub-MIPs included): 2 children, 0 with a bound that is not parent plus gain, 0 by more than 1e-9 relative (0 with parent plus gain above it); 0 roots closed by one of the two only
+Strong branching's closed children (MILP_SB_PROOF; every search of the solve, sub-MIPs included): 0 got the probe's cutoff as their bound (main search 0, sub-MIPs 0), 0 did not (main search 0, sub-MIPs 0)
+One root dive where the root has a point (MILP_INC_DIVE_PACE=3; every search of the solve): 0 roots, 0 credits, 0 first tree sub-MIPs brought forward
+Earlier incumbents taken for the polished point (MILP_POLISH_POOL; every main search of the solve): 0 results, 0 starts of a restart, 0 of them no longer in the solution pool
+Incumbents against a proven verdict (main searches of the solve): 1 searches, 0 with an incumbent beyond the proven bound, 0 beyond the tree's, 0 after an infeasible root LP (0 within the tolerance only); 0 of them OPTIMAL
+Contradictions decided (MILP_ROOT_CONTRADICT): 0 UNBOUNDED (0 by a ray between incumbents), 0 NUMERIC with nothing proven, 0 NUMERIC with the re-solved root LP Optimal
+Row sums without their continuous columns (MILP_CANCEL_AGG; every cut loop of the solve, sub-MIPs included): 0 of 8 problems with one, 0 row sets, 0 source rows from 0 rows, 0 columns cancelled; 0 cuts, 0 in the last LPs; work 0 to detect, 0 to separate, stopped 0
+Order cycles (MILP_ORDER_CYCLE; every search of the solve, sub-MIPs included): cut loops with a cycle 0, arcs 0, nodes 0, components 0, packing rows 0; cuts found: cycle 0, subtour 0; rows left in the LPs 0, work 0; trials 0, kept 0, work of the others 0
+Row hull cuts (MILP_ROW_HULL; every cut loop of the solve): 0 row sides (classes 2: 0, 3: 0, 4: 0, 5: 0, 6: 0), 0 small problems with 0 points, 0 LPs, 0 cuts, 0 in the final LPs, work 0
+Repair of the returned point (MILP_ANSWER_REPAIR): 0 tried, 0 taken; MILP_SINGLETON_OUT moved no bound of this solve and MILP_SUBST_ROUNDOFF changed nothing in it, 0s
+Exact check of the returned point (MILP_ANSWER_EXACT=3): no point; status INFEASIBLE
+Status: INFEASIBLE
+Objective: -
+Bound: inf
+Gap: inf
+Nodes: 5
+LP iterations: 308
+Work: 3243494
+Time: 0.008s (total 0.008s)

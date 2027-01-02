@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "milp/core/interrupt.hpp"
+#include "milp/core/step_stop.hpp"
+#include "milp/core/work.hpp"
 #include "milp/core/model.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/solver/solver.hpp"
@@ -290,6 +292,61 @@ TEST(interrupt_two_flags_and_deadline) {
     CHECK(!deadline_passed());
     DeadlineScope far(100.0);
     CHECK(!deadline_passed());
+  }
+}
+
+// The stop test of a step that counts its own work (core/step_stop.hpp; T-1358).
+TEST(step_stop_by_work_flag_and_deadline) {
+  constexpr long long kMuch = 4000000000000000000LL;
+  {
+    StepStop never;  // default-made: whatever the thread's stops are
+    const DeadlineScope past(0.0);
+    const work::StopScope none_left(work::now());
+    CHECK(!never(0) && !never(kMuch) && !never.stopped());
+    CHECK(!never.after(kMuch)(kMuch));
+  }
+  {
+    StepStop s = StepStop::here();  // nothing set: nothing stops it
+    CHECK(!s(0) && !s(kMuch) && !s.stopped());
+  }
+  {
+    // The work stop, to the unit, and for good.
+    const work::StopScope limit(work::now() + 250000);
+    StepStop s = StepStop::here();
+    CHECK(!s(0) && !s(249999) && !s.stopped());
+    CHECK(s(250000) && s.stopped() && s(0));
+    // A part of the step gets what the step has left.
+    const StepStop whole = StepStop::here();
+    StepStop part = whole.after(200000), none = whole.after(300000);
+    CHECK(!part(49999) && part(50000));
+    CHECK(none(0));
+    // What is counted after here() is the step's own business.
+    work::add(100000);
+    StepStop later = StepStop::here();
+    CHECK(!later(149999) && later(150000));
+  }
+  {
+    // The flag, seen at most 100000 units later; also by a thread that has no flag of its own.
+    std::atomic<bool> flag{false};
+    const InterruptScope scope(&flag);
+    StepStop s = StepStop::here(), other = s;
+    CHECK(!s(0));
+    flag = true;
+    CHECK(s(100000));
+    bool in_thread = false;
+    std::thread t([&] { in_thread = !interrupted() && other(0); });
+    t.join();
+    CHECK(in_thread);
+  }
+  {
+    const DeadlineScope far(1000.0);
+    StepStop s = StepStop::here();
+    CHECK(!s(0) && !s(kMuch));
+  }
+  {
+    const DeadlineScope past(0.0);
+    StepStop s = StepStop::here();
+    CHECK(s(0) && s.stopped());
   }
 }
 

@@ -291,3 +291,99 @@ TEST(start_check_verdicts) {
     }
   }
 }
+
+// MILP_START_BEATS (T-1414; start.hpp): the rule on answers made by hand. min y + x^2 with x + y >= 1: 0.75 at (0.5, 0.5).
+TEST(start_beats_the_rule) {
+  for (const auto& [v, want] : {std::pair<const char*, bool>{nullptr, true}, {"", true}, {"0", false}, {"1", true}}) {
+    const milp_test::ScopedEnv e("MILP_START_BEATS", v);
+    CHECK_EQ(start_beats_enabled(), want);
+  }
+  const std::string rows = "Subject To\n c: x + y >= 1\nBounds\n 0 <= x <= 10\n 0 <= y <= 10\nEnd\n";
+  const Model low = read_lp_string("Minimize\n obj: y + [ 2 x ^2 ] / 2\n" + rows);
+  const Model high = read_lp_string("Maximize\n obj: - y + [ - 2 x ^2 ] / 2\n" + rows);
+  const size_t ix = low.col_names[0] == "x" ? 0 : 1;
+  const auto at = [&](double x, double y) {
+    std::vector<double> p(2);
+    p[ix] = x, p[1 - ix] = y;
+    return p;
+  };
+  const std::vector<double> best = at(0.5, 0.5), worse = at(1, 1), none;
+  struct Rule {
+    const char* name;
+    Status status;
+    std::vector<double> x;  // the answer's point, or none
+    double bound;
+    std::vector<double> start;
+    bool absolute, beaten;
+    double after;  // the bound then
+  };
+  const std::vector<Rule> rules = {
+      {"OPTIMAL at 2", Status::Optimal, worse, 2, best, false, true, -kInf},
+      {"OPTIMAL at 2 with a bound that the start allows", Status::Optimal, worse, 0.7, best, false, true, 0.7},
+      {"within the relative gap", Status::Optimal, at(0.5, 0.50005), 0.75005, best, false, false, 0.75005},
+      {"above it", Status::Optimal, at(0.5, 0.50009), 0.75009, best, false, true, -kInf},
+      {"above it, within the absolute measure", Status::Optimal, at(0.5, 0.50009), 0.75009, best, true, false, 0.75009},
+      {"the start is the answer", Status::Optimal, best, 0.75, best, false, false, 0.75},
+      {"the start is worse", Status::Optimal, best, 0.75, worse, false, false, 0.75},
+      {"the start misses by 0.5", Status::Optimal, worse, 2, at(0.5, 0), false, false, 2},
+      {"the start misses by 1e-7, as an answer may", Status::Optimal, worse, 2, at(0.5, 0.5 - 1e-7), false, false, 2},
+      {"partial", Status::Optimal, worse, 2, at(0.5, kNan), false, false, 2},
+      {"no start", Status::Optimal, worse, 2, none, false, false, 2},
+      {"a limit before the start was reached", Status::TimeLimit, worse, 0.1, best, false, false, 0.1},
+      {"a limit with a bound that the start refutes", Status::TimeLimit, worse, 1.5, best, false, true, -kInf},
+      {"the same without a point", Status::NodeLimit, none, 1.5, best, false, true, -kInf},
+      {"INFEASIBLE", Status::Infeasible, none, kInf, best, false, false, kInf},
+  };
+  const Logger log(0);
+  for (const char* on : {"1", "0"}) {
+    const milp_test::ScopedEnv e("MILP_START_BEATS", on);
+    for (const Model* m : {&low, &high}) {
+      const double sense = m == &high ? -1.0 : 1.0;
+      for (const Rule& c : rules) {
+        SolveResult r;
+        r.status = c.status, r.has_solution = !c.x.empty(), r.x = c.x;
+        r.objective = c.x.empty() ? sense * kInf : m->objective_value(c.x);
+        r.bound = r.stats.root_bound = sense * c.bound;
+        r.has_duals = true;
+        const bool beaten = start_beats_answer(*m, quiet(), c.start, c.absolute, r, log);
+        const bool want = c.beaten && *on == '1';
+        if (beaten != want) std::printf("  %s (%s)\n", c.name, sense < 0 ? "maximum" : "minimum");
+        CHECK_EQ(beaten, want);
+        CHECK(r.status == (want ? Status::NumericalError : c.status));
+        CHECK_EQ(r.bound, sense * (want ? c.after : c.bound));
+        CHECK_EQ(r.stats.root_bound, r.bound);
+        CHECK_EQ(r.has_duals, !want);
+        if (want) {
+          CHECK(r.has_solution && r.x == c.start);
+          CHECK_NEAR(r.objective, sense * 0.75, 1e-12);
+        }
+      }
+    }
+  }
+}
+
+// near-031 of T-0961: x^2's form misses convexity by 8e-11, the optimum is -8.00000066 at (1e5, 1e5). Taken as convex
+// (MILP_NEAR_CONVEX=1; not at 2, the default since T-1422) the search ends OPTIMAL at -5.49992 on tangents that cut the
+// optimum off, with that point in hand as its start. (Seen on arm64; elsewhere the search may take other points, so the
+// answer with the switch may be another one that is right.)
+TEST(start_beats_a_near_convex_model) {
+  const milp_test::ScopedEnv convex("MILP_NEAR_CONVEX", "1");
+  const Model m = read_lp_string("Minimize\n cost: - 2.5 x + 2.5 y + [ 10 x ^2 - 20.0000000016 x * y + 10 y ^2 ] / 2\n"
+                                 "Subject To\n idle: x + y >= 0\nBounds\n 0 <= x <= 100000\n 0 <= y <= 100000\n"
+                                 "Generals\n x y\nEnd\n");
+  const double optimum = -8.000000661922968;
+  for (const std::vector<double>& start : {std::vector<double>{}, std::vector<double>{1e5, 1e5}}) {
+    milp_test::ScopedEnv env("MILP_START_BEATS", "0");
+    const SolveResult off = solve(m, quiet(), start);
+    env.set("MILP_START_BEATS", nullptr);  // on by default since T-1422
+    const SolveResult on = solve(m, quiet(), start);
+    std::printf("  %s: off %s %.10g, on %s %.10g (bound %.10g)\n", start.empty() ? "no start" : "the optimum as the start",
+                to_string(off.status), off.has_solution ? off.objective : 0.0, to_string(on.status),
+                on.has_solution ? on.objective : 0.0, on.bound);
+    CHECK(on.status == Status::NumericalError || on.status == Status::Optimal);
+    REQUIRE(on.has_solution);
+    CHECK_NEAR(on.objective, optimum, 1e-4 * std::abs(optimum));
+    CHECK(check_quad_answer(m, on.x).holds());
+    CHECK(on.bound <= on.objective + 1e-3);
+  }
+}

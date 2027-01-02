@@ -478,10 +478,10 @@ TEST(conic_sparse_far_chain) {
   CHECK(solve(read_lp_string(text + "End\n"), params).status != Status::Infeasible);
 }
 
-// MILP_OA_SIDE_EXACT (T-0973; on by default since T-1317, at 2 since T-1389): without it the same fault on a narrow chain
-// (t0954's tight-2-58). 209 columns around 65,536, x_i = 65536 + i / 8 with x_0 fixed and the last at least its value: the
-// one feasible point. The conic method's point misses the row a little, its tangent's plain side cut the feasible point
-// off: INFEASIBLE.
+// MILP_OA_SIDE_EXACT (T-0973; on by default since T-1317, at 2 since T-1389, at 3 since T-1422): without it the same fault
+// on a narrow chain (t0954's tight-2-58). 209 columns around 65,536, x_i = 65536 + i / 8 with x_0 fixed and the last at
+// least its value: the one feasible point. The conic method's point misses the row a little, its tangent's plain side cut
+// the feasible point off: INFEASIBLE.
 TEST(oa_side_exact_far_chain) {
   const int n = 209;
   const double c0 = 65536.0;
@@ -507,7 +507,7 @@ TEST(oa_side_exact_far_chain) {
   const Model m = read_lp_string(text + "End\n");
   SolverParams params;
   params.verbosity = 0, params.threads = 1, params.time_limit = 20.0, params.deterministic = true;
-  for (const char* on : {"0", "1", "2", static_cast<const char*>(nullptr)}) {  // 2 is the default
+  for (const char* on : {"0", "1", "2", "3", static_cast<const char*>(nullptr)}) {  // 3 is the default
     milp_test::ScopedEnv env("MILP_OA_SIDE_EXACT", on);
     const SolveResult r = solve(m, params);
     std::printf("  MILP_OA_SIDE_EXACT %s: %s\n", on ? on : "unset", to_string(r.status));
@@ -785,7 +785,7 @@ static SolveResult far_chain(int n, double share) {
 
 // MILP_OA_SIDE_EXACT=2 (T-1326): the proof of infeasibility for the 4,097 columns, which have a point, took 200 LPs with
 // tangents as long as the row and a matrix of its columns squared (value 1: Work 8.8e8, 0.8 GB, 3.3 s). Counted, not timed.
-// Just short of its side the chain is still proven to have no point. 2 is the default (T-1389).
+// Just short of its side the chain is still proven to have no point. The default, 3 (T-1422), does the same here.
 TEST(oa_side_exact_bounded_proof) {
   milp_test::ScopedEnv env("MILP_OA_SIDE_EXACT", nullptr), sparse("MILP_CONIC_SPARSE", "1");
   for (const char* value : {static_cast<const char*>(nullptr), "2"}) {
@@ -823,6 +823,54 @@ TEST(oa_side_exact_bounded_claim) {
   std::printf("  %s, work %lld\n", to_string(r.status), static_cast<long long>(r.stats.work));
   CHECK(r.status == Status::Infeasible || r.status == Status::NumericalError);
   CHECK(r.stats.work < 1'000'000'000);
+}
+
+// MILP_OA_SIDE_EXACT=3 (T-1360): a chain of 4,097 columns without a point. Its row is too long for the conic form, so only the
+// search's rounds of tangents are left, and at 1 and 2 they went on for 200 LPs of hundreds of pivots each. Each run of
+// rounds has 2e8 units now, and nothing is claimed for the stop. (Work 1.2e11 at 2, 2.8e9 at 3.)
+TEST(oa_side_exact_bounded_rounds) {
+  milp_test::ScopedEnv env("MILP_OA_SIDE_EXACT", nullptr), sparse("MILP_CONIC_SPARSE", nullptr);  // (the default)
+  std::mt19937 rng(16);
+  std::vector<double> w(4096);
+  double inverse = 0.0;
+  for (double& v : w) v = static_cast<double>(10 + rng() % 291) / 100.0, inverse += 1.0 / v;
+  const double first = 1048576.0, length = 1024.0;
+  const SolveResult r = solve_chain(w, first, first + length, 0.9 * length * length / inverse);
+  std::printf("  %s, work %lld\n", to_string(r.status), static_cast<long long>(r.stats.work));
+  CHECK(r.status == Status::Infeasible || r.status == Status::NumericalError);
+  CHECK(r.stats.work < 10'000'000'000);
+}
+
+// ... and a row as long whose problem has an optimum keeps all its rounds, and the answer: minimize -c'x over five of 2,200
+// columns in sum a_i x_i^2 + x_0 x_1 / 2 <= 1, 0 <= x <= 1. The optimum is -sqrt(sum c_i^2 / a_i), its x_i below 1.
+TEST(oa_side_exact_bounded_rounds_keep_the_answer) {
+  milp_test::ScopedEnv sparse("MILP_CONIC_SPARSE", nullptr);
+  const double cost[] = {1.0, 1.5, 0.75, 2.0, 1.25};
+  std::string text = "Minimize\n obj: ", row = "Subject To\n c: [ 0.5 x0 * x1 ", bounds = "Bounds\n";
+  double square = 0.0;
+  for (int j = 0; j < 2200; ++j) {
+    const double a = static_cast<double>(80 + j * 37 % 121) / 100.0;
+    row += "+ " + format_g(a) + " x" + std::to_string(j) + " ^ 2\n ";
+    bounds += " 0 <= x" + std::to_string(j) + " <= 1\n";
+    if (j % 400 != 200 || j > 2000) continue;
+    const double c = cost[j / 400];
+    text += "- " + format_g(c) + " x" + std::to_string(j) + " ";
+    square += c * c / a;
+  }
+  const Model m = read_lp_string(text + "\n" + row + "] <= 1\n" + bounds + "End\n");
+  SolverParams params;
+  params.verbosity = 0, params.threads = 1, params.time_limit = 60.0, params.deterministic = true;
+  long long work[2] = {0, 0};
+  for (const int value : {2, 3}) {
+    milp_test::ScopedEnv env("MILP_OA_SIDE_EXACT", value == 2 ? "2" : "3");
+    const SolveResult r = solve(m, params);
+    std::printf("  %d: %s %.10g (%.10g), work %lld\n", value, to_string(r.status), r.objective, -std::sqrt(square),
+                static_cast<long long>(r.stats.work));
+    CHECK(r.status == Status::Optimal);
+    CHECK_NEAR(r.objective, -std::sqrt(square), 1e-4);
+    work[value - 2] = static_cast<long long>(r.stats.work);
+  }
+  CHECK(work[0] == work[1]);
 }
 
 // The exact side of a short row whose columns stand far apart in the model: the tangent of (x - y)^2 <= 1/64 at

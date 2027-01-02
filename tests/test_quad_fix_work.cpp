@@ -1,5 +1,6 @@
 // MILP_QUAD_FIX_WORK (solver.cpp, solve_spatial): the nonconvex route's fix-and-solve heuristic counts the work of the
-// conic and QP kernels (1), and its budget is Work in deterministic mode (2): then the time limit decides nothing.
+// conic and QP kernels (1), and its budget is Work in deterministic mode (2): then the time limit decides nothing. Its
+// solves have shares of that budget (2) or all that is left of it (3).
 
 #include <cmath>
 #include <cstdio>
@@ -22,9 +23,9 @@ using milp_test::ScopedSwitch;
 namespace {
 
 // max c'x + b'y: n pairs of x_j in [0, 4] and y_j in [0, 3] with x_j y_j <= s_j (not convex), a ball that holds all x (the
-// conic method solves the relaxations), y_j <= k_j with k_j integer, and a knapsack of the k. The numbers are the generator's
-// own output, scaled, drawn one after the other: the standard's distributions give other data with other libraries.
-Model paired_products(int n, unsigned seed) {
+// conic method solves the relaxations), y_j <= k_j with k_j integer (or not), and a knapsack of the k. The numbers are the
+// generator's own output, scaled, drawn one after the other: the standard's distributions give other data with other libraries.
+Model paired_products(int n, unsigned seed, bool integers = true) {
   std::mt19937 rng(seed);
   const auto u = [&rng](int lo, int hi) { return std::to_string(lo + static_cast<int>(rng() % static_cast<unsigned>(hi - lo + 1))); };
   std::string obj = "max\n obj:", rows, ball = " ball: [", sum = " sum:", bounds, ints;
@@ -39,7 +40,7 @@ Model paired_products(int n, unsigned seed) {
     ints += " " + k + "\n";
   }
   return read_lp_string(obj + "\nst\n" + rows + ball + " ] <= " + std::to_string(3 * n) + "\n" + sum + " <= " +
-                        std::to_string(4 * n) + "\nbounds\n" + bounds + "general\n" + ints + "end\n");
+                        std::to_string(4 * n) + "\nbounds\n" + bounds + (integers ? "general\n" + ints : "") + "end\n");
 }
 
 struct Run {
@@ -57,7 +58,7 @@ Run run(const Model& m, int value, int threads, double time_limit, double work_l
   p.work_limit = work_limit;
   const FixSolveCounts o = fix_solve_counts();
   Run out{solve(m, p), fix_solve_counts()};
-  out.c.runs -= o.runs, out.c.work -= o.work, out.c.solves -= o.solves;
+  out.c.runs -= o.runs, out.c.work -= o.work, out.c.solves -= o.solves, out.c.points -= o.points;
   return out;
 }
 
@@ -106,6 +107,30 @@ TEST(quad_fix_work_budget_ignores_the_time_limit) {
     CHECK(same(c, d));
     CHECK(c.c.runs == 1 && c.c.budget > 0 && c.c.budget <= static_cast<long long>(kLimit / 5));
     CHECK(clock.c.budget == 0 && c.c.work < clock.c.work);
+  }
+}
+
+// 3: where the relaxation, the first solve, needs more than its share at 2 (a quarter of the budget), the heuristic keeps
+// the point that it finds without a budget, and equal runs are equal at any time limit. At 2 it finds none (QPLIB_8815).
+TEST(quad_fix_work_a_solve_may_use_the_rest) {
+  const Model m = paired_products(8, 3, false);
+  constexpr double kLarge = 2e9;
+  for (const int threads : {1, 4}) {
+    const Run full = run(m, 3, threads, 60.0, kLarge);  // the budget holds nothing back
+    CHECK(full.c.runs == 1 && full.c.points == 1 && full.c.first > 0 && full.c.work < full.c.budget / 5);
+    // The work limit that makes the budget 3.5 times the first solve's Work: the share at 2 is 0.875 of what it needs.
+    const double limit = kLarge - 5.0 * (static_cast<double>(full.c.budget) - 3.5 * static_cast<double>(full.c.first));
+    const Run off = run(m, 0, threads, 60.0, limit), shares = run(m, 2, threads, 60.0, limit);
+    const Run a = run(m, 3, threads, 5.0, limit), b = run(m, 3, threads, 500.0, limit);
+    for (const Run* q : {&full, &shares, &a}) {
+      std::printf("  %d threads: budget %lld: first solve %lld, heuristic %lld in %lld solves, %lld points; %s, objective %.10g, nodes %lld, work %lld\n",
+                  threads, q->c.budget, q->c.first, q->c.work, q->c.solves, q->c.points, to_string(q->r.status), q->r.objective,
+                  q->r.stats.nodes, q->r.stats.work);
+    }
+    CHECK(off.r.has_solution);
+    CHECK(shares.c.first < full.c.first && shares.c.points == 0);
+    CHECK(a.c.first == full.c.first && a.c.first > a.c.budget / 4 && a.c.points == 1 && a.r.has_solution);
+    CHECK(same(a, b));
   }
 }
 

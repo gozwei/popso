@@ -114,6 +114,35 @@ jobs:
           python benchmarks/run.py --solver "${{ steps.bin.outputs.solver }} --deterministic" --sizes tiny
           -t 20 --threads 2 --mem-limit 1000 --no-save --strict
 
+  pulp:
+    # The adapter for PuLP (popso.pulp_solver): our tests of it, which no other job runs (they need PuLP), and
+    # PuLP's own solver tests. PuLP is pinned: its cases and what it skips change with the version (T-1342).
+    if: github.repository == 'gozwei/popso'
+    name: linux-pulp
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PuLP
+        run: python -m pip install pulp==4.4.0
+
+      - name: Build (no unit tests)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPOPSO_BUILD_TESTS=OFF
+          cmake --build build --parallel 4
+
+      - name: Our tests of the adapter
+        run: python tests/pulp/pulp_adapter.py -v
+
+      - name: PuLP's own solver tests
+        if: success() || failure()
+        run: python tests/pulp/pulp_suite.py
+
   sanitizers:
     if: github.repository == 'gozwei/popso'
     # Four runners share the unit tests: with two, a job took 33 to 46 minutes on v0.17.9's 1,152 tests, and
@@ -152,3 +181,34 @@ jobs:
         # The Python binding test is left out: python itself is not built with the sanitizers,
         # so it cannot load the instrumented library.
         run: ctest --test-dir build --output-on-failure -E '^(unit|python)$'
+
+  cvxpy:
+    # The adapter for CVXPY (popso.cvxpy_solver): our tests of it, which no other job runs (they need CVXPY), and
+    # CVXPY's own solver tests. CVXPY is pinned: its cases change with the version (T-1343).
+    if: github.repository == 'gozwei/popso'
+    name: linux-cvxpy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install CVXPY
+        run: python -m pip install cvxpy==1.10.0
+
+      - name: Build (no unit tests)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPOPSO_BUILD_TESTS=OFF
+          cmake --build build --parallel 4
+
+      - name: Our tests of the adapter
+        run: python tests/cvxpy/cvxpy_adapter.py -v
+
+      - name: CVXPY's own solver tests
+        # Three of the 28 may fail, each for one reason only, and the runner then checks their answers itself:
+        # test_lp_7 (imports sdpap, another solver's package), test_qp_bound_attr (reads a key that only CVXPY's
+        # interfaces for quadratic problems have) and test_mi_socp_1 (wants more decimals than popso's gap of 1e-4).
+        if: success() || failure()
+        run: python tests/cvxpy/cvxpy_suite.py

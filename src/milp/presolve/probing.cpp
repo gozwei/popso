@@ -51,6 +51,7 @@ class Prober {
   Prober(const MipProblem& p, long long work_limit, const ProbingOptions& opt)
       : p_(p), rows_(p.A.transpose()), limit_(work_limit), lb_(p.col_lb), ub_(p.col_ub) {
     trail_cap_ = 1000000 + 20 * static_cast<size_t>(p.num_cols());
+    stop_ = opt.stop.after(setup_work(p));
     rs_.assign(p.num_rows(), RowState{});
     for (Index i = 0; i < p.num_rows(); ++i) rs_[i].rlo = p.row_lb[i], rs_[i].rhi = p.row_ub[i];
     if (opt.row_tol) row_tol_ = *opt.row_tol; else row_tol_.assign(p.num_rows(), 0.0);
@@ -155,8 +156,20 @@ class Prober {
     }
   }
 
+  // The making of one prober, in units of core/work.hpp: a transpose and about ten walks over the entries (the constructor,
+  // the rows' ranges and activities).
+  static long long setup_work(const MipProblem& p) {
+    return 30LL * p.A.nnz() + 10LL * (static_cast<long long>(p.num_cols()) + p.num_rows());
+  }
+
+  // ProbingOptions::stop. True once the pass is to end; it stays so. What the caller has under way is then dropped: a
+  // probe is undone and gives nothing (its bounds are not all there, and "no contradiction" is not shown), a propagation
+  // of global bounds keeps those it reached (each follows from rows and bounds that hold) and forgets its queue.
+  bool stop_now() { return stop_(work_ - stop_from_); }
+
   ProbingResult run() {
     ProbingResult res;
+    res.setup = setup_work(p_);
     const Index n = p_.num_cols();
     std::vector<Index> cand;
     for (Index j = 0; j < n; ++j) {
@@ -183,7 +196,7 @@ class Prober {
     size_t lo = 0, hi = cand.size();
     bool reversed = false;
     while (lo < hi) {
-      if (work_ > limit_ || ((res.probes & 15) == 0 && interrupted())) break;
+      if (work_ > limit_ || ((res.probes & 15) == 0 && interrupted()) || stop_now()) break;
       static const double idle_env = [] { const char* v = std::getenv("MILP_PROBE_IDLE"); return v ? std::atof(v) : 0.1; }();
       const double idle_frac = idle_opt_ >= 0.0 ? idle_opt_ : idle_env;
       if (idle > static_cast<long long>(idle_frac * static_cast<double>(limit_))) {
@@ -205,6 +218,11 @@ class Prober {
       collect_ = false;
       lift0_.clear();
       if (f0 && lift_) find_lifts(x, false, lift0_);
+      if (stop_.stopped()) {
+        undo();
+        --res.probes;
+        break;
+      }
       fix0_.clear();
       for (const Change& c : trail_) {
         if (stamp_[c.j] != x && c.j != x && max_conf_ > 0 && fixed_binary(c.j)) fix0_.push_back(c.j);
@@ -218,10 +236,15 @@ class Prober {
       set_bounds(x, 1.0, 1.0);
       const bool f1 = propagate();
       collect_ = false;
+      lift1_.clear();
+      if (f0 && f1 && lift_) find_lifts(x, true, lift1_);
+      if (stop_.stopped()) {
+        undo();
+        --res.probes;
+        break;
+      }
       if (f0 && f1 && lift_) {
         // Liftings only while x is free (a fixing makes them moot); the best one per row is kept.
-        lift1_.clear();
-        find_lifts(x, true, lift1_);
         for (const auto* v : {&lift0_, &lift1_}) {
           for (const ProbingResult::Lift& l : *v) new_lift |= keep_lift(l, res);
         }
@@ -292,6 +315,7 @@ class Prober {
     if (exact_bounds_) exact_result(res);
     res.work = work_;
     res.round_acts = round_acts_;
+    res.stopped = stop_.stopped();
     return res;
   }
 
@@ -306,6 +330,7 @@ class Prober {
   struct ProbeOut {
     Index x = -1;
     bool f0 = true, f1 = true;
+    bool cut = false;  // ProbingOptions::stop came in one of the two probes: nothing of them is to be used
     long long work = 0;
     std::vector<std::pair<Index, Index>> conf;  // conflicting literal pairs found
     std::vector<ProbingResult::Lift> lifts;
@@ -314,7 +339,7 @@ class Prober {
     std::vector<Index> gj;
     std::vector<Change> exact;  // exact_bounds: the exact union of both settings (exact_join)
     void clear() {
-      f0 = f1 = true, work = 0;
+      f0 = f1 = true, cut = false, work = 0;
       conf.clear(), lifts.clear(), equiv.clear(), gl.clear(), gu.clear(), gj.clear(), exact.clear();
     }
   };
@@ -331,6 +356,12 @@ class Prober {
     collect_ = false;
     lift0_.clear();
     if (out.f0 && lift_) find_lifts(x, false, lift0_);
+    const auto cut = [&] {
+      undo();
+      out.clear();
+      out.x = x, out.cut = true, out.work = work_ - work0;
+    };
+    if (stop_.stopped()) return cut();
     fix0_.clear();
     for (const Change& c : trail_) {
       if (stamp_[c.j] != x && c.j != x && max_conf_ > 0 && fixed_binary(c.j)) fix0_.push_back(c.j);
@@ -344,10 +375,11 @@ class Prober {
     set_bounds(x, 1.0, 1.0);
     out.f1 = propagate();
     collect_ = false;
+    lift1_.clear();
+    if (out.f0 && out.f1 && lift_) find_lifts(x, true, lift1_);
+    if (stop_.stopped()) return cut();
     if (out.f0 && out.f1) {
       if (lift_) {
-        lift1_.clear();
-        find_lifts(x, true, lift1_);
         out.lifts = lift0_;
         out.lifts.insert(out.lifts.end(), lift1_.begin(), lift1_.end());
       }
@@ -449,9 +481,19 @@ class Prober {
 
   static ProbingResult run_batched(const MipProblem& p, long long work_limit, const ProbingOptions& opt, int B) {
     std::vector<std::unique_ptr<Prober>> pr(B);
-    for (int k = 0; k < B; ++k) pr[k] = std::make_unique<Prober>(p, work_limit, opt);
-    Prober& m = *pr[0];
     ProbingResult res;
+    StepStop limit = opt.stop;  // asked with res.setup + total
+    const auto nothing = [&] {  // stopped before the first probe
+      res.stopped = true;
+      res.lb = p.col_lb, res.ub = p.col_ub;
+      return std::move(res);
+    };
+    for (int k = 0; k < B; ++k) {
+      if (limit(res.setup)) return nothing();
+      pr[k] = std::make_unique<Prober>(p, work_limit, opt);
+      res.setup += setup_work(p) / 2;
+    }
+    Prober& m = *pr[0];
     const Index n = p.num_cols();
     std::vector<Index> cand;
     for (Index j = 0; j < n; ++j) {
@@ -461,7 +503,9 @@ class Prober {
                      [&](Index a, Index b) { return p.A.end(a) - p.A.begin(a) > p.A.end(b) - p.A.begin(b); });
     std::vector<char> skip(n, 0);
     for (int k = 0; k < B; ++k) {
+      if (limit(res.setup)) return nothing();
       Prober& q = *pr[k];
+      res.setup += setup_work(p) - setup_work(p) / 2;
       for (RowState& r : q.rs_) r.range = 0.0;
       for (Index j = 0; j < n; ++j) {
         for (Index t = p.A.begin(j); t < p.A.end(j); ++t) {
@@ -538,11 +582,13 @@ class Prober {
     size_t lo = 0, hi = cand.size();
     bool reversed = false, done = false;
     job = [&](int k) {
+      pr[k]->stop_ = limit.after(res.setup + total);  // this batch's share, whatever thread runs it
+      pr[k]->stop_from_ = pr[k]->work_;
       if (k > 0) pr[k]->take_over(sync, sync_conf);  // prober 0 made these changes itself
       if (k < static_cast<int>(xs.size())) pr[k]->probe_one(xs[k], out[k]);
     };
     while (!done) {
-      if (total > work_limit || interrupted()) break;
+      if (total > work_limit || interrupted() || limit(res.setup + total)) break;
       if (idle > static_cast<long long>(idle_frac * static_cast<double>(work_limit))) {
         if (reversed || !allow_switch) break;
         reversed = true;
@@ -565,6 +611,7 @@ class Prober {
         const Index x = o.x;
         total += o.work;
         last_batch += o.work;
+        if (o.cut) continue;  // the other candidates' results count
         ++res.probes;
         if (m.lb_[x] == m.ub_[x]) continue;  // fixed by an earlier result of this batch
         if (!o.f0 && !o.f1) {
@@ -609,7 +656,17 @@ class Prober {
           m.commit_to(sync);
         }
       }
+      // What the probers did besides the probes, which `total` leaves out: prober 0 the propagation of the results, the
+      // others the taking over of the last batch's.
+      for (size_t k = 0; k < pr.size(); ++k) {
+        res.setup += pr[k]->work_ - pr[k]->stop_from_ - (k < xs.size() ? out[k].work : 0);
+      }
+      // A probe or the propagation of a result was cut short (prober 0's stop covers both): the pass ends here. Not where a
+      // result has proven infeasibility: the pass has its answer, whatever the probes after that one were.
+      for (size_t k = 0; k < xs.size() && !res.infeasible; ++k) res.stopped |= pr[k]->stop_.stopped();
+      done = done || res.stopped;
     }
+    res.stopped |= limit.stopped();
     {
       std::lock_guard<std::mutex> lk(mu);
       stop.store(true, std::memory_order_release);
@@ -630,6 +687,7 @@ class Prober {
   // redundant under the bounds before the probe; delta > 1e-6 max(1, |b|) and > 1e-3 max |a|.
   void find_lifts(Index x, bool one, std::vector<ProbingResult::Lift>& out) {
     for (Index i : touched_) {
+      if (stop_now()) return;  // the caller drops the probe
       const bool up = std::isfinite(p_.row_ub[i]);
       if (up == std::isfinite(p_.row_lb[i]) || redundant_[i]) continue;
       if (up ? rs_[i].nmax > 0 : rs_[i].nmin > 0) continue;  // unbounded activity
@@ -946,12 +1004,12 @@ class Prober {
   }
 
   // Processes the row queue and the literals that became true (their conflicts); false if a row or a conflict is
-  // proven infeasible.
+  // proven infeasible. With stop_.stopped() after it, it was cut short (stop_now()).
   bool propagate() {
     for (;;) {
       for (size_t head = 0; head < queue_.size(); ++head) {
         // One probe's chain of bound changes is capped: the bounds reached so far are valid, the rest is skipped.
-        if (trail_.size() > trail_cap_) {
+        if (trail_.size() > trail_cap_ || stop_now()) {
           clear_queue();
           return true;
         }
@@ -967,6 +1025,10 @@ class Prober {
       queue_.clear();
       if (lits_.empty()) return true;
       for (size_t h = 0; h < lits_.size(); ++h) {
+        if (stop_now()) {
+          clear_queue();
+          return true;
+        }
         const Index lit = lits_[h];
         work_ += static_cast<long long>(conf_[lit].size());
         for (size_t t = 0; t < conf_[lit].size(); ++t) {
@@ -1372,6 +1434,9 @@ class Prober {
   // Liftings: rows whose activities the current probe changed (touch_ stamps them with touch_id_), the
   // candidates of the x = 0 / x = 1 probes, the index of each row's kept lifting in the result.
   bool lift_ = false, collect_ = false;
+  // ProbingOptions::stop, asked with the work since stop_from_ (stop_now()); in a batch, what is left at its start.
+  StepStop stop_;
+  long long stop_from_ = 0;
   double idle_opt_ = -1.0;  // ProbingOptions::idle_frac
   bool lift_useful_ = false;  // ProbingOptions::lift_useful
   bool lift_dyadic_ = false;  // ProbingOptions::lift_dyadic

@@ -400,7 +400,7 @@ bool QuadFold::fold(const std::vector<double>& lb, const std::vector<double>& ub
     const Row& r = quads_[static_cast<size_t>(quad_of_[s])];
     Folding f(r.lo, r.hi);
     QuadRow w;
-    w.exact_side = q.exact_side, w.exact_miss = q.exact_miss;
+    w.exact_side = q.exact_side, w.exact_miss = q.exact_miss, w.no_conic = q.no_conic;
     if (q.exact_miss) w.side_cap = q.side_scale();
     for (const auto& [j, a] : r.lin) {
       if (integer(j)) f.constant(a, at(j), 1.0);

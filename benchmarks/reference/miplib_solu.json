@@ -214,6 +214,11 @@
    "objective": 74.0,
    "gz_bytes": 359953
   },
+  "control30-5-10-4": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 251809
+  },
   "cost266-UUE": {
    "status": "optimal",
    "objective": 25148940.55999998,
@@ -281,6 +286,11 @@
    },
    "gz_bytes": 346146
   },
+  "dell": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 21688
+  },
   "drayage-100-23": {
    "status": "optimal",
    "objective": 103333.87407,
@@ -339,6 +349,21 @@
    "objective": 880.9201079999999,
    "gz_bytes": 3221783
   },
+  "enlight11": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 4407
+  },
+  "enlight4": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 744
+  },
+  "enlight9": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 3037
+  },
   "enlight_hard": {
    "status": "optimal",
    "objective": 37.0,
@@ -391,6 +416,11 @@
    "objective": 230.0,
    "gz_bytes": 112266
   },
+  "fhnw-binpack4-18": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 14109
+  },
   "fhnw-binpack4-4": {
    "status": "infeasible",
    "objective": null,
@@ -416,6 +446,16 @@
     "time_limit": 300
    },
    "gz_bytes": 475984
+  },
+  "flugplinf": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 714
+  },
+  "g503inf": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 1313
   },
   "gen-ip002": {
    "status": "optimal",
@@ -569,6 +609,11 @@
    "objective": -111.0,
    "gz_bytes": 4059102
   },
+  "maritime-jg3d9": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 2584731
+  },
   "markshare2": {
    "status": "optimal",
    "objective": 1.0,
@@ -641,6 +686,21 @@
    "status": "optimal",
    "objective": 326481.14282799,
    "gz_bytes": 98049
+  },
+  "misc04inf": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 79312
+  },
+  "misc05inf": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 9548
+  },
+  "mod008inf": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 8679
   },
   "momentum1": {
    "status": "optimal",
@@ -772,6 +832,16 @@
    "objective": null,
    "gz_bytes": 23443590
   },
+  "neos-2626858-aoos": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 12317
+  },
+  "neos-2656603-coxs": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 12353
+  },
   "neos-2657525-crna": {
    "status": "optimal",
    "objective": 1.810748,
@@ -834,10 +904,20 @@
    },
    "gz_bytes": 156714
   },
+  "neos-3135526-osun": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 83767
+  },
   "neos-3216931-puriri": {
    "status": "optimal",
    "objective": 71320.0,
    "gz_bytes": 361129
+  },
+  "neos-3218348-suir": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 769991
   },
   "neos-3381206-awhea": {
    "status": "optimal",
@@ -911,6 +991,11 @@
    "objective": 1471.0,
    "gz_bytes": 37835
   },
+  "neos-4382714-ruvuma": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 181238
+  },
   "neos-4387871-tavua": {
    "status": "optimal",
    "objective": 33.384729927,
@@ -981,6 +1066,11 @@
    "objective": 655.0,
    "gz_bytes": 21617326
   },
+  "neos-5157194-moruya": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 26124171
+  },
   "neos-5188808-nattai": {
    "status": "optimal",
    "objective": 0.110283622999984,
@@ -1026,6 +1116,11 @@
    "status": "optimal",
    "objective": 2351.40309999697,
    "gz_bytes": 6360152
+  },
+  "neos-859770": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 2274397
   },
   "neos-860300": {
    "status": "optimal",
@@ -1152,6 +1247,16 @@
    "objective": 231.0,
    "gz_bytes": 257609
   },
+  "no-ip-64999": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 73058
+  },
+  "no-ip-65059": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 73080
+  },
   "ns1116954": {
    "status": "optimal",
    "objective": 0.0,
@@ -1224,6 +1329,11 @@
    "objective": 16862.0,
    "gz_bytes": 1875816
   },
+  "oocsp-racks030f7cci": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 1565570
+  },
   "opm2-z10-s4": {
    "status": "optimal",
    "objective": -33269.0,
@@ -1244,6 +1354,11 @@
     "time_limit": 120
    },
    "gz_bytes": 36690
+  },
+  "p2m2p1m1p0n100": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 1160
   },
   "peg-solitaire-a3": {
    "status": "optimal",
@@ -1317,6 +1432,11 @@
    "status": "optimal",
    "objective": 11.0,
    "gz_bytes": 4005
+  },
+  "ponderthis0517-inf": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 14425
   },
   "proteindesign121hz512p9": {
    "status": "optimal",
@@ -1563,6 +1683,21 @@
    "objective": 15.9999999997877,
    "gz_bytes": 81570680
   },
+  "stein15inf": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 860
+  },
+  "stein45inf": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 5984
+  },
+  "stein9inf": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 470
+  },
   "supportcase10": {
    "status": "optimal",
    "objective": 7.0,
@@ -1592,6 +1727,11 @@
    "status": "optimal",
    "objective": 1745.123813,
    "gz_bytes": 16561
+  },
+  "supportcase29": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 458968
   },
   "supportcase33": {
    "status": "optimal",
@@ -1700,6 +1840,11 @@
    "status": "optimal",
    "objective": 22.8680999999999,
    "gz_bytes": 1944089
+  },
+  "uc720-7-4-4-8": {
+   "status": "infeasible",
+   "objective": null,
+   "gz_bytes": 64949912
   },
   "uccase12": {
    "status": "optimal",
@@ -2133,6 +2278,40 @@
    "unitcal_7",
    "var-smallemery-m6j6",
    "wachplan"
+  ],
+  "infeasible32": [
+   "control30-5-10-4",
+   "dell",
+   "enlight11",
+   "enlight4",
+   "enlight9",
+   "fhnw-binpack4-18",
+   "flugplinf",
+   "g503inf",
+   "maritime-jg3d9",
+   "misc04inf",
+   "misc05inf",
+   "mod008inf",
+   "neos-2075418-temuka",
+   "neos-2626858-aoos",
+   "neos-2656603-coxs",
+   "neos-3135526-osun",
+   "neos-3218348-suir",
+   "neos-3988577-wolgan",
+   "neos-4382714-ruvuma",
+   "neos-5157194-moruya",
+   "neos-859770",
+   "neos859080",
+   "no-ip-64999",
+   "no-ip-65059",
+   "oocsp-racks030f7cci",
+   "p2m2p1m1p0n100",
+   "ponderthis0517-inf",
+   "stein15inf",
+   "stein45inf",
+   "stein9inf",
+   "supportcase29",
+   "uc720-7-4-4-8"
   ]
  }
 }

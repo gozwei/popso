@@ -98,9 +98,11 @@ struct Pass {
   MipProblem reduced;
   PresolveStats stats;
 };
-Pass presolved(const MipProblem& p, int lift_sym) {
+Pass presolved(const MipProblem& p, int lift_sym, bool positions = false) {
   Presolver pre;
-  REQUIRE(pre.run(p, one_pass(lift_sym), Logger(0)) == PresolveStatus::Reduced);
+  PresolveOptions o = one_pass(lift_sym);
+  o.lift_sym_positions = positions;
+  REQUIRE(pre.run(p, o, Logger(0)) == PresolveStatus::Reduced);
   REQUIRE(pre.reduced().num_cols() == p.num_cols());  // so that the columns keep their numbers
   return {pre.reduced(), pre.stats()};
 }
@@ -146,6 +148,32 @@ MipProblem one_of_four(int blocks) {
   }
   b.row(1.0, kInf, one);
   b.row(-kInf, 11.0 * blocks, sum);
+  return problem(b.b.build());
+}
+
+// Items of 19 entries with an objective: x = 1 lifts four rows as in two_liftings, each by another amount, and the item has a
+// position p in 0..10. Two rows for each pair of items: p_i - p_j + 12 o_ij <= 10 with a binary o_ij. `sign` is p_j's.
+// `switched` off: o_ij is a continuous column.
+MipProblem placed_items(int items, double sign = -1.0, bool switched = true) {
+  Builder b;
+  std::vector<Index> at;
+  for (int k = 0; k < items; ++k) {
+    const Index x = b.col(1.0, 0.0, 1.0, true), p = b.col(1.0, 0.0, 10.0);
+    Terms need = {{p, 1.0}};
+    for (int t = 0; t < 4; ++t) {
+      const Index y = b.col(-1.0, 0.0, 10.0), z = b.col(-1.0, 0.0, 5.0);
+      b.row(-kInf, 10.0, {{y, 1.0}, {x, 6.0 - 0.5 * t}});
+      b.row(-kInf, 12.0, {{y, 1.0}, {z, 1.0}});
+      if (t < 2) need.push_back({z, 1.0});
+    }
+    b.row(3.0, kInf, need);
+    at.push_back(p);
+  }
+  for (int i = 0; i < items; ++i) {
+    for (int j = 0; j < items; ++j) {
+      if (i != j) b.row(-kInf, 10.0, {{at[i], 1.0}, {at[j], sign}, {b.col(0.0, 0.0, 1.0, switched), 12.0}});
+    }
+  }
   return problem(b.b.build());
 }
 
@@ -367,6 +395,62 @@ TEST(lift_symmetry_2_and_3_act_where_the_search_uses_the_group) {
       const Pass on = presolved(c.p, value);
       CHECK_EQ(on.stats.lift_sym_passes, two.acts ? 1 : 0);
       CHECK(same_as_with(on.reduced, c.p, pr, c.take_2));
+    }
+  }
+}
+
+TEST(lift_symmetry_counts_the_rows_on_positions) {
+  // With an objective only the rows on positions of interchangeable items count, and only where the solve has them
+  // (MILP_SST_CONT=2; SstOptions::positions). Six such items: 6! gives 15 rows; the cap of 20 leaves two of the six
+  // liftings of the last kind, so 2! 4! and 7 rows.
+  const MipProblem p = placed_items(6);
+  const ProbingResult pr = probe(p);
+  const std::vector<size_t> order = lift_order(pr);
+  const long long cap = p.A.nnz() / 10;
+  for (int value : {2, 3}) {
+    const LiftChoice off = choose_lifts(p, pr, order, cap, kInf, value);
+    const LiftChoice on = choose_lifts(p, pr, order, cap, kInf, value, true);
+    std::printf("  value %d: %zu liftings, %zu under the cap, taken %zu without and %zu with the rows on positions; work %lld and "
+                "%lld\n", value, order.size(), on.under_cap, off.take, on.take, off.work, on.work);
+    CHECK(off.no_use && !off.acts);
+    CHECK_EQ(off.take, off.under_cap);
+    CHECK_EQ(on.under_cap, off.under_cap);
+    CHECK(on.acts && !on.no_use && !on.clock_stop);
+    CHECK_EQ(on.take, on.under_cap - 2);
+    CHECK_NEAR(on.order_before, std::log10(720.0), 1e-9);
+    CHECK_NEAR(on.order_capped, std::log10(48.0), 1e-9);
+    CHECK_NEAR(on.order_taken, std::log10(720.0), 1e-9);
+    CHECK(same_as_with(presolved(p, value).reduced, p, pr, off.under_cap));
+    const Pass pass = presolved(p, value, true);
+    CHECK_EQ(pass.stats.lift_sym_passes, 1);
+    CHECK(same_as_with(pass.reduced, p, pr, on.take));
+  }
+  // Beside 60 interchangeable pairs of a continuous column and a binary, without order rows: rows on them do not count
+  // (they would be 60 leaders' and reach the limit on rows, with the liftings and without).
+  {
+    Builder more = again(p);
+    for (int k = 0; k < 60; ++k) more.row(-kInf, 1.0, {{more.col(1.0, 0.0, 1.0), 1.0}, {more.col(-1.0, 0.0, 1.0, true), 1.0}});
+    const MipProblem q = problem(more.b.build());
+    const ProbingResult qr = probe(q);
+    const std::vector<size_t> qo = lift_order(qr);
+    REQUIRE(qo.size() == order.size());
+    const LiftChoice c = choose_lifts(q, qr, qo, cap, kInf, 3, true);
+    CHECK(c.acts && c.take == c.under_cap - 2);
+  }
+  // Without an objective all rows on columns that are not binary count, whatever `positions` says.
+  const MipProblem free = without_objective(p);
+  const LiftChoice a = choose_lifts(free, pr, order, cap, kInf, 3), b = choose_lifts(free, pr, order, cap, kInf, 3, true);
+  CHECK(a.acts && same_choice(a, b) && a.work == b.work);
+
+  // No row that could be an order row: no use, and no detection. A coefficient 1 instead of -1; no binary column.
+  for (const MipProblem& q : {placed_items(6, 1.0), placed_items(6, -1.0, false)}) {
+    const ProbingResult qr = probe(q);
+    const std::vector<size_t> qo = lift_order(qr);
+    REQUIRE(!qo.empty());
+    for (int value : {2, 3}) {
+      const LiftChoice c = choose_lifts(q, qr, qo, q.A.nnz() / 10, kInf, value, true);
+      CHECK(c.no_use && !c.acts && c.take == c.under_cap && c.order_before == 0.0);
+      CHECK(c.work < (value == 2 ? 20 : 8) * size_of(q));
     }
   }
 }

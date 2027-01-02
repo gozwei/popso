@@ -6,14 +6,19 @@
 // clique: any two of its literals cannot both be 1. Two literals conflict if
 // they share such a clique; greedy maximal cliques over the fractional
 // literals give cuts sum_{literals in K} l <= 1. Literal pairs that conflict by
-// probing (CutData::probe) are further edges of the graph.
+// probing (CutData::probe) are further edges of the graph. So are, in the cut loop
+// of MILP_ORBIT_PROOF, pairs that fail when both are fixed (pair_probe.hpp).
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <utility>
 
 #include "milp/cuts/cut.hpp"
+#include "milp/cuts/orbit_proof.hpp"
+#include "milp/cuts/pair_probe.hpp"
 
 namespace milp {
 
@@ -36,6 +41,8 @@ class CliqueSeparator : public Separator {
   // pair that conflicts only through such cliques carries d_c = |K| - 1 (the trivial bound), else 0.
   std::vector<char> clique_weak_;
   bool any_weak_ = false;
+  std::unique_ptr<PairProber> pair_;  // SepaContext::orbits
+  long long add_pairs(const SepaContext& ctx, std::vector<Cut>& out);
   std::vector<int> carry_stamp_;
   int carry_gen_ = 0;
   double clique_carry(const std::vector<Index>& K, bool probed, const std::vector<Index>& cs,
@@ -103,10 +110,37 @@ void CliqueSeparator::build(const MipProblem& p, const DualSimplex& lp, Index m0
   }
 }
 
+// The pairs of literals that fail together at this point (MILP_ORBIT_PROOF): cliques of two for this call and the later ones,
+// and a cut each, because the greedy cliques, which start from one column of each orbit, need not hold them. Returns the work.
+long long CliqueSeparator::add_pairs(const SepaContext& ctx, std::vector<Cut>& out) {
+  if (!pair_) pair_ = std::make_unique<PairProber>(ctx.p);
+  std::vector<std::pair<Index, Index>> edges;
+  PairProbeStats st;
+  const long long limit = std::clamp<long long>(20 * static_cast<long long>(ctx.p.A.index.size()), 100000LL, 100000000LL);
+  pair_->find(ctx.x, ctx.orbits->first, limit, edges, st);
+  for (const auto& [a, b] : edges) {
+    const Index id = static_cast<Index>(cliques_.size());
+    lit_cliques_[a].push_back(id), lit_cliques_[b].push_back(id);
+    cliques_.push_back({a, b});
+    if (!clique_weak_.empty()) clique_weak_.push_back(0);
+    if (a / 2 == b / 2) continue;
+    Cut c;
+    c.origin = "clique", c.rhs = 1.0;
+    for (const Index l : {a, b}) {
+      c.idx.push_back(l / 2), c.val.push_back((l & 1) ? -1.0 : 1.0);
+      if (l & 1) c.rhs -= 1.0;
+    }
+    out.push_back(std::move(c));
+  }
+  return st.work;
+}
+
 void CliqueSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   const MipProblem& p = ctx.p;
   work_ = 0;
   if (!built_) build(p, ctx.lp, ctx.num_problem_rows);
+  const long long pair_work = ctx.orbits ? add_pairs(ctx, out) : 0;
+  work_ = pair_work;
   const std::vector<Index>& cs = ctx.data.conflict_start;
   const std::vector<Index>& cl = ctx.data.conflict_lit;
   const bool probed = !cs.empty() && !cl.empty();
@@ -126,7 +160,7 @@ void CliqueSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
       if (has_edges(l) && value(l) > 1e-6) frac.push_back(l), is_frac[l] = 1;
     }
   }
-  work_ = 2 * static_cast<long long>(n);
+  work_ = pair_work + 2 * static_cast<long long>(n);
   if (std::getenv("MILP_CLIQUE_DEBUG")) std::fprintf(stderr, "clique: %zu cliques, %zu candidate literals, frac %d\n", cliques_.size(), frac.size(), (int)any_fractional);
   if (!any_fractional) return;
   if (frac.size() < 2) return;
@@ -231,6 +265,7 @@ void CliqueSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
   // (u's strongest neighbours first) and keep the distinct violated cliques.
   for (Index u : frac) {
     if (made >= 200) break;
+    if (ctx.orbits && ctx.orbits->first[ctx.orbits->of[u / 2]] != u / 2) continue;
     const std::vector<Index>& nu = neighbours(u);
     const size_t seeds = std::min<size_t>(nu.size(), 16);
     for (size_t s0 = 0; s0 < seeds && made < 200; ++s0) {

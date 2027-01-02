@@ -12,8 +12,16 @@
 // MILP_COVER_SEQ (cover_seq.hpp, off): the same covers lifted a second time, one item after the other, as further cuts.
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <utility>
 
+#include "milp/core/heap_count.hpp"
 #include "milp/cuts/cover_seq.hpp"
 #include "milp/cuts/cut.hpp"
 
@@ -190,8 +198,8 @@ void CoverSeparator::separate_side(const SepaContext& ctx, Index row, double sig
 //   g(z) = h - (mu_h - lambda + rho_h - z) / rho_1   in between (h = 1..r-1),
 // is superadditive and sum_C z_k + sum_{k not in C} g(w_k) z_k <= r - 1 is valid. Items heavier than
 // b cannot be 1 at all; they get r - 1.
-bool knapsack_cover_cut(const std::vector<double>& w, const std::vector<double>& zs, double b,
-                        std::vector<double>& coef, double& rhs) {
+static bool knapsack_cover_cut_ref(const std::vector<double>& w, const std::vector<double>& zs, double b,
+                                   std::vector<double>& coef, double& rhs) {
   const size_t n = w.size();
   if (n < 2 || !(b >= 0.0)) return false;
   const double eps = 1e-9 * std::max(1.0, std::abs(b));
@@ -255,6 +263,179 @@ bool knapsack_cover_cut(const std::vector<double>& w, const std::vector<double>&
   }
   rhs = static_cast<double>(r - 1);
   return lhs > rhs + 1e-6;
+}
+
+int g_cut_judge = [] {
+  const char* v = std::getenv("MILP_CUT_JUDGE");
+  const int k = v ? std::atoi(v) : 0;
+  return k == 1 || k == 2 ? k : 0;
+}();
+
+namespace {
+
+struct Keyed {
+  double key;
+  size_t k;
+};
+
+// knapsack_cover_cut_ref, bit for bit, with the trial judged before its items are sorted (MILP_CUT_JUDGE, T-1419). Of
+// 7.4 million trials on ic97_potential 9 % end in a cut, and two thirds end at the two exits after the first pass.
+//  - All items fit: no cover (the old code's first exit too).
+//  - The support S = {z_k > 0} fits: no violated cut. The lifted cut has coefficients >= 0 and holds for every 0/1
+//    point of the knapsack, S itself among them, so its coefficients over S sum up to at most |C| - 1. What z has
+//    beside S and above 1 (rest) adds at most n * rest, a coefficient being at most |C| - 1 < n. A cut is asked to be
+//    violated by more than 1e-6; the 1e-7 here leaves a factor of ten for rounding.
+//  - The greedy order is made only as far as the cover reaches: the items with key 0 by index, the others by a
+//    quicksort that sorts its left part first. The order is total (key, then index), so this prefix is the old one's.
+//  - An item at z = 0 adds nothing to the left-hand side: it is lifted for a cut (or for `all`) only.
+// Sums are taken over the same terms in the same order as there; a change of one function is a change of both.
+// Clock and Work: each loop is one pass over the trial's items, or a part of the sort, inside what the old code does
+// here, so it polls no clock. The caller charges the trial as before (a unit a nonzero of the aggregated row, whatever
+// follows): a charge for the work left out would move every deterministic path.
+bool knapsack_cover_cut_judged(const std::vector<double>& w, const std::vector<double>& zs, double b,
+                               std::vector<double>& coef, double& rhs, bool all) {
+  const size_t n = w.size();
+  if (n < 2 || !(b >= 0.0)) return false;
+  const double scale = std::max(1.0, std::abs(b)), eps = 1e-9 * scale;
+  double total = 0.0, support = 0.0, rest = 0.0;
+  for (size_t k = 0; k < n; ++k) {
+    const double v = w[k], z = zs[k];
+    total += v;
+    const bool in_support = z > 1e-9;
+    support += in_support ? v : 0.0;
+    rest += in_support ? std::max(0.0, z - 1.0) : std::max(0.0, z);
+  }
+  if (total <= b + 1e-6 * scale) return false;  // the old code's own first test, on the same sum
+  if (!all && support <= b && static_cast<double>(n) * rest <= 1e-7) return false;
+  thread_local heap::scratch_vector<Keyed> todo;
+  thread_local heap::scratch_vector<size_t> order, ends;
+  thread_local heap::scratch_vector<char> in;
+  thread_local heap::scratch_vector<double> a, top;  // the cover's weights, descending; top[h] = mu_h - lambda
+  todo.clear(), order.clear(), ends.clear(), a.clear(), top.clear();
+  in.assign(n, 0);
+  double cw = 0.0;
+  auto take = [&](size_t k) { cw += w[k], in[k] = 1, order.push_back(k); };
+  for (size_t k = 0; k < n; ++k) {
+    const double key = std::max(0.0, 1.0 - zs[k]) / w[k];
+    if (key != 0.0) {
+      todo.push_back({key, k});
+    } else if (cw <= b + eps) {
+      take(k);
+    }
+  }
+  auto before = [](const Keyed& u, const Keyed& v) { return u.key != v.key ? u.key < v.key : u.k < v.k; };
+  auto at = [&](size_t t) { return todo.begin() + static_cast<std::ptrdiff_t>(t); };
+  // ends: the ends of the parts still to come, the nearest last; every key of a part is before those of the next.
+  // splits: how many more parts are split before they go to std::sort whole (bounds the time for keys in a bad order).
+  size_t lo = 0;
+  ends.push_back(todo.size());
+  int splits = 2 * static_cast<int>(std::bit_width(todo.size() + 1));
+  while (cw <= b + eps && !ends.empty()) {
+    const size_t hi = ends.back();
+    if (hi - lo <= 16 || splits <= 0) {
+      if (hi - lo <= 16) {
+        for (size_t t = lo + 1; t < hi; ++t) {
+          const Keyed x = todo[t];
+          size_t u = t;
+          while (u > lo && before(x, todo[u - 1])) todo[u] = todo[u - 1], --u;
+          todo[u] = x;
+        }
+      } else {
+        std::sort(at(lo), at(hi), before);
+      }
+      while (lo < hi && cw <= b + eps) take(todo[lo++].k);
+      ends.pop_back();
+      continue;
+    }
+    --splits;
+    // The median of three: one key is before it and one after it, so both parts hold an item.
+    Keyed x = todo[lo], y = todo[lo + (hi - lo) / 2], z = todo[hi - 1];
+    if (before(y, x)) std::swap(x, y);
+    if (before(z, y)) std::swap(y, z);
+    if (before(y, x)) std::swap(x, y);
+    size_t p = lo, q = hi;
+    for (;;) {
+      while (before(todo[p], y)) ++p;
+      do {
+        --q;
+      } while (before(y, todo[q]));
+      if (p >= q) break;
+      std::swap(todo[p], todo[q]), ++p;
+    }
+    ends.push_back(p);
+  }
+  if (cw <= b + eps) return false;
+  for (size_t t = order.size(); t-- > 0;) {
+    const size_t k = order[t];
+    if (cw - w[k] > b + eps) cw -= w[k], in[k] = 0;
+  }
+  double zsum = 0.0;
+  for (size_t k = 0; k < n; ++k) {
+    if (in[k]) a.push_back(w[k]), zsum += zs[k];
+  }
+  const size_t r = a.size();
+  if (r < 2) return false;  // a single item heavier than b: a bound, not a cut
+  std::sort(a.begin(), a.end(), std::greater<double>());
+  top.resize(r + 1);
+  double mu = 0.0;
+  top[0] = 0.0;
+  for (size_t h = 0; h < r; ++h) mu += a[h], top[h + 1] = mu;
+  const double lambda = mu - b;
+  if (lambda <= 1e-6 * scale) return false;
+  // g as in the old code, whose mu_h - lambda + rho_h is (mu_h - lambda) + rho_h: top ascends, so a long cover is
+  // searched by halves.
+  for (size_t h = 0; h <= r; ++h) top[h] -= lambda;
+  auto rho = [&](size_t h) { return std::max(0.0, a[h] - (a[0] - lambda)); };
+  const double rho1 = rho(1);
+  auto g = [&](double z) -> double {
+    if (z <= top[1]) return 0.0;
+    size_t h = 1;
+    if (r > 12) {
+      h = static_cast<size_t>(std::lower_bound(top.begin() + 2, top.end(), z) - top.begin()) - 1;
+    } else {
+      while (h < r && !(z <= top[h + 1])) ++h;
+    }
+    if (h >= r) return static_cast<double>(r - 1);
+    const double low = top[h] + rho(h);
+    if (z >= low || rho1 <= 0.0) return static_cast<double>(h);
+    return std::max(static_cast<double>(h - 1), static_cast<double>(h) - (low - z) / rho1);
+  };
+  auto lifted = [&](size_t k) { return g(w[k] - 1e-9 * std::max(1.0, w[k]) - eps); };
+  double lhs = zsum;
+  for (size_t k = 0; k < n; ++k) {
+    if (zs[k] != 0.0 && !in[k]) lhs += lifted(k) * zs[k];
+  }
+  rhs = static_cast<double>(r - 1);
+  const bool cut = lhs > rhs + 1e-6;
+  if (!cut && !all) return false;
+  coef.resize(n);
+  for (size_t k = 0; k < n; ++k) coef[k] = in[k] ? 1.0 : lifted(k);
+  return cut;
+}
+
+}  // namespace
+
+bool knapsack_cover_cut(const std::vector<double>& w, const std::vector<double>& zs, double b,
+                        std::vector<double>& coef, double& rhs, bool all) {
+  if (g_cut_judge == 0) return knapsack_cover_cut_ref(w, zs, b, coef, rhs);
+  if (g_cut_judge == 1) return knapsack_cover_cut_judged(w, zs, b, coef, rhs, all);
+  std::vector<double> c = coef;
+  double r = rhs;
+  const bool judged = knapsack_cover_cut_judged(w, zs, b, c, r, all);
+  const bool cut = knapsack_cover_cut_ref(w, zs, b, coef, rhs);
+  bool same = cut == judged;
+  if (same && (cut || all)) {  // else neither rhs nor coef is read
+    auto bits = [](double v) { return std::bit_cast<std::uint64_t>(v); };
+    same = coef.size() == c.size() && bits(rhs) == bits(r);
+    for (size_t k = 0; same && k < c.size(); ++k) same = bits(coef[k]) == bits(c[k]);
+  }
+  if (!same) {
+    std::fprintf(stderr, "MILP_CUT_JUDGE: a cover trial of %zu items differs (cut: %d, judged: %d; all %d), b %.17g\n",
+                 w.size(), cut, judged, all, b);
+    for (size_t k = 0; k < w.size(); ++k) std::fprintf(stderr, "  w %.17g z %.17g\n", w[k], zs[k]);
+    std::abort();
+  }
+  return cut;
 }
 
 std::unique_ptr<Separator> make_cover_separator() { return std::make_unique<CoverSeparator>(); }

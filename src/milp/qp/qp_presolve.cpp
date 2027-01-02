@@ -553,7 +553,7 @@ QpPresolveStatus QpPresolver::run(const MipProblem& p, const Logger& log) {
     return QpPresolveStatus::Reduced;
   }
   if (infeasible) {
-    log.log(1, "Presolve: the problem is infeasible\n");
+    log.summary("Presolve: the problem is infeasible\n");
     return QpPresolveStatus::Infeasible;
   }
 
@@ -603,11 +603,10 @@ QpPresolveStatus QpPresolver::run(const MipProblem& p, const Logger& log) {
   stats_.rows_after = rm;
   stats_.cols_after = rn;
   identity_ = same_problem(p, r, stats_);
-  log.log(1,
-          "Presolve: %d rows, %d columns -> %d rows, %d columns (%lld fixed, %lld empty and %lld dual-fixed columns; "
-          "%lld singleton, %lld redundant and %lld empty rows; %lld integer bounds; %d rounds)\n",
-          m, n, rm, rn, stats_.fixed_cols, stats_.empty_cols, stats_.dual_fixed, stats_.singleton_rows,
-          stats_.redundant_rows, stats_.empty_rows, stats_.bound_changes, stats_.rounds);
+  log.summary("Presolve: %d rows, %d columns -> %d rows, %d columns (%lld fixed, %lld empty and %lld dual-fixed columns; "
+              "%lld singleton, %lld redundant and %lld empty rows; %lld integer bounds; %d rounds)\n",
+              m, n, rm, rn, stats_.fixed_cols, stats_.empty_cols, stats_.dual_fixed, stats_.singleton_rows,
+              stats_.redundant_rows, stats_.empty_rows, stats_.bound_changes, stats_.rounds);
   return QpPresolveStatus::Reduced;
 }
 

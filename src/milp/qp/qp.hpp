@@ -36,7 +36,12 @@ struct ConvexityResult {
 // If only the shift 1e-6 I succeeds, the objective is accepted as convex with that relative
 // perturbation of the diagonal (perturbed = true). fine: the steps 1e-9, 1e-8 and 1e-7 are tried before that one
 // (Q = F F' written with 9 digits lacks about 1e-9).
-ConvexityResult check_convexity(const SparseMatrix& Q, bool fine = false);
+// strict (MILP_NEAR_CONVEX=2, T-0961): what passes with 1e-10 I is tested again with less, down to the rounding of the
+// factorization, r = 4 (c + 1) (c + 2) 2^-53 for blocks of at most c columns (5e-15 for a pair, 1e-10 from c = 474 on). A
+// semidefinite Q, singular or not, passes with r: it is convex, not perturbed. Else perturbed is set, with the least of the
+// shifts 1e-14, 1e-13, .. 1e-10 that passes, plus r: Q with it is semidefinite. A cross term of a column without a square
+// is part of the shift however small it is.
+ConvexityResult check_convexity(const SparseMatrix& Q, bool fine = false, bool strict = false);
 
 enum class QpStatus { Optimal, Infeasible, Unbounded, InfeasibleOrUnbounded, TimeLimit, NumericalError };
 const char* to_string(QpStatus s);

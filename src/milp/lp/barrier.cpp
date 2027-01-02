@@ -375,6 +375,8 @@ class NormalEquations {
   }
 
   long long factor_nnz() const { return chol_.factor_nnz(); }
+  long long factor_work() const { return product_work_ + chol_.factorize_work(); }  // with the product
+  bool too_large() const { return chol_.too_large(); }
   double cost() const { return cost_; }  // estimated work per factorization (flops, Woodbury included)
   Index dense_columns() const { return static_cast<Index>(dense_cols_.size()); }
   Index dropped() const { return chol_.num_dropped(); }
@@ -410,10 +412,11 @@ class AugmentedSystem {
   bool count_work = false;  // IpmOptions::count_work, set before analyze()
   // Q: the strictly lower part of the objective Hessian (CSC, n x n; null: none). Its diagonal
   // is part of the diagonal h given to factor().
-  bool analyze(const SparseMatrix& A, const SparseMatrix* Q, int threads, const std::atomic<bool>* stop,
+  bool analyze(const SparseMatrix& A, const SparseMatrix* Q, int threads, long long nnz_limit, const std::atomic<bool>* stop,
                const Logger* log) {
     A_ = &A;
     Q_ = Q && Q->nnz() > 0 ? Q : nullptr;
+    chol_.nnz_limit = nnz_limit;
     chol_.stop = stop;
     chol_.interruptible = true;
     chol_.count_work = count_work;
@@ -452,6 +455,7 @@ class AugmentedSystem {
   }
   double flops() const { return chol_.flops(); }
   long long factor_nnz() const { return chol_.factor_nnz(); }
+  long long factor_work() const { return chol_.factorize_work(); }
   Index dropped() const { return chol_.num_dropped(); }
 
   // refine_delta: the dual regularization of the matrix the solves are refined against.
@@ -535,7 +539,7 @@ class KktSolver {
   // kkt: 0 choose, 1 normal equations, 2 augmented system. qdiag: the Hessian's diagonal (empty:
   // none); qoff: its strictly lower part (null or empty: diagonal Hessian).
   bool analyze(const SparseMatrix& A, const SparseMatrix& At, const std::vector<double>& qdiag, const SparseMatrix* qoff,
-               int kkt, int threads, const std::atomic<bool>* stop, const Logger* log) {
+               int kkt, int threads, long long nnz_limit, const std::atomic<bool>* stop, const Logger* log) {
     A_ = &A;
     At_ = &At;
     qdiag_ = qdiag;
@@ -552,19 +556,22 @@ class KktSolver {
     factors_ = 0;
     if (qoff && qoff->nnz() > 0) force = 2;  // normal equations need a diagonal Hessian
     Timer t;
-    const bool aug_ok = force != 1 && aug_.analyze(A, qoff, threads, stop, log);
+    const bool aug_ok = force != 1 && aug_.analyze(A, qoff, threads, nnz_limit, stop, log);
     if (stop && stop->load()) return false;
     const double t_aug = t.elapsed();
     if (force == 2) {
       augmented_ = aug_ok;
       return aug_ok;
     }
-    // The normal equations are given up once their factor is far larger than the augmented one.
-    const bool ne_ok = ne_.analyze(A, At, threads, aug_ok ? 20 * aug_.factor_nnz() + 100000 : 0, stop, log);
+    // The normal equations are given up once their factor is far larger than the augmented one, and both by nnz_limit.
+    long long ne_limit = aug_ok ? 20 * aug_.factor_nnz() + 100000 : 0;
+    if (nnz_limit > 0 && (ne_limit == 0 || nnz_limit < ne_limit)) ne_limit = nnz_limit;
+    const bool ne_ok = ne_.analyze(A, At, threads, ne_limit, stop, log);
     if (stop && stop->load()) return false;
     if (log) log->log(2, "Barrier: analysis %.2fs augmented system, %.2fs normal equations\n", t_aug, t.elapsed() - t_aug);
     if (!aug_ok) {
       augmented_ = false;
+      too_large_ = nnz_limit > 0 && !ne_ok && ne_.too_large();
       return ne_ok;
     }
     // The augmented system is larger and indefinite; it needs a clear advantage. Work per iteration: the
@@ -582,6 +589,7 @@ class KktSolver {
     return true;
   }
   bool augmented() const { return augmented_; }
+  bool too_large() const { return too_large_; }  // analyze() failed by its nnz_limit
   // h: the diagonal H + rho I (> 0); delta: dual regularization.
   // refine_delta: the dual regularization of the system the solves are refined against (delta is
   // the factorization's; 0 makes the regularization a preconditioner only, the directions then
@@ -629,13 +637,14 @@ class KktSolver {
     return rel;
   }
   long long factor_nnz() const { return augmented_ ? aug_.factor_nnz() : ne_.factor_nnz(); }
+  long long factor_work() const { return augmented_ ? aug_.factor_work() : ne_.factor_work(); }
   Index dense_columns() const { return augmented_ ? 0 : ne_.dense_columns(); }
   Index dropped() const { return augmented_ ? aug_.dropped() : ne_.dropped(); }
 
  private:
   const SparseMatrix* A_ = nullptr;
   const SparseMatrix* At_ = nullptr;
-  bool augmented_ = false;
+  bool augmented_ = false, too_large_ = false;
   NormalEquations ne_;
   AugmentedSystem aug_;
   std::vector<double> theta_, rhs_, qdiag_, hq_;
@@ -1034,7 +1043,14 @@ IpmResult Ipm::run() {
     nbounds_ += has_l_[j] + has_u_[j];
   }
   const double t_an = timer_.elapsed();
-  if (!kkt_.analyze(A_, At_, qdiag_, quadratic_ ? &qoff_ : nullptr, opt_.kkt, opt_.threads, opt_.stop, opt_.log)) {
+  // A factor of f nonzeros in k columns takes at least f^2 / k multiply-adds (SparseCholesky::factorize_work).
+  const double most = static_cast<double>(opt_.max_factor_work);
+  const long long nnz_limit =
+      opt_.max_factor_work > 0
+          ? std::max(1LL, static_cast<long long>(std::min(most / 3.0, std::sqrt(12.0 * (static_cast<double>(n_) + m_) * most))))
+          : 0;
+  if (!kkt_.analyze(A_, At_, qdiag_, quadratic_ ? &qoff_ : nullptr, opt_.kkt, opt_.threads, nnz_limit, opt_.stop, opt_.log)) {
+    if (kkt_.too_large()) res.factor_work = opt_.max_factor_work + 1;  // at least
     res.status = (opt_.stop && opt_.stop->load()) || interrupted_or_expired() ? IpmStatus::TimeLimit : IpmStatus::NumericalError;
     finish(res);
     return res;
@@ -1042,10 +1058,20 @@ IpmResult Ipm::run() {
   res.analysis_time = timer_.elapsed() - t_an;
   double factor_time = 0.0;
   res.factor_nnz = kkt_.factor_nnz();
+  res.factor_work = kkt_.factor_work();
   if (opt_.max_factor_nnz > 0 && res.factor_nnz > opt_.max_factor_nnz) {
     if (opt_.log) {
       opt_.log->log(1, "Barrier: factor of %lld nonzeros above the memory budget (%lld); not used\n", res.factor_nnz,
                     opt_.max_factor_nnz);
+    }
+    res.status = IpmStatus::NumericalError;
+    finish(res);
+    return res;
+  }
+  if (opt_.max_factor_work > 0 && res.factor_work > opt_.max_factor_work) {
+    if (opt_.log) {
+      opt_.log->log(1, "Barrier: work %lld of one factorization above its limit (%lld); not used\n", res.factor_work,
+                    opt_.max_factor_work);
     }
     res.status = IpmStatus::NumericalError;
     finish(res);

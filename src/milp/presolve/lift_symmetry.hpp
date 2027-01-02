@@ -41,6 +41,10 @@
 // T-1322's confirm run (23 models, three seeds each, six for the three it ends): value 2's result and node count in all
 // 24 runs where the rule acts, and at most 0.15 % of the work in the 54 where it does not.
 //
+// With MILP_SST_CONT=2 (T-1385) the solve has breaking rows for the positions of interchangeable items in problems with an
+// objective too (sst.hpp, SstOptions::positions). There values 2 and 3 count those as the solve does, and the classes that
+// could give some are those with entries of both signs in a row that holds a binary column.
+//
 // It loosens no guard. A pass's liftings hold together, at most one a row, each derived from the rows as probed; so any
 // subset of them holds too, and what is applied here is a shorter prefix of the list that the cap cuts.
 
@@ -74,18 +78,20 @@ struct LiftChoice {
   long long work = 0;              // of the detections (at most three), what they are used for, and the tests of values 2 and 3
 };
 
-// How many liftings of `order` a pass on q applies, when it may add max_fill new entries; value: MILP_LIFT_SYM's, not 0. The
-// detections stop at their work limit, or once time_left seconds have passed (values 2 and 3: with what is made of the groups;
-// their tests look at the clock in between); after that nothing more is detected. Deterministic runs pass all that is left of
-// the solve's time limit: until the solve is over anyway the choice is a function of the problem and the work limit. Other
-// runs pass a share of it (PresolveOptions::lift_sym_share), because the presolve goes on past the limit and ends later by
-// what is spent here.
+// How many liftings of `order` a pass on q applies, when it may add max_fill new entries; value: MILP_LIFT_SYM's, not 0;
+// positions: PresolveOptions::lift_sym_positions.
+//
+// The detections stop at their work limit, or once time_left seconds have passed (values 2 and 3: with what is made of the
+// groups; their tests look at the clock in between); after that nothing more is detected. Deterministic runs pass all that
+// is left of the solve's time limit: until the solve is over anyway the choice is a function of the problem and the work
+// limit. Other runs pass a share of it (PresolveOptions::lift_sym_share), because the presolve goes on past the limit and
+// ends later by what is spent here.
 //
 // A detection that stopped early (Symmetry::aborted) knows a part of the group only. With the liftings under the cap its
 // order is no evidence of a loss, and the rule does not act on it. Once the loss is shown and the cut has moved back, the
 // question is another one, what to apply instead: value 1 takes that cut unless a loss is shown there too; values 2 and 3
 // take it only if its group shows more use than the one under the cap, and else apply none, which keeps the group known.
 LiftChoice choose_lifts(const MipProblem& q, const ProbingResult& pr, const std::vector<size_t>& order, long long max_fill,
-                        double time_left = kInf, int value = 1);
+                        double time_left = kInf, int value = 1, bool positions = false);
 
 }  // namespace milp

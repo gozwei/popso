@@ -5,10 +5,13 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
+#include "milp/cuts/cut.hpp"
+#include "milp/cuts/orbit_proof.hpp"
 #include "milp/heuristics/group_lns.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/search/face_stats.hpp"
@@ -103,6 +106,7 @@ struct MipResult {
   // conflicts and implied bounds of the cut probing that the tree had (statistics, T-1383).
   bool flat_root = false;
   long long probed_facts = 0;
+  OrbitProofStats orbit_proof;  // MILP_ORBIT_PROOF (T-1418); ran is false where the search stayed out of it
   // Node tableau c-MIR separation (statistics, T-0945): its calls and their work (the separator's count), the tree
   // nodes' work (all of it, the calls' included), and the tableau rows MILP_TMIR_DENSE skipped.
   long long tmir_calls = 0, tmir_work = 0, tmir_node_work = 0, tmir_dense_rows = 0;
@@ -121,6 +125,9 @@ struct MipResult {
   bool restart = false;
   bool tree_restart = false;  // the request comes from the tree (not the root)
   bool est_restart = false;   // ... from its size estimate (MILP_EST_RESTART)
+  // ... from behind the first root LP (MILP_CENTRE_FIX, SearchOptions::allow_centre_fix): restart_lb and restart_ub fix the
+  // columns that no point of that LP moves, and there are no cuts. status and the rest are as with sum_root below.
+  bool centre_restart = false;
   FaceSampler::Counts face_samples{};  // MILP_FACE_STATS: the node samples so far (SearchOptions::face_samples too)
   LocalCutSampler::Counts localcut_samples{};  // MILP_LOCALCUT_STATS: the samples so far, earlier searches' included
   std::vector<double> restart_lb, restart_ub;
@@ -182,6 +189,10 @@ struct MipResult {
   // MILP_LEVEL_CLIMB: the bound (incl. the offset) that empty objective levels have proved in this search or before it
   // (-inf: none), for the search after a restart (SearchOptions::level_floor).
   double level_floor = -kInf;
+  // SearchOptions::keep_root_basis: the root LP's optimal basis, in the rows and columns of the problem searched, or from
+  // solver.cpp in those of the problem that it presolved. Not set: not asked for, not kept or not to be mapped back (a
+  // basis without rows and columns is one).
+  std::optional<Basis> root_basis;
 };
 
 // MILP_LEVEL_CLIMB (T-1363): what a search asks SearchOptions::level_solve: a point of its problem, with the bounds and the
@@ -192,6 +203,7 @@ struct LevelRequest {
   double seconds = kInf;  // else: at most this long
   long long nodes = -1;   // what is left of the node limit (-1: none)
   int threads = 1;
+  std::function<void()> progress;  // the asking search's progress line, if one is due
 };
 
 // Incumbent shared between concurrent (racing) searches.
@@ -204,8 +216,8 @@ struct SharedIncumbent {
 struct SearchOptions {
   double cutoff = kInf;            // only solutions with internal objective (incl. offset) below this matter
   // The problem has the numbers of the user's model: no column shifted, folded or scaled, no reformulation, and no presolve
-  // before this one (solver.cpp sets it for the first presolve only). PresolveOptions::copy_diff_last, exact_side_keep
-  // and parity_infeas need it.
+  // before this one (solver.cpp sets it for the first presolve only). PresolveOptions::copy_diff_last, exact_side_keep,
+  // parity_infeas and near_rows need it.
   bool as_given = false;
   // The rows, columns and nonzeros of the solve's first presolved problem, the same after every restart (the size rules of
   // MILP_LP_LAZY_HARRIS and MILP_LP_PIVOT_MASK): set once by solver.cpp; a sub-MIP is a solve of its own (submip.cpp).
@@ -214,12 +226,16 @@ struct SearchOptions {
   Index first_cols = 0;
   long long first_nnz = 0;
   bool sub_mip_heuristics = true;  // RENS/RINS; disabled inside sub-MIPs to avoid recursion
+  // MILP_LOT_BOUNDS=1 (LotSizing, cuts/cut.hpp): whether the model counts as a lot-sizing one. Decided by this search where
+  // it builds its cut data; a sub-MIP gets what the search that made it has decided (SubMipLimits::lot_sizing).
+  LotSizing lot_sizing = LotSizing::Decide;
   bool allow_restart = false;      // may return a root restart request (MipResult::restart)
   int restarts_done = 0;           // root restarts before this search (solver.cpp)
   bool allow_tree_restart = false; // may stop the tree for a restart after many global fixings
   int tree_restarts_done = 0;      // in-tree restarts before this search
   bool allow_est_restart = false;  // may stop the tree for a restart when its size estimate is huge (once per solve)
   int est_restarts_done = 0;       // of the in-tree restarts, the estimation-driven ones
+  bool restarted() const { return restarts_done + tree_restarts_done > 0; }
   FaceSampler::Counts face_samples{};  // MILP_FACE_STATS: the node samples of the searches before this one
   LocalCutSampler::Counts localcut_samples{};  // MILP_LOCALCUT_STATS: the samples of the searches before this one
   // Root restart rule (solver.cpp sets it per search): at least this share of the integer columns, and
@@ -285,6 +301,11 @@ struct SearchOptions {
   std::function<void(double seconds, std::vector<ColumnSum>* sums)> defined_sums;
   std::shared_ptr<const SumRoot> sum_root;
   std::vector<Index> sum_cols;
+  // MILP_CENTRE_FIX (T-1373; search/centre_fix.hpp), both set by solver.cpp only. allow_centre_fix: this search may end
+  // behind its first root LP with MipResult::centre_restart. centre_done: an earlier search of this solve did. That restart
+  // is not one of restarts_done: the search behind it is the solve's first with a root node, cuts and heuristics.
+  bool allow_centre_fix = false;
+  bool centre_done = false;
   bool no_zerohalf = false;  // root cut loop without zero-half cuts
   bool root_lns = true;  // root LNS rounds allowed (restart: only if they improved before it)
   std::atomic<long long>* progress = nullptr;  // LP iterations of this search are added here as it goes
@@ -331,6 +352,9 @@ struct SearchOptions {
   // the offset). Deterministic mode: at the deterministic merge points. Not passed to sub-MIPs. An incumbent dropped
   // for its re-solved point (MILP_INC_BELOW_BOUND) is followed by the point taken in its place, which can be worse.
   std::function<void(const std::vector<double>& x, double bound)> on_incumbent;
+  // SolverParams::offered in this problem's columns, if its key is below `key`, which it then replaces. A presolve
+  // reduction may have cut it off. Not passed to sub-MIPs. Asked only where SolverParams::offered has a new key.
+  std::function<bool(double& key, std::vector<double>& x)> take_offered;
   // Called for each incumbent the search accepts (under its incumbent lock, possibly from several
   // racing searches at once) with its objective in the user's sense (display_sense, offset
   // included), what found it and the timer's time: SolverParams::trace_incumbents. Copied with the
@@ -365,6 +389,8 @@ struct SearchOptions {
   // bound: the LP's own value may be no point's. Linear models without implications only. Not copied into sub-MIPs,
   // whose points come back through the same test.
   bool answer_exact = false;
+  // MILP_DUALS_BASIS (T-1387; solver.cpp sets it for an LP whose duals are asked for): MipResult::root_basis.
+  bool keep_root_basis = false;
   // MILP_OA_SIDE_EXACT=2 (T-1326; solver.cpp): a node's rounds of tangents end once an incumbent has met the trivial bound,
   // and in deterministic mode the final polish's LPs stop at the work of its clock cap in default mode (1 ns a unit).
   bool oa_bounded = false;
@@ -385,6 +411,7 @@ struct SearchOptions {
   std::function<MipResult(const MipResult& at, const LevelRequest& ask)> level_solve;
   // This search is such a level's solve, or part of one: its cutoff holds in its sub-MIPs from the start.
   bool level = false;
+  std::function<void()> level_progress;  // LevelRequest::progress: printed in the short log where this search's would be
   // MipResult::level_floor of the search before a restart: this one's initial lower bound.
   double level_floor = -kInf;
 };
@@ -494,9 +521,10 @@ TreeEarlyCounts tree_early_counts();
 // longer sufficed); climbs; solves: levels solved as problems of their own. What came of the levels asked: empty (proved by
 // a solve, or by propagation alone), points (taken), refused (a point the search did not take), stopped (nothing learned),
 // overtaken (empty, but another worker's point at the level came first: not used); raised: how often the bound rose.
+// given_up: searches whose climbs MILP_LEVEL_CLIMB=2 ended, more of them having learned nothing than something (T-1403).
 struct LevelClimbCounts {
   long long due = 0, left = 0, climbs = 0, solves = 0;
-  long long empty = 0, points = 0, refused = 0, stopped = 0, overtaken = 0, raised = 0;
+  long long empty = 0, points = 0, refused = 0, stopped = 0, overtaken = 0, raised = 0, given_up = 0;
 };
 LevelClimbCounts level_climb_counts();
 

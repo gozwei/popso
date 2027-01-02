@@ -209,9 +209,9 @@ TEST(quad_rows_cone_up_to_a_constant) {
   // Controls, no cones with or without the switch: H = 2, and H = 0.0009 at S = 30000.
   const std::string small = "max\n 1000 x\nst\n near: [ x^2 - t^2 ] + 60000 t <= 900000000.0009\nbounds\n 0 <= x <= 5\n"
                             " 30000 <= t <= 30000.01\nend\n";
-  for (const char* on : {static_cast<const char*>(nullptr), "1"}) {
+  for (const char* on : {"0", "1", static_cast<const char*>(nullptr)}) {  // on by default since T-1422
     const milp_test::ScopedEnv rest("MILP_CONE_REST", on);
-    if (on) {
+    if (!on || *on == '1') {
       for (const bool det : {false, true}) {
         const SolveResult a = solve_lp_text(whole("1000000000001"), det);
         CHECK(a.status == Status::Optimal);
@@ -239,7 +239,7 @@ TEST(quad_rows_cancelling_shifts_are_no_cone) {
   const std::string real = "max\n 1000 y\nst\n near: [ x^2 - t^2 ] - 2000000 x + 2000000 t <= 0.001\n lx: x - y = 1000000\n"
                            " lt: t - s = 1000000\nbounds\n 0 <= y <= 5\n 0 <= s <= 0.000001\n 1000000 <= x <= 1000005\n"
                            " 1000000 <= t <= 1000001\nend\n";
-  for (const char* on : {static_cast<const char*>(nullptr), "1"}) {
+  for (const char* on : {"0", "1"}) {
     const milp_test::ScopedEnv rest("MILP_CONE_REST", on);
     const SolveResult a = solve_lp_text(whole);
     CHECK(a.status == Status::Optimal);

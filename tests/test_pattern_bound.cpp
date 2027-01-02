@@ -549,7 +549,7 @@ TEST(pattern_bound_is_the_default) {
   c.s = {6}, c.d = {6}, c.u = {6}, c.capacity = 10, c.bins = 8;
   for (const int mode : {-1, 0}) {
     SolverParams params = small_solve(0);
-    params.verbosity = 1;
+    params.verbosity = 2;  // the counters
     set_pattern_bound_mode(mode);
     SolveResult s;
     const std::string log = stdout_of([&] { s = solve(model_of(c), params); });

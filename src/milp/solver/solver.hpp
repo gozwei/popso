@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -35,10 +36,22 @@ const char* to_string(Status s);
 enum class LpMethod { Auto = 0, Simplex = 1, Barrier = 2 };
 const char* to_string(LpMethod m);
 
+// The best solution offered from outside a solve (popso_offer_solution), in the model's columns.
+struct OfferedSolution {
+  std::mutex mu;
+  std::atomic<double> key{kInf};  // its objective, for minimization; polled without mu
+  std::vector<double> x;
+  bool read = false;  // by a solve, since it was offered
+};
+
+// Whether x, offered as a solution, is one of the model's within 1e-6. Its integer columns are rounded where the model
+// holds that point too: its objective is then none that is better by the tolerance alone.
+bool settle_offered(const Model& model, std::vector<double>* x);
+
 struct SolverParams {
   double time_limit = kInf;   // seconds
   int threads = 0;            // 0 = hardware concurrency
-  int verbosity = 1;          // 0 silent, 1 summary, 2 progress, 3 debug
+  int verbosity = 1;          // 0 silent, 1 the short log (core/log.hpp), 2 also the counters, 3 debug
   double mip_rel_gap = 1e-4;  // relative gap termination
   double mip_abs_gap = 1e-10;
   long long node_limit = -1;  // -1 = unlimited
@@ -86,6 +99,9 @@ struct SolverParams {
   // then, as on the final call of a solved model (then its own, such as Status::Optimal). With several
   // objectives no later stage is solved either. Not for quadratic objectives.
   std::function<bool(const std::vector<double>& x, double objective, double bound)> on_incumbent;
+  // Read while the solve runs. Not in deterministic mode, and only for a linear model with one objective: a solve of a
+  // model with other columns or another objective than the caller's does not get it.
+  OfferedSolution* offered = nullptr;
   // Record SolveResult::incumbent_trace (popso --profile). It only notes what the search reports
   // (no postsolve, no callback), so a deterministic search is the same with and without it.
   bool trace_incumbents = false;
@@ -138,6 +154,10 @@ struct SolveStats {
   // Work count of the solve (core/work.hpp: elementary operations, ~1 ns each): the same in every run of a
   // deterministic solve with the same model, parameters and threads; an estimate in opportunistic mode.
   long long work = 0;
+  // Of the recovery of an LP's duals (SolverParams::duals; solver/duals.hpp), which lp_iterations leaves out: its simplex
+  // iterations, the push steps of the crossover before them, and the work of both (the crossover's is not in `work`).
+  long long dual_iterations = 0, dual_pushes = 0, dual_work = 0;
+  bool dual_from_basis = false;  // it started from the presolved LP's optimal basis (MILP_DUALS_BASIS)
 };
 
 struct SolveResult {
@@ -148,6 +168,9 @@ struct SolveResult {
   // Optimal, but objective and bound are farther apart than the requested gap (mip_rel_gap, mip_abs_gap): the search
   // closed it, and postsolve or the final polish then moved the objective (solver/gap_check.hpp).
   bool gap_open = false;
+  // MILP_MIQP_GAP_BOUND=1, a quadratic objective with integer columns: objective and bound are within the absolute gap
+  // (mip_abs_gap), so the relative gap is given as 0.
+  bool gap_within_abs = false;
   // The nonconvex route under MILP_SPATIAL_GAP (T-0863), and the convex route's branch on the increased diagonal under
   // MILP_QP_DEFECT (T-0862): the status follows the gap proven for the point, and that gap is measured as the quadratic
   // route's (at most max(requested gap, 1e-6) of max(1, |objective|), or the absolute gap), by gap_left_open too.

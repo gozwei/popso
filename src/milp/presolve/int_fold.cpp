@@ -107,11 +107,15 @@ struct Rows {
     return std::abs(k) <= kMaxInteger;
   }
 
-  explicit Rows(const MipProblem& q)
+  // stop: asked with `work` and what is walked here, which is not added to it; the rows are not to be used if it stops.
+  Rows(const MipProblem& q, StepStop& stop, long long work)
       : R(q.A.transpose()), lb(q.row_lb), ub(q.row_ub), unit(q.row_lb.size(), 1.0), whole(q.row_lb.size(), 0),
         pure(q.row_lb.size(), 0) {
     const Index m = q.num_rows();
+    work += 5LL * q.A.nnz();
     for (Index i = 0; i < m; ++i) {
+      work += 10LL * (R.end(i) - R.begin(i));
+      if (stop(work)) return;
       double least = kInf;
       bool ints = true, scaled = true, plain = true;
       for (Index k = R.begin(i); k < R.end(i); ++k) {
@@ -157,10 +161,10 @@ class Refiner {
   std::vector<Index> color;  // of each node
   Index num_colors = 0;
 
-  // stop_cols: gives up with this many classes of columns or more; work_stop: with `work` at this.
-  Refiner(const SparseMatrix& A, const SparseMatrix& R, Index stop_cols, long long work_stop, long long& work)
+  // stop_cols: gives up with this many classes of columns or more; work_stop: with `work` at this; stop: when it says so.
+  Refiner(const SparseMatrix& A, const SparseMatrix& R, Index stop_cols, long long work_stop, StepStop& stop, long long& work)
       : A_(A), R_(R), n_(A.num_major), N_(A.num_major + A.num_minor), stop_cols_(stop_cols), work_stop_(work_stop),
-        work_(work) {}
+        stop_(stop), work_(work) {}
 
   // The coarsest equitable partition within the one given by the nodes' keys (no key on both sides). False: given up.
   bool run(const std::vector<uint64_t>& start) {
@@ -227,7 +231,7 @@ class Refiner {
         sum[v] = 0, mark[v] = 0;
       }
       work_ += 10 + 4 * entries + 2 * static_cast<long long>(members.size() + hit.size());
-      if (work_ >= work_stop_) return false;
+      if (work_ >= work_stop_ || stop_(work_)) return false;
       std::sort(order.begin(), order.end());
       work_ += 10 * static_cast<long long>(order.size());
       for (size_t a = 0; a < order.size();) {
@@ -276,6 +280,7 @@ class Refiner {
   const SparseMatrix &A_, &R_;
   Index n_, N_, stop_cols_;
   long long work_stop_;
+  StepStop& stop_;
   long long& work_;
 };
 
@@ -306,8 +311,9 @@ struct Classes {
 };
 
 // Whether the partition is equitable: the sums of every member of a class of M's major vectors over the classes of the
-// other side are its first member's, by their residues and, against residues that agree by chance, in doubles.
-bool sums_agree(const SparseMatrix& M, const Classes& mine, const Classes& other, long long& work) {
+// other side are its first member's, by their residues and, against residues that agree by chance, in doubles. Not shown
+// (false) where `stop` ends it.
+bool sums_agree(const SparseMatrix& M, const Classes& mine, const Classes& other, StepStop& stop, long long& work) {
   struct Sum {
     uint64_t r = 0;
     double s = 0.0, mag = 0.0;
@@ -332,6 +338,7 @@ bool sums_agree(const SparseMatrix& M, const Classes& mine, const Classes& other
     if (mine.size(c) < 2) continue;
     gather(mine.first(c), ref, ref_hit);
     for (Index t = mine.beg[c] + 1; t < mine.beg[static_cast<size_t>(c) + 1] && ok; ++t) {
+      if (stop(work)) return false;
       gather(mine.mem[t], acc, hit);
       for (const Index o : hit) ok = ok && same(acc[o], ref[o]);
       for (const Index o : ref_hit) ok = ok && same(acc[o], ref[o]);
@@ -425,8 +432,8 @@ bool integral_bounds(const MipProblem& q, Index j) {
 }
 
 // The continuous columns, a component of them (joined by rows) at a time: where they are no part of the network, the rows
-// they touch are not integral. passed: the columns that are.
-void add_continuous(const MipProblem& q, Rows& rows, Network& net, std::vector<Index>& passed, long long& work) {
+// they touch are not integral. passed: the columns that are. Not to be used if `stop` ends it.
+void add_continuous(const MipProblem& q, Rows& rows, Network& net, std::vector<Index>& passed, StepStop& stop, long long& work) {
   std::vector<char> row_seen(static_cast<size_t>(q.num_rows()), 0), col_seen(static_cast<size_t>(q.num_cols()), 0);
   std::vector<Index> cols, touched;
   std::vector<Network::Entry> e;
@@ -436,6 +443,7 @@ void add_continuous(const MipProblem& q, Rows& rows, Network& net, std::vector<I
     col_seen[j0] = 1;
     bool ok = true;
     for (size_t h = 0; h < cols.size(); ++h) {
+      if (stop(work)) return;
       const Index j = cols[h];
       ok = ok && integral_bounds(q, j);
       for (Index k = rows.A.begin(j); k < rows.A.end(j); ++k) {
@@ -452,6 +460,7 @@ void add_continuous(const MipProblem& q, Rows& rows, Network& net, std::vector<I
       work += 2LL * (rows.A.end(j) - rows.A.begin(j));
     }
     for (size_t h = 0; h < cols.size() && ok; ++h) {
+      if (stop(work)) return;
       e.clear();
       for (Index k = rows.A.begin(cols[h]); k < rows.A.end(cols[h]); ++k) e.push_back({rows.A.index[k], rows.A.value[k]});
       ok = net.add(cols[h], e);
@@ -472,9 +481,9 @@ void add_continuous(const MipProblem& q, Rows& rows, Network& net, std::vector<I
 // that make no difference to that.
 class Remainder {
  public:
-  // rows: with those of the class sums.
-  Remainder(const Rows& r, Index rows, Index cols, long long& work)
-      : r_(r), work_(work), rows_(rows), begin_(static_cast<size_t>(cols), 0), end_(static_cast<size_t>(cols), 0),
+  // rows: with those of the class sums. stop: ends reduce(), as its work limit does.
+  Remainder(const Rows& r, Index rows, Index cols, StepStop& stop, long long& work)
+      : r_(r), stop_(stop), work_(work), rows_(rows), begin_(static_cast<size_t>(cols), 0), end_(static_cast<size_t>(cols), 0),
         gone_(static_cast<size_t>(rows) + static_cast<size_t>(cols), 0), seen_(r.frac.size(), 0), value_(r.frac.size(), 0.0) {}
 
   // The class js, with sum_row for its sum; *held: whether some row takes it by its sum. False, and nothing is added, if an
@@ -577,12 +586,14 @@ class Remainder {
       while (!few.empty()) {
         const Index a = few.back();
         few.pop_back();
+        if (stop_(work_)) return;
         if (!gone_[a]) drop(a);
       }
       if (work_ >= work_stop) return;
       alike.clear();
       for (Index i = 0; i < rows_; ++i) {
         if (gone_[i] || left[i] == 0) continue;
+        if (stop_(work_)) return;
         const size_t first = next(i, start[i]), e = start[static_cast<size_t>(i) + 1];
         uint64_t h = 0;
         for (size_t k = first; k < e; k = next(i, k + 1)) {
@@ -618,6 +629,7 @@ class Remainder {
  private:
   void put(Index i, bool minus) { index_.push_back(i), minus_.push_back(minus); }
   const Rows& r_;
+  StepStop& stop_;
   long long& work_;
   Index rows_;
   std::vector<size_t> begin_, end_;  // of each column, in index_ and minus_
@@ -649,6 +661,9 @@ std::optional<IntFold> IntFold::make(const MipProblem& q, const IntFoldOptions& 
     work::add(st.work);
     return std::nullopt;
   };
+  StepStop stop = options.stop;
+  const char* const kStopped = "the solve's limit";
+  if (stop(0)) return none(kStopped);
   if (q.nonlinear() || q.quadratic() || !q.implications.empty()) return none("not a linear model");
   if (n == 0 || m == 0 || std::find(q.is_int.begin(), q.is_int.end(), 1) == q.is_int.end()) return none("no integer columns");
   // This many classes of columns are too many.
@@ -666,11 +681,13 @@ std::optional<IntFold> IntFold::make(const MipProblem& q, const IntFoldOptions& 
     work += 20LL * n;
     if (std::unique(k.begin(), k.end()) - k.begin() >= stop_cols) return none("too few columns alike");
   }
-  Rows rows(q);
+  Rows rows(q, stop, work);
   work += 20LL * st.nnz;
+  if (stop(work)) return none(kStopped);
   Network net(m + n, n);  // its rows: the rows, then the class sums (by a column of the class)
   std::vector<Index> continuous;
-  add_continuous(q, rows, net, continuous, work);
+  add_continuous(q, rows, net, continuous, stop, work);
+  if (stop(work)) return none(kStopped);
   for (Index j = 0; j < n; ++j) {
     if (!q.is_int[j]) continue;
     uint64_t s = 0;
@@ -685,8 +702,10 @@ std::optional<IntFold> IntFold::make(const MipProblem& q, const IntFoldOptions& 
     key[n + i] = mix(mix(mix(kind) ^ bits(rows.lb[i])) ^ bits(rows.ub[i]));
   }
   work += 2LL * st.nnz;
-  const auto given_up = [&] { return work >= work_stop ? "the work limit" : "too few columns alike"; };
-  Refiner refiner(rows.A, rows.R, stop_cols, work_stop, work);
+  const auto given_up = [&] {
+    return stop.stopped() ? kStopped : work >= work_stop ? "the work limit" : "too few columns alike";
+  };
+  Refiner refiner(rows.A, rows.R, stop_cols, work_stop, stop, work);
   if (!refiner.run(key)) return none(given_up());
   Classes cc(refiner, 0, n), rc(refiner, n, n + m);
 
@@ -702,23 +721,24 @@ std::optional<IntFold> IntFold::make(const MipProblem& q, const IntFoldOptions& 
   std::vector<Index> failed;
   Index classes = cc.count();  // that there will be, at least
   // What is left of their columns, all of them at once.
-  Remainder remainder(rows, m + n, n, work);
+  Remainder remainder(rows, m + n, n, stop, work);
   std::vector<char> fits(order.size(), 0), by_sum(order.size(), 0);
-  for (size_t o = 0; o < order.size(); ++o) {
+  for (size_t o = 0; o < order.size() && !stop(work); ++o) {
     const Index* js = cc.mem.data() + cc.beg[order[o]];
     bool taken = false;
     fits[o] = integral_bounds(q, js[0]) && remainder.add_class(js, cc.size(order[o]), m + js[0], &taken);
     by_sum[o] = taken;
   }
   for (const Index j : continuous) remainder.add_column(j);
-  if (work >= work_stop) return none(given_up());
+  if (work >= work_stop || stop(work)) return none(given_up());
   remainder.reduce(work_stop);
   for (size_t o = 0; o < order.size(); ++o) {
     const Index c = order[o], size = cc.size(c);
     const Index* js = cc.mem.data() + cc.beg[c];
     ++st.tested;
     bool ok = fits[o];
-    for (Index t = 0; t < size && ok; ++t) ok = net.add(js[t], remainder.column(js[t]));
+    for (Index t = 0; t < size && ok && !stop(work); ++t) ok = net.add(js[t], remainder.column(js[t]));
+    if (stop(work)) return none(kStopped);
     if (ok) {
       net.accept();
       ++st.passed, st.passed_cols += size;
@@ -772,7 +792,9 @@ std::optional<IntFold> IntFold::make(const MipProblem& q, const IntFoldOptions& 
       }
     }
   }
-  if (!sums_agree(rows.R, rc, cc, work) || !sums_agree(rows.A, cc, rc, work)) return none("the partition is not exact");
+  if (!sums_agree(rows.R, rc, cc, stop, work) || !sums_agree(rows.A, cc, rc, stop, work)) {
+    return none(stop.stopped() ? kStopped : "the partition is not exact");
+  }
 
   // The folded problem.
   IntFold f;
@@ -802,9 +824,12 @@ std::optional<IntFold> IntFold::make(const MipProblem& q, const IntFoldOptions& 
   std::vector<Index> major, minor;
   std::vector<double> value;
   constexpr double kExact = 9007199254740992.0;  // 2^53
+  long long built = 0;  // the making's work, for `stop`; `work` gets it at the end, by the size of q
   for (Index r = 0; r < nrc; ++r) {
     const Index a = rc.first(r);
     const double k = rc.size(r);
+    built += 10LL * (rows.R.end(a) - rows.R.begin(a));
+    if (stop(work + built)) return none(kStopped);
     coefs.clear();
     for (Index t = rows.R.begin(a); t < rows.R.end(a); ++t) {
       const Index c = cc.of[rows.R.index[t]];

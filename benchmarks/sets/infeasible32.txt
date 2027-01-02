@@ -1,0 +1,34 @@
+# Mittelmann's infeasible MILP benchmark: 32 MIPLIB 2017 collection models, all infeasible; a reported point on any
+# of them is a wrong answer. benchmarks/miplib/download.py --infeasible32; reader: benchmarks/tools/infeasible32.py
+benchmarks/miplib/control30-5-10-4.mps.gz
+benchmarks/miplib/dell.mps.gz
+benchmarks/miplib/enlight11.mps.gz
+benchmarks/miplib/enlight4.mps.gz
+benchmarks/miplib/enlight9.mps.gz
+benchmarks/miplib/fhnw-binpack4-18.mps.gz
+benchmarks/miplib/flugplinf.mps.gz
+benchmarks/miplib/g503inf.mps.gz
+benchmarks/miplib/maritime-jg3d9.mps.gz
+benchmarks/miplib/misc04inf.mps.gz
+benchmarks/miplib/misc05inf.mps.gz
+benchmarks/miplib/mod008inf.mps.gz
+benchmarks/miplib/neos-2075418-temuka.mps.gz
+benchmarks/miplib/neos-2626858-aoos.mps.gz
+benchmarks/miplib/neos-2656603-coxs.mps.gz
+benchmarks/miplib/neos-3135526-osun.mps.gz
+benchmarks/miplib/neos-3218348-suir.mps.gz
+benchmarks/miplib/neos-3988577-wolgan.mps.gz
+benchmarks/miplib/neos-4382714-ruvuma.mps.gz
+benchmarks/miplib/neos-5157194-moruya.mps.gz
+benchmarks/miplib/neos-859770.mps.gz
+benchmarks/miplib/neos859080.mps.gz
+benchmarks/miplib/no-ip-64999.mps.gz
+benchmarks/miplib/no-ip-65059.mps.gz
+benchmarks/miplib/oocsp-racks030f7cci.mps.gz
+benchmarks/miplib/p2m2p1m1p0n100.mps.gz
+benchmarks/miplib/ponderthis0517-inf.mps.gz
+benchmarks/miplib/stein15inf.mps.gz
+benchmarks/miplib/stein45inf.mps.gz
+benchmarks/miplib/stein9inf.mps.gz
+benchmarks/miplib/supportcase29.mps.gz
+benchmarks/miplib/uc720-7-4-4-8.mps.gz

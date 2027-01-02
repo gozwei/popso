@@ -815,6 +815,8 @@ Net flat_net() {
 // The trial: a model whose bound the cuts do not move is solved as without the switch, pivot by pivot, though the
 // separator finds violated cuts there; a tour model keeps them.
 TEST(order_cycle_trial_keeps_only_what_moves_the_bound) {
+  // Without the rows for continuous positions (T-1385), which leave the flat model no violated cut.
+  const milp_test::ScopedEnv positions("MILP_SST_CONT", "-1");
   const Net flat = flat_net(), tour = tour_net(12, 12, 30.0);
   for (const bool pays : {false, true}) {
     const Model m = (pays ? tour : flat).model();

@@ -43,11 +43,33 @@ struct Cut {
 };
 
 // Variable bound x_j <= constant + coef * y (VUB) or x_j >= constant + coef * y
-// (VLB) with x_j continuous and y integer, implied by a two-variable row.
+// (VLB) with x_j continuous (or a quantity, LotSizing below) and y integer, implied by a two-variable row.
 struct VarBound {
   Index y = -1;
   double coef = 0.0, constant = 0.0;
 };
+
+// MILP_LOT_BOUNDS (T-1386, from T-1374; 0, the default: off; a bit for each of two rules, 3: both), for models where
+// quantities are bought or made in lots: a general integer z beside a general integer count of lots x, z <= 50 x.
+//  1: the aggregated c-MIR takes such a quantity for continuous where the LP has it at its bound on the lots, so that the
+//     bound is substituted and the lots get a coefficient of their own (CutData::build finds the quantities, mir.cpp's
+//     separate() uses them; why it is exact is said there).
+//  2: the probe of sums of integer columns goes on past its Work limit while every sum wins
+//     (SumProbeOptions::while_winning, search/sum_cols.hpp).
+// lot_bounds_mode(): read once per process; set_lot_bounds(mode): a test's override, 0 to 3, -1 the environment.
+int lot_bounds_mode();
+void set_lot_bounds(int mode);
+// Rule 1 acts in lot-sizing models only: the quantities are at least a tenth of the integer columns. A main search decides
+// it where it builds its cut data (Decide; a restart, or the search with MILP_SUM_COLS' sums, is a main search of its own).
+// Its sub-MIPs, and theirs, follow that decision whatever their own share is (SubMipLimits::lot_sizing,
+// SearchOptions::lot_sizing): it belongs to one solve, as several may run in a process.
+enum class LotSizing : signed char { Decide, No, Yes };
+// Process-wide, for tests: the calls of CutData::build with rule 1 switched on that decided, those of them that found a
+// lot-sizing model, and those that were told yes or no.
+struct LotSizingCounts {
+  long long decided = 0, acting = 0, told_yes = 0, told_no = 0;
+};
+LotSizingCounts lot_sizing_counts();
 
 // Bounds on a general integer column x implied by fixing a binary y: x <= / >= v0 + (v1 - v0) y.
 struct ProbeImplication {
@@ -69,6 +91,12 @@ struct ProbeRun {
 struct CutData {
   std::vector<std::vector<VarBound>> vlb, vub;  // per column
   std::vector<char> row_vb;  // per column: has a variable bound from a two-variable row (x <= u y)
+  // MILP_LOT_BOUNDS=1: per column, whether it is a quantity (LotSizing above). Its variable bounds are in vlb / vub like
+  // those of a continuous column. Empty where the rule does not act. lot_sizing: what was decided, or handed in, for the
+  // sub-MIPs. The counts are for the log: the quantities, the rows that make them quantities, the integer columns.
+  std::vector<char> quantity;
+  bool lot_sizing = false;
+  Index num_quantities = 0, num_lot_rows = 0, num_int_cols = 0;
   // Probing on binaries (fix to 0 and to 1, propagate the rows): implied bounds on general
   // integers and conflicting binary literal pairs (literal 2j: x_j = 1, 2j + 1: x_j = 0), the
   // latter as adjacency lists (CSR over literals).
@@ -94,7 +122,7 @@ struct CutData {
   // Adds x <= / >= constant + coef y (binary y) unless dominated by a stored bound on the same y or too large
   // (derived_ok).
   bool add_vb(Index x, const VarBound& vb, bool upper);
-  void build(const MipProblem& p);
+  void build(const MipProblem& p, LotSizing lots = LotSizing::Decide);
   // Probes binaries fractional in x first (x may be null), within `work_limit` matrix entries; stops early
   // (the results so far are valid) once `stop` returns true (checked every 64 probes, e.g. the time limit).
   // `free_threads` (MILP_CUT_PROBE_PAR; none: this thread alone): the threads that may probe now, this one included,
@@ -109,6 +137,8 @@ struct CutData {
   // for. Tests set both to 0.
   long long probe_serial_work = 100000, probe_par_work = 1000000;
 };
+
+struct OrbitClasses;  // orbit_proof.hpp
 
 struct SepaContext {
   const MipProblem& p;
@@ -150,6 +180,10 @@ struct SepaContext {
   // c-MIR (MILP_MIR_RETRY): the paths that ended at a continuous column without a row to eliminate it go on through
   // another column after this call's paths. Set by the main search's first root cut loop only (CutLoopOptions::mir_retry).
   bool mir_retry = false;
+  // Set in the cut loop of MILP_ORBIT_PROOF only (orbit_proof.hpp): the column orbits of the problem's group, on which x is
+  // constant. A cut and its images are one cut there, so the clique separator starts from one column of each orbit, and it
+  // also propagates pairs of literals (pair_probe.hpp). The zero-half separator counts its elimination's work.
+  const OrbitClasses* orbits = nullptr;
 };
 
 // A separator's counts for its cut loop's statistics (CutLoopStats::sepa), added up over its calls.
@@ -402,8 +436,17 @@ int quad_oa_cuts(const MipProblem& p, const double* x, double tol, std::vector<C
 // a minimal cover C chosen greedily by (1 - zs) / w, lifted with the superadditive function of
 // Gu, Nemhauser & Savelsbergh (sequence independent). On success coef (one per item, >= 0) and
 // rhs = |C| - 1 give sum coef_k z_k <= rhs, violated by zs by more than 1e-6.
+// Otherwise false is returned and rhs and coef are not to be read, but for `all`: then a minimal cover whose cut zs does
+// not violate fills them too, and coef keeps its size where there is no such cover.
 bool knapsack_cover_cut(const std::vector<double>& w, const std::vector<double>& zs, double b,
-                        std::vector<double>& coef, double& rhs);
+                        std::vector<double>& coef, double& rhs, bool all = false);
+
+// MILP_CUT_JUDGE (T-1425; off by default, 0): knapsack_cover_cut and clean_cut look at a candidate before they sort it
+// (the rules stand at the two functions, cover.cpp and cut.cpp). Every cut, Work charge and path is the old code's.
+// 1: on; 2: on, beside the old code: the two results are compared bit for bit and the first difference aborts. Read from
+// the environment at the program's start. A plain global, not a static of a function, whose guard alone cost 0.28 % of
+// ic97_potential's instructions with the switch off. Tests write it, while no solve runs.
+extern int g_cut_judge;
 
 // Cuts valid at the row tolerance (T-0157, T-0178; MILP_CUT_ROWTOL: 128, the lazy form below, by default since
 // T-0442; 0: off; cut_rowtol_env in lp/simplex.hpp reads it). The solver accepts a point
@@ -457,6 +500,8 @@ bool cut_row_exact(const MipProblem& p, const DualSimplex& lp, Index i);
 // (rejecting the cut if that bound is infinite), the cut is scaled by a power
 // of two to max |a| ~ 1 and the rhs gets a tiny safety relaxation. Returns
 // false if the cut is rejected (non-finite data, empty, too dense).
+// A rejected cut may be left changed (MILP_CUT_JUDGE works in place): a caller that needs it afterwards cleans a copy.
+// An accepted one may keep the capacity of the vectors it came with.
 bool clean_cut(Cut& c, const std::vector<double>& lb, const std::vector<double>& ub, Index max_nnz);
 
 struct CutPoolOptions {

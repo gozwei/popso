@@ -159,6 +159,12 @@ class MpsParser {
     }
     ++num_warnings_;
   }
+  // A column whose bound lines meet (two set the same bound, or one comes before BV). A list gets the first few of a
+  // kind and at the end the number of the others: a file can have thousands. On stderr warn() has its own cap.
+  enum BoundWarning { kLowerTwice, kUpperTwice, kBothTwice, kBeforeBv, kNoValueLeft, kNumBoundWarnings };
+  void warn_bound(BoundWarning kind, const std::string& msg) {
+    if (++bound_warnings_[kind] <= kMaxPrintedWarnings || !warnings_) warn(msg);
+  }
 
   void process_line(const char* begin, const char* end);
   void strip_comment();
@@ -243,7 +249,12 @@ class MpsParser {
   std::vector<double> obj_, lb_, ub_;
   std::vector<VarType> type_;
   std::vector<char> lb_set_;
-  std::vector<char> in_bounds_;  // column appears in the BOUNDS section
+  // Per column, from its lines in the BOUNDS section (0: none).
+  enum : char {
+    kHasLine = 1, kLowerLine = 2, kUpperLine = 4, kLowerWarned = 8, kUpperWarned = 16, kBvWarned = 32, kNoneWarned = 64
+  };
+  std::vector<char> in_bounds_;
+  int bound_warnings_[kNumBoundWarnings] = {};
   std::vector<char> semi_;       // SC / SI bound: semi-continuous (semi-integer if the column is integer)
   std::vector<SosConstraint> sos_;
   struct IndicatorSpec {
@@ -318,6 +329,18 @@ Model MpsParser::finish() {
   }
   carry_.clear();
   if (!seen_end_) warn("missing ENDATA");
+  if (warnings_) {
+    static constexpr const char* kWhat[kNumBoundWarnings] = {
+        "have two lines for the lower bound; the later line holds",
+        "have two lines for the upper bound; the later line holds",
+        "have two lines for both bounds; the later line holds",
+        "have a bound line before BV; both hold",
+        "have a bound line before BV; both hold, and they contradict each other"};
+    for (int k = 0; k < kNumBoundWarnings; ++k) {
+      const int more = bound_warnings_[k] - kMaxPrintedWarnings;
+      if (more > 0) warn(std::to_string(more) + " more column(s) " + kWhat[k]);
+    }
+  }
   if (!obj_name_.empty() && !have_obj_) error("OBJNAME row '" + std::string(obj_name_) + "' not found in ROWS");
   if (!warnings_ && num_warnings_ > kMaxPrintedWarnings)
     std::fprintf(stderr, "%s: %d more warnings suppressed\n", source_.c_str(), num_warnings_ - kMaxPrintedWarnings);
@@ -782,14 +805,29 @@ void MpsParser::parse_bounds() {
   if (!accept_set(set, bounds_set_, bounds_warned_, "BOUNDS")) return;
   const Index j = col_index(col);
   const bool again = in_bounds_[j] != 0;  // the column has a bound line already
-  in_bounds_[j] = 1;
+  in_bounds_[j] |= kHasLine;
+  // The bounds this line sets, by its own words (not the -inf that a negative UP implies).
+  auto sets = [&](int sides) {
+    char& seen = in_bounds_[j];
+    const int twice = seen & sides & ~(seen >> 2);  // set by an earlier line, not warned of yet
+    seen = static_cast<char>(seen | sides | (twice << 2));
+    if (!twice) return;
+    const bool lower = twice & kLowerLine, upper = twice & kUpperLine;
+    warn_bound(lower && upper ? kBothTwice : lower ? kLowerTwice : kUpperTwice,
+               "column '" + std::string(col) + "' has an earlier line for its " +
+                   (lower && upper ? "bounds" : lower ? "lower bound" : "upper bound") + "; the later one (" +
+                   std::string(type) + ") holds");
+  };
   const double v = kind == kNeedsValue ? to_inf(number(val)) : 0.0;
   if ((type[0] | 0x20) == 's') {
     // SC / SI: semi-continuous (semi-integer for SI or an integer column) with upper bound `value`
     // (none given: the upper bound is kept).
     semi_[j] = 1;
     if ((type[1] | 0x20) == 'i') type_[j] = VarType::Integer;
-    if (ntok_ == 4 || (ntok_ == 3 && col == tok_[1])) ub_[j] = to_inf(number(tok_[ntok_ - 1]));
+    if (ntok_ == 4 || (ntok_ == 3 && col == tok_[1])) {
+      ub_[j] = to_inf(number(tok_[ntok_ - 1]));
+      sets(kUpperLine);
+    }
     return;
   }
 
@@ -808,13 +846,16 @@ void MpsParser::parse_bounds() {
   switch (type[0] | 0x20) {  // lower-case first letter
     case 'u':
       if ((type[1] | 0x20) == 'i') type_[j] = VarType::Integer;
+      sets(kUpperLine);
       set_ub(v);
       break;
     case 'l':
       if ((type[1] | 0x20) == 'i') type_[j] = VarType::Integer;
+      sets(kLowerLine);
       set_lb(v);
       break;
     case 'f':
+      sets(kLowerLine | kUpperLine);
       if ((type[1] | 0x20) == 'x') {
         set_lb(v);
         ub_[j] = v;
@@ -823,18 +864,31 @@ void MpsParser::parse_bounds() {
         ub_[j] = kInf;
       }
       break;
-    case 'm': set_lb(-kInf); break;
-    case 'p': ub_[j] = kInf; break;
+    case 'm':
+      sets(kLowerLine);
+      set_lb(-kInf);
+      break;
+    case 'p':
+      sets(kUpperLine);
+      ub_[j] = kInf;
+      break;
     case 'b':
       type_[j] = VarType::Binary;
       if (bv_keep_ && again) {
         // Both lines hold, as in the LP reader: after FX 0 the column is fixed at 0, after FX 3 it has no value.
         set_lb(std::max(0.0, lb_[j]));
         ub_[j] = std::min(1.0, ub_[j]);
-        warn("column '" + std::string(col) + "' has a bound line before BV; both hold" +
-             (lb_[j] > ub_[j] ? ", and they contradict each other" : ""));
+        in_bounds_[j] |= kLowerLine | kUpperLine;
+        const bool none = lb_[j] > ub_[j];
+        // Once a column, and once more if a later BV line finds no value left.
+        if (!(in_bounds_[j] & (none ? kNoneWarned : kBvWarned))) {
+          warn_bound(none ? kNoValueLeft : kBeforeBv, "column '" + std::string(col) + "' has a bound line before BV; both hold" +
+                                                          (none ? ", and they contradict each other" : ""));
+          in_bounds_[j] |= none ? kBvWarned | kNoneWarned : kBvWarned;
+        }
         break;
       }
+      sets(kLowerLine | kUpperLine);
       set_lb(0.0);
       ub_[j] = 1.0;
       break;

@@ -99,7 +99,7 @@ class Miqp {
   // as tight). Only changes that tighten lb / ub are appended.
   int rc_tighten(double bound, const std::vector<double>& d, const std::vector<double>& slb,
                  const std::vector<double>& sub, const std::vector<double>& lb, const std::vector<double>& ub,
-                 std::vector<BoundChange>& out) const;
+                 const WarmPtr& warm, std::vector<BoundChange>& out);
   bool propagate(std::vector<double>& lb, std::vector<double>& ub, const std::vector<Index>& seeds);
   // MILP_MIQP_CHECK: the box proven empty by bound propagation, of the continuous columns too.
   bool box_infeasible(const std::vector<double>& lb, const std::vector<double>& ub);
@@ -151,6 +151,32 @@ class Miqp {
   double lost_bound_ = kInf;    // smallest bound of a node whose relaxation could not be solved
   double settled_bound_ = kInf;  // MILP_MIQP_CHECK: smallest bound of a node settled by its accepted point: in the
                                  // reported bound, not in the status
+  // MILP_MIQP_GAP_BOUND (miqp.hpp): the smallest lower bound of points that were dropped, being no better than the
+  // cutoff, without a node's bound to show for it. In every bound that is shown, not in the search's own gap test: the
+  // search is the same with the switch.
+  const bool gap_bound_on_ = miqp_gap_bound_enabled();
+  double gap_bound_ = kInf;
+  // The boxes of the dropped points, each with its bound: recover_bound() searches them after the tree has closed the gap.
+  struct Dropped {
+    double bound;
+    long long id;
+    std::vector<double> lb, ub;
+    WarmPtr warm;
+  };
+  struct DroppedOrder {
+    bool operator()(const Dropped& a, const Dropped& b) const {  // true: a after b (min-heap on bound)
+      return a.bound != b.bound ? a.bound > b.bound : a.id > b.id;
+    }
+  };
+  std::vector<Dropped> dropped_;
+  long long dropped_id_ = 0;
+  double lost_drop_ = kInf;  // the smallest bound of a box that was not kept
+  // Boxes kept at most (and at most 64 MB of their bounds), and relaxations that recover_bound solves at most.
+  const size_t dropped_kept_ =
+      std::min<size_t>(2000, 1 + (size_t{64} << 20) / (2 * sizeof(double) * static_cast<size_t>(p_.num_cols() + 1)));
+  static constexpr int kRecoverSolves = 1000;
+  void dropped_above(double bound, const std::vector<double>& lb, const std::vector<double>& ub, const WarmPtr& warm);
+  void recover_bound(double target);
   Status limit_status_ = Status::Unknown;
   // MILP_QP_WORK, deterministic mode: dive_secs_ counts work (a unit is about 1 ns), so that no clock ends a dive.
   const bool dive_by_work_ = params_.deterministic && qp_work_on();
@@ -259,25 +285,111 @@ NodeQp Miqp::solve_node(const std::vector<double>& lb, const std::vector<double>
 
 int Miqp::rc_tighten(double bound, const std::vector<double>& d, const std::vector<double>& slb,
                      const std::vector<double>& sub, const std::vector<double>& lb, const std::vector<double>& ub,
-                     std::vector<BoundChange>& out) const {
+                     const WarmPtr& warm, std::vector<BoundChange>& out) {
   // f(x) >= bound + d_j (x_j - slb_j) for d_j > 0 (and the mirror image for d_j < 0): values of x_j
-  // beyond room / |d_j| from that bound cannot improve on the incumbent.
+  // beyond room / |d_j| from that bound cannot improve on the incumbent by more than the gap. They can be better than it
+  // by less: the same inequality at the first value dropped bounds what goes with it (dropped_above).
   if (d.empty() || slb.empty() || !is_finite(inc_obj_) || !is_finite(bound)) return 0;
   const double room = cutoff() - bound;
   if (!(room >= 0.0)) return 0;
   int cnt = 0;
+  // MILP_MIQP_GAP_BOUND: the box that is left so far. The dropped boxes do not overlap, and with it they cover (lb, ub).
+  std::vector<double> kl, ku;
+  // Column j loses [from, to]: its points have at least `value`.
+  auto drop = [&](Index j, double from, double to, double value) {
+    if (!gap_bound_on_ || value >= inc_obj_) return;
+    if (kl.empty()) kl = lb, ku = ub;
+    const double l = kl[j], u = ku[j];
+    kl[j] = std::max(l, from), ku[j] = std::min(u, to);
+    dropped_above(value, kl, ku, warm);
+    kl[j] = l, ku[j] = u;
+    (from > l ? ku[j] : kl[j]) = from > l ? from - 1.0 : to + 1.0;
+  };
   for (Index j = 0; j < p_.num_cols(); ++j) {
     if (!p_.is_int[j] || lb[j] == ub[j]) continue;
     const double dj = d[j];
     if (dj > 0.0 && is_finite(slb[j])) {
       const double nu = slb[j] + std::floor(room / dj + 1e-6);
-      if (nu < ub[j]) out.push_back({j, lb[j], nu}), ++cnt;
+      if (nu < ub[j]) out.push_back({j, lb[j], nu}), ++cnt, drop(j, nu + 1.0, ub[j], bound + dj * (nu + 1.0 - slb[j]));
     } else if (dj < 0.0 && is_finite(sub[j])) {
       const double nl = sub[j] - std::floor(room / -dj + 1e-6);
-      if (nl > lb[j]) out.push_back({j, nl, ub[j]}), ++cnt;
+      if (nl > lb[j]) out.push_back({j, nl, ub[j]}), ++cnt, drop(j, lb[j], nl - 1.0, bound - dj * (sub[j] - nl + 1.0));
     }
   }
   return cnt;
+}
+
+void Miqp::dropped_above(double bound, const std::vector<double>& lb, const std::vector<double>& ub, const WarmPtr& warm) {
+  // A box whose points are no better than the incumbent takes nothing from the bound.
+  if (!gap_bound_on_ || bound >= inc_obj_) return;
+  gap_bound_ = std::min(gap_bound_, bound);
+  // Full: the boxes that a newer incumbent has settled go. If none has, this one's bound stays in the bound shown.
+  if (dropped_.size() >= dropped_kept_) std::erase_if(dropped_, [&](const Dropped& b) { return b.bound >= inc_obj_; });
+  if (dropped_.size() >= dropped_kept_) {
+    lost_drop_ = std::min(lost_drop_, bound);
+    return;
+  }
+  dropped_.push_back({bound, dropped_id_++, lb, ub, warm});
+}
+
+// The tree has closed the gap with `target` as its bound, but for the dropped boxes. Best first, they are searched until
+// none has a bound below the target (it is then proven for them too), or the least bound is that of an integral
+// relaxation: the best of the dropped points, so the optimum. The incumbent, the status and the node count stay.
+void Miqp::recover_bound(double target) {
+  if (!(gap_bound_ < target)) return;
+  const DroppedOrder later;
+  std::erase_if(dropped_, [&](const Dropped& b) { return b.bound >= target; });
+  std::make_heap(dropped_.begin(), dropped_.end(), later);
+  auto push = [&](Dropped b) {
+    if (b.bound >= target) return;
+    dropped_.push_back(std::move(b));
+    std::push_heap(dropped_.begin(), dropped_.end(), later);
+  };
+  const Index n = p_.num_cols();
+  const double c0 = dive_clock();
+  int solves = 0;
+  double least = kInf;  // of the boxes that are not searched further
+  while (!dropped_.empty() && dropped_.front().bound < std::min(least, lost_drop_)) {
+    // The limits of the dives; a stop leaves the least bound of what is open.
+    if (solves >= kRecoverSolves || dive_clock() - c0 >= dive_secs_ || timer_.elapsed() >= params_.time_limit ||
+        interrupted() || qp_work_stopped())
+      break;
+    std::pop_heap(dropped_.begin(), dropped_.end(), later);
+    Dropped b = std::move(dropped_.back());
+    dropped_.pop_back();
+    std::vector<Index> all(static_cast<size_t>(n));
+    bool empty = false;
+    for (Index j = 0; j < n; ++j) all[j] = j, empty = empty || b.lb[j] > b.ub[j];
+    if (empty || !propagate(b.lb, b.ub, all)) continue;
+    NodeQp s = solve_node(b.lb, b.ub, b.warm);
+    ++solves;
+    if (s.status == QpStatus::Infeasible) continue;
+    if (s.status != QpStatus::Optimal) {
+      least = std::min(least, b.bound);
+      continue;
+    }
+    b.bound = std::max(b.bound, s.bound);
+    if (b.bound >= target) continue;
+    Index j = -1;
+    double fj = kIntTol;
+    for (Index k = 0; k < n; ++k)
+      if (p_.is_int[k] && b.lb[k] < b.ub[k] && frac(s.x[k]) > fj) fj = frac(s.x[k]), j = k;
+    if (j < 0) {
+      least = std::min(least, b.bound);
+      continue;
+    }
+    if (s.warm) b.warm = s.warm;
+    Dropped up = b;
+    b.ub[j] = std::floor(s.x[j]);
+    up.lb[j] = b.ub[j] + 1.0;
+    b.id = dropped_id_++, up.id = dropped_id_++;
+    push(std::move(b));
+    push(std::move(up));
+  }
+  const double old = gap_bound_;
+  gap_bound_ = std::min({target, least, lost_drop_, dropped_.empty() ? kInf : dropped_.front().bound});
+  log_.log(1, "MIQP: MILP_MIQP_GAP_BOUND: the points dropped within the gap are at least %.10g, after %d relaxations %.10g\n",
+           display(old), solves, display(gap_bound_));
 }
 
 bool Miqp::propagate(std::vector<double>& lb, std::vector<double>& ub, const std::vector<Index>& seeds) {
@@ -471,11 +583,12 @@ void Miqp::log_line(double current_bound, bool force) {
   const double t = timer_.elapsed();
   if (!force && t - last_log_ < 5.0) return;
   last_log_ = t;
-  const double gb = global_bound(current_bound);
+  const double gb = std::min(global_bound(current_bound), gap_bound_);
   double gap = kInf;
   if (is_finite(inc_obj_) && is_finite(gb)) gap = std::abs(inc_obj_ - gb) / std::max(std::abs(inc_obj_), 1e-10);
-  log_.log(1, "MIQP: %8lld nodes, %7zu open, incumbent %14.8g, bound %14.8g, gap %7.3f%%, %.1fs\n", nodes_,
-           open_.size(), is_finite(inc_obj_) ? display(inc_obj_) : display(kInf), display(gb), 100.0 * gap, t);
+  if (gap_bound_on_ && std::abs(inc_obj_ - gb) <= params_.mip_abs_gap) gap = 0.0;  // as the report's (gap_check.hpp)
+  log_.summary("MIQP: %8lld nodes, %7zu open, incumbent %14.8g, bound %14.8g, gap %7.3f%%, %.1fs\n", nodes_,
+               open_.size(), is_finite(inc_obj_) ? display(inc_obj_) : display(kInf), display(gb), 100.0 * gap, t);
 }
 
 MiqpResult Miqp::run() {
@@ -488,7 +601,7 @@ MiqpResult Miqp::run() {
   }
   Index nint = 0;
   for (Index j = 0; j < n; ++j) nint += p_.is_int[j] ? 1 : 0;
-  log_.log(1, "MIQP: %d rows, %d columns (%d integer), branch-and-bound on QP relaxations\n", p_.num_rows(), n, nint);
+  log_.summary("MIQP: %d rows, %d columns (%d integer), branch-and-bound on QP relaxations\n", p_.num_rows(), n, nint);
 
   // Root.
   std::vector<double> rlb = p_.col_lb, rub = p_.col_ub;
@@ -523,9 +636,9 @@ MiqpResult Miqp::run() {
       for (Index j = 0; j < n; ++j)
         if (std::isnan(s[j])) s[j] = std::max(p_.col_lb[j], std::min(0.0, p_.col_ub[j]));
       const bool ok = try_point(s, "start");
-      log_.log(1, "MIQP: start solution %s\n", ok ? "accepted" : "infeasible, ignored");
+      log_.summary("MIQP: start solution %s\n", ok ? "accepted" : "infeasible, ignored");
     } else {
-      log_.log(1, "MIQP: partial start solutions without all integer values are ignored\n");
+      log_.summary("MIQP: partial start solutions without all integer values are ignored\n");
     }
   }
   const QpSolution root = relax(rlb, rub, true);
@@ -537,7 +650,7 @@ MiqpResult Miqp::run() {
   if (root.status == QpStatus::Unbounded || root.status == QpStatus::InfeasibleOrUnbounded) {
     // An unbounded relaxation of a MIQP with linear constraints: unbounded if feasible (a rational
     // recession direction with Q d = 0, c^T d < 0 scales to an integral one). Look for a point.
-    log_.log(1, "MIQP: the root relaxation is unbounded\n");
+    log_.summary("MIQP: the root relaxation is unbounded\n");
     if (root.status == QpStatus::Unbounded && !is_finite(inc_obj_)) run_fj({});
     return finish(is_finite(inc_obj_) ? Status::Unbounded : Status::InfeasibleOrUnbounded);
   }
@@ -546,11 +659,11 @@ MiqpResult Miqp::run() {
     return finish(cut_short());
   }
   if (root.status != QpStatus::Optimal) {
-    log_.log(1, "MIQP: the root relaxation failed (%s)\n", to_string(root.status));
+    log_.summary("MIQP: the root relaxation failed (%s)\n", to_string(root.status));
     return finish(Status::NumericalError);
   }
-  log_.log(1, "MIQP: root relaxation %.10g (%d barrier iterations, %.2fs)\n", display(root.objective), root.iterations,
-           timer_.elapsed());
+  log_.summary("MIQP: root relaxation %.10g (%d barrier iterations, %.2fs)\n", display(root.objective), root.iterations,
+               timer_.elapsed());
   // Node relaxations by the dual active-set method (dense; warm started from the parent) when
   // the root's working set can be completed by it within its work limit.
   NodeQp rootq;
@@ -600,12 +713,13 @@ MiqpResult Miqp::run() {
   const std::vector<double> root_d = rootq.d;
   const double root_lb = rootq.bound;
   const std::vector<double> root_slb = rootq.lb, root_sub = rootq.ub;
+  const WarmPtr root_warm = rootq.warm;
   double root_fix_inc = kInf;
   auto root_fixing = [&]() {
     if (root_d.empty() || !(inc_obj_ < root_fix_inc)) return;
     root_fix_inc = inc_obj_;
     std::vector<BoundChange> ch;
-    if (rc_tighten(root_lb, root_d, root_slb, root_sub, rlb, rub, ch) == 0) return;
+    if (rc_tighten(root_lb, root_d, root_slb, root_sub, rlb, rub, root_warm, ch) == 0) return;
     std::vector<Index> seeds;
     for (const BoundChange& c : ch) {
       rlb[c.col] = std::max(rlb[c.col], c.lb);
@@ -743,7 +857,7 @@ MiqpResult Miqp::run() {
       if (nb >= cutoff()) break;
       std::vector<BoundChange> ch;
       // The safe bound itself (not the parent's) goes with its reduced costs and box.
-      if (rc_tighten(cur_sol.bound, cur_sol.d, cur_sol.lb, cur_sol.ub, lb, ub, ch) == 0) break;
+      if (rc_tighten(cur_sol.bound, cur_sol.d, cur_sol.lb, cur_sol.ub, lb, ub, cur_sol.warm, ch) == 0) break;
       rc_fixed_ += static_cast<long long>(ch.size());
       std::vector<Index> s2;
       bool empty = false;
@@ -1026,6 +1140,7 @@ MiqpResult Miqp::run() {
       next_dive = 2 * nodes_ + 50;
       qp_dive(lb, ub, x, warm, std::min<int>(100, nint + 2), "dive");
       if (node_bound >= cutoff()) {
+        dropped_above(node_bound, lb, ub, warm);  // the dive's incumbent closed the node
         have_cur = false;
         continue;
       }
@@ -1066,6 +1181,8 @@ MiqpResult Miqp::run() {
   }
   const double cur_bound = have_cur ? cur.bound : kInf;
   double bound = global_bound(cur_bound);
+  if (gap_bound_on_ && limit_status_ == Status::Unknown && is_finite(inc_obj_))
+    recover_bound(std::min(bound, settled_bound_));
   log_line(cur_bound, true);
   if (as_) {
     log_.log(1, "MIQP: active-set solves %lld (%lld iterations, %.3g flops, %lld fell back to the barrier), %lld reduced-cost "
@@ -1087,7 +1204,7 @@ MiqpResult Miqp::run() {
              "factorization\n", proof_boxes_, proof_restarts_);
   }
   if (limit_status_ != Status::Unknown) {
-    res.bound = std::min(bound, settled_bound_);
+    res.bound = std::min({bound, settled_bound_, gap_bound_});
     return finish(limit_status_);
   }
   // Search complete (or gap reached).
@@ -1102,11 +1219,17 @@ MiqpResult Miqp::run() {
   res.bound = std::min(bound, inc_obj_);
   const double gap_abs = inc_obj_ - res.bound;
   const bool closed = gap_abs <= params_.mip_abs_gap || gap_abs <= params_.mip_rel_gap * std::abs(inc_obj_) + 1e-9;
-  res.bound = std::min(res.bound, settled_bound_);
+  // gap_bound_ is no less than the last cutoff: it leaves the gap within the requested one, and `closed` as it is.
+  res.bound = std::min({res.bound, settled_bound_, gap_bound_});
   return finish(closed ? Status::Optimal : Status::NumericalError);
 }
 
 }  // namespace
+
+bool miqp_gap_bound_enabled() {
+  const char* v = std::getenv("MILP_MIQP_GAP_BOUND");
+  return v && *v && *v != '0';
+}
 
 MiqpResult miqp_solve(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,
                       const MiqpOptions& opt) {

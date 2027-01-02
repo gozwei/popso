@@ -686,6 +686,12 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
     const char* e = std::getenv("MILP_CONIC_STALL");
     return e ? std::atoi(e) : 10;
   }();
+  // apex_trend: per iterate the gap s'z and each cone's s0, z0 and depth 1 - |z1| / z0.
+  struct ConeTrace {
+    double tau = 0.0, gap = 0.0;
+    std::vector<double> head, z0, depth;
+  };
+  std::vector<ConeTrace> trace;
   const int stall_window = opt.careful ? opt.max_iterations : kStallWindow;
   for (;; ++iter) {
     // Residuals: rx = P x + A'y + G'z + c tau, ry = A x - b tau, rz = s + G x - h tau,
@@ -709,6 +715,18 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
     dres = norm2(rx) / nc / tau;
     pcost = (0.5 * xpx / tau + cx) / tau, dcost = (-0.5 * xpx / tau - by - hz) / tau;
     gap = sz / (tau * tau);
+    if (opt.apex_trend) {
+      ConeTrace t;
+      t.tau = tau, t.gap = gap;
+      Index off = prob.l;
+      for (const Index q : prob.cones) {
+        double tail = 0.0;
+        for (Index i = 1; i < q; ++i) tail = std::hypot(tail, z[off + i]);
+        t.head.push_back(s[off] / tau), t.z0.push_back(z[off] / tau), t.depth.push_back(1.0 - tail / z[off]);
+        off += q;
+      }
+      trace.push_back(std::move(t));
+    }
     const double relgap = gap / std::max(1e-12, std::min(std::abs(pcost), std::abs(dcost)));
     // The objectives' difference too, relative to the objective with its constant: a constant that cancels most of
     // c'x + 1/2 x'Px makes the gap relative to the latter far smaller than the objective's own error (Maros-Meszaros
@@ -922,6 +940,27 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
     status = ConicStatus::Optimal;
     res.reduced_accuracy = true;
   }
+  // Which cones go to their apex. On the central path s0 z0 (1 - |z1| / z0) is half of each cone's share of the gap, so as
+  // the gap falls one factor falls with it and the others settle: s0 at the apex, the depth on the surface, z0 where the
+  // cone does not bind. Compared with the last iterate whose gap was 10 times larger or more: s0 fell by more than the
+  // square root of the gap's ratio and the two others by less. Ratios, so neither the units nor the objective's scale count;
+  // where two of the three fall together (z on its cone's surface at the apex too) the answer is no.
+  if (status == ConicStatus::Optimal && opt.apex_trend) {
+    size_t last = trace.size();
+    while (last > 0 && trace[last - 1].tau != tau) --last;  // the returned iterate
+    size_t ref = last;
+    while (ref > 0 && !(trace[ref - 1].gap >= 10.0 * gap)) --ref;
+    if (last > 0 && ref > 0 && gap > 0.0) {
+      const ConeTrace &then = trace[ref - 1], &now = trace[last - 1];
+      const double half = std::sqrt(now.gap / then.gap);
+      for (size_t k = 0; k < prob.cones.size(); ++k) {
+        const double by_s0 = now.head[k] / then.head[k], by_z0 = now.z0[k] / then.z0[k], by_depth = now.depth[k] / then.depth[k];
+        res.cone_to_apex.push_back(by_s0 < half && by_z0 > half && by_depth > half);
+        log.log(3, "conic   cone %zu: gap x %.2e, s0 x %.2e, z0 x %.2e, depth x %.2e to %.2e%s\n", k, half * half, by_s0,
+                by_z0, by_depth, now.depth[k], res.cone_to_apex.back() ? ": apex" : "");
+      }
+    }
+  }
   // ---- Unscale: x = D x~, y = E y~, z = F z~, s = s~ / F; the point divided by tau (a certificate: normalized).
   res.status = status;
   res.iterations = iter;
@@ -944,8 +983,8 @@ ConicResult solve_conic(const ConicProblem& prob, const ConicOptions& opt) {
   res.dobj = -0.5 * xpx_u - (dot(prob.b, res.y) + dot(prob.h, res.z)) + prob.offset;
   res.pres = pres, res.dres = dres, res.gap = gap;
   res.time = timer.elapsed();
-  log.log(1, "Conic barrier: %s%s after %d iterations, objective %.10g (dual %.10g), %.2fs\n", to_string(status),
-          res.reduced_accuracy ? " (reduced accuracy)" : "", iter, res.pobj, res.dobj, res.time);
+  log.summary("Conic barrier: %s%s after %d iterations, objective %.10g (dual %.10g), %.2fs\n", to_string(status),
+              res.reduced_accuracy ? " (reduced accuracy)" : "", iter, res.pobj, res.dobj, res.time);
   return res;
 }
 

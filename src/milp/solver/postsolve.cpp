@@ -13,6 +13,7 @@
 
 #include "milp/core/interrupt.hpp"
 #include "milp/core/work.hpp"
+#include "milp/lp/exact_dot.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/qp/qp_work.hpp"
 #include "milp/search/quad_fold.hpp"
@@ -44,6 +45,8 @@ double int_slack_k() {
 // holds_exact_counts: the points each site's plain check took and the exact miss refused (process-wide).
 enum HoldsSite { kHoldsPolish, kHoldsPostsolved, kHoldsRounded, kHoldsStart, kHoldsSites };
 std::atomic<long long> g_holds_exact[kHoldsSites];
+
+std::atomic<long long> g_orig_lp_stopped{0};  // orig_lp_stopped
 
 // The violation of x in p that the checks below compare with 1e-6: p.max_violation, the plain double sum of each row.
 // MILP_HOLDS_EXACT (see postsolve.hpp): where that is within 1e-6, the rows' miss computed error-free
@@ -85,9 +88,23 @@ HoldsExactCounts holds_exact_counts() {
   return c;
 }
 
+bool orig_lp_work() {
+  const char* v = std::getenv("MILP_ORIG_LP_WORK");
+  return !v || !*v || std::atoi(v) != 0;  // on by default since T-1422
+}
+
+long long orig_lp_grace(const SolverParams& params) {
+  if (const char* v = std::getenv("MILP_ORIG_LP_GRACE")) return std::atoll(v);
+  return static_cast<long long>(std::clamp(0.01 * params.work_limit, 1e9, 1e10));
+}
+
+long long orig_lp_stopped() { return g_orig_lp_stopped.load(); }
+
 bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, std::vector<double>& x,
-                  double primal_tol, std::vector<double>* refused, const std::atomic<bool>* stop) {
+                  double primal_tol, std::vector<double>* refused, const std::atomic<bool>* stop,
+                  std::unique_ptr<DualSimplex>* kept) {
   std::vector<double> lb = p.col_lb, ub = p.col_ub;
+  std::unique_ptr<DualSimplex> own;
   bool any_cont = false;
   for (Index j = 0; j < p.num_cols(); ++j) {
     if (p.is_int[j]) lb[j] = ub[j] = std::round(x[j]);
@@ -95,7 +112,13 @@ bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, st
   }
   std::vector<double> y = x;
   if (any_cont) {
-    DualSimplex lp;
+    // MILP_ORIG_LP_WORK: what is left of the solve's work limit (-1: no limit here, or the switch off). At it the LP
+    // ends as at a time limit; the caller tells the two by work::limit_reached().
+    const long long left = work::limit_left();
+    if (left == 0) return false;
+    const work::StopScope at_limit(left > 0 ? work::now() + left : -1);
+    own = std::make_unique<DualSimplex>();
+    DualSimplex& lp = *own;
     lp.load(p.A, p.cost, lb, ub, p.row_lb, p.row_ub);
     lp.set_integer_columns(p.is_int);  // MILP_FARKAS_TOL leaves the rounded integers exact (residue #4354)
     LpOptions opt;
@@ -109,7 +132,10 @@ bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, st
     opt.tol.primal_feas = primal_tol;
     opt.time_limit = std::max(1.0, time_limit - timer.elapsed());
     opt.stop = stop;
-    if (lp.solve(opt) != LpStatus::Optimal) return false;
+    if (lp.solve(opt) != LpStatus::Optimal) {
+      if (work::limit_reached()) ++g_orig_lp_stopped;
+      return false;
+    }
     y.assign(lp.x(), lp.x() + p.num_cols());
   } else {
     for (Index j = 0; j < p.num_cols(); ++j) y[j] = lb[j];
@@ -119,6 +145,7 @@ bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, st
     return false;
   }
   x = std::move(y);
+  if (kept && own) *kept = std::move(own);
   return true;
 }
 
@@ -261,6 +288,11 @@ bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverPar
     }
   }
   const QpRepairGrace grace;  // as repair_limit, for a work limit that ended the search
+  // MILP_ORIG_LP_WORK: the same for the solve's own limit, but only where the LPs below decide on something: whether there
+  // is an answer at all (no point held), or an OPTIMAL. Else the point held is the answer.
+  const bool decides = !held || held->x.empty() || mr->status == Status::Optimal;
+  const work::LimitGrace limit_grace(decides ? orig_lp_grace(params) : 0);
+  bool unfinished = false;  // the re-optimization below was stopped at that limit
   if (!(viol <= 1e-6)) {
     // First in the reduced problem: the integers fixed, the continuous columns re-solved at a tight tolerance.
     // The postsolved point then misses the original rows by correspondingly less, and the LP is the small
@@ -336,7 +368,10 @@ bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverPar
     // the continuous columns, at a tight tolerance: that LP has the same costs.
     for (const double tol : {1e-9, 1e-7}) {
       std::vector<double> fixed = mr->x;
-      if (!polish_point(p, timer, params.time_limit, fixed, tol)) continue;
+      if (!polish_point(p, timer, params.time_limit, fixed, tol)) {
+        unfinished = work::limit_reached();
+        continue;
+      }
       if (p.objective(fixed) < obj) {
         log.log(2, "Postsolved solution: objective %.10g against %.10g in the presolved problem; continuous columns "
                 "re-optimized: %.10g\n", p.display_sense * obj, p.display_sense * mr->objective,
@@ -355,6 +390,10 @@ bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverPar
     // there, for the same answer; not done.
     log.log(2, "Postsolved objective %.10g is %.3g worse than the search's %.10g\n", p.display_sense * obj,
             obj - mr->objective, p.display_sense * mr->objective);
+    if (unfinished && mr->status == Status::Optimal) {
+      log.log(1, "The work limit stopped the LP that re-optimizes this point (MILP_ORIG_LP_WORK): not OPTIMAL\n");
+      mr->status = Status::IterationLimit;
+    }
   }
   mr->objective = obj;
   mr->bound = std::min(mr->bound, obj);
@@ -376,6 +415,7 @@ bool refused_point_holds(const MipProblem& p, const Presolver& pre, const Solver
       const std::vector<double> x0 = pre.postsolve(mr.refused_x);
       const double limit = repair_limit(params, timer);
       const QpRepairGrace grace;
+      const work::LimitGrace limit_grace(orig_lp_grace(params));
       for (const double tol : {1e-9, 1e-6}) {  // as refused_check
         std::vector<double> x = x0;
         if (polish_point(p, timer, limit, x, tol, fallback) || !fallback->empty()) break;
@@ -405,6 +445,7 @@ bool refused_point_holds(const MipProblem& p, const Presolver& pre, const Solver
       obj_margin_holds(p, params, mr.claimed, 0.0, "refused-point", mr.objective, mr.refused_objective,
                        mr.refused_objective, 1e-6 * scale, answer, x0))
     return false;
+  const work::LimitGrace limit_grace(orig_lp_grace(params));  // MILP_ORIG_LP_WORK: the answer is OPTIMAL or NUMERIC
   for (const double tol : {1e-9, 1e-6}) {
     std::vector<double> x = x0;
     if (!polish_point(p, timer, params.time_limit, x, tol)) continue;
@@ -416,6 +457,13 @@ bool refused_point_holds(const MipProblem& p, const Presolver& pre, const Solver
     log.log(1, "WARNING: a point the presolved search refused (integral only within the tolerance there) holds the "
             "original rows with its integers rounded (objective %.10g, violation %.3g); re-solving without presolve\n",
             p.display_sense * obj, p.max_violation(x));
+    return true;
+  }
+  if (work::limit_reached()) {
+    // MILP_ORIG_LP_WORK: the LPs did not end, and the refused point may be better than the answer. The caller's re-solve
+    // has nothing left and reports the limit, with the search's point.
+    log.log(1, "WARNING: the work limit stopped the check of a point that the presolved search refused (objective %.10g; "
+            "MILP_ORIG_LP_WORK); the search's status is not kept\n", p.display_sense * mr.refused_objective);
     return true;
   }
   return false;
@@ -464,6 +512,7 @@ std::function<double(const std::vector<double>&)> refused_check(const MipProblem
         kept->x = std::move(refused);
       }
     }
+    if (ans == kInf && work::limit_reached()) return kInf;  // MILP_ORIG_LP_WORK: no verdict to keep
     std::lock_guard<std::mutex> lk(cache->mu);
     if ((cache->answers.size() + 1) * (key.size() + 1) > (1u << 22)) cache->answers.clear();  // ~32 MB of keys
     cache->answers.emplace(std::move(key), ans);
@@ -486,6 +535,173 @@ bool inc_orig_fold_lazy() {
   return !v || !*v || std::atoi(v) != 0;  // on by default since T-1092
 }
 
+int repair_rows() {
+  const char* v = std::getenv("MILP_REPAIR_ROWS");
+  return v && *v ? std::clamp(std::atoi(v), 0, 20) : 3;  // 3 by default since T-1422
+}
+
+namespace {
+
+// repair_rows_counts, process-wide.
+std::atomic<long long> g_repair_tried{0}, g_repair_held{0}, g_repair_left{0}, g_repair_lps{0}, g_repair_work{0};
+
+// One point's repair by repair_missed_rows.
+struct RowRepair {
+  bool begun = false, held = false;
+  int lps = 0;
+  long long work = 0;
+};
+
+void count_repair(const RowRepair& r) {
+  if (!r.begun) return;
+  (r.lps > 0 ? g_repair_tried : g_repair_left).fetch_add(1, std::memory_order_relaxed);
+  g_repair_held.fetch_add(r.held ? 1 : 0, std::memory_order_relaxed);
+  g_repair_lps.fetch_add(r.lps, std::memory_order_relaxed);
+  g_repair_work.fetch_add(r.work, std::memory_order_relaxed);
+}
+
+// MILP_REPAIR_ROWS (the steps: postsolve.hpp). y is the point of lp, polish_point's LP over pre.reduced() as it solved it,
+// and x, y postsolved, misses p. Up to `rounds` times lp is solved on with the rows that x misses. held: y and x are the
+// new point and its postsolved one, which `holds` takes and whose rows hold by their error-free sums; else y is as it was.
+template <class Holds>
+RowRepair repair_missed_rows(const MipProblem& p, const Presolver& pre, const Timer& timer, double time_limit, int rounds,
+                             DualSimplex& lp, const Holds& holds, std::vector<double>& y, std::vector<double>& x) {
+  constexpr size_t kMaxRows = 8;
+  constexpr double kMiss = 2e-7;    // of a row: missed
+  constexpr double kMargin = 5e-7;  // of the new rows' sides
+  RowRepair res;
+  res.begun = true;
+  const long long before = work::now();
+  const auto done = [&](bool held) {
+    res.held = held;
+    res.work = work::now() - before;
+    return res;
+  };
+  // MILP_ORIG_LP_WORK, as in polish_point: no round begins at the solve's work limit, and the LPs stop there.
+  const long long left = work::limit_left();
+  if (left == 0) return done(false);
+  const work::StopScope at_limit(left > 0 ? work::now() + left : -1);
+  // The rows of p in lp, over the columns of y.
+  struct Added {
+    size_t row;
+    Index at;
+    std::vector<Index> index;
+    std::vector<double> value;
+  };
+  std::vector<Added> added;
+  LpOptions opt;
+  opt.tol.primal_feas = 1e-9;
+  const size_t m = static_cast<size_t>(p.num_rows()), n = static_cast<size_t>(p.num_cols());
+  std::vector<double> z = y, hi(m), lo(m);
+  for (;;) {
+    std::fill(hi.begin(), hi.end(), 0.0);
+    std::fill(lo.begin(), lo.end(), 0.0);
+    for (size_t j = 0; j < n; ++j) {
+      if (x[j] == 0.0) continue;
+      for (Index k = p.A.begin(static_cast<Index>(j)); k < p.A.end(static_cast<Index>(j)); ++k) {
+        const size_t i = static_cast<size_t>(p.A.index[k]);
+        exact::dot2_add(hi[i], lo[i], p.A.value[k], x[j]);
+      }
+    }
+    work::add(2 * static_cast<long long>(p.A.nnz()) + static_cast<long long>(m + n));
+    std::vector<size_t> missed;
+    bool rows_hold = true;
+    for (size_t i = 0; i < m; ++i) {
+      double below = -kInf, above = -kInf, low = 0.0;
+      if (is_finite(p.row_lb[i])) exact::dot2_finish(p.row_lb[i], hi[i], lo[i], 0.0, 0.0, below, low);
+      if (is_finite(p.row_ub[i])) {
+        exact::dot2_finish(p.row_ub[i], hi[i], lo[i], 0.0, 0.0, above, low);
+        above = -above;
+      }
+      // By comparisons that a sum that is no number fails.
+      if (!(below <= kMiss && above <= kMiss)) missed.push_back(i);
+      if (!(below <= 1e-6 && above <= 1e-6)) rows_hold = false;
+    }
+    if (res.lps > 0 && rows_hold && holds(x)) {
+      y = std::move(z);
+      return done(true);
+    }
+    if (res.lps >= rounds || missed.empty() || missed.size() > kMaxRows) return done(false);
+    if (interrupted() || timer.elapsed() >= time_limit || work::limit_reached()) return done(false);
+
+    // The rows that no earlier round added, over the columns of y.
+    std::vector<size_t> fresh;
+    for (const size_t i : missed) {
+      if (std::none_of(added.begin(), added.end(), [&](const Added& a) { return a.row == i; })) fresh.push_back(i);
+    }
+    const size_t old = added.size();
+    if (!fresh.empty()) {
+      std::vector<std::vector<double>> g(fresh.size(), std::vector<double>(n, 0.0));
+      for (size_t j = 0; j < n; ++j) {
+        for (Index k = p.A.begin(static_cast<Index>(j)); k < p.A.end(static_cast<Index>(j)); ++k) {
+          const auto it = std::lower_bound(fresh.begin(), fresh.end(), static_cast<size_t>(p.A.index[k]));
+          if (it != fresh.end() && *it == static_cast<size_t>(p.A.index[k]))
+            g[static_cast<size_t>(it - fresh.begin())][j] = p.A.value[k];
+        }
+      }
+      work::add(static_cast<long long>(p.A.nnz()));
+      std::vector<double> r;
+      for (size_t f = 0; f < fresh.size(); ++f) {
+        if (!pre.fold_row(g[f], &r)) return done(false);  // merged items
+        double big = 0.0;
+        for (const double a : r) big = std::max(big, std::abs(a));
+        Added a{fresh[f], lp.num_rows() + static_cast<Index>(f), {}, {}};
+        for (size_t k = 0; k < r.size(); ++k) {
+          if (std::abs(r[k]) <= 1e-12 * big) continue;  // what the steps' rounding left of a cancelled coefficient
+          a.index.push_back(static_cast<Index>(k));
+          a.value.push_back(r[k]);
+        }
+        if (a.index.empty()) return done(false);  // no column of y moves the row
+        added.push_back(std::move(a));
+      }
+    }
+    std::vector<Index> start{0}, index;
+    std::vector<double> value, lower, upper;
+    for (size_t k = 0; k < added.size(); ++k) {
+      const Added& a = added[k];
+      const size_t i = a.row;
+      if (!std::binary_search(missed.begin(), missed.end(), i)) continue;
+      double h = 0.0, l = 0.0;
+      for (size_t t = 0; t < a.index.size(); ++t) exact::dot2_add(h, l, a.value[t], z[static_cast<size_t>(a.index[t])]);
+      const double shift = (h - hi[i]) + (l - lo[i]);
+      if (!std::isfinite(shift)) return done(false);
+      const double in = p.row_ub[i] - p.row_lb[i] > 4.0 * kMargin ? kMargin : 0.0;
+      const double rl = is_finite(p.row_lb[i]) ? p.row_lb[i] + shift + in : -kInf;
+      const double ru = is_finite(p.row_ub[i]) ? p.row_ub[i] + shift - in : kInf;
+      if (k < old) {
+        lp.set_row_bounds(a.at, rl, ru);
+        continue;
+      }
+      index.insert(index.end(), a.index.begin(), a.index.end());
+      value.insert(value.end(), a.value.begin(), a.value.end());
+      start.push_back(static_cast<Index>(index.size()));
+      lower.push_back(rl);
+      upper.push_back(ru);
+    }
+    if (!lower.empty()) lp.add_rows(static_cast<Index>(lower.size()), start, index, value, lower, upper);
+    opt.time_limit = std::max(1.0, time_limit - timer.elapsed());
+    ++res.lps;
+    if (lp.solve(opt) != LpStatus::Optimal) {
+      if (work::limit_reached()) ++g_orig_lp_stopped;
+      return done(false);
+    }
+    z.assign(lp.x(), lp.x() + z.size());
+    x = pre.postsolve(z);
+  }
+}
+
+}  // namespace
+
+RepairRowsCounts repair_rows_counts() {
+  RepairRowsCounts c;
+  c.tried = g_repair_tried.load();
+  c.held = g_repair_held.load();
+  c.left = g_repair_left.load();
+  c.lps = g_repair_lps.load();
+  c.work = g_repair_work.load();
+  return c;
+}
+
 SearchOptions::IncumbentCheck incumbent_check(const MipProblem& p, const Presolver& pre, const SolverParams& params,
                                               const Timer& timer, SearchOptions::IncumbentCheck outer, KeptPoint* held) {
   if (outer) {
@@ -498,13 +714,14 @@ SearchOptions::IncumbentCheck incumbent_check(const MipProblem& p, const Presolv
     double objective = kInf;  // the LPs' point's in p, kInf: no point of p
     long long work = 0;       // the LPs'
     std::vector<double> y;    // MILP_INC_ORIG_TAKE: that point in the reduced problem's columns; empty: there is none
+    RowRepair repair;         // MILP_REPAIR_ROWS; its work is in `work`
   };
   struct Cache {
     std::mutex mu;
     std::map<std::vector<double>, Answer> answers;
   };
   auto cache = std::make_shared<Cache>();
-  return [&p, &pre, &params, &timer, held, cache, take = inc_orig_take()](
+  return [&p, &pre, &params, &timer, held, cache, take = inc_orig_take(), rounds = p.nonlinear() ? 0 : repair_rows()](
              const std::vector<double>& x_reduced, double objective, std::vector<double>* better) {
     if (better) better->clear();
     const auto holds = [&](const std::vector<double>& x) {
@@ -534,6 +751,7 @@ SearchOptions::IncumbentCheck incumbent_check(const MipProblem& p, const Presolv
       if (no_worse(exact_steps)) return true;
     }
     const auto verdict = [&](const Answer& a) {
+      count_repair(a.repair);
       if (no_worse(a.objective)) {
         if (better && a.objective < objective - old_margin) *better = a.y;
         return true;
@@ -553,8 +771,13 @@ SearchOptions::IncumbentCheck incumbent_check(const MipProblem& p, const Presolv
     {
       std::lock_guard<std::mutex> lk(cache->mu);
       if (const auto it = cache->answers.find(key); it != cache->answers.end()) {
-        work::add(it->second.work);  // whichever thread asked first: the count does not depend on it
-        return verdict(it->second);
+        // MILP_ORIG_LP_WORK: LPs that would not have ended within what is left of this caller's work limit are run
+        // again, up to it: its answer and its count do not depend on whether another thread asked first either.
+        const long long left = work::limit_left();
+        if (left < 0 || it->second.work < left) {
+          work::add(it->second.work);  // whichever thread asked first: the count does not depend on it
+          return verdict(it->second);
+        }
       }
     }
     // Past the time limit or interrupted the LPs may end without a verdict. A last try while there is no point to answer
@@ -567,9 +790,16 @@ SearchOptions::IncumbentCheck incumbent_check(const MipProblem& p, const Presolv
     Answer ans;
     const long long before = work::now();
     std::vector<double> y = x_reduced;
-    if (polish_point(q, timer, params.time_limit, y, 1e-9)) {
-      const std::vector<double> x = pre.postsolve(y);
-      if (holds(x)) ans.objective = keep(x);
+    std::unique_ptr<DualSimplex> small;  // MILP_REPAIR_ROWS: the LP that gave y
+    if (polish_point(q, timer, params.time_limit, y, 1e-9, nullptr, nullptr, rounds > 0 ? &small : nullptr)) {
+      std::vector<double> x = pre.postsolve(y);
+      bool ok = holds(x);
+      if (!ok && small) {
+        ans.repair = repair_missed_rows(p, pre, timer, params.time_limit, rounds, *small, holds, y, x);
+        ok = ans.repair.held;
+      }
+      small.reset();
+      if (ok) ans.objective = keep(x);
       if (take && ans.objective < kInf) {
         // Not a point whose postsolved one costs more than it does itself: the search would claim its own objective.
         const double own = q.objective(y);
@@ -581,7 +811,10 @@ SearchOptions::IncumbentCheck incumbent_check(const MipProblem& p, const Presolv
       std::vector<double> x = x0;
       if (polish_point(p, timer, params.time_limit, x, tol)) ans.objective = keep(x);
     }
-    if (ans.objective == kInf && late()) return false;  // no verdict to keep
+    if (ans.objective == kInf && (late() || work::limit_reached())) {  // no verdict to keep
+      count_repair(ans.repair);
+      return false;
+    }
     ans.work = work::now() - before;
     std::lock_guard<std::mutex> lk(cache->mu);
     const size_t size = key.size() + (take ? static_cast<size_t>(q.num_cols()) : 0) + 1;

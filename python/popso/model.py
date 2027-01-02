@@ -507,17 +507,19 @@ class Result:
     objective. Always False with several objectives.
 
     duals (one per constraint) and reduced_costs (one per variable), else None: LPs and continuous
-    QPs solved to optimality; for a MILP with a solution and the parameter duals=2, the duals of an
+    models with a convex quadratic objective or convex quadratic constraints (second-order cones among
+    them) solved to optimality; for a MILP with a solution and the parameter duals=2, the duals of an
     optimal basis of the LP with the integer variables fixed at the solution (fixed_mip_duals is then
     True). If the solve stopped early, the solution's continuous part need not be optimal for that
     fixed LP: the duals then belong to the fixed LP's optimum and need not be complementary to the
     returned continuous values (the solution itself is not changed). Duals whose recovery fails a
     consistency check (their basis does not reproduce the solution's objective) or is interrupted
     are dropped (None).
-    d = c + Q x - A^T y; when minimizing, a dual is >= 0 at an active lower and <= 0 at an active
-    upper bound (opposite signs when maximizing). result.dual(c) and result.reduced_cost(x) look
-    single values up. var_basis / constr_basis: the optimal basis of LP and fixed-MIP duals
-    (popso.BASIC, AT_LOWER, AT_UPPER, AT_ZERO per variable / constraint), else None.
+    d = c + Q x - A^T y, less y_q grad q(x) for each quadratic constraint q; when minimizing, a dual
+    is >= 0 at an active lower and <= 0 at an active upper bound (opposite signs when maximizing).
+    result.dual(c) and result.reduced_cost(x) look single values up. var_basis / constr_basis: the
+    optimal basis of LP and fixed-MIP duals (popso.BASIC, AT_LOWER, AT_UPPER, AT_ZERO per variable /
+    constraint), else None.
 
     objectives: the value of every objective at the solution (one entry for an ordinary model; with
     Model.add_objective the first is `objective`), None without a solution. With several objectives
@@ -568,15 +570,15 @@ class Result:
     def dual(self, constr):
         """Dual value of a constraint (a Constr or a row index)."""
         if self.duals is None:
-            raise ValueError("no dual values (LPs and continuous QPs solved to optimality, MILPs with duals=2; "
-                             "status %s)" % self.status)
+            raise ValueError("no dual values (LPs and continuous convex quadratic models solved to optimality, "
+                             "MILPs with duals=2; status %s)" % self.status)
         return self.duals[constr.index if isinstance(constr, Constr) else int(constr)]
 
     def reduced_cost(self, key):
         """Reduced cost of a variable (a Var, a name or an index)."""
         if self.reduced_costs is None:
-            raise ValueError("no reduced costs (LPs and continuous QPs solved to optimality, MILPs with duals=2; "
-                             "status %s)" % self.status)
+            raise ValueError("no reduced costs (LPs and continuous convex quadratic models solved to optimality, "
+                             "MILPs with duals=2; status %s)" % self.status)
         return self.reduced_costs[self._model._var_index(key)]
 
     def as_dict(self):
@@ -692,6 +694,12 @@ class Model:
         """Replaces the model by the contents of a CPLEX LP-format file."""
         self._check(lib.popso_read_lp(self._h, _enc(os.fspath(filename))))
         return self
+
+    @property
+    def read_warnings(self):
+        """What the last successful read_mps or read_lp found odd in its file (a list of str, empty if nothing), such as
+        two lines for the same bound of a column. Changes to the model leave it."""
+        return [_dec(lib.popso_get_read_warning(self._h, k)) for k in range(lib.popso_num_read_warnings(self._h))]
 
     def write_mps(self, filename):
         self._check(lib.popso_write_mps(self._h, _enc(os.fspath(filename))))
@@ -1036,6 +1044,19 @@ class Model:
         cb = INCUMBENT_CALLBACK(trampoline)
         self._check(lib.popso_set_incumbent_callback(self._h, cb, None))
         self._callback = cb
+
+    def offer_solution(self, values):
+        """Hands a solution found by other means (one value per variable) to the solve() that another
+        thread runs, or to the next one. If it is better than the search's own, it becomes the incumbent;
+        solve() returns nothing worse. No effect with deterministic=True. Any thread may call it, while a
+        solve runs or between solves, but not while another thread changes the model.
+
+        Raises PopsoError if the solution violates the model by more than 1e-6 or the model has quadratic
+        terms, several objectives, SOS or indicator constraints or semi-continuous variables."""
+        val = [float(v) for v in values]
+        code = lib.popso_offer_solution(self._h, _darray(val), len(val))
+        if code != 0:
+            raise PopsoError(code, _dec(lib.popso_last_error(None)))
 
     def result(self):
         """The result of the last solve."""

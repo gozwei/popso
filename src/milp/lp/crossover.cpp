@@ -66,6 +66,7 @@ class Crossover {
 
   bool count_work = false;               // crossover()'s arguments
   const std::function<bool()>* go_on = nullptr;
+  const Basis* start_basis = nullptr;
   long long lu_storage_limit = 0;
   long long lu_storage_peak = 0;  // of its factorizations (CrossoverStats)
   bool lu_over_storage() const { return lu_.over_storage(); }
@@ -107,6 +108,19 @@ class Crossover {
   // A basic variable this close to a bound may leave the basis there in the dual push.
   double btol(Index k, double bound) const { return 1e-7 * (1.0 + std::abs(bound)); }
   void make_nonbasic(Index k);  // status from the value (snapped to a bound if close)
+  // The duals of basic_ itself (B^T y = c_B), and a variable's reduced cost with duals y.
+  void basis_duals(std::vector<double>& y) const {
+    y.resize(static_cast<size_t>(m_));
+    for (Index p = 0; p < m_; ++p) y[p] = cost_[basic_[p]];
+    lu_.btran(y);
+    count_solve(m_);
+  }
+  double reduced_cost(Index k, const std::vector<double>& y) const {
+    if (k >= n_) return -y[k - n_];
+    double s = cost_[k];
+    for (Index p = A_.begin(k); p < A_.end(k); ++p) s -= A_.value[p] * y[A_.index[p]];
+    return s;
+  }
   // Dual push: basic variables with a nonzero reduced cost (w.r.t. the duals y, on the first call the
   // interior point's) leave the basis at their bound, or get a zero reduced cost by a dual step; y
   // takes the dual steps. Returns the pivots.
@@ -272,6 +286,11 @@ Basis Crossover::run(const std::vector<double>& x, const std::vector<double>& y_
   std::vector<Index> order(static_cast<size_t>(N));
   std::iota(order.begin(), order.end(), 0);
   std::stable_sort(order.begin(), order.end(), [&](Index a, Index b) { return score[a] > score[b]; });
+  const bool from_start = start_basis != nullptr && !have_y && start_basis->status.size() == static_cast<size_t>(N);
+  if (from_start) {
+    std::stable_partition(order.begin(), order.end(),
+                          [&](Index k) { return start_basis->status[k] == VarStatus::Basic; });
+  }
   count(2LL * A_.nnz() + 20LL * N);  // the reduced costs, the ranking and its sort
 
   status_.assign(static_cast<size_t>(N), VarStatus::AtLower);
@@ -320,6 +339,18 @@ Basis Crossover::run(const std::vector<double>& x, const std::vector<double>& y_
     if (status_[k] == VarStatus::AtZero && !(v_[k] == 0.0 && !is_finite(lo_[k]) && !is_finite(hi_[k]))) super.push_back(k);
   }
   if (st) st->superbasics = static_cast<Index>(super.size()), st->replaced = replaced;
+  // From a start basis: its own duals, which every pivot moves. Pushed towards where its reduced cost points, a
+  // superbasic that enters takes that cost to the variable that leaves for the bound where it belongs (a primal simplex
+  // pivot); pushed by the cost alone, near an optimal basis, it would leave a dual infeasibility at every second push.
+  HVector rho;
+  double push_dtol = 1e-9;
+  if (from_start && !super.empty()) {
+    double cmax = 0.0;
+    for (Index j = 0; j < n_; ++j) cmax = std::max(cmax, std::abs(cost_[j]));
+    push_dtol *= 1.0 + cmax;
+    basis_duals(ydp);
+    rho.resize(m_);
+  }
   long long pushes = 0, pivots = 0;
   double dens = -1.0;
   // Working bounds: a basic variable that is infeasible (the interior point's residuals) gets its
@@ -340,10 +371,11 @@ Basis Crossover::run(const std::vector<double>& x, const std::vector<double>& y_
     if ((pushes & 63) == 0 && poll(stop)) break;
     if (status_[q] != VarStatus::AtZero) continue;
     const double l = lo_[q], u = hi_[q];
+    const double dq = from_start ? reduced_cost(q, ydp) : d[q];
     double target = 0.0;
     if (is_finite(l) && is_finite(u)) {
-      if (d[q] > 1e-9) target = l;
-      else if (d[q] < -1e-9) target = u;
+      if (dq > push_dtol) target = l;
+      else if (dq < -push_dtol) target = u;
       else target = (v_[q] - l <= u - v_[q]) ? l : u;
     } else if (is_finite(l)) {
       target = l;
@@ -352,8 +384,11 @@ Basis Crossover::run(const std::vector<double>& x, const std::vector<double>& y_
     } else {
       target = 0.0;
     }
-    const double dist = std::abs(target - v_[q]);
-    const double dir = target >= v_[q] ? 1.0 : -1.0;
+    // Towards an infinite side as well: at an optimal point a row stops it at once (a bound of the presolved LP that the
+    // row implied), and the other way would leave the optimum.
+    if (from_start && std::abs(dq) > push_dtol) target = dq > 0.0 ? l : u;
+    double dist = std::abs(target - v_[q]);
+    double dir = target >= v_[q] ? 1.0 : -1.0;
     ++pushes;
     column(q, col_);
     lu_.ftran(col_, dens);
@@ -364,15 +399,25 @@ Basis Crossover::run(const std::vector<double>& x, const std::vector<double>& y_
     double amax = 0.0;
     for (Index e = 0; e < col_.count; ++e) amax = std::max(amax, std::abs(col_.dense[col_.nz[e]]));
     const double piv_tol = std::max(1e-9, 1e-7 * amax);
-    double tmax = kInf;
-    for (Index e = 0; e < col_.count; ++e) {
-      const Index p = col_.nz[e];
-      const double a = col_.dense[p];
-      if (std::abs(a) <= piv_tol) continue;
-      const Index b = basic_[p];
-      const double rate = -dir * a;
-      if (rate < 0.0 && is_finite(wlo_[b])) tmax = std::min(tmax, std::max(0.0, v_[b] - wlo_[b] + ptol(b, lo_[b])) / -rate);
-      else if (rate > 0.0 && is_finite(whi_[b])) tmax = std::min(tmax, std::max(0.0, whi_[b] - v_[b] + ptol(b, hi_[b])) / rate);
+    const auto longest_step = [&](double direction) {
+      double most = kInf;
+      for (Index e = 0; e < col_.count; ++e) {
+        const Index p = col_.nz[e];
+        const double a = col_.dense[p];
+        if (std::abs(a) <= piv_tol) continue;
+        const Index b = basic_[p];
+        const double rate = -direction * a;
+        if (rate < 0.0 && is_finite(wlo_[b])) most = std::min(most, std::max(0.0, v_[b] - wlo_[b] + ptol(b, lo_[b])) / -rate);
+        else if (rate > 0.0 && is_finite(whi_[b])) most = std::min(most, std::max(0.0, whi_[b] - v_[b] + ptol(b, hi_[b])) / rate);
+      }
+      return most;
+    };
+    double tmax = longest_step(dir);
+    if (!is_finite(target) && !is_finite(tmax)) {  // nothing stops it: a reduced cost of rounding, no ray
+      target = is_finite(l) ? l : is_finite(u) ? u : 0.0;
+      dist = std::abs(target - v_[q]);
+      dir = target >= v_[q] ? 1.0 : -1.0;
+      tmax = longest_step(dir);
     }
     if (tmax >= dist) {
       for (Index e = 0; e < col_.count; ++e) {
@@ -411,6 +456,16 @@ Basis Crossover::run(const std::vector<double>& x, const std::vector<double>& y_
     v_[leave] = to_lower ? wlo_[leave] : whi_[leave];
     status_[leave] = to_lower ? VarStatus::AtLower : VarStatus::AtUpper;
     set_origin(leave, kFromPushLeave);
+    if (from_start && dq != 0.0) {
+      // The duals of the basis with q in place of `leave`: d_q becomes 0 by a step along row r of B^-1.
+      rho.clear();
+      rho.dense[r] = 1.0;
+      rho.nz[rho.count++] = r;
+      lu_.btran(rho);
+      count_solve(rho.count);
+      const double step = dq / col_.dense[r];
+      for (Index e = 0; e < rho.count; ++e) ydp[rho.nz[e]] += step * rho.dense[rho.nz[e]];
+    }
     lu_.update(r, col_);
     basic_[r] = q;
     status_[q] = VarStatus::Basic;
@@ -420,6 +475,7 @@ Basis Crossover::run(const std::vector<double>& x, const std::vector<double>& y_
       factorize();
       compute_basic_values();
       shift_basics();
+      if (from_start) basis_duals(ydp);
     }
   }
   col_.clear();
@@ -437,7 +493,7 @@ Basis Crossover::run(const std::vector<double>& x, const std::vector<double>& y_
     trace_basics("after the primal push (dual push 1's duals)", ydp);
     trace_basics("after the primal push (the interior point's duals)", y);
   }
-  {
+  if (!from_start) {
     // Second dual push: variables that the primal push moved to a bound while basic. Without
     // MILP_XO_CARRY_Y from the interior point's duals again.
     Index cand = 0;
@@ -816,11 +872,12 @@ Basis crossover(const SparseMatrix& A, const std::vector<double>& cost, const st
                 const std::vector<double>& col_ub, const std::vector<double>& row_lb, const std::vector<double>& row_ub,
                 const std::vector<double>& x, const std::vector<double>& y, CrossoverStats* stats,
                 const std::atomic<bool>* stop, bool count_work, const std::function<bool()>& go_on,
-                long long lu_storage_limit) {
+                long long lu_storage_limit, const Basis* start) {
   Timer t;
   Crossover c(A, cost, col_lb, col_ub, row_lb, row_ub);
   c.count_work = count_work;
   c.go_on = &go_on;
+  c.start_basis = start;
   c.lu_storage_limit = lu_storage_limit;
   Basis b;
   try {

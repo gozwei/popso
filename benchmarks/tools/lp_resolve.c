@@ -2,7 +2,10 @@
  * program, runs it and reads its output; by hand:
  *
  *   cc -std=c99 -O2 -Iinclude benchmarks/tools/lp_resolve.c build/libpopso.dylib -Wl,-rpath,$PWD/build -o lp_resolve
- *   ./lp_resolve week-6.mps week-6.changes <seconds a solve may take> <MB>
+ *   ./lp_resolve week-6.mps week-6.changes <seconds a solve may take> <MB> [loaded]
+ *
+ * With "loaded" the LP is loaded once (popso_lp) and each solve goes on from the last basis; without it popso_solve
+ * starts every solve from nothing.
  *
  * The file of changes has a line each, in the order in which they are made:
  *   C <column> <lower> <upper>     new bounds of a column
@@ -12,7 +15,8 @@
  *
  * Output: "version <popso's>", "size <rows> <columns> <nonzeros>", then a line a solve, the unchanged LP's first
  * (label "first"): solve <label> <seconds for the changes> <seconds for the solve> <processor seconds for the solve>
- * <status> <objective>. The solve's time ends when the program has the objective.
+ * <status> <objective>. The solve's time ends when the program has the objective. The seconds for the changes of
+ * "first" are those of popso_lp_create.
  */
 
 #ifndef _POSIX_C_SOURCE
@@ -22,6 +26,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #include "popso.h"
@@ -40,6 +45,10 @@ static void die(const char* what, const char* why) {
 
 static void check(const popso_model* m, int code, const char* what) {
   if (code != POPSO_OK) die(what, popso_last_error(m));
+}
+
+static void check_lp(const popso_lp* lp, int code, const char* what) {
+  if (code != POPSO_OK) die(what, popso_lp_last_error(lp));
 }
 
 static double now(void) {
@@ -72,15 +81,24 @@ static step* read_changes(const char* filename, size_t* count) {
   return steps;
 }
 
-static void solve(popso_model* m, const char* label, double change_seconds) {
+/* lp: the loaded LP, or NULL to solve m. */
+static void solve(popso_model* m, popso_lp* lp, const char* label, double change_seconds) {
   double objective = NAN, seconds;
+  int status;
   const clock_t cpu = clock();
   const double start = now();
-  check(m, popso_solve(m), "popso_solve");
-  if (popso_has_solution(m)) check(m, popso_get_objective(m, &objective), "popso_get_objective");
+  if (lp) {
+    check_lp(lp, popso_lp_solve(lp), "popso_lp_solve");
+    status = popso_lp_get_status(lp);
+    if (status == POPSO_STATUS_OPTIMAL) check_lp(lp, popso_lp_get_objective(lp, &objective), "popso_lp_get_objective");
+  } else {
+    check(m, popso_solve(m), "popso_solve");
+    status = popso_get_status(m);
+    if (popso_has_solution(m)) check(m, popso_get_objective(m, &objective), "popso_get_objective");
+  }
   seconds = now() - start;
   printf("solve %s %.9f %.9f %.6f %s %.17g\n", label, change_seconds, seconds,
-         (double)(clock() - cpu) / CLOCKS_PER_SEC, popso_status_string(popso_get_status(m)), objective);
+         (double)(clock() - cpu) / CLOCKS_PER_SEC, popso_status_string(status), objective);
   fflush(stdout);
 }
 
@@ -88,8 +106,11 @@ int main(int argc, char** argv) {
   size_t count = 0, k;
   step* steps;
   popso_model* m;
+  popso_lp* lp = NULL;
   double start;
-  if (argc != 5) die("usage", "lp_resolve <model.mps> <changes> <seconds a solve may take> <MB>");
+  if (argc != 5 && !(argc == 6 && strcmp(argv[5], "loaded") == 0)) {
+    die("usage", "lp_resolve <model.mps> <changes> <seconds a solve may take> <MB> [loaded]");
+  }
   steps = read_changes(argv[2], &count);
   m = popso_create();
   if (!m) die("popso_create", "out of memory");
@@ -99,19 +120,26 @@ int main(int argc, char** argv) {
   check(m, popso_set_param(m, "mem_limit", atof(argv[4])), "mem_limit");
   printf("version %s\n", popso_version());
   printf("size %d %d %lld\n", popso_num_rows(m), popso_num_vars(m), popso_num_nonzeros(m));
-  solve(m, "first", 0.0);
+  start = now();
+  if (argc == 6) check(m, popso_lp_create(m, &lp), "popso_lp_create");
+  solve(m, lp, "first", lp ? now() - start : 0.0);
   start = now();
   for (k = 0; k < count; ++k) {
     const step* s = &steps[k];
-    if (s->kind == 'C') {
-      check(m, popso_set_var_bounds(m, s->index, s->lb, s->ub), "popso_set_var_bounds");
-    } else if (s->kind == 'R') {
-      check(m, popso_set_row_bounds(m, s->index, s->lb, s->ub), "popso_set_row_bounds");
-    } else {
-      solve(m, s->label, now() - start);
+    if (s->kind == 'S') {
+      solve(m, lp, s->label, now() - start);
       start = now();
+    } else if (lp && s->kind == 'C') {
+      check_lp(lp, popso_lp_set_var_bounds(lp, 1, &s->index, &s->lb, &s->ub), "popso_lp_set_var_bounds");
+    } else if (lp) {
+      check_lp(lp, popso_lp_set_row_bounds(lp, 1, &s->index, &s->lb, &s->ub), "popso_lp_set_row_bounds");
+    } else if (s->kind == 'C') {
+      check(m, popso_set_var_bounds(m, s->index, s->lb, s->ub), "popso_set_var_bounds");
+    } else {
+      check(m, popso_set_row_bounds(m, s->index, s->lb, s->ub), "popso_set_row_bounds");
     }
   }
+  popso_lp_free(lp);
   popso_free(m);
   free(steps);
   return 0;

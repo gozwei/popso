@@ -1,6 +1,7 @@
 #include "milp/presolve/presolve.hpp"
 
 #include "milp/core/interrupt.hpp"
+#include "milp/core/step_stop.hpp"
 #include "milp/core/work.hpp"
 #include "milp/lp/exact_dot.hpp"
 #include "milp/presolve/clique_merge.hpp"
@@ -9,6 +10,7 @@
 #include "milp/presolve/implied_int.hpp"
 #include "milp/presolve/lift_symmetry.hpp"
 #include "milp/presolve/merge_items.hpp"
+#include "milp/presolve/near_rows.hpp"
 #include "milp/presolve/parity_fix.hpp"
 #include "milp/presolve/parity_infeas.hpp"
 #include "milp/presolve/probing.hpp"
@@ -112,6 +114,7 @@ std::atomic<long long> g_free_pivots{0};  // Presolver::free_pivots_total
 std::atomic<long long> g_free_pairs{0};  // Presolver::free_pairs_total
 std::atomic<long long> g_coef_tight_round{0};  // Presolver::coef_tight_round_total
 std::atomic<long long> g_exact_side_record{0};  // Presolver::exact_side_record_total
+std::atomic<long long> g_clique_lost{0};  // Presolver::clique_lost_total
 
 // How far the number that the input's author meant may lie from the double v (subst_exact; T-0750): half an ulp where v
 // is taken as a rounded decimal, 0 where it is its own decimal, an integer up to 2^53 or a number of at most 40
@@ -263,6 +266,7 @@ long long Presolver::free_pivots_total() { return g_free_pivots.load(std::memory
 long long Presolver::free_pairs_total() { return g_free_pairs.load(std::memory_order_relaxed); }
 long long Presolver::coef_tight_round_total() { return g_coef_tight_round.load(std::memory_order_relaxed); }
 long long Presolver::exact_side_record_total() { return g_exact_side_record.load(std::memory_order_relaxed); }
+long long Presolver::clique_lost_total() { return g_clique_lost.load(std::memory_order_relaxed); }
 
 // TwoSum of s, fl(a b) and a fused r is inexact where the sum cancels: r is then the product's rounding itself. So: the
 // rounding of x = fl(s - fl(a b)) (the named p and x are not fused), and the distance x - r, which is exact (the two
@@ -435,6 +439,7 @@ class PresolveWork {
       if (rlb_[i] > rub_[i]) return PresolveStatus::Infeasible;
     }
     if (opt_.magnitude_guard) mag_line_ = magnitude_line();
+    if (opt_.magnitude_guard && opt_.dual_fixing && opt_.dual_eq > 0) cost_line_ = objective_line();
     debug_init();
     if (opt_.copy_diff || opt_.copy_diff_last) {
       Timer t;
@@ -443,6 +448,7 @@ class PresolveWork {
       debug_check("copy differences");
     }
     if (opt_.parity_fix) parity_fixings();
+    if (opt_.near_rows && status_ == PresolveStatus::Reduced) near_row_bounds();
     // vi_agg: on the rows as given, before the other steps rewrite them, and again in the rounds.
     long long since_vi_agg = 0;
     if (opt_.vi_agg > 0 && status_ == PresolveStatus::Reduced) {
@@ -477,6 +483,8 @@ class PresolveWork {
     long long since_sparsify = 0;
     int sparsify_until = 0;
     int nested_until = 0;  // MILP_PRESOLVE_NESTED_COEF bit 4: the rounds after the deferred row removal
+    // Asked before each of the steps after a round's list.
+    const auto late = [&] { return opt_.deadline >= 2 && halted(); };
     for (int round = 0;
          round < opt_.max_rounds + 10 * std::max(1, max_passes) + 10 * kSparsifyRuns + (nested_defer_ ? 11 : 0) &&
          status_ == PresolveStatus::Reduced;
@@ -514,7 +522,7 @@ class PresolveWork {
       step(3, opt_.unit_rows, [&] { return unit_rows(); });
       step(4, opt_.dual_fixing, [&] { return dual_fixing(); });
       step(13, opt_.dual_aggregation, [&] { return dual_aggregate(); });
-      step(13, opt_.dual_fixing && dual_eq_, [&] { return dual_equations(); });
+      step(13, opt_.dual_fixing && opt_.dual_eq > 0, [&] { return dual_equations(); });
       step(5, opt_.dominated_cols, [&] { return dominated_cols(); });
       step(6, opt_.parallel_rows, [&] { return parallel_rows(); });
       step(7, opt_.parallel_cols, [&] { return parallel_cols(); });
@@ -546,6 +554,7 @@ class PresolveWork {
         since_group += ch;
         if (ch > 0 && !last) continue;
       }
+      if (late()) break;
       if ((ch == 0 || last) && opt_.sparsify && stats_.sparsify_runs < kSparsifyRuns &&
           (stats_.sparsify_runs == 0 || since_sparsify > 0) && status_ == PresolveStatus::Reduced) {
         // Before the clique extension and probing: probing on the sparser rows finds more (app1-1: 1.2% -> 9.4% of
@@ -562,6 +571,7 @@ class PresolveWork {
           continue;
         }
       }
+      if (late()) break;
       if ((ch == 0 || last) && opt_.vi_agg > 0 && status_ == PresolveStatus::Reduced && since_vi_agg > 0 &&
           stats_.vi_agg_runs < 4) {
         // Before the clique extension and probing: both work on fewer rows, and a merged row shows probing the bounds of
@@ -578,6 +588,7 @@ class PresolveWork {
         since_vi_prop += ch;
         if (ch > 0 && !last) continue;
       }
+      if (late()) break;
       if ((ch == 0 || last) && opt_.group_prop && status_ == PresolveStatus::Reduced && stats_.group_runs < 3 &&
           (stats_.group_runs == 0 || since_group > 0)) {
         // One-of group propagation once the cheap reductions are exhausted, before the clique extension and
@@ -595,6 +606,7 @@ class PresolveWork {
         since_vi_prop += ch;
         if (ch > 0 && !last) continue;
       }
+      if (late()) break;
       if ((ch == 0 || last) && opt_.vi_prop > 0 && status_ == PresolveStatus::Reduced && stats_.vi_prop_runs < 4 &&
           (stats_.vi_prop_runs == 0 || since_vi_prop > 0)) {
         // As the one-of groups: its fixings serve the clique extension and probing. Its conflicts go where probing's go:
@@ -613,6 +625,7 @@ class PresolveWork {
         since_vi_agg += ch + pairs;
         if (ch > 0 && !last) continue;
       }
+      if (late()) break;
       if ((ch == 0 || last) && early_pending && status_ == PresolveStatus::Reduced) {
         // Once, on what the cheap reductions left: the clique extension and probing work on fewer rows. since_vi_agg is
         // left alone: level 1 has no use for these rows.
@@ -628,6 +641,7 @@ class PresolveWork {
         since_vi_prop += ch;
         if (ch > 0 && !last) continue;
       }
+      if (late()) break;
       if ((ch == 0 || last) && opt_.clique_extension && status_ == PresolveStatus::Reduced && clique_runs < 4 &&
           (clique_runs == 0 || since_clique > 0) && (stats_.probing_passes <= 1 || opt_.probing_cliques)) {
         // Clique extension whenever the other reductions are exhausted (and something changed since its last run):
@@ -644,6 +658,7 @@ class PresolveWork {
         since_sparsify += ch;
         if (ch > 0 && !last) continue;
       }
+      if (late()) break;
       if ((ch == 0 || last) && probe_pending && status_ == PresolveStatus::Reduced) {
         // Probing once the cheap reductions are (nearly) exhausted, then a few more rounds; again while a pass
         // fixes, substitutes or lifts something, with half the previous work limit and at most the work the
@@ -673,6 +688,7 @@ class PresolveWork {
                  pass, ch, useful, last_probe_work_, last_probe_limit_, tp.elapsed());
         since_sparsify += ch;
       }
+      if (late()) break;
       if ((ch == 0 || last) && nested_defer_ && !probe_pending && status_ == PresolveStatus::Reduced) {
         // MILP_PRESOLVE_NESTED_COEF bit 4: the rows found to follow from another row go only now, after the last
         // probing pass and the clique extension, each checked again; then up to 10 more rounds (their columns may
@@ -721,6 +737,9 @@ class PresolveWork {
                  "are kept (MILP_PRESOLVE_DEADLINE)\n", stats_.rounds,
                  stats_.stopped_step == 1   ? "while aggregating doubleton equations"
                  : stats_.stopped_step == 2 ? "while substituting equations"
+                 : stats_.stopped_step == 3 ? "in the clique extension"
+                 : stats_.stopped_step == 4 ? "while probing"
+                 : stats_.stopped_step >= 5 ? "while making rows equations (MILP_PRESOLVE_DUAL_EQ)"
                  : stats_.rounds == 0       ? "before the first one"
                                             : "between two steps",
                  stats_.aggregations, stats_.substitutions);
@@ -4862,24 +4881,107 @@ class PresolveWork {
     return ch;
   }
 
-  // A continuous column with one lock on the side its cost prefers (MILP_PRESOLVE_DUAL_EQ=1, off): if c_j >= 0
-  // and exactly one row r keeps x_j from decreasing (one-sided), and x_j's lower bound is implied by r being
-  // tight (or infinite), some optimal solution has r tight: lowering x_j until it is keeps every other row (none
-  // locks it downwards) and does not increase the objective. r becomes an equation; the aggregation and
-  // substitution steps then remove x_j. Mirrored for c_j <= 0 and one up-lock. b1c1s1: the continuous y between a
-  // flow and its setup binary (x <= 480 y, y <= u, cost 0) goes away as y = x / 480, the rows x <= 480 u remain, and
-  // the coefficient step makes them x <= 120 u (the presolved model's LP 4085.4 ->
-  // 4588.1).
+  // A continuous column with one lock on the side its cost prefers (PresolveOptions::dual_eq, MILP_PRESOLVE_DUAL_EQ, off).
+  // Say c_j >= 0, exactly one live row r keeps x_j from falling, r has one side, and x_j's lower bound is infinite or
+  // implied by r: whatever values r's other columns take within their bounds, the x_j at which r is tight is not below it.
+  // Then some optimal point has r tight. Take any feasible point and lower x_j until r is tight: r does become tight, at a
+  // finite x_j; every other row still holds (none of them keeps x_j from falling), so does x_j's bound (r implies it), no
+  // other column moves, an integer one least of all, and the objective does not get worse. So r may become an equation. Its
+  // points are feasible points of the problem before, and the problem that has the equation is a problem like the one
+  // before, so the argument holds again for the next row: they are taken one after the other, each judged with the
+  // equations already made. Mirrored for c_j <= 0 and one row that keeps x_j from rising; without a cost either will do.
+  //
+  // x_j's implied bound is dropped with it. The aggregation and substitution steps then take x_j out where they can.
+  // b1c1s1: the continuous y between a flow and its setup binary (x <= 480 y, y <= u, cost 0) goes away as y = x / 480, the
+  // rows x <= 480 u remain, and the coefficient step makes them x <= 120 u (the presolved model's LP 4085.4 -> 4588.1).
+  //
+  // The argument is for exact numbers. Once r is an equation, nothing may move its side inwards any more: the row cannot
+  // give way as the inequality did, and a dear column may have to make up for it. Two guards below are for that; a row that
+  // they keep stays an inequality, which is always right.
+  //
+  // At 2 a first pass changes nothing and counts the rows that the second would make equations, each once. The step acts
+  // from the first round on in which they are at least dual_eq_share of the rows left, and then in every round. That only
+  // says whether the step runs: no count can make an answer wrong.
   long long dual_equations() {
-    long long ch = 0;
-    for (Index j = 0; j < n_ && status_ == PresolveStatus::Reduced; ++j) {
+    if (opt_.dual_eq >= 2 && !dual_eq_acts_) {
+      long long alive = 0;
+      for (Index i = 0; i < m_; ++i) alive += row_alive_[i] ? 1 : 0;
+      const long long would = dual_equations_pass(false);
+      if (halted()) return 0;
+      dual_eq_acts_ = would > 0 && static_cast<double>(would) >= opt_.dual_eq_share * static_cast<double>(alive);
+      if (would > 0) {
+        log_.log(dual_eq_acts_ ? 1 : 3, "Presolve dual equations: round %d, %lld of %lld rows (%.4f) alone keep a continuous "
+                 "column from moving where its cost allows it: %s (MILP_PRESOLVE_DUAL_EQ)\n", stats_.rounds, would, alive,
+                 static_cast<double>(would) / static_cast<double>(alive),
+                 dual_eq_acts_ ? "they become equations from now on" : "left");
+      }
+      if (!dual_eq_acts_) return 0;
+    }
+    const long long cost0 = stats_.dual_eq_kept_cost, side0 = stats_.dual_eq_kept_side;
+    const long long ch = dual_equations_pass(true);
+    if (ch > 0 && stats_.dual_eq_round == 0) stats_.dual_eq_round = stats_.rounds;
+    if (ch > 0 || stats_.dual_eq_kept_cost > cost0 || stats_.dual_eq_kept_side > side0) {
+      log_.log(3, "Presolve dual equations: round %d, %lld rows made equations, %lld kept by the objective's line %.3g, %lld for "
+               "their side's rounding\n", stats_.rounds, ch, stats_.dual_eq_kept_cost - cost0, cost_line_,
+               stats_.dual_eq_kept_side - side0);
+    }
+    return ch;
+  }
+
+  // The line of magnitude_line() for the objective: the input's largest |c_j| x |bound|, at least feas_tol x 2^49.
+  double objective_line() const {
+    double m0 = std::ldexp(opt_.feas_tol, 49);
+    for (Index j = 0; j < n_; ++j) m0 = std::max(m0, std::abs(cost_[j]) * col_mag(j, 0.0));
+    return m0;
+  }
+
+  // The equation made of row r may go out through any column k of it, not only through x_j (an elastic row through its
+  // slack). That puts |c_k / a_rk| times the row's magnitudes into the objective, where keep_magnitude() does not look.
+  // Beyond the line the objective's constant is rounded by more than what is left of the costs is worth: a slack of cost
+  // 3711 in a row at 6.17e8 put 2.3e12 there and left true costs of 8e-8, which no LP tolerance sees (54.05015842 for
+  // 54.04989162; scaled_tight_row 14160102 #11224, T-1416). False: the row stays an inequality.
+  bool cost_keeps_magnitude(Index r) const {
+    if (!(cost_line_ < kInf)) return true;
+    double big = 0.0;
+    if (small_bound(rlb_[r])) big = std::max(big, std::abs(rlb_[r]));
+    if (small_bound(rub_[r])) big = std::max(big, std::abs(rub_[r]));
+    for (const Entry& e : rows_[r]) {
+      if (col_alive_[e.idx]) big = std::max(big, std::abs(e.val) * col_mag(e.idx, 0.0));
+    }
+    for (const Entry& e : rows_[r]) {
+      if (col_alive_[e.idx] && std::abs(cost_[e.idx] / e.val) * big > cost_line_) return false;
+    }
+    return true;
+  }
+
+  // One pass of the step over the columns. act: makes the equations, and returns how many. Else it changes nothing and
+  // returns how many rows it would take, each once. The solve's limits end it between two columns, and so does the cap of
+  // dual_aggregate() on the entries that it looks at, which are a unit of work each: the equations made so far are whole,
+  // and a count that is cut short is at most too low.
+  long long dual_equations_pass(bool act) {
+    long long ch = 0, nnz = 0;
+    for (Index i = 0; i < m_; ++i) nnz += row_alive_[i] ? row_size_[i] : 0;
+    const long long limit = 20 * nnz + 1000000;
+    long long looked = 0, counted = 0, next = 0;  // entries; those in the work count; where the limits are asked again
+    std::vector<char> seen(act ? 0 : static_cast<size_t>(m_), 0);
+    for (Index j = 0; j < n_ && looked < limit && status_ == PresolveStatus::Reduced; ++j) {
       if (!col_alive_[j] || is_int_[j] || col_size_[j] < 2 || col_size_[j] > 1000) continue;
+      if (looked >= next) {
+        work::add(looked - counted);
+        counted = looked;
+        next = looked + 1000;
+        if (halted()) {
+          if (opt_.deadline) stats_.stopped_step = act ? 6 : 5;
+          break;
+        }
+      }
       for (int dir = 0; dir < 2; ++dir) {  // 0: prefers down, 1: prefers up
         if (dir == 0 ? cost_[j] < 0.0 : cost_[j] > 0.0) continue;
         Index r = -1;
         double ar = 0.0;
         bool one = true;
         for (const Entry& e : cols_[j]) {
+          ++looked;
           const Index i = e.idx;
           if (!row_alive_[i]) continue;
           // The side of row i that keeps x_j from moving in the preferred direction.
@@ -4896,14 +4998,16 @@ class PresolveWork {
         if (!one || r < 0) continue;
         if (std::isfinite(rlb_[r]) && std::isfinite(rub_[r])) continue;  // an equation or a ranged row
         if (row_size_[r] < 2 || row_size_[r] > 1000) continue;
+        if (!act && seen[r]) continue;
         // r tight: a_r x_j = side - (activity of the others). The bound of x_j on the preferred side must hold then.
-        charges_retake(r);  // (the side may go back in; as an equation it stays)
+        if (act) charges_retake(r);  // (the side may go back in; as an equation it stays)
         const double side = std::isfinite(rlb_[r]) ? rlb_[r] : rub_[r];
         const double bound = dir == 0 ? lb_[j] : ub_[j];
         if (std::isfinite(bound)) {
           // dir 0: need (side - act) / a_r >= lb_j for all activities; dir 1: <= ub_j.
           double lo = 0.0, hi = 0.0;
           bool flo = true, fhi = true;
+          looked += static_cast<long long>(rows_[r].size());
           for (const Entry& e : rows_[r]) {
             const Index k = e.idx;
             if (!col_alive_[k] || k == j) continue;
@@ -4924,8 +5028,30 @@ class PresolveWork {
           // gives 12946.9999969, the bound is 12947) the equation and the bound disagree at one value of the
           // other columns, and the doubleton aggregation, which moves the bound onto the partner with the
           // feasibility tolerance in row units, rounded that binary up to 1: the model came out infeasible.
-          const double tol = 1e-11 * (1.0 + std::abs(bound));
+          // At most a tenth of that tolerance's default: the relative part alone is 1e-4 at a bound of 1e7.
+          const double tol = std::min(1e-11 * (1.0 + std::abs(bound)), 1e-7);
           if (dir == 0 ? !(vmin >= bound - tol) : !(vmax <= bound + tol)) continue;
+        }
+        // The side carries the rounding of magnitudes that are gone from the row (a column fixed at 7e7), which
+        // cost_keeps_magnitude() cannot see. A step that takes the equation at its exact side (side_exact,
+        // parallel_equation) moves it by that much, maybe inwards, after its columns' dual bounds were read from the stored
+        // side, and a dear slack makes up for it: 1.7e-7 of the row was 1.5e-4 of the objective (-12.14957894 for
+        // -12.14972756; scaled_one_lock 14160102 #10982, T-1416).
+        if (std::abs(std::isfinite(rlb_[r]) ? elb_[r] : eub_[r]) > kDropTol) {
+          if (act) ++stats_.dual_eq_kept_side;
+          continue;
+        }
+        looked += 2 * static_cast<long long>(rows_[r].size());
+        if (!cost_keeps_magnitude(r)) {
+          if (act) ++stats_.dual_eq_kept_cost;
+          continue;
+        }
+        if (!act) {
+          seen[r] = 1;
+          ++ch;
+          break;
+        }
+        if (std::isfinite(bound)) {
           // The bound follows from the equation now: dropped, so that no later step reads the two together.
           if (dir == 0) lb_[j] = -kInf; else ub_[j] = kInf;
           src_reset(j);
@@ -4939,6 +5065,8 @@ class PresolveWork {
         break;
       }
     }
+    work::add(looked - counted);
+    stats_.dual_eq_work += looked;
     return ch;
   }
 
@@ -5973,6 +6101,7 @@ class PresolveWork {
     coef_exact_write_ = false;
     if (!xside_.empty() && skip >= 0) xside_[skip].ok = false;  // (its x_j term stays, x_j's column goes)
     out_.stack_.push_back({j, rhs, coef, {}, lb_[j], ub_[j]});
+    out_.stack_.back().row = skip;
     for (const Entry& t : terms) out_.stack_.back().terms.push_back({t.idx, t.val});
     if (rounds) {
       const auto low = [](const Rounding& e) { return e.err < std::abs(e.off) ? e.off : 0.0; };  // 0: not known
@@ -7426,6 +7555,33 @@ class PresolveWork {
     }
   }
 
+  // PresolveOptions::near_rows (near_rows.hpp; T-1417): once, on the input's own rows and bounds (in_).
+  void near_row_bounds() {
+    Timer timer;
+    NearRowsOptions no;
+    no.feas_tol = opt_.feas_tol;
+    no.stop = [this] { return halted(); };
+    // The model and this presolve's copies of it hold about two and a half times what the step takes.
+    no.max_bytes = opt_.mem_limit_mb * (1LL << 20) / 4;
+    const NearRowsResult r = near_rows(in_, no);
+    for (const NearRowBound& b : r.found) {
+      if (status_ == PresolveStatus::Reduced) tighten(b.col, b.lb, b.ub, 0.0);
+    }
+    stats_.near_groups = r.groups;
+    stats_.near_bounds = static_cast<long long>(r.found.size());
+    stats_.near_fixed = r.fixed;
+    debug_check("rows that differ in one column");
+    if (r.found.empty()) {
+      log_.log(3, "Presolve near rows: %lld groups of rows that differ in one column, no new bound (MILP_NEAR_ROWS; %s; "
+               "work %lld, %.3fs)\n", r.groups, near_rows_name(r.outcome), r.work, timer.elapsed());
+      return;
+    }
+    log_.log(1, "Presolve near rows: %lld groups of rows that differ in one column, %lld integer columns with a new bound, "
+             "%lld fixed%s (MILP_NEAR_ROWS; %s; least excess %.3g, %.3g of a unit of the column; work %lld, %.3fs)\n",
+             r.groups, stats_.near_bounds, r.fixed, r.infeasible ? ", one empty" : "", near_rows_name(r.outcome), r.excess,
+             r.excess_col, r.work, timer.elapsed());
+  }
+
   // Propagation over one-of groups with shaving of integer cost columns (group_prop.hpp); applies the bounds.
   long long group_prop() {
     MipProblem q;
@@ -7746,8 +7902,15 @@ class PresolveWork {
       }
       po.round_tol = &qround;
     }
+    if (opt_.deadline >= 2) po.stop = StepStop::here();
     const ProbingResult pr = probe_binaries(q, limit, po);
     work::add(pr.work);  // matrix entries touched (by the probing threads too: their sum)
+    if (opt_.deadline >= 2) work::add(pr.setup);
+    if (pr.stopped) stats_.stopped_step = 4;
+    // Past the limit the pass gives its fixings and bounds, which cost nothing to take, and of the rest what fits: each
+    // equivalence is one whole substitution, the liftings are taken all together or not at all (apply_lifts chooses
+    // among them by the model's symmetry).
+    const auto late = [&] { return opt_.deadline >= 2 && halted(); };
     stats_.probes += pr.probes;
     stats_.probing_round_acts += pr.round_acts;
     stats_.probing_exact_bounds += pr.exact_bounds;
@@ -7782,7 +7945,7 @@ class PresolveWork {
     if (status_ != PresolveStatus::Reduced) return ch;
     // Liftings before the equivalences (they refer to the rows as probed; a substitution afterwards rewrites the
     // lifted rows like any other).
-    const long long lifted = apply_lifts(pr, q, cols);
+    const long long lifted = late() ? 0 : apply_lifts(pr, q, cols);
     ch += lifted;
     *useful += lifted;
     // y = v0 + (v1 - v0) x; x may have been replaced by an equivalent binary: rep_of[c] = (column, negated).
@@ -7796,6 +7959,7 @@ class PresolveWork {
       return std::make_pair(c, neg);
     };
     for (const ProbingResult::Equiv& e : pr.equiv) {
+      if (late()) break;
       const Index y = cols[e.y];
       const auto [x, neg] = find(cols[e.x]);
       if (y == x || !col_alive_[y] || !col_alive_[x] || lb_[x] != 0.0 || ub_[x] != 1.0) continue;
@@ -7817,7 +7981,7 @@ class PresolveWork {
       ++ch;
       ++*useful;
     }
-    if (new_conflicts_ > 0 && opt_.probing_cliques && opt_.clique_extension && status_ == PresolveStatus::Reduced) {
+    if (new_conflicts_ > 0 && opt_.probing_cliques && opt_.clique_extension && status_ == PresolveStatus::Reduced && !late()) {
       // Clique extension with the new conflicts before the fixed columns leave the rows: a packing row whose
       // members probing fixed at 0 but one is extended into a clique of that one (instead of being dropped as a
       // singleton row). Its time counts as probing time.
@@ -7842,7 +8006,8 @@ class PresolveWork {
     LiftChoice choice;
     if (opt_.lift_sym != 0 && !lift_sym_done_) {
       choice = choose_lifts(q, pr, order, fill_left,
-                            opt_.lift_sym_share * (opt_.lift_sym_time - run_timer_.elapsed()), opt_.lift_sym);
+                            opt_.lift_sym_share * (opt_.lift_sym_time - run_timer_.elapsed()), opt_.lift_sym,
+                            opt_.lift_sym_positions);
       work::add(choice.work);
       lift_sym_done_ = choice.no_group || choice.no_use || choice.clock_stop;
       stats_.lift_sym_no_use = choice.no_use;
@@ -7963,7 +8128,13 @@ class PresolveWork {
         if ((a & 1) && (b & 1)) edges.push_back({a >> 1, b >> 1});
       }
     }
-    CliqueExtension ce = find_clique_extensions(q, limit, &edges);
+    const auto stop = [&] { return opt_.deadline >= 2 ? StepStop::here() : StepStop(); };
+    const auto count = [&](const CliqueExtendStats& c) {
+      if (opt_.deadline >= 2) work::add(c.walked);
+      if (c.stopped) stats_.stopped_step = 3;
+    };
+    CliqueExtension ce = find_clique_extensions(q, limit, &edges, stop());
+    count(ce.stats);
     // MILP_CLIQUE_EXT_RETRY=1 (off): a run that left rows untried for work and extended at least 100 rows is
     // done again with 16 times the limit, at most 4e9 (the first result is dropped). nursesched-medium-hint03:
     // 1050 rows extended by 122k entries at the limit, 4230 by 996k with the larger one; root bound 41 -> 77, the
@@ -7971,12 +8142,13 @@ class PresolveWork {
     // of the nine such instances of the 240 set extend nothing (eilA101-2 2.4 -> 12.3 s with 16 times the
     // limit), and ns1760995 needs 131 s for all of it (the cap).
     static const bool retry = [] { const char* v = std::getenv("MILP_CLIQUE_EXT_RETRY"); return v && v[0] == '1'; }();
-    if (retry && ce.stats.skipped > 0 && ce.stats.extended >= 100) {
+    if (retry && !ce.stats.stopped && ce.stats.skipped > 0 && ce.stats.extended >= 100) {
       const long long limit2 = std::min<long long>(16 * limit, std::max<long long>(limit, 4000000000LL));
       if (limit2 > limit) {
         log_.log(3, "Clique extension: %d rows untried at the limit (%d extended): again with limit %lld\n", ce.stats.skipped,
                  ce.stats.extended, limit2);
-        ce = find_clique_extensions(q, limit2, &edges);
+        ce = find_clique_extensions(q, limit2, &edges, stop());
+        count(ce.stats);
       }
     }
     const CliqueExtendStats& cs = ce.stats;
@@ -8006,6 +8178,11 @@ class PresolveWork {
       if (row_alive_[i]) charges_retake(i);  // the sides that go back in (side_back)
     }
     assemble(out_.reduced_, out_.col_map_);
+    out_.row_map_.clear();
+    for (Index i = 0; i < m_; ++i) {
+      if (row_alive_[i]) out_.row_map_.push_back(i);
+    }
+    out_.rows_mapped_ = true;
   }
 
   // ---- diagnostics: MILP_PRESOLVE_DEBUG_SOL -----------------------------------
@@ -8390,7 +8567,8 @@ class PresolveWork {
   std::vector<int> share_cnt_;
   std::vector<Index> share_rows_;
   bool cover_round_ = [] { const char* v = std::getenv("MILP_PRESOLVE_COVER_ROUND"); return v && v[0] == '1'; }();
-  bool dual_eq_ = [] { const char* v = std::getenv("MILP_PRESOLVE_DUAL_EQ"); return v && v[0] == '1'; }();
+  bool dual_eq_acts_ = false;  // dual_eq = 2: a round had the share of rows, and the step acts in this one and all after it
+  double cost_line_ = kInf;    // cost_keeps_magnitude (inf: PresolveOptions::magnitude_guard off)
   // PresolveOptions::dominated_resume: the column the next slice starts at, the work of the slices so far, their
   // budget and base slice (set by the first), the next slice's limit in bases, the work of slices that removed too
   // little, and whether the step has gone back to the default pass.
@@ -8492,11 +8670,14 @@ PresolveOptions PresolveOptions::from_env() {
   if (const char* e = std::getenv("MILP_COEF_ERR_RANGE")) o.coef_err_range = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_IMPLIED_MARGIN")) o.implied_margin = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PARITY_FIX"); e && *e) o.parity_fix = std::atoi(e) != 0;
-  if (const char* e = std::getenv("MILP_PARITY_INFEAS"); e && *e) o.parity_infeas = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_PARITY_INFEAS"); e && *e) o.parity_infeas = std::clamp(std::atoi(e), 0, 2);
+  if (const char* e = std::getenv("MILP_NEAR_ROWS"); e && *e) o.near_rows = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_PRESOLVE_DUAL_EQ"); e && *e) o.dual_eq = std::clamp(std::atoi(e), 0, 2);
   if (const char* e = std::getenv("MILP_MERGE_ITEMS")) o.merge_items = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_PRODUCT_PARTITION"); e && *e) o.product_partition = std::clamp(std::atoi(e), 0, 3);
   if (const char* e = std::getenv("MILP_IMPLINT_ROWDIST")) o.implied_int_row_dist = std::atoi(e) != 0;
-  if (const char* e = std::getenv("MILP_PRESOLVE_DEADLINE")) o.deadline = std::atoi(e) != 0;
+  if (const char* e = std::getenv("MILP_PRESOLVE_DEADLINE")) o.deadline = std::clamp(std::atoi(e), 0, 2);
+  if (const char* e = std::getenv("MILP_CLIQUE_MERGE_KEEP"); e && *e) o.clique_merge_keep = std::atoi(e) != 0;
   if (const char* e = std::getenv("MILP_SUBST_INDEX"); e && *e) o.subst_index = std::clamp(std::atoi(e), 0, 2);
   if (const char* on = std::getenv("MILP_PRESOLVE_ON")) {
     if ((std::string(",") + on + ",").find(",subst_bounded,") != std::string::npos) o.substitution_bounded = true;
@@ -8517,6 +8698,7 @@ PresolveOptions PresolveOptions::from_env() {
   if (off("dominated")) o.dominated_cols = false;
   if (off("dual")) o.dual_fixing = false;
   if (off("dual_agg")) o.dual_aggregation = false;
+  if (off("dual_eq")) o.dual_eq = 0;
   if (off("aggregation")) o.aggregation = false;
   if (off("magnitude")) o.magnitude_guard = false;
   if (off("magnitude_shift")) o.magnitude_shift = false;
@@ -8537,7 +8719,8 @@ PresolveOptions PresolveOptions::from_env() {
   if (off("group_prop")) o.group_prop = false;
   if (off("int_div")) o.int_divisors = false;
   if (off("parity_fix")) o.parity_fix = false;
-  if (off("parity_infeas")) o.parity_infeas = false;
+  if (off("parity_infeas")) o.parity_infeas = 0;
+  if (off("near_rows")) o.near_rows = false;
   if (off("merge_items")) o.merge_items = false;
   if (off("product_partition")) o.product_partition = 0;
   if (off("free_cols")) o.free_cols = 0;
@@ -8591,10 +8774,11 @@ bool Presolver::add_products(const MipProblem& p, const PresolveOptions& opt, co
   return r.added;
 }
 
-// PresolveOptions::parity_infeas (parity_infeas.hpp; T-1337). True: p has no integer point.
+// PresolveOptions::parity_infeas (parity_infeas.hpp; T-1337, T-1411). True: p has no integer point.
 bool Presolver::parity_refuted(const MipProblem& p, const PresolveOptions& opt, const Logger& log) {
   Timer timer;
   ParityInfeasOptions po;
+  po.counted = opt.parity_infeas == 2;
   po.stop = [&] {  // PresolveWork::halted()
     return interrupted() || (opt.stop && opt.stop->load(std::memory_order_relaxed)) ||
            (opt.time_limit < kInf && timer.elapsed() > opt.time_limit) ||
@@ -8603,11 +8787,17 @@ bool Presolver::parity_refuted(const MipProblem& p, const PresolveOptions& opt, 
   const ParityInfeasResult r = parity_infeas(p, po);
   work::add(r.work);
   const bool found = r.outcome == ParityInfeasResult::Outcome::Found;
+  if (r.counted.rows > 0) {
+    log.log(1, "Presolve parity, counted rows: %d inequalities tight by counting; %d supply rows, %d demand rows, "
+            "%d connected parts\n", r.counted.rows, r.counted.supply, r.counted.demand, r.counted.parts);
+  }
   if (found) {
     reset(p);
     stats_.parity_infeas_rows = static_cast<long long>(r.rows.size());
-    log.log(1, "Presolve parity: infeasible, %lld equations over integers add up to an even number equal to an odd one\n",
-            stats_.parity_infeas_rows);
+    const auto tight = std::count_if(r.rows.begin(), r.rows.end(), [&p](Index i) { return p.row_lb[i] != p.row_ub[i]; });
+    const std::string counted = tight > 0 ? " (" + std::to_string(tight) + " of them inequalities tight by counting)" : "";
+    log.log(1, "Presolve parity: infeasible, %lld equations over integers%s add up to an even number equal to an odd one\n",
+            stats_.parity_infeas_rows, counted.c_str());
   }
   log.log(1, "Presolve parity: %s (MILP_PARITY_INFEAS; %d equations with whole sides, %d classes of them eliminated, "
           "work %lld)\n", parity_infeas_name(r.outcome), r.equations, r.classes, r.work);
@@ -8621,7 +8811,7 @@ PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, 
     PresolveStatus st = PresolveStatus::Infeasible;
     if (!parity_refuted(in, opt, log)) {
       PresolveOptions next = opt;
-      next.parity_infeas = false;
+      next.parity_infeas = 0;
       st = run(in, next, log);
     }
     stats_.time = timer.elapsed();
@@ -8663,6 +8853,7 @@ PresolveStatus Presolver::run(const MipProblem& in, const PresolveOptions& opt, 
     next.keep_cols.clear();  // the input's columns; a restart, which has some, merges nothing
     next.copy_diff_last = next.exact_side_keep = false;  // they read the input's own numbers; these are a presolve's
     next.parity_fix = false;                             // output, and so does this
+    next.near_rows = false;                              // and this
     next.vi_binary_early = false;                        // one scan a solve
     if (stats_.lift_sym_no_use) next.lift_sym = 0;       // merging items takes symmetry away, it adds none
     again_.emplace_back();
@@ -8703,7 +8894,10 @@ void Presolver::reset_steps(const MipProblem& in) {
   stack_.clear();
   exact_steps_ = false;
   col_map_.clear();
+  row_map_.clear();
+  rows_mapped_ = false;
   orig_cols_ = in.num_cols();
+  orig_rows_ = in.num_rows();
   orig_is_int_ = in.is_int;
   stats_.rows_before = in.num_rows();
   stats_.cols_before = in.num_cols();
@@ -8729,10 +8923,24 @@ PresolveStatus Presolver::run_steps(const MipProblem& in, const PresolveOptions&
   }
   if (st == PresolveStatus::Reduced && opt.clique_merging) {
     const Index rows = reduced_.num_rows();
-    const Index removed = merge_cliques(reduced_);
+    CliqueMergeStats cs;
+    const Index removed = merge_cliques(reduced_, 10000, opt.clique_merge_keep, &cs);
     if (removed > 0) {
+      row_map_.clear();
+      rows_mapped_ = false;  // a clique row stands for several rows
       log.log(2, "Clique merging: %d set-packing rows replaced by %d clique rows\n", removed,
               reduced_.num_rows() - rows + removed);
+    }
+    stats_.clique_lost += cs.lost;
+    stats_.clique_lost_open += cs.open;
+    stats_.clique_kept += cs.kept;
+    if (cs.lost > 0) {
+      g_clique_lost.fetch_add(cs.lost, std::memory_order_relaxed);
+      log.log(2, "Clique merging: %d pair rows removed without a clique row that covers them, %d of them implied by no "
+              "other set-packing row\n", cs.lost, cs.open);
+    }
+    if (cs.kept > 0) {
+      log.log(2, "Clique merging: %d cliques not added, their one pair row kept (MILP_CLIQUE_MERGE_KEEP)\n", cs.kept);
     }
   }
   if (st == PresolveStatus::Reduced && opt.implied_int) {
@@ -9121,6 +9329,25 @@ std::vector<double> Presolver::crush(const std::vector<double>& x_orig) const {
   std::vector<double> out(col_map_.size());
   for (size_t k = 0; k < col_map_.size(); ++k) out[k] = x[col_map_[k]];
   return again_.empty() ? out : again_[0].crush(merged_out_.sum(out));
+}
+
+bool Presolver::fold_row(std::vector<double>& g, std::vector<double>* reduced_row) const {
+  if (!merged_in_.empty() || !merged_out_.empty()) return false;
+  long long touched = static_cast<long long>(stack_.size() + col_map_.size());
+  // A step's terms are columns that stayed or that later steps took out: from the first step on, each coefficient is
+  // complete when its column's step comes.
+  for (const Step& s : stack_) {
+    const double c = g[static_cast<size_t>(s.col)];
+    if (c == 0.0) continue;
+    g[static_cast<size_t>(s.col)] = 0.0;  // before the terms: a rescaled or shifted column is its own term
+    if (s.other >= 0) continue;           // merged columns: see the header
+    for (const auto& [j, a] : s.terms) g[static_cast<size_t>(j)] -= c * (a / s.coef);
+    touched += static_cast<long long>(s.terms.size());
+  }
+  reduced_row->resize(col_map_.size());
+  for (size_t k = 0; k < col_map_.size(); ++k) (*reduced_row)[k] = g[static_cast<size_t>(col_map_[k])];
+  work::add(touched);
+  return true;
 }
 
 Presolver::DefinedIntegers Presolver::defined_integers(long long work_limit, double seconds) const {

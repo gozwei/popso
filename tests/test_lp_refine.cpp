@@ -12,10 +12,15 @@
 // moves the objective by -16.4, to the optimum.
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <string>
+#include <vector>
 
 #include "milp/core/model.hpp"
 #include "milp/io/mps_reader.hpp"
@@ -255,4 +260,254 @@ TEST(lp_refine_tight_row1937_mip) {
     CHECK(r.objective <= kMipOpt + tol);
     CHECK(r.bound <= kMipOpt + tol);
   }
+}
+
+// MILP_LP_REFINE_SKIP (T-1392, off by default): the first step is left out where a bound on its objective move rules it out.
+// 1: where the step is taken it still is, and everything is bit for bit the switch off's; 2: every step is computed and one
+// that the bound had ruled out wrongly aborts the program.
+namespace {
+
+struct RefineSkip {
+  explicit RefineSkip(int mode) { DualSimplex::set_refine_skip(mode); }
+  ~RefineSkip() { DualSimplex::set_refine_skip(-1); }
+};
+
+struct LpEnd {
+  LpStatus status = LpStatus::NumericalError;
+  long long iterations = 0, checked = 0, applied = 0, steps = 0, small = 0;
+  double objective = 0.0;
+  std::vector<double> x;
+  bool same(const LpEnd& o) const {
+    return status == o.status && iterations == o.iterations && checked == o.checked && applied == o.applied &&
+           steps == o.steps && same_bits({objective}, {o.objective}) && same_bits(x, o.x);
+  }
+  static bool same_bits(const std::vector<double>& a, const std::vector<double>& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](double u, double v) {
+      return std::bit_cast<std::uint64_t>(u) == std::bit_cast<std::uint64_t>(v);
+    });
+  }
+};
+
+LpEnd solve_with_skip(const Model& m, int mode) {
+  RefineSkip skip(mode);
+  DualSimplex lp;
+  lp.load(m.A, m.obj, m.col_lb, m.col_ub, m.row_lb, m.row_ub);
+  lp.set_objective_offset(m.obj_offset);
+  const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+  LpEnd e;
+  e.status = lp.solve(LpOptions{});
+  const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+  e.iterations = lp.iterations();
+  e.checked = c1.refine_checked - c0.refine_checked, e.applied = c1.refine_applied - c0.refine_applied;
+  e.steps = c1.refine_steps - c0.refine_steps, e.small = c1.refine_small - c0.refine_small;
+  e.objective = lp.objective();
+  e.x = lp.col_values();
+  return e;
+}
+
+}  // namespace
+
+TEST(lp_refine_skip_default_off) {
+  if (std::getenv("MILP_LP_REFINE_SKIP") == nullptr) CHECK(DualSimplex::refine_skip() == 0);
+}
+
+// The LPs above on which the step is taken: it is taken with the switch too, to the same bits.
+TEST(lp_refine_skip_keeps_the_steps) {
+  Refine sw(1);
+  std::vector<Model> lps{read_regression("t0206_lp1937.mps")};
+  for (int k = 43; k <= 46; ++k)
+    for (int num = 128; num < 256; ++num) lps.push_back(two_close_rows(std::ldexp(num / 128.0, -k)));
+  long long applied = 0, small = 0;
+  for (std::size_t i = 0; i < lps.size(); ++i) {
+    const LpEnd off = solve_with_skip(lps[i], 0);
+    CHECK(off.small == 0);
+    if (i == 0) CHECK(off.applied > 0);
+    for (int mode = 1; mode <= 2; ++mode) {
+      const LpEnd on = solve_with_skip(lps[i], mode);
+      CHECK(on.same(off));
+      if (mode == 1) small += on.small;
+    }
+    applied += off.applied;
+  }
+  std::printf("  %d LPs: %lld verdicts refined, %lld ruled out by the bound\n", static_cast<int>(lps.size()), applied, small);
+  CHECK(applied > 1);
+}
+
+// The models above through the solver.
+TEST(lp_refine_skip_solver) {
+  Refine sw(1);
+  const milp_test::ScopedEnv copies("MILP_COPY_DIFF", "0");
+  const struct {
+    const char* file;
+    bool pre;
+  } runs[] = {{"t0206_lp1937.mps", false},       {"t0206_tight_row1937.mps", false}, {"t0206_tight_row1937.mps", true},
+              {"t0845_copy4_1099.mps", false}, {"t0845_copy4_1099.mps", true},     {"t0174_tight_row8221.mps", true}};
+  for (const auto& run : runs) {
+    const Model m = read_regression(run.file);
+    SolveResult off;
+    long long applied_off = 0;
+    for (int mode = 0; mode <= 2; ++mode) {
+      RefineSkip skip(mode);
+      const DualSimplex::CheckCounts c0 = DualSimplex::check_counts();
+      const SolveResult r = solve_as_fuzz(m, run.pre);
+      const DualSimplex::CheckCounts c1 = DualSimplex::check_counts();
+      const long long applied = c1.refine_applied - c0.refine_applied;
+      if (mode == 0) {
+        off = r, applied_off = applied;
+        continue;
+      }
+      if (mode == 1)
+        std::printf("  %s, presolve %d: %lld of %lld verdicts refined, %lld ruled out by the bound\n", run.file, run.pre,
+                    applied, c1.refine_checked - c0.refine_checked, c1.refine_small - c0.refine_small);
+      CHECK(applied == applied_off);
+      CHECK(r.status == off.status && r.stats.nodes == off.stats.nodes);
+      CHECK(LpEnd::same_bits({r.objective, r.bound}, {off.objective, off.bound}));
+      CHECK(LpEnd::same_bits(r.x, off.x));
+    }
+  }
+}
+
+// Random LPs with rows that nearly are multiples of each other, large sides and costs: poor bases, where the bound's safety
+// factor is needed most. Compared (2), then on (1).
+TEST(lp_refine_skip_near_parallel_rows) {
+  Refine sw(1);
+  std::mt19937 rng(1392);
+  auto unit = [&rng] { return static_cast<double>(rng()) / 4294967296.0; };
+  long long checked = 0, small = 0, applied = 0;
+  for (int k = 0; k < 600; ++k) {
+    const Index n = 4 + static_cast<Index>(rng() % 12), base = 2 + static_cast<Index>(rng() % 5);
+    const double size = std::pow(10.0, 9.0 * unit());  // of the sides
+    Model m;
+    std::vector<Index> J, I;
+    std::vector<double> V, x0(n);
+    for (Index j = 0; j < n; ++j) {
+      x0[j] = size * unit();
+      m.obj.push_back(std::ldexp(unit() - 0.3, static_cast<int>(rng() % 14)));
+      m.col_lb.push_back(rng() % 6 == 0 ? -kInf : 0.0);
+      m.col_ub.push_back(4.0 * size);
+    }
+    Index rows = 0;
+    auto add_row = [&](const std::vector<double>& a) {
+      double act = 0.0;
+      for (Index j = 0; j < n; ++j) {
+        if (a[j] == 0.0) continue;
+        J.push_back(j), I.push_back(rows), V.push_back(a[j]);
+        act += a[j] * x0[j];
+      }
+      const bool eq = rng() % 3 == 0;
+      m.row_lb.push_back(eq || rng() % 2 ? act : -kInf);
+      m.row_ub.push_back(eq || m.row_lb.back() == -kInf ? act : act + size);
+      ++rows;
+    };
+    for (Index i = 0; i < base; ++i) {
+      std::vector<double> a(n, 0.0);
+      for (double& v : a)
+        if (rng() % 3 != 0) v = 2.0 * unit() - 1.0;
+      add_row(a);
+      // Up to two near copies: a multiple of the row, some entries off by 2^-20 to 2^-46 of themselves.
+      for (unsigned c = rng() % 3; c > 0; --c) {
+        const double f = 0.25 + 4.0 * unit(), e = std::ldexp(1.0, -20 - static_cast<int>(rng() % 27));
+        std::vector<double> b = a;
+        for (double& v : b) v *= f * (rng() % 2 ? 1.0 + e * unit() : 1.0);
+        add_row(b);
+      }
+    }
+    m.A = SparseMatrix::from_triplets(n, rows, J, I, V);
+    const LpEnd off = solve_with_skip(m, 0), compared = solve_with_skip(m, 2), on = solve_with_skip(m, 1);
+    CHECK(compared.same(off));
+    CHECK(on.same(off));
+    CHECK(on.small == compared.small);
+    checked += off.checked, small += on.small, applied += off.applied;
+  }
+  std::printf("  600 LPs: %lld verdicts, %lld ruled out by the bound, %lld refined\n", checked, small, applied);
+  CHECK(checked > 100);
+  CHECK(small > 0);
+  CHECK(small < checked);
+}
+
+// Without the refinement the switch does nothing.
+TEST(lp_refine_skip_needs_refine) {
+  Refine sw(0);
+  const Model m = read_regression("t0206_lp1937.mps");
+  const LpEnd off = solve_with_skip(m, 0), on = solve_with_skip(m, 1);
+  CHECK(on.same(off));
+  CHECK(on.checked == 0 && on.small == 0);
+}
+
+// MILP_LP_DUALCOUNT_BLOCK (T-1392, on since T-1422): the count by blocks against the old loop, on a solved LP's basis
+// with random statuses, values, bounds, reduced costs (many at the tolerance, one ulp to either side) and tolerance
+// factors.
+TEST(lp_dualcount_block_matches_loop) {
+  if (std::getenv("MILP_LP_DUALCOUNT_BLOCK") == nullptr) CHECK(DualSimplex::dualcount_block());
+  struct Restore {
+    ~Restore() { DualSimplex::set_dualcount_block(-1); }
+  } restore;
+  std::mt19937 rng(1392);
+  auto unit = [&rng] { return static_cast<double>(rng()) / 4294967296.0; };
+  const Index n = 500, m = 37, total = n + m, last = (total - 1) / 128;  // 5 blocks, the last of 25
+  static_assert(total % 128 != 0);
+  std::vector<Index> J, I;
+  std::vector<double> V, c(n), cl(n, 0.0), cu(n, 10.0), rl(m, 5.0), ru(m, kInf);
+  for (Index j = 0; j < n; ++j) {
+    c[j] = 1.0 + unit();
+    for (Index i = 0; i < m; ++i)
+      if (i == j % m || rng() % 10 == 0) J.push_back(j), I.push_back(i), V.push_back(0.5 + unit());
+  }
+  DualSimplex solved;
+  solved.load(SparseMatrix::from_triplets(n, m, J, I, V), c, cl, cu, rl, ru);
+  CHECK(solved.solve(LpOptions{}) == LpStatus::Optimal);
+  const std::vector<VarStatus> basis = solved.get_basis().status;
+  long long found = 0, flips = 0;
+  // where: the block that holds the one infeasible variable; -1: none; -2: any number of them, anywhere.
+  for (Index where = -2; where <= last; ++where) {
+    for (int k = 0; k < 40; ++k) {
+      DualSimplex::DualCountState s;
+      s.status.resize(total), s.x.resize(total), s.d.resize(total), s.lb.resize(total), s.ub.resize(total), s.dftol.resize(total);
+      for (Index j = 0; j < total; ++j) {
+        s.lb[j] = rng() % 5 == 0 ? -kInf : -unit();
+        s.ub[j] = rng() % 5 == 0 ? kInf : rng() % 6 == 0 && s.lb[j] > -kInf ? s.lb[j] : unit();
+        s.dftol[j] = std::ldexp(1.0, static_cast<int>(rng() % 9) - 4);
+        const unsigned kind = rng() % 3;
+        s.status[j] = kind == 0 ? VarStatus::AtLower : kind == 1 ? VarStatus::AtUpper : VarStatus::AtZero;
+        s.x[j] = unit();
+        const double tol = 1e-7 * (rng() % 2 ? s.dftol[j] : 1.0);
+        const double size = rng() % 4 == 0 ? unit() : rng() % 3 == 0 ? tol : std::nextafter(tol, rng() % 2 ? 1.0 : 0.0);
+        s.d[j] = rng() % 2 ? size : -size;
+        if (where != -2) {  // feasible under both tolerances
+          if (kind == 0) s.d[j] = std::abs(s.d[j]);
+          if (kind == 1) s.d[j] = -std::abs(s.d[j]);
+          if (kind == 2) s.d[j] = 0.0;
+        }
+        if (basis[j] == VarStatus::Basic) s.d[j] = 0.0;
+      }
+      bool boxed = false;
+      if (where >= 0) {
+        const Index b = 128 * where, len = std::min<Index>(128, total - b);
+        Index j = b + static_cast<Index>(rng() % static_cast<unsigned>(len));
+        while (basis[j] == VarStatus::Basic) j = b + (j - b + 1) % len;
+        boxed = k % 2 == 0;
+        s.status[j] = VarStatus::AtLower, s.d[j] = -1.0, s.lb[j] = 0.0, s.ub[j] = boxed ? 1.0 : kInf;
+      }
+      for (int arg = 0; arg < 4; ++arg) {
+        const bool flip = (arg & 1) != 0, unscaled = (arg & 2) != 0;
+        DualSimplex::DualCountState a = s, b = s;
+        DualSimplex one = solved, two = solved;
+        DualSimplex::set_dualcount_block(0);
+        const Index loop = one.test_dual_count(a, flip, unscaled);
+        DualSimplex::set_dualcount_block(1);
+        const Index blocks = two.test_dual_count(b, flip, unscaled);
+        CHECK(loop == blocks);
+        CHECK(a.status == b.status);
+        CHECK(LpEnd::same_bits(a.x, b.x));
+        CHECK(a.unscaled_from == b.unscaled_from);
+        if (where == -1) CHECK(loop == 0);
+        if (where >= 0) CHECK(loop == (flip && boxed ? 0 : 1));
+        found += loop;
+        for (Index j = 0; j < total; ++j) flips += basis[j] != VarStatus::Basic && a.status[j] != s.status[j];
+      }
+    }
+  }
+  std::printf("  %lld infeasible variables counted, %lld flipped\n", found, flips);
+  CHECK(found > 0);
+  CHECK(flips > 0);
 }

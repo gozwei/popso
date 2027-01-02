@@ -1406,6 +1406,62 @@ TEST(symmetry_solves_match_enumeration) {
   CHECK(checked >= scaled(90));
 }
 
+TEST(symmetry_rows_obey_the_limits) {
+  // MILP_PRESOLVE_DEADLINE=2 (T-1358): the search for symmetry-breaking rows ends at the solve's limits, and then adds
+  // nothing. Solves under work limits from far below presolve's work up to the whole solve's: whatever they end with is
+  // right for the model, and the same in a second run. Without a limit the solve is the one without the switch, but for the
+  // work count, which has the search for symmetry too.
+  std::mt19937 rng(1358);
+  const milp_test::ScopedEnv no_zerohalf("MILP_NO_ZEROHALF", "1"), min_fix("MILP_SST_MIN_FIX", "0");
+  int counted = 0, stopped = 0, checked = 0;
+  for (int t = 0; t < scaled(20); ++t) {
+    const Model m = small_symmetric_binary(rng, t);
+    const MipProblem p = to_problem(m);
+    if (p.num_cols() > 18) continue;
+    const double opt = enumerate_binary(p);
+    const auto run = [&m](const char* level, double work_limit, double time_limit, bool deterministic) {
+      const milp_test::ScopedEnv on("MILP_PRESOLVE_DEADLINE", level);
+      SolverParams sp;
+      sp.verbosity = 0;
+      sp.threads = 1;
+      sp.deterministic = deterministic;
+      sp.time_limit = time_limit;
+      sp.work_limit = work_limit;
+      sp.mip_rel_gap = 0.0;
+      sp.mip_abs_gap = 1e-9;
+      return solve(m, sp);
+    };
+    const auto right = [&](const SolveResult& r) {
+      if (r.has_solution && (m.violation(r.x).max() > 1e-6 || r.objective < opt - 1e-6)) return false;
+      if (r.status == Status::Optimal) return r.has_solution && std::abs(r.objective - opt) <= 1e-6;
+      if (r.status == Status::Infeasible) return opt == kInf;
+      return (r.status == Status::IterationLimit || r.status == Status::TimeLimit) && r.bound <= opt + 1e-6;
+    };
+    const SolveResult off = run("0", -1.0, 60.0, true), on = run("2", -1.0, 60.0, true);
+    CHECK(right(off) && right(on));
+    CHECK(on.status == off.status && on.x == off.x);
+    CHECK_EQ(on.stats.nodes, off.stats.nodes);
+    CHECK_EQ(on.stats.lp_iterations, off.stats.lp_iterations);
+    CHECK(on.stats.work >= off.stats.work);
+    counted += on.stats.work > off.stats.work;
+    for (double w = 500.0; w < 1.3 * static_cast<double>(on.stats.work); w *= 1.3) {
+      const SolveResult a = run("2", w, 60.0, true), b = run("2", w, 60.0, true);
+      if (!CHECK(right(a))) {
+        std::fprintf(stderr, "  model %d at %g units: status %d, objective %g, bound %g, optimum %g\n", t, w,
+                     static_cast<int>(a.status), a.objective, a.bound, opt);
+      }
+      CHECK(a.status == b.status && a.x == b.x && a.stats.work == b.stats.work && a.stats.nodes == b.stats.nodes);
+      stopped += a.status == Status::IterationLimit;
+      ++checked;
+    }
+    for (const double seconds : {0.0, 0.0005, 0.002}) CHECK(right(run("2", -1.0, seconds, false)));
+  }
+  std::printf("  %d solves under a work limit, %d stopped by it; the search for symmetry counted in %d models\n", checked, stopped,
+              counted);
+  CHECK(counted >= scaled(5));
+  CHECK(stopped >= checked / 4);
+}
+
 TEST(symmetry_filtered_group_orbits) {
   // Seven columns, g0 = (0 1), g1 = (2 3)(4 5), g2 = (1 2): orbits {0, 1, 2, 3} and {4, 5}, 6 fixed.
   auto base = std::make_shared<PermGroup>();

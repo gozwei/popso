@@ -686,6 +686,78 @@ TEST(miqp_row_rule_fixed_integers_again) {
   }
 }
 
+// MILP_MIQP_GAP_BOUND (T-1362): the tree's reduced-cost tightening dropped the optimum, which is better than the incumbent
+// by less than the gap, and the bound shown was the incumbent's value: 1001.2 for 1001.16, and 1.2 for 1.16 at a gap of
+// 0.1. With the switch the bound is at most the optimum, and the answer and the search are the same.
+TEST(miqp_gap_bound_not_above_optimum) {
+  const std::string dir = std::string(MILP_SOURCE_DIR) + "/tests/data/miqp_check/";
+  struct Case {
+    const char* file;
+    double gap, opt;
+  };
+  int above = 0;
+  for (const Case& c : {Case{"gap-bound-1000.lp", 1e-4, 1001.16}, Case{"gap-bound-lock.lp", 0.1, 1.16}}) {
+    const Model m = read_lp(dir + c.file);
+    for (const double gap : {c.gap, 0.0}) {
+      SolverParams p = quiet();
+      p.deterministic = true;
+      p.threads = 1;
+      p.mip_rel_gap = gap;
+      SolveResult r[2];
+      for (const int on : {0, 1}) {
+        milp_test::ScopedEnv env("MILP_MIQP_GAP_BOUND", on ? "1" : nullptr);
+        r[on] = solve(m, p);
+        CHECK(r[on].status == Status::Optimal);
+        CHECK(r[on].objective >= c.opt - 1e-6 && r[on].objective - c.opt <= gap * r[on].objective + 1e-6);
+      }
+      above += r[0].bound > c.opt + 1e-3;
+      CHECK(r[1].bound <= c.opt + 1e-9 * c.opt);
+      CHECK(r[1].objective - r[1].bound <= gap * r[1].objective + 1e-6);
+      CHECK(r[1].objective == r[0].objective);
+      CHECK(r[1].stats.nodes == r[0].stats.nodes);
+      CHECK(!r[1].gap_open);
+      if (gap == 0.0) CHECK(r[1].bound == r[0].bound);
+    }
+    // The race: whichever side ends first, its bound is a bound.
+    SolverParams p = quiet();
+    p.deterministic = false;
+    p.threads = 2;
+    p.mip_rel_gap = c.gap;
+    milp_test::ScopedEnv env("MILP_MIQP_GAP_BOUND", "1");
+    const SolveResult r = solve(m, p);
+    CHECK(r.status == Status::Optimal);
+    CHECK(r.bound <= c.opt + 1e-6);
+  }
+  CHECK(above >= 1);  // the control: without the switch both are above
+}
+
+// T-1402: the dropped points' bounds alone put 999.3675 and 0.46345 here, for bounds that were right: the optima. The dropped
+// boxes are searched after the tree, and the bound is the one without the switch again.
+TEST(miqp_gap_bound_keeps_a_right_bound) {
+  const std::string dir = std::string(MILP_SOURCE_DIR) + "/tests/data/miqp_check/";
+  struct Case {
+    const char* file;
+    double gap, opt;
+  };
+  for (const Case& c : {Case{"gap-bound-right-g001.lp", 1e-4, 999.3825}, Case{"gap-bound-right-g052.lp", 0.1, 0.47}}) {
+    const Model m = read_lp(dir + c.file);
+    SolverParams p = quiet();
+    p.deterministic = true;
+    p.threads = 1;
+    p.mip_rel_gap = c.gap;
+    SolveResult r[2];
+    for (const int on : {0, 1}) {
+      milp_test::ScopedEnv env("MILP_MIQP_GAP_BOUND", on ? "1" : nullptr);
+      r[on] = solve(m, p);
+      CHECK(r[on].status == Status::Optimal);
+      CHECK_NEAR(r[on].objective, c.opt, 1e-6);
+      CHECK_NEAR(r[on].bound, c.opt, 1e-6);
+    }
+    CHECK(r[1].objective == r[0].objective);
+    CHECK(r[1].stats.nodes == r[0].stats.nodes);
+  }
+}
+
 // box_proven_empty: x + 1e9 z <= 1e9 at z = 1 and x >= lo. The proof must beat what the rule lets a point miss: 1e-6 and
 // 4 ulp of 1e9 (0.9e-6) for the row, 1e-6 for x's bound.
 TEST(box_proven_empty_beyond_the_rule) {
@@ -2943,7 +3015,8 @@ TEST(quad_ray_point_of_a_cone) {
 TEST(quad_ray_beside_products) {
   // T-1330: with a cone switched by a binary (x^2 <= k t b) the search ends UNBOUNDED at any feasible point once its LP over
   // finitely many tangents is unbounded, and with a product in the model nothing checked it. MILP_QUAD_RAY_PRODUCT (on by
-  // default since T-1389) asks for a way down of the whole model, and else bounds the LP and searches again.
+  // default since T-1389, at 2 since T-1422) asks for a way down of the whole model, and else bounds the LP and searches
+  // again.
   const auto model = [](const std::string& obj, const std::string& rows, const std::string& bounds, const std::string& bins) {
     return read_lp_string("Minimize\n obj: " + obj + "\nSubject To\n" + rows + "Bounds\n x free\n t >= 0\n" + bounds +
                           "Binaries\n" + bins + "\nEnd\n");

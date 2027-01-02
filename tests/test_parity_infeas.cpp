@@ -1,6 +1,7 @@
-// MILP_PARITY_INFEAS (T-1337; opt-in): equations over integers that contradict each other modulo two
+// MILP_PARITY_INFEAS (T-1337; 2 by default since T-1422): equations over integers that contradict each other modulo two
 // (presolve/parity_infeas.hpp). Small systems against every integer point they have and every set of their equations,
 // larger ones against a plain elimination, what must not be read, the limits, and the presolve and the solver around it.
+// The same again for value 2, with inequalities that are tight by counting (T-1411): "Counted rows" below.
 
 #include <algorithm>
 #include <atomic>
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <string>
@@ -109,17 +111,20 @@ bool feasible_at(const Sys& s, const std::vector<double>& x) {
   });
 }
 
-// Has it a point, with its continuous columns at halves?
-bool has_point(const Sys& s) {
+// Every point, with the continuous columns at halves, until `f` says true; did it?
+bool any_point(const Sys& s, const std::function<bool(const std::vector<double>&)>& f) {
   std::vector<double> x;
   for (const Sys::Col& c : s.cols) x.push_back(c.lb);
   for (;;) {
-    if (feasible_at(s, x)) return true;
+    if (feasible_at(s, x) && f(x)) return true;
     size_t k = 0;
     while (k < x.size() && x[k] == s.cols[k].ub) x[k] = s.cols[k].lb, ++k;
     if (k == x.size()) return false;
     x[k] += s.cols[k].integer ? 1.0 : 0.5;
   }
+}
+bool has_point(const Sys& s) {
+  return any_point(s, [](const std::vector<double>&) { return true; });
 }
 
 // The equations found, summed up as integers.
@@ -200,6 +205,165 @@ Sys factor(int n, double degree) {
   return s;
 }
 
+// ---- Counted rows (MILP_PARITY_INFEAS=2; T-1411) ----
+
+ParityInfeasOptions counted() {
+  ParityInfeasOptions o;
+  o.counted = true;
+  return o;
+}
+
+// The Langford pairing of order n: of the columns of each number k (rows 0 to n - 1) one is taken, and it fills two places
+// k + 1 apart; a place takes at most one. With 2 n places all are needed.
+Sys langford(int n, int places) {
+  Sys s;
+  for (int k = 0; k < n; ++k) s.eq(1.0, {});
+  for (int i = 0; i < places; ++i) s.row(-kInf, 1.0, {});
+  for (int k = 1; k <= n; ++k) {
+    for (int i = 0; i + k + 1 < places; ++i) {
+      const int c = s.col();
+      for (int r : {k - 1, n + i, n + i + k + 1}) s.rows[r].a.push_back({c, 1.0});
+    }
+  }
+  return s;
+}
+
+// A point of langford(n, places), by trying all places for n, then for n - 1 and so on; empty: there is none.
+std::vector<double> langford_point(int n, int places) {
+  std::vector<int> at(n + 1, -1);
+  std::vector<char> full(places, 0);
+  const std::function<bool(int)> put = [&](int k) {
+    if (k == 0) return true;
+    for (int i = 0; i + k + 1 < places; ++i) {
+      if (full[i] || full[i + k + 1]) continue;
+      full[i] = full[i + k + 1] = 1, at[k] = i;
+      if (put(k - 1)) return true;
+      full[i] = full[i + k + 1] = 0;
+    }
+    return false;
+  };
+  if (!put(n)) return {};
+  std::vector<double> x;
+  for (int k = 1; k <= n; ++k) {
+    for (int i = 0; i + k + 1 < places; ++i) x.push_back(at[k] == i);
+  }
+  return x;
+}
+
+// Every two teams meet once (the first rows), and a team plays at most once a round. Column: the pairs in order, by round.
+Sys league(int teams, int rounds) {
+  Sys s;
+  const int pairs = teams * (teams - 1) / 2;
+  for (int k = 0; k < pairs; ++k) s.eq(1.0, {});
+  for (int k = 0; k < teams * rounds; ++k) s.row(-kInf, 1.0, {});
+  int pair = 0;
+  for (int a = 0; a < teams; ++a) {
+    for (int b = a + 1; b < teams; ++b, ++pair) {
+      for (int r = 0; r < rounds; ++r) {
+        const int c = s.col();
+        for (int i : {pair, pairs + a * rounds + r, pairs + b * rounds + r}) s.rows[i].a.push_back({c, 1.0});
+      }
+    }
+  }
+  return s;
+}
+
+// Row i of s times k.
+void scale(Sys& s, int i, double k) {
+  Sys::Row& r = s.rows[i];
+  for (auto& [j, v] : r.a) v *= k;
+  r.lb *= k, r.ub *= k;
+  if (k < 0) std::swap(r.lb, r.ub);
+}
+
+// Does every row with a multiplier hold with equality at x, at the side that the multiplier names?
+bool tight_at(const Sys& s, const std::vector<long long>& y, const std::vector<double>& x) {
+  for (size_t i = 0; i < s.rows.size(); ++i) {
+    double sum = 0.0;
+    for (const auto& [j, v] : s.rows[i].a) sum += v * x[j];
+    if ((y[i] > 0 && sum != s.rows[i].ub) || (y[i] < 0 && sum != s.rows[i].lb)) return false;
+  }
+  return true;
+}
+
+// The rows found with their tight inequalities, summed up as integers.
+void check_counted_found(const Sys& s, const ParityInfeasResult& r) {
+  CHECK(!r.rows.empty());
+  std::vector<long long> sum(s.cols.size(), 0);
+  long long side = 0;
+  for (Index i : r.rows) {
+    const Sys::Row& row = s.rows[i];
+    const long long y = r.counted.y.empty() ? 0 : r.counted.y[i];
+    CHECK(row.lb == row.ub || y != 0);
+    side += std::llround(y > 0 ? row.ub : row.lb);
+    for (const auto& [j, v] : row.a) {
+      CHECK(s.cols[j].integer && is_whole(v));
+      sum[j] += std::llround(v);
+    }
+  }
+  CHECK(side % 2 != 0);
+  CHECK(std::all_of(sum.begin(), sum.end(), [](long long v) { return v % 2 == 0; }));
+}
+
+// Up to 13 columns in 2 to 4 groups. Of a group a number of units is taken, a unit fills some places, and the places have
+// room for just that or for one or two units more. In most systems the places have hidden colours, and a unit of a group
+// always fills an odd number of coloured ones or always an even one, so that counting them modulo two says something. The
+// groups are the equations, or in a mirrored system half of the places are, so that the second reading is needed; there one
+// group is always odd and one even. Rows without a column are avoided (as equations they would be 0 = 1, which nobody has
+// to count for). Some rows negated or scaled, some columns shifted, fixed or general integers, sometimes a row besides.
+Sys supply_and_demand(std::mt19937& rng, bool mirrored) {
+  auto pick = [&rng](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
+  Sys s;
+  const int groups = pick(2, 4), fill = std::clamp(pick(0, 4), 1, 3), over = std::max(0, pick(-2, 2));
+  std::vector<int> need, room, colour;
+  int units = over;
+  for (int g = 0; g < groups; ++g) need.push_back(pick(0, 3) ? 1 : 2), units += fill * need[g];
+  while (units > 0) {
+    room.push_back(std::min(units, pick(0, 3) ? 1 : 2));
+    colour.push_back(pick(0, 1));
+    units -= room.back();
+  }
+  const int places = static_cast<int>(room.size());
+  const bool coloured = pick(0, 9) < 7;
+  std::vector<char> filled(places, 0);
+  for (int g = 0; g < groups; ++g) {
+    const bool least = mirrored || pick(0, 4) == 0;
+    s.row(need[g], least ? kInf : need[g], {});
+  }
+  for (int k = 0; k < places; ++k) s.row(mirrored && pick(0, 1) ? room[k] : -kInf, room[k], {});
+  for (int g = 0; g < groups; ++g) {
+    const int odd = mirrored && g < 2 ? 1 - g : pick(0, 1);
+    int want = pick(2, groups > 3 ? 4 : 5);
+    for (int t = 0; t < 200 && want > 0 && s.cols.size() < 13; ++t) {
+      std::vector<int> at(places, 0);
+      int sum = 0;
+      for (int f = 0; f < fill; ++f) {
+        int k = pick(0, places - 1);
+        for (int again = 0; again < 4 && filled[k]; ++again) k = pick(0, places - 1);
+        ++at[k], sum += colour[k];
+      }
+      if (coloured && sum % 2 != odd && (t < 100 || !s.rows[g].a.empty())) continue;
+      const double ub = pick(0, 6) ? 1.0 : 2.0;
+      const int c = s.col(pick(0, 32) ? 0.0 : 1.0, ub, true, pick(-1, 2));
+      s.rows[g].a.push_back({c, 1.0});
+      for (int k = 0; k < places; ++k) {
+        if (at[k]) s.rows[groups + k].a.push_back({c, static_cast<double>(at[k])}), filled[k] = 1;
+      }
+      --want;
+    }
+  }
+  const int most = pick(0, 3) ? 1 : 3;  // a row scaled alone seldom adds up any more: in a quarter of the systems only
+  for (int i = 0; i < groups + places; ++i) scale(s, i, pick(1, most) * (pick(0, 3) ? 1.0 : -1.0));
+  if (pick(0, 4) == 0) {
+    Terms a;
+    for (int j = 0; j < static_cast<int>(s.cols.size()); ++j) {
+      if (const int v = pick(-2, 2)) a.push_back({j, static_cast<double>(v)});
+    }
+    s.row(-kInf, pick(0, 3), a);
+  }
+  return s;
+}
+
 SolverParams quiet() {
   SolverParams p;
   p.verbosity = 0;
@@ -229,7 +393,10 @@ TEST(parity_infeas_enumeration) {
   }
   std::printf("  %lld refuted, %lld with a point, %lld read again, %lld eliminated (%lld refuted)\n", found, points, later,
               eliminated, eliminated_found);
-  CHECK(found > 2000);
+  // The floors only say that the draw reaches each case. The counts are not the code's: std::uniform_int_distribution
+  // and std::shuffle differ between standard libraries, so each platform draws other systems. Refuted seen: 2094 (Mac),
+  // 2142 and 2151 (Linux).
+  CHECK(found > 1000);
   CHECK(points > 5000);
   CHECK(eliminated > 500);
   CHECK(eliminated_found > 100);
@@ -541,10 +708,10 @@ TEST(parity_infeas_solver) {
     return parity_infeas_runs() - before;
   };
   const Model odd = factor(11, 5.0).model();
-  CHECK(!PresolveOptions::from_env().parity_infeas);
+  CHECK_EQ(PresolveOptions::from_env().parity_infeas, 2);
   SolverParams one = quiet();
   one.node_limit = 1;
-  CHECK_EQ(runs([&] { solve(odd, one); }), 0);
+  CHECK_EQ(runs([&] { solve(odd, one); }), 1);
   env.set("MILP_PARITY_INFEAS", "0");
   CHECK_EQ(runs([&] { solve(odd, one); }), 0);
   env.set("MILP_PARITY_INFEAS", "1");
@@ -617,6 +784,547 @@ TEST(parity_infeas_once) {
     for (int k = 0; k < 40; ++k) a.push_back({first + k, 5.0 + static_cast<double>(rng() % 90)});
     s.row(-kInf, 700.0, a);
   }
+  SolverParams p = quiet();
+  p.node_limit = 2000;
+  const long long before = parity_infeas_runs();
+  const SolveResult r = solve(s.model(), p);
+  CHECK(r.stats.nodes > 1);
+  CHECK(r.has_solution);
+  CHECK_EQ(parity_infeas_runs() - before, 1);
+}
+
+// ---- Counted rows (MILP_PARITY_INFEAS=2; T-1411) ----
+
+// Langford pairings of order 1 to 12: found where there is none, never where a point exists; the rows in other forms.
+TEST(parity_infeas_counted_langford) {
+  for (int n = 1; n <= 12; ++n) {
+    const Sys s = langford(n, 2 * n);
+    const std::vector<double> x = langford_point(n, 2 * n);
+    const bool point = !x.empty();
+    CHECK_EQ(point, n % 4 == 0 || n % 4 == 3);
+    if (point) CHECK(feasible_at(s, x));
+    auto check = [&](const Sys& t, Index tight) {
+      const ParityInfeasResult r = run(t, counted());
+      CHECK_EQ(r.counted.rows, tight);
+      CHECK_EQ(r.outcome == Outcome::Found, !point);
+      if (!point) check_counted_found(t, r);
+      if (point && tight > 0) CHECK(tight_at(t, r.counted.y, x));
+      return r;
+    };
+    if (n == 1) {  // its number has no column: 0 = 1
+      CHECK(run(s).outcome == Outcome::Found);
+      check(s, 0);
+      continue;
+    }
+    const ParityInfeasResult r = check(s, 2 * n);
+    CHECK_EQ(r.counted.supply, 2 * n);
+    CHECK_EQ(r.counted.demand, n);
+    CHECK_EQ(r.counted.parts, 1);
+    CHECK_EQ(r.equations, 3 * n);
+    CHECK(run(s).outcome != Outcome::Found);  // the n equations alone
+    CHECK(run(s).counted.y.empty());
+
+    Sys t = s;  // the places as equations: then nothing has to be counted
+    for (int i = n; i < 3 * n; ++i) t.rows[i].lb = 1.0;
+    check(t, 0);
+    CHECK_EQ(run(t).outcome == Outcome::Found, !point);
+    for (int k = 0; k < n; ++k) t.rows[k].ub = kInf;  // and the numbers at least once: the second reading
+    check(t, n);
+    t = s;
+    for (int i = 0; i < 3 * n; ++i) scale(t, i, -1.0);
+    check(t, 2 * n);
+    t = s;  // all places and one number times 3: it is taken twice, the others six times
+    for (int i = n; i < 3 * n; ++i) scale(t, i, 3.0);
+    scale(t, 0, 3.0);
+    const std::vector<long long> y = check(t, 2 * n).counted.y;
+    CHECK(y[0] == -2 && y[1] == -6 && y[n] == 1);
+    // One row alone times 3 is the same row, but it does not add up any more, since a supply row is laid out once. A number
+    // times 3 does not fit into the two units that each of its columns has: nothing is claimed.
+    auto nothing = [&](const Sys& u) {
+      const ParityInfeasResult q = run(u, counted());
+      CHECK(q.counted.y.empty() && q.counted.rows == 0 && q.outcome != Outcome::Found);
+    };
+    t = s;
+    scale(t, 0, 3.0);
+    nothing(t);
+    // The first place times 3 offers two units more, 2n + 2, and every number is still taken twice: nothing is claimed. But
+    // in order 2 the number 2 has one column only, over the first place, and is taken four times: 2 * 1 + 4 * 1 = 3 + 3.
+    t = s;
+    scale(t, n, 3.0);
+    if (n == 2) check(t, 4);
+    else nothing(t);
+    // One place more, one unit left over: nothing is said, and there is a point more often.
+    const Sys more = langford(n, 2 * n + 1);
+    const ParityInfeasResult q = run(more, counted());
+    CHECK(q.counted.y.empty() && q.counted.rows == 0 && q.counted.parts == 0);
+    CHECK(q.outcome != Outcome::Found);
+    CHECK(feasible_at(more, langford_point(n, 2 * n + 1)));
+  }
+  // Order 26 is ponderthis0517-inf: the numbers of T-1408's count, with the work of the proof.
+  const ParityInfeasResult r = run(langford(26, 52), counted());
+  CHECK(r.outcome == Outcome::Found);
+  CHECK_EQ(r.counted.rows, 52);
+  CHECK_EQ(r.rows.size(), 39u);
+  CHECK_EQ(r.work, 92182);
+}
+
+// 9 teams meet each other once: not in 8 rounds, since one of them would rest in each, but in 9.
+TEST(parity_infeas_counted_league) {
+  const Sys s = league(9, 8);
+  CHECK(run(s).outcome != Outcome::Found);
+  const ParityInfeasResult r = run(s, counted());
+  CHECK(r.outcome == Outcome::Found);
+  CHECK_EQ(r.counted.rows, 72);
+  CHECK_EQ(r.counted.demand, 36);
+  CHECK_EQ(r.rows.size(), 9u);  // the teams of one round
+  check_counted_found(s, r);
+  Sys t = s;
+  for (int i = 0; i < 108; ++i) scale(t, i, i % 2 ? -3.0 : 3.0);
+  CHECK(run(t, counted()).outcome == Outcome::Found);
+  t = s;
+  for (int i = 36; i < 108; ++i) t.rows[i].lb = 1.0;
+  CHECK(run(t).outcome == Outcome::Found);
+  CHECK(run(t, counted()).outcome == Outcome::Found);
+
+  const Sys nine = league(9, 9);
+  std::vector<double> x;  // teams a and b meet in round a + b modulo 9
+  for (int a = 0; a < 9; ++a) {
+    for (int b = a + 1; b < 9; ++b) {
+      for (int k = 0; k < 9; ++k) x.push_back((a + b) % 9 == k);
+    }
+  }
+  CHECK(feasible_at(nine, x));
+  const ParityInfeasResult q = run(nine, counted());
+  CHECK(q.outcome != Outcome::Found);
+  CHECK(q.counted.y.empty());
+  // 8 teams in 7 rounds: every row is tight and there is a point (team 7 meets the one that would rest).
+  const Sys even = league(8, 7);
+  x.clear();
+  for (int a = 0; a < 8; ++a) {
+    for (int b = a + 1; b < 8; ++b) {
+      for (int k = 0; k < 7; ++k) x.push_back((b == 7 ? 2 * a : a + b) % 7 == k);
+    }
+  }
+  CHECK(feasible_at(even, x));
+  const ParityInfeasResult e = run(even, counted());
+  CHECK(e.outcome != Outcome::Found);
+  CHECK_EQ(e.counted.rows, 56);
+  CHECK(tight_at(even, e.counted.y, x));
+}
+
+// What is read and what is not. The base: 3 teams in 2 rounds (3 pairs, 6 team-rounds, 6 columns).
+TEST(parity_infeas_counted_rows) {
+  auto tight = [](const std::function<void(Sys&)>& f) {
+    Sys s = league(3, 2);
+    f(s);
+    const ParityInfeasResult r = run(s, counted());
+    CHECK_EQ(r.outcome == Outcome::Found, r.counted.rows > 0);
+    return r.counted.rows;
+  };
+  CHECK_EQ(tight([](Sys&) {}), 6);
+  // A column: continuous, without a lower bound, with one that is not whole or too large; its upper bound does not matter.
+  CHECK_EQ(tight([](Sys& s) { s.cols[0].integer = false; }), 0);
+  CHECK_EQ(tight([](Sys& s) { s.cols[0].lb = -kInf; }), 0);
+  CHECK_EQ(tight([](Sys& s) { s.cols[0].lb = -0x1p32; }), 0);
+  CHECK_EQ(tight([](Sys& s) { s.cols[0].ub = kInf; }), 6);
+  // A coefficient: a half, one of the other sign.
+  CHECK_EQ(tight([](Sys& s) { s.rows[3].a[0].second = 1.5; }), 0);
+  CHECK_EQ(tight([](Sys& s) { s.rows[0].a[0].second = 1.5; }), 0);
+  CHECK_EQ(tight([](Sys& s) { s.rows[3].a[0].second = -1.0; }), 0);
+  // A side: not whole, one unit more, one less (then no point is left at all, and that is not claimed here).
+  CHECK_EQ(tight([](Sys& s) { s.rows[3].ub = 1.5; }), 0);
+  CHECK_EQ(tight([](Sys& s) { s.rows[3].ub = 2.0; }), 0);
+  CHECK_EQ(tight([](Sys& s) { s.rows[3].ub = 0.0; }), 0);
+  CHECK_EQ(tight([](Sys& s) { s.rows[3].ub = kInf; }), 0);
+  // A lower side that says nothing beside the upper one; one that does makes the row neither supply nor demand.
+  CHECK_EQ(tight([](Sys& s) { s.rows[3].lb = 0.0; }), 6);
+  CHECK_EQ(tight([](Sys& s) { s.rows[3].ub = 2.0, s.rows[3].lb = 1.0; }), 0);
+  // Counted from the lower bounds: columns from 5 on, and from -3 on.
+  for (const double by : {5.0, -3.0}) {
+    CHECK_EQ(tight([by](Sys& s) {
+      for (Sys::Col& c : s.cols) c.lb += by, c.ub += by;
+      for (Sys::Row& r : s.rows) {
+        const double sum = by * static_cast<double>(r.a.size());
+        r.lb += sum, r.ub += sum;
+      }
+    }), 6);
+  }
+  // A column of a demand row in no supply row: it may meet the demand alone, unless it is fixed.
+  CHECK_EQ(tight([](Sys& s) { s.rows[0].a.push_back({s.col(), 1.0}); }), 0);
+  CHECK_EQ(tight([](Sys& s) { s.rows[0].a.push_back({s.col(0.0, 0.0), 1.0}); }), 6);
+  CHECK_EQ(tight([](Sys& s) {
+    s.rows[0].a.push_back({s.col(3.0, 3.0), 2.0});
+    s.rows[0].lb = s.rows[0].ub = 7.0;
+  }), 6);
+  CHECK_EQ(tight([](Sys& s) {
+    s.rows[3].a.push_back({s.col(3.0, 3.0), 2.0});
+    s.rows[3].ub = 7.0;
+  }), 6);
+  {  // the numbers' size, with all supply in one row: x + y <= b, x >= b - 1, y >= 1
+    auto one = [](double b) {
+      Sys s;
+      s.col(0.0, kInf), s.col(0.0, kInf);
+      s.row(-kInf, b, {{0, 1.0}, {1, 1.0}});
+      s.row(b - 1.0, kInf, {{0, 1.0}});
+      s.row(1.0, kInf, {{1, 1.0}});
+      const CountedRows r = counted_rows(problem(s));
+      CHECK(r.y.empty() || counted_rows_hold(problem(s), r.y));
+      return r.rows;
+    };
+    CHECK_EQ(one(5.0), 3);
+    CHECK_EQ(one(0x1p31), 3);
+    CHECK_EQ(one(0x1p31 + 1.0), 0);
+    CHECK_EQ(one(0x1p53), 0);
+  }
+  {  // a row with products besides its matrix entries
+    MipProblem p = problem(league(3, 2));
+    p.lifted_rows.push_back({3, {}});
+    CHECK_EQ(counted_rows(p).rows, 0);
+  }
+  // Two parts, one of them with a unit left over: only the other one is tight. A fixed column does not join them.
+  for (const int link : {0, 1, 2}) {
+    Sys s = league(3, 2);
+    const Sys b = langford(3, 7);
+    const int cols = static_cast<int>(s.cols.size()), rows = static_cast<int>(s.rows.size());
+    s.cols.insert(s.cols.end(), b.cols.begin(), b.cols.end());
+    for (Sys::Row r : b.rows) {
+      for (auto& [j, v] : r.a) j += cols;
+      s.rows.push_back(r);
+    }
+    if (link > 0) {  // a column in a demand row of each, and in no supply row but one: fixed or not
+      const int c = s.col(0.0, link == 1 ? 0.0 : 1.0);
+      for (int i : {0, rows, rows + 3}) s.rows[i].a.push_back({c, 1.0});
+    }
+    const ParityInfeasResult r = run(s, counted());
+    CHECK_EQ(r.counted.rows, link == 2 ? 0 : 6);
+    CHECK_EQ(r.counted.parts, link == 2 ? 0 : 1);
+    CHECK_EQ(r.outcome == Outcome::Found, link != 2);
+    for (int i = rows; link != 2 && i < static_cast<int>(s.rows.size()); ++i) CHECK_EQ(r.counted.y[i], 0);
+  }
+  CHECK(counted_rows(problem(Sys{})).y.empty());
+}
+
+// The certificate's check on its own: the right multipliers, and every way to be wrong.
+TEST(parity_infeas_counted_check) {
+  const MipProblem p = problem(league(9, 8));
+  const std::vector<long long> y = counted_rows(p).y;
+  REQUIRE(y.size() == 108);
+  CHECK(counted_rows_hold(p, y));
+  CHECK(counted_rows_hold(p, std::vector<long long>(108, 0)));  // says nothing of any row
+  for (size_t i = 0; i < y.size(); ++i) {
+    for (const long long by : {-1LL, 1LL, -y[i], 1LL << 40}) {
+      std::vector<long long> z = y;
+      z[i] += by;
+      CHECK(!counted_rows_hold(p, z));
+    }
+  }
+  std::vector<long long> z = y;
+  for (long long& v : z) v *= 1000000007;  // a multiple is as good
+  CHECK(counted_rows_hold(p, z));
+  for (long long& v : z) v = -v;  // the open sides of the places
+  CHECK(!counted_rows_hold(p, z));
+  z = y, z.pop_back();
+  CHECK(!counted_rows_hold(p, z));
+  z = y, z.push_back(0);
+  CHECK(!counted_rows_hold(p, z));
+  CHECK(!counted_rows_hold(p, {}));
+
+  // It has to hold before an inequality is taken for an equation, whatever the rows are; without it none is.
+  const std::vector<Index> round{36, 44, 52, 60, 68, 76, 84, 92, 100};
+  CHECK(parity_contradiction(p, round, &y));
+  CHECK(!parity_contradiction(p, round));
+  z = y, z[0] -= 1;
+  CHECK(!parity_contradiction(p, round, &z));
+  z.assign(108, 0);
+  CHECK(!parity_contradiction(p, round, &z));
+
+  // x + y + z <= 2 with x >= 1 and y >= 1 in rows: z is left with 1, so its lower bound is needed; no upper one is.
+  const std::vector<long long> w{1, -1, -1};
+  auto holds = [](const std::vector<long long>& v, const std::function<void(Sys&)>& f) {
+    Sys s;
+    s.col(0.0, 3.0), s.col(0.0, 3.0), s.col(0.0, 3.0);
+    s.row(-kInf, 2.0, {{0, 1.0}, {1, 1.0}, {2, 1.0}});
+    s.row(1.0, kInf, {{0, 1.0}}), s.row(1.0, kInf, {{1, 1.0}});
+    f(s);
+    return counted_rows_hold(problem(s), v);
+  };
+  CHECK(holds(w, [](Sys&) {}));
+  CHECK(holds(w, [](Sys& s) { for (Sys::Col& c : s.cols) c.ub = kInf; }));
+  CHECK(holds(w, [](Sys& s) { s.cols[0].lb = s.cols[1].lb = -kInf; }));
+  CHECK(!holds(w, [](Sys& s) { s.cols[2].lb = -kInf; }));
+  CHECK(!holds(w, [](Sys& s) { s.cols[2].lb = -1.0; }));
+  CHECK(!holds(w, [](Sys& s) { s.cols[2].lb = 0.5; }));
+  CHECK(!holds(w, [](Sys& s) { s.cols[2].lb = 1.0; }));  // no point is left: not claimed
+  CHECK(!holds(w, [](Sys& s) { s.rows[0].ub = kInf; }));
+  CHECK(!holds(w, [](Sys& s) { s.rows[1].lb = -kInf; }));
+  CHECK(!holds(w, [](Sys& s) { s.rows[1].lb = 0.5, s.rows[2].lb = 1.5; }));  // it adds up, but in halves
+  CHECK(!holds(w, [](Sys& s) { s.rows[0].a[0].second = s.rows[1].a[0].second = 1.5; }));
+  // The negated form needs the upper bound: -x - y - z >= -2, z in [-3, 0] with the coefficient -1.
+  const std::vector<long long> u{1, -1, -1};
+  auto turned = [](double ub) {
+    return [ub](Sys& s) { s.rows[0].a[2].second = -1.0, s.cols[2].lb = -3.0, s.cols[2].ub = ub; };
+  };
+  CHECK(holds(u, turned(0.0)));
+  CHECK(!holds(u, turned(kInf)));
+  CHECK(!holds(u, turned(1.0)));
+  // Products and sums beyond 64 bits: refused, also where they would wrap round to the right number.
+  constexpr long long kBig = 1LL << 62;
+  CHECK(holds({kBig, -kBig, -kBig}, [](Sys& s) { s.rows[0].ub = 0.0, s.rows[1].lb = s.rows[2].lb = 0.0; }));
+  CHECK(!holds({kBig, -kBig, -kBig}, [](Sys&) {}));
+  CHECK(!holds({std::numeric_limits<long long>::min(), 0, 0}, [](Sys& s) { s.rows[0].lb = 0.0; }));
+  CHECK(!holds({0, std::numeric_limits<long long>::min(), 0}, [](Sys&) {}));
+  CHECK(!holds({4, 0, 0}, [](Sys& s) {  // 4 * 2^62 = 2^64 is 0 in 64 bits, but a coefficient ends at 2^31
+    s.rows[0] = {-kInf, 0.0, {{0, 0x1p62}}};
+    s.cols[0].lb = -1.0;
+  }));
+  CHECK(!holds({1LL << 33, 1LL << 33, 0}, [](Sys& s) {  // 2^33 * 2^31 = 2^64
+    for (int i : {0, 1}) s.rows[i] = {-kInf, 0.0, {{0, 0x1p31}}};
+    s.cols[0].lb = -1.0;
+  }));
+  {
+    MipProblem q = p;
+    q.lifted_rows.push_back({40, {}});
+    CHECK(!counted_rows_hold(q, y));
+    CHECK(!parity_contradiction(q, round, &y));
+  }
+}
+
+// At least 500 small systems of both kinds against every point: no contradiction where there is one, and every row called
+// tight is met with equality at each. Then the check alone, on multipliers that nothing has chosen.
+TEST(parity_infeas_counted_enumeration) {
+  for (const bool mirrored : {false, true}) {
+    long long points = 0, tight = 0, tight_points = 0, found = 0, equations_alone = 0, held = 0;
+    for (int it = 0; it < 1000; ++it) {
+      std::mt19937 rng((mirrored ? 14120000u : 14110000u) + static_cast<unsigned>(it));
+      const Sys s = supply_and_demand(rng, mirrored);
+      const MipProblem p = problem(s);
+      const ParityInfeasResult before = parity_infeas(p), r = parity_infeas(p, counted());
+      const bool point = has_point(s);
+      CHECK(!(r.outcome == Outcome::Found && point));
+      CHECK(!(before.outcome == Outcome::Found && r.outcome != Outcome::Found));
+      if (r.outcome == Outcome::Found) check_counted_found(s, r);
+      CHECK_EQ(r.counted.y.empty(), r.counted.rows == 0);
+      if (r.counted.rows > 0) {
+        CHECK(counted_rows_hold(p, r.counted.y));
+        CHECK(!any_point(s, [&](const std::vector<double>& x) { return !tight_at(s, r.counted.y, x); }));
+      }
+      points += point, tight += r.counted.rows > 0, tight_points += r.counted.rows > 0 && point;
+      found += r.outcome == Outcome::Found, equations_alone += before.outcome == Outcome::Found;
+      // The multipliers with one or two of them changed, or all of them small numbers.
+      for (int k = 0; k < 20; ++k) {
+        std::vector<long long> y = r.counted.y;
+        if (y.empty() || k % 2) {
+          y.assign(s.rows.size(), 0);
+          for (long long& v : y) v = static_cast<long long>(rng() % 5) - 2;
+        } else {
+          for (int c = 0; c <= k % 4 / 2; ++c) y[rng() % y.size()] += rng() % 2 ? 1 : -1;
+        }
+        if (!counted_rows_hold(p, y)) continue;
+        ++held;
+        CHECK(!any_point(s, [&](const std::vector<double>& x) { return !tight_at(s, y, x); }));
+      }
+    }
+    std::printf("  %s: %lld with a point; tight rows in %lld (%lld with a point), %lld refuted (%lld by the equations alone), "
+                "%lld other multipliers held\n", mirrored ? "mirrored" : "plain", points, tight, tight_points, found,
+                equations_alone, held);
+    CHECK(points > 100);
+    CHECK(tight > 100);
+    CHECK(tight_points > 20);
+    CHECK(found > equations_alone + 20);
+    CHECK(held > 20);
+  }
+}
+
+// The limits: the caller's stop before every pass, in both readings; the elimination's work limit; the work is linear.
+TEST(parity_infeas_counted_limits) {
+  const MipProblem p = problem(langford(10, 20));
+  // Asked before each pass: three times in the first reading; the second has no demand and ends after its first pass.
+  int asks = 0;
+  const CountedRows full = counted_rows(p, [&asks] { return ++asks, false; });
+  CHECK_EQ(asks, 4);
+  CHECK_EQ(full.rows, 20);
+  for (int at = 1; at <= 4; ++at) {  // 1: before the first reading; 4: between the two
+    int k = 0;
+    const CountedRows r = counted_rows(p, [&k, at] { return ++k == at; });
+    CHECK(r.stopped && r.y.empty() && r.rows == 0);
+    CHECK_EQ(k, at);
+    CHECK(at == 1 ? r.work == 0 || r.work == p.num_rows() : r.work > 0);
+    CHECK(r.work < full.work);
+    k = 0;
+    ParityInfeasOptions o = counted();
+    o.stop = [&k, at] { return ++k == at; };
+    CHECK(parity_infeas(p, o).outcome == Outcome::Stopped);
+  }
+  {  // both readings in full: groups as equations and as least numbers, places as equations and as most
+    Sys s = league(3, 2);
+    const Sys b = league(3, 2);
+    for (size_t j = 0; j < b.cols.size(); ++j) s.col();
+    for (size_t i = 0; i < b.rows.size(); ++i) {
+      Sys::Row r = b.rows[i];
+      for (auto& [j, v] : r.a) j += 6;
+      if (i < 3) r.ub = kInf; else r.lb = 1.0;
+      s.rows.push_back(r);
+    }
+    const MipProblem q = problem(s);
+    asks = 0;
+    const CountedRows r = counted_rows(q, [&asks] { return ++asks, false; });
+    CHECK_EQ(asks, 6);
+    CHECK_EQ(r.rows, 9);  // 6 places by the first reading, 3 least numbers by the second
+    CHECK(counted_rows_hold(q, r.y));
+    CHECK_EQ(r.work, 2 * (2 * q.num_rows() + q.num_cols() + 5 * q.A.nnz()) + q.num_rows());
+  }
+  // The elimination: no answer below the work that it takes, and nothing claimed.
+  const ParityInfeasResult all = parity_infeas(p, counted());
+  CHECK(all.outcome == Outcome::Found && all.classes > 0);
+  long long without = 0;
+  bool seen = false;
+  for (long long w = 0; w <= 40000; w += 500) {
+    ParityInfeasOptions o = counted();
+    o.max_work = w;
+    const ParityInfeasResult r = parity_infeas(p, o);
+    CHECK(r.outcome == Outcome::Found || (r.outcome == Outcome::Budget && r.rows.empty()));
+    CHECK(!seen || r.outcome == Outcome::Found);
+    seen = seen || r.outcome == Outcome::Found;
+    without += r.outcome == Outcome::Budget;
+  }
+  CHECK(seen);
+  CHECK(without > 1);
+  // 900 rows in classes of their own over 134,550 columns do not fit into the default limit: the elimination is not begun.
+  const Sys big = langford(300, 600);
+  const ParityInfeasResult r = run(big, counted());
+  CHECK(r.outcome == Outcome::Budget && r.rows.empty());
+  CHECK_EQ(r.counted.rows, 600);
+  long long nnz = 0;
+  for (const Sys::Row& row : big.rows) nnz += static_cast<long long>(row.a.size());
+  CHECK(r.counted.work <= 10 * nnz);
+}
+
+// The presolve: value 2 finds what value 1 does not, and changes nothing else.
+TEST(parity_infeas_counted_presolve) {
+  const Logger log(0);
+  auto options = [](int level) {
+    PresolveOptions o;
+    o.threads = 1;
+    o.parity_infeas = level;
+    return o;
+  };
+  Presolver pre;
+  const MipProblem p = problem(league(9, 8));
+  CHECK(pre.run(p, options(2), log) == PresolveStatus::Infeasible);
+  CHECK_EQ(pre.stats().parity_infeas_rows, 9);
+  CHECK(pre.run(p, options(1), log) == PresolveStatus::Reduced);
+  CHECK_EQ(pre.stats().parity_infeas_rows, 0);
+  std::atomic<bool> stop{true};
+  PresolveOptions o = options(2);
+  o.stop = &stop;
+  CHECK(pre.run(p, o, log) != PresolveStatus::Infeasible);
+  int found = 0;
+  for (int it = 0; it < 300; ++it) {
+    std::mt19937 rng(14130000u + static_cast<unsigned>(it));
+    const Sys s = supply_and_demand(rng, it % 2);
+    const MipProblem q = problem(s);
+    const PresolveStatus one = pre.run(q, options(1), log);  // often Infeasible too, by the steps after the proof
+    const Index rows = pre.reduced().num_rows(), cols = pre.reduced().num_cols();
+    const PresolveStatus two = pre.run(q, options(2), log);
+    if (parity_infeas(q, counted()).outcome == Outcome::Found) {
+      CHECK(two == PresolveStatus::Infeasible);
+      CHECK(!has_point(s));
+      ++found;
+      continue;
+    }
+    CHECK(two == one);
+    CHECK_EQ(pre.reduced().num_rows(), rows);
+    CHECK_EQ(pre.reduced().num_cols(), cols);
+  }
+  CHECK(found > 20);
+}
+
+// The solver: where value 2 is asked for, where it is switched off, and what it answers.
+TEST(parity_infeas_counted_solver) {
+  milp_test::ScopedEnv env("MILP_PARITY_INFEAS", nullptr);
+  auto runs = [](const std::function<void()>& f) {
+    const long long before = parity_infeas_runs();
+    f();
+    return parity_infeas_runs() - before;
+  };
+  auto level = [] { return PresolveOptions::from_env().parity_infeas; };
+  CHECK_EQ(level(), 2);  // the default since T-1422
+  for (const auto& [text, value] : {std::pair<const char*, int>{"", 2}, {"0", 0}, {"1", 1}, {"2", 2}, {"7", 2}}) {
+    env.set("MILP_PARITY_INFEAS", text);
+    CHECK_EQ(level(), value);
+  }
+  const milp_test::ScopedEnv orbits("MILP_ORBIT_PROOF", "0");  // it proves this league infeasible at no node too
+  const Model m = league(9, 8).model();
+  SolverParams one = quiet();
+  one.node_limit = 1;
+  // `proof`: the solve ends before the search, at no node. Without the proof the root's cuts may end it too, at one node
+  // (they do with MILP_CUT_OFF_KEEP=1, the default since T-1389): right as well, but not this proof's answer.
+  auto solved = [&runs](const Model& k, const SolverParams& p, bool proof, long long asked) {
+    CHECK_EQ(runs([&] {
+      const SolveResult r = solve(k, p);
+      CHECK_EQ(r.status == Status::Infeasible && r.stats.nodes == 0, proof);
+      CHECK(!r.has_solution);
+    }), asked);
+  };
+  env.set("MILP_PARITY_INFEAS", "2");
+  solved(m, quiet(), true, 1);
+  env.set("MILP_PARITY_INFEAS", "1");  // the equations alone say nothing here
+  solved(m, one, false, 1);
+  env.set("MILP_PARITY_INFEAS", "2");
+  {
+    SolverParams p = one;  // --no-presolve
+    p.presolve = false;
+    solved(m, p, false, 0);
+  }
+  {
+    const milp_test::ScopedEnv off("MILP_PRESOLVE_OFF", "parity_infeas");
+    CHECK_EQ(level(), 0);
+    solved(m, one, false, 0);
+  }
+  {  // not the user's own model any more (SearchOptions::as_given): a semi-integer column, an indicator row
+    Model k = m;
+    k.col_type[0] = VarType::SemiInteger;
+    k.col_lb[0] = 1.0, k.col_ub[0] = 3.0;
+    CHECK_EQ(runs([&] { solve(k, one); }), 0);
+    Model q = m;
+    IndicatorConstraint c;
+    c.binary = 0, c.cols = {1, 2}, c.coefs = {1.0, 1.0}, c.lb = c.ub = 1.0;
+    q.indicators.push_back(c);
+    CHECK_EQ(runs([&] { solve(q, one); }), 0);
+  }
+  // Every answer against every point.
+  long long infeasible = 0;
+  for (int it = 0; it < 300; ++it) {
+    std::mt19937 rng(14140000u + static_cast<unsigned>(it));
+    const Sys s = supply_and_demand(rng, it % 2);
+    const SolveResult r = solve(s.model(), quiet());
+    double best = kInf;
+    any_point(s, [&](const std::vector<double>& x) {
+      double cost = 0.0;
+      for (size_t j = 0; j < x.size(); ++j) cost += s.cols[j].cost * x[j];
+      best = std::min(best, cost);
+      return false;
+    });
+    CHECK(r.status == (best < kInf ? Status::Optimal : Status::Infeasible));
+    if (best < kInf) CHECK(std::abs(r.objective - best) < 1e-6);
+    infeasible += best == kInf;
+  }
+  CHECK(infeasible > 50);
+}
+
+// Not in a sub-MIP nor in a restart, whose rows are a presolve's: once a solve.
+TEST(parity_infeas_counted_once) {
+  const milp_test::ScopedEnv env("MILP_PARITY_INFEAS", "2");
+  Sys s = league(6, 5);
+  std::mt19937 rng(17);
+  const int first = static_cast<int>(s.cols.size());
+  for (int k = 0; k < 40; ++k) s.col(0.0, 1.0, true, -1.0 - static_cast<double>(rng() % 20));
+  for (int i = 0; i < 8; ++i) {
+    Terms a;
+    for (int k = 0; k < 40; ++k) a.push_back({first + k, 5.0 + static_cast<double>(rng() % 90)});
+    s.row(-kInf, 700.0, a);
+  }
+  CHECK_EQ(run(s, counted()).counted.rows, 30);
   SolverParams p = quiet();
   p.node_limit = 2000;
   const long long before = parity_infeas_runs();

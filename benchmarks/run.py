@@ -63,7 +63,7 @@ REPO = BENCH.parent
 sys.path.insert(0, str(BENCH))
 
 from lib import mps  # noqa: E402
-from lib.proc import crash_of, kill_all, run_capped  # noqa: E402
+from lib.proc import children_cpu, crash_of, kill_all, run_capped  # noqa: E402
 from lib import crash_trace  # noqa: E402
 from lib import localcap  # noqa: E402
 from lib import primal  # noqa: E402
@@ -491,8 +491,10 @@ def log_dual(log_path):
 
 
 def log_stats(log_path):
-    """Search statistics from popso's log (summary lines; {} without a log). Read for every status, also at a limit
-    or with a failed check, so that ab.py --det can compare the arms' counts of every run that printed them."""
+    """Search statistics from popso's log at verbosity 2 (counters_flag; {} without a log). Read for every status, also
+    at a limit or with a failed check, so that ab.py --det can compare the arms' counts of every run that printed them.
+    "Verbosity 1" in the comments below is the level of a line in the sources: since T-1344 verbosity 2 prints the lines
+    of levels 1 and 2, and verbosity 1 the short log for a user."""
     try:
         text = log_path.read_text(errors="replace")
     except OSError:
@@ -1080,6 +1082,16 @@ def crash_report(log_path, rec):
     return (frames[0][:300] if frames else ""), (before[-1][:200] if before else "")
 
 
+def counters_flag(solver_cmd):
+    """The arguments that make popso print the counters which log_stats reads: since T-1344 its default log is a short
+    one without them. A binary from before it prints them by default, and at verbosity 2 more lines, none fewer. Left
+    out where the command sets a verbosity itself, and for a script (benchmarks/tools/highs_cli.py), which need not
+    know the option: a script that runs popso passes it on its own."""
+    if "--verbosity" in solver_cmd or any(w.endswith(".py") for w in solver_cmd):
+        return []
+    return ["--verbosity", "2"]
+
+
 def run_one(path, args, solver_cmd, tmpdir, refs):
     name = inst_name(path)
     tmpdir.mkdir(parents=True, exist_ok=True)  # survive external cleanup of results/tmp
@@ -1087,7 +1099,7 @@ def run_one(path, args, solver_cmd, tmpdir, refs):
     if sol_path.exists():
         sol_path.unlink()
     cmd = solver_cmd + [str(path), "--sol", str(sol_path), "--time-limit", f"{args.time_limit:g}",
-                        "--threads", str(args.threads)]
+                        "--threads", str(args.threads), *counters_flag(solver_cmd)]
     if args.gap is not None:
         cmd += ["--gap", f"{args.gap:g}"]
     if args.mem_limit and not args.no_solver_mem_flag:
@@ -1122,13 +1134,17 @@ def run_one(path, args, solver_cmd, tmpdir, refs):
     with slots.slot(args.threads, args.mem_limit or 0), localcap.hold(args.threads, shlex.join(cmd)), \
             open(log_path, "wb") as log:
         started = time.time()  # the run's start (epoch s): ab.py --queue shows from it that a pair ran side by side
+        cpu0 = children_cpu()
         # RSS watchdog: kill at 125% of the limit given to the solver
         rc, reason, wall, peak = run_capped(cmd, args.time_limit + grace,
                                             args.mem_limit * 1.25 if args.mem_limit else None,
                                             stdout=log, stderr=subprocess.STDOUT)
+        cpu1 = children_cpu()
     rec = {"instance": name, "file": repo_rel(path), "time": wall, "returncode": rc,
            "peak_rss_mb": round(peak, 1), "status": None, "objective": None, "class": None,
            "message": "", "started": round(started, 3)}
+    if args.jobs == 1 and cpu1 is not None:  # processor seconds: cpu_time / time is the number of cores the run used
+        rec["cpu_time"] = round(cpu1 - cpu0, 3)  # (with -j above 1 the other runs' would be in it)
     # The final dual bound from popso's summary line (None without one: killed, another solver, no bound),
     # kept for every status: at the time limit it is what the run proved (ab.py --bounds).
     dual = log_dual(log_path)
@@ -1524,7 +1540,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("instances", nargs="*", help="files, globs or directories "
                     "(default: benchmarks/instances; with --miplib: benchmarks/miplib)")
-    ap.add_argument("--solver", help="solver binary (or quoted command); required except with --list")
+    ap.add_argument("--solver",
+                    help="solver binary (or quoted command); required except with --list. It gets --verbosity 2, whose "
+                         "log has the counters of the records, unless the command sets one or is a .py script")
     ap.add_argument("-t", "--time-limit", type=float, default=60.0)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("-j", "--jobs", type=int, default=1,

@@ -309,7 +309,7 @@ TEST(free_cols_stop_at_the_limits) {
     MipProblem p;
     REQUIRE(MipProblem::from_model(m, &p));
     PresolveOptions on = with_free_cols(3);
-    on.deadline = true;
+    on.deadline = 1;
     Presolver full;
     const long long w = work::now();
     full.run(p, on, Logger(0));

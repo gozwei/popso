@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "milp/core/step_stop.hpp"
 #include "milp/core/types.hpp"
 #include "milp/search/mip_problem.hpp"
 
@@ -56,6 +57,10 @@ struct ProbingResult {
   long long round_acts = 0;
   // ProbingOptions::exact_bounds: bounds in lb / ub that are exact_slack's value without the slack (each side counts).
   long long exact_bounds = 0;
+  // The making of the probers and, with ProbingOptions::batch, what they do between the probes (the results' propagation),
+  // in units of core/work.hpp (not in `work`, which the work limit counts), and whether ProbingOptions::stop ended the pass.
+  long long setup = 0;
+  bool stopped = false;
 };
 
 struct ProbingOptions {
@@ -116,6 +121,13 @@ struct ProbingOptions {
   // keep row_tol. The presolve sets it from PresolveOptions::probe_carry_round (T-0522; on since T-0570,
   // MILP_PROBE_CARRY_ROUND=0 switches it off).
   const std::vector<double>* round_tol = nullptr;
+  // Ends the pass early (step_stop.hpp; by default it never does): asked with the pass's work, the probers' making
+  // included (ProbingResult::setup), between two probes and inside a propagation. A probe that it cuts short is undone and
+  // dropped: it fixes nothing and implies nothing. The result holds what the probes before it gave, each fixing, bound,
+  // equivalence, lifting and conflict by itself valid as at the work limit; where a fixing's own propagation is cut short,
+  // the bounds it reached hold and the others are not taken. With `batch`, each candidate of a batch gets what is left
+  // at the batch's start, so that a stop by the work count depends on `batch` only, not on the threads.
+  StepStop stop;
 };
 
 // work_limit: roughly the number of matrix entries visited.

@@ -569,8 +569,10 @@ TEST(parity_fix_grids) {
 }
 
 // The presolve with the switch: the point that comes back is a point of the model, in the full mix of other steps off and
-// on, and with the switch off nothing of it runs.
+// on, and with the switch off nothing of it runs. Without the proof by the same equations (MILP_PARITY_INFEAS), which ends
+// the presolve of a model without a point before the pass.
 TEST(parity_fix_presolve) {
+  const milp_test::ScopedEnv proof("MILP_PARITY_INFEAS", "0");
   for (int it = 0; it < 400; ++it) {
     std::mt19937 rng(7374000u + static_cast<unsigned>(it));
     const Sys s = random_system(rng);
@@ -659,6 +661,8 @@ TEST(parity_fix_solver) {
     t.rows[0].lb = t.rows[0].ub = t.rows[0].lb - 1.0;
     CHECK(attempts([&] { CHECK(solve(t.model(), quiet()).status == Status::Optimal); }) == (Counts{1, 36}));
     t.parity({0}, -1.0, -2.0, 0.0, kInf), t.parity({0}, 0.0, -2.0, 0.0, kInf);
+    CHECK(attempts([&] { CHECK(solve(t.model(), quiet()).status == Status::Infeasible); }) == (Counts{0, 0}));
+    const milp_test::ScopedEnv proof("MILP_PARITY_INFEAS", "0");  // the proof by the same equations, which comes before
     CHECK(attempts([&] { CHECK(solve(t.model(), quiet()).status == Status::Infeasible); }) == (Counts{1, 0}));
   }
   {  // rows over the same binaries that rule the one point out: infeasible, not a wrong answer

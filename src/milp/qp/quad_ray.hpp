@@ -105,9 +105,9 @@ bool quad_descent_enabled();
 bool no_descent_by_signs(const MipProblem& p, const SparseMatrix& Q, std::vector<double>& lo, std::vector<double>& hi,
                          Index rows = -1);
 
-// MILP_QUAD_RAY_PRODUCT (T-1330; on by default since T-1389, 0: off; needs MILP_QUAD_RAY): the same for a model with
-// products (spatial branching) that has convex quadratic rows. Its search claims UNBOUNDED on a ray of its LP too, and with
-// cones switched by binaries (MILP_OA_CONE_IMPL) it asks for no more than a feasible point: min t - x + 7 b,
+// MILP_QUAD_RAY_PRODUCT (T-1330; 2 by default since T-1422, 1 since T-1389, 0: off; needs MILP_QUAD_RAY): the same for a
+// model with products (spatial branching) that has convex quadratic rows. Its search claims UNBOUNDED on a ray of its LP
+// too, and with cones switched by binaries (MILP_OA_CONE_IMPL) it asks for no more than a feasible point: min t - x + 7 b,
 // x^2 <= 100 t b, u v <= 1/2 was UNBOUNDED at its optimum of -18. (So it does without a binary where a factor's bounds are
 // closer than 1e-9 but not equal, T-1333.)
 // The claim stands only on a direction or curve that product_ray proves on the whole model, or that the search proved itself

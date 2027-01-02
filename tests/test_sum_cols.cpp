@@ -7,7 +7,8 @@
 // rows with continuous columns only, the probe's flat limit, and the same checks of the model, the restarts and the
 // solves. At 4 (T-1352): those checks again, and the counts that presolve substituted out, read back from its record,
 // which of them are candidates, when they win, when they are dropped again and where they are not asked for; their
-// limits; 300 models against their enumerated optimum.
+// limits; 300 models against their enumerated optimum. With MILP_LOT_BOUNDS=2 (T-1386): the probe goes on past its limit
+// while every sum wins, up to the caller's limits, and only at the levels 3 and 4 and for level 3's own sums.
 
 #include <algorithm>
 #include <chrono>
@@ -24,6 +25,7 @@
 #include "milp/core/model.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/core/work.hpp"
+#include "milp/cuts/cut.hpp"
 #include "milp/lp/simplex.hpp"
 #include "milp/presolve/merge_items.hpp"
 #include "milp/presolve/presolve.hpp"
@@ -916,6 +918,7 @@ Counted solve_at(const Model& m, const SolverParams& p, const char* level) {
   c.d.models -= a.models, c.d.columns -= a.columns, c.d.restarts -= a.restarts;
   c.d.record_reads -= a.record_reads, c.d.defined_won -= a.defined_won;
   c.d.defined_models -= a.defined_models, c.d.defined_columns -= a.defined_columns;
+  c.d.winning_probes -= a.winning_probes, c.d.went_on -= a.went_on, c.d.went_on_sums -= a.went_on_sums;
   return c;
 }
 
@@ -1451,4 +1454,296 @@ TEST(sum_cols_counts_enumerated) {
               "the counts alone\n",
               count, wrong, open, in, nodes[0], nodes[1], nodes[2]);
   CHECK(in > 0 || milp_test::kSanitized);
+}
+
+// ---- MILP_LOT_BOUNDS=2 (T-1386, off by default): level 3's probe goes on past its limit while every sum wins
+// (SumProbeOptions::while_winning).
+
+namespace {
+
+struct LotBounds {
+  explicit LotBounds(int mode) { set_lot_bounds(mode); }
+  ~LotBounds() { set_lot_bounds(-1); }
+};
+
+// machines() with one size a period and costs less than 1 apart, where every sum wins; in `mixed` periods the costs are
+// farther apart, and the sums over columns of one cost there mostly lose.
+Sys alike(std::mt19937& rng, Index count, Index periods, Index mixed = 0) {
+  Sys s;
+  const Index all = s.col(8.0 * periods, 0.0, 1000.0, false);  // in every row, so that the periods do not fall apart
+  for (Index t = 0; t < periods; ++t) {
+    const Index first = static_cast<Index>(s.cols.size());
+    const double size = 20.0 + static_cast<double>(rng() % 5), cost = 100.0 + static_cast<double>(rng() % 40);
+    Terms a;
+    for (Index k = 0; k < count; ++k) {
+      s.col(cost + (t < mixed ? 1.0 : 0.1) * static_cast<double>(rng() % 7));
+      a.push_back({first + k, size});
+    }
+    a.push_back({s.col(9.0, 0.0, 1000.0, false), 1.0});
+    a.push_back({all, 1.0});
+    const double need = 2.3 + static_cast<double>(rng() % static_cast<unsigned>(count - 4)) + 0.1 * static_cast<double>(rng() % 5);
+    s.row(size * need, kInf, a);
+  }
+  return s;
+}
+
+// The sums of a probe in its order, and what its winners are.
+struct Traced {
+  SumProbe r;
+  std::vector<Index> order;
+  bool won(Index sum) const {
+    return std::any_of(r.winners.begin(), r.winners.end(), [&](const SumWinner& w) { return w.sum == sum; });
+  }
+  // How many of the first sums win, up to the first that does not.
+  Index wins() const {
+    size_t k = 0;
+    while (k < order.size() && won(order[k])) ++k;
+    return static_cast<Index>(k);
+  }
+};
+Traced traced(const DualSimplex& lp, const MipProblem& p, const std::vector<ColumnSum>& sums, long long limit, bool winning) {
+  Traced t;
+  SumProbeOptions o;
+  o.work_limit = limit;
+  o.while_winning = winning;
+  o.trace = [&](Index s, double, double, long long) { t.order.push_back(s); };
+  t.r = probe_sums(lp, p, sums, o);
+  return t;
+}
+
+bool same_probe(const Traced& a, const Traced& b) {
+  return a.order == b.order && a.r.work == b.r.work && a.r.iterations == b.r.iterations && a.r.work_out == b.r.work_out &&
+         a.r.cut_short == b.r.cut_short && a.r.probed == b.r.probed && a.r.probed_cols == b.r.probed_cols &&
+         a.r.winners.size() == b.r.winners.size() && a.r.best_sum_score == b.r.best_sum_score;
+}
+
+}  // namespace
+
+// Past the limit the probe tries sums up to the first that does not win. Where one lost within the limit, where none was
+// tried by then, and where the limit is not reached, it is the probe without the switch, to the unit of Work.
+TEST(sum_cols_while_winning) {
+  std::mt19937 rng(13864);
+  int none_tried = 0, lost_before = 0, lost_after = 0, all_won = 0, in_time = 0;
+  for (int it = 0; it < 40; ++it) {
+    const MipProblem p = alike(rng, 12, 9, it % 4).problem();
+    const SumCandidates c = collect_sums(p);
+    const DualSimplex lp = solved_lp(p);
+    const Traced all = traced(lp, p, c.sums, 0, false);
+    REQUIRE(!all.r.work_out && !all.r.cut_short);
+    const Index total = all.r.probed, wins = all.wins();
+    if (total == 0) continue;
+    CHECK(same_probe(all, traced(lp, p, c.sums, 0, true)));  // 1e8, far above its need
+    for (int part = -1; part <= 10; ++part) {
+      const long long limit = part < 0 ? all.r.work_cols / 2 : all.r.work_cols + (all.r.work - all.r.work_cols) * part / 9;
+      const Traced off = traced(lp, p, c.sums, limit, false), on = traced(lp, p, c.sums, limit, true);
+      CHECK_EQ(off.r.went_on, 0);
+      const Index tried = off.r.probed;
+      if (!off.r.work_out || tried == 0 || tried > wins) {
+        CHECK(same_probe(off, on) && on.r.went_on == 0);
+        (!off.r.work_out ? in_time : tried == 0 ? none_tried : lost_before) += 1;
+        continue;
+      }
+      const Index expected = std::min<Index>(wins + 1, total);
+      CHECK_EQ(on.r.probed, expected);
+      CHECK((on.r.went_on > 0) == (on.r.work > limit) && on.r.went_on <= expected && !on.r.cut_short);
+      CHECK_EQ(on.r.work_out, expected < total);
+      CHECK_EQ(on.r.winners.size(), static_cast<size_t>(wins));
+      CHECK(std::equal(on.order.begin(), on.order.end(), all.order.begin()));
+      CHECK(on.r.work >= off.r.work && on.r.work <= all.r.work);
+      if (expected == total) CHECK(on.r.work == all.r.work && on.r.iterations == all.r.iterations);
+      for (const SumWinner& w : on.r.winners) {
+        CHECK(std::any_of(all.r.winners.begin(), all.r.winners.end(), [&](const SumWinner& a) {
+          return a.sum == w.sum && a.down == w.down && a.up == w.up && a.score == w.score;
+        }));
+      }
+      (wins < total ? lost_after : all_won) += 1;
+    }
+  }
+  std::printf("  past the limit: %d probes to a sum that loses, %d to the last sum; as without: %d with none tried, %d with "
+              "one lost, %d within the limit\n", lost_after, all_won, none_tried, lost_before, in_time);
+  CHECK(lost_after >= 10 && all_won >= 10 && none_tried >= 10 && lost_before >= 10 && in_time >= 10);
+}
+
+// A model where more than kMaxSumColumns sums win: past the limit the probe ends with that many, within it as without.
+TEST(sum_cols_while_winning_most) {
+  std::mt19937 rng(13865);
+  int found = 0;
+  for (int it = 0; it < 20 && found < 3; ++it) {
+    const MipProblem p = alike(rng, 12, 60).problem();
+    const SumCandidates c = collect_sums(p);
+    const DualSimplex lp = solved_lp(p);
+    const Traced all = traced(lp, p, c.sums, 4000000000LL, false);
+    REQUIRE(!all.r.work_out);
+    const Index most = static_cast<Index>(kMaxSumColumns);
+    if (all.wins() <= most) continue;
+    ++found;
+    CHECK(all.r.winners.size() > kMaxSumColumns);
+    const long long limit = all.r.work_cols + (all.r.work - all.r.work_cols) / 6;
+    const Traced off = traced(lp, p, c.sums, limit, false), on = traced(lp, p, c.sums, limit, true);
+    CHECK(off.r.work_out && off.r.probed > 0 && off.r.probed < most);
+    CHECK(on.r.work_out && !on.r.cut_short && on.r.probed == most && on.r.winners.size() == kMaxSumColumns);
+    CHECK_EQ(select_sums(p, c.sums, on.r, 1000000).size(), kMaxSumColumns);
+    CHECK(same_probe(all, traced(lp, p, c.sums, 4000000000LL, true)));
+  }
+  CHECK(found > 0);
+}
+
+// The caller's limits hold past the probe's own: its Work stop and its time end the probe without winners.
+TEST(sum_cols_while_winning_limits) {
+  std::mt19937 rng(13866);
+  int found = 0;
+  for (int it = 0; it < 20 && found < 2; ++it) {
+    const MipProblem p = alike(rng, 40, 12).problem();
+    const SumCandidates c = collect_sums(p);
+    const DualSimplex lp = solved_lp(p);
+    const Traced all = traced(lp, p, c.sums, 0, false);
+    if (all.wins() < all.r.probed || all.r.probed < 6) continue;
+    const long long limit = all.r.work_cols + (all.r.work - all.r.work_cols) / 5;
+    const Traced off = traced(lp, p, c.sums, limit, false), on = traced(lp, p, c.sums, limit, true);
+    if (off.r.probed == 0) continue;
+    ++found;
+    CHECK(on.r.probed == all.r.probed && on.r.work == all.r.work && !on.r.cut_short);
+    for (int part = 1; part <= 4; ++part) {
+      const long long most = off.r.work + (on.r.work - off.r.work) * part / 5, w0 = work::now();
+      const work::StopScope stop(w0 + most);
+      const Traced cut = traced(lp, p, c.sums, limit, true);
+      CHECK(cut.r.cut_short && cut.r.winners.empty() && cut.r.probed >= off.r.probed && cut.r.probed < on.r.probed);
+      CHECK(work::now() - w0 <= most + on.r.work / 6);
+    }
+    if (found > 1) continue;
+    // The time runs out behind the second sum past the limit.
+    SumProbeOptions o;
+    o.work_limit = limit;
+    o.while_winning = true;
+    o.time_limit = 2.0;
+    Index tried = 0;
+    o.trace = [&](Index, double, double, long long) {
+      if (++tried == off.r.probed + 2) std::this_thread::sleep_for(std::chrono::milliseconds(2050));
+    };
+    const SumProbe late = probe_sums(lp, p, c.sums, o);
+    CHECK(late.cut_short && late.winners.empty() && late.probed <= off.r.probed + 2);
+    CHECK(select_sums(p, c.sums, late, 1000000).empty());
+  }
+  CHECK_EQ(found, 2);
+}
+
+// Whole solves at level 3 with a probe's limit below its need: the answers are those without sums, the solve ends no later
+// past its own limit on the Work than without the switch, and where no probe went on it is the search without it.
+TEST(sum_cols_while_winning_solves) {
+  std::mt19937 rng(13867);
+  int went_on = 0, more = 0, whole = 0, same = 0;
+  long long over = 0, further = 0;  // past the Work limit, and more than without the switch
+  const int count = milp_test::sanitized_count(24, 6);
+  for (int it = 0; it < count; ++it) {
+    const Model m = machines(rng, 8 + it % 3 * 2, 4 + it % 4).model();
+    SolverParams p = exact(1 + it % 2);
+    p.node_limit = -1;
+    const Counted none = solve_at(m, p, "0"), wide = solve_at(m, p, "3");
+    REQUIRE(none.r.status == Status::Optimal);
+    for (const char* factor : {"4e-5", "7e-5", "1e-4"}) {
+      const milp_test::ScopedEnv env("MILP_SUM_COLS_WORK", factor);
+      const Counted off = solve_at(m, p, "3");
+      const LotBounds scope(2);
+      const Counted on = solve_at(m, p, "3");
+      CHECK(off.d.winning_probes == 0 && off.d.went_on == 0 && on.d.winning_probes > 0);
+      for (const Counted* c : {&off, &on}) {
+        CHECK(c->r.status == Status::Optimal);
+        CHECK_NEAR(c->r.objective, none.r.objective, 1e-6 * (1.0 + std::abs(none.r.objective)));
+        CHECK(m.violation(c->r.x).max() <= 1e-6);
+      }
+      if (on.d.went_on == 0) {
+        ++same;
+        CHECK(same_tree(off.r, on.r) && off.r.stats.work == on.r.stats.work);
+        continue;
+      }
+      ++went_on;
+      more += on.d.columns > off.d.columns;
+      if (on.d.columns == wide.d.columns) {  // to its last winner: the search with a limit far above the probe's need
+        ++whole;
+        CHECK(same_tree(wide.r, on.r));
+      }
+      if (it % 4 != 0) continue;
+      for (int part = 1; part <= 6; ++part) {
+        SolverParams few = p;
+        few.work_limit = static_cast<double>(on.r.stats.work) * part / 8;
+        const Counted c = solve_at(m, few, "3"), plain = [&] {
+          const LotBounds without(0);
+          return solve_at(m, few, "3");
+        }();
+        over = std::max(over, c.r.stats.work - static_cast<long long>(few.work_limit));
+        further = std::max(further, c.r.stats.work - std::max(plain.r.stats.work, static_cast<long long>(few.work_limit)));
+        CHECK(c.r.bound <= none.r.objective + 1e-6 * (1.0 + std::abs(none.r.objective)));
+        if (c.r.has_solution) CHECK(m.violation(c.r.x).max() <= 1e-6);
+      }
+    }
+  }
+  std::printf("  %d solves whose probe went on, %d of them with more sums, %d with all that win; %d as without; past the Work "
+              "limit by at most %lld, by %lld more than without\n", went_on, more, whole, same, over, further);
+  CHECK((went_on >= 10 && more >= 10 && whole >= 10 && same >= 10) || milp_test::kSanitized);
+  CHECK(further <= 100000);
+}
+
+// Switched off with the machinery: at the levels 0, 1 and 2, without the cut loop and in a race no probe goes on, and the
+// deterministic runs are those without the switch, to their Work.
+TEST(sum_cols_while_winning_needs) {
+  std::mt19937 rng(13868);
+  int in = 0;
+  for (int it = 0; it < 6; ++it) {
+    const Model m = machines(rng, 12, 6).model();
+    SolverParams p = exact();
+    p.node_limit = 100;
+    const milp_test::ScopedEnv env("MILP_SUM_COLS_WORK", "1e-4");
+    const auto at = [&](const SolverParams& how, const char* level, int mode) {
+      const LotBounds scope(mode);
+      return solve_at(m, how, level);
+    };
+    in += at(p, "3", 2).d.went_on > 0;
+    CHECK(at(p, "3", 1).d.winning_probes == 0);  // the other rule
+    for (const char* level : {"0", "1", "2"}) {
+      const Counted off = at(p, level, 0), on = at(p, level, 2);
+      CHECK_EQ(on.d.winning_probes, 0);
+      CHECK(same_tree(off.r, on.r) && off.r.stats.work == on.r.stats.work);
+    }
+    {
+      const milp_test::ScopedEnv no_cuts("MILP_NO_CUTS", "1");
+      const Counted off = at(p, "3", 0), on = at(p, "3", 2);
+      CHECK_EQ(on.d.winning_probes, 0);
+      CHECK(same_tree(off.r, on.r) && off.r.stats.work == on.r.stats.work);
+    }
+    SolverParams raced = p;
+    raced.deterministic = false;
+    raced.threads = raced.racing = 2;
+    const Counted race = at(raced, "3", 2);
+    CHECK(race.d.winning_probes == 0 && race.d.went_on == 0 && race.d.models == 0);
+  }
+  std::printf("  the probe goes on in %d of 6 models\n", in);
+  CHECK(in >= 3);
+}
+
+// Level 4's probe of the counts keeps its limit: with the switch the same search, to its Work, also where the limit ends
+// that probe while every count has won.
+TEST(sum_cols_while_winning_counts) {
+  std::mt19937 rng(13869);
+  int in = 0, limited = 0;
+  for (int it = 0; it < 40 && limited < 5; ++it) {
+    const Model m = counted(rng, 4, 10, 3, 2).model();
+    SolverParams p = exact();
+    p.node_limit = 60;
+    const Counted full = solve_at(m, p, "4");
+    if (full.d.defined_models == 0) continue;
+    for (const char* factor : {"1", "2e-3", "1e-3", "5e-4", "2.5e-4"}) {
+      const milp_test::ScopedEnv env("MILP_SUM_COLS_WORK", factor);
+      const Counted off = solve_at(m, p, "4");
+      const LotBounds scope(2);
+      const Counted on = solve_at(m, p, "4");
+      CHECK(on.d.went_on == 0);  // level 3 has no sums of its own here
+      CHECK(same_tree(off.r, on.r) && off.r.stats.work == on.r.stats.work);
+      CHECK(off.d.record_reads == on.d.record_reads && off.d.defined_won == on.d.defined_won &&
+            off.d.defined_columns == on.d.defined_columns);
+      ++in;
+      limited += off.d.defined_won > 0 && off.d.defined_columns < full.d.defined_columns;
+    }
+  }
+  std::printf("  %d pairs of runs with counts, in %d the limit left out some that win\n", in, limited);
+  CHECK(in > 0 && limited > 0);
 }

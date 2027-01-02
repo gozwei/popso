@@ -88,7 +88,8 @@ SolveResult solve_multi_objective(const Model& model, const SolverParams& params
   Logger log(params_in.verbosity);
   const std::vector<ObjectiveStage> stages = objective_stages(model);
   const bool maximize = model.sense == ObjSense::Maximize;
-  log.log(1, "Multiple objectives: %d objectives in %zu stages (by descending priority)\n", model.num_objectives(), stages.size());
+  log.summary("Multiple objectives: %d objectives in %zu stages (by descending priority)\n",
+              model.num_objectives(), stages.size());
 
   // The stage model: the model as given, one objective, and a row per finished stage.
   Model sm = model;
@@ -127,8 +128,8 @@ SolveResult solve_multi_objective(const Model& model, const SolverParams& params
     // the sequence below). Not before the first stage: its solve obeys the flag and has the start to fall back on.
     const bool interrupt = s > 0 && params_in.interrupt && params_in.interrupt->load();
     if ((stopped.load() || interrupt) && !(constant && have_x)) {  // (a constant stage needs no solve)
-      log.log(1, "%s: %zu of %zu objective stages solved\n",
-              stopped.load() ? "Stopped by the incumbent callback" : "Interrupted", s, stages.size());
+      log.summary("%s: %zu of %zu objective stages solved\n",
+                  stopped.load() ? "Stopped by the incumbent callback" : "Interrupted", s, stages.size());
       out.status = Status::Interrupted;
       break;
     }
@@ -137,7 +138,7 @@ SolveResult solve_multi_objective(const Model& model, const SolverParams& params
     if (log.verbosity() >= 1) {
       std::string names;
       for (int k : st.members) names += (names.empty() ? "" : ", ") + std::string(objective_name(model, k, scratch));
-      log.log(1, "Objective stage %zu of %zu: priority %d (%s)\n", s + 1, stages.size(), st.priority, names.c_str());
+      log.summary("Objective stage %zu of %zu: priority %d (%s)\n", s + 1, stages.size(), st.priority, names.c_str());
     }
     if (constant && have_x) {
       // Nothing to optimize, and no row to keep: every point has the stage's value.
@@ -149,6 +150,7 @@ SolveResult solve_multi_objective(const Model& model, const SolverParams& params
     SolverParams params = params_in;
     params.duals = 0;
     params.on_incumbent = on_incumbent;
+    params.offered = nullptr;  // its key is of one objective, not of the stage's
     if (std::isfinite(params_in.time_limit)) {
       params.time_limit = params_in.time_limit - timer.elapsed();
       if (params.time_limit <= 0.0) {
@@ -214,7 +216,7 @@ SolveResult solve_multi_objective(const Model& model, const SolverParams& params
     out.objective = out.objective_values[0];
     if (log.verbosity() >= 1) {
       for (int k = 0; k < model.num_objectives(); ++k)
-        log.log(1, "  %s: %.10g\n", objective_name(model, k, scratch), out.objective_values[static_cast<size_t>(k)]);
+        log.summary("  %s: %.10g\n", objective_name(model, k, scratch), out.objective_values[static_cast<size_t>(k)]);
     }
   }
   // The bound of the model's own objective is known when it is the whole first stage.

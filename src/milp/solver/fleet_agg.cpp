@@ -1732,6 +1732,7 @@ FleetAttempt fleet_agg_solve(const Model& model, const SolverParams& params, con
   auto work_left = [&] { return work_limit - static_cast<double>(work::now() - work_start); };
   SolverParams inner = params;
   inner.on_incumbent = nullptr;
+  inner.offered = nullptr;  // a point of the model: the relaxation and the split into routes have other columns
   inner.trace_incumbents = false;
   inner.duals = 0;
   inner.verbosity = std::max(0, params.verbosity - 1);

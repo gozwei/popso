@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The same LP solved again after small changes: seconds a re-solve for popso from Python, popso from C and HiGHS.
+"""The same LP solved again after small changes: seconds a re-solve for popso from Python, popso from C, popso's loaded
+LP (popso_lp of the C interface) and HiGHS.
 
     .venv/bin/python benchmarks/tools/lp_resolve.py                  # both LPs, about 2 minutes
     .venv/bin/python benchmarks/tools/lp_resolve.py --build DIR      # another build folder than build/
@@ -10,14 +11,15 @@ LPs here are one week of a small power system, hour by hour, with 6 areas (7,026
 with 30 (35,130 rows, 60,480 columns, 8 changes): see week(). The changes are in turns new capacities for three plants
 (the upper bounds of 504 columns) and a new demand in every area and hour (the sides of 1,008 or 5,040 rows).
 
-Each LP is written as an MPS file and its changes as a text file (lp_resolve.c has the format), and all three read
+Each LP is written as an MPS file and its changes as a text file (lp_resolve.c has the format), and all four read
 these files: popso's Python package (python/popso of this checkout) and the C program lp_resolve.c, built here with cc,
-both with the shared library of --build, and HiGHS through highspy, whose basis stays loaded between the solves. Each
-runs in a process of its own, with one thread and otherwise default settings. The solve's time is that of the call that
-solves, until the program has the objective: popso's Python call also builds its lists of values and duals, which it
-always does. Making the changes is timed apart. The LPs and the changes are the same in every run, so what differs
-between runs is the machine: of each solve the fastest of --runs counts, and the table has the mean over the changes.
-"cores" is processor time / time over all re-solves.
+both with the shared library of --build, and HiGHS through highspy. popso's solve starts from nothing every time; in
+popso's loaded LP (the C program again) and in HiGHS the basis stays loaded between the solves. Each runs in a process
+of its own, with one thread and otherwise default settings. The solve's time is that of the call that solves, until the
+program has the objective: popso's Python call also builds its lists of values and duals, which it always does. Making
+the changes is timed apart. The LPs and the changes are the same in every run, so what differs between runs is the
+machine: of each solve the fastest of --runs counts, and the table has the mean over the changes. "cores" is processor
+time / time over all re-solves.
 
 After every change the solvers must all say optimal and their objectives agree to 1e-7 (relative), in every run; if not,
 the change is named and the exit status is 1. Needs numpy and highspy at the versions of benchmarks/requirements.txt.
@@ -43,7 +45,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BENCH = ROOT / "benchmarks"
 AGREE = 1e-7  # relative difference of the objectives that is still the same answer
 HOURS = 168
-SOLVERS = {"python": "popso, Python", "c": "popso, C", "highs": "HiGHS"}
+SOLVERS = {"python": "popso, Python", "c": "popso, C", "loaded": "popso, loaded", "highs": "HiGHS"}
 LABELS = {"capacities": "new capacities", "demand": "new demand"}
 
 
@@ -375,11 +377,12 @@ def main(argv=None):
         write_mps(mps, name, columns, rows)
         write_changes(text, changes)
         worker = [sys.executable, str(Path(__file__).resolve()), *limits, "--worker"]
+        c = [str(program), str(mps), str(text), f"{args.time_limit:g}", str(args.mem_limit)]
         commands = {"python": worker + ["python", str(mps), str(text)],
-                    "c": [str(program), str(mps), str(text), f"{args.time_limit:g}", str(args.mem_limit)],
+                    "c": c, "loaded": c + ["loaded"],
                     "highs": worker + ["highs", str(mps), str(text)]}
         results = {s: [] for s in SOLVERS}
-        for _ in range(args.runs):  # in turns, so that a busy spell of the machine meets all three
+        for _ in range(args.runs):  # in turns, so that a busy spell of the machine meets all of them
             for s, cmd in commands.items():
                 results[s].append(measure(cmd, env, 60 + args.time_limit * (count + 1)))
         faults, largest = compare(results, ["first"] + [label for label, _ in changes])

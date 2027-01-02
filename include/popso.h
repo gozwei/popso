@@ -21,20 +21,24 @@
  *    read). Infinite bounds are given as +-POPSO_INFINITY or IEEE infinity
  *    (any |value| >= 1e30 counts as infinite); queries return IEEE infinity.
  *  - A handle may be used by one thread at a time; separate handles may be
- *    used from different threads concurrently. The exception is
+ *    used from different threads concurrently. The exceptions are
  *    popso_interrupt, which may be called from any thread (or a signal
- *    handler) while another thread solves. Note that the memory limit is
- *    also checked against the resident size of the whole process.
- *  - Changing the model discards the last result.
+ *    handler) while another thread solves, and popso_offer_solution, which
+ *    other threads may call at any time, except while one changes the model.
+ *    Note that the memory limit is also checked against the resident size of
+ *    the whole process.
+ *  - Changing the model discards the last result and an offered solution.
  *  - The objective may have a quadratic part 1/2 x^T Q x (popso_set_q).
  *    Convex (Q positive semidefinite when minimizing, negative semidefinite
  *    when maximizing): continuous QPs are solved by the barrier method (no
  *    basis); with integer variables by branch-and-bound on QP relaxations.
- *  - Rows may have quadratic terms (popso_add_qrow_terms). Convex rows (one
+ *  - Rows may have quadratic terms (popso_add_qrow_terms): convex rows (one
  *    finite side, the quadratic part positive semidefinite when the finite
- *    side is an upper bound, negative semidefinite for a lower bound) are
- *    solved by outer approximation (gradient cuts) inside the
- *    branch-and-bound; such models have no duals and no basis.
+ *    side is an upper bound, negative semidefinite for a lower bound) and
+ *    second-order cones written as rows (x^2 + y^2 - t^2 <= 0 with t >= 0).
+ *    Continuous models are solved by a conic interior-point method, with dual
+ *    values (popso_get_duals) but no basis; with integer variables by outer
+ *    approximation (gradient cuts) inside the branch-and-bound, without duals.
  *  - A quadratic objective or row that is not convex is solved by spatial
  *    branch-and-bound since v0.10 (McCormick relaxations of the products,
  *    branching on their factors). The status POPSO_STATUS_NONCONVEX remains
@@ -154,6 +158,17 @@ POPSO_API int popso_read_mps(popso_model* m, const char* filename);
 /* Replaces the model by the contents of a CPLEX LP-format file (same rules
  * as popso_read_mps). */
 POPSO_API int popso_read_lp(popso_model* m, const char* filename);
+/* What the last successful popso_read_mps or popso_read_lp on this handle
+ * found odd in its file, such as two lines for the same bound of a column:
+ * the number of warnings (0 if nothing was read, -1 for a NULL model) and the
+ * text of warning index (0, 1, ...; NULL if there is none), which names the
+ * file and, for MPS files, the line. When many columns have the same oddity,
+ * the first ones have a warning each and one more counts the others. The texts
+ * stay valid until the next successful read or popso_free; a read that fails
+ * and changes to the model leave them. With verbosity >= 1 the read functions
+ * print them too. */
+POPSO_API int popso_num_read_warnings(const popso_model* m);
+POPSO_API const char* popso_get_read_warning(const popso_model* m, int index);
 /* Writes the model as free MPS (with SC bounds, SOS and INDICATORS sections
  * for the logical constraints). */
 POPSO_API int popso_write_mps(popso_model* m, const char* filename);
@@ -292,7 +307,8 @@ POPSO_API int popso_find_var(popso_model* m, const char* name);
  *   mip_abs_gap    absolute gap at which to stop (default 1e-10)
  *   seed           random seed (default 0)
  *   deterministic  1 = reproducible parallel search (default 0)
- *   verbosity      0 silent (default here), 1 summary, 2 progress, 3 debug
+ *   verbosity      0 silent (default here), 1 summary, 2 also the counters of the
+ *                  solver's parts, 3 debug
  *   mem_limit      approximate memory cap in MB (default: half of the machine's
  *                  memory, at least 4096)
  *   node_limit     branch-and-bound node limit, -1 = none (default)
@@ -302,7 +318,8 @@ POPSO_API int popso_find_var(popso_model* m, const char* name);
  *                  1 dual simplex, 2 barrier (interior point with crossover)
  *   duals          dual values (popso_get_duals): 0 none, 1 for LPs (default),
  *                  2 also fixed-MIP duals for MILPs (see popso_has_duals);
- *                  continuous QPs always have them */
+ *                  continuous models with a convex quadratic objective or
+ *                  convex quadratic rows have them with any of the three */
 POPSO_API int popso_set_param(popso_model* m, const char* name, double value);
 POPSO_API int popso_get_param(const popso_model* m, const char* name, double* value);
 
@@ -355,12 +372,26 @@ POPSO_API int popso_interrupt(popso_model* m);
  * or the solve's own (such as POPSO_STATUS_OPTIMAL) if it was finished by
  * then, as on its final call (POPSO_STATUS_NUMERICAL_ERROR if the final check
  * refuses the solution, see popso_interrupt). The callback must not call popso
- * functions on m other than popso_interrupt. Not called for quadratic
- * objectives. */
+ * functions on m other than popso_interrupt and popso_offer_solution. Not
+ * called for quadratic objectives. */
 typedef int (*popso_incumbent_callback)(void* user_data, double objective, double bound, const double* x,
                                         int num_vars);
 /* Sets (or with cb == NULL removes) the incumbent callback. */
 POPSO_API int popso_set_incumbent_callback(popso_model* m, popso_incumbent_callback cb, void* user_data);
+
+/* Hands a solution found by other means (one value per variable) to the
+ * popso_solve that another thread runs on m, or to the next one. If it is
+ * better than the search's own, it becomes the incumbent; the solve returns
+ * nothing worse. No effect with the deterministic parameter.
+ * Integer variables' values within 1e-6 of an integer are rounded to it if
+ * the model holds the rounded solution too.
+ * Any thread may call it, while a solve runs or between solves, but not while
+ * another thread changes the model.
+ * Returns POPSO_ERROR_INVALID_ARGUMENT, described by popso_last_error(NULL),
+ * if the solution violates the model by more than 1e-6 or the model has
+ * quadratic terms, several objectives, SOS or indicator constraints or
+ * semi-continuous variables. */
+POPSO_API int popso_offer_solution(popso_model* m, const double* x, int num_vars);
 
 POPSO_API int popso_get_status(const popso_model* m); /* POPSO_STATUS_*, NOT_SOLVED before a solve */
 POPSO_API int popso_has_solution(const popso_model* m); /* 1 if a feasible solution is known */
@@ -383,7 +414,9 @@ POPSO_API int popso_get_solution(const popso_model* m, double* x, int size);
 /* Writes the result as a "name value" solution file (status and objective in
  * '#' comment lines; values only if a solution is known). */
 POPSO_API int popso_write_solution(const popso_model* m, const char* filename);
-/* Dual values: row duals y and reduced costs d = c + Q x - A^T y.
+/* Dual values: row duals y and reduced costs d = c + Q x - A^T y, with
+ * quadratic rows d = c + Q x - A^T y - sum_q y_q grad q(x), where q(x) is the
+ * quadratic part of a row and y_q the row's dual.
  * Minimization: y_i >= 0 at an active row lower bound, <= 0 at an upper one,
  * d_j >= 0 at a variable's lower bound, <= 0 at its upper one; maximization:
  * the opposite signs.
@@ -399,10 +432,22 @@ POPSO_API int popso_write_solution(const popso_model* m, const char* filename);
  *    solution itself is not changed).
  *  - Continuous QPs solved to optimality: from the barrier's final iterate (no
  *    basis), satisfying the KKT conditions to the solver's tolerance.
+ *  - Continuous models with convex quadratic rows or second-order cones, solved
+ *    to optimality by the conic interior-point method: from its final iterate
+ *    (no basis), to its tolerance. There are none if outer approximation had to
+ *    finish the model. A quadratic row's dual is the multiplier of the row as it
+ *    is written. At the apex of a cone (all of its variables 0) the row has no
+ *    finite multiplier: its dual, 0 or a very large number, and the reduced
+ *    costs of the cone's variables then say nothing. With MILP_CONE_APEX_DUAL=1
+ *    in the environment the dual is 0 wherever the conic method's last steps go
+ *    to an apex. The cone's own dual vector is right there: give each entry of the cone
+ *    a variable of its own, tied to the model by a linear row, and read the
+ *    duals of these rows.
  * Recovered LP / fixed-MIP duals whose basis does not reproduce the solution's
  * objective (relative tolerance 1e-6) are dropped, as are duals whose recovery
  * was interrupted or ran out of time (at least 1 s is allowed).
- * Not for MIQPs and models with SOS, indicator or semi-continuous variables.
+ * Not for models with a quadratic part that have integer variables or are not
+ * convex, and not for models with SOS, indicator or semi-continuous variables.
  * popso_has_duals returns 0 if none are available; the getters then fail with
  * POPSO_ERROR_NO_SOLUTION. */
 POPSO_API int popso_has_duals(const popso_model* m);
@@ -410,9 +455,166 @@ POPSO_API int popso_get_duals(const popso_model* m, double* y, int size);       
 POPSO_API int popso_get_reduced_costs(const popso_model* m, double* d, int size);  /* size >= vars */
 /* The optimal basis the LP or fixed-MIP duals come from (POPSO_BASIS_*), one
  * entry per variable and per row; either array may be NULL. popso_has_basis
- * returns 1 if there is one (not for QPs). */
+ * returns 1 if there is one (not for models with a quadratic part). */
 POPSO_API int popso_has_basis(const popso_model* m);
 POPSO_API int popso_get_basis(const popso_model* m, int* var_status, int* row_status);
+
+/* ---- A loaded LP: change it, solve it again ----------------------------
+ *
+ * For programs that solve nearly the same LP many times (decompositions, column
+ * generation, rolling plans). popso_solve starts afresh every time; a popso_lp
+ * stays loaded in the simplex, and each solve goes on from the basis of the one
+ * before:
+ *
+ *   popso_lp* lp;
+ *   if (popso_lp_create(m, &lp) != POPSO_OK) puts(popso_last_error(m));
+ *   popso_lp_solve(lp);
+ *   for (...) {
+ *     popso_lp_set_row_bounds(lp, count, rows, lb, ub);
+ *     popso_lp_solve(lp);
+ *     if (popso_lp_get_status(lp) == POPSO_STATUS_OPTIMAL) popso_lp_get_duals(lp, y, size);
+ *     else if (popso_lp_get_status(lp) == POPSO_STATUS_INFEASIBLE) popso_lp_get_dual_ray(lp, y, size, NULL, 0);
+ *   }
+ *   popso_lp_free(lp);
+ *
+ *  - The conventions at the top hold: error codes, infinite bounds, indices
+ *    from 0. The error text is popso_lp_last_error's. An argument that is
+ *    refused changes nothing, also where it is one of many in a call.
+ *  - Everything runs in the calling thread. A handle belongs to one thread at a
+ *    time (popso_lp_interrupt excepted); any number of handles may be used at
+ *    the same time, each in its own thread.
+ *  - A handle keeps the LP's coefficients twice, by variables and by rows (24
+ *    bytes a nonzero), about 200 bytes for each variable and row, and the
+ *    factors of a basis. In all that was 40 to 400 bytes a nonzero on nine LPs
+ *    measured, the most where a variable is in only a few rows. For many LPs of
+ *    one shape (the weeks of a year) one handle a thread with changed bounds and
+ *    a stored basis for each LP (popso_lp_get_basis, popso_lp_set_basis) take
+ *    less memory than a handle for each LP.
+ *  - After an error POPSO_ERROR_OUT_OF_MEMORY or POPSO_ERROR_INTERNAL in a call
+ *    that changes or solves the LP, the handle can only be freed. */
+typedef struct popso_lp popso_lp;
+
+/* Loads the LP relaxation of m: integer and binary variables become continuous,
+ * with their bounds as they are (not rounded; a later bound of 2 on a binary is
+ * taken as given). Taken over are the variables, rows, bounds, costs, the
+ * objective's constant and sense and the time_limit parameter, no other
+ * parameter and no start. m may be changed or freed afterwards without any effect
+ * on the loaded LP. POPSO_ERROR_INVALID_ARGUMENT for a model with quadratic
+ * terms, SOS or indicator constraints, semi-continuous or semi-integer
+ * variables or several objectives. On an error *lp is NULL and
+ * popso_last_error(m) says why. */
+POPSO_API int popso_lp_create(popso_model* m, popso_lp** lp);
+POPSO_API void popso_lp_free(popso_lp* lp); /* NULL is ignored */
+/* As popso_last_error, for a loaded LP. */
+POPSO_API const char* popso_lp_last_error(const popso_lp* lp);
+
+POPSO_API int popso_lp_num_vars(const popso_lp* lp); /* -1 for a NULL handle */
+POPSO_API int popso_lp_num_rows(const popso_lp* lp);
+/* The one parameter is time_limit, the wall-clock seconds of each solve;
+ * another name is POPSO_ERROR_INVALID_ARGUMENT, and the error text names it. */
+POPSO_API int popso_lp_set_param(popso_lp* lp, const char* name, double value);
+
+/* Changes. Each discards the last result and keeps the basis, a deletion as far as
+ * it can (said there). lb > ub is no error: the LP is infeasible then. With count
+ * 0 nothing changes, the result neither, and the arrays may be NULL. */
+
+/* New bounds of count variables or rows. With lb == NULL (or ub == NULL) the lower
+ * (upper) bounds stay. If an index comes more than once, its last bounds hold. */
+POPSO_API int popso_lp_set_var_bounds(popso_lp* lp, int count, const int* vars, const double* lb, const double* ub);
+POPSO_API int popso_lp_set_row_bounds(popso_lp* lp, int count, const int* rows, const double* lb, const double* ub);
+/* Adds count rows behind the others, given as in popso_add_rows. */
+POPSO_API int popso_lp_add_rows(popso_lp* lp, int count, const int* starts, const int* cols, const double* vals,
+                                const double* lb, const double* ub);
+/* Deletes count rows, each listed once. The rows behind a deleted one move up:
+ * the rows left are numbered from 0 again, in the same order. */
+POPSO_API int popso_lp_delete_rows(popso_lp* lp, int count, const int* rows);
+/* New costs of count variables, in the model's sense; the other costs and the
+ * objective's constant stay. If a variable comes more than once, its last cost
+ * holds. */
+POPSO_API int popso_lp_set_costs(popso_lp* lp, int count, const int* vars, const double* obj);
+/* Adds count variables behind the others, in compressed sparse column form: the
+ * entries of variable k are rows/vals[starts[k] .. starts[k+1]-1] (starts has
+ * count+1 entries), repeated rows are summed. lb, ub and obj may be NULL (defaults
+ * 0, +inf, 0). The basis stays as it is, with the new variables nonbasic: at their
+ * lower bound, at the upper one without a lower, at 0 without either. Where that
+ * is 0 the last solution, with zeros for them, is where the next solve starts
+ * (column generation). */
+POPSO_API int popso_lp_add_vars(popso_lp* lp, int count, const int* starts, const int* rows, const double* vals,
+                                const double* lb, const double* ub, const double* obj);
+/* Deletes count variables, each listed once. The variables behind a deleted one
+ * move up: those left are numbered from 0 again, in the same order. Without a
+ * basic variable among them (popso_lp_get_basis) the basis stays. In the place of
+ * each basic one a nonbasic row becomes basic; only where rounding leaves no such
+ * row does the next solve start with all rows basic. */
+POPSO_API int popso_lp_delete_vars(popso_lp* lp, int count, const int* vars);
+
+/* The basis the next solve starts from (POPSO_BASIS_*, as popso_get_basis): after a
+ * solve its final one, at first all rows basic. Either array may be NULL. */
+POPSO_API int popso_lp_get_basis(const popso_lp* lp, int* var_status, int* row_status);
+/* Sets it: num_vars and num_rows entries, of which exactly num_rows are
+ * POPSO_BASIS_BASIC; both NULL: all rows basic. A basis that is singular is
+ * repaired by the next solve. Like a change of the LP it discards the last
+ * result. */
+POPSO_API int popso_lp_set_basis(popso_lp* lp, const int* var_status, const int* row_status);
+
+/* Solves the LP from its basis. POPSO_STATUS_INFEASIBLE comes only with a ray that
+ * has been checked (popso_lp_get_dual_ray; no ray where the bounds of a variable
+ * or row alone leave nothing, lb > ub), POPSO_STATUS_OPTIMAL only with a
+ * solution within 1e-6 of every bound and row; an LP that misses being feasible
+ * by less than that may get either answer, and another one than from popso_solve.
+ * The reduced costs of an OPTIMAL solution have a tolerance too, 1e-7 in the
+ * solver's scaling: an LP whose objective improves along a direction by less than
+ * that may be OPTIMAL here and UNBOUNDED from popso_solve.
+ * POPSO_STATUS_UNBOUNDED comes only with such a solution and a direction without
+ * end (popso_lp_get_primal_ray) that exact arithmetic has confirmed on the LP's
+ * coefficients. Where that is too much work (it can be for a direction that
+ * moves many hundred variables), the simplex has proven the direction up to
+ * rounding, 1e-22 of a row's terms, and that counts, as in popso_solve.
+ * Confirming a direction can take a second or more, also on a small LP if its
+ * rows are nearly parallel.
+ * Otherwise the status is POPSO_STATUS_TIME_LIMIT, POPSO_STATUS_INTERRUPTED or
+ * POPSO_STATUS_NUMERICAL_ERROR: the simplex failed, or its answer was refused,
+ * from the given basis, from the basis of all rows and from a fresh load; the
+ * next solve begins with a fresh load.
+ * There is no presolve. The first solve starts with all rows basic, if no basis
+ * has been set. Where presolve makes an LP much easier, popso_solve on the
+ * model, popso_get_basis and popso_lp_set_basis give it a better start.
+ * Returns POPSO_OK whenever the solver ran, whatever the status. */
+POPSO_API int popso_lp_solve(popso_lp* lp);
+/* Asks a running popso_lp_solve on lp to stop soon, with status
+ * POPSO_STATUS_INTERRUPTED; the rules are popso_interrupt's. */
+POPSO_API int popso_lp_interrupt(popso_lp* lp);
+
+/* Results of the last solve. After a change of the LP the status is
+ * POPSO_STATUS_NOT_SOLVED and the functions below give POPSO_ERROR_NOT_SOLVED;
+ * they give POPSO_ERROR_NO_SOLUTION where the status has no such result. */
+POPSO_API int popso_lp_get_status(const popso_lp* lp); /* POPSO_STATUS_* */
+/* OPTIMAL: the objective in the model's sense, with its constant. */
+POPSO_API int popso_lp_get_objective(const popso_lp* lp, double* value);
+/* OPTIMAL: the solution. UNBOUNDED: the feasible point the ray starts from. */
+POPSO_API int popso_lp_get_solution(const popso_lp* lp, double* x, int size); /* size >= variables */
+/* OPTIMAL: row duals y and reduced costs d = c - A^T y of the final basis, with
+ * the signs of popso_get_duals. */
+POPSO_API int popso_lp_get_duals(const popso_lp* lp, double* y, int size);         /* size >= rows */
+POPSO_API int popso_lp_get_reduced_costs(const popso_lp* lp, double* d, int size); /* size >= variables */
+/* INFEASIBLE: a dual ray, the proof that no point exists. y has an entry a row
+ * (ysize >= rows), d = -A^T y one a variable (dsize >= variables); either
+ * may be NULL. For a minimization and a maximization alike y_i > 0 stands for
+ * row i's lower bound, y_i < 0 for its upper one, d_j > 0 for variable j's lower
+ * bound, d_j < 0 for its upper one, and with these bounds
+ *   sum_i y_i * bound_i + sum_j d_j * bound_j > 0,
+ * while the sum is <= 0 whenever a feasible point exists: a cut for a
+ * decomposition's master problem. An entry that would stand for an infinite bound
+ * is 0 (rounding there, at most 1e-9 of the terms it is made of, is dropped).
+ * The largest |y_i| is between 1 and 2.
+ * POPSO_ERROR_NO_SOLUTION where lb > ub of a variable or row is the reason. */
+POPSO_API int popso_lp_get_dual_ray(const popso_lp* lp, double* y, int ysize, double* d, int dsize);
+/* UNBOUNDED: a direction d along which the solution x stays feasible, x + t d for
+ * every t >= 0, and the objective improves without end. Its entries are rounded:
+ * d may move against a row's finite bound by the rounding of its terms. */
+POPSO_API int popso_lp_get_primal_ray(const popso_lp* lp, double* d, int size); /* size >= variables */
+/* Simplex iterations of the last solve. */
+POPSO_API int popso_lp_get_iterations(const popso_lp* lp, long long* value);
 
 #ifdef __cplusplus
 } /* extern "C" */

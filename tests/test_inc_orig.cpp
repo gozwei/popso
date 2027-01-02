@@ -18,6 +18,7 @@
 
 #include "milp/core/interrupt.hpp"
 #include "milp/core/model.hpp"
+#include "milp/core/work.hpp"
 #include "milp/io/lp_reader.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/presolve/int_fold.hpp"
@@ -47,6 +48,23 @@ SolverParams test_params(int threads, bool det, double time_limit) {
   params.time_limit = time_limit;
   params.mem_limit_mb = milp_test::kTestMemLimitMb;
   return params;
+}
+
+// 25 binaries under three knapsack rows: without heuristics and cuts its points come from the tree.
+MipProblem tree_knapsack(std::mt19937& rng) {
+  ModelBuilder b;
+  const int n = 25;
+  for (int j = 0; j < n; ++j) {
+    const double cost = -static_cast<double>(20 + rng() % 40);
+    b.add_col("x" + std::to_string(j), cost, 0, 1, VarType::Integer);
+  }
+  for (int i = 0; i < 3; ++i) {
+    const Index r = b.add_row("r" + std::to_string(i), -kInf, 200);
+    for (Index j = 0; j < n; ++j) b.add_coef(r, j, static_cast<double>(10 + rng() % 40));
+  }
+  MipProblem p;
+  REQUIRE(MipProblem::from_model(b.build(), &p));
+  return p;
 }
 
 }  // namespace
@@ -533,18 +551,7 @@ TEST(inc_orig_take_in_the_tree) {
   std::mt19937 rng(10971);
   int offers[2] = {0, 0};  // opportunistic, deterministic
   for (int k = 0; k < 10; ++k) {
-    MipProblem p;
-    ModelBuilder b;
-    const int n = 25;
-    for (int j = 0; j < n; ++j) {
-      const double cost = -static_cast<double>(20 + rng() % 40);
-      b.add_col("x" + std::to_string(j), cost, 0, 1, VarType::Integer);
-    }
-    for (int i = 0; i < 3; ++i) {
-      const Index r = b.add_row("r" + std::to_string(i), -kInf, 200);
-      for (Index j = 0; j < n; ++j) b.add_coef(r, j, static_cast<double>(10 + rng() % 40));
-    }
-    REQUIRE(MipProblem::from_model(b.build(), &p));
+    const MipProblem p = tree_knapsack(rng);
     for (int threads = 1; threads <= 2; ++threads) {
       for (int det = 0; det < 2; ++det) {
         const SolverParams params = test_params(threads, det != 0, 60.0);
@@ -644,5 +651,306 @@ TEST(inc_orig_take_points_hold_the_model) {
                   k, threads, det ? 1 : 0, to_string(a.status), a.objective, offered.size(), to_string(with.status),
                   with.objective, without.objective);
     }
+  }
+}
+
+// MILP_ORIG_LP_WORK (T-1372; on since T-1422): the LPs of the check, and those after the search, obey the solve's work limit.
+
+// The thread's work limit beside its work stop (core/work.hpp).
+TEST(orig_lp_work_limit_scopes) {
+  const long long t0 = work::now();
+  CHECK(work::limit_left() == -1 && !work::limit_reached());
+  {
+    const work::LimitScope none(-1);
+    const work::LimitGrace no_limit(50);
+    CHECK(work::limit_left() == -1);
+  }
+  {
+    const work::LimitScope outer(t0 + 100);
+    CHECK(work::limit_left() == 100 && work::stop_left() == -1);
+    {
+      const work::LimitScope later(t0 + 200);  // the earlier one is kept
+      CHECK(work::limit_left() == 100);
+      const work::LimitScope sooner(t0 + 40);
+      CHECK(work::limit_left() == 40);
+      long long spent = 0;
+      {
+        const work::Collect task(&spent);
+        CHECK(work::limit_left() == -1);
+        work::add(30);
+      }
+      CHECK(work::limit_left() == 40 && spent == 30);
+      work::add(spent);
+      CHECK(work::limit_left() == 10 && !work::limit_reached());
+      {
+        const work::LimitGrace enough(10), nothing(0);
+        CHECK(work::limit_left() == 10);
+        const work::LimitGrace more(25);
+        CHECK(work::limit_left() == 25);
+      }
+      work::add(15);
+      CHECK(work::limit_left() == 0 && work::limit_reached() && !work::stop_reached());
+      const work::LimitGrace after(7);
+      CHECK(work::limit_left() == 7);
+    }
+    CHECK(work::limit_left() == 55);
+  }
+  CHECK(work::limit_left() == -1);
+}
+
+// The check under every limit up to the work of its LPs. The point needs the first LP only (over the presolved problem)
+// or, asked for at less than it costs, is refused; `wrong` is refused after all three. Below that work there is no
+// verdict: the point is not taken, nothing is kept of it, and the LPs stop at the limit. Asked for again without a limit
+// it has the answer and the count of a first call.
+TEST(orig_lp_work_check_stops_at_the_limit) {
+  const RepairedModel r({0.01, 0.02, 0.01, 0.03, 0.02});
+  const MipProblem& p = r.p;
+  const MipProblem& q = r.pre.reduced();
+  const Timer timer;
+  const SolverParams params = test_params(1, true, 60.0);
+  std::vector<double> wrong = r.pre.postsolve(r.start);
+  for (Index j = 0; j < p.num_cols(); ++j) {
+    if (p.is_int[j]) wrong[static_cast<size_t>(j)] = 0.0;
+  }
+  wrong = r.pre.crush(wrong);
+  struct Case {
+    const char* name;
+    std::vector<double> x;
+    bool holds;
+  };
+  for (const Case& c : {Case{"repaired", r.start, true}, Case{"refused", wrong, false}}) {
+    const double asked = q.objective(c.x);
+    // One call under a limit of `left` units (-1: none): the answer, its work and the point kept.
+    const auto call = [&](const SearchOptions::IncumbentCheck& check, long long left, long long* spent) {
+      const long long before = work::now();
+      const work::LimitScope limit(left >= 0 ? before + left : -1);
+      const bool yes = check(c.x, asked, nullptr);
+      *spent = work::now() - before;
+      return yes;
+    };
+    long long full = 0;
+    KeptPoint base;
+    CHECK(call(incumbent_check(p, r.pre, params, timer, {}, &base), -1, &full) == c.holds);
+    REQUIRE(full > 20);
+    const long long stopped0 = orig_lp_stopped();
+    bool ok = true;
+    const long long step = std::max(1LL, full / 50);
+    for (long long left = 0; left <= full + step; left += step) {
+      KeptPoint held;
+      const auto check = incumbent_check(p, r.pre, params, timer, {}, &held);
+      long long spent = 0, again = 0;
+      const bool yes = call(check, left, &spent);
+      if (left > full) {
+        ok = CHECK(yes == c.holds && spent == full && held.x == base.x) && ok;
+      } else if (left < full) {
+        ok = CHECK(!yes || left + 200 >= full) && CHECK(spent <= full) && CHECK(yes || held.x.empty()) && ok;
+      }
+      if (left == 0) ok = CHECK(spent == 0) && ok;  // no LP is begun
+      if (!yes) ok = CHECK(held.refused_objective == kInf) && ok;
+      ok = CHECK(call(check, -1, &again) == c.holds) && CHECK(again == full) && CHECK(held.x == base.x) && ok;
+      // The kept answer, with less left than its LPs took, is none either.
+      ok = CHECK(!call(check, full / 2, &again)) && CHECK(again < full) && ok;
+      if (!ok) {
+        std::printf("  %s, %lld of %lld units left: %d, %lld used\n", c.name, left, full, yes ? 1 : 0, spent);
+        break;
+      }
+    }
+    CHECK(orig_lp_stopped() > stopped0);
+  }
+}
+
+// The steps after the search with the limit reached. A point that the check held is the answer without an LP; where there
+// is none the LPs have their grace, and without it there is no answer. An OPTIMAL does not outlive an LP that was stopped.
+TEST(orig_lp_work_steps_after_the_search) {
+  const RepairedModel r({0.01, 0.02, 0.01, 0.03, 0.02});
+  const MipProblem& p = r.p;
+  const MipProblem& q = r.pre.reduced();
+  const Logger quiet(0);
+  const Timer timer;
+  SolverParams params = test_params(1, true, 60.0);
+  CHECK(orig_lp_grace(params) == 1000000000LL);
+  params.work_limit = 3e11;
+  CHECK(orig_lp_grace(params) == 3000000000LL);
+  params.work_limit = 4e18;
+  CHECK(orig_lp_grace(params) == 10000000000LL);
+  KeptPoint held, none;
+  REQUIRE(incumbent_check(p, r.pre, params, timer, {}, &held)(r.start, q.objective(r.start), nullptr));
+  REQUIRE(p.max_violation(held.x) <= 1e-6);
+  const auto ended = [&](Status status, std::vector<double> x, double claimed) {
+    MipResult mr;
+    mr.status = status, mr.has_solution = true;
+    mr.x = std::move(x), mr.objective = mr.bound = claimed;
+    return mr;
+  };
+  for (const bool grace : {true, false}) {
+    const milp_test::ScopedEnv env("MILP_ORIG_LP_GRACE", grace ? nullptr : "1");
+    const work::LimitScope limit(work::now());
+    MipResult mr = ended(Status::IterationLimit, r.start, q.objective(r.start));
+    const long long before = work::now();
+    CHECK(postsolve_result(p, r.pre, params, timer, quiet, &mr, nullptr, &held));
+    CHECK(mr.x == held.x && mr.status == Status::IterationLimit && work::now() == before);
+    mr = ended(Status::IterationLimit, r.start, q.objective(r.start));
+    CHECK(postsolve_result(p, r.pre, params, timer, quiet, &mr, nullptr, &none) == grace);
+    CHECK(mr.has_solution == grace && mr.status == Status::IterationLimit);
+    if (grace) CHECK(p.max_violation(mr.x) <= 1e-6);
+  }
+
+  // A point of p whose objective comes out 0.1 above the search's: re-optimized, it is still above. OPTIMAL as before,
+  // the limit where the LP was stopped, with the point, and a bound that is not above it.
+  const std::vector<double> right = r.pre.crush(held.x);
+  for (const long long left : {-1LL, 0LL}) {
+    const milp_test::ScopedEnv env("MILP_ORIG_LP_GRACE", "1");
+    const work::LimitScope limit(left >= 0 ? work::now() + left : -1);
+    MipResult mr = ended(Status::Optimal, right, held.objective - 0.1);
+    CHECK(postsolve_result(p, r.pre, params, timer, quiet, &mr, nullptr, &held));
+    CHECK(mr.has_solution && p.max_violation(mr.x) <= 1e-6 && mr.bound <= mr.objective);
+    CHECK_NEAR(mr.bound, held.objective - 0.1, 1e-12);
+    CHECK(mr.status == (left < 0 ? Status::Optimal : Status::IterationLimit));
+  }
+
+  // A refused point that p does not hold leaves an OPTIMAL alone, but only once the LPs have said so.
+  std::vector<double> wrong = r.pre.postsolve(r.start);
+  for (Index j = 0; j < p.num_cols(); ++j) {
+    if (p.is_int[j]) wrong[static_cast<size_t>(j)] = 0.0;
+  }
+  MipResult mr = ended(Status::Optimal, right, held.objective);
+  mr.refused_x = r.pre.crush(wrong), mr.refused_objective = held.objective - 1.0;
+  CHECK(!refused_point_holds(p, r.pre, params, timer, quiet, mr));
+  {
+    const work::LimitScope limit(work::now());
+    CHECK(!refused_point_holds(p, r.pre, params, timer, quiet, mr));  // within the grace
+    const milp_test::ScopedEnv env("MILP_ORIG_LP_GRACE", "1");
+    CHECK(refused_point_holds(p, r.pre, params, timer, quiet, mr));
+  }
+
+  // refused_check keeps no answer of an LP that was stopped.
+  const auto check = refused_check(p, r.pre, timer, params.time_limit, {});
+  const std::vector<double> x = r.start;
+  {
+    const work::LimitScope limit(work::now() + 1);
+    CHECK(check(x) == kInf);
+  }
+  CHECK(check(x) < kInf);
+}
+
+// Whole solves of the model whose false incumbent the check refuses, at 61 work limits up to beyond what the solve needs
+// and 41 close to the first one that falls inside an LP of a check. The switch off is the measure: with it on the solve is
+// the same (always where it ends before its limit) or ends ITERATION_LIMIT, with a valid bound, no more work and only a
+// point that the model holds, and not without one where the switch off has one. The same includes a NUMERIC: a point
+// refused by LPs that ended, and nothing left for the re-solve without presolve. The optimum is 1; the point that the
+// model does not hold is at 0.
+TEST(orig_lp_work_solve_ends_at_the_limit) {
+  const milp_test::ScopedEnv steps("MILP_PRESOLVE_OFF", kStepsOff);
+  const Model m = sparsify_row_model();
+  CHECK(orig_lp_work());  // the default
+  for (int threads = 1; threads <= 2; ++threads) {
+    SolverParams params = test_params(threads, true, 60.0);
+    const auto run = [&](bool on) {
+      const milp_test::ScopedEnv env("MILP_ORIG_LP_WORK", on ? nullptr : "0");
+      return solve(m, params);
+    };
+    const auto same = [](const SolveResult& a, const SolveResult& b) {
+      return a.status == b.status && a.has_solution == b.has_solution && a.x == b.x && a.bound == b.bound &&
+             (!a.has_solution || a.objective == b.objective) && a.stats.nodes == b.stats.nodes &&
+             a.stats.work == b.stats.work;
+    };
+    const SolveResult whole = run(false);
+    REQUIRE(whole.status == Status::Optimal && whole.stats.work > 0);
+    CHECK(same(run(true), whole));
+    std::vector<double> limits;
+    for (int k = 0; k <= 60; ++k) limits.push_back(std::floor(static_cast<double>(whole.stats.work) * k / 50.0));
+    // The LPs are short beside the solve (some 10,000 units of 6 million, half way), so the 61 may all miss them: the
+    // first of 400 limits about the middle that stops one.
+    const long long begun = orig_lp_stopped();
+    for (int k = 1; k <= 400 && orig_lp_stopped() == begun; ++k) {
+      params.work_limit = std::floor(static_cast<double>(whole.stats.work) * (0.49 + 0.02 * k / 400.0));
+      run(true);
+    }
+    for (int i = -20; i <= 20 && orig_lp_stopped() > begun; ++i) {
+      limits.push_back(params.work_limit + std::floor(static_cast<double>(whole.stats.work) * i / 25000.0));
+    }
+    int cut = 0;  // limits at which an LP was stopped
+    for (const double limit : limits) {
+      params.work_limit = limit;
+      const long long stopped0 = orig_lp_stopped();
+      const SolveResult off = run(false);
+      CHECK(orig_lp_stopped() == stopped0);
+      const SolveResult on = run(true);
+      cut += orig_lp_stopped() > stopped0 ? 1 : 0;
+      bool ok = CHECK(on.status == Status::IterationLimit || same(on, off)) && CHECK(on.bound <= 1.0 + 1e-6) &&
+                CHECK(on.stats.work <= off.stats.work) && CHECK(on.has_solution || !off.has_solution);
+      if (on.has_solution) ok = CHECK(m.violation(on.x).max() <= 1e-6) && CHECK(on.objective >= 1.0 - 1e-6) && ok;
+      if (on.status == Status::Optimal) ok = CHECK_NEAR(on.objective, 1.0, 1e-4) && ok;
+      if (static_cast<double>(off.stats.work) < params.work_limit) ok = CHECK(same(on, off)) && ok;
+      ok = CHECK(same(run(true), on)) && ok;  // deterministic
+      if (!ok) {
+        std::printf("  %d threads, limit %.0f of %lld: off %s, solution %d, bound %.10g, %lld nodes, work %lld; on %s, "
+                    "solution %d, %.10g, bound %.10g, %lld nodes, work %lld\n", threads, params.work_limit,
+                    whole.stats.work, to_string(off.status), off.has_solution ? 1 : 0, off.bound, off.stats.nodes,
+                    off.stats.work, to_string(on.status), on.has_solution ? 1 : 0, on.objective, on.bound,
+                    on.stats.nodes, on.stats.work);
+      }
+    }
+    if (!CHECK(cut >= 5)) std::printf("  %d threads: an LP stopped at %d limits\n", threads, cut);
+  }
+}
+
+// The checks made in a tree, by a stub that costs 20 units for each one of the whole search without it, under a limit
+// that leaves room for two: every check sees the solve's limit (one thread, and a deterministic round's tasks); one that
+// does not fit is not taken, and the search ends at the limit, neither OPTIMAL nor NUMERIC, with a valid bound and with
+// a point that was accepted, if any was.
+TEST(orig_lp_work_limit_in_the_tree) {
+  const Logger quiet(0);
+  std::mt19937 rng(10971);
+  const std::pair<int, bool> modes[] = {{1, false}, {1, true}, {2, true}};
+  int stopped[3] = {0, 0, 0};
+  for (int k = 0; k < 6; ++k) {
+    const MipProblem p = tree_knapsack(rng);
+    for (int mode = 0; mode < 3; ++mode) {
+      const auto [threads, det] = modes[mode];
+      const SolverParams params = test_params(threads, det, 60.0);
+      SearchOptions opts;
+      opts.check_resident = opts.feasibility_jump = opts.root_heuristics = opts.root_cuts = false;
+      opts.sub_mip_heuristics = false;
+      const Timer timer;
+      long long before = work::now();
+      const MipResult plain = branch_and_bound(p, params, quiet, timer, opts);
+      REQUIRE(plain.status == Status::Optimal && plain.has_solution);
+      const long long each = 20 * (work::now() - before);
+      std::mutex mu;
+      int asked = 0, unlimited = 0, cut = 0;
+      std::vector<std::vector<double>> accepted;
+      opts.incumbent_check = [&](const std::vector<double>& x, double, std::vector<double>*) {
+        const long long left = work::limit_left();
+        const bool fits = left < 0 || left > each;
+        work::add(fits ? each : left);
+        const std::lock_guard<std::mutex> lk(mu);
+        ++asked, unlimited += left < 0, cut += !fits;
+        if (fits) accepted.push_back(x);
+        return fits;
+      };
+      before = work::now();
+      opts.work_stop = before + 2 * each + each / 2;
+      MipResult a;
+      {
+        const work::LimitScope limit(opts.work_stop);
+        a = branch_and_bound(p, params, quiet, timer, opts);
+      }
+      const long long spent = work::now() - before;
+      bool ok = CHECK(asked > 0 && unlimited == 0) && CHECK(a.bound <= plain.objective + 1e-6);
+      ok = CHECK(!cut || a.status == Status::IterationLimit) && ok;
+      ok = CHECK(!a.has_solution || std::find(accepted.begin(), accepted.end(), a.x) != accepted.end()) && ok;
+      // What a round began with holds for each of its tasks (postsolve.hpp).
+      if (threads == 1) ok = CHECK(spent <= 3 * each) && ok;
+      stopped[mode] += cut > 0;
+      if (!ok) {
+        std::printf("  knapsack %d, %d threads, deterministic %d: %s, bound %.10g for %.10g, %d asked, %d without a limit, "
+                    "%d stopped, %lld units spent at %lld each\n", k, threads, det ? 1 : 0, to_string(a.status), a.bound,
+                    plain.objective, asked, unlimited, cut, spent, each);
+      }
+    }
+  }
+  if (!CHECK(std::min({stopped[0], stopped[1], stopped[2]}) >= 2)) {
+    std::printf("  searches with a stopped check: %d, %d, %d\n", stopped[0], stopped[1], stopped[2]);
   }
 }

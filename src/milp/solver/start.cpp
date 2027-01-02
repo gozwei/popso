@@ -11,6 +11,7 @@
 #include "milp/heuristics/submip.hpp"
 #include "milp/solver/answer_check.hpp"
 #include "milp/solver/quad_answer.hpp"
+#include "milp/solver/quad_point.hpp"
 #include "milp/solver/start_replan.hpp"
 
 namespace milp {
@@ -215,6 +216,64 @@ QuadStart check_quad_start(const Model& model, const std::vector<double>& start)
   out.verdict = QuadStart::Verdict::Integers;
   out.message = prefix + format("; its integer values (%.0f) are kept as a partial start", kept);
   return out;
+}
+
+bool start_beats_enabled() {
+  const char* e = std::getenv("MILP_START_BEATS");
+  return !e || !*e || std::atoi(e) > 0;  // on by default since T-1422
+}
+
+bool start_beats_answer(const Model& model, const SolverParams& params, const std::vector<double>& start, bool absolute,
+                        SolveResult& r, const Logger& log) {
+  constexpr double kClosed = 1e-6;  // what a search closes within, as its tolerance on the objective's epigraph row
+  constexpr double kExact = 1e-9;
+  if (!start_beats_enabled() || !model.objectives.empty() || start.empty() ||
+      static_cast<Index>(start.size()) != model.num_cols() || !start_complete(start)) {
+    return false;
+  }
+  if (r.status == Status::Infeasible || r.status == Status::Unbounded || r.status == Status::InfeasibleOrUnbounded ||
+      r.status == Status::NonConvex) {
+    return false;
+  }
+  if (r.has_solution && r.x.size() != start.size()) return false;
+  const double sense = model.sense == ObjSense::Maximize ? -1.0 : 1.0;
+  const std::vector<double> x = round_integers(model, start).x;
+  const auto largest_term = [&](const std::vector<double>& y) {
+    double v = std::abs(model.obj_offset);
+    for (size_t j = 0; j < y.size(); ++j) v = std::max(v, std::abs(model.obj[j] * y[j]));
+    for (size_t k = 0; k < model.q_val.size(); ++k) {
+      const size_t i = static_cast<size_t>(model.q_row[k]), j = static_cast<size_t>(model.q_col[k]);
+      v = std::max(v, std::abs((i == j ? 0.5 : 1.0) * model.q_val[k] * y[i] * y[j]));
+    }
+    return v;
+  };
+  // In the minimization's sense: the start's objective, the answer's and its bound.
+  const double z = sense * model.exact_objective_value(0, x), bound = sense * r.bound;
+  const double own = r.has_solution ? sense * model.exact_objective_value(0, r.x) : kInf;
+  if (!std::isfinite(z) || std::isnan(own)) return false;
+  const double size = std::abs(r.has_solution ? own : z);
+  const double term = r.has_solution ? std::max(largest_term(x), largest_term(r.x)) : largest_term(x);
+  const double allowed = std::max({params.mip_abs_gap, params.mip_rel_gap * (absolute ? std::max(1.0, size) : size),
+                                   kClosed * std::max(1.0, size)}) +
+                         4.0 * (std::nextafter(term, kInf) - term);
+  if (!(own - z > allowed)) return false;
+  if (r.status != Status::Optimal && !(bound - z > allowed)) return false;  // the search had not come that far
+  if (!check_quad_answer(model, x).holds() || !(quad_point_miss(model, x).miss <= kExact)) return false;
+  if (model.has_logical() && !(model.violation(x).logical <= kExact)) return false;
+  const std::string objective = r.has_solution ? format("%.10g", r.objective) : "none";
+  log.log(1, "WARNING: the start holds on the model with objective %.10g, and the answer (%s, objective %s, bound %.10g) is "
+             "worse by more than its tolerances (%.3g): the start is the solution, the status is numerical trouble "
+             "(MILP_START_BEATS)\n",
+          sense * z, to_string(r.status), objective.c_str(), r.bound, allowed);
+  r.status = Status::NumericalError;
+  r.has_solution = true;
+  r.x = x;
+  r.objective = sense * z;
+  if (!(bound <= z)) r.bound = -sense * kInf;
+  if (!(sense * r.stats.root_bound <= z)) r.stats.root_bound = -sense * kInf;
+  r.row_dual.clear(), r.reduced_cost.clear();
+  r.has_duals = false;
+  return true;
 }
 
 }  // namespace milp

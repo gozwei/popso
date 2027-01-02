@@ -49,6 +49,10 @@ struct QuadRow {
   // outside, and relative to terms of 1e18 the search took it: as the cutoff of a model whose points are all worse
   // (INFEASIBLE, with a point), and as the feasible point beside a ray (UNBOUNDED, without one). Not a cone row's.
   bool exact_miss = false;
+  // MILP_OA_SIDE_EXACT=3 (T-1360; set by solve_oa_core): a row of a problem that was refused the conic form, for whatever
+  // reason conic_relaxation gives: a row or all rows' factors too large for it, a row not convex or not positive semidefinite
+  // there. The search bounds its rounds of tangents by their work.
+  bool no_conic = false;
   // Of a row whose integer columns were folded into its side (QuadFold::fold): the side_scale() of the row as it was, which
   // the folded side, with the integers' squares in it, may exceed by orders of magnitude.
   double side_cap = kInf;

@@ -28,6 +28,12 @@ const char* to_string(InfeasProof::Verdict v) {
   return "?";
 }
 
+double ProofWork::on(const MipProblem& p) const {
+  double entries = static_cast<double>(p.num_cols()) + static_cast<double>(p.A.nnz());
+  for (const QuadRow& q : p.quad_rows) entries += static_cast<double>(q.idx.size() + q.qc.size());
+  return std::max(least, per_entry * entries);
+}
+
 namespace {
 
 // LPs at most: each after the first has the tangents at the last one's point. One nearly always settles it; planted models
@@ -268,9 +274,7 @@ class Prover {
   Prover(const MipProblem& p, const ConicProblem& cp, const ConicMap& map, const std::vector<double>& z, const ProofWork& most)
       : p_(p), cp_(cp), map_(map), z_(z), bounded_(most.bounded()) {
     if (!bounded_) return;
-    double entries = static_cast<double>(p.num_cols()) + static_cast<double>(p.A.nnz());
-    for (const QuadRow& q : p.quad_rows) entries += static_cast<double>(q.idx.size() + q.qc.size());
-    most_ = std::max(most.least, most.per_entry * entries);
+    most_ = most.on(p);
     budget_.ops = std::min(kConvexOps, most_);
   }
 

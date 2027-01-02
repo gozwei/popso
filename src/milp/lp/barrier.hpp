@@ -66,6 +66,9 @@ struct IpmOptions {
   // > 0: give up after the symbolic analysis (status NumericalError) when the chosen Newton system's factor
   // would have more nonzeros: a memory budget (a MIP root's concurrent barrier, see branch_and_bound.cpp).
   long long max_factor_nnz = 0;
+  // > 0: the same where one numerical factorization would count more Work (IpmResult::factor_work), before the first one.
+  // The symbolic analysis of a factor that is too large for it ends early as well.
+  long long max_factor_work = 0;
   // A method that breaks down or reaches the iteration limit still returns its best iterate as Optimal (approximate)
   // when the largest of its relative measures (primal and dual infeasibility, gap) is at most this. For a caller
   // whose crossover and simplex end the LP exactly, a wider value costs simplex iterations, not accuracy.
@@ -91,6 +94,7 @@ struct IpmResult {
   double analysis_time = 0.0;  // orderings and symbolic factorizations
   double factor_time = 0.0;    // numerical factorizations
   long long factor_nnz = 0;
+  long long factor_work = 0;  // of one numerical factorization, in Work; above max_factor_work: at least that
   Index dense_columns = 0;
   bool augmented = false;  // the augmented system was factored (else the normal equations)
   // Optimal only to about 1e-6, or IpmOptions::near_optimal (the method broke down before the requested

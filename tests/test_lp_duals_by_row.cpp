@@ -246,10 +246,10 @@ void solve_and_go_on(const Lp& lp, uint64_t seed, Trace& t, long long* optimal) 
 
 }  // namespace
 
-// Off by default, 0 to 2 from the environment (read once per process).
+// On by default since T-1422, 0 to 2 from the environment (read once per process).
 TEST(lp_duals_by_row_mode) {
   const char* e = std::getenv("MILP_LP_DUALS_BY_ROW");
-  CHECK_EQ(DualSimplex::duals_by_row_mode(), e == nullptr ? 0 : std::atoi(e));
+  CHECK_EQ(DualSimplex::duals_by_row_mode(), e == nullptr ? 1 : std::atoi(e));
   for (int mode = 0; mode < 3; ++mode) {
     const Switch set(mode);
     CHECK_EQ(DualSimplex::duals_by_row_mode(), mode);

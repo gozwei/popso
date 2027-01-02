@@ -54,6 +54,17 @@ struct MiqpResult {
   long long lp_iterations = 0;
 };
 
+// MILP_MIQP_GAP_BOUND=1 (T-1362; off by default): the search drops points that are better than the incumbent by less than
+// the requested gap. Reduced-cost tightening, and a dive's incumbent that closes the node at hand, left no trace of it:
+// the bound shown could be the incumbent's own value, above the optimum by up to the gap (1001.2 for 1001.16). With the
+// switch every bound shown is at most the least value that the points dropped there can have (from the reduced costs, or
+// the node's bound; never less than the incumbent less the gap). That alone also lowered bounds that were right (57 of 362
+// constructed models), so when the tree has closed its gap the dropped boxes are searched, at most 1000 relaxations and a
+// dive's time (T-1402): the bound is then the one without the switch where that holds for the dropped points too, and
+// else the best of them. At a limit it is not done. A difference between objective and bound within the absolute gap is
+// shown as a gap of 0. The tree, the point and the status are the same. Read at each solve.
+bool miqp_gap_bound_enabled();
+
 // p.Q must be convex (see check_convexity). params: time and node limits, gaps, verbosity
 // (through log), memory limit.
 MiqpResult miqp_solve(const MipProblem& p, const SolverParams& params, const Logger& log, const Timer& timer,

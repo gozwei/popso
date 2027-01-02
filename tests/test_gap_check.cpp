@@ -52,6 +52,25 @@ TEST(gap_open_against_the_requested_gap) {
   CHECK(gap_left_open(m, gaps(1e-6), optimal(m, 10.0, std::numeric_limits<double>::quiet_NaN())));
 }
 
+// MILP_MIQP_GAP_BOUND=1 (T-1402): a difference within the absolute gap is a gap of 0, for a quadratic objective with integer
+// columns. QPLIB_10069's numbers: 56% for an objective of 0 and a bound of -5.6e-11.
+TEST(gap_within_the_absolute_gap_reads_zero) {
+  const Model q = read_lp_string("Minimize\n obj: [ 2 x ^2 ] / 2\nSubject To\n c: x >= 0\nGeneral\n x\nEnd\n");
+  const Model lin = read_lp_string("Minimize\n obj: x\nSubject To\n c: x >= 0\nGeneral\n x\nEnd\n");
+  auto shown = [](const Model& m, const char* on, double objective, double bound) {
+    milp_test::ScopedEnv env("MILP_MIQP_GAP_BOUND", on);
+    SolveResult r = optimal(m, objective, bound);
+    gap_report(m, gaps(1e-4), r);
+    CHECK(!r.gap_open);
+    return relative_gap(r);
+  };
+  CHECK(std::abs(shown(q, nullptr, 0.0, -5.6e-11) - 0.56) < 1e-9);
+  CHECK(shown(q, "1", 0.0, -5.6e-11) == 0.0);
+  CHECK(shown(q, "1", 0.0, -5e-10) > 1.0);         // above the absolute gap
+  CHECK(shown(q, "1", 1000.0, 999.95) > 4e-5);     // a real gap is shown
+  CHECK(shown(lin, "1", 0.0, -5.6e-11) > 0.5);     // other models: as without the switch
+}
+
 TEST(gap_open_sense_and_status) {
   const Model mx = read_lp_string("Maximize\n obj: x\nSubject To\n c: x <= 9\nEnd\n");
   CHECK(gap_left_open(mx, gaps(1e-6), optimal(mx, 10.0, 10.1)));

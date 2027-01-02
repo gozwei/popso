@@ -34,6 +34,8 @@ Semantics (common MPS conventions, as in HiGHS/SCIP):
     [0, 1] (FX 0, then BV: fixed at 0, as HiGHS and SCIP read it; FX 3, then
     BV: no value, the model is infeasible).  In every other case a later line
     replaces the bounds it names.  LI/UI: integer + lower/upper bound.
+  * Only the first named set of BOUNDS is used, as in the solver's reader;
+    lines of other sets are ignored, with a warning.
   * RANGES R on row with rhs b:  L: [b-|R|, b]; G: [b, b+|R|];
     E: R>0 -> [b, b+R], R<0 -> [b+R, b].
   * SC bound: semi-continuous (semi-integer on an integer column) with the
@@ -153,6 +155,8 @@ def read_mps(path) -> Model:
     # bounds bookkeeping
     lb_set = []
     has_bound = []
+    bound_set = None  # the first set named in BOUNDS; the lines of others are ignored
+    other_sets = False
     obj_rows_extra = set()
     col_obj = {}
     entries = []  # (row_name, col_idx, val)
@@ -332,6 +336,15 @@ def read_mps(path) -> Model:
                 ind_specs.append((toks[1], m.col_index[toks[2]], val))
             elif section == "BOUNDS":
                 t = toks[0].upper()
+                sname = _bound_set(m, t, toks)
+                if sname is not None:
+                    if bound_set is None:
+                        bound_set = sname
+                    if sname != bound_set:
+                        if not other_sets:
+                            m.warnings.append(f"multiple BOUNDS sets; ignoring entries of set {sname}")
+                        other_sets = True
+                        continue
                 if t in ("SC", "SI"):
                     # semi-continuous / semi-integer; the value (if any) is the upper bound
                     if len(toks) == 2:
@@ -499,6 +512,21 @@ def _is_number(tok):
         return True
     except ValueError:
         return False
+
+
+def _bound_set(m, t, toks):
+    """The set a BOUNDS line names, or None (the field may be left out), by the rules that find its column."""
+    if len(toks) >= 4:
+        return toks[1]
+    if len(toks) != 3:
+        return None
+    if t in ("SC", "SI"):
+        named = not (toks[1] in m.col_index and _is_number(toks[2]))
+    elif t in ("FR", "MI", "PL", "BV"):
+        named = toks[2] in m.col_index or toks[1] not in m.col_index
+    else:
+        named = False
+    return toks[1] if named else None
 
 
 def _set_sense(m, tok):

@@ -64,6 +64,8 @@ TEST(cut_off_keep_is_the_default) {
 }
 
 TEST(cut_off_keep_zero_objective) {
+  // At its default the proof by symmetry ends this model ahead of the root LP, where this switch has nothing to do.
+  const milp_test::ScopedEnv proof("MILP_ORBIT_PROOF", "0");
   const Model m = complete_graph(7);
   const Solved off = solve_with(m, 0.0), on = solve_with(m, 1.0);
   std::printf("  7 nodes: off %lld nodes (%lld loops, %lld kept), on %lld nodes (%lld loops, %lld kept)\n",

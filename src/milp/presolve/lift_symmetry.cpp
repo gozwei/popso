@@ -35,24 +35,33 @@ bool zero_objective(const MipProblem& p) {
   return std::all_of(p.cost.begin(), p.cost.end(), [](double c) { return c == 0.0; });
 }
 
-// What the search makes of a group g of p besides orbital branching: the entries of its packing orbitopes and, where p has
-// no objective, the symmetry-breaking rows on the columns that are not binary (symmetry_rows in solver.cpp, at its defaults).
+// The symmetry-breaking rows that symmetry_rows (solver.cpp) has for columns of p that are not binary: on any orbit where p
+// has no objective; with one none, or with MILP_SST_CONT=2 those on orbits of positions.
+enum class Breaking { None, Positions, Any };
+Breaking breaking_rows(const MipProblem& p, bool positions) {
+  return zero_objective(p) ? Breaking::Any : positions ? Breaking::Positions : Breaking::None;
+}
+
+// What the search makes of a group g of p besides orbital branching: the entries of its packing orbitopes and those rows.
 struct GroupUse {
   long long entries = 0, rows = 0;
   bool any() const { return entries > 0 || rows > 0; }
   bool more_than(const GroupUse& o) const { return entries > o.entries || rows > o.rows; }
 };
 // After time_left seconds *clock_stop is set, and the use is what was found until then.
-GroupUse group_use(const MipProblem& p, const Symmetry& g, double time_left, long long* work, bool* clock_stop) {
+GroupUse group_use(const MipProblem& p, const Symmetry& g, bool positions, double time_left, long long* work,
+                   bool* clock_stop) {
   const Timer timer;
   GroupUse u;
   std::vector<char> used;
   for (const Orbitope& o : detect_packing_orbitopes(p, g, &used, false, work, time_left, clock_stop)) {
     u.entries += static_cast<long long>(o.rows) * o.cols;
   }
-  if (!*clock_stop && zero_objective(p)) {
+  const Breaking breaking = breaking_rows(p, positions);
+  if (!*clock_stop && breaking != Breaking::None) {
     SstOptions so;
     so.mode = 3;
+    so.positions = breaking == Breaking::Positions;
     so.time_limit = time_left - timer.elapsed();
     const SstResult r = sst_reductions(p, g, used, so);
     u.rows = static_cast<long long>(r.rows.size());
@@ -101,8 +110,9 @@ struct Useful {
 // entries of one class. All of them have the orbitope's number of columns, and the detection takes the columns that its
 // generators move together for one orbitope, which in general are all: the sizes of the classes with two entries in a
 // packing row have a common divisor. (Orbitopes of 5 and 7 columns side by side are missed, as they mostly are there.)
-// A symmetry-breaking row needs a class of columns that are not binary.
-Useful useful_classes(const MipProblem& p, const std::vector<uint64_t>& col, long long* work) {
+// A symmetry-breaking row needs a class of columns that are not binary; one on positions also an order row, so a row with a
+// binary column and entries of both signs from the class.
+Useful useful_classes(const MipProblem& p, const std::vector<uint64_t>& col, bool positions, long long* work) {
   const Index n = p.num_cols(), m = p.num_rows();
   Useful u;
   std::vector<Index>& cls = u.cls;
@@ -147,10 +157,30 @@ Useful useful_classes(const MipProblem& p, const std::vector<uint64_t>& col, lon
     for (u.cols = std::min(most, divisor); divisor % u.cols != 0;) --u.cols;
     u.cols = std::max(u.cols, Index{2});
   }
-  const bool rows = zero_objective(p);
+  const Breaking rows = breaking_rows(p, positions);
+  std::vector<char> ordered(size.size(), rows == Breaking::Any);
+  if (rows == Breaking::Positions) {
+    std::vector<Index> up(size.size(), -1), down(size.size(), -1);  // by class the last row with such an entry
+    for (Index i = 0; i < m; ++i) {
+      in.clear();
+      bool switched = false;
+      for (Index k = R.begin(i); k < R.end(i); ++k) {
+        const Index j = R.index[k];
+        if (R.value[k] == 0.0) continue;
+        if (binary(p, j)) {
+          switched = true;
+        } else if (cls[j] >= 0) {
+          (R.value[k] > 0.0 ? up : down)[cls[j]] = i;
+          if (up[cls[j]] == down[cls[j]]) in.push_back(cls[j]);
+        }
+      }
+      for (Index c : in) ordered[c] = ordered[c] || switched;
+    }
+    *work += p.A.nnz() + m;
+  }
   for (Index j = 0; j < n; ++j) {
     if (cls[j] < 0) continue;
-    const bool breaking = rows && !binary(p, j);
+    const bool breaking = ordered[cls[j]] && !binary(p, j);
     u.rows = u.rows || breaking;
     if (!breaking && !(divisor >= 2 && packs[cls[j]])) cls[j] = -1;
   }
@@ -162,7 +192,7 @@ Useful useful_classes(const MipProblem& p, const std::vector<uint64_t>& col, lon
 // the sides and coefficients of its rows), in one pass over the entries and with an end at the first class that settles it.
 // False: they give the search no use. They are unions of the classes of column_colours, so one that joins columns of different
 // kinds can hide a divisor that value 2 finds; it did on no model that value 2 acts on.
-bool may_have_use(const MipProblem& p, long long* work) {
+bool may_have_use(const MipProblem& p, bool positions, long long* work) {
   const Index n = p.num_cols(), m = p.num_rows();
   std::vector<uint64_t> side(m), col(n);
   std::vector<char> packing(m);  // an upper side, and no entry or lower bound below 0
@@ -196,7 +226,8 @@ bool may_have_use(const MipProblem& p, long long* work) {
     cls[j] = table[h], ++size[cls[j]];
   }
   const Index classes = static_cast<Index>(first.size());
-  if (zero_objective(p)) {
+  const Breaking rows = breaking_rows(p, positions);
+  if (rows == Breaking::Any) {
     for (Index c = 0; c < classes; ++c) {
       if (size[c] >= 2 && !binary(p, first[c])) return true;
     }
@@ -204,6 +235,31 @@ bool may_have_use(const MipProblem& p, long long* work) {
   std::vector<Index> start(classes + 1, 0), by(n), seen(m, -1);
   std::partial_sum(size.begin(), size.end(), start.begin() + 1);
   for (Index j = 0; j < n; ++j) by[start[cls[j]]++] = j;  // start[c] is now the end of class c
+  if (rows == Breaking::Positions) {
+    std::vector<Index> down(m, -1);  // as seen, of the entries below 0
+    std::vector<char> switched;      // the rows with a binary column
+    for (Index c = 0; c < classes; ++c) {
+      if (size[c] < 2 || binary(p, first[c])) continue;
+      for (Index a = start[c] - size[c]; a < start[c]; ++a) {
+        for (Index k = p.A.begin(by[a]); k < p.A.end(by[a]); ++k) {
+          const Index i = p.A.index[k];
+          ++*work;
+          if (p.A.value[k] == 0.0) continue;
+          (p.A.value[k] > 0.0 ? seen : down)[i] = c;
+          if (seen[i] != down[i]) continue;
+          if (switched.empty()) {
+            switched.assign(m, 0);
+            for (Index j = 0; j < n; ++j) {
+              for (Index e = p.A.begin(j); e < p.A.end(j) && binary(p, j); ++e) switched[p.A.index[e]] = 1;
+            }
+            *work += p.A.nnz() + n;
+          }
+          if (switched[i]) return true;
+        }
+      }
+    }
+    std::fill(seen.begin(), seen.end(), -1);
+  }
   Index divisor = 0;
   for (Index c = 0; c < classes && divisor != 1; ++c) {
     if (size[c] < 2 || !p.is_int[first[c]] || p.col_ub[first[c]] > 1.0) continue;
@@ -284,7 +340,7 @@ MipProblem with_lifts(const MipProblem& q, const ProbingResult& pr, const std::v
 }
 
 LiftChoice choose_lifts(const MipProblem& q, const ProbingResult& pr, const std::vector<size_t>& order, long long max_fill,
-                        double time_left, int value) {
+                        double time_left, int value, bool positions) {
   const Timer timer;
   const bool used_only = value >= 2;
   LiftChoice r;
@@ -300,11 +356,11 @@ LiftChoice choose_lifts(const MipProblem& q, const ProbingResult& pr, const std:
     return r.clock_stop;
   };
   if (value == 3) {  // 2 an entry, and up to 1 more
-    r.no_use = !may_have_use(q, &r.work);
+    r.no_use = !may_have_use(q, positions, &r.work);
     if (r.no_use || late()) return r;
   }
   if (used_only) {  // whether a detection could lead to anything: 14 an entry, and 13 more with the liftings under the cap
-    const Useful useful = useful_classes(q, column_colours(q, &r.work), &r.work);
+    const Useful useful = useful_classes(q, column_colours(q, &r.work), positions, &r.work);
     r.no_use = !useful.any();
     if (r.no_use || late()) return r;
     const long long size = static_cast<long long>(q.num_cols()) + q.num_rows() + q.A.nnz();
@@ -329,7 +385,9 @@ LiftChoice choose_lifts(const MipProblem& q, const ProbingResult& pr, const std:
     r.work += g.work;
     r.clock_stop = r.clock_stop || (g.aborted && !g.work_stop);
     Order o{g.log10_order(), g.aborted, {}};
-    if (with_use && !r.clock_stop) o.use = group_use(p, g, time_left - timer.elapsed(), &r.work, &r.clock_stop);
+    if (with_use && !r.clock_stop) {
+      o.use = group_use(p, g, positions, time_left - timer.elapsed(), &r.work, &r.clock_stop);
+    }
     return o;
   };
   // A partial group of q serves as it is: what is lost of it is lost of the whole group.

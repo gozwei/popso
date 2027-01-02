@@ -13,6 +13,7 @@
 #include <exception>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -25,10 +26,17 @@
 #include "milp/io/mps_reader.hpp"
 #include "milp/io/solution.hpp"
 #include "milp/solver/gap_check.hpp"
+#include "milp/solver/loaded_lp.hpp"
 #include "milp/solver/solver.hpp"
 
 #ifndef POPSO_VERSION
 #define POPSO_VERSION "unknown"
+#endif
+
+// tests/test_offer.cpp compiles this file with a call of its own here, to have two threads inside popso_solve and
+// popso_offer_solution at the same time. Nothing in the library.
+#ifndef POPSO_TEST_POINT
+#define POPSO_TEST_POINT(where) static_cast<void>(0)
 #endif
 
 using milp::Index;
@@ -47,8 +55,22 @@ struct popso_model {
   std::atomic<bool> interrupt{false};  // popso_interrupt
   popso_incumbent_callback callback = nullptr;
   void* callback_data = nullptr;
+  milp::OfferedSolution offered;  // popso_offer_solution
+  // Held while the pending entries are merged into model.A and while popso_offer_solution reads the model: that may run
+  // beside popso_solve and the queries that merge them.
+  std::mutex matrix_mu;
   std::unordered_map<std::string, Index> name_index;  // lazily built by popso_find_var
   bool name_index_valid = false;
+  std::vector<std::string> read_warnings;  // of the file the model was last read from
+  std::string error;
+};
+
+struct popso_lp {
+  explicit popso_lp(const milp::Model& m) : lp(m) {}
+  milp::LoadedLp lp;
+  double time_limit = milp::kInf;
+  std::atomic<bool> interrupt{false};  // popso_lp_interrupt
+  bool changing = false;               // still set after a call: it was left half done (out of memory)
   std::string error;
 };
 
@@ -65,14 +87,9 @@ struct ApiError {
 
 [[noreturn]] void fail(int code, std::string message) { throw ApiError{code, std::move(message)}; }
 
-// Runs f, translating exceptions into error codes and the handle's (or the thread's) last error.
+// Runs f, translating exceptions into error codes and err.
 template <class F>
-int guarded(popso_model* m, F&& f) {
-  std::string& err = m ? m->error : g_error;
-  if (!m) {
-    g_error = "null model handle";
-    return POPSO_ERROR_INVALID_ARGUMENT;
-  }
+int translated(std::string& err, F&& f) {
   try {
     f();
     err.clear();
@@ -92,10 +109,41 @@ int guarded(popso_model* m, F&& f) {
   }
 }
 
+// Into the handle's last error, or the thread's for a null handle.
+template <class Handle, class F>
+int guarded_on(Handle* m, const char* null_handle, F&& f) {
+  if (!m) {
+    g_error = null_handle;
+    return POPSO_ERROR_INVALID_ARGUMENT;
+  }
+  return translated(m->error, std::forward<F>(f));
+}
+
+template <class F>
+int guarded(popso_model* m, F&& f) {
+  return guarded_on(m, "null model handle", std::forward<F>(f));
+}
+
 // Const queries record errors too (the error string is not part of the logical state).
 template <class F>
 int guarded(const popso_model* m, F&& f) {
   return guarded(const_cast<popso_model*>(m), std::forward<F>(f));
+}
+
+template <class F>
+int guarded(const popso_lp* lp, F&& f) {
+  return guarded_on(const_cast<popso_lp*>(lp), "null LP handle", [&] {
+    if (lp->changing) fail(POPSO_ERROR_INTERNAL, "an earlier call on this LP failed half way: it can only be freed");
+    f();
+  });
+}
+
+// Runs f, which changes the loaded LP; what is refused has been refused before.
+template <class F>
+void change(popso_lp* lp, F&& f) {
+  lp->changing = true;
+  f();
+  lp->changing = false;
 }
 
 double to_internal_bound(double v) {
@@ -148,11 +196,32 @@ int from_status(milp::Status s) {
   return POPSO_STATUS_UNKNOWN;
 }
 
-// The model changed: the result and the name index are stale.
-void touched(popso_model* m) {
+void drop_result(popso_model* m) {
   m->solved = false;
   m->result = milp::SolveResult{};
   m->name_index_valid = false;
+}
+
+void drop_offered(popso_model* m) {
+  std::lock_guard<std::mutex> lk(m->offered.mu);
+  m->offered.key = milp::kInf;
+  m->offered.x.clear();
+  m->offered.read = false;
+}
+
+// After a solve: an offer that came too late for it to read is for the next one. A deterministic solve reads none.
+void solve_ended(popso_model* m, bool deterministic) {
+  std::lock_guard<std::mutex> lk(m->offered.mu);
+  if (!m->offered.read && !deterministic) return;
+  m->offered.key = milp::kInf;
+  m->offered.x.clear();
+  m->offered.read = false;
+}
+
+// The model changed: the result, the name index and an offered solution are stale.
+void touched(popso_model* m) {
+  drop_result(m);
+  drop_offered(m);
 }
 
 void check_var(const popso_model* m, int j) {
@@ -169,8 +238,8 @@ void check_solved(const popso_model* m) {
   if (!m->solved) fail(POPSO_ERROR_NOT_SOLVED, "the model has not been solved since it was last changed");
 }
 
-// Merges pending row entries into the CSC matrix (also after columns were added).
-void flush_matrix(popso_model* m) {
+// Merges pending row entries into the CSC matrix (also after columns were added). The caller holds matrix_mu.
+void flush_matrix_locked(popso_model* m) {
   milp::Model& md = m->model;
   if (m->pend_val.empty() && md.A.num_major == md.num_cols() && md.A.num_minor == md.num_rows()) return;
   std::vector<Index> col, row;
@@ -193,6 +262,11 @@ void flush_matrix(popso_model* m) {
   m->pend_row.clear();
   m->pend_col.clear();
   m->pend_val.clear();
+}
+
+void flush_matrix(popso_model* m) {
+  std::lock_guard<std::mutex> lk(m->matrix_mu);
+  flush_matrix_locked(m);
 }
 
 void check_file_readable(const char* filename) {
@@ -243,6 +317,93 @@ void add_row_impl(popso_model* m, int nnz, const int* cols, const double* vals, 
 }
 
 bool is_integral_value(double v) { return std::isfinite(v) && v == std::floor(v); }
+
+// The bounds of `count` variables or rows (what) of the `size` there are.
+void check_lp_bounds(const char* function, const char* what, Index size, int count, const int* index, const double* lb,
+                     const double* ub) {
+  const std::string name = function;
+  if (count < 0 || (count > 0 && !index)) fail(POPSO_ERROR_INVALID_ARGUMENT, name + ": invalid arguments");
+  for (int k = 0; k < count; ++k) {
+    if (index[k] < 0 || index[k] >= size)
+      fail(POPSO_ERROR_INVALID_ARGUMENT, name + ": " + what + " index " + std::to_string(index[k]) + " out of range");
+    check_bounds(lb ? lb[k] : 0.0, ub ? ub[k] : 0.0, function);
+  }
+}
+
+// The entries of `count` new rows (columns) in compressed form, checked: each index at most once in a row, no zeros.
+struct LpEntries {
+  std::vector<Index> start{0}, index;
+  std::vector<double> value;
+};
+
+// what: what idx counts, of which there are `size`.
+LpEntries take_lp_entries(const char* function, const char* what, Index size, int count, const int* starts,
+                          const int* idx, const double* vals) {
+  const auto refuse = [function](const std::string& why) {
+    fail(POPSO_ERROR_INVALID_ARGUMENT, std::string(function) + ": " + why);
+  };
+  LpEntries e;
+  std::vector<Index> place(static_cast<size_t>(size), -1);  // of an index in e.index, if at or after the row's start
+  for (int r = 0; r < count; ++r) {
+    if (starts[r] < 0 || starts[r + 1] < starts[r]) refuse("invalid starts");
+    const Index begin = e.start.back();
+    for (int k = starts[r]; k < starts[r + 1]; ++k) {
+      if (!idx || !vals) refuse("null entries");
+      const int j = idx[k];
+      if (j < 0 || j >= size) refuse(std::string(what) + " index " + std::to_string(j) + " out of range");
+      if (!std::isfinite(vals[k])) refuse("coefficient must be finite");
+      if (place[j] >= begin) {
+        e.value[place[j]] += vals[k];
+        continue;
+      }
+      place[j] = static_cast<Index>(e.index.size());
+      e.index.push_back(j);
+      e.value.push_back(vals[k]);
+    }
+    // Zeros go, also those a repeated index leaves.
+    size_t w = static_cast<size_t>(begin);
+    for (size_t p = w; p < e.index.size(); ++p) {
+      if (e.value[p] == 0.0) continue;
+      if (!std::isfinite(e.value[p])) refuse("coefficient must be finite");
+      e.index[w] = e.index[p];
+      e.value[w++] = e.value[p];
+    }
+    for (size_t p = w; p < e.index.size(); ++p) place[e.index[p]] = -1;  // the next row starts at w
+    e.index.resize(w);
+    e.value.resize(w);
+    e.start.push_back(static_cast<Index>(w));
+  }
+  return e;
+}
+
+// The `count` rows or variables (what) to delete, of the `size` there are: each once.
+std::vector<Index> take_lp_list(const char* function, const char* what, Index size, int count, const int* index) {
+  const std::string name = function;
+  if (count < 0 || (count > 0 && !index)) fail(POPSO_ERROR_INVALID_ARGUMENT, name + ": invalid arguments");
+  std::vector<char> listed(static_cast<size_t>(size), 0);
+  std::vector<Index> list;
+  for (int k = 0; k < count; ++k) {
+    if (index[k] < 0 || index[k] >= size)
+      fail(POPSO_ERROR_INVALID_ARGUMENT, name + ": " + what + " index " + std::to_string(index[k]) + " out of range");
+    if (listed[index[k]])
+      fail(POPSO_ERROR_INVALID_ARGUMENT, name + ": " + what + " " + std::to_string(index[k]) + " repeated");
+    listed[index[k]] = 1;
+    list.push_back(index[k]);
+  }
+  return list;
+}
+
+// Copies one of the last solve's vectors; an empty one is a result the status has not (unless there is nothing to copy).
+void copy_lp_result(const popso_lp* lp, bool there, const std::vector<double>& from, Index entries, double* to, int size,
+                    const char* what) {
+  if (lp->lp.status() == milp::Status::Unknown)
+    fail(POPSO_ERROR_NOT_SOLVED, "the LP has not been solved since it was last changed");
+  if (!there)
+    fail(POPSO_ERROR_NO_SOLUTION, std::string("no ") + what + " with status " +
+                                      popso_status_string(from_status(lp->lp.status())));
+  if (!to || size < entries) fail(POPSO_ERROR_INVALID_ARGUMENT, std::string(what) + ": buffer too small");
+  std::copy(from.begin(), from.end(), to);
+}
 
 }  // namespace
 
@@ -300,6 +461,7 @@ int popso_read_mps(popso_model* m, const char* filename) {
     }
     if (md.num_cols() != m->model.num_cols()) m->start.clear();
     m->model = std::move(md);
+    m->read_warnings = std::move(warnings);
     m->pend_row.clear();
     m->pend_col.clear();
     m->pend_val.clear();
@@ -322,11 +484,19 @@ int popso_read_lp(popso_model* m, const char* filename) {
     }
     if (md.num_cols() != m->model.num_cols()) m->start.clear();
     m->model = std::move(md);
+    m->read_warnings = std::move(warnings);
     m->pend_row.clear();
     m->pend_col.clear();
     m->pend_val.clear();
     touched(m);
   });
+}
+
+int popso_num_read_warnings(const popso_model* m) { return m ? static_cast<int>(m->read_warnings.size()) : -1; }
+
+const char* popso_get_read_warning(const popso_model* m, int index) {
+  if (!m || index < 0 || index >= static_cast<int>(m->read_warnings.size())) return nullptr;
+  return m->read_warnings[static_cast<size_t>(index)].c_str();
 }
 
 int popso_write_mps(popso_model* m, const char* filename) {
@@ -947,7 +1117,8 @@ int popso_clear_start(popso_model* m) {
 
 int popso_solve(popso_model* m) {
   return guarded(m, [&] {
-    touched(m);
+    drop_result(m);
+    POPSO_TEST_POINT("solve begins");
     flush_matrix(m);
     m->model.validate();
     std::vector<double> start = m->start;
@@ -962,8 +1133,11 @@ int popso_solve(popso_model* m) {
         return cb(data, objective, bound, x.data(), static_cast<int>(x.size())) != 0;
       };
     }
+    params.offered = &m->offered;
     m->result = milp::solve(m->model, params, start);
     m->solved = true;
+    POPSO_TEST_POINT("solve ended");
+    solve_ended(m, params.deterministic);
   });
 }
 
@@ -978,6 +1152,41 @@ int popso_set_incumbent_callback(popso_model* m, popso_incumbent_callback cb, vo
   return guarded(m, [&] {
     m->callback = cb;
     m->callback_data = cb ? user_data : nullptr;
+  });
+}
+
+int popso_offer_solution(popso_model* m, const double* x, int num_vars) {
+  // Not the handle's error string: the solve's thread may be writing it.
+  return translated(g_error, [&] {
+    if (!m) fail(POPSO_ERROR_INVALID_ARGUMENT, "null model handle");
+    const milp::Model& model = m->model;
+    std::vector<double> point;
+    double key = 0.0;
+    {
+      // Over all that is read of the model: popso_solve may be about to merge the pending entries.
+      std::lock_guard<std::mutex> lk(m->matrix_mu);
+      if (!x || num_vars != model.num_cols()) {
+        fail(POPSO_ERROR_INVALID_ARGUMENT, "offer_solution: needs one value per variable");
+      }
+      if (model.has_quadratic() || model.has_quadratic_rows() || model.has_logical() || !model.objectives.empty()) {
+        fail(POPSO_ERROR_INVALID_ARGUMENT, "offer_solution: only for linear models with one objective");
+      }
+      flush_matrix_locked(m);
+      POPSO_TEST_POINT("offer reads the model");
+      point.assign(x, x + num_vars);
+      // The objective is not finite either where a value of x is not.
+      if (!std::isfinite(model.objective_value(point)) || !milp::settle_offered(model, &point)) {
+        fail(POPSO_ERROR_INVALID_ARGUMENT, "offer_solution: the solution violates the model");
+      }
+      const double value = model.objective_value(point);
+      key = model.sense == milp::ObjSense::Maximize ? -value : value;
+    }
+    std::lock_guard<std::mutex> lk(m->offered.mu);
+    if (key < m->offered.key) {
+      m->offered.x = std::move(point);
+      m->offered.key = key;
+      m->offered.read = false;
+    }
   });
 }
 
@@ -1084,7 +1293,7 @@ int popso_get_duals(const popso_model* m, double* y, int size) {
   return guarded(m, [&] {
     check_solved(m);
     if (!m->result.has_duals)
-      fail(POPSO_ERROR_NO_SOLUTION, "no dual values (LPs and continuous QPs solved to optimality; MILPs with the duals parameter 2)");
+      fail(POPSO_ERROR_NO_SOLUTION, "no dual values (LPs and continuous convex quadratic models solved to optimality; MILPs with the duals parameter 2)");
     const Index rows = m->model.num_rows();
     if (!y || size < rows) fail(POPSO_ERROR_INVALID_ARGUMENT, "get_duals: buffer smaller than the number of rows");
     for (Index i = 0; i < rows; ++i) y[i] = m->result.row_dual[i];
@@ -1095,7 +1304,7 @@ int popso_get_reduced_costs(const popso_model* m, double* d, int size) {
   return guarded(m, [&] {
     check_solved(m);
     if (!m->result.has_duals)
-      fail(POPSO_ERROR_NO_SOLUTION, "no reduced costs (LPs and continuous QPs solved to optimality; MILPs with the duals parameter 2)");
+      fail(POPSO_ERROR_NO_SOLUTION, "no reduced costs (LPs and continuous convex quadratic models solved to optimality; MILPs with the duals parameter 2)");
     const Index n = m->model.num_cols();
     if (!d || size < n) fail(POPSO_ERROR_INVALID_ARGUMENT, "get_reduced_costs: buffer smaller than the number of variables");
     for (Index j = 0; j < n; ++j) d[j] = m->result.reduced_cost[j];
@@ -1113,6 +1322,241 @@ int popso_write_solution(const popso_model* m, const char* filename) {
     } catch (const std::exception& e) {
       fail(POPSO_ERROR_IO, e.what());
     }
+  });
+}
+
+int popso_lp_create(popso_model* m, popso_lp** lp) {
+  if (lp) *lp = nullptr;
+  return guarded(m, [&] {
+    if (!lp) fail(POPSO_ERROR_INVALID_ARGUMENT, "lp_create: null output pointer");
+    flush_matrix(m);
+    m->model.validate();
+    const std::string why = milp::LoadedLp::refusal(m->model);
+    if (!why.empty()) fail(POPSO_ERROR_INVALID_ARGUMENT, "lp_create: " + why);
+    popso_lp* made = new popso_lp(m->model);
+    made->time_limit = m->params.time_limit;
+    *lp = made;
+  });
+}
+
+void popso_lp_free(popso_lp* lp) { delete lp; }
+
+const char* popso_lp_last_error(const popso_lp* lp) { return lp ? lp->error.c_str() : g_error.c_str(); }
+
+int popso_lp_num_vars(const popso_lp* lp) { return lp ? lp->lp.num_cols() : -1; }
+
+int popso_lp_num_rows(const popso_lp* lp) { return lp ? lp->lp.num_rows() : -1; }
+
+int popso_lp_set_param(popso_lp* lp, const char* name, double value) {
+  return guarded(lp, [&] {
+    if (!name) fail(POPSO_ERROR_INVALID_ARGUMENT, "null parameter name");
+    const std::string n = name;
+    if (n != "time_limit") fail(POPSO_ERROR_INVALID_ARGUMENT, "unknown parameter '" + n + "' (known: time_limit)");
+    if (!(value >= 0.0)) fail(POPSO_ERROR_INVALID_ARGUMENT, "parameter time_limit: must be nonnegative");
+    lp->time_limit = value >= POPSO_INFINITY ? milp::kInf : value;
+  });
+}
+
+int popso_lp_set_var_bounds(popso_lp* lp, int count, const int* vars, const double* lb, const double* ub) {
+  return guarded(lp, [&] {
+    check_lp_bounds("lp_set_var_bounds", "variable", lp->lp.num_cols(), count, vars, lb, ub);
+    change(lp, [&] {
+      for (int k = 0; k < count; ++k) {
+        const Index j = vars[k];
+        lp->lp.set_col_bounds(j, lb ? to_internal_bound(lb[k]) : lp->lp.col_lower(j),
+                              ub ? to_internal_bound(ub[k]) : lp->lp.col_upper(j));
+      }
+    });
+  });
+}
+
+int popso_lp_set_row_bounds(popso_lp* lp, int count, const int* rows, const double* lb, const double* ub) {
+  return guarded(lp, [&] {
+    check_lp_bounds("lp_set_row_bounds", "row", lp->lp.num_rows(), count, rows, lb, ub);
+    change(lp, [&] {
+      for (int k = 0; k < count; ++k) {
+        const Index i = rows[k];
+        lp->lp.set_row_bounds(i, lb ? to_internal_bound(lb[k]) : lp->lp.row_lower(i),
+                              ub ? to_internal_bound(ub[k]) : lp->lp.row_upper(i));
+      }
+    });
+  });
+}
+
+int popso_lp_add_rows(popso_lp* lp, int count, const int* starts, const int* cols, const double* vals, const double* lb,
+                      const double* ub) {
+  return guarded(lp, [&] {
+    const auto refuse = [](const char* why) { fail(POPSO_ERROR_INVALID_ARGUMENT, std::string("lp_add_rows: ") + why); };
+    if (count < 0 || (count > 0 && !starts)) refuse("invalid arguments");
+    if (count > std::numeric_limits<Index>::max() - lp->lp.num_rows()) refuse("too many rows");
+    std::vector<double> row_lb, row_ub;
+    for (int r = 0; r < count; ++r) {
+      check_bounds(lb ? lb[r] : 0.0, ub ? ub[r] : 0.0, "lp_add_rows");
+      row_lb.push_back(lb ? to_internal_bound(lb[r]) : -milp::kInf);
+      row_ub.push_back(ub ? to_internal_bound(ub[r]) : milp::kInf);
+    }
+    const LpEntries e = take_lp_entries("lp_add_rows", "variable", lp->lp.num_cols(), count, starts, cols, vals);
+    change(lp, [&] { lp->lp.add_rows(count, e.start, e.index, e.value, row_lb, row_ub); });
+  });
+}
+
+int popso_lp_delete_rows(popso_lp* lp, int count, const int* rows) {
+  return guarded(lp, [&] {
+    const std::vector<Index> list = take_lp_list("lp_delete_rows", "row", lp->lp.num_rows(), count, rows);
+    change(lp, [&] { lp->lp.delete_rows(list); });
+  });
+}
+
+int popso_lp_set_costs(popso_lp* lp, int count, const int* vars, const double* obj) {
+  return guarded(lp, [&] {
+    if (count < 0 || (count > 0 && (!vars || !obj)))
+      fail(POPSO_ERROR_INVALID_ARGUMENT, "lp_set_costs: invalid arguments");
+    for (int k = 0; k < count; ++k) {
+      if (vars[k] < 0 || vars[k] >= lp->lp.num_cols())
+        fail(POPSO_ERROR_INVALID_ARGUMENT, "lp_set_costs: variable index " + std::to_string(vars[k]) + " out of range");
+      if (!std::isfinite(obj[k])) fail(POPSO_ERROR_INVALID_ARGUMENT, "lp_set_costs: cost must be finite");
+    }
+    change(lp, [&] {
+      for (int k = 0; k < count; ++k) lp->lp.set_cost(vars[k], obj[k]);
+    });
+  });
+}
+
+int popso_lp_add_vars(popso_lp* lp, int count, const int* starts, const int* rows, const double* vals, const double* lb,
+                      const double* ub, const double* obj) {
+  return guarded(lp, [&] {
+    const auto refuse = [](const char* why) { fail(POPSO_ERROR_INVALID_ARGUMENT, std::string("lp_add_vars: ") + why); };
+    if (count < 0 || (count > 0 && !starts)) refuse("invalid arguments");
+    if (count > std::numeric_limits<Index>::max() - lp->lp.num_cols()) refuse("too many variables");
+    std::vector<double> col_lb, col_ub, cost;
+    for (int k = 0; k < count; ++k) {
+      check_bounds(lb ? lb[k] : 0.0, ub ? ub[k] : 0.0, "lp_add_vars");
+      if (obj && !std::isfinite(obj[k])) refuse("cost must be finite");
+      col_lb.push_back(lb ? to_internal_bound(lb[k]) : 0.0);
+      col_ub.push_back(ub ? to_internal_bound(ub[k]) : milp::kInf);
+      cost.push_back(obj ? obj[k] : 0.0);
+    }
+    const LpEntries e = take_lp_entries("lp_add_vars", "row", lp->lp.num_rows(), count, starts, rows, vals);
+    change(lp, [&] { lp->lp.add_cols(count, e.start, e.index, e.value, cost, col_lb, col_ub); });
+  });
+}
+
+int popso_lp_delete_vars(popso_lp* lp, int count, const int* vars) {
+  return guarded(lp, [&] {
+    const std::vector<Index> list = take_lp_list("lp_delete_vars", "variable", lp->lp.num_cols(), count, vars);
+    change(lp, [&] { lp->lp.delete_cols(list); });
+  });
+}
+
+int popso_lp_get_basis(const popso_lp* lp, int* var_status, int* row_status) {
+  return guarded(lp, [&] {
+    std::vector<milp::VarStatus> col, row;
+    lp->lp.get_basis(col, row);
+    const auto code = [](milp::VarStatus s) { return static_cast<int>(s); };
+    if (var_status) std::transform(col.begin(), col.end(), var_status, code);
+    if (row_status) std::transform(row.begin(), row.end(), row_status, code);
+  });
+}
+
+int popso_lp_set_basis(popso_lp* lp, const int* var_status, const int* row_status) {
+  return guarded(lp, [&] {
+    if (!var_status && !row_status) {
+      change(lp, [&] { lp->lp.reset_basis(); });
+      return;
+    }
+    const Index n = lp->lp.num_cols(), m = lp->lp.num_rows();
+    if ((!var_status && n > 0) || (!row_status && m > 0))
+      fail(POPSO_ERROR_INVALID_ARGUMENT, "lp_set_basis: one of the two arrays is missing");
+    std::vector<milp::VarStatus> col, row;
+    Index basic = 0;
+    const auto take = [&](const int* from, Index entries, std::vector<milp::VarStatus>& to) {
+      for (Index k = 0; k < entries; ++k) {
+        if (from[k] < POPSO_BASIS_BASIC || from[k] > POPSO_BASIS_ZERO)
+          fail(POPSO_ERROR_INVALID_ARGUMENT, "lp_set_basis: invalid status " + std::to_string(from[k]));
+        basic += from[k] == POPSO_BASIS_BASIC;
+        to.push_back(static_cast<milp::VarStatus>(from[k]));
+      }
+    };
+    take(var_status, n, col);
+    take(row_status, m, row);
+    if (basic != m)
+      fail(POPSO_ERROR_INVALID_ARGUMENT, "lp_set_basis: " + std::to_string(basic) + " basic entries for " +
+                                             std::to_string(m) + " rows");
+    change(lp, [&] { lp->lp.set_basis(col, row); });
+  });
+}
+
+int popso_lp_solve(popso_lp* lp) {
+  return guarded(lp, [&] {
+    lp->interrupt.store(false);
+    change(lp, [&] { lp->lp.solve(lp->time_limit, &lp->interrupt); });
+  });
+}
+
+int popso_lp_interrupt(popso_lp* lp) {
+  // As popso_interrupt: nothing but one lock-free atomic store.
+  if (!lp) return POPSO_ERROR_INVALID_ARGUMENT;
+  lp->interrupt.store(true);
+  return POPSO_OK;
+}
+
+int popso_lp_get_status(const popso_lp* lp) {
+  if (!lp || lp->changing || lp->lp.status() == milp::Status::Unknown) return POPSO_STATUS_NOT_SOLVED;
+  return from_status(lp->lp.status());
+}
+
+int popso_lp_get_objective(const popso_lp* lp, double* value) {
+  return guarded(lp, [&] {
+    copy_lp_result(lp, lp->lp.status() == milp::Status::Optimal, {lp->lp.objective()}, 1, value, 1, "objective");
+  });
+}
+
+int popso_lp_get_solution(const popso_lp* lp, double* x, int size) {
+  return guarded(lp, [&] {
+    const milp::Status st = lp->lp.status();
+    copy_lp_result(lp, st == milp::Status::Optimal || st == milp::Status::Unbounded, lp->lp.x(), lp->lp.num_cols(), x,
+                   size, "solution");
+  });
+}
+
+int popso_lp_get_duals(const popso_lp* lp, double* y, int size) {
+  return guarded(lp, [&] {
+    copy_lp_result(lp, lp->lp.status() == milp::Status::Optimal, lp->lp.row_duals(), lp->lp.num_rows(), y, size,
+                   "dual values");
+  });
+}
+
+int popso_lp_get_reduced_costs(const popso_lp* lp, double* d, int size) {
+  return guarded(lp, [&] {
+    copy_lp_result(lp, lp->lp.status() == milp::Status::Optimal, lp->lp.reduced_costs(), lp->lp.num_cols(), d, size,
+                   "reduced costs");
+  });
+}
+
+int popso_lp_get_dual_ray(const popso_lp* lp, double* y, int ysize, double* d, int dsize) {
+  return guarded(lp, [&] {
+    const milp::LoadedLp& l = lp->lp;
+    if (l.status() == milp::Status::Infeasible && l.dual_ray_rows().empty())
+      fail(POPSO_ERROR_NO_SOLUTION, "no dual ray: a variable or row has bounds that leave no value (lb > ub)");
+    const bool there = l.status() == milp::Status::Infeasible;
+    if (!there || y) copy_lp_result(lp, there, l.dual_ray_rows(), l.num_rows(), y, ysize, "dual ray");
+    if (d) copy_lp_result(lp, there, l.dual_ray_cols(), l.num_cols(), d, dsize, "dual ray");
+  });
+}
+
+int popso_lp_get_primal_ray(const popso_lp* lp, double* d, int size) {
+  return guarded(lp, [&] {
+    copy_lp_result(lp, lp->lp.status() == milp::Status::Unbounded, lp->lp.primal_ray(), lp->lp.num_cols(), d, size,
+                   "primal ray");
+  });
+}
+
+int popso_lp_get_iterations(const popso_lp* lp, long long* value) {
+  return guarded(lp, [&] {
+    if (!value) fail(POPSO_ERROR_INVALID_ARGUMENT, "null output pointer");
+    if (lp->lp.status() == milp::Status::Unknown)
+      fail(POPSO_ERROR_NOT_SOLVED, "the LP has not been solved since it was last changed");
+    *value = lp->lp.iterations();
   });
 }
 

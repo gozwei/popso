@@ -575,6 +575,7 @@ const char* construct(const MipProblem& p, int mode, const SolverParams& params,
   sp.seed = params.seed;
   SearchOptions so;
   so.sub_mip_heuristics = false;
+  so.lot_sizing = LotSizing::No;  // a problem over binary patterns, not the solve's model
   so.no_clock_caps = params.deterministic;
   so.work_limit = work_left >= 0 ? std::min(lim.master_work, work_left) : lim.master_work;
   so.solution_limit = 1;

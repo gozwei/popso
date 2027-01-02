@@ -33,6 +33,12 @@
 // feasibility-jump helper's sub-MIPs, a sub-MIP's one-thread tree: stop_left). Without SearchOptions::work_stop
 // no stop is ever set, except by the solver around a quadratic model with a work limit, unless both MILP_QP_WORK and
 // MILP_OA_WORK_LIMIT are off (solve_ordinary).
+//
+// MILP_ORIG_LP_WORK (T-1372; on since T-1422) also gives the thread the count at which the solve's own work limit falls
+// (LimitScope), beside the stop: the LPs that check or repair a point on the problem before presolve (polish_point) are
+// meant to outlive a stop, which may be a heuristic's share or a tree's end, but not that limit. Only they poll it. As
+// the stop, it is off inside a Collect (a task's result may not depend on the thread that runs it); what runs there and
+// makes such LPs sets it again from the work left at the task's start (limit_left).
 
 #include <limits>
 
@@ -40,8 +46,9 @@ namespace milp::work {
 
 namespace detail {
 inline thread_local long long count = 0;
-inline thread_local long long stop = std::numeric_limits<long long>::max();  // StopScope
-inline thread_local bool kernels = false;                                    // KernelScope
+inline thread_local long long stop = std::numeric_limits<long long>::max();   // StopScope
+inline thread_local long long limit = std::numeric_limits<long long>::max();  // LimitScope
+inline thread_local bool kernels = false;                                     // KernelScope
 }  // namespace detail
 
 inline void add(long long w) { detail::count += w; }
@@ -90,6 +97,45 @@ class StopGrace {
   long long saved_;
 };
 
+// The solve's work limit on this thread (MILP_ORIG_LP_WORK; none with the switch off), as the three above for the stop.
+inline bool limit_reached() { return detail::count >= detail::limit; }
+inline long long limit_left() {
+  if (detail::limit == std::numeric_limits<long long>::max()) return -1;
+  return detail::count >= detail::limit ? 0 : detail::limit - detail::count;
+}
+
+// Sets the count `at` as this thread's work limit for the object's lifetime (at < 0: none; an enclosing limit that comes
+// earlier is kept).
+class LimitScope {
+ public:
+  explicit LimitScope(long long at) : saved_(detail::limit) {
+    if (at >= 0 && at < detail::limit) detail::limit = at;
+  }
+  ~LimitScope() { detail::limit = saved_; }
+  LimitScope(const LimitScope&) = delete;
+  LimitScope& operator=(const LimitScope&) = delete;
+
+ private:
+  long long saved_;
+};
+
+// StopGrace for the limit: a limit that would leave less than `units` from here moved out to that (units <= 0, or no
+// limit: nothing changes).
+class LimitGrace {
+ public:
+  explicit LimitGrace(long long units) : saved_(detail::limit) {
+    if (units > 0 && saved_ != std::numeric_limits<long long>::max() && saved_ - detail::count < units) {
+      detail::limit = detail::count + units;
+    }
+  }
+  ~LimitGrace() { detail::limit = saved_; }
+  LimitGrace(const LimitGrace&) = delete;
+  LimitGrace& operator=(const LimitGrace&) = delete;
+
+ private:
+  long long saved_;
+};
+
 // The kernels of the quadratic routes count their work here also without MILP_QP_WORK (qp_work_on).
 inline bool kernels_counted() { return detail::kernels; }
 
@@ -107,18 +153,19 @@ class KernelScope {
 };
 
 // Moves the work done on this thread during the object's lifetime into *dst (added there, taken off this
-// thread's count): a task that may run on any thread, its work added by whoever collects dst. No work stop
-// meanwhile (see above).
+// thread's count): a task that may run on any thread, its work added by whoever collects dst. No work stop and no
+// work limit meanwhile (see above).
 class Collect {
  public:
-  explicit Collect(long long* dst) : dst_(dst), start_(now()), stop_(detail::stop) {
-    detail::stop = std::numeric_limits<long long>::max();
+  explicit Collect(long long* dst) : dst_(dst), start_(now()), stop_(detail::stop), limit_(detail::limit) {
+    detail::stop = detail::limit = std::numeric_limits<long long>::max();
   }
   ~Collect() {
     const long long d = now() - start_;
     detail::count -= d;
     *dst_ += d;
     detail::stop = stop_;
+    detail::limit = limit_;
   }
   Collect(const Collect&) = delete;
   Collect& operator=(const Collect&) = delete;
@@ -127,6 +174,7 @@ class Collect {
   long long* dst_;
   long long start_;
   long long stop_;
+  long long limit_;
 };
 
 }  // namespace milp::work

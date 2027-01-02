@@ -44,6 +44,7 @@ const char* to_string(InfeasProof::Verdict v);
 struct ProofWork {
   double least = kInf, per_entry = 0.0;
   bool bounded() const { return least < kInf; }
+  double on(const MipProblem& p) const;  // the bound for p: its columns, linear entries and quadratic rows' terms counted
 };
 // The bound of every such proof but recentred_conic's first look, in units of about 3 ns: on rows of up to about 6,000
 // entries enough for the tangents of all 200 LPs. (Small models with dense rows took up to 192.)

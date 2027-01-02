@@ -12,6 +12,7 @@
 #include "milp/io/lp_reader.hpp"
 #include "milp/qp/qp.hpp"
 #include "milp/solver/near_convex.hpp"
+#include "milp/solver/quad_answer.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
 
@@ -24,7 +25,7 @@ SolverParams quiet(int threads) {
   p.verbosity = 0;
   p.threads = threads;
   p.deterministic = threads == 1;
-  p.time_limit = 30.0;
+  p.time_limit = 300.0;  // one case needs 130 to 200 nodes: more than 30 s on a slow machine or with a sanitizer (T-1441)
   p.mem_limit_mb = milp_test::kTestMemLimitMb;
   return p;
 }
@@ -91,6 +92,36 @@ std::vector<Case> cases() {
   return all;
 }
 
+// The conic form of a row is F'F, and what is left of the diagonal below 0 is dropped if it is at most 1e-7 of it
+// (conic/relaxation.cpp): the cone is smaller than the row, and with the switch at 0 a continuous model's OPTIMAL, the
+// certificate cuts and a leaf's INFEASIBLE take the one for the other (T-1366). The row here is (x - y)^2 <= 4 + 9e-8 x y.
+// At x = 100,000 it holds up to x - y = 30.062093, where d^2 + 0.009 d = 904, and its conic form up to 2.0045.
+std::vector<Case> conic_cases() {
+  const auto model = [](const std::string& cost, const std::string& rows, int ball) {
+    std::string text = "Minimize\n cost: " + cost, sum, bounds;
+    for (int k = 1; k <= ball; ++k) {
+      const std::string u = "u" + std::to_string(k);
+      text += " - " + u;
+      sum += (k > 1 ? " + " : "") + u + " ^2";
+      bounds += " " + u + " <= 1\n";
+    }
+    text += "\nSubject To\n near: [ x ^2 - 2.00000009 x * y + y ^2 ] <= 4\n" + rows;
+    if (ball > 0) text += " ball: [ " + sum + " ] <= 1\n";
+    text += "Bounds\n 0 <= x <= 100000\n 0 <= y <= 100000\n" + bounds;
+    return text + (rows.empty() ? "" : "Binaries\n z\n") + "End\n";
+  };
+  const double d = 30.062093;
+  const std::string binary = "y - 1.01 x + 20 z", apart = " apart: x - y + z >= 10\n";
+  return {
+      {"continuous, along the row", model("y - x", "", 0), -d},                                      // off: OPTIMAL -2
+      {"continuous", model("y - 1.01 x", "", 0), -1000.0 - d},                                       // off: OPTIMAL -1001.9955
+      {"a binary lifts the other row", model(binary, " far: x - y + 10 z >= 10\n", 0), -1000.0 - d},  // off: OPTIMAL -983.2315
+      {"no point in the conic form", model(binary, apart, 0), -1000.0 - d},                          // off: INFEASIBLE
+      {"beside a ball of 36", model(binary, apart, 36), -1006.0 - d},                                // off: INFEASIBLE
+      {"beside a ball of 16", model(binary, apart, 16), -1004.0 - d},                                // off: INFEASIBLE
+  };
+}
+
 // The activity of row i, or of the objective (-1), at x.
 double value(const Model& m, Index i, const std::vector<double>& x) {
   if (i < 0) return m.objective_value(x);
@@ -117,13 +148,11 @@ double tangent(const Model& m, Index i, const std::vector<double>& z, const std:
   return a;
 }
 
-}  // namespace
-
-// The right optimum at the defaults, with 1 thread and with the race of 2.
-TEST(near_convex_right_answers) {
+// The right optimum with the switch, with 1 thread and with the race of 2.
+void check_right(const std::vector<Case>& all) {
   milp_test::ScopedEnv env;
   env.set("MILP_NEAR_CONVEX", "1");
-  for (const Case& c : cases()) {
+  for (const Case& c : all) {
     const Model m = read_lp_string(c.text);
     const double sense = m.sense == ObjSense::Maximize ? -1.0 : 1.0;
     for (const int threads : {1, 2}) {
@@ -137,12 +166,34 @@ TEST(near_convex_right_answers) {
       CHECK_NEAR(r.objective, c.optimum, tol);
       CHECK_NEAR(r.objective, m.objective_value(r.x), 1e-9 * std::abs(c.optimum));
       CHECK(sense * (r.bound - c.optimum) <= 1e-6 * std::abs(c.optimum));
-      for (Index i = 0; i < m.num_rows(); ++i) {
-        const double a = value(m, i, r.x), miss = std::max(m.row_lb[i] - a, a - m.row_ub[i]);
-        CHECK(miss <= 2e-6);
+      // The rows by the program's own rule, summed without rounding error (solver/quad_answer.hpp): 1e-6 plus 4 ulp of the
+      // row's largest term. At x = 100,000 the row `near` has terms of 2e10 and a side of 4: a plain sum of them is a
+      // multiple of 1.9e-6, and says 3.8e-6 of a point that misses by less than 1e-6 (T-1427).
+      const QuadAnswer q = check_quad_answer_twice(m, r.x);
+      if (!CHECK(q.holds())) {
+        std::fprintf(stderr, "    case \"%s\", %d threads, seed %u: %s\n", c.name.c_str(), threads, quiet(threads).seed,
+                     q.text(m).c_str());
       }
     }
   }
+}
+
+}  // namespace
+
+TEST(near_convex_right_answers) { check_right(cases()); }
+
+TEST(near_convex_conic_form) { check_right(conic_cases()); }
+
+// The measure of check_right at the point of the one failure seen (T-1427; 2 threads, 1 solve of 130): it misses the row
+// by 5.9e-7, where a plain sum says 3.8e-6. With x 1e-6 lower the row is missed by 6.1e-5, and the measure says so.
+TEST(near_convex_measure) {
+  const Model m = read_lp_string(conic_cases()[1].text);
+  const double x = 99969.827130197067, y = 99999.889190118905;
+  CHECK(check_quad_answer_twice(m, {x, y}).holds());
+  const QuadAnswer missed = check_quad_answer_twice(m, {x - 1e-6, y});
+  CHECK(!missed.holds());
+  CHECK_NEAR(missed.worst(), 6.07e-5, 1e-7);
+  CHECK(missed.text(m).find("near") != std::string::npos);
 }
 
 // The chords make the objective all but flat along x = y, and the tree of quadratic programs does not settle its one node:
@@ -372,10 +423,103 @@ TEST(near_convex_leaves_convex_models) {
   env.set("MILP_NEAR_CONVEX", "0");
   CHECK(!near_convex_enabled());
   const SolveResult off = solve(m, quiet(1));
-  env.set("MILP_NEAR_CONVEX", nullptr);  // on by default since T-1389
+  env.set("MILP_NEAR_CONVEX", nullptr);  // on by default since T-1389, at 2 since T-1422
   CHECK(near_convex_enabled());
   const SolveResult on = solve(m, quiet(1));
   CHECK(off.status == Status::Optimal && on.status == Status::Optimal);
   CHECK(on.objective == off.objective && on.bound == off.bound && on.x == off.x);
   CHECK(on.stats.nodes == off.stats.nodes && on.stats.lp_iterations == off.stats.lp_iterations);
+}
+
+// Level 2 (T-0961): a defect below 1e-10 of the diagonal. The strict test sees it, and passes semidefinite forms however
+// singular they are: G'G of integers has the least eigenvalue 0 exactly.
+TEST(near_convex_strict_test) {
+  const auto pair = [](double cross) { return SparseMatrix::from_triplets(2, 2, {0, 0, 1}, {0, 1, 1}, {2.0, cross, 2.0}); };
+  for (const double miss : {9e-11, 5e-11, 3e-12, 1e-13, 2e-14}) {
+    const SparseMatrix Q = pair(-2.0 * (1.0 + miss));
+    CHECK(check_convexity(Q, true).convex && !check_convexity(Q, true).perturbed);
+    const ConvexityResult cv = check_convexity(Q, true, true);
+    CHECK(cv.convex && cv.perturbed);
+    REQUIRE(cv.diag_shift.size() == 2);
+    CHECK(cv.diag_shift[0] >= 2.0 * miss && cv.diag_shift[0] <= 25.0 * miss);
+  }
+  CHECK(!check_convexity(pair(-2.0), true, true).perturbed);
+  CHECK(!check_convexity(pair(-2.0 * (1.0 - 1e-15)), true, true).perturbed);
+  // A cross term without squares is indefinite however small it is.
+  const SparseMatrix tiny = SparseMatrix::from_triplets(3, 3, {0, 1}, {0, 2}, {1.0, 1e-13});
+  CHECK(!check_convexity(tiny, true).perturbed);
+  CHECK(check_convexity(tiny, true, true).perturbed);
+  std::mt19937 rng(961);
+  const auto whole = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
+  for (int round = 0; round < 200; ++round) {
+    const int n = whole(2, 40), rank = whole(1, n - 1);
+    std::vector<std::vector<double>> G(static_cast<size_t>(rank), std::vector<double>(static_cast<size_t>(n)));
+    for (auto& g : G) {
+      for (double& v : g) v = whole(0, 2) ? 0.0 : whole(-9, 9);
+    }
+    std::vector<Index> J, I;
+    std::vector<double> V;
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j <= i; ++j) {
+        double h = 0.0;
+        for (const auto& g : G) h += g[i] * g[j];
+        if (h != 0.0) J.push_back(j), I.push_back(i), V.push_back(h);
+      }
+    }
+    const ConvexityResult cv = check_convexity(SparseMatrix::from_triplets(n, n, J, I, V), true, true);
+    CHECK(cv.convex && !cv.perturbed);
+  }
+}
+
+// The answers of level 2: a row (T-1333's q23; 0 and 1: OPTIMAL -2), a continuous objective with linear rows (T-0862's
+// review; 0 and 1: OPTIMAL 0) in both senses, and one beside a binary (0 and 1: OPTIMAL 0).
+TEST(near_convex_below_1e10) {
+  milp_test::ScopedEnv env;
+  env.set("MILP_NEAR_CONVEX", "2");
+  const std::string box = "\nBounds\n 0 <= x <= 1000000\n 0 <= y <= 1000000\n";
+  const std::string form = "x ^2 - 2.0000000001 x * y + y ^2";
+  const std::vector<Case> all = {
+      {"row", "Minimize\n cost: y - x\nSubject To\n near: [ " + form + " ] <= 4" + box + "End\n", -10.19799},
+      {"objective", "Minimize\n cost: [ " + form + " ] / 2\nSubject To\n idle: x + y >= 0" + box + "End\n", -50.0},
+      {"objective, maximized",
+       "Maximize\n cost: [ - x ^2 + 2.0000000001 x * y - y ^2 ] / 2\nSubject To\n idle: x + y >= 0" + box + "End\n", 50.0},
+      {"objective beside a binary",
+       "Minimize\n cost: 5 z + [ " + form + " ] / 2\nSubject To\n openx: x - 1000000 z <= 0\n openy: y - 1000000 z <= 0" + box +
+           "Binaries\n z\nEnd\n",
+       -45.0},
+  };
+  for (const Case& c : all) {
+    const Model m = read_lp_string(c.text);
+    const double sense = m.sense == ObjSense::Maximize ? -1.0 : 1.0;
+    for (const int threads : {1, 2}) {
+      const SolveResult r = solve(m, quiet(threads));
+      std::printf("  %s, %d threads: %s %.10g, bound %.10g (%.10g), %lld nodes\n", c.name.c_str(), threads,
+                  to_string(r.status), r.objective, r.bound, c.optimum, static_cast<long long>(r.stats.nodes));
+      const double tol = 1.2e-4 * std::abs(c.optimum);
+      CHECK(r.status == Status::Optimal);
+      REQUIRE(r.has_solution);
+      CHECK_NEAR(r.objective, c.optimum, tol);
+      CHECK(sense * (r.bound - c.optimum) <= 2e-5 * std::abs(c.optimum));
+    }
+  }
+}
+
+// Level 2 leaves alone what is convex, and what lacks less than the tolerances in the columns' bounds; level 1 leaves both.
+TEST(near_convex_below_1e10_active) {
+  milp_test::ScopedEnv env;
+  const auto model = [](const std::string& form, const std::string& most) {
+    return read_lp_string("Minimize\n cost: y - x\nSubject To\n near: [ " + form + " ] <= 4\nBounds\n 0 <= x <= " + most +
+                          "\n 0 <= y <= " + most + "\nEnd\n");
+  };
+  const std::string near = "x ^2 - 2.0000000001 x * y + y ^2";
+  env.set("MILP_NEAR_CONVEX", "1");
+  CHECK(!NearConvex(model(near, "1000000")).active());
+  env.set("MILP_NEAR_CONVEX", "2");
+  CHECK(NearConvex(model(near, "1000000")).active());
+  CHECK(!NearConvex(model(near, "10")).active());
+  CHECK(!NearConvex(model("x ^2 - 2 x * y + y ^2", "1000000")).active());
+  const Model m = model(near, "1000000");
+  NearConvex nc(m);
+  const Model g = nc.rewrite(m, m.col_lb, m.col_ub, 1e-7, 5e-5);
+  CHECK(!NearConvex(g).active());
 }

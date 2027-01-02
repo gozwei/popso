@@ -1253,6 +1253,39 @@ TEST(partition_max_callback_and_trace) {
   CHECK(points > 10 && stops > 0);
 }
 
+// An offered solution (SolverParams::offered) that is better by the feasibility tolerance alone, its highest loads a
+// little below the loads, does not replace the proven answer (T-1395).
+TEST(partition_max_offer_within_the_tolerance) {
+  Rng rng(26);
+  const milp_test::ScopedEnv env("MILP_PARTITION_MAX", "1");
+  int offers = 0;
+  for (int i = 0; i < 10; ++i) {
+    const Draft d = random_draft(rng, {3, 2, 2}, kKinds[i % 5], 5);
+    const Model m = build(d, &rng);
+    const double best = best_of_partitions(d);
+    SolverParams p = quiet(2, false);
+    const SolveResult r = solve(m, p);
+    REQUIRE(r.status == Status::Optimal && r.objective == best);
+    OfferedSolution offered;
+    offered.x = r.x;
+    for (Index j = 0; j < m.num_cols(); ++j) {
+      if (at(m.col_type, j) == VarType::Continuous && at(offered.x, j) > 0.5) at(offered.x, j) -= 9e-7;
+    }
+    offered.key = m.objective_value(offered.x);
+    if (!(offered.key < best - 5e-7)) continue;  // no load is paid
+    CHECK(m.violation(offered.x).max() <= 1e-6);
+    p.offered = &offered;
+    const PartitionCounts before = partition_max_counts();
+    const SolveResult s = solve(m, p);
+    CHECK_EQ(since(before).proven, 1);
+    CHECK(offered.read);
+    CHECK(s.status == Status::Optimal && s.objective == best && s.bound == best);
+    CHECK_EQ(m.violation(s.x).max(), 0.0);
+    ++offers;
+  }
+  CHECK(offers > 0);
+}
+
 // What the attempt does not handle goes to the ordinary solve before the model is looked at.
 TEST(partition_max_leaves_to_the_ordinary_solve) {
   Rng rng(24);

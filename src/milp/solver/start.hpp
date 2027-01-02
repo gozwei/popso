@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "milp/core/log.hpp"
 #include "milp/core/model.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/search/mip_problem.hpp"
@@ -61,5 +62,27 @@ struct QuadStart {
   std::string message;  // for the log; empty for AsGiven
 };
 QuadStart check_quad_start(const Model& model, const std::vector<double>& start);
+
+// MILP_START_BEATS (T-1414; on by default since T-1422, 0: off; read per call): on the quadratic routes no answer stands that
+// a start at hand contradicts. The search may refuse a start that holds on the model (it misses a tangent by more than the
+// search's tolerance), and with MILP_START_CHECK its objective then bounds nothing. Where the tangents are wrong the
+// search closes on a worse point and proves it: min -2.5 x + 2.5 y + 5 x^2 - 10.0000000008 x y + 5 y^2 over whole x, y in
+// [0, 1e5] was OPTIMAL at -5.49992 with the start of -8 in hand (T-0961's near-031).
+//
+// `start` is a point of model's columns, `r` the answer. It is contradicted if `start` holds, is better than r's point by
+// more than `allowed`, and r claims that no such point exists: r is OPTIMAL, or its bound is above start's objective by
+// more than `allowed`. Then r becomes NUMERIC with `start` (its integers rounded) as its point, without duals, a bound that
+// `start` refutes is withdrawn (-inf), and the log has a line. Returns whether it did. INFEASIBLE and the unbounded answers
+// are not looked at (MILP_OA_START_HOLDS, MILP_QUAD_RAY), nor is a model with several objectives.
+//
+// An answer within its tolerances stays, by two rules:
+//  - allowed = the larger of mip_abs_gap, mip_rel_gap times |r's objective| and 1e-6 max(1, |r's objective|), and 4 ulp of
+//    the largest objective term of both points. With `absolute`, the measure of the routes that close their gap so
+//    (SolveResult::gap_ruled), mip_rel_gap times max(1, |r's objective|) in place of the second;
+//  - a start holds here if it does as an answer (quad_answer.hpp) and misses no row or bound by more than 1e-9, summed
+//    exactly. One that misses by up to 1e-6 may owe its better objective to that miss, and the answer may be right.
+bool start_beats_enabled();
+bool start_beats_answer(const Model& model, const SolverParams& params, const std::vector<double>& start, bool absolute,
+                        SolveResult& r, const Logger& log);
 
 }  // namespace milp

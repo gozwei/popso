@@ -17,7 +17,9 @@
 #include <vector>
 
 #include "milp/core/log.hpp"
+#include "milp/core/interrupt.hpp"
 #include "milp/core/model.hpp"
+#include "milp/core/step_stop.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/core/work.hpp"
 #include "milp/presolve/int_fold.hpp"
@@ -560,6 +562,56 @@ TEST(int_fold_limits) {
   CHECK(folded_cols(sides(1.99)) == 1);
 }
 
+// IntFoldOptions::stop (MILP_PRESOLVE_DEADLINE=2; T-1358): a fold is made whole or not at all, wherever the stop comes.
+TEST(int_fold_stopped_leaves_nothing) {
+  Rng rng(1358);
+  int folds = 0, stops = 0;
+  std::vector<MipProblem> qs = {assignment(6, 3), choices(4, 3, true), cycle(8, true)};
+  for (int t = 0; t < 40; ++t) qs.push_back(t % 2 != 0 ? joined(rng, true) : copies(rng, true, true));
+  for (const MipProblem& q : qs) {
+    const MipProblem before = q;
+    IntFoldStats st;
+    const std::optional<IntFold> whole = IntFold::make(q, any_size(), &st);
+    const std::string why = st.why;
+    const long long work = st.work;
+    folds += whole.has_value();
+    bool ended = false;
+    long long after = 0;  // stops at which it still ended as without one
+    for (long long w = 0; !ended && w < 100 * (work + 100); w += 1 + work / 150) {
+      const work::StopScope stop(work::now() + w);
+      IntFoldOptions o = any_size();
+      o.stop = StepStop::here();
+      const long long count = work::now();
+      const std::optional<IntFold> f = IntFold::make(q, o, &st);
+      CHECK_EQ(work::now() - count, st.work);
+      if (std::string(st.why) == "the solve's limit") {
+        CHECK(!f.has_value());
+        CHECK(st.work <= work);
+        ++stops;
+        continue;
+      }
+      // Not stopped: the fold it is without a stop, or none for the same reason.
+      CHECK_EQ(f.has_value(), whole.has_value());
+      CHECK(std::string(st.why) == why);
+      CHECK_EQ(st.work, work);
+      if (f && whole) CHECK(f->classes() == whole->classes() && f->problem().A.value == whole->problem().A.value);
+      ended = ++after > 3;
+    }
+    CHECK(ended);
+    CHECK(q.A.value == before.A.value && q.col_lb == before.col_lb && q.col_ub == before.col_ub && q.row_lb == before.row_lb);
+  }
+  CHECK(folds > 10);
+  CHECK(stops > 1000);
+  // The clock: a deadline that has passed, before any work.
+  const DeadlineScope past(0.0);
+  IntFoldStats st;
+  IntFoldOptions o = any_size();
+  CHECK(IntFold::make(qs[0], o, &st).has_value());
+  o.stop = StepStop::here();
+  CHECK(!IntFold::make(qs[0], o, &st).has_value());
+  CHECK(std::string(st.why) == "the solve's limit" && st.work == 0);
+}
+
 // Level 1 folds when at most half of the columns remain, level 2 when at least a tenth go.
 TEST(int_fold_threshold) {
   // Four interchangeable columns, and `others` that are alone (each its own cost): 1 + others of 4 + others remain.
@@ -950,6 +1002,18 @@ TEST(int_fold_listener_and_start) {
   const SolveResult started = solve(m, params, off.x);
   CHECK(started.status == Status::Optimal);
   CHECK_NEAR(started.objective, off.objective, 1e-6);
+  // A solution offered from outside goes the way of a start (not in deterministic mode).
+  OfferedSolution offered;
+  offered.key = off.objective, offered.x = off.x;
+  SolverParams beside = params;
+  beside.deterministic = false;
+  beside.trace_incumbents = true;
+  beside.offered = &offered;
+  const long long folds = int_fold_counts().folds;
+  const SolveResult given = solve(m, beside);
+  CHECK(int_fold_counts().folds == folds + 1);
+  REQUIRE(!given.incumbent_trace.empty());
+  CHECK_EQ(given.incumbent_trace.front().source, std::string("offered"));
   // MILP_INC_ORIG=1 splits each incumbent to check it, with MILP_INC_ORIG_FOLD_LAZY=1 (T-1096, the default) the answer
   // alone, and the work is that of MILP_INC_ORIG=0. (test_inc_orig.cpp has a model that the split point misses.)
   const auto checked = [&](const char* check, const char* lazy, long long* splits) {

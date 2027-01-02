@@ -111,6 +111,7 @@ class Detector {
   long long work_ = 0, work_limit_ = 0, try_nodes_ = 0, node_cap_ = 256;
   bool aborted_ = false, work_stop_ = false;
   int gave_up_ = 0;
+  Index coarse_ = 0;
   long long next_clock_ = 0;  // work_ at the next look at the clock
   std::vector<Level> levels_;
   std::vector<Index> leaf_, gc_, gr_, uf_, failed_;
@@ -434,6 +435,7 @@ void Detector::run(Symmetry& out) {
   out.work_stop = work_stop_;
   out.work_limit = work_limit_;
   out.gave_up = gave_up_;
+  out.coarse = coarse_;
   out.mov_start.assign(n_ + 1, 0);
   for (const auto& g : out.gens) {
     for (const auto& [j, k] : g) ++out.mov_start[j + 1];
@@ -457,6 +459,9 @@ void Detector::search() {
   work_limit_ = o_.work_limit > 0 ? o_.work_limit : symmetry_work_limit(size);
   node_cap_ = try_node_cap();
   refine();
+  if (!aborted_) {
+    for (Index s = 0; s < n_; s = cend_[s]) ++coarse_;  // the columns come first in the order
+  }
   if (aborted_ || target() < 0) return;
   // First path: individualize the first vertex of the first non-singleton
   // column cell until all columns are singletons.

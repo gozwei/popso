@@ -39,6 +39,13 @@ struct InterruptState {
 };
 inline thread_local InterruptState t_interrupt;
 
+inline bool interrupted(const InterruptState& s) {
+  return (s.flag != nullptr && s.flag->load(std::memory_order_relaxed)) ||
+         (s.flag2 != nullptr && s.flag2->load(std::memory_order_relaxed)) ||
+         (s.search != nullptr && s.search->load(std::memory_order_relaxed)) ||
+         (s.local != nullptr && s.local->load(std::memory_order_relaxed));
+}
+
 // Called with true when a thread started through inherit_interrupt begins, and with false when it ends (null: not
 // called). The popso program sets it under MILP_CRASH_TRACE=1 (apps/crash_trace.cpp: each thread's alternate
 // signal stack, so that its crash report survives a stack overflow). It changes nothing the solver computes.
@@ -48,13 +55,7 @@ inline std::atomic<ThreadHook> thread_hook{nullptr};
 
 // True once the current solve has been interrupted (cheap: thread-local loads and relaxed atomic
 // loads). Ignores the deadline.
-inline bool interrupted() {
-  const detail::InterruptState& s = detail::t_interrupt;
-  return (s.flag != nullptr && s.flag->load(std::memory_order_relaxed)) ||
-         (s.flag2 != nullptr && s.flag2->load(std::memory_order_relaxed)) ||
-         (s.search != nullptr && s.search->load(std::memory_order_relaxed)) ||
-         (s.local != nullptr && s.local->load(std::memory_order_relaxed));
-}
+inline bool interrupted() { return detail::interrupted(detail::t_interrupt); }
 
 // True once the current deadline (DeadlineScope) has passed; reads the clock only when a deadline
 // is set.

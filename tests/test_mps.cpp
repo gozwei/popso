@@ -515,6 +515,114 @@ TEST(mps_bv_keep_other_lines) {
   CHECK_EQ(both, 5u);  // twice, free, mark0, semi, frac
 }
 
+// Two lines for the same bound of a column give a warning, once for a column and bound; the later line holds.
+TEST(mps_doubled_bound_lines_warn) {
+  struct Case {
+    const char* lines;
+    double lb, ub;
+    std::vector<const char*> warnings;  // what each says of the bound and the line that holds
+  };
+  const char *lower = "earlier line for its lower bound; the later one (", *upper = "earlier line for its upper bound; the later one (",
+             *both = "earlier line for its bounds; the later one (", *before_bv = "has a bound line before BV; both hold",
+             *no_value = "has a bound line before BV; both hold, and they contradict each other";
+  const Case cases[] = {
+      // One line for each bound, the usual pairs.
+      {" UP BND x 4\n", 0, 4, {}},
+      {" LO BND x 1\n UP BND x 4\n", 1, 4, {}},
+      {" UP BND x 4\n LO BND x 1\n", 1, 4, {}},
+      {" MI BND x\n UP BND x 4\n", -kInf, 4, {}},
+      {" MI BND x\n PL BND x\n", -kInf, kInf, {}},
+      {" LI BND x 1\n UI BND x 4\n", 1, 4, {}},
+      {" LO BND x 1\n SC BND x 4\n", 1, 4, {}},
+      {" UP BND x 4\n SC BND x\n", 0, 4, {}},  // SC without a value sets no bound
+      // The same bound twice.
+      {" FX BND x 0\n UP BND x 4\n", 0, 4, {upper}},
+      {" FX BND x 3\n LO BND x 1\n", 1, 3, {lower}},
+      {" UP BND x 4\n FX BND x 3\n", 3, 3, {upper}},
+      {" FX BND x 0\n FX BND x 3\n", 3, 3, {both}},
+      {" BV BND x\n UP BND x 5\n", 0, 5, {upper}},
+      // BV after another line: both hold. Once a column, and once more where a later BV line finds no value left.
+      {" FX BND x 0\n BV BND x\n", 0, 0, {before_bv}},
+      {" FX BND x 0\n BV BND x\n BV BND x\n", 0, 0, {before_bv}},
+      {" FX BND x 3\n BV BND x\n BV BND x\n BV BND x\n", 3, 1, {no_value}},
+      {" FX BND x 0\n BV BND x\n FX BND x 3\n BV BND x\n BV BND x\n", 3, 1, {before_bv, both, no_value}},
+      {" UP BND x 4\n UP BND x 4\n", 0, 4, {upper}},
+      {" UP BND x 4\n PL BND x\n", 0, kInf, {upper}},
+      {" UP BND x 4\n SC BND x 5\n", 0, 5, {upper}},
+      {" FR BND x\n MI BND x\n", -kInf, kInf, {lower}},
+      {" UP BND x 4\n UP BND x 5\n UP BND x 6\n", 0, 6, {upper}},              // once
+      {" FX BND x 0\n UP BND x 4\n LO BND x 1\n FX BND x 2\n", 2, 2, {upper, lower}},  // once for each bound
+      {" UP BND x -4\n LO BND x -9\n", -9, -4, {"negative upper bound"}},      // the implied -inf is no line
+  };
+  for (const Case& c : cases) {
+    std::vector<std::string> w;
+    const Model m =
+        read_mps_string("NAME t\nROWS\n N obj\nCOLUMNS\n x obj 1\nBOUNDS\n" + std::string(c.lines) + "ENDATA\n", &w);
+    if (w.size() != c.warnings.size()) std::fprintf(stderr, "%s  %zu warnings\n", c.lines, w.size());
+    CHECK_EQ(m.col_lb[0], c.lb);
+    CHECK_EQ(m.col_ub[0], c.ub);
+    CHECK_EQ(w.size(), c.warnings.size());
+    for (size_t k = 0; k < std::min(w.size(), c.warnings.size()); ++k) CHECK(w[k].find(c.warnings[k]) != std::string::npos);
+  }
+  std::vector<std::string> w;
+  read_mps_string("NAME t\nROWS\n N obj\nCOLUMNS\n x obj 1\nBOUNDS\n FX BND x 0\n UP BND x 4\nENDATA\n", &w);
+  CHECK_EQ(w.size(), 1u);
+  if (w.size() == 1)
+    CHECK(w[0] == "<string>:8: warning: column 'x' has an earlier line for its upper bound; the later one (UP) holds");
+
+  // With the switch off BV replaces both bounds, as any later line does.
+  const milp_test::ScopedEnv env("MILP_MPS_BV_KEEP", "0");
+  w.clear();
+  const Model m = read_mps_string("NAME t\nROWS\n N obj\nCOLUMNS\n x obj 1\nBOUNDS\n FX BND x 0\n BV BND x\nENDATA\n", &w);
+  CHECK_EQ(m.col_ub[0], 1.0);
+  CHECK_EQ(w.size(), 1u);
+  if (w.size() == 1) CHECK(w[0].find(both) != std::string::npos);
+}
+
+// Many such columns: the first 10 of a kind have a warning each, and one more counts the others.
+TEST(mps_doubled_bound_lines_are_counted) {
+  std::string cols, bounds, bv;
+  for (int j = 0; j < 25; ++j) {
+    const std::string x = "x" + std::to_string(j);
+    cols += " " + x + " obj 1\n";
+    bounds += " FX BND " + x + " 0\n UP BND " + x + " 4\n";
+    bv += " FX BND " + x + " 0\n BV BND " + x + "\n";
+  }
+  bounds += " LO BND x0 1\n";  // another kind has its own count
+  const std::string head = "NAME t\nROWS\n N obj\nCOLUMNS\n" + cols + "BOUNDS\n";
+  std::vector<std::string> w;
+  read_mps_string(head + bounds + "ENDATA\n", &w);
+  CHECK_EQ(w.size(), 12u);
+  if (w.size() == 12) {
+    CHECK(w[9].find("'x9'") != std::string::npos);
+    CHECK(w[10].find("'x0' has an earlier line for its lower bound") != std::string::npos);
+    CHECK(w[11].find("15 more column(s) have two lines for the upper bound") != std::string::npos);
+  }
+  const milp_test::ScopedEnv env("MILP_MPS_BV_KEEP", "1");
+  w.clear();
+  read_mps_string(head + bv + "ENDATA\n", &w);
+  CHECK_EQ(w.size(), 11u);
+  if (w.size() == 11) CHECK(w[10].find("15 more column(s) have a bound line before BV; both hold") != std::string::npos);
+}
+
+// Only the first named bound set counts (benchmarks/lib/mps.py reads the same: tests/cli/test_verdicts.py).
+TEST(mps_second_bound_set) {
+  std::vector<std::string> w;
+  const Model m = read_mps_string(
+      "NAME t\nROWS\n N obj\nCOLUMNS\n x obj 1\n y obj 1\n z obj 1\n M 'MARKER' 'INTORG'\n i obj 1\n"
+      " M 'MARKER' 'INTEND'\nBOUNDS\n LO x 1\n UP BND x 4\n BV BND y\n SC BND z 5\n FX OTHER x 0\n FR OTHER y\n"
+      " SC OTHER z 9\n BV THIRD z\n UP OTHER i 7\n MI OTHER nocolumn\nENDATA\n",
+      &w);
+  const double lb[] = {1, 0, 0, 0}, ub[] = {4, 1, 5, 1};
+  for (int j = 0; j < 4; ++j) {
+    CHECK_EQ(m.col_lb[j], lb[j]);
+    CHECK_EQ(m.col_ub[j], ub[j]);
+  }
+  CHECK(m.col_type[2] == VarType::SemiContinuous);
+  CHECK_EQ(w.size(), 1u);
+  if (w.size() == 1) CHECK(w[0].find("multiple BOUNDS sets") != std::string::npos);
+}
+
 TEST(mps_negative_upper_bound) {
   std::vector<std::string> w;
   Model m = read_mps_string(
