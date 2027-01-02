@@ -2439,7 +2439,7 @@ bool MirSeparator::try_knapsack(Cut* cut, double b0) {
     // sum c+ holds. The excess over rhs is the cut's d_c (in z space; the complements shift both sides alike).
     kcoef2_.clear();
     double rhs2 = 0.0, over = 0.0, total = 0.0;
-    knapsack_cover_cut(kw_, kz_, b + ctol, kcoef2_, rhs2);
+    knapsack_cover_cut(kw_, kz_, b + ctol, kcoef2_, rhs2, true);
     const bool valid2 = kcoef2_.size() == kw_.size();
     for (size_t k = 0; k < kw_.size(); ++k) {
       total += std::max(0.0, kcoef_[k]);
@@ -2498,7 +2498,7 @@ bool MirSeparator::try_flowcover(Cut* cut) {
     if (slb <= -kMaxBound) slb = -kInf;
     if (sub >= kMaxBound) sub = kInf;
     if (!is_finite(slb) && !is_finite(sub)) return fail();
-    const bool cont = j < n_ && !p.is_int[j];
+    const bool cont = j < n_ && (!p.is_int[j] || !is_int(j));  // an integer column only as a quantity (MILP_LOT_BOUNDS=1)
     const double sgn = a >= 0 ? 1.0 : -1.0;
     double blb = -kInf, bub = kInf;
     const VarBound* vlb = nullptr;
@@ -4134,6 +4134,26 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     lo_[j] = p.col_lb[j], up_[j] = p.col_ub[j];
     cls_[j] = is_int_column(j) ? kClsInt : ctx.data.vlb[j].size() + ctx.data.vub[j].size() >= kBdCacheMin ? kClsVb : kClsCont;
   }
+  // MILP_LOT_BOUNDS=1 (cut.hpp): a quantity z whose value here lies at one of its variable bounds (z <= 50 x, x a count of
+  // lots) is continuous for this call, so that the bound is put in its place, as for a continuous column. Its lots then get
+  // a coefficient of their own, and that one is rounded; z's own coefficient, mostly 1, has nothing to round.
+  // Exact: an integer column is a continuous one with one more condition. A cut that never uses this condition holds for
+  // the model without it, and so for the model; the bound put in is a row of the model. What must not happen is that one
+  // step of a cut drops the condition and another one uses it. So the class set here is the only place that says so for the
+  // call: whatever builds a cut asks is_int(j), never p.is_int[j], unless it is about binaries (no quantity is one).
+  // Only on the aggregations of rows: not on tableau rows, networks or cancelling sums, which are separators of their own.
+  if (!ctx.data.quantity.empty() && !tableau_ && !mcf_ && !cagg_) {
+    const auto at_bound = [&](Index j) {
+      const double x = ctx.x[j], eps = 1e-6 * std::max(1.0, std::abs(x));
+      const auto at = [&](const VarBound& vb) { return std::abs(vb.constant + vb.coef * ctx.x[vb.y] - x) <= eps; };
+      const std::vector<VarBound>& up = ctx.data.vub[j];
+      const std::vector<VarBound>& low = ctx.data.vlb[j];
+      return std::any_of(up.begin(), up.end(), at) || std::any_of(low.begin(), low.end(), at);
+    };
+    for (Index j = 0; j < n_; ++j) {
+      if (ctx.data.quantity[j] && at_bound(j)) cls_[j] = kClsVb;
+    }
+  }
   for (Index j = n_; j < n_ + m; ++j) lo_[j] = lp.var_lower(j), up_[j] = lp.var_upper(j), cls_[j] = kClsCont;
   if (rowtol_) {  // MILP_CUT_ROWTOL: the problem rows integer points meet only within the tolerance (cut rows: none)
     row_inexact_.resize(m0);
@@ -4172,7 +4192,7 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
     work_count_ += static_cast<long long>(p.A.index.size());
   }
   for (Index i = 0; i < mr; ++i) {
-    for (Index k = R.begin(i); k < R.end(i) && !row_int_[i]; ++k) row_int_[i] = p.is_int[R.index[k]];
+    for (Index k = R.begin(i); k < R.end(i) && !row_int_[i]; ++k) row_int_[i] = p.is_int[R.index[k]] && is_int(R.index[k]);
   }
   if (tableau_) {
     separate_tableau(out);
@@ -4221,7 +4241,7 @@ void MirSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) {
         const Index j = R.index[k];
         has_int = has_int || p.is_int[j] || !ctx.data.vlb[j].empty() || !ctx.data.vub[j].empty();
         movable = movable || std::min(ctx.x[j] - p.col_lb[j], p.col_ub[j] - ctx.x[j]) > 1e-6;
-        if (p.is_int[j]) nfrac += std::abs(ctx.x[j] - std::round(ctx.x[j])) > 1e-6;
+        if (p.is_int[j] && is_int(j)) nfrac += std::abs(ctx.x[j] - std::round(ctx.x[j])) > 1e-6;
       }
       if (has_int != (pass == 0) || (pass == 1 && !movable)) continue;
       double score = 0.0;

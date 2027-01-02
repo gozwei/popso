@@ -141,6 +141,26 @@ class DualSimplex {
   // stop (optional): asked on entry, before each refactorization and at every 16th row; once true, the logicals of the
   // rows left stay as they are (the basis is a valid one, and remove_rows of such a row drops it).
   Index pivot_out_rows(const std::vector<Index>& rows, const std::function<bool()>& stop = nullptr);
+
+  // Costs and columns (LoadedLp; the search loads an LP anew for these). States saved before are not valid after a change
+  // of the columns.
+  // The costs of all columns. The basis, its factor and its weights stay: it is as primal feasible as before, maybe not
+  // dual feasible.
+  void set_costs(const std::vector<double>& cost);
+  // Appends columns given in CSC form (start has count + 1 entries), each row at most once in a column. They are nonbasic
+  // at a bound (the lower one if it is finite), so the basis, its factor and its weights stay. The rows keep their scales;
+  // a row that had no entry gets one now.
+  void add_cols(Index count, const std::vector<Index>& start, const std::vector<Index>& index,
+                const std::vector<double>& value, const std::vector<double>& cost, const std::vector<double>& lb,
+                const std::vector<double>& ub);
+  // Removes columns (each listed once). Without a basic one among them the basis and its factor stay; with one the next
+  // solve starts from the slack basis: see pivot_out_cols.
+  void remove_cols(const std::vector<Index>& cols);
+  // Exchanges the basic ones of `cols` for logicals (each for the one with the largest pivot element), so that the columns
+  // can be removed with the basis kept. Such a logical always exists: row r of B^-1 is not zero, and its entries at the
+  // basic logicals are. The basis may become primal and dual infeasible; a column at zero leaves the point where it is.
+  // Returns how many left.
+  Index pivot_out_cols(const std::vector<Index>& cols);
   // After an optimal solve: primal simplex pivots inside the optimal face (only nonbasic variables with a zero
   // reduced cost enter, the others stay where they are) that move the binary-like integer columns (range 1)
   // towards the rounding of the current point: one projection step of a feasibility pump restricted to the
@@ -261,6 +281,8 @@ class DualSimplex {
   // the last solve), so there are no duals to read and the factor is not touched (T-0640). Any multipliers give a valid
   // safe bound, these a useless one. A caller that needs the duals themselves checks the result.
   bool row_duals(std::vector<double>& y) const;
+  // One step of iterative refinement on row_duals' y, the residual in twice the precision (LoadedLp).
+  void refine_row_duals(std::vector<double>& y) const;
   std::vector<double> reduced_costs() const;  // d for structurals
   // Safe lower bound on the LP's optimum for any row multipliers y (Neumaier and Shcherbina, "Safe
   // bounds in linear and mixed-integer linear programming", Math. Program. 99 (2004)): the Lagrangian
@@ -619,11 +641,11 @@ class DualSimplex {
   static int open_list_mode();
   // Tests: 0 to 2 for the whole process, -1 returns to the environment.
   static void set_open_list(int mode);
-  // MILP_LP_DUALS_BY_ROW (T-1382, found by T-1368; off): the reduced costs recomputed from scratch (compute_duals: after
-  // every refactorization, at cold starts) are formed over the rows with a nonzero dual, where those hold less than half
-  // of the matrix, instead of over all columns (reduced_costs.hpp). The same values, so the same pivots, work() and
-  // result. =2 also runs the loop over the columns, aborts at the first difference, and counts both forms' uses
-  // (check_counts().duals_by_row, duals_by_col).
+  // MILP_LP_DUALS_BY_ROW (T-1382, found by T-1368; 1 by default since T-1422, 0: off): the reduced costs recomputed from
+  // scratch (compute_duals: after every refactorization, at cold starts) are formed over the rows with a nonzero dual, where
+  // those hold less than half of the matrix, instead of over all columns (reduced_costs.hpp). The same values, so the same
+  // pivots, work() and result. =2 also runs the loop over the columns, aborts at the first difference, and counts both
+  // forms' uses (check_counts().duals_by_row, duals_by_col).
   static int duals_by_row_mode();
   // Tests: 0 to 2 for the whole process, -1 returns to the environment.
   static void set_duals_by_row(int mode);
@@ -1363,6 +1385,8 @@ class DualSimplex {
     // MILP_LP_REFINE: optimal verdicts whose basic values were checked, those refined, and of those the ones whose
     // refined values left a bound (the dual simplex went on from them).
     long long refine_checked = 0, refine_applied = 0, refine_infeasible = 0;
+    // MILP_LP_REFINE_SKIP (never counted without it): of the verdicts checked those whose step the bound ruled out.
+    long long refine_small = 0;
     // MILP_LP_REFINE_STEPS (never counted without it): of the refined verdicts those that took a second step, those that
     // took a third, the steps after the first in all, and the verdicts given up as not settled; and the verdicts whose
     // first step would raise the objective by more than kRefineTol (not taken, with or without the switch).
@@ -1466,6 +1490,30 @@ class DualSimplex {
   static int refine_steps();
   // Tests: n >= 0 overrides the environment for the whole process, -1 returns to it.
   static void set_refine_steps(int steps);
+  // MILP_LP_REFINE_SKIP (T-1392; 0, off by default; 1: on): MILP_LP_REFINE's first step (its double-double residual and its
+  // FTRAN) is computed only where a bound on its objective move, from the residuals that primal_residuals_small has formed
+  // and from the reduced costs, lets it act (refine_cannot_act). The same pivots, values and Work: the step it leaves out
+  // would not have been taken. The bound has a safety factor of 10 against the factorization's rounding, no proof: 2
+  // computes every step all the same and aborts where one that the bound ruled out would be taken or counted. Nothing
+  // with MILP_LP_REFINE=0. Two arrays of a double per row in every LP object and its copies: off for that (T-1422:
+  // snp-02-004-104 with 4 threads holds about 20 MB more, and ends at its memory limit for it).
+  static int refine_skip();
+  // Tests: 0 to 2 override the environment for the whole process, -1 returns to it.
+  static void set_refine_skip(int mode);
+  // MILP_LP_DUALCOUNT_BLOCK (T-1392; 1, on by default since T-1422; 0: off): the dual infeasibilities at the end of a solve
+  // are looked for in blocks of 128 variables, in vector code, and counted one by one only in a block that holds one. The
+  // same count, flips and Work.
+  static bool dualcount_block();
+  // Tests: 1 / 0 override the environment for the whole process, -1 returns to it.
+  static void set_dualcount_block(int mode);
+  // Tests only: count_dual_infeasibilities on the solver's basis with the statuses and values of the nonbasic variables, the
+  // reduced costs, bounds and tolerance factors given (n + m each; a basic variable keeps its status and value).
+  struct DualCountState {
+    std::vector<VarStatus> status;
+    std::vector<double> x, d, lb, ub, dftol;
+    long long unscaled_from = -1;
+  };
+  Index test_dual_count(DualCountState& s, bool flip_boxed, bool unscaled);  // s: also the state after it
   static constexpr double kRefineTol = 1e-9;
   static constexpr long long kCycleWatchFrom = 1000;  // iterations of a dual loop before its first sample
   static constexpr long long kCycleConfirm = 100;     // matches at one period before the loop stops
@@ -1723,7 +1771,8 @@ class DualSimplex {
   static bool tiny_entry(const double* val, Index len, double* row_max);
   int cscale_mode_ = 0;  // load(): col_scale_mode
   // Set by load(), by unscale_rows when it takes the scales off, by add_rows when a new row holds a tiny entry or a scaled
-  // column that is not tiny in it, and by remove_rows while some row holds a tiny entry; the next solve() takes it.
+  // column that is not tiny in it, and by remove_rows while some row holds a tiny entry; the next solve() takes it. Also by
+  // add_cols, by remove_cols as by remove_rows, and by set_costs where a cost is too large for its column's scale.
   bool cscale_due_ = false;
   bool cscale_chosen_ = false;  // a choice was made since load()
   bool cscale_tiny_ = false;    // some row held a tiny entry at the last choice, or a row added since
@@ -1987,7 +2036,12 @@ class DualSimplex {
   void compute_primal();
   bool compute_duals(bool check = false);  // check: basic reduced costs vanish (fresh-factor level)
   std::vector<double> row_sc_, row_d_;     // its scratch: MILP_LP_DUALS_BY_ROW with check, and =2
-  bool primal_residuals_small(double ptol);  // ptol: read on an LP with scaled columns only
+  // ptol: read on an LP with scaled columns only. keep: the residuals stay for refine_cannot_act if the test passes.
+  bool primal_residuals_small(double ptol, bool keep = false);
+  // MILP_LP_REFINE_SKIP: the bound on refine_primal's first step rules it out.
+  bool refine_cannot_act() const;
+  std::vector<double> res_r_, res_s_;        // per row the residual and the sum of its terms' sizes, as last kept
+  long long primal_seq_ = 0, res_seq_ = -1;  // the number of the present basic values (compute_primal), and of those kept
   void note_move(Index j, double old_x);
   void rebuild_infeasible(double ptol);
   void update_infeasible(Index p, double ptol);  // position p's membership in infeas_list_
@@ -1998,6 +2052,7 @@ class DualSimplex {
   void place_by_dual(Index j);
   // unscaled: the tolerance times dftol_ (the tests at the end of a solve), else in scaled terms.
   Index count_dual_infeasibilities(bool flip_boxed, bool unscaled);
+  Index count_dual_infeasibilities_by_blocks(bool flip_boxed, bool unscaled);  // MILP_LP_DUALCOUNT_BLOCK
   long long unscaled_from_ = -1;  // iteration at which only the unscaled test found dual infeasibilities (-1: none)
   void perturb_costs(double mul);
   bool root_pert_acts(const LpOptions& opt) const;  // MILP_LP_PERT_NNZ_ROOT: switch, mark and shape
@@ -2037,7 +2092,9 @@ class DualSimplex {
   double lagr_unc_ = -kInf;
   double pert_col(Index j) const;  // pert_col_'s entry from the column's entries
   std::vector<double> pert_col_;  // MILP_LP_PERTURB_COLSCALE: per-column magnitude factor (empty: 1)
-  void compute_pert_scale();  // from the costs and bounds at load (row and bound changes keep it)
+  // From the costs and bounds at load() and at a change of costs or columns (row and bound changes keep it).
+  void compute_pert_scale();
+  void forget_solves();  // what solves leave for the next one and costs or columns decide, the basis and its factor excepted
   void column(Index j, HVector& v) const;  // a_j scattered into v (row space)
   // rho_ = row r of B^{-1}; keep_row_eta: for the update of position r (LuFactor::eta_from_btran, the dual loop)
   void unit_btran(Index r, bool keep_row_eta = false);

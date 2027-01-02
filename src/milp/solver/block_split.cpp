@@ -335,6 +335,7 @@ SearchOptions BlockRun::block_options(size_t k, const MipProblem& b) const {
   o.debug_point.clear();
   if (static_cast<Index>(o_.debug_point.size()) == q_.num_cols()) o.debug_point = restricted(o_.debug_point, block);
   o.on_incumbent = nullptr;
+  o.take_offered = nullptr;
   o.on_trace = nullptr;
   if (!o_.on_incumbent && !o_.on_trace) return o;
   // A point of this block is one of the whole problem only with a point of every other block.
@@ -434,7 +435,7 @@ BlockRun::End BlockRun::turn(size_t k, size_t turns, bool first) {
   if (part.target >= 0.0) p.mip_rel_gap = 0.0;
   const bool whole = set_limits(turns, p, o);
   // With many blocks the first pass logs one line a block, and what their searches say one level up.
-  const Logger quiet(log_.verbosity() - 1);
+  const Logger quiet(log_.verbosity() - 1, true);
   const bool brief = first && !whole && parts_.size() > 10;
   const double t0 = timer_.elapsed();
   const long long work0 = work::now();
@@ -491,9 +492,9 @@ BlockRun::End BlockRun::turn(size_t k, size_t turns, bool first) {
   }
   char point[40] = "none";
   if (!part.x.empty()) std::snprintf(point, sizeof point, "%.10g", q_.display_sense * part.objective);
-  log_.log(1, "Block %zu of %zu (%d columns, %d integer): %s%s, %lld nodes, work %lld, bound %.10g, point %s (%.2fs)\n",
-           k + 1, parts_.size(), b.num_cols(), block.ints, to_string(mr.status), !whole && !part.closed ? " (its share)" : "",
-           mr.nodes, work::now() - work0, q_.display_sense * part.bound, point, timer_.elapsed() - t0);
+  log_.summary("Block %zu of %zu (%d columns, %d integer): %s%s, %lld nodes, work %lld, bound %.10g, point %s (%.2fs)\n",
+               k + 1, parts_.size(), b.num_cols(), block.ints, to_string(mr.status), !whole && !part.closed ? " (its share)" : "",
+               mr.nodes, work::now() - work0, q_.display_sense * part.bound, point, timer_.elapsed() - t0);
   if (end != End::None) return end;
   report();
   if (gap_closed()) {

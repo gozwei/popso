@@ -28,7 +28,9 @@ bool refuse_open_gap(const Model& model, const SolverParams& params, SolveResult
 // with SolveResult::oa_exact goes through refuse_open_gap first.
 void gap_report(const Model& model, const SolverParams& params, SolveResult& r);
 
-// |objective - bound| / max(|objective|, 1e-10); infinite without a solution or a finite bound.
+// |objective - bound| / max(|objective|, 1e-10); infinite without a solution or a finite bound. 0 with
+// SolveResult::gap_within_abs (MILP_MIQP_GAP_BOUND, set by gap_report): an objective of 0 and a bound of -5.6e-11, which the
+// absolute gap allows, would read as 56% (T-1402).
 double relative_gap(const SolveResult& r);
 
 }  // namespace milp

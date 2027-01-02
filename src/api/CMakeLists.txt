@@ -79,6 +79,18 @@ if(POPSO_BUILD_TESTS)
   endif()
   add_test(NAME c_api COMMAND popso_c_api_test)
 
+  # The loaded LP (popso_lp) through the shared library. The solver's own headers are for the test's exact arithmetic
+  # (header-only): nothing of the solver is linked in beside the library.
+  add_executable(popso_tests_lp_object ${CMAKE_SOURCE_DIR}/tests/c_api/test_lp_object.cpp)
+  set_target_properties(popso_tests_lp_object PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+  target_include_directories(popso_tests_lp_object PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(popso_tests_lp_object PRIVATE popso_shared Threads::Threads)
+  target_compile_options(popso_tests_lp_object PRIVATE ${MILP_WARNINGS})
+  if(POPSO_SANITIZE AND NOT MSVC)
+    target_compile_options(popso_tests_lp_object PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+  endif()
+  add_test(NAME c_api_lp COMMAND popso_tests_lp_object)
+
   # Python bindings (ctypes; no build step), tested against this build's library.
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)

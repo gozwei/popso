@@ -21,10 +21,12 @@
 
 #include "milp/core/log.hpp"
 #include "milp/core/model.hpp"
+#include "milp/core/once_switch.hpp"
 #include "milp/core/sparse.hpp"
 #include "milp/core/timer.hpp"
 #include "milp/solver/fleet_agg.hpp"
 #include "milp/solver/solver.hpp"
+#include "scoped_switch.hpp"
 #include "test_framework.hpp"
 
 using namespace milp;
@@ -1397,6 +1399,7 @@ TEST(fleet_callback_and_trace) {
 // With several threads and without the deterministic mode the answers are the same.
 TEST(fleet_with_threads) {
   Rng rng(28);
+  int offers = 0;
   for (int i = 0; i < 6; ++i) {
     const Fleet f = random_fleet(rng, kForms[i % 3], 3, 4);
     const Built b = build(f);
@@ -1405,6 +1408,109 @@ TEST(fleet_with_threads) {
     p.threads = 2;
     p.deterministic = i >= 3;
     p.time_limit = 60.0;
+    const FleetCounts c0 = fleet_agg_counts();
+    const SolveResult r = run(b.model, true, p);
+    check_answer(f, b, r, o);
+    if (p.deterministic || since(c0).proven == 0) continue;
+    // An offered solution (SolverParams::offered) has the model's columns: the two models solved here never see it.
+    OfferedSolution offered;
+    offered.x = r.x, offered.key = f.maximize ? -r.objective : r.objective;
+    p.offered = &offered;
     check_answer(f, b, run(b.model, true, p), o);
+    CHECK_EQ(since(c0).proven, 2);
+    CHECK(!offered.read);
+    ++offers;
   }
+  CHECK(offers > 0);
+}
+
+// The aggregation ends within the gap that the solve allows: its answer can be worse than an offered solution, which is
+// then the answer (T-1395's review). The status stays, and the bound is none that the offer passes.
+// The offer is read only where the aggregation's own answer is worse. With four customers that is so only where a point of
+// the feasibility jump, a thread of its own also in a solve with one thread, comes before the search's better one: a race
+// that under load no case won in 1 to 3 runs of 100 (T-1430). So these are asked for the right answer only, and the offers
+// are counted with five customers, one thread and no feasibility jump, where the search's own answer is worse in some cases
+// and no other thread gives it points.
+TEST(fleet_takes_a_better_offer_within_the_gap) {
+  int taken = 0;
+  for (const bool count : {false, true}) {
+    const int threads = count ? 1 : 2, customers = count ? 5 : 4;
+    milp_test::ScopedSwitch no_fj;
+    if (count) no_fj.set(OnceSwitch::NoFj, 1.0);
+    for (int i = 0; i < 120; ++i) {
+      Rng rng(1000 + i % 60);
+      Fleet f = random_fleet(rng, kForms[i % 3], 3, customers);
+      f.maximize = i >= 60;
+      const Built b = build(f);
+      const double sense = f.maximize ? -1.0 : 1.0;
+      OfferedSolution offered;
+      offered.key = kInf;
+      every_solution(f, b, false, [&](const std::vector<double>& x, double objective) {
+        if (sense * objective < offered.key) offered.key = sense * objective, offered.x = x;
+      });
+      if (offered.x.empty()) continue;
+      const double best = offered.key;
+      SolverParams p = quiet();
+      p.threads = threads;
+      p.deterministic = false;
+      p.time_limit = 60.0;
+      p.mip_rel_gap = 0.3;
+      p.offered = &offered;
+      const FleetCounts c0 = fleet_agg_counts();
+      const SolveResult r = run(b.model, true, p);
+      CHECK(r.status == Status::Optimal);
+      REQUIRE(r.has_solution);
+      CHECK_NEAR(sense * r.objective, best, 1e-6);
+      CHECK(sense * r.bound <= sense * r.objective + 1e-9);
+      CHECK(b.model.violation(r.x).max() <= 1e-6);
+      CHECK_NEAR(b.model.objective_value(r.x), r.objective, 1e-9);
+      if (count && since(c0).proven == 1 && offered.read) ++taken;
+    }
+  }
+  CHECK(taken > 0);
+}
+
+// An offer that is better by the feasibility tolerance alone, its arcs taken a little less than once, replaces no answer
+// that is proven: its integers are rounded first (settle_offered). Within a wide gap the answer is the rounded offer.
+TEST(fleet_offer_within_the_tolerance) {
+  int closed = 0, wide = 0;
+  for (int i = 0; i < 120; ++i) {
+    Rng rng(2000 + i / 2);
+    Fleet f = random_fleet(rng, Form::Arcs, 3, 4);
+    f.timed = false;
+    f.maximize = i % 4 >= 2;
+    const Built b = build(f);
+    const double sense = f.maximize ? -1.0 : 1.0;
+    OfferedSolution offered;
+    double best = kInf;
+    every_solution(f, b, false, [&](const std::vector<double>& x, double objective) {
+      if (sense * objective < best) best = sense * objective, offered.x = x;
+    });
+    if (offered.x.empty()) continue;
+    for (const std::vector<Index>& arcs : b.x) {
+      for (const Index j : arcs) {
+        if (offered.x[j] > 0.5 && sense * b.model.obj[j] > 0.0) offered.x[j] -= 4e-7;
+      }
+    }
+    offered.key = sense * b.model.objective_value(offered.x);
+    if (!(offered.key < best - 1e-7)) continue;  // nobody drives
+    CHECK(b.model.violation(offered.x).max() <= 1e-6);
+    SolverParams p = quiet();
+    p.threads = 2;
+    p.deterministic = false;
+    p.time_limit = 60.0;
+    if (i % 2) p.mip_rel_gap = 0.3;
+    p.offered = &offered;
+    const FleetCounts c0 = fleet_agg_counts();
+    const SolveResult r = run(b.model, true, p);
+    CHECK(offered.read);
+    CHECK(r.status == Status::Optimal);
+    REQUIRE(r.has_solution);
+    CHECK_NEAR(sense * r.objective, best, 1e-8);
+    CHECK(sense * r.bound <= sense * r.objective + 1e-9);
+    CHECK(b.model.violation(r.x).max() <= 1e-6);
+    if (i % 2 == 0) CHECK_NEAR(r.bound, r.objective, 1e-8);
+    if (since(c0).proven == 1) ++(i % 2 ? wide : closed);
+  }
+  CHECK(closed > 0 && wide > 0);
 }

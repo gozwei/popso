@@ -235,6 +235,20 @@ class MpsForms(unittest.TestCase):
                     self.assertEqual(mps.verify(m, {"x": x, "y": 0}).feasible, ok, x)
                     self.assertEqual(verdict.band_check(m, {"x": x, "y": 0})["ok"], ok, x)
 
+    def test_second_bound_set(self):
+        """Only the first named set counts, as for the solver's reader (tests/test_mps.cpp, mps_second_bound_set)."""
+        head = "NAME t\nROWS\n N obj\nCOLUMNS\n"
+        cols = " x obj 1\n y obj 1\n z obj 1\n M 'MARKER' 'INTORG'\n i obj 1\n M 'MARKER' 'INTEND'\nBOUNDS\n"
+        first = " LO x 1\n UP BND x 4\n BV BND y\n SC BND z 5\n"
+        others = " FX OTHER x 0\n FR OTHER y\n SC OTHER z 9\n BV THIRD z\n UP OTHER i 7\n MI OTHER nocolumn\n"
+        m, plain = self.read(head + cols + first + others + "ENDATA\n"), self.read(head + cols + first + "ENDATA\n")
+        self.same(m, plain)
+        self.assertEqual(m.semi, plain.semi)
+        self.assertEqual(self.columns(m), {"x": (1.0, 1, 4, False), "y": (1.0, 0, 1, True), "z": (1.0, 0, 5, False),
+                                           "i": (1.0, 0, 1, True)})
+        self.assertEqual((len(m.warnings), len(plain.warnings)), (1, 0))
+        self.assertIn("multiple BOUNDS sets", m.warnings[0])
+
 
 # min 2 x + 3 y + 100, s.t. x + y >= 4, x, y in [0, 1e9]: the optimum is 108. MAX: max -2 x - 3 y - 100, the optimum
 # -108.
@@ -954,14 +968,14 @@ class ResolveAgreement(unittest.TestCase):
     """compare() of benchmarks/tools/lp_resolve.py (T-1347): after every change all runs of all solvers say optimal,
     with one objective."""
     LABELS = ["first", "capacities", "demand"]
-    PLACES = [(s, r, k) for s in ("python", "c", "highs") for r in range(2) for k in range(3)]
+    PLACES = [(s, r, k) for s in ("python", "c", "loaded", "highs") for r in range(2) for k in range(3)]
 
     def compared(self, *changed):
         """compare() of two runs of each solver, in which `changed` ((solver, run, solve), field, value) differ."""
         results = {s: [{"size": [3, 4, 5], "version": "1.15.1" if s == "highs" else "0.27.0",
                         "solves": [{"label": x, "status": "Optimal" if s == "highs" else "OPTIMAL", "objective": z}
                                    for x, z in zip(self.LABELS, (100.0, -250.0, 0.0))]} for _ in range(2)]
-                   for s in ("python", "c", "highs")}
+                   for s in lp_resolve.SOLVERS}
         for (s, r, k), field, value in changed:
             results[s][r]["solves"][k][field] = value
         return lp_resolve.compare(results, self.LABELS)
@@ -980,7 +994,7 @@ class ResolveAgreement(unittest.TestCase):
                     faults, _ = self.compared((place, "objective", bad))
                     self.assertEqual(len(faults), 1)
                     self.assertIn(f"no finite objective: {lp_resolve.SOLVERS[place[0]]} {bad}", faults[0])
-            for solvers in (("python",), ("c",), ("highs",), ("python", "c", "highs")):
+            for solvers in (("python",), ("c",), ("loaded",), ("highs",), tuple(lp_resolve.SOLVERS)):
                 with self.subTest(bad=bad, solvers=solvers):
                     faults, _ = self.compared(*((p, "objective", bad) for p in self.PLACES if p[0] in solvers))
                     self.assertEqual(len(faults), 3)

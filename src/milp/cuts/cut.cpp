@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -29,9 +30,11 @@ bool is_binary(const MipProblem& p, Index j) { return p.is_int[j] && p.col_lb[j]
 
 // The switches' test overrides (-1: the environment).
 std::atomic<int> g_tmir_dropval_override{-1}, g_implbd_margin_override{-1}, g_tmir_exact_override{-1},
-    g_gmi_reagg_override{-1};
+    g_gmi_reagg_override{-1}, g_lot_bounds_override{-1};
+std::atomic<long long> g_lots_decided{0}, g_lots_acting{0}, g_lots_yes{0}, g_lots_no{0};  // LotSizingCounts
 
 int gmi_reagg_value(int v) { return v == 1 || v == 3 ? v : 0; }
+int lot_bounds_value(int v) { return v >= 1 && v <= 3 ? v : 0; }
 
 bool env_switch(const char* name, bool def) {
   const char* v = std::getenv(name);
@@ -120,6 +123,45 @@ bool implbd_margin_enabled() {
 
 void set_implbd_margin(int mode) { g_implbd_margin_override.store(mode, std::memory_order_relaxed); }
 
+int lot_bounds_mode() {
+  static const int env = [] {
+    const char* v = std::getenv("MILP_LOT_BOUNDS");
+    return v ? lot_bounds_value(std::atoi(v)) : 0;
+  }();
+  const int o = g_lot_bounds_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : lot_bounds_value(o);
+}
+
+void set_lot_bounds(int mode) { g_lot_bounds_override.store(mode, std::memory_order_relaxed); }
+
+LotSizingCounts lot_sizing_counts() {
+  return {g_lots_decided.load(std::memory_order_relaxed), g_lots_acting.load(std::memory_order_relaxed),
+          g_lots_yes.load(std::memory_order_relaxed), g_lots_no.load(std::memory_order_relaxed)};
+}
+
+namespace {
+
+// The quantities of p (LotSizing, cut.hpp) into d: the integer columns z with a range above 1 that share a row of two
+// columns with a count of lots x, a general integer (range above 1, so not fixed) whose coefficient there is the larger one
+// by size, as in z <= 50 x. A row with a binary x says "only if x is on" and makes no quantity. One pass over the rows, of
+// which it reads those of two columns, as build()'s own pass over them.
+void find_quantities(const MipProblem& p, const SparseMatrix& rows, CutData& d) {
+  const auto range = [&](Index j) { return p.col_ub[j] - p.col_lb[j]; };
+  d.quantity.assign(static_cast<size_t>(p.num_cols()), 0);
+  for (Index i = 0; i < p.num_rows(); ++i) {
+    if (rows.end(i) - rows.begin(i) != 2) continue;
+    Index z = rows.index[rows.begin(i)], x = rows.index[rows.begin(i) + 1];
+    double a = std::abs(rows.value[rows.begin(i)]), c = std::abs(rows.value[rows.begin(i) + 1]);
+    if (a > c) std::swap(z, x), std::swap(a, c);
+    if (!p.is_int[z] || !p.is_int[x] || c <= a * (1.0 + 1e-9) || range(z) < 1.5 || range(x) < 1.5) continue;
+    ++d.num_lot_rows;
+    d.num_quantities += d.quantity[z] == 0;
+    d.quantity[z] = 1;
+  }
+}
+
+}  // namespace
+
 bool CutData::add_vb(Index x, const VarBound& vb, bool upper) {
   if (!derived_ok(vb.constant, vb.constant + vb.coef)) {
     ++num_huge_derived;
@@ -146,7 +188,7 @@ bool CutData::add_vb(Index x, const VarBound& vb, bool upper) {
   return true;
 }
 
-void CutData::build(const MipProblem& p) {
+void CutData::build(const MipProblem& p, LotSizing lots) {
   const Index n = p.num_cols();
   vlb.assign(n, {});
   vub.assign(n, {});
@@ -156,13 +198,38 @@ void CutData::build(const MipProblem& p) {
   if (const char* v = std::getenv("MILP_NO_IMPLIED_VB")) implied_vbs = !(*v && *v != '0');
   if (const char* v = std::getenv("MILP_NO_PROBE_VB")) probe_vbs = !(*v && *v != '0');
   const SparseMatrix rows = p.A.transpose();
+  // MILP_LOT_BOUNDS=1: the quantities, and whether they are used (LotSizing).
+  quantity.clear();
+  lot_sizing = false;
+  num_quantities = num_lot_rows = num_int_cols = 0;
+  const bool lot_rule = (lot_bounds_mode() & 1) != 0;
+  if (lot_rule && lots != LotSizing::No) {
+    find_quantities(p, rows, *this);
+    for (char c : p.is_int) num_int_cols += c != 0;
+    lot_sizing = lots == LotSizing::Yes ||
+                 (num_quantities > 0 && 10 * static_cast<long long>(num_quantities) >= static_cast<long long>(num_int_cols));
+    if (!lot_sizing || num_quantities == 0) quantity.clear(), num_quantities = num_lot_rows = 0;
+  }
+  if (lot_rule) {
+    std::atomic<long long>& calls = lots == LotSizing::Decide ? g_lots_decided : lots == LotSizing::Yes ? g_lots_yes : g_lots_no;
+    calls.fetch_add(1, std::memory_order_relaxed);
+    if (lots == LotSizing::Decide && lot_sizing) g_lots_acting.fetch_add(1, std::memory_order_relaxed);
+  }
   for (Index i = 0; i < p.num_rows(); ++i) {
     if (rows.end(i) - rows.begin(i) != 2) continue;
     Index j = rows.index[rows.begin(i)], k = rows.index[rows.begin(i) + 1];
     double a = rows.value[rows.begin(i)], c = rows.value[rows.begin(i) + 1];
     if (p.is_int[j]) std::swap(j, k), std::swap(a, c);
-    // Need j continuous, k integer and not fixed.
-    if (p.is_int[j] || !p.is_int[k] || p.col_lb[k] == p.col_ub[k]) continue;
+    if (!quantity.empty() && p.is_int[j] && p.is_int[k]) {
+      // j becomes the quantity, of two the one with the smaller coefficient. Every row of a quantity with another integer
+      // column is a bound on it, whatever the coefficients (z >= x: a lot has at least one piece) and whatever the other
+      // column is. Exact: the bound is the model's row, divided by the quantity's coefficient.
+      const bool other = quantity[j] && quantity[k] ? std::abs(a) > std::abs(c) : quantity[k] != 0;
+      if (other) std::swap(j, k), std::swap(a, c);
+      if (!quantity[j] || p.col_lb[k] == p.col_ub[k]) continue;
+    } else if (p.is_int[j] || !p.is_int[k] || p.col_lb[k] == p.col_ub[k]) {
+      continue;  // need j continuous, k integer and not fixed
+    }
     row_vb[j] = 1;
     // a x + c y <= up  ->  a > 0: x <= up/a - (c/a) y (VUB), a < 0: VLB.
     if (is_finite(p.row_ub[i])) {
@@ -538,7 +605,7 @@ bool cut_row_exact(const MipProblem& p, const DualSimplex& lp, Index i) {
   return true;
 }
 
-bool clean_cut(Cut& c, const std::vector<double>& lb, const std::vector<double>& ub, Index max_nnz) {
+static bool clean_cut_ref(Cut& c, const std::vector<double>& lb, const std::vector<double>& ub, Index max_nnz) {
   if (!std::isfinite(c.rhs)) return false;
   // Cheap density test before sorting (dense Gomory candidates on wide models, neos-960392: the
   // sort dominated the root cut loop): merge in a scatter array and count the entries that survive
@@ -635,6 +702,161 @@ bool clean_cut(Cut& c, const std::vector<double>& lb, const std::vector<double>&
   c.val = std::move(val);
   c.rhs = rhs;
   return true;
+}
+
+namespace {
+
+// The columns met by one cut, all zero between two: a bit for each, a bit for each word of that map, a second bit for a
+// column met twice. acc is read only where `met` has the bit.
+struct ColumnBits {
+  heap::scratch_vector<std::uint64_t> met, twice, words;
+  heap::scratch_vector<double> acc;
+};
+
+// clean_cut_ref, bit for bit, without the sort of an index list and without new vectors (MILP_CUT_JUDGE, T-1419): what
+// the cut's columns are like is looked at first. Of 3.3 million cuts on ic97_potential 21 % have ascending columns,
+// which stay where they are. The others are marked in a bit map whose walk gives them in order; a column's two terms are
+// added on the way, and a sum of two does not depend on their order. A sum of three does: a cut with a column met a
+// third time (4 %) goes to the old code. The steps after that are the old ones, in the same order of additions; a
+// change of one function is a change of both. In place: a cut that is refused is left changed, one that is taken keeps
+// the capacity of its vectors.
+// Clock and Work: each loop is one pass over the cut's entries (the walk: and one over the map's top level, a word for
+// 4096 columns), inside what the old code does here, so it polls no clock. The cleaning is charged no Work, as before.
+bool clean_cut_judged(Cut& c, const std::vector<double>& lb, const std::vector<double>& ub, Index max_nnz) {
+  if (!std::isfinite(c.rhs)) return false;
+  const size_t sz = c.idx.size();
+  Index* const ix = c.idx.data();
+  double* const v = c.val.data();
+  size_t up = 1;
+  while (up < sz && ix[up - 1] < ix[up]) ++up;
+  size_t m = sz;
+  if (up >= sz) {
+    for (size_t k = 0; k < sz; ++k) {
+      if (!std::isfinite(v[k])) return false;
+    }
+  } else {
+    thread_local ColumnBits b;
+    const size_t nw = lb.size() / 64 + 1;
+    if (b.met.size() < nw) {
+      b.met.resize(nw, 0), b.twice.resize(nw, 0), b.words.resize(nw / 64 + 1, 0), b.acc.resize(nw * 64);
+    }
+    bool finite = true, thrice = false;
+    size_t done = 0;
+    for (; done < sz; ++done) {
+      const size_t j = static_cast<size_t>(ix[done]), w = j >> 6;
+      const std::uint64_t bit = std::uint64_t{1} << (j & 63);
+      if (!std::isfinite(v[done])) {
+        finite = false;
+        break;
+      }
+      if (!(b.met[w] & bit)) {
+        b.met[w] |= bit, b.words[w >> 6] |= std::uint64_t{1} << (w & 63);
+        b.acc[j] = v[done];
+      } else if (!(b.twice[w] & bit)) {
+        b.twice[w] |= bit;
+        b.acc[j] += v[done];
+      } else {
+        thrice = true;
+        break;
+      }
+    }
+    if (!finite || thrice) {
+      for (size_t k = 0; k < done; ++k) {
+        const size_t w = static_cast<size_t>(ix[k]) >> 6;
+        b.met[w] = b.twice[w] = 0, b.words[w >> 6] = 0;
+      }
+      return finite && clean_cut_ref(c, lb, ub, max_nnz);
+    }
+    m = 0;
+    for (size_t s = 0; s < b.words.size(); ++s) {
+      for (std::uint64_t q = b.words[s]; q != 0; q &= q - 1) {
+        const size_t w = s * 64 + static_cast<size_t>(std::countr_zero(q));
+        for (std::uint64_t t = b.met[w]; t != 0; t &= t - 1) {
+          const size_t j = w * 64 + static_cast<size_t>(std::countr_zero(t));
+          ix[m] = static_cast<Index>(j), v[m] = b.acc[j], ++m;
+        }
+        b.met[w] = b.twice[w] = 0;
+      }
+      b.words[s] = 0;
+    }
+  }
+  // Move fixed variables and exact zeros out.
+  double rhs = c.rhs, maxabs = 0.0;
+  size_t w = 0;
+  for (size_t k = 0; k < m; ++k) {
+    const Index j = ix[k];
+    const double a = v[k];
+    if (a == 0.0) continue;
+    if (lb[j] == ub[j]) {
+      rhs -= a * lb[j];
+      continue;
+    }
+    maxabs = std::max(maxabs, std::abs(a));
+    ix[w] = j, v[w] = a, ++w;
+  }
+  if (w == 0 || maxabs < 1e-9) return false;
+  // Remove coefficients below maxabs * 1e-6, relaxing the rhs (as the reference).
+  // near: those just below the threshold, which the reference's test before its sort counts as staying (its threshold is
+  // lower by a factor of 1 - 1e-6). That test is made for cuts that come with more than max_nnz entries.
+  const double tiny = maxabs * 1e-6, tiny_low = tiny * (1.0 - 1e-6);
+  size_t near = 0;
+  m = w, w = 0;
+  for (size_t k = 0; k < m; ++k) {
+    const Index j = ix[k];
+    const double a = v[k];
+    if (std::abs(a) < tiny) {
+      const double bd = a > 0 ? lb[j] : ub[j];
+      if (!is_finite(bd)) return false;
+      near += std::abs(a) >= tiny_low;
+      rhs -= a * bd;
+      continue;
+    }
+    ix[w] = j, v[w] = a, ++w;
+  }
+  if (static_cast<Index>(sz) > max_nnz && static_cast<Index>(w + near) > max_nnz) return false;
+  // Scale by a power of two (exact) so that max |a| is in [0.5, 1).
+  int e = 0;
+  std::frexp(maxabs, &e);
+  const double f = std::ldexp(1.0, -e);
+  rhs = std::ldexp(rhs, -e);
+  if (!std::isfinite(rhs) || std::abs(rhs) > 1e9) return false;
+  // Safety margin against rounding errors in the derivation.
+  double sum = std::abs(rhs);
+  for (size_t k = 0; k < w; ++k) {
+    const double a = v[k] * f;
+    v[k] = a;
+    const double bd = std::max(std::abs(lb[ix[k]]), std::abs(ub[ix[k]]));
+    if (is_finite(bd)) sum += std::abs(a) * std::min(bd, 1e6);
+  }
+  c.tol = std::ldexp(c.tol, -e);
+  c.idx.resize(w), c.val.resize(w);
+  c.rhs = rhs + (1e-12 * sum + 1e-10);
+  return true;
+}
+
+}  // namespace
+
+bool clean_cut(Cut& c, const std::vector<double>& lb, const std::vector<double>& ub, Index max_nnz) {
+  if (g_cut_judge == 0) return clean_cut_ref(c, lb, ub, max_nnz);
+  if (g_cut_judge == 1) return clean_cut_judged(c, lb, ub, max_nnz);
+  const Cut before = c;
+  Cut d = c;
+  const bool judged = clean_cut_judged(d, lb, ub, max_nnz), taken = clean_cut_ref(c, lb, ub, max_nnz);
+  bool same = taken == judged;
+  if (same && taken) {
+    auto bits = [](double v) { return std::bit_cast<std::uint64_t>(v); };
+    same = c.idx == d.idx && c.val.size() == d.val.size() && bits(c.rhs) == bits(d.rhs) && bits(c.tol) == bits(d.tol);
+    for (size_t k = 0; same && k < c.val.size(); ++k) same = bits(c.val[k]) == bits(d.val[k]);
+  }
+  if (!same) {
+    std::fprintf(stderr, "MILP_CUT_JUDGE: a cleaned cut of %zu entries differs (taken: %d, judged: %d), rhs %.17g\n",
+                 before.idx.size(), taken, judged, before.rhs);
+    for (size_t k = 0; k < before.idx.size(); ++k) {
+      std::fprintf(stderr, "  %d %.17g\n", static_cast<int>(before.idx[k]), before.val[k]);
+    }
+    std::abort();
+  }
+  return taken;
 }
 
 bool CutPool::add(Cut c, const double* x) {

@@ -14,12 +14,28 @@
 #include <utility>
 #include <vector>
 
+#include "milp/core/step_stop.hpp"
 #include "milp/search/mip_problem.hpp"
 
 namespace milp {
 
+// What merge_cliques did to the pair rows x_u + x_v <= 1 (all 0 where it changed nothing).
+struct CliqueMergeStats {
+  Index lost = 0;  // removed with no clique row added that contains the pair (none with keep_uncovered)
+  Index open = 0;  // of these: no set-packing row left contains the pair either (of those the merge reads, up to 64
+                   // entries), so the problem may be a relaxation of the one before
+  Index kept = 0;  // keep_uncovered: cliques not added in which one pair row was left, which stayed
+};
+
 // Returns the number of set-packing rows removed (dominated by new cliques).
-Index merge_cliques(MipProblem& p, Index max_new_rows = 10000);
+// A grown clique becomes a row only if it replaces at least two pair rows that no clique before it took. Where one is
+// left, that row is removed all the same, and nothing implies it any more unless another row does: the search then finds
+// points that the original rows refuse (T-1358's find). keep_uncovered (T-1380; PresolveOptions::clique_merge_keep): a
+// pair row is removed only together with the addition of a clique row that contains its two columns. That row's other
+// terms are binaries with coefficient 1, so it implies x_u + x_v <= 1, for fractional points too; and it holds at every
+// feasible point, since each two of its columns share a set-packing row of p. So no point is gained or lost.
+Index merge_cliques(MipProblem& p, Index max_new_rows = 10000, bool keep_uncovered = false,
+                    CliqueMergeStats* stats = nullptr);
 
 struct CliqueExtendStats {
   Index cliques = 0;        // cliques collected from the rows
@@ -29,6 +45,10 @@ struct CliqueExtendStats {
   Index fixed = 0;          // binaries fixed to 0 (adjacent to a whole partitioning row)
   long long work = 0;
   Index skipped = 0;        // packing rows not tried: over the work limit
+  // What was really walked, in units of core/work.hpp (`work` charges a row the whole count that it may end early), and
+  // whether `stop` ended the search.
+  long long walked = 0;
+  bool stopped = false;
 };
 
 struct CliqueExtension {
@@ -40,10 +60,16 @@ struct CliqueExtension {
 
 // Finds the reductions without applying them. edges: further conflicts x_u + x_v <= 1 (e.g. from probing),
 // used where both columns are binaries.
+// stop (step_stop.hpp; by default it never does) is asked with stats.walked. Where it ends the search, the result holds
+// what was found by then, each reduction by itself valid, as at the work limit: nothing if the cliques were still being
+// collected; else the binaries fixed and the rows extended so far (the row at hand is left out, or keeps the columns
+// it was given: each of those is adjacent to all of its members and to the columns before it) and of the dominated rows
+// those found so far, whose containing rows stay.
 CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit,
-                                       const std::vector<std::pair<Index, Index>>* edges = nullptr);
+                                       const std::vector<std::pair<Index, Index>>* edges = nullptr,
+                                       StepStop stop = {});
 
 // Applies find_clique_extensions to p. Returns false if nothing changed. work_limit: rough number of elementary operations.
-bool extend_cliques(MipProblem& p, long long work_limit, CliqueExtendStats* stats);
+bool extend_cliques(MipProblem& p, long long work_limit, CliqueExtendStats* stats, StepStop stop = {});
 
 }  // namespace milp

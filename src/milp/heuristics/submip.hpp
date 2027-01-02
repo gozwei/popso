@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -68,6 +69,9 @@ struct SubMipLimits {
   // binds on a machine four times slower and changes the run's work count. lp_rens: with a work or iteration
   // limit, its attempts do not split the time left either (T-0072).
   bool deterministic = false;
+  // MILP_LOT_BOUNDS=1: the search that makes the sub-MIP counts its model as a lot-sizing one, so the sub-MIP does too,
+  // whatever its own columns say (SearchOptions::lot_sizing). false: it does not either, nor where no search has decided.
+  bool lot_sizing = false;
   int mem_limit_mb = 256;          // search memory cap of the sub-MIP
   // lp_rens only: DomainPropagator::shared_rows of its problem, if the caller holds them (a row copy of its own
   // otherwise: 12 bytes per nonzero).
@@ -169,7 +173,35 @@ struct LpRensStats {
   double last_rate = 0.0;     // fixing rate of the last sub-MIP
   int presolve_rejects = 0;   // fixing batches undone because presolve proved them infeasible
   bool stopped_blind = false;  // stop_blind ended the retries (below)
+  int checks = 0;             // presolve checks made of a dive's fixings
+  long long check_work = 0;   // the Work they counted
+  // MILP_LP_RENS_LATE (below): checks left to the end of their dive, attempts done again with them, and the LP iterations
+  // of the dives that were done again (not in dive_iterations, which sizes the budgets).
+  int postponed = 0, again = 0;
+  long long again_iterations = 0;
+  std::function<void()> after_dive;  // called at the end of each dive (tests: a stop or a time limit that falls there)
 };
+// The checks (MILP_LP_RENS_NO_PRESOLVE=1: none): after each batch that the LP accepts, a copy of the restricted problem is
+// presolved with light probing, at most 40 times a call, and a batch that this proves infeasible is undone like one that
+// the LP refuses. On neos-1122047 they take half of the run's instructions and refuse nothing.
+//
+// MILP_LP_RENS_LATE (T-1428; 0, the default: off; read per call). 1: an attempt's dive first runs without the checks, and
+// its final fixings are judged once: by the sub-MIP's own presolve where it has one, else by one check. Only if they are
+// judged infeasible is the attempt done again from the root LP, with each check where it falls due: it is then the
+// attempt of 0. So is the first one otherwise, as a rule: the bounds of a dive only tighten, so each box that it passed
+// through holds the final one, and what presolve accepts at the end it would have accepted on the way (presolve is not
+// monotone, so this is no proof; what it can change is which fixings a heuristic tries, no bound and no answer).
+// - A check left out counts towards the 40, so the same batches are judged in the attempt done again.
+// - The LP iterations and the work of a dive that is done again are counted (again_iterations; SubMipStats::lp_work and
+//   the thread's count), but they use up no budget of this call or of later ones: the second dive has the limits that the
+//   dive of 0 has. The clock sees both, and so does a work limit of the whole search: what follows the root's heuristics
+//   has that much less left (misc07: 18,053 nodes against 18,046, by the limits of the level climb's questions).
+// - The thread's work stop (work::StopScope; for the root's task the share of its lane in what the search may still do,
+//   with a work limit in deterministic mode) is moved when an attempt is done again, by what the late one used and to the
+//   end of the call: it can be passed by the work of the late dives done again and their judgements, and by no more. With
+//   MILP_PRESOLVE_DEADLINE=2 a check obeys that stop and refuses nothing once it is reached: on misc07, in a question of
+//   the level climb, the second dive made 34 checks without this, the dive of 0 makes 36.
+// - No attempt is done again once the call has been stopped or its time or the thread's work stop has run out.
 // `stop_blind`: no further attempt after a first sub-MIP that was exhausted (infeasible, or nothing below
 // the cutoff): the dive's LP accepted fixings that are infeasible together, so it gives no signal and
 // other rates are blind guesses (enlight_hard: first sub-MIP infeasible after 1-5 nodes, then 3 more

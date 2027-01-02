@@ -287,6 +287,11 @@ int main(int argc, char** argv) {
                 c.refine_checked, c.refine_applied, c.refine_again, c.refine_third, c.refine_steps, c.refine_open,
                 c.refine_other);
   }
+  // And the first steps that the bound ruled out (MILP_LP_REFINE_SKIP, T-1392; =2 computes them all and aborts on a wrong one).
+  if (const milp::DualSimplex::CheckCounts c = milp::DualSimplex::check_counts();
+      milp::DualSimplex::refine_skip() != 0 || c.refine_small > 0) {
+    std::printf("LP refinement steps ruled out by a bound: %lld of %lld verdicts checked\n", c.refine_small, c.refine_checked);
+  }
   // And what the exact miss decided in the place of the rounding allowance (MILP_ACCEPT_EXACT; MILP_ACCEPT_EXACT_FIXED, T-0855).
   {
     const milp::AcceptExactCounts c = milp::accept_exact_counts();

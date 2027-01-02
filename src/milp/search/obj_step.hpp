@@ -81,7 +81,7 @@ struct ObjStep {
 
 // floor: kObjStepFloor but in the surveys.
 ObjStep find_obj_step(const MipProblem& p, double floor = kObjStepFloor);
-// One line (the count jobs read it; MILP_PRESOLVE_ONLY prints it too): at verbosity 1 a step that was found, or any with
+// One line (the count jobs read it; MILP_PRESOLVE_ONLY prints it too): at level 1 a step that was found, or any with
 // MILP_OBJ_STEP set; else why there is none, at verbosity 2 (recogniser_level).
 void log_obj_step(const Logger& log, const ObjStep& s);
 

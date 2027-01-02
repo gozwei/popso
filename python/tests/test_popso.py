@@ -194,6 +194,22 @@ class TestModel(unittest.TestCase):
             with self.assertRaises(popso.PopsoError):
                 r.set_start([1, 2])  # wrong length
 
+    def test_read_warnings(self):
+        self.assertEqual(popso.Model().read_warnings, [])
+        with tempfile.TemporaryDirectory() as d:
+            mps, lp = os.path.join(d, "w.mps"), os.path.join(d, "w.lp")
+            with open(mps, "w") as f:
+                f.write("NAME t\nROWS\n N obj\nCOLUMNS\n x obj 1\nBOUNDS\n FX BND x 0\n UP BND x 4\nENDATA\n")
+            with open(lp, "w") as f:
+                f.write("min\n x\nst\n x >= -10\nend\n")
+            m = popso.read_mps(mps)
+            self.assertEqual(len(m.read_warnings), 1)
+            self.assertIn("w.mps:8: warning: column 'x' has an earlier line for its upper bound", m.read_warnings[0])
+            self.assertEqual((m.var("x").lb, m.var("x").ub), (0.0, 4.0))
+            m.var("x").ub = 3
+            self.assertEqual(len(m.read_warnings), 1)  # a change of the model leaves them
+            self.assertEqual(m.read_lp(lp).read_warnings, [])
+
     def test_benchmark_instance(self):
         path = os.path.join(INSTANCES, "knapsack_small_1.mps")
         if not os.path.exists(path):
@@ -620,6 +636,22 @@ class TestDualsAndControl(unittest.TestCase):
         calls.clear()
         m.solve(threads=2, deterministic=True, time_limit=20)
         self.assertEqual(calls, [])  # removed for the next solve
+
+    def test_offer_solution(self):
+        path = os.path.join(INSTANCES, "cflp_medium_1.mps")
+        if not os.path.exists(path):
+            self.skipTest("benchmark instances not available")
+        m = popso.read_mps(path)
+        best = m.solve(threads=2)
+        with self.assertRaisesRegex(popso.PopsoError, "violates the model"):
+            m.offer_solution([0.5] * m.num_vars)
+
+        def offer_and_stop(obj, bound, x):  # from a solver thread
+            m.offer_solution(best.x)
+            return True
+        m.set_incumbent_callback(offer_and_stop)
+        r = m.solve(threads=2)
+        self.assertLessEqual(r.objective, best.objective + 1e-6 * abs(best.objective))
 
     def test_gzip_input(self):
         import gzip

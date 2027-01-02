@@ -1,6 +1,6 @@
-// MILP_LEVEL_CLIMB (T-1363, on by default since T-1389; Search::level_climb, solver.cpp's level_solver): the objective
-// levels at the tree's bound asked as problems of their own. An empty level raises the bound, so a wrong "empty" is a
-// wrong answer.
+// MILP_LEVEL_CLIMB (T-1363, on by default since T-1389, at 2 (T-1403) since T-1422; Search::level_climb, solver.cpp's
+// level_solver): the objective levels at the tree's bound asked as problems of their own. An empty level raises the
+// bound, so a wrong "empty" is a wrong answer.
 //
 // The first tests call the search alone with a level_solve of their own, which answers what the test wants: what the search
 // makes of each answer, right or wrong. The others are whole solves: limits, where no climb may be, and two enumerations
@@ -81,19 +81,41 @@ double worth(int k, const Kind& kind, int used) {
 }
 double value(int k, const Kind& kind, int used) { return (kind.fewest ? 1.0 : -1.0) * worth(k, kind, used); }
 
+// Eighteen jobs for three machines, the longest load least; the bound is the mean load. The jobs by sixes: 7,552 each, so
+// their mean is reached. Column 0 is the longest load, 1 + 18 i + j job j on machine i. A job takes scale times its length,
+// the first one plus more than that.
+constexpr int kJobs[] = {1845, 1639, 1124, 868, 1263, 813, 991, 841, 1759, 932, 748, 2281,
+                         516, 943, 513, 1340, 1802, 2438};
+Model machines(int scale, int plus) {
+  ModelBuilder b;
+  const Index t = b.add_col("t", 1.0, 0.0, 3 * 7552.0 * scale + plus, VarType::Integer);
+  std::vector<Index> once;
+  for (int w : kJobs) once.push_back(b.add_row("job" + std::to_string(once.size()) + "_" + std::to_string(w), 1.0, 1.0));
+  for (int i = 0; i < 3; ++i) {
+    const Index r = b.add_row("load" + std::to_string(i), -kInf, 0.0);
+    b.add_coef(r, t, -1.0);
+    for (size_t j = 0; j < once.size(); ++j) {
+      const Index x = b.add_col("x" + std::to_string(i) + "_" + std::to_string(j), 0.0, 0.0, 1.0, VarType::Integer);
+      b.add_coef(r, x, kJobs[j] * scale + (j == 0 ? plus : 0)), b.add_coef(once[j], x, 1.0);
+    }
+  }
+  return b.build();
+}
+
 LevelClimbCounts since(const LevelClimbCounts& a) {
   const LevelClimbCounts b = level_climb_counts();
   LevelClimbCounts d;
   d.due = b.due - a.due, d.left = b.left - a.left, d.climbs = b.climbs - a.climbs, d.solves = b.solves - a.solves;
   d.empty = b.empty - a.empty, d.points = b.points - a.points, d.refused = b.refused - a.refused;
   d.stopped = b.stopped - a.stopped, d.overtaken = b.overtaken - a.overtaken, d.raised = b.raised - a.raised;
+  d.given_up = b.given_up - a.given_up;
   return d;
 }
 
 void print(const char* what, const LevelClimbCounts& c) {
   std::printf("  %s: %lld due (%lld left), %lld climbs, %lld solves; %lld empty, %lld points, %lld refused, %lld stopped, %lld "
-              "overtaken; bound raised %lld times\n", what, c.due, c.left, c.climbs, c.solves, c.empty, c.points, c.refused,
-              c.stopped, c.overtaken, c.raised);
+              "overtaken; bound raised %lld times; %lld given up\n", what, c.due, c.left, c.climbs, c.solves, c.empty, c.points,
+              c.refused, c.stopped, c.overtaken, c.raised, c.given_up);
 }
 
 bool near(double a, double b) { return std::abs(a - b) <= 1e-6 * std::max(1.0, std::abs(b)); }
@@ -288,26 +310,85 @@ TEST(level_climb_refused_point_says_nothing) {
   CHECK(!r.has_solution || r.objective >= value(5, k, 5) - 1e-6);
 }
 
-// While worker 0 asks the level of the bound, the other worker finds a point there: the "empty" that comes back
-// contradicts it and is not used. Eighteen jobs for three machines, the longest load least; the bound is the mean load, and
-// some split reaches it, which takes the other worker some hundred nodes. Should it be there before the first level is
-// asked, the solve is done again.
-TEST(level_climb_overtaken_by_another_worker) {
-  static constexpr int kJobs[] = {1845, 1639, 1124, 868, 1263, 813, 991, 841, 1759, 932, 748, 2281,
-                                  516, 943, 513, 1340, 1802, 2438};  // 7,552 by sixes
-  ModelBuilder b;
-  const Index t = b.add_col("t", 1.0, 0.0, 3 * 7552.0, VarType::Integer);
-  std::vector<Index> once;
-  for (int w : kJobs) once.push_back(b.add_row("job" + std::to_string(once.size()) + "_" + std::to_string(w), 1.0, 1.0));
-  for (int i = 0; i < 3; ++i) {
-    const Index r = b.add_row("load" + std::to_string(i), -kInf, 0.0);
-    b.add_coef(r, t, -1.0);
-    for (size_t j = 0; j < once.size(); ++j) {
-      const Index x = b.add_col("x" + std::to_string(i) + "_" + std::to_string(j), 0.0, 0.0, 1.0, VarType::Integer);
-      b.add_coef(r, x, kJobs[j]), b.add_coef(once[j], x, 1.0);
+// MILP_LEVEL_CLIMB=2 (T-1403): no climb more once more climbs were in vain than not. The answers by the letter, a climb each:
+// v learns nothing, e closes a level first; after the last letter every climb is in vain. With 1 the climbs go on.
+// Not deterministic, the budgets are far below a millisecond and may be gone before a level is asked: in vain too, so only
+// the scripts that begin in vain.
+TEST(level_climb_given_up_when_more_were_in_vain) {
+  const milp_test::ScopedEnv small("MILP_LEVEL_WORK", "0.01");
+  struct Case {
+    const char* climbs;
+    long long made;  // with 2
+  };
+  for (const Case& t : {Case{"v", 1}, Case{"ve", 1}, Case{"e", 3}, Case{"eve", 5}, Case{"ee", 5}}) {
+    const std::string script = t.climbs;
+    const int k = script.find('e') == script.rfind('e') ? 5 : 6;  // two levels to close: the greater graph
+    for (const bool det : {true, false}) {
+      if (!det && script[0] != 'v') continue;
+      for (const bool two : {false, true}) {
+        const milp_test::ScopedEnv env("MILP_LEVEL_CLIMB", two ? "2" : "1");
+        Alone a(colouring(k, kKinds[0]));
+        a.params.deterministic = det;
+        a.params.node_limit = 40;
+        const LevelClimbCounts c0 = level_climb_counts();
+        long long climb = 0;
+        bool closed = false;
+        const MipResult r = a.run([&](const MipResult&, const LevelRequest&) {
+          const LevelClimbCounts c = since(c0);
+          if (c.climbs != climb) climb = c.climbs, closed = false;
+          const size_t i = static_cast<size_t>(climb - 1);
+          if (closed || i >= script.size() || script[i] == 'v') return says(Status::Unknown);
+          closed = true;
+          return says(Status::Infeasible);
+        });
+        const LevelClimbCounts c = since(c0);
+        if (!CHECK(two ? c.climbs == t.made && c.given_up == 1 : c.climbs > t.made && c.given_up == 0) |
+            !CHECK(r.status == Status::NodeLimit && r.bound <= value(k, kKinds[0], k) + 1e-6)) {
+          std::printf("  %s, %s, value %d: %s\n", t.climbs, det ? "rounds" : "free", two ? 2 : 1, to_string(r.status));
+          print("climbs", c);
+        }
+      }
     }
   }
-  Alone a(b.build());
+}
+
+// A point counts like a level closed. The jobs times 15 and one more for the first: the mean load is 113,285, the best split
+// the sixes', 113,295. The first climb closes the values up to 6 above the mean and stops at the next 8 at once, the second
+// asks 4 of them and gets the split, then stops below it, and the three after it are in vain.
+TEST(level_climb_point_counts_for_the_next_climbs) {
+  const milp_test::ScopedEnv small("MILP_LEVEL_WORK", "0.2"), env("MILP_LEVEL_CLIMB", "2");
+  Alone a(machines(15, 15));
+  a.params.node_limit = 5000;
+  std::vector<double> split(static_cast<size_t>(a.q.num_cols()), 0.0);
+  split[0] = 113295.0;
+  for (size_t j = 0; j < 18; ++j) split[1 + 18 * (j / 6) + j] = 1.0;
+  CHECK(a.q.max_violation(split) <= 1e-9);
+  const LevelClimbCounts c0 = level_climb_counts();
+  std::vector<double> asked;
+  const MipResult r = a.run([&](const MipResult&, const LevelRequest& ask) {
+    asked.push_back(ask.cutoff - 113285.0);
+    if (asked.size() <= 3) return says(Status::Infeasible);
+    MipResult s = says(asked.size() == 5 ? Status::Optimal : Status::Unknown);
+    if (asked.size() == 5) s.has_solution = true, s.x = split, s.objective = s.bound = a.q.objective(split);
+    return s;
+  });
+  const LevelClimbCounts c = since(c0);
+  const std::vector<double> first = {0.5, 2.5, 6.5, 14.5, 10.5, 8.5};
+  const bool as_told = asked.size() >= first.size() && std::equal(first.begin(), first.end(), asked.begin());
+  if (!CHECK(as_told && c.points == 1 && c.climbs == 5 && c.given_up == 1) |
+      !CHECK(r.status == Status::NodeLimit && near(r.objective, 113295.0) && near(r.bound, 113292.0))) {
+    std::printf("  %s, objective %.10g, bound %.10g; asked", to_string(r.status), r.objective, r.bound);
+    for (double v : asked) std::printf(" %g", v);
+    std::printf("\n");
+    print("climbs", c);
+  }
+}
+
+// While worker 0 asks the level of the bound, the other worker finds a point there: the "empty" that comes back
+// contradicts it and is not used. On the jobs for three machines some split reaches the bound, which takes the other worker
+// some hundred nodes. Should it be there before the first level is asked, the solve is done again.
+TEST(level_climb_overtaken_by_another_worker) {
+  Alone a(machines(1, 0));
   a.params.deterministic = false;
   a.params.threads = 2;
   std::atomic<double> best;
@@ -569,15 +650,17 @@ void enumerated(bool blocks, unsigned seed) {
   Rng rng(seed);
   const int models = milp_test::sanitized_count(300, 10);
   // Off; one budget as by default; one that goes as far as it can; many climbs with budgets that begin with next to
-  // nothing; not deterministic, with one worker and with three, of which the first asks the levels beside the tree.
-  constexpr int kArms = 6;
-  static const char* const kWork[kArms] = {"3", "3", "1000", "0.01", "3", "3"};
+  // nothing; not deterministic, with one worker and with three, of which the first asks the levels beside the tree; the
+  // small budgets again with MILP_LEVEL_CLIMB=2.
+  constexpr int kArms = 7;
+  static const char* const kWork[kArms] = {"3", "3", "1000", "0.01", "3", "3", "0.01"};
+  static const char* const kClimb[kArms] = {"0", "1", "1", "1", "1", "1", "2"};
   LevelClimbCounts arm_counts[kArms];
   long long nodes[kArms] = {};
   int infeasible = 0, wrong = 0;
   const auto add = [](LevelClimbCounts& t, const LevelClimbCounts& c) {
     t.due += c.due, t.left += c.left, t.climbs += c.climbs, t.solves += c.solves, t.empty += c.empty, t.points += c.points;
-    t.refused += c.refused, t.stopped += c.stopped, t.overtaken += c.overtaken, t.raised += c.raised;
+    t.refused += c.refused, t.stopped += c.stopped, t.overtaken += c.overtaken, t.raised += c.raised, t.given_up += c.given_up;
   };
   for (int it = 0; it < models; ++it) {
     const int wide = blocks ? rng.in(4, 5) : 0;
@@ -659,9 +742,10 @@ void enumerated(bool blocks, unsigned seed) {
     const milp_test::ScopedObjStep whole(it % 3 == 0 ? 1 : -1);  // in some models the costs' common step, not 1
     for (int arm = 0; arm < kArms; ++arm) {
       Early early;
-      early.env().set("MILP_LEVEL_CLIMB", arm > 0 ? "1" : "0").set("MILP_LEVEL_WORK", kWork[arm]);
+      early.env().set("MILP_LEVEL_CLIMB", kClimb[arm]).set("MILP_LEVEL_WORK", kWork[arm]);
       early.env().set("MILP_MAX_RESTARTS", nullptr);  // and root restarts, so that searches after one climb too
-      const SolverParams p = exact(arm < 4, arm < 4 ? 1 + it % 2 : arm == 4 ? 1 : 3);
+      const bool det = arm < 4 || arm == 6;
+      const SolverParams p = exact(det, det ? 1 + it % 2 : arm == 4 ? 1 : 3);
       const LevelClimbCounts c0 = level_climb_counts();
       const SolveResult r = solve(m, p);
       add(arm_counts[arm], since(c0));
@@ -676,7 +760,8 @@ void enumerated(bool blocks, unsigned seed) {
       }
     }
   }
-  static const char* const kName[kArms] = {"off", "on", "far", "small budgets", "one worker", "three workers"};
+  static const char* const kName[kArms] = {"off",        "on",            "far",          "small budgets",
+                                           "one worker", "three workers", "small budgets, 2"};
   std::printf("  %d models (%d infeasible), %d arms, %d wrong; nodes", models, infeasible, kArms, wrong);
   for (long long n : nodes) std::printf(" %lld", n);
   std::printf("\n");
@@ -684,7 +769,9 @@ void enumerated(bool blocks, unsigned seed) {
   CHECK(arm_counts[0].due == 0);
   for (int arm = 1; arm < kArms && !milp_test::kSanitized; ++arm) CHECK(arm_counts[arm].empty > 0 && arm_counts[arm].raised > 0);
   // Alone or in rounds nobody else can have found the level's point meanwhile, so it is always news.
-  for (int arm = 1; arm < 5; ++arm) CHECK(arm_counts[arm].refused == 0 && arm_counts[arm].overtaken == 0);
+  for (int arm = 1; arm < kArms; ++arm) CHECK(arm == 5 || (arm_counts[arm].refused == 0 && arm_counts[arm].overtaken == 0));
+  for (int arm = 1; arm < 6; ++arm) CHECK(arm_counts[arm].given_up == 0);
+  CHECK(milp_test::kSanitized || arm_counts[6].given_up > 0);
 }
 
 }  // namespace

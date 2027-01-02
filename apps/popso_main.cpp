@@ -81,7 +81,7 @@ void print_usage(std::FILE* out) {
                "                        gzipped files (.mps.gz, .lp.gz) are detected and decompressed)\n"
                "  --time-limit <sec>    wall-clock time limit (default: none)\n"
                "  --threads <n>         number of threads (0 = all cores, default)\n"
-               "  --verbosity <n>       0 silent, 1 summary (default), 2 progress, 3 debug\n"
+               "  --verbosity <n>       0 silent, 1 summary (default), 2 also the counters of the solver's parts, 3 debug\n"
                "  --gap <rel>           relative MIP gap tolerance (default 1e-4)\n"
                "  --abs-gap <abs>       absolute MIP gap tolerance (default 1e-10)\n"
                "  --no-presolve         disable presolve\n"
@@ -119,9 +119,9 @@ void print_usage(std::FILE* out) {
                "  --help                show this message\n");
 }
 
+// A bad command line: the error and where the help is, not the help itself (callers show this output in their errors).
 [[noreturn]] void usage_error(const std::string& msg) {
-  std::fprintf(stderr, "popso: %s\n", msg.c_str());
-  print_usage(stderr);
+  std::fprintf(stderr, "popso: %s\nTry 'popso --help'.\n", msg.c_str());
   std::exit(2);
 }
 
@@ -362,7 +362,7 @@ int main(int argc, char** argv) {
     std::printf("Nodes: %lld\n", result.stats.nodes);
     std::printf("LP iterations: %lld\n", result.stats.lp_iterations);
     std::printf("Work: %lld\n", result.stats.work);
-    if (result.stats.restarts + result.stats.tree_restarts > 0)
+    if (params.verbosity >= 2 && result.stats.restarts + result.stats.tree_restarts > 0)
       std::printf("Restarts: %d root, %d in-tree\n", result.stats.restarts, result.stats.tree_restarts);
     std::printf("Time: %.3fs (total %.3fs)\n", result.stats.time, timer.elapsed());
   }

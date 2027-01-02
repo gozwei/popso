@@ -245,7 +245,7 @@ TEST(node_lp_cap_forced_tiny) {
         p.presolve = false;
         p.mip_rel_gap = 0.0;
         p.mip_abs_gap = 1e-9;
-        p.verbosity = 1;
+        p.verbosity = 2;  // the counters
         p.threads = threads;
         p.deterministic = true;
         p.time_limit = 120.0;

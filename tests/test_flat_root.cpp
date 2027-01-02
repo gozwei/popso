@@ -1,4 +1,4 @@
-// MILP_FLAT_ROOT (T-1383; off by default): after a flat root cut loop on a problem without an objective the tree has
+// MILP_FLAT_ROOT (T-1383; on since T-1422): after a flat root cut loop on a problem without an objective the tree has
 // neither the cut probing's data nor the loop's dropped cuts. Which loops are flat (CutLoopStats::flat); searches of
 // packing models without an objective, where the rule acts, against the switch off; the same models with an objective,
 // where the switch changes nothing; a loop that ends on an infeasible LP, whose cuts and conflicts stay.

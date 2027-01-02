@@ -19,6 +19,8 @@ namespace {
 
 // The largest objective value, not known when the model is rewritten, whose gap is spent on chords.
 constexpr double kObjectiveSize = 1e4;
+// What a defect below 1e-10 of the diagonal may be worth, relative to max(1, |side|), and the form stays as it is.
+constexpr double kWorthless = 1e-7;
 
 // The values of column j lie in [lo, hi]: a semi-continuous column is also 0.
 std::pair<double, double> domain(const Model& m, Index j, double lo, double hi) {
@@ -34,10 +36,11 @@ bool linear_square(const Model& m, Index j, double lo, double hi) {
 
 }  // namespace
 
-bool near_convex_enabled() {
+int near_convex_level() {
   const char* e = std::getenv("MILP_NEAR_CONVEX");
-  return !(e && *e) || std::atoi(e) > 0;  // on by default since T-1389
+  return e && *e ? std::atoi(e) : 2;  // 2 by default since T-1422, 1 since T-1389
 }
+bool near_convex_enabled() { return near_convex_level() > 0; }
 
 NearConvex::NearConvex(const Model& model) : n_(model.num_cols()) {
   std::vector<Index> I, J;
@@ -81,8 +84,23 @@ void NearConvex::examine(const Model& model, Index row, double dir, const std::v
   std::vector<Index> li(I.size()), lj(J.size());
   for (size_t k = 0; k < I.size(); ++k) li[k] = local(I[k]), lj[k] = local(J[k]);
   const SparseMatrix H = SparseMatrix::from_triplets(nc, nc, lj, li, V);
-  const ConvexityResult cv = check_convexity(H, true);
-  if (!cv.convex || !cv.perturbed) return;
+  ConvexityResult cv = check_convexity(H, true);
+  if (!cv.convex) return;
+  const bool below = !cv.perturbed;  // no raise, or one of less than 1e-10 of the diagonal
+  if (below) {
+    if (near_convex_level() < 2) return;
+    cv = check_convexity(H, true, true);
+    if (!cv.perturbed) return;
+    // The tangent at w is above the form at x by at most sum_j s_j (x_j - w_j)^2 / 2.
+    double worth = 0.0;
+    for (Index j = 0; j < nc; ++j) {
+      if (!(cv.diag_shift[j] > 0.0)) continue;
+      const auto [lo, hi] = domain(model, cols[j], model.col_lb[cols[j]], model.col_ub[cols[j]]);
+      if (hi > lo) worth += 0.5 * cv.diag_shift[j] * (hi - lo) * (hi - lo);
+    }
+    const double side = row < 0 ? 0.0 : dir > 0.0 ? model.row_ub[row] : model.row_lb[row];
+    if (worth <= kWorthless * std::max(1.0, std::abs(side))) return;
+  }
   // The diagonal apart from the rest: its raised entries are the new model's to the last bit.
   std::vector<double> diag(static_cast<size_t>(nc), 0.0), raised;
   li.clear(), lj.clear(), V.clear();
@@ -129,8 +147,14 @@ void NearConvex::examine(const Model& model, Index row, double dir, const std::v
     for (Index j = 0; j < nc; ++j) cost += 0.125 * (raised[j] - diag[j]) * width[j] * width[j];
     if (cost < least) least = cost, best = raised;
   };
-  take(cv.diag_shift, 0.1, 1.0, 3);
-  take(std::vector<double>(static_cast<size_t>(nc), *std::max_element(cv.diag_shift.begin(), cv.diag_shift.end())), 1e-6, 1.0, 6);
+  if (below) {
+    // Semidefinite with the shift as it is, and with as much again to spare.
+    best = diag;
+    for (Index j = 0; j < nc; ++j) best[j] += 2.0 * cv.diag_shift[j];
+  } else {
+    take(cv.diag_shift, 0.1, 1.0, 3);
+    take(std::vector<double>(static_cast<size_t>(nc), *std::max_element(cv.diag_shift.begin(), cv.diag_shift.end())), 1e-6, 1.0, 6);
+  }
   if (best.empty()) return;  // no raise found: the form stays, and to the routes it is not convex
   Form f;
   f.row = row;

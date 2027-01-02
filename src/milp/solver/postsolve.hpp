@@ -3,11 +3,13 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <vector>
 
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
+#include "milp/lp/simplex.hpp"
 #include "milp/presolve/presolve.hpp"
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/mip_problem.hpp"
@@ -43,13 +45,36 @@ struct HoldsExactCounts {
 };
 HoldsExactCounts holds_exact_counts();
 
+// MILP_ORIG_LP_WORK (T-1372; 1, the default since T-1422: on, 0: off; read per call, so tests can set it): the LPs below
+// that check or repair a point on the problem before presolve (polish_point) obey the solve's work limit
+// (SolverParams::work_limit, deterministic mode). The search makes them with its own stops lifted, and the solver after
+// the search has none, so that they ran to their end: neos-5018451-chiese (170,175 rows, 265,713 columns) at a limit of
+// 2e11 spent 8.1e11, most of it in the check of one point, which was then refused. With the switch the solve's thread
+// carries the count at which its limit falls (work::LimitScope), and polish_point and the rounds of MILP_REPAIR_ROWS stop
+// there. A stopped check gives no verdict:
+// - in the search the point is not taken, is not counted as refused and is asked for again if it comes again; a search
+//   that it leaves unproven ends at the limit (ITERATION_LIMIT), not NUMERIC;
+// - after the search the point that the check held is the answer. Where there is none, or where the search says OPTIMAL,
+//   the LPs get orig_lp_grace past the limit first, as they get a few seconds past the time limit (MILP_REPAIR_GRACE); an
+//   OPTIMAL whose check is stopped all the same ends as the limit.
+// An LP is stopped only once the solve's count has reached the limit: a solve that ends before it does the same with the
+// switch on. Each task of a deterministic round is given all that was left when the round began, not its share, for that
+// reason; long checks in several tasks of one round can together pass the limit by a multiple of that.
+bool orig_lp_work();
+// The work units past the limit: 1% of it, 1e9 to 1e10 (MILP_ORIG_LP_GRACE, a test knob: that many).
+long long orig_lp_grace(const SolverParams& params);
+long long orig_lp_stopped();  // LPs begun and stopped at the limit (process-wide; for tests)
+
 // Re-optimizes the continuous columns of x by an LP with the integer columns fixed at their rounded
 // values (unperturbed, primal feasibility tolerance primal_tol). Returns false, leaving x as it is, if
 // that LP fails or its point violates p by more than 1e-6. MILP_HOLDS_EXACT=2: a point refused by the exact miss
-// alone is given in *refused (if not null). stop (optional) ends the LP once set (false then).
+// alone is given in *refused (if not null). stop (optional) ends the LP once set (false then). So does the thread's work
+// limit (MILP_ORIG_LP_WORK); work::limit_reached() then tells a "no" from no verdict. kept (optional): where the result
+// is true and there was an LP (p has a continuous column), that LP as it was solved, x its point, for a caller that goes
+// on with it (MILP_REPAIR_ROWS); not touched otherwise.
 bool polish_point(const MipProblem& p, const Timer& timer, double time_limit, std::vector<double>& x,
                   double primal_tol = 1e-6, std::vector<double>* refused = nullptr,
-                  const std::atomic<bool>* stop = nullptr);
+                  const std::atomic<bool>* stop = nullptr, std::unique_ptr<DualSimplex>* kept = nullptr);
 
 // MILP_HOLDS_EXACT=2: the best point of p that refused_check refused in a search by its exact miss alone. With the
 // switch off the search takes it; refused, it can leave the search with a worse incumbent, which postsolve refuses in
@@ -81,6 +106,17 @@ struct KeptPoint {
 bool postsolve_result(const MipProblem& p, const Presolver& pre, const SolverParams& params, const Timer& timer,
                       const Logger& log, MipResult* mr, const KeptPoint* kept = nullptr,
                       const KeptPoint* held = nullptr);
+
+// MILP_DUALS_BASIS (T-1387): `reduced`, a basis of the LP pre.reduced() (n + m statuses, as DualSimplex has them), as one
+// of p, the problem that pre presolved. A kept row or column has its status; a removed row its logical basic; the column
+// that a row's equation gave has the place of that row's logical, kept or removed; any other removed column is nonbasic.
+// Which are basic is what counts: a nonbasic one's status does not say at which bound it is. These are as many basics
+// as rows, and near an optimal basis, not always one: a column can be nonbasic at a bound that presolve tightened,
+// and between p's own bounds then; the reduced cost of a fixed one can point the other way; and rows that presolve added to
+// each other can make it singular where an equation's logical is basic. crossover's start basis takes the first and the
+// last, and the simplex the second. Empty where presolve kept no map of its rows (clique merging, merged items) or the
+// sizes do not match.
+Basis postsolve_basis(const MipProblem& p, const Presolver& pre, const Basis& reduced);
 
 // MILP_INT_SLACK=1 (T-0141): true if the search on pre.reduced() refused points (mr.refused_x, the best: it held
 // the reduced rows only through its integers' offsets) and either found no solution (infeasible, numerical trouble
@@ -154,17 +190,48 @@ bool inc_orig_take();
 // the end, not when it is offered. The splits for on_incumbent and refused_check stay.
 bool inc_orig_fold_lazy();
 
+// MILP_REPAIR_ROWS=k (T-1370; 3, the value measured, by default since T-1422; 0: off; at most 20; read when a check is
+// made, so tests can set it; needs MILP_INC_ORIG): where the point of incumbent_check's LP over the reduced problem misses
+// a few rows of p, that LP is solved on with those rows, up to k times, before the LPs over p. What presolve's steps
+// carried into a long row's side and coefficients can be more than 1e-6 there, however tight the LP's tolerance:
+// neos-5018451-chiese (with MILP_FREE_COLS=3) has a row of 264,247 columns with terms up to 9.5e7, and every such point
+// missed it by about 6.5e-6. The LP over p, 170,175 rows from the slack basis, then took minutes for each of them and the
+// run ended at its limit with one point, 25 % off; with the switch it is solved. A round:
+// - Each row of p at the postsolved point, summed without rounding error; missed is a row off by more than 2e-7. None, or
+//   more than 8: the repair ends, and the LPs over p follow as without it.
+// - Each missed row over the reduced columns (Presolver::fold_row; none with merged items), its sides moved by what the
+//   two rows' sums differ by at the point, 5e-7 inside except for an equation. It joins the LP, or its sides move there
+//   if an earlier round added it, and the LP goes on from its basis at 1e-9, the integers fixed. (An equation of p that
+//   the reduced problem still holds, at another side, leaves that LP without a point: the LPs over p follow.)
+// - The new point counts if, postsolved, p's rows hold within 1e-6 by the sums without rounding error and the check's own
+//   test takes it. The first is there for free columns: the LP's vertex can lie far out, where terms of 1e14 hide a
+//   miss of 0.016 from the plain sums.
+// Only such a point comes of it: a wrong fold_row costs a small LP. No round starts past the time limit or interrupted, nor
+// at the work limit with MILP_ORIG_LP_WORK, which stops the LPs too.
+// Not where p has quadratic rows or products: the sums are of the linear rows.
+int repair_rows();
+// The repairs of the process so far (concurrent solves included; solve() prints its own share with the switch on). An
+// answer that the check had kept counts again, as its Work does: the counts of a deterministic run are the same in
+// every run. All zero over a solve: the switch changed nothing in it.
+struct RepairRowsCounts {
+  long long tried = 0, held = 0;  // points for which at least one such LP was solved, and those of them it gave a point of p
+  long long left = 0;             // points it began with and left without an LP
+  long long lps = 0, work = 0;    // of all of them
+};
+RepairRowsCounts repair_rows_counts();
+
 // MILP_INC_ORIG=1: SearchOptions::incumbent_check for the search of pre.reduced(), p the problem pre presolved. outer
 // empty: true if the point postsolved holds p by postsolve_result's own test (at whatever objective it has there: the
 // answer it would be), or by the rows' sums without rounding error where that test's plain double sums miss (T-1087:
 // terms of 1e13 put them 1e-4 off; postsolve_result, which goes by the plain sums, then answers the point kept in
 // *held), or if a repair of postsolve_result's does at no more than the point's objective (1e-6 relative):
-// the exact coefficients of the substituted columns, the continuous columns re-solved in pre.reduced(), and, where that
-// gives no point of p, re-solved in p. The LPs depend on the integers only and are kept per assignment, with their work,
-// which counts at every call (the same count whichever thread asks first); a point that holds p as it is costs a
-// postsolve and a pass over p's matrix. LPs that the time limit or an interrupt may have cut short give no verdict: false,
-// and not kept. The caller lifts the search's own stops. outer set (a restart): as refused_check. The best point of p
-// seen (outer empty) is left in *held. p, pre, params, timer and held must outlive the search.
+// the exact coefficients of the substituted columns, the continuous columns re-solved in pre.reduced() (and again with
+// the rows of p that this point misses: MILP_REPAIR_ROWS), and, where that gives no point of p, re-solved in p. The LPs
+// depend on the integers only and are kept per assignment, with their work, which counts at every call (the same count
+// whichever thread asks first); a point that holds p as it is costs a postsolve and a pass over p's matrix. LPs that the
+// time limit, an interrupt or the thread's work limit (MILP_ORIG_LP_WORK) may have cut short give no verdict: false, and
+// not kept. The caller lifts the search's own stops. outer set (a restart): as refused_check. The best point of p seen
+// (outer empty) is left in *held. p, pre, params, timer and held must outlive the search.
 // MILP_INC_ORIG_TAKE=1: *better is the point of the LP over pre.reduced() where its postsolved point holds p at an
 // objective below the one asked for by more than 1e-6 relative; a kept answer gives it too. Not with outer set, whose
 // better points are in the columns before the outer presolve.

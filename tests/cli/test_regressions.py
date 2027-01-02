@@ -19,12 +19,19 @@ POPSO = None
 SOURCE = None
 
 
+def with_counters(args):
+    """args with --verbosity 2, unless they set one: the default log is a short one without the counters (T-1344), so a
+    check there that a line is absent would test nothing."""
+    return [*args] if "--verbosity" in args else [*args, "--verbosity", "2"]
+
+
 def run(model, args, switches):
-    """The output of popso on tests/data/regression/<model>, the environment's MILP_* left out."""
+    """The output of popso on tests/data/regression/<model> with its counters (with_counters), the environment's MILP_*
+    left out."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("MILP_")}
     env.update(switches)
     r = subprocess.run([POPSO, os.path.join(SOURCE, "tests", "data", "regression", model), "--time-limit", "60",
-                        "--mem-limit", "3000", *args], capture_output=True, text=True, timeout=120, env=env)
+                        "--mem-limit", "3000", *with_counters(args)], capture_output=True, text=True, timeout=120, env=env)
     return r.stdout
 
 
@@ -55,6 +62,12 @@ def answer(out):
     if objective is None or objective.group(1) == "-":
         return status and status.group(1), None
     return status and status.group(1), float(objective.group(1))
+
+
+def solved_without_presolve(out):
+    """Whether the log says that the model was solved again without presolve. (At verbosity 2 the line of MILP_UNBD_ORIG
+    has these words too, with a count of 0.)"""
+    return re.search(r"(?<!unbounded again )without presolve", out) is not None
 
 
 def solve(model, args, switches):
@@ -140,8 +153,8 @@ class Regressions(unittest.TestCase):
     def test_detector_line_of_pack_repair(self):
         """T-0731 (MILP_PACK_REPAIR, 2 by default since T-0802; tests/test_pack_repair.cpp has the heuristic): the line of
         tools/regress_report.md is there whenever the switch is set, also where nothing was done, with counts that hold
-        together, and benchmarks/run.py keeps what that report reads. Off: no line. With nothing set the line is there for
-        a model that a recogniser knows, and for the others from verbosity 2 on (recogniser_level). MILP_MERGE_ITEMS=0: it
+        together, and benchmarks/run.py keeps what that report reads. Off: no line. With nothing set the line is there too,
+        and the recognisers say nothing in the default log, whether they know the model or not (T-1344). MILP_MERGE_ITEMS=0: it
         knows binpack_tiny_1's equal items (on by default since T-0993) and has its own line. The report is a
         development tool that the public tree leaves out: there the test is skipped (T-0870)."""
         sys.path[:0] = [os.path.join(SOURCE, "benchmarks"), os.path.join(SOURCE, "tools")]
@@ -159,7 +172,8 @@ class Regressions(unittest.TestCase):
                 model = os.path.abspath(os.path.join(SOURCE, "benchmarks", "instances", name + ".mps"))
                 items = {"MILP_MERGE_ITEMS": "0"}
                 off = run(model, ["--threads", "1"], {"MILP_PACK_REPAIR": "0", **items})
-                self.assertNotIn("Detector", off)
+                self.assertNotIn("MILP_PACK_REPAIR", off)
+                self.assertIn("Detector MILP_", off)  # another one's: the log has such lines
                 out = run(model, ["--threads", "1"], {"MILP_PACK_REPAIR": "2", **items})
                 self.assertEqual(answer(out)[0], "OPTIMAL")
                 self.assertEqual(answer(out), answer(off))
@@ -170,17 +184,22 @@ class Regressions(unittest.TestCase):
                 self.assertEqual(regress_report.classify(counts), verdict)
                 unset = run(model, ["--threads", "1"], items)
                 self.assertEqual(answer(unset), answer(off))
-                if verdict == "accepted":
-                    known = regress_report.detector_lines(unset)
-                    self.assertEqual(list(known), ["MILP_PACK_REPAIR"])
-                    self.assertEqual({k: known["MILP_PACK_REPAIR"][k] for k in ("value", "accepted", "work")},
-                                     {k: counts[k] for k in ("value", "accepted", "work")})
-                else:
+                every = regress_report.detector_lines(unset)
+                self.assertEqual({k: every["MILP_PACK_REPAIR"][k] for k in ("value", "accepted", "work")},
+                                 {k: counts[k] for k in ("value", "accepted", "work")})
+                self.assertEqual([k for k, c in every.items() if c["accepted"]],
+                                 ["MILP_PACK_REPAIR"] if verdict == "accepted" else [])
+                short = run(model, ["--threads", "1", "--verbosity", "1"], items)
+                self.assertEqual(answer(short), answer(off))
+                self.assertNotIn("Detector", short)
+                self.assertNotIn("Pack repair", short)
+                if verdict != "accepted":
+                    loud = run(model, ["--threads", "1"], {})
                     for word in ("Detector", "Pack repair", "Exact cover", "Assignment enumeration", "Soft grid",
                                  "Partition enumeration", "Block coloring", "Cut packing", "Cumulative schedule",
                                  "Paired patterns", "Stage beam", "Schedule rows", "Parity equations"):
-                        self.assertNotIn(word, unset)
-                    loud = run(model, ["--threads", "1", "--verbosity", "2"], {})
+                        self.assertIn(word, loud)
+                        self.assertNotIn(word, short)
                     every = regress_report.detector_lines(loud)
                     self.assertTrue({"MILP_PACK_REPAIR", "MILP_EXACT_COVER", "MILP_ASSIGN_ENUM", "MILP_PARTITION_MAX",
                                      "MILP_BLOCK_COLOR", "MILP_CUT_PACK", "MILP_CUMULATIVE", "MILP_PAIRED_PATTERNS",
@@ -191,7 +210,9 @@ class Regressions(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp:
                     log = pathlib.Path(tmp) / "log"
                     log.write_text(out)
-                    self.assertEqual(bench.log_stats(log)["detectors"], {"MILP_PACK_REPAIR": counts})
+                    kept = bench.log_stats(log)["detectors"]
+                    self.assertEqual(kept["MILP_PACK_REPAIR"], counts)
+                    self.assertEqual(kept, regress_report.detector_lines(out))
 
     def test_root_rens_beside_tree(self):
         """T-0921 (MILP_ROOT_RENS_ASYNC, off): the root RENS left running once it is the last root heuristic. On the
@@ -768,8 +789,8 @@ class Regressions(unittest.TestCase):
                     out = run("t0699_ratio11_18450.mps", ["--threads", "1", *args],
                               {"MILP_SAFE_CONTOBJ": "1", "MILP_LP_RATIO_DEGEN": value})
                     self.assertEqual(answer(out)[0], "UNBOUNDED")
-                    self.assertNotRegex(out, r"(?m)^Closing margin of a continuous objective \(MILP_SAFE_CONTOBJ; .*; "
-                                             r"[1-9]\d* repairs ended Unbounded and tried again")
+                    self.assertRegex(out, r"(?m)^Closing margin of a continuous objective \(MILP_SAFE_CONTOBJ; .*; "
+                                          r"0 repairs ended Unbounded and tried again")
         off = run("t0699_ratio11_18450.mps", ["--threads", "1"], {"MILP_SAFE_CONTOBJ": "0"})
         self.assertEqual(answer(off)[0], "UNBOUNDED")
         self.assertNotIn("MILP_SAFE_CONTOBJ", off)
@@ -963,9 +984,9 @@ class Regressions(unittest.TestCase):
         unbounded model. With the value 2 the column is scaled as a continuous one is: right with and without presolve, at 1 and 4 threads and in
         deterministic mode, and the count line says how many of the columns are integer (benchmarks/run.py reads it as
         col_scale_int_cols). The line goes on where the scales were chosen again after a change of rows (T-0790), which at 4
-        threads differs from run to run. At 1 no column is scaled: no line, asserted in deterministic mode only (T-0842):
-        the feasibility pump's LP is not told the integer columns and scales this one, and whether a helper thread gets to
-        the pump before the root ends depends on time."""
+        threads differs from run to run. At 1 no column is scaled: the line counts 0, asserted in deterministic mode only
+        (T-0842): the feasibility pump's LP is not told the integer columns and scales this one, and whether a helper
+        thread gets to the pump before the root ends depends on time."""
         counted = (r"(?m)^LP columns tiny in every row, scaled \(MILP_LP_COL_SCALE; .*\): [1-9]\d* columns in \d+ LPs, "
                    r"\d+ solves, [1-9]\d* of the columns integer"
                    r"(?:; taken off by a refused ray [1-9]\d* times, put back \d+)?"
@@ -982,7 +1003,8 @@ class Regressions(unittest.TestCase):
                         self.assertRegex(out, counted)
                         if "--deterministic" in mode:
                             ones = run(model, presolve + mode, {"MILP_LP_COL_SCALE": "1"})
-                            self.assertNotIn("MILP_LP_COL_SCALE", ones)
+                            self.assertRegex(ones, r"(?m)^LP columns tiny in every row, scaled \(MILP_LP_COL_SCALE; .*\): "
+                                                   r"0 columns in ")
 
     def test_col_unit_tiny_column(self):
         """T-0762 (MILP_COL_UNIT, 3 by default since T-0938; T-0696's m131 and T-0759's tiny1_70, tests/test_col_unit.cpp):
@@ -1003,15 +1025,15 @@ class Regressions(unittest.TestCase):
                             self.assertAlmostEqual(objective, optimum, delta=1e-6 * abs(optimum))
                             self.assertRegex(out, counted)
                     with self.subTest(model=model, presolve=presolve, mode=mode, value="0"):
-                        self.assertNotIn("MILP_COL_UNIT", run(model, presolve + mode, {"MILP_COL_UNIT": "0"}))
+                        self.assertNotIn("(MILP_COL_UNIT;", run(model, presolve + mode, {"MILP_COL_UNIT": "0"}))
 
     def test_col_unit_quadratic(self):
         """T-0770 (MILP_COL_UNIT_QUAD, the default since T-1016): two convex QPs with 4 variables, 3 of them in units of
         2^-33 in the first and all in units of 2^-26 to 2^-33 in the second. With nothing set the answer is the one in
         ordinary units, with and without presolve, at 1 and 4 threads and in deterministic mode, and the line that counts
         the columns is there (benchmarks/run.py reads it as quad_unit_cols). At 0 MILP_COL_UNIT=2 leaves a quadratic model
-        alone: neither line (up to v0.18.0 the answers were wrong OPTIMAL, -0.33 for -1.50 and 24.77 for 24.12, which is
-        not asserted)."""
+        alone: its line counts 0 and the quadratic one is not there (up to v0.18.0 the answers were wrong OPTIMAL, -0.33
+        for -1.50 and 24.77 for 24.12, which is not asserted)."""
         for model, optimum, columns in (("t0770_qp179.mps", -1.495553571, 3), ("t0770_qp212.mps", 24.12109375, 4)):
             counted = (r"(?m)^Continuous columns of quadratic models brought to ordinary units \(MILP_COL_UNIT_QUAD; every "
                        rf"problem of the solve\): {columns} columns in 1 problems, 0 solved again without$")
@@ -1024,7 +1046,10 @@ class Regressions(unittest.TestCase):
                         self.assertAlmostEqual(objective, optimum, delta=1e-6 * abs(optimum))
                         self.assertRegex(out, counted)
                         off = {"MILP_COL_UNIT": "2", "MILP_COL_UNIT_QUAD": "0"}
-                        self.assertNotIn("MILP_COL_UNIT", run(model, presolve + mode, off))
+                        out = run(model, presolve + mode, off)
+                        self.assertNotIn("MILP_COL_UNIT_QUAD", out)
+                        self.assertRegex(out, r"(?m)^Continuous columns brought to ordinary units \(MILP_COL_UNIT; every "
+                                              r"problem of the solve\): 0 columns in 0 problems, ")
         # Nonconvex, two quadratic constraints, all three variables tiny. With one of them left in its unit the spatial
         # search answered INFEASIBLE. (Without the switch it takes about 2 s, T-1012; it ran to the time limit before.)
         for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--no-presolve"]):
@@ -1037,8 +1062,8 @@ class Regressions(unittest.TestCase):
         """T-0786 (MILP_QP_PRESOLVE_ROWS, the default since T-0836): T-0779's 77941-71, a convex MIQP with rows x <= M z, M
         to 1e9. The presolve of quadratic models rounded z >= 2.2e-8 to z >= 0 and dropped the row (OPTIMAL 3.515625 with
         x0 = 20.75 and z0 = 0; since v0.5.0). With nothing set the answer is the one of --no-presolve at 1 and 4 threads and
-        in deterministic mode, with the line that counts the decisions (benchmarks/run.py reads it as qp_rows_changed); no
-        such line without presolve or with the switch at 0 (the wrong answer there is not asserted)."""
+        in deterministic mode, with the line that counts the decisions (benchmarks/run.py reads it as qp_rows_changed); it
+        counts 0 without presolve, and with the switch at 0 it is not there (the wrong answer then is not asserted)."""
         counted = (r"(?m)^Quadratic presolve by the rows' own tolerance \(MILP_QP_PRESOLVE_ROWS; every problem of the "
                    r"solve\): [1-9]\d* decisions changed in 1 problems, 0 left unreduced$")
         for mode in (["--threads", "1"], ["--threads", "4"], ["--threads", "1", "--deterministic"]):
@@ -1049,7 +1074,8 @@ class Regressions(unittest.TestCase):
                     self.assertEqual(status, "OPTIMAL")
                     self.assertAlmostEqual(objective, 10.140625, delta=1e-5)
                     if presolve:
-                        self.assertNotIn("MILP_QP_PRESOLVE_ROWS", out)
+                        self.assertRegex(out, r"(?m)^Quadratic presolve by the rows' own tolerance \(MILP_QP_PRESOLVE_ROWS; "
+                                              r"every problem of the solve\): 0 decisions changed in 0 problems, ")
                     else:
                         self.assertRegex(out, counted)
             self.assertNotIn("MILP_QP_PRESOLVE_ROWS", run("t0786_bigm71.mps", mode, {"MILP_QP_PRESOLVE_ROWS": "0"}))
@@ -1547,7 +1573,7 @@ class Regressions(unittest.TestCase):
                                 self.assertRegex(out, r"(?m)^Singleton rows' bounds rounded outward "
                                                       r"\(MILP_SINGLETON_OUT; .*\): [1-9]\d*$")
                             else:
-                                self.assertNotIn("MILP_SINGLETON_OUT", out)
+                                self.assertNotIn("(MILP_SINGLETON_OUT;", out)
                                 if arm64 and (arm != "=0" or case == 982):  # documents the case
                                     self.assertAlmostEqual(objective, wrong, delta=1e-6 * max(1.0, wrong))
 
@@ -1579,13 +1605,13 @@ class Regressions(unittest.TestCase):
                                 if on != "1":
                                     self.assertNotIn("MILP_SINGLETON_INT", out)
                                     if arm64:  # documents the case: a later cure elsewhere may drop it
-                                        self.assertEqual("without presolve" in out, case != 4050)
+                                        self.assertEqual(solved_without_presolve(out), case != 4050)
                                 elif case == 4050:
                                     self.assertRegex(out, line)
                                     self.assertIn("solving again without presolve", out)
                                 elif redundant == "1" or alone:
                                     self.assertRegex(out, line)
-                                    self.assertNotIn("without presolve", out)
+                                    self.assertFalse(solved_without_presolve(out))
 
     def test_parallel_carry_out_slack4620(self):
         """T-0873 (MILP_PARALLEL_CARRY_OUT, on by default since T-0938; presolve fuzz scaled_slack 8670201 #4620): the
@@ -1824,7 +1850,7 @@ class Regressions(unittest.TestCase):
                                 log.write_text(out)
                                 self.assertEqual(bench.log_stats(log).get("subst_roundoff"), int(m.group(1)))
                         else:
-                            self.assertNotIn("MILP_SUBST_ROUNDOFF", out)
+                            self.assertNotIn("(MILP_SUBST_ROUNDOFF;", out)
 
     def test_cost_cancel_round_prod2_23(self):
         """T-0946 (MILP_COST_CANCEL_ROUND, off; the adversary's prod2:1:23): two aggregations leave a cost of -0.2 out of
@@ -2068,7 +2094,7 @@ class Regressions(unittest.TestCase):
                             if on != "0" or value == "0":
                                 self.assertEqual(status, "OPTIMAL")
                                 self.assertAlmostEqual(objective, opt, delta=1e-9 * opt)
-                                self.assertNotIn("without presolve", out)
+                                self.assertFalse(solved_without_presolve(out))
                             elif arm64:  # documents the case; T-0701's cure, on since T-0938, leaves no claim
                                 self.assertEqual(status, "NUMERIC")
                                 switches["MILP_FARKAS_FREE_TOL"] = "0"
@@ -2916,7 +2942,7 @@ class Regressions(unittest.TestCase):
         placement): jobs of a window and a demand each, the largest load of a row minimized. The optima are from a branch and
         bound over the jobs, without an LP. The certificate's bound is the optimum in three models, well above the LP's, and
         stays below it in the fourth. The lines of the switch are there in every mode and with nothing set, and the one of
-        tools/regress_report.md holds together; at 0 there is no word of it, nor with nothing set on a model of another kind.
+        tools/regress_report.md holds together; at 0 there is no word of it, nor in the default log.
         The report is a development tool that the public tree leaves out: there the test is skipped (T-0903)."""
         sys.path[:0] = [os.path.join(SOURCE, "tools")]
         try:
@@ -2984,8 +3010,11 @@ class Regressions(unittest.TestCase):
         out = run("t0734_presolved_bound.mps", [], {"MILP_PEAK_LOAD": "2"})
         self.assertIn("Detector MILP_PEAK_LOAD=2 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, "
                       "budget_exhausted 0, accepted 0, fallbacks 0, ", out)
-        self.assertNotIn("Peak load: ", out)
-        self.assertNotIn("PEAK_LOAD", run("t0734_presolved_bound.mps", [], {}))
+        self.assertEqual(re.findall(r"(?m)^Peak load: ([^(]*)", out), ["not a peak-load model "])
+        self.assertIn("Detector MILP_PEAK_LOAD=", run("t0734_presolved_bound.mps", [], {}))
+        short = run("t0734_presolved_bound.mps", ["--verbosity", "1"], {"MILP_PEAK_LOAD": "2"})
+        self.assertNotIn("PEAK_LOAD", short)  # the default log (T-1344)
+        self.assertNotIn("eak load", short)
 
     def test_block_color_generated(self):
         """T-0744 (MILP_BLOCK_COLOR, 1 by default since T-0898, so it runs with nothing set too; with 0 there is no word of
@@ -3168,7 +3197,7 @@ class Regressions(unittest.TestCase):
         out = run("t0734_presolved_bound.mps", [], {"MILP_BALANCE_SPLIT": "3"})
         self.assertIn("Detector MILP_BALANCE_SPLIT=3 (whole solve): attempts 1, early_rejects 1, recognized 0, "
                       "constructed 0, budget_exhausted 0, accepted 0, fallbacks 0, ", out)
-        self.assertNotIn("Balance split: ", out)
+        self.assertEqual(re.findall(r"(?m)^Balance split: ([^(]*)", out), ["not items in bins under category quotas "])
 
     def test_cumulative_generated(self):
         """T-0746 (MILP_CUMULATIVE, 1 by default since T-0898, so it runs with nothing set too; with 0 there is no word of
@@ -3448,7 +3477,9 @@ class Regressions(unittest.TestCase):
         self.assertIn("Detector MILP_ITEMSET_ENUM=2 (whole solve): attempts 1, early_rejects 1, recognized 0, constructed 0, "
                       "budget_exhausted 0, accepted 0, fallbacks 0, ", out)
         self.assertIn("\nItemset enumeration (MILP_ITEMSET_ENUM=2): not tried: costs on more than one column, ", out)
-        self.assertNotIn("ITEMSET", run("t0734_presolved_bound.mps", [], {}))  # by default nothing is said of such a model
+        self.assertIn("Detector MILP_ITEMSET_ENUM=", run("t0734_presolved_bound.mps", [], {}))
+        short = run("t0734_presolved_bound.mps", ["--verbosity", "1"], {"MILP_ITEMSET_ENUM": "2"})
+        self.assertNotIn("ITEMSET", short)  # the default log (T-1344)
 
     def test_square_milp_relaxation_not_again(self):
         """T-0742: two nonconvex models of nc_fuzz.py (7172001 #208, 7172003 #262; infeasible by SCIP) whose squared
@@ -3484,7 +3515,7 @@ class Regressions(unittest.TestCase):
                         env = {k: v for k, v in os.environ.items() if not k.startswith("MILP_")}
                         env.update(switch, MILP_DEBUG_LOAN_NNZ="0")
                         r = subprocess.run([POPSO, os.path.join(SOURCE, "tests", "data", "regression", model),
-                                            "--time-limit", "60", "--mem-limit", "3000", *args],
+                                            "--time-limit", "60", "--mem-limit", "3000", *with_counters(args)],
                                            capture_output=True, text=True, timeout=120, env=env)
                         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
                         self.assertRegex(r.stdout, r"(?m)^Model matrix taken back from its loan for the check of "
@@ -3878,7 +3909,7 @@ class Regressions(unittest.TestCase):
                 with self.subTest(model=os.path.basename(model)):
                     args = ["--threads", "1", "--no-presolve"]
                     off = run(model, args, {"MILP_STAGE_BEAM": "0"})
-                    self.assertNotIn("Detector", off)
+                    self.assertNotIn("MILP_STAGE_BEAM", off)
                     out = run(model, args, {"MILP_STAGE_BEAM": "1"})
                     self.assertEqual(answer(out)[0], "OPTIMAL")
                     self.assertEqual(answer(out), answer(off))
@@ -3889,19 +3920,19 @@ class Regressions(unittest.TestCase):
                     self.assertEqual(regress_report.classify(counts), verdict)
                     unset = run(model, args, {})
                     self.assertEqual(answer(unset), answer(off))
-                    if verdict == "accepted":
-                        known = regress_report.detector_lines(unset)
-                        self.assertEqual(list(known), ["MILP_STAGE_BEAM"])
-                        self.assertEqual({k: known["MILP_STAGE_BEAM"][k] for k in ("value", "accepted", "work")},
-                                         {k: counts[k] for k in ("value", "accepted", "work")})
-                    else:
-                        self.assertNotIn("Detector", unset)
-                        self.assertNotIn("Stage beam", unset)
+                    every = regress_report.detector_lines(unset)
+                    self.assertEqual({k: every["MILP_STAGE_BEAM"][k] for k in ("value", "accepted", "work")},
+                                     {k: counts[k] for k in ("value", "accepted", "work")})
+                    self.assertEqual([k for k, c in every.items() if c["accepted"]],
+                                     ["MILP_STAGE_BEAM"] if verdict == "accepted" else [])
+                    short = run(model, [*args, "--verbosity", "1"], {})  # the default log (T-1344)
+                    self.assertNotIn("Detector", short)
+                    self.assertNotIn("Stage beam", short)
                     for k in ("scan_s", "action_s", "work", "peak_scratch_bytes"):
                         self.assertIsNotNone(counts[k])
                     log = pathlib.Path(tmp) / "log"
                     log.write_text(out)
-                    self.assertEqual(bench.log_stats(log)["detectors"], {"MILP_STAGE_BEAM": counts})
+                    self.assertEqual(bench.log_stats(log)["detectors"]["MILP_STAGE_BEAM"], counts)
 
     @staticmethod
     def root_dives(out):
@@ -4160,6 +4191,40 @@ class Regressions(unittest.TestCase):
                             self.assertNotIn("Tangent rounds ended", out)
                             self.assertEqual(answer(out)[0], "OPTIMAL")
                             self.assertAlmostEqual(answer(out)[1], 5.6, places=6)
+
+    def test_start_beats_near_convex(self):
+        """T-1414 (MILP_START_BEATS, on since T-1422): six of T-0961's models, c (y - x) + q ((x - y)^2 - 2 d x y) over whole
+        x and y in [0, R], not convex by d of 1e-12 to 1e-10. With MILP_NEAR_CONVEX=1 they are taken as convex, and the search
+        ends OPTIMAL at a worse point than its own start, which is the optimum and holds (seen on arm64). With the switch the
+        answer has that point, NUMERIC, and no bound above it. At the defaults (MILP_NEAR_CONVEX=2) it is the optimum."""
+        # name, the linear terms, the three quadratic coefficients, R, the optimum
+        models = (("near-003", "0.5 x - 0.5 y", "1.0", "2.0000000001", "1.0", 10000, -0.01000000082740371),
+                  ("near-011", "0 x", "0.5", "1.000000000001", "0.5", 10000, -0.0001000088900582341),
+                  ("near-031", "- 2.5 x + 2.5 y", "5.0", "10.0000000008", "5.0", 100000, -8.000000661922968),
+                  ("near-047", "- 2.5 x + 2.5 y", "5.0", "10.00000000095", "5.0", 100000, -9.499991904249327),
+                  ("near-059", "- 1.0 x + 1.0 y", "2.0", "4.00000000032", "2.0", 100000, -3.200000264769187),
+                  ("near-079", "- 0.5 x + 0.5 y", "1.0", "2.00000000019", "1.0", 100000, -1.900000157206705))
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, linear, xx, xy, yy, top, optimum in models:
+                path = os.path.join(tmp, name + ".lp")
+                with open(path, "w") as f:
+                    f.write(f"Minimize\n cost: {linear} + [ {xx} x ^2 - {xy} x * y + {yy} y ^2 ]\nSubject To\n"
+                            f" idle: x + y >= 0\nBounds\n 0 <= x <= {top}\n 0 <= y <= {top}\nGenerals\n x y\nEnd\n")
+                for threads in ("1", "4"):
+                    for mode in ([], ["--deterministic"]):
+                        with self.subTest(model=name, threads=threads, mode=mode):
+                            args = ["--threads", threads, *mode]
+                            convex = {"MILP_NEAR_CONVEX": "1"}
+                            self.assertNotIn("MILP_START_BEATS", run(path, args, {**convex, "MILP_START_BEATS": "0"}))
+                            self.assertAlmostEqual(answer(run(path, args, {}))[1], optimum, delta=1e-6)
+                            out = run(path, args, convex)
+                            status, objective = answer(out)
+                            self.assertIn(status, ("NUMERIC", "OPTIMAL"))
+                            self.assertAlmostEqual(objective, optimum, delta=1e-6)
+                            if status == "NUMERIC":
+                                bound = re.search(r"(?m)^Bound: (\S+)", out)
+                                if bound and bound.group(1) != "-":
+                                    self.assertLessEqual(float(bound.group(1)), objective + 1e-9)
 
     def test_oa_honest_line(self):
         """T-1142 (MILP_OA_HONEST, 1; tests/test_oa_honest.cpp has the store and the exact references): the line of the
@@ -4508,6 +4573,26 @@ class Regressions(unittest.TestCase):
             self.assertEqual(after[7], 0)
             self.assertNotIn("Pivot row", run(model, args, {"MILP_LP_PIVOT_MASK": "1"}))
 
+    def test_clique_merge_keeps_pair_rows(self):
+        """T-1380 (tests/test_presolve.cpp): the clique merging removes a pair row without a clique row in its place, in
+        whatever order it takes the rows. The presolved search's point is then refused and the model solved again without
+        presolve. With MILP_CLIQUE_MERGE_KEEP (on since T-1422) the row stays: one solve. The other steps would take the rows
+        first."""
+        only = {"MILP_PRESOLVE_OFF": "bounds,coef,parallel,parallel_cols,dominated,dual,dual_agg,aggregation,cliqueext,"
+                                     "substitution,probing,sparsify,implint,group_prop,int_div,merge_items,vi_agg,"
+                                     "vi_binary_early,parity_fix"}
+        args = ["--threads", "1", "--deterministic", "--verbosity", "2"]
+        lost, again = "pair rows removed without a clique row that covers them", "re-solving without presolve"
+        off = run("clique_merge_pair_row.lp", args, {**only, "MILP_CLIQUE_MERGE_KEEP": "0"})
+        self.assertEqual(answer(off), ("OPTIMAL", 20.0))
+        self.assertIn(f"Clique merging: 1 {lost}, 1 of them implied by no other set-packing row", off)
+        self.assertIn(again, off)
+        on = run("clique_merge_pair_row.lp", args, only)
+        self.assertEqual(answer(on), ("OPTIMAL", 20.0))
+        self.assertIn("Clique merging: 1 cliques not added, their one pair row kept", on)
+        self.assertNotIn(lost, on)
+        self.assertNotIn(again, on)
+
     def test_fold_split_early_clock(self):
         """T-1117 (MILP_FOLD_SPLIT_EARLY, 1; tests/test_int_fold.cpp): a deterministic solve whose answer on the integer
         fold cannot be split (MILP_DEBUG_FOLD_SPLIT) is the solve without the switch, at any speed of the clock and whatever
@@ -4628,8 +4713,8 @@ class Regressions(unittest.TestCase):
                 limit = max(limit + 1, limit * 13 // 10)
             self.assertGreater(ended, 0)
             pathlib.Path(model).write_text(splits(0, True, continuous=True))
-            self.assertNotIn("Clause learner", run(model, ["--threads", "1", "--deterministic"], {}))
-            out = run(model, ["--threads", "1", "--deterministic", "--verbosity", "2"], {})
+            self.assertNotIn("Clause learner", run(model, ["--threads", "1", "--deterministic", "--verbosity", "1"], {}))
+            out = run(model, ["--threads", "1", "--deterministic"], {})
             self.assertRegex(out, r"(?m)^Clause learner as a prover \(MILP_CDS_PROVE\): not used, 1 of \d+ columns are "
                                   r"continuous$")
             self.assertEqual(answer(out)[0], "OPTIMAL")

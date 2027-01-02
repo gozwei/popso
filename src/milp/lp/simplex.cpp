@@ -374,6 +374,11 @@ std::atomic<int> g_contobj_override{-1};
 // MILP_LP_REFINE (CheckCounts::refine_*) and its test override (-1: the environment).
 std::atomic<long long> g_refine_checked{0}, g_refine_applied{0}, g_refine_infeasible{0};
 std::atomic<int> g_refine_override{-1};
+// MILP_LP_REFINE_SKIP (CheckCounts::refine_small) and its test override (-1: the environment).
+std::atomic<long long> g_refine_small{0};
+std::atomic<int> g_refine_skip_override{-1};
+// MILP_LP_DUALCOUNT_BLOCK and its test override (-1: the environment).
+std::atomic<int> g_dualcount_block_override{-1};
 // MILP_LP_REFINE_STEPS (CheckCounts::refine_again, ...) and its test override (-1: the environment).
 std::atomic<long long> g_refine_again{0}, g_refine_third{0}, g_refine_steps{0}, g_refine_open{0}, g_refine_other{0};
 std::atomic<int> g_refine_steps_override{-1};
@@ -488,6 +493,22 @@ int DualSimplex::refine_steps() {
 }
 
 void DualSimplex::set_refine_steps(int steps) { g_refine_steps_override.store(steps, std::memory_order_relaxed); }
+
+int DualSimplex::refine_skip() {
+  static const int env = static_cast<int>(lp_knob("MILP_LP_REFINE_SKIP", 0.0));
+  const int o = g_refine_skip_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o;
+}
+
+void DualSimplex::set_refine_skip(int mode) { g_refine_skip_override.store(mode, std::memory_order_relaxed); }
+
+bool DualSimplex::dualcount_block() {
+  static const bool env = lp_knob("MILP_LP_DUALCOUNT_BLOCK", 1.0) != 0.0;  // T-1392, T-1422
+  const int o = g_dualcount_block_override.load(std::memory_order_relaxed);
+  return o < 0 ? env : o != 0;
+}
+
+void DualSimplex::set_dualcount_block(int mode) { g_dualcount_block_override.store(mode, std::memory_order_relaxed); }
 
 int DualSimplex::safe_exact_mode() {
   // 1 by default since T-0530, with MILP_RAY_INT_TOL (2 from T-0526 to then, 1 from T-0507 to T-0526); any value
@@ -1483,6 +1504,10 @@ void DualSimplex::update_infeasible_at(Index p, double v) {
 }
 
 void DualSimplex::compute_primal() {
+  // MILP_LP_REFINE_SKIP: the row residuals kept by primal_residuals_small are no longer those of the values. Whatever else
+  // writes the value of a basic column between that test and refine_primal has to raise this too; today nothing does: the
+  // refactorization, the bound flips and the drift check there all come through here.
+  ++primal_seq_;
   infeas_dirty_ = true;
   cut_obj_ok_ = false;
   alpha_.clear();
@@ -1577,7 +1602,7 @@ void DualSimplex::primal_infeasibility(double ptol, Index& count, double& worst,
   }
 }
 
-bool DualSimplex::primal_residuals_small(double ptol) {
+bool DualSimplex::primal_residuals_small(double ptol, bool keep) {
   // [A I] x = 0 row by row, relative to the magnitude of the terms.
   //
   // MILP_LP_COL_SCALE, on an LP with a scaled column: also at most a tenth of the row's tolerance (or the rounding of its
@@ -1604,6 +1629,24 @@ bool DualSimplex::primal_residuals_small(double ptol) {
     ok = std::abs(r[i] + sv) <= 1e-9 * (1.0 + scale[i] + std::abs(sv));
     if (scaled) [[unlikely]]
       ok = ok && std::abs(r[i] + sv) <= std::max(0.1 * ptol * ftol_[n_ + i], 0x1p-50 * (scale[i] + std::abs(sv)));
+  }
+  // MILP_LP_REFINE_SKIP: the residuals and term sums are kept for refine_cannot_act, by a loop of its own: inside the loop
+  // above they cost 0.22 % more instructions with the switch off (CMS750_4, 1 thread; T-1368). No Work is charged for
+  // this pass, nor for the step it saves (none ever was), so the deterministic paths stay.
+  if (keep) {
+    res_seq_ = ok ? primal_seq_ : -1;
+    if (ok) {
+      res_r_.resize(m_), res_s_.resize(m_);
+      const double* xl = x_.data() + n_;
+      const double* rv = r.data();
+      const double* tv = scale.data();
+      double* kr = res_r_.data();
+      double* ks = res_s_.data();
+      for (Index i = 0; i < m_; ++i) {
+        kr[i] = rv[i] + xl[i];
+        ks[i] = tv[i] + std::abs(xl[i]);
+      }
+    }
   }
   std::fill(r.begin(), r.end(), 0.0);
   std::fill(scale.begin(), scale.end(), 0.0);
@@ -1664,11 +1707,43 @@ void DualSimplex::refine_take(double dz) {
   }
 }
 
+// MILP_LP_REFINE_SKIP: can the refinement step not act, by a bound on its objective move? In exact arithmetic the move is
+// dz = -y^T r with y = B^-T c_B, and y_i = c_i - d_i for row i's logical (a basic one has d_i = 0). The residual test's plain
+// sums give r_i to within (terms + 2) * 1.11e-16 of the row's term sum to first order, which 1.2e-16 (terms + 4) covers, so
+// |dz| <= beta. Not in beta is the rounding of the BTRAN that made y and of the FTRAN that makes the step: the factor 10
+// is a safety factor for it, not a proof (MILP_LP_REFINE_SKIP=2 checks it). The comparison stands in this direction so that a
+// beta that is not finite fails it: the step is then computed as without the switch.
+bool DualSimplex::refine_cannot_act() const {
+  if (res_seq_ != primal_seq_ || static_cast<Index>(res_r_.size()) != m_) return false;
+  const Index* rs = At_.start.data();
+  const double* rv = res_r_.data();
+  const double* tv = res_s_.data();
+  const double* dl = d_.data() + n_;
+  const double* cl = cost_.data() + n_;
+  double beta = 0.0;
+  for (Index i = 0; i < m_; ++i)
+    beta += std::abs(cl[i] - dl[i]) * (std::abs(rv[i]) + 1.2e-16 * static_cast<double>(rs[i + 1] - rs[i] + 4) * tv[i]);
+  return 10.0 * beta <= kRefineTol * std::max(1.0, std::abs(objective() + obj_offset_));
+}
+
 DualSimplex::Refined DualSimplex::refine_primal() {
   g_refine_checked.fetch_add(1, std::memory_order_relaxed);
   const int more = refine_steps();
+  // The residuals are of these values: compute_primal has not run since the residual test (primal_seq_), and nothing else
+  // writes the value of a basic column in between (what comes to do so has to raise primal_seq_).
+  const int skip = refine_skip();
+  const bool small = skip != 0 && refine_cannot_act();
+  if (small) {
+    g_refine_small.fetch_add(1, std::memory_order_relaxed);
+    if (skip != 2) return Refined::No;
+  }
   double dz = 0.0;
   if (!refine_step(dz)) return Refined::No;
+  if (small && !(std::abs(dz) <= kRefineTol * std::max(1.0, std::abs(objective() + obj_offset_)))) {
+    std::fprintf(stderr, "MILP_LP_REFINE_SKIP=2: a refinement step of %a at objective %a that the bound had ruled out\n", dz,
+                 objective() + obj_offset_);
+    std::abort();
+  }
   // Taken only when it lowers the objective beyond kRefineTol: then the objective was above that of the basis (an
   // invalid bound where the basis is dual feasible); elsewhere the values stay as they were.
   double z = objective() + obj_offset_;
@@ -1706,7 +1781,70 @@ DualSimplex::Refined DualSimplex::refine_primal() {
   return Refined::Yes;
 }
 
+namespace {
+// Does [b, e) hold a variable that count_dual_infeasibilities would call infeasible? No exit inside the block, so that the
+// loop is compiled to vector code. The test is that function's, term by term: a change of one is a change of all three.
+template <bool Unscaled>
+bool dual_block_hit_t(const VarStatus* sv, const double* dv, const double* lv, const double* uv, const double* fv, Index b,
+                      Index e) {
+  long long hit = 0;
+  for (Index j = b; j < e; ++j) {
+    const VarStatus s = sv[j];
+    const double dj = dv[j];
+    const double tol = Unscaled ? 1e-7 * fv[j] : 1e-7;
+    const bool lo = s == VarStatus::AtLower, up = s == VarStatus::AtUpper, fr = s == VarStatus::AtZero;
+    hit |= ((lo & (dj < -tol)) | (up & (dj > tol)) | (fr & (std::abs(dj) > tol))) & !(lv[j] == uv[j]);
+  }
+  return hit != 0;
+}
+bool dual_block_hit(const VarStatus* sv, const double* dv, const double* lv, const double* uv, const double* fv,
+                    bool unscaled, Index b, Index e) {
+  return unscaled ? dual_block_hit_t<true>(sv, dv, lv, uv, fv, b, e) : dual_block_hit_t<false>(sv, dv, lv, uv, fv, b, e);
+}
+}  // namespace
+
+// MILP_LP_DUALCOUNT_BLOCK=1: count_dual_infeasibilities with its test made over a block of 128 at a time (dual_block_hit);
+// the loop over single variables, the one below, runs only over the blocks that hold an infeasible one. place_by_dual(j)
+// changes the status and the value of j alone, so a flip in one block changes no later block's test. The same count, flips
+// and statistics; no Work is charged for either pass. A function of its own: written into the loop below, the pass cost
+// 0.28 % more instructions with the switch off (113 models, T-1368).
+Index DualSimplex::count_dual_infeasibilities_by_blocks(bool flip_boxed, bool unscaled) {
+  Index count = 0, any = 0, scaled = 0;
+  bool flipped = false;
+  const VarStatus* sv = status_.data();
+  const double* dv = d_.data();
+  const double* lv = wlb_.data();
+  const double* uv = wub_.data();
+  const double* fv = dftol_.data();
+  const Index total = n_ + m_;
+  for (Index b = 0; b < total; b += 128) {
+    const Index e = std::min<Index>(total, b + 128);
+    if (!dual_block_hit(sv, dv, lv, uv, fv, unscaled, b, e)) continue;
+    for (Index j = b; j < e; ++j) {
+      const VarStatus s = sv[j];
+      const double dj = dv[j];
+      const double tol = unscaled ? 1e-7 * fv[j] : 1e-7;
+      const bool lo = s == VarStatus::AtLower, up = s == VarStatus::AtUpper, fr = s == VarStatus::AtZero;
+      const bool infeasible = ((lo & (dj < -tol)) | (up & (dj > tol)) | (fr & (std::abs(dj) > tol))) & !(lv[j] == uv[j]);
+      if (!infeasible) continue;
+      ++any;
+      scaled += (s == VarStatus::AtLower && dj < -1e-7) || (s == VarStatus::AtUpper && dj > 1e-7) ||
+                (s == VarStatus::AtZero && std::abs(dj) > 1e-7);
+      if (flip_boxed && is_finite(wlb_[j]) && is_finite(wub_[j])) {
+        place_by_dual(j);
+        flipped = true;
+      } else {
+        ++count;
+      }
+    }
+  }
+  if (unscaled && any > 0 && scaled == 0 && unscaled_from_ < 0) unscaled_from_ = total_iterations_;
+  if (flipped) compute_primal();
+  return count;
+}
+
 Index DualSimplex::count_dual_infeasibilities(bool flip_boxed, bool unscaled) {
+  if (dualcount_block()) return count_dual_infeasibilities_by_blocks(flip_boxed, unscaled);
   Index count = 0, any = 0, scaled = 0;
   bool flipped = false;
   // Every variable is tested without a branch on its status: whether it is basic is unpredictable, and that branch
@@ -1737,6 +1875,17 @@ Index DualSimplex::count_dual_infeasibilities(bool flip_boxed, bool unscaled) {
   // Statistics: the scaled test would have found nothing here.
   if (unscaled && any > 0 && scaled == 0 && unscaled_from_ < 0) unscaled_from_ = total_iterations_;
   if (flipped) compute_primal();
+  return count;
+}
+
+Index DualSimplex::test_dual_count(DualCountState& s, bool flip_boxed, bool unscaled) {
+  for (Index j = 0; j < n_ + m_; ++j) {
+    if (status_[j] != VarStatus::Basic && s.status[j] != VarStatus::Basic) status_[j] = s.status[j], x_[j] = s.x[j];
+  }
+  d_ = s.d, wlb_ = s.lb, wub_ = s.ub, dftol_ = s.dftol;
+  unscaled_from_ = -1;
+  const Index count = count_dual_infeasibilities(flip_boxed, unscaled);
+  s.status = status_, s.x = x_, s.unscaled_from = unscaled_from_;
   return count;
 }
 
@@ -3041,6 +3190,7 @@ DualSimplex::CheckCounts DualSimplex::check_counts() {
   c.lagr_cut_rounds = g_lagr_cut_rounds.load(std::memory_order_relaxed);
   c.cycle_exits = g_cycle_exits.load(std::memory_order_relaxed);
   c.primal_cycle_exits = g_primal_cycle_exits.load(std::memory_order_relaxed);
+  c.refine_small = g_refine_small.load(std::memory_order_relaxed);
   c.refine_checked = g_refine_checked.load(std::memory_order_relaxed);
   c.refine_applied = g_refine_applied.load(std::memory_order_relaxed);
   c.refine_infeasible = g_refine_infeasible.load(std::memory_order_relaxed);
@@ -4689,7 +4839,7 @@ bool DualSimplex::unscale_rows() {
 void DualSimplex::rescale_rows() {
   g_col_scale_back.fetch_add(1, std::memory_order_relaxed);
   // The rows hold the model's numbers (unscale_rows was exact, add_rows left later rows as they came), so each gets the
-  // scale that load() or add_rows gave it, bit for bit.
+  // scale that load() or add_rows gave it, bit for bit (after add_cols or remove_cols: the one load() would give it now).
   static const bool no_scale = std::getenv("MILP_NO_LP_SCALING") != nullptr;
   for (Index i = 0; i < m_; ++i) {
     if (!no_scale)
@@ -5263,10 +5413,12 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
       static const bool debug_drift = std::getenv("MILP_LP_DRIFT") != nullptr;
       if (debug_drift) x_old = x_;
       const bool fresh = !factor_updated();
-      bool ok = !debug_drift && primal_residuals_small(opt.tol.primal_feas);
+      const bool refine = opt.refine || refine_enabled();
+      const bool keep = refine && refine_skip() != 0;  // the residuals, for refine_primal below
+      bool ok = !debug_drift && primal_residuals_small(opt.tol.primal_feas, keep);
       if (!ok) {
         compute_primal();
-        ok = fresh || primal_residuals_small(opt.tol.primal_feas);
+        ok = fresh || primal_residuals_small(opt.tol.primal_feas, keep);
       }
       // Reused: nothing they depend on (costs, basis, factorization) changed since, and the count above found
       // no dual infeasibility in them, so the count below would find none either.
@@ -5289,7 +5441,7 @@ LpStatus DualSimplex::run(const LpOptions& opt) {
       }
       // MILP_LP_REFINE (T-0206): the residual test above is relative to each row's terms, so it passes values whose
       // objective is still off (refine_primal); one step of refinement measures that and removes it.
-      const Refined refined = opt.refine || refine_enabled() ? refine_primal() : Refined::No;
+      const Refined refined = refine ? refine_primal() : Refined::No;
       if (refined == Refined::Open) return fail("basic values not settled by refinement (MILP_LP_REFINE_STEPS)");
       bool primal_ok = true;
       for (Index p = 0; p < m_ && primal_ok; ++p) {
@@ -7165,6 +7317,250 @@ void DualSimplex::remove_rows(const std::vector<Index>& rows) {
   moves_.clear();
 }
 
+void DualSimplex::forget_solves() {
+  prop_ok_ = cp_ok_ = false;
+  rr_col_.clear();
+  noise_.clear();
+  floor_rejected_.clear();
+  range_reject_sig_ = 0;
+  implied_q_ = -1;
+  unb_held_.clear();
+  has_farkas_ = has_ray_ = false;
+  values_ok_ = false;
+  moves_.clear();
+}
+
+void DualSimplex::set_costs(const std::vector<double>& cost) {
+  forget_solves();
+  if (!cscale_.empty()) [[unlikely]] {
+    bool fits = true;
+    for (Index j = 0; j < n_ && fits; ++j) fits = is_finite(cost[j] * cscale_[j]);
+    if (!fits) {
+      unscale_columns();
+      cscale_due_ = true;
+    }
+  }
+  for (Index j = 0; j < n_; ++j) cost_[j] = wcost_[j] = cost[j] * col_scale(j);
+  compute_pert_scale();
+}
+
+void DualSimplex::add_cols(Index count, const std::vector<Index>& start, const std::vector<Index>& index,
+                           const std::vector<double>& value, const std::vector<double>& cost,
+                           const std::vector<double>& lb, const std::vector<double>& ub) {
+  if (count == 0) return;
+  forget_solves();
+  masks_.clear();
+  const Index n_old = n_, add = start[count], old_nnz = At_.nnz();
+  // The rows first, with the model's numbers: the new columns are the last ones, so their entries go to the ends of the
+  // rows, which move up, the last one first (as the columns in add_rows).
+  std::vector<Index> added(static_cast<size_t>(m_), 0), first;  // first: the rows that had no entry
+  for (Index p = 0; p < add; ++p) ++added[index[p]];
+  At_.index.resize(old_nnz + add);
+  At_.value.resize(old_nnz + add);
+  a_count_.assign(m_, 0);
+  Index off = add;  // new entries in the rows before i + 1
+  for (Index i = m_ - 1; i >= 0 && off > 0; --i) {
+    const Index b = At_.start[i], e = At_.start[i + 1];
+    At_.start[i + 1] = e + off;
+    off -= added[i];
+    a_count_[i] = e + off;  // where the row's new entries start
+    if (b == e && added[i] > 0) first.push_back(i);
+    std::move_backward(At_.index.begin() + b, At_.index.begin() + e, At_.index.begin() + e + off);
+    std::move_backward(At_.value.begin() + b, At_.value.begin() + e, At_.value.begin() + e + off);
+  }
+  for (Index k = 0; k < count; ++k) {
+    for (Index p = start[k]; p < start[k + 1]; ++p) {
+      const Index q = a_count_[index[p]]++;
+      At_.index[q] = n_old + k;
+      At_.value[q] = value[p];
+    }
+  }
+  At_.num_minor = n_old + count;
+  // A row that had no entry had nothing to take its scale from. Its logical is basic (no other variable could be) and alone
+  // in its row of the basis matrix: the factor and the weights do not see the scale.
+  static const bool no_scale = std::getenv("MILP_NO_LP_SCALING") != nullptr;
+  if (no_scale || unscaled_) first.clear();
+  for (const Index i : first) {
+    const double old = rscale_[i];
+    compute_row_scale(i, At_.index.data() + At_.begin(i), At_.value.data() + At_.begin(i), At_.end(i) - At_.begin(i));
+    const double rs = rscale_[i], f = rs / old;
+    const Index j = n_old + i;
+    lb_[j] *= f, ub_[j] *= f, x_[j] *= f;
+    if (i < static_cast<Index>(wide_.size())) wide_[i].first *= f, wide_[i].second *= f;
+    ftol_[j] = std::min(1.0, rs);
+    dftol_[j] = dual_tol_factor(rs);
+  }
+  for (Index i = 0; i < m_; ++i) {
+    for (Index q = At_.end(i) - added[i]; q < At_.end(i); ++q) At_.value[q] *= rscale_[i];
+  }
+  for (Index k = 0; k < count; ++k) {
+    for (Index p = start[k]; p < start[k + 1]; ++p) {
+      a_sorted_ = a_sorted_ && (p == start[k] || index[p - 1] < index[p]);
+      A_.index.push_back(index[p]);
+      A_.value.push_back(value[p] * rscale_[index[p]]);
+    }
+    A_.start.push_back(old_nnz + start[k + 1]);
+  }
+  A_.num_major = n_ = n_old + count;
+  // The logicals' entries move up behind the new columns'.
+  const auto insert = [&](auto& v, const auto& from) { v.insert(v.begin() + n_old, from.begin(), from.end()); };
+  const std::vector<double> zero(static_cast<size_t>(count), 0.0), one(static_cast<size_t>(count), 1.0);
+  insert(cost_, cost);
+  insert(lb_, lb);
+  insert(ub_, ub);
+  insert(x_, zero);
+  insert(d_, zero);
+  insert(ftol_, one);
+  insert(dftol_, one);
+  insert(status_, std::vector<VarStatus>(static_cast<size_t>(count), VarStatus::AtLower));
+  wcost_ = cost_;
+  wlb_ = lb_;
+  wub_ = ub_;
+  for (Index& j : basic_) {
+    if (j >= n_old) j += count;
+  }
+  for (Index j = n_old; j < n_; ++j) place_nonbasic(j);
+  arow_.assign(n_ + m_, 0.0);
+  arow_mark_.assign(n_ + m_, 0);
+  arow_count_ = 0;
+  std::uniform_real_distribution<double> unif(0.0, 1.0);
+  for (Index k = 0; k < count; ++k) perturb_rand_.push_back(unif(rng_));
+  if (!cscale_.empty()) [[unlikely]] {
+    cscale_.resize(n_, 1.0);
+    make_col_views();
+  }
+  // A new entry can be tiny in its row, or so large that others are.
+  cscale_due_ |= cscale_mode_ != 0;
+  compute_pert_scale();
+  add_work(static_cast<long long>(At_.nnz()) + n_ + m_);
+}
+
+Index DualSimplex::pivot_out_cols(const std::vector<Index>& cols) {
+  const auto basic = [&](Index j) { return status_[j] == VarStatus::Basic; };
+  if (std::none_of(cols.begin(), cols.end(), basic)) return 0;
+  settle_factor();
+  if (!has_factor_) refactor(false);  // may put columns of a singular basis out itself
+  std::vector<Index> at(static_cast<size_t>(n_), -1);
+  for (Index p = 0; p < m_; ++p) {
+    if (basic_[p] < n_) at[basic_[p]] = p;
+  }
+  Index left = 0;
+  for (const Index j : cols) {
+    if (!basic(j)) continue;
+    if (!has_factor_ || lu_.num_updates() >= 50 || lu_.wants_refactor()) {
+      refactor(false);
+      if (!basic(j)) continue;
+    }
+    const Index r = at[j];
+    unit_btran(r);
+    Index row = -1;
+    double best = 0.0;
+    for (Index k = 0; k < rho_.count; ++k) {
+      const Index i = rho_.nz[k];
+      if (basic(n_ + i) || !(std::abs(rho_.dense[i]) > best)) continue;
+      best = std::abs(rho_.dense[i]), row = i;
+    }
+    if (row < 0) continue;
+    const Index q = n_ + row;
+    if (best > 1e-7) {
+      column(q, alpha_);
+      lu_.ftran(alpha_, dens_col_);
+    }
+    if (best > 1e-7 && std::abs(alpha_.dense[r]) > 1e-7) lu_.update(r, alpha_);
+    else has_factor_ = false;  // too small for an update, though not for the factor of the new basis, maybe
+    basic_[r] = q;
+    status_[q] = VarStatus::Basic;
+    status_[j] = VarStatus::AtLower;
+    place_nonbasic(j);
+    dse_[r] = 1.0;
+    dse_ok_ = false;
+    ++left;
+  }
+  masks_.basis_changed();
+  values_ok_ = false;
+  moves_.clear();
+  return left;
+}
+
+void DualSimplex::remove_cols(const std::vector<Index>& cols) {
+  if (cols.empty()) return;
+  forget_solves();
+  masks_.clear();
+  bool basis_ok = true;
+  std::vector<Index> to(static_cast<size_t>(n_), 0);  // a column's new index; -1: it goes
+  for (const Index j : cols) {
+    to[j] = -1;
+    basis_ok = basis_ok && status_[j] != VarStatus::Basic;
+  }
+  const Index n_old = n_;
+  Index n_new = 0;
+  for (Index& t : to) {
+    if (t == 0) t = n_new++;
+  }
+  Index w = 0;
+  for (Index j = 0; j < n_old; ++j) {
+    if (to[j] < 0) continue;
+    const Index b = A_.start[j], e = A_.start[j + 1];  // not overwritten yet: to[j] <= j
+    A_.start[to[j]] = w;
+    for (Index p = b; p < e; ++p, ++w) A_.index[w] = A_.index[p], A_.value[w] = A_.value[p];
+  }
+  A_.start.resize(static_cast<size_t>(n_new) + 1);
+  A_.start[n_new] = w;
+  A_.index.resize(w);
+  A_.value.resize(w);
+  A_.num_major = n_new;
+  w = 0;
+  for (Index i = 0; i < m_; ++i) {
+    const Index b = At_.start[i], e = At_.start[i + 1];
+    At_.start[i] = w;
+    for (Index p = b; p < e; ++p) {
+      const Index j = to[At_.index[p]];
+      if (j < 0) continue;
+      At_.index[w] = j;
+      At_.value[w] = At_.value[p];
+      ++w;
+    }
+  }
+  At_.start[m_] = w;
+  At_.index.resize(w);
+  At_.value.resize(w);
+  At_.num_minor = n_new;
+  // Entries by column, then whatever follows them (the logicals').
+  const auto compact = [&](auto& v) {
+    size_t k = 0;
+    for (size_t j = 0; j < v.size(); ++j) {
+      if (j >= to.size() || to[j] >= 0) v[k++] = v[j];
+    }
+    v.resize(k);
+  };
+  compact(cost_);
+  compact(lb_);
+  compact(ub_);
+  compact(x_);
+  compact(d_);
+  compact(ftol_);
+  compact(dftol_);
+  compact(status_);
+  compact(perturb_rand_);
+  compact(int_cols_);
+  wcost_ = cost_;
+  wlb_ = lb_;
+  wub_ = ub_;
+  n_ = n_new;
+  for (Index& j : basic_) j = j < n_old ? to[j] : j - (n_old - n_new);
+  arow_.assign(n_ + m_, 0.0);
+  arow_mark_.assign(n_ + m_, 0);
+  arow_count_ = 0;
+  if (!cscale_.empty()) [[unlikely]] {
+    compact(cscale_);
+    make_col_views();
+  }
+  cscale_due_ |= cscale_tiny_;  // as in remove_rows: the row's largest entry may be gone
+  if (!basis_ok) reset_basis();
+  compute_pert_scale();
+  add_work(static_cast<long long>(A_.nnz()) + n_ + m_);
+}
+
 bool DualSimplex::tableau_row(Index basic_var, std::vector<double>& out) {
   if (status_[basic_var] != VarStatus::Basic) return false;
   settle_factor();
@@ -7269,6 +7665,24 @@ bool DualSimplex::row_duals(std::vector<double>& y) const {
   lu_.btran(y);
   for (Index i = 0; i < m_; ++i) y[i] *= rscale_[i];  // duals of the unscaled rows
   return true;
+}
+
+void DualSimplex::refine_row_duals(std::vector<double>& y) const {
+  if (!factor_ready()) return;
+  std::vector<double> r(static_cast<size_t>(m_));
+  for (Index p = 0; p < m_; ++p) {
+    const Index j = basic_[p];
+    double hi = -cost_[j], lo = 0.0;
+    if (j < n_) {
+      for (Index q = A_.begin(j); q < A_.end(j); ++q)
+        exact::dot2_add(hi, lo, A_.value[q], y[A_.index[q]] / rscale_[A_.index[q]]);
+    } else {
+      hi += y[j - n_] / rscale_[j - n_];
+    }
+    r[p] = -(hi + lo);
+  }
+  lu_.btran(r);
+  for (Index i = 0; i < m_; ++i) y[i] += r[i] * rscale_[i];
 }
 
 void DualSimplex::set_row_carry(Index i, double d) {
@@ -8086,7 +8500,7 @@ int DualSimplex::open_list_mode() {
 void DualSimplex::set_open_list(int mode) { g_open_list_override.store(mode, std::memory_order_relaxed); }
 
 int DualSimplex::duals_by_row_mode() {
-  static const int env = static_cast<int>(lp_knob("MILP_LP_DUALS_BY_ROW", 0.0));  // T-1382
+  static const int env = static_cast<int>(lp_knob("MILP_LP_DUALS_BY_ROW", 1.0));  // T-1382, T-1422
   const int o = g_duals_by_row_override.load(std::memory_order_relaxed);
   return o < 0 ? env : o;
 }

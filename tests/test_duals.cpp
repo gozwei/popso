@@ -10,10 +10,13 @@
 #include <string>
 #include <vector>
 
+#include "lp_duals_check.hpp"
 #include "milp/core/interrupt.hpp"
 #include "milp/core/model.hpp"
 #include "milp/io/mps_reader.hpp"
+#include "milp/lp/simplex.hpp"
 #include "milp/presolve/presolve.hpp"
+#include "milp/search/mip_problem.hpp"
 #include "milp/solver/duals.hpp"
 #include "milp/solver/solver.hpp"
 #include "test_framework.hpp"
@@ -337,6 +340,67 @@ TEST(lp_duals_long_objective_row) {
                  1e-7 * (1.0 + std::abs(r.objective)));
       CHECK(basis_square(r));
     }
+  }
+}
+
+TEST(lp_duals_count_files) {
+  // A count, not a test (T-1387): off unless MILP_TEST_DUALS_COUNT names models, separated by commas. One line for the LP
+  // relaxation of each: the solve's iterations and work, the recovery's, a cold dual simplex on the LP as read
+  // (MILP_TEST_DUALS_COLD=0: left out), and the check of the point and the duals (lp_duals_check.hpp). Seconds of the
+  // limit for each of the solve and the cold simplex: MILP_TEST_DUALS_LIMIT (600). MILP_TEST_DUALS_MIP=<nodes>: the
+  // models as they are, that many nodes, and the duals of the LP with the integers fixed at the answer. Asserts nothing:
+  // it reports.
+  const char* list = std::getenv("MILP_TEST_DUALS_COUNT");
+  const char* mip = std::getenv("MILP_TEST_DUALS_MIP");
+  if (list == nullptr || *list == '\0') return;
+  const char* cold = std::getenv("MILP_TEST_DUALS_COLD");
+  const char* seconds = std::getenv("MILP_TEST_DUALS_LIMIT");
+  const double limit = seconds ? std::atof(seconds) : 600.0;
+  std::string rest = list;
+  while (!rest.empty()) {
+    const size_t comma = rest.find(',');
+    const std::string file = rest.substr(0, comma);
+    rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
+    if (file.empty()) continue;
+    Model md;
+    try {
+      md = read_mps(file);
+    } catch (const std::exception& e) {
+      std::printf("DUALCOUNT model=%s error=%s\n", file.c_str(), e.what());
+      continue;
+    }
+    if (!mip) md.col_type.assign(md.col_type.size(), VarType::Continuous);
+    SolverParams sp = quiet_params(mip ? 2 : 1);
+    if (const char* v = std::getenv("MILP_TEST_VERBOSE"); v != nullptr && std::atoi(v) > 0) sp.verbosity = std::atoi(v);
+    sp.deterministic = true;
+    sp.time_limit = limit;
+    if (mip) sp.node_limit = std::atoll(mip);
+    const SolveResult r = solve(md, sp);
+    for (Index j = 0; mip && r.has_solution && j < md.num_cols(); ++j) {  // the LP that the duals are of
+      if (is_integral_type(md.col_type[j])) md.col_lb[j] = md.col_ub[j] = std::round(r.x[j]);
+      md.col_type[j] = VarType::Continuous;
+    }
+    const milp_test::LpDualsCheck c =
+        r.has_duals ? milp_test::check_lp_duals(md, r.x, r.row_dual) : milp_test::LpDualsCheck{};
+    std::printf("DUALCOUNT model=%s status=%s obj=%.17g rows=%d cols=%d nnz=%lld prows=%d pcols=%d it=%lld work=%lld "
+                "dit=%lld dpush=%lld dwork=%lld basis=%d duals=%d ok=%d primal=%.3g dual=%.3g gap=%.3g",
+                file.substr(file.find_last_of('/') + 1).c_str(), to_string(r.status), r.objective, md.num_rows(),
+                md.num_cols(), static_cast<long long>(md.num_nonzeros()), r.stats.presolve.rows, r.stats.presolve.cols,
+                r.stats.lp_iterations, r.stats.work, r.stats.dual_iterations, r.stats.dual_pushes, r.stats.dual_work,
+                r.stats.dual_from_basis ? 1 : 0, r.has_duals ? 1 : 0, c.ok() ? 1 : 0, c.primal, c.dual, c.gap);
+    std::fflush(stdout);
+    if (cold == nullptr || std::atoi(cold) != 0) {
+      MipProblem p;
+      REQUIRE(MipProblem::from_model(md, &p));
+      DualSimplex lp;
+      lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+      LpOptions lo;
+      lo.time_limit = limit;
+      const LpStatus st = lp.solve(lo);
+      std::printf(" cold=%s cit=%lld cwork=%lld", to_string(st), lp.iterations(), lp.work());
+    }
+    std::printf("\n");
+    std::fflush(stdout);
   }
 }
 

@@ -574,6 +574,7 @@ TEST(merge_items_presolver) {
 
 // The solver, against every point.
 TEST(merge_items_solver) {
+  const milp_test::ScopedEnv proof("MILP_PARITY_INFEAS", "0");  // it would end the presolve of a model before the merge
   const int count = cases(300, 4);
   for (int it = 0; it < count; ++it) {
     std::mt19937 rng = random_case(9623000u, it);

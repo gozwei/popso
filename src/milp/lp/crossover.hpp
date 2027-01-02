@@ -51,11 +51,15 @@ struct CrossoverStats {
 // go_on: called every 64 pushes; false ends the crossover. Ended by either, the basis returned is empty.
 // lu_storage_limit: the bound of its LU factorizations (LuFactor::storage_limit); one that would pass it ends the
 // crossover with an empty basis too.
+// start: a basis of this LP at or near x that may lack little to an optimal one (the presolved LP's, mapped back:
+// solver/postsolve.hpp, postsolve_basis), with y empty. Its basics come first in the starting basis, whatever the
+// ranking; the superbasics are pushed where the reduced costs of the basis itself point, kept through the pivots; and
+// there is no dual push, which would undo it: basics at a bound with a cost are its degenerate ones.
 Basis crossover(const SparseMatrix& A, const std::vector<double>& cost, const std::vector<double>& col_lb,
                 const std::vector<double>& col_ub, const std::vector<double>& row_lb, const std::vector<double>& row_ub,
                 const std::vector<double>& x, const std::vector<double>& y, CrossoverStats* stats = nullptr,
                 const std::atomic<bool>* stop = nullptr, bool count_work = false,
-                const std::function<bool()>& go_on = {}, long long lu_storage_limit = 0);
+                const std::function<bool()>& go_on = {}, long long lu_storage_limit = 0, const Basis* start = nullptr);
 
 struct BarrierOptions {
   IpmOptions ipm;

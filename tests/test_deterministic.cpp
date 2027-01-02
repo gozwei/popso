@@ -16,6 +16,7 @@
 #include "milp/core/heap_count.hpp"
 #include "milp/core/log.hpp"
 #include "milp/core/timer.hpp"
+#include "milp/io/lp_reader.hpp"
 #include "milp/io/mps_reader.hpp"
 #include "milp/search/branch_and_bound.hpp"
 #include "milp/search/mip_problem.hpp"
@@ -117,6 +118,40 @@ TEST(deterministic_mode_reproducible) {
     if (std::getenv("MILP_TEST_VERBOSE")) std::printf("  mkp %d: %lld nodes, %lld iterations\n", t, a.nodes, a.iters);
   }
   CHECK(multi >= 2);  // the tree search (rounds, jobs) was exercised
+}
+
+// MILP_DET_CLAIM_ORDER (T-1394; on since T-1422): several nodes of one round claim UNBOUNDED, and the proof
+// (MILP_QUAD_RAY_SWITCHED) rests on the claim that is kept. MILP_DEBUG_DET_ORDER runs the round's tasks from the first to
+// the last (1) or from the last to the first (2), as the threads may take them. Without the switch the two orders end
+// UNBOUNDED and NUMERIC here.
+TEST(deterministic_claim_order) {
+  const char* const lps[] = {  // U-s-curve-7-39 and -47 of T-1356's 80
+      "Minimize\n obj: 0.25 x + y + z + 0.5 t0 + 41.25 b0 + 1.5 w\nSubject To\n"
+      " r0: [ 2 x ^2 + 4 y ^2 + z ^2 - 100 t0 * b0 ] <= 0\n r1: [ w ^2 - 50 t1 * b1 ] <= 0\n"
+      "Bounds\n x free\n y >= 0\n z free\n t0 >= 0\n w free\n t1 >= 0\nGenerals\n x\nBinaries\n b0 b1\nEnd\n",
+      "Minimize\n obj: - 1.5 x - y + t0 + 0.5 b0 - 0.25 w\nSubject To\n r0: [ 2 x ^2 + y ^2 - 10 t0 * b0 ] <= 0\n"
+      " r1: [ 2 w ^2 - 20 t1 * b1 ] <= 0\n"
+      "Bounds\n x free\n -inf <= y <= 0\n t0 >= 0\n w free\n t1 >= 0\nBinaries\n b0 b1\nEnd\n"};
+  milp_test::ScopedEnv env("MILP_QUAD_RAY_SWITCHED", "1");
+  for (const char* const lp : lps) {
+    const Model m = read_lp_string(lp);
+    const auto run = [&](const char* on, const char* order) {
+      milp_test::ScopedEnv e("MILP_DET_CLAIM_ORDER", on);
+      e.set("MILP_DEBUG_DET_ORDER", order);
+      return solve_det(m, 4, 1, 3e8);
+    };
+    std::printf("  without the switch: %s, reversed %s\n", to_string(run("0", "1").status), to_string(run("0", "2").status));
+    const Run a = run("1", "1");
+    CHECK(a.status == Status::Unbounded);
+    for (const char* const order : {"2", "0"}) {
+      const Run b = run("1", order);
+      CHECK(a.status == b.status);
+      CHECK_EQ(a.obj, b.obj);
+      CHECK_EQ(a.nodes, b.nodes);
+      CHECK_EQ(a.iters, b.iters);
+      CHECK_EQ(a.work, b.work);
+    }
+  }
 }
 
 // SolverParams::work_limit: a deterministic search stops (IterationLimit) at the first round barrier past the limit,

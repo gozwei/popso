@@ -21,7 +21,8 @@ uint64_t edge_key(Index a, Index b) {
 
 }  // namespace
 
-Index merge_cliques(MipProblem& p, Index max_new_rows) {
+Index merge_cliques(MipProblem& p, Index max_new_rows, bool keep_uncovered, CliqueMergeStats* stats) {
+  if (stats) *stats = CliqueMergeStats{};
   const Index n = p.num_cols(), m = p.num_rows();
   const SparseMatrix R = p.A.transpose();
   // Set-packing rows: all binary, all coefficients 1, row_ub == 1, no lower side.
@@ -52,8 +53,10 @@ Index merge_cliques(MipProblem& p, Index max_new_rows) {
   auto adjacent = [&](Index u, Index v) { return std::binary_search(adj[u].begin(), adj[u].end(), v); };
 
   // Grow a maximal clique from every uncovered pairwise row.
-  std::vector<char> remove(m, 0);
+  std::vector<char> remove(m, 0), covered_row(m, 0);  // covered_row: pair rows inside an added clique row
   std::vector<std::vector<Index>> new_rows;
+  std::vector<Index> inside;  // the pair rows inside K
+  Index kept = 0;
   for (const auto& [key, row] : pair_row) {
     if (remove[row] || static_cast<Index>(new_rows.size()) >= max_new_rows) continue;
     const Index u = static_cast<Index>(key >> 32), v = static_cast<Index>(key & 0xffffffffu);
@@ -68,19 +71,44 @@ Index merge_cliques(MipProblem& p, Index max_new_rows) {
       if (all) K.push_back(w);
     }
     if (K.size() < 3) continue;
-    // Pairwise rows inside K are dominated by the clique row.
+    // Pairwise rows inside K are dominated by the clique row, if it is added.
     Index covered = 0;
+    inside.clear();
     for (size_t a = 0; a < K.size(); ++a)
       for (size_t b = a + 1; b < K.size(); ++b) {
         auto it = pair_row.find(edge_key(K[a], K[b]));
-        if (it != pair_row.end() && !remove[it->second]) remove[it->second] = 1, ++covered;
+        if (it == pair_row.end()) continue;
+        inside.push_back(it->second);
+        covered += !remove[it->second];
       }
-    if (covered >= 2) {
+    const bool add = covered >= 2;
+    if (!add && keep_uncovered) {  // covered is 1: `row` itself, which stays
+      ++kept;
+      continue;
+    }
+    for (Index i : inside) remove[i] = 1;
+    if (add) {
+      for (Index i : inside) covered_row[i] = 1;
       std::sort(K.begin(), K.end());
       new_rows.push_back(std::move(K));
     }
   }
   if (new_rows.empty()) return 0;
+  if (stats) {
+    stats->kept = kept;
+    for (const auto& [key, row] : pair_row) {
+      if (!remove[row] || covered_row[row]) continue;
+      ++stats->lost;
+      const Index u = static_cast<Index>(key >> 32), v = static_cast<Index>(key & 0xffffffffu);
+      bool implied = false;
+      for (Index k = p.A.begin(u); k < p.A.end(u) && !implied; ++k) {
+        const Index i = p.A.index[k];
+        if (!packing[i] || remove[i]) continue;
+        for (Index t = R.begin(i); t < R.end(i) && !implied; ++t) implied = R.index[t] == v;
+      }
+      stats->open += !implied;
+    }
+  }
 
   // Rebuild the matrix row-wise: kept rows, then clique rows.
   std::vector<Index> J, I;
@@ -113,12 +141,14 @@ Index merge_cliques(MipProblem& p, Index max_new_rows) {
 namespace milp {
 
 CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit,
-                                       const std::vector<std::pair<Index, Index>>* edges) {
+                                       const std::vector<std::pair<Index, Index>>* edges, StepStop stop) {
   CliqueExtension res;
   CliqueExtendStats& st = res.stats;
   const Index n = p.num_cols(), m = p.num_rows();
   const SparseMatrix R = p.A.transpose();
   long long work = 0;
+  long long& walked = st.walked;
+  walked = 4LL * p.A.nnz();  // the transpose
   // Cliques from the rows (sorted column lists); kind: 1 packing row (<= 1), 2 partitioning row (= 1).
   std::vector<Index> cstart{0}, cidx;
   std::vector<char> kind(m, 0);
@@ -127,6 +157,12 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
     const Index rb = R.begin(i), re = R.end(i);
     if (re - rb < 2) continue;
     work += re - rb;
+    walked += 4LL * (re - rb);
+    if (stop(walked)) {
+      st.work = work;
+      st.stopped = true;
+      return res;
+    }
     // Columns fixed at 0 do not count (probing fixes them before the rows are cleaned up: a packing row
     // left with a single free member is still extended into a clique).
     bool unit = p.row_ub[i] == 1.0;
@@ -165,6 +201,7 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
       std::sort(cidx.begin() + static_cast<std::ptrdiff_t>(c0), cidx.end());
       cstart.push_back(static_cast<Index>(cidx.size()));
       work += static_cast<long long>(pos.size()) * 4;
+      walked += static_cast<long long>(pos.size()) * 16;
     }
   }
   if (edges) {
@@ -179,6 +216,7 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
   const Index nq = static_cast<Index>(cstart.size()) - 1;
   st.cliques = nq;
   if (nq == 0) return res;
+  walked += 6LL * static_cast<long long>(cidx.size()) + 2LL * n;  // the incidence and the neighbourhoods' sizes, below
   std::vector<double> ub = p.col_ub;  // binaries fixed to 0 here
   // Column -> cliques incidence (CSR).
   std::vector<Index> qstart(n + 1, 0), qidx(cidx.size());
@@ -196,6 +234,7 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
     if (qstart[u + 1] - qstart[u] > qstart[v + 1] - qstart[v]) std::swap(u, v);
     for (Index k = qstart[u]; k < qstart[u + 1]; ++k) {
       ++work;
+      walked += 8;  // a binary search
       if (in_clique(qidx[k], v)) return true;
     }
     return false;
@@ -218,6 +257,7 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
       ++skipped;
       continue;
     }
+    if (stop(walked)) break;
     members.clear();
     for (Index k = R.begin(i); k < R.end(i); ++k) {
       if (!fixed_zero(p, R.index[k])) members.push_back(R.index[k]);
@@ -238,6 +278,7 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
     // Candidates: neighbours of k0 outside the row; count how many members each one is adjacent to.
     for (Index j : members) stamp[j] = -2 - i;  // members are excluded
     cand.clear();
+    walked += 2LL * static_cast<long long>(members.size()) + best;
     for (Index k = qstart[k0]; k < qstart[k0 + 1]; ++k) {
       const Index q = qidx[k];
       for (Index t = cstart[q]; t < cstart[q + 1]; ++t) {
@@ -259,6 +300,11 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
     Index seen = 0;
     bool alive = true;
     for (Index j : members) {
+      walked += nb[j];
+      if (stop(walked)) {
+        alive = false;  // the row as it is
+        break;
+      }
       Index hits = 0;
       for (Index k = qstart[j]; k < qstart[j + 1]; ++k) {
         const Index q = qidx[k];
@@ -303,7 +349,7 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
         }
       }
       if (ok) e.push_back(w);
-      if (work > work_limit) break;
+      if (work > work_limit || stop(walked)) break;
     }
     if (!e.empty()) ++st.extended, st.added += static_cast<long long>(e.size());
   }
@@ -311,7 +357,8 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
   // Dominated packing rows: contained in another packing or partitioning row (after extension).
   std::vector<std::vector<Index>> sets(m);
   std::vector<Index> order;
-  for (Index i = 0; i < m; ++i) {
+  if (!stop.stopped()) walked += 16LL * p.A.nnz();
+  for (Index i = 0; i < m && !stop.stopped(); ++i) {
     if (!kind[i]) continue;
     auto& s = sets[i];
     for (Index k = R.begin(i); k < R.end(i); ++k) {
@@ -330,7 +377,9 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
   std::vector<std::vector<Index>> kept_of(n);  // kept rows containing a column
   std::vector<Index> mark(n, -1);
   for (Index i : order) {
+    if (stop(walked)) break;  // the rows removed so far lie in rows that are kept
     const auto& s = sets[i];
+    walked += 4LL * static_cast<long long>(s.size());
     if (kind[i] == 1 && work < work_limit) {
       if (s.size() <= 1) {
         removed[i] = 1;  // at most one free binary left: the row is redundant
@@ -346,6 +395,8 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
       for (Index t : kept_of[base]) {
         const auto& T = sets[t];
         if (T.size() < s.size()) continue;
+        walked += static_cast<long long>(T.size());
+        if (stop(walked)) break;
         Index hit = 0;
         for (Index j : T) hit += mark[j] == i;
         work += static_cast<long long>(T.size());
@@ -364,6 +415,7 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
   }
   st.work = work;
   st.skipped = skipped;
+  st.stopped = stop.stopped();
   for (Index i = 0; i < m; ++i) {
     if (removed[i]) {
       res.removed.push_back(i);
@@ -374,8 +426,8 @@ CliqueExtension find_clique_extensions(const MipProblem& p, long long work_limit
   return res;
 }
 
-bool extend_cliques(MipProblem& p, long long work_limit, CliqueExtendStats* stats) {
-  CliqueExtension ce = find_clique_extensions(p, work_limit);
+bool extend_cliques(MipProblem& p, long long work_limit, CliqueExtendStats* stats, StepStop stop) {
+  CliqueExtension ce = find_clique_extensions(p, work_limit, nullptr, stop);
   if (stats) *stats = ce.stats;
   for (Index j : ce.fixed) p.col_ub[j] = 0.0;
   if (ce.ext.empty() && ce.removed.empty()) return !ce.fixed.empty();

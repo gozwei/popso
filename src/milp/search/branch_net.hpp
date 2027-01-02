@@ -43,7 +43,7 @@ struct NetColumns {
 // (MipProblem::nonlinear, quadratic) and has no implications, and counts the work.
 NetColumns find_net_columns(const MipProblem& p);
 
-// One line: whether the order is used, with the sizes of N and F. At verbosity 1 where it is, or with MILP_BRANCH_NET set;
+// One line: whether the order is used, with the sizes of N and F. At level 1 where it is, or with MILP_BRANCH_NET set;
 // else at 2 (recogniser_level). restart: how many went before.
 void log_net_columns(const Logger& log, const NetColumns& nc, int restart);
 

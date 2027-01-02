@@ -42,7 +42,9 @@ benchmarks/
   tools/cblib.py          CBLIB's mixed-integer SOC instances (CBF) as MPS with quadratic cone rows
   tools/mipcc27.py        the 50 infeasible public models of the 2027 MIP competition: download, run, table
   reference/mipcc27_infeasible.json  their status, sizes and SHA-256 (committed)
-  tools/lp_resolve.py, .c an LP solved again after small changes: popso from Python and from C against HiGHS
+  tools/infeasible32.py   Mittelmann's 32 infeasible models (sets/infeasible32.txt): job units, reader
+  tools/release_compare.py  popso, HiGHS and SCIP on shuffled copies of a set, one job: "For a release" below
+  tools/lp_resolve.py, .c an LP solved again after small changes: popso from Python, from C and loaded, against HiGHS
   tools/merge_refs.py     merges reference.py output files (e.g. from another machine) into solutions.json
 ```
 
@@ -154,6 +156,8 @@ cases (see `generators/lp_sanity.py` for the hand-derived answers):
   other later line replaces the bounds it names (`UP 3`, then `UP 5`: 5).
   `lib/mps.py` and the solver's reader both have this rule (with
   `MILP_MPS_BV_KEEP=0` the reader's `BV` sets `[0, 1]` again).
+* **Only the first set named in `BOUNDS` is used**; the lines of other sets are
+  ignored with a warning, by the solver's reader and by `lib/mps.py`.
 * **Negative `UP` on a column without explicit lower bound sets `lb = -inf`**
   (CPLEX convention, which we follow).  HiGHS 1.15 and SCIP keep
   `lb = 0` (-> infeasible, SCIP even fails on the integer case), so for
@@ -403,6 +407,20 @@ the exit status 1. Work and nodes repeat on machines of one kind; the time is th
 Model names, `--seeds`, `--threads`, `--work-limit` and `--time-limit` change the selection and the limits;
 `mipcc27.py table <files or folders>` prints the table of finished runs again.
 
+## Mittelmann's infeasible MILP benchmark
+
+```sh
+python3 benchmarks/miplib/download.py --infeasible32          # 124 MB -> benchmarks/miplib/<name>.mps.gz
+python3 benchmarks/tools/infeasible32.py units > units.jsonl  # job units (tools/jobq.py: development repository only)
+python3 benchmarks/tools/infeasible32.py read <job folder>    # status by model and seed, proved of 96
+```
+
+`sets/infeasible32.txt` lists its 32 models, all from the MIPLIB 2017 collection and all infeasible
+(`reference/miplib_solu.json`): **a point reported on any of them is a wrong answer**. A run is 4 threads,
+`--deterministic`, `--work-limit 1e11` and 3000 MB (8192 MB for neos-2075418-temuka and neos-5157194-moruya);
+it counts as proved when popso says INFEASIBLE. The reader prints a reported point, OPTIMAL or UNBOUNDED as
+WRONG and then exits with status 1. A release is compared with the previous one by the proved count.
+
 ## An LP solved again after small changes
 
 ```sh
@@ -411,17 +429,18 @@ Model names, `--seeds`, `--threads`, `--work-limit` and `--time-limit` change th
 ```
 
 Benders decomposition, column generation and rolling plans solve nearly the same LP many times. The command prints the
-seconds a re-solve takes from popso's Python package, from C (`tools/lp_resolve.c`, which it compiles with `cc`) and
-from HiGHS, each with one thread, with the versions of all three and the machine's load. It needs popso's shared
-library (`build/`, or `--build DIR`), numpy and highspy, the last two at the versions of `requirements.txt`.
+seconds a re-solve takes from popso's Python package, from C (`tools/lp_resolve.c`, which it compiles with `cc`), with
+the loaded LP of the C interface (`popso_lp`, the same program) and from HiGHS, each with one thread, with the versions
+of popso, HiGHS, numpy and Python and the machine's load. It needs popso's shared library (`build/`, or `--build DIR`),
+numpy and highspy, the last two at the versions of `requirements.txt`.
 
 The two LPs are one week of a small power system, hour by hour: 6 areas (7,026 rows, 12,096 columns, 20 changes) and 30
 areas (35,130 rows, 60,480 columns, 8 changes). The changes are in turns new capacities for three plants (upper bounds
 of up to 504 columns) and a new demand in every area and hour (the sides of 1,008 or 5,040 rows). The program writes
-each LP as an MPS file and its changes as a text file, and all three solvers read these. HiGHS goes on from its last
-basis; popso's interface starts every solve from nothing.
+each LP as an MPS file and its changes as a text file, and all four read these. HiGHS and the loaded LP go on from the
+last basis; `popso_solve`, from Python and from C, starts every solve from nothing.
 
-After every change the three must say optimal, with objectives that agree to 1e-7 (relative); otherwise the command
+After every change all four must say optimal, with objectives that agree to 1e-7 (relative); otherwise the command
 names the change and its exit status is 1. Every solve's times are in `lp_resolve.json` in the run's folder under
 `results/`.
 
@@ -478,12 +497,70 @@ the model, above; `ab.py` counts both per arm) and the shifted geometric mean of
 the same metric for the HiGHS and SCIP reference times on the same instances
 (capped at the run's time limit).  Results are written to
 `results/<timestamp>_<git-sha>.json` and `.csv` (the sha gets `-dirty` when
-`src/`, `apps/` or `CMakeLists.txt` have uncommitted changes).
+`src/`, `apps/` or `CMakeLists.txt` have uncommitted changes).  With `-j 1` a
+result has `cpu_time`, the run's processor seconds: `cpu_time / time` is the
+number of cores it used.
 
 `tools/highs_cli.py` implements the CLI on top of HiGHS; `FAKE_BUG=perturb|
 objective|infeasible|suboptimal` injects defects to check that the runner
 catches them.  It legitimately fails the two negative-UP sanity cases
 (HiGHS reads them differently).
+
+## For a release
+
+```sh
+.venv/bin/python benchmarks/tools/release_compare.py run --set miplib_benchmark --solver build/popso \
+    -t 120 --threads 4 --copies 3 --ref-copies 1 --out-dir <folder>
+.venv/bin/python benchmarks/tools/release_compare.py table <folder>     # the tables of the runs in it again
+```
+
+The comparison of popso, HiGHS and SCIP that is published with a release comes from one command, so that all
+three are measured on one machine, in the same hours, with the same limits. (The times that `run.py` prints
+for HiGHS and SCIP are the stored ones of `reference.py`, from another day.) A set is any list file, by path
+or by its name in `sets/`.
+
+- **Shuffled copies.** Every run is on a copy of its model with rows and columns in another order and all names
+  replaced (`popso --write-anon`, `--anon-seed` 1, 2, ...). The numbers and so the known optimum stay. The
+  solvers get the same files; the records hold their SHA-256 and the table says so if they differ. `--copies` is
+  the number of copies for popso, `--ref-copies` that for HiGHS and SCIP (default: as many; with fewer they get
+  the first ones).
+- **The same limits.** Time, threads, memory, relative gap (1e-6) and absolute gap (1e-9) are the same for all.
+  HiGHS gets `parallel=on` with more than one thread. SCIP's search has one thread, whatever the limit.
+  The memory limit does not bind all in the same way: popso gets it as its option and is killed at 125% of it;
+  SCIP gets 80% of it as its own limit, HiGHS has no option for it, and both are killed at 110%. On Linux these
+  two also cannot reserve more address space than the limit.
+- **The same judge.** The answers of all three are held against the same references by the rules of `run.py`. One
+  difference: a point of popso must hold within 1e-6 absolute, one of HiGHS or SCIP within 1e-6 of the size of
+  the side.
+- **What is timed.** popso's time is that of its whole process, with reading the file. That of HiGHS and SCIP is
+  the solve alone.
+
+The output names every solver's version and options, and popso's commit or the hash of its binary, for a build
+between two releases has the version of the last one. Then come two tables:
+
+1. per solver: the models solved on each copy, the wrong answers, the runs that ended at the memory limit or
+   failed, the mean time, and the cores used by the runs that hit the time limit;
+2. per pair of solvers: the runs that both, only one and neither solved, the wrong answers, and the ratio of
+   the times with its 90% interval. Times are shifted geometric means (shift 1 s; a run that is wrong or
+   unsolved counts with the time limit). A model's copies are averaged first, and the interval is a bootstrap
+   over the models.
+
+Every wrong answer is named with its reason. A model without a proven reference is named too: the judge has nothing
+that confirms an answer there, so an optimum counts as solved when its point holds and nothing known refutes it. On
+these models the runs are held against each other, and runs that cannot all be right are listed as contradictions (a
+claimed optimum and a better point of another run, also of the same solver on another copy or of a run that hit the
+limit). The tables do not count them as wrong, so settle each one before the numbers are published; a point that is
+better only by using the tolerance is possible.
+
+The exit status is 1 when popso has a wrong answer or a failed run, when a contradiction has a run of popso in it,
+when runs are missing, and when runs do not belong together (other versions, options, files or machines).
+
+Runs go one at a time, the three solvers of a model one after the other. With `--queue <name>`, where the checkout
+has the job queue (`tools/jobq.py`), each run is a unit of one timed job instead, with the solvers mixed so that
+each has about the same runs of the others beside it; `--popso-commit <tag>` names the build. That command submits
+the job and ends, and `table` fetches what has finished. The tables say how many runs were beside a run on average.
+`--dry-run` prints the number of runs and their order without running any. The same command again does only the runs
+that are missing. `--first <n>` takes the first models of a set, for a trial.
 
 ## A/B experiments (`ab.py`)
 

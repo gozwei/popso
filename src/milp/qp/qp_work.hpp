@@ -1,7 +1,7 @@
 #pragma once
 // MILP_QP_WORK (off): the QP and conic kernels count work and stop at the thread's work stop (core/work.hpp).
 // MILP_OA_WORK_LIMIT (on): the stop without the kernels' count (qp_limit_on).
-// MILP_QUAD_FIX_WORK (off): the count within the nonconvex route's fix-and-solve heuristic only (work::KernelScope).
+// MILP_QUAD_FIX_WORK (on): the count within the nonconvex route's fix-and-solve heuristic only (work::KernelScope).
 
 #include "milp/core/once_switch.hpp"
 #include "milp/core/work.hpp"

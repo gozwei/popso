@@ -85,11 +85,13 @@ struct RltStageCounts {
 RltStageCounts rlt_stage_counts();
 bool rlt_stage_enabled();  // MILP_RLT=3 or 4
 
+bool cuts_disabled();  // MILP_NO_CUTS, below
+
 // `lp` holds the problem `p` (possibly with rows appended beyond p's rows).
 // On return the LP contains the problem rows followed by the kept cuts.
 // `cutoff` is the current incumbent value (without offset) or +inf.
-// Cuts are disabled when the environment variable MILP_NO_CUTS is set to a
-// non-empty value other than "0".
+// The loop does nothing when the environment variable MILP_NO_CUTS is set to a
+// non-empty value other than "0" (cuts_disabled(), read on every call).
 // `data` (optional): shared separator data built for p; probing results are added to it.
 // `sub_mip`: the search is a sub-MIP heuristic (no zero-half cuts: they made RENS sub-MIPs on set
 // packing slower without helping the heuristics).
@@ -126,7 +128,7 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            double obj_step = 1.0, const std::function<int()>& probe_threads = {},
                            const bool* quit = nullptr, long long prior_work = 0, bool restart_root = false);
 
-// MILP_ROOT_METRIC=1 (diagnostics, off; read once per process): "ROOTMETRIC" lines at verbosity 1 for the main search's
+// MILP_ROOT_METRIC=1 (diagnostics, off; read once per process): "ROOTMETRIC" lines at level 1 for the main search's
 // first root cut loop: after its initial LP, after each round and at its end (before the RLT stage) the LP's objective
 // and the safe bound of its duals, both as the user sees the objective and in full precision, with the work count, and
 // the work count at the end of the root node. With MILP_MIR_RETRY also which of its cuts MILP_CANCEL_AGG's separator

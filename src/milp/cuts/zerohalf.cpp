@@ -122,7 +122,8 @@ class ZeroHalfSeparator : public Separator {
  public:
   const char* name() const override { return "zerohalf"; }
   void separate(const SepaContext& ctx, std::vector<Cut>& out) override;
-  // MILP_ZH_OVERLAP's visits (0 without it: the ordinary separation is not counted).
+  // MILP_ZH_OVERLAP's visits, or in the cut loop of MILP_ORBIT_PROOF (SepaContext::orbits) the elimination's (0 without
+  // both: the ordinary separation is not counted).
   long long work() const override { return extra_work_; }
 
  private:
@@ -559,6 +560,7 @@ void ZeroHalfSeparator::separate(const SepaContext& ctx, std::vector<Cut>& out) 
     }
     rows[piv].active = false;
   }
+  if (ctx.orbits) extra_work_ = work;
   // MILP_ZH_OVERLAP, after the ordinary cuts: the sums kept by look_again as cuts, the lightest first, in the room
   // that `used` combinations leave.
   auto add_lost = [&](size_t used) {

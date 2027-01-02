@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <numeric>
 
 #include "milp/core/interrupt.hpp"
@@ -156,10 +157,14 @@ class Sst {
   // Marks (in conf_) the binary members of the marked orbit that cannot be 1 together with l.
   int conflicts(Index l);
   bool pair_conflict(Index r, double al, Index l, double af, Index f) const;
+  // Whether the marked orbit, l and `others` more, is one of positions. False too where a limit stops the test: then
+  // stopped() holds.
+  bool positions_orbit(Index l, size_t others);
 
   const MipProblem& p_;
   SstOptions o_;
   Index n_;
+  long long work_limit_ = 0;
   SparseMatrix R_;  // CSR
   RowActivity act_;
   std::vector<char> in_orbit_, conf_;
@@ -174,6 +179,7 @@ class Sst {
     }
     return late_;
   }
+  bool stopped() { return work_ > work_limit_ || late(); }
 };
 
 bool Sst::pair_conflict(Index r, double al, Index l, double af, Index f) const {
@@ -211,6 +217,51 @@ int Sst::conflicts(Index l) {
   return cnt;
 }
 
+// The rule of MILP_SST_CONT=2 for problems with an objective (T-1385), here and where run() orders the orbits.
+//
+// An order row of two columns of an orbit: they have the coefficients a and -a in it, no third column of the orbit stands
+// there, and it holds a binary column (x_i + w <= x_j + M (1 - o): which of two boxes lies left of the other). An orbit of
+// positions: every two members share an order row. A permutation of the problem that keeps the orbit maps order rows onto
+// order rows, and one of the group brings any member to the first, so it is enough that the first member shares one with
+// every other. The largest such orbit goes first, and of equally large ones the one with the widest range: a box's
+// positions along the axes of a container have orbits of one size, and on a short axis, where one box fits, all positions
+// are nearly equal and x_l >= x_f says nothing (pigeon-13, 4 threads, deterministic: open after 160,792 nodes with the
+// first orbit; 5,477 and 8,686 nodes on two seeds with the long axis).
+//
+// Why it is exact: the rule only chooses among the orbits of H, and nothing that sst.hpp's argument needs depends on which
+// orbit is chosen, or on whether there is an objective. The permutations of H keep the feasible points and every point's
+// objective, so among the best points that hold the rows of the leaders so far (H fixes those leaders and keeps their
+// orbits, so it keeps these rows) there is one with its largest value of the chosen orbit at the leader. The leader, its
+// rows and the stabilizer that follows are the same code for every rule.
+bool Sst::positions_orbit(Index l, size_t others) {
+  size_t apart = 0;
+  for (Index k = p_.A.begin(l); k < p_.A.end(l) && apart < others && !stopped(); ++k) {
+    const Index r = p_.A.index[k];
+    const double al = p_.A.value[k];
+    work_ += R_.end(r) - R_.begin(r) + 1;
+    Index partner = -1;
+    bool order = al != 0.0, switched = false;
+    for (Index e = R_.begin(r); e < R_.end(r) && order; ++e) {
+      const Index f = R_.index[e];
+      if (f == l) continue;
+      if (in_orbit_[f]) {
+        order = partner < 0 && R_.value[e] == -al;
+        partner = f;
+      } else if (binary(f) && R_.value[e] != 0.0) {
+        switched = true;
+      }
+    }
+    if (!order || partner < 0 || !switched || conf_[partner]) continue;
+    conf_[partner] = 1;
+    conf_list_.push_back(partner);
+    ++apart;
+  }
+  // conflicts() and the leader's rows read these marks next.
+  for (Index f : conf_list_) conf_[f] = 0;
+  conf_list_.clear();
+  return apart == others;
+}
+
 SstResult Sst::run(const Symmetry& sym, const std::vector<char>& skip_gen) {
   SstResult out;
   std::vector<std::vector<std::pair<Index, Index>>> H;
@@ -221,7 +272,8 @@ SstResult Sst::run(const Symmetry& sym, const std::vector<char>& skip_gen) {
   R_ = p_.A.transpose();
   act_ = row_activity(p_);
   const long long size = static_cast<long long>(n_) + p_.num_rows() + p_.A.nnz();
-  const long long work_limit = o_.work_limit > 0 ? o_.work_limit : std::min<long long>(40 * size + 20000000LL, 300000000LL);
+  const long long work_limit = o_.work_limit > 0 ? o_.work_limit : sst_work_limit(size);
+  work_limit_ = work_limit;
   const long long max_rows = o_.max_rows >= 0 ? o_.max_rows : 2LL * n_ + 1000;
   work_ = 2 * size;
   in_orbit_.assign(n_, 0);
@@ -231,6 +283,12 @@ SstResult Sst::run(const Symmetry& sym, const std::vector<char>& skip_gen) {
   std::vector<Index> head(n_, -1), next(n_, -1);  // orbit member lists by root
   std::vector<int> score(n_, -1);
   std::vector<Index> score_size(n_, 0);
+  struct Candidate {
+    Index root, size;
+    double range;
+  };
+  const bool positions = o_.mode == 3 && o_.positions;
+  std::vector<Candidate> candidates;  // positions: the orbits of this step
   for (int step = 0; step < o_.max_leaders && !H.empty(); ++step) {
     // Orbits of H.
     std::iota(uf.begin(), uf.end(), 0);
@@ -253,6 +311,7 @@ SstResult Sst::run(const Symmetry& sym, const std::vector<char>& skip_gen) {
     int best_conf = -1;
     size_t best_size = 0;
     bool fixed_more = false;
+    candidates.clear();
     for (Index r = 0; r < n_; ++r) {
       if (work_ > work_limit || late()) break;  // scoring the orbits alone can take long (bab2: long rows, minutes)
       if (uf[r] != r || head[r] < 0) continue;
@@ -276,6 +335,10 @@ SstResult Sst::run(const Symmetry& sym, const std::vector<char>& skip_gen) {
         }
         continue;
       }
+      if (positions) {
+        candidates.push_back({r, static_cast<Index>(members.size()), p_.col_ub[r] - p_.col_lb[r]});
+        continue;
+      }
       // Orbits of the stabilizer refine the previous ones: an orbit with the same smallest member
       // and size is the same set, with the same conflict count.
       int c = o_.mode == 3 ? 0 : score_size[r] == static_cast<Index>(members.size()) ? score[r] : -1;
@@ -293,6 +356,28 @@ SstResult Sst::run(const Symmetry& sym, const std::vector<char>& skip_gen) {
         best_conf = c;
         best_size = members.size();
       }
+    }
+    // The first orbit of positions in the rule's order (positions_orbit); score: 1 if the orbit is one, 0 if not, kept for
+    // the same set as above.
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+      if (a.size != b.size) return a.size > b.size;
+      return a.range != b.range ? a.range > b.range : a.root < b.root;
+    });
+    for (const Candidate& c : candidates) {
+      if (stopped()) break;
+      if (score_size[c.root] != c.size) {
+        for (Index j = c.root; j >= 0; j = next[j]) in_orbit_[j] = 1;
+        const bool is_one = positions_orbit(c.root, static_cast<size_t>(c.size) - 1);
+        for (Index j = c.root; j >= 0; j = next[j]) in_orbit_[j] = 0;
+        work_ += 2 * static_cast<long long>(c.size);
+        if (stopped()) break;
+        score[c.root] = is_one;
+        score_size[c.root] = c.size;
+      }
+      if (score[c.root] == 0) continue;
+      best = c.root;
+      if (out.leaders == 0) out.first_size = c.size, out.first_range = c.range;
+      break;
     }
     if (work_ > work_limit || late()) {
       out.budget = true;
@@ -350,6 +435,13 @@ SstResult Sst::run(const Symmetry& sym, const std::vector<char>& skip_gen) {
 }
 
 }  // namespace
+
+long long sst_work_limit(long long size) { return std::min<long long>(40 * size + 20000000LL, 300000000LL); }
+
+int sst_cont_mode() {
+  const char* v = std::getenv("MILP_SST_CONT");
+  return v && *v ? std::atoi(v) : 2;  // 2 by default since T-1422, -1 before
+}
 
 SstResult sst_reductions(const MipProblem& p, const Symmetry& sym, const std::vector<char>& skip_gen,
                          const SstOptions& opts) {

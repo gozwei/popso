@@ -365,8 +365,10 @@ SumProbe probe_sums(const DualSimplex& root, const MipProblem& p, const std::vec
   // the original.
   lp.set_node_cap(-1, false);
   lp.set_work_limit(lp.work() + limit);
+  long long due = lp.work_limit();  // the probe's limit; the LP's own is a later one while every sum wins (while_winning)
   const auto charge = [&](long long w) {
     work::add(w);
+    due = std::max(0LL, due - w);
     lp.set_work_limit(std::max(0LL, lp.work_limit() - w));
   };
   charge(read);
@@ -460,6 +462,16 @@ SumProbe probe_sums(const DualSimplex& root, const MipProblem& p, const std::vec
     save();
   }
   for (size_t r = 0; r < picked.size() && whole; ++r) {
+    if (opt.while_winning) {
+      const bool all_won = res.probed > 0 && res.winners.size() == static_cast<size_t>(res.probed);
+      // Past the limit: over at the first sum that has not won, or with as many winners as go into the model. A sum that
+      // lost within the limit leaves the end to child(), as without while_winning.
+      if (lp.work() >= due && (all_won ? res.winners.size() >= kMaxSumColumns : res.went_on > 0)) {
+        res.work_out = true;
+        break;
+      }
+      lp.set_work_limit(all_won ? std::max(due, lp.work() + limit) : due);
+    }
     const Index s = picked[r].second, row = m + static_cast<Index>(r);
     const double v = sums[s].value(x.data());
     double g[2] = {0.0, 0.0};
@@ -470,6 +482,7 @@ SumProbe probe_sums(const DualSimplex& root, const MipProblem& p, const std::vec
     lp.set_row_bounds(row, -kInf, kInf);
     if (!whole) break;
     ++res.probed;
+    res.went_on += opt.while_winning && lp.work() > due;
     const double score = sum_probe_score(g[0], g[1], z);
     res.best_sum_score = std::max(res.best_sum_score, score);
     if (opt.trace) opt.trace(s, g[0], g[1], work::now() - begun);
@@ -567,7 +580,7 @@ constexpr long long SumColCounts::* kCounts[] = {
     &SumColCounts::models,       &SumColCounts::columns,      &SumColCounts::restarts,       &SumColCounts::before,
     &SumColCounts::kept,         &SumColCounts::with_pc,      &SumColCounts::incumbents,     &SumColCounts::incumbents_held,
     &SumColCounts::record_reads, &SumColCounts::record_found, &SumColCounts::defined_won,    &SumColCounts::defined_models,
-    &SumColCounts::defined_columns};
+    &SumColCounts::defined_columns, &SumColCounts::winning_probes, &SumColCounts::went_on, &SumColCounts::went_on_sums};
 std::atomic<long long> g_counts[std::size(kCounts)];
 }  // namespace
 

@@ -25,7 +25,8 @@
 //    LP, a limited number of dual simplex iterations each. A sum wins if both its children raise the bound and the product
 //    of the two gains is above that of the best column.
 //
-// The probe has a work limit, counts in Work (core/work.hpp) and reads no clock of its own: the same probe on every run.
+// The probe has a work limit (with MILP_LOT_BOUNDS=2 a later one while every sum wins, SumProbeOptions::while_winning),
+// counts in Work (core/work.hpp) and reads no clock of its own: the same probe on every run.
 // Only the caller's own limits (the solve's time limit, an interrupt, a work stop) can cut it short, and then it has no
 // winners (SumProbe::cut_short).
 //
@@ -122,6 +123,15 @@ struct SumProbeOptions {
   Tolerances tol;
   double time_limit = kInf;        // the solve's, in seconds from here: no limit of the probe's own
   bool alone = false;              // no sum wins where a branch on a probed column raises the bound on both sides
+  // MILP_LOT_BOUNDS=2 (cuts/cut.hpp; T-1386), for the sums (a) of the levels 3 and 4 only: work_limit does not end the
+  // sums' part while at least one sum has been tried and all of them have won. Each further sum may take work_limit again.
+  // Past the limit the probe ends at the first sum that does not win, at kMaxSumColumns winners (more do not go into the
+  // model), or, as ever, at the caller's limits: at most kMaxSumColumns sums, each with work_limit and the end of its last
+  // iteration. Where a sum has lost within the limit, or none was tried, it ends as without this.
+  // Exact: a sum of integer columns with whole coefficients is a whole number at every feasible point, so a branch on it
+  // loses none, whichever sums the probe chose and however long it took.
+  // Why go on: where every sum wins, the limit cuts off sums as good as those before it (neos-5051588-culgoa: 4 of 36).
+  bool while_winning = false;
   // Called after each probed sum (tests, the log at verbosity 3): the sum, its gains, the probe's work so far.
   std::function<void(Index, double, double, long long)> trace;
 };
@@ -144,6 +154,7 @@ struct SumProbe {
   long long iterations = 0;
   long long work = 0;                    // what it put on the thread's count
   long long work_cols = 0;               // of it, up to the end of the columns' children
+  Index went_on = 0;                     // while_winning: of the sums probed, those that ended past the work limit
   bool work_out = false;                 // the work limit ended it: the winners among the sums probed by then, if all columns were
   bool cut_short = false;                // the solve's limits ended it: no winners
 };
@@ -196,12 +207,14 @@ struct SumRoot {
 // brought pseudocosts (MILP_RESTART_PC); restarts with a best solution, and those whose search ended with one no worse.
 // Level 4: searches that read presolve's record, and the integer columns found there; those where some of them won at the
 // first root LP; those where they went into the model, of the models above, and how many of the columns above they are.
+// MILP_LOT_BOUNDS=2: the root probes with while_winning, those that went on past their limit, and the sums tried there.
 struct SumColCounts {
   long long models = 0, columns = 0;
   long long restarts = 0, before = 0, kept = 0, with_pc = 0;
   long long incumbents = 0, incumbents_held = 0;
   long long record_reads = 0, record_found = 0;
   long long defined_won = 0, defined_models = 0, defined_columns = 0;
+  long long winning_probes = 0, went_on = 0, went_on_sums = 0;
 };
 SumColCounts sum_col_counts();
 void add_sum_col_counts(const SumColCounts& c);

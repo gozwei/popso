@@ -65,6 +65,7 @@
 #include <vector>
 
 #include "milp/core/sparse.hpp"
+#include "milp/core/step_stop.hpp"
 #include "milp/core/types.hpp"
 #include "milp/search/mip_problem.hpp"
 
@@ -77,6 +78,10 @@ struct IntFoldOptions {
   double min_share = 0.1;     // fold only if at least this share of the columns goes; the work stops when it cannot
   double max_remain = 0.5;    // and only if at most this share remains
   long long work_limit = -1;  // refinement and test, in units of work.hpp; -1: by the size of the problem
+  // Gives up early (step_stop.hpp; by default never): asked with the work so far in the loops over rows, classes and
+  // columns, up to the making of the folded problem. There is no fold then: a partition is of use only once it is
+  // equitable and tested. q is read only, so nothing is left behind.
+  StepStop stop;
 };
 
 struct IntFoldStats {

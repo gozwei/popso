@@ -417,7 +417,7 @@ TEST(sb_proof_use_enumeration) {
 TEST(sb_proof_solve_line) {
   const auto run = [](const Tiny& t, long long node_limit) {
     SolverParams p;
-    p.verbosity = 1;
+    p.verbosity = 2;  // the counters
     p.threads = 1;
     p.deterministic = true;
     p.time_limit = 60.0;

@@ -3,7 +3,10 @@
 // (mixed-)integer point of small random problems.
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -2508,7 +2511,18 @@ TEST(cuts_mir_skip_repeat) {
   }
 }
 
-TEST(cuts_knapsack_cover_lifting_valid) {
+namespace {
+
+// MILP_CUT_JUDGE at a mode for the time of the scope.
+struct CutJudgeScope {
+  const int before = g_cut_judge;
+  explicit CutJudgeScope(int mode) { g_cut_judge = mode; }
+  CutJudgeScope(const CutJudgeScope&) = delete;
+  CutJudgeScope& operator=(const CutJudgeScope&) = delete;
+  ~CutJudgeScope() { g_cut_judge = before; }
+};
+
+void check_cover_lifting_valid() {
   // GNS-lifted covers checked against every 0/1 point of random knapsacks.
   std::mt19937 rng(17);
   std::uniform_real_distribution<double> U(0.0, 1.0);
@@ -2543,6 +2557,215 @@ TEST(cuts_knapsack_cover_lifting_valid) {
   CHECK(ncuts > 300);
   CHECK(nfrac > 0);
   CHECK_EQ(ninvalid, 0);
+}
+
+// Bit for bit: -0.0 is not 0.0 and a NaN equals itself.
+bool same_bits(double a, double b) { return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b); }
+bool same_bits(const std::vector<double>& a, const std::vector<double>& b) {
+  return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](double u, double v) { return same_bits(u, v); });
+}
+
+}  // namespace
+
+TEST(cuts_knapsack_cover_lifting_valid) {
+  for (int mode = 0; mode < 2; ++mode) {
+    const CutJudgeScope judge(mode);
+    check_cover_lifting_valid();
+  }
+}
+
+TEST(cuts_judge_cover_equals_reference) {
+  // MILP_CUT_JUDGE: knapsack_cover_cut with the trial judged before the sort gives the old function's result bit for
+  // bit, on random trials that reach each of its exits. Mode 2 makes the same comparison and would abort.
+  std::mt19937 rng(1425);
+  std::uniform_real_distribution<double> U(0.0, 1.0);
+  auto pick = [&](int k) { return static_cast<int>(rng() % static_cast<unsigned>(k)); };
+  int ndiff = 0, all_fit = 0, support_fits = 0, no_cover = 0, not_violated = 0, cut = 0, carry = 0, long_cuts = 0;
+  for (int t = 0; t < iters(milp_test::sanitized_count(40000, 4)); ++t) {
+    const int n = t % 4 == 0 ? 2 + pick(299) : t % 4 == 1 ? 2 + pick(39) : 2 + pick(9);
+    const int wkind = pick(5), zkind = pick(5);
+    std::vector<double> w(n), z(n);
+    const double w0 = 1.0 + pick(9);
+    double sum = 0.0, largest = 0.0, support = 0.0, activity = 0.0, rest = 0.0;
+    for (int k = 0; k < n; ++k) {
+      w[k] = wkind == 0   ? w0                                    // all equal
+             : wkind == 1 ? 1.0 + pick(3)                         // many equal
+             : wkind == 2 ? 1.0 + std::round(U(rng) * 1e4) / 1e2  // two decimals
+             : wkind == 3 ? std::pow(10.0, 6.0 * U(rng) - 2.0)    // far apart
+                          : 1e-3 + U(rng);
+      const double zs[] = {0.0, 1.0, U(rng), 1e-10, 1.0 + 1e-7, 1.0 + 1e-10, -1e-9, 0.5};
+      z[k] = zkind == 0   ? zs[pick(8)]
+             : zkind == 1 ? zs[pick(2)]                                    // integral
+             : zkind == 2 ? (pick(4) == 0 ? U(rng) : zs[pick(2)])          // as an LP point
+             : zkind == 3 ? (pick(8) == 0 ? zs[pick(8)] : 0.9 + 0.1 * U(rng))
+                          : (pick(3) == 0 ? 1.0 : 0.5);                    // equal keys
+      sum += w[k], largest = std::max(largest, w[k]), activity += w[k] * std::min(1.0, std::max(0.0, z[k]));
+      support += z[k] > 1e-9 ? w[k] : 0.0;
+      rest += z[k] > 1e-9 ? std::max(0.0, z[k] - 1.0) : std::max(0.0, z[k]);
+    }
+    // The capacity: anywhere, below the largest weight, where the LP point makes the row tight, or beside the sum of
+    // all weights or of the support, where the exits change.
+    const double beside[] = {0.0, 1e-12, 1e-9, 1e-7, 1e-6 * (1.0 - 1e-9), 1e-6, 1e-6 * (1.0 + 1e-9), 2e-6, 1e-3};
+    const double off = beside[pick(9)] * (pick(2) ? 1.0 : -1.0);
+    const int bkind = pick(6);
+    double b = bkind == 0   ? U(rng) * sum
+               : bkind == 1 ? U(rng) * largest
+               : bkind == 2 ? activity
+               : bkind == 3 ? sum + off * std::max(1.0, sum)
+               : bkind == 4 ? support + off * std::max(1.0, support)
+                            : std::floor(activity);
+    if (pick(200) == 0) b = -b;
+    for (const bool all : {false, true}) {
+      std::vector<double> coef[2];
+      double rhs[2] = {-7.0, -7.0};
+      bool got[2];
+      for (int mode = 0; mode < 2; ++mode) {
+        const CutJudgeScope judge(mode);
+        got[mode] = knapsack_cover_cut(w, z, b, coef[mode], rhs[mode], all);
+      }
+      bool same = got[0] == got[1];
+      // Without a cut neither the coefficients nor rhs are read, but for `all`.
+      if (got[0] || all) same = same && same_bits(rhs[0], rhs[1]) && same_bits(coef[0], coef[1]);
+      if (!same) {
+        if (ndiff++ > 0) continue;
+        std::printf("  trial %d differs: b %.17g, all %d, cut %d / %d, %zu / %zu coefficients, rhs %g / %g\n", t, b, all,
+                    got[0], got[1], coef[0].size(), coef[1].size(), rhs[0], rhs[1]);
+        for (size_t k = 0; k < std::min(coef[0].size(), coef[1].size()); ++k) {
+          std::printf("    w %.17g z %.17g: %.17g / %.17g\n", w[k], z[k], coef[0][k], coef[1][k]);
+        }
+        continue;
+      }
+      {
+        const CutJudgeScope judge(2);
+        std::vector<double> c;
+        double r = 0.0;
+        CHECK(knapsack_cover_cut(w, z, b, c, r, all) == got[0]);
+      }
+      if (!all || !(b >= 0.0)) continue;
+      const bool filled = coef[1].size() == w.size(), fits = support <= b && n * rest <= 1e-7;
+      if (sum <= b + 1e-6 * std::max(1.0, b)) {
+        ++all_fit;
+        CHECK(!got[1] && !filled);
+      } else if (!filled) {
+        ++no_cover;
+      } else {
+        support_fits += fits, carry += fits && !got[1];
+        CHECK(!fits || !got[1]);
+        not_violated += !fits && !got[1];
+        cut += got[1], long_cuts += got[1] && rhs[1] >= 20.0;
+      }
+    }
+  }
+  std::printf("  cover trials: %d all fit, %d support fits, %d no cover, %d not violated, %d cuts (%d of more than 20 items)\n",
+              all_fit, support_fits, no_cover, not_violated, cut, long_cuts);
+  CHECK_EQ(ndiff, 0);
+  CHECK(all_fit > 100);
+  CHECK(support_fits > 100);
+  CHECK(carry > 100);
+  CHECK(no_cover > 100);
+  CHECK(not_violated > 100);
+  CHECK(cut > 100);
+  CHECK(long_cuts > 20);
+}
+
+TEST(cuts_judge_clean_cut_equals_reference) {
+  // MILP_CUT_JUDGE: clean_cut without its index sort gives the old function's result bit for bit: columns ascending or
+  // mixed, met twice or three times, fixed, with an infinite bound; coefficients zero, tiny, cancelling, infinite, NaN.
+  std::mt19937 rng(1419);
+  std::uniform_real_distribution<double> U(0.0, 1.0);
+  auto pick = [&](int k) { return static_cast<int>(rng() % static_cast<unsigned>(k)); };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  int ndiff = 0, taken[4] = {}, refused[4] = {}, dense = 0, unbounded = 0, non_finite = 0, empty = 0;
+  for (int t = 0; t < iters(milp_test::sanitized_count(40000, 4)); ++t) {
+    // The widths change from cut to cut: what an exit leaves in the function's scratch would show in the next ones.
+    const int n = t % 8 == 0 ? 1 + pick(9000) : t % 8 < 4 ? 1 + pick(300) : 1 + pick(20);
+    std::vector<double> lb(n), ub(n);
+    for (int j = 0; j < n; ++j) {
+      const int kind = pick(12);
+      lb[j] = kind == 0 ? -kInf : kind == 1 ? -3.5 : kind == 2 ? 0.1 : 0.0;
+      ub[j] = kind == 2 ? 0.1 : kind == 3 ? kInf : kind == 4 ? 1e7 : 1.0;
+    }
+    Cut c;
+    const int kind = pick(4);  // 0: ascending; 1: mixed; 2: some columns twice; 3: some three times or more
+    const int len = pick(20) == 0 ? 0 : 1 + pick(std::min(n, 200));
+    std::vector<int> cols;
+    for (int k = 0; k < len; ++k) cols.push_back(pick(n));
+    std::sort(cols.begin(), cols.end());
+    cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+    const size_t distinct = cols.size();
+    for (size_t k = 0; k < distinct; ++k) {
+      for (int more = 1; more < kind && pick(4) == 0; ++more) cols.push_back(cols[k]);
+    }
+    if (kind == 3 && distinct > 0) cols.push_back(cols[0]), cols.push_back(cols[0]);
+    if (kind > 0) std::shuffle(cols.begin(), cols.end(), rng);
+    const double scale = std::pow(10.0, 8.0 * U(rng) - 4.0);
+    const int vkind = pick(3);  // 0: of one size; 1: with zeros and small ones; 2: with those at the threshold
+    for (size_t k = 0; k < cols.size(); ++k) {
+      double v = (pick(2) ? 1.0 : -1.0) * (vkind == 2 ? 1.0 : 0.1 + U(rng));
+      if (vkind == 1 && pick(6) == 0) v = pick(2) ? 0.0 : pick(2) ? 1e-7 * v : -0.0;
+      if (vkind == 2 && pick(4) == 0) v *= 1e-6 * (1.0 + (pick(5) - 2) * 4e-7);
+      c.idx.push_back(static_cast<Index>(cols[k])), c.val.push_back(scale * v);
+    }
+    if (pick(40) == 0 && !c.val.empty()) c.val[pick(static_cast<int>(c.val.size()))] = pick(2) ? nan : -kInf;
+    c.rhs = pick(60) == 0 ? (pick(2) ? kInf : nan) : pick(60) == 0 ? 1e13 * scale : scale * (U(rng) * 20.0 - 10.0);
+    c.tol = pick(2) ? 0.0 : scale * 1e-6 * U(rng);
+    const Index max_nnz = static_cast<Index>(pick(3) ? 1000 : std::max(0, static_cast<int>(distinct) - pick(6)));
+    bool infinite_bound = false, bad = !std::isfinite(c.rhs);
+    for (size_t k = 0; k < c.idx.size(); ++k) {
+      infinite_bound = infinite_bound || !is_finite(lb[c.idx[k]]) || !is_finite(ub[c.idx[k]]);
+      bad = bad || !std::isfinite(c.val[k]);
+    }
+    Cut d[2] = {c, c};
+    bool got[2];
+    for (int mode = 0; mode < 2; ++mode) {
+      const CutJudgeScope judge(mode);
+      got[mode] = clean_cut(d[mode], lb, ub, max_nnz);
+    }
+    bool same = got[0] == got[1];
+    if (got[0]) {  // what a refused cut holds is not read
+      same = same && d[0].idx == d[1].idx && same_bits(d[0].val, d[1].val) && same_bits(d[0].rhs, d[1].rhs) &&
+             same_bits(d[0].tol, d[1].tol);
+    }
+    if (!same) {
+      if (ndiff++ == 0) std::printf("  cut %d differs: kind %d, %zu entries, taken %d / %d\n", t, kind, cols.size(), got[0], got[1]);
+      continue;
+    }
+    (got[1] ? taken : refused)[kind] += 1;
+    empty += cols.empty(), non_finite += bad;
+    CHECK(!got[1] || (!bad && !cols.empty() && static_cast<Index>(d[1].idx.size()) <= max_nnz));
+    if (!got[1] && !bad && !cols.empty() && std::abs(c.rhs) < 1e6 * scale) {
+      dense += static_cast<Index>(distinct) > max_nnz;
+      unbounded += static_cast<Index>(distinct) <= max_nnz && infinite_bound && vkind == 1;
+    }
+    const CutJudgeScope judge(2);
+    CHECK(clean_cut(c, lb, ub, max_nnz) == got[0]);
+  }
+  std::printf("  cleaned cuts, taken / refused: ascending %d / %d, mixed %d / %d, twice %d / %d, three times %d / %d;\n"
+              "  refused: %d too dense, %d small at an infinite bound; %d not finite, %d empty\n",
+              taken[0], refused[0], taken[1], refused[1], taken[2], refused[2], taken[3], refused[3], dense, unbounded,
+              non_finite, empty);
+  CHECK_EQ(ndiff, 0);
+  for (int k = 0; k < 4; ++k) CHECK(taken[k] > 100 && refused[k] > 100);
+  CHECK(dense > 100);
+  CHECK(unbounded > 20);
+  CHECK(non_finite > 100);
+  CHECK(empty > 100);
+  // Two columns for a limit of one, the second just below the size at which it is removed: the old test before the sort
+  // counts it as staying, so both refuse; at a limit of two both take the cut with one column.
+  for (int mode = 0; mode < 3; ++mode) {
+    const CutJudgeScope judge(mode);
+    for (const bool ascending : {true, false}) {
+      Cut c;
+      c.idx = ascending ? std::vector<Index>{0, 1} : std::vector<Index>{1, 0};
+      c.val = ascending ? std::vector<double>{1.0, 1e-6 * (1.0 - 5e-7)} : std::vector<double>{1e-6 * (1.0 - 5e-7), 1.0};
+      c.rhs = 1.0;
+      Cut d = c;
+      const std::vector<double> lb(2, 0.0), ub(2, 1.0);
+      CHECK(!clean_cut(c, lb, ub, 1));
+      CHECK(clean_cut(d, lb, ub, 2));
+      CHECK_EQ(static_cast<int>(d.idx.size()), 1);
+    }
+  }
 }
 
 TEST(cuts_aggregated_knapsack_cover) {

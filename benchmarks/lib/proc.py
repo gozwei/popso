@@ -66,6 +66,17 @@ def crash_of(rc):
     return f"undocumented exit code {rc}"
 
 
+def children_cpu():
+    """Processor seconds of this process's children that have ended and of theirs (None on Windows). The difference
+    around a run_capped is that run's, with the little its watchdog's `ps` takes, when no other child ran meanwhile."""
+    try:
+        import resource
+    except ImportError:  # Windows
+        return None
+    u = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return u.ru_utime + u.ru_stime
+
+
 def _rss_mb_psutil(pid):
     import psutil  # optional; only used where `ps` is missing (Windows)
     try:

@@ -1,5 +1,715 @@
 # Changelog
 
+## v0.30.0 — 2027-01-01
+
+popso can be used in more places now: as a solver of CVXPY and of PuLP, as an LP that stays loaded while bounds, costs,
+rows and variables change (C interface), and with solutions that another program finds while it runs. The command's
+default log is short. And eighteen defaults change. Three of them repair wrong answers on quadratic models, and six end
+public models that v0.29.0 does not end within the same limits, or search them in fewer nodes. At 4 threads no clear
+difference in time to v0.29.0 was measured on the MIPLIB 2017 benchmark set.
+
+A program that reads the counters in the command's log has to ask for `--verbosity 2` now; the first entry says what
+moved.
+
+**The command's default log is short.** `popso model.mps` now prints what a user needs: the size of the model and its
+size after presolve, the root LP, the cuts, the progress of the search, a restart from within the tree, a limit that was
+reached, and the answer with its bound, gap, nodes, LP iterations, work and time; every warning and error stays. The
+counters of the solver's parts, many of them named after internal switches, moved to `--verbosity 2`, which prints what
+it printed before: every line of the old default log is in it. For the small example knapsack_small_1 the default log
+has 12 lines instead of 35, and `--verbosity 2` has about 180. The search does not change.
+
+- **A program that reads counters from the default log has to ask for `--verbosity 2`.** Every earlier version knows that
+  option too, and prints its whole default log with it. The lines `Status:`, `Objective:`, `Bound:`, `Gap:`, `Nodes:`,
+  `LP iterations:`, `Work:` and `Time:` are where they were.
+- Where these notes or older ones say that the log has a line for a feature, that line is now printed with
+  `--verbosity 2`, unless it is a warning or about a starting or offered solution.
+- The library is still silent by default. With its parameter `verbosity` at 1 it prints the short log as well.
+
+**popso as a solver of CVXPY.** The Python package has an adapter for CVXPY 1.7 or later: after
+`from popso.cvxpy_solver import POPSO`, `problem.solve(solver=POPSO())` solves a CVXPY problem with popso. It takes linear
+problems and problems with second-order cones, both also with integer and boolean variables, and popso's parameters as
+options. Without integer variables the constraints get their dual values, with CVXPY's signs. CVXPY and numpy are needed
+only by this module. Not covered: exponential, power and semidefinite cones, warm starts, and quadratic objectives as
+they are (CVXPY turns them into cones). CVXPY's own solver tests for linear, quadratic and second-order cone problems run
+on it in the public CI, with CVXPY 1.10.0: 25 of 28 pass, and `tests/cvxpy/cvxpy_suite.py` says why the other three do
+not.
+
+**The header `popso.h` on dual values.** It said that models with convex quadratic constraints have none. Continuous
+ones do since v0.10.0, as the README says; the header, `Result`'s documentation and the error messages now say so. The
+README and the header also say what a cone's constraint reports at the apex.
+
+**A solution found by other means can be handed to a running solve.** `popso_offer_solution(m, x, num_vars)` in C and
+`Model.offer_solution(values)` in Python take a solution from any thread, for example from a heuristic of your own that
+runs beside the solve. If it is better than the search's own, it becomes the incumbent, and the solve returns nothing
+worse. Offered between two solves, it goes to the next one. The function was contributed by Seunghyun Kang (pull request
+5).
+
+- A solution that violates the model by more than 1e-6 or has the wrong number of values is refused with an error.
+- It has no effect on a solve with the deterministic parameter.
+- It is refused for models with quadratic terms, several objectives, SOS or indicator constraints or semi-continuous
+  variables.
+- It must not be called while another thread changes the model.
+
+**A loaded LP in the C interface.** Some programs solve nearly the same LP many times, such as a decomposition, column
+generation or a rolling plan. `popso_solve` starts afresh every time. Now `popso_lp_create` loads the LP relaxation of a
+model once, and `popso_lp_solve` goes on from the last basis after each change. `include/popso.h` describes the functions
+in its last section.
+
+- Bounds and costs can change, and rows and variables can be added and deleted. The coefficients of the rows and variables
+  that are there cannot change. A new variable is not in the basis, so column generation goes on from the last solution.
+  If a deleted variable was in the basis, a row takes its place there.
+- An optimal LP comes with its objective, solution, dual values and reduced costs. An infeasible LP comes with a ray that
+  proves it, except where a variable's or a row's own bounds contradict each other. An unbounded LP comes with a feasible
+  point and a direction without end. Every ray is checked on the LP itself before it is returned, and a direction without
+  end is also confirmed in exact arithmetic, unless it is too large for that. The basis can be read, stored and set.
+- Speed, on two LPs of a small power system's week (`benchmarks/tools/lp_resolve.py`, one thread, the fastest of three
+  runs, Apple M4, HiGHS 1.15.1), in seconds a re-solve after new plant capacities / after a new demand: with 7,026 rows
+  0.014 / 0.018 (`popso_solve` 0.063 / 0.061, HiGHS 0.017 / 0.022), with 35,130 rows 0.13 / 0.34 (`popso_solve` 1.19 /
+  1.16, HiGHS 0.15 / 0.33). There is no presolve, so the first solve can take longer than `popso_solve`: 1.6 seconds
+  instead of 1.3 on the larger LP (HiGHS 1.0).
+- A loaded LP runs in the calling thread. Several can be used at the same time, each in its own thread.
+
+`popso_solve` and the search do not change. The Python package does not have the loaded LP yet.
+
+**Eighteen more defaults change.** They build on those of v0.29.0: four of them are the next value of a switch whose value
+before it is the default there, and four more were opt-in there, two of them with a lower value. Three repair wrong
+answers on quadratic models, six solve models that were not solved before or make their search shorter, and the others
+act on limits, on repeatability or on the work of single steps. No speed is claimed. Each was measured on against off,
+on development versions after v0.27.0. Unless a line says otherwise, the MIPLIB 2017 models ran with 4 threads,
+`--deterministic`, seeds 1 to 3, a work limit of 2e11 and 3 GB of memory. The models named as solved are the ones that
+the changes were found and built on. What a change costs is named with it.
+
+Four more were tried together with these and stay off, each with its reason in its own entry below:
+`MILP_LOT_BOUNDS=3` (one answer too good by more than rounding allows), `MILP_PRESOLVE_DEADLINE=2` (up to 1.5 times the
+work on three models), `MILP_LP_REFINE_SKIP=1` (more memory on large models) and `MILP_MIR_NODE_YIELD=1` (more work in
+all on the models where it acts).
+
+**A quadratic form that misses convexity by very little is no longer taken as convex either.** The change that v0.29.0
+made (`MILP_NEAR_CONVEX=1`) still counts a form as convex if it misses convexity by less than 1e-10 of its diagonal.
+Where the variables can be very large that is a wrong answer too: minimizing `y - x` over variables up to 1,000,000 with
+`x^2 - 2.0000000001 x y + y^2 <= 4` ended OPTIMAL at -2, and the optimum is -10.198. Now these forms are treated like
+the others that are not convex. `MILP_NEAR_CONVEX=2` is now the default; `1` gives the old behaviour.
+
+- Of 240 new small models made for this, the old value answers 117 wrong with one thread and 116 with four, and the new
+  one none. The right answers rise from 99 to 223 with one thread and from 100 to 227 with four.
+- The cost: the models take longer. 15 that the old value answers right with one thread, and 12 with four, now end at
+  the limit of 20 s with a valid bound and without a proof. On 150 convex models whose form is singular or almost, and
+  on the 400 that v0.29.0's notes name, no right proof is lost.
+- Two cases are not covered. Where 474 or more variables are connected by products, a miss below 1e-10 is still not
+  seen. And in a continuous model with linear constraints whose variables have no upper bounds, an unbounded objective
+  of this kind can still end OPTIMAL, with a warning that the bound is that of a changed objective.
+- One public model loses its proof. In the file of QPLIB_2881 numbers such as 16/3 are rounded to 5.333333333, and so 700
+  of its 720 quadratic constraints, as they are written, miss convexity by 3e-11 of their largest eigenvalue. With the
+  value `1` popso takes them for convex and proves the optimum of 0.0309 in less than a second. Now it finds the same
+  solution and ends at the limit with a bound of 1333 (30 s with 4 threads on seeds 1, 2 and 3). `MILP_NEAR_CONVEX=1`
+  brings the proof back, for models that are known to be convex.
+
+**A wrong answer on a quadratic constraint that is almost a second-order cone is repaired.** popso could answer OPTIMAL
+with a value that is not the optimum, or INFEASIBLE for a model that has solutions, where a constraint is a cone shifted
+far from zero plus a small constant. `x^2 <= (t - 1000000)^2 + 1`, written out, has the constant 1000000000001 on its
+right side. Without the last 1 it is a cone, with it the constraint is not convex. popso dropped such a remainder up to
+1e-12 of the right side, here the whole 1, and so cut off solutions: a model in integers with this constraint ended
+OPTIMAL 1, and the optimum is 3. It takes a right side of about 1e12 to lose a 1, and of 1e9 to lose 0.001. v0.12.1 and
+v0.27.0 to v0.29.0 have this fault, and so do the versions between that were tried. Now the remainder must also be
+within the rounding error of the constraint's own numbers to be dropped (0.004 in the example); with a larger one the
+model is solved as a nonconvex one. popso never drops a remainder now that it kept before. `MILP_CONE_REST=1` is now the
+default (opt-in in v0.29.0); `0` gives the old behaviour.
+
+- Of 200 small integer models constructed around this fault 31 got a wrong answer (30 OPTIMAL, one INFEASIBLE). Now all
+  200 answers are right.
+- Of 100 models whose shifts cancel each other, with a shift of 1e8, two are still answered wrong, as before.
+- In the 608 models of the QPLIB and CBLIB test sets the same constraints are taken for cones as before.
+
+**No answer on a quadratic model is worse than a point that popso holds.** On a quadratic model popso could end OPTIMAL
+at a worse value than that of its own starting point, which the search had put aside because it missed one of the
+search's approximations of the objective. This was seen where the objective is almost convex. Now popso compares the
+answer with that point and with a start given by the user. If the point holds on the whole model and is better by more
+than the requested gap, the solve ends NUMERIC with the point as its solution, and a bound that it contradicts is
+withdrawn. `MILP_START_BEATS=1` is now the default; `0` gives the old behaviour.
+
+- It was built on six constructed models with two integer variables and an objective that misses convexity by 1e-12 to
+  1e-10. On one of them popso answered OPTIMAL with -5.49992, and the optimum is -8.00000. With this change alone the
+  six end NUMERIC with the right point, at 1 and 4 threads, with and without `--deterministic`. With
+  `MILP_NEAR_CONVEX=2`, above, the search itself finds their optimum, so this is a net for what is left.
+- On the 81 constructed models of that family, with `MILP_NEAR_CONVEX=1`, 33 answers are wrong with the change and 40
+  without, and no right answer is lost. It does not repair a proof: where popso holds no better point a wrong answer
+  stays.
+- A point that misses a constraint or bound by more than 1e-9 changes nothing: its better value may come from the
+  tolerance. Linear models and models with several objectives are not looked at.
+
+**UNBOUNDED is proven again where two factors of a product grow together.** Since an UNBOUNDED answer on a model with
+products of variables needs a proof (`MILP_QUAD_RAY_PRODUCT=1`, v0.29.0), popso could lose a right one: it did not find
+the proof where the objective falls only if both factors of a product move. Now it looks for such directions too.
+`MILP_QUAD_RAY_PRODUCT=2` is now the default (opt-in in v0.29.0); `1` gives the old behaviour.
+
+- Of 60 small models constructed to be unbounded only this way or to look so, the old value loses 27 of the 40 right
+  UNBOUNDED answers and the new one none, and none of the 20 with an optimum ends UNBOUNDED. In two further sets of
+  models of this kind, 28 and 50, all end UNBOUNDED now.
+- What can still be lost, with NUMERIC in place of a right UNBOUNDED, is a model that is unbounded only through a
+  product set equal to a variable that is itself in the objective, or only through products that act against each other
+  in one constraint. v0.29.0's notes have examples.
+
+**`--deterministic` repeats where two parts of the search find a model unbounded at the same time.** With several
+threads the deterministic mode works in rounds, and a round's results are put together in a fixed order. A finding that
+the model is unbounded did not keep to it: it stopped the other threads of its round at once, wherever they were, and
+where two were found in one round the one written last was kept. So the numbers of nodes and LP iterations could differ
+from run to run on such models, in every version since v0.5.0. In v0.29.0 the answer could differ too, UNBOUNDED in one
+run and none in the next, because the proof that it asks for (`MILP_QUAD_RAY_SWITCHED`, `MILP_QUAD_RAY_PRODUCT`) starts
+from the point that was kept. Now the round is finished, and the first finding in the fixed order is kept. It concerns
+`--deterministic` with several threads only. `MILP_DET_CLAIM_ORDER=1` is now the default; `0` gives the old behaviour.
+
+- On the ten unbounded ones of the 80 small models in v0.29.0's notes whose constraints are switched by binaries, 20
+  runs each with 4 threads and one seed, 9 had between 2 and 7 different outcomes (status, objective, nodes, LP
+  iterations, work), and 5 ended without an answer in some of the runs. Now each has one outcome in all 20 runs,
+  UNBOUNDED.
+- On all 80, two runs of each with 4 threads, every answer is right in both, with `MILP_QUAD_RAY_PRODUCT` at `1` and at
+  `2`.
+
+**An odd/even check before the search.** Some models have no solution because an even number would have to equal an odd
+one: added up, a few of their equations over integer variables have even coefficients only and an odd right-hand side.
+With fractional values these equations hold, so the search had to go through the cases one by one. Now presolve looks
+for such equations first and answers INFEASIBLE when it finds them. It also uses constraints that counting shows to be
+tight. If 9 teams are to meet each other once in 8 rounds, the 36 matches need all 72 places that 9 teams have in 8
+rounds. So every team has to play in every round, and that is impossible with an odd number of teams. The model only
+says that a team plays *at most* once a round, so popso adds up what such constraints offer and what the others need. If
+the two are equal, all of them must hold with equality, and the check may use them as equations. `MILP_PARITY_INFEAS=2`
+is now the default; `1` (opt-in in v0.29.0) is the check without the counting, and `0` gives the old behaviour.
+
+- ponderthis0517-inf (MIPLIB 2017, 975 variables) is answered INFEASIBLE before the search, with seeds 1, 2 and 3.
+  Without the counting it is not solved after 1.4 million nodes. mipcc27-06, -07, -08 and -38 of the 2027 MIP
+  competition's infeasible models (183 to 665 variables) end in presolve too. Without the check the first three are not
+  proven on seeds 1 to 3 (a work limit of 2e10), and mipcc27-38 takes 1,490 nodes on seed 1.
+- The check uses only equations whose variables are all integer and whose numbers are all whole and below 2^53, and it
+  adds the equations up once more, exactly, before it answers. It does not use the variables' bounds. The constraints
+  counted have integer variables with whole lower bounds, and whole coefficients of one sign, all at most 2^31. If the
+  offer is larger than the need by a single unit, nothing follows and the search is as before.
+- It runs at most once per solve, on linear models without semi-continuous or semi-integer variables, indicators or SOS.
+  It does not run where popso answers without presolve, or where it first rebuilds the model or adds constraints of its
+  own to it, as it does on many fixed-charge networks (it adds constraints to 18 of the 290 public models tried).
+- The cost: it reads the constraints a few times more, which on very short solves is a noticeable part of the work (14 %
+  on enlight_hard), and 0.2 % over all models tried. On 5 of the 290, with thousands of linked equations, it gives up at
+  a work limit and the solve goes on as before.
+
+**Infeasible because of too many equal parts.** Take a plan for 130 persons who are all alike. The first and the last
+period of a day together ask for 131 of them, and nobody can work in both. So there is no plan, but ordinary cutting
+planes do not show it: each of them restricts one person, and the relaxation gives the same work to another. Now popso
+looks at this before the first relaxation, if the model has symmetries and no solution is known yet. It solves a small
+relaxation in which all variables that the symmetries exchange are added up, and it cuts that one off with constraints
+that hold for the sums. If nothing is left, popso checks the proof on the constraints of the whole model. It answers
+INFEASIBLE only if the proof leaves more room than the feasibility tolerance is worth on all of them together. Otherwise
+the search is the one without the change. `MILP_ORBIT_PROOF=1` is now the default; `0` gives the old behaviour.
+
+- neos-3988577-wolgan (MIPLIB 2017) is such a plan. It is answered INFEASIBLE before the search with seeds 1, 2 and 3,
+  with a work of 1.4e9. Without the change it is not solved after 956 to 1,185 nodes.
+- It is the only public model known that this ends: none of 448 others is.
+- The cost is lost wherever there is no such proof. Where the look for symmetries stopped at its limit, it is made once
+  more with up to ten times as much work. Over 38 solved models, most of them chosen because the change does something
+  there, the work grows by 0.3 %. Three of them are much slower: neos-5041756-cobark, which is unbounded and ends at
+  once, takes 15 times the work (0.14e9 instead of 0.01e9), neos-3148108-pahi 1.7 times and neos-780889 1.4 times.
+- It runs where the symmetries leave at most half as many groups of variables as there are variables. It does not run
+  with `--symmetry off`, on quadratic models, after a restart, and in the smaller problems of the heuristics. Work was
+  counted, not time.
+
+**Equal items are put in order along the longest axis, also in models with an objective.** Where a model places equal
+items, such as boxes in a container, every placement exists many times over, once for each way to swap the items. popso
+can add constraints that allow one order of the items only, but did so only in models without an objective. Now it also
+does so in models with an objective, for variables that are positions: any two of them are kept apart by a constraint
+with a binary variable that says which one comes first. It starts with the axis that has the widest range. Models
+without an objective are solved as before. The log has a line with the numbers where it acts. `MILP_SST_CONT=2` is now
+the default; `-1` gives the old behaviour, and `0` adds no such constraints to any model.
+
+- pigeon-13 and pigeon-20 (MIPLIB 2017, optima -12000 and -19000) are solved on all three seeds, and on none without it.
+  pigeon-08 takes 1,149 to 1,761 nodes instead of 147,787 to 171,449. These are the models that it was built on.
+- It can cost good solutions. Two more models on which it acts are solved neither with it nor without it. On
+  graphdraw-opmanager the best solution at the work limit is 13% better with it on one seed, and 6% and 13% worse on the
+  two others. On ns1849932, where all runs stop at the memory limit, a solution was found on one of the first three
+  seeds without it and on none with it; on six more seeds neither finds one.
+- On ten other models, where it does not act, the search is the same. Presolve takes up to 0.005% more work there, for
+  its check whether the change could act.
+
+**The questions about a standing bound end where they get no answers.** With `MILP_LEVEL_CLIMB=1`, the default of
+v0.29.0, popso asks whether there is a solution with the value of a bound that stands still. It asks in rounds, each
+with twice the budget of the one before, and goes on as long as the search itself has cost as much: up to half of all
+work, also where nothing comes of it. Now popso asks no more once more rounds have ended without a result (no value
+ruled out, no solution found) than with one. So a first round without a result is also the last, and every round with
+one lets one without pass. `MILP_LEVEL_CLIMB=2` is now the default; `1` goes on as described, and `0` asks no such
+questions.
+
+- In runs from before fifteen of v0.29.0's defaults changed (20 models, 32 runs), 24 runs are solved with the value 0,
+  25 with 1 and 27 with 2. mrcpspj30-53-3i is solved with all three seeds, as with the value 1, and l2p12,
+  nexp-150-20-8-5 and piperout-27 keep what the value 1 gains there. No run that is solved with the value 0 is lost.
+- supportcase34 and neos-3118745-obra, which the value 1 no longer solves with seed 3, are solved with all three seeds,
+  with 1.03 to 1.05 and 1.00 times the work of the value 0.
+- The known costs: neos-3118745-obra also loses what the value 1 gains with seeds 1 and 2 (0.18 and 0.08 times the work
+  of the value 0), since its first round has no result there and a later one does. And one round alone can be expensive:
+  at the limit nursesched-medium04 still has a solution of 545 and 551 (seeds 1 and 2) instead of 434 and 384 with the
+  value 0, neos-1601936 12 instead of 4.
+- The rule was chosen after looking at runs of these same models, so the numbers say little about others.
+
+**The search starts afresh where the root's cuts gave nothing.** While popso adds cuts at the root, it tries out
+variables, and what it learns there helps to build cuts in the whole search. In some models without an objective this
+does harm: none of the root's cuts is of use and all are removed again, and then at every node what was learned fills
+the few places for cuts with others of the same kind. Now popso forgets it there, together with the removed cuts, if the
+model has no objective and no cut of the root has stayed. The log says where. The smaller problems of the heuristics are
+searched as before. `MILP_FLAT_ROOT=1` is now the default; `0` gives the old behaviour.
+
+- mipcc27-01 and mipcc27-03 of the 2027 MIP competition's infeasible models are proven on all three of the seeds 7 to 9,
+  which were not used while it was built, and on none without it (a work limit of 2e10). On seeds 1 to 3 the first is
+  proven on all three and the second on one. mipcc27-02, a model of the same family, is not proven on seeds 7 to 9.
+- On 57 models without an objective or from that competition (seeds 7 to 9) no proof and no solution is lost. The work
+  is 0.914 times as much over the runs with a work of 1e9 or more, and 0.983 over the shorter ones. Three models take
+  more than 5% more, all of them short: mipcc27-47, -48 and -49.
+
+**A solution that misses a long constraint by presolve's rounding is repaired in the smaller model.** popso searches the
+model that presolve leaves and checks each solution found there in your model. Along a very long constraint the rounding
+of presolve's steps can add up to more than the tolerance of 1e-6: in neos-5018451-chiese (MIPLIB 2017), now that
+presolve removes its free variables (`MILP_FREE_COLS=3`, v0.29.0), the solutions miss one with 264,247 variables by
+about 6.5e-6. popso then solved an LP over the whole original model for each of them, which takes minutes there. Now the
+constraints that a solution misses, at most eight, are first added to the LP of the smaller model, up to three times. A
+solution counts only if every linear constraint of your model holds within 1e-6, summed without rounding error; if none
+does, the LP over the original model follows as before. `MILP_REPAIR_ROWS=3` is now the default (`k`: up to k times);
+`0` gives the old behaviour.
+
+- neos-5018451-chiese is solved on seeds 1 to 3. Without the change each run ends at its work limit after more than 20
+  minutes, still at the first node, with a solution 25 % off. It is the only model known that this solves.
+- On 18 other models (with `MILP_FREE_COLS=0`) no status, solution value, bound or node count changes. The cost is the
+  sums: 2.3 % more work on drayage-100-23, a short run, and 0.01 % more over the 15 of them that are solved.
+- Of 74,000 small constructed models with free variables and very large coefficients, 69 that ended without an answer
+  (NUMERIC) are solved. No right answer is lost and none becomes wrong.
+
+**The check of a solution on the model before presolve stops at the work limit.** popso checks a solution that it finds
+on the model as it was before presolve, and solves up to three linear programs where the solution needs a repair there.
+These did not look at the limit that `--work-limit` sets for `--deterministic` runs, and on a large model one check can
+take minutes. Now they get what is left of the limit. A solution whose check is stopped there is not used, since nothing
+is known about it; the log counts these, and the run ends at the limit with the best solution that passed. After the
+search, where a solution still has to be brought back to the original model, these linear programs get 1% of the limit
+more (at least 1e9 units, at most 1e10), so that a run does not lose its only solution at the last step. A solve that
+ends before its limit is the same as before. `MILP_ORIG_LP_WORK=1` is now the default; `0` gives the old behaviour.
+
+- The cost: a run can end without a solution that it would have confirmed past the limit. neos-5018451-chiese (MIPLIB
+  2017) ended at 11.6 times its limit, with a solution 25 % off; with this change alone it ends at the limit without
+  one. With `MILP_REPAIR_ROWS=3`, above, whose linear programs stop at the work limit too, it is solved to the optimum
+  with seeds 1 to 3, at 3% to 4% of the limit.
+- 18 other models (one seed, from before fifteen of v0.29.0's defaults changed) have the same answer, nodes and work.
+- With several threads, each can use all that was left of the limit when its round of the search began. Where several
+  have a long check in the same round, a run can still end well above the limit.
+- The checks of solutions of models with quadratic terms are not covered.
+
+**Quadratic constraints far from the origin, giving up sooner on very long rows.** This makes the third cost that
+v0.29.0's notes name with `MILP_OA_SIDE_EXACT=2` smaller. popso has a second method for convex quadratic constraints,
+which it does not use where a constraint with products of its variables has more than about 2,080 columns; then only the
+linear approximations are left. Now each series of them stops once it has taken as much work as a proof is allowed, a
+limit that grows with the number of entries of the constraints. `MILP_OA_SIDE_EXACT=3` is now the default; `2` gives the
+old behaviour.
+
+- On a Mac 24 constructed models without a solution, eight each over 4,097, 8,193 and 16,385 columns, end in 0.4 to 2
+  seconds with up to 0.6 GB (six of them with more than 0.3 GB), still without an answer. Before, the fastest took 4
+  seconds, eight were not done after 30, and they took up to 1.7 GB.
+- On 3,132 small constructed models no right answer is lost.
+- The limit holds for each series, not for the whole search: a model with integer variables, where one series follows
+  another, can still run to its time limit, as two such models over 4,097 columns with 20 binaries do.
+
+**The first heuristic on nonconvex quadratic models counts its work.** Before the search on a model with products of
+variables, popso looks for a solution by fixing some of the variables and solving what is left, again and again, for at
+most a fifth of the time limit. With `--deterministic` this had two faults. Most of the work of the interior-point
+method in it was not counted, so a run could take much longer than its `--work-limit` says. And because the heuristic
+stopped by the clock, two equal runs could do different work. Now this work is counted, and in runs with
+`--deterministic` the heuristic gets a share of the work instead of the time: a fifth of what is left of the work limit,
+or 1.2e10 if there is none. Without `--deterministic` only the count changes. `MILP_QUAD_FIX_WORK=3` is now the default;
+with `2` (opt-in in v0.29.0, as `1`) each step of the heuristic gets a fixed part of the share, `1` only counts, and `0`
+gives the old behaviour.
+
+- On QPLIB_10035 and QPLIB_10036 (`--deterministic`, a work limit of 2e10, on machines with other jobs) runs took 28 to
+  53 seconds, and equal runs did different work. Now they take 11 to 14 seconds, and three runs of each do the same
+  work.
+- On 210 nonconvex QPLIB models with the same limits and 300 seconds 8 that had no solution get one and none loses its
+  own; of the 81 other solutions one is better (QPLIB_3697), the rest are the same. No proven answer changes. These
+  numbers were measured with `MILP_OA_SIDE_EXACT=1`.
+- The cost: one long step can use the whole share, and the heuristic then ends without a solution, as on 8 of the 210.
+  It can go over its share, by up to 1.7e9 on these models, and with a short time limit and no work limit it can take
+  the whole run. The search after it can still go over the work limit.
+
+**Dual values of a linear program without solving it a second time.** popso solves an LP after presolve, and then has to
+find dual values and a basis for the LP as you gave it. It started that from the solution's values alone, and where many
+constraints are tight at once that says little about the basis: the second step could take many times the simplex
+iterations of the first. Now it starts from the optimal basis of the presolved LP. `MILP_DUALS_BASIS=1` is now the
+default; `0` gives the old behaviour. Simplex iterations for the LP itself, which stay the same, and for its dual values
+before and now:
+
+| MIPLIB 2017 model, integers relaxed | the LP | dual values, before | dual values, now |
+|---|---|---|---|
+| neos-827175 | 4,870 | 63,994 | 262 |
+| rmatr200-p5 | 12,995 | 59,612 | 0 |
+| unitcal_7 | 15,379 | 151,192 | 1 |
+
+- Over 71 such LPs the iterations for the dual values fall from 471,313 to 19,893. Status and objective are the same on
+  all of them, and all dual values hold on the LP as given, checked in higher precision. Where an LP has several optimal
+  dual solutions, you can get another one than before.
+- Three of the 71 take more iterations for the dual values: mipcc27-17 2,655 instead of 1,607 (with the LP itself 4,110
+  instead of 3,062), snp-02-004-104 8,939 instead of 8,802 and mcsched 62 instead of 50, both under 1% of the whole.
+  What is left is mostly variables that presolve fixed.
+- It does nothing for the dual values of a model with integer variables, for quadratic models, and where presolve merged
+  constraints or the search was restarted.
+
+**A check at the end of every linear program made cheaper.** When a linear program is solved, popso looks once more for
+reduced costs of the wrong sign. Now it goes through the variables in blocks of 128. The search, the work count and the
+answers are the same. In deterministic runs (1 thread, seed 1) on 113 MIPLIB 2017 models popso executes 0.4% fewer
+instructions; no times were measured. `MILP_LP_DUALCOUNT_BLOCK=1` is now the default; `0` gives the old behaviour.
+
+**Reduced costs recomputed over fewer rows.** The simplex method recomputes the reduced costs of all columns from the
+duals of the rows at intervals. Most of these duals are often zero. Now popso goes through the rows with a nonzero dual
+instead of through every column, where those rows hold less than half of the matrix. The numbers are the same, and so is
+the search. `MILP_LP_DUALS_BY_ROW=1` is now the default (opt-in in v0.29.0); `0` gives the old behaviour, and `2`
+computes both ways and aborts at the first difference, for tests.
+
+**Presolve no longer drops a constraint `x + y <= 1` without a replacement.** Presolve replaces constraints that allow
+at most one of two binary variables by fewer constraints over more of them. When only one such constraint was left to
+replace, it was removed and nothing put in its place. The search could then end with a solution that violates it; popso
+checks every solution against the original model, refused this one, and solved the model a second time without presolve.
+Now such a constraint stays. No wrong answer is known from this, only the lost time, and that on small constructed
+models: in 5-second runs of the 240 models of the MIPLIB 2017 benchmark set 17 lost such constraints, 16 of them only in
+the smaller problems popso solves on the way, and none was solved twice because of it. `MILP_CLIQUE_MERGE_KEEP=1` is now
+the default; `0` gives the old behaviour. The log at `--verbosity 2` says how many constraints were kept this way.
+
+**Speed at 4 threads: no clear difference to v0.29.0.** On the 240 models of the MIPLIB 2017 benchmark set (seeds 1 to
+3, 120 s, 4 threads, a gap of 1e-6, the same machine, Linux x86-64 on an AMD EPYC 4465P, `--mem-limit 8192`) the time
+against v0.29.0 is 0.985 [0.957, 1.005] (90% interval; shifted geometric means 27.5 s and 28.0 s). The interval contains
+1, so these runs do not show that popso got faster. 363 of 720 runs are solved against 362 (121 on each seed against
+120, 120 and 122), none is answered wrong and none crashed. The versions were not compared at 8 threads.
+
+- neos-3988577-wolgan, which has no solution, ends INFEASIBLE in 2.5 to 3.1 s on each seed (`MILP_ORBIT_PROOF`). v0.29.0
+  ends at the limit of 120 s without an answer. The change was built on this model.
+- Without it the time is 0.999 [0.990, 1.007], with 360 of 717 runs solved against 362. It was picked out after the
+  result was known.
+- On the 201 models on which the deterministic runs show none of the eighteen changes at work, and the same number of
+  nodes, the time is 1.002 [0.993, 1.011], and 326 of 603 runs are solved against 327.
+- Seven runs are gained: neos-3988577-wolgan on each seed, glass4 on two, and blp-ic98 and brazil3 on one each. Six are
+  lost: neos-3216931-puriri on two seeds, and brazil3, rocI-4-11, tbfp-network and triptim1 on one each. But for
+  neos-3988577-wolgan this is within chance: a search with several threads does not repeat exactly.
+
+**Deterministic runs: 377 of 720 runs solved against v0.29.0's 374.** On the 240 models of the MIPLIB 2017 benchmark set
+(`--deterministic`, seeds 1 to 3, 2 threads, a work limit of 2e11, the default gap of 1e-4) none is answered wrong and
+no run is lost. The three new runs are neos-3988577-wolgan, on each seed (`MILP_ORBIT_PROOF`); it is the one model of
+the 240 that the items above name as newly solved. The 374 runs that both versions solve take the same work in all
+(0.9999 times v0.29.0's), and on most models the search is the same to the node.
+
+- More work on a seed: enlight_hard 1.18 times on each and neos-1354092 1.06 to 1.07 times, both very short solves in
+  which the odd/even check (`MILP_PARITY_INFEAS`) is a noticeable part, and mzzv42z 1.05, 1.01 and 0.94 times.
+- Less work: fhnw-binpack4-4 0.49, 0.84 and 0.60 times and neos-631710 0.84 times on one seed (`MILP_FLAT_ROOT` acts on
+  both).
+- At the work limit fast0507 has a solution of 175 instead of 176 on one seed. No other solution is better or worse.
+
+**Quadratic models.** On 4,820 quadratic models (from CBLIB, QPLIB and Maros-Meszaros, and models built for the test),
+one thread each, no answer is wrong, and one proof is lost: QPLIB_2881, by `MILP_NEAR_CONVEX`, as its item says. Eleven
+others end differently, all within a limit on the nodes, the work or the time. Three have a solution at the limit where
+v0.29.0 has none (QPLIB_3513, QPLIB_3620 and QPLIB_3872), QPLIB_8777 has none where v0.29.0 has one
+(`MILP_QUAD_FIX_WORK`), and QPLIB_3734 has a worse one. QPLIB_3794, QPLIB_3840, QPLIB_3856 and QPLIB_3863 reach the
+limit of 50 nodes, where v0.29.0 stops at the work limit in the root, and QPLIB_3177 stops at the work limit after 178
+nodes instead of at 200. QPLIB_2635 is solved as before. These models were not timed.
+
+**Opt-in: models with lot sizes.** In some planning models an integer quantity `x` is limited by an integer number of
+lots `z`, as in `x <= 50 z`. With `MILP_LOT_BOUNDS=3` popso changes two things. In its mixed-integer rounding cuts it
+replaces such a quantity by its limit in lots where the LP solution has it at that limit, as it already does for
+continuous variables. This happens only in models where at least a tenth of the integer variables are such quantities,
+and the log then has a line with their number. And when popso tries branches on sums of integer variables at the root
+(level `3` of `MILP_SUM_COLS`, in the default since v0.28.0), it goes on past the limit on the effort as long as every
+sum tried was better than the best single variable, up to 40 sums. `1` is only the first change, `2` only the second.
+Off by default, because of the first item below.
+
+- With the switch popso can answer too good a value. On one small constructed model with terms of 7e11, on Linux, it ends
+  OPTIMAL at a value 1.4e-6 better than the optimum, more than the 1e-6 that popso allows for rounding; without the switch
+  the value is right. On another one, with terms of 6e11, the same value ends NUMERIC and not OPTIMAL.
+- neos-5051588-culgoa (MIPLIB 2017, optimum 134.5), the model that both were built on, is solved on seeds 1 to 3 with
+  about a ninth of the work limit, and on none without the switch. These are deterministic runs of a development version
+  after v0.27.0 (4 threads, a work limit of 2e11), with `MILP_LIFT_SYM=3`, `MILP_MPS_BV_KEEP=1`,
+  `MILP_PRESOLVE_DEADLINE=1` and `MILP_START_CHECK=1` set both times. No times were compared.
+- Of 19 other MIPLIB 2017 models run the same way (seed 1; three of them with a work limit of 2e10) it acts on one:
+  mappingmesh3x3mpeg2i is solved with it and without it, with 6% more nodes and 7% less work. The other 18 runs are the
+  same to the node.
+
+**Opt-in: more steps of presolve stop at the time limit.** `MILP_PRESOLVE_DEADLINE=2` does what `1` does, and these steps
+look at the limit while they work too:
+
+- probing (fixing a yes/no variable both ways to see what follows) and the lengthening of "at most one of these"
+  constraints. What they have found by then is kept; a test that was cut short counts for nothing;
+- the search for groups of variables that can be added up (`MILP_FOLD_INT`). Stopped, it changes nothing;
+- the search for symmetry after presolve. Stopped, it adds no constraints and fixes nothing.
+
+No further step of presolve starts once the limit has passed. When the added-up variables have to be separated again after
+the search, this value allows less extra time under a time limit below 40 seconds: at least 0.75 seconds, not 2. A
+solution whose separation needs longer than that is lost, and the solve goes on without the step. The work of these steps
+is counted more fully than before, so a run that ends at a work limit can end a few nodes earlier. Reading the model, the
+other work after presolve and the first LP can still pass the limit on large models, and so can presolve itself in
+deterministic mode, where it goes by the work and not by the clock. Off by default, because of its work count: in
+deterministic runs (4 threads) it takes 1.5 times the work on mzzv42z, 1.4 times on neos-3148108-pahi and 1.25 times on a
+model of the 2027 competition, with the same answers.
+
+**Opt-in: a check at the end of every linear program left out where it cannot matter.** When a linear program is solved,
+popso checks the values once more with a residual of twice the usual precision, and corrects them if the objective is
+off. With `MILP_LP_REFINE_SKIP=1` it does this only where an estimate from numbers it already has allows a correction at
+all; with `2` it computes every check and stops the program if the estimate was wrong once. The search, the work count
+and the answers are the same. In deterministic runs of a development version (1 thread, seed 1) on 113 MIPLIB 2017 models
+popso executes 1.0% fewer instructions; no times were measured. The log at `--verbosity 2` counts the checks left out.
+It is off by default because of its memory: it keeps two numbers for each constraint in every linear program that popso
+holds. On snp-02-004-104, with 4 threads, that is about 20 MB of 2,850, and with a memory limit of 3 GB 10 of 16 runs
+ended at the limit that end with the optimum without it.
+
+**Opt-in: fewer attempts at rounding cuts where they find nothing.** At the nodes of the search popso tries to build
+mixed-integer rounding cuts from sums of constraints. On some models this takes a large part of the time and no cut
+comes of it. With `MILP_MIR_NODE_YIELD=1` it pauses: after three rounds of cuts in a row that gave none that was used it
+leaves out two rounds, and twice as many after each further one, up to 64.
+
+- On ten models chosen because these attempts were dear there, popso executes 0.852 times as many instructions, and the
+  same 28 of 30 runs are solved. The work count hardly shows it (0.948), since it charges little for these attempts.
+- On ten other models whose search it changes, the same 27 of 30 runs are solved with 0.976 times the instructions;
+  without ns1830653 it is 1.002, so no gain is shown there. Single runs can get worse: neos5 takes 1.27 times and
+  mik-250-20-75-4 1.20 times the instructions on one seed each.
+- It is off by default because of the searches that it makes longer. In deterministic runs of this release's defaults with
+  it on, on 240 MIPLIB 2017 models (2 threads, seeds 1 to 3, a work limit of 2e11), the 113 runs solved with and without
+  these defaults in which it acts take 1.0% more work, which is 0.5% of the work of all runs. The four runs that were
+  solved before and no longer were are runs in which it acts: net12 on two seeds, gen-ip054 and mushroom-best on one each.
+  The work count does not contain the instructions that it saves.
+
+**Opt-in: two steps of the cut generation look before they sort.** popso tries many knapsack cover cuts, and most trials end
+without a cut. With `MILP_CUT_JUDGE=1` a trial looks first whether all items of the knapsack fit into it, or all that the LP
+solution uses, and otherwise sorts only as many items as the cover needs. The step that cleans a new cut no longer sorts its
+columns either. With `2` popso computes both the old and the new way and stops the program at the first difference. The cuts,
+the search, the work count and the answers are the same. In deterministic runs of a development version (4 threads, seed 1) on
+112 MIPLIB 2017 models popso executes 0.9% fewer instructions in all, and 0.4% fewer without ic97_potential, the model that
+gains most (12%); no times were measured. It is off by default.
+
+**Opt-in: a heuristic at the root checks its fixings once, not after every step.** While popso has no feasible point, one
+of its first heuristics fixes most integer variables at values of the LP solution, group by group, and solves the small
+model that is left. After every group it ran presolve on a copy of the whole model, only to see whether the fixings
+contradict each other. With `MILP_LP_RENS_LATE=1` it fixes all groups first and judges the result once, where it can with
+the presolve that the small model gets anyway. Only if the fixings contradict each other are they chosen again with the
+checks. In deterministic runs of a development version (4 threads, seeds 1 to 3) on the 16 MIPLIB 2017 models where this
+step runs and the search ends, popso executes 5.7% fewer instructions on average, and 2.1% fewer without neos-1122047, the
+model that gains most (46%); no times were measured. The same runs are solved with the same number of nodes, and none of
+them takes more than 0.7% more instructions. Under a work limit the search can differ where fixings are chosen again, since
+the repeated step counts as work. The log at `--verbosity 2` counts the checks. It is off by default.
+
+**Opt-in: the dual of a cone constraint is 0 where the cone shrinks to its tip.** For a continuous model with constraints
+like `x^2 + y^2 <= t^2` popso also gives each constraint's dual value. At an optimum where all variables of such a cone
+are 0, its tip, no finite number is right, and popso gives 0 if it gets within 1e-7 of the tip. The method often stops a
+little earlier, and the dual was then a huge number that means nothing: -1038788 for `min 0.6 x + 0.7999 y + t`, where it
+stops at `t = 5e-7`. With `MILP_CONE_APEX_DUAL=1` popso looks at how the cone changed over the method's last steps, and the
+dual is 0 where they lead to the tip. Solutions, objective values and bounds stay as they are. Off by default.
+
+- On the 157 models of the CBLIB set with their integer variables made continuous (all of them have some), status, solution
+  and objective are the same with it on every model. Duals change on three: clay0304h (8 duals of about -1e7),
+  uflquad-psc-20-100 (3, up to -2e7) and uflquad-psc-20-150 (154, up to -1e8) are 0 with it. 145 of the models have duals.
+- A cone that is not at its tip keeps its dual as long as its share of the objective is above the method's accuracy, about
+  1e-8 of the objective value. Below that it can get 0, which is wrong. Where the objective is large this is not a small
+  number: at an objective of 2.5 million a cone that adds 0.03 got 0 instead of -1.5 million. Without the switch such a
+  dual is mostly inaccurate too, from about 10% (-1.33 million in this example) to many times off.
+- Where the cone's own dual vector is at its limit too, the huge or arbitrary number can remain.
+
+**Opt-in: a constraint that alone holds back a continuous variable becomes an equation.** Often the objective wants a
+continuous variable as small (or as large) as possible, and only one constraint stops it, as in `y >= x1 + x2` where `y`
+costs something. Then some optimal solution has that constraint tight. With `MILP_PRESOLVE_DUAL_EQ=2` presolve makes it
+an equation and takes the variable out of the model. It does this only from the point on where at least one constraint
+in twenty has this shape; `--verbosity 2` prints a line when that happens. map06 (MIPLIB 2017) has 27,994 constraints
+after presolve instead of 50,203.
+
+Counted on 30 public models in deterministic runs of a development version after v0.28.0 (4 threads, a work limit of
+2e11, 3 GB of memory, four other opt-in settings on in both runs). map06 and map18 were run with three seeds, the others
+with one, which makes 34 pairs of runs:
+
+- map06 is solved with seeds 1 and 2, at 0.70 and 0.87 of the limit, and with seed 3 it ends with a much better bound.
+  Without the switch no seed solves it. map18 is solved with all three seeds instead of one.
+- No run that is solved without the switch is lost, and no run loses its solution. The 20 runs that are solved both ways
+  take 0.83 times the work in all: map14860-20 0.49, map18 (seed 2) 0.65, neos-3075395-nile 0.68 and nexp-150-20-1-5
+  0.69 times. supportcase37 takes 1.12 times the work, Test3 1.05 and net12 1.02.
+- Ten runs are open both ways. The bound at the limit is better with the switch in seven of them, among them b1c1s1,
+  b2c1s1 and map16715-04, and the same on ofi. It is worse on a1c1s1 (10593.0 instead of 10738.6), where the cuts at the
+  root gain less on the smaller model, and on neos-3083784-nive (15271.0 instead of 16333.4), where the cause is not
+  known. An earlier count showed the same with two more seeds. The best solution is worse on b1c1s1 and stockholm, and the
+  same or better on the rest.
+- ofi had a solution only with the switch, in a run that ended at 2.5 times the work limit, because the check of the
+  solution on the model before presolve did not stop there. Since `MILP_ORIG_LP_WORK=1` (above) is the default it does
+  stop, and ofi ends at the limit without a solution.
+- Known costs from that earlier count: neos-3611447-jijia, which takes well under a second, needs 0.21 and 0.85 times the
+  work with two seeds and 2.5 times with the third. The first linear program and cuts of stockholm take 4.4 times the
+  work. One large linear program, gfd-schedulen180f7d50m30k18, takes 1.3 times the instructions.
+- In 240,000 small generated problems no wrong answer came from the switch. One of them, solved without it, ends NUMERIC
+  with the right solution and no bound: the smaller model meets a weak point of the search that is there without the
+  switch too. Off by default.
+
+**Opt-in: bounds from two constraints that differ in one variable.** Where `f + 5 z <= 10` and `f + 2 z >= 4` have the
+same terms `f` in all other variables, they say `3 z <= 6`, whatever `f` is. The solver sees this only once the other
+variables are fixed. With `MILP_NEAR_ROWS=1` presolve looks for such groups of constraints, also where `z` is in only one
+of the two or a constraint is a multiple of the other, and tightens the bounds of integer variables `z`.
+
+- neos-5157194-moruya (MIPLIB 2017, infeasible), the model that this was built on: 148 binary variables are fixed and the
+  model ends INFEASIBLE in presolve. Without the switch popso runs out of memory on it.
+- It uses only terms that are equal to the last bit, or exact multiples of each other, and it allows both constraints
+  their tolerance of 1e-6 before it rules a value out. But a value may be ruled out by little: on neos-5157194-moruya by
+  0.001 to 0.028 in constraints with numbers of 1e8. Another solver, which takes 0.9999999999 for a 1, can find a point
+  there. popso counts integer variables as exact.
+- On 24 other public models it changes the presolved model. In deterministic runs of them (one seed, 4 threads, a work
+  limit of 2e11, 3 GB of memory, nineteen other opt-in settings on in both runs) the same seven are solved with and
+  without the switch, with 0.90 times the work in all, which is mostly one model (gasprod1-3, 0.29). The 17 that are not
+  solved were run with three seeds: momentum1 ends without a solution on two of them, where it has one on all three
+  without the switch; three runs of other models gain one; where both have a solution, it is better with the switch in 11
+  runs and worse in 14, and on rocII-5-11 it is worse on all three seeds.
+- It runs at most once per solve, on models that popso has not rebuilt or scaled before, and not in the smaller problems
+  of the heuristics. It reads the constraints a few times more, which on very short solves is a noticeable part of the
+  work. Off by default.
+
+**Opt-in: integer variables that no solution moves are fixed at the root.** In a few models a large part of the integer
+variables is at a bound in every solution of the relaxation, because the constraints together hold them there. No single
+constraint shows it, so presolve does not see it. With `MILP_CENTRE_FIX=1` popso solves the relaxation once more without
+its objective, which ends in the middle of the feasible set. The integer variables that are at a bound even there are
+the candidates. A second linear problem then has to prove, with its rounding errors accounted for, that no integer
+solution moves any of them. Only then are they fixed and is the model presolved again; without the proof nothing is
+fixed.
+
+In deterministic runs of a development version after v0.27.0 (4 threads, a work limit of 2e11, 3 GB of memory):
+
+- neos-1601936 (MIPLIB 2017, optimum 3), the model that this was built on: 774 of the 3,570 integer variables are fixed.
+  It is solved with seeds 1 and 3, after 1,247 and 4,161 nodes; without the switch it is solved with none of the seeds 1
+  to 3. With seed 2 it is not solved either way, and the best solution at the limit is worse, 111 instead of 7.
+- On three other models chosen for it nothing is fixed. On satellites3-25 the attempt takes 70% of the work limit, and the
+  bound at the limit is -39 instead of -38. satellites2-25 ends with the same solution and bound, and datt256 does not
+  get as far as the attempt.
+- On ten models on which it should not act the attempt is not made, and the runs are the same.
+- Where it is made for nothing it can be dear. uccase12, which popso solves, takes 42% more work with the switch, for the
+  same answer after the same 17 nodes (one run, 1 thread).
+
+The attempt is made only where the first relaxation took a work of 1e9 or more (`MILP_CENTRE_FIX_MIN_LP`), and it may take
+up to three times that relaxation's work (`MILP_CENTRE_FIX_WORK`), which is lost where nothing can be fixed. Work was
+counted, not time. The switch does nothing without presolve, with `MILP_NO_RESTART=1`, where several searches race
+(`--racing`), and in the smaller problems of the heuristics. Off by default.
+
+`MILP_CENTRE_FIX=2` asks for a stronger proof and bounds the cost. popso accepts solutions that miss a constraint by up to
+1e-6. Where a model has very large coefficients, such a miss can be worth a whole unit in a variable that value 1 has
+fixed, and value 1 can then end with a worse answer, or call a model infeasible that has solutions only within that
+tolerance. With value 2 no feasible point within the tolerance moves the fixed variables: what such points could add
+counts against the proof. In 160 small models built to show this, value 1 ends with a worse answer on 7 and with
+INFEASIBLE on 16 that have a solution, value 2 on none.
+
+With value 2 the attempt also gets at most 1% of what is left of the work limit (`MILP_CENTRE_FIX_SHARE`; outside
+deterministic mode of the time limit too). Before the second relaxation it spends up to a tenth of that on a test: it tries
+to move a random sample of at most 21 of the variables off their bounds, and goes on only where this shows that the
+relaxation holds one of them. The sample misses a set that could be fixed with odds of at most 1 in 100, but a set is also
+given up where the test or the second relaxation does not fit into the limit, so value 2 can fix nothing where value 1
+does. `MILP_CENTRE_FIX_SAMPLE=0` leaves the test out. In deterministic runs of a development version after v0.28.0 (4
+threads, a work limit of 2e11, 3 GB of memory):
+
+- neos-1601936 is solved with three of the seeds 1 to 6, and with none of them without the switch. This is fewer than the
+  four that had been asked of it beforehand. With the other three seeds the best solution at the limit is better than
+  without the switch (111, 9 and 5 instead of 22227, 42149 and 305).
+- On twelve other models (three seeds each) the attempt ends with the test and fixes nothing. They take 0.2% more work in
+  all, 1.8% at most in one run, for the same answers after the same number of nodes. uccase12 takes 0.7% more instead of
+  42%.
+- On satellites3-25 the test ends without an answer. The attempt takes 0.07% of the work limit instead of 70%, and the
+  bound at the limit is the same as without the switch.
+
+**popso as a solver of PuLP.** The Python package has an adapter for PuLP 4: after `import popso.pulp_solver`,
+`problem.solve(pulp.getSolver("POPSO_CMD"))` solves a PuLP problem with popso. It runs the `popso` command and gives
+PuLP the status, the solution, the slacks and the bound, for an LP also dual values and reduced costs, and it takes a
+time limit, gaps, a node limit, a number of threads, a start from the variables' values and a file for the log. PuLP is
+needed only by this module. A problem with special ordered sets is refused, because PuLP leaves them out of the file
+that popso reads; `help(popso.pulp_solver)` lists what else the adapter does not give. PuLP's own solver tests run on
+it in the public CI, with PuLP 4.4.0.
+
+**Two bound lines in an MPS file for the same bound of a column give a warning.** `FX 0`, then `UP 4` was read as 0 to
+4 without a word. The later line still holds (`BV` has its own rule since v0.29.0), now with a warning, once for each column
+and bound. When many columns are like this, the first ones are named and the others counted. The usual pairs, such as
+`MI` with `UP` or `LO` with `UP`, give none.
+
+**The warnings of the file readers can be read from C and Python.** The library prints nothing by default, so a program
+never heard that a model file was odd. Now `popso_num_read_warnings` and `popso_get_read_warning` give the warnings of
+the last `popso_read_mps` or `popso_read_lp`, and in Python `Model.read_warnings` is the list of them.
+
+**Opt-in: the bound of a mixed-integer quadratic model stays at or below the optimum.** Fault: for a model with integer
+variables, linear constraints and a convex quadratic objective popso could print a bound that is above the optimum
+(below it when maximizing), by at most the requested gap. The status and the solution were right within that gap, but
+the bound was not proven: a small model with the optimum 1001.16 ended OPTIMAL at 1001.2 with the bound 1001.2 and a gap
+of 0 at default settings. The search may drop solutions that are better than the best one found by less than the gap, and
+the bound did not show it. The fault is in v0.4.2 and in every later version that was tried, v0.27.0 included. With
+`MILP_MIQP_GAP_BOUND=1` the bound takes these solutions into account; the tree search, the solution and the status are
+the same. When the search has closed its gap, popso also solves the parts that it dropped (at most 1,000 relaxations and
+a few seconds), so that a bound that was right stays as it is and one that was not becomes the optimum. Where that limit,
+or the time limit, comes first, the bound can be lower than without the switch, within the requested gap. With the switch
+a difference between objective and bound that is within `--abs-gap` is printed as a gap of 0: for an objective of 0 and a
+bound of -5.6e-11 the line read 56%. Off by default; without it `--gap 0` avoids the fault up to the absolute gap, but
+takes longer.
+
+**A mistake on the command line gets a short answer.** After an unknown option, a missing or bad value or a missing model
+file, popso prints the error and the line `Try 'popso --help'.`, no longer the whole help text. The exit status is still
+2.
+
+**The README thanks the contributors.** Its new section "Thanks" names those whose reports and code are part of popso.
+
+**Known issues:**
+- Of the three kinds of wrong answers on quadratic models that v0.29.0 lists, all are cured on the models that they were
+  found on: the cone with a constant (`MILP_CONE_REST`), the form that misses convexity by less than 1e-10, and with it
+  the answer OPTIMAL where a better solution exists (`MILP_NEAR_CONVEX`). What stays of them:
+  - Two kinds of models that miss convexity by less than 1e-10 are not covered: where 474 or more variables are
+    connected by products, and continuous models with linear constraints and an unbounded objective of this kind. The
+    item above says more.
+  - Two of 100 constructed models with cones whose shifts of 1e8 cancel each other are still answered wrong.
+  - Some models that were answered right need longer or lose their proof, among them QPLIB_2881, which is named above
+    with the way round. Of the 81 constructed models behind v0.29.0's list 40 ended wrong with the old values, and now
+    none is off by more than the gap. But six that were exact are now up to 7e-5 off optima of 0.001 to 0.01, because
+    the default gap of 1e-4 counts as an absolute one below an objective of 1, and two end at the time limit with a
+    valid bound. A smaller `--gap` asks for more.
+- `--deterministic` with several threads repeats now on the unbounded models that v0.29.0 lists, and the heuristic for
+  nonconvex models no longer stops by the clock there. QPLIB_10021 and QPLIB_10051, on the list since v0.27.0, gave the
+  same answer and counts in six equal runs each, and QPLIB_5577 in three (one thread, one machine without other load).
+  It was not tried on a machine with other jobs, where the differences were seen.
+- On a model with integer variables and a convex quadratic objective the reported bound can lie above the optimum by up
+  to the gap (1001.2 for an optimum of 1001.16). The solution is right within the gap. `MILP_MIQP_GAP_BOUND=1` (opt-in,
+  above) repairs the bound, and `--gap 0` avoids the fault.
+- Quadratic constraints far from the origin are not always answered: of the sets of 594 and 2,407 models that v0.28.0's
+  notes name, 3 and 583 ended without an answer in v0.29.0, and none wrongly. They were not counted anew; in the part of
+  them that ran with this version's defaults no right answer is lost.
+- A model with one long convex quadratic constraint that has no solution still ends without an answer where the
+  constraint has more than about 2,080 columns. It gives up sooner now, but with integer variables it can run to its
+  time limit. `MILP_OA_SIDE_EXACT=0` is the way back to v0.27.0's behaviour.
+- With `MILP_CONIC_SPARSE=1` (opt-in) a convex constraint with cross terms and 4,000 to 8,000 columns can take as long
+  as the time limit and 0.5 to 1.6 GB of memory.
+- A short time limit can still be overrun on large models. Of ten that were run again with a limit of 5 seconds (4
+  threads), the command for square41 ended 3.2 to 3.8 seconds late, most of it the reading of the file, which the limit
+  does not count; the solve itself ended 0.6 to 1.1 seconds late. With the old values it is about the same. The other
+  commands ended at most 0.7 seconds late, and neos-5018451-chiese, 1.4 seconds late with the old values, is solved in
+  time. neos-4984115-canche, which v0.29.0's list says keeps its limit, ended 2.2 seconds late in one run of a
+  development version after this one: where the limit falls into the check of a new solution, two linear programs can
+  still take a second each.
+- neos-3118745-obra takes longer on two of three seeds than in v0.29.0, as the item on `MILP_LEVEL_CLIMB` says; with
+  that, it and supportcase34, which v0.29.0 lists, are solved on all three seeds.
+- Six models take about 1.2 to 1.6 times as long at 4 threads as with v0.29.0 in the same measurement (seeds 1, 2 and
+  3): neos-4738912-atrato 49, 86 and 38 s instead of 39, 30 and 32 s, nexp-150-20-8-5 27, 77 and 33 s instead of 12, 72
+  and 30 s, netdiversion 82, 76 and 49 s instead of 51, 63 and 48 s, neos5 73, 51 and 29 s instead of 66, 32 and 27 s,
+  n2seq36q 16, 15 and 96 s instead of 26, 20 and 25 s, and sct2 21, 12 and 18 s instead of 10, 19 and 13 s. In the
+  deterministic runs both versions search the same number of nodes on each of them. neos-2978193-inde, which v0.29.0
+  lists, takes 11, 11 and 20 s instead of 16, 38 and 13 s, also with the same nodes there.
+- neos-3216931-puriri is solved at 4 threads on one of the three seeds within 120 s. v0.29.0 solves it on all three, on
+  two of them in 116 and 118 s, just below the limit. The deterministic runs, which do not solve it, have the same
+  number of nodes in both versions.
+- neos-933966 takes 25, 9 and 31 s at 4 threads, and v0.29.0 30, 7 and 34 s in the same measurement. v0.22.0 took 9 to
+  14 s in v0.23.0's measurement on the same machine. In v0.23.0 `MILP_INC_DIVE_PACE=0` proves it at the root again.
+- supportcase33 is solved at 4 threads by neither version on any of the three seeds. In its own measurement v0.29.0
+  solved it on one, and v0.23.0 on two. `MILP_CDS_PROVE=0` turns off v0.24.0's second search, which takes a part of the
+  threads' time there.
+- momentum1 has no solution at the time limit on seed 1 at 4 threads, where v0.29.0 has one. Neither version solves it
+  on any seed. In the deterministic runs both search the same number of nodes on it. rd-rplusc-21, which v0.29.0 lists
+  without a solution, has one on all three seeds now and with v0.29.0 on two in the same measurement; neither version
+  solves it.
+- acc-tight5 can still get much dearer than in v0.22.0 on some seeds, as v0.23.0 lists it, and blp-ic98 is slower at 8
+  threads than in v0.24.0, as v0.25.0 lists it. Neither was measured again.
+- The three points that v0.26.0 lists for models solved part by part (`MILP_BLOCK_SPLIT=1`) stay. They were not measured
+  again.
+- The solver can use more memory than `--mem-limit` allows. In the runs with 4 threads, with a limit of 8192 MB,
+  neos-5114902-kasavu ends with MEMORY_LIMIT on all three seeds in both versions, with a solution each time. In the
+  deterministic runs, with a limit of 3000 MB, neos-5114902-kasavu and neos-848589 end with MEMORY_LIMIT on all three
+  seeds and neos-5049753-cuanza and savsched1 on one, the same runs as in v0.29.0.
+- The other known issues stay as v0.29.0 and the releases before it list them. Of the 38,000 linear models built to
+  break the solver 291 are answered wrongly, the same ones as in v0.29.0. One that v0.29.0 answers ends NUMERIC now
+  (`MILP_REPAIR_ROWS`); its answer held only within the tolerances.
+
 ## v0.29.0 — 2027-01-01
 
 Seventeen more small defaults change. Eight of them repair wrong answers, on quadratic models and where a binary

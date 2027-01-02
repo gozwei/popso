@@ -31,7 +31,7 @@ std::unique_ptr<Separator> make(int cls) {
 // `data`, which hold in the smaller box too, as its implications and conflicts do.
 CutData cut_data(const MipProblem& q, const CutData& data) {
   CutData d = data;
-  d.build(q);
+  d.build(q, data.lot_sizing ? LotSizing::Yes : LotSizing::No);
   const Index n = std::min(q.num_cols(), static_cast<Index>(std::min(data.vlb.size(), data.vub.size())));
   for (Index j = 0; j < n; ++j) {
     for (const bool upper : {false, true}) {

@@ -1,6 +1,6 @@
 #pragma once
-// MILP_NEAR_CONVEX (T-1361; on by default since T-1389, 0: off; read per solve): a quadratic form that is convex only up to
-// an increase of its diagonal is not taken as convex.
+// MILP_NEAR_CONVEX (T-1361, T-0961; 2 by default since T-1422, 1 since T-1389, 0: off; read per solve): a quadratic form
+// that is convex only up to an increase of its diagonal is not taken as convex.
 //
 // check_convexity (qp.cpp) passes a form f whose diagonal has to be raised by up to 1e-6 of itself, says so (`perturbed`)
 // and gives the raise. The routes for convex models read `convex` alone. For a row f(x) <= b their tangents are then not
@@ -21,8 +21,15 @@
 //
 // Not touched: a form whose test needs no raise (then nothing changes at all), a row with two finite sides (nonconvex to
 // every route), and the objective of a continuous model without quadratic rows, whose bound has a proof of its own
-// (MILP_QP_BOUND, MILP_QP_DEFECT). A form that misses convexity by less than 1e-10 of its diagonal passes without a raise
-// and is taken as convex as before.
+// (MILP_QP_BOUND, MILP_QP_DEFECT).
+//
+// 1: a form that misses convexity by less than 1e-10 of its diagonal passes without a raise and is taken as convex as before.
+// 2 (T-0961): the same, and such a form is one of these too. In columns up to 1,000,000 a miss of 5e-11 is worth 100: the
+// row x^2 - 2.0000000001 x y + y^2 <= 4 allows x - y = 10.198, and the answer was 2. The test is check_convexity's strict
+// one, which a semidefinite form passes however singular it is, so that it is solved as before. The raise is twice the
+// test's. A form whose miss cannot be worth more than 1e-7 of its side (1e-7 of the objective) in the columns' bounds is
+// left as it is: a tangent or a node bound is wrong by no more than that. The objective of a continuous model with linear
+// rows is tested the same way (quadratic_route), and its own proof takes the shift off the bound.
 
 #include <utility>
 #include <vector>
@@ -32,6 +39,7 @@
 
 namespace milp {
 
+int near_convex_level();
 bool near_convex_enabled();
 
 class NearConvex {

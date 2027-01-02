@@ -60,6 +60,8 @@ struct ConicOptions {
   bool careful = false;
   // What a residual weighs against the gap in the choice of the iterate that is returned at reduced accuracy.
   double residual_weight = 1.0;
+  // Fill ConicResult::cone_to_apex.
+  bool apex_trend = false;
   const Logger* log = nullptr;  // level 1: summary, 2: one line per iteration
 };
 
@@ -73,6 +75,9 @@ struct ConicResult {
   // Optimal with residuals and gap only below 1e-6 (the best iterate once the method could not reach the options'
   // tolerances).
   bool reduced_accuracy = false;
+  // With ConicOptions::apex_trend and a point: per cone, 1 where s goes to the cone's apex while z stays inside its cone
+  // and away from 0, by how they changed over the last steps (socp.cpp). Empty where there are too few steps to tell.
+  std::vector<char> cone_to_apex;
   double time = 0.0;
 };
 

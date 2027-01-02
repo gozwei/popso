@@ -30,7 +30,30 @@ const char* to_string(QpStatus s) {
   return "?";
 }
 
-ConvexityResult check_convexity(const SparseMatrix& Q, bool fine) {
+namespace {
+
+// The most columns that cross terms connect: what the rounding of a factorization of the lower triangle grows with.
+Index largest_block(Index n, const std::vector<Index>& J, const std::vector<Index>& I) {
+  std::vector<Index> up(static_cast<size_t>(n)), size(static_cast<size_t>(n), 1);
+  for (Index c = 0; c < n; ++c) up[c] = c;
+  const auto top = [&](Index c) {
+    while (up[c] != c) c = up[c] = up[up[c]];
+    return c;
+  };
+  Index most = 1;
+  for (size_t t = 0; t < J.size(); ++t) {
+    Index a = top(J[t]), b = top(I[t]);
+    if (a == b) continue;
+    if (size[a] < size[b]) std::swap(a, b);
+    up[b] = a, size[a] += size[b];
+    most = std::max(most, size[a]);
+  }
+  return most;
+}
+
+}  // namespace
+
+ConvexityResult check_convexity(const SparseMatrix& Q, bool fine, bool strict) {
   ConvexityResult r;
   const Index n = Q.num_major;
   std::vector<double> diag(static_cast<size_t>(n), 0.0);
@@ -84,7 +107,7 @@ ConvexityResult check_convexity(const SparseMatrix& Q, bool fine) {
       const double v = Q.value[k];
       if (i == j || v == 0.0) continue;
       if (cmap[i] < 0 || cmap[j] < 0) {
-        if (std::abs(v) <= tiny) continue;
+        if (std::abs(v) <= tiny && !strict) continue;
         if (std::abs(v) <= 1e-6 * maxabs) {
           // A tiny cross term on a column without a square term (QPLIB_8515: 1.5625e-8 x2 x3, no x3^2; an eigenvalue
           // of -1.5e-17): |v| on both diagonals makes [|v| v; v |v|] PSD, the rest is tested without the term.
@@ -149,6 +172,28 @@ ConvexityResult check_convexity(const SparseMatrix& Q, bool fine) {
     for (Index c = 0; c < nc; ++c) value[start[c]] = 1.0 + shift;
     if (!chol.factorize(value)) break;
     if (chol.num_wrong_sign() == 0) {
+      const double block = strict ? static_cast<double>(largest_block(nc, J, I)) : 0.0;
+      const double rounding = 4.0 * (block + 1.0) * (block + 2.0) * 0x1p-53;
+      if (strict && shift < 5e-10 && rounding < 1e-10) {
+        const auto passes = [&](double less) {
+          for (Index c = 0; c < nc; ++c) value[start[c]] = 1.0 + less;
+          return chol.factorize(value) && chol.num_wrong_sign() == 0;
+        };
+        if (!passes(rounding)) {
+          double least = 1e-10;
+          for (const double less : {1e-14, 1e-13, 1e-12, 1e-11}) {
+            if (less > rounding && passes(less)) {
+              least = less;
+              break;
+            }
+          }
+          if (r.diag_shift.empty()) r.diag_shift.assign(static_cast<size_t>(n), 0.0);
+          for (Index j = 0; j < n; ++j)
+            if (cmap[j] >= 0) r.diag_shift[j] += (least + rounding) * diag[j];
+          r.perturbed = true;
+          r.message = "Q is positive semidefinite only up to a relative 1e-10 or less; its diagonal was increased by that much";
+        }
+      }
       if (shift > 1e-10) {
         if (r.diag_shift.empty()) r.diag_shift.assign(static_cast<size_t>(n), 0.0);
         for (Index j = 0; j < n; ++j)

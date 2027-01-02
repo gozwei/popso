@@ -5,6 +5,8 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <utility>
 
 namespace milp {
@@ -81,17 +83,216 @@ class OddClasses {
 
 std::atomic<long long> g_runs{0};
 
+// The numbers that counting reads: whole, and at most 2^31 in size.
+bool whole31(double v) { return std::abs(v) <= 0x1p31 && v == std::floor(v); }
+
+// Sums within +-kMost that refuse what would leave it: a signed overflow is undefined.
+constexpr long long kMost = std::numeric_limits<long long>::max();
+
+bool add_to(long long& s, long long v) {
+  if (v > 0 ? s > kMost - v : s < -kMost - v) return false;
+  s += v;
+  return true;
+}
+bool add_product(long long& s, long long a, long long b) {
+  if (a == 0 || b == 0) return true;
+  if (a < -kMost || b < -kMost || std::abs(a) > kMost / std::abs(b)) return false;
+  return add_to(s, a * b);
+}
+
+// One reading of counted_rows(): an equation is a supply row, or else a demand row.
+CountedRows count_once(const MipProblem& p, bool equations_supply, const std::function<bool()>& stop) {
+  const Index m = p.num_rows(), n = p.num_cols();
+  CountedRows r;
+  auto stopped = [&] { return r.stopped = stop && stop(); };
+  auto fixed = [&p](Index j) { return p.col_lb[j] == p.col_ub[j]; };
+  if (stopped()) return r;
+  r.work = 2LL * m + n + p.A.nnz();
+
+  // The sign of a row's coefficients, 1 or -1; 0: it has none, 2: it is not read. `shift`: its value at the lower bounds.
+  std::vector<signed char> sign(static_cast<size_t>(m), 0);
+  std::vector<long long> shift(static_cast<size_t>(m), 0);
+  for (Index j = 0; j < n; ++j) {
+    const bool read = p.is_int[j] && whole31(p.col_lb[j]);
+    for (Index e = p.A.begin(j); e < p.A.end(j); ++e) {
+      const Index i = p.A.index[e];
+      const double a = p.A.value[e];
+      if (a == 0.0 || sign[i] == 2) continue;
+      const signed char s = a > 0 ? 1 : -1;
+      const bool ok = read && whole31(a) && (sign[i] == 0 || sign[i] == s) &&
+                      add_product(shift[i], static_cast<long long>(std::abs(a)), static_cast<long long>(p.col_lb[j]));
+      sign[i] = ok ? s : 2;
+    }
+  }
+  for (const MipProblem::LiftedRow& lr : p.lifted_rows) sign[lr.row] = 2;
+
+  // Supply and demand rows, and their sides: of the row times its sign, less the shift.
+  enum Kind : char { Neither, Supply, Demand };
+  std::vector<Kind> kind(static_cast<size_t>(m), Neither);
+  std::vector<long long> side(static_cast<size_t>(m), 0);
+  bool any_supply = false, any_demand = false;
+  for (Index i = 0; i < m; ++i) {
+    if (sign[i] == 0 || sign[i] == 2) continue;
+    const double lo = sign[i] > 0 ? p.row_lb[i] : -p.row_ub[i], hi = sign[i] > 0 ? p.row_ub[i] : -p.row_lb[i];
+    long long least = 0, most = 0;
+    auto shifted = [&](double v, long long& to) {
+      if (!whole31(v)) return false;
+      to = static_cast<long long>(v);
+      return add_to(to, -shift[i]);
+    };
+    if ((is_finite(lo) && !shifted(lo, least)) || (is_finite(hi) && !shifted(hi, most))) continue;
+    const bool equation = is_finite(lo) && lo == hi, below = is_finite(lo) && least > 0;  // else its lower side says nothing
+    if (equation ? equations_supply : is_finite(hi) && !below) {
+      kind[i] = Supply, side[i] = most, any_supply = true;
+    } else if (equation || (below && !is_finite(hi))) {
+      kind[i] = Demand, side[i] = least, any_demand = true;
+    }
+  }
+  if (!any_supply || !any_demand) return r;
+
+  // What the supply rows give to every column. A demand row with a column that gets nothing takes nothing.
+  if (stopped()) return r;
+  r.work += 2LL * p.A.nnz();
+  std::vector<long long> left(static_cast<size_t>(n), 0);
+  for (Index j = 0; j < n; ++j) {
+    for (Index e = p.A.begin(j); e < p.A.end(j); ++e) {  // below 2^31 rows with at most 2^31 each: no overflow
+      if (kind[p.A.index[e]] == Supply) left[j] += static_cast<long long>(std::abs(p.A.value[e]));
+    }
+    if (left[j] != 0 || fixed(j)) continue;
+    for (Index e = p.A.begin(j); e < p.A.end(j); ++e) {
+      if (kind[p.A.index[e]] == Demand) kind[p.A.index[e]] = Neither;
+    }
+  }
+  // The connected parts: the demand rows of a column, and its supply rows with them.
+  std::vector<Index> up(static_cast<size_t>(m));
+  for (Index i = 0; i < m; ++i) up[i] = i;
+  auto part = [&up](Index i) {
+    while (up[i] != i) i = up[i] = up[up[i]];
+    return i;
+  };
+  for (Index j = 0; j < n; ++j) {
+    if (fixed(j)) continue;
+    Index one = -1;
+    for (Index e = p.A.begin(j); e < p.A.end(j) && one < 0; ++e) {
+      if (kind[p.A.index[e]] == Demand) one = p.A.index[e];
+    }
+    if (one < 0) continue;
+    for (Index e = p.A.begin(j); e < p.A.end(j); ++e) {
+      if (kind[p.A.index[e]] != Neither) up[part(p.A.index[e])] = part(one);
+    }
+  }
+
+  // The demand rows one after the other, each as often as its columns have enough left. `open`: of a part, the sides of
+  // its supply less those of its demand as often as taken, or kMost where the sum is refused.
+  if (stopped()) return r;
+  r.work += 2LL * p.A.nnz();
+  const SparseMatrix rows = p.A.transpose();
+  std::vector<long long> times(static_cast<size_t>(m), 0), open(static_cast<size_t>(m), 0);
+  std::vector<char> taken(static_cast<size_t>(m), 0);  // of a part: one of its demand rows took something
+  for (Index i = 0; i < m; ++i) {
+    if (kind[i] != Demand) continue;
+    long long t = kMost;
+    for (Index e = rows.begin(i); e < rows.end(i); ++e) {
+      if (rows.value[e] == 0.0 || fixed(rows.index[e])) continue;
+      t = std::min(t, left[rows.index[e]] / static_cast<long long>(std::abs(rows.value[e])));
+    }
+    if (t == 0 || t == kMost) continue;  // the latter: all of its columns are fixed
+    for (Index e = rows.begin(i); e < rows.end(i); ++e) {
+      if (!fixed(rows.index[e])) left[rows.index[e]] -= t * static_cast<long long>(std::abs(rows.value[e]));
+    }
+    const Index c = part(i);
+    times[i] = t, taken[c] = 1;
+    if (open[c] != kMost && !add_product(open[c], -t, side[i])) open[c] = kMost;
+  }
+  for (Index i = 0; i < m; ++i) {
+    if (kind[i] != Supply) continue;
+    const Index c = part(i);
+    if (open[c] != kMost && !add_to(open[c], side[i])) open[c] = kMost;
+  }
+
+  // The parts with nothing open.
+  r.y.assign(static_cast<size_t>(m), 0);
+  for (Index i = 0; i < m; ++i) {
+    const Index c = part(i);
+    if (!taken[c] || open[c] != 0) continue;
+    r.parts += c == i;
+    if (kind[i] == Supply) r.y[i] = sign[i], ++r.supply;
+    if (kind[i] == Demand && times[i] > 0) r.y[i] = -sign[i] * times[i], ++r.demand;
+    r.rows += r.y[i] != 0 && p.row_lb[i] != p.row_ub[i];
+  }
+  if (r.rows == 0) r.y.clear();
+  return r;
+}
+
+// The side at which row i is an equation: its own, or for an inequality the one that its multiplier names. False: it is none.
+bool equation_side(const MipProblem& p, const std::vector<long long>* y, Index i, double& side) {
+  const bool tight = y && (*y)[i] != 0;
+  if (p.row_lb[i] != p.row_ub[i] && !tight) return false;
+  side = tight && (*y)[i] > 0 ? p.row_ub[i] : p.row_lb[i];
+  return true;
+}
+
 }  // namespace
+
+CountedRows counted_rows(const MipProblem& p, const std::function<bool()>& stop) {
+  const Index m = p.num_rows();
+  CountedRows r = count_once(p, false, stop);
+  if (r.stopped) return r;
+  CountedRows s = count_once(p, true, stop);
+  s.work += r.work + m;
+  if (s.stopped || r.rows == 0) return s;
+  r.work = s.work;
+  if (s.rows == 0) return r;
+  // An inequality has the same sign in both, so none of them gets lost in the sum. An equation's multipliers may cancel.
+  bool fit = true;
+  for (Index i = 0; i < m && fit; ++i) fit = add_to(s.y[i], r.y[i]);
+  if (!fit) return r;  // the first reading's are a proof by themselves
+  if (r.rows >= s.rows) s.parts = r.parts, s.supply = r.supply, s.demand = r.demand;
+  s.rows = 0;
+  for (Index i = 0; i < m; ++i) s.rows += s.y[i] != 0 && p.row_lb[i] != p.row_ub[i];
+  return s;
+}
+
+// The proof is in the header, "Why counting proves equality".
+bool counted_rows_hold(const MipProblem& p, const std::vector<long long>& y) {
+  const Index m = p.num_rows(), n = p.num_cols();
+  if (static_cast<Index>(y.size()) != m) return false;
+  // At every point least <= g x <= most: the sum of y times the sides that y names, and the least value of the form
+  // g x = sum of y (a x) over the columns' bounds.
+  long long most = 0, least = 0;
+  for (Index i = 0; i < m; ++i) {
+    if (y[i] == 0) continue;
+    const double side = y[i] > 0 ? p.row_ub[i] : p.row_lb[i];
+    if (!whole31(side) || !add_product(most, y[i], static_cast<long long>(side))) return false;
+  }
+  for (const MipProblem::LiftedRow& lr : p.lifted_rows) {
+    if (y[lr.row] != 0) return false;  // it has products besides the matrix
+  }
+  for (Index j = 0; j < n; ++j) {
+    long long g = 0;
+    for (Index e = p.A.begin(j); e < p.A.end(j); ++e) {
+      const long long yi = y[p.A.index[e]];
+      if (yi == 0) continue;
+      if (!whole31(p.A.value[e]) || !add_product(g, yi, static_cast<long long>(p.A.value[e]))) return false;
+    }
+    if (g == 0) continue;
+    const double bound = g > 0 ? p.col_lb[j] : p.col_ub[j];
+    if (!whole31(bound) || !add_product(least, g, static_cast<long long>(bound))) return false;
+  }
+  return least == most;  // least > most: p has no point at all, which an LP sees too; not claimed here
+}
 
 long long parity_infeas_runs() { return g_runs.load(std::memory_order_relaxed); }
 
-bool parity_contradiction(const MipProblem& p, const std::vector<Index>& rows) {
+bool parity_contradiction(const MipProblem& p, const std::vector<Index>& rows, const std::vector<long long>* y) {
+  if (y && !counted_rows_hold(p, *y)) return false;
   std::vector<char> in(static_cast<size_t>(p.num_rows()), 0);
   bool side = false;
   for (Index i : rows) {
-    if (i < 0 || i >= p.num_rows() || in[i] || p.row_lb[i] != p.row_ub[i] || !whole(p.row_lb[i])) return false;
+    double b = 0.0;
+    if (i < 0 || i >= p.num_rows() || in[i] || !equation_side(p, y, i, b) || !whole(b)) return false;
     in[i] = 1;
-    side = side != odd(p.row_lb[i]);
+    side = side != odd(b);
   }
   if (!side) return false;
   for (const MipProblem::LiftedRow& lr : p.lifted_rows) {
@@ -121,16 +322,25 @@ ParityInfeasResult parity_infeas(const MipProblem& p, const ParityInfeasOptions&
   g_runs.fetch_add(1, std::memory_order_relaxed);
   if (stopped()) return end(Outcome::Stopped);
 
+  r.work = m;
+  const std::vector<long long>* y = nullptr;  // the multipliers that make equations of inequalities
+  if (opt.counted) {
+    r.counted = counted_rows(p, opt.stop);
+    r.work += r.counted.work;
+    if (r.counted.stopped || stopped()) return end(Outcome::Stopped);
+    if (r.counted.rows > 0) y = &r.counted.y;
+  }
+
   // The equations with whole sides.
   Classes rows(m);
-  r.work = m;
   for (Index i = 0; i < m; ++i) {
-    if (p.row_lb[i] != p.row_ub[i] || !whole(p.row_lb[i])) {
+    double b = 0.0;
+    if (!equation_side(p, y, i, b) || !whole(b)) {
       rows.join(rows.out(), i);
       continue;
     }
     ++r.equations;
-    if (odd(p.row_lb[i])) rows.set_odd(i);
+    if (odd(b)) rows.set_odd(i);
   }
   for (const MipProblem::LiftedRow& lr : p.lifted_rows) {
     if (rows.of(lr.row) != rows.out()) rows.join(rows.out(), lr.row);
@@ -271,7 +481,7 @@ ParityInfeasResult parity_infeas(const MipProblem& p, const ParityInfeasOptions&
     if (in[rows.of(i)]) r.rows.push_back(i);
   }
   r.work += 2LL * m + n + p.A.nnz();
-  if (parity_contradiction(p, r.rows)) return end(Outcome::Found);
+  if (parity_contradiction(p, r.rows, y)) return end(Outcome::Found);
   r.rows.clear();
   return end(Outcome::Refused);
 }

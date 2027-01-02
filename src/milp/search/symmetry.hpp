@@ -71,6 +71,9 @@ struct Symmetry {
   // detection was not aborted.
   int gave_up = 0;
   Index moved_cols = 0;   // columns moved by some generator
+  // Cells of columns after the first refinement; the orbits of any group only split them, so there are at least as many
+  // orbits. 0: the detection ended before. Only a bound (MILP_ORBIT_PROOF): a cell need not be an orbit.
+  Index coarse = 0;
 
   bool empty() const { return gens.empty(); }
   int num_generators() const { return static_cast<int>(gens.size()); }

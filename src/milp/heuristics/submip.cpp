@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <random>
 #include <utility>
 
@@ -125,7 +126,8 @@ PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent) {
   o.exact_side_keep = false;
   // A sub-MIP's rows are a presolve's output, not the model's own (parity_fix.hpp; T-0737).
   o.parity_fix = false;
-  o.parity_infeas = false;  // nor its numbers (parity_infeas.hpp; T-1337)
+  o.parity_infeas = 0;  // nor its numbers (parity_infeas.hpp; T-1337)
+  o.near_rows = false;  // the same (near_rows.hpp; T-1417)
   // Its items were merged by the top presolve, if they were worth it (merge_items.hpp; T-0962).
   o.merge_items = false;
   // The same of the binary bounds that vi_binary_early merges (T-1046): one scan, in the top presolve.
@@ -136,6 +138,7 @@ PresolveOptions sub_mip_presolve_options(const PresolveOptions& parent) {
   o.lift_sym = 0;
   o.lift_sym_time = kInf;
   o.lift_sym_share = 1.0;
+  o.lift_sym_positions = false;
   // The objective's range, the parent's stop and its time limit are its own: the caller sets the sub-MIP's.
   o.obj_lower = -kInf, o.obj_upper = kInf;
   o.stop = nullptr;
@@ -173,6 +176,22 @@ void RinsFixset::check(SubMipLimits& lim, int round, FixedIntsCheck& c) const {
   c.set = &published_;
   lim.fixed_check = &c;
 }
+
+namespace {
+
+// Whether solve_sub_mip presolves a sub-MIP of p: large problems first, since the fixings usually remove most of them.
+// Small ones are solved as they are (presolve saves little there, and on timtab1 its aggregations of general integers
+// made the sub-MIPs markedly less successful). Presolve does not know the implications of logical constraints.
+bool sub_mip_presolves(const MipProblem& p) {
+  static const bool no_presolve = std::getenv("MILP_SUBMIP_NO_PRESOLVE") != nullptr;
+  static const long long presolve_nnz = [] {
+    const char* e = std::getenv("MILP_SUBMIP_PRESOLVE_NNZ");
+    return e ? std::atoll(e) : 20000LL;
+  }();
+  return !no_presolve && p.A.nnz() >= presolve_nnz && p.implications.empty() && !p.nonlinear();
+}
+
+}  // namespace
 
 bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std::vector<double>& ub, double cutoff,
                    const SubMipLimits& limits, std::vector<double>& sol) {
@@ -224,7 +243,7 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
     const char* e = std::getenv("MILP_SUBMIP_VERBOSE");
     return e ? std::atoi(e) : 0;
   }();
-  Logger log(verbose);
+  Logger log(verbose, true);
   Timer timer;
   SearchOptions opts;
   opts.cutoff = cutoff;
@@ -234,6 +253,7 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
   opts.iteration_limit = limits.iteration_limit;
   opts.work_limit = limits.work_limit;
   opts.no_clock_caps = limits.deterministic;
+  opts.lot_sizing = limits.lot_sizing ? LotSizing::Yes : LotSizing::No;
   opts.solution_limit = limits.solution_limit;
   opts.check_resident = false;
   // The sub-MIP's root cut loop: MILP_SUB_CUT_ROUNDS = k (default -1: as the main search) at most k rounds
@@ -248,10 +268,6 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
   for (Index j = 0; j < p.num_cols(); ++j) free_ints += p.is_int[j] && lb[j] < ub[j];
   opts.root_cut_rounds = sub_cut_rounds;
   opts.root_cuts = sub_cuts && !(sub_cuts_free > 0 && static_cast<double>(free_ints) <= sub_cuts_free);
-  // Presolve large problems first: the fixings usually remove most of them. Small ones are
-  // solved as they are (presolve saves little there, and on timtab1 its aggregations of
-  // general integers made the sub-MIPs markedly less successful).
-  static const bool no_presolve = std::getenv("MILP_SUBMIP_NO_PRESOLVE") != nullptr;
   MipResult r;
   Presolver pre;
   PresolveOptions po = sub_mip_presolve_options(PresolveOptions::from_env());
@@ -260,12 +276,7 @@ bool solve_sub_mip(const MipProblem& p, const std::vector<double>& lb, const std
   po.stop = limits.stop;
   po.time_limit = limits.time_limit;
   po.obj_upper = cutoff;  // only a better point counts (vi_prop)
-  static const long long presolve_nnz = [] {
-    const char* e = std::getenv("MILP_SUBMIP_PRESOLVE_NNZ");
-    return e ? std::atoll(e) : 20000LL;
-  }();
-  // (Presolve does not know the implications of logical constraints.)
-  const bool presolve = !no_presolve && p.A.nnz() >= presolve_nnz && p.implications.empty() && !p.nonlinear();
+  const bool presolve = sub_mip_presolves(p);
   // Unbounded (or skipped): solve the unreduced problem, which classifies it precisely.
   const PresolveStatus ps = presolve ? pre.run(q, po, log) : PresolveStatus::Unbounded;
   const double t_presolve = timer.elapsed();
@@ -490,7 +501,12 @@ bool sub_mip_presolve_infeasible(const MipProblem& p, const std::vector<double>&
 bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const SubMipLimits& limits,
              std::vector<double>& sol, double target, int attempts, LpRensStats* out, bool stop_blind) {
   static const bool debug = std::getenv("MILP_SUBMIP_DEBUG") != nullptr;
+  // Whether presolve checks a dive's fixings at all (it knows no implications and no nonlinear rows), and whether only at
+  // the dive's end (MILP_LP_RENS_LATE, submip.hpp).
   static const bool no_pcheck = std::getenv("MILP_LP_RENS_NO_PRESOLVE") != nullptr;
+  const bool checked = !no_pcheck && p.implications.empty() && !p.nonlinear();
+  const char* const late_env = std::getenv("MILP_LP_RENS_LATE");
+  const bool late_on = checked && late_env && std::atoi(late_env) > 0;
   Timer timer;
   const Index n = p.num_cols();
   std::vector<Index> cols;  // integer columns free in the root LP
@@ -508,6 +524,7 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
   // Shared budget (time; deterministic: LP iterations incl. the dives) of all attempts.
   auto used_iters = [&] { return st.dive_iterations + ss_total.lp_iterations; };
   long long dive_work = 0;
+  long long again_work = 0;  // of the dives that were done again (as st.again_iterations): in the totals, in no budget
   auto used_work = [&] { return dive_work + ss_total.lp_work; };
   // A work budget reaches the dives' LP solves as iterations at the root LP's work per iteration so far.
   const long long work_per_iter = std::max<long long>(1, root.work() / std::max<long long>(1, root.iterations()));
@@ -515,8 +532,8 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
     if (limits.stats) {
       SubMipStats& o = *limits.stats;
       o.solves += ss_total.solves;
-      o.lp_iterations += ss_total.lp_iterations + st.dive_iterations;
-      o.lp_work += used_work();
+      o.lp_iterations += ss_total.lp_iterations + st.dive_iterations + st.again_iterations;
+      o.lp_work += used_work() + again_work;
       o.dive_iterations += ss_total.dive_iterations;
       o.fp_iterations += ss_total.fp_iterations;
       o.dive_wins += ss_total.dive_wins;
@@ -547,11 +564,24 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
   // of the time left binds at another step on a slower machine (square41, --deterministic -t 300: two runs of one
   // binary differed).
   const bool no_split = limits.deterministic && (limits.work_limit >= 0 || limits.iteration_limit >= 0);
-  for (int a = 0; a < attempts; ++a) {
-    const int left = attempts - a;
-    if (limits.time_limit - timer.elapsed() <= 0.0 || interrupted() || (limits.stop && limits.stop->load())) break;
-    if (limits.iteration_limit >= 0 && used_iters() >= limits.iteration_limit) break;
-    if (limits.work_limit >= 0 && used_work() >= limits.work_limit) break;
+  const auto over = [&] {
+    return limits.time_limit - timer.elapsed() <= 0.0 || interrupted() || (limits.stop && limits.stop->load());
+  };
+  const auto check_infeasible = [&](const std::vector<double>& lb, const std::vector<double>& ub) {
+    const long long work0 = work::now();
+    const bool infeasible = sub_mip_presolve_infeasible(p, lb, ub);
+    st.check_work += work::now() - work0;
+    ++st.checks;
+    return infeasible;
+  };
+  struct Dive {
+    std::vector<double> lb, ub;  // the bounds at its end
+    Index fixed = 0;             // the free integer columns that they fix
+    long long iterations = 0, work = 0;
+    int postponed = 0;  // checks that fell due and were not made
+  };
+  // The fixing dive of an attempt, `left` attempts to go with this one. late: without the presolve checks.
+  const auto fixing_dive = [&](int left, bool late) {
     DualSimplex lp = root;
     const long long work_start = lp.work();
     std::vector<double> lb(n), ub(n);
@@ -589,6 +619,7 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
     const double dive_time = (limits.time_limit - timer.elapsed()) / (no_split ? 1.0 : 2.0 * left);
     const double t_dive = timer.elapsed();
     Index fixed = count_fixed();
+    int postponed = 0;
     Index batch = std::max<Index>(1, (want - fixed) / 8);
     bool lp_ok = true;
     while (lp_ok && fixed < want) {
@@ -646,9 +677,13 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
         }
         // The LP accepts fixings at its own values without moving; presolve (light probing) on
         // the restricted problem catches some of what it misses.
-        if (ok && !no_pcheck && ++pchecks <= kMaxPresolveChecks && sub_mip_presolve_infeasible(p, lb, ub)) {
-          ok = false;
-          ++st.presolve_rejects;
+        if (ok && checked && ++pchecks <= kMaxPresolveChecks) {
+          if (late) {
+            ++postponed;
+          } else if (check_infeasible(lb, ub)) {
+            ok = false;
+            ++st.presolve_rejects;
+          }
         }
       }
       if (ok) {
@@ -668,24 +703,64 @@ bool lp_rens(const MipProblem& p, const DualSimplex& root, double cutoff, const 
       opt.time_limit = std::max(0.0, limits.time_limit - timer.elapsed());
       lp_ok = lp.solve(opt) == LpStatus::Optimal;
     }
-    st.dive_iterations += lp.iterations() - it_start;
-    dive_work += lp.work() - work_start;
     fixed = count_fixed();
+    return Dive{std::move(lb), std::move(ub), fixed, lp.iterations() - it_start, lp.work() - work_start, postponed};
+  };
+  std::optional<work::StopGrace> moved_stop;  // the thread's work stop once an attempt has been done again
+  for (int a = 0; a < attempts; ++a) {
+    const int left = attempts - a;
+    if (over()) break;
+    if (limits.iteration_limit >= 0 && used_iters() >= limits.iteration_limit) break;
+    if (limits.work_limit >= 0 && used_work() >= limits.work_limit) break;
+    Dive dive;
+    SubMipStats ss;
+    bool found = false;
+    // Nothing is checked or done again any more: the call has ended, or no LP of a second dive would be solved.
+    const auto ended = [&] { return over() || work::stop_reached(); };
+    // The attempt: its dive and its sub-MIP (none where the dive fixed nothing or everything). True (late only): presolve
+    // proved the fixings infeasible, so the attempt is to be done again with the checks.
+    const auto attempt = [&](bool late) {
+      dive = fixing_dive(left, late);
+      st.dive_iterations += dive.iterations;
+      dive_work += dive.work;
+      st.postponed += dive.postponed;
+      if (st.after_dive) st.after_dive();
+      const bool solve = dive.fixed > 0 && dive.fixed < ints;
+      const bool judge = dive.postponed > 0 && !(solve && sub_mip_presolves(p));  // the sub-MIP's presolve will not
+      if (judge && !ended() && check_infeasible(dive.lb, dive.ub) && !ended()) return true;
+      if (!solve) return false;
+      SubMipLimits lim = limits;
+      ss = SubMipStats();
+      lim.stats = &ss;
+      lim.min_fixed_fraction = 0.0;
+      lim.time_limit = (limits.time_limit - timer.elapsed()) / (no_split ? 1.0 : static_cast<double>(left));
+      if (limits.iteration_limit >= 0) {
+        lim.iteration_limit = std::max<long long>(1000, (limits.iteration_limit - used_iters()) / left);
+      }
+      if (limits.work_limit >= 0) lim.work_limit = std::max<long long>(1000000, (limits.work_limit - used_work()) / left);
+      found = solve_sub_mip(p, dive.lb, dive.ub, cutoff, lim, sol);
+      return dive.postponed > 0 && !found && ss.presolve_infeasible > 0 && !ended();
+    };
+    const bool late = late_on && pchecks < kMaxPresolveChecks;
+    const int pchecks0 = pchecks;
+    const std::vector<char> banned0 = late ? banned : std::vector<char>();
+    const long long stop_left = work::stop_left();
+    if (attempt(late)) {
+      // Again with the checks, as if the late attempt had not been: also with the work that the thread's stop left before
+      // it, from here to the end of the call.
+      ++st.again;
+      st.dive_iterations -= dive.iterations, st.again_iterations += dive.iterations;
+      dive_work -= dive.work, again_work += dive.work;
+      pchecks = pchecks0, banned = banned0;
+      moved_stop.emplace(stop_left);
+      attempt(false);
+    }
+    const Index fixed = dive.fixed;
     const double achieved = static_cast<double>(fixed) / static_cast<double>(ints);
     if (fixed == 0 || fixed == ints) {
       if (debug) std::fprintf(stderr, "LP-RENS attempt %d: fixed %d/%d, skipped\n", a, fixed, ints);
       break;
     }
-    SubMipLimits lim = limits;
-    SubMipStats ss;
-    lim.stats = &ss;
-    lim.min_fixed_fraction = 0.0;
-    lim.time_limit = (limits.time_limit - timer.elapsed()) / (no_split ? 1.0 : static_cast<double>(left));
-    if (limits.iteration_limit >= 0) {
-      lim.iteration_limit = std::max<long long>(1000, (limits.iteration_limit - used_iters()) / left);
-    }
-    if (limits.work_limit >= 0) lim.work_limit = std::max<long long>(1000000, (limits.work_limit - used_work()) / left);
-    const bool found = solve_sub_mip(p, lb, ub, cutoff, lim, sol);
     ss_total.solves += ss.solves;
     ss_total.lp_iterations += ss.lp_iterations;
     ss_total.lp_work += ss.lp_work;

@@ -9,6 +9,8 @@
     .venv/bin/python benchmarks/miplib/download.py --benchmark   # full benchmark set (240),
                                                                  # kept as .mps.gz (~640 MB)
     .venv/bin/python benchmarks/miplib/download.py --benchmark pk1 neos5   # some of them
+    .venv/bin/python benchmarks/miplib/download.py --infeasible32  # Mittelmann's 32 infeasible models
+                                                                 # (sets/infeasible32.txt), kept as .mps.gz
     .venv/bin/python benchmarks/miplib/download.py --heldout     # the held-out set, kept as .mps.gz
                                                                  # (rules: benchmarks/README.md)
     .venv/bin/python benchmarks/miplib/download.py --solu-only   # refresh json
@@ -16,8 +18,8 @@
 
 Instances are fetched from https://miplib.zib.de/WebData/instances/<name>.mps.gz.
 The subset / wide / candidate sets are decompressed to <name>.mps (historical;
-their set files name .mps); the benchmark set (sets/miplib_benchmark.txt) is
-kept gzipped: popso and lib/mps.py read .mps.gz directly.  The site publishes
+their set files name .mps); the benchmark set (sets/miplib_benchmark.txt) and
+sets/infeasible32.txt are kept gzipped: popso and lib/mps.py read .mps.gz directly.  The site publishes
 no checksums: a download is accepted when its byte count matches the HTTP
 Content-Length and the size recorded in miplib_solu.json (`gz_bytes`, from a
 HEAD request) and the whole gzip stream decompresses with valid CRCs; existing
@@ -52,6 +54,7 @@ INSTANCE_URL = BASE + "/WebData/instances/{name}.mps.gz"
 SOLU_URL = BASE + "/downloads/miplib2017-v37.solu"
 BENCHMARK_LIST_URL = BASE + "/downloads/benchmark-v2.test"  # source of sets/miplib_benchmark.txt
 BENCHMARK_SET = BENCH / "sets" / "miplib_benchmark.txt"
+INFEASIBLE32_SET = BENCH / "sets" / "infeasible32.txt"
 HELDOUT_SET = BENCH / "sets" / "heldout.txt"
 HELDOUT_JSON = BENCH / "reference" / "heldout_solu.json"  # status, objective, url, gz_bytes, sha256 of each model
 sys.path.insert(0, str(BENCH))
@@ -250,7 +253,8 @@ def update_solu(names, outdir: Path, sizes=None):
     # run.py --miplib runs "subset"; the wide set is benchmarks/sets/miplib_wide.txt
     # the benchmark set is also benchmarks/sets/miplib_benchmark.txt (run.py --set miplib_benchmark)
     data["sets"] = {"subset": SUBSET, "wide": sorted(SUBSET + WIDE_EXTRA, key=str.lower),
-                    "benchmark": benchmark_names()}
+                    "benchmark": benchmark_names(),
+                    "infeasible32": set_names(INFEASIBLE32_SET)}
     SOLU_JSON.parent.mkdir(parents=True, exist_ok=True)
     SOLU_JSON.write_text(json.dumps(data, indent=1) + "\n")
     return data
@@ -264,10 +268,13 @@ def main(argv=None):
     ap.add_argument("--benchmark", action="store_true",
                     help="the official benchmark set (240, sets/miplib_benchmark.txt), kept as .mps.gz; "
                          "with names: only those")
+    ap.add_argument("--infeasible32", action="store_true",
+                    help="Mittelmann's 32 infeasible models (sets/infeasible32.txt), kept as .mps.gz; "
+                         "with names: only those")
     ap.add_argument("--heldout", action="store_true",
                     help="the held-out set (sets/heldout.txt), kept as .mps.gz; with names: only those")
     ap.add_argument("--verify", action="store_true",
-                    help="--benchmark: also check the gzip CRC of files already present "
+                    help="--benchmark, --infeasible32: also check the gzip CRC of files already present "
                          "(--heldout always checks the SHA-256)")
     ap.add_argument("--out", default=str(HERE))
     ap.add_argument("--keep-gz", action="store_true")
@@ -279,7 +286,9 @@ def main(argv=None):
     if args.heldout:
         return main_heldout(args, outdir)
     if args.benchmark:
-        return main_benchmark(args, outdir)
+        return main_gz_set(args, outdir, benchmark_names(), "benchmark")
+    if args.infeasible32:
+        return main_gz_set(args, outdir, set_names(INFEASIBLE32_SET), "infeasible32")
     default = CANDIDATES if args.candidates else (SUBSET + WIDE_EXTRA if args.wide else SUBSET)
     names = args.names or default
     if not names:
@@ -349,20 +358,19 @@ def sha256(path: Path):
     return h.hexdigest()
 
 
-def main_benchmark(args, outdir: Path):
-    """--benchmark: download (part of) the 240-instance benchmark set as .mps.gz."""
-    full = benchmark_names()
+def main_gz_set(args, outdir: Path, full, label):
+    """--benchmark, --infeasible32: download (part of) a set as .mps.gz."""
     names = args.names or full
     unknown = [n for n in names if n not in full]
     if unknown:
-        print(f"not in the benchmark set: {unknown}", file=sys.stderr)
+        print(f"not in the {label} set: {unknown}", file=sys.stderr)
         return 1
     if args.solu_only:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(6) as ex:  # HEAD requests only
             sizes = dict(zip(full, ex.map(remote_size, full)))
         update_solu(full, outdir, sizes)
-        print(f"wrote {SOLU_JSON} ({len(full)} benchmark instances, "
+        print(f"wrote {SOLU_JSON} ({len(full)} {label} instances, "
               f"{sum(sizes.values()) / 1e6:.0f} MB gzipped in total)")
         return 0
     recorded = json.loads(SOLU_JSON.read_text())["instances"] if SOLU_JSON.exists() else {}

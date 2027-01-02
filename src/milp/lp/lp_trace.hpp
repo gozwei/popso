@@ -52,7 +52,7 @@
 // LP's lines, its "mark ry" too, are muted); "mark li" (level 1), the factorization that ends here searched a long
 // kernel row by an index (MILP_RANGE_REPAIR_STOP, T-1200, on since T-1210; its pivots are those without it);
 // "mark dr" (level 1), the reduced costs were recomputed over the rows with a nonzero dual (MILP_LP_DUALS_BY_ROW,
-// T-1382, off; the same values).
+// T-1382, on since T-1422; the same values).
 // Lines of a thread other than the first one that writes are tagged "T<k> " (runs meant for comparison use one
 // thread). The trace is buffered per thread and written at the end of every LP solve, when a buffer passes 1 MB
 // and when a thread ends.

@@ -38,14 +38,6 @@ std::atomic<double> g_rlt_undone_share{0.0};
 // MILP_CUT_OFF_KEEP (CutOffKeepCounts).
 std::atomic<long long> g_cut_off_loops{0}, g_cut_off_roots{0}, g_cut_off_kept{0};
 
-bool cuts_disabled_by_env() {
-#ifdef _MSC_VER
-#pragma warning(suppress : 4996)
-#endif
-  const char* v = std::getenv("MILP_NO_CUTS");
-  return v && *v && std::strcmp(v, "0") != 0;
-}
-
 // MILP_RLT: 0 off; 1 the RLT separator in every round of every cut loop; 2 the same, and its rows with a basic logical
 // leave at the end of the loop; 3 a second stage after the main search's root loops (CutLoopOptions::rlt_stage); 4 the
 // same, entered only when a probe within a small share of the root's work shows its gain (rlt_budget); any other value
@@ -295,6 +287,14 @@ CutOffKeepCounts cut_off_keep_counts() {
 
 bool rlt_stage_enabled() { return rlt_mode() == 3 || rlt_mode() == 4; }
 
+bool cuts_disabled() {
+#ifdef _MSC_VER
+#pragma warning(suppress : 4996)
+#endif
+  const char* v = std::getenv("MILP_NO_CUTS");
+  return v && *v && std::strcmp(v, "0") != 0;
+}
+
 bool root_metric_enabled() {
   static const bool on = [] {
     const char* v = std::getenv("MILP_ROOT_METRIC");
@@ -315,7 +315,7 @@ CutLoopStats root_cut_loop(const MipProblem& p, DualSimplex& lp, const SolverPar
                            bool time_share, bool obj_integral, const std::vector<double>* debug_point,
                            bool first_root, double obj_step, const std::function<int()>& probe_threads, const bool* quit,
                            long long prior_work, bool restart_root) {
-  if (cuts_disabled_by_env()) return CutLoopStats{};
+  if (cuts_disabled()) return CutLoopStats{};
   CutLoopOptions opt;
   opt.debug_point = debug_point;
   opt.first_root = first_root;

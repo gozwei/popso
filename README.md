@@ -180,7 +180,7 @@ x1 1
 | `--work-limit <w>` | with `--deterministic`: stop once the solve's work count (the `Work:` line, about 1 ns a unit) reaches w. Integer models with quadratic constraints or cones stop late, as the work of the interior-point method is not counted; models with a quadratic objective, and continuous ones with quadratic constraints or cones, may ignore the limit |
 | `--no-presolve` | disable presolve |
 | `--lp-method <m>` | LP algorithm for a pure LP and the MIP root LP: `auto` (default), `simplex` or `barrier` |
-| `--verbosity <0-3>` | 0 silent, 1 summary (default), 2 progress, 3 debug |
+| `--verbosity <0-3>` | 0 silent, 1 summary (default): sizes, root LP, cuts, progress of the search, answer, warnings; 2 also the counters of the solver's parts, 3 debug |
 | `--profile <file>` | after the solve, write a JSON profile of the model and the run (see below) |
 | `--write-anon <file>` | write an anonymized copy of the model as MPS and exit (see below; `--solve` solves as well) |
 | `--version` | print the version |
@@ -226,7 +226,8 @@ no names, no per-row or per-column data and no paths.
   reproduce the solution's objective (relative tolerance 1e-6; for fixed-MIP duals, if it is worse)
   they are dropped ("Duals: dropped" in the log, no duals returned). An interrupt or the time limit
   (at least 1 s is allowed for the recovery) also gives up on them.
-- **Continuous QPs**: from the interior point's final point (see below).
+- **Continuous QPs**, and continuous models with convex quadratic constraints or second-order cones: from the
+  interior point's final point (see below).
 - Signs, in the model's objective sense: when minimizing, y_i >= 0 at an active row lower bound and
   <= 0 at an upper one, d_j >= 0 at a variable's lower bound and <= 0 at its upper one; the opposite
   when maximizing.
@@ -267,9 +268,14 @@ End
   (1e-7 of a constraint's side, half of the objective's gap), and the rest goes to spatial branch-and-bound (see below),
   which can take much longer. OPTIMAL then means a gap of at most 1e-6 where the requested gap is less, as for a model
   that is not convex. Spatial branch-and-bound does not take logical constraints (semi-continuous variables, SOS,
-  indicators): with them the status can be NONCONVEX or NUMERIC. A form that lacks less than 1e-10 of its diagonal
-  counts as convex.
-  With `MILP_NEAR_CONVEX=0` in the environment such a form is taken as convex, as in v0.27.0 and older versions. The
+  indicators): with them the status can be NONCONVEX or NUMERIC.
+  A form that lacks less than 1e-10 of its diagonal is not taken as convex either, also in a continuous model with linear
+  constraints, down to the rounding of the test itself (5e-15 of the diagonal for two variables, 1e-10 for 474 or more
+  that are connected by products). Only where what it lacks is worth at most 1e-7 of the constraint's side (of 1 if the
+  side is smaller, and for the objective of a model that is not such a continuous one) does it still count as convex.
+  With `MILP_NEAR_CONVEX=1` in the environment a form that lacks less than 1e-10 counts as convex, and the answer can be
+  wrong where the variables have a very wide range. It can also take less time on such a model.
+  With `MILP_NEAR_CONVEX=0` every form that is convex up to 1e-6 is taken as convex, as in v0.28.0 and older versions. The
   answer can then be wrong where the variables have a wide range, with a status that does not say so: minimizing
   `(x^2 - 2.000001 x y + y^2) / 2` over integers from 0 to 10,000 gives OPTIMAL at -49.9 for an optimum of -50, and with
   the constraint `x^2 - 2.000001 x y + y^2 <= -80` popso says INFEASIBLE although x = y = 8,945 holds it.
@@ -303,6 +309,11 @@ End
   mode), it races the outer approximation in the MILP search (the objective's epigraph row and its
   tangent planes) on the other threads: the first to finish stops the other, else the better
   incumbent with the tighter bound is reported (`MILP_MIQP_RACE=0`: the MIQP search alone).
+  The bound printed can be above the optimum by up to the requested gap, because solutions that are
+  better than the incumbent by less than the gap may be dropped without the bound showing it; the
+  status and the solution are right within the gap. `MILP_MIQP_GAP_BOUND=1` (off by default) keeps
+  the bound at or below the optimum (it solves the dropped parts after the search, and shows a
+  difference within `--abs-gap` as a gap of 0); so does `--gap 0` with `--abs-gap 0`, which takes longer.
 - **Sums of squares of integer variables** (a diagonal Q whose columns are all integer, e.g.
   squared integer target errors, plus any linear terms) are solved as a MILP instead, with the full
   MILP machinery (presolve, cuts, parallel search): each square x^2 of an integer is exactly the
@@ -380,12 +391,14 @@ End
   becomes a rotated cone through a factor of its matrix. With integer variables its optimum gives
   the first tangent planes, so the root LP starts at the continuous relaxation's bound. A
   continuous model gets **dual values** too (row duals, a quadratic row's multiplier, reduced costs
-  d = c + Qx - A'y - sum_q y_q grad q(x); none at a cone's apex, where no finite multiplier exists);
-  no basis. Where the interior-point method stops short of its accuracy, its point is OPTIMAL only
-  if a bound from its dual values proves it within the requested gap (or 1e-6, as for a continuous
-  QP above): over each quadratic row's tangent, or with the quadratic rows in the objective.
-  Otherwise the outer approximation goes on from that point with a limited amount of work, and the
-  answer is NUMERIC with that point where this proves nothing better.
+  d = c + Qx - A'y - sum_q y_q grad q(x); at a cone's apex the row has no finite multiplier, and its
+  value, 0 or a very large number, says nothing; `MILP_CONE_APEX_DUAL=1`, off by default, makes it 0
+  wherever the conic method's last steps go to an apex); no basis. Where the interior-point method stops
+  short of its accuracy, its point is OPTIMAL only if a bound from its dual values proves it within
+  the requested gap (or 1e-6, as for a continuous QP above): over each quadratic row's tangent, or
+  with the quadratic rows in the objective. Otherwise the outer approximation goes on from that point
+  with a limited amount of work, and the answer is NUMERIC with that point where this proves nothing
+  better.
 - The answer `UNBOUNDED` of a convex model with quadratic rows, second-order cones among them, comes with a point
   that holds every constraint within 1e-6. Where no such point is found in time, the answer is `INF_OR_UNBD`. The
   direction without end is proven for a model without second-order cones. With them it is the conic method's
@@ -468,16 +481,19 @@ if (popso_solve(m) == POPSO_OK && popso_has_solution(m)) {
 popso_free(m);
 ```
 
-Models can also be read with `popso_read_mps` or `popso_read_lp` (plain or gzipped). `popso_add_sos` and
+Models can also be read with `popso_read_mps` or `popso_read_lp` (plain or gzipped). What the reader found odd in the
+file, such as two lines for the same bound of a column, is not printed by default: `popso_num_read_warnings` gives the
+number of warnings of the last read and `popso_get_read_warning` the text of each. `popso_add_sos` and
 `popso_add_indicator` add SOS1/SOS2 and indicator constraints, and the variable types
 `POPSO_SEMICONTINUOUS` and `POPSO_SEMIINTEGER` make a variable 0 or within its bounds. Functions return error codes, and
 `popso_last_error` describes the last failure. Separate models can be solved from different threads
 at the same time. The library prints nothing unless you set the `verbosity` parameter.
 
 Dual values (see [Dual values](#dual-values)) come from `popso_get_duals` / `popso_get_reduced_costs`
-and the basis from `popso_get_basis`; `popso_has_duals` returns 1 for LP and QP duals, 2 for fixed-MIP
-duals (parameter `duals`: 0 none, 1 LPs, the default, 2 also MILPs). A running solve can be stopped
-from another thread or a signal handler, and new incumbents can be followed with a callback:
+and the basis from `popso_get_basis`; `popso_has_duals` returns 1 for the duals of LPs and of continuous
+convex quadratic models, 2 for fixed-MIP duals (parameter `duals`: 0 none, 1 LPs, the default, 2 also
+MILPs). A running solve can be stopped from another thread or a signal handler, and new incumbents can
+be followed with a callback:
 
 ```c
 static int on_incumbent(void* data, double objective, double bound, const double* x, int n) {
@@ -506,6 +522,30 @@ status is `POPSO_STATUS_INTERRUPTED`, or the solve's own (such as `POPSO_STATUS_
 finished by then, as on its final call; a solution that the final check refuses gives
 `POPSO_STATUS_NUMERICAL_ERROR` here too.
 
+A heuristic of your own can run beside the solve: `popso_offer_solution(m, x, n)`, called from its
+thread, hands popso a solution, which becomes the incumbent if it is better than the search's own.
+Any thread may call it, while a solve runs or between solves, but not while another thread changes
+the model.
+
+`popso_solve` starts afresh every time. A program that solves nearly the same LP many times (a decomposition,
+column generation, a rolling plan) can load it once and go on from the last basis after each change:
+
+```c
+popso_lp* lp;
+if (popso_lp_create(m, &lp) != POPSO_OK) puts(popso_last_error(m));  /* the LP relaxation of m */
+popso_lp_solve(lp);
+double lower = -POPSO_INFINITY, upper = 12.0;
+popso_lp_set_row_bounds(lp, 1, &row, &lower, &upper);
+popso_lp_solve(lp);                                                  /* starts from the last basis */
+if (popso_lp_get_status(lp) == POPSO_STATUS_OPTIMAL) popso_lp_get_duals(lp, y, rows);
+if (popso_lp_get_status(lp) == POPSO_STATUS_INFEASIBLE) popso_lp_get_dual_ray(lp, y, rows, NULL, 0);
+popso_lp_free(lp);
+```
+
+Bounds and costs can change, and rows and variables can be added and deleted. Every solve gives the status and,
+with it, the objective, the solution, dual values and reduced costs, or a ray that proves the LP infeasible or
+unbounded. Such an LP runs in the calling thread; several can be used at the same time, each in its own thread.
+
 ### Python
 
 The Python package in [`python/`](python) uses `ctypes` to load the shared library. It needs no
@@ -525,6 +565,7 @@ r = m.solve(time_limit=10, threads=4)
 print(r.status, r.objective, r.bound, r[x], r["y"], r.nodes, r.time)
 
 m2 = popso.read_mps("model.mps.gz")             # plain or gzipped
+print(m2.read_warnings)                         # what was odd in the file (a list of str)
 
 # Dual values: LPs by default, fixed-MIP duals with duals=2
 r = m.solve(duals=2)
@@ -533,6 +574,9 @@ print(r.duals, r.reduced_costs, r.fixed_mip_duals)
 # Following the incumbents; returning True stops the solve (status "INTERRUPTED" unless it was finished)
 m.set_incumbent_callback(lambda objective, bound, x: print(objective, bound))
 r = m.solve()
+
+# From another thread while solve() runs: a solution found by other means, one value per variable
+m.offer_solution(values)
 
 # Logical constraints
 b = m.add_var(vtype=popso.BINARY, name="b")
@@ -548,6 +592,23 @@ thread. If the final check refuses that solution, the status is `"NUMERICAL_ERRO
 the solution is still in the result. An exception raised in the incumbent callback stops the solve and is
 re-raised by `solve()`.
 
+**CVXPY.** The package has an adapter for [CVXPY](https://www.cvxpy.org) 1.7 or later, which takes the solver as an
+object:
+
+```python
+import cvxpy as cp
+from popso.cvxpy_solver import POPSO
+
+x = cp.Variable(3, integer=True)
+problem = cp.Problem(cp.Minimize(cp.norm(x - [0.2, 1.7, -0.6])), [cp.sum(x) == 2])
+problem.solve(solver=POPSO(), time_limit=60)
+```
+
+It solves linear problems and problems with norms, sums of squares and other expressions that CVXPY writes with
+second-order cones, with integer and boolean variables too; exponential, power and semidefinite cones are not covered.
+The options are the parameters of `Model.solve`. Without integer variables the constraints get their dual values.
+`help(popso.cvxpy_solver)` says how the statuses are translated and what the adapter does not do.
+
 Install it with pip; the package also puts the `popso` command on your PATH:
 
 ```sh
@@ -557,6 +618,19 @@ pip install .              # from a source checkout: builds with CMake (3.20+, a
 
 From a source checkout without installing, add `python/` to `PYTHONPATH`. The library is then
 found in `build/`, or you can point `POPSO_LIBRARY` at it.
+
+**PuLP.** The package has an adapter for [PuLP](https://github.com/coin-or/pulp) 4, which PuLP then finds by its name:
+
+```python
+import pulp
+import popso.pulp_solver        # adds POPSO_CMD to PuLP's solvers
+
+problem.solve(pulp.getSolver("POPSO_CMD", timeLimit=60))
+```
+
+It runs the `popso` command. The other options are `gapRel`, `gapAbs`, `maxNodes`, `threads`, `warmStart`, `logPath`,
+`msg`, `mip`, `keepFiles`, `path` and `options` (a list of the command's own). LPs also get dual values and reduced
+costs (`constraint.pi`, `variable.dj`). `help(popso.pulp_solver)` says what the adapter does not give.
 
 ## What's inside
 
@@ -771,6 +845,17 @@ tests/         unit tests (own small harness, standard library only) and C API t
 benchmarks/    instance generators, reference results, benchmark runner (Python)
 docs/          plots
 ```
+
+## Thanks
+
+Contributions from outside have made popso better:
+
+- **[Clay Cantrell](https://github.com/claycantrell)**: a benchmark report on real scheduling models (issue 1) that
+  showed where a feasible start was not used, and the two changes that came of it. A start that presolve's reductions
+  cut off is repaired and becomes the first solution (pull request 2, v0.8.3), and the search stops at the root when a
+  solution found earlier already meets the gap (pull request 3, v0.8.4).
+- **[Seunghyun Kang](https://github.com/iswy1310)**: `popso_offer_solution` in C and `Model.offer_solution` in Python,
+  which hand a solution found by other means to a running solve from another thread (pull request 5, v0.30.0).
 
 ## License
 

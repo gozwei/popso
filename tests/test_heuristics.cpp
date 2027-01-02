@@ -4,11 +4,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <functional>
 #include <random>
 #include <string>
+#include <thread>
 
 #include "milp/core/model.hpp"
+#include "milp/core/work.hpp"
 #include "milp/heuristics/diving.hpp"
 #include "milp/heuristics/fj.hpp"
 #include "milp/heuristics/lattice.hpp"
@@ -860,10 +864,20 @@ TEST(lmip_stall_restart_mixed_feasible) {
 
 namespace {
 
+// `pad` continuous columns in [0, 1] in one loose row: from 20000 on solve_sub_mip presolves the problem
+// (MILP_SUBMIP_PRESOLVE_NNZ).
+void add_pad(ModelBuilder& b, int pad) {
+  if (pad <= 0) return;
+  const Index r = b.add_row("pad", -kInf, 1e9);
+  for (int k = 0; k < pad; ++k) b.add_coef(r, b.add_col("w" + std::to_string(k), 0.0, 0, 1), 1.0);
+}
+
 // Lights out on an n x n grid (enlight): pressing a cell toggles it and its neighbours; every light
 // starts on and must end off (press sum over the neighbourhood = 1 + 2 y); minimize the presses. Its
-// LP accepts fixings that are infeasible together.
-MipProblem lights_out(int n) {
+// LP accepts fixings that are infeasible together. `pad`: as add_pad.
+// `triangles`: as many triples of binaries beside it, no two of a triple together, at a profit: the LP has them at 1/2,
+// so a dive that is to fix them too makes LP iterations.
+MipProblem lights_out(int n, int pad = 0, int triangles = 0) {
   ModelBuilder b;
   auto x = [n](int i, int j) { return static_cast<Index>(i * n + j); };
   for (int k = 0; k < n * n; ++k) b.add_col("x" + std::to_string(k), 1.0, 0.0, 1.0, VarType::Binary);
@@ -879,7 +893,79 @@ MipProblem lights_out(int n) {
       b.add_coef(r, y, -2.0);
     }
   }
+  for (int t = 0; t < triangles; ++t) {
+    Index v[3];
+    for (int k = 0; k < 3; ++k) v[k] = b.add_col("t" + std::to_string(3 * t + k), -1.0, 0.0, 1.0, VarType::Binary);
+    for (int k = 0; k < 3; ++k) {
+      const Index r = b.add_row("e" + std::to_string(3 * t + k), -kInf, 1.0);
+      b.add_coef(r, v[k], 1.0), b.add_coef(r, v[(k + 1) % 3], 1.0);
+    }
+  }
+  add_pad(b, pad);
   return make_problem(b.build());
+}
+
+// A random set cover: 60 binaries, 45 rows of 5 of them. Its dive's fixings leave every row a column, so presolve has
+// nothing to refuse.
+MipProblem padded_cover(unsigned seed, int pad) {
+  std::mt19937 rng(seed);
+  ModelBuilder b;
+  for (int j = 0; j < 60; ++j) b.add_col("x" + std::to_string(j), 1.0 + static_cast<double>(rng() % 9), 0, 1, VarType::Binary);
+  for (int i = 0; i < 45; ++i) {
+    const Index r = b.add_row("c" + std::to_string(i), 1.0, kInf);
+    std::vector<Index> in;
+    while (in.size() < 5) {
+      const Index j = static_cast<Index>(rng() % 60);
+      if (std::find(in.begin(), in.end(), j) == in.end()) in.push_back(j);
+    }
+    for (Index j : in) b.add_coef(r, j, 1.0);
+  }
+  add_pad(b, pad);
+  return make_problem(b.build());
+}
+
+// One call of lp_rens with MILP_LP_RENS_LATE at `late`, all it returned, and the thread's Work.
+struct LpRensRun {
+  bool ok = false;
+  std::vector<double> x;
+  LpRensStats st;
+  SubMipStats ss;
+  long long work = 0;
+  long long used_iterations() const { return ss.lp_iterations - st.again_iterations; }  // what its budget saw
+};
+LpRensRun run_lp_rens(const MipProblem& p, const DualSimplex& lp, const char* late, SubMipLimits lim, int attempts,
+                      bool stop_blind, std::function<void()> after_dive = {}) {
+  ScopedEnv env("MILP_LP_RENS_LATE", late);
+  LpRensRun r;
+  r.st.after_dive = std::move(after_dive);
+  lim.stats = &r.ss;
+  const long long work0 = work::now();
+  r.ok = lp_rens(p, lp, kInf, lim, r.x, 0.7, attempts, &r.st, stop_blind);
+  r.work = work::now() - work0;
+  return r;
+}
+
+// The same attempts with the same results: what MILP_LP_RENS_LATE must leave as it is.
+bool same_attempts(const LpRensRun& a, const LpRensRun& b) {
+  return a.ok == b.ok && a.x == b.x && a.st.attempts == b.st.attempts && a.st.last_rate == b.st.last_rate &&
+         a.st.dive_iterations == b.st.dive_iterations && a.st.stopped_blind == b.st.stopped_blind &&
+         a.ss.solves == b.ss.solves && a.ss.nodes == b.ss.nodes && a.used_iterations() == b.used_iterations();
+}
+
+SubMipLimits lp_rens_limits() {
+  SubMipLimits lim;
+  lim.node_limit = 200;
+  lim.time_limit = 1e9;
+  lim.iteration_limit = 200000;
+  lim.deterministic = true;
+  return lim;
+}
+
+DualSimplex solved_root(const MipProblem& p) {
+  DualSimplex lp;
+  lp.load(p.A, p.cost, p.col_lb, p.col_ub, p.row_lb, p.row_ub);
+  REQUIRE(lp.solve(LpOptions{}) == LpStatus::Optimal);
+  return lp;
 }
 
 }  // namespace
@@ -951,6 +1037,161 @@ TEST(lp_rens_feasible_and_deterministic) {
     CHECK(again == sol);
   }
   CHECK(found >= 10);
+}
+
+// MILP_LP_RENS_LATE where presolve refuses fixings that the LP accepts: the late attempt is judged infeasible, by one
+// check (pad 0) or by the sub-MIP's presolve (pad 20000), and done again with the checks: the attempt without the switch.
+TEST(lp_rens_late_infeasible_done_again) {
+  for (const int pad : {0, 20000}) {
+    int once = 0;
+    for (int n : {5, 6, 7}) {
+      const MipProblem p = lights_out(n, pad);
+      const DualSimplex lp = solved_root(p);
+      for (const bool stop_blind : {true, false}) {
+        const LpRensRun off = run_lp_rens(p, lp, nullptr, lp_rens_limits(), 4, stop_blind);
+        const LpRensRun on = run_lp_rens(p, lp, "1", lp_rens_limits(), 4, stop_blind);
+        CHECK(off.st.postponed == 0 && off.st.again == 0 && off.st.again_iterations == 0);
+        if (!CHECK(same_attempts(off, on) && on.st.presolve_rejects == off.st.presolve_rejects)) {
+          std::printf("  n %d pad %d: attempts %d %d, rejects %d %d, rate %g %g, again %d\n", n, pad, off.st.attempts,
+                      on.st.attempts, off.st.presolve_rejects, on.st.presolve_rejects, off.st.last_rate, on.st.last_rate,
+                      on.st.again);
+        }
+        CHECK(on.st.again <= on.st.attempts);
+        if (off.st.presolve_rejects > 0) CHECK(on.st.again >= 1);
+        if (on.st.again != 1 || on.st.attempts != 1) continue;
+        ++once;
+        CHECK(off.st.presolve_rejects > 0);
+        CHECK(on.st.postponed > 0);
+        CHECK_EQ(on.st.checks, off.st.checks + (pad ? 0 : 1));  // the judgement is the sub-MIP's own presolve, or one check
+        CHECK(on.ss.lp_work >= off.ss.lp_work && on.work > off.work);  // the dive that was done again is counted
+      }
+    }
+    if (!CHECK(once >= 1)) std::printf("  pad %d: no call with one attempt, done again\n", pad);
+  }
+}
+
+// MILP_LP_RENS_LATE where presolve refuses nothing: no check on the way, one at the end of a dive whose sub-MIP is not
+// presolved, none otherwise; the same point.
+TEST(lp_rens_late_nothing_refused) {
+  for (const int pad : {0, 20000}) {
+    int found = 0;
+    for (unsigned seed = 1; seed <= 6; ++seed) {
+      const MipProblem p = padded_cover(seed, pad);
+      const DualSimplex lp = solved_root(p);
+      const LpRensRun off = run_lp_rens(p, lp, "0", lp_rens_limits(), 4, true);
+      const LpRensRun on = run_lp_rens(p, lp, "1", lp_rens_limits(), 4, true);
+      if (off.st.attempts == 0) continue;  // the LP's vertex is integral, or all columns got fixed
+      CHECK_EQ(off.st.presolve_rejects, 0);
+      CHECK(off.st.checks > off.st.attempts);
+      CHECK(same_attempts(off, on));
+      CHECK_EQ(on.st.again, 0);
+      CHECK_EQ(on.st.postponed, off.st.checks);
+      CHECK_EQ(on.st.checks, pad ? 0 : on.st.attempts);
+      CHECK(on.work < off.work);
+      if (on.ok) CHECK(p.max_violation(on.x) <= 1e-6);
+      found += on.ok;
+    }
+    if (!CHECK(found >= 3)) std::printf("  pad %d: found %d\n", pad, found);
+  }
+}
+
+// MILP_LP_RENS_LATE under a budget of LP iterations or of Work that ends the call between two attempts: it sees the dives
+// that it sees without the switch. The iterations and the Work of a dive that is done again are outside it, and in the
+// call's totals.
+TEST(lp_rens_late_budget) {
+  for (const bool by_work : {false, true}) {
+    int bound = 0, outside = 0;
+    for (int n : {5, 6, 7}) {
+      const MipProblem p = lights_out(n, 0, 4 * n);
+      const DualSimplex lp = solved_root(p);
+      SubMipLimits lim = lp_rens_limits();
+      const LpRensRun all = run_lp_rens(p, lp, nullptr, lim, 4, false);
+      const auto used = [&](const LpRensRun& r) { return by_work ? r.ss.lp_work : r.ss.lp_iterations; };
+      // Limits just past what the first attempts used: the next attempt starts, unless a repeat is charged to the budget.
+      for (int first = 1; first <= 3; ++first) {
+        lim = lp_rens_limits();
+        const long long limit = used(run_lp_rens(p, lp, nullptr, lim, first, false)) + 1;
+        const long long charged = used(run_lp_rens(p, lp, "1", lim, first, false));  // with the repeats
+        lim.iteration_limit = by_work ? -1 : limit;
+        lim.work_limit = by_work ? limit : -1;
+        const LpRensRun off = run_lp_rens(p, lp, nullptr, lim, 4, false);
+        const LpRensRun on = run_lp_rens(p, lp, "1", lim, 4, false);
+        if (!CHECK(same_attempts(off, on))) {
+          std::printf("  n %d, %s %lld: attempts %d %d, dive iterations %lld %lld, again %d\n", n, by_work ? "Work" : "iterations",
+                      limit, off.st.attempts, on.st.attempts, off.st.dive_iterations, on.st.dive_iterations, on.st.again);
+        }
+        CHECK_EQ(on.ss.lp_iterations, off.ss.lp_iterations + on.st.again_iterations);
+        CHECK(on.st.again_iterations == 0 || on.ss.lp_work > off.ss.lp_work);
+        bound += off.st.attempts < all.st.attempts;
+        outside += off.st.attempts > first && charged >= limit;
+      }
+    }
+    if (!CHECK(bound >= 1 && outside >= 1)) std::printf("  by %s: bound %d, outside %d\n", by_work ? "Work" : "iterations", bound, outside);
+  }
+}
+
+// MILP_LP_RENS_LATE and the thread's work stop, which the checks obey with MILP_PRESOLVE_DEADLINE=2 (once it is reached they
+// refuse nothing): an attempt done again has what the stop left before the late one, and so have the attempts after it.
+TEST(lp_rens_late_work_stop) {
+  ScopedEnv env("MILP_PRESOLVE_DEADLINE", "2");
+  int cut = 0, again = 0;
+  for (int n : {5, 6, 7}) {
+    const MipProblem p = lights_out(n, 0, 4 * n);
+    const DualSimplex lp = solved_root(p);
+    const LpRensRun all = run_lp_rens(p, lp, nullptr, lp_rens_limits(), 2, false);
+    for (int k = 1; k <= 8; ++k) {
+      LpRensRun run[2];
+      for (const int late : {0, 1}) {
+        const work::StopScope scope(work::now() + all.work * k / 8);
+        run[late] = run_lp_rens(p, lp, late ? "1" : "0", lp_rens_limits(), 2, false);
+      }
+      const LpRensRun &off = run[0], &on = run[1];
+      if (on.st.again == 0 || on.st.again < on.st.attempts) continue;  // an attempt that ended late: the stop saw less of it
+      ++again;
+      cut += off.st.checks != all.st.checks || off.st.presolve_rejects != all.st.presolve_rejects;
+      if (!CHECK(same_attempts(off, on) && on.st.presolve_rejects == off.st.presolve_rejects)) {
+        std::printf("  n %d, %d/8: attempts %d %d, rejects %d %d, again %d\n", n, k, off.st.attempts, on.st.attempts,
+                    off.st.presolve_rejects, on.st.presolve_rejects, on.st.again);
+      }
+      CHECK_EQ(on.st.checks, off.st.checks + on.st.again);
+    }
+  }
+  if (!CHECK(again >= 1 && cut >= 1)) std::printf("  again %d, cut %d\n", again, cut);
+}
+
+// MILP_LP_RENS_LATE and the end of a call that falls into its late dive: a stop, a time limit that has run out, or the
+// thread's work stop. Nothing is judged and nothing done again; the call ends as it does without the switch.
+TEST(lp_rens_late_stopped) {
+  enum { Stop, Time, WorkStop, kEnds };
+  for (const int pad : {0, 20000}) {
+    const MipProblem p = lights_out(6, pad);
+    const DualSimplex lp = solved_root(p);
+    REQUIRE(run_lp_rens(p, lp, "1", lp_rens_limits(), 4, false).st.again >= 1);  // without the end: done again
+    for (int end = 0; end < kEnds; ++end) {
+      LpRensRun run[2];
+      for (const int late : {0, 1}) {
+        std::atomic<bool> stop{false};
+        int dives = 0;
+        SubMipLimits lim = lp_rens_limits();
+        lim.stop = &stop;
+        if (end == Time) lim.time_limit = 0.2;
+        const long long work_end = 1000000000000LL;
+        const work::StopScope scope(end == WorkStop ? work::now() + work_end : -1);
+        run[late] = run_lp_rens(p, lp, late ? "1" : "0", lim, 4, false, [&] {
+          ++dives;
+          if (end == Stop) stop = true;
+          if (end == Time) std::this_thread::sleep_for(std::chrono::milliseconds(250));
+          if (end == WorkStop) work::add(work_end);
+        });
+        if (end != WorkStop) CHECK_EQ(dives, 1);
+      }
+      const LpRensRun &off = run[0], &on = run[1];
+      CHECK(!off.ok && !on.ok);
+      CHECK_EQ(on.st.again, 0);
+      CHECK_EQ(on.st.checks, 0);
+      if (!CHECK(on.st.attempts == off.st.attempts)) std::printf("  pad %d, end %d: %d %d\n", pad, end, off.st.attempts, on.st.attempts);
+    }
+  }
 }
 
 // Dive outcome: a dive cut by its iteration budget reports limit_hit (and no point); a dive with room
@@ -1199,7 +1440,9 @@ const PresolveSwitch kPresolveSwitches[] = {
     {"MILP_SIDE_RECORD", "0", [](const PresolveOptions& o) { return o.side_record == 0; }, "carried"},
     {"MILP_SIDE_NEAREST", "0", [](const PresolveOptions& o) { return !o.side_nearest; }, "carried"},
     {"MILP_IMPLINT_ROWDIST", "0", [](const PresolveOptions& o) { return !o.implied_int_row_dist; }, "carried"},
-    {"MILP_PRESOLVE_DEADLINE", "0", [](const PresolveOptions& o) { return !o.deadline; }, "carried"},
+    {"MILP_PRESOLVE_DEADLINE", "0", [](const PresolveOptions& o) { return o.deadline == 0; }, "carried"},
+    {"MILP_PRESOLVE_DEADLINE", "2", [](const PresolveOptions& o) { return o.deadline == 2; }, "carried"},
+    {"MILP_CLIQUE_MERGE_KEEP", "0", [](const PresolveOptions& o) { return !o.clique_merge_keep; }, "carried"},
     {"MILP_SUBST_INDEX", "0", [](const PresolveOptions& o) { return o.subst_index == 0; }, "carried"},
     {"MILP_SUBST_INDEX", "2", [](const PresolveOptions& o) { return o.subst_index == 2; }, "carried"},
     {"MILP_PROBE_CARRY", "0", [](const PresolveOptions& o) { return !o.probe_carry; }, "carried"},
@@ -1219,7 +1462,11 @@ const PresolveSwitch kPresolveSwitches[] = {
     {"MILP_EXACT_SIDE_RECORD", "1", [](const PresolveOptions& o) { return o.exact_side_record; }, "carried"},
     {"MILP_IMPLIED_MARGIN", "1", [](const PresolveOptions& o) { return o.implied_margin; }, "carried"},
     {"MILP_PARITY_FIX", "0", [](const PresolveOptions& o) { return !o.parity_fix; }, "override: off"},
-    {"MILP_PARITY_INFEAS", "1", [](const PresolveOptions& o) { return o.parity_infeas; }, "override: off"},
+    {"MILP_PARITY_INFEAS", "0", [](const PresolveOptions& o) { return o.parity_infeas == 0; }, "override: off"},
+    {"MILP_PARITY_INFEAS", "1", [](const PresolveOptions& o) { return o.parity_infeas == 1; }, "override: off"},
+    {"MILP_NEAR_ROWS", "1", [](const PresolveOptions& o) { return o.near_rows; }, "override: off"},
+    {"MILP_PRESOLVE_DUAL_EQ", "1", [](const PresolveOptions& o) { return o.dual_eq == 1; }, "carried"},
+    {"MILP_PRESOLVE_DUAL_EQ", "2", [](const PresolveOptions& o) { return o.dual_eq == 2; }, "carried"},
     {"MILP_VI_AGG", "0", [](const PresolveOptions& o) { return o.vi_agg == 0; }, "carried"},
     {"MILP_VI_AGG", "2", [](const PresolveOptions& o) { return o.vi_agg == 2; }, "carried"},
     {"MILP_VI_BINARY_EARLY", "0", [](const PresolveOptions& o) { return !o.vi_binary_early; }, "override: off"},
@@ -1238,8 +1485,8 @@ const PresolveSwitch kPresolveSwitches[] = {
      [](const PresolveOptions& o) {
        return !o.bound_tightening && !o.coef_tightening && !o.parallel_rows && !o.dominated_cols && !o.dual_fixing &&
               !o.aggregation && !o.substitution && !o.probing && !o.sparsify && !o.clique_merging && !o.implied_int &&
-              !o.group_prop && !o.int_divisors && !o.parity_fix && !o.parity_infeas && !o.merge_items &&
-              o.product_partition == 0 && o.free_cols == 0 && o.vi_agg == 0 && !o.vi_binary_early && o.cost_cancel &&
+              !o.group_prop && !o.int_divisors && !o.parity_fix && o.parity_infeas == 0 && !o.near_rows && !o.merge_items &&
+              o.dual_eq == 0 && o.product_partition == 0 && o.free_cols == 0 && o.vi_agg == 0 && !o.vi_binary_early && o.cost_cancel &&
               o.forcing_price && o.subst_keep && o.implied_int_frac;
      },
      "carried"},
@@ -1260,7 +1507,8 @@ PresolveOptions nested_expected(const PresolveOptions& parent) {
   o.copy_diff_last = false;
   o.exact_side_keep = false;
   o.parity_fix = false;
-  o.parity_infeas = false;
+  o.parity_infeas = 0;
+  o.near_rows = false;
   o.merge_items = false;
   o.vi_binary_early = false;
   o.product_partition = 0;
@@ -1294,15 +1542,18 @@ MipProblem presolve_infeasible_problem(int pad) {
 
 // With no switch set, from_env() is the default-constructed struct, field by field, and the nested presolve's
 // options are exactly those the sub-MIPs built before T-0289 (the defaults with a fifth of the probing effort and,
-// since T-0252, no threshold pivoting; since T-0898, T-0993, T-1210, T-1317 and T-1389, whose defaults they are, without the
-// parity equations, the item merge, the early merge of binary bounds, the rows of product partitions and the symmetry of
-// liftings, which only the first presolve of the caller's model asks for): nothing else differs.
+// since T-0252, no threshold pivoting; since T-0898, T-0993, T-1210, T-1317, T-1389 and T-1422, whose defaults they are,
+// without the parity equations, the item merge, the early merge of binary bounds, the rows of product partitions, the
+// symmetry of liftings and the proof by parity equations, which only the first presolve of the caller's model asks for):
+// nothing else differs.
 TEST(presolve_options_from_env_defaults) {
   ScopedEnv env;
   clear_presolve_switches(env);
   CHECK(PresolveOptions::from_env() == PresolveOptions{});
-  const PresolveOptions shipped;  // the defaults since T-1389
-  CHECK(shipped.deadline);
+  const PresolveOptions shipped;  // the defaults since T-1389 and T-1422
+  CHECK_EQ(shipped.deadline, 1);
+  CHECK_EQ(shipped.parity_infeas, 2);
+  CHECK(shipped.clique_merge_keep);
   CHECK_EQ(shipped.subst_index, 1);
   CHECK_EQ(shipped.free_cols, 3);
   CHECK_EQ(shipped.lift_sym, 3);
@@ -1311,6 +1562,7 @@ TEST(presolve_options_from_env_defaults) {
   before.agg_pivot = false;
   before.exact_side_keep = false;  // T-0926; acts only with exact_side_record
   before.parity_fix = false;
+  before.parity_infeas = 0;
   before.merge_items = false;
   before.vi_binary_early = false;
   before.product_partition = 0;

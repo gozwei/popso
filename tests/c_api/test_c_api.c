@@ -324,6 +324,74 @@ static void test_control_and_fixed_duals(void) {
   popso_free(m);
 }
 
+/* Hands over a solution at the first incumbent, and stops the solve. */
+struct offer_state {
+  popso_model* m;
+  const double* x;
+  int calls;
+  int code;
+};
+
+static int offer_at_first(void* data, double objective, double bound, const double* x, int num_vars) {
+  struct offer_state* s = (struct offer_state*)data;
+  (void)objective;
+  (void)bound;
+  (void)x;
+  if (s->calls++ == 0) s->code = popso_offer_solution(s->m, s->x, num_vars);
+  return 1;
+}
+
+static void test_offer_solution(void) {
+  const double best[3] = {2, 0, 1}, other[3] = {0, 0, 4}, broken[3] = {9, 9, 9};
+  const int pair[2] = {0, 1};
+  popso_model* m = build_small();
+  double obj, optimum;
+  CHECK(popso_offer_solution(NULL, best, 3) == POPSO_ERROR_INVALID_ARGUMENT);
+  CHECK(popso_offer_solution(m, best, 2) == POPSO_ERROR_INVALID_ARGUMENT);
+  CHECK(popso_offer_solution(m, broken, 3) == POPSO_ERROR_INVALID_ARGUMENT);
+  CHECK(strstr(popso_last_error(NULL), "violates the model") != NULL);
+  /* A change of the model drops an offer: x <= 1 leaves 12 at (0, 0, 4). */
+  CHECK_OK(popso_offer_solution(m, best, 3));
+  CHECK_OK(popso_set_var_bounds(m, 0, 0.0, 1.0));
+  CHECK_OK(popso_solve(m));
+  CHECK_OK(popso_get_objective(m, &obj));
+  CHECK_NEAR(obj, 12.0);
+  CHECK_OK(popso_offer_solution(m, other, 3));
+  CHECK_OK(popso_add_sos(m, POPSO_SOS1, 2, pair, NULL, NULL, NULL));
+  CHECK(popso_offer_solution(m, other, 3) == POPSO_ERROR_INVALID_ARGUMENT);
+  popso_free(m);
+
+  m = popso_create();
+  if (popso_read_mps(m, POPSO_SOURCE_DIR "/benchmarks/instances/cflp_medium_1.mps") == POPSO_OK) {
+    const int n = popso_num_vars(m);
+    double* x = (double*)malloc(sizeof(double) * (size_t)n);
+    struct cb_state st;
+    struct offer_state s;
+    CHECK_OK(popso_set_param(m, "threads", 2));
+    CHECK_OK(popso_solve(m));
+    CHECK_OK(popso_get_objective(m, &optimum));
+    CHECK_OK(popso_get_solution(m, x, n));
+    /* Before a solve that stops at its first incumbent, whichever that is: nothing worse is returned. */
+    memset(&st, 0, sizeof st);
+    st.stop_after = 1;
+    CHECK_OK(popso_set_incumbent_callback(m, record_incumbent, &st));
+    CHECK_OK(popso_offer_solution(m, x, n));
+    CHECK_OK(popso_solve(m));
+    CHECK(st.calls == 1);
+    CHECK_OK(popso_get_objective(m, &obj));
+    CHECK(obj <= optimum + 1e-6 * fabs(optimum));
+    /* During a solve that stops right after it. */
+    s.m = m, s.x = x, s.calls = 0, s.code = -1;
+    CHECK_OK(popso_set_incumbent_callback(m, offer_at_first, &s));
+    CHECK_OK(popso_solve(m));
+    CHECK(s.calls == 1 && s.code == POPSO_OK);
+    CHECK_OK(popso_get_objective(m, &obj));
+    CHECK(obj <= optimum + 1e-6 * fabs(optimum));
+    free(x);
+  }
+  popso_free(m);
+}
+
 static void test_files_and_start(void) {
   const char* mps = POPSO_BINARY_DIR "/c_api_test_small.mps";
   const char* sol = POPSO_BINARY_DIR "/c_api_test_small.sol";
@@ -373,6 +441,60 @@ static void test_files_and_start(void) {
   popso_free(r);
   remove(mps);
   remove(sol);
+}
+
+static int write_text(const char* filename, const char* text) {
+  FILE* f = fopen(filename, "w");
+  int ok;
+  if (!f) return 0;
+  ok = fputs(text, f) >= 0;
+  return fclose(f) == 0 && ok;
+}
+
+/* What the readers warn about is there for the program, also at verbosity 0 (T-1346). */
+static void test_read_warnings(void) {
+  const char* mps = POPSO_BINARY_DIR "/c_api_test_warn.mps";
+  const char* lp = POPSO_BINARY_DIR "/c_api_test_warn.lp";
+  const char* w;
+  double lb, ub;
+  popso_model* m = popso_create();
+  CHECK(popso_num_read_warnings(NULL) == -1);
+  CHECK(popso_get_read_warning(NULL, 0) == NULL);
+  CHECK(popso_num_read_warnings(m) == 0);
+  CHECK(popso_get_read_warning(m, 0) == NULL);
+
+  CHECK(write_text(mps, "NAME t\nROWS\n N obj\nCOLUMNS\n x obj 1\n y obj 1\nBOUNDS\n FX BND x 0\n UP BND x 4\n"
+                        " UP BND y -1\nENDATA\n"));
+  CHECK_OK(popso_read_mps(m, mps));
+  CHECK(popso_num_read_warnings(m) == 2);
+  w = popso_get_read_warning(m, 0);
+  CHECK(w != NULL && strstr(w, "c_api_test_warn.mps:9: warning: column 'x' has an earlier line for its upper bound"));
+  w = popso_get_read_warning(m, 1);
+  CHECK(w != NULL && strstr(w, "negative upper bound on column 'y'"));
+  CHECK(popso_get_read_warning(m, 2) == NULL);
+  CHECK(popso_get_read_warning(m, -1) == NULL);
+  CHECK_OK(popso_get_var(m, 0, &lb, &ub, NULL, NULL)); /* the later line holds */
+  CHECK(lb == 0.0 && ub == 4.0);
+
+  /* A read that fails and a change of the model leave them. */
+  CHECK(popso_read_mps(m, "/nonexistent/dir/model.mps") == POPSO_ERROR_IO);
+  CHECK(write_text(mps, "NAME t\nROWS\n N obj\nCOLUMNS\n x nope 1\nENDATA\n"));
+  CHECK(popso_read_mps(m, mps) == POPSO_ERROR_PARSE);
+  CHECK_OK(popso_set_var_bounds(m, 0, 0.0, 1.0));
+  CHECK(popso_num_read_warnings(m) == 2);
+
+  /* The next read replaces them: an LP file with one, an MPS file with none. */
+  CHECK(write_text(lp, "min\n x\nst\n x >= -10\nbounds\n x <= -1\nend\n"));
+  CHECK_OK(popso_read_lp(m, lp));
+  CHECK(popso_num_read_warnings(m) == 1);
+  w = popso_get_read_warning(m, 0);
+  CHECK(w != NULL && strstr(w, "negative upper bound on variable 'x'"));
+  CHECK(write_text(mps, "NAME t\nROWS\n N obj\nCOLUMNS\n x obj 1\nBOUNDS\n MI BND x\n UP BND x 4\nENDATA\n"));
+  CHECK_OK(popso_read_mps(m, mps));
+  CHECK(popso_num_read_warnings(m) == 0);
+  popso_free(m);
+  remove(mps);
+  remove(lp);
 }
 
 static void set_switch(const char* name, const char* value) { /* NULL: unset */
@@ -650,6 +772,48 @@ static void test_quadratic_rows(void) {
   popso_free(m);
 }
 
+static void test_cone_duals(void) {
+  /* min t + 3 z s.t. x + 2 y + z >= 5, |(x, y)| <= t, z >= 1: t is the distance of the line x + 2 y = 4 from the
+   * origin, 4 / sqrt(5), at (0.8, 1.6), and one more on the right side costs 1 / sqrt(5). In t the cone row
+   * x^2 + y^2 - t^2 <= 0 has the gradient -2 t: 1 + 2 t y_cone = 0. Then z's reduced cost is 3 - 1 / sqrt(5). */
+  popso_model* m = popso_create();
+  const double s = sqrt(5.0);
+  const int lin[3] = {0, 1, 3}, cone[3] = {0, 1, 2};
+  const double a[3] = {1.0, 2.0, 1.0}, q[3] = {1.0, 1.0, -1.0};
+  double obj, y[2], d[4];
+  int row;
+  CHECK_OK(popso_add_var(m, -POPSO_INFINITY, POPSO_INFINITY, 0.0, POPSO_CONTINUOUS, "x", NULL));
+  CHECK_OK(popso_add_var(m, -POPSO_INFINITY, POPSO_INFINITY, 0.0, POPSO_CONTINUOUS, "y", NULL));
+  CHECK_OK(popso_add_var(m, 0.0, POPSO_INFINITY, 1.0, POPSO_CONTINUOUS, "t", NULL));
+  CHECK_OK(popso_add_var(m, 1.0, POPSO_INFINITY, 3.0, POPSO_CONTINUOUS, "z", NULL));
+  CHECK_OK(popso_add_row(m, 3, lin, a, 5.0, POPSO_INFINITY, "line", NULL));
+  CHECK_OK(popso_add_row(m, 0, NULL, NULL, -POPSO_INFINITY, 0.0, "cone", &row));
+  CHECK_OK(popso_add_qrow_terms(m, row, 3, cone, cone, q));
+  CHECK_OK(popso_set_param(m, "threads", 1));
+  for (int duals = 0; duals <= 2; ++duals) { /* the parameter is for LPs and MILPs */
+    CHECK_OK(popso_set_param(m, "duals", duals));
+    CHECK_OK(popso_solve(m));
+    CHECK(popso_get_status(m) == POPSO_STATUS_OPTIMAL);
+    CHECK_OK(popso_get_objective(m, &obj));
+    CHECK(fabs(obj - (4.0 / s + 3.0)) <= 1e-5);
+    CHECK(popso_has_duals(m) == 1);
+    CHECK(popso_has_basis(m) == 0);
+    CHECK_OK(popso_get_duals(m, y, 2));
+    CHECK(fabs(y[0] - 1.0 / s) <= 1e-5);  /* >= 0 at an active lower side */
+    CHECK(fabs(y[1] + s / 8.0) <= 1e-5);  /* <= 0 at an active upper side */
+    CHECK_OK(popso_get_reduced_costs(m, d, 4));
+    CHECK(fabs(d[0]) <= 1e-5 && fabs(d[1]) <= 1e-5 && fabs(d[2]) <= 1e-5);
+    CHECK(fabs(d[3] - (3.0 - 1.0 / s)) <= 1e-5);
+  }
+  /* With an integer variable there are none, whatever the parameter says. */
+  CHECK_OK(popso_set_var_type(m, 0, POPSO_INTEGER));
+  CHECK_OK(popso_solve(m));
+  CHECK(popso_get_status(m) == POPSO_STATUS_OPTIMAL);
+  CHECK(popso_has_duals(m) == 0);
+  CHECK(popso_get_duals(m, y, 2) == POPSO_ERROR_NO_SOLUTION);
+  popso_free(m);
+}
+
 static void test_objectives(void) {
   /* max x + 2y + 3 (priority 2, may lose 0.5), then 2 (z - x) - (y - z) (priority 1, blended);
    * x + y + z <= 7, x - y >= -2, x integer in [0, 10], y in [0, 5], z binary. */
@@ -795,13 +959,16 @@ int main(void) {
   RUN(test_basics);
   RUN(test_quadratic);
   RUN(test_quadratic_rows);
+  RUN(test_cone_duals);
   RUN(test_logical);
   RUN(test_build_and_solve);
   RUN(test_errors_and_params);
   RUN(test_infeasible_and_lp);
   RUN(test_files_and_start);
+  RUN(test_read_warnings);
   RUN(test_start_that_misses);
   RUN(test_control_and_fixed_duals);
+  RUN(test_offer_solution);
   RUN(test_objectives);
   RUN(test_binary_bounds);
   if (failures) {

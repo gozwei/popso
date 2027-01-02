@@ -101,6 +101,8 @@ _PROTOTYPES = {
     "popso_read_mps": (_c_int, [_vp, _c_char_p]),
     "popso_write_mps": (_c_int, [_vp, _c_char_p]),
     "popso_read_lp": (_c_int, [_vp, _c_char_p]),
+    "popso_num_read_warnings": (_c_int, [_vp]),
+    "popso_get_read_warning": (_c_char_p, [_vp, _c_int]),
     "popso_add_sos": (_c_int, [_vp, _c_int, _c_int, _pi, _pd, _c_char_p, _pi]),
     "popso_add_indicator": (_c_int, [_vp, _c_int, _c_int, _c_int, _pi, _pd, _c_double, _c_double, _c_char_p, _pi]),
     "popso_num_sos": (_c_int, [_vp]),
@@ -165,6 +167,7 @@ _PROTOTYPES = {
     "popso_get_basis": (_c_int, [_vp, _pi, _pi]),
     "popso_interrupt": (_c_int, [_vp]),
     "popso_set_incumbent_callback": (_c_int, [_vp, INCUMBENT_CALLBACK, _vp]),
+    "popso_offer_solution": (_c_int, [_vp, _pd, _c_int]),
 }
 
 for _name, (_res, _args) in _PROTOTYPES.items():

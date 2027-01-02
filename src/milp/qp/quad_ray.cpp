@@ -28,7 +28,7 @@ bool quad_ray_point_enabled() { return quad_ray_point_level() > 0; }
 int quad_ray_product_level() {
   const char* e = std::getenv("MILP_QUAD_RAY_PRODUCT");
   if (!quad_ray_enabled() || (e && *e == '0')) return 0;
-  return e && *e ? std::clamp(std::atoi(e), 1, 2) : 1;  // 1 by default since T-1389
+  return e && *e ? std::clamp(std::atoi(e), 1, 2) : 2;  // 2 by default since T-1422, 1 since T-1389
 }
 
 bool quad_ray_product_enabled() { return quad_ray_product_level() > 0; }

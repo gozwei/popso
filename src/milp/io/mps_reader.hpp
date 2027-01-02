@@ -30,7 +30,10 @@
 //    [0, 1]), LI/UI (integer + bound), SC (semi-continuous, semi-integer on
 //    an integer column; the value, if given, is the upper bound), SI
 //    (semi-integer). A semi column is x = 0 or lb <= x <= ub. A later line
-//    replaces the bounds it names. Not so BV (T-1329; the default since
+//    replaces the bounds it names. Two lines for the same bound of a column
+//    (FX 0, then UP 4; not MI, then UP 4) give a warning, once for a column
+//    and bound; in `warnings` the first 10 of a kind have a line each, and
+//    one line counts the others. Not so BV (T-1329; the default since
 //    T-1389): the bounds before it (FX 0, then BV) stay, cut to [0, 1], with
 //    a warning (contradictory ones make the model infeasible), and a column
 //    that a line after BV takes out of [0, 1] (BV, then UP 5) is a general
